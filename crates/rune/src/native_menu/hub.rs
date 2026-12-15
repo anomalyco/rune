@@ -145,7 +145,7 @@ impl<S> Hub<S> {
 pub(super) fn validate(descriptions: &[Description]) -> Result<(), MenuError> {
     // App-defined menu item ids (trusted internal keys): Fx hashing, membership only.
     let mut ids =
-        rustc_hash::FxHashSet::with_capacity_and_hasher(descriptions.len(), Default::default());
+        rune_core::fx::FxHashSet::with_capacity_and_hasher(descriptions.len(), Default::default());
     let mut has_about = false;
     validate_entries(descriptions, false, &mut ids, &mut has_about)
 }
@@ -153,7 +153,7 @@ pub(super) fn validate(descriptions: &[Description]) -> Result<(), MenuError> {
 fn validate_entries<'a>(
     descriptions: &'a [Description],
     nested: bool,
-    ids: &mut rustc_hash::FxHashSet<&'a str>,
+    ids: &mut rune_core::fx::FxHashSet<&'a str>,
     has_about: &mut bool,
 ) -> Result<(), MenuError> {
     for d in descriptions {

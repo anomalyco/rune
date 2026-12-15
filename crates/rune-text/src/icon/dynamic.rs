@@ -42,7 +42,7 @@ fn canonical_view_bits(view: f32) -> u32 {
 }
 
 fn content_hash_of(name: &str, view: f32, body: &str) -> u64 {
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     name.hash(&mut h);
     canonical_view_bits(view).hash(&mut h);
     body.hash(&mut h);

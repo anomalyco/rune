@@ -253,7 +253,7 @@ struct SeenHashes {
 impl SeenHashes {
     #[inline]
     fn hash_key(key: &str) -> u64 {
-        let mut h = rustc_hash::FxHasher::default();
+        let mut h = rune_core::fx::FxHasher::default();
         key.hash(&mut h);
         h.finish()
     }

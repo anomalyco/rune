@@ -49,15 +49,28 @@ fn subscriptions_coalesce_and_respect_visibility_and_lifetime() {
 }
 
 #[test]
-fn lock_free_policy_allows_wasm_fallback_and_requires_native_lock_free() {
-    assert!(supports_live_atomics(true, false));
-    assert!(supports_live_atomics(true, true));
-    assert!(!supports_live_atomics(false, false));
-    assert!(supports_live_atomics(false, true));
-    assert!(supports_live_atomics(
-        cfg!(target_family = "wasm"),
-        AtomicU128::is_lock_free(),
-    ));
+fn concurrent_velocity_and_pulse_updates_remain_coherent() {
+    let live = Live::new(0.0_f32);
+    let mut bound = Bound::new(&live, Property::Offset);
+    let clock = Arc::new(());
+    assert!(matches!(bound.read(&clock, 0.0), (Some(LatchOp::Snap(_)), false)));
+    assert!(live.set_with_velocity(12.0, 48.0));
+    match bound.read(&clock, 0.0) {
+        (Some(LatchOp::Moving { to, velocity }), false) => {
+            assert_eq!(f32::decode(to), 12.0);
+            assert_eq!(f32::decode(velocity), 48.0);
+        }
+        _ => panic!("expected LatchOp::Moving"),
+    }
+    assert!(live.pulse(1.0, 0.25, std::time::Duration::from_millis(50)));
+    match bound.read(&clock, 0.0) {
+        (Some(LatchOp::Pulse { active, rest, hold }), false) => {
+            assert_eq!(f32::decode(active), 1.0);
+            assert_eq!(f32::decode(rest), 0.25);
+            assert!((hold - 0.05).abs() < 1e-6);
+        }
+        _ => panic!("expected LatchOp::Pulse"),
+    }
 }
 
 #[test]

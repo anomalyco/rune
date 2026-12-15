@@ -13,7 +13,7 @@
 //!    fresh full walk.
 
 use accesskit::{Live, Node, NodeId, Role, Toggled, TreeUpdate};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::ANNOUNCER;
 use crate::edit::{Key, TextEdit};

@@ -1,7 +1,6 @@
 //! Latest-wins property values. Sources outlive views and may be shared by windows.
 use crate::Color;
 use crate::sync::lock_unpoisoned;
-use portable_atomic::AtomicU128;
 use rune_motion::{Anim, AnimExt, Spring};
 use std::marker::PhantomData;
 use std::sync::atomic::Ordering;
@@ -145,7 +144,7 @@ impl LiveText {
             }
             *current = text;
             self.source.bump_seq(kind);
-            self.source.value.fetch_add(1, Ordering::Release);
+            self.source.fetch_add_value(1);
         }
         self.source.notify();
         true
@@ -153,7 +152,7 @@ impl LiveText {
     #[doc(hidden)]
     #[inline]
     pub fn is_dirty(&self, seen: Option<u128>) -> bool {
-        seen != Some(self.source.value.load(Ordering::Acquire))
+        seen != Some(self.source.load_value())
     }
     #[doc(hidden)]
     pub fn read(&self, seen: &mut Option<u128>) -> Option<Arc<str>> {
@@ -163,12 +162,12 @@ impl LiveText {
     /// immediately (`true` on initial attach or after [`Self::set_instant`]).
     #[doc(hidden)]
     pub fn read_mode(&self, seen: &mut Option<u128>) -> Option<(Arc<str>, bool)> {
-        if *seen == Some(self.source.value.load(Ordering::Acquire)) {
+        if *seen == Some(self.source.load_value()) {
             return None;
         }
         let initial = seen.is_none();
         let text = lock_unpoisoned(&self.text);
-        let rev = self.source.value.load(Ordering::Acquire);
+        let rev = self.source.load_value();
         let instant = initial || (self.source.seq.load(Ordering::Acquire) & KIND_MASK) == KIND_SNAP;
         *seen = Some(rev);
         Some((text.clone(), instant))
@@ -240,24 +239,10 @@ impl LiveValue for Color {
     }
 }
 
-/// Whether `Live` 128-bit atomic storage is supported on a target.
-///
-/// WebAssembly has no 128-bit atomic instructions, so `AtomicU128::is_lock_free()` is always
-/// `false` there — both single-threaded and under `target_feature = "atomics"`. Allowing wasm
-/// unconditionally is safe because `portable-atomic`'s `fallback` implementation uses a striped,
-/// tear-free, spin-only seqlock (`spin_loop_hint`, plus `yield_now` when its `std` feature is
-/// enabled) with no `memory.atomic.wait` / `Atomics.wait`, so it cannot tear across worker
-/// threads or trap on the browser main thread. Real-time/wait-free native desktop and mobile
-/// threads (such as audio callbacks) still require `AtomicU128::is_lock_free()`.
-#[inline]
-const fn supports_live_atomics(is_wasm: bool, is_lock_free: bool) -> bool {
-    is_wasm || is_lock_free
-}
-
 /// Cloneable, thread-safe, coherent latest value. Equal bit patterns do not wake a window.
 /// NaN is ignored (`set` returns false; `new` starts at zero), ±inf clamps to ±`f32::MAX`. Opacity is clamped by presentation; scale must be nonnegative.
-/// Publication is lock-free on supported desktop CPUs (on WebAssembly, `portable-atomic`'s
-/// spin-only seqlock fallback keeps 128-bit reads and writes tear-free without blocking waits).
+/// 128-bit storage is guarded by a short non-poisoning mutex so multi-lane updates stay tear-free
+/// identically across native and WebAssembly targets without requiring `portable-atomic`.
 /// Window notification is coalesced; its platform callback is not a hard-real-time API.
 pub struct Live<T: LiveValue> {
     #[doc(hidden)]
@@ -279,10 +264,6 @@ impl<T: LiveValue> std::fmt::Debug for Live<T> {
 }
 impl<T: LiveValue> Live<T> {
     pub fn new(value: T) -> Self {
-        assert!(
-            supports_live_atomics(cfg!(target_family = "wasm"), AtomicU128::is_lock_free()),
-            "Rune Live requires lock-free 128-bit atomics on this CPU"
-        );
         Self {
             source: Source::new(value.encode().unwrap_or(0)),
             _t: PhantomData,
@@ -296,13 +277,13 @@ impl<T: LiveValue> Live<T> {
         };
         let s = self.source.seq.load(Ordering::Acquire);
         if s & KIND_MASK == KIND_SET {
-            if self.source.value.swap(bits, Ordering::AcqRel) == bits {
+            if self.source.swap_value(bits) == bits {
                 return false;
             }
             self.source.notify();
             return true;
         }
-        let prev = self.source.value.swap(bits, Ordering::AcqRel);
+        let prev = self.source.swap_value(bits);
         if s & KIND_MASK == KIND_SNAP && prev == bits {
             return false;
         }
@@ -319,8 +300,7 @@ impl<T: LiveValue> Live<T> {
         let (Some(bits), Some(vel)) = (value.encode(), velocity.encode()) else {
             return false;
         };
-        self.source.value.store(bits, Ordering::Release);
-        self.source.active.store(vel, Ordering::Release);
+        self.source.store_value_and_active(bits, vel);
         self.source.bump_seq(KIND_MOVING);
         self.source.notify();
         true
@@ -332,7 +312,7 @@ impl<T: LiveValue> Live<T> {
             return false;
         };
         let s = self.source.seq.load(Ordering::Acquire);
-        let prev = self.source.value.swap(bits, Ordering::AcqRel);
+        let prev = self.source.swap_value(bits);
         if s & KIND_MASK == KIND_SNAP && prev == bits {
             return false;
         }
@@ -346,8 +326,7 @@ impl<T: LiveValue> Live<T> {
         let (Some(active_bits), Some(rest_bits)) = (active.encode(), rest.encode()) else {
             return false;
         };
-        self.source.value.store(rest_bits, Ordering::Release);
-        self.source.active.store(active_bits, Ordering::Release);
+        self.source.store_value_and_active(rest_bits, active_bits);
         let nanos = hold.as_nanos().min(u64::MAX as u128) as u64;
         self.source.hold_ns.store(nanos, Ordering::Release);
         self.source.bump_seq(KIND_PULSE);
@@ -359,11 +338,11 @@ impl<T: LiveValue> Live<T> {
     #[doc(hidden)]
     pub fn store_quiet(&self, value: T) {
         if let Some(bits) = value.encode() {
-            self.source.value.store(bits, Ordering::Release);
+            self.source.store_value(bits);
         }
     }
     pub fn get(&self) -> T {
-        T::decode(self.source.value.load(Ordering::Acquire))
+        T::decode(self.source.load_value())
     }
     /// Smooth this binding with an interruptible rune-motion spring; the source stays 1:1.
     pub fn smooth(&self, spring: Spring) -> Binding<T> {
@@ -530,12 +509,12 @@ impl Bound {
         self.source
             .linear
             .is_none()
-            .then(|| f32::decode(self.source.value.load(Ordering::Acquire)))
+            .then(|| f32::decode(self.source.load_value()))
     }
     /// Current scalar value for an `f32` binding, sampling linear tweens at `now` without
     /// mutating start times or advancing `seen`.
     pub fn peek_f32_at(&self, clock: &Arc<()>, now: f64) -> f32 {
-        let bits = self.source.value.load(Ordering::Acquire);
+        let bits = self.source.load_value();
         if let Some(linear) = &self.source.linear {
             let (sampled, _) = linear.sample(bits, now - linear.peek_start(clock, now));
             return f32::decode(sampled);
@@ -570,11 +549,11 @@ impl Bound {
     }
     fn load_seq_bits(&self) -> (u64, u128) {
         let mut seq = self.source.seq.load(Ordering::Acquire);
-        let mut bits = self.source.value.load(Ordering::Acquire);
+        let mut bits = self.source.load_value();
         let seq2 = self.source.seq.load(Ordering::Acquire);
         if seq2 != seq {
             seq = seq2;
-            bits = self.source.value.load(Ordering::Acquire);
+            bits = self.source.load_value();
         }
         (seq, bits)
     }
@@ -584,10 +563,10 @@ impl Bound {
             KIND_SET => LatchOp::Set(bits),
             KIND_MOVING => LatchOp::Moving {
                 to: bits,
-                velocity: self.source.active.load(Ordering::Acquire),
+                velocity: self.source.load_active(),
             },
             _ => LatchOp::Pulse {
-                active: self.source.active.load(Ordering::Acquire),
+                active: self.source.load_active(),
                 rest: bits,
                 hold: self.source.hold_ns.load(Ordering::Acquire) as f64 * 1e-9,
             },

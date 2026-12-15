@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::paint::Paint;
 use super::painted::{self, meet};

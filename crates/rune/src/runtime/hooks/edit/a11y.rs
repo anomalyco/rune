@@ -84,7 +84,7 @@ pub(crate) fn a11y_hash_input_node_print(
     secure: bool,
     long_field: bool,
     has_long_key: bool,
-    h: &mut rustc_hash::FxHasher,
+    h: &mut rune_core::fx::FxHasher,
     text_content_hash: &mut u64,
 ) {
     if let Some(hooks) = edit() {
@@ -102,7 +102,7 @@ pub(crate) fn a11y_hash_input_node_print(
 }
 
 #[inline]
-pub(crate) fn a11y_hash_input_text(input: &InputSpec, h: &mut rustc_hash::FxHasher) {
+pub(crate) fn a11y_hash_input_text(input: &InputSpec, h: &mut rune_core::fx::FxHasher) {
     if let Some(hooks) = edit() {
         (hooks.a11y_hash_input_text)(input, h);
     }
@@ -189,7 +189,7 @@ pub(crate) fn a11y_hash_input_line_cache(
     view: SemanticView<'_>,
     i: usize,
     input: &InputSpec,
-    h: &mut rustc_hash::FxHasher,
+    h: &mut rune_core::fx::FxHasher,
 ) {
     if let Some(hooks) = edit() {
         (hooks.a11y_hash_input_line_cache)(view, i, input, h);

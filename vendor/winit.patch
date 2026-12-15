@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 4bfded8..d915f38 100644
+index 4bfded8..cce59f6 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -195,13 +195,12 @@ version = "1"
@@ -132,7 +132,7 @@ index 4bfded8..d915f38 100644
      "NSAppearance",
      "NSApplication",
      "NSBitmapImageRep",
-@@ -484,70 +509,77 @@ features = [
+@@ -484,70 +509,74 @@ features = [
      "NSScreen",
      "NSTextInputClient",
      "NSTextInputContext",
@@ -193,9 +193,9 @@ index 4bfded8..d915f38 100644
 -[target.'cfg(target_os = "redox")'.dependencies.redox_syscall]
 -version = "0.4.1"
 -
- [target.'cfg(target_os = "windows")'.dependencies.unicode-segmentation]
- version = "1.7.1"
- 
+-[target.'cfg(target_os = "windows")'.dependencies.unicode-segmentation]
+-version = "1.7.1"
+-
  [target.'cfg(target_os = "windows")'.dependencies.windows-sys]
 -version = "0.52.0"
 +version = "0.61"
@@ -16409,10 +16409,10 @@ index eb65abf..20dbccb 100644
      }
  }
 diff --git a/src/platform_impl/windows/keyboard.rs b/src/platform_impl/windows/keyboard.rs
-index 9c10949..4152569 100644
+index 9c10949..a3bad6b 100644
 --- a/src/platform_impl/windows/keyboard.rs
 +++ b/src/platform_impl/windows/keyboard.rs
-@@ -4,27 +4,28 @@ use std::mem::MaybeUninit;
+@@ -4,28 +4,28 @@ use std::mem::MaybeUninit;
  use std::os::windows::ffi::OsStringExt;
  use std::sync::atomic::AtomicU32;
  use std::sync::atomic::Ordering::Relaxed;
@@ -16443,11 +16443,12 @@ index 9c10949..4152569 100644
  
  use smol_str::SmolStr;
 -use tracing::{trace, warn};
+-use unicode_segmentation::UnicodeSegmentation;
 +use crate::tracing::{trace, warn};
- use unicode_segmentation::UnicodeSegmentation;
  
  use crate::event::{ElementState, KeyEvent};
-@@ -64,23 +65,39 @@ pub struct MessageAsKeyEvent {
+ use crate::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKey, NativeKeyCode, PhysicalKey};
+@@ -64,23 +64,39 @@ pub struct MessageAsKeyEvent {
  /// text input. The "sequence" only consists of one WM_KEYUP / WM_SYSKEYUP event.
  pub struct KeyEventBuilder {
      event_info: Mutex<Option<PartialKeyEventInfo>>,
@@ -16488,7 +16489,7 @@ index 9c10949..4152569 100644
          result: &mut ProcResult,
      ) -> Vec<MessageAsKeyEvent> {
          enum MatchResult {
-@@ -98,17 +115,29 @@ impl KeyEventBuilder {
+@@ -98,17 +114,29 @@ impl KeyEventBuilder {
                      MatchResult::MessagesToDispatch(self.pending.complete_multi(key_events))
                  },
                  WM_KILLFOCUS => {
@@ -16522,7 +16523,7 @@ index 9c10949..4152569 100644
                      let pending_token = self.pending.add_pending();
                      *result = ProcResult::Value(0);
  
-@@ -168,40 +197,63 @@ impl KeyEventBuilder {
+@@ -168,40 +196,63 @@ impl KeyEventBuilder {
                  WM_CHAR | WM_SYSCHAR => {
                      let mut event_info = self.event_info.lock().unwrap();
                      if event_info.is_none() {
@@ -16617,7 +16618,7 @@ index 9c10949..4152569 100644
                          }
                      }
                      // It's important that we unlock the mutex, and create the pending event token
-@@ -224,6 +276,14 @@ impl KeyEventBuilder {
+@@ -224,6 +275,14 @@ impl KeyEventBuilder {
                                  return MatchResult::TokenToRemove(pending_token);
                              },
                          };
@@ -16632,7 +16633,7 @@ index 9c10949..4152569 100644
                          let mut layouts = LAYOUT_CACHE.lock().unwrap();
                          // It's okay to call `ToUnicode` here, because at this point the dead key
                          // is already consumed by the character.
-@@ -238,10 +298,11 @@ impl KeyEventBuilder {
+@@ -238,10 +297,11 @@ impl KeyEventBuilder {
                              mod_state.contains(WindowsModifiers::CONTROL)
                          };
  
@@ -16648,7 +16649,7 @@ index 9c10949..4152569 100644
                              event_info.text = PartialText::System(event_info.utf16parts.clone());
                          } else {
                              let mod_no_ctrl = mod_state.remove_only_ctrl();
-@@ -346,7 +407,7 @@ impl KeyEventBuilder {
+@@ -346,7 +406,7 @@ impl KeyEventBuilder {
                  key_state,
                  caps_lock_on,
                  num_lock_on,
@@ -16657,7 +16658,7 @@ index 9c10949..4152569 100644
                  &mut layouts,
              );
              if let Some(event) = event {
-@@ -368,7 +429,7 @@ impl KeyEventBuilder {
+@@ -368,7 +428,7 @@ impl KeyEventBuilder {
                      key_state,
                      caps_lock_on,
                      num_lock_on,
@@ -16666,7 +16667,7 @@ index 9c10949..4152569 100644
                      layouts,
                  );
                  if let Some(event) = event {
-@@ -386,7 +447,7 @@ impl KeyEventBuilder {
+@@ -386,7 +446,7 @@ impl KeyEventBuilder {
                          key_state,
                          caps_lock_on,
                          num_lock_on,
@@ -16675,7 +16676,7 @@ index 9c10949..4152569 100644
                          layouts,
                      );
                      if let Some(event) = event {
-@@ -429,7 +490,7 @@ impl KeyEventBuilder {
+@@ -429,7 +489,7 @@ impl KeyEventBuilder {
          let physical_key = scancode_to_physicalkey(scancode as u32);
          let mods =
              if caps_lock_on { WindowsModifiers::CAPS_LOCK } else { WindowsModifiers::empty() };
@@ -16684,7 +16685,7 @@ index 9c10949..4152569 100644
          let logical_key = layout.get_key(mods, num_lock_on, vk, &physical_key);
          let key_without_modifiers =
              layout.get_key(WindowsModifiers::empty(), false, vk, &physical_key);
-@@ -506,12 +567,21 @@ impl PartialKeyEventInfo {
+@@ -506,12 +566,21 @@ impl PartialKeyEventInfo {
          let scancode = if lparam_struct.scancode == 0 {
              // In some cases (often with media keys) the device reports a scancode of 0 but a
              // valid virtual key. In these cases we obtain the scancode from the virtual key.
@@ -16709,7 +16710,7 @@ index 9c10949..4152569 100644
  
          let kbd_state = get_kbd_state();
          let mods = WindowsModifiers::active_modifiers(&kbd_state);
-@@ -541,9 +611,11 @@ impl PartialKeyEventInfo {
+@@ -541,9 +610,11 @@ impl PartialKeyEventInfo {
  
          let logical_key = if let Some(key) = code_as_key.clone() {
              PartialLogicalKey::This(key)
@@ -16723,7 +16724,7 @@ index 9c10949..4152569 100644
              PartialLogicalKey::TextOr(preliminary_logical_key)
          } else {
              PartialLogicalKey::This(preliminary_logical_key)
-@@ -612,7 +684,12 @@ impl PartialKeyEventInfo {
+@@ -612,7 +683,12 @@ impl PartialKeyEventInfo {
          let logical_key = match self.logical_key {
              PartialLogicalKey::TextOr(fallback) => match text.as_ref() {
                  Some(s) => {
@@ -16732,15 +16733,90 @@ index 9c10949..4152569 100644
 +                    // character: that keeps the `Unidentified` key it had before.
 +                    let packet = self.vkey == VK_PACKET;
 +                    if (packet && s.chars().any(char::is_control))
-+                        || (!packet && s.grapheme_indices(true).count() > 1)
++                        || (!packet && has_multiple_graphemes(s))
 +                    {
                          fallback
                      } else {
                          Key::Character(s.clone())
-@@ -638,6 +715,605 @@ impl PartialKeyEventInfo {
+@@ -638,6 +714,680 @@ impl PartialKeyEventInfo {
      }
  }
  
++/// Returns `true` when `s` contains more than one extended grapheme cluster.
++///
++/// Used on Windows `WM_CHAR` text to detect an uncombined dead-key sequence (such as `"^q"`)
++/// without pulling in the `unicode-segmentation` crate. Single scalar values (including decoded
++/// surrogate pairs), `\r\n`, regional-indicator pairs, ZWJ joins, and trailing combining marks /
++/// variation selectors / emoji modifiers stay in one cluster.
++fn has_multiple_graphemes(s: &str) -> bool {
++    let mut chars = s.chars();
++    let Some(first) = chars.next() else {
++        return false;
++    };
++    let Some(second) = chars.next() else {
++        return false;
++    };
++    if first == '\r' && second == '\n' {
++        return chars.next().is_some();
++    }
++    if matches!(first, '\u{1F1E6}'..='\u{1F1FF}') && matches!(second, '\u{1F1E6}'..='\u{1F1FF}') {
++        return chars.next().is_some();
++    }
++
++    let mut zwj_join = first == '\u{200D}';
++    for ch in core::iter::once(second).chain(chars) {
++        if ch == '\u{200D}' {
++            zwj_join = true;
++            continue;
++        }
++        if zwj_join {
++            zwj_join = false;
++            continue;
++        }
++        if is_grapheme_extend(ch) {
++            continue;
++        }
++        return true;
++    }
++    false
++}
++
++fn is_grapheme_extend(ch: char) -> bool {
++    matches!(
++        ch as u32,
++        0x0300..=0x036F
++            | 0x0483..=0x0489
++            | 0x0591..=0x05BD
++            | 0x05BF
++            | 0x05C1..=0x05C2
++            | 0x05C4..=0x05C5
++            | 0x05C7
++            | 0x0610..=0x061A
++            | 0x064B..=0x065F
++            | 0x0670
++            | 0x06D6..=0x06DC
++            | 0x06DF..=0x06E4
++            | 0x06E7..=0x06E8
++            | 0x06EA..=0x06ED
++            | 0x0900..=0x0903
++            | 0x093A..=0x094F
++            | 0x0951..=0x0957
++            | 0x0962..=0x0963
++            | 0x0E31
++            | 0x0E34..=0x0E3A
++            | 0x0E47..=0x0E4E
++            | 0x1160..=0x11FF
++            | 0x1AB0..=0x1AFF
++            | 0x1DC0..=0x1DFF
++            | 0x200C
++            | 0x20D0..=0x20FF
++            | 0xFE00..=0xFE0F
++            | 0xFE20..=0xFE2F
++            | 0x1F3FB..=0x1F3FF
++            | 0xE0100..=0xE01EF
++    )
++}
++
 +/// Rune: whether a `WM_CHAR` that follows a key-down is part of that key's text. `TranslateMessage`
 +/// adds `WM_CHAR(0)` after a VK_PACKET key-down that carries no packet (one a program posted): it
 +/// is not the packet's text. A real key's NUL (Ctrl+2, Ctrl+@) is that key's text, as before.
@@ -17343,7 +17419,7 @@ index 9c10949..4152569 100644
  #[derive(Debug, Copy, Clone)]
  struct KeyLParam {
      pub scancode: u8,
-@@ -906,7 +1582,7 @@ pub(crate) fn physicalkey_to_scancode(physical_key: PhysicalKey) -> Option<u32>
+@@ -906,7 +1656,7 @@ pub(crate) fn physicalkey_to_scancode(physical_key: PhysicalKey) -> Option<u32>
  
      let hkl = unsafe { GetKeyboardLayout(0) };
  

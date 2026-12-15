@@ -31,9 +31,6 @@ repository = "https://github.com/RazrFalcon/tiny-skia/tree/master/path"
 [lib]
 name = "tiny_skia_path"
 
-[dependencies.arrayref]
-version = "0.3.6"
-
 [dependencies.bytemuck]
 version = "1.4"
 

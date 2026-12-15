@@ -32,7 +32,7 @@ pub(crate) enum SyncOutcome {
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 type LiveDisplayMap =
-    rustc_hash::FxHashMap<usize, std::sync::Arc<std::sync::atomic::AtomicBool>>;
+    rune_core::fx::FxHashMap<usize, std::sync::Arc<std::sync::atomic::AtomicBool>>;
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 static LIVE_DISPLAYS: std::sync::OnceLock<std::sync::Mutex<LiveDisplayMap>> =
@@ -40,7 +40,7 @@ static LIVE_DISPLAYS: std::sync::OnceLock<std::sync::Mutex<LiveDisplayMap>> =
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 fn live_displays() -> &'static std::sync::Mutex<LiveDisplayMap> {
-    LIVE_DISPLAYS.get_or_init(|| std::sync::Mutex::new(rustc_hash::FxHashMap::default()))
+    LIVE_DISPLAYS.get_or_init(|| std::sync::Mutex::new(rune_core::fx::FxHashMap::default()))
 }
 
 /// Returns the generation-scoped liveness token (`true` while alive, flipped to `false` by

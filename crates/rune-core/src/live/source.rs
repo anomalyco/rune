@@ -3,10 +3,9 @@
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use portable_atomic::AtomicU128;
-
 use super::Linear;
 use crate::Waker;
+use crate::sync::Mutex;
 
 #[doc(hidden)]
 pub struct Wake {
@@ -110,8 +109,9 @@ struct Listener {
 pub struct Source {
     pub(super) linear: Option<Linear>,
     id: u64,
-    pub(super) value: AtomicU128,
-    pub(super) active: AtomicU128,
+    /// Coherent 128-bit `(value, active)` pair guarded by a non-poisoning mutex so multi-lane
+    /// updates never tear on any target (native or `wasm32`) without requiring `portable-atomic`.
+    state: Mutex<(u128, u128)>,
     pub(super) hold_ns: AtomicU64,
     pub(super) seq: AtomicU64,
     listeners: AtomicPtr<Listener>,
@@ -122,13 +122,46 @@ impl Source {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Arc::new(Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
-            value: AtomicU128::new(value),
-            active: AtomicU128::new(0),
+            state: Mutex::new((value, 0)),
             hold_ns: AtomicU64::new(0),
             seq: AtomicU64::new(0),
             listeners: AtomicPtr::new(std::ptr::null_mut()),
             linear: None,
         })
+    }
+
+    #[inline]
+    pub(super) fn load_value(&self) -> u128 {
+        self.state.lock().0
+    }
+
+    #[inline]
+    pub(super) fn load_active(&self) -> u128 {
+        self.state.lock().1
+    }
+
+    #[inline]
+    pub(super) fn store_value(&self, bits: u128) {
+        self.state.lock().0 = bits;
+    }
+
+    #[inline]
+    pub(super) fn swap_value(&self, bits: u128) -> u128 {
+        let mut guard = self.state.lock();
+        std::mem::replace(&mut guard.0, bits)
+    }
+
+    #[inline]
+    pub(super) fn fetch_add_value(&self, delta: u128) -> u128 {
+        let mut guard = self.state.lock();
+        let prev = guard.0;
+        guard.0 = prev.wrapping_add(delta);
+        prev
+    }
+
+    #[inline]
+    pub(super) fn store_value_and_active(&self, value: u128, active: u128) {
+        *self.state.lock() = (value, active);
     }
 
     pub(super) fn bump_seq(&self, kind: u64) {

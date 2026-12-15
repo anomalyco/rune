@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::cover::{hint_y, integrate_x, moved, y_lanes_on};
 use super::lanes::{F8, Lanes, MAX_LANES};

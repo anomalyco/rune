@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 
-use rustc_hash::FxHashSet;
+use rune_core::fx::FxHashSet;
 
 /// System-wide automatic text-substitution preferences reported by the OS (macOS
 /// `NSSpellChecker`; all `false` on platforms without system-wide toggles).

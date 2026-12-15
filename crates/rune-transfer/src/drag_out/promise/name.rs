@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::path::{Component, Path};
 
-use rustc_hash::FxHashSet;
+use rune_core::fx::FxHashSet;
 
 /// Maximum leaf filename size enforced in both UTF-8 bytes (POSIX `NAME_MAX`) and UTF-16 code
 /// units (Windows `FILEDESCRIPTORW::cFileName` holds 260 units including the NUL terminator).

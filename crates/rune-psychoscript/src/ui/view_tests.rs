@@ -471,7 +471,7 @@ fn version_hash_zero_collisions_on_small_int_tuples() {
     }
 
     // All [a, b] for a, b in 0..=127 (16,384 distinct).
-    let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(16_384, Default::default());
+    let mut seen = rune_core::fx::FxHashSet::with_capacity_and_hasher(16_384, Default::default());
     for a in 0..=127 {
         for b in 0..=127 {
             let v = hash_num_tuple(&[f64::from(a), f64::from(b)]);

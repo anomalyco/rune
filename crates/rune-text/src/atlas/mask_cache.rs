@@ -56,7 +56,7 @@ impl StableKey {
     /// An icon's drawing at `size` (canvas, shortfall and facing) and quantized `stroke_scale`.
     fn icon(icon: &Icon, size: u32, stroke_scale: u16) -> StableKey {
         use std::hash::{Hash, Hasher};
-        let mut h = rustc_hash::FxHasher::default();
+        let mut h = rune_core::fx::FxHasher::default();
         icon.body.hash(&mut h);
         icon.view.to_bits().hash(&mut h);
         Self::from_icon_id(h.finish(), size, stroke_scale)
@@ -419,7 +419,7 @@ const _: () = {
 fn font_identity(bytes: &[u8]) -> u64 {
     use std::hash::Hasher;
     const EDGE: usize = 64 * 1024;
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     h.write_usize(bytes.len());
     h.write(&bytes[..bytes.len().min(EDGE)]);
     h.write(&bytes[bytes.len().saturating_sub(EDGE)..]);

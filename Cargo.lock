@@ -4156,7 +4156,6 @@ dependencies = [
  "rune-text",
  "rune-transfer",
  "rustc-demangle",
- "rustc-hash 2.1.3",
  "serde",
  "serde_json",
  "skrifa",
@@ -4257,9 +4256,7 @@ version = "0.0.1"
 dependencies = [
  "js-sys",
  "libc",
- "portable-atomic",
  "rune-motion",
- "rustc-hash 2.1.3",
  "serde",
  "serde_json",
  "wasm-bindgen",
@@ -4287,7 +4284,7 @@ version = "0.0.1"
 dependencies = [
  "js-sys",
  "rune",
- "rustc-hash 2.1.3",
+ "rune-core",
  "serde",
  "serde_json",
  "wasm-bindgen",
@@ -4321,7 +4318,6 @@ dependencies = [
  "objc2-metal",
  "objc2-quartz-core",
  "procwatch",
- "raw-window-metal",
  "rune-core",
  "rune-staging",
  "wayland-client",
@@ -4348,7 +4344,7 @@ version = "0.0.1"
 dependencies = [
  "js-sys",
  "procwatch",
- "rustc-hash 2.1.3",
+ "rune-core",
  "unicode-ident",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -4583,7 +4579,6 @@ dependencies = [
  "rune-core",
  "rune-motion",
  "rune-paint",
- "rustc-hash 2.1.3",
 ]
 
 [[package]]
@@ -4607,7 +4602,7 @@ dependencies = [
  "oxc_syntax",
  "psychoscript",
  "rune",
- "rustc-hash 2.1.3",
+ "rune-core",
  "serde",
  "serde_json",
 ]
@@ -4653,7 +4648,6 @@ dependencies = [
  "rune-present",
  "rune-staging",
  "rune-text",
- "rustc-hash 2.1.3",
  "web-sys",
  "wgpu",
  "windows-sys 0.61.2",
@@ -4697,7 +4691,6 @@ dependencies = [
  "objc2-foundation",
  "procwatch",
  "rune-core",
- "rustc-hash 2.1.3",
  "spellbook",
  "unicode-segmentation",
  "wasm-bindgen",
@@ -4747,7 +4740,6 @@ dependencies = [
  "rune-justify",
  "rune-motion",
  "rune-tiny-skia-path",
- "rustc-hash 2.1.3",
  "serde_json",
  "skrifa",
  "unicode-segmentation",
@@ -4774,7 +4766,6 @@ dependencies = [
 name = "rune-tiny-skia-path"
 version = "0.11.4"
 dependencies = [
- "arrayref",
  "bytemuck",
 ]
 
@@ -4794,7 +4785,6 @@ dependencies = [
  "rune-core",
  "rune-edit",
  "rune-image",
- "rustc-hash 2.1.3",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -6438,10 +6428,8 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 name = "wgpu"
 version = "30.0.1"
 dependencies = [
- "arrayvec",
  "bitflags 2.13.2",
  "bytemuck",
- "cfg-if",
  "hashbrown",
  "js-sys",
  "log",
@@ -6862,7 +6850,6 @@ dependencies = [
  "sctk-adwaita",
  "smithay-client-toolkit",
  "smol_str",
- "unicode-segmentation",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wayland-backend",

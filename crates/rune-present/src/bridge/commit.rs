@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use rune_motion::Vec2;
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::{CapturedLayer, CommittedLayerMeta, Executor, FallbackPose, PresentBridge};
 use crate::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};

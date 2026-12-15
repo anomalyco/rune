@@ -7,7 +7,7 @@ use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::text::{TextEncoding, TextMime, record_text_mime};
 use crate::drag_out::{DragOperation, DragOperations};

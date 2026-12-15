@@ -14,7 +14,7 @@
 
 use std::f64::consts::SQRT_2;
 
-use rustc_hash::FxHashMap;
+use crate::fx::FxHashMap;
 
 use super::contours::{expand_piece_contours_capped, triangulate_snapped_contours};
 use super::joins::offset_pt;

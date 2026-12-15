@@ -214,7 +214,7 @@ pub(crate) fn role_description<'a>(view: SemanticView<'a>, i: usize) -> Option<&
 }
 
 /// Hashes a terminal grid's row pointers and caret cell for accessibility node change tracking.
-pub(crate) fn hash_grid_node(g: &crate::el::grid::Grid, h: &mut rustc_hash::FxHasher) {
+pub(crate) fn hash_grid_node(g: &crate::el::grid::Grid, h: &mut rune_core::fx::FxHasher) {
     g.rows.iter().for_each(|row| (std::rc::Rc::as_ptr(row) as usize).hash(h));
     g.caret.hash(h);
 }
@@ -225,7 +225,7 @@ pub(crate) fn hash_grid_node(g: &crate::el::grid::Grid, h: &mut rustc_hash::FxHa
 pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &Walk, rels: &Relations<'_>) -> (u64, u64) {
     let nodes = view.nodes();
     let n = &nodes[i];
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     (resolved_role as u8, n.role(), &n.key, &n.label, &n.help, n.help_cut, view.node_help_text(i)).hash(&mut h);
     (n.a11y.level, n.a11y.expanded, n.a11y.checked, view.node_disabled(i), view.has_image_menu(i),
         n.a11y.live, n.a11y.explicit_group).hash(&mut h);
@@ -267,7 +267,7 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
                 match long_key {
                     Some(k) => (k, t.display_str(n.input.as_deref()).len()).hash(&mut h),
                     None => {
-                        let mut ch = rustc_hash::FxHasher::default();
+                        let mut ch = rune_core::fx::FxHasher::default();
                         t.display_str(n.input.as_deref()).hash(&mut ch);
                         if t.cold.source.is_some() { t.source_text_for(n.input.as_deref()).hash(&mut ch); }
                         text_content_hash = ch.finish();
@@ -380,7 +380,7 @@ pub(crate) fn hash_input_node_print_impl(
     secure: bool,
     long_field: bool,
     has_long_key: bool,
-    h: &mut rustc_hash::FxHasher,
+    h: &mut rune_core::fx::FxHasher,
     text_content_hash: &mut u64,
 ) {
     let n = &view.nodes()[i];
@@ -392,7 +392,7 @@ pub(crate) fn hash_input_node_print_impl(
                 // `long_key` already hashed it; only hash `e.text.len()` + preedit metadata.
                 e.text.len().hash(h);
             } else {
-                let mut eh = rustc_hash::FxHasher::default();
+                let mut eh = rune_core::fx::FxHasher::default();
                 e.text.hash(&mut eh);
                 let e_hash = eh.finish();
                 e_hash.hash(h);
@@ -422,7 +422,7 @@ pub(crate) fn hash_input_node_print_impl(
     (e.focused, &input.placeholder, input.single_line, input.access.is_some(), view.is_node_read_only(i)).hash(h);
 }
 
-pub(crate) fn hash_input_text_impl(input: &crate::el::InputSpec, h: &mut rustc_hash::FxHasher) {
+pub(crate) fn hash_input_text_impl(input: &crate::el::InputSpec, h: &mut rune_core::fx::FxHasher) {
     input.edit.text.hash(h);
 }
 
@@ -432,7 +432,7 @@ pub(super) fn live_sig(view: SemanticView<'_>, i: usize, content_print: u64, rel
     let n = &view.nodes()[i];
     let live = n.a11y.live.or_else(|| roles::default_live(n.role()))?;
     if live == crate::LiveRegion::Off { return None; }
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     live.hash(&mut h);
     let secure = n.is_secure();
     secure.hash(&mut h);

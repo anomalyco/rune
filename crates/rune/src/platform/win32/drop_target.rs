@@ -35,7 +35,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 use windows::Win32::Foundation::{HWND, POINT, POINTL};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IDataObject};
 use windows::Win32::System::Ole::{

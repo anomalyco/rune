@@ -6,7 +6,7 @@ use accesskit::{
     Action as Ak, ActionData, ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler,
     Node, NodeId, Point, Rect, TextDirection, Toggled, TreeId, TreeUpdate,
 };
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::tests_support::{ak_node, press_key};
 use super::{Actions, Activation, Deactivation};
@@ -35,7 +35,7 @@ impl TreeMirror {
             self.nodes.insert(id, node);
         }
         self.parent.clear();
-        let mut live = rustc_hash::FxHashSet::default();
+        let mut live = rune_core::fx::FxHashSet::default();
         let mut stack: Vec<NodeId> = self.root.into_iter().collect();
         while let Some(id) = stack.pop() {
             if !live.insert(id) { continue; }

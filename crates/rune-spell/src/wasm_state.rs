@@ -9,7 +9,7 @@
 
 #![forbid(unsafe_code)]
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 /// Default URL from which browser `wasm32-unknown-unknown` builds fetch `spell.wasm`.
 pub(crate) const DEFAULT_WEB_SPELL_URL: &str = "spell.wasm";

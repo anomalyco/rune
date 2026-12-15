@@ -10,7 +10,7 @@ default = ["runtime", "compiler"]
 # Full Rune UI scripting runtime (`Script`, `@rune/ui`, tasks, workers). Disable (`default-features = false`,
 # enabling `compiler`) in build scripts that only need `precompile_module` / `Sources` without pulling in
 # `rune`/`wgpu`/`winit`.
-runtime = ["dep:rune", "dep:rustc-hash"]
+runtime = ["dep:rune", "dep:rune-core"]
 # In-process JS/TS/JSX/TSX transform and bytecode compilation (`oxc_*` + `psychoscript/compiler`).
 # Disable (`default-features = false`, enabling `runtime`) for lean precompiled-`.psbc`-only builds.
 compiler = [
@@ -36,7 +36,7 @@ oxc_span = { version = "0.159", optional = true }
 oxc_syntax = { version = "0.159", optional = true }
 psychoscript = { workspace = true }
 rune = { workspace = true, optional = true }
-rustc-hash = { workspace = true, optional = true }
+rune-core = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 

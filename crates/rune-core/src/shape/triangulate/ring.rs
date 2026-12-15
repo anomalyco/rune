@@ -1,6 +1,6 @@
 //! Hole bridging and ear clipping for the boundary rings of compound fills.
 
-use rustc_hash::FxHashSet;
+use crate::fx::FxHashSet;
 
 use super::{cross2, dist2};
 

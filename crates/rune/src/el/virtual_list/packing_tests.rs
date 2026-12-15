@@ -16,7 +16,7 @@ fn packed_virtual_list_type_sizes() {
 
 #[test]
 fn row_key_inline_and_spilled_utf8_round_trips_and_allocations() {
-    let hasher = rustc_hash::FxBuildHasher;
+    let hasher = rune_core::fx::FxBuildHasher;
 
     // 0..=22 byte ASCII keys stay inline with zero heap allocations.
     for len in 0..=INLINE_CAP {

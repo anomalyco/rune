@@ -452,7 +452,7 @@ impl ParagraphLayout {
 
     pub(super) fn cache_cost_parts_uncounted(&self) -> (usize, usize, usize, usize) {
         let (mut seen_buf, mut seen_len) = ([0usize; 4], 0usize);
-        let mut seen_overflow: Option<rustc_hash::FxHashSet<usize>> = None;
+        let mut seen_overflow: Option<rune_core::fx::FxHashSet<usize>> = None;
         let (mut bytes, mut n, mut extra_bytes) = (0usize, 0usize, 0usize);
         for p in self.paragraphs.iter() {
             extra_bytes += p.extra_bytes();
@@ -461,7 +461,7 @@ impl ParagraphLayout {
                 let addr = Rc::as_ptr(&p.layout).addr();
                 if seen_buf[..seen_len].contains(&addr) { continue; }
                 if seen_len < seen_buf.len() { seen_buf[seen_len] = addr; seen_len += 1; }
-                else if !seen_overflow.get_or_insert_with(rustc_hash::FxHashSet::default).insert(addr) { continue; }
+                else if !seen_overflow.get_or_insert_with(rune_core::fx::FxHashSet::default).insert(addr) { continue; }
             }
             bytes += p.end_byte() - p.start_byte();
             n += 1;
