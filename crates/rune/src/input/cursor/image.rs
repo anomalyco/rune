@@ -1,17 +1,18 @@
 //! [`Cursor::Image`](crate::Cursor::Image) pixels for the OS: decoding, scaling, and a bounded
-//! cache of the OS cursors made from them. On web the browser decodes and scales the PNG
-//! itself, from the CSS [`css`] writes.
+//! cache of the OS cursors made from them. On web the browser decodes and scales a PNG `Blob` URL
+//! itself, from the CSS `format_css` writes.
 
+#[cfg(any(target_arch = "wasm32", test))]
+use std::borrow::Cow;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
+use std::num::NonZeroU64;
 
-use crate::cursor::CursorImage;
+use crate::cursor::{CursorImage, CursorSource, MAX_SIDE};
 
-/// Pixels per point in a [`CursorImage`] PNG.
+/// Pixels per point in a [`CursorImage::png`] PNG.
 pub(crate) const SOURCE_SCALE: f32 = 2.0;
-/// The largest side a cursor PNG may have, in pixels.
-#[cfg(any(target_arch = "wasm32", feature = "png", test))]
-const MAX_SIDE: u32 = 256;
 pub(crate) const MAX_ENTRIES: usize = 32;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BYTES: usize = 8 << 20;
@@ -32,17 +33,66 @@ fn png_size(bytes: &[u8]) -> Option<[u32; 2]> {
     (header[..8] == *b"\x89PNG\r\n\x1a\n" && header[12..16] == *b"IHDR").then(|| [side(16), side(20)])
 }
 
-/// The CSS `cursor` value for `image` loaded from `url`: the PNG at its 2x, so the browser draws
-/// it at its size in points on any display, with the hot spot clamped into it in CSS pixels.
+/// Formats the CSS `cursor` value for a cursor image loaded from `url` at `scale` pixels per
+/// point, clamping its hot spot (in CSS pixels / points) into the logical image bounds.
 #[cfg(any(target_arch = "wasm32", test))]
-pub(crate) fn css(image: CursorImage, url: &str) -> Result<String, String> {
-    let [w, h] = png_size(image.bytes()).ok_or("not a PNG")?;
-    if w > MAX_SIDE || h > MAX_SIDE || w == 0 || h == 0 {
-        return Err(side_error(w, h, "empty or over"));
+pub(crate) fn format_css(size: [u32; 2], hot_pt: [f32; 2], scale: f32, url: &str) -> String {
+    let [x, y] = [(hot_pt[0], size[0]), (hot_pt[1], size[1])].map(|(p, side)| {
+        let max = ((side as f32 / scale).ceil().max(1.0) as u32) - 1;
+        (p.floor().max(0.0) as u32).min(max)
+    });
+    format!("image-set(url(\"{url}\") {scale}x) {x} {y}, auto")
+}
+
+/// Prepares `image` for a web CSS `Blob` URL: validates static PNG bytes directly, or encodes an
+/// interned RGBA cursor into PNG bytes (via `png` when enabled, or the dependency-free stored-block
+/// PNG writer otherwise). Returns `(png_bytes, [w, h], hot_pt, scale)` on success or
+/// `(diagnostic_byte_len, problem)` on failure.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn web_prepare(
+    image: CursorImage,
+) -> Result<(Cow<'static, [u8]>, [u32; 2], [f32; 2], f32), (usize, String)> {
+    match image.source() {
+        CursorSource::Png { bytes, hot_pt, .. } => {
+            let [w, h] = png_size(bytes).ok_or_else(|| (bytes.len(), "not a PNG".to_string()))?;
+            if w > MAX_SIDE || h > MAX_SIDE || w == 0 || h == 0 {
+                return Err((bytes.len(), side_error(w, h, "empty or over")));
+            }
+            Ok((Cow::Borrowed(bytes), [w, h], hot_pt, SOURCE_SCALE))
+        }
+        CursorSource::Rgba { id, hot_px, scale_bits, .. } => {
+            let entry = crate::cursor::lookup_rgba(id)
+                .ok_or_else(|| (0, "RGBA cursor image was evicted from the pool".to_string()))?;
+            let len = entry.rgba.len();
+            let png = rune_transfer::drag_out::encode_png(entry.width, entry.height, &entry.rgba)
+                .ok_or_else(|| (len, "failed to encode RGBA cursor image as PNG".to_string()))?;
+            let scale = f32::from_bits(scale_bits);
+            let hot_pt = [f32::from(hot_px[0]) / scale, f32::from(hot_px[1]) / scale];
+            Ok((Cow::Owned(png), [entry.width, entry.height], hot_pt, scale))
+        }
     }
-    let [x, y] = [(image.hot()[0], w), (image.hot()[1], h)]
-        .map(|(p, side)| (p.floor().max(0.0) as u32).min((side as f32 / SOURCE_SCALE).ceil() as u32 - 1));
-    Ok(format!("image-set(url(\"{url}\") {SOURCE_SCALE}x) {x} {y}, auto"))
+}
+
+/// The CSS `cursor` value for `image` loaded from `url`, with the hot spot clamped into it in
+/// CSS pixels.
+#[cfg(test)]
+pub(crate) fn css(image: CursorImage, url: &str) -> Result<String, String> {
+    match image.source() {
+        CursorSource::Png { bytes, hot_pt, .. } => {
+            let [w, h] = png_size(bytes).ok_or("not a PNG")?;
+            if w > MAX_SIDE || h > MAX_SIDE || w == 0 || h == 0 {
+                return Err(side_error(w, h, "empty or over"));
+            }
+            Ok(format_css([w, h], hot_pt, SOURCE_SCALE, url))
+        }
+        CursorSource::Rgba { id, hot_px, scale_bits, .. } => {
+            let entry = crate::cursor::lookup_rgba(id)
+                .ok_or_else(|| "RGBA cursor image was evicted from the pool".to_string())?;
+            let scale = f32::from_bits(scale_bits);
+            let hot_pt = [f32::from(hot_px[0]) / scale, f32::from(hot_px[1]) / scale];
+            Ok(format_css([entry.width, entry.height], hot_pt, scale, url))
+        }
+    }
 }
 
 /// A cursor image at `scale` pixels per point: straight-alpha RGBA, hot spot in pixels.
@@ -60,9 +110,19 @@ pub(crate) struct Decoded {
 /// clamping its hot spot into the result.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn decode(image: CursorImage, scale: f32) -> Result<Decoded, String> {
+    match image.source() {
+        CursorSource::Png { bytes, hot_pt, crisp } => decode_png(bytes, hot_pt, crisp, scale),
+        CursorSource::Rgba { id, hot_px, scale_bits, .. } => {
+            decode_rgba(id, hot_px, f32::from_bits(scale_bits), scale)
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_png(bytes: &'static [u8], hot_pt: [f32; 2], crisp: bool, scale: f32) -> Result<Decoded, String> {
     #[cfg(feature = "png")]
     {
-        let src = crate::image::png_rgba8(image.bytes()).map_err(|e| e.to_string())?;
+        let src = crate::image::png_rgba8(bytes).map_err(|e| e.to_string())?;
         let (w, h) = src.dimensions();
         if w > MAX_SIDE || h > MAX_SIDE {
             return Err(side_error(w, h, "over"));
@@ -70,19 +130,62 @@ pub(crate) fn decode(image: CursorImage, scale: f32) -> Result<Decoded, String> 
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { SOURCE_SCALE };
         let k = scale / SOURCE_SCALE;
         let (width, height) = (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1));
-        let rgba = match ((width, height) == (w, h), image.crisp()) {
+        let rgba = match ((width, height) == (w, h), crisp) {
             (true, _) => src.into_raw(),
             (false, true) => resize_nearest(src.as_raw(), w, h, width, height),
             (false, false) => resample_triangle_premul(src.as_raw(), w, h, width, height),
         };
-        let hot = [(image.hot()[0], width), (image.hot()[1], height)].map(|(p, side)| ((p * scale).floor().max(0.0) as u32).min(side - 1));
+        let hot = [(hot_pt[0], width), (hot_pt[1], height)]
+            .map(|(p, side)| ((p * scale).floor().max(0.0) as u32).min(side - 1));
         Ok(Decoded { rgba, width, height, hot, scale })
     }
     #[cfg(not(feature = "png"))]
     {
-        let _ = (image, scale);
+        let _ = (bytes, hot_pt, crisp, scale);
         Err("image cursors need rune's `png` feature".into())
     }
+}
+
+/// Decodes a runtime RGBA cursor directly without requiring the `png` feature, resampling via
+/// [`resample_triangle_premul`] only when `target_scale != src_scale`.
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_rgba(
+    id: NonZeroU64,
+    hot_px: [u16; 2],
+    src_scale: f32,
+    scale: f32,
+) -> Result<Decoded, String> {
+    let entry = crate::cursor::lookup_rgba(id)
+        .ok_or_else(|| "RGBA cursor image was evicted from the pool".to_string())?;
+    let target_scale = if scale.is_finite() && scale > 0.0 { scale } else { src_scale };
+    if target_scale == src_scale {
+        let hot = [
+            u32::from(hot_px[0]).min(entry.width - 1),
+            u32::from(hot_px[1]).min(entry.height - 1),
+        ];
+        return Ok(Decoded {
+            rgba: entry.rgba.to_vec(),
+            width: entry.width,
+            height: entry.height,
+            hot,
+            scale: target_scale,
+        });
+    }
+    let raw_k = target_scale / src_scale;
+    let max_k = MAX_SIDE as f32 / entry.width.max(entry.height) as f32;
+    let k = raw_k.min(max_k);
+    let effective_scale = if raw_k <= max_k { target_scale } else { src_scale * k };
+    let width = ((entry.width as f32 * k).round() as u32).clamp(1, MAX_SIDE);
+    let height = ((entry.height as f32 * k).round() as u32).clamp(1, MAX_SIDE);
+    let rgba = if (width, height) == (entry.width, entry.height) {
+        entry.rgba.to_vec()
+    } else {
+        resample_triangle_premul(&entry.rgba, entry.width, entry.height, width, height)
+    };
+    let hot = [(hot_px[0], width), (hot_px[1], height)].map(|(p, side)| {
+        ((f32::from(p) * effective_scale / src_scale).floor().max(0.0) as u32).min(side - 1)
+    });
+    Ok(Decoded { rgba, width, height, hot, scale: effective_scale })
 }
 
 /// Nearest-neighbour RGBA8 resizer for crisp pixel-art cursors, mapping destination pixel centres
@@ -113,7 +216,7 @@ fn resize_nearest(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) ->
 /// 1D triangle (tent) filter taps for one destination axis of length `dst_len` sampling from
 /// `src_len`, matching `image::imageops::FilterType::Triangle` (support radius `1.0` when
 /// upscaling, stretched to `src_len / dst_len` when downscaling so shrinking avoids aliasing).
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "png", test)))]
+#[cfg(not(target_arch = "wasm32"))]
 fn triangle_taps(src_len: u32, dst_len: u32) -> (Vec<(usize, usize, usize)>, Vec<f32>) {
     let ratio = src_len as f32 / dst_len as f32;
     let scale = ratio.max(1.0);
@@ -151,7 +254,7 @@ fn triangle_taps(src_len: u32, dst_len: u32) -> (Vec<(usize, usize, usize)>, Vec
 /// Resizes in premultiplied alpha with a separable triangle filter, keeping `[f32; 4]`
 /// between passes (matching `image::imageops::FilterType::Triangle`'s `Rgba32FImage`
 /// intermediate) so transparent pixels' colour never bleeds or quantizes prematurely.
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "png", test)))]
+#[cfg(not(target_arch = "wasm32"))]
 fn resample_triangle_premul(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return Vec::new();
@@ -287,11 +390,16 @@ impl<T: Clone> ImageCursors<T> {
     pub fn get(&mut self, image: CursorImage, scale: f32, make: impl FnOnce(&Decoded) -> Result<T, String>) -> Option<T> {
         if let Some(cursor) = self.cached(image, scale) { return cursor; }
         self.decodes += 1;
-        let made = decode(image, scale).and_then(|d| make(&d).map(|cursor| (cursor, d.rgba.len())));
-        let (cursor, bytes) = match made {
-            Ok((cursor, bytes)) => (Some(cursor), bytes),
+        let (cursor, bytes) = match decode(image, scale) {
+            Ok(d) => match make(&d) {
+                Ok(cursor) => (Some(cursor), d.rgba.len()),
+                Err(problem) => {
+                    refused(d.rgba.len(), &problem);
+                    (None, 0)
+                }
+            },
             Err(problem) => {
-                refused(image.bytes().len(), &problem);
+                refused(image.diagnostic_len(), &problem);
                 (None, 0)
             }
         };
