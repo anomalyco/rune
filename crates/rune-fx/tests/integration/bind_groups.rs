@@ -3,31 +3,31 @@
 use rune::render::Gpu;
 use rune_fx::*;
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba8UnormSrgb;
 
-fn backdrop(gpu: &Gpu) -> wgpu::TextureView {
+fn backdrop(gpu: &Gpu) -> rune_gpu::TextureView {
     gpu.device
-        .create_texture(&wgpu::TextureDescriptor {
+        .create_texture(&rune_gpu::TextureDescriptor {
             label: None,
-            size: wgpu::Extent3d { width: 96, height: 96, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: 96, height: 96, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         })
         .create_view(&Default::default())
 }
 
-fn frame(gpu: &Gpu, fx: &mut FxRenderer, layers: &[FxLayer], backdrop: &wgpu::TextureView, slot_backdrop: Option<&wgpu::TextureView>) -> Vec<Option<wgpu::BindGroup>> {
+fn frame(gpu: &Gpu, fx: &mut FxRenderer, layers: &[FxLayer], backdrop: &rune_gpu::TextureView, slot_backdrop: Option<&rune_gpu::TextureView>) -> Vec<Option<rune_gpu::BindGroup>> {
     fx.prepare(&gpu.device, &gpu.queue, &FxFrame { viewport: [96, 96], scale: 1.0, layers, backdrop: Some(backdrop), sources: &[] });
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     if let Some(b) = slot_backdrop {
         fx.blur_backdrop(&gpu.device, &gpu.queue, &mut enc, b, 1);
     }
     gpu.queue.submit([enc.finish()]);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     (0..layers.len()).map(|i| fx.layer_bind_group(i).cloned()).collect()
 }
 

@@ -2,7 +2,7 @@ use super::super::blit_target::{BLIT_FS_ALPHA_SPV, BLIT_FS_OPAQUE_SPV, BLIT_VS_S
 use super::super::vulkan::vk_target_format;
 use super::{BlitKey, YcbcrBlitCache};
 use ash::vk;
-use wgpu::hal::api::Vulkan;
+use rune_gpu::hal::api::Vulkan;
 
 impl BlitKey {
     fn component_mapping(&self) -> vk::ComponentMapping {
@@ -72,7 +72,7 @@ impl YcbcrBlitCache {
         Ok((vs, fa, fo))
     }
 
-    pub(super) fn ensure_render_pass(&mut self, format: wgpu::TextureFormat) -> Result<vk::RenderPass, String> {
+    pub(super) fn ensure_render_pass(&mut self, format: rune_gpu::TextureFormat) -> Result<vk::RenderPass, String> {
         if let Some((_, rp)) = self.render_passes.iter().find(|(f, _)| *f == format) {
             return Ok(*rp);
         }
