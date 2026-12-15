@@ -308,9 +308,9 @@ impl CommitState {
     }
 
     #[cfg(test)]
-    pub(crate) fn probe_steady_mount_whole(&self, nodes: &[Node], scene: &Scene) -> (bool, u64) {
+    pub(crate) fn probe_steady_mount_whole(&self, nodes: &[Node], scene: &Scene) -> (bool, usize) {
         let mut out = Vec::new();
-        let before = procwatch::alloc::thread_allocations();
+        let before = crate::tooling::test_alloc::allocs();
         mark_mounting_whole_subtrees(
             nodes,
             &self.apply_scratch.prev_summary.mount_whole,
@@ -319,7 +319,7 @@ impl CommitState {
             scene,
             &mut out,
         );
-        (out.is_empty() && out.capacity() == 0, procwatch::alloc::thread_allocations() - before)
+        (out.is_empty() && out.capacity() == 0, crate::tooling::test_alloc::allocs() - before)
     }
 }
 
