@@ -400,3 +400,127 @@ fn quarter_octave_store_growth_stays_monotonic_amortized_and_capped_at_163840() 
     assert!(store.dense_by_key.capacity() <= 163_840, "dense cap = {}", store.dense_by_key.capacity());
     assert_eq!(store.dense_key_cap(), store.slots.capacity().saturating_mul(2).max(256));
 }
+
+#[test]
+fn key_map_usable_cap_matches_hashbrown_and_shrink_is_idempotent() {
+    let boundaries = [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 14, 15, 16, 28, 29, 56, 57, 64, 112, 128];
+    for k in boundaries {
+        let u32_map: KeyMap<u32> = KeyMap::with_capacity_and_hasher(k, Default::default());
+        let inset_map: KeyMap<[f32; 4]> = KeyMap::with_capacity_and_hasher(k, Default::default());
+        let expected = tables::key_map_usable_cap(k);
+        assert_eq!(u32_map.capacity(), expected, "KeyMap<u32>::with_capacity({k})");
+        assert_eq!(inset_map.capacity(), expected, "KeyMap<[f32; 4]>::with_capacity({k})");
+    }
+    assert_eq!(tables::key_map_usable_cap(usize::MAX), usize::MAX);
+    assert_eq!(tables::key_map_usable_cap(usize::MAX / 8), usize::MAX);
+
+    for k in [0usize, 1, 3, 4, 7, 8, 14, 15, 28, 29] {
+        // Idle rest shrinks oversized table once to exact usable cap; second call does not reallocate.
+        let mut idle_map: KeyMap<u32> = KeyMap::with_capacity_and_hasher(256, Default::default());
+        for i in 0..k {
+            idle_map.insert(i as u64, i as u32);
+        }
+        tables::shrink_key_map(&mut idle_map, true, 8);
+        let cap_idle = idle_map.capacity();
+        assert_eq!(cap_idle, tables::key_map_usable_cap(k), "idle shrink for len={k}");
+        let ptr_idle = idle_map.get_key_value(&0).map(|(key, _)| core::ptr::from_ref(key));
+        tables::shrink_key_map(&mut idle_map, true, 8);
+        assert_eq!(idle_map.capacity(), cap_idle);
+        assert_eq!(
+            idle_map.get_key_value(&0).map(|(key, _)| core::ptr::from_ref(key)),
+            ptr_idle,
+            "second idle shrink_key_map(len={k}) must not reallocate"
+        );
+
+        // Active trim keeps 2x headroom floored at active_floor; second call does not reallocate.
+        let mut active_map: KeyMap<u32> = KeyMap::with_capacity_and_hasher(256, Default::default());
+        for i in 0..k {
+            active_map.insert(i as u64, i as u32);
+        }
+        tables::shrink_key_map(&mut active_map, false, 8);
+        let expected_active = if k == 0 { 0 } else { tables::key_map_usable_cap((k * 2).max(8)) };
+        assert_eq!(active_map.capacity(), expected_active, "active shrink for len={k}");
+        let ptr_active = active_map.get_key_value(&0).map(|(key, _)| core::ptr::from_ref(key));
+        tables::shrink_key_map(&mut active_map, false, 8);
+        assert_eq!(active_map.capacity(), expected_active);
+        assert_eq!(
+            active_map.get_key_value(&0).map(|(key, _)| core::ptr::from_ref(key)),
+            ptr_active,
+            "second active shrink_key_map(len={k}) must not reallocate"
+        );
+    }
+}
+
+#[test]
+fn storage_stats_dedups_shared_cold_styles_with_stack_fast_path_and_reusable_scratch() {
+    let make_styles = |count: usize| -> Vec<CompactStyle> {
+        (0..count)
+            .map(|i| {
+                let mut s = CompactStyle::default();
+                s.set_margin_left((i + 1) as f32);
+                assert!(s.heap_bytes() > 0);
+                s
+            })
+            .collect()
+    };
+    let mount_pairs = |store: &mut LayoutStore, styles: &[CompactStyle]| {
+        store.begin_commit();
+        for (i, st) in styles.iter().enumerate() {
+            let m0 = store.begin_children();
+            let _ = store.sync_node((i * 2) as u64, (i * 2) as u32, st.clone(), None, false, m0, false);
+            let m1 = store.begin_children();
+            let _ = store.sync_node(
+                (i * 2 + 1) as u64,
+                (i * 2 + 1) as u32,
+                st.clone(),
+                None,
+                false,
+                m1,
+                false,
+            );
+        }
+        store.finish_flatten();
+    };
+
+    // <= 32 distinct shared Rc<ColdStyle> pointers deduplicate purely on the stack (0 scratch cap).
+    let styles_small = make_styles(12);
+    let expected_small: usize = styles_small.iter().map(CompactStyle::heap_bytes).sum();
+    let mut store = LayoutStore::new();
+    mount_pairs(&mut store, &styles_small);
+    let s1 = store.storage_stats();
+    assert_eq!(s1.cold_style_bytes, expected_small);
+    assert_eq!(store.seen_styles_scratch.borrow().capacity(), 0);
+    let s2 = store.storage_stats();
+    assert_eq!(s2, s1);
+    assert_eq!(store.seen_styles_scratch.borrow().capacity(), 0);
+
+    // > 32 distinct shared Rc<ColdStyle> pointers spill once into reusable scratch and stabilize.
+    let styles_large = make_styles(48);
+    let expected_large: usize = styles_large.iter().map(CompactStyle::heap_bytes).sum();
+    mount_pairs(&mut store, &styles_large);
+    let l1 = store.storage_stats();
+    assert_eq!(l1.cold_style_bytes, expected_large);
+    assert!(store.seen_styles_scratch.borrow().is_empty());
+    let spill_cap = store.seen_styles_scratch.borrow().capacity();
+    assert_eq!(spill_cap, tables::key_map_usable_cap(48));
+    assert!(l1.cold_aux_bytes >= tables::hash_set_bytes(&store.seen_styles_scratch.borrow()));
+    let l2 = store.storage_stats();
+    assert_eq!(l2, l1);
+    assert_eq!(store.seen_styles_scratch.borrow().capacity(), spill_cap);
+
+    // Dropping back to <= 32 shared styles releases the scratch table to 0 capacity.
+    mount_pairs(&mut store, &styles_small);
+    let back = store.storage_stats();
+    assert_eq!(back.cold_style_bytes, expected_small);
+    assert_eq!(store.seen_styles_scratch.borrow().capacity(), 0);
+
+    // Unmounting all nodes + idle rest clears any spilled scratch so retained bytes drop to 0.
+    mount_pairs(&mut store, &styles_large);
+    let _ = store.storage_stats();
+    assert!(store.seen_styles_scratch.borrow().capacity() > 0);
+    store.begin_commit();
+    store.finish_flatten();
+    store.trim(true, None, |_, _| {});
+    assert_eq!(store.seen_styles_scratch.borrow().capacity(), 0);
+    assert_eq!(store.storage_stats().total_retained_bytes, 0);
+}
