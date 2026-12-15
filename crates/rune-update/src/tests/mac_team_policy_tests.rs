@@ -173,27 +173,34 @@ fn designated_requirement_generation_covers_all_certificate_variants() {
     );
 
     // Legacy TeamId and AnyOf map identically to DeveloperId.
-    let legacy_single = MacTeamPolicy::TeamId("5NZ4Q7NXJ4".to_owned())
+    let legacy_single_policy = MacTeamPolicy::TeamId("5NZ4Q7NXJ4".to_owned());
+    let legacy_single = legacy_single_policy
         .codesign_plan("com.example.app", false)
         .unwrap();
-    let cert_single = MacTeamPolicy::with_certificate(["5NZ4Q7NXJ4"], MacCertificate::DeveloperId)
+    let cert_single_policy =
+        MacTeamPolicy::with_certificate(["5NZ4Q7NXJ4"], MacCertificate::DeveloperId);
+    let cert_single = cert_single_policy
         .codesign_plan("com.example.app", false)
         .unwrap();
     assert_eq!(legacy_single, cert_single);
 
-    let legacy_multi = MacTeamPolicy::AnyOf(vec!["5NZ4Q7NXJ4".to_owned(), "9BNSXJN65R".to_owned()])
+    let legacy_multi_policy =
+        MacTeamPolicy::AnyOf(vec!["5NZ4Q7NXJ4".to_owned(), "9BNSXJN65R".to_owned()]);
+    let legacy_multi = legacy_multi_policy
         .codesign_plan("com.example.app", true)
         .unwrap();
-    let cert_multi =
-        MacTeamPolicy::with_certificate(["5NZ4Q7NXJ4", "9BNSXJN65R"], MacCertificate::DeveloperId)
-            .codesign_plan("com.example.app", true)
-            .unwrap();
+    let cert_multi_policy =
+        MacTeamPolicy::with_certificate(["5NZ4Q7NXJ4", "9BNSXJN65R"], MacCertificate::DeveloperId);
+    let cert_multi = cert_multi_policy
+        .codesign_plan("com.example.app", true)
+        .unwrap();
     assert_eq!(legacy_multi, cert_multi);
 }
 
 #[test]
 fn codesign_args_assemble_custom_requirement_verbatim_and_omit_for_disabled() {
-    let disabled = MacTeamPolicy::Disabled
+    let disabled_policy = MacTeamPolicy::Disabled;
+    let disabled = disabled_policy
         .codesign_plan("com.example.app", false)
         .unwrap();
     assert_eq!(
@@ -219,9 +226,8 @@ fn codesign_args_assemble_custom_requirement_verbatim_and_omit_for_disabled() {
         );
     }
 
-    let dev = MacTeamPolicy::apple_development(" 5NZ4Q7NXJ4 ")
-        .codesign_plan("com.example.dev", false)
-        .unwrap();
+    let dev_policy = MacTeamPolicy::apple_development(" 5NZ4Q7NXJ4 ");
+    let dev = dev_policy.codesign_plan("com.example.dev", false).unwrap();
     assert_eq!(dev.allowed_teams, vec!["5NZ4Q7NXJ4"]);
     assert_eq!(
         dev.codesign_verify_args(),
@@ -281,7 +287,8 @@ fn rejects_empty_teams_whitespace_teams_and_empty_requirements() {
 
 #[test]
 fn team_membership_enforced_for_all_active_policies() {
-    let disabled = MacTeamPolicy::Disabled
+    let disabled_policy = MacTeamPolicy::Disabled;
+    let disabled = disabled_policy
         .codesign_plan("com.example.app", false)
         .unwrap();
     assert!(disabled.check_team_membership(None).is_ok());
@@ -299,7 +306,9 @@ fn team_membership_enforced_for_all_active_policies() {
         assert!(plan.check_team_membership(None).is_err());
     }
 
-    let multi = MacTeamPolicy::requirement([" 5NZ4Q7NXJ4 ", "9BNSXJN65R"], "anchor apple generic")
+    let multi_policy =
+        MacTeamPolicy::requirement([" 5NZ4Q7NXJ4 ", "9BNSXJN65R"], "anchor apple generic");
+    let multi = multi_policy
         .codesign_plan("com.example.app", false)
         .unwrap();
     assert!(multi.check_team_membership(Some("5NZ4Q7NXJ4")).is_ok());
@@ -364,18 +373,21 @@ mod macos_verify_tests {
     fn build_adhoc_app(app_dir: &Path, bundle_id: &str) {
         let macos_dir = app_dir.join("Contents/MacOS");
         std::fs::create_dir_all(&macos_dir).unwrap();
-        let plist = format!(concat!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
-            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" ",
-            "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
-            "<plist version=\"1.0\"><dict>",
-            "<key>CFBundleIdentifier</key><string>{bundle_id}</string>",
-            "<key>CFBundleName</key><string>CertProbe</string>",
-            "<key>CFBundleExecutable</key><string>CertProbe</string>",
-            "<key>CFBundleShortVersionString</key><string>1.0.0</string>",
-            "<key>CFBundlePackageType</key><string>APPL</string>",
-            "</dict></plist>\n"
-        ));
+        let plist = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" ",
+                "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+                "<plist version=\"1.0\"><dict>",
+                "<key>CFBundleIdentifier</key><string>{bundle_id}</string>",
+                "<key>CFBundleName</key><string>CertProbe</string>",
+                "<key>CFBundleExecutable</key><string>CertProbe</string>",
+                "<key>CFBundleShortVersionString</key><string>1.0.0</string>",
+                "<key>CFBundlePackageType</key><string>APPL</string>",
+                "</dict></plist>\n"
+            ),
+            bundle_id = bundle_id,
+        );
         std::fs::write(app_dir.join("Contents/Info.plist"), plist).unwrap();
         let exe = macos_dir.join("CertProbe");
         std::fs::copy("/usr/bin/true", &exe).unwrap();
