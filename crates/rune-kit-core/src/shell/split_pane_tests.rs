@@ -649,7 +649,7 @@ fn disabling_nested_split_mid_drag_clears_earlier_sibling_pane_shield() {
     rt.pointer_down(hx, hy);
     rt.frame(0.0);
     assert!(
-        rt.elements().iter().any(|e| e.path.contains("/outer-split/split-panes/split-first/split-drag-shield")),
+        rt.elements().iter().any(|e| e.path.contains("outer-split/split-panes/split-first/split-drag-shield")),
         "earlier sibling pane-a must be shielded while nested split drags",
     );
 
