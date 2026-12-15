@@ -34,7 +34,7 @@ const W: u32 = 2560;
 const H: u32 = 1600;
 const FPS: u32 = 60;
 const DURATION: f32 = 31.0;
-const F16: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const F16: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba16Float;
 const MIPS: u32 = 12;
 
 // ---------------------------------------------------------------- springs (SwiftUI parameterisation: duration, bounce)

@@ -6,7 +6,7 @@
 //! emission (`a11y::text::grid_rows`, `a11y::node::hash_grid_node`, `a11y::text::grid_sub_print`)
 //! automatically with zero feature-flag friction.
 
-use accesskit::{Node as AkNode, NodeId as AkId};
+use rune_a11y::{Node as AkNode, NodeId as AkId};
 
 use super::HookSlot;
 use crate::a11y::tree::Walk;

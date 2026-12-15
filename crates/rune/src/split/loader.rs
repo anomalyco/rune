@@ -82,6 +82,12 @@ pub enum SplitEvent {
         chunk: Box<str>,
         now: f64,
     },
+    /// Background prefetch requested `chunk` at virtual clock time `now` (seconds) without
+    /// attaching a foreground waiter.
+    Prefetch {
+        chunk: Box<str>,
+        now: f64,
+    },
     /// The transport finished fetching and compiling `chunk` for `attempt` with `build_id`.
     Fetched {
         chunk: Box<str>,
@@ -228,6 +234,7 @@ impl SplitLoader {
     pub fn step(&mut self, event: SplitEvent) -> Effects<SplitEffect> {
         match event {
             SplitEvent::Request { caller, chunk, now } => self.on_request(caller, chunk, now),
+            SplitEvent::Prefetch { chunk, now } => self.on_prefetch(chunk, now),
             SplitEvent::Fetched {
                 chunk,
                 attempt,
@@ -252,6 +259,22 @@ impl SplitLoader {
         self.step(SplitEvent::Request {
             caller,
             chunk: chunk.into(),
+            now,
+        })
+    }
+
+    /// Convenience wrapper for [`SplitEvent::Prefetch`].
+    ///
+    /// Strict O(1) no-op when `chunk` is empty, already loading, or already loaded. Otherwise
+    /// starts a single fenced fetch with zero foreground waiters so any subsequent foreground
+    /// [`Self::request`] coalesces onto the same in-flight fetch.
+    pub fn prefetch(&mut self, chunk: impl AsRef<str>, now: f64) -> Effects<SplitEffect> {
+        let name = chunk.as_ref();
+        if name.is_empty() || self.chunks.contains_key(name) {
+            return Effects::none();
+        }
+        self.step(SplitEvent::Prefetch {
+            chunk: Box::from(name),
             now,
         })
     }
@@ -318,6 +341,36 @@ impl SplitLoader {
                 attempt,
                 deadline_at,
                 waiters: vec![caller],
+            },
+        );
+        Effects::two(
+            SplitEffect::StartFetch {
+                chunk: chunk.clone(),
+                attempt,
+                deadline_at,
+            },
+            SplitEffect::WakeAt {
+                chunk,
+                attempt,
+                deadline_at,
+            },
+        )
+    }
+
+    fn on_prefetch(&mut self, chunk: Box<str>, now: f64) -> Effects<SplitEffect> {
+        if chunk.is_empty() || self.chunks.contains_key(chunk.as_ref()) {
+            return Effects::none();
+        }
+
+        let now = if now.is_finite() { now } else { 0.0 };
+        let attempt = self.seq.next();
+        let deadline_at = now + self.deadline.as_secs_f64();
+        self.chunks.insert(
+            chunk.clone(),
+            ChunkPhase::Loading {
+                attempt,
+                deadline_at,
+                waiters: Vec::new(),
             },
         );
         Effects::two(

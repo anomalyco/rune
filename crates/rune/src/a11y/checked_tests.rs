@@ -2,7 +2,7 @@
 //! toggleable roles (`checkbox`, `switch`, `radio`, `button`, menu items, `treeitem`),
 //! ensuring native AccessKit matches the web accessibility mirror.
 
-use accesskit::{Role, Toggled};
+use rune_a11y::{Role, Toggled};
 use serde_json::json;
 
 use super::tests_support::{ak_node, find, states};

@@ -182,6 +182,7 @@ pub(crate) fn dispatch_inspect_one_event(
     match &ev.kind {
         Kind::FileDialog(path) => { rt.resolve_file_dialog(path.clone()).map_err(|e| inspect_event_err(idx, "file dialog", &e))?; on_dismiss(InspectDismiss::FileDialog); Ok(()) }
         Kind::FileDialogFiles(paths) => { rt.resolve_file_dialog_files(Some(paths.clone())).map_err(|e| inspect_event_err(idx, "file dialog", &e))?; on_dismiss(InspectDismiss::FileDialog); Ok(()) }
+        Kind::FileDialogChoice(choice) => { rt.resolve_file_dialog_choice(Some(choice.clone())).map_err(|e| inspect_event_err(idx, "file dialog", &e))?; on_dismiss(InspectDismiss::FileDialog); Ok(()) }
         Kind::PopupMenu(picked) => { rt.resolve_popup(driver, picked.as_deref()).map_err(|e| inspect_event_err(idx, "pop-up menu", &e))?; on_dismiss(InspectDismiss::PopupMenu); Ok(()) }
         Kind::Menu(item) => fire_menu(item).map_err(|e| inspect_event_err(idx, "menu", &e)),
         _ => dispatch_inspect_runtime_event(rt, driver, idx, ev, window_key, last_down, drag_target, active_drag_out),

@@ -20,8 +20,17 @@ pub(crate) struct EffectSlot {
     pub bleed: f32,
     /// Asks for a backdrop copy (`El::effect_backdrop`).
     pub backdrop: bool,
+    /// Bounds the backdrop copy and draw scissor to the slot's clipped screen-space rect + bleed
+    /// (or explicit `backdrop_rect` when set) (`El::effect_backdrop_bounded`).
+    pub backdrop_bounded: bool,
+    /// Opts a bounded backdrop slot into disjoint-batch pass-split coalescing
+    /// (`El::effect_backdrop_coalesce`).
+    pub backdrop_coalesce: bool,
     /// The compositor applies `EffectSite::opacity` itself (`El::effect_applies_opacity`).
     pub applies_opacity: bool,
+    /// Optional explicit element-local point bbox `[x, y, width, height]` for bounded backdrop
+    /// copies (`El::effect_backdrop_rect`).
+    pub backdrop_rect: Option<[f32; 4]>,
     /// The app's payload (`El::effect_data`).
     pub data: [f32; 4],
     /// Optional fallback paint for CPU painters that cannot run `Compositor::render`.
@@ -33,7 +42,11 @@ impl PartialEq for EffectSlot {
     fn eq(&self, o: &Self) -> bool {
         self.bleed == o.bleed
             && self.backdrop == o.backdrop
+            && self.backdrop_bounded == o.backdrop_bounded
+            && self.backdrop_coalesce == o.backdrop_coalesce
             && self.applies_opacity == o.applies_opacity
+            && self.backdrop_rect.map(|r| r.map(f32::to_bits))
+                == o.backdrop_rect.map(|r| r.map(f32::to_bits))
             && self.data.map(f32::to_bits) == o.data.map(f32::to_bits)
             && self.fallback == o.fallback
     }
@@ -93,6 +106,48 @@ impl El {
     /// [`El::effect_applies_opacity(true)`](Self::effect_applies_opacity) is set.
     pub fn effect_backdrop(mut self, on: bool) -> Self {
         self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default).backdrop = on;
+        self
+    }
+    /// Bounds an [`El::effect_backdrop(true)`](Self::effect_backdrop) copy — and the slot's
+    /// `EffectPhase::Draw` scissor (`EffectSite::scissor`) — to the slot's clipped screen-space
+    /// rectangle plus [`Self::effect_bleed`] (or [`Self::effect_backdrop_rect`] when set).
+    ///
+    /// Default is `false`: `El::effect_backdrop(true)` keeps copying the full render target and
+    /// leaves `EffectSite::scissor` at the slot's clip rectangle so shaders that sample outside
+    /// their own bounds (such as frosted glass or lens distortion) keep working unchanged.
+    /// Opt in when a slot only reads backdrop texels within its own clipped rect + bleed.
+    /// Makes the element an effect slot if it isn't one yet (tag 0 unless `El::effect` sets one).
+    pub fn effect_backdrop_bounded(mut self, bounded: bool) -> Self {
+        self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default).backdrop_bounded = bounded;
+        self
+    }
+    /// Sets an explicit element-local point bounding box `[x, y, width, height]` for a bounded
+    /// backdrop copy (for example, a canvas-wide compositor slot that only reads and paints a
+    /// smaller sub-region). Automatically enables [`Self::effect_backdrop_bounded(true)`](Self::effect_backdrop_bounded)
+    /// when `rect` is finite; non-finite rectangles clear the explicit rect.
+    /// Negative widths or heights clamp to `0.0`.
+    /// Makes the element an effect slot if it isn't one yet (tag 0 unless `El::effect` sets one).
+    pub fn effect_backdrop_rect(mut self, rect: [f32; 4]) -> Self {
+        let slot = self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default);
+        if rect.iter().all(|v| v.is_finite()) {
+            slot.backdrop_rect = Some([rect[0], rect[1], rect[2].max(0.0), rect[3].max(0.0)]);
+            slot.backdrop_bounded = true;
+        } else {
+            slot.backdrop_rect = None;
+        }
+        self
+    }
+    /// Opts a bounded [`El::effect_backdrop(true)`](Self::effect_backdrop) slot into disjoint-batch
+    /// pass-split coalescing with adjacent opted-in bounded slots in the same render pass.
+    ///
+    /// Consecutive opted-in bounded slots whose clipped copy rects are pairwise disjoint — and
+    /// whose intervening draws do not write into any batch member's rect — share one render-pass
+    /// split, running all `EffectPhase::Backdrop(encoder)` hooks before each member's scissored
+    /// `EffectPhase::Draw(pass)` in painter order. Ignored unless [`Self::effect_backdrop_bounded(true)`](Self::effect_backdrop_bounded)
+    /// (or [`Self::effect_backdrop_rect`]) is also enabled.
+    /// Makes the element an effect slot if it isn't one yet (tag 0 unless `El::effect` sets one).
+    pub fn effect_backdrop_coalesce(mut self, coalesce: bool) -> Self {
+        self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default).backdrop_coalesce = coalesce;
         self
     }
     /// Tell Rune that this effect slot's compositor applies `EffectSite::opacity` (and
@@ -171,3 +226,7 @@ impl El {
         f(self)
     }
 }
+
+#[cfg(test)]
+#[path = "effect_tests.rs"]
+mod tests;

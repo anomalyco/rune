@@ -370,14 +370,14 @@ fn accessibility_exposes_single_label_node_with_no_text_runs() {
         .collect();
     assert_eq!(matches.len(), 1, "expected exactly one accessible node for curved text");
     let (_, node) = matches[0];
-    assert_eq!(node.role(), accesskit::Role::Label);
+    assert_eq!(node.role(), rune_a11y::Role::Label);
     assert_eq!(node.value(), Some("2026-12-10"));
     assert!(node.children().is_empty(), "curved text node must not split into child nodes");
 
     let text_runs = tree
         .nodes
         .iter()
-        .filter(|(_, n)| n.role() == accesskit::Role::TextRun)
+        .filter(|(_, n)| n.role() == rune_a11y::Role::TextRun)
         .count();
     assert_eq!(text_runs, 0, "non-selectable curved text must not emit per-glyph/line TextRuns");
 }

@@ -1,0 +1,1 @@
+- Reuse unchanged dirty spans across edits in `parley_engine`'s segmented plain-ASCII shaper via prefix/suffix matching with exact 5-codepoint pre/post context and right-seam kerning keys, reducing per-keystroke `harfrust` calls in long paragraphs (e.g., 512 coalesced dirty spans) from 512 to 1 while protecting hot long-paragraph caches from short UI label thrashing.

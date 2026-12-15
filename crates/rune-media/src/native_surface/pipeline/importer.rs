@@ -34,14 +34,14 @@ struct CachedImport {
     last_direct_gen: u64,
 }
 
-/// Per-device importer and cache turning [`NativeSurface`] frames into `wgpu::Texture` planes.
+/// Per-device importer and cache turning [`NativeSurface`] frames into `rune_gpu::Texture` planes.
 ///
-/// One `SurfaceImporter` belongs to one `wgpu::Device` (`Frame::device_key()` in a compositor).
+/// One `SurfaceImporter` belongs to one `rune_gpu::Device` (`Frame::device_key()` in a compositor).
 /// Drop and recreate it on device loss (`Compositor::release_gpu`). Inside a Rune compositor,
 /// prefer `Frame::surface_texture` or `Renderer::surface_texture`, which reuse Rune's per-device
 /// importer and automatically tie pooled copy leases and decoder fences to `Renderer::submit`.
 pub struct SurfaceImporter {
-    device: wgpu::Device,
+    device: rune_gpu::Device,
     max_texture_dimension_2d: u32,
     cache: HashMap<usize, CachedImport>,
     frame_gen: AtomicU64,
@@ -83,7 +83,7 @@ impl Drop for SurfaceImporter {
 impl SurfaceImporter {
     /// Creates a lazy per-device importer bound to `device`. No platform caches or GPU resources
     /// are allocated until the first frame is imported.
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &rune_gpu::Device) -> Self {
         Self {
             device: device.clone(),
             max_texture_dimension_2d: device.limits().max_texture_dimension_2d,
@@ -108,7 +108,7 @@ impl SurfaceImporter {
         }
     }
 
-    pub(super) fn device(&self) -> &wgpu::Device { &self.device }
+    pub(super) fn device(&self) -> &rune_gpu::Device { &self.device }
 
     /// Imports `surface`'s current frame onto this importer's device, reusing cached textures
     /// when the frame has not changed.
@@ -119,7 +119,7 @@ impl SurfaceImporter {
     ///
     /// Samples the surface's already-pushed frame mailbox; it does not pull a
     /// [`Player`](crate::Player)-backed surface.
-    pub fn import(&mut self, queue: &wgpu::Queue, surface: &NativeSurface) -> Result<Option<ImportedSurface>, String> {
+    pub fn import(&mut self, queue: &rune_gpu::Queue, surface: &NativeSurface) -> Result<Option<ImportedSurface>, String> {
         #[cfg(not(target_arch = "wasm32"))]
         let res = self.import_with(queue, surface, None);
         #[cfg(target_arch = "wasm32")]
@@ -154,7 +154,7 @@ impl SurfaceImporter {
     /// For macOS `PixelBuffer` and portable `ByteFrame` surfaces, textures are self-retaining and
     /// plain `Queue::submit` is also safe.
     #[cfg(target_arch = "wasm32")]
-    pub fn submit(&self, queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+    pub fn submit(&self, queue: &rune_gpu::Queue, encoder: rune_gpu::CommandEncoder) -> rune_gpu::SubmissionIndex {
         let enc_key = rune_staging::encoder_key(&encoder);
         self.advance_gen();
         let index = queue.submit([encoder.finish()]);
@@ -170,14 +170,14 @@ impl SurfaceImporter {
     /// plain `Queue::submit` is also safe (for `PixelBuffer::on_release`, `submit` also wakes the
     /// completion worker so callbacks fire promptly without polling manually).
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn submit(&self, queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+    pub fn submit(&self, queue: &rune_gpu::Queue, encoder: rune_gpu::CommandEncoder) -> rune_gpu::SubmissionIndex {
         let in_flight = self.take_pending_submit();
         self.submit_in_flight(queue, encoder, in_flight, None)
     }
 
     /// Encodes producer acquire-fence waits onto `encoder` for pending direct-imported frames
     /// on backends that wait per command buffer (Rune's native Metal backend on macOS).
-    pub fn encode_waits(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn encode_waits(&self, encoder: &mut rune_gpu::CommandEncoder) {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             let pending = self.pending_submit.lock().unwrap_or_else(|e| e.into_inner());
@@ -217,7 +217,7 @@ impl SurfaceImporter {
 
     pub(super) fn import_with(
         &mut self,
-        queue: &wgpu::Queue,
+        queue: &rune_gpu::Queue,
         surface: &NativeSurface,
         #[cfg(not(target_arch = "wasm32"))] completion: Option<&CompletionSlot>,
     ) -> Result<Option<ImportedSurface>, String> {
@@ -319,7 +319,7 @@ impl SurfaceImporter {
     }
 
     #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
-    pub(super) fn import_for_draw(&mut self, queue: &wgpu::Queue, surface: &NativeSurface, frame: Arc<Frame>) -> Result<Option<Arc<Imported>>, String> {
+    pub(super) fn import_for_draw(&mut self, queue: &rune_gpu::Queue, surface: &NativeSurface, frame: Arc<Frame>) -> Result<Option<Arc<Imported>>, String> {
         let key = surface.key();
         if let Some(entry) = self.cache.get(&key) && Arc::ptr_eq(&entry.imported.frame, &frame) {
             return Ok(Some(entry.imported.clone()));
@@ -368,7 +368,7 @@ impl SurfaceImporter {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn finish_prepare(
         &mut self,
-        queue: Option<&wgpu::Queue>,
+        queue: Option<&rune_gpu::Queue>,
         completion: Option<&CompletionSlot>,
     ) -> Vec<(usize, String)> {
         #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
@@ -440,11 +440,11 @@ impl SurfaceImporter {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn submit_in_flight(
         &self,
-        queue: &wgpu::Queue,
-        encoder: wgpu::CommandEncoder,
+        queue: &rune_gpu::Queue,
+        encoder: rune_gpu::CommandEncoder,
         in_flight: VecDeque<Arc<Imported>>,
         completion: Option<&CompletionSlot>,
-    ) -> wgpu::SubmissionIndex {
+    ) -> rune_gpu::SubmissionIndex {
         self.advance_gen();
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         let wake = self.macos.as_ref().is_some_and(macos::Importer::take_wake);

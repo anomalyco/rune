@@ -588,6 +588,7 @@ impl RuntimeCore {
             crate::render::end_layer(&mut self.instances, &mut self.surfaces, &mut self.marks, outer_start, outer_surfaces);
             if self.instances.len() < before {
                 self.paint.shift_selection_rect_indices_signed(outer_start + 1, -1);
+                crate::runtime::paint::slots::shift_effect_backdrops_folded(&mut self.paint.effect_backdrops, outer_start);
             }
         }
 

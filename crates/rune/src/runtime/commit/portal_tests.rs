@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use accesskit::{Node as AkNode, NodeId as AkId, TreeUpdate};
+use rune_a11y::{Node as AkNode, NodeId as AkId, TreeUpdate};
 use serde_json::{Value, json};
 
 use crate::{

@@ -6,7 +6,14 @@
 //! event-loop abstractions ([`event_loop`]), OS backend contracts ([`backend`]), and
 //! platform-specific extension traits ([`platform`]).
 
-#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(any(
+        all(target_os = "macos", feature = "macos"),
+        all(target_arch = "wasm32", feature = "web"),
+    )),
+    forbid(unsafe_code)
+)]
+#![deny(unsafe_code)]
 
 pub mod backend;
 pub mod cursor;
@@ -15,8 +22,12 @@ pub mod event;
 pub mod event_loop;
 pub mod icon;
 pub mod keyboard;
+#[cfg(all(target_os = "macos", feature = "macos"))]
+pub(crate) mod macos;
 pub mod monitor;
 pub mod platform;
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+pub mod web;
 pub mod window;
 
 pub use raw_window_handle;

@@ -2,7 +2,7 @@
 //! the drawn visual lines inside the clip band (plus an off-screen focused caret line), with IME
 //! preedit folded back into model coordinates so scrolling updates only that container.
 
-use accesskit::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection};
+use rune_a11y::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection};
 use std::hash::{Hash, Hasher};
 
 use super::RUN_MAX_BYTES;

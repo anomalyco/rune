@@ -198,6 +198,7 @@ pub(super) struct IsolatedWalkOutput {
     pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>,
     pub(super) layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>,
     pub(super) backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
+    pub(super) effect_backdrops: Vec<crate::render::EffectBackdropDraw>,
 }
 
 impl IsolatedWalkOutput {
@@ -242,6 +243,9 @@ impl IsolatedWalkOutput {
         shift_draws!(self.layer_motion_blurs);
         shift_draws!(self.layer_scroll_fade_blurs);
         shift_draws!(self.layer_drop_shadows);
+        for d in &mut self.effect_backdrops {
+            d.translate(dx, dy);
+        }
     }
 }
 
@@ -292,6 +296,7 @@ impl RuntimeCore {
                 layer_scroll_fade_blurs: carry.paint.layer_scroll_fade_blurs.split_off(bases.3),
                 layer_drop_shadows: carry.paint.layer_drop_shadows.split_off(bases.4),
                 backdrop_filters: carry.paint.backdrop_filters.split_off(bases.5),
+                effect_backdrops: std::mem::take(&mut carry.paint.effect_backdrops),
             })
         })
     }
@@ -342,6 +347,7 @@ impl RuntimeCore {
             layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
             layer_drop_shadows: out.layer_drop_shadows,
             backdrop_filters: out.backdrop_filters,
+            effect_backdrops: out.effect_backdrops,
         })
     }
 }

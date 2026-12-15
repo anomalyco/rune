@@ -1,0 +1,1 @@
+- **Headless tables: add `table::aria_row_header` (re-exported as `rune_headless::aria_row_header`) (Fixes #7602).** Adds the WAI-ARIA `rowheader` counterpart to `table::aria_column_header` with an optional non-blank accessible label (so blank labels derive their accessible name from descendant text) and optional 1-based `aria-colindex`.
