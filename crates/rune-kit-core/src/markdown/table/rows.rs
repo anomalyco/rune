@@ -19,7 +19,7 @@ impl Rows<'_> {
         let pad = renderer.head_pad();
         let card = s.table_body.is_some();
         let round = geom.ring.is_some();
-        let radius = if card && !round { 0.0 } else { (6.0 - geom.inset).max(0.0) };
+        let radius = if card && !round { 0.0 } else { (s.table_radius - geom.inset).max(0.0) };
         let bottom = if t.rows.is_empty() { radius } else { 0.0 };
         let clip = round && !(card && geom.fixed.is_some());
         let extra = if card {
@@ -102,7 +102,7 @@ impl Renderer<'_> {
         let card = s.table_body.is_some();
         let card_rule = if top_card_rule { i > 0 } else { !last };
         let rounded = last && geom.ring.is_some() && s.table_row_hover.is_some();
-        let radius = (6.0 - geom.inset).max(0.0);
+        let radius = (s.table_radius - geom.inset).max(0.0);
         let extra = if card {
             hash_of((2u8, card_rule, top_card_rule, live))
         } else if rounded {
