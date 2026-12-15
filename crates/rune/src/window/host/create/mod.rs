@@ -596,11 +596,13 @@ impl Host {
                 .current_monitor()
                 .and_then(|m| m.refresh_rate_millihertz())
                 .map(|mhz| mhz as f64 / 1000.0);
+            let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(&window);
             let compositor_pace = crate::window::win32::compositor_pace::CompositorPace::for_surface(
                 Some(self.frame_wake.clone()),
                 config.present_mode,
                 gpu.backend(),
                 window_hz,
+                monitor,
             );
             Native {
                 cloak,

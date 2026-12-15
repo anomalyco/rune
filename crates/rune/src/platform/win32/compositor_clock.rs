@@ -106,11 +106,18 @@ fn resolve_wait_fn() -> Option<WaitForCompositorClockFn> {
     })
 }
 
-/// Whether this OS build and System32 `dcomp.dll` support `DCompositionWaitForCompositorClock`.
+/// Returns which Windows pacing clock backend this OS build supports without creating any Win32
+/// event, DXGI factory, or background thread.
 ///
-/// Returns `false` on Windows 10 without creating any Win32 event or background thread.
-pub(crate) fn is_supported() -> bool {
-    resolve_wait_fn().is_some()
+/// - Windows 11 (`build >= 22_000`) with `DCompositionWaitForCompositorClock` returns
+///   [`crate::window::Win32ClockKind::DcompCompositorClock`].
+/// - Windows 10 (`build < 22_000`) or missing `dcomp.dll` export returns
+///   [`crate::window::Win32ClockKind::DxgiVblankFallback`].
+pub(crate) fn clock_kind() -> crate::window::Win32ClockKind {
+    super::vblank_clock::select_backend_for_build(
+        super::dark_mode::windows_build(),
+        resolve_wait_fn().is_some(),
+    )
 }
 
 /// Abstract wait/control seam so the shared subscriber hub and thread loop can be tested
@@ -246,8 +253,16 @@ impl<B: ClockBackend> HubInner<B> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn subscribe(&self, wake: Waker) -> u64 {
+        self.try_subscribe(wake).unwrap_or(0)
+    }
+
+    pub(super) fn try_subscribe(&self, wake: Waker) -> Option<u64> {
         let mut state = crate::sync::lock_unpoisoned(&self.state);
+        if state.shutdown {
+            return None;
+        }
         let id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1).max(1);
         let was_empty = state.subscribers.is_empty();
@@ -257,7 +272,7 @@ impl<B: ClockBackend> HubInner<B> {
             // miss this 0 -> 1 transition and park forever.
             self.backend.signal_control();
         }
-        id
+        Some(id)
     }
 
     pub(super) fn unsubscribe(&self, id: u64) {
@@ -265,11 +280,28 @@ impl<B: ClockBackend> HubInner<B> {
         if let Some(pos) = state.subscribers.iter().position(|(sid, _)| *sid == id) {
             state.subscribers.swap_remove(pos);
             if state.subscribers.is_empty() {
-                // Signal under the mutex so an in-flight `DCompositionWaitForCompositorClock`
-                // wakes on `WAIT_OBJECT_0` and parks immediately at 0 CPU.
+                // Signal under the mutex so an in-flight wait wakes on `WAIT_OBJECT_0` and parks
+                // immediately at 0 CPU.
                 self.backend.signal_control();
             }
         }
+    }
+
+    pub(super) fn signal_if_active(&self) {
+        let state = crate::sync::lock_unpoisoned(&self.state);
+        if !state.shutdown && !state.subscribers.is_empty() {
+            self.backend.signal_control();
+        }
+    }
+
+    pub(super) fn try_shutdown_if_empty(&self) -> bool {
+        let mut state = crate::sync::lock_unpoisoned(&self.state);
+        if !state.subscribers.is_empty() {
+            return false;
+        }
+        state.shutdown = true;
+        self.backend.signal_control();
+        true
     }
 
     #[cfg(test)]
@@ -358,40 +390,75 @@ fn global_hub_lazy() -> Option<&'static Arc<HubInner<Win32ClockBackend>>> {
         .as_ref()
 }
 
-/// Active subscription to the process-wide Win11 compositor clock thread.
+/// Active subscription to either the Win11 `DCompositionWaitForCompositorClock` thread or a
+/// Win10 per-`HMONITOR` DXGI `WaitForVBlank` fallback thread.
 ///
-/// Dropping this handle immediately unsubscribes; when the last subscriber drops, the shared
+/// Dropping this handle immediately unsubscribes; when the last subscriber drops, the backing
 /// thread parks in `WaitForSingleObject(ctrl_event, INFINITE)` with zero idle wakeups.
-pub(crate) struct ClockSubscription {
-    hub: Arc<HubInner<Win32ClockBackend>>,
-    id: u64,
+pub(crate) enum ClockSubscription {
+    Dcomp {
+        hub: Arc<HubInner<Win32ClockBackend>>,
+        id: u64,
+    },
+    Vblank {
+        _sub: super::vblank_clock::VblankSubscription,
+    },
 }
 
 impl Drop for ClockSubscription {
     fn drop(&mut self) {
-        self.hub.unsubscribe(self.id);
+        if let Self::Dcomp { hub, id } = self {
+            hub.unsubscribe(*id);
+        }
     }
 }
 
-/// Subscribes `wake` to the process-wide Win11 compositor clock, lazily spawning
-/// `"rune-dcomp-clock"` on the first active subscription.
-///
-/// Returns `None` on Windows 10, missing `dcomp.dll` export, or event/thread creation failure.
-pub(crate) fn subscribe(wake: Waker) -> Option<ClockSubscription> {
-    let hub = global_hub_lazy()?;
-    let id = hub.subscribe(wake);
-    Some(ClockSubscription {
-        hub: Arc::clone(hub),
-        id,
-    })
+/// Subscribes `wake` to the selected Windows pacing clock (`DcompCompositorClock` on Win11 or
+/// per-`HMONITOR` `DxgiVblankFallback` on Win10), lazily spawning the worker on first subscription.
+pub(crate) fn subscribe_for_kind(
+    kind: crate::window::Win32ClockKind,
+    monitor: super::vblank_clock::MonitorKey,
+    wake: Waker,
+) -> Option<ClockSubscription> {
+    match kind {
+        crate::window::Win32ClockKind::DcompCompositorClock => {
+            let hub = global_hub_lazy()?;
+            let id = hub.try_subscribe(wake)?;
+            Some(ClockSubscription::Dcomp {
+                hub: Arc::clone(hub),
+                id,
+            })
+        }
+        crate::window::Win32ClockKind::DxgiVblankFallback => {
+            super::vblank_clock::subscribe(monitor, wake)
+                .map(|_sub| ClockSubscription::Vblank { _sub })
+        }
+        crate::window::Win32ClockKind::None => None,
+    }
 }
 
-/// Reads the current shared compositor-clock counters without spawning any thread or event.
-pub(crate) fn counters() -> ClockCounters {
-    GLOBAL_HUB
-        .get()
-        .and_then(Option::as_ref)
-        .map_or_else(ClockCounters::default, |hub| hub.counters())
+/// Reads the current counters for `(kind, monitor)` without spawning any thread, event, or DXGI
+/// factory.
+pub(crate) fn counters_for_kind(
+    kind: crate::window::Win32ClockKind,
+    monitor: super::vblank_clock::MonitorKey,
+) -> ClockCounters {
+    match kind {
+        crate::window::Win32ClockKind::DcompCompositorClock => GLOBAL_HUB
+            .get()
+            .and_then(Option::as_ref)
+            .map_or_else(ClockCounters::default, |hub| hub.counters()),
+        crate::window::Win32ClockKind::DxgiVblankFallback => {
+            super::vblank_clock::counters(monitor)
+        }
+        crate::window::Win32ClockKind::None => ClockCounters::default(),
+    }
+}
+
+/// Notifies any active Win10 vblank workers of a `WM_DISPLAYCHANGE` topology change so they
+/// re-enumerate `IDXGIFactory1` and re-bind `IDXGIOutput` (leaving parked workers asleep).
+pub(crate) fn notify_display_change() {
+    super::vblank_clock::notify_display_change();
 }
 
 

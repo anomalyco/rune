@@ -105,10 +105,12 @@ pub(crate) use policy::{
     ALLOW_NO_VSYNC, env_present_mode_override, env_vsync_override,
     env_win32_compositor_clock_override, pacing_for_present_mode,
     resolve_present_mode_with_compositor_clock, win32_compositor_clock_default_mailbox,
-    win32_compositor_clock_supported,
+    win32_compositor_clock_kind,
 };
+#[cfg(any(target_os = "windows", all(test, not(target_arch = "wasm32"))))]
+pub(crate) use policy::Win32ClockKind;
 #[cfg(target_os = "windows")]
-pub(crate) use policy::should_use_win32_compositor_pacer;
+pub(crate) use policy::resolve_win32_pacer_clock;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use policy::resolve_present_mode;
 #[cfg(target_os = "macos")]
@@ -476,7 +478,7 @@ pub(crate) fn surface_config_with_present_mode(
     let backend = adapter.get_info().backend;
     let win32_compositor_clock_mailbox = win32_compositor_clock_default_mailbox(
         env_win32_compositor_clock_override(),
-        win32_compositor_clock_supported(),
+        win32_compositor_clock_kind(),
         backend,
     );
     let config = surface_config_from_caps_with_compositor_clock(

@@ -1,26 +1,57 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::platform::win32::compositor_clock::ClockCounters;
+use crate::platform::win32::vblank_clock::MonitorKey;
 use crate::render::CopyRingTarget;
+use crate::window::surface::Win32ClockKind;
 use crate::window::surface::damage::copy_ring_target_with_count_and_pacing;
 use rune_present::pacing::compositor_clock::{CompositorAdmission, CompositorSkip};
 
 use super::*;
 
-#[derive(Default)]
 struct MockClockState {
-    supported: AtomicBool,
+    kind: Mutex<Win32ClockKind>,
     tick_seq: AtomicU64,
     timeout_seq: AtomicU64,
     error_seq: AtomicU64,
+    per_monitor_ticks: Mutex<HashMap<MonitorKey, u64>>,
     active_subs: AtomicUsize,
     total_subscribes: AtomicUsize,
+    subscribed_monitors: Mutex<Vec<MonitorKey>>,
+    display_change_notifies: AtomicUsize,
+}
+
+impl Default for MockClockState {
+    fn default() -> Self {
+        Self {
+            kind: Mutex::new(Win32ClockKind::None),
+            tick_seq: AtomicU64::new(0),
+            timeout_seq: AtomicU64::new(0),
+            error_seq: AtomicU64::new(0),
+            per_monitor_ticks: Mutex::new(HashMap::new()),
+            active_subs: AtomicUsize::new(0),
+            total_subscribes: AtomicUsize::new(0),
+            subscribed_monitors: Mutex::new(Vec::new()),
+            display_change_notifies: AtomicUsize::new(0),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 struct MockClock(Arc<MockClockState>);
+
+impl MockClock {
+    fn set_kind(&self, kind: Win32ClockKind) {
+        *self.0.kind.lock().unwrap() = kind;
+    }
+
+    fn set_monitor_tick(&self, monitor: MonitorKey, tick: u64) {
+        self.0.per_monitor_ticks.lock().unwrap().insert(monitor, tick);
+    }
+}
 
 struct MockSubscription(Arc<MockClockState>);
 
@@ -33,36 +64,74 @@ impl Drop for MockSubscription {
 impl ClockSource for MockClock {
     type Subscription = MockSubscription;
 
-    fn is_supported(&self) -> bool {
-        self.0.supported.load(Ordering::Acquire)
+    fn clock_kind(&self) -> Win32ClockKind {
+        *self.0.kind.lock().unwrap()
     }
 
-    fn counters(&self) -> ClockCounters {
+    fn counters(&self, kind: Win32ClockKind, monitor: MonitorKey) -> ClockCounters {
+        let tick_seq = if kind == Win32ClockKind::DxgiVblankFallback {
+            self.0
+                .per_monitor_ticks
+                .lock()
+                .unwrap()
+                .get(&monitor)
+                .copied()
+                .unwrap_or_else(|| self.0.tick_seq.load(Ordering::Acquire))
+        } else {
+            self.0.tick_seq.load(Ordering::Acquire)
+        };
         ClockCounters {
-            tick_seq: self.0.tick_seq.load(Ordering::Acquire),
+            tick_seq,
             timeout_seq: self.0.timeout_seq.load(Ordering::Acquire),
             error_seq: self.0.error_seq.load(Ordering::Acquire),
         }
     }
 
-    fn subscribe(&self, _wake: Waker) -> Option<Self::Subscription> {
-        if !self.is_supported() {
+    fn subscribe(
+        &self,
+        kind: Win32ClockKind,
+        monitor: MonitorKey,
+        _wake: Waker,
+    ) -> Option<Self::Subscription> {
+        if !kind.is_available() {
             return None;
         }
         self.0.active_subs.fetch_add(1, Ordering::AcqRel);
         self.0.total_subscribes.fetch_add(1, Ordering::AcqRel);
+        self.0.subscribed_monitors.lock().unwrap().push(monitor);
         Some(MockSubscription(Arc::clone(&self.0)))
+    }
+
+    fn notify_display_change(&self) {
+        self.0
+            .display_change_notifies
+            .fetch_add(1, Ordering::AcqRel);
     }
 }
 
 fn new_win11_pace() -> (MockClock, CompositorPaceInner<MockClock>) {
     let clock = MockClock::default();
-    clock.0.supported.store(true, Ordering::Release);
+    clock.set_kind(Win32ClockKind::DcompCompositorClock);
     let mut pace = CompositorPaceInner::with_clock(clock.clone(), Some(Arc::new(|| {})));
     pace.configure_for_surface_with_env(
         wgpu::PresentMode::Mailbox,
         wgpu::Backend::Dx12,
         Some(60.0),
+        MonitorKey::PRIMARY,
+        Some(true),
+    );
+    (clock, pace)
+}
+
+fn new_win10_pace(monitor: MonitorKey, hz: f64) -> (MockClock, CompositorPaceInner<MockClock>) {
+    let clock = MockClock::default();
+    clock.set_kind(Win32ClockKind::DxgiVblankFallback);
+    let mut pace = CompositorPaceInner::with_clock(clock.clone(), Some(Arc::new(|| {})));
+    pace.configure_for_surface_with_env(
+        wgpu::PresentMode::Mailbox,
+        wgpu::Backend::Dx12,
+        Some(hz),
+        monitor,
         Some(true),
     );
     (clock, pace)
@@ -74,7 +143,7 @@ fn copy_ring_target_preserving_for_paced_mailbox_and_non_preserving_for_urgent_o
     let t0 = crate::time::now();
     let period = Duration::from_nanos(1_000_000_000 / 60);
 
-    // Frame 1 (rested wake): preserving copy-ring and Present1 dirty rects allowed.
+    // Frame 1 (rested wake): preserving copy-ring and Present1 dirty rects allowed on Win11.
     clock.0.tick_seq.store(1, Ordering::Release);
     assert_eq!(
         pace.claim_frame(false, t0, Some(60.0)),
@@ -134,6 +203,7 @@ fn copy_ring_target_preserving_for_paced_mailbox_and_non_preserving_for_urgent_o
         wgpu::PresentMode::Mailbox,
         wgpu::Backend::Dx12,
         Some(60.0),
+        MonitorKey::PRIMARY,
         Some(false),
     );
     assert!(!pace.is_enabled());
@@ -148,6 +218,109 @@ fn copy_ring_target_preserving_for_paced_mailbox_and_non_preserving_for_urgent_o
         ),
         CopyRingTarget::NonPreserving
     );
+}
+
+#[test]
+fn win10_vblank_clock_forces_non_preserving_copy_ring_and_whole_present() {
+    let mon = MonitorKey::from_raw(0x1001);
+    let (clock, mut pace) = new_win10_pace(mon, 144.0);
+    let t0 = crate::time::now();
+    let period = Duration::from_secs_f64(1.0 / 144.0);
+
+    assert!(pace.is_enabled());
+    assert_eq!(pace.clock_kind(), Win32ClockKind::DxgiVblankFallback);
+    assert_eq!(pace.monitor(), mon);
+
+    // Frame 1 (rested wake): Win10 scanout clock MUST force NonPreserving + whole Present(0, 0).
+    clock.set_monitor_tick(mon, 1);
+    assert_eq!(
+        pace.claim_frame(false, t0, Some(144.0)),
+        CompositorAdmission::RestedNow
+    );
+    assert!(!pace.allows_preserving_copy_ring());
+    assert!(pace.forces_whole_present());
+    assert_eq!(
+        copy_ring_target_with_count_and_pacing(
+            Some(3),
+            7,
+            wgpu::PresentMode::Mailbox,
+            true,
+            pace.allows_preserving_copy_ring()
+        ),
+        CopyRingTarget::NonPreserving
+    );
+    pace.note_presented(t0 + Duration::from_millis(1));
+
+    // Frame 2 (clean 1-per-tick vblank): STILL forces NonPreserving + whole Present(0, 0).
+    clock.set_monitor_tick(mon, 2);
+    let t1 = t0 + period;
+    assert_eq!(
+        pace.claim_frame(true, t1, Some(144.0)),
+        CompositorAdmission::Tick { tick_seq: 2 }
+    );
+    assert!(!pace.allows_preserving_copy_ring());
+    assert!(pace.forces_whole_present());
+    assert_eq!(
+        copy_ring_target_with_count_and_pacing(
+            Some(3),
+            7,
+            wgpu::PresentMode::Mailbox,
+            true,
+            pace.allows_preserving_copy_ring()
+        ),
+        CopyRingTarget::NonPreserving
+    );
+
+    // Default AutoVsync on Win10 keeps pacer disabled with zero subscriptions.
+    pace.configure_for_surface_with_env(
+        wgpu::PresentMode::AutoVsync,
+        wgpu::Backend::Dx12,
+        Some(144.0),
+        mon,
+        None,
+    );
+    assert!(!pace.is_enabled());
+    assert_eq!(pace.clock_kind(), Win32ClockKind::None);
+    assert_eq!(clock.0.total_subscribes.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn win10_monitor_change_rebinds_subscription_to_new_hmonitor_and_resets_tick_space() {
+    let mon_primary_60 = MonitorKey::from_raw(0x1001);
+    let mon_secondary_144 = MonitorKey::from_raw(0x2002);
+    let (clock, mut pace) = new_win10_pace(mon_primary_60, 60.0);
+    let t0 = crate::time::now();
+
+    // Animate on primary 60 Hz monitor at tick_seq = 500.
+    clock.set_monitor_tick(mon_primary_60, 500);
+    assert_eq!(
+        pace.claim_frame(false, t0, Some(60.0)),
+        CompositorAdmission::RestedNow
+    );
+    pace.note_presented(t0 + Duration::from_millis(1));
+    assert!(pace.schedule_non_idle(false, true));
+    assert_eq!(clock.0.active_subs.load(Ordering::Acquire), 1);
+
+    // Move window to 144 Hz secondary monitor whose fresh vblank hub starts at tick_seq = 1.
+    clock.set_monitor_tick(mon_secondary_144, 1);
+    pace.on_display_changed(Some(144.0), mon_secondary_144);
+    assert_eq!(pace.monitor(), mon_secondary_144);
+    assert_eq!(clock.0.active_subs.load(Ordering::Acquire), 1);
+    assert_eq!(
+        *clock.0.subscribed_monitors.lock().unwrap(),
+        vec![mon_primary_60, mon_secondary_144]
+    );
+    assert_eq!(clock.0.display_change_notifies.load(Ordering::Acquire), 1);
+
+    // Next tick from secondary 144 Hz hub (tick_seq=1 < old 500) is admitted immediately without
+    // stalling behind primary monitor's counter space, and still forces NonPreserving.
+    let t1 = t0 + Duration::from_millis(7);
+    assert_eq!(
+        pace.claim_frame(true, t1, Some(144.0)),
+        CompositorAdmission::Tick { tick_seq: 1 }
+    );
+    assert!(!pace.allows_preserving_copy_ring());
+    assert!(pace.forces_whole_present());
 }
 
 #[test]

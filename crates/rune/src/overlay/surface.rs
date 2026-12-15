@@ -234,7 +234,14 @@ impl OverlayCore {
                 .and_then(|w| w.current_monitor())
                 .and_then(|m| m.refresh_rate_millihertz())
                 .map(|mhz| mhz as f64 / 1000.0);
-            live.compositor_pace.on_surface_reconfigured(hz);
+            let monitor = live
+                .backing
+                .window()
+                .map_or(
+                    crate::platform::win32::vblank_clock::MonitorKey::PRIMARY,
+                    crate::platform::win32::vblank_clock::monitor_key_for_window,
+                );
+            live.compositor_pace.on_surface_reconfigured(hz, monitor);
         }
         live.reset_damage();
         if let Some(alpha) = &mut live.alpha {
