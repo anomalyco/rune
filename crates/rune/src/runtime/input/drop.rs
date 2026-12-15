@@ -226,6 +226,9 @@ impl RuntimeCore {
 
     fn drag_payload_with(&mut self, payload: DragPayload, at: Option<(f32, f32)>, mods: crate::Mods, allowed: DragOperations, selected: Option<DragOperation>) {
         self.cancel_pending_ask();
+        if at.is_none() {
+            self.edit.text_drag.set_external_caret(None);
+        }
         let meta = DragMeta { mods, allowed, selected };
         let chain = self.drop_hit_chain(at);
         let aimed = (!self.chain_is_stateful(&chain, &payload))
@@ -276,10 +279,13 @@ impl RuntimeCore {
                     || self.chain_has_move_within(&chain, &payload));
             (Some(target), !same, meta_changed || (moved && follows))
         };
+        if at.is_none() {
+            self.edit.text_drag.set_external_caret(None);
+        }
         let Some(over) = &mut self.pointer.file_drag.over else { return false };
         over.at = at;
         over.meta = meta;
-        if need_hover {
+        if need_hover || (at.is_none() && had_external_caret) {
             if let Some(target) = next_aimed { over.aimed = Some(target); }
             over.within_aimed = within;
             self.frame.queue.push(Action::Files(FileEvent::Hover(Box::new(FileHover { id, payload, at, meta }))));
@@ -501,6 +507,9 @@ impl RuntimeCore {
         ran | self.notify_file_drag_leave(app, tx)
     }
 }
+
+#[cfg(test)]
+mod drop_tests;
 
 #[cfg(test)]
 #[path = "drop_hold_tests.rs"]

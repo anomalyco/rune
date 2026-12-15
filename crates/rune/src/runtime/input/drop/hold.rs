@@ -34,10 +34,11 @@ pub(super) enum HoldEffect {
 pub(super) fn step_hold(hold: &mut FileHold, event: HoldEvent) -> Effects<HoldEffect> {
     match event {
         HoldEvent::Frame { queue, stale } => {
-            let aims = |a: &Action| matches!(
-                a,
-                Action::Files(FileEvent::Hover(_) | FileEvent::Move | FileEvent::Drop(_))
-            );
+            let aims = |a: &Action| match a {
+                Action::Files(FileEvent::Hover(h)) => h.at.is_some(),
+                Action::Files(FileEvent::Move | FileEvent::Drop(_)) => true,
+                _ => false,
+            };
             // Intermediate timer sub-steps in `frame_split` stash queued input; stay `Released`
             // until the held file steps return to the queue.
             if !queue.iter().any(aims) { return Effects::one(HoldEffect::Run(queue)); }
