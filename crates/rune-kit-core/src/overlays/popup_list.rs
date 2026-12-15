@@ -109,9 +109,12 @@ impl PopupListCore {
                 }
             })
         };
-        let small_lazy_cap = ((3.0 * self.max_height / row_h.max(1.0)).ceil() as usize).max(1);
-        let small_lazy = lazy_items && count <= small_lazy_cap;
-        let large_lazy = lazy_items && !small_lazy;
+        // Exact option-only ordinals can be computed for eager lists and small lazy lists without
+        // defeating virtualization on large (500–10k) lazy sources. Above this cap we never assume
+        // unscanned rows are option-only, so `position_in_set` / `setSize` are cleanly omitted.
+        const LAZY_EXACT_SCAN_LIMIT: usize = 256;
+        let scan_lazy = lazy_items && count <= LAZY_EXACT_SCAN_LIMIT;
+        let large_lazy = lazy_items && !scan_lazy;
         let option_map: Option<(Rc<[Option<usize>]>, usize)> = if !lazy_items && items.has_non_options() {
             let mut next_opt = 0usize;
             let mut map = Vec::with_capacity(count);
@@ -124,7 +127,7 @@ impl PopupListCore {
                 }
             }
             Some((map.into(), next_opt))
-        } else if small_lazy {
+        } else if scan_lazy {
             let mut has_non_opt = false;
             let mut next_opt = 0usize;
             let mut map = Vec::with_capacity(count);
@@ -141,20 +144,13 @@ impl PopupListCore {
         } else {
             None
         };
-        let lazy_saw_non_option = Rc::new(std::cell::Cell::new(
-            large_lazy && count > 0 && !items.peek_is_option(0),
-        ));
         let multiselectable = self.multiselectable;
         let auto_row_height = self.auto_row_height;
         let selected = active.map(|i| key(i));
         let build: RowBuild = {
-            let (items, k, list_key, saw_non_option) =
-                (items.clone(), Rc::new(k.clone()), list_key.clone(), Rc::clone(&lazy_saw_non_option));
+            let (items, k, list_key) = (items.clone(), Rc::new(k.clone()), list_key.clone());
             Rc::new(move |i, callback_h, bind| {
                 let option = items.item(i);
-                if large_lazy && !option.is_option() {
-                    saw_non_option.set(true);
-                }
                 let default_h = default_item_height(option.kind, row_h);
                 let override_h = match option.resolved_height() {
                     Some(h) => Some(Some(h)),
@@ -167,7 +163,7 @@ impl PopupListCore {
                 let row_height = resolve_row_height(override_h, auto_row_height, default_h);
                 let option_pos = if let Some((map, total)) = &option_map {
                     map[i].map(|pos| (pos, *total))
-                } else if large_lazy && saw_non_option.get() {
+                } else if large_lazy {
                     None
                 } else {
                     Some((i, count))
@@ -201,8 +197,7 @@ impl PopupListCore {
             .reveal_selected(self.reveal_selected)
             .virtual_selected_row(selected.as_deref());
         if large_lazy {
-            let saw_non_option = Rc::clone(&lazy_saw_non_option);
-            rows = rows.virtual_row_set_pos(move |i| (!saw_non_option.get()).then_some((i + 1, Some(count))));
+            rows = rows.virtual_row_set_pos(|_| None);
         }
         if items.index_keyed() {
             rows = rows.virtual_rows_version((self.key.as_str(), count));
