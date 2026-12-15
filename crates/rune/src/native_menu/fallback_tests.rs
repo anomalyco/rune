@@ -91,8 +91,7 @@ fn menu_guard_has_native_menubar_requires_live_attached_bar() {
     );
 }
 
-#[test]
-fn late_set_menu_after_attach_installs_dispatch_and_runs_actions() {
+fn verify_late_set_menu_after_attach() {
     let app = crate::App::new(crate::AppSpec::new(
         "LateMenu",
         (200.0, 100.0),
@@ -101,6 +100,7 @@ fn late_set_menu_after_attach_installs_dispatch_and_runs_actions() {
     ));
     let handle = app.handle();
     let mut guard = MenuGuard::attach(&app.shared, true);
+    guard.drain();
     handle
         .set_menu([MenuItem::new("Bump", |s: &mut u32, _| *s += 7)
             .id("bump")
@@ -134,7 +134,65 @@ fn late_set_menu_after_attach_installs_dispatch_and_runs_actions() {
 }
 
 #[test]
-fn standard_menus_builder_registers_native_menu_hook() {
+fn late_set_menu_after_attach_installs_dispatch_and_runs_actions() {
+    verify_late_set_menu_after_attach();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "invoked in an isolated child process by late_set_menu_transitions_from_unregistered_hook"]
+fn late_set_menu_cold_child() {
+    assert!(
+        !native_menu_hook_registered(),
+        "fresh process must start with NATIVE_MENU_HOOK unregistered"
+    );
+    let app = crate::App::new(crate::AppSpec::new(
+        "ColdLateMenu",
+        (200.0, 100.0),
+        || 0u32,
+        |_, _| el(),
+    ));
+    let handle = app.handle();
+    let mut guard = MenuGuard::attach(&app.shared, true);
+    guard.drain();
+    assert!(
+        !native_menu_hook_registered(),
+        "attaching and draining an empty MenuGuard must not register NATIVE_MENU_HOOK"
+    );
+    handle
+        .set_menu([MenuItem::new("Bump", |s: &mut u32, _| *s += 7)
+            .id("bump")
+            .menu("File")])
+        .expect("late set_menu succeeds from unregistered attach");
+    assert!(
+        native_menu_hook_registered(),
+        "late AppHandle::set_menu must register NATIVE_MENU_HOOK"
+    );
+    guard.drain();
+    guard
+        .fire("bump")
+        .expect("late-installed item fires through HubCore dispatch");
+    let mut state = 0u32;
+    for update in app.shared.take().updates {
+        update(&mut state, &mut crate::Tx::default());
+    }
+    assert_eq!(state, 7);
+    drop(guard);
+    assert_eq!(
+        fire(&app.shared, "bump"),
+        Err(MenuError::NotRunning),
+        "fire reports NotRunning after MenuGuard drops",
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "invoked in an isolated child process by standard_menus_builder_registers_hook_from_cold_process"]
+fn standard_menus_cold_child() {
+    assert!(
+        !native_menu_hook_registered(),
+        "fresh process must start with NATIVE_MENU_HOOK unregistered"
+    );
     let _app = crate::App::new(crate::AppSpec::new(
         "StdMenus",
         (200.0, 100.0),
@@ -146,4 +204,35 @@ fn standard_menus_builder_registers_native_menu_hook() {
         native_menu_hook_registered(),
         "App::standard_menus must register NATIVE_MENU_HOOK"
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_isolated_hook_child(test_name: &str) {
+    let exe = std::env::current_exe().expect("test binary path");
+    let out = std::process::Command::new(exe)
+        .args(["--exact", test_name, "--ignored", "--nocapture"])
+        .output()
+        .expect("spawn isolated native_menu hook test");
+    assert!(
+        out.status.success(),
+        "isolated hook test {test_name} failed:
+stdout:
+{}
+stderr:
+{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn late_set_menu_transitions_from_unregistered_hook() {
+    run_isolated_hook_child("native_menu::fallback_tests::late_set_menu_cold_child");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn standard_menus_builder_registers_hook_from_cold_process() {
+    run_isolated_hook_child("native_menu::fallback_tests::standard_menus_cold_child");
 }

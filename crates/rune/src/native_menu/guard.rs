@@ -467,6 +467,13 @@ impl MenuGuard {
         }
     }
 
+    #[cfg(any(
+        not(target_arch = "wasm32"),
+        feature = "tooling",
+        feature = "devtools",
+        all(debug_assertions, feature = "json"),
+        test,
+    ))]
     #[inline]
     pub(crate) fn drain(&mut self) {
         hooks::drain(self);
@@ -499,6 +506,16 @@ impl MenuGuard {
         if matches!(self.placed, Placed::Synced(at) if at == state.revision.current()) { return; }
         let (descriptions, revision, headless) = (state.descriptions.clone(), state.revision.current(), state.presence.headless());
         drop(state);
+        // When `NATIVE_MENU_HOOK` registers lazily after window startup (for example via a
+        // runtime `AppHandle::set_menu` under `default-features = false`), replay the skipped
+        // macOS standard-menu install, `WinitView` adoption, and post-launch settle before
+        // merging custom items. All three calls are idempotent no-ops once already applied.
+        #[cfg(target_os = "macos")]
+        if !headless {
+            standard_macos::install(false);
+            standard_macos::adopt();
+            standard_macos::settle();
+        }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         let id = self.ensure_id();
         let result = validate(&descriptions).and_then(|()| {

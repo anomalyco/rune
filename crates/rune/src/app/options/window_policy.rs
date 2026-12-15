@@ -170,9 +170,9 @@ impl<S: 'static> App<S> {
         /// handed-over Close/Minimize keys (including menu clicks and System Settings remaps) still
         /// reach the window. No Quit item.
         /// Existing menus and custom `MenuItem`s are kept; items go into menus of the same title.
-        /// Installed once per process when the first window of an app with it starts. A regular
-        /// (non-accessory) app whose menu bar is still winit's default gets these items without
-        /// asking. No effect on other platforms.
+        /// Installed once per process when the first window of an app with it starts. With the
+        /// default `macos-standard-menus` feature on, regular apps whose bar is still winit's
+        /// default get these items automatically; off, call this or configure menus. macOS only.
         standard_menus => standard_menus, crate::native_menu::register_native_menu;
     }
 

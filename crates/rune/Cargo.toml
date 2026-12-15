@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "gles", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "media", "metal-backend", "metal-ray-query", "metal-wgsl-compiler", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgpu-metal-fallback", "windows-media", "x11", "rune-core/default", "rune-edit/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "gles", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-ray-query", "metal-wgsl-compiler", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgpu-metal-fallback", "windows-media", "x11", "rune-core/default", "rune-edit/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
 # (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
 # Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
@@ -111,6 +111,16 @@ audio-decode = ["media", "rune-media?/audio-decode"]
 # (for example with `default-features = false`), AVFoundation and CoreMedia are not linked,
 # saving dirty `__DATA` footprint on apps that do not play or record media. No effect elsewhere.
 macos-media = ["media", "rune-media?/macos-media"]
+# macOS: automatically install Rune's standard Edit (Undo/Redo/Cut/Copy/Paste/Select All,
+# Dictation, Emoji) and Window (Minimize ⌘M, Zoom, Close ⌘W, Bring All to Front) menus on regular
+# (non-accessory) apps without calling `App::standard_menus`. On by default; disable with
+# `default-features = false` so lean menu-free macOS binaries keep `NATIVE_MENU_HOOK`
+# unregistered and dead-strip `native_menu::macos` while retaining winit's built-in Application
+# menu (`⌘Q`, `⌘H`, About, Services). Apps with `default-features = false` still get full native
+# and standard menus whenever they call `App::standard_menus`, `App::menu_item`, `MenuItem`,
+# `AppHandle::set_menu`, `AboutPanel::new`, `set_jump_list`, or `AppHandle::set_dock_icon(true)`.
+# No effect off macOS.
+macos-standard-menus = []
 # Windows: video/audio playback (`Player`), media probing (`probe_media`), thumbnail extraction
 # (`Thumbnails`), WASAPI audio output/input (`AudioOutput`, `AudioInputStream`), and microphone
 # recording (`Recorder`) via Media Foundation and WASAPI. Off (for example with

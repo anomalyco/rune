@@ -26,6 +26,13 @@ use super::standard_macos;
 #[allow(clippy::type_complexity)]
 struct NativeMenuVtable {
     attach_hooked: fn(&mut MenuGuard, &HubCore),
+    #[cfg(any(
+        not(target_arch = "wasm32"),
+        feature = "tooling",
+        feature = "devtools",
+        all(debug_assertions, feature = "json"),
+        test,
+    ))]
     drain: fn(&mut MenuGuard),
     #[cfg(not(target_arch = "wasm32"))]
     claim: fn(&mut MenuGuard),
@@ -86,6 +93,13 @@ pub(crate) fn register_native_menu() {
 fn register_native_menu_cold() {
     NATIVE_MENU_HOOK.register(NativeMenuVtable {
         attach_hooked: MenuGuard::attach_hooked_impl,
+        #[cfg(any(
+            not(target_arch = "wasm32"),
+            feature = "tooling",
+            feature = "devtools",
+            all(debug_assertions, feature = "json"),
+            test,
+        ))]
         drain: MenuGuard::drain_impl,
         #[cfg(not(target_arch = "wasm32"))]
         claim: MenuGuard::claim_impl,
@@ -149,6 +163,13 @@ pub(super) fn attach_hooked(guard: &mut MenuGuard, core: &HubCore) {
     }
 }
 
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    feature = "tooling",
+    feature = "devtools",
+    all(debug_assertions, feature = "json"),
+    test,
+))]
 #[inline]
 pub(super) fn drain(guard: &mut MenuGuard) {
     if let Some(h) = NATIVE_MENU_HOOK.get() {
