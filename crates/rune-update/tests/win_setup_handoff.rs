@@ -493,7 +493,7 @@ fn unregister_preserves_other_install_roots_uninstall_and_toast_identity_and_par
     }
 }
 #[test]
-fn uninstall_without_explicit_product_spec_hydrates_and_removes_schemes_and_file_assocs() {
+fn uninstall_without_explicit_product_spec_hydrates_shortcuts_schemes_and_shared_progids() {
     let env = IsolatedEnv::new("no-spec-uninstall");
     let exe_name = "acme-app.exe";
     let install_root = env.sandbox.join("Programs").join("AcmeHydrate");
@@ -502,7 +502,18 @@ fn uninstall_without_explicit_product_spec_hydrates_and_removes_schemes_and_file
     let v1_bytes = build_stamped_exe(&v1_exe, "1.0.0");
     let payload_zip = build_test_zip(&[(exe_name, &v1_bytes)]);
 
-    let spec = make_product_spec(exe_name, "1.0.0");
+    let spec = make_product_spec(exe_name, "1.0.0")
+        .with_shortcut_basename("Acme Custom Launcher")
+        .with_file_types(vec![
+            WinFileAssoc::new(".acmedoc", "test.acme.winsetup.doc")
+                .with_mime("application/x-acme-doc")
+                .with_description("Acme Document")
+                .with_role("Editor"),
+            WinFileAssoc::new(".acmenote", "test.acme.winsetup.doc")
+                .with_mime("application/x-acme-doc")
+                .with_description("Acme Document")
+                .with_role("Editor"),
+        ]);
     let meta = SetupMeta::from_product(&spec);
     let mut setup_bytes = std::fs::read(probe_bin()).expect("read probe binary");
     append_overlay(&mut setup_bytes, &payload_zip, &meta).expect("append overlay");
@@ -514,6 +525,7 @@ fn uninstall_without_explicit_product_spec_hydrates_and_removes_schemes_and_file
     let install_out = install_cmd
         .arg("--root")
         .arg(&install_root)
+        .arg("--desktop-shortcut")
         .arg("--no-launch")
         .arg("--quiet")
         .output()
@@ -524,19 +536,30 @@ fn uninstall_without_explicit_product_spec_hydrates_and_removes_schemes_and_file
         String::from_utf8_lossy(&install_out.stderr)
     );
 
-    // Seed a foreign ProgID on `.acmedoc` to prove ownership filtering still holds.
-    CURRENT_USER
-        .create(format!(r"{}\.acmedoc\OpenWithProgids", env.classes_key))
-        .unwrap()
-        .set_string("foreign.viewer.doc", "")
-        .unwrap();
+    // Seed foreign ProgIDs on BOTH extensions sharing our ProgID to prove ownership filtering holds.
+    for ext in ["acmedoc", "acmenote"] {
+        CURRENT_USER
+            .create(format!(r"{}\.{ext}\OpenWithProgids", env.classes_key))
+            .unwrap()
+            .set_string("foreign.viewer.doc", "")
+            .unwrap();
+    }
 
-    // Confirm install.json persisted extra_schemes and file_types and that registry has them.
+    // Confirm install.json persisted shortcut_basename, schemes, and both shared-ProgID file_types.
     let receipt_val: serde_json::Value =
         serde_json::from_slice(&std::fs::read(install_root.join(RECEIPT)).unwrap()).unwrap();
+    assert_eq!(receipt_val["shortcut_basename"], "Acme Custom Launcher");
     assert_eq!(receipt_val["scheme"], "acme-primary");
-    assert_eq!(receipt_val["extra_schemes"], serde_json::json!(["acme-secondary"]));
-    assert_eq!(receipt_val["file_types"][0]["ext"], "acmedoc");
+    assert_eq!(
+        receipt_val["extra_schemes"],
+        serde_json::json!(["acme-secondary"])
+    );
+    assert_eq!(receipt_val["file_types"].as_array().map(Vec::len), Some(2));
+
+    let custom_start_lnk = env.start_menu_dir.join("Acme Custom Launcher.lnk");
+    let custom_desktop_lnk = env.desktop_dir.join("Acme Custom Launcher.lnk");
+    assert!(shortcut::target_of(&custom_start_lnk).is_some());
+    assert!(shortcut::target_of(&custom_desktop_lnk).is_some());
     assert!(assoc::scheme_command_under(&env.classes_key, "acme-primary").is_some());
     assert!(assoc::scheme_command_under(&env.classes_key, "acme-secondary").is_some());
     assert!(assoc::has_open_with_progid_under(
@@ -544,9 +567,15 @@ fn uninstall_without_explicit_product_spec_hydrates_and_removes_schemes_and_file
         "acmedoc",
         "test.acme.winsetup.doc"
     ));
+    assert!(assoc::has_open_with_progid_under(
+        &env.classes_key,
+        "acmenote",
+        "test.acme.winsetup.doc"
+    ));
 
     // Invoke --uninstall with NO explicit ProductSpec (RUNE_UPDATE_TEST_NO_PRODUCT=1):
-    // registry::find_product_by_root_under must hydrate schemes + file_types from install.json!
+    // registry::find_product_by_root_under must hydrate shortcut_basename + schemes + file_types,
+    // and two-pass cleanup must remove OpenWithProgids from BOTH .acmedoc and .acmenote!
     let installed_exe = install_root.join(exe_name);
     let mut uninstall_cmd = Command::new(&installed_exe);
     env.apply_env(&mut uninstall_cmd);
@@ -568,17 +597,20 @@ fn uninstall_without_explicit_product_spec_hydrates_and_removes_schemes_and_file
         "install_root {} was not removed",
         install_root.display()
     );
+    assert!(!custom_start_lnk.exists(), "custom Start menu shortcut must be removed");
+    assert!(!custom_desktop_lnk.exists(), "custom Desktop shortcut must be removed");
     assert!(registry::entry_root_under(&env.uninstall_key, &spec.app_id).is_none());
     assert!(assoc::scheme_command_under(&env.classes_key, "acme-primary").is_none());
     assert!(assoc::scheme_command_under(&env.classes_key, "acme-secondary").is_none());
     assert!(assoc::prog_id_command_under(&env.classes_key, "test.acme.winsetup.doc").is_none());
-    assert!(!assoc::has_open_with_progid_under(
-        &env.classes_key,
-        "acmedoc",
-        "test.acme.winsetup.doc"
-    ));
-    assert!(
-        assoc::has_open_with_progid_under(&env.classes_key, "acmedoc", "foreign.viewer.doc"),
-        "foreign OpenWithProgids entry must remain untouched"
-    );
+    for ext in ["acmedoc", "acmenote"] {
+        assert!(
+            !assoc::has_open_with_progid_under(&env.classes_key, ext, "test.acme.winsetup.doc"),
+            "shared ProgID must be removed from .{ext}\\OpenWithProgids"
+        );
+        assert!(
+            assoc::has_open_with_progid_under(&env.classes_key, ext, "foreign.viewer.doc"),
+            "foreign OpenWithProgids entry on .{ext} must remain untouched"
+        );
+    }
 }

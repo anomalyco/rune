@@ -172,6 +172,9 @@ pub fn find_product_by_root_under(
             spec.build_channel = channel;
         }
         if let Some(assoc) = super::receipt::read_receipt_associations(root) {
+            if assoc.shortcut_basename.is_some() {
+                spec.shortcut_basename = assoc.shortcut_basename;
+            }
             if let Some(scheme) = assoc.scheme {
                 spec.scheme = scheme;
             }

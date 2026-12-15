@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use windows_registry::CURRENT_USER;
@@ -281,19 +282,65 @@ pub fn remove_file_assoc_if_ours_under(
 }
 
 /// Removes every owned file association in `spec.file_types` under `HKCU\<classes_base>`.
+///
+/// Uses a two-pass strategy so multiple extensions sharing one ProgID (e.g. `.md` and `.markdown`)
+/// all have their `.<ext>\OpenWithProgids\<prog_id>` value removed before the shared `<prog_id>`
+/// key itself is deleted.
 pub fn remove_file_assocs_if_ours_under(
     classes_base: &str,
     spec: &ProductSpec,
     root: &Path,
 ) -> Vec<String> {
     let mut done = Vec::new();
+    // Pass 1: determine the unique set of ProgIDs owned by `root` (keyed case-insensitively).
+    let mut owned_prog_ids: BTreeMap<String, String> = BTreeMap::new();
     for assoc in &spec.file_types {
-        done.extend(remove_file_assoc_if_ours_under(
-            classes_base,
-            &spec.app_id,
-            assoc,
-            root,
-        ));
+        let prog_id = assoc.effective_prog_id(&spec.app_id);
+        if !is_valid_registry_token(&prog_id) {
+            continue;
+        }
+        let lower = prog_id.to_ascii_lowercase();
+        if owned_prog_ids.contains_key(&lower) {
+            continue;
+        }
+        if let Some(command) = prog_id_command_under(classes_base, &prog_id)
+            && command_points_inside(&command, root)
+        {
+            owned_prog_ids.insert(lower, prog_id);
+        }
+    }
+    if owned_prog_ids.is_empty() {
+        return done;
+    }
+
+    // Pass 2: remove every `.<ext>\OpenWithProgids\<prog_id>` entry referencing an owned ProgID.
+    for assoc in &spec.file_types {
+        let ext = assoc.normalized_ext();
+        let prog_id = assoc.effective_prog_id(&spec.app_id);
+        if !is_valid_ext(&ext) || !is_valid_registry_token(&prog_id) {
+            continue;
+        }
+        if !owned_prog_ids.contains_key(&prog_id.to_ascii_lowercase()) {
+            continue;
+        }
+        let open_with_path = format!(r"{classes_base}\.{ext}\OpenWithProgids");
+        if let Ok(key) = CURRENT_USER
+            .options()
+            .read()
+            .write()
+            .open(&open_with_path)
+            && key.remove_value(&prog_id).is_ok()
+        {
+            done.push(format!(r"removed HKCU\{open_with_path}\{prog_id}"));
+        }
+    }
+
+    // Pass 3: delete each unique owned `<prog_id>` key tree once.
+    for prog_id in owned_prog_ids.values() {
+        let prog_path = format!(r"{classes_base}\{prog_id}");
+        if CURRENT_USER.remove_tree(&prog_path).is_ok() {
+            done.push(format!(r"removed HKCU\{prog_path}"));
+        }
     }
     done
 }

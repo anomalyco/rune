@@ -1,7 +1,7 @@
 //! Per-user installer receipt (`<root>\install.json`).
 //!
 //! Records `{"app", "artifact", "channel", "method": "direct", "root"}` atomically, along with
-//! optional `"scheme"`, `"extra_schemes"`, and `"file_types"` entries (omitted when empty for
+//! optional `"shortcut_basename"`, `"scheme"`, `"extra_schemes"`, and `"file_types"` entries (omitted when empty for
 //! backwards compatibility) so `--uninstall` without an explicit host [`ProductSpec`] can still
 //! remove every registered custom scheme and file association. Verification accepts
 //! `channel == spec.feed_channel || channel == spec.build_channel` so prerelease channels (such
@@ -28,6 +28,8 @@ struct InstallReceiptDoc {
     method: String,
     root: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    shortcut_basename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     scheme: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     extra_schemes: Vec<String>,
@@ -35,9 +37,10 @@ struct InstallReceiptDoc {
     file_types: Vec<WinFileAssoc>,
 }
 
-/// Optional URL-scheme and file-type associations persisted inside `<root>\install.json`.
+/// Optional shortcut name, URL-scheme, and file-type metadata persisted inside `<root>\install.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReceiptAssociations {
+    pub shortcut_basename: Option<String>,
     pub scheme: Option<String>,
     pub extra_schemes: Vec<String>,
     pub file_types: Vec<WinFileAssoc>,
@@ -51,6 +54,12 @@ pub fn write_receipt(spec: &ProductSpec, root: &Path) -> Result<(), String> {
         channel: spec.feed_channel.clone(),
         method: "direct".to_owned(),
         root: root.to_string_lossy().into_owned(),
+        shortcut_basename: spec
+            .shortcut_basename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         scheme: (!spec.scheme.is_empty()).then(|| spec.scheme.clone()),
         extra_schemes: spec.extra_schemes.clone(),
         file_types: spec.file_types.clone(),
@@ -108,6 +117,7 @@ pub fn read_receipt_associations(root: &Path) -> Option<ReceiptAssociations> {
     let bytes = std::fs::read(root.join(RECEIPT)).ok()?;
     let doc: InstallReceiptDoc = serde_json::from_slice(&bytes).ok()?;
     Some(ReceiptAssociations {
+        shortcut_basename: doc.shortcut_basename.filter(|s| !s.trim().is_empty()),
         scheme: doc.scheme.filter(|s| !s.trim().is_empty()),
         extra_schemes: doc.extra_schemes,
         file_types: doc.file_types,
