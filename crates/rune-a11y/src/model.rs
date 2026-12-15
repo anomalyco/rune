@@ -155,13 +155,13 @@ pub(crate) struct TextRunData {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct NodeMore {
     // NodeId list relations
-    pub(crate) controls: Box<[NodeId]>,
-    pub(crate) details: Box<[NodeId]>,
-    pub(crate) described_by: Box<[NodeId]>,
-    pub(crate) flow_to: Box<[NodeId]>,
-    pub(crate) labelled_by: Box<[NodeId]>,
-    pub(crate) owns: Box<[NodeId]>,
-    pub(crate) radio_group: Box<[NodeId]>,
+    pub(crate) controls: Vec<NodeId>,
+    pub(crate) details: Vec<NodeId>,
+    pub(crate) described_by: Vec<NodeId>,
+    pub(crate) flow_to: Vec<NodeId>,
+    pub(crate) labelled_by: Vec<NodeId>,
+    pub(crate) owns: Vec<NodeId>,
+    pub(crate) radio_group: Vec<NodeId>,
     // Single NodeId relations
     pub(crate) active_descendant: Option<NodeId>,
     pub(crate) error_message: Option<NodeId>,
@@ -175,8 +175,6 @@ pub(crate) struct NodeMore {
     pub(crate) class_name: Option<Box<str>>,
     pub(crate) font_family: Option<Box<str>>,
     pub(crate) html_id: Option<Box<str>>,
-    pub(crate) html_tag: Option<Box<str>>,
-    pub(crate) inner_html: Option<Box<str>>,
     pub(crate) keyboard_shortcut: Option<Box<str>>,
     pub(crate) language: Option<Box<str>>,
     pub(crate) placeholder: Option<Box<str>>,
@@ -224,7 +222,6 @@ pub(crate) struct NodeMore {
     pub(crate) invalid: Option<Invalid>,
     pub(crate) toggled: Option<Toggled>,
     pub(crate) live: Option<Live>,
-    pub(crate) text_direction: Option<TextDirection>,
     pub(crate) orientation: Option<Orientation>,
     pub(crate) sort_direction: Option<SortDirection>,
     pub(crate) aria_current: Option<AriaCurrent>,
@@ -237,14 +234,14 @@ pub(crate) struct NodeMore {
     pub(crate) transform: Option<Affine>,
     pub(crate) text_selection: Option<TextSelection>,
     pub(crate) tree_id: Option<TreeId>,
-    pub(crate) custom_actions: Box<[CustomAction]>,
+    pub(crate) custom_actions: Vec<CustomAction>,
 }
 
 /// Compact accessibility node (`<= 128 B` inline on 64-bit targets) with lazily boxed rare
 /// properties and text-run metrics.
 #[derive(Clone, Default)]
 pub struct Node {
-    pub(super) children: Box<[NodeId]>,
+    pub(super) children: Vec<NodeId>,
     pub(super) label: Option<Box<str>>,
     pub(super) value: Option<Box<str>>,
     pub(super) bounds: Rect,
@@ -254,6 +251,7 @@ pub struct Node {
     pub(super) actions: ActionMask,
     pub(super) child_actions: ActionMask,
     pub(super) role: Role,
+    pub(super) text_direction: Option<TextDirection>,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -262,6 +260,7 @@ const _: () = assert!(core::mem::size_of::<Node>() <= 128);
 impl PartialEq for Node {
     fn eq(&self, other: &Self) -> bool {
         self.role == other.role
+            && self.text_direction == other.text_direction
             && self.flags == other.flags
             && self.actions == other.actions
             && self.child_actions == other.child_actions
@@ -299,6 +298,9 @@ impl fmt::Debug for Node {
         if let Some(bounds) = self.bounds() {
             s.field("bounds", &bounds);
         }
+        if let Some(dir) = self.text_direction {
+            s.field("text_direction", &dir);
+        }
         if let Some(more) = self.more.as_deref() {
             s.field("more", more);
         }
@@ -309,11 +311,6 @@ impl fmt::Debug for Node {
     }
 }
 
-pub(super) fn push_boxed_slice<T>(slot: &mut Box<[T]>, item: T) {
-    let mut vec = core::mem::take(slot).into_vec();
-    vec.push(item);
-    *slot = vec.into_boxed_slice();
-}
 
 
 mod props;

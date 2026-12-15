@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 
-use rune_core::fx::FxHashMap;
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use crate::model::{Node, NodeId, TreeId, TreeInfo, TreeUpdate, UpdateKind};
 use crate::roles::Role;
@@ -145,12 +145,37 @@ impl<'a> TreeView<'a> {
         Some(NodeRef::new(self, id, node, parent))
     }
 
+    /// Resolves the effective focused node ID inside the tree by following `active_descendant()`
+    /// links from `focus_id` (cycle-safe, matching AccessKit focus semantics).
+    pub(super) fn resolved_focus_id_ignoring_host(self) -> Option<NodeId> {
+        let mut cur_id = self.focus_id();
+        let (mut cur_node, _) = self.entry(cur_id)?;
+        let mut hops = 0u8;
+        while let Some(desc_id) = cur_node.active_descendant() {
+            if desc_id == cur_id || hops >= 32 {
+                break;
+            }
+            let Some((next_node, _)) = self.entry(desc_id) else {
+                break;
+            };
+            cur_id = desc_id;
+            cur_node = next_node;
+            hops += 1;
+        }
+        Some(cur_id)
+    }
+
     #[inline]
-    pub(super) fn focus(self) -> Option<NodeRef<'a>> {
+    pub(super) fn resolved_focus_id(self) -> Option<NodeId> {
         if !self.is_host_focused() {
             return None;
         }
-        self.node_by_id(self.focus_id())
+        self.resolved_focus_id_ignoring_host()
+    }
+
+    #[inline]
+    pub(super) fn focus(self) -> Option<NodeRef<'a>> {
+        self.resolved_focus_id().and_then(|id| self.node_by_id(id))
     }
 }
 
@@ -177,6 +202,9 @@ fn diff_node(old: &Node, new: &Node) -> ChangeFlags {
     }
     if old.text_run_ref() != new.text_run_ref() {
         f |= ChangeFlags::TEXT_RUN.0;
+    }
+    if old.text_direction() != new.text_direction() {
+        f |= ChangeFlags::RELATIONS_OR_META.0;
     }
     match (old.more_ref(), new.more_ref()) {
         (None, None) => {}
@@ -231,7 +259,41 @@ fn diff_node(old: &Node, new: &Node) -> ChangeFlags {
             {
                 f |= ChangeFlags::SELECTION_OR_STATE.0;
             }
-            if f == 0 {
+            if old.controls() != new.controls()
+                || old.details() != new.details()
+                || old.described_by() != new.described_by()
+                || old.flow_to() != new.flow_to()
+                || old.labelled_by() != new.labelled_by()
+                || old.owns() != new.owns()
+                || old.radio_group() != new.radio_group()
+                || old.active_descendant() != new.active_descendant()
+                || old.error_message() != new.error_message()
+                || old.in_page_link_target() != new.in_page_link_target()
+                || old.member_of() != new.member_of()
+                || old.popup_for() != new.popup_for()
+                || old.access_key() != new.access_key()
+                || old.author_id() != new.author_id()
+                || old.class_name() != new.class_name()
+                || old.font_family() != new.font_family()
+                || old.html_id() != new.html_id()
+                || old.keyboard_shortcut() != new.keyboard_shortcut()
+                || old.language() != new.language()
+                || old.row_index_text() != new.row_index_text()
+                || old.column_index_text() != new.column_index_text()
+                || old.font_size() != new.font_size()
+                || old.font_weight() != new.font_weight()
+                || old.color_value() != new.color_value()
+                || old.background_color() != new.background_color()
+                || old.foreground_color() != new.foreground_color()
+                || old.overline() != new.overline()
+                || old.strikethrough() != new.strikethrough()
+                || old.underline() != new.underline()
+                || old.orientation() != new.orientation()
+                || old.list_style() != new.list_style()
+                || old.text_align() != new.text_align()
+                || old.vertical_offset() != new.vertical_offset()
+                || old.tree_id() != new.tree_id()
+            {
                 f |= ChangeFlags::RELATIONS_OR_META.0;
             }
         }
@@ -362,13 +424,31 @@ impl A11yTree {
         let mut updated_idx: FxHashMap<NodeId, usize> = FxHashMap::default();
         let mut children_changed: Vec<(NodeId, Box<[NodeId]>)> = Vec::new();
 
+        let scrolled_only = update.kind == UpdateKind::ScrolledOnly;
         for (id, new_node) in update.nodes {
             if let Some(entry) = self.nodes.get_mut(&id) {
                 let prev_node = core::mem::replace(&mut entry.node, new_node);
-                let flags = diff_node(&prev_node, &entry.node);
-                if prev_node.children() != entry.node.children() {
+                let kids_changed = prev_node.children() != entry.node.children();
+                if kids_changed {
                     children_changed.push((id, prev_node.children().into()));
                 }
+                // True ScrolledOnly fast path: skip full NodeMore property diffing on pure
+                // scroll/sticky bounds updates when structural/text fields are unchanged.
+                let flags = if scrolled_only
+                    && !kids_changed
+                    && prev_node.role() == entry.node.role()
+                    && prev_node.flags() == entry.node.flags()
+                    && prev_node.action_mask() == entry.node.action_mask()
+                    && prev_node.child_action_mask() == entry.node.child_action_mask()
+                    && prev_node.label() == entry.node.label()
+                    && prev_node.value() == entry.node.value()
+                    && prev_node.text_direction() == entry.node.text_direction()
+                    && prev_node.text_run_ref() == entry.node.text_run_ref()
+                {
+                    ChangeFlags::BOUNDS_OR_TRANSFORM.union(ChangeFlags::NUMERIC_OR_SCROLL)
+                } else {
+                    diff_node(&prev_node, &entry.node)
+                };
                 let prev_parent = entry.parent;
                 old_overrides
                     .entry(id)
@@ -388,31 +468,40 @@ impl A11yTree {
             }
         }
 
-        let mut removed: Vec<NodeId> = Vec::new();
-        if !children_changed.is_empty() {
-            // Re-link parents for every updated parent's new child list first so reparented
-            // children point at their new parent before we prune detached subtrees.
-            for (parent_id, _) in &children_changed {
-                let new_children: Box<[NodeId]> = self
-                    .nodes
-                    .get(parent_id)
-                    .map(|e| e.node.children().into())
-                    .unwrap_or_default();
-                for (idx, &child_id) in new_children.iter().enumerate() {
-                    if let Some(child_entry) = self.nodes.get_mut(&child_id) {
-                        let new_parent = Some((*parent_id, idx));
-                        if child_entry.parent != new_parent {
-                            if !old_overrides.contains_key(&child_id) {
-                                old_parent_overrides.entry(child_id).or_insert(child_entry.parent);
-                            }
-                            child_entry.parent = new_parent;
+        // Re-link parents for every updated parent AND every newly added parent BEFORE pruning
+        // detached subtrees, so wrapping an existing child inside a brand-new container updates
+        // its parent pointer instead of falsely deleting it.
+        let mut relink_parents = |parent_id: NodeId| {
+            let Some(kids_ref) = self.nodes.get(&parent_id).map(|e| e.node.children()) else {
+                return;
+            };
+            if kids_ref.is_empty() {
+                return;
+            }
+            let new_children: Box<[NodeId]> = kids_ref.into();
+            for (idx, &child_id) in new_children.iter().enumerate() {
+                if let Some(child_entry) = self.nodes.get_mut(&child_id) {
+                    let new_parent = Some((parent_id, idx));
+                    if child_entry.parent != new_parent {
+                        if !old_overrides.contains_key(&child_id) {
+                            old_parent_overrides.entry(child_id).or_insert(child_entry.parent);
                         }
+                        child_entry.parent = new_parent;
                     }
                 }
             }
+        };
+        for (parent_id, _) in &children_changed {
+            relink_parents(*parent_id);
+        }
+        for &new_id in &added {
+            relink_parents(new_id);
+        }
 
+        let mut removed: Vec<NodeId> = Vec::new();
+        if !children_changed.is_empty() {
             // Collect detached subtrees: old children whose parent is still pointing at an updated
-            // parent that no longer lists them.
+            // parent that no longer lists them. Switch to an O(1) FxHashSet past 8 children.
             let mut detach_queue: VecDeque<NodeId> = VecDeque::new();
             for (parent_id, old_children) in &children_changed {
                 let cur_children = self
@@ -420,8 +509,14 @@ impl A11yTree {
                     .get(parent_id)
                     .map(|e| e.node.children())
                     .unwrap_or(&[]);
+                let cur_set: Option<FxHashSet<NodeId>> = (cur_children.len() > 8)
+                    .then(|| cur_children.iter().copied().collect());
                 for &old_child in old_children.iter() {
-                    if !cur_children.contains(&old_child)
+                    let still_present = match &cur_set {
+                        Some(set) => set.contains(&old_child),
+                        None => cur_children.contains(&old_child),
+                    };
+                    if !still_present
                         && self
                             .nodes
                             .get(&old_child)

@@ -25,7 +25,7 @@ pub(crate) fn scroll_page_actions() -> [(&'static NSString, Action); 4] {
     ]
 }
 
-fn axis_can_scroll(min: Option<f64>, max: Option<f64>) -> bool {
+pub(crate) fn axis_can_scroll(min: Option<f64>, max: Option<f64>) -> bool {
     min.is_none_or(f64::is_finite)
         && max.is_none_or(f64::is_finite)
         && match (min, max) {

@@ -7,7 +7,7 @@ use objc2::MainThreadMarker;
 use objc2::rc::Weak;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::*;
-use objc2_foundation::{NSDictionary, NSNumber, NSString};
+use objc2_foundation::{NSDictionary, NSMutableDictionary, NSNumber, NSString};
 
 use crate::{
     A11yTree, ActionHandler, ActionRequest, Node, NodeId, Role, TextPosition, TextSelection,
@@ -132,6 +132,7 @@ fn make_single_line_input(
         tree: Some(TreeInfo::new(NodeId(0))),
         tree_id: TreeId::ROOT,
         focus: focused_node,
+        kind: UpdateKind::Full,
     })
 }
 
@@ -209,6 +210,7 @@ fn row_expand_and_collapse_post_ax_notifications() {
         tree: Some(TreeInfo::new(NodeId(0))),
         tree_id: TreeId::ROOT,
         focus: NodeId(2),
+        kind: UpdateKind::Full,
     });
 
     // Expand branch row -> AXRowExpanded; expand button -> no AXRowExpanded.
@@ -340,6 +342,7 @@ fn multiline_line_and_document_navigation_metadata() {
         tree: Some(TreeInfo::new(NodeId(0))),
         tree_id: TreeId::ROOT,
         focus: NodeId(1),
+        kind: UpdateKind::Full,
     });
 
     let move_to = |node: NodeId, idx: usize| {
@@ -520,6 +523,7 @@ fn multiline_line_deletion_and_emoji_character_steps() {
         tree: Some(TreeInfo::new(NodeId(0))),
         tree_id: TreeId::ROOT,
         focus: NodeId(1),
+        kind: UpdateKind::Full,
     });
 
     // Delete line 1 (NodeId(3) removed) and move caret to end of line 0.
@@ -612,6 +616,7 @@ fn focus_change_and_readonly_set_sync_flags() {
         tree: Some(TreeInfo::new(NodeId(0))),
         tree_id: TreeId::ROOT,
         focus: NodeId(1),
+        kind: UpdateKind::Full,
     });
     let mut ro_next = Node::new(Role::TextInput);
     ro_next.set_read_only();
@@ -644,6 +649,7 @@ fn long_text_selection_and_edit_metadata() {
         tree: Some(TreeInfo::new(NodeId(0))),
         tree_id: TreeId::ROOT,
         focus: NodeId(1),
+        kind: UpdateKind::Full,
     });
 
     let update_long = |text: &str, anchor: usize, focus: usize| {

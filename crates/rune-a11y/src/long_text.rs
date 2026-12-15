@@ -74,7 +74,7 @@ fn edge_sample(s: &str) -> [u8; 32] {
 }
 
 fn with_checkpoints<R>(s: &str, content_key: u64, f: impl FnOnce(&[Mark]) -> R) -> R {
-    if s.len() <= CHECKPOINT_STRIDE {
+    if content_key == 0 || s.len() <= CHECKPOINT_STRIDE {
         return f(&[Mark { byte: 0, utf16: 0, usv: 0, newlines: 0 }]);
     }
     let edge = edge_sample(s);

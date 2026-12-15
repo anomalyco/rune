@@ -257,8 +257,6 @@ pub(in crate::a11y::tree) fn hash_node(node: &AkNode) -> [u64; 2] {
     h.write_opt_str(node.class_name());
     h.write_opt_str(node.font_family());
     h.write_opt_str(node.html_id());
-    h.write_opt_str(node.html_tag());
-    h.write_opt_str(node.inner_html());
     h.write_opt_str(node.keyboard_shortcut());
     h.write_opt_str(node.language());
     h.write_opt_str(node.placeholder());

@@ -237,3 +237,156 @@ fn ak_compat_round_trips_nodes_and_action_requests() {
     assert_eq!(req.target_node, NodeId(2));
     assert_eq!(req.data, Some(ActionData::CustomAction(7)));
 }
+#[test]
+fn reparenting_existing_child_into_new_container_keeps_child_and_updates_parent() {
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1)]);
+    let mut leaf = Node::new(Role::Button);
+    leaf.set_label("Keep me");
+    let mut tree = A11yTree::new(
+        full_update(NodeId(0), NodeId(1), vec![(NodeId(0), root), (NodeId(1), leaf)]),
+        true,
+    );
+
+    // Wrap existing child `NodeId(1)` inside a newly inserted container `NodeId(2)` in one delta.
+    let mut root2 = Node::new(Role::Window);
+    root2.set_children([NodeId(2)]);
+    let mut wrapper = Node::new(Role::Group);
+    wrapper.set_children([NodeId(1)]);
+    let mut log = Log::default();
+    tree.apply_update(
+        TreeUpdate {
+            nodes: vec![(NodeId(0), root2), (NodeId(2), wrapper)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Incremental,
+        },
+        &mut log,
+    );
+
+    assert!(log.removed.is_empty(), "reparented child must not be pruned");
+    let kept = tree.node_by_id(NodeId(1)).expect("reparented child survives");
+    assert_eq!(kept.label().as_deref(), Some("Keep me"));
+    assert_eq!(kept.parent_id(), Some(NodeId(2)));
+    assert_eq!(kept.parent_and_index().map(|(p, i)| (p.id(), i)), Some((NodeId(2), 0)));
+}
+
+#[test]
+fn active_descendant_resolves_focus_and_emits_focus_moved() {
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1)]);
+    let mut list = Node::new(Role::ListBox);
+    list.set_children([NodeId(2), NodeId(3)]);
+    list.set_active_descendant(NodeId(2));
+    let mut opt1 = Node::new(Role::ListBoxOption);
+    opt1.set_label("Alpha");
+    let mut opt2 = Node::new(Role::ListBoxOption);
+    opt2.set_label("Beta");
+
+    let mut tree = A11yTree::new(
+        full_update(
+            NodeId(0),
+            NodeId(1),
+            vec![(NodeId(0), root), (NodeId(1), list.clone()), (NodeId(2), opt1), (NodeId(3), opt2)],
+        ),
+        true,
+    );
+    assert_eq!(tree.focus().map(|n| n.id()), Some(NodeId(2)));
+    assert!(tree.node_by_id(NodeId(2)).unwrap().is_focused());
+    assert!(!tree.node_by_id(NodeId(1)).unwrap().is_focused());
+
+    // Change active_descendant from opt1 -> opt2 while container `NodeId(1)` keeps `update.focus`.
+    list.set_active_descendant(NodeId(3));
+    let mut log = Log::default();
+    tree.apply_update(
+        TreeUpdate {
+            nodes: vec![(NodeId(1), list)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Incremental,
+        },
+        &mut log,
+    );
+    assert_eq!(log.focus_moves, vec![(Some(NodeId(2)), Some(NodeId(3)))]);
+    assert_eq!(tree.focus().map(|n| n.id()), Some(NodeId(3)));
+    assert!(tree.node_by_id(NodeId(3)).unwrap().is_focused());
+}
+
+#[test]
+fn hidden_ancestor_inherits_to_descendants_unless_focused() {
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1)]);
+    let mut hidden_box = Node::new(Role::GenericContainer);
+    hidden_box.set_hidden();
+    hidden_box.set_children([NodeId(2), NodeId(3)]);
+    let mut child = Node::new(Role::Button);
+    child.set_label("Hidden");
+    let mut focused_child = Node::new(Role::Button);
+    focused_child.set_label("Focused");
+
+    let tree = A11yTree::new(
+        full_update(
+            NodeId(0),
+            NodeId(3),
+            vec![
+                (NodeId(0), root),
+                (NodeId(1), hidden_box),
+                (NodeId(2), child),
+                (NodeId(3), focused_child),
+            ],
+        ),
+        true,
+    );
+    let hidden_desc = tree.node_by_id(NodeId(2)).unwrap();
+    assert!(hidden_desc.is_hidden());
+    assert_eq!(common_filter(&hidden_desc), FilterResult::ExcludeSubtree);
+
+    let focused_desc = tree.node_by_id(NodeId(3)).unwrap();
+    assert!(focused_desc.is_hidden());
+    assert_eq!(common_filter(&focused_desc), FilterResult::Include);
+}
+
+#[test]
+fn relations_change_flag_fires_independently_and_text_run_skips_node_more() {
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1), NodeId(2)]);
+    let mut btn = Node::new(Role::Button);
+    btn.set_label("Old");
+    let mut lbl = Node::new(Role::Label);
+    lbl.set_value("Target");
+    let mut tree = A11yTree::new(
+        full_update(NodeId(0), NodeId(0), vec![(NodeId(0), root), (NodeId(1), btn), (NodeId(2), lbl)]),
+        true,
+    );
+
+    let mut btn2 = Node::new(Role::Button);
+    btn2.set_label("New");
+    btn2.set_labelled_by([NodeId(2)]);
+    let mut log = Log::default();
+    tree.apply_update(
+        TreeUpdate {
+            nodes: vec![(NodeId(1), btn2)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+        &mut log,
+    );
+    assert_eq!(log.updated.len(), 1);
+    assert!(log.updated[0].1.contains(ChangeFlags::TEXT_OR_VALUE));
+    assert!(log.updated[0].1.contains(ChangeFlags::RELATIONS_OR_META));
+
+    // Plain TextRun with text_direction + metrics never allocates `NodeMore`.
+    let mut run = Node::new(Role::TextRun);
+    run.set_value("hello");
+    run.set_bounds(Rect::new(0.0, 0.0, 40.0, 16.0));
+    run.set_text_direction(crate::TextDirection::LeftToRight);
+    run.set_character_lengths([1, 1, 1, 1, 1]);
+    run.set_character_positions([0.0, 8.0, 16.0, 24.0, 32.0]);
+    run.set_character_widths([8.0; 5]);
+    run.set_word_starts([0]);
+    assert!(run.more_ref().is_none(), "plain TextRun must not allocate NodeMore");
+}

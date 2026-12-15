@@ -109,3 +109,31 @@ fn password_input_masks_distinct_text_runs() {
     assert_eq!(node.value().as_deref(), Some("••••••"));
     assert_eq!(node.document_range().text(), "••••••");
 }
+#[test]
+fn line_range_from_index_preserves_trailing_empty_line_after_newline() {
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1)]);
+    let mut input = Node::new(Role::MultilineTextInput);
+    input.set_children([NodeId(2)]);
+    let mut run = Node::new(Role::TextRun);
+    run.set_value("hi\n");
+    run.set_character_lengths([1, 1, 1]);
+    let tree = A11yTree::new(
+        TreeUpdate {
+            nodes: vec![(NodeId(0), root), (NodeId(1), input), (NodeId(2), run)],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Full,
+        },
+        true,
+    );
+    let node = tree.node_by_id(NodeId(1)).unwrap();
+    assert_eq!(node.line_range_from_index(0).unwrap().text(), "hi\n");
+    let trailing = node
+        .line_range_from_index(1)
+        .expect("trailing empty line after final newline must exist");
+    assert!(trailing.is_degenerate());
+    assert_eq!(trailing.start(), node.document_end());
+    assert!(node.line_range_from_index(2).is_none());
+}

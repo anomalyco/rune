@@ -107,3 +107,27 @@ fn drawn_lines_spelling_geometry_and_hit_testing() {
     assert_eq!(byte_at_point(&fnode, text, Point::new(75.0, 10.0), true), Some(7));
     assert_eq!(bounding_boxes(&fnode, text, 6, 10).len(), 1);
 }
+#[test]
+fn unkeyed_long_documents_never_alias_cached_checkpoints() {
+    let prefix = "0123456789abcdef";
+    let suffix = "fedcba9876543210";
+    // Two distinct >64 KiB documents with identical byte length and identical 16-byte edges:
+    // doc_a is pure ASCII (utf16 == len), doc_b replaces 4-byte ASCII chunks with 4-byte emoji
+    // (utf16 == 2 per 4 bytes instead of 4).
+    let mut doc_a = String::from(prefix);
+    let mut doc_b = String::from(prefix);
+    for _ in 0..20_000 {
+        doc_a.push_str("abcd");
+        doc_b.push('😀');
+    }
+    doc_a.push_str(suffix);
+    doc_b.push_str(suffix);
+    assert_eq!(doc_a.len(), doc_b.len());
+    assert!(doc_a.len() > 65_536);
+
+    let ta = Text(&doc_a);
+    let tb = Text(&doc_b);
+    assert_eq!(ta.utf16(doc_a.len()), doc_a.len());
+    assert_eq!(tb.utf16(doc_b.len()), prefix.len() + 20_000 * 2 + suffix.len());
+    assert_eq!(tb.usv(doc_b.len()), prefix.len() + 20_000 + suffix.len());
+}

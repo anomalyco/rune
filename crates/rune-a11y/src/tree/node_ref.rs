@@ -48,9 +48,15 @@ impl<'a> NodeRef<'a> {
 
     #[inline] pub fn is_graft(&self) -> bool { self.node.tree_id().is_some() }
 
-    #[inline] pub fn is_focused_in_tree(&self) -> bool { self.id == self.tree.focus_id() }
+    #[inline]
+    pub fn is_focused_in_tree(&self) -> bool {
+        self.tree.resolved_focus_id_ignoring_host() == Some(self.id)
+    }
 
-    #[inline] pub fn is_focused(&self) -> bool { self.tree.is_host_focused() && self.is_focused_in_tree() }
+    #[inline]
+    pub fn is_focused(&self) -> bool {
+        self.tree.resolved_focus_id() == Some(self.id)
+    }
 
     #[inline]
     pub fn is_focusable(&self, filter: &impl Fn(&NodeRef<'_>) -> FilterResult) -> bool {
@@ -230,7 +236,7 @@ impl<'a> NodeRef<'a> {
         false
     }
 
-    #[inline] pub fn is_hidden(&self) -> bool { self.node.is_hidden() }
+    #[inline] pub fn is_hidden(&self) -> bool { self.fetch_inherited_flag(Node::is_hidden) }
 
     #[inline] pub fn is_ignored(&self) -> bool { crate::filter::common_filter(self) != FilterResult::Include }
 

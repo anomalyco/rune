@@ -234,19 +234,18 @@ impl<'a> NodeRef<'a> {
 
     pub fn line_range_from_index(&self, line_index: usize) -> Option<TextRange<'a>> {
         let mut pos = self.document_start();
-        if line_index > 0 {
-            if pos.is_document_end() || pos.forward_to_line_end().is_document_end() {
-                return None;
-            }
-            for _ in 0..line_index {
-                if pos.is_document_end() {
-                    return None;
-                }
-                pos = pos.forward_to_line_start();
-            }
+        for step in 0..line_index {
             if pos.is_document_end() {
                 return None;
             }
+            let line_end = pos.forward_to_line_end();
+            if line_end.is_document_end() {
+                if line_end.inner.is_paragraph_end() && step + 1 == line_index {
+                    return Some(line_end.to_degenerate_range());
+                }
+                return None;
+            }
+            pos = line_end.biased_to_start();
         }
         let end = if pos.is_document_end() {
             pos

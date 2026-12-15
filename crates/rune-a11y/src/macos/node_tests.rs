@@ -188,6 +188,7 @@ fn outline_rows_answer_index_disclosure_level_disclosing_and_visible_rows() {
         tree: Some(TreeInfo::new(NodeId(0))),
         tree_id: TreeId::ROOT,
         focus: NodeId(2),
+        kind: UpdateKind::Full,
     });
 
     let outline = platform_node(&ctx, NodeId(1));
@@ -328,6 +329,7 @@ fn clipped_outline_filters_visible_rows_by_viewport_and_hidden_state() {
         tree: Some(TreeInfo::new(NodeId(0))),
         tree_id: TreeId::ROOT,
         focus: NodeId(5),
+        kind: UpdateKind::Full,
     });
 
     let outline = platform_node(&ctx, NodeId(2));
@@ -383,6 +385,7 @@ fn treegrid_and_table_rows_expose_index_level_disclosing_and_visible_rows() {
         tree: Some(TreeInfo::new(NodeId(0))),
         tree_id: TreeId::ROOT,
         focus: NodeId(5),
+        kind: UpdateKind::Full,
     });
 
     let grid = platform_node(&ctx, NodeId(1));
@@ -445,6 +448,7 @@ fn nested_tree_items_compute_preorder_index_and_implicit_depth() {
         tree: Some(TreeInfo::new(NodeId(0))),
         tree_id: TreeId::ROOT,
         focus: NodeId(2),
+        kind: UpdateKind::Full,
     });
 
     let outline = platform_node(&ctx, NodeId(1));
@@ -539,6 +543,7 @@ fn table_cells_expose_column_and_row_headers_and_table_ax_header() {
         tree: Some(TreeInfo::new(NodeId(0))),
         tree_id: TreeId::ROOT,
         focus: NodeId(8),
+        kind: UpdateKind::Full,
     });
 
     let t = platform_node(&ctx, NodeId(1));
@@ -681,6 +686,7 @@ fn merged_column_and_row_header_spans_resolve_cleanly() {
         tree: Some(TreeInfo::new(NodeId(0))),
         tree_id: TreeId::ROOT,
         focus: NodeId(13),
+        kind: UpdateKind::Full,
     });
 
     // Dedicated header RowGroup is exposed as AXHeader.
@@ -806,6 +812,7 @@ fn treegrid_virtual_indices_and_nested_table_headers_stay_scoped() {
         tree: Some(TreeInfo::new(NodeId(0))),
         tree_id: TreeId::ROOT,
         focus: NodeId(8),
+        kind: UpdateKind::Full,
     });
 
     let outer = platform_node(&ctx, NodeId(1));

@@ -24,7 +24,7 @@ use super::super::table::{
     supports_table_headers, table_header,
 };
 
-struct CustomActionTargetIvars {
+pub(super) struct CustomActionTargetIvars {
     context: Weak<Context>,
     node_id: NodeId,
     action_id: i32,

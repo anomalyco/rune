@@ -16,6 +16,10 @@ use crate::{
 };
 
 use super::super::super::context::{ActionHandlerWrapper, Context};
+use crate::macos::roles::{
+    SCROLL_DOWN_BY_PAGE_ACTION, SCROLL_LEFT_BY_PAGE_ACTION, SCROLL_RIGHT_BY_PAGE_ACTION,
+    SCROLL_TO_VISIBLE_ACTION, SCROLL_UP_BY_PAGE_ACTION, axis_can_scroll,
+};
 use super::super::PlatformNode;
 
 
@@ -192,6 +196,7 @@ fn feed_exposes_group_role_application_group_subrole_and_feed_role_description()
         tree: Some(TreeInfo::new(NodeId(0))),
         tree_id: TreeId::ROOT,
         focus: NodeId(0),
+        kind: UpdateKind::Full,
     });
 
     let feed_node = platform_node(&ctx, NodeId(1));
@@ -309,6 +314,7 @@ fn scroll_area_exposes_and_performs_ax_scroll_by_page_actions() {
         tree: Some(TreeInfo::new(NodeId(0))),
         tree_id: TreeId::ROOT,
         focus: NodeId(0),
+        kind: UpdateKind::Full,
     });
 
     let pane_el = platform_node(&ctx, NodeId(1));
@@ -458,6 +464,7 @@ fn scroll_page_actions_reject_single_non_finite_bound() {
         tree: Some(TreeInfo::new(NodeId(0))),
         tree_id: TreeId::ROOT,
         focus: NodeId(0),
+        kind: UpdateKind::Full,
     });
 
     let nan_el = platform_node(&ctx, NodeId(1));
@@ -618,6 +625,7 @@ fn long_and_elided_fields_expose_spelling_attributes_and_preserve_visual_lines()
         tree: Some(TreeInfo::new(NodeId(0))),
         tree_id: TreeId::ROOT,
         focus: NodeId(1),
+        kind: UpdateKind::Full,
     });
 
     let marked_key = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.

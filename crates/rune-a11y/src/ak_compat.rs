@@ -280,6 +280,14 @@ pub fn to_ak_node(node: &Node) -> accesskit::Node {
     if let Some(v) = node.label() { out.set_label(v); }
     if let Some(v) = node.value() { out.set_value(v); }
     if let Some(b) = node.bounds() { out.set_bounds(to_ak_rect(b)); }
+    if let Some(v) = node.text_direction() {
+        out.set_text_direction(match v {
+            TextDirection::LeftToRight => accesskit::TextDirection::LeftToRight,
+            TextDirection::RightToLeft => accesskit::TextDirection::RightToLeft,
+            TextDirection::TopToBottom => accesskit::TextDirection::TopToBottom,
+            TextDirection::BottomToTop => accesskit::TextDirection::BottomToTop,
+        });
+    }
     if node.text_run_ref().is_some() {
         if !node.character_lengths().is_empty() {
             out.set_character_lengths(node.character_lengths().to_vec());
@@ -318,8 +326,6 @@ fn convert_more(node: &Node, out: &mut accesskit::Node) {
     if let Some(v) = node.class_name() { out.set_class_name(v); }
     if let Some(v) = node.font_family() { out.set_font_family(v); }
     if let Some(v) = node.html_id() { out.set_html_id(v); }
-    if let Some(v) = node.html_tag() { out.set_html_tag(v); }
-    if let Some(v) = node.inner_html() { out.set_inner_html(v); }
     if let Some(v) = node.keyboard_shortcut() { out.set_keyboard_shortcut(v); }
     if let Some(v) = node.language() { out.set_language(v); }
     if let Some(v) = node.placeholder() { out.set_placeholder(v); }
@@ -378,14 +384,6 @@ fn convert_more(node: &Node, out: &mut accesskit::Node) {
             Live::Off => accesskit::Live::Off,
             Live::Polite => accesskit::Live::Polite,
             Live::Assertive => accesskit::Live::Assertive,
-        });
-    }
-    if let Some(v) = node.text_direction() {
-        out.set_text_direction(match v {
-            TextDirection::LeftToRight => accesskit::TextDirection::LeftToRight,
-            TextDirection::RightToLeft => accesskit::TextDirection::RightToLeft,
-            TextDirection::TopToBottom => accesskit::TextDirection::TopToBottom,
-            TextDirection::BottomToTop => accesskit::TextDirection::BottomToTop,
         });
     }
     if let Some(v) = node.orientation() {

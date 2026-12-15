@@ -61,7 +61,7 @@ impl<'a> InnerPosition<'a> {
     }
 
     #[inline]
-    fn is_paragraph_end(&self) -> bool {
+    pub(super) fn is_paragraph_end(&self) -> bool {
         self.is_line_end() && self.node.data().value().is_some_and(|v| v.ends_with('\n'))
     }
 

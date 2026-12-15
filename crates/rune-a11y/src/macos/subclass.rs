@@ -71,22 +71,20 @@ impl AssociatedObject {
     }
 }
 
-fn associated_object(view: &NSView) -> Option<&AssociatedObject> {
-    // SAFETY: `view` is a valid Objective-C object; `associated_object_key()` only stores
-    // `AssociatedObject` instances retained by `OBJC_ASSOCIATION_RETAIN_NONATOMIC`.
-    unsafe {
-        (objc_getAssociatedObject(std::ptr::from_ref(view).cast(), associated_object_key())
-            as *const AssociatedObject)
-            .as_ref()
-    }
-}
-
-/// Returns the view's associated adapter object only on the main thread. AppKit can query
-/// accessibility selectors on background threads when the process queries itself; borrowing the
-/// non-`Send` `RefCell` off the main thread would race or abort inside `extern "C"`.
-fn associated_object_on_main_thread(view: &NSView) -> Option<&AssociatedObject> {
+/// Retains the view's associated adapter object so synchronous AppKit callbacks (such as
+/// `[super accessibilityHitTest:]`, `[super accessibilityChildren]`, or `firstResponder`)
+/// that tear down `SubclassingAdapter` cannot invalidate the reference mid-call.
+fn associated_object_on_main_thread(view: &NSView) -> Option<Retained<AssociatedObject>> {
     MainThreadMarker::new()?;
-    associated_object(view)
+    // SAFETY: on the main thread, `view` is a valid Objective-C object and
+    // `associated_object_key()` only stores `AssociatedObject` instances retained via
+    // `OBJC_ASSOCIATION_RETAIN_NONATOMIC`. Retaining immediately extends lifetime past any
+    // re-entrant `objc_setAssociatedObject(..., null)` in `SubclassingAdapter::drop`.
+    unsafe {
+        let ptr = objc_getAssociatedObject(std::ptr::from_ref(view).cast(), associated_object_key())
+            as *mut AssociatedObject;
+        Retained::retain(ptr)
+    }
 }
 
 fn runtime_class(view: &NSView) -> &'static AnyClass {
@@ -107,15 +105,18 @@ fn installed_subclass(view: &NSView) -> Option<(&'static AnyClass, &'static AnyC
 }
 
 fn prev_class(view: &NSView) -> &'static AnyClass {
-    installed_subclass(view).unwrap().0
+    installed_subclass(view)
+        .map(|entry| entry.0)
+        .unwrap_or_else(|| runtime_class(view))
 }
 
 unsafe extern "C" fn superclass(this: &NSView, _cmd: Sel) -> Option<&AnyClass> {
-    let prev = match associated_object(this) {
-        Some(associated) => associated.ivars().prev_class,
-        None => prev_class(this),
-    };
-    prev.superclass()
+    // Resolve directly from the Objective-C class hierarchy without touching the non-atomic
+    // associated object so off-main-thread or post-teardown `[view superclass]` calls stay safe.
+    if let Some((prev, _)) = installed_subclass(this) {
+        return prev.superclass();
+    }
+    runtime_class(this).superclass()
 }
 
 /// Rejects `self` and its ancestors (such as the enclosing `NSWindow`) so unhit points fall

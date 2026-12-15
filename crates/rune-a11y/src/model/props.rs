@@ -9,7 +9,7 @@ use crate::roles::{
     Toggled, VerticalOffset,
 };
 
-use super::{ActionMask, Node, NodeFlags, NodeId, NodeMore, TextRunData, TreeId, push_boxed_slice};
+use super::{ActionMask, Node, NodeFlags, NodeId, NodeMore, TextRunData, TreeId};
 
 macro_rules! node_flag_methods {
     ($(($bit:ident, $getter:ident, $setter:ident, $clearer:ident)),* $(,)?) => {
@@ -87,24 +87,24 @@ macro_rules! more_id_slice_methods {
                     self.more.as_deref().map_or(&[], |m| &m.$field)
                 }
                 #[inline]
-                pub fn $setter(&mut self, value: impl Into<Box<[NodeId]>>) {
-                    let slice = value.into();
-                    if slice.is_empty() {
+                pub fn $setter(&mut self, value: impl Into<Vec<NodeId>>) {
+                    let vec = value.into();
+                    if vec.is_empty() {
                         if let Some(m) = self.more.as_deref_mut() {
-                            m.$field = Box::default();
+                            m.$field.clear();
                         }
                     } else {
-                        self.more_mut().$field = slice;
+                        self.more_mut().$field = vec;
                     }
                 }
                 #[inline]
                 pub fn $pusher(&mut self, item: NodeId) {
-                    push_boxed_slice(&mut self.more_mut().$field, item);
+                    self.more_mut().$field.push(item);
                 }
                 #[inline]
                 pub fn $clearer(&mut self) {
                     if let Some(m) = self.more.as_deref_mut() {
-                        m.$field = Box::default();
+                        m.$field.clear();
                     }
                 }
             )*
@@ -214,18 +214,33 @@ impl Node {
     }
 
     #[inline]
-    pub fn set_children(&mut self, value: impl Into<Box<[NodeId]>>) {
+    pub fn set_children(&mut self, value: impl Into<Vec<NodeId>>) {
         self.children = value.into();
     }
 
     #[inline]
     pub fn push_child(&mut self, item: NodeId) {
-        push_boxed_slice(&mut self.children, item);
+        self.children.push(item);
     }
 
     #[inline]
     pub fn clear_children(&mut self) {
-        self.children = Box::default();
+        self.children.clear();
+    }
+
+    #[inline]
+    pub fn text_direction(&self) -> Option<TextDirection> {
+        self.text_direction
+    }
+
+    #[inline]
+    pub fn set_text_direction(&mut self, value: TextDirection) {
+        self.text_direction = Some(value);
+    }
+
+    #[inline]
+    pub fn clear_text_direction(&mut self) {
+        self.text_direction = None;
     }
 
     #[inline]
@@ -482,26 +497,26 @@ impl Node {
     }
 
     #[inline]
-    pub fn set_custom_actions(&mut self, value: impl Into<Box<[CustomAction]>>) {
-        let slice = value.into();
-        if slice.is_empty() {
+    pub fn set_custom_actions(&mut self, value: impl Into<Vec<CustomAction>>) {
+        let vec = value.into();
+        if vec.is_empty() {
             if let Some(m) = self.more.as_deref_mut() {
-                m.custom_actions = Box::default();
+                m.custom_actions.clear();
             }
         } else {
-            self.more_mut().custom_actions = slice;
+            self.more_mut().custom_actions = vec;
         }
     }
 
     #[inline]
     pub fn push_custom_action(&mut self, item: CustomAction) {
-        push_boxed_slice(&mut self.more_mut().custom_actions, item);
+        self.more_mut().custom_actions.push(item);
     }
 
     #[inline]
     pub fn clear_custom_actions(&mut self) {
         if let Some(m) = self.more.as_deref_mut() {
-            m.custom_actions = Box::default();
+            m.custom_actions.clear();
         }
     }
 }
@@ -544,8 +559,6 @@ more_str_methods! {
     (class_name, class_name, set_class_name, clear_class_name),
     (font_family, font_family, set_font_family, clear_font_family),
     (html_id, html_id, set_html_id, clear_html_id),
-    (html_tag, html_tag, set_html_tag, clear_html_tag),
-    (inner_html, inner_html, set_inner_html, clear_inner_html),
     (keyboard_shortcut, keyboard_shortcut, set_keyboard_shortcut, clear_keyboard_shortcut),
     (language, language, set_language, clear_language),
     (placeholder, placeholder, set_placeholder, clear_placeholder),
@@ -596,7 +609,6 @@ more_copy_methods! {
     (invalid, Invalid, invalid, set_invalid, clear_invalid),
     (toggled, Toggled, toggled, set_toggled, clear_toggled),
     (live, Live, live, set_live, clear_live),
-    (text_direction, TextDirection, text_direction, set_text_direction, clear_text_direction),
     (orientation, Orientation, orientation, set_orientation, clear_orientation),
     (sort_direction, SortDirection, sort_direction, set_sort_direction, clear_sort_direction),
     (aria_current, AriaCurrent, aria_current, set_aria_current, clear_aria_current),
