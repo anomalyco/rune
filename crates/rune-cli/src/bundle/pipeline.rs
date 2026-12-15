@@ -2,6 +2,7 @@
 //! platform packaging, SHA-256/BLAKE3 hashing, `--dry-run`, and `<stem>.bundle.json` receipt.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,8 +12,8 @@ use crate::args::error_fmt;
 use crate::bundle::archive::hash_file;
 use crate::bundle::config::{ResolvedBundleConfig, resolve_bundle_config};
 use crate::bundle::{
-    BundleArgs, BundleArtifact, BundleFormat, BundleReceipt, BundleTargetOs, CommandSpec, linux,
-    macos, windows,
+    BundleArch, BundleArgs, BundleArtifact, BundleFormat, BundleReceipt, BundleTargetOs,
+    CommandSpec, linux, macos, windows,
 };
 use crate::cargo_program;
 
@@ -123,7 +124,7 @@ pub fn execute_bundle_for_host(
 
     let mut artifacts = Vec::with_capacity(raw_artifacts.len());
     for (format, path) in raw_artifacts {
-        artifacts.push(measure_artifact(format, path)?);
+        artifacts.push(measure_artifact(format, cfg.arch, path)?);
     }
 
     let receipt = BundleReceipt {
@@ -186,6 +187,7 @@ fn build_dry_run_receipt(
                 bytes: 0,
                 sha256: None,
                 blake3: None,
+                update_target: format.update_target(cfg.arch),
             }
         })
         .collect();
@@ -243,7 +245,12 @@ fn resolve_or_build_binary(cfg: &ResolvedBundleConfig) -> Result<PathBuf, CliErr
     Ok(candidate)
 }
 
-fn measure_artifact(format: BundleFormat, path: PathBuf) -> Result<BundleArtifact, CliError> {
+fn measure_artifact(
+    format: BundleFormat,
+    arch: BundleArch,
+    path: PathBuf,
+) -> Result<BundleArtifact, CliError> {
+    let update_target = format.update_target(arch);
     if path.is_dir() {
         let bytes = dir_byte_size(&path)?;
         Ok(BundleArtifact {
@@ -252,6 +259,7 @@ fn measure_artifact(format: BundleFormat, path: PathBuf) -> Result<BundleArtifac
             bytes,
             sha256: None,
             blake3: None,
+            update_target,
         })
     } else {
         let (bytes, sha256, blake3) = hash_file(&path)?;
@@ -261,6 +269,7 @@ fn measure_artifact(format: BundleFormat, path: PathBuf) -> Result<BundleArtifac
             bytes,
             sha256: Some(sha256),
             blake3: Some(blake3),
+            update_target,
         })
     }
 }
@@ -285,15 +294,26 @@ fn dir_byte_size(root: &Path) -> Result<u64, CliError> {
 
 /// Runs an external tool described by [`CommandSpec`] and surfaces combined diagnostics on failure.
 pub(crate) fn run_command_spec(spec: &CommandSpec, label: &str) -> Result<(), CliError> {
-    let output = Command::new(&spec.program)
-        .args(&spec.args)
-        .output()
-        .map_err(|err| {
-            error_fmt(format_args!(
-                "failed to invoke `{}` ({label}): {err}",
-                spec.program
-            ))
-        })?;
+    run_command_spec_with_env(spec, &[], label)
+}
+
+/// Runs an external tool described by [`CommandSpec`] with extra environment variables.
+pub(crate) fn run_command_spec_with_env(
+    spec: &CommandSpec,
+    extra_env: &[(&OsStr, &OsStr)],
+    label: &str,
+) -> Result<(), CliError> {
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().map_err(|err| {
+        error_fmt(format_args!(
+            "failed to invoke `{}` ({label}): {err}",
+            spec.program
+        ))
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
