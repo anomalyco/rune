@@ -592,3 +592,152 @@ fn content_height_and_frame_snapshot_leave_editor_paragraph_layout_immutable() {
     assert_eq!(waiting_after.2, waiting_before.2, "subsequent committing resize still transfers waiting row 0 in place");
     assert!(waiting_after.3 > waiting_before.3, "narrowing to 320pt must wrap row 0");
 }
+
+#[test]
+fn live_size_probe_at_unchanged_final_width_restores_exact_width_and_alignment() {
+    struct App {
+        side_w: crate::Live<f32>,
+        center_edit: crate::TextEdit,
+        end_edit: crate::TextEdit,
+        grid_edit: crate::TextEdit,
+    }
+
+    let make_doc = |tag: &str| {
+        let mut lines: Vec<String> = (0..120).map(|i| format!("{tag} row {i:03} plain")).collect();
+        lines[0] = format!("{tag} probe line: amber lantern orchard quiet harbor copper meadow signal.");
+        crate::TextEdit::new(lines.join("\n"))
+    };
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let st = TextStyle::new(14.0, 400.0).lh(20.0);
+        crate::col()
+            .w(640.0)
+            .h_full()
+            .gap(8.0)
+            .child(
+                crate::row()
+                    .w_full()
+                    .child(el().key("live_side").w(100.0).live_width(&s.side_w).h(20.0))
+                    .child(
+                        crate::col()
+                            .grow(1.0)
+                            .max_w(320.0)
+                            .gap(4.0)
+                            .child(
+                                crate::text_input(&s.center_edit, st)
+                                    .key("live_center")
+                                    .w_full()
+                                    .align(crate::Align::Center)
+                                    .on_edit(|s: &mut App| &mut s.center_edit),
+                            )
+                            .child(
+                                crate::text_input(&s.end_edit, st)
+                                    .key("live_end")
+                                    .w_full()
+                                    .align(crate::Align::End)
+                                    .on_edit(|s: &mut App| &mut s.end_edit),
+                            ),
+                    ),
+            )
+            .child(
+                el().w_full()
+                    .grid_columns(&[
+                        GridTrack::auto(),
+                        GridTrack::minmax(GridTrack::min_content(), GridTrack::fixed(320.0)),
+                    ])
+                    .child(el().key("grid_side").w(100.0).live_width(&s.side_w).h(20.0))
+                    .child(
+                        crate::text_input(&s.grid_edit, st)
+                            .key("live_grid_center")
+                            .w_full()
+                            .align(crate::Align::Center)
+                            .on_edit(|s: &mut App| &mut s.grid_edit),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            side_w: crate::Live::new(100.0),
+            center_edit: make_doc("center"),
+            end_edit: make_doc("end"),
+            grid_edit: make_doc("grid"),
+        },
+        view,
+        (640.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    let commits0 = rt.stats.commits;
+    let width_of = |rt: &Runtime<App>, key: &str| {
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(key))
+            .unwrap()
+            .local
+            .w
+    };
+    assert_eq!(width_of(&rt, "live_center"), 320.0);
+    assert_eq!(width_of(&rt, "live_end"), 320.0);
+    assert_eq!(width_of(&rt, "live_grid_center"), 320.0);
+
+    // Live-width change dirties both the Flex row and the Grid container while every editor's
+    // final resolved width stays fixed at 320pt. Taffy re-measures the editors at Alignment::Start
+    // (and/or hypothetical flex/grid probe widths); relayout_text_node must still restore exact
+    // final width and alignment.
+    for (step, sw) in [140.0f32, 180.0, 120.0].into_iter().enumerate() {
+        rt.state.side_w.set(sw);
+        rt.frame((step + 1) as f64 / 60.0);
+        assert_eq!(rt.stats.commits, commits0, "live_width sweep must stay on live_size fast path");
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        let expected_w = Some(320.0 + crate::runtime::commit::text_layout::FIT_SLACK);
+        for (key, expected_align) in [
+            ("live_center", parley::Alignment::Center),
+            ("live_end", parley::Alignment::End),
+            ("live_grid_center", parley::Alignment::Center),
+        ] {
+            let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+            assert_eq!(n.local.w, 320.0, "{key}: final width must stay 320pt at side_w={sw}");
+            let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("editor layout") else {
+                panic!("{key}: expected ParagraphLayout");
+            };
+            assert_eq!(pl.max_width(), expected_w, "{key}: committed max_width must match 320pt");
+            assert_eq!(pl.align(), expected_align, "{key}: committed align must survive live_size probe");
+            assert!(
+                pl.paragraphs[1].layout.get(0).unwrap().metrics().offset > 10.0,
+                "{key}: aligned line must keep non-zero horizontal offset"
+            );
+        }
+        let c_off = rt
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("live_center"))
+            .unwrap()
+            .text_layout()
+            .and_then(|l| match l {
+                crate::text::TextLayout::Paragraphs(p) => Some(p.paragraphs[1].layout.get(0).unwrap().metrics().offset),
+                _ => None,
+            })
+            .unwrap();
+        let e_off = rt
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("live_end"))
+            .unwrap()
+            .text_layout()
+            .and_then(|l| match l {
+                crate::text::TextLayout::Paragraphs(p) => Some(p.paragraphs[1].layout.get(0).unwrap().metrics().offset),
+                _ => None,
+            })
+            .unwrap();
+        assert!(e_off > c_off, "Align::End offset ({e_off}) must exceed Align::Center offset ({c_off})");
+    }
+}
