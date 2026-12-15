@@ -380,6 +380,151 @@ impl CompiledSvg {
         self.intrinsic
     }
 
+    /// Approximate Rust-heap footprint of this compiled SVG (iteratively accounting for all owned
+    /// paths, paint servers, gradient stops, recursive clip/mask chains, filters, and embedded
+    /// rasters so bounded multi-size caches cannot undercount).
+    pub fn estimated_bytes(&self) -> usize {
+        fn path_bytes(path: &PathBuf) -> usize {
+            path.verbs
+                .capacity()
+                .saturating_add(path.points.capacity().saturating_mul(std::mem::size_of::<[f32; 2]>()))
+        }
+        fn filter_input_bytes(inp: &FilterInput) -> usize {
+            match inp {
+                FilterInput::Named(s) => s.len(),
+                FilterInput::SourceGraphic | FilterInput::SourceAlpha | FilterInput::Previous => 0,
+            }
+        }
+        fn paint_bytes<'a>(paint: &'a Paint, cmd_stack: &mut Vec<&'a [DrawCmd]>) -> usize {
+            match paint {
+                Paint::CurrentColor | Paint::Solid(_) => 0,
+                Paint::Gradient(defs::GradientDef::Linear(g)) => {
+                    g.stops.capacity().saturating_mul(std::mem::size_of::<defs::GradientStop>())
+                }
+                Paint::Gradient(defs::GradientDef::Radial(g)) => {
+                    g.stops.capacity().saturating_mul(std::mem::size_of::<defs::GradientStop>())
+                }
+                Paint::Pattern(pat) => {
+                    cmd_stack.push(&pat.cmds);
+                    std::mem::size_of::<PatternPlan>()
+                        .saturating_add(pat.cmds.capacity().saturating_mul(std::mem::size_of::<DrawCmd>()))
+                }
+            }
+        }
+        fn clip_bytes(root: &ClipPlan) -> usize {
+            let mut total = 0usize;
+            let mut stack: Vec<&ClipPlan> = vec![root];
+            while let Some(plan) = stack.pop() {
+                total = total
+                    .saturating_add(std::mem::size_of::<ClipPlan>())
+                    .saturating_add(plan.shapes.capacity().saturating_mul(std::mem::size_of::<ClipShape>()));
+                for sh in &plan.shapes {
+                    total = total.saturating_add(path_bytes(&sh.path));
+                    if let Some(child) = sh.child_clip.as_deref() {
+                        stack.push(child);
+                    }
+                }
+                if let Some(parent) = plan.parent_clip.as_deref() {
+                    stack.push(parent);
+                }
+            }
+            total
+        }
+        fn mask_bytes<'a>(root: &'a MaskPlan, cmd_stack: &mut Vec<&'a [DrawCmd]>) -> usize {
+            let mut total = 0usize;
+            let mut cur = Some(root);
+            while let Some(m) = cur {
+                total = total
+                    .saturating_add(std::mem::size_of::<MaskPlan>())
+                    .saturating_add(m.cmds.capacity().saturating_mul(std::mem::size_of::<DrawCmd>()));
+                cmd_stack.push(&m.cmds);
+                cur = m.parent_mask.as_deref();
+            }
+            total
+        }
+        fn filter_bytes<'a>(plan: &'a FilterPlan, cmd_stack: &mut Vec<&'a [DrawCmd]>) -> usize {
+            let mut total = std::mem::size_of::<FilterPlan>()
+                .saturating_add(plan.prims.capacity().saturating_mul(std::mem::size_of::<FilterPrim>()));
+            for prim in &plan.prims {
+                if let Some(res) = prim.result.as_deref() {
+                    total = total.saturating_add(res.len());
+                }
+                match &prim.kind {
+                    FilterPrimKind::GaussianBlur { input, .. }
+                    | FilterPrimKind::DropShadow { input, .. }
+                    | FilterPrimKind::Offset { input, .. }
+                    | FilterPrimKind::ColorMatrix { input, .. } => {
+                        total = total.saturating_add(filter_input_bytes(input));
+                    }
+                    FilterPrimKind::Blend { in1, in2, .. }
+                    | FilterPrimKind::Composite { in1, in2, .. } => {
+                        total = total
+                            .saturating_add(filter_input_bytes(in1))
+                            .saturating_add(filter_input_bytes(in2));
+                    }
+                    FilterPrimKind::Merge { inputs } => {
+                        total = total.saturating_add(
+                            inputs.capacity().saturating_mul(std::mem::size_of::<FilterInput>()),
+                        );
+                        for inp in inputs {
+                            total = total.saturating_add(filter_input_bytes(inp));
+                        }
+                    }
+                    FilterPrimKind::Image { pixmap, cmds } => {
+                        if let Some(pm) = pixmap {
+                            total = total.saturating_add(pm.data().len());
+                        }
+                        if !cmds.is_empty() {
+                            total = total.saturating_add(
+                                cmds.capacity().saturating_mul(std::mem::size_of::<DrawCmd>()),
+                            );
+                            cmd_stack.push(cmds);
+                        }
+                    }
+                    FilterPrimKind::Flood { .. } => {}
+                }
+            }
+            total
+        }
+
+        let mut total = std::mem::size_of::<Self>()
+            .saturating_add(self.cmds.capacity().saturating_mul(std::mem::size_of::<DrawCmd>()));
+        let mut cmd_stack: Vec<&[DrawCmd]> = vec![&self.cmds];
+        while let Some(slice) = cmd_stack.pop() {
+            for cmd in slice {
+                match cmd {
+                    DrawCmd::DrawPath { path, fill, stroke, .. } => {
+                        total = total.saturating_add(path_bytes(path));
+                        if let Some(f) = fill {
+                            total = total.saturating_add(paint_bytes(&f.paint, &mut cmd_stack));
+                        }
+                        if let Some(s) = stroke {
+                            total = total
+                                .saturating_add(s.dasharray.capacity().saturating_mul(std::mem::size_of::<f32>()))
+                                .saturating_add(paint_bytes(&s.paint, &mut cmd_stack));
+                        }
+                    }
+                    DrawCmd::DrawImage { pixmap, .. } => {
+                        total = total.saturating_add(pixmap.data().len());
+                    }
+                    DrawCmd::PushLayer { clip, mask, filter, .. } => {
+                        if let Some(c) = clip.as_deref() {
+                            total = total.saturating_add(clip_bytes(c));
+                        }
+                        if let Some(m) = mask.as_deref() {
+                            total = total.saturating_add(mask_bytes(m, &mut cmd_stack));
+                        }
+                        if let Some(f) = filter.as_deref() {
+                            total = total.saturating_add(filter_bytes(f, &mut cmd_stack));
+                        }
+                    }
+                    DrawCmd::PopLayer => {}
+                }
+            }
+        }
+        total
+    }
+
     /// Returns `true` if any stroked path in this document has a device-space stroke width
     /// `<= 1.0 + 1.0 / 256.0` pixels at uniform render `scale`.
     pub fn has_hairline(&self, scale: f32) -> bool {

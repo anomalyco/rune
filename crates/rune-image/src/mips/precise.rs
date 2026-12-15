@@ -66,7 +66,7 @@ fn horiz_opaque_f64<P: SourcePixel>(row: &[P], w: u32, nw: u32, horiz: &mut [[f6
 
 /// Horizontal exact `f64` linear-premultiplied filter for one straight-alpha RGBA8 row.
 #[inline]
-fn horiz_rgba_f64<P: SourcePixel>(row: &[P], w: u32, nw: u32, horiz: &mut [[f64; 4]]) {
+fn horiz_rgba_f64<P: SourcePixel, const PREMUL: bool>(row: &[P], w: u32, nw: u32, horiz: &mut [[f64; 4]]) {
     let dec = &SRGB.decode_u16;
     for (d, acc) in (0..nw).zip(horiz.iter_mut()) {
         let (s0, s1, start, end, span_len) = axis_span_f64(w, nw, d);
@@ -78,10 +78,11 @@ fn horiz_rgba_f64<P: SourcePixel>(row: &[P], w: u32, nw: u32, horiz: &mut [[f64;
             } else {
                 let [r, g, b] = p.rgb();
                 let af = pa as f64;
+                let rf = if PREMUL { 255.0 } else { af };
                 *acc = [
-                    f64::from(dec[r as usize]) * af,
-                    f64::from(dec[g as usize]) * af,
-                    f64::from(dec[b as usize]) * af,
+                    f64::from(dec[r as usize]) * rf,
+                    f64::from(dec[g as usize]) * rf,
+                    f64::from(dec[b as usize]) * rf,
                     af,
                 ];
             }
@@ -93,6 +94,8 @@ fn horiz_rgba_f64<P: SourcePixel>(row: &[P], w: u32, nw: u32, horiz: &mut [[f64;
         let p1 = row[(end - 1) as usize];
         let a0 = f64::from(p0.alpha_u8()) * w0;
         let a1 = f64::from(p1.alpha_u8()) * w1;
+        let rw0 = if PREMUL && p0.alpha_u8() != 0 { 255.0 * w0 } else { a0 };
+        let rw1 = if PREMUL && p1.alpha_u8() != 0 { 255.0 * w1 } else { a1 };
         let [r0, g0, b0] = p0.rgb();
         let [r1, g1, b1] = p1.rgb();
         let mut ir = 0u64;
@@ -105,16 +108,17 @@ fn horiz_rgba_f64<P: SourcePixel>(row: &[P], w: u32, nw: u32, horiz: &mut [[f64;
                 continue;
             }
             let [pr, pg, pb] = p.rgb();
-            ir += u64::from(dec[pr as usize]) * pa;
-            ig += u64::from(dec[pg as usize]) * pa;
-            ib += u64::from(dec[pb as usize]) * pa;
+            let rw = if PREMUL { 255 } else { pa };
+            ir += u64::from(dec[pr as usize]) * rw;
+            ig += u64::from(dec[pg as usize]) * rw;
+            ib += u64::from(dec[pb as usize]) * rw;
             ia += pa;
         }
         let inv = 1.0 / span_len;
         *acc = [
-            (f64::from(dec[r0 as usize]) * a0 + ir as f64 + f64::from(dec[r1 as usize]) * a1) * inv,
-            (f64::from(dec[g0 as usize]) * a0 + ig as f64 + f64::from(dec[g1 as usize]) * a1) * inv,
-            (f64::from(dec[b0 as usize]) * a0 + ib as f64 + f64::from(dec[b1 as usize]) * a1) * inv,
+            (f64::from(dec[r0 as usize]) * rw0 + ir as f64 + f64::from(dec[r1 as usize]) * rw1) * inv,
+            (f64::from(dec[g0 as usize]) * rw0 + ig as f64 + f64::from(dec[g1 as usize]) * rw1) * inv,
+            (f64::from(dec[b0 as usize]) * rw0 + ib as f64 + f64::from(dec[b1 as usize]) * rw1) * inv,
             (a0 + ia as f64 + a1) * inv,
         ];
     }
@@ -122,7 +126,7 @@ fn horiz_rgba_f64<P: SourcePixel>(row: &[P], w: u32, nw: u32, horiz: &mut [[f64;
 
 /// Exact `f64` separable area resampler used when either axis exceeds the 24-bit fixed-point ratio
 /// ceiling, returning `None` if `alive` becomes false mid-resample.
-pub(super) fn downsample_area_f64_alive<P: SourcePixel>(
+pub(super) fn downsample_area_f64_alive<P: SourcePixel, const PREMUL: bool>(
     w: u32,
     h: u32,
     src: &[P],
@@ -209,7 +213,7 @@ pub(super) fn downsample_area_f64_alive<P: SourcePixel>(
             }
             let sy_usize = sy as usize;
             let src_row = &src[sy_usize * w_usize..(sy_usize + 1) * w_usize];
-            horiz_rgba_f64(src_row, w, nw, &mut horiz);
+            horiz_rgba_f64::<P, PREMUL>(src_row, w, nw, &mut horiz);
             for (dst, hpx) in vert.iter_mut().zip(&horiz) {
                 dst[0] += hpx[0] * wy;
                 dst[1] += hpx[1] * wy;

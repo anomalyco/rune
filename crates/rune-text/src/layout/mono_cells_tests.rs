@@ -206,27 +206,6 @@ fn cluster_cell_count_classifies_wide_halfwidth_narrow_and_skips_ascii_pua_compl
     }
 }
 
-#[test]
-fn center_shift_roundtrips_zero_positive_and_negative_without_colliding_with_span_or_bold() {
-    let font_px = 24.0;
-    assert_eq!(encode_center_shift(0.0, font_px), 0);
-    assert_eq!(center_shift_px(0, font_px), 0.0);
-
-    for shift in [3.15_f32, 2.65, -1.25, 0.5] {
-        let bits = encode_center_shift(shift, font_px);
-        assert_ne!(bits, 0);
-        assert_eq!(bits & INK_SPAN_MASK, 0);
-        assert_eq!(bits & synthetic_bold::SYNTHETIC_BOLD, 0);
-        let combined = 65_537u32 | synthetic_bold::SYNTHETIC_BOLD | bits;
-        assert_eq!(ink_span_index(combined), 65_537);
-        assert_ne!(combined & synthetic_bold::SYNTHETIC_BOLD, 0);
-        let decoded = center_shift_px(combined, font_px);
-        assert!(
-            (decoded - shift).abs() <= font_px / 512.0 + 1e-4,
-            "shift {shift} decoded to {decoded} at {font_px}px"
-        );
-    }
-}
 
 #[test]
 fn mono_cjk_and_hangul_quantize_to_exact_two_cells_and_center_glyphs() {

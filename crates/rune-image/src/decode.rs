@@ -59,9 +59,8 @@ pub use raster::{png_rgba_bytes, png_rgba_bytes_srgb, png_rgba8};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::image::Image;
 use crate::mips::{
-    ResizeTarget, downsample_rgba_to_with_max_source_alive, mip_chain_with_options_alive,
+    ResizeTarget, downsample_rgba_to_with_max_source_alive, mip_chain_from_owned_alive,
 };
-use crate::svg::svg_rgba_with_size_and_limits;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::DecodeFailure;
 use crate::{ColorGamut, Decoded, ImageError, ImageLimits, State, MAX_SIDE};
@@ -497,9 +496,9 @@ fn finish_rgba_decoded_alive(
             Err(e) => return Some(Err(e)),
         };
         let intrinsic = target.preserve_intrinsic.then_some([w as f32, h as f32]);
-        mip_chain_with_options_alive(rw, rh, &rgba, intrinsic, gamut, limits.mips(), alive)
+        mip_chain_from_owned_alive(rw, rh, rgba, intrinsic, gamut, limits.mips(), alive)
     } else {
-        mip_chain_with_options_alive(w, h, &rgba, None, gamut, limits.mips(), alive)
+        mip_chain_from_owned_alive(w, h, rgba, None, gamut, limits.mips(), alive)
     }
 }
 
@@ -530,12 +529,7 @@ fn decode_alive(
         if let Some(target) = resize {
             return crate::scaled::decode_svg_resized_alive(&bytes, target, limits, alive);
         }
-        let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, 0, limits) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-        if !alive() { return None; }
-        return mip_chain_with_options_alive(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips(), alive);
+        return crate::svg::svg_mip_chain_alive(&bytes, 0, limits, alive);
     }
     let src_limits = if resize.is_some() { limits.for_source_decode() } else { limits };
     if avif::is_avif(&bytes) {
@@ -620,10 +614,10 @@ fn decode_alive(
         }
     };
     if !alive() { return None; }
-    mip_chain_with_options_alive(
+    mip_chain_from_owned_alive(
         raster.width,
         raster.height,
-        &raster.rgba,
+        raster.rgba,
         raster.intrinsic,
         raster.gamut,
         limits.mips(),

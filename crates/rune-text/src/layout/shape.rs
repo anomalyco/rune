@@ -607,7 +607,7 @@ impl TextSystem {
             fit.then_some(-justify::BASE_EM * spec.style.size * scale),
             align,
         );
-        self.layout_ids.build(&l);
+        crate::layout::id::stamp(&l);
         let adv = super::cache::single_line_advance(&l, spec.content, plain_single);
         let entry = match source {
             Source::Intrinsic => Entry::new(l.clone(), g, spec.content.len(), shape_key)

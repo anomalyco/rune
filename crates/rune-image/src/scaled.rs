@@ -648,10 +648,10 @@ pub(crate) fn decode_svg_resized_alive(
             rgba = stretched;
         }
     }
-    crate::mips::mip_chain_with_options_alive(
+    crate::mips::mip_chain_from_owned_alive(
         w,
         h,
-        &rgba,
+        rgba,
         Some(intrinsic),
         crate::ColorGamut::Srgb,
         limits.mips(),

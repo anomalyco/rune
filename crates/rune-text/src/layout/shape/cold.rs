@@ -309,7 +309,7 @@ impl TextSystem {
             default_span.word_spacing = if fit { -justify::BASE_EM * style.size * scale } else { 0.0 };
             default_span.locale = engine_lang;
             default_span.features = &default_feats;
-            default_span.variations = &default_vars;
+            default_span.variations = default_vars.as_slice();
             default_span.overflow_wrap = wrap_anywhere;
 
             for (range, lang) in &scratch.lang_overrides {
@@ -611,9 +611,9 @@ impl TextSystem {
         g: u32,
     ) -> Rc<BrokenParagraph> {
         if stamp_id {
-            self.layout_ids.build(&layout_rc);
+            crate::layout::id::stamp(&layout_rc);
         } else {
-            self.layout_ids.forget(&layout_rc);
+            crate::layout::id::forget(&layout_rc);
         }
         if cache {
             let adv = crate::layout::cache::single_line_advance(&layout_rc, text, plain_single_line);

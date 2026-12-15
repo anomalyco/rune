@@ -495,8 +495,7 @@ fn large_ascii_edit_headroom_avoids_doubling_cliff_and_keeps_small_and_secret_ze
     assert_eq!(cold.capacity(), 200_000 + ASCII_INITIAL_EDIT_HEADROOM);
     reserve_ascii_edit_headroom(&mut cold, 200_000 + ASCII_INITIAL_EDIT_HEADROOM + 1);
     assert_eq!(cold.capacity(), 200_000 + ASCII_INITIAL_EDIT_HEADROOM + 1 + 16_384);
-    let mut mid: Vec<u8> = Vec::with_capacity(8_000);
-    mid.resize(8_000, 0);
+    let mut mid: Vec<u8> = vec![0; 8_000];
     reserve_ascii_edit_headroom(&mut mid, 1);
     assert_eq!(mid.capacity(), 8_001 + (8_001 / 8));
     // `isize::MAX`-byte cap clamping: optional headroom never overflows when `needed` itself fits.

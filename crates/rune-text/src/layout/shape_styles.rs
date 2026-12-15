@@ -351,17 +351,11 @@ pub(super) struct PlainAsciiPlanKey {
     pub(super) elem_features_hash: u64,
 }
 
-#[derive(Clone)]
-pub(super) enum PlainAsciiLigated { None, DefaultOn, Custom(Box<[crate::engine::Feature]>) }
-
 pub(super) struct PlainAsciiReadyPlan {
     pub(super) hint: Option<crate::engine::shaper::AsciiFontHint>,
     pub(super) sans: Rc<[FontFamilyName<'static>]>,
-    pub(super) features: Box<[crate::engine::Feature]>,
-    pub(super) ligated: PlainAsciiLigated,
-    pub(super) explicit_trak: Option<bool>,
-    pub(super) stripped: bool,
-    pub(super) unligated: Option<Box<[crate::engine::Feature]>>,
+    pub(super) resolved_families: crate::engine::FamilyStack,
+    pub(super) resolved_features: Box<[crate::engine::Feature]>,
     pub(super) predicted_family_feats: Option<Rc<[([u8; 4], u16)]>>,
     pub(super) base_axes: Rc<[crate::engine::Variation]>,
 }

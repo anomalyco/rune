@@ -208,11 +208,11 @@ pub(crate) fn horiz_opaque_rgba(row: &[[u8; 4]], x_weights: &AxisWeights, horiz:
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn horiz_rgba(row: &[[u8; 4]], x_weights: &AxisWeights, horiz: &mut [[u32; 4]]) {
-    horiz_rgba_pixel(row, x_weights, horiz);
+    horiz_rgba_pixel::<[u8; 4], false>(row, x_weights, horiz);
 }
 
 #[inline]
-fn horiz_rgba_pixel<P: SourcePixel>(row: &[P], x_weights: &AxisWeights, horiz: &mut [[u32; 4]]) {
+fn horiz_rgba_pixel<P: SourcePixel, const PREMUL: bool>(row: &[P], x_weights: &AxisWeights, horiz: &mut [[u32; 4]]) {
     let dec = &SRGB.decode_u16;
     for (&span, acc) in x_weights.spans().iter().zip(horiz.iter_mut()) {
         let mut r = 0u64;
@@ -227,9 +227,10 @@ fn horiz_rgba_pixel<P: SourcePixel>(row: &[P], x_weights: &AxisWeights, horiz: &
             }
             let [pr, pg, pb] = p.rgb();
             let aw = pa * u64::from(wx);
-            r += u64::from(dec[pr as usize]) * aw;
-            g += u64::from(dec[pg as usize]) * aw;
-            b += u64::from(dec[pb as usize]) * aw;
+            let rw = if PREMUL { 255u64 * u64::from(wx) } else { aw };
+            r += u64::from(dec[pr as usize]) * rw;
+            g += u64::from(dec[pg as usize]) * rw;
+            b += u64::from(dec[pb as usize]) * rw;
             a += aw;
         }
         *acc = [
@@ -601,13 +602,37 @@ pub(super) fn downsample_rgba_alive(
     nh: u32,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<Vec<u8>, ImageError>> {
-    downsample_area_alive(w, h, src.as_chunks::<4>().0, nw, nh, alive)
+    downsample_area_mode_alive::<[u8; 4], false>(w, h, src.as_chunks::<4>().0, nw, nh, alive)
+}
+
+/// Area-resamples linear-premultiplied `Mip0` sRGB RGBA8 `(w × h)` directly down to straight-alpha
+/// `(nw × nh)` without un-premultiplying the full-resolution source buffer.
+pub(super) fn downsample_premul_rgba_alive(
+    w: u32,
+    h: u32,
+    src: &[u8],
+    nw: u32,
+    nh: u32,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<Vec<u8>, ImageError>> {
+    downsample_area_mode_alive::<[u8; 4], true>(w, h, src.as_chunks::<4>().0, nw, nh, alive)
 }
 
 /// Area-resamples sRGB pixels (`[u8; 4]` straight RGBA8 or `[u8; 3]` opaque RGB8) from `(w × h)`
 /// down to `(nw × nh)` in linear-premultiplied light, returning straight-alpha sRGB RGBA8 or `None`
 /// if `alive` becomes false mid-resample.
 pub(super) fn downsample_area_alive<P: SourcePixel>(
+    w: u32,
+    h: u32,
+    src: &[P],
+    nw: u32,
+    nh: u32,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<Vec<u8>, ImageError>> {
+    downsample_area_mode_alive::<P, false>(w, h, src, nw, nh, alive)
+}
+
+fn downsample_area_mode_alive<P: SourcePixel, const PREMUL: bool>(
     w: u32,
     h: u32,
     src: &[P],
@@ -639,7 +664,7 @@ pub(super) fn downsample_area_alive<P: SourcePixel>(
     if u64::from(w) > u64::from(nw) * MAX_FIXED_POINT_RATIO
         || u64::from(h) > u64::from(nh) * MAX_FIXED_POINT_RATIO
     {
-        return super::precise::downsample_area_f64_alive(w, h, src, nw, nh, is_opaque, alive);
+        return super::precise::downsample_area_f64_alive::<P, PREMUL>(w, h, src, nw, nh, is_opaque, alive);
     }
 
     if is_opaque {
@@ -745,7 +770,7 @@ pub(super) fn downsample_area_alive<P: SourcePixel>(
             }
             let sy = (ys.start + yi as u32) as usize;
             let src_row = &src[sy * w_usize..(sy + 1) * w_usize];
-            horiz_rgba_pixel(src_row, &x_weights, &mut horiz);
+            horiz_rgba_pixel::<P, PREMUL>(src_row, &x_weights, &mut horiz);
             accum_vert_rgba(&horiz, wy, &mut vert);
         }
         emit_rgba_row(&vert, &mut out);

@@ -342,15 +342,45 @@ pub(super) fn resolve_default_features(
     }
 }
 
-/// Resolves variations for `(style, size_pt, hidden_axes)` directly into `Vec<engine::Variation>`.
+/// Stack-inline (`<= 1` setting, e.g. `opsz`) or heap variation list, avoiding `vec![opsz]` on
+/// every cold shape with `OpticalSize::Auto`.
+pub(super) enum ResolvedVariations {
+    Empty,
+    One([Variation; 1]),
+    Many(Vec<Variation>),
+}
+
+impl ResolvedVariations {
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[Variation] {
+        match self {
+            Self::Empty => &[],
+            Self::One(one) => one,
+            Self::Many(list) => list.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn into_vec(self) -> Vec<Variation> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One([one]) => vec![one],
+            Self::Many(list) => list,
+        }
+    }
+}
+
+/// Resolves variations for `(style, size_pt, hidden_axes)` without heap allocation on the common
+/// single-`opsz` path.
 pub(super) fn resolve_engine_variations(
     style: TextStyle,
     size_pt: f32,
     axes: &[Variation],
-) -> Vec<Variation> {
+) -> ResolvedVariations {
     match resolve_variations(style, size_pt, axes) {
-        (Some(one), _) => vec![one],
-        (None, list) => list,
+        (Some(one), _) => ResolvedVariations::One([one]),
+        (None, list) if list.is_empty() => ResolvedVariations::Empty,
+        (None, list) => ResolvedVariations::Many(list),
     }
 }
 
@@ -482,7 +512,7 @@ pub(super) fn push_span_props(
             .unwrap_or(base_axes);
         if resized || axes != base_axes {
             let vars = resolve_engine_variations(style, s.size.unwrap_or(style.size), axes);
-            let vi = arena.intern_variations(vars);
+            let vi = arena.intern_variations(vars.into_vec());
             arena.push(r.clone(), Prop::Variations(vi));
         }
         if let Some((v, _)) = scratch.span_spacing.get(i).copied().flatten()

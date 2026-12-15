@@ -15,6 +15,7 @@ thread_local! {
 }
 #[cfg(test)] pub(crate) fn take_primary_x_cluster_visits() -> usize { PRIMARY_X_CLUSTER_VISITS.with(|c| c.replace(0)) }
 #[cfg(test)] pub(crate) fn take_primary_x_run_start_visits() -> usize { PRIMARY_X_RUN_START_VISITS.with(|c| c.replace(0)) }
+use selection::line_stops;
 pub(crate) use selection::{
     RangeBoxCache, clamp_adjacent_line_overlaps_by, for_each_pill_box,
     for_each_pill_box_with_lookup, range_boxes_unclamped,
@@ -330,33 +331,6 @@ fn caret_x_on_line(layout: &BrokenParagraph, line: &LineView<'_>, at: usize) -> 
     pill_edge(layout, line, at).unwrap_or_else(|| primary_x(layout, line, at))
 }
 
-pub(super) fn line_stops(line: &LineView<'_>, base_rtl: bool) -> Vec<(usize, f32)> {
-    let mut bytes = Vec::new();
-    for vc in line.visual_clusters() {
-        if vc.cluster.is_hard_line_break() {
-            continue;
-        }
-        let r = vc.cluster.text_range();
-        bytes.push(r.start);
-        bytes.push(r.end);
-    }
-    if bytes.is_empty() {
-        let m = line.metrics();
-        return vec![(line.text_range().start, m.inline_min_coord + m.offset)];
-    }
-    bytes.sort_unstable();
-    bytes.dedup();
-    let mut stops: Vec<(usize, f32)> = bytes
-        .into_iter()
-        .map(|b| (b, primary_x_on_line(line, base_rtl, b)))
-        .collect();
-    // Byte offsets are deduplicated above, so the `.0` tie-break is total: unstable is exact.
-    stops.sort_unstable_by(|a, b| {
-        a.1.total_cmp(&b.1).then_with(|| if base_rtl { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) })
-    });
-    stops
-}
-
 /// Vertical line-box extent `(block_min_coord, block_max_coord)` in layout device px of the visual
 /// line holding `cursor`, matching `TextFlow::line_span` and `TextFlow::block_lines`.
 pub(crate) fn line_block_bounds(cursor: &Cursor, layout: &BrokenParagraph) -> Option<(f32, f32)> {
@@ -412,21 +386,27 @@ pub(crate) fn line_for_offset(layout: &BrokenParagraph, offset: f32) -> Option<(
 pub(crate) fn line_for_offset_in(layout: &BrokenParagraph, lines: std::ops::Range<usize>, offset: f32) -> Option<(usize, LineView<'_>)> {
     let end = lines.end.min(layout.len());
     let start = lines.start.min(end);
-    if start >= end { return None; }
-    let first = layout.get(start)?;
-    if offset < first.metrics().block_min_coord { return Some((start, first)); }
-    let mut prev: Option<(usize, f32)> = None;
-    for i in start..end {
-        let Some(line) = layout.get(i) else { break };
-        let m = line.metrics();
-        if offset < m.block_min_coord {
-            let best = match prev { Some((pi, pmax)) if offset - pmax <= m.block_min_coord - offset => pi, _ => i };
-            return Some((best, layout.get(best)?));
-        }
-        if offset < m.block_max_coord { return Some((i, line)); }
-        prev = Some((i, m.block_max_coord));
+    if start >= end || offset.is_nan() { return None; }
+    let slice = &layout.lines[start..end];
+    if offset < slice[0].top {
+        return Some((start, layout.get(start)?));
     }
-    None
+    let rel = slice.partition_point(|l| l.bottom <= offset);
+    if rel >= slice.len() {
+        return None;
+    }
+    let rec = slice[rel];
+    let best = if offset < rec.top {
+        // `offset >= slice[0].top` guarantees `rel > 0` (offset sits in the gap between `rel - 1` and `rel`).
+        if rel > 0 && offset - slice[rel - 1].bottom <= rec.top - offset {
+            start + rel - 1
+        } else {
+            start + rel
+        }
+    } else {
+        start + rel
+    };
+    Some((best, layout.get(best)?))
 }
 
 /// Visual line within `start..end` clamped vertically to `[first, last]` for `y`.
@@ -783,6 +763,10 @@ mod overlap_tests;
 #[cfg(test)]
 #[path = "cursor_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "cursor/stops_tests.rs"]
+mod stops_tests;
 
 #[cfg(test)]
 #[path = "cursor/fast_path_tests.rs"]

@@ -346,8 +346,11 @@ pub(super) enum CaretMotion {
 
 impl CaretMotion {
     pub(super) fn of(layout: &BrokenParagraph, hidden: bool) -> CaretMotion {
-        let bidi = layout.is_rtl() || layout.lines().any(|line| line.runs().any(|r| r.is_rtl()));
-        if bidi && !hidden { CaretMotion::Visual } else { CaretMotion::Logical }
+        if hidden {
+            return CaretMotion::Logical;
+        }
+        let bidi = layout.is_rtl() || layout.shaped().runs.iter().any(|r| r.bidi_level.is_rtl());
+        if bidi { CaretMotion::Visual } else { CaretMotion::Logical }
     }
 }
 
