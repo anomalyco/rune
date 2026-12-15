@@ -217,6 +217,7 @@ const METALAR_ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_secs
 pub struct ReopenedHandle {
     pub cache: wgpu::PipelineCache,
     pub loaded_hash: Option<[u8; 32]>,
+    pub loaded_from_disk: bool,
     #[cfg(target_os = "macos")]
     pub metal_epoch_probe: Option<wgpu::PipelineCache>,
     #[cfg(target_os = "macos")]
@@ -443,6 +444,7 @@ pub struct DeviceDiskCache {
     handle: CacheHandleState<wgpu::PipelineCache>,
     key: [u8; 32],
     coordinator: Arc<SaveCoordinator>,
+    loaded_from_disk: bool,
     #[cfg(target_os = "macos")]
     metal_epoch_probe: Option<wgpu::PipelineCache>,
     #[cfg(target_os = "macos")]
@@ -498,6 +500,7 @@ impl DeviceDiskCache {
             handle: CacheHandleState::Open(reopened.cache),
             key,
             coordinator,
+            loaded_from_disk: reopened.loaded_from_disk,
             #[cfg(target_os = "macos")]
             metal_epoch_probe: reopened.metal_epoch_probe,
             #[cfg(target_os = "macos")]
@@ -524,29 +527,20 @@ impl DeviceDiskCache {
                             verify_direct_metalar(&archive_path, metal_key, raw_len)
                         })
                         .map(|(metal_key, _)| (metal_key, archive_path.as_path()));
+                    let loaded_from_disk = target.is_some();
                     let desc = encode_metal_direct_desc(cache_id, target);
                     let cache = create_wgpu_pipeline_cache(device, Some(&desc));
                     let metal_epoch_probe = create_metal_epoch_probe(device, cache_id);
-                    return ReopenedHandle {
-                        cache,
-                        loaded_hash: None,
-                        metal_epoch_probe,
-                        metal_legacy_migrate: false,
-                    };
+                    return ReopenedHandle { cache, loaded_hash: None, loaded_from_disk, metal_epoch_probe, metal_legacy_migrate: false };
                 }
                 // Legacy `RUNEMPC1` `.bin`: leave `loaded_hash: None` and trigger one-time migration
                 // to the direct `.metalar` + 160 B sidecar format so later launches avoid `/tmp`.
-                return ReopenedHandle {
-                    cache: create_wgpu_pipeline_cache(device, Some(&payload)),
-                    loaded_hash: None,
-                    metal_epoch_probe: None,
-                    metal_legacy_migrate: true,
-                };
+                return ReopenedHandle { cache: create_wgpu_pipeline_cache(device, Some(&payload)), loaded_hash: None, loaded_from_disk: !payload.is_empty(), metal_epoch_probe: None, metal_legacy_migrate: true };
             }
             let desc = encode_metal_direct_desc(cache_id, None);
             let cache = create_wgpu_pipeline_cache(device, Some(&desc));
             let metal_epoch_probe = create_metal_epoch_probe(device, cache_id);
-            ReopenedHandle { cache, loaded_hash: None, metal_epoch_probe, metal_legacy_migrate: false }
+            ReopenedHandle { cache, loaded_hash: None, loaded_from_disk: false, metal_epoch_probe, metal_legacy_migrate: false }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -558,10 +552,8 @@ impl DeviceDiskCache {
                 Some((bytes, hash)) => (Some(bytes), Some(hash)),
                 None => (None, None),
             };
-            ReopenedHandle {
-                cache: create_wgpu_pipeline_cache(device, initial_data.as_deref()),
-                loaded_hash: initial_hash,
-            }
+            let loaded_from_disk = initial_data.as_ref().is_some_and(|b| !b.is_empty());
+            ReopenedHandle { cache: create_wgpu_pipeline_cache(device, initial_data.as_deref()), loaded_hash: initial_hash, loaded_from_disk }
         }
     }
 
@@ -600,6 +592,7 @@ impl DeviceDiskCache {
         ) {
             CacheHandleEffect::Use { handle, discard } => {
                 if discard.is_none() {
+                    self.loaded_from_disk = reopened.loaded_from_disk;
                     #[cfg(target_os = "macos")]
                     {
                         self.metal_epoch_probe = reopened.metal_epoch_probe;
@@ -639,6 +632,7 @@ impl DeviceDiskCache {
     }
 
     pub fn is_handle_open(&self) -> bool { matches!(self.handle, CacheHandleState::Open(_)) }
+    pub fn has_loaded_blob(&self) -> bool { self.loaded_from_disk }
     pub fn mark_dirty(&self) { self.coordinator.mark_dirty(); }
     pub fn has_pending(&self) -> bool { self.coordinator.has_pending() }
     pub fn coordinator(&self) -> Arc<SaveCoordinator> { Arc::clone(&self.coordinator) }

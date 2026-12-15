@@ -269,6 +269,7 @@ fn apply_global_mirrors(pending: bool, has_families: bool, bump_reg_epoch: bool)
     PENDING.store(pending, Ordering::Release);
     if bump_reg_epoch {
         REG_EPOCH.fetch_add(1, Ordering::Release);
+        super::families::bump_global_font_epoch();
     }
 }
 
