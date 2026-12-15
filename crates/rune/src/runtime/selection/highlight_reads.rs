@@ -31,6 +31,22 @@ fn in_viewport(nodes: &[Node], i: usize, viewport: usize) -> bool {
     false
 }
 
+/// Whether a viewport-relative highlight bounding rect `[x, y, w, h]` intersects a viewport of
+/// pre-commit size `(vp_w, vp_h)`.
+#[inline]
+fn rect_visible_in_viewport([x, y, w, h]: [f32; 4], vp_w: f32, vp_h: f32) -> bool {
+    if !(vp_w > 0.0 && vp_h > 0.0 && h > 0.0 && y + h > 0.0 && y < vp_h) {
+        return false;
+    }
+    if w > 0.0 {
+        x + w > 0.0 && x < vp_w
+    } else if w == 0.0 {
+        x >= 0.0 && x <= vp_w
+    } else {
+        false
+    }
+}
+
 impl RuntimeCore {
     fn is_live_vertical_viewport(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
@@ -70,50 +86,107 @@ impl RuntimeCore {
             return None;
         }
         let nodes = &self.tree.nodes;
-        let check_node = |i: usize| -> Option<HighlightAnchor> {
+        let vp_win = self.placed(nodes, viewport, true);
+        let mut first_match: Option<(NodeId, std::ops::Range<usize>)> = None;
+        let mut win_union: Option<[f32; 4]> = None;
+
+        let mut visit = |i: usize| {
             let n = &nodes[i];
-            let spec = n.text_spec()?;
+            let Some(spec) = n.text_spec() else { return };
             if spec.cold.highlights.is_empty()
                 || n.is_secure()
                 || self.subtree_exiting(i)
                 || self.subtree_unmounted(i)
                 || !in_viewport(nodes, i, viewport)
             {
-                return None;
+                return;
             }
             let len = super::links::layout_len(n, spec);
-            spec.cold.highlights.iter().find_map(|h| {
+            let mut ranges = Vec::new();
+            let mut carets = Vec::new();
+            for h in &spec.cold.highlights {
                 if !h.is_caret() && h.start >= h.end {
-                    return None;
+                    continue;
                 }
-                let hkey = h.key.as_deref()?;
+                let Some(hkey) = h.key.as_deref() else { continue };
                 if !crate::flight::selects_under(key, &n.path, hkey) {
-                    return None;
+                    continue;
                 }
                 if h.is_caret() {
-                    let visible = if let Some(pt) = spec.positioned() {
+                    let live = if let Some(pt) = spec.positioned() {
                         pt.caret(h.start as usize).is_some()
                     } else {
                         let content = spec.display_str(n.input.as_deref());
                         let clamped = content.floor_char_boundary((h.start as usize).min(content.len()));
                         n.elided.is_none_or(|e| e.caret_byte(clamped, content.len()).is_some())
                     };
-                    return visible.then(|| HighlightAnchor {
-                        node: n.id,
-                        range: authored_highlight_range(h),
-                    });
+                    if !live {
+                        continue;
+                    }
+                    first_match.get_or_insert_with(|| (n.id, authored_highlight_range(h)));
+                    carets.push(h);
+                } else {
+                    let (da, db) = super::links::drawn(n, h.start, h.end);
+                    if (da as usize).min(len) >= (db as usize).min(len) {
+                        continue;
+                    }
+                    first_match.get_or_insert_with(|| (n.id, authored_highlight_range(h)));
+                    ranges.push((0usize, h.start, h.end));
                 }
-                let (da, db) = super::links::drawn(n, h.start, h.end);
-                ((da as usize).min(len) < (db as usize).min(len)).then(|| HighlightAnchor {
-                    node: n.id,
-                    range: authored_highlight_range(h),
-                })
-            })
+            }
+            if ranges.is_empty() && carets.is_empty() {
+                return;
+            }
+            let node_win = self.placed(nodes, i, true);
+            let dx = node_win[0] - n.target[0];
+            let dy = node_win[1] - n.target[1];
+            let mut absorb = |r: [f32; 4]| {
+                let wx0 = r[0] + dx;
+                let wy0 = r[1] + dy;
+                let wx1 = r[2] + dx;
+                let wy1 = r[3] + dy;
+                win_union = Some(win_union.map_or([wx0, wy0, wx1, wy1], |u| {
+                    [u[0].min(wx0), u[1].min(wy0), u[2].max(wx1), u[3].max(wy1)]
+                }));
+            };
+            if !ranges.is_empty() {
+                for (_, r) in self.span_boxes_indexed(n, n.target, 1.0, ranges) {
+                    absorb(r);
+                }
+            }
+            for h in carets {
+                if let Some(r) = self.highlight_caret_box(n, spec, n.target, 1.0, h) {
+                    absorb(r);
+                }
+            }
         };
+
         match index {
-            Some(ix) => ix.marked(key).into_iter().find_map(check_node),
-            None => (0..nodes.len()).find_map(check_node),
+            Some(ix) => ix.marked(key).into_iter().for_each(&mut visit),
+            None => (0..nodes.len()).for_each(&mut visit),
         }
+
+        let (node, range) = first_match?;
+        let Some([x0, y0, x1, y1]) = win_union else {
+            return Some(HighlightAnchor {
+                node,
+                range,
+                window_rect: None,
+                viewport_rect: None,
+                visible: false,
+            });
+        };
+        let (w, h) = (x1 - x0, y1 - y0);
+        let window_rect = [x0, y0, w, h];
+        let viewport_rect = [x0 - vp_win[0], y0 - vp_win[1], w, h];
+        let visible = rect_visible_in_viewport(viewport_rect, vp_win[2], vp_win[3]);
+        Some(HighlightAnchor {
+            node,
+            range,
+            window_rect: Some(window_rect),
+            viewport_rect: Some(viewport_rect),
+            visible,
+        })
     }
 
     /// Captures pre-commit `previous_key` anchors for any uncaptured post-layout highlight reads
