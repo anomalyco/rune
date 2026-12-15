@@ -406,7 +406,7 @@ fn surface_input_held_press_blur_ignores_orphaned_release_and_allows_stationary_
         let _ = ws.layer.dispatch();
     }
     assert!(ws.layer.is_configured());
-    let _ = ws.host.flush();
+    ws.host.flush().unwrap();
     for _ in 0..400 {
         if surface_id_out.load(Ordering::Acquire) != 0
             && pointer_id_out.load(Ordering::Acquire) != 0
