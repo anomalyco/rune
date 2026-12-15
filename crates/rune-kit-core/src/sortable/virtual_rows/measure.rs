@@ -67,6 +67,9 @@ pub(crate) struct VirtualMeasure {
     /// outer slot. Stored per-list on `VirtualMeasure` rather than via TLS `runtime_slot` inside
     /// event handlers.
     lifted_focus_key: RefCell<Option<(String, String)>>,
+    /// Commit generation ceiling during which omitted-container offscreen scroll transitions
+    /// suppress transient focus-rescue cancellation while `focus_when_shown` mounts the target row.
+    suppress_blur_cancel_until: Cell<u64>,
 }
 
 impl Default for VirtualMeasure {
@@ -90,7 +93,20 @@ impl VirtualMeasure {
             drag_indices: RefCell::new(Vec::new()),
             drag_content: RefCell::new(None),
             lifted_focus_key: RefCell::new(None),
+            suppress_blur_cancel_until: Cell::new(0),
         }
+    }
+
+    pub(crate) fn set_suppress_blur_cancel_until(&self, commit_gen: u64) {
+        self.suppress_blur_cancel_until.set(commit_gen);
+    }
+
+    pub(crate) fn suppress_blur_cancel_until(&self) -> u64 {
+        self.suppress_blur_cancel_until.get()
+    }
+
+    pub(crate) fn clear_suppress_blur_cancel(&self) {
+        self.suppress_blur_cancel_until.set(0);
     }
 
     pub(crate) fn body_rect(&self) -> &Live<[f32; 4]> {

@@ -185,6 +185,7 @@ fn handle_lifted_key<S: 'static>(s: &mut S, ev: &KeyEvent, ctx: &VirtualCtx<S>, 
             current_index.saturating_add(vm.page_step(vr.map(|r| r[3]))).min(max_idx)
         }
         Some(LiftedKey::Cancel) => {
+            vm.clear_suppress_blur_cancel();
             if let Some((item_id, msg)) = ctx.access(s).keyboard_cancel_virtual(ctx.core.labels.as_ref()) {
                 let fk = vm.take_lifted_focus_key(&item_id);
                 reveal_and_focus_item(&ctx.core.list_key, &item_id, fk.as_deref(), tx);
@@ -193,6 +194,7 @@ fn handle_lifted_key<S: 'static>(s: &mut S, ev: &KeyEvent, ctx: &VirtualCtx<S>, 
             return true;
         }
         Some(LiftedKey::Commit) => {
+            vm.clear_suppress_blur_cancel();
             if !ctx.is_move_allowed(s) {
                 if let Some((item_id, msg)) = ctx.access(s).keyboard_cancel_virtual(ctx.core.labels.as_ref()) {
                     let fk = vm.take_lifted_focus_key(&item_id);
@@ -222,7 +224,15 @@ fn handle_lifted_key<S: 'static>(s: &mut S, ev: &KeyEvent, ctx: &VirtualCtx<S>, 
     if let Some((next_target, msg)) = ctx.access(s).keyboard_step_virtual(next_index, count, ctx.core.labels.as_ref()) {
         let reveal_idx = next_target.gap.min(count - 1);
         let reveal_id = (ctx.id_fn)(s, reveal_idx);
-        tx.scroll_into_view(item_key(&ctx.core.list_key, &reveal_id));
+        let reveal_slot_key = item_key(&ctx.core.list_key, &reveal_id);
+        tx.scroll_into_view(reveal_slot_key.clone());
+        if ctx.omits_container {
+            // Transfer focus onto the revealed target row inside the list as it mounts so offscreen
+            // jumps never lose focus to outside focus rescue, and ignore transient rescue during
+            // the scroll-mount transition frames.
+            vm.set_suppress_blur_cancel_until(rune::runtime_commit_generation().saturating_add(2));
+            tx.focus_when_shown(reveal_slot_key, true);
+        }
         tx.announce(msg, LiveRegion::Polite);
     }
     true
@@ -270,15 +280,19 @@ pub(crate) fn wire_virtual_container_handlers<S: 'static>(
         return list;
     }
     if ctx.omits_container {
-        // Keep the transparent role("none") wrapper non-focusable so AccessKit never promotes it
-        // to Role::Group while lifted. Use key_layer so offscreen scrolls that unmount the source
-        // row still deliver Arrow/Home/End/PageUp/PageDown/Enter/Escape cleanly, while Tab or
-        // moving focus to an explicit control outside the list cancels the lift.
+        // Keep the transparent role("none") wrapper non-focusable (no Role::Group promotion) and
+        // avoid key_layer (which would trap Tab inside the list). Bubbling chain_on_key handles
+        // lifted keys from any mounted host item/handle while Tab cancels and exits normally.
         let ctx_key = ctx.clone();
-        list = list.key_layer(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+        list = list.chain_on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            if ctx_key.access(s).keyboard_lifted_id().is_none() {
+                return false;
+            }
             if ev.key == Key::Tab {
+                let vm = ctx_key.core.measure.virtual_measure();
+                vm.clear_suppress_blur_cancel();
                 if let Some((_, msg)) = ctx_key.access(s).keyboard_cancel_virtual(ctx_key.core.labels.as_ref()) {
-                    ctx_key.core.measure.virtual_measure().clear_lifted_focus_key();
+                    vm.clear_lifted_focus_key();
                     tx.announce(msg, LiveRegion::Polite);
                 }
                 return false;
@@ -287,11 +301,19 @@ pub(crate) fn wire_virtual_container_handlers<S: 'static>(
         });
         let ctx_focus = ctx.clone();
         return list.chain_on_focus_within_change(move |s: &mut S, focused_within, tx: &mut Tx| {
-            if focused_within || tx.focused().is_none() || ctx_focus.access(s).keyboard_lifted_id().is_none() {
+            let vm = ctx_focus.core.measure.virtual_measure();
+            if focused_within {
+                vm.clear_suppress_blur_cancel();
+                return;
+            }
+            if ctx_focus.access(s).keyboard_lifted_id().is_none() {
+                return;
+            }
+            if rune::runtime_commit_generation() <= vm.suppress_blur_cancel_until() {
                 return;
             }
             if let Some((_, msg)) = ctx_focus.access(s).keyboard_cancel_virtual(ctx_focus.core.labels.as_ref()) {
-                ctx_focus.core.measure.virtual_measure().clear_lifted_focus_key();
+                vm.clear_lifted_focus_key();
                 tx.announce(msg, LiveRegion::Polite);
             }
         });
@@ -366,8 +388,10 @@ fn attach_virtual_keyboard_and_a11y<S: 'static>(
         target = target.chain_on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
             if ctx.access(s).keyboard_lifted_id().is_some() {
                 if ev.key == Key::Tab && ctx.omits_container {
+                    let vm = ctx.core.measure.virtual_measure();
+                    vm.clear_suppress_blur_cancel();
                     if let Some((_, msg)) = ctx.access(s).keyboard_cancel_virtual(ctx.core.labels.as_ref()) {
-                        ctx.core.measure.virtual_measure().clear_lifted_focus_key();
+                        vm.clear_lifted_focus_key();
                         tx.announce(msg, LiveRegion::Polite);
                     }
                     return false;

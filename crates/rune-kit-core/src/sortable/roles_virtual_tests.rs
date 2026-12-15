@@ -72,7 +72,8 @@ fn virtual_host_offscreen_end_commit_survives_unmount_without_group_promotion() 
             .build(&k);
 
         col()
-            .size(260.0, 240.0)
+            .size(260.0, 268.0)
+            .child(el().key("before-btn").role("button").label("Top").focusable(true).size(80.0, 28.0))
             .child(col().key("lb-root").role("listbox").label("Many rows").size(260.0, 200.0).child(list))
             .child(el().key("outside-btn").role("button").label("Done").focusable(true).size(80.0, 28.0))
     }
@@ -82,11 +83,11 @@ fn virtual_host_offscreen_end_commit_survives_unmount_without_group_promotion() 
         version: 0,
         sortable: SortableState::new(),
     };
-    let mut rt = Runtime::new(app, view, (260.0, 240.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(app, view, (260.0, 268.0), Env::new(true, 1.0));
     step_frames(&mut rt, 2);
 
-    // Focus row 0 and lift with Space.
-    rt.key(KeyEvent::from(Key::Tab));
+    // Focus row 0 (skipping before-btn) and lift with Space.
+    rt.update(|_, tx| tx.focus("opt-r0", true));
     step_frames(&mut rt, 1);
     assert_eq!(focused_key(&rt).as_deref(), Some("opt-r0"));
 
