@@ -249,6 +249,94 @@ def brotli_size(data: bytes) -> int | None:
     return None
 
 
+def _validate_safe_filename(name: object) -> str:
+    if (
+        not isinstance(name, str)
+        or not name
+        or "/" in name
+        or "\\" in name
+        or name in (".", "..")
+        or ".." in name
+    ):
+        raise ValueError(f"Unsafe filename in split manifest: {name!r}")
+    return name
+
+
+def _measure_chunk_entry(entry: dict, manifest_dir: pathlib.Path) -> dict:
+    file_name = _validate_safe_filename(entry.get("file"))
+    full_path = manifest_dir / file_name
+    raw = entry.get("raw_bytes") if isinstance(entry.get("raw_bytes"), int) else 0
+    gz = None
+    br = entry.get("brotli_bytes") if isinstance(entry.get("brotli_bytes"), int) else None
+    if full_path.is_file():
+        data = full_path.read_bytes()
+        raw = len(data)
+        gz = len(gzip.compress(data, mtime=0))
+        measured_br = brotli_size(data)
+        if measured_br is not None:
+            br = measured_br
+    imports = [str(x) for x in entry.get("imports", [])] if isinstance(entry.get("imports"), list) else []
+    split_points = [str(x) for x in entry.get("split_points", [])] if isinstance(entry.get("split_points"), list) else []
+    return {
+        "name": str(entry.get("name") or file_name),
+        "file": file_name,
+        "hash": entry.get("hash") if isinstance(entry.get("hash"), str) else None,
+        "imports": imports,
+        "split_points": split_points,
+        "sizes": {"raw": raw, "gzip": gz, "brotli": br},
+    }
+
+
+def analyze_split_manifest(manifest_path: str, main_report: dict) -> dict:
+    mpath = pathlib.Path(manifest_path)
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Invalid split manifest in {manifest_path}: root must be an object")
+    chunks_raw = manifest.get("chunks")
+    if not isinstance(chunks_raw, list):
+        raise ValueError(f"Invalid split manifest in {manifest_path}: missing chunks array")
+    manifest_dir = mpath.parent
+    main_obj = manifest.get("main") if isinstance(manifest.get("main"), dict) else {}
+    main_file = _validate_safe_filename(main_obj["file"]) if isinstance(main_obj.get("file"), str) else pathlib.Path(main_report["file"]).name
+    main_br = main_report["sizes"]["brotli"]
+    if main_br is None and isinstance(main_obj.get("brotli_bytes"), int):
+        main_br = main_obj["brotli_bytes"]
+    main_entry = {
+        "name": "main",
+        "file": main_file,
+        "hash": main_obj.get("hash") if isinstance(main_obj.get("hash"), str) else None,
+        "sizes": {
+            "raw": main_report["sizes"]["raw"],
+            "gzip": main_report["sizes"]["gzip"],
+            "brotli": main_br,
+        },
+    }
+    shared_raw = manifest.get("shared")
+    shared_entry = None
+    if isinstance(shared_raw, dict):
+        shared_copy = dict(shared_raw)
+        shared_copy.setdefault("name", "shared")
+        shared_entry = _measure_chunk_entry(shared_copy, manifest_dir)
+    chunks = [_measure_chunk_entry(item, manifest_dir) for item in chunks_raw]
+    all_mods = [main_entry] + ([shared_entry] if shared_entry is not None else []) + chunks
+    total_raw = sum(m["sizes"]["raw"] for m in all_mods)
+    total_gz = sum(m["sizes"]["gzip"] for m in all_mods) if all(m["sizes"]["gzip"] is not None for m in all_mods) else None
+    total_br = sum(m["sizes"]["brotli"] for m in all_mods) if all(m["sizes"]["brotli"] is not None for m in all_mods) else None
+    return {
+        "build_id": manifest.get("build_id") if isinstance(manifest.get("build_id"), str) else None,
+        "manifest": manifest_path,
+        "main": main_entry,
+        "shared": shared_entry,
+        "chunks": chunks,
+        "totals": {
+            "module_count": len(all_mods),
+            "raw": total_raw,
+            "gzip": total_gz,
+            "brotli": total_br,
+        },
+    }
+
+
 def main(argv: list[str]) -> int:
     if len(argv) >= 3 and argv[0] == "--strip-name":
         raw = pathlib.Path(argv[1]).read_bytes()
@@ -259,7 +347,35 @@ def main(argv: list[str]) -> int:
             return 1
         pathlib.Path(argv[2]).write_bytes(stripped)
         return 0
-    wasm_path = named_path = None
+    if len(argv) >= 2 and argv[0] == "--brotli-size":
+        strip_flag = False
+        file_arg = None
+        for tok in argv[1:]:
+            if tok == "--strip":
+                strip_flag = True
+            elif file_arg is None:
+                file_arg = tok
+            else:
+                sys.stderr.write(f"unknown option: {tok}\n")
+                return 2
+        if not file_arg:
+            sys.stderr.write("usage: wasm-size-report.py --brotli-size [--strip] FILE\n")
+            return 2
+        data = pathlib.Path(file_arg).read_bytes()
+        if strip_flag:
+            try:
+                data = strip_name_section(data)
+            except ValueError as err:
+                sys.stderr.write(f"error: {err}\n")
+                return 1
+        br_val = brotli_size(data)
+        if br_val is None:
+            sys.stderr.write("error: brotli compression requires node, bun, python brotli package, or brotli CLI\n")
+            return 1
+        print(br_val)
+        return 0
+    wasm_path = named_path = manifest_path = None
+    auto_manifest = True
     as_json = False
     use_twiggy = True
     i = 0
@@ -268,6 +384,10 @@ def main(argv: list[str]) -> int:
             wasm_path = argv[i + 1]; i += 2
         elif argv[i] == "--named" and i + 1 < len(argv):
             named_path = argv[i + 1]; i += 2
+        elif argv[i] in ("--manifest", "--split-manifest") and i + 1 < len(argv):
+            manifest_path = argv[i + 1]; i += 2
+        elif argv[i] == "--no-manifest":
+            auto_manifest = False; i += 1
         elif argv[i] == "--json":
             as_json = True; i += 1
         elif argv[i] == "--no-twiggy":
@@ -276,7 +396,7 @@ def main(argv: list[str]) -> int:
             sys.stderr.write(f"unknown option: {argv[i]}\n")
             return 2
     if not wasm_path:
-        sys.stderr.write("usage: wasm-size-report.py --wasm FILE [--named FILE] [--json] [--no-twiggy]\n")
+        sys.stderr.write("usage: wasm-size-report.py --wasm FILE [--named FILE] [--manifest FILE] [--json] [--no-twiggy]\n")
         return 2
 
     sb = pathlib.Path(wasm_path).read_bytes()
@@ -327,6 +447,18 @@ def main(argv: list[str]) -> int:
         "crates": [{"crate": k, "bytes": b, "share": b / fcode if fcode else 0, "functions": f} for k, b, f in crates[:20]],
         "top_functions": [{"index": idx, "name": nm, "crate": cr, "bytes": b, "share": b / fcode if fcode else 0} for idx, nm, cr, b in topf],
     }
+    eff_manifest = manifest_path
+    if not eff_manifest and auto_manifest:
+        sibling = pathlib.Path(wasm_path).parent / "split-manifest.json"
+        if sibling.is_file():
+            eff_manifest = str(sibling)
+    if eff_manifest:
+        try:
+            report["split"] = analyze_split_manifest(eff_manifest, report)
+        except (OSError, ValueError, json.JSONDecodeError) as err:
+            sys.stderr.write(f"error: {err}\n")
+            return 1
+
     if as_json:
         print(json.dumps(report, indent=2))
         return 0
@@ -336,6 +468,19 @@ def main(argv: list[str]) -> int:
     print(f"Total:  {len(sb):,} bytes raw | {gz:,} bytes gzip | {br_s}")
     print(f"Data:   {shipped['data_bytes']:,} bytes ({(shipped['data_bytes'] / len(sb) * 100 if sb else 0):.1f}% of raw)")
     print(f"Code:   {shipped['code_bytes']:,} bytes ({(shipped['code_bytes'] / len(sb) * 100 if sb else 0):.1f}% of raw, {len(named['bodies']):,} functions)")
+    if "split" in report:
+        sp = report["split"]
+        build_tag = f" (build {sp['build_id']})" if sp.get("build_id") else ""
+        rows = [sp["main"]] + ([sp["shared"]] if sp.get("shared") is not None else []) + sp["chunks"]
+        nw = max(18, *(len(r["name"]) for r in rows))
+        fw = max(24, *(len(r["file"]) for r in rows))
+        print(f"\nSplit chunks{build_tag}:\n  {'Chunk':<{nw}} {'File':<{fw}} {'Raw':>12} {'Brotli':>12}")
+        for r in rows:
+            r_br = f"{r['sizes']['brotli']:,}" if r["sizes"]["brotli"] is not None else "n/a"
+            print(f"  {r['name']:<{nw}} {r['file']:<{fw}} {r['sizes']['raw']:>12,} {r_br:>12}")
+        t_lbl = f"total ({sp['totals']['module_count']} modules)"
+        t_br = f"{sp['totals']['brotli']:,}" if sp["totals"]["brotli"] is not None else "n/a"
+        print(f"  {t_lbl:<{nw}} {'':<{fw}} {sp['totals']['raw']:>12,} {t_br:>12}")
     if sections:
         print(f"\nSections:\n  {'Section':<22} {'Bytes':>12} {'Share':>7}")
         for s in sections:

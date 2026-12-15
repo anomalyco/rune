@@ -287,3 +287,122 @@ test('Python fallback passes crate aggregation and truncated/malformed import un
     }
     execFileSync('python3', [PY_TESTS, '-v'], { encoding: 'utf8' });
 });
+
+test('analyzes split-manifest.json alongside main in JSON and text reports and supports --brotli-size', async () => {
+    const { analyzeSplitManifest, measureBrotliSize } = await import('./wasm-size-report.mjs');
+    const dir = mkdtempSync(join(tmpdir(), 'rune-wasm-split-report-'));
+    try {
+        const mainBytes = stripNameSection(buildSyntheticWasm({ includeNameSection: true }));
+        const namedBytes = buildSyntheticWasm({ includeNameSection: true });
+        const sharedBytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+            ...encodeSection(11, new Array(96).fill(0x42)),
+        ]);
+        const settingsBytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+            ...encodeSection(11, new Array(240).fill(0x55)),
+        ]);
+
+        const mainPath = join(dir, 'app_bg.wasm');
+        const namedPath = join(dir, 'named.wasm');
+        const sharedFile = 'shared.112233445566.wasm';
+        const settingsFile = 'settings.aabbccddeeff.wasm';
+        const manifestPath = join(dir, 'split-manifest.json');
+
+        writeFileSync(mainPath, mainBytes);
+        writeFileSync(namedPath, namedBytes);
+        writeFileSync(join(dir, sharedFile), sharedBytes);
+        writeFileSync(join(dir, settingsFile), settingsBytes);
+        writeFileSync(
+            manifestPath,
+            JSON.stringify({
+                build_id: '0123456789abcdef',
+                main: {
+                    file: 'app_bg.wasm',
+                    hash: '0'.repeat(64),
+                    raw_bytes: mainBytes.length,
+                    brotli_bytes: null,
+                },
+                shared: {
+                    name: 'shared',
+                    file: sharedFile,
+                    hash: '1'.repeat(64),
+                    raw_bytes: sharedBytes.length,
+                    brotli_bytes: null,
+                    imports: ['main'],
+                    split_points: [],
+                },
+                chunks: [
+                    {
+                        name: 'settings',
+                        file: settingsFile,
+                        hash: '2'.repeat(64),
+                        raw_bytes: settingsBytes.length,
+                        brotli_bytes: null,
+                        imports: ['main', 'shared'],
+                        split_points: ['rune_split_settings'],
+                    },
+                ],
+            }, null, 2),
+        );
+
+        // --brotli-size (raw and --strip) matches measureBrotliSize
+        const brRaw = Number.parseInt(
+            execFileSync(process.execPath, [CLI, '--brotli-size', mainPath], { encoding: 'utf8' }).trim(),
+            10,
+        );
+        assert.equal(brRaw, measureBrotliSize(mainBytes));
+        const brStripped = Number.parseInt(
+            execFileSync(process.execPath, [CLI, '--brotli-size', '--strip', namedPath], { encoding: 'utf8' }).trim(),
+            10,
+        );
+        assert.equal(brStripped, brRaw);
+
+        // Auto-detects sibling split-manifest.json for JSON output
+        const jsonOut = execFileSync(
+            process.execPath,
+            [CLI, '--wasm', mainPath, '--named', namedPath, '--json', '--no-twiggy'],
+            { encoding: 'utf8' },
+        );
+        const parsed = JSON.parse(jsonOut);
+        assert.equal(parsed.split.build_id, '0123456789abcdef');
+        assert.equal(parsed.split.main.file, 'app_bg.wasm');
+        assert.equal(parsed.split.main.sizes.raw, mainBytes.length);
+        assert.equal(parsed.split.shared.file, sharedFile);
+        assert.equal(parsed.split.shared.sizes.raw, sharedBytes.length);
+        assert.ok(parsed.split.shared.sizes.brotli > 0);
+        assert.equal(parsed.split.chunks.length, 1);
+        assert.equal(parsed.split.chunks[0].name, 'settings');
+        assert.equal(parsed.split.chunks[0].file, settingsFile);
+        assert.equal(parsed.split.chunks[0].sizes.raw, settingsBytes.length);
+        assert.ok(parsed.split.chunks[0].sizes.brotli > 0);
+        assert.equal(parsed.split.totals.module_count, 3);
+        assert.equal(parsed.split.totals.raw, mainBytes.length + sharedBytes.length + settingsBytes.length);
+        assert.equal(
+            parsed.split.totals.brotli,
+            parsed.split.main.sizes.brotli + parsed.split.shared.sizes.brotli + parsed.split.chunks[0].sizes.brotli,
+        );
+
+        // Text output prints per-chunk table with raw + brotli columns
+        const textOut = execFileSync(
+            process.execPath,
+            [CLI, '--wasm', mainPath, '--named', namedPath, '--no-twiggy'],
+            { encoding: 'utf8' },
+        );
+        assert.match(textOut, /Split chunks \(build 0123456789abcdef\):/);
+        assert.match(textOut, /shared\.112233445566\.wasm/);
+        assert.match(textOut, /settings\.aabbccddeeff\.wasm/);
+        assert.match(textOut, /total \(3 modules\)/);
+
+        // Rejects path traversal filenames in manifest
+        const badManifest = join(dir, 'bad-manifest.json');
+        writeFileSync(badManifest, JSON.stringify({
+            build_id: '0123456789abcdef',
+            main: { file: 'app_bg.wasm' },
+            chunks: [{ name: 'evil', file: '../evil.wasm' }],
+        }));
+        assert.throws(() => analyzeSplitManifest(badManifest, parsed), /Unsafe filename/);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
