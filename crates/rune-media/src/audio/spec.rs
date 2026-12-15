@@ -343,6 +343,14 @@ pub(crate) trait SinkDevice: Send {
     /// Discards all buffered unheard audio inside the device immediately.
     fn flush(&mut self) -> Result<(), SinkError>;
 
+    /// Notifies the sink that the caller explicitly called
+    /// [`AudioOutput::play`](super::AudioOutput::play), allowing backends held after an OS audio
+    /// interruption (such as iOS `AVAudioSession` ending without `ShouldResume`) to clear their
+    /// hold and rebind cleanly.
+    fn resume(&mut self) -> Result<(), SinkError> {
+        Ok(())
+    }
+
     /// Optional sleep duration when the sink does not pace writes by blocking on its own.
     fn pace(&self) -> Duration {
         Duration::ZERO

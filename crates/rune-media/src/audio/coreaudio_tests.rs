@@ -7,6 +7,7 @@ use super::coreaudio::{
     NUM_AUDIO_QUEUE_BUFFERS, RESAMPLE_LOOKAHEAD_FRAMES, audio_buffer_list_buffers,
     audio_buffer_list_buffers_mut, audio_buffer_list_byte_len, audio_buffer_list_total_channels,
     compute_hardware_tail_frames, plan_coreaudio_pool, scale_device_frames,
+    timing_from_ios_session,
 };
 use super::machine::frames_to_duration;
 use super::{
@@ -45,28 +46,13 @@ fn encode_u64_storage(declared_count: u32, entries: &[(u32, u32)]) -> (Vec<u64>,
 #[test]
 fn layout_invariants_match_coreaudio_c_abi() {
     assert_eq!(offset_of!(AudioBufferList, number_buffers), 0);
-    assert_eq!(
-        offset_of!(AudioBufferList, buffers),
-        AUDIO_BUFFER_LIST_BUFFERS_OFFSET
-    );
+    assert_eq!(offset_of!(AudioBufferList, buffers), AUDIO_BUFFER_LIST_BUFFERS_OFFSET);
     assert_eq!(align_of::<AudioBufferList>(), align_of::<AudioBuffer>());
     assert!(align_of::<u64>() >= align_of::<AudioBufferList>());
-    assert_eq!(
-        size_of::<FixedBufferList<0>>(),
-        AUDIO_BUFFER_LIST_BUFFERS_OFFSET
-    );
-    assert_eq!(
-        Some(size_of::<FixedBufferList<1>>()),
-        audio_buffer_list_byte_len(1)
-    );
-    assert_eq!(
-        Some(size_of::<FixedBufferList<4>>()),
-        audio_buffer_list_byte_len(4)
-    );
-    assert_eq!(
-        offset_of!(FixedBufferList<4>, buffers),
-        AUDIO_BUFFER_LIST_BUFFERS_OFFSET
-    );
+    assert_eq!(size_of::<FixedBufferList<0>>(), AUDIO_BUFFER_LIST_BUFFERS_OFFSET);
+    assert_eq!(Some(size_of::<FixedBufferList<1>>()), audio_buffer_list_byte_len(1));
+    assert_eq!(Some(size_of::<FixedBufferList<4>>()), audio_buffer_list_byte_len(4));
+    assert_eq!(offset_of!(FixedBufferList<4>, buffers), AUDIO_BUFFER_LIST_BUFFERS_OFFSET);
 
     #[cfg(target_pointer_width = "64")]
     {
@@ -153,26 +139,10 @@ fn multi_buffer_list_preserves_full_allocation_provenance() {
     let list = FixedBufferList {
         number_buffers: 4,
         buffers: [
-            AudioBuffer {
-                number_channels: 1,
-                data_byte_size: 8,
-                data: ch0.as_mut_ptr().cast(),
-            },
-            AudioBuffer {
-                number_channels: 2,
-                data_byte_size: 8,
-                data: ch1.as_mut_ptr().cast(),
-            },
-            AudioBuffer {
-                number_channels: 1,
-                data_byte_size: 8,
-                data: ch2.as_mut_ptr().cast(),
-            },
-            AudioBuffer {
-                number_channels: 4,
-                data_byte_size: 8,
-                data: ch3.as_mut_ptr().cast(),
-            },
+            AudioBuffer { number_channels: 1, data_byte_size: 8, data: ch0.as_mut_ptr().cast() },
+            AudioBuffer { number_channels: 2, data_byte_size: 8, data: ch1.as_mut_ptr().cast() },
+            AudioBuffer { number_channels: 1, data_byte_size: 8, data: ch2.as_mut_ptr().cast() },
+            AudioBuffer { number_channels: 4, data_byte_size: 8, data: ch3.as_mut_ptr().cast() },
         ],
     };
     let raw = ptr::from_ref(&list).cast::<AudioBufferList>();
@@ -203,21 +173,9 @@ fn multi_buffer_list_mut_preserves_provenance_for_trailing_entries() {
     let mut list = FixedBufferList {
         number_buffers: 3,
         buffers: [
-            AudioBuffer {
-                number_channels: 1,
-                data_byte_size: 8,
-                data: b0.as_mut_ptr().cast(),
-            },
-            AudioBuffer {
-                number_channels: 1,
-                data_byte_size: 8,
-                data: b1.as_mut_ptr().cast(),
-            },
-            AudioBuffer {
-                number_channels: 1,
-                data_byte_size: 8,
-                data: b2.as_mut_ptr().cast(),
-            },
+            AudioBuffer { number_channels: 1, data_byte_size: 8, data: b0.as_mut_ptr().cast() },
+            AudioBuffer { number_channels: 1, data_byte_size: 8, data: b1.as_mut_ptr().cast() },
+            AudioBuffer { number_channels: 1, data_byte_size: 8, data: b2.as_mut_ptr().cast() },
         ],
     };
 
@@ -440,6 +398,46 @@ fn pool_plan_scales_hal_slice_and_adds_lookahead_when_resampling() {
         plan_coreaudio_pool(192_000, 10, timing_for(48_000, MAX_HAL_BUFFER_FRAMES)).frames_per_buf,
         MAX_QUEUE_BUFFER_FRAMES
     );
+}
+
+#[test]
+fn ios_iphone_48khz_1024_frame_timing_pool_plan_and_tail_prevent_starvation() {
+    // Typical iPhone AVAudioSession route: 48 kHz, 1024-frame (21.33 ms) IOBufferDuration, 5 ms outputLatency.
+    let timing = timing_from_ios_session(48_000.0, 1_024.0 / 48_000.0, 0.005);
+    assert_eq!(
+        timing,
+        CoreAudioOutputTiming {
+            nominal_sample_rate: 48_000,
+            buffer_frame_size: 1_024,
+            safety_offset_frames: 0,
+            device_latency_frames: 240,
+            stream_latency_frames: 0,
+        }
+    );
+    assert_eq!(timing_from_ios_session(48_000.0, 0.02133, 0.005).buffer_frame_size, 1_024);
+
+    // Pull mode (10 ms target -> 160 requested frames/buf) and push mode (36 ms -> 576) both floor
+    // to the 1024-frame iOS I/O slice so 21.33 ms hardware callbacks never starve.
+    let pull_plan = plan_coreaudio_pool(48_000, 10, timing);
+    assert_eq!((pull_plan.hal_slice_frames, pull_plan.frames_per_buf, pull_plan.start_enqueued_buffers), (1_024, 1_024, 2));
+    assert_eq!(plan_coreaudio_pool(48_000, 36, timing).frames_per_buf, 1_024);
+
+    // Resampled 44.1 kHz stream into a 48 kHz / 1024-frame iOS route scales up with lookahead.
+    let resampled = plan_coreaudio_pool(44_100, 10, timing);
+    assert_eq!((resampled.hal_slice_frames, resampled.frames_per_buf), (941, 941 + RESAMPLE_LOOKAHEAD_FRAMES));
+
+    // Hardware tail accounts for 2 * 1024 I/O cycles + 240 frames outputLatency (2288 at 48 kHz, 2103 at 44.1 kHz).
+    assert_eq!(compute_hardware_tail_frames(48_000, timing), 2_288);
+    assert_eq!(compute_hardware_tail_frames(44_100, timing), 2_103);
+
+    // High Bluetooth outputLatency is preserved up to MAX_HW_TAIL_SECONDS; invalid values fall back cleanly.
+    let bt = timing_from_ios_session(48_000.0, 1_024.0 / 48_000.0, 0.25);
+    assert_eq!(compute_hardware_tail_frames(48_000, bt), 2 * 1_024 + 12_000);
+    let huge = timing_from_ios_session(48_000.0, 1_024.0 / 48_000.0, 10.0);
+    assert_eq!(compute_hardware_tail_frames(48_000, huge), 48_000 * MAX_HW_TAIL_SECONDS);
+    let invalid = timing_from_ios_session(f64::NAN, -0.02, f64::INFINITY);
+    assert_eq!(invalid, CoreAudioOutputTiming::default());
+    assert_eq!(plan_coreaudio_pool(48_000, 10, invalid).frames_per_buf, DEFAULT_HAL_BUFFER_FRAMES as usize);
 }
 
 #[test]
