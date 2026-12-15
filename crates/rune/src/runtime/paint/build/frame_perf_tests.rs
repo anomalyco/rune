@@ -12,21 +12,21 @@ fn cross_runtime_scalar_measure_reuses_shared_cache_with_zero_shaping_allocs() {
         "Layer 16", "Layer 17", "Layer 18", "Layer 19", "Layer 20", "Layer 21", "Layer 22", "Layer 23",
         "Layer 24", "Layer 25", "Layer 26", "Layer 27", "Layer 28", "Layer 29", "Layer 30", "Layer 31",
     ];
-    let style = TextStyle::new(13.0, 500.0);
 
     struct State {
+        style: TextStyle,
         measure_allocs: Cell<usize>,
     }
 
-    let make_view = move |s: &State, _: &mut Cx<State>| -> El {
+    fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut widths = [0.0f32; 32];
         let before = crate::tooling::test_alloc::allocs();
         for (slot, label) in widths.iter_mut().zip(LABELS) {
-            *slot = crate::text::measure(label, &[], style, None).0;
+            *slot = crate::text::measure(label, &[], s.style, None).0;
         }
         s.measure_allocs.set(crate::tooling::test_alloc::allocs() - before);
 
-        // 1,000-node tree sized from the 32 measured label widths.
+        // 1,000+ node tree sized from the 32 measured label widths.
         let mut groups = Vec::with_capacity(32);
         for (g, &w) in widths.iter().enumerate() {
             let mut items = Vec::with_capacity(31);
@@ -34,17 +34,18 @@ fn cross_runtime_scalar_measure_reuses_shared_cache_with_zero_shaping_allocs() {
                 items.push(
                     el().key(format!("n_{g}_{k}"))
                         .size(w.max(24.0), 8.0)
-                        .fill(Color::rgb(0.2, 0.3, 0.4)),
+                        .fill(Color::srgb_u8(51, 77, 102)),
                 );
             }
             groups.push(col().key(format!("g_{g}")).children(items));
         }
         col().key("root").w_full().h_full().children(groups)
-    };
+    }
 
+    let style = TextStyle::new(13.0, 500.0);
     let mut rt_warm = Runtime::new(
-        State { measure_allocs: Cell::new(usize::MAX) },
-        make_view,
+        State { style, measure_allocs: Cell::new(usize::MAX) },
+        view,
         (800.0, 600.0),
         Env::new(true, 1.0),
     );
@@ -52,8 +53,8 @@ fn cross_runtime_scalar_measure_reuses_shared_cache_with_zero_shaping_allocs() {
     assert!(rt_warm.core().tree.nodes.len() >= 1000);
 
     let mut rt_second = Runtime::new(
-        State { measure_allocs: Cell::new(usize::MAX) },
-        make_view,
+        State { style, measure_allocs: Cell::new(usize::MAX) },
+        view,
         (800.0, 600.0),
         Env::new(true, 1.0),
     );
@@ -84,13 +85,13 @@ fn unbounded_effect_layers_reuse_paint_keep_on_hover_and_drag() {
                     .key(format!("fx_{idx}"))
                     .effect_backdrop(true)
                     .size(120.0, 14.0)
-                    .fill(Color::rgba(0.15, 0.25, 0.4, 0.5)),
+                    .fill(Color::srgba_u8(38, 64, 102, 128)),
             );
         }
         let preview_color = if s.hover_preview {
-            Color::rgb(0.95, 0.45, 0.2)
+            Color::srgb_u8(242, 115, 51)
         } else {
-            Color::rgb(0.3, 0.3, 0.35)
+            Color::srgb_u8(77, 77, 89)
         };
         layers.push(
             col()
@@ -190,7 +191,7 @@ fn multi_depth_thousand_node_resting_pose_and_inh_cold_fast_paths_match_fresh_pa
             framed_leaves.push(
                 el().key(format!("fl_{i}"))
                     .size(20.0, 4.0)
-                    .fill(Color::rgb(0.25, 0.35, 0.45)),
+                    .fill(Color::srgb_u8(64, 89, 115)),
             );
         }
         let mut plain_leaves = Vec::with_capacity(350);
@@ -198,14 +199,14 @@ fn multi_depth_thousand_node_resting_pose_and_inh_cold_fast_paths_match_fresh_pa
             plain_leaves.push(
                 el().key(format!("pl_{i}"))
                     .size(20.0, 4.0)
-                    .fill(Color::rgb(0.45, 0.35, 0.25)),
+                    .fill(Color::srgb_u8(115, 89, 64)),
             );
         }
         let deep = nested_frame(
             10,
             el().key("deep_leaf")
                 .size(40.0, 12.0)
-                .fill(if s.tick == 0 { Color::WHITE } else { Color::rgb(0.9, 0.2, 0.2) }),
+                .fill(if s.tick == 0 { Color::WHITE } else { Color::srgb_u8(230, 51, 51) }),
         );
         let styled_cold = col()
             .key("styled_cold")
@@ -217,7 +218,7 @@ fn multi_depth_thousand_node_resting_pose_and_inh_cold_fast_paths_match_fresh_pa
                 row()
                     .key("cold_row")
                     .children((0..20).map(|k| {
-                        el().key(format!("cl_{k}")).size(5.0, 10.0).fill(Color::rgb(0.2, 0.7, 0.4))
+                        el().key(format!("cl_{k}")).size(5.0, 10.0).fill(Color::srgb_u8(51, 178, 102))
                     })),
             );
         col()
@@ -227,7 +228,7 @@ fn multi_depth_thousand_node_resting_pose_and_inh_cold_fast_paths_match_fresh_pa
             .child(
                 col()
                     .key("framed_box")
-                    .fill(Color::rgb(0.1, 0.1, 0.12))
+                    .fill(Color::srgb_u8(26, 26, 31))
                     .padding(4.0)
                     .children(framed_leaves),
             )

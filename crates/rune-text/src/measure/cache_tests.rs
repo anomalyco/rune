@@ -189,16 +189,30 @@ fn rest_reclaims_cache_and_bounds_stay_enforced() {
         let h = MeasureCache::hash_key(&s, meta);
         cache.insert(h, &s, meta, (i as f32, 18.0));
     }
-    assert_eq!(cache.entries.len(), MAX_ENTRIES);
-    assert_eq!(cache.order.len(), MAX_ENTRIES);
-    assert!(cache.bytes <= MAX_BYTES);
-    assert!(cache.lease.bytes() >= cache.bytes);
+    assert!(cache.entries.len() > 0 && cache.entries.len() <= MAX_ENTRIES);
+    assert!(cache.order.len() <= MAX_ENTRIES);
+    assert!(cache.heap_bytes() <= MAX_BYTES, "heap_bytes {} exceeded MAX_BYTES", cache.heap_bytes());
+    assert_eq!(cache.lease.bytes(), cache.heap_bytes(), "CACHES_GAUGE must match exact heap_bytes without double-counting");
     assert_eq!(cache.get(MeasureCache::hash_key("row-0", meta), "row-0", meta), None);
+    let newest = format!("row-{}", MAX_ENTRIES + 63);
+    assert_eq!(cache.get(MeasureCache::hash_key(&newest, meta), &newest, meta), Some(((MAX_ENTRIES + 63) as f32, 18.0)));
 
     let huge = "x".repeat(MAX_BYTES);
     let huge_h = MeasureCache::hash_key(&huge, meta);
     cache.insert(huge_h, &huge, meta, (999.0, 18.0));
     assert_eq!(cache.get(huge_h, &huge, meta), None);
+    assert!(cache.heap_bytes() <= MAX_BYTES);
+
+    // Scope change during a miss must discard the result instead of caching it.
+    clear_cache();
+    let shared = crate::system::shared_fonts::SharedDefaultFonts::new();
+    let mut ts = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    let out = get_or_measure(&mut ts, MeasureKind::Measure, "mid-miss", style, None, RichLayoutOptions::default(), |t| {
+        let _ = t.set_families("Inter", "Inter");
+        (42.0, 18.0)
+    });
+    assert_eq!(out, (42.0, 18.0));
+    assert_eq!(cache_len_for_test(), 0, "scope change during miss must discard insertion");
 
     let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
     let _ = measure("Before rest", &[], style, None);

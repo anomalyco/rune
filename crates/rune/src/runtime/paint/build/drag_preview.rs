@@ -734,7 +734,7 @@ impl RuntimeCore {
                 o, skip_paint, in_cache, blur_hole, effect_emitted, glyphs_clear, hit_clip,
                 mut hit_fade, mut hit_origin, primitive_start, surface_start, own_round, layer_round, ..
             } = self.open_node_layers(layers::NodeLayers {
-                i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold: &pcold, r, r_exact, radii, w, h, sc,
+                i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold_buf: Some(&pcold), r, r_exact, radii, w, h, sc,
                 scale_target: None, m, base_own: 1.0, base_opacity: effective_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark: 0, visible,
                 dissolve: false, additive_parent: false, is_flight: false, allow_cache: false, own_turn, gpu_presence_k: None, turned_layer_idx,
                 node_turn: node_turn.as_ref(), next, scale_motion: ScaleMotion::Still, vp,
@@ -747,7 +747,7 @@ impl RuntimeCore {
             let painted = !skip_paint && effective_opacity > 0.001 && o > 0.001 && visible;
             let (faded_slot, text_start, border_inset) = if painted {
                 self.paint_node_box(primitives::NodePaint {
-                    i, s, now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold: &pcold, r, r_exact, raw_edges,
+                    i, s, now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold_buf: Some(&pcold), r, r_exact, raw_edges,
                     shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size), radii, w, h, sc, scale_ratio: 1.0,
                     baked_stroke_scale: baked_stroke_scales.get(i).copied().unwrap_or(1.0),
                     o: o * hairline_alpha, base_own: 1.0, hairline_alpha, effective_opacity, base_opacity: effective_opacity,

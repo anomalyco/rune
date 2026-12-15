@@ -157,9 +157,6 @@ pub(in crate::runtime::paint::keep) fn note_painted(
             img_insts += 1;
         } else if kind == KIND_EFFECT {
             has_marker = true;
-            shift_vis = false;
-            shift_off = false;
-            layout_vis = false;
             if capture_slot != 0 {
                 inst_keep_ok = false;
             }
@@ -193,6 +190,11 @@ pub(in crate::runtime::paint::keep) fn note_painted(
         && rt.paint.inh_mod_of(&rt.paint.inh_scratch[i]).mark != 0
     {
         has_marker = true;
+    }
+    if has_marker {
+        shift_vis = false;
+        shift_off = false;
+        layout_vis = false;
     }
 
     let n = &rt.tree.nodes[i];

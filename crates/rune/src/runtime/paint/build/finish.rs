@@ -35,8 +35,7 @@ pub(super) struct NodeFinish<'a> {
     pub(super) p: &'a rune_motion::Presented,
     pub(super) pinh: &'a Inh,
     pub(super) pinh_clip: [f32; 4],
-    pub(super) pcold: &'a InhCold,
-    pub(super) pcold_from_parent: bool,
+    pub(super) pcold_buf: Option<&'a InhCold>,
     pub(super) parent_cold: u32,
     pub(super) parent_clip_id: u16,
     pub(super) first_instance: usize,
@@ -119,7 +118,7 @@ impl RuntimeCore {
     #[inline(always)]
     pub(super) fn finish_node_paint(&mut self, d: NodeFinish<'_>) {
         let NodeFinish {
-            i, n_nodes, s, p, pinh, pinh_clip, pcold, pcold_from_parent, parent_cold, parent_clip_id, first_instance, primitive_start,
+            i, n_nodes, s, p, pinh, pinh_clip, pcold_buf, parent_cold, parent_clip_id, first_instance, primitive_start,
             surface_start, faded_slot, text_start, border_inset, glyphs_clear, r, r_exact, r_paint_exact, rect_pt,
             screen_r, sc, scale_target, scale_lands_at_one, p_scale_tracked, unscaled, can_snap, gliding, pos_gliding, steps,
             snap_disabled, opens_snap_layer, snap_layer, snap_rest, off_d_rest, un_snapped_offset,
@@ -130,7 +129,7 @@ impl RuntimeCore {
             open_cache, skip_paint, is_flight, raised, own_scale_moving, scale_motion, cover,
             own_turn, node_turn, turn_index, growth_bottom, in_open_layer, own_faded, loop_drawn, layers,
         } = d;
-            let (eff_brightness, smart_invert_exempt, eff_color_matrix) = self.node_eff_color_filters(i, pcold);
+            let (eff_brightness, smart_invert_exempt, eff_color_matrix) = self.node_eff_color_filters(i, pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)));
             if (eff_brightness - 1.0).abs() > 1e-6 {
                 if self.paint.is_snapshot() { self.snapshot_apply_brightness(i, eff_brightness); }
                 else { blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend); }
@@ -249,7 +248,8 @@ impl RuntimeCore {
             let is_scroll_or_growth = n.scroll.is_some() || n.scroll_axes.x() || n.growth.is_some();
             let needs_cold_setup = origin_contain.is_some() || is_scroll_or_growth || self.tree.has_retained_layer || open_cache;
             let next_cold_opt = if needs_cold_setup {
-                let mut next_cold = *pcold;
+                let pc_orig = *pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
+                let mut next_cold = pc_orig;
                 if let Some(o) = origin_contain {
                     next_cold.contain_at(&mut next_rigid, o);
                 }
@@ -304,7 +304,7 @@ impl RuntimeCore {
                 let baked_scroll = self.tree.has_retained_layer
                     && self.apply_baked_retained_fallback_scroll(i, s, &mut dx, &mut dy, &mut next_rigid, &mut next_cold);
                 if !baked_scroll {
-                    self.step_node_rigid_glide(i, pcold, &mut next_cold, next_rigid, scroll_drawn_y, s);
+                    self.step_node_rigid_glide(i, &pc_orig, &mut next_cold, next_rigid, scroll_drawn_y, s);
                 }
                 if open_cache && sc > 1e-4 {
                     dx += (r_exact[0] / s - rect_pt[0]) / sc;
@@ -316,7 +316,10 @@ impl RuntimeCore {
                 None
             };
             let n = &self.tree.nodes[i];
-            let (mut cover_offset, mut outer) = (pcold.cover, pcold.outer);
+            let (mut cover_offset, mut outer, pc_fade, pc_fade_origin) = {
+                let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
+                (pc.cover, pc.outer, pc.fade, pc.fade_origin)
+            };
             let scale_motion = if cover.is_some() { ScaleMotion::Moving } else { scale_motion };
             if let Some((k, c)) = cover {
                 clip = intersect(clip, r);
@@ -326,7 +329,7 @@ impl RuntimeCore {
                 dy += rect_pt[1] - p.rect.y - pinh.dy + c[1] / k;
                 (scale, anchor, anchor_to) = (k, [rect_pt[0], rect_pt[1]], [rect_pt[0], rect_pt[1]]);
                 cover_offset = [dx - plain[0], dy - plain[1]];
-                outer = Some([pinh_clip, pcold.fade, pcold.fade_origin]);
+                outer = Some([pinh_clip, pc_fade, pc_fade_origin]);
             }
             if self.paint.is_snapshot() { self.paint.snapshot_push_child_clip(i, n.key.as_deref(), pre_child_clip, clip, child_round, own_child_fade, skip_paint, effective_opacity, s); }
             let full_clip = intersect(hit_clip, clip);
@@ -337,9 +340,12 @@ impl RuntimeCore {
                 }
                 self.paint.unturned_drawn[i] = (r.map(|v| v / s), if direct_shape_turn.is_some() { NO_CLIP } else { full_clip });
             }
+            let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
+            let pc_group_rect = pcold.group_rect;
+            let pc_snap_parent_left_moving = pcold.snap_parent.is_some_and(|sp| sp.left_moving());
             let group_rect = if hover_owner {
-                if !group_hidden { rect_pt } else { intersect(rect_pt, pcold.group_rect) }
-            } else { pcold.group_rect };
+                if !group_hidden { rect_pt } else { intersect(rect_pt, pc_group_rect) }
+            } else { pc_group_rect };
             let held_moving = pinh.held_moving() || own_scale_moving || cover.is_some();
             let next_screen_units = n.vis.resolve_screen_units(pcold.screen_units);
             let next_snap_parent = snap_rest.filter(|_| {
@@ -362,7 +368,7 @@ impl RuntimeCore {
                             self.tree.node_index.get(&eid).is_some_and(|&ci| self.tree.nodes[ci].parent() == Some(i))
                         }))
             });
-            let fast_cold_base = next_cold_opt.is_none() && cover.is_none() && pcold_from_parent;
+            let fast_cold_base = next_cold_opt.is_none() && cover.is_none() && pcold_buf.is_none() && pinh.cold == parent_cold;
             let keep_default_cold = fast_cold_base
                 && parent_cold == 0
                 && next_snap_parent.is_none()
@@ -391,12 +397,12 @@ impl RuntimeCore {
                 && snap_layer == 0
                 && growth_bottom.is_none()
                 && next_screen_units == crate::el::ScreenScale::NONE;
+            let same_snap_parent = next_snap_parent == pcold.snap_parent;
             let same_or_cleared_snap_parent = !keep_default_cold
                 && fast_cold_base
                 && parent_cold != 0
                 && pcold.clip_spill.is_none()
-                && (next_snap_parent == pcold.snap_parent
-                    || (next_snap_parent.is_none() && pcold.snap_parent.is_some()))
+                && (same_snap_parent || (next_snap_parent.is_none() && pcold.snap_parent.is_some()))
                 && kids_fade == pcold.first_fade
                 && hit_fade == pcold.fade
                 && hit_origin == pcold.fade_origin
@@ -415,7 +421,7 @@ impl RuntimeCore {
                 && smart_invert_exempt == pcold.smart_invert_exempt
                 && pressed == pcold.pressed
                 && press_to == pcold.press_to
-                && group_rect == pcold.group_rect
+                && group_rect == pc_group_rect
                 && group_hidden == pcold.group_hidden
                 && (scale_motion != ScaleMotion::Still || (scale, anchor, anchor_to) == pcold.still)
                 && (held_moving || (scale, anchor, anchor_to) == pcold.held)
@@ -433,14 +439,14 @@ impl RuntimeCore {
             } else if same_or_cleared_snap_parent
                 && let Some(cid) = inh::store_inh_clips_inline(&mut self.paint.inh_clips, parent_clip_id, full_clip, clip)
             {
-                let cidx = if next_snap_parent == pcold.snap_parent {
+                let cidx = if same_snap_parent {
                     parent_cold
                 } else if let Some((cached_parent, cleared_idx)) = self.paint.cleared_snap_parent_cold
                     && cached_parent == parent_cold
                 {
                     cleared_idx
                 } else {
-                    let mut nc = *pcold;
+                    let mut nc = *pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
                     nc.snap_parent = None;
                     let cleared_idx = self.paint.store_inh_cold(parent_cold, nc);
                     self.paint.cleared_snap_parent_cold = Some((parent_cold, cleared_idx));
@@ -448,7 +454,7 @@ impl RuntimeCore {
                 };
                 (cid, cidx)
             } else {
-                let mut next_cold = next_cold_opt.unwrap_or(*pcold);
+                let mut next_cold = next_cold_opt.unwrap_or_else(|| *pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)));
                 next_cold.first_fade = kids_fade;
                 next_cold.fade = hit_fade;
                 next_cold.fade_origin = hit_origin;
@@ -472,8 +478,8 @@ impl RuntimeCore {
                 next_cold.press_to = press_to;
                 next_cold.group_rect = group_rect;
                 next_cold.group_hidden = group_hidden;
-                next_cold.still = if scale_motion == ScaleMotion::Still { (scale, anchor, anchor_to) } else { pcold.still };
-                next_cold.held = if !held_moving { (scale, anchor, anchor_to) } else { pcold.held };
+                if scale_motion == ScaleMotion::Still { next_cold.still = (scale, anchor, anchor_to); }
+                if !held_moving { next_cold.held = (scale, anchor, anchor_to); }
                 next_cold.scale_target = if cover.is_some() { scale } else { scale_target };
                 next_cold.scale_lands_at_one = if cover.is_some() { false } else { scale_lands_at_one };
                 next_cold.press_off_by = if cover.is_some() { [0.0; 2] } else { press_off_by };
@@ -533,7 +539,7 @@ impl RuntimeCore {
             // group: a press in the same frame as the move that reveals it finds it, as a page's
             // `:hover` applies before the press does. Entering elements on frame 0 keep `rect_pt`.
             let (hit_opacity, hit_rect) = if effective_opacity > 0.001 { (effective_opacity, rect_pt) }
-                else if group_hidden { (hit_opacity, intersect(rect_pt, pcold.group_rect)) }
+                else if group_hidden { (hit_opacity, intersect(rect_pt, pc_group_rect)) }
                 else { (hit_opacity, rect_pt) };
             if !self.paint.is_masked_snapshot_pass() {
                 self.register_node_hits(i, pinh_clip, (hit_opacity, visible), hit_rect, (press_k, press_anchor, hit_press_off));
@@ -558,7 +564,7 @@ impl RuntimeCore {
                         && !pos_gliding
                         && press_off_by == [0.0; 2]
                         && !self.paint.pixel_snap.node_gliding(self.tree.nodes[i].id)
-                        && pcold.snap_parent.is_none_or(|sp| !sp.left_moving())
+                        && !pc_snap_parent_left_moving
                         && self.paint.pixel_snap.layer_settled(snap_layer));
                 self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_kept && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity }));
             }

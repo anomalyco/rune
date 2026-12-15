@@ -19,6 +19,7 @@ use crate::{RichLayoutOptions, TextSystem};
 
 const MAX_ENTRIES: usize = 1024;
 const MAX_BYTES: usize = 128 << 10;
+const SLOT_BYTES: usize = size_of::<(u64, MeasureEntry)>();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum MeasureKind {
@@ -138,13 +139,6 @@ struct MeasureEntry {
     out: (f32, f32),
 }
 
-impl MeasureEntry {
-    #[inline]
-    fn bytes(&self) -> usize {
-        size_of::<Self>() + self.text.len()
-    }
-}
-
 struct LastMeasure {
     hash: u64,
     text: String,
@@ -158,7 +152,9 @@ struct MeasureCache {
     last: Option<LastMeasure>,
     entries: FxHashMap<u64, MeasureEntry>,
     order: VecDeque<u64>,
-    bytes: usize,
+    /// Heap bytes of `Box<str>` payloads stored in `entries` (inline `MeasureEntry` storage is
+    /// already accounted in `entries.capacity() * SLOT_BYTES`).
+    text_bytes: usize,
     lease: CacheLease,
 }
 
@@ -171,16 +167,19 @@ impl MeasureCache {
     }
 
     #[inline]
-    fn sync_gauge(&mut self) {
+    fn heap_bytes(&self) -> usize {
         let front = self.last.as_ref().map_or(0, |l| l.text.capacity());
-        let map_bytes = self.entries.capacity().saturating_mul(size_of::<(u64, MeasureEntry)>());
+        let map_bytes = self.entries.capacity().saturating_mul(SLOT_BYTES);
         let order_bytes = self.order.capacity().saturating_mul(size_of::<u64>());
-        self.lease.set(
-            self.bytes
-                .saturating_add(front)
-                .saturating_add(map_bytes)
-                .saturating_add(order_bytes),
-        );
+        self.text_bytes
+            .saturating_add(front)
+            .saturating_add(map_bytes)
+            .saturating_add(order_bytes)
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        self.lease.set(self.heap_bytes());
     }
 
     fn reset(&mut self, scope: Option<MeasureScope>) {
@@ -188,8 +187,24 @@ impl MeasureCache {
         self.last = None;
         self.entries = FxHashMap::default();
         self.order = VecDeque::new();
-        self.bytes = 0;
+        self.text_bytes = 0;
         self.lease.set(0);
+    }
+
+    fn evict_oldest(&mut self, keep_hash: u64) -> Option<bool> {
+        while let Some(oldest) = self.order.pop_front() {
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.text_bytes -= old.text.len();
+                if oldest == keep_hash {
+                    return Some(true);
+                }
+                if self.last.as_ref().is_some_and(|l| l.hash == oldest) {
+                    self.last = None;
+                }
+                return Some(false);
+            }
+        }
+        None
     }
 
     fn set_last(&mut self, hash: u64, text: &str, meta: MeasureKey, out: (f32, f32)) {
@@ -210,6 +225,23 @@ impl MeasureCache {
         }
     }
 
+    fn enforce_budget(&mut self, keep_hash: u64) -> bool {
+        let mut evicted_self = false;
+        while self.entries.len() > MAX_ENTRIES || self.heap_bytes() > MAX_BYTES {
+            let Some(was_self) = self.evict_oldest(keep_hash) else {
+                break;
+            };
+            evicted_self |= was_self;
+        }
+        if self.heap_bytes() > MAX_BYTES {
+            self.last = None;
+        }
+        if evicted_self && self.last.as_ref().is_some_and(|l| l.hash == keep_hash) {
+            self.last = None;
+        }
+        evicted_self
+    }
+
     fn get(&mut self, hash: u64, text: &str, meta: MeasureKey) -> Option<(f32, f32)> {
         if let Some(last) = &self.last
             && last.hash == hash
@@ -220,41 +252,34 @@ impl MeasureCache {
         }
         let out = self.entries.get(&hash).filter(|e| e.meta == meta && &*e.text == text)?.out;
         self.set_last(hash, text, meta, out);
+        self.enforce_budget(hash);
         self.sync_gauge();
         Some(out)
     }
 
     fn insert(&mut self, hash: u64, text: &str, meta: MeasureKey, out: (f32, f32)) {
-        let entry = MeasureEntry { text: text.into(), meta, out };
-        if entry.bytes() > MAX_BYTES {
+        if text.len().saturating_add(SLOT_BYTES).saturating_add(size_of::<u64>()) > MAX_BYTES / 2 {
             return;
         }
-        self.bytes += entry.bytes();
+        // Keep `entries` and `order` container capacities bounded inside `MAX_BYTES / 2` by
+        // evicting before a growth that would push table overhead past half the byte budget.
+        if !self.entries.contains_key(&hash)
+            && self.entries.capacity() > 0
+            && self.entries.len() >= self.entries.capacity()
+        {
+            let next_map_bytes = self.entries.capacity().saturating_mul(2).saturating_mul(SLOT_BYTES);
+            if next_map_bytes > MAX_BYTES / 2 {
+                self.evict_oldest(hash);
+            }
+        }
+        let entry = MeasureEntry { text: text.into(), meta, out };
+        self.text_bytes += entry.text.len();
         match self.entries.insert(hash, entry) {
-            Some(old) => self.bytes -= old.bytes(),
+            Some(old) => self.text_bytes -= old.text.len(),
             None => self.order.push_back(hash),
         }
-        let mut evicted_key = false;
-        while self.entries.len() > MAX_ENTRIES || self.bytes > MAX_BYTES {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(old) = self.entries.remove(&oldest) {
-                self.bytes -= old.bytes();
-                if oldest == hash {
-                    evicted_key = true;
-                } else if self.last.as_ref().is_some_and(|l| l.hash == oldest) {
-                    self.last = None;
-                }
-            }
-        }
-        if evicted_key {
-            if self.last.as_ref().is_some_and(|l| l.hash == hash) {
-                self.last = None;
-            }
-        } else {
-            self.set_last(hash, text, meta, out);
-        }
+        self.set_last(hash, text, meta, out);
+        self.enforce_budget(hash);
         self.sync_gauge();
     }
 }
@@ -300,10 +325,10 @@ pub(super) fn get_or_measure(
     };
     let meta = MeasureKey { kind, max_width_bits, options_bits: encode_options(options), style };
     let hash = MeasureCache::hash_key(text, meta);
-    let scope = scope_of(t);
+    let scope_before = scope_of(t);
     let hit = CACHE.with_borrow_mut(|c| {
-        if c.scope != Some(scope) {
-            c.reset(Some(scope));
+        if c.scope != Some(scope_before) {
+            c.reset(Some(scope_before));
             return None;
         }
         c.get(hash, text, meta)
@@ -313,10 +338,11 @@ pub(super) fn get_or_measure(
     }
     let unresolved_before = t.has_unresolved_fallback;
     let out = compute(t);
-    if t.has_unresolved_fallback != unresolved_before {
+    let scope_after = scope_of(t);
+    if t.has_unresolved_fallback != unresolved_before || scope_after != scope_before {
+        CACHE.with_borrow_mut(|c| c.reset(Some(scope_after)));
         return out;
     }
-    let scope_after = scope_of(t);
     CACHE.with_borrow_mut(|c| {
         if c.scope != Some(scope_after) {
             c.reset(Some(scope_after));

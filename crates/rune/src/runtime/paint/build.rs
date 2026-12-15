@@ -626,16 +626,11 @@ impl RuntimeCore {
                     (&mut clip, &mut pinh_clips.0, fade, fade_origin, &mut rounded, &mut visible, &mut mixed_mask_fade),
                 );
             }
-            let pcold_from_parent = pcold_buf.is_none() && pinh.cold == parent_cold;
-            if pcold_buf.is_none() && pinh.cold != 0 {
-                pcold_buf = Some(*self.paint.inh_cold_of(&pinh));
-            }
-            let pcold_ref: &InhCold = pcold_buf.as_ref().unwrap_or(&InhCold::DEFAULT);
             let layers::LayerScope {
                 o, skip_paint, in_cache, open_cache, blur_hole, effect_emitted, glyphs_clear,
                 mut hit_clip, hit_fade, hit_origin, primitive_start, surface_start, own_round, layer_round,
             } = self.open_node_layers(layers::NodeLayers {
-                i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold: pcold_ref, r, r_exact: r_paint_exact, radii, w, h, sc,
+                i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold_buf: pcold_buf.as_ref(), r, r_exact: r_paint_exact, radii, w, h, sc,
                 scale_target: p_scale_tracked.then_some(scale_target),
                 m, base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
                 additive_parent, is_flight, allow_cache: !self.paint.is_snapshot(), own_turn, gpu_presence_k, turned_layer_idx,
@@ -676,12 +671,12 @@ impl RuntimeCore {
             };
             if marquee_snap && loop_drawn {
                 let mq_ok = can_snap && !snap_disabled && !gliding && !isolate && !skip_paint && !in_cache && unscaled && own_offset_snapped && node_turn.is_none();
-                self.note_marquee_for_build_cold(i, s, &pinh, pcold_ref, mq_ok, [clip, fade, fade_origin]);
+                self.note_marquee_for_build_cold(i, s, &pinh, pcold_buf.as_ref(), mq_ok, [clip, fade, fade_origin]);
             }
             let (faded_slot, text_start, border_inset) = if painted {
                 let leaf_vp = self.paint.retained_leaf_vp_px(vp, self.instances.len());
                 self.paint_or_snapshot_node_box(primitives::NodePaint {
-                    i, s, now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold: pcold_ref, r, r_exact: r_paint_exact, raw_edges,
+                    i, s, now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold_buf: pcold_buf.as_ref(), r, r_exact: r_paint_exact, raw_edges,
                     shape: (snaps, shape_origin, shape_size),
                     radii, w, h, sc, scale_ratio: 1.0, baked_stroke_scale: 1.0,
                     o: o * hairline_alpha,
@@ -701,7 +696,7 @@ impl RuntimeCore {
                 (None, None, [0.0; 4])
             };
             self.finish_node_paint(finish::NodeFinish {
-                i, n_nodes, s, p: &p, pinh: &pinh, pinh_clip: pinh_clips.0, pcold: pcold_ref, pcold_from_parent, parent_cold, parent_clip_id, first_instance,
+                i, n_nodes, s, p: &p, pinh: &pinh, pinh_clip: pinh_clips.0, pcold_buf: pcold_buf.as_ref(), parent_cold, parent_clip_id, first_instance,
                 primitive_start, surface_start, faded_slot, text_start, border_inset, glyphs_clear, r, r_exact,
                 r_paint_exact, rect_pt, screen_r, sc, scale_target, scale_lands_at_one, p_scale_tracked, unscaled,
                 can_snap, gliding, pos_gliding, steps, snap_disabled, opens_snap_layer, snap_layer, snap_rest,
