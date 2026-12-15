@@ -403,7 +403,7 @@ impl Host {
             w.native.mode.rebind();
         }
         #[cfg(target_os = "macos")]
-        { w.native.present = present; w.native.prime.stop(); w.native.launch_drawables = crate::window::surface::LaunchDrawables::Steady; w.reset_launch_display(); w.reset_present_drain(); w.native.copy_src.reset(); w.native.metal_alpha.reset(); w.note_surface_configured(); }
+        { w.native.present = present; w.native.prime.stop(); w.native.launch_drawables = crate::window::surface::LaunchDrawables::Steady; w.native.demote_expose.clear(); w.reset_launch_display(); w.reset_present_drain(); w.native.copy_src.reset(); w.native.metal_alpha.reset(); w.note_surface_configured(); }
         self.sync_window_backdrop(true);
         true
     }

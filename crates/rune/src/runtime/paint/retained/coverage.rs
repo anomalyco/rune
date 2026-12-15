@@ -22,7 +22,7 @@ use crate::runtime::rect::intersect;
 /// viewport. Clamping virtual lists to their own mounted overscan (`<= 1.0` vp) prevents
 /// `POSE_MAX_CAPTURE_OVERSCAN_VP` (`8.0`) from rasterizing multi-screen off-screen content beyond
 /// the virtual window and avoids per-frame `cull_rect_px` thrash when virtual overscan `< 0.5` vp.
-const POSE_VIRTUAL_MAX_CAPTURE_OVERSCAN_VP: f32 = 1.0;
+const POSE_VIRTUAL_MAX_CAPTURE_OVERSCAN_VP: f32 = 2.0;
 const POSE_VIRTUAL_MIN_CAPTURE_OVERSCAN_PT: f32 = 64.0;
 
 impl PaintState {

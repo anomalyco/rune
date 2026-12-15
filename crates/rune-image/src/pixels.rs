@@ -162,6 +162,30 @@ pub(crate) struct FrameInner {
     image_state: std::sync::OnceLock<std::sync::Weak<crate::State>>,
 }
 
+thread_local! {
+    static SUPPRESS_GPU_ONLY_NOTIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+pub(crate) fn gpu_only_notify_suppressed() -> bool {
+    SUPPRESS_GPU_ONLY_NOTIFY.with(std::cell::Cell::get)
+}
+
+/// Runs `f` while suppressing synchronous `Pixels::set_gpu_only` live-wake notifications on the
+/// current thread (used by idle-rest atlas compaction so background threads' live updates are
+/// never consumed or dropped while avoiding a redundant idle-rest GPU redraw).
+pub(crate) fn with_suppressed_gpu_only_notify<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SUPPRESS_GPU_ONLY_NOTIFY.with(|c| c.set(self.0));
+        }
+    }
+    let prev = SUPPRESS_GPU_ONLY_NOTIFY.with(|c| c.replace(true));
+    let _guard = Reset(prev);
+    f()
+}
+
 impl FrameInner {
     #[inline]
     pub(crate) fn gpu_slot(&self) -> Option<&Arc<crate::gpu_upload::GpuResidentSlot>> {

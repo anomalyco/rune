@@ -743,13 +743,14 @@ impl Presented {
     }
 
     #[inline(always)]
-    pub(crate) fn same_surface(
-        &self,
-        rt: &RuntimeCore,
-        config: &rune_gpu::SurfaceConfiguration,
-        surface: PresentedSurface,
-    ) -> bool {
+    pub(crate) fn same_surface(&self, rt: &RuntimeCore, config: &rune_gpu::SurfaceConfiguration, surface: PresentedSurface) -> bool {
         self.valid && self.same_shown_surface(rt, config, surface, false)
+    }
+
+    /// Exact shown-surface match independent of `valid` (for active `after_presented` blits).
+    #[inline(always)]
+    pub(crate) fn exact_shown_surface(&self, rt: &RuntimeCore, config: &rune_gpu::SurfaceConfiguration, surface: PresentedSurface) -> bool {
+        self.same_shown_surface(rt, config, surface, false)
     }
 
     fn same_shown_surface(

@@ -571,6 +571,7 @@ impl Host {
             prime,
             launch_display: crate::window::surface::LaunchDisplay::Settled,
             launch_drawables,
+            demote_expose: crate::window::surface::launch_drawables::DemoteExpose::Idle,
             hidden_drawable: crate::window::HiddenDrawable::Full,
             copy_src: crate::window::MetalCopySrc::FramebufferOnly,
             metal_alpha: crate::window::MetalAlpha::Opaque,
