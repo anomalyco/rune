@@ -1,6 +1,6 @@
 //! WinRT composition target, pooled visuals, and acrylic brushes for one material host.
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use windows::Foundation::Numerics::Plane;
 use windows::UI::Color as WinColor;

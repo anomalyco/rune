@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use parley::fontique::{Blob, Collection, FamilyId};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::{blobs, register_blob, system_fonts_enabled};
 use crate::fonts::aliases::FamilyAliases;

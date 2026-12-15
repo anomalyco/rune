@@ -605,11 +605,11 @@ fn eviction_guard_protects_only_pinned_pip_phases() {
 
 #[test]
 fn stall_tracker_never_kills_player_during_or_right_after_pip() {
-    #[cfg(all(target_os = "macos", feature = "macos-media"))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
     use crate::video::macos::playback::{
         STALL_NUDGE_DELAY, STALL_RECREATE_DELAY, StallAction, StallSample, StallTracker,
     };
-    #[cfg(not(all(target_os = "macos", feature = "macos-media")))]
+    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"))))]
     use crate::video::mac_playback::{
         STALL_NUDGE_DELAY, STALL_RECREATE_DELAY, StallAction, StallSample, StallTracker,
     };
@@ -707,4 +707,17 @@ fn macos_pip_delegate_registers_selectors_and_distinct_kvo_contexts() {
         assert!(!pip::has_host_content_view(mtm));
         assert!(pip::nsapp_is_null(), "find_host_content_view must not instantiate NSApp");
     }
+}
+
+#[cfg(all(target_os = "ios", feature = "ios-media"))]
+#[test]
+fn ios_pip_stub_reports_unavailable_and_ignores_requests() {
+    let player = crate::video::Video::url("https://example.com/clip.mp4");
+    assert!(!player.can_enter_picture_in_picture());
+    assert!(!player.is_picture_in_picture());
+    player.request_picture_in_picture();
+    assert!(!player.can_enter_picture_in_picture());
+    assert!(!player.is_picture_in_picture());
+    player.exit_picture_in_picture();
+    assert!(!player.is_picture_in_picture());
 }

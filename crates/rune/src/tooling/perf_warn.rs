@@ -88,7 +88,7 @@ fn warn_once(site: String, message: impl FnOnce() -> String) {
 #[cfg(debug_assertions)]
 fn warn_once_dyn(site: String, message: &mut dyn FnMut() -> String) {
     // Keys are labels built here from the app's own node paths and call sites, never external input.
-    static WARNED: Mutex<Option<rustc_hash::FxHashSet<String>>> = Mutex::new(None);
+    static WARNED: Mutex<Option<rune_core::fx::FxHashSet<String>>> = Mutex::new(None);
     #[cfg(test)]
     let site = format!("{:?} {site}", std::thread::current().id());
     if !enabled() || !WARNED.lock().unwrap().get_or_insert_default().insert(site) { return }

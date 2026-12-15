@@ -10,7 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::render::{Instance, Kind, ScrollBlit};
 

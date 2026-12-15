@@ -44,7 +44,6 @@ rune-paint = { workspace = true }
 rune-present = { workspace = true }
 rune-staging = { workspace = true }
 rune-text = { workspace = true }
-rustc-hash = { workspace = true }
 wgpu = { workspace = true, features = ["std", "wgsl"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

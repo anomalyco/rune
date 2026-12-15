@@ -312,7 +312,7 @@ def web_dir(pkg):
 def has_web_dir(d):
     return os.path.isdir(d) or (bool(root_dir) and os.path.isdir(os.path.join(root_dir, d)))
 def with_embedded(entries):
-    return [p for p, n in entries if "embedded-fonts" in n.get("features", []) and not (has_dep and p.get("source") is None)]
+    return [p for p, n in entries if any(f in n.get("features", []) for f in ("embedded-fonts", "embedded-sans")) and not (has_dep and p.get("source") is None)]
 text_embedded = with_embedded(text_pkgs)
 rune_embedded = with_embedded(rune_pkgs)
 # Prefer rune-text / rune-ui-text with crate-local assets/web (present in git, versioned vendor

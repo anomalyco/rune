@@ -50,7 +50,7 @@ fn custom_action_ids_never_collide_with_android_standard_or_framework_actions() 
         0x0102_0036, 0x0102_003d, 0x0102_005e, 0x7F00_0001, -1, i32::MIN, i32::MAX,
     ];
     let mut id_map = CustomActionIdMap::new();
-    let mut seen = rustc_hash::FxHashSet::default();
+    let mut seen = rune_core::fx::FxHashSet::default();
     for ak_id in samples {
         let android_id = id_map.get_or_assign(ak_id).expect("custom action id assigned");
         assert!(seen.insert(android_id), "distinct AccessKit IDs must get distinct Android IDs");

@@ -12,7 +12,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, mpsc};
 
 use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 use wayland_backend::client::Backend;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};

@@ -7,16 +7,25 @@ use super::builtin;
 #[test]
 fn builtin_table_contains_core_unique_sorted_shader_hashes() {
     let hashes = builtin::source_hashes();
-    let expected = if cfg!(target_os = "macos") { 22 } else { 24 };
-    assert_eq!(hashes.len(), expected, "expected {expected} core precompiled built-in Metal shaders");
+    let expected = if cfg!(target_os = "macos") { 7 } else { 9 };
+    assert_eq!(hashes.len(), expected, "expected {expected} flat-frame core precompiled built-in Metal shaders");
     for pair in hashes.windows(2) {
         assert!(pair[0] < pair[1], "builtin SOURCES must be strictly sorted: {:?} >= {:?}", pair[0], pair[1]);
+    }
+    let effects_hashes = builtin::effects_source_hashes();
+    assert_eq!(effects_hashes.len(), 15, "expected 15 lazy effects precompiled Metal shaders");
+    for pair in effects_hashes.windows(2) {
+        assert!(pair[0] < pair[1], "effects SOURCES must be strictly sorted: {:?} >= {:?}", pair[0], pair[1]);
     }
     let mipmap_hash = source_hash(crate::mipmap::DOWNSAMPLE_WGSL);
     let short = builtin::short_hash(&mipmap_hash);
     assert!(
-        hashes.binary_search(&short.as_str()).is_ok(),
-        "DOWNSAMPLE_WGSL hash {short} missing from builtin_table.rs"
+        hashes.binary_search(&short.as_str()).is_err(),
+        "DOWNSAMPLE_WGSL hash {short} must live in effects_table.rs, not core builtin_table.rs"
+    );
+    assert!(
+        effects_hashes.binary_search(&short.as_str()).is_ok(),
+        "DOWNSAMPLE_WGSL hash {short} missing from effects_table.rs"
     );
 }
 
@@ -207,6 +216,9 @@ fn builtin_shader_resolves_from_metallib_with_no_wgsl_compiler_hook() {
     if !shared.builtin_usable() {
         return;
     }
+
+    // Register the lazy effects library (which holds DOWNSAMPLE_WGSL) as MipmapGenerator::new does.
+    builtin::register_effects_metallib();
 
     // 1. Built-in shader Ir skips parsing completely even when hooks = None.
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);

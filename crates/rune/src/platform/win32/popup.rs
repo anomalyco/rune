@@ -24,7 +24,7 @@ mod win32_tests;
 
 use std::rc::Rc;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 use windows_sys::Win32::Foundation::HWND;
 
 use crate::WindowHandle;

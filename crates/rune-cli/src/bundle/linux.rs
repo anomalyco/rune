@@ -13,10 +13,15 @@ use crate::bundle::archive::{
     write_deb_archive, write_tar_gz,
 };
 use crate::bundle::config::{ResolvedBundleConfig, validate_single_line_text};
+use crate::bundle::macos::icon_composer_stem;
 use crate::bundle::pipeline::run_command_spec;
+use crate::bundle::windows::DEFAULT_MSIX_ICON_PNG;
 use crate::bundle::{BundleFormat, BundleTargetOs, CommandSpec};
 
 const DEB_DESKTOP_HOOK: &str = "#!/bin/sh\nset -e\nif command -v update-desktop-database >/dev/null 2>&1; then\n  update-desktop-database -q /usr/share/applications || true\nfi\n";
+
+/// Minimal valid 1×1 transparent RGBA PNG staged in AppDir when no Linux icon is provided.
+pub const DEFAULT_APPIMAGE_ICON_PNG: &[u8] = DEFAULT_MSIX_ICON_PNG;
 
 /// Output produced by [`package_linux`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,8 +81,21 @@ fn validate_desktop_value(field: &str, value: &str) -> Result<(), CliError> {
     Ok(())
 }
 
+fn linux_icon_file(cfg: &ResolvedBundleConfig) -> Option<&Path> {
+    cfg.icon
+        .as_deref()
+        .filter(|path| icon_composer_stem(path).is_none())
+}
+
 /// Renders an injection-safe FreeDesktop `<app_id>.desktop` file.
 pub fn render_desktop_entry(cfg: &ResolvedBundleConfig) -> Result<String, CliError> {
+    render_desktop_entry_with_icon(cfg, linux_icon_file(cfg).is_some())
+}
+
+fn render_desktop_entry_with_icon(
+    cfg: &ResolvedBundleConfig,
+    include_icon: bool,
+) -> Result<String, CliError> {
     validate_desktop_value("Name", &cfg.name)?;
     validate_desktop_value("Exec", &cfg.bin)?;
     validate_desktop_value("StartupWMClass", &cfg.app_id)?;
@@ -114,7 +132,9 @@ pub fn render_desktop_entry(cfg: &ResolvedBundleConfig) -> Result<String, CliErr
     out.push_str("Type=Application\n");
     writeln!(out, "Name={}", cfg.name).ok();
     writeln!(out, "Exec={exec_line}").ok();
-    writeln!(out, "Icon={}", cfg.app_id).ok();
+    if include_icon {
+        writeln!(out, "Icon={}", cfg.app_id).ok();
+    }
     out.push_str("Terminal=false\n");
     writeln!(out, "StartupWMClass={}", cfg.app_id).ok();
     writeln!(out, "Categories={categories}").ok();
@@ -190,9 +210,7 @@ pub fn planned_output_path(cfg: &ResolvedBundleConfig, fmt: BundleFormat) -> Pat
 }
 
 fn icon_fhs_rel_path(cfg: &ResolvedBundleConfig) -> Option<String> {
-    let ext = cfg
-        .icon
-        .as_deref()?
+    let ext = linux_icon_file(cfg)?
         .extension()
         .and_then(|s| s.to_str())
         .map(str::to_ascii_lowercase)
@@ -231,7 +249,7 @@ pub fn assemble_linux_dir(cfg: &ResolvedBundleConfig, binary: &Path) -> Result<P
     fs::write(apps_dir.join(format!("{}.desktop", cfg.app_id)), desktop.as_bytes())
         .map_err(|err| error_fmt(format_args!("failed to write .desktop file: {err}")))?;
 
-    if let (Some(icon), Some(rel)) = (&cfg.icon, icon_fhs_rel_path(cfg)) {
+    if let (Some(icon), Some(rel)) = (linux_icon_file(cfg), icon_fhs_rel_path(cfg)) {
         copy_path_recursive(icon, &dir.join(rel))?;
     }
     let res_root = dir.join("usr").join("share").join(debian_package_name(&cfg.package));
@@ -277,6 +295,47 @@ pub fn build_linux_deb(cfg: &ResolvedBundleConfig, linux_dir: &Path) -> Result<P
     Ok(out_path)
 }
 
+/// Stages an AppImage `.AppDir` with `AppRun`, `<app_id>.desktop`, and an icon file
+/// (falling back to [`DEFAULT_APPIMAGE_ICON_PNG`] when no Linux icon is provided).
+pub fn stage_appdir(
+    cfg: &ResolvedBundleConfig,
+    linux_dir: &Path,
+    appdir: &Path,
+) -> Result<(), CliError> {
+    if appdir.exists() {
+        fs::remove_dir_all(appdir).ok();
+    }
+    copy_path_recursive(linux_dir, appdir)?;
+    let desktop = render_desktop_entry_with_icon(cfg, true)?;
+    fs::write(appdir.join(format!("{}.desktop", cfg.app_id)), desktop.as_bytes())
+        .map_err(|err| error_fmt(format_args!("failed to write AppDir .desktop: {err}")))?;
+    let apprun = format!(
+        "#!/bin/sh\nHERE=\"$(dirname \"$(readlink -f \"$0\")\")\"\nexec \"$HERE/usr/bin/{}\" \"$@\"\n",
+        cfg.bin
+    );
+    let apprun_path = appdir.join("AppRun");
+    fs::write(&apprun_path, apprun.as_bytes())
+        .map_err(|err| error_fmt(format_args!("failed to write AppRun: {err}")))?;
+    set_executable_permissions(&apprun_path)?;
+    if let Some(icon) = linux_icon_file(cfg) {
+        let ext = icon
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "png".to_string());
+        copy_path_recursive(icon, &appdir.join(format!("{}.{ext}", cfg.app_id)))?;
+    } else {
+        let default_icon = appdir.join(format!("{}.png", cfg.app_id));
+        fs::write(&default_icon, DEFAULT_APPIMAGE_ICON_PNG).map_err(|err| {
+            error_fmt(format_args!(
+                "failed to write default AppImage icon {}: {err}",
+                default_icon.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 /// Executes Linux packaging (`linux-dir`, `tar-gz`, pure-Rust `deb`, optional `appimage`).
 pub fn package_linux(
     cfg: &ResolvedBundleConfig,
@@ -302,23 +361,7 @@ pub fn package_linux(
             ));
         }
         let appdir = cfg.out_dir.join(format!("{}-linux-{}.AppDir", cfg.artifact_stem(), cfg.arch));
-        if appdir.exists() {
-            fs::remove_dir_all(&appdir).ok();
-        }
-        copy_path_recursive(&linux_dir, &appdir)?;
-        let desktop = render_desktop_entry(cfg)?;
-        fs::write(appdir.join(format!("{}.desktop", cfg.app_id)), desktop.as_bytes())
-            .map_err(|err| error_fmt(format_args!("failed to write AppDir .desktop: {err}")))?;
-        let apprun = format!("#!/bin/sh\nHERE=\"$(dirname \"$(readlink -f \"$0\")\")\"\nexec \"$HERE/usr/bin/{}\" \"$@\"\n", cfg.bin);
-        let apprun_path = appdir.join("AppRun");
-        fs::write(&apprun_path, apprun.as_bytes())
-            .map_err(|err| error_fmt(format_args!("failed to write AppRun: {err}")))?;
-        set_executable_permissions(&apprun_path)?;
-        if let Some(icon) = &cfg.icon
-            && let Some(ext) = icon.extension().and_then(|s| s.to_str())
-        {
-            copy_path_recursive(icon, &appdir.join(format!("{}.{ext}", cfg.app_id)))?;
-        }
+        stage_appdir(cfg, &linux_dir, &appdir)?;
         let appimage_path = planned_output_path(cfg, BundleFormat::AppImage);
         run_command_spec(&build_appimagetool_command(&appdir, &appimage_path), "appimagetool")?;
         fs::remove_dir_all(&appdir).ok();

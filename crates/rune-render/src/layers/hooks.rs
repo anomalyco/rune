@@ -148,6 +148,7 @@ pub fn register_layer_effects() {
 #[cold]
 #[inline(never)]
 fn register_layer_effects_cold() {
+    rune_gpu::register_effects_metallib();
     LAYER_EFFECTS_HOOK
         .set(LayerEffectsHooks {
             prepare_frame_layers: Renderer::prepare_frame_layers_impl,

@@ -302,10 +302,10 @@ impl El {
         /// (`Cmd/Ctrl+C`, `Cmd/Ctrl+X`) and the field's context menu. The `bool` argument is `true`
         /// for Cut and `false` for Copy.
         ///
-        /// Return `Some(content)` to write that [`ClipboardContent`](crate::ClipboardContent) via
-        /// [`Tx::copy_rich`] (on Cut, the editor still deletes the selection and records undo after
-        /// the hook returns); return `None` to fall back to the default plain/rich copy. Never
-        /// invoked for secure fields or empty selections.
+        /// Return `Some(content)` to write it via [`Tx::copy_rich`], or queue a clipboard write on
+        /// `tx` (such as [`Tx::copy_secret`] or [`Tx::copy_formats`]) and return `None` to suppress
+        /// the default copy (Cut still deletes the selection and records undo); returning `None` with
+        /// no queued write falls back to default copy. Skipped for secure fields and empty selections.
         ///
         /// ```no_run
         /// # use rune::{ClipboardContent, TextEdit, TextStyle, text_input};

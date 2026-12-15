@@ -16,7 +16,7 @@ use parley::Layout;
 #[cfg(any(windows, test))]
 use parley::fontique::Blob;
 #[cfg(any(windows, test))]
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 #[cfg(any(windows, test))]
 use skrifa::MetadataProvider;
 #[cfg(any(windows, test))]

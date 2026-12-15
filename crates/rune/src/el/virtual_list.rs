@@ -579,7 +579,7 @@ impl VirtualList {
     #[inline]
     pub(crate) fn hash_keys_range(&self, range: std::ops::RangeInclusive<usize>) -> u64 {
         use std::hash::Hasher as _;
-        let mut h = rustc_hash::FxHasher::default();
+        let mut h = rune_core::fx::FxHasher::default();
         self.hash_key_range(range, &mut h);
         h.finish()
     }

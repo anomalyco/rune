@@ -36,7 +36,7 @@ pub(crate) struct GridHooks {
     ),
     pub(crate) a11y_grid_rows:
         fn(SemanticView<'_>, usize, &crate::el::grid::Grid, &Walk, &mut Vec<(AkId, AkNode)>),
-    pub(crate) a11y_hash_grid_node: fn(&crate::el::grid::Grid, &mut rustc_hash::FxHasher),
+    pub(crate) a11y_hash_grid_node: fn(&crate::el::grid::Grid, &mut rune_core::fx::FxHasher),
     pub(crate) a11y_grid_sub_print:
         fn(SemanticView<'_>, usize, &crate::el::grid::Grid, &Walk) -> u64,
 }
@@ -129,7 +129,7 @@ pub(crate) fn a11y_grid_rows(
 }
 
 #[inline]
-pub(crate) fn a11y_hash_grid_node(g: &crate::el::grid::Grid, hasher: &mut rustc_hash::FxHasher) {
+pub(crate) fn a11y_hash_grid_node(g: &crate::el::grid::Grid, hasher: &mut rune_core::fx::FxHasher) {
     let Some(h) = grid() else {
         debug_assert!(
             false,

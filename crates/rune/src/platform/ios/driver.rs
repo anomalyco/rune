@@ -292,6 +292,8 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         let Some(pending) = self.pending.take() else {
             return Err("iOS host has neither a pending app nor a live LayerHost".into());
         };
+        #[cfg(feature = "media")]
+        crate::runtime::hooks::enable_video_playback();
         let eff_dark = effective_dark(self.color_scheme, dark);
         // SAFETY: caller guarantees `layer` is a valid live `CAMetalLayer` pointer.
         let mut host = unsafe {

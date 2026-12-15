@@ -1,6 +1,6 @@
 //! One-shot release notification invoked once the last handle (host or GPU) drops.
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 use std::sync::Weak;
 use std::sync::{Arc, Mutex};
 
@@ -33,10 +33,10 @@ impl Drop for ReleaseGuard {
 
 /// Weak observer for checking whether a [`ReleaseGuard`] is still held (for example by an
 /// in-flight GPU command buffer) without extending its lifetime.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 pub(crate) struct ReleaseProbe(Weak<ReleaseGuard>);
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 impl ReleaseProbe {
     pub(crate) fn new(guard: &Arc<ReleaseGuard>) -> Self {
         Self(Arc::downgrade(guard))

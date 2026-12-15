@@ -4,7 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::mime::{self, TEXT_ALIASES};
 use super::offer::{MIME_PASSWORD_HINT, SelectionKind, normalize_offered_types};

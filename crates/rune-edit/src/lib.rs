@@ -72,9 +72,9 @@ pub use model::{
     Block, CodeBlockStyle, MAX_HEADING_LEVEL, MAX_LIST_LEVEL, Mark, MarkRange, ParagraphInfo,
     RichStyle,
 };
-pub use multi_caret::Caret;
+pub use multi_caret::{Caret, SavedCaret};
 #[doc(hidden)]
-pub use multi_caret::{CaretStamp, SavedCaret};
+pub use multi_caret::CaretStamp;
 #[doc(hidden)]
 pub use replace::{next_char, prev_backspace, prev_char};
 pub use secret::{SecretInput, SecretString, SecretVisibility};

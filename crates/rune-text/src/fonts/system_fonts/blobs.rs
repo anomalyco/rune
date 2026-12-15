@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(not(target_arch = "wasm32"))]
 use parley::fontique::{Blob, SourceCache, SourceId, SourceInfo, SourceKind};
 #[cfg(not(target_arch = "wasm32"))]
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BLOB_ENTRIES: usize = 256;

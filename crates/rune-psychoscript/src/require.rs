@@ -8,7 +8,7 @@ use std::fmt;
 use std::rc::{Rc, Weak};
 
 use crate::bridge::{HostCtx, Key, Val, ValHandle};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::sources::Compiled;
 

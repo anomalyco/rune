@@ -95,6 +95,20 @@ pub fn register_builtin_metal_library(
     let _ = (metallib, sources, functions);
 }
 
+/// Lazily registers Rune's precompiled offscreen layer-effects, backdrop-blur, and mipmap native
+/// Metal shader library (`effects_native*.metallib`) with Rune's native Metal backend.
+///
+/// Called automatically on first use of offscreen layer effects, backdrop blur, or
+/// [`MipmapGenerator`]. Plain flat-frame binaries that never touch those subsystems never call
+/// this, letting Thin LTO dead-strip `effects_native*.metallib` and its lookup table from
+/// `__TEXT,__const` and skipping `MTLLibrary` mapping at launch. Idempotent; no-op on non-Apple
+/// targets or when `metal-backend` is disabled.
+#[inline]
+pub fn register_effects_metallib() {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    metal::register_effects_metallib();
+}
+
 /// Registers Rune's native Metal runtime WGSL->MSL compiler hook when compiled on Apple with
 /// `metal-backend` and `metal-wgsl-compiler`.
 ///

@@ -70,6 +70,8 @@ pub(crate) use family_names::{
     emoji_family_list, family_list, named_list, named_list_uses_system_mono, names_system_mono,
     present_families,
 };
+#[cfg(test)]
+pub(crate) use family_names::family_list_for;
 use script_fallbacks::{is_cjk, shared_primary_family_ids};
 #[cfg(test)]
 use script_fallbacks::register_system_cjk;

@@ -5,7 +5,7 @@
 use std::ops::ControlFlow;
 
 use rune_motion::{NodeId, Vec2};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::grid::{
     FwdCursor, GRID_THRESHOLD, GridKind, HitGrids, RevCursor, SpatialGrid, find_rev_query,
@@ -217,7 +217,7 @@ impl PresentedRunCache {
                 self.layer_grids
                     .retain(|&id, _| bridge.contents.iter().any(|c| c.layer_id == id));
             } else {
-                let live_ids: rustc_hash::FxHashSet<RetainedLayerId> =
+                let live_ids: rune_core::fx::FxHashSet<RetainedLayerId> =
                     bridge.contents.iter().map(|c| c.layer_id).collect();
                 self.layer_grids.retain(|id, _| live_ids.contains(id));
             }

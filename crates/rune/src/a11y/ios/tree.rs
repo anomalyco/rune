@@ -28,8 +28,8 @@ struct WalkCtx {
 
 #[derive(Default)]
 struct WalkAcc {
-    reachable: rustc_hash::FxHashSet<u64>,
-    interactive_desc: rustc_hash::FxHashMap<u64, Option<bool>>,
+    reachable: rune_core::fx::FxHashSet<u64>,
+    interactive_desc: rune_core::fx::FxHashMap<u64, Option<bool>>,
     elements: Vec<IosElement>,
     live_now: HashMap<u64, String>,
     first_scroll: Option<(NodeId, (bool, bool))>,
@@ -276,7 +276,7 @@ impl IosTreeState {
 
     fn collect_descendant_text(&self, node: &Node) -> Option<String> {
         let mut out = String::new();
-        let mut seen = rustc_hash::FxHashSet::default();
+        let mut seen = rune_core::fx::FxHashSet::default();
         self.collect_descendant_text_inner(node, &mut out, &mut seen);
         non_blank(&out).then_some(out)
     }
@@ -285,7 +285,7 @@ impl IosTreeState {
         &self,
         node: &Node,
         out: &mut String,
-        seen: &mut rustc_hash::FxHashSet<u64>,
+        seen: &mut rune_core::fx::FxHashSet<u64>,
     ) {
         for &cid in node.children() {
             if !seen.insert(cid.0) {

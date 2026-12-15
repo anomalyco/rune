@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use parley::fontique::{Collection, CollectionOptions, FallbackKey, FamilyId, GenericFamily, Language, Script, SourceKind};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::fonts::aliases::{to_lowercase_owned, with_lowercase};
 

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use rune_motion::{NodeId, Vec2};
 use rune_paint::Instance;
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::composite::CompositeShifts;
 use super::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};

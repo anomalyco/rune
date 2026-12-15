@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::{EXITING, Finding, INK, Recording, Snap, Track, area, on_window, rule, seen, short};
 

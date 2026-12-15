@@ -6,8 +6,10 @@ use std::rc::{Rc, Weak};
 
 use rune_core::HashMap;
 
+mod paragraphs;
+
 use super::{Cache, CachedElision, Entry, LAYOUTS_GAUGE, PROMOTED_BIT, estimate_layout_bytes};
-use crate::{Ink, Layout, Paragraph, ParagraphLayout, RunLayout};
+use crate::{Ink, Layout, Paragraph, RunLayout};
 
 /// Minimum entry count in `LayoutTracker::detached` before `track_detached` runs an amortized
 /// prune pass (preventing unbounded dead-`Weak` growth under `layout_live()` churn with no
@@ -143,20 +145,6 @@ pub(crate) fn layout_heap_bytes(layout: &Layout<Ink>) -> usize {
         .saturating_add(line_items_bytes)
 }
 
-/// Container-only Rust-heap bytes for a [`ParagraphLayout`] (excluding its inner shaped
-/// `Rc<Layout<Ink>>`s, which are tracked individually by pointer in [`LayoutTracker`]).
-#[inline]
-fn paragraph_meta_bytes(pl: &ParagraphLayout) -> u32 {
-    std::mem::size_of::<ParagraphLayout>()
-        .saturating_add(2 * std::mem::size_of::<usize>())
-        .saturating_add(
-            pl.paragraphs
-                .capacity()
-                .saturating_mul(std::mem::size_of::<Paragraph>()),
-        )
-        .min(u32::MAX as usize) as u32
-}
-
 /// Container-only Rust-heap bytes for a [`RunLayout`] (excluding `self.layout`, which is tracked
 /// by pointer in [`LayoutTracker`]).
 #[inline]
@@ -288,6 +276,64 @@ impl LayoutTracker {
     #[inline] pub(super) fn active_refs(&self, addr: usize) -> u32 { self.active.get(&addr).map_or(0, |e| e.active_refs) }
     #[inline] pub(super) fn remove_active_exact(&mut self, addr: usize) -> u32 {
         match self.active.remove(&addr) { Some(e) => { self.active_bytes = self.active_bytes.saturating_sub(u64::from(e.cost)); e.cost } None => 0 }
+    }
+
+    /// Decrements `active[addr]`'s recorded byte cost in O(1) after an in-place `Vec<Paragraph>`
+    /// shrink without releasing or detaching inner shaped `Rc<Layout<Ink>>`s.
+    #[inline]
+    pub(super) fn shrink_active_paragraph(
+        &mut self,
+        addr: usize,
+        old_meta: u32,
+        new_meta: u32,
+        is_whole: bool,
+    ) {
+        if !procwatch::gauges_enabled() || new_meta >= old_meta {
+            return;
+        }
+        let Some(e) = self.active.get_mut(&addr) else {
+            return;
+        };
+        let delta = old_meta - new_meta;
+        let new_cost = if is_whole {
+            e.cost.saturating_sub(delta).max(e.cost.min(new_meta))
+        } else {
+            e.cost.min(new_meta)
+        };
+        if new_cost < e.cost {
+            self.active_bytes = self.active_bytes.saturating_sub(u64::from(e.cost - new_cost));
+            e.cost = new_cost;
+            self.sync_active_gauge();
+        }
+    }
+
+    /// Temporarily removes a detached `Paragraph` weak entry for `addr` so `Rc::weak_count`
+    /// drops to `0` before attempting an in-place `Vec<Paragraph>` shrink.
+    #[inline]
+    pub(super) fn take_detached_paragraph(&mut self, addr: usize) -> Option<u32> {
+        let entry = self.detached.remove(&addr)?;
+        if !matches!(entry.weak, DetachedWeak::Paragraph(_)) {
+            self.detached.insert(addr, entry);
+            return None;
+        }
+        self.detached_bytes = self.detached_bytes.saturating_sub(u64::from(entry.cost));
+        self.sync_detached_gauge();
+        Some(entry.cost)
+    }
+
+    /// Re-inserts a detached `Paragraph` weak entry removed by [`Self::take_detached_paragraph`]
+    /// with its updated (or original) byte cost.
+    #[inline]
+    pub(super) fn restore_detached_paragraph(
+        &mut self,
+        addr: usize,
+        weak: DetachedWeak,
+        cost: u32,
+    ) {
+        if !procwatch::gauges_enabled() || cost == 0 {
+            return;
+        }
+        self.track_detached(addr, weak, cost);
     }
     /// Charges `addr` once across all caches sharing this tracker, moving it out of `detached` if
     /// it was previously evicted while externally pinned.
@@ -489,55 +535,6 @@ impl CacheValue for CachedElision {
     }
 }
 
-impl CacheValue for Rc<ParagraphLayout> {
-    fn layout_cost(&self, text_len: usize) -> usize {
-        // `ParagraphLayout::cache_cost` packs shaped text bytes, per-paragraph base cost, and
-        // metadata into `LAYOUT_PER_BYTE` units for SLRU budgeting.
-        estimate_layout_bytes(text_len)
-    }
-
-    fn tracker_acquire(&self, tracker: &mut LayoutTracker, _entry_cost: u32) {
-        let meta = paragraph_meta_bytes(self);
-        tracker.acquire_ptr(Rc::as_ptr(&self.paragraphs).addr(), meta);
-        let (mut total, mut blank_buf, mut blank_len) = (u64::from(meta), [0usize; 4], 0usize);
-        let mut blank_overflow: Option<rustc_hash::FxHashSet<usize>> = None;
-        for p in self.paragraphs.iter() {
-            if p.is_shaped() {
-                let addr = Rc::as_ptr(&p.layout).addr();
-                let cost = layout_heap_bytes(&p.layout).min(u32::MAX as usize) as u32;
-                tracker.acquire_ptr(addr, cost);
-                if Rc::strong_count(&p.layout) > 1 {
-                    if blank_buf[..blank_len].contains(&addr) { continue; }
-                    if blank_len < blank_buf.len() { blank_buf[blank_len] = addr; blank_len += 1; }
-                    else if !blank_overflow.get_or_insert_with(rustc_hash::FxHashSet::default).insert(addr) { continue; }
-                }
-                total = total.saturating_add(u64::from(cost));
-            }
-        }
-        self.set_tracked_bytes(total.min(u32::MAX as u64) as u32);
-    }
-    fn tracker_acquire_whole(&self, tracker: &mut LayoutTracker, entry_cost: u32) -> bool {
-        let addr = Rc::as_ptr(&self.paragraphs).addr();
-        let full = match self.tracked_bytes() { 0 => paragraph_meta_bytes(self), b => b };
-        if tracker.detached_cost(addr).is_some_and(|c| c < full) {
-            self.tracker_acquire(tracker, entry_cost);
-            return false;
-        }
-        tracker.acquire_ptr(addr, full);
-        true
-    }
-    fn tracker_release_whole(&self, tracker: &mut LayoutTracker) {
-        let pinned = Rc::strong_count(self) > 1 || Rc::strong_count(&self.paragraphs) > 1;
-        tracker.release_ptr(Rc::as_ptr(&self.paragraphs).addr(), || pinned.then(|| DetachedWeak::Paragraph(Rc::downgrade(&self.paragraphs))));
-    }
-    fn tracker_release(&self, tracker: &mut LayoutTracker) {
-        let pinned = Rc::strong_count(self) > 1 || Rc::strong_count(&self.paragraphs) > 1;
-        if pinned && try_release_standalone_paragraph(self, tracker) { return; }
-        tracker.release_ptr(Rc::as_ptr(&self.paragraphs).addr(), || pinned.then(|| DetachedWeak::Paragraph(Rc::downgrade(&self.paragraphs))));
-        release_paragraph_layouts(self, tracker, pinned);
-    }
-}
-
 impl CacheValue for Rc<RunLayout> {
     fn layout_cost(&self, text_len: usize) -> usize {
         estimate_layout_bytes(text_len)
@@ -700,88 +697,5 @@ impl<T: CacheValue> Cache<T> {
         self.bytes = 0;
         self.direct_bytes = 0;
         self.sync_gauge();
-    }
-}
-
-impl Cache<Rc<ParagraphLayout>> {
-    /// Removes `k` when the caller holds the sole remaining reference outside the cache and is
-    /// about to mutate or unwrap the `ParagraphLayout` in place. Releases `LayoutTracker`
-    /// accounting without creating a `DetachedWeak::Paragraph` (keeping `Rc::weak_count == 0`
-    /// so `Rc::get_mut` succeeds) and without detaching single-owner inner `Layout<Ink>`s.
-    #[inline]
-    pub(crate) fn remove_for_inplace(&mut self, k: &u64) -> Option<Entry<Rc<ParagraphLayout>>> {
-        let prev = self.map.remove(k)?;
-        if let Some(l1) = self.l1.as_deref_mut() {
-            l1.evict_slot(*k);
-        }
-        self.l1_len = self.map.len();
-        self.note_removed_entry(prev.used, prev.cost, prev.is_promoted());
-        self.bytes -= prev.cost as u64;
-        self.direct_bytes -= prev.value.direct_gauge_bytes(prev.cost) as u64;
-        self.sync_gauge();
-        if procwatch::gauges_enabled() {
-            self.tracker.with_mut(|tr| {
-                tr.release_ptr(Rc::as_ptr(&prev.value.paragraphs).addr(), || None);
-                if !prev.is_tracked_whole() { release_paragraph_layouts(&prev.value, tr, false); }
-            });
-        }
-        Some(prev)
-    }
-
-    pub(crate) fn replace_value_shared_paragraphs(&mut self, k: &u64, new_value: Rc<ParagraphLayout>) {
-        let Some(e) = self.map.get_mut(k) else { return };
-        debug_assert!(Rc::ptr_eq(&e.value.paragraphs, &new_value.paragraphs));
-        e.value = new_value;
-        if let Some(l1) = self.l1.as_deref_mut() { l1.evict_slot(*k); }
-    }
-}
-
-fn try_release_standalone_paragraph(pl: &ParagraphLayout, tracker: &mut LayoutTracker) -> bool {
-    let pl_addr = Rc::as_ptr(&pl.paragraphs).addr();
-    if !procwatch::gauges_enabled() || tracker.active_refs(pl_addr) != 1 { return false; }
-    let (mut blank_buf, mut blank_len) = ([(0usize, 0u32, 0usize); 4], 0usize);
-    let mut blank_overflow: Option<rustc_hash::FxHashMap<usize, (u32, usize)>> = None;
-    for p in pl.paragraphs.iter() {
-        if !p.is_shaped() { continue; }
-        let (addr, sc) = (Rc::as_ptr(&p.layout).addr(), Rc::strong_count(&p.layout));
-        if sc > 1 {
-            if let Some((_, c, _)) = blank_buf[..blank_len].iter_mut().find(|(a, _, _)| *a == addr) { *c += 1; }
-            else if blank_len < blank_buf.len() { blank_buf[blank_len] = (addr, 1, sc); blank_len += 1; }
-            else { blank_overflow.get_or_insert_with(rustc_hash::FxHashMap::default).entry(addr).or_insert((0, sc)).0 += 1; }
-        } else if tracker.active_refs(addr) != 1 { return false; }
-    }
-    if blank_buf[..blank_len].iter().any(|&(a, c, sc)| sc > c as usize || tracker.active_refs(a) != c)
-        || blank_overflow.as_ref().is_some_and(|m| m.iter().any(|(&a, &(c, sc))| sc > c as usize || tracker.active_refs(a) != c)) { return false; }
-    let mut total = u64::from(tracker.remove_active_exact(pl_addr));
-    for p in pl.paragraphs.iter() { if p.is_shaped() { total = total.saturating_add(u64::from(tracker.remove_active_exact(Rc::as_ptr(&p.layout).addr()))); } }
-    tracker.sync_active_gauge();
-    tracker.track_detached(pl_addr, DetachedWeak::Paragraph(Rc::downgrade(&pl.paragraphs)), total.min(u32::MAX as u64) as u32);
-    true
-}
-
-fn release_paragraph_layouts(pl: &ParagraphLayout, tracker: &mut LayoutTracker, para_pinned: bool) {
-    let (mut blank_buf, mut blank_len) = ([(0usize, 0usize); 4], 0usize);
-    let mut blank_overflow: Option<rustc_hash::FxHashMap<usize, usize>> = None;
-    if !para_pinned && procwatch::gauges_enabled() {
-        for p in pl.paragraphs.iter() {
-            if p.is_shaped() && Rc::strong_count(&p.layout) > 1 {
-                let addr = Rc::as_ptr(&p.layout).addr();
-                if let Some((_, c)) = blank_buf[..blank_len].iter_mut().find(|(a, _)| *a == addr) { *c += 1; }
-                else if blank_len < blank_buf.len() { blank_buf[blank_len] = (addr, 1); blank_len += 1; }
-                else { *blank_overflow.get_or_insert_with(rustc_hash::FxHashMap::default).entry(addr).or_insert(0) += 1; }
-            }
-        }
-    }
-    for p in pl.paragraphs.iter() {
-        if !p.is_shaped() { continue; }
-        let addr = Rc::as_ptr(&p.layout).addr();
-        tracker.release_ptr(addr, || {
-            let pinned = if para_pinned { true } else if Rc::strong_count(&p.layout) == 1 { false } else {
-                let self_refs = blank_buf[..blank_len].iter().find_map(|&(a, c)| (a == addr).then_some(c))
-                    .or_else(|| blank_overflow.as_ref().and_then(|m| m.get(&addr).copied())).unwrap_or(1);
-                Rc::strong_count(&p.layout) > self_refs
-            };
-            pinned.then(|| DetachedWeak::Layout(Rc::downgrade(&p.layout)))
-        });
     }
 }

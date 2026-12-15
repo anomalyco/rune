@@ -151,6 +151,7 @@ pub use threaded::SubmitError;
 pub use threaded::ThreadedPacing;
 #[cfg(not(target_arch = "wasm32"))]
 pub use threaded::ThreadedPresenter;
+pub use timing::build::{LayerTargetAllocEvent, PipelineBuildEvent};
 pub use timing::encoded::{
     CompletedPresentTime, FrameCacheCounts, FrameEncoded, FrameExecPath, FrameOutcome,
     FramePacingCode, FrameSkip,

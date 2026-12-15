@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 /// Return addresses kept per sample, innermost first.
 pub(crate) const DEPTH: usize = 32;

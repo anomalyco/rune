@@ -123,8 +123,15 @@ impl Pixels {
     ///
     /// Register [`Pixels::on_reload`] or poll [`Pixels::needs_reload`] /
     /// [`Pixels::take_reload_requested`] to re-supply pixels if Rune later evicts or loses the GPU
-    /// copy (device loss, hide/wake, unshown eviction, shelf compaction, or another window's
-    /// atlas). Passing an empty buffer clears the handle; a mismatched buffer length is ignored.
+    /// copy (device loss, hide/wake, atlas capacity eviction, idle rest, shelf compaction, or
+    /// another window's atlas). When [`Pixels::on_reload`] is registered, live slots on
+    /// non-overflow shelf pages stay resident across off-screen active frames until atlas capacity
+    /// pressure or idle rest.
+    ///
+    /// Because [`Pixels::on_reload`] runs synchronously on the UI thread during atlas lifecycle
+    /// passes, hand heavy re-rendering off to a worker thread and call `set_gpu_only` from that
+    /// worker when bytes are ready (see [`Pixels::on_reload`] for the non-blocking hand-off
+    /// pattern). Passing an empty buffer clears the handle; a mismatched buffer length is ignored.
     pub fn set_gpu_only(&self, width: u32, height: u32, rgba: Vec<u8>) {
         self.set_gpu_only_gamut(width, height, rgba, ColorGamut::Srgb);
     }

@@ -80,20 +80,23 @@ pub enum CurrentSurfaceTexture {
 }
 
 fn thread_panicking() -> bool {
-    cfg_if::cfg_if! {
-        if #[cfg(std)] {
-            std::thread::panicking()
-        } else if #[cfg(panic = "abort")] {
-            // If `panic = "abort"` then a thread _cannot_ be observably panicking by definition.
-            false
-        } else {
-            // TODO: This is potentially overly pessimistic; it may be appropriate to instead allow a
-            // texture to not be discarded.
-            // Alternatively, this could _also_ be a `panic!`, since we only care if the thread is panicking
-            // when the surface has not been presented.
-            compile_error!(
-                "cannot determine if a thread is panicking without either `panic = \"abort\"` or `std`"
-            );
-        }
+    #[cfg(std)]
+    {
+        std::thread::panicking()
+    }
+    #[cfg(all(not(std), panic = "abort"))]
+    {
+        // If `panic = "abort"` then a thread _cannot_ be observably panicking by definition.
+        false
+    }
+    #[cfg(all(not(std), not(panic = "abort")))]
+    {
+        // TODO: This is potentially overly pessimistic; it may be appropriate to instead allow a
+        // texture to not be discarded.
+        // Alternatively, this could _also_ be a `panic!`, since we only care if the thread is panicking
+        // when the surface has not been presented.
+        compile_error!(
+            "cannot determine if a thread is panicking without either `panic = \"abort\"` or `std`"
+        );
     }
 }

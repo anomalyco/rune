@@ -403,6 +403,8 @@ pub use frame::stage::FrameObservation;
 pub use frame::stage::FrameStage;
 pub use frame::stage::FrameStageEvent;
 pub use frame::stage::GpuMeta;
+pub use frame::stage::LayerTargetAllocEvent;
+pub use frame::stage::PipelineBuildEvent;
 pub use frame::stage::RemountBlockerCounts;
 pub use frame::stage::RemountFastPathSnapshot;
 pub use frame::stage::StageBoundary;
@@ -760,9 +762,9 @@ pub use window::{
     WindowBackdrop, WindowHandle, spec as windows,
 };
 pub use windows::{
-    AnyWindowSpec, Display, MacColorSpace, MacTabbingMode, MacWindowOptions, ResizeAnchor,
-    ResizeEdge, ResizeEdges, RunOptions, SharedWindowSpec, TransientOutcome, TransientParent,
-    WindowOptions, WindowPlacement, WindowSpec, WindowsWindowOptions, open_window,
+    AnyWindowSpec, Display, LinuxWindowOptions, MacColorSpace, MacTabbingMode, MacWindowOptions,
+    ResizeAnchor, ResizeEdge, ResizeEdges, RunOptions, SharedWindowSpec, TransientOutcome,
+    TransientParent, WindowOptions, WindowPlacement, WindowSpec, WindowsWindowOptions, open_window,
 };
 pub use winit::raw_window_handle;
 
