@@ -101,7 +101,7 @@ pub(crate) fn pending_from_app<S: 'static>(
     let confirm_leave = app.confirm_leave;
     let ambient_period = app.ambient_period;
     let unfocused_period = app.unfocused_period;
-    let rest_after = app.rest_after;
+    let rest_after = app.window_options.rest_after_override().unwrap_or(app.rest_after);
     let cpu_first = app.cpu_first;
     let gpu_loss_policy = app.gpu_loss_policy;
     let gpu = app.gpu.take();

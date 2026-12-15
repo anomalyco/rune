@@ -37,6 +37,8 @@ pub(crate) const PRESSED_AFTER: Duration = Duration::from_secs(1);
 /// How long continuous drawing may keep pushing [`REST_AFTER`] out before issuing one periodic
 /// soft [`RestEffect::TrimUnused`] trim (aligned with `heap_trim::TRIM_MIN_GAP`).
 pub(crate) const SUSTAINED_TRIM_AFTER: Duration = Duration::from_secs(30);
+/// Upper-bound fallback when `now.checked_add(rest_after)` overflows (for example `Duration::MAX`).
+const MAX_FALLBACK_REST_AFTER: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// What the renderer may hold that a rest gives back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -130,8 +132,15 @@ fn quantize_due(due: Instant, anchor: Instant) -> Instant {
         let ceiled = Duration::from_secs(
             d.as_secs().saturating_add(u64::from(d.subsec_nanos() != 0)),
         );
-        anchor + ceiled
+        anchor.checked_add(ceiled).unwrap_or(due)
     }
+}
+
+/// Computes a monotonic rest deadline without panicking or expiring early on extreme durations.
+fn compute_rest_deadline(now: Instant, delay: Duration) -> Instant {
+    now.checked_add(delay)
+        .or_else(|| now.checked_add(MAX_FALLBACK_REST_AFTER))
+        .unwrap_or(now)
 }
 
 /// The one transition, using the default [`REST_AFTER`] idle delay.
@@ -154,7 +163,8 @@ pub(crate) fn step_with_delay(
     use RestEvent as E;
     match (*state, event) {
         (prev, E::Drew { now, low }) => {
-            let due = now + if low { PRESSED_AFTER.min(rest_after) } else { rest_after };
+            let delay = if low { PRESSED_AFTER.min(rest_after) } else { rest_after };
+            let due = compute_rest_deadline(now, delay);
             let soft_due = match prev {
                 Rest::Drawing { soft_due, .. } => soft_due,
                 Rest::Rested | Rest::Idle => now + SUSTAINED_TRIM_AFTER,

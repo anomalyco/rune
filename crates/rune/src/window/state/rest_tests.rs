@@ -757,3 +757,68 @@ fn rest_after_builders_preserve_default_and_plumb_through_window_options_and_spe
         ten_s
     );
 }
+
+#[test]
+fn duration_max_rest_after_does_not_panic_and_keeps_low_memory_and_sustained_trim() {
+    let t0 = crate::time::now();
+    let mut state = Rest::default();
+
+    // Extreme Duration::MAX must not panic on Instant addition or wake quantization.
+    assert!(
+        step_with_delay(
+            &mut state,
+            RestEvent::Drew {
+                now: t0,
+                low: false
+            },
+            Duration::MAX,
+        )
+        .is_empty()
+    );
+    let due = state.deadline().expect("armed fallback deadline");
+    assert!(
+        due > t0 + Duration::from_secs(3600),
+        "overflow fallback deadline must remain far in the future",
+    );
+    assert_eq!(state.wake_deadline(false, true, t0), Some(due));
+    assert!(state.wake_deadline(false, false, t0).is_some());
+
+    // Sustained 30 s soft trim still fires normally.
+    assert_eq!(
+        step_with_delay(
+            &mut state,
+            RestEvent::Woke {
+                now: t0 + SUSTAINED_TRIM_AFTER
+            },
+            Duration::MAX,
+        )
+        .into_iter()
+        .collect::<Vec<_>>(),
+        vec![RestEffect::TrimUnused],
+    );
+    assert!(matches!(state, Rest::Drawing { .. }));
+
+    // Low-memory pressure still clamps to PRESSED_AFTER (1 s) even with Duration::MAX.
+    let t_low = t0 + Duration::from_secs(35);
+    assert!(
+        step_with_delay(
+            &mut state,
+            RestEvent::Drew {
+                now: t_low,
+                low: true
+            },
+            Duration::MAX,
+        )
+        .is_empty()
+    );
+    assert_eq!(state.deadline(), Some(t_low + PRESSED_AFTER));
+
+    // Unseen still gives back everything immediately.
+    assert_eq!(
+        step_with_delay(&mut state, RestEvent::Unseen, Duration::MAX)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![RestEffect::GiveBackAll],
+    );
+    assert_eq!(state, Rest::Rested);
+}

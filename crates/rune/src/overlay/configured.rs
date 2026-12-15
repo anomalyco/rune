@@ -99,7 +99,8 @@ impl<T: 'static> OverlaySpec<T> {
         /// 3–5 s) so Rune does not wake between redraws to tear down and reallocate warm caches
         /// on every cycle. Under OS low-memory pressure, idle rest still clamps to at most `1 s`,
         /// sustained active drawing still trims every `30 s`, and hiding or full occlusion still
-        /// gives back everything immediately.
+        /// gives back everything immediately. Ignored on web (web in-canvas overlays do not
+        /// schedule idle rest timers).
         ///
         /// ```no_run
         /// use std::time::Duration;
