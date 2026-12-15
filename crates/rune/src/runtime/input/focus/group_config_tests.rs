@@ -7,8 +7,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::{
-    App, AppSpec, Cx, Direction, El, Env, FocusGroupAxis, FocusGroupMove, GrowthSpec, Key,
-    KeyEvent, Live, Mods, Runtime, ScrollSpec, SharedWindowSpec, StateAccess, col, el, row, text,
+    App, AppSpec, Color, Cx, Direction, El, Env, FocusGroupAxis, FocusGroupMove, GrowthSpec, Key,
+    KeyEvent, Live, Mods, Runtime, ScrollSpec, SharedWindowSpec, StateAccess, Tx, col, el, row,
+    text,
 };
 
 fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
@@ -583,4 +584,263 @@ fn on_focus_group_move_honors_local_only_in_shared_window_app() {
     assert_eq!(rt.state.active, 2);
     assert!(views_primary.get() > p1, "primary must rebuild on shared move");
     assert!(views_peer.get() > peer1, "shared on_focus_group_move must rebuild peer");
+}
+
+#[test]
+fn virtual_type_select_fallback_without_row_labels_reports_logical_index() {
+    const COUNT: usize = 60;
+    const ROW_H: f32 = 24.0;
+    const VP_H: f32 = 120.0;
+
+    struct State {
+        labels: Vec<String>,
+        moves: Vec<FocusGroupMove>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().size(240.0, VP_H).child(
+            col()
+                .key("vp")
+                .w_full()
+                .h(VP_H)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("vlist")
+                        .w_full()
+                        .role("listbox")
+                        .focus_group()
+                        .on_focus_group_move(|s: &mut State, mv, _| s.moves.push(mv))
+                        .growth(GrowthSpec::default())
+                        .virtual_rows(
+                            s.labels.len(),
+                            ROW_H,
+                            |_: &State, i| Cow::Owned(format!("row-{i}")),
+                            |s: &State, i| {
+                                el().w_full()
+                                    .h(ROW_H)
+                                    .role("option")
+                                    .label(&s.labels[i])
+                                    .focusable(true)
+                            },
+                        )
+                        .virtual_overscan(0.0, 0.0),
+                ),
+        )
+    }
+
+    let mut labels: Vec<String> = (0..COUNT).map(|i| format!("Item {i:03}")).collect();
+    labels[57] = "Mango".into();
+    let mut rt = Runtime::new(
+        State { labels, moves: Vec::new() },
+        view,
+        (240.0, VP_H),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("row-0", true));
+    rt.frame(0.0);
+
+    // Jump to the tail window (rows 55..60 mounted, row 57 mounted at offset 2 within the slice).
+    press(&mut rt, Key::End);
+    assert_eq!(rt.presented_focus_key(), Some("row-59"));
+    rt.state.moves.clear();
+
+    // Without `virtual_row_labels`, type-select falls back to mounted items and must still report
+    // logical virtual row index 57 (not mounted-slice index 2).
+    press(&mut rt, Key::Text("m".into()));
+    assert_eq!(rt.presented_focus_key(), Some("row-57"));
+    assert_eq!(
+        rt.state.moves,
+        vec![FocusGroupMove { index: 57, key: Some("row-57".into()) }]
+    );
+}
+
+#[test]
+fn focus_group_wrap_false_blocks_hidden_highlight_backward_jump() {
+    // 1. Eager group with hidden `focus_highlight` and explicit `focus_group_wrap(false)`.
+    #[derive(Default)]
+    struct Eager {
+        moves: Vec<FocusGroupMove>,
+    }
+
+    fn eager_view(_: &Eager, _: &mut Cx<Eager>) -> El {
+        col().size(160.0, 120.0).child(
+            col()
+                .key("menu")
+                .role("menu")
+                .focus_group()
+                .focus_group_wrap(false)
+                .on_focus_group_move(|s: &mut Eager, mv, _| s.moves.push(mv))
+                .children(["first", "second", "last"].into_iter().map(|k| {
+                    el().key(k)
+                        .role("menuitem")
+                        .size(120.0, 24.0)
+                        .focusable(true)
+                        .focus_highlight(Color::WHITE)
+                })),
+        )
+    }
+
+    let mut rt = Runtime::new(Eager::default(), eager_view, (160.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // Focus without keyboard highlight (`shown == false`) on the unselected first item.
+    rt.update(|_, tx| tx.focus("first", false));
+    rt.frame(0.0);
+    press(&mut rt, Key::Up);
+    assert_eq!(focused_key(&rt).as_deref(), Some("first"));
+    assert!(
+        rt.state.moves.is_empty(),
+        "focus_group_wrap(false) must not jump backward to last on hidden highlight"
+    );
+
+    // 2. Virtual group with hidden `focus_highlight` and explicit `focus_group_wrap(false)`.
+    #[derive(Default)]
+    struct Virt {
+        moves: Vec<FocusGroupMove>,
+    }
+
+    fn virt_view(_: &Virt, _: &mut Cx<Virt>) -> El {
+        col().size(200.0, 120.0).child(
+            col()
+                .key("vp")
+                .w_full()
+                .h(120.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("vmenu")
+                        .w_full()
+                        .role("menu")
+                        .focus_group()
+                        .focus_group_wrap(false)
+                        .on_focus_group_move(|s: &mut Virt, mv, _| s.moves.push(mv))
+                        .growth(GrowthSpec::default())
+                        .virtual_rows(
+                            20,
+                            24.0,
+                            |_: &Virt, i| Cow::Owned(format!("row-{i}")),
+                            |_: &Virt, _| {
+                                el().w_full()
+                                    .h(24.0)
+                                    .role("menuitem")
+                                    .focusable(true)
+                                    .focus_highlight(Color::WHITE)
+                            },
+                        )
+                        .virtual_overscan(0.0, 0.0),
+                ),
+        )
+    }
+
+    let mut vrt = Runtime::new(Virt::default(), virt_view, (200.0, 120.0), Env::new(true, 1.0));
+    vrt.frame(0.0);
+    vrt.update(|_, tx| tx.focus("row-0", false));
+    vrt.frame(0.0);
+    press(&mut vrt, Key::Up);
+    assert_eq!(vrt.presented_focus_key(), Some("row-0"));
+    assert!(
+        vrt.state.moves.is_empty(),
+        "virtual focus_group_wrap(false) must not jump backward to last on hidden highlight"
+    );
+}
+
+#[test]
+fn chained_auto_press_and_on_focus_group_move_isolate_local_only_flags() {
+    struct ChainState {
+        presses: usize,
+        active: usize,
+        move_local: bool,
+        views_primary: Rc<Cell<usize>>,
+        views_peer: Rc<Cell<usize>>,
+    }
+
+    fn main_view(s: &ChainState, _: &mut Cx<ChainState>) -> El {
+        s.views_primary.set(s.views_primary.get() + 1);
+        col()
+            .size(240.0, 100.0)
+            .child(text(format!("active:{}", s.active)).key("status"))
+            .child(
+                row()
+                    .key("tabs")
+                    .role("tablist")
+                    .focus_group()
+                    .on_focus_group_move(|s: &mut ChainState, mv, tx| {
+                        s.active = mv.index;
+                        if s.move_local {
+                            tx.local_only();
+                        }
+                    })
+                    .children(["a", "b", "c"].into_iter().map(|k| {
+                        el().key(k)
+                            .role("tab")
+                            .size(60.0, 28.0)
+                            .focusable(true)
+                            // Sets BOTH `tx.live_only` and `tx.local_only` (via `El::local_only`).
+                            .local_only(true)
+                            .on_press(|s: &mut ChainState, tx: &mut Tx| {
+                                s.presses += 1;
+                                tx.live_only();
+                            })
+                    })),
+            )
+    }
+
+    fn peer_view(s: &ChainState, _: &mut Cx<ChainState>) -> El {
+        s.views_peer.set(s.views_peer.get() + 1);
+        col()
+            .size(160.0, 80.0)
+            .child(text(format!("peer:{}", s.active)).key("peer-status"))
+    }
+
+    let views_primary = Rc::new(Cell::new(0));
+    let views_peer = Rc::new(Cell::new(0));
+    let (vp, vpeer) = (Rc::clone(&views_primary), Rc::clone(&views_peer));
+
+    let spec = AppSpec::new("Main", (240.0, 100.0), || unreachable!(), main_view);
+    let mut app = App::new(spec).init(move || ChainState {
+        presses: 0,
+        active: 0,
+        move_local: false,
+        views_primary: vp,
+        views_peer: vpeer,
+    });
+    let _peer = app.shared_window(SharedWindowSpec::new("peer", "Peer", (160.0, 80.0), peer_view));
+    let mut rt = app.headless_runtime((240.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.with_window("peer", |w| w.frame(0.0)).unwrap();
+    rt.update(|_, tx| {
+        tx.focus("a", true);
+        tx.local_only();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.with_window("peer", |w| w.frame(1.0 / 60.0)).unwrap();
+
+    // 1. Auto-press sets both `live_only` and `local_only`, while `on_focus_group_move` is shared:
+    //    `take_chain_flags` must clear `local_only` so the shared move rebuilds both windows.
+    let (p0, peer0) = (views_primary.get(), views_peer.get());
+    rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
+    rt.frame(2.0 / 60.0);
+    rt.with_window("peer", |w| w.frame(2.0 / 60.0)).unwrap();
+    assert_eq!((rt.state.presses, rt.state.active), (1, 1));
+    assert!(views_primary.get() > p0, "primary must rebuild on shared chained move");
+    assert!(
+        views_peer.get() > peer0,
+        "local_only from auto-press must not leak into shared on_focus_group_move"
+    );
+
+    // 2. When `on_focus_group_move` also calls `tx.local_only()`, primary rebuilds and peer does not.
+    rt.update(|s, tx| {
+        s.move_local = true;
+        tx.local_only();
+    });
+    rt.frame(3.0 / 60.0);
+    rt.with_window("peer", |w| w.frame(3.0 / 60.0)).unwrap();
+    let (p1, peer1) = (views_primary.get(), views_peer.get());
+    rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
+    rt.frame(4.0 / 60.0);
+    rt.with_window("peer", |w| w.frame(4.0 / 60.0)).unwrap();
+    assert_eq!((rt.state.presses, rt.state.active), (2, 2));
+    assert!(views_primary.get() > p1, "primary must rebuild on local_only chained move");
+    assert_eq!(views_peer.get(), peer1, "peer must not rebuild when both handlers stay local");
 }

@@ -509,6 +509,7 @@ impl RuntimeCore {
             } else if !items.is_empty() {
                 let (backward, forward) = focus_group_arrow_dir(&self.tree.nodes[g], &ev.key);
                 let clamped = focus_group_clamped(&self.tree.nodes[g]);
+                let wrap_disabled = self.tree.nodes[g].focus.group_wrap == Some(false);
                 let pos = items.iter().position(|&j| j == i);
                 let page = matches!(ev.key, Key::PageUp | Key::PageDown) && PAGED_ROLES.contains(&self.tree.nodes[g].role());
                 let next = if backward || forward || page || matches!(ev.key, Key::Home | Key::End) {
@@ -522,9 +523,10 @@ impl RuntimeCore {
                         (None, _) => items.len() - 1,
                         (Some(pos), Key::PageUp | Key::PageDown) => self.page_item(&items, pos, ev.key == Key::PageDown),
                         // A highlight the user cannot see yet appears where it is (a popup's checked
-                        // item, else the first) before arrows move it; Up from nothing is the last.
+                        // item, else the first) before arrows move it; Up from nothing is the last
+                        // unless wrapping is explicitly disabled.
                         (Some(pos), _) if self.tree.nodes[i].focus.highlight.is_some() && !shown =>
-                            if backward && !self.tree.nodes[i].focus.selected { items.len() - 1 } else { pos },
+                            if backward && !self.tree.nodes[i].focus.selected && !wrap_disabled { items.len() - 1 } else { pos },
                         (Some(pos), _) if clamped =>
                             if backward { pos.saturating_sub(1) } else { (pos + 1).min(items.len() - 1) },
                         (Some(pos), _) if backward => (pos + items.len() - 1) % items.len(),
@@ -537,9 +539,12 @@ impl RuntimeCore {
                 if let Some(next) = next {
                     let target = items[next];
                     let moved = target != i;
-                    let move_info = moved.then(|| crate::FocusGroupMove {
-                        index: next,
-                        key: self.tree.nodes[target].key.as_deref().map(str::to_owned),
+                    let move_info = (moved && self.tree.nodes[g].focus.on_group_move.is_some()).then(|| {
+                        self.virtual_focus_group_move_in_group(g, &items, target)
+                            .unwrap_or_else(|| crate::FocusGroupMove {
+                                index: next,
+                                key: self.tree.nodes[target].key.as_deref().map(str::to_owned),
+                            })
                     });
                     self.focus_and_reveal(app, target, tx);
                     if self.run_focus_group_callbacks(app, g, target, moved, move_info, tx) {

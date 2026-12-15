@@ -326,8 +326,8 @@ const _: () = assert!(std::mem::size_of::<WindowDrag>() == 1);
 #[inline]
 pub(crate) fn take_chain_flags(tx: &mut Tx) -> (bool, bool) {
     let prev_live = std::mem::take(&mut tx.live_only);
-    let prev_local = prev_live || std::mem::take(&mut tx.local_only);
-    (prev_live, prev_local)
+    let prev_local = std::mem::take(&mut tx.local_only);
+    (prev_live, prev_live || prev_local)
 }
 
 /// Meet the previous handler's saved flags with the second handler's flags: `live_only` holds

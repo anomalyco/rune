@@ -72,12 +72,14 @@ impl RuntimeCore {
                 .flatten();
             (len, v.row_labels.clone(), cur_row)
         };
-        let prev_focus = self.kbd.focus.owned();
+        let has_move_cb = self.tree.nodes[g].focus.on_group_move.is_some();
+        let prev_focus = has_move_cb.then(|| self.kbd.focus.owned()).flatten();
         let group_path = self.tree.nodes[g].path.to_string();
         let role = self.tree.nodes[g].role();
         let (backward, forward) = focus_group_arrow_dir(&self.tree.nodes[g], &ev.key);
         let page = matches!(ev.key, Key::PageUp | Key::PageDown) && PAGED_ROLES.contains(&role);
         let clamped = focus_group_clamped(&self.tree.nodes[g]);
+        let wrap_disabled = self.tree.nodes[g].focus.group_wrap == Some(false);
 
         if !(backward || forward || page || matches!(ev.key, Key::Home | Key::End)) {
             if let Key::Text(t) = &ev.key
@@ -149,7 +151,7 @@ impl RuntimeCore {
                 }
             }
             (Some(_), _) if self.tree.nodes[focused].focus.highlight.is_some() && !shown => {
-                if backward && !self.tree.nodes[focused].focus.selected {
+                if backward && !self.tree.nodes[focused].focus.selected && !wrap_disabled {
                     (len - 1, true, -1, clamped)
                 } else {
                     self.focus_group_item(
@@ -234,9 +236,9 @@ impl RuntimeCore {
         Some(true)
     }
 
-    /// Returns `(vl_idx, list_path)` when focus group `g` wraps a single live, reachable virtual
-    /// list and has no mounted focusable group items outside that list.
-    fn group_virtual_list(&self, g: usize, items: &[usize]) -> Option<(usize, String)> {
+    /// Returns the virtual list node index when focus group `g` wraps a single live, reachable
+    /// virtual list and has no mounted focusable group items outside that list.
+    fn group_virtual_list_index(&self, g: usize, items: &[usize]) -> Option<usize> {
         if self.commit.virtuals.is_empty() {
             return None;
         }
@@ -274,7 +276,14 @@ impl RuntimeCore {
         if !items.iter().all(|&j| path_inside(nodes, j, vl)) {
             return None;
         }
-        Some((vl, nodes[vl].path.to_string()))
+        Some(vl)
+    }
+
+    /// Returns `(vl_idx, list_path)` when focus group `g` wraps a single live, reachable virtual
+    /// list and has no mounted focusable group items outside that list.
+    fn group_virtual_list(&self, g: usize, items: &[usize]) -> Option<(usize, String)> {
+        let vl = self.group_virtual_list_index(g, items)?;
+        Some((vl, self.tree.nodes[vl].path.to_string()))
     }
 
     /// Returns the logical item index in `v` whose direct row child of `vl` contains `node_idx`.
@@ -401,13 +410,13 @@ impl RuntimeCore {
         }
     }
 
-    /// Builds the [`FocusGroupMove`] payload for mounted `target` inside virtual list `list_path`.
-    fn virtual_focus_group_move(
+    /// Builds the [`FocusGroupMove`] payload for mounted `target` inside virtual list `vl`.
+    fn virtual_focus_group_move_at(
         &self,
+        vl: usize,
         list_path: &str,
         target: usize,
     ) -> Option<crate::FocusGroupMove> {
-        let vl = self.live(list_path)?;
         let v = self.commit.virtuals.get(list_path)?;
         let index = self.virtual_row_of_node(vl, v, target)?;
         let key = self.tree.nodes[target]
@@ -416,6 +425,29 @@ impl RuntimeCore {
             .map(str::to_owned)
             .or_else(|| v.keys.get(index).map(|k| k.as_str().to_owned()));
         Some(crate::FocusGroupMove { index, key })
+    }
+
+    /// Builds the [`FocusGroupMove`] payload for mounted `target` inside virtual list `list_path`.
+    fn virtual_focus_group_move(
+        &self,
+        list_path: &str,
+        target: usize,
+    ) -> Option<crate::FocusGroupMove> {
+        let vl = self.live(list_path)?;
+        self.virtual_focus_group_move_at(vl, list_path, target)
+    }
+
+    /// Maps `target` in focus group `g` to its logical virtual row [`FocusGroupMove`] when `g`
+    /// wraps a single virtual list (used when eager fallback handles type-select without
+    /// `El::virtual_row_labels`).
+    pub(super) fn virtual_focus_group_move_in_group(
+        &self,
+        g: usize,
+        items: &[usize],
+        target: usize,
+    ) -> Option<crate::FocusGroupMove> {
+        let vl = self.group_virtual_list_index(g, items)?;
+        self.virtual_focus_group_move_at(vl, self.tree.nodes[vl].path.as_str(), target)
     }
 
     /// Focuses mounted group member `target`, reveals it, and triggers `focus_follows` (`on_press`)
@@ -430,7 +462,10 @@ impl RuntimeCore {
         target: usize,
         tx: &mut Tx,
     ) {
-        let moved = prev_focus != Some(self.tree.nodes[target].path.as_str());
+        let moved = self
+            .live(group_path)
+            .is_some_and(|g| self.tree.nodes[g].focus.on_group_move.is_some())
+            && prev_focus != Some(self.tree.nodes[target].path.as_str());
         let move_info = moved
             .then(|| self.virtual_focus_group_move(list_path, target))
             .flatten();
@@ -465,11 +500,12 @@ impl RuntimeCore {
                     .scroll_to
                     .push(crate::runtime::ScrollReveal::into_view(None, target_path));
             }
-            let moved = prev_focus != Some(self.tree.nodes[target].path.as_str());
-            let move_info = moved
-                .then(|| self.virtual_focus_group_move(list_path, target))
-                .flatten();
             if let Some(g) = self.live(group_path) {
+                let moved = self.tree.nodes[g].focus.on_group_move.is_some()
+                    && prev_focus != Some(self.tree.nodes[target].path.as_str());
+                let move_info = moved
+                    .then(|| self.virtual_focus_group_move(list_path, target))
+                    .flatten();
                 self.run_focus_group_callbacks(app, g, target, moved, move_info, tx);
                 return;
             }
