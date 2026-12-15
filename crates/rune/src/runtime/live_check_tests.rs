@@ -406,3 +406,216 @@ fn live_only_request_poll_without_commit_still_warns() {
     assert!(w.starts_with("rune: on_key called Tx::live_only, but the view built something else after it: "), "{w}");
     assert!(w.contains("text of") && w.contains("/displayed"), "{w}");
 }
+
+/// Regression test for #7871: scrolling a horizontal `scroll_xy()` viewport moves an anchored
+/// overlay and its child without a commit, so a subsequent checked `Tx::live_only()` hover must
+/// not falsely report a stale layout rect.
+#[test]
+fn scrolled_anchored_element_and_child_do_not_warn_on_live_only_hover() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let thumb = el()
+            .key("thumb")
+            .pin(Some(200.0), Some(80.0), None, None)
+            .size(24.0, 24.0);
+        let bubble = col()
+            .key("bubble")
+            .w(48.0)
+            .h(24.0)
+            .anchored("thumb", crate::el::Side::Top, Align::Center, 4.0)
+            .child(text("150").key("label").w(48.0).h(24.0));
+        let scroll = col()
+            .key("scroll")
+            .w(400.0)
+            .h(180.0)
+            .scroll_xy()
+            .child(el().key("track").w(900.0).h(180.0).child(thumb));
+        let cell = el()
+            .key("cell")
+            .w(400.0)
+            .h(60.0)
+            .on_hover_change(|_: &mut (), _, tx: &mut Tx| { tx.live_only(); });
+        col().size(400.0, 240.0).child(scroll).child(bubble).child(cell)
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (sx, sy) = rt.find("scroll").unwrap();
+    rt.wheel_xy(sx, sy, -60.0, 0.0);
+    for _ in 0..60 { rt.frame(1.0 / 60.0); }
+    assert!(rt.scroll_offset_f64("scroll").unwrap().0 > 1.0, "expected horizontal scroll offset > 0");
+    let (cx, cy) = rt.find("cell").unwrap();
+    let checks = rt.frame.live_checks();
+    rt.pointer_move(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.frame.live_checks() > checks, "live-only hover must be checked");
+    assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
+}
+
+/// Boundary clamp/flip, deferred forward anchor, chained anchor, and `anchored_fit` clamping under
+/// scroll must all produce zero false-positive `Tx::live_only()` warnings.
+#[test]
+fn scrolled_anchored_flip_deferred_chained_and_fit_do_not_warn() {
+    fn fit_list(key_prefix: &str, rows: usize, width: f32) -> El {
+        let items = col().key(format!("{key_prefix}_rows")).children(
+            (0..rows).map(|k| el().key(format!("{key_prefix}_r{k}")).w(width).h(20.0)),
+        );
+        col()
+            .key(format!("{key_prefix}_scroll"))
+            .shrink()
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(items)
+    }
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        // Mounted before `scroll` so `deferred_pop` is a forward anchor and `chained_pop`
+        // anchors to a descendant inside `deferred_pop`.
+        let deferred_pop = col()
+            .key("deferred_pop")
+            .w(48.0)
+            .h(24.0)
+            .anchored("forward_target", crate::el::Side::Top, Align::Center, 4.0)
+            .child(text("def").key("deferred_label").w(48.0).h(24.0));
+        let chained_pop = col()
+            .key("chained_pop")
+            .w(48.0)
+            .h(24.0)
+            .anchored("deferred_label", crate::el::Side::Top, Align::Start, 4.0)
+            .child(text("chain").key("chained_label").w(48.0).h(24.0));
+        let canvas = el()
+            .key("canvas")
+            .size(900.0, 600.0)
+            .child(el().key("flip_anchor").pin(Some(140.0), Some(200.0), None, None).size(60.0, 24.0))
+            .child(el().key("clamp_anchor").pin(Some(60.0), Some(140.0), None, None).size(40.0, 24.0))
+            .child(el().key("forward_target").pin(Some(220.0), Some(120.0), None, None).size(40.0, 24.0))
+            .child(el().key("fit_clamped_anchor").pin(Some(20.0), Some(220.0), None, None).size(80.0, 24.0))
+            .child(el().key("fit_newly_clamped_anchor").pin(Some(300.0), Some(240.0), None, None).size(60.0, 24.0));
+        let scroll = col().key("scroll").size(400.0, 260.0).scroll_xy().child(canvas);
+        let flip_pop = col()
+            .key("flip_pop")
+            .size(80.0, 100.0)
+            .anchored("flip_anchor", crate::el::Side::Bottom, Align::Start, 4.0)
+            .anchored_in("scroll")
+            .child(text("flip").key("flip_label").size(80.0, 20.0));
+        let clamp_pop = col()
+            .key("clamp_pop")
+            .size(80.0, 24.0)
+            .anchored("clamp_anchor", crate::el::Side::Top, Align::Center, 4.0)
+            .anchored_in("scroll");
+        // Starts clamped (20 * 20 = 400pt > 208pt room above) and re-clamps after vertical scroll.
+        let fit_clamped = col()
+            .key("fit_clamped")
+            .w(100.0)
+            .child(fit_list("fc", 20, 100.0))
+            .anchored_fit("fit_clamped_anchor", crate::el::Side::Bottom, Align::Start, 4.0);
+        // Starts unclamped (9 * 20 = 180pt <= 228pt room above) and crosses into clamping after scroll.
+        let fit_newly_clamped = col()
+            .key("fit_newly_clamped")
+            .w(60.0)
+            .child(fit_list("fn", 9, 60.0))
+            .anchored_fit("fit_newly_clamped_anchor", crate::el::Side::Bottom, Align::Start, 4.0);
+        let cell = el()
+            .key("cell")
+            .w(400.0)
+            .h(60.0)
+            .on_hover_change(|_: &mut (), _, tx: &mut Tx| { tx.live_only(); });
+        col()
+            .size(400.0, 320.0)
+            .child(deferred_pop)
+            .child(chained_pop)
+            .child(scroll)
+            .child(flip_pop)
+            .child(clamp_pop)
+            .child(fit_clamped)
+            .child(fit_newly_clamped)
+            .child(cell)
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.wheel_xy(380.0, 40.0, -80.0, 0.0);
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    rt.wheel_xy(380.0, 40.0, 0.0, -100.0);
+    for _ in 0..60 { rt.frame(1.0 / 60.0); }
+    let (ox, oy) = rt.scroll_offset_f64("scroll").unwrap();
+    assert!(ox > 1.0 && oy > 1.0, "expected both scroll axes to move: ({ox}, {oy})");
+    let (cx, cy) = rt.find("cell").unwrap();
+    let checks = rt.frame.live_checks();
+    rt.pointer_move(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.frame.live_checks() > checks, "live-only hover must be checked");
+    assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
+}
+
+/// True-positive regression: a `Tx::live_only()` handler that mutates a scrolled anchored
+/// element's width or its child's text must still emit a stale-view warning naming `"layout rect"`
+/// and `"text"`.
+#[test]
+fn scrolled_anchored_live_only_mutation_still_warns() {
+    struct State {
+        wide: bool,
+        label_changed: bool,
+        mutate_width: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let thumb = el()
+            .key("thumb")
+            .pin(Some(200.0), Some(80.0), None, None)
+            .size(24.0, 24.0);
+        let bubble = col()
+            .key("bubble")
+            .w(if s.wide { 84.0 } else { 48.0 })
+            .h(24.0)
+            .anchored("thumb", crate::el::Side::Top, Align::Center, 4.0)
+            .child(text(if s.label_changed { "250" } else { "150" }).key("label").w(48.0).h(24.0));
+        let scroll = col()
+            .key("scroll")
+            .w(400.0)
+            .h(180.0)
+            .scroll_xy()
+            .child(el().key("track").w(900.0).h(180.0).child(thumb));
+        let cell = el()
+            .key("cell")
+            .w(400.0)
+            .h(60.0)
+            .on_hover_change(|s: &mut State, inside, tx: &mut Tx| {
+                if inside {
+                    if s.mutate_width { s.wide = true; } else { s.label_changed = true; }
+                }
+                tx.live_only();
+            });
+        col().size(400.0, 240.0).child(scroll).child(bubble).child(cell)
+    }
+
+    for (mutate_width, want_what, want_path) in [
+        (true, "layout rect", "/bubble"),
+        (false, "text of", "/bubble/label"),
+    ] {
+        let mut rt = Runtime::new(
+            State { wide: false, label_changed: false, mutate_width },
+            view,
+            (400.0, 240.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let (sx, sy) = rt.find("scroll").unwrap();
+        rt.wheel_xy(sx, sy, -60.0, 0.0);
+        for _ in 0..60 { rt.frame(1.0 / 60.0); }
+        assert!(rt.scroll_offset_f64("scroll").unwrap().0 > 1.0);
+        let (cx, cy) = rt.find("cell").unwrap();
+        let checks = rt.frame.live_checks();
+        rt.pointer_move(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.frame.live_checks() > checks, "mutate_width={mutate_width}: hover was checked");
+        assert_eq!(
+            rt.frame.live_only_warnings().len(),
+            1,
+            "mutate_width={mutate_width}: {:#?}",
+            rt.frame.live_only_warnings()
+        );
+        let w = &rt.frame.live_only_warnings()[0];
+        assert!(
+            w.contains(want_what) && w.contains(want_path),
+            "mutate_width={mutate_width}: expected {want_what:?} on {want_path:?}, got: {w}"
+        );
+    }
+}
