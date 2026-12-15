@@ -404,12 +404,14 @@ impl Renderer {
                 }
                 let span_len = vis.end - vis.start;
                 let mut is_split = false;
-                let mut emit_scheduled = |payload: runs::ScheduledDrawPayload| match payload {
+                let mut coalescer = runs::hoist::ContiguousDrawCoalescer::new();
+                let mut emit_gpu = |payload: runs::ScheduledDrawPayload,
+                                    local_glyph_pack: &mut Option<GlyphPackStats>| match payload {
                     runs::ScheduledDrawPayload::Wide { start, end, slot } => {
                         let run = start..end;
                         if state.set_vertex(renderer_id, wide_buf_addr) {
                             raw_pass.set_vertex_buffer(0, self.instances.slice(..));
-                            if let Some(stats) = &mut local_glyph_pack {
+                            if let Some(stats) = local_glyph_pack.as_mut() {
                                 stats.vertex_buffer_binds += 1;
                             }
                         }
@@ -445,91 +447,71 @@ impl Renderer {
                         };
                         if set_pipeline_preserving_style_block(state, renderer_id, std::ptr::from_ref(pipeline).addr()) {
                             raw_pass.set_pipeline(pipeline);
-                            if let Some(stats) = &mut local_glyph_pack {
+                            if let Some(stats) = local_glyph_pack.as_mut() {
                                 stats.pipeline_binds += 1;
-                            }
-                        }
-                        if let Some(stats) = &mut local_glyph_pack {
-                            if let Some(instances) = shadow_instances {
-                                stats.record_emitted_draw(
-                                    instances,
-                                    run.clone(),
-                                    slot,
-                                    eligible_window_pass,
-                                    expected_page,
-                                );
-                            } else {
-                                stats.record_shadow_absent_draw(&self.kinds, run.clone());
                             }
                         }
                         local_draws = local_draws.saturating_add(1);
                         raw_pass.draw(0..4, run);
                     }
                     runs::ScheduledDrawPayload::Compact {
-                        wide_start,
-                        wide_end,
-                        compact_start,
-                        compact_end,
-                        style_block,
-                        is_lcd,
-                        unfaded,
+                        compact_start, compact_end, style_block, is_lcd, unfaded, ..
                     } => {
                         let Some(cg) = compact_active else { return };
                         let compact_pipe = if is_lcd {
-                            if is_lcd_pass {
-                                cg.lcd_pipeline_for_run(format, unfaded)
-                            } else {
-                                cg.lcd_gray_pipeline_for(format)
-                            }
+                            if is_lcd_pass { cg.lcd_pipeline_for_run(format, unfaded) } else { cg.lcd_gray_pipeline_for(format) }
                         } else {
                             cg.pipeline_for_run(format, unfaded)
                         };
                         let Some(compact_pipe) = compact_pipe else { return };
                         if set_pipeline_preserving_style_block(state, renderer_id, std::ptr::from_ref(compact_pipe).addr()) {
                             raw_pass.set_pipeline(compact_pipe);
-                            if let Some(stats) = &mut local_glyph_pack {
+                            if let Some(stats) = local_glyph_pack.as_mut() {
                                 stats.pipeline_binds += 1;
                             }
                         }
-                        let compact_buf_addr =
-                            std::ptr::from_ref(cg.vertex_buffer.buffer()).addr();
+                        let compact_buf_addr = std::ptr::from_ref(cg.vertex_buffer.buffer()).addr();
                         if state.set_vertex(renderer_id, compact_buf_addr) {
                             raw_pass.set_vertex_buffer(0, cg.vertex_buffer.slice(..));
-                            if let Some(stats) = &mut local_glyph_pack {
+                            if let Some(stats) = local_glyph_pack.as_mut() {
                                 stats.vertex_buffer_binds += 1;
                             }
                         }
                         let style_bg_addr = std::ptr::from_ref(&cg.style_bind_group).addr();
                         if state.set_style_block(renderer_id, style_bg_addr, style_block) {
                             raw_pass.set_bind_group(1, &cg.style_bind_group, &[cg.dynamic_offset(style_block)]);
-                            if let Some(stats) = &mut local_glyph_pack {
+                            if let Some(stats) = local_glyph_pack.as_mut() {
                                 stats.bind_group_binds += 1;
                             }
                         }
-                        let compact = compact_start..compact_end;
-                        let wide = wide_start..wide_end;
-                        if let Some(stats) = &mut local_glyph_pack {
-                            stats.compact_drawn_runs += 1;
-                            stats.compact_drawn_glyphs += compact.len() as u64;
-                            if let Some(instances) = shadow_instances {
-                                let telemetry_slot = if is_lcd && is_lcd_pass {
-                                    RunPipeline::Lcd
+                        local_draws = local_draws.saturating_add(1);
+                        raw_pass.draw(0..4, compact_start..compact_end);
+                    }
+                };
+                let mut emit_scheduled = |payload: runs::ScheduledDrawPayload| {
+                    if let Some(stats) = &mut local_glyph_pack {
+                        match payload {
+                            runs::ScheduledDrawPayload::Wide { start, end, slot } => {
+                                if let Some(instances) = shadow_instances {
+                                    stats.record_emitted_draw(instances, start..end, slot, eligible_window_pass, expected_page);
                                 } else {
-                                    RunPipeline::PinnedGlyphAtlas
-                                };
-                                stats.record_emitted_draw(
-                                    instances,
-                                    wide,
-                                    telemetry_slot,
-                                    eligible_window_pass,
-                                    expected_page,
-                                );
-                            } else {
-                                stats.record_shadow_absent_draw(&self.kinds, wide);
+                                    stats.record_shadow_absent_draw(&self.kinds, start..end);
+                                }
+                            }
+                            runs::ScheduledDrawPayload::Compact { wide_start, wide_end, compact_start, compact_end, is_lcd, .. } => {
+                                stats.compact_drawn_runs += 1;
+                                stats.compact_drawn_glyphs += u64::from(compact_end - compact_start);
+                                if let Some(instances) = shadow_instances {
+                                    let telemetry_slot = if is_lcd && is_lcd_pass { RunPipeline::Lcd } else { RunPipeline::PinnedGlyphAtlas };
+                                    stats.record_emitted_draw(instances, wide_start..wide_end, telemetry_slot, eligible_window_pass, expected_page);
+                                } else {
+                                    stats.record_shadow_absent_draw(&self.kinds, wide_start..wide_end);
+                                }
                             }
                         }
-                        local_draws = local_draws.saturating_add(1);
-                        raw_pass.draw(0..4, compact);
+                    }
+                    if let Some(ready) = coalescer.push(payload) {
+                        emit_gpu(ready, &mut local_glyph_pack);
                     }
                 };
                 let mut scheduler = runs::DisjointHoistScheduler::new();
@@ -576,6 +558,9 @@ impl Renderer {
                 });
                 if hoist_active {
                     scheduler.finish(&mut emit_scheduled);
+                }
+                if let Some(ready) = coalescer.finish() {
+                    emit_gpu(ready, &mut local_glyph_pack);
                 }
                 if let Some(stats) = &mut local_glyph_pack
                     && span_len > 0
