@@ -315,9 +315,7 @@ impl GutterCaches {
             && let Some(slot) = self.call_sites.get_mut(&fallback_site)
             && let Some(Some((entry, pin))) = slot.ordinal_entries.get_mut(ordinal)
         {
-            if state.cached.get().is_none() {
-                state.cached.set(Some(*entry));
-            }
+            state.cached.set(Some(*entry));
             *pin = Rc::downgrade(&state);
         }
         WrapWidthPin(state)
@@ -370,18 +368,31 @@ impl GutterCaches {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
-        let entry = match (site_entry, single_fallback) {
-            (Some(a), Some(b)) => if b.seq > a.seq { b } else { a },
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => {
-                let ordinal = state.layout_ordinal.get() as usize;
-                let Some(slot) = layout_slot else { return None };
+        let entry = if single_layout.is_none() && single_model.is_none() {
+            // Physical column width belongs to the mounted layout site/ordinal rather than the
+            // document cache_key: consult the mounted ordinal slot first (tracking its generation)
+            // and fall back to `site_entry` only when the ordinal has no observed width yet.
+            let ordinal = state.layout_ordinal.get() as usize;
+            if let Some(slot) = layout_slot {
                 rune::memo::track_generation(&slot.generation);
-                let Some((e, _)) = slot.ordinal_entries.get(ordinal).and_then(|opt| opt.as_ref()) else {
+                if let Some((e, _)) = slot.ordinal_entries.get(ordinal).and_then(|opt| opt.as_ref()) {
+                    *e
+                } else if let Some(a) = site_entry {
+                    a
+                } else {
                     return None;
-                };
-                *e
+                }
+            } else if let Some(a) = site_entry {
+                a
+            } else {
+                return None;
+            }
+        } else {
+            match (site_entry, single_fallback) {
+                (Some(a), Some(b)) => if b.seq > a.seq { b } else { a },
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => return None,
             }
         };
         Some(adjust_for_chrome(entry, gutter_width, pad_x2))

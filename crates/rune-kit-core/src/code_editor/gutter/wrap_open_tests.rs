@@ -761,32 +761,20 @@ fn wrapped_editor_and_code_view_inside_memo_settle_on_mount_without_width_change
         const DOC: &str = "short line\nthis second line is long enough to wrap across multiple visual rows inside a three hundred point column\nthird line";
 
         // 1. Wrapped CodeEditor inside rune::memo without CodeLayoutHandle in the memo key.
-        struct MemoEdApp {
-            code: TextEdit,
-            width: u32,
-            memo_builds: Rc<Cell<usize>>,
-        }
+        struct MemoEdApp { code: TextEdit, width: u32, memo_builds: Rc<Cell<usize>> }
         fn memo_ed_view(s: &MemoEdApp, _: &mut Cx<MemoEdApp>) -> El {
             row().w_full().child(rune::memo("col", (s.code.content_revision(), s.width), || {
                 s.memo_builds.set(s.memo_builds.get() + 1);
                 col().w(s.width as f32).child(
-                    CodeEditor::new(&s.code)
-                        .plain()
-                        .width(None)
-                        .wrap(true)
-                        .line_numbers(true)
-                        .on_edit(|st: &mut MemoEdApp| &mut st.code)
-                        .build(&Kit::neutral(true)),
+                    CodeEditor::new(&s.code).plain().width(None).wrap(true).line_numbers(true)
+                        .on_edit(|st: &mut MemoEdApp| &mut st.code).build(&Kit::neutral(true)),
                 )
             }))
         }
-
         let ed_memo_builds = Rc::new(Cell::new(0));
         let mut rt = Runtime::new(
             MemoEdApp { code: TextEdit::new(DOC), width: 300, memo_builds: Rc::clone(&ed_memo_builds) },
-            memo_ed_view,
-            (800.0, 400.0),
-            Env::new(true, 1.0),
+            memo_ed_view, (800.0, 400.0), Env::new(true, 1.0),
         );
         take_measured_logical_lines();
         rt.frame(0.0);
@@ -796,50 +784,29 @@ fn wrapped_editor_and_code_view_inside_memo_settle_on_mount_without_width_change
         let at_mount = find(&rt, "gutter-numbers").and_then(|e| e.text).expect("memo CodeEditor gutter");
         assert!(at_mount.contains("2\n\n"), "memo CodeEditor must settle continuation rows on Frame 1, got: {at_mount:?}");
         assert_eq!(ed_memo_builds.get(), 2, "memo CodeEditor must rebuild once on Frame 1 settle");
-        for step in 2..5 {
-            rt.frame(step as f64 / 60.0);
-        }
+        for step in 2..5 { rt.frame(step as f64 / 60.0); }
         assert_eq!(ed_memo_builds.get(), 2, "settled memo CodeEditor must stay idle on steady frames");
 
-        // Collapsing memo CodeEditor to w(0.0) must never spin rebuilds.
         ed_memo_builds.set(0);
-        rt.update(|s, tx| {
-            s.width = 0;
-            tx.instant();
-        });
-        for step in 5..9 {
-            rt.frame(step as f64 / 60.0);
-        }
+        rt.update(|s, tx| { s.width = 0; tx.instant(); });
+        for step in 5..9 { rt.frame(step as f64 / 60.0); }
         assert_eq!(ed_memo_builds.get(), 1, "collapsed w(0.0) memo CodeEditor must not spin");
         drop(rt);
 
         // 2. Wrapped CodeView inside rune::memo without CodeLayoutHandle in the memo key.
-        struct MemoCvApp {
-            src: String,
-            rev: u64,
-            width: u32,
-            memo_builds: Rc<Cell<usize>>,
-        }
+        struct MemoCvApp { src: String, rev: u64, width: u32, memo_builds: Rc<Cell<usize>> }
         fn memo_cv_view(s: &MemoCvApp, _: &mut Cx<MemoCvApp>) -> El {
             row().w_full().child(rune::memo("col", (s.rev, s.width), || {
                 s.memo_builds.set(s.memo_builds.get() + 1);
                 col().w(s.width as f32).child(
-                    CodeView::new(&s.src)
-                        .plain()
-                        .width(None)
-                        .wrap(true)
-                        .line_numbers(true)
-                        .build(&Kit::neutral(true)),
+                    CodeView::new(&s.src).plain().width(None).wrap(true).line_numbers(true).build(&Kit::neutral(true)),
                 )
             }))
         }
-
         let cv_memo_builds = Rc::new(Cell::new(0));
         let mut cv_rt = Runtime::new(
             MemoCvApp { src: DOC.to_string(), rev: 1, width: 300, memo_builds: Rc::clone(&cv_memo_builds) },
-            memo_cv_view,
-            (800.0, 400.0),
-            Env::new(true, 1.0),
+            memo_cv_view, (800.0, 400.0), Env::new(true, 1.0),
         );
         take_measured_logical_lines();
         cv_rt.frame(0.0);
@@ -849,13 +816,9 @@ fn wrapped_editor_and_code_view_inside_memo_settle_on_mount_without_width_change
         let cv_mount = find(&cv_rt, "gutter-numbers").and_then(|e| e.text).expect("memo CodeView gutter");
         assert!(cv_mount.contains("2\n\n"), "memo CodeView must settle continuation rows on Frame 1, got: {cv_mount:?}");
         assert_eq!(cv_memo_builds.get(), 2, "memo CodeView must rebuild once on Frame 1 settle");
-        for step in 2..5 {
-            cv_rt.frame(step as f64 / 60.0);
-        }
+        for step in 2..5 { cv_rt.frame(step as f64 / 60.0); }
         assert_eq!(cv_memo_builds.get(), 2, "settled memo CodeView must stay idle on steady frames");
-    })
-    .join()
-    .unwrap();
+    }).join().unwrap();
 }
 
 #[test]
@@ -975,5 +938,50 @@ fn sibling_helper_cache_key_swap_preserves_wrapped_numbering_without_cross_conta
         assert_eq!(l0.snapshot().unwrap().wrap_width().map(f32::to_bits), Some(w0.to_bits()));
         assert_eq!(l1.snapshot().unwrap().wrap_width().map(f32::to_bits), Some(w1.to_bits()));
         assert_eq!(builds.get(), 1, "sibling cache_key swap must settle in 1 commit without stranding");
+    }).join().unwrap();
+}
+
+#[test]
+fn lensless_sibling_cache_key_exchange_preserves_each_columns_width() {
+    std::thread::spawn(|| {
+        // Line 2 (~34 chars) wraps inside a 260 pt column (~204 pt text) while staying on 1 visual
+        // row inside a 340 pt column (~284 pt text), so swapping widths flips gutter row counts.
+        const DOC: &str = "short\nalpha beta gamma delta epsilon zeta\nthird";
+        fn make_lensless(k: &Kit, code: &TextEdit, ck: u64, layout: &CodeLayoutHandle) -> El {
+            CodeEditor::new(code).plain().width(None).wrap(true).line_numbers(true)
+                .cache_key(ck).layout_handle(layout).build(k)
+        }
+        struct App { code: TextEdit, ck0: u64, ck1: u64, l0: CodeLayoutHandle, l1: CodeLayoutHandle, builds: Rc<Cell<usize>> }
+        fn view(s: &App, _: &mut Cx<App>) -> El {
+            s.builds.set(s.builds.get() + 1);
+            let k = Kit::neutral(true);
+            row().w_full()
+                .child(col().key("ex-0").w(260.0).child(make_lensless(&k, &s.code, s.ck0, &s.l0)))
+                .child(col().key("ex-1").w(340.0).child(make_lensless(&k, &s.code, s.ck1, &s.l1)))
+        }
+        let find_under = |rt: &Runtime<App>, anc: &str, key: &str| {
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && e.path.split('/').any(|p| p == anc))
+        };
+        let (l0, l1, builds) = (CodeLayoutHandle::new(), CodeLayoutHandle::new(), Rc::new(Cell::new(0)));
+        let mut rt = Runtime::new(
+            App { code: TextEdit::new(DOC), ck0: 1, ck1: 2, l0: l0.clone(), l1: l1.clone(), builds: Rc::clone(&builds) },
+            view, (700.0, 320.0), Env::new(true, 1.0),
+        );
+        rt.frame(0.0); rt.frame(1.0 / 60.0); rt.settle_all(); rt.frame(2.0 / 60.0);
+        let g0 = find_under(&rt, "ex-0", "gutter-numbers").and_then(|e| e.text).expect("ex-0 gutter");
+        let g1 = find_under(&rt, "ex-1", "gutter-numbers").and_then(|e| e.text).expect("ex-1 gutter");
+        let w0 = l0.snapshot().unwrap().wrap_width().expect("ex-0 width");
+        let w1 = l1.snapshot().unwrap().wrap_width().expect("ex-1 width");
+        assert!(g0.contains("2\n\n") && !g1.contains("2\n\n") && w1 > w0 + 60.0, "expected distinct wrapping ({g0:?} vs {g1:?})");
+
+        // Exchange existing cache_keys (1 <-> 2) at unchanged geometry: each column must keep its own width.
+        builds.set(0);
+        rt.update(|s, tx| { std::mem::swap(&mut s.ck0, &mut s.ck1); tx.instant(); });
+        for step in 3..6 { rt.frame(step as f64 / 60.0); }
+        assert_eq!(find_under(&rt, "ex-0", "gutter-numbers").and_then(|e| e.text).as_deref(), Some(g0.as_str()));
+        assert_eq!(find_under(&rt, "ex-1", "gutter-numbers").and_then(|e| e.text).as_deref(), Some(g1.as_str()));
+        assert_eq!(l0.snapshot().unwrap().wrap_width().map(f32::to_bits), Some(w0.to_bits()));
+        assert_eq!(l1.snapshot().unwrap().wrap_width().map(f32::to_bits), Some(w1.to_bits()));
+        assert_eq!(builds.get(), 1, "exchanging cache_keys at unchanged geometry must settle in 1 commit");
     }).join().unwrap();
 }
