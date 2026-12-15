@@ -1,9 +1,9 @@
 //! A Wayland client-side frame's rounded corners: whether this window has any, at what radius,
 //! and the pass that clears the content outside them (`render::csd_corners`).
 //!
-//! On Wayland compositors without server-side decorations (`zxdg_decoration_manager_v1` absent),
-//! Rune's GPU system CSD frame rounds a floating window's bottom corners at
-//! `titlebar::linux::SYSTEM_CORNER_RADIUS` and squares them when maximized, tiled, or full screen.
+//! On Wayland compositors where Rune draws its own client-side frame (both default system CSD
+//! and custom `App::titlebar` own-frame windows), floating windows round all four corners at
+//! `titlebar::linux::SYSTEM_CORNER_RADIUS` and square them when maximized, tiled, or full screen.
 
 use super::Win;
 use crate::window::host::Host;
@@ -22,7 +22,7 @@ impl Host {
     pub(in crate::window) fn client_frame(&self, window: &winit::window::Window) -> bool {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
-            let uses_csd = crate::titlebar::linux::wayland_uses_system_csd(
+            let uses_csd = crate::titlebar::linux::wayland_uses_csd_corners(
                 window,
                 self.titlebar,
                 self.options.borderless,
@@ -44,8 +44,8 @@ impl Host {
         self.wayland && !self.options.borderless
     }
 
-    /// The radius, in device pixels, the window's client-side frame leaves the content's bottom
-    /// corners at. Zero when it leaves them square (the window is maximized or tiled), when no
+    /// The radius, in device pixels, the window's client-side frame leaves all four corners at.
+    /// Zero when it leaves them square (the window is maximized, tiled, or full screen), when no
     /// such frame draws it, and when its surface can't composite translucent pixels: the content
     /// then paints as it always did, square to its edges.
     #[cfg_attr(
@@ -57,7 +57,6 @@ impl Host {
         if self.rounds_corners()
             && window.config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque
             && window.native.own_frame
-            && self.titlebar.is_none()
         {
             let tiled = self.app.rt().window_manager_state().tiled_edges.unwrap_or_default();
             let tiled = crate::titlebar::linux::Sides {

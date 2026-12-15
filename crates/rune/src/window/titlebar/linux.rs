@@ -33,8 +33,8 @@ pub(crate) const CORNER: f32 = 16.0;
     allow(dead_code)
 )]
 pub(crate) const SYSTEM_HEADERBAR_HEIGHT: f32 = 36.0;
-/// Bottom corner radius, in logical window points, of a floating Rune Linux GPU CSD window
-/// (matching Adwaita's 10 pt corner arc; square when maximized, tiled, or full screen).
+/// Corner radius, in logical window points, of a floating Rune Linux/Wayland CSD window
+/// (all four corners matching Adwaita's 10 pt corner arc; square when maximized, tiled, or full screen).
 #[cfg_attr(
     not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
     allow(dead_code)
@@ -547,41 +547,63 @@ pub(crate) fn decide_own_frame(
     probe_wayland_needs_frame()
 }
 
-/// Logical bottom corner radius (in window points) for Rune's Linux GPU system CSD frame:
-/// `SYSTEM_CORNER_RADIUS` while the window floats, and `0.0` when maximized, full screen, or
-/// tiled on any edge.
+/// Logical 4-corner radius (in window points) for Rune's Linux/Wayland CSD frame (both default
+/// system headerbar and custom `App::titlebar` own-frame windows): `SYSTEM_CORNER_RADIUS` while
+/// the window floats, and `0.0` when maximized, full screen, or tiled on any edge.
 #[cfg_attr(
     not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
     allow(dead_code)
 )]
 pub(crate) fn system_csd_corner_radius(
-    system_csd: bool,
+    csd_corners: bool,
     maximized: bool,
     full_screen: bool,
     tiled: Sides,
 ) -> f32 {
-    if system_csd && !maximized && !full_screen && !tiled.any() {
+    if csd_corners && !maximized && !full_screen && !tiled.any() {
         SYSTEM_CORNER_RADIUS
     } else {
         0.0
     }
 }
 
-/// Probes once per process whether the Wayland compositor lacks `zxdg_decoration_manager_v1`.
-/// Whether a Wayland window uses Rune's GPU system CSD frame (no custom `App::titlebar` and
-/// not borderless), so its surface keeps alpha for `csd_corners` rounded bottom corners.
+/// Pure decision helper behind [`wayland_uses_csd_corners`]: whether a window with `titlebar`
+/// and `borderless` on `is_wayland` opts into Rune's Wayland 4-corner CSD rounding.
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+pub(crate) fn uses_wayland_csd_corners(
+    is_wayland: bool,
+    titlebar: Option<crate::Titlebar>,
+    borderless: bool,
+    forced: Option<bool>,
+    probe_wayland_needs_frame: impl FnOnce() -> bool,
+) -> bool {
+    if borderless || !is_wayland {
+        return false;
+    }
+    decide_own_frame(titlebar, forced, true, probe_wayland_needs_frame)
+}
+
+/// Whether a Wayland window uses Rune's own client-side frame (either default system CSD or
+/// custom `App::titlebar` own-frame, never borderless), so its surface keeps alpha for
+/// `csd_corners` 4-corner rounding.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) fn wayland_uses_system_csd(
+pub(crate) fn wayland_uses_csd_corners(
     window: &winit::window::Window,
     titlebar: Option<crate::Titlebar>,
     borderless: bool,
 ) -> bool {
     use winit::platform::wayland::WindowExtWayland;
-    if borderless || titlebar.is_some() || !window.is_wayland() {
-        return false;
-    }
     let forced = forced(crate::env::var("RUNE_LINUX_FRAME").as_deref());
-    decide_own_frame(None, forced, true, || !window.has_server_decorations())
+    uses_wayland_csd_corners(
+        window.is_wayland(),
+        titlebar,
+        borderless,
+        forced,
+        || !window.has_server_decorations(),
+    )
 }
 
 /// Whether a Linux window created with `titlebar` on `event_loop`'s display gets Rune's own frame:

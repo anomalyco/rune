@@ -48,4 +48,35 @@ fn linux_system_csd_corner_radius_scales_when_floating_and_zeros_when_square() {
         ),
         0.0
     );
+    assert_eq!(
+        radius_in_device_pixels(
+            system_csd_corner_radius(true, false, false, Sides { top: true, ..Sides::NONE }),
+            rt.core(),
+        ),
+        0.0
+    );
+}
+
+#[test]
+fn wayland_csd_corners_opt_in_for_both_system_and_custom_titlebar_own_frame() {
+    use crate::Titlebar;
+    use crate::titlebar::linux::uses_wayland_csd_corners;
+
+    // SSD-less Wayland (e.g. GNOME): both default system headerbar and custom App::titlebar opt in.
+    assert!(uses_wayland_csd_corners(true, None, false, None, || true));
+    assert!(uses_wayland_csd_corners(true, Some(Titlebar::new(40.0)), false, None, || true));
+    assert!(uses_wayland_csd_corners(true, Some(Titlebar::new(40.0).controls(false)), false, None, || true));
+
+    // SSD Wayland (e.g. KDE/Sway): only explicit own_frame(true) or RUNE_LINUX_FRAME=1 opts in.
+    assert!(!uses_wayland_csd_corners(true, None, false, None, || false));
+    assert!(!uses_wayland_csd_corners(true, Some(Titlebar::new(40.0)), false, None, || false));
+    assert!(uses_wayland_csd_corners(true, Some(Titlebar::new(40.0).own_frame(true)), false, None, || false));
+    assert!(uses_wayland_csd_corners(true, Some(Titlebar::new(40.0)), false, Some(true), || false));
+    assert!(!uses_wayland_csd_corners(true, Some(Titlebar::new(40.0).own_frame(true)), false, Some(false), || true));
+
+    // Borderless and X11 never opt into Wayland CSD corner rounding.
+    assert!(!uses_wayland_csd_corners(true, None, true, Some(true), || true));
+    assert!(!uses_wayland_csd_corners(true, Some(Titlebar::new(40.0).own_frame(true)), true, None, || true));
+    assert!(!uses_wayland_csd_corners(false, None, false, Some(true), || true));
+    assert!(!uses_wayland_csd_corners(false, Some(Titlebar::new(40.0).own_frame(true)), false, None, || true));
 }

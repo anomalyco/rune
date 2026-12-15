@@ -3,9 +3,9 @@
 //! Both `ext_background_effect_v1` and `org_kde_kwin_blur` accept a `wl_region` in
 //! surface-local logical coordinates (`physical_size / window_scale`, unaffected by `Cx::zoom`).
 //! - Whole-surface blur (`WindowBackdrop::Blur`): square surfaces emit `[0, 0, w, h]`; Wayland
-//!   client-side decorated windows with rounded bottom corners
-//!   (`WindowExtWayland::content_corner_radius > 0`) decompose the bottom band into symmetric
-//!   1-point horizontal span rectangles strictly inside the corner arcs.
+//!   client-side decorated windows with rounded corners
+//!   (`WindowExtWayland::content_corner_radius > 0`) decompose both top and bottom corner bands
+//!   into symmetric 1-point horizontal span rectangles strictly inside all four corner arcs.
 //! - Per-element shaped blur (`El::system_material` while `WindowBackdrop::None` is active):
 //!   quantizes each element conservatively inward into surface-local logical coordinates,
 //!   decomposes all four rounded corners into symmetric 1-point horizontal span rects strictly
@@ -33,26 +33,25 @@ pub(crate) struct RegionRect {
 /// Cached logical geometry key for a whole-surface blur region (`WindowBackdrop::Blur`).
 ///
 /// Steady frames and monitor scale changes that preserve `logical_size` and
-/// `bottom_corner_radius` produce an equal `RegionSpec` and emit zero Wayland requests.
+/// `corner_radius` produce an equal `RegionSpec` and emit zero Wayland requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RegionSpec {
     pub logical_size: (i32, i32),
-    pub bottom_corner_radius: i32,
+    pub corner_radius: i32,
 }
 
 impl RegionSpec {
     /// Builds a normalized `RegionSpec` from physical drawable dimensions, the window/output
-    /// backing scale factor (independent of `Cx::zoom`), and any CSD bottom corner radius in
+    /// backing scale factor (independent of `Cx::zoom`), and any CSD 4-corner radius in
     /// logical window points.
     pub(crate) fn from_surface(
         physical_size: (u32, u32),
         window_scale: f32,
-        bottom_corner_radius_points: f32,
+        corner_radius_points: f32,
     ) -> Self {
         let logical_size = logical_surface_size(physical_size, window_scale);
-        let bottom_corner_radius =
-            normalize_bottom_corner_radius(bottom_corner_radius_points, logical_size);
-        Self { logical_size, bottom_corner_radius }
+        let corner_radius = normalize_corner_radius(corner_radius_points, logical_size);
+        Self { logical_size, corner_radius }
     }
 
     /// True when either logical dimension is zero or negative (degenerate/unconfigured surface).
@@ -61,10 +60,10 @@ impl RegionSpec {
         self.logical_size.0 <= 0 || self.logical_size.1 <= 0
     }
 
-    /// True when no bottom-corner rounding is active and a full-surface square region applies.
+    /// True when no corner rounding is active and a full-surface square region applies.
     #[inline]
     pub(crate) const fn is_square(self) -> bool {
-        self.bottom_corner_radius <= 0
+        self.corner_radius <= 0
     }
 }
 
@@ -280,11 +279,11 @@ pub(crate) fn logical_surface_size(physical_size: (u32, u32), window_scale: f32)
     (w, h)
 }
 
-/// Normalizes a Wayland CSD bottom corner radius (in logical points) against `logical_size`.
+/// Normalizes a Wayland CSD 4-corner radius (in logical points) against `logical_size`.
 ///
 /// Rounds fractional radii up so horizontal spans stay conservatively inside the frame border,
-/// and clamps to `min(w / 2, h)`.
-pub(crate) fn normalize_bottom_corner_radius(
+/// and clamps to `min(w / 2, h / 2)`.
+pub(crate) fn normalize_corner_radius(
     radius_points: f32,
     logical_size: (i32, i32),
 ) -> i32 {
@@ -295,7 +294,7 @@ pub(crate) fn normalize_bottom_corner_radius(
     {
         return 0;
     }
-    let max_radius = (logical_size.0 / 2).min(logical_size.1);
+    let max_radius = (logical_size.0 / 2).min(logical_size.1 / 2);
     if max_radius <= 0 {
         return 0;
     }
@@ -309,18 +308,33 @@ pub(crate) fn build_blur_rects(spec: RegionSpec) -> Vec<RegionRect> {
     if w <= 0 || h <= 0 {
         return Vec::new();
     }
-    let r = spec.bottom_corner_radius.clamp(0, (w / 2).min(h));
+    let r = spec.corner_radius.clamp(0, (w / 2).min(h / 2));
     if r == 0 {
         return vec![RegionRect { x: 0, y: 0, width: w, height: h }];
     }
 
-    let mut rects = Vec::with_capacity(r as usize + 1);
-    if h > r {
-        rects.push(RegionRect { x: 0, y: 0, width: w, height: h - r });
-    }
-
+    let mut rects = Vec::with_capacity(r as usize * 2 + 1);
     let radius_f = f64::from(r);
     let radius_sq = radius_f * radius_f;
+
+    // Top rounded band: measure at the top edge of each 1-pt row (`dy = r - row`) so the
+    // strip stays strictly inside the top-left and top-right quarter-circles.
+    for row in 0..r {
+        let dy = f64::from(r - row);
+        let dx = (radius_sq - dy * dy).max(0.0).sqrt();
+        let inset = ((radius_f - dx).ceil() as i32).clamp(0, w / 2);
+        let span_w = w - inset * 2;
+        if span_w > 0 {
+            rects.push(RegionRect { x: inset, y: row, width: span_w, height: 1 });
+        }
+    }
+
+    // Full-width interior band between top and bottom corner arcs.
+    if h > r * 2 {
+        rects.push(RegionRect { x: 0, y: r, width: w, height: h - r * 2 });
+    }
+
+    // Bottom rounded band: measure at the bottom edge of each 1-pt row (`dy = row + 1`).
     let y_start = h - r;
     for row in 0..r {
         let dy = f64::from(row + 1);

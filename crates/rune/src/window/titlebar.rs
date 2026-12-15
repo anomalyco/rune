@@ -16,7 +16,7 @@ mod caption;
 pub(crate) mod linux;
 
 #[cfg(test)]
-pub(crate) use caption::SERVER_EDGES_KEY;
+pub(crate) use caption::{BORDER_KEY, SERVER_EDGES_KEY};
 pub(crate) use caption::{BUTTONS_KEY, EDGES_KEY, FRAME_KEY, HEADERBAR_KEY, frame, resize_edges_frame, system_bar_height};
 
 /// The app draws its own titlebar across the top of the window, `height` points tall
@@ -34,8 +34,9 @@ pub(crate) use caption::{BUTTONS_KEY, EDGES_KEY, FRAME_KEY, HEADERBAR_KEY, frame
 ///   buttons the desktop's button layout names (GNOME's default, `appmenu:close`, is close
 ///   alone; a layout on the left puts them there) as round buttons in the band, and the window
 ///   resizes from a band just inside its edges. `.window_drag()` regions move it, maximize it on
-///   a double click and open the compositor's window menu on a right click. The window has no
-///   shadow and square corners.
+///   a double click and open the compositor's window menu on a right click. While floating, Rune
+///   rounds all four corners at 10 pt and outlines the perimeter with a 1 pt hairline border;
+///   maximizing, tiling, or entering full screen squares the corners and removes the border.
 /// - **Linux on X11, and Wayland compositors that draw the frame themselves (KDE, Sway,
 ///   Hyprland, niri):** the native frame stays and [`ChromeInsets`] is zero by default. Set
 ///   [`Self::own_frame`] to `true` when creating the window to suppress native decorations and
@@ -303,11 +304,15 @@ pub(crate) struct Caption {
     /// compact headerbar strip (`linux::SYSTEM_HEADERBAR_HEIGHT`) above the view with window
     /// title text, `.window_drag()`, desktop `ButtonLayout` buttons, and resize edges.
     pub system_bar: bool,
+    /// Logical corner radius (in window points) for a floating Linux/Wayland CSD frame
+    /// (`linux::SYSTEM_CORNER_RADIUS` while floating on Wayland; `0.0` when maximized, tiled,
+    /// full screen, on X11, or on non-Linux platforms). Drives the 1 pt floating perimeter border.
+    pub csd_radius: f32,
 }
 
 impl Caption {
     pub(crate) fn new(height: f32) -> Self {
-        Self { height, state: CaptionState::Idle, maximized: false, minimizable: true, maximizable: true, hidden: false, mirrored: crate::labels::rtl(), layout: None, edges: linux::Sides::NONE, system_bar: false }
+        Self { height, state: CaptionState::Idle, maximized: false, minimizable: true, maximizable: true, hidden: false, mirrored: crate::labels::rtl(), layout: None, edges: linux::Sides::NONE, system_bar: false, csd_radius: 0.0 }
     }
 
     /// Applies per-commit `Cx::set_titlebar` / `Cx::titlebar_height` overrides to a custom
@@ -355,6 +360,12 @@ impl Caption {
     pub(crate) fn system_headerbar(layout: linux::ButtonLayout, window: linux::WindowState) -> Self {
         Self {
             system_bar: true,
+            csd_radius: linux::system_csd_corner_radius(
+                true,
+                window.maximized,
+                window.full_screen,
+                window.tiled,
+            ),
             ..Self::own_frame(linux::SYSTEM_HEADERBAR_HEIGHT, layout, window)
         }
     }

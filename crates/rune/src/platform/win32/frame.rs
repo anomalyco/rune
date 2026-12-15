@@ -333,6 +333,7 @@ impl State {
             layout: None,
             edges: crate::titlebar::linux::Sides::NONE,
             system_bar: false,
+            csd_radius: 0.0,
         }
     }
 }
