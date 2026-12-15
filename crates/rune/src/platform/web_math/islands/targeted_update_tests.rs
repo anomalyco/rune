@@ -162,6 +162,14 @@ fn frame_island(island: &mut SharedIslandRuntime<MultiState>, dt: f64) -> bool {
     animating
 }
 
+fn drain_targeted(
+    island: &mut SharedIslandRuntime<MultiState>,
+    handle: &IslandHandle,
+) -> (bool, bool) {
+    let is_alive = || !handle.inner.is_closed();
+    island.drain_island_updates_checked(handle.inner.id(), &is_alive)
+}
+
 #[test]
 fn targeted_focus_into_island_b_does_not_disturb_island_a() {
     let mut h = build_harness();
@@ -193,7 +201,7 @@ fn targeted_focus_into_island_b_does_not_disturb_island_a() {
     assert_eq!(h.primary.drain_updates_checked(), (false, false));
 
     // Island B drains its targeted queue and latches focus without notifying Island A.
-    let (had_b, stale_b) = h.island_b.drain_island_updates_checked(h.island_b_handle.inner.id());
+    let (had_b, stale_b) = drain_targeted(&mut h.island_b, &h.island_b_handle);
     assert!(had_b, "Island B must receive its targeted update");
     assert!(stale_b, "Tx::focus must mark Island B stale so it commits");
     assert_eq!(
@@ -234,7 +242,7 @@ fn targeted_focus_into_island_b_does_not_disturb_island_a() {
         s.observed_focused = tx.focused().map(str::to_owned);
         false
     });
-    assert!(h.island_b.drain_island_updates_checked(h.island_b_handle.inner.id()).0);
+    assert!(drain_targeted(&mut h.island_b, &h.island_b_handle).0);
     assert_eq!(h.island_b.state.borrow().observed_focused.as_deref(), Some("btn-b1"));
 
     h.handle.update_if(|s, tx| {
@@ -266,7 +274,7 @@ fn targeted_tx_parity_focus_variants_blur_scroll_and_announce() {
         false
     });
     assert_eq!(
-        h.island_b.drain_island_updates_checked(h.island_b_handle.inner.id()),
+        drain_targeted(&mut h.island_b, &h.island_b_handle),
         (true, true),
     );
     frame_island(&mut h.island_b, 0.016);
@@ -276,7 +284,7 @@ fn targeted_tx_parity_focus_variants_blur_scroll_and_announce() {
         false
     });
     assert_eq!(
-        h.island_b.drain_island_updates_checked(h.island_b_handle.inner.id()),
+        drain_targeted(&mut h.island_b, &h.island_b_handle),
         (true, true),
     );
     assert_eq!(h.island_b.state.borrow().observed_focused.as_deref(), Some("scoped-item"));
@@ -285,7 +293,7 @@ fn targeted_tx_parity_focus_variants_blur_scroll_and_announce() {
         s.observed_focused = tx.focused().map(str::to_owned);
         false
     });
-    h.island_b.drain_island_updates_checked(h.island_b_handle.inner.id());
+    drain_targeted(&mut h.island_b, &h.island_b_handle);
     assert_eq!(h.island_b.state.borrow().observed_focused.as_deref(), Some("scoped-next"));
 
     // 2. Tx::blur clears focus ONLY in Island B while Island A keeps focus.
@@ -294,7 +302,7 @@ fn targeted_tx_parity_focus_variants_blur_scroll_and_announce() {
         false
     });
     assert_eq!(
-        h.island_b.drain_island_updates_checked(h.island_b_handle.inner.id()),
+        drain_targeted(&mut h.island_b, &h.island_b_handle),
         (true, true),
     );
     frame_island(&mut h.island_b, 0.016);
@@ -306,14 +314,14 @@ fn targeted_tx_parity_focus_variants_blur_scroll_and_announce() {
         tx.focus_when_shown("delayed-b", true);
         false
     });
-    h.island_b.drain_island_updates_checked(h.island_b_handle.inner.id());
+    drain_targeted(&mut h.island_b, &h.island_b_handle);
     frame_island(&mut h.island_b, 0.016);
     assert!(!h.island_b.rt().has_focus(), "delayed-b is not shown yet");
 
     h.handle.update_island(&h.island_b_handle, |s, _| {
         s.show_delayed = true;
     });
-    h.island_b.drain_island_updates_checked(h.island_b_handle.inner.id());
+    drain_targeted(&mut h.island_b, &h.island_b_handle);
     frame_island(&mut h.island_b, 0.016);
     assert!(h.island_b.rt().has_focus(), "delayed-b must take focus once shown");
 
@@ -326,7 +334,7 @@ fn targeted_tx_parity_focus_variants_blur_scroll_and_announce() {
         false
     });
     assert_eq!(
-        h.island_b.drain_island_updates_checked(h.island_b_handle.inner.id()),
+        drain_targeted(&mut h.island_b, &h.island_b_handle),
         (true, true),
     );
     frame_island(&mut h.island_b, 0.016);
@@ -349,7 +357,7 @@ fn targeted_tx_parity_focus_variants_blur_scroll_and_announce() {
         tx.announce("Focused island B", LiveRegion::Polite);
         false
     });
-    let (had_ann, stale_ann) = h.island_b.drain_island_updates_checked(h.island_b_handle.inner.id());
+    let (had_ann, stale_ann) = drain_targeted(&mut h.island_b, &h.island_b_handle);
     assert!(had_ann, "announce-only update_island_if must drain");
     assert!(!stale_ann, "announce-only update_island_if returning false stays quiet");
 
@@ -382,7 +390,7 @@ fn shared_state_mutations_in_targeted_updates_fan_out_to_siblings() {
         s.count += 10;
         tx.focus("btn-b1", true);
     });
-    let (had, stale) = h.island_b.drain_island_updates_checked(h.island_b_handle.inner.id());
+    let (had, stale) = drain_targeted(&mut h.island_b, &h.island_b_handle);
     assert!(had && stale);
     assert!(h.notifies.get() >= 1, "update_island must notify sibling state group");
     assert!(h.primary.sync_from_shared(), "Island A must become dirty when Island B mutates S");
@@ -405,7 +413,7 @@ fn shared_state_mutations_in_targeted_updates_fan_out_to_siblings() {
         true
     });
     assert_eq!(
-        h.island_b.drain_island_updates_checked(h.island_b_handle.inner.id()),
+        drain_targeted(&mut h.island_b, &h.island_b_handle),
         (true, true),
     );
     assert!(h.notifies.get() > notifies_before_true);
@@ -420,7 +428,7 @@ fn shared_state_mutations_in_targeted_updates_fan_out_to_siblings() {
         false
     });
     assert_eq!(
-        h.island_b.drain_island_updates_checked(h.island_b_handle.inner.id()),
+        drain_targeted(&mut h.island_b, &h.island_b_handle),
         (true, true),
     );
     assert_eq!(h.notifies.get(), notifies_before_false);
@@ -432,7 +440,7 @@ fn shared_state_mutations_in_targeted_updates_fan_out_to_siblings() {
         s.local_only_hits += 1;
         tx.local_only();
     });
-    assert!(h.island_b.drain_island_updates_checked(h.island_b_handle.inner.id()).0);
+    assert!(drain_targeted(&mut h.island_b, &h.island_b_handle).0);
     assert_eq!(h.island_b.state.borrow().local_only_hits, 1);
     assert_eq!(h.notifies.get(), notifies_before_local);
     assert!(!h.primary.sync_from_shared());
@@ -493,7 +501,7 @@ fn pre_mount_fifo_queue_drains_in_order_on_mount() {
     assert_eq!(shared.island_update_count(island_b_handle.inner.id()), 3);
 
     let mut island_b = primary.spawn_sibling(&island_b_spec, (220.0, 240.0), Env::new(false, 1.0), wake);
-    let (had, stale) = island_b.drain_island_updates_checked(island_b_handle.inner.id());
+    let (had, stale) = drain_targeted(&mut island_b, &island_b_handle);
     assert!(had && stale);
     assert_eq!(shared.island_update_count(island_b_handle.inner.id()), 0);
     assert_eq!(shared.total_island_update_queues(), 0);
@@ -506,7 +514,7 @@ fn pre_mount_fifo_queue_drains_in_order_on_mount() {
         s.observed_focused = tx.focused().map(str::to_owned);
         false
     });
-    island_b.drain_island_updates_checked(island_b_handle.inner.id());
+    drain_targeted(&mut island_b, &island_b_handle);
     assert_eq!(island_b.state.borrow().observed_focused.as_deref(), Some("btn-b2"));
 }
 
@@ -524,17 +532,6 @@ fn multiple_sibling_islands_isolate_targeted_queues() {
     let wc = Arc::clone(&wake_c_hits);
     handle_b.inner.connect(Arc::new(move || { wb.fetch_add(1, Ordering::Relaxed); }));
     handle_c.inner.connect(Arc::new(move || { wc.fetch_add(1, Ordering::Relaxed); }));
-
-    handle.update_island_if(&handle_b, |_, tx| {
-        tx.focus("btn-b1", true);
-        false
-    });
-    handle.update_island_if(&handle_c, |_, tx| {
-        tx.focus("btn-c1", true);
-        false
-    });
-    assert_eq!(wake_b_hits.load(Ordering::Relaxed), 1);
-    assert_eq!(wake_c_hits.load(Ordering::Relaxed), 1);
 
     let mut initial = std::mem::take(&mut app.web_islands);
     let (spec_b, _) = initial.remove(0);
@@ -568,8 +565,23 @@ fn multiple_sibling_islands_isolate_targeted_queues() {
     let mut island_b = primary.spawn_sibling(&spec_b, (220.0, 240.0), Env::new(false, 1.0), wake.clone());
     let mut island_c = primary.spawn_sibling(&spec_c, (220.0, 120.0), Env::new(false, 1.0), wake);
 
+    // Settle Frame 0 on both siblings so focus-only updates mark each runtime newly stale.
+    frame_island(&mut island_b, 0.0);
+    frame_island(&mut island_c, 0.0);
+
+    handle.update_island_if(&handle_b, |_, tx| {
+        tx.focus("btn-b1", true);
+        false
+    });
+    handle.update_island_if(&handle_c, |_, tx| {
+        tx.focus("btn-c1", true);
+        false
+    });
+    assert_eq!(wake_b_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(wake_c_hits.load(Ordering::Relaxed), 1);
+
     // Draining Island B drains ONLY Island B's queue; Island C's queue remains untouched.
-    assert_eq!(island_b.drain_island_updates_checked(handle_b.inner.id()), (true, true));
+    assert_eq!(drain_targeted(&mut island_b, &handle_b), (true, true));
     assert_eq!(shared.island_update_count(handle_b.inner.id()), 0);
     assert_eq!(shared.island_update_count(handle_c.inner.id()), 1);
 
@@ -578,11 +590,11 @@ fn multiple_sibling_islands_isolate_targeted_queues() {
     assert_eq!(island_b.drain_updates_checked(), (false, false));
     assert!(island_b.take_queued_islands().is_empty());
 
-    assert_eq!(island_c.drain_island_updates_checked(handle_c.inner.id()), (true, true));
+    assert_eq!(drain_targeted(&mut island_c, &handle_c), (true, true));
     assert_eq!(shared.total_island_update_queues(), 0);
 
-    frame_island(&mut island_b, 0.0);
-    frame_island(&mut island_c, 0.0);
+    frame_island(&mut island_b, 0.016);
+    frame_island(&mut island_c, 0.016);
     assert!(island_b.rt().has_focus());
     assert!(island_c.rt().has_focus());
 }
@@ -674,11 +686,81 @@ fn standalone_runtime_drains_targeted_island_updates() {
     let island_handle = IslandHandle::new("solo-island");
     app.shared.bind_web_island(&island_handle);
 
+    let wake: crate::Waker = Arc::new(|| {});
+    let (mut rt, shared, ..) = crate::platform::web_math::start_web_runtime(
+        app,
+        (220.0, 240.0),
+        Env::new(false, 1.0),
+        wake.clone(),
+        wake,
+    );
+    // Settle Frame 0 first so a focus-only update marks the runtime newly stale.
+    rt.frame(0.0);
+
     handle.update_island_if(&island_handle, |s, tx| {
         s.fifo_log.push(7);
         tx.focus("btn-b2", true);
         false
     });
+
+    let is_alive = || !island_handle.inner.is_closed();
+    let (had, changed) =
+        drain_runtime_island_updates_checked(&mut rt, &shared, island_handle.inner.id(), &is_alive);
+    assert!(had && changed);
+    assert_eq!(rt.state.fifo_log, vec![7]);
+    rt.frame(0.016);
+    assert!(rt.core().has_focus());
+}
+
+#[test]
+fn reentrant_unmount_cancels_and_drops_remaining_fifo_callbacks() {
+    // 1. Shared-state sibling island: callback 1 unmounts reentrantly -> callbacks 2 & 3 never
+    //    run and are immediately dropped.
+    let mut h = build_harness();
+    frame_island(&mut h.primary, 0.0);
+    frame_island(&mut h.island_b, 0.0);
+
+    let unmount_handle = h.island_b_handle.clone();
+    let tok2 = Arc::new(());
+    let weak2: Weak<()> = Arc::downgrade(&tok2);
+    let tok3 = Arc::new(());
+    let weak3: Weak<()> = Arc::downgrade(&tok3);
+
+    h.handle.update_island(&h.island_b_handle, move |s, _| {
+        s.fifo_log.push(1);
+        unmount_handle.unmount();
+    });
+    h.handle.update_island(&h.island_b_handle, move |s, _| {
+        let _keep = &tok2;
+        s.fifo_log.push(2);
+    });
+    h.handle.update_island(&h.island_b_handle, move |s, _| {
+        let _keep = &tok3;
+        s.fifo_log.push(3);
+    });
+
+    let (had, _) = drain_targeted(&mut h.island_b, &h.island_b_handle);
+    assert!(had, "first callback ran before unmounting");
+    assert_eq!(
+        h.island_b.state.borrow().fifo_log,
+        vec![1],
+        "callbacks queued behind a reentrant unmount must not execute",
+    );
+    assert!(
+        weak2.upgrade().is_none() && weak3.upgrade().is_none(),
+        "cancelled callbacks must be dropped immediately on reentrant unmount",
+    );
+    assert_eq!(
+        h.island_b.shared_handle().expect("shared").total_island_update_queues(),
+        0,
+    );
+
+    // 2. Standalone `Runtime<S>` (`drain_runtime_island_updates_checked`) obeys the same rule.
+    let spec = AppSpec::new("ReentrantSolo", (220.0, 240.0), MultiState::default, view_island_b);
+    let app = App::new(spec).canvas_id("solo-reentrant");
+    let handle = app.handle();
+    let solo_handle = IslandHandle::new("solo-reentrant");
+    app.shared.bind_web_island(&solo_handle);
 
     let wake: crate::Waker = Arc::new(|| {});
     let (mut rt, shared, ..) = crate::platform::web_math::start_web_runtime(
@@ -688,10 +770,25 @@ fn standalone_runtime_drains_targeted_island_updates() {
         wake.clone(),
         wake,
     );
-    let (had, changed) =
-        drain_runtime_island_updates_checked(&mut rt, &shared, island_handle.inner.id());
-    assert!(had && changed);
-    assert_eq!(rt.state.fifo_log, vec![7]);
     rt.frame(0.0);
-    assert!(rt.core().has_focus());
+
+    let solo_unmount = solo_handle.clone();
+    let solo_tok = Arc::new(());
+    let solo_weak: Weak<()> = Arc::downgrade(&solo_tok);
+    handle.update_island(&solo_handle, move |s, _| {
+        s.fifo_log.push(10);
+        solo_unmount.unmount();
+    });
+    handle.update_island(&solo_handle, move |s, _| {
+        let _keep = &solo_tok;
+        s.fifo_log.push(20);
+    });
+
+    let is_alive = || !solo_handle.inner.is_closed();
+    let (had_solo, _) =
+        drain_runtime_island_updates_checked(&mut rt, &shared, solo_handle.inner.id(), &is_alive);
+    assert!(had_solo);
+    assert_eq!(rt.state.fifo_log, vec![10]);
+    assert!(solo_weak.upgrade().is_none());
+    assert_eq!(shared.total_island_update_queues(), 0);
 }

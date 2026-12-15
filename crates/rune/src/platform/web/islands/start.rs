@@ -431,16 +431,6 @@ impl IslandManager {
             app.install_state_notify(Box::new(move |group_id| {
                 sync_proxy.send_event(Wake::SyncGroup(group_id)).ok();
             }));
-            let had_targeted = {
-                let _island = target_ref.enter();
-                let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
-                let _receiving = shortcuts.receiving();
-                let (had, _) = app.drain_island_updates_checked(slot.id);
-                if had {
-                    app.rt_mut().schedule_pending_wakes();
-                }
-                had
-            };
             spawned_sub_islands.extend(app.take_queued_web_islands());
             if fit_height {
                 let w = (size.width as f32 / scale).max(1.0);
@@ -484,6 +474,7 @@ impl IslandManager {
                         ready.gpu.device.destroy();
                     }
                 }
+                slot.control.fail("canvas unavailable before mount");
                 failed_ids.push(slot.id);
                 continue;
             };
@@ -603,15 +594,28 @@ impl IslandManager {
                 _memory,
             };
             run.sync_gpu_panic_state();
-            let mut should_unmount = false;
-            if had_targeted && initial_suspended {
+            // Drain pre-mount targeted updates only after canvas, GPU/CPU, and input setup have
+            // all succeeded so a failed mount never executes callbacks against shared state.
+            let is_alive = || !slot.control.is_closed();
+            let (had_targeted, mut should_unmount) = {
+                let _island = run.panic_target.enter();
+                let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
+                let _receiving = run.shortcuts.receiving();
+                let (had, _) = run.app.drain_island_updates_checked(slot.id, &is_alive);
+                if had {
+                    run.app.rt_mut().schedule_pending_wakes();
+                }
+                (had, slot.control.is_closed() || run.take_quit_or_consent())
+            };
+            spawned_sub_islands.extend(run.app.take_queued_web_islands());
+            if had_targeted && !should_unmount && initial_suspended {
                 let _island = run.panic_target.enter();
                 if run.app.covered_wake() || run.app.rt().needs_commit() {
                     run.note_covered_dirty();
                 }
                 run.commit_requests(&slot.window);
                 run.sync_input(false);
-                should_unmount = run.take_quit_or_consent();
+                should_unmount |= slot.control.is_closed() || run.take_quit_or_consent();
             }
             run.note_redraw_requested();
             *slot.running.borrow_mut() = Some(run);

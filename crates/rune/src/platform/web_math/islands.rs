@@ -391,20 +391,68 @@ impl<S: 'static> SharedIslandRuntime<S> {
     }
 
     /// Drains `AppHandle::update_island` / `update_island_if` closures targeted at `island_id`
-    /// against this island's runtime, returning `(had_updates, any_stale)`.
+    /// against this island's runtime one at a time, re-checking `is_alive` before each callback so
+    /// a reentrant `IslandHandle::unmount()` cancels and drops remaining callbacks cleanly.
+    /// Returns `(had_updates, any_stale)`.
     #[cfg(any(target_arch = "wasm32", test))]
-    pub(crate) fn drain_island_updates_checked(&mut self, island_id: u64) -> (bool, bool) {
-        let Some(shared) = self.shared.as_ref() else { return (false, false) };
-        let updates = shared.take_island_updates(island_id);
-        if updates.is_empty() {
+    pub(crate) fn drain_island_updates_checked(
+        &mut self,
+        island_id: u64,
+        is_alive: &dyn Fn() -> bool,
+    ) -> (bool, bool) {
+        let Some(shared) = self.shared.as_ref().map(Arc::clone) else {
+            return (false, false);
+        };
+        if !is_alive() || shared.core.is_closed() {
+            shared.purge_island_updates(island_id);
             return (false, false);
         }
-        (true, self.in_turn_scope(|rt| rt.drain_updates_unscoped(updates)))
+        let budget = shared.island_update_len(island_id);
+        if budget == 0 {
+            return (false, false);
+        }
+        self.in_turn_scope(|rt| {
+            let mut had_updates = false;
+            let mut any_changed = false;
+            let mut any_stale = false;
+            for _ in 0..budget {
+                if !is_alive() || shared.core.is_closed() {
+                    shared.purge_island_updates(island_id);
+                    break;
+                }
+                let Some(update) = shared.pop_island_update(island_id) else {
+                    break;
+                };
+                had_updates = true;
+                let (stale, changed) = rt.run_single_update_unscoped(update);
+                any_stale |= stale;
+                any_changed |= changed;
+            }
+            if !is_alive() || shared.core.is_closed() {
+                shared.purge_island_updates(island_id);
+            }
+            if any_changed {
+                rt.seen_version = rt.state.bump();
+            }
+            (had_updates, any_stale)
+        })
     }
 
     fn drain_updates_unscoped(&mut self, updates: Vec<crate::app::Update<S>>) -> bool {
         let mut any_changed = false;
         let mut any_stale = false;
+        for update in updates {
+            let (stale, changed) = self.run_single_update_unscoped(update);
+            any_stale |= stale;
+            any_changed |= changed;
+        }
+        if any_changed {
+            self.seen_version = self.state.bump();
+        }
+        any_stale
+    }
+
+    fn run_single_update_unscoped(&mut self, update: crate::app::Update<S>) -> (bool, bool) {
         let core = self
             .core
             .as_mut()
@@ -415,67 +463,58 @@ impl<S: 'static> SharedIslandRuntime<S> {
             .expect("shared island hooks are lent to a temporary Runtime<S>");
         let redraw_key = self.redraw_key.as_deref();
         let last_redraw_key = self.last_redraw_key;
-        for update in updates {
-            let mut state = self.state.borrow_mut();
-            let mut mutated = false;
-            let mut app = AppRefMut {
-                state: &mut *state,
-                poll: self.poll,
-                on_key: self.on_key,
-                hooks: &mut *hooks,
-                state_mutated: Some(&mut mutated),
-            };
-            let (mut one, stall) = core.begin_update(&app);
-            let mut suppressed_primary = false;
-            let stale = if core.panic_recovery_enabled() {
-                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| update(app.state, &mut one))) {
-                    Ok(changed) => {
-                        let unchanged_for_primary = if let Some(key_fn) = redraw_key {
-                            last_redraw_key.is_some_and(|prev| key_fn(app.state) == prev)
-                        } else {
-                            core.view_reads_unchanged()
-                        };
-                        let primary_changed = if changed && !one.stays_local() && unchanged_for_primary {
-                            suppressed_primary = true;
-                            false
-                        } else {
-                            changed
-                        };
-                        core.finish_update(&mut app, stall, one, primary_changed, false).0
-                    }
-                    Err(payload) => {
-                        drop(one);
-                        stall.end_named("an `update` closure");
-                        core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
-                        mutated = true;
-                        true
-                    }
+        let mut state = self.state.borrow_mut();
+        let mut mutated = false;
+        let mut app = AppRefMut {
+            state: &mut *state,
+            poll: self.poll,
+            on_key: self.on_key,
+            hooks: &mut *hooks,
+            state_mutated: Some(&mut mutated),
+        };
+        let (mut one, stall) = core.begin_update(&app);
+        let mut suppressed_primary = false;
+        let stale = if core.panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| update(app.state, &mut one))) {
+                Ok(changed) => {
+                    let unchanged_for_primary = if let Some(key_fn) = redraw_key {
+                        last_redraw_key.is_some_and(|prev| key_fn(app.state) == prev)
+                    } else {
+                        core.view_reads_unchanged()
+                    };
+                    let primary_changed = if changed && !one.stays_local() && unchanged_for_primary {
+                        suppressed_primary = true;
+                        false
+                    } else {
+                        changed
+                    };
+                    core.finish_update(&mut app, stall, one, primary_changed, false).0
                 }
-            } else {
-                let changed = update(app.state, &mut one);
-                let unchanged_for_primary = if let Some(key_fn) = redraw_key {
-                    last_redraw_key.is_some_and(|prev| key_fn(app.state) == prev)
-                } else {
-                    core.view_reads_unchanged()
-                };
-                let primary_changed = if changed && !one.stays_local() && unchanged_for_primary {
-                    suppressed_primary = true;
-                    false
-                } else {
-                    changed
-                };
-                core.finish_update(&mut app, stall, one, primary_changed, false).0
-            };
-            if mutated || suppressed_primary {
-                any_changed = true;
+                Err(payload) => {
+                    drop(one);
+                    stall.end_named("an `update` closure");
+                    core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
+                    mutated = true;
+                    true
+                }
             }
-            any_stale |= stale;
-        }
-        if any_changed {
-            self.seen_version = self.state.bump();
-        }
-        any_stale
+        } else {
+            let changed = update(app.state, &mut one);
+            let unchanged_for_primary = if let Some(key_fn) = redraw_key {
+                last_redraw_key.is_some_and(|prev| key_fn(app.state) == prev)
+            } else {
+                core.view_reads_unchanged()
+            };
+            let primary_changed = if changed && !one.stays_local() && unchanged_for_primary {
+                suppressed_primary = true;
+                false
+            } else {
+                changed
+            };
+            core.finish_update(&mut app, stall, one, primary_changed, false).0
+        };
+        (stale, mutated || suppressed_primary)
     }
 
     /// Invokes `App::on_panic` with `&mut S` and a fresh `Tx` when configured and when `S` is

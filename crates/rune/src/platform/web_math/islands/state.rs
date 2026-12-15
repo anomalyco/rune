@@ -121,19 +121,39 @@ impl<S: 'static> SharedStateCell<S> {
 }
 
 /// Drains queued `AppHandle::update_island` / `update_island_if` closures for `island_id` into a
-/// standalone `Runtime<S>` (for independent islands running on `TypedWebApp<S>`), returning
-/// `(had_updates, any_changed)`.
+/// standalone `Runtime<S>` (for independent islands running on `TypedWebApp<S>`) one at a time,
+/// re-checking `is_alive` before each callback so a reentrant unmount cancels remaining updates.
+/// Returns `(had_updates, any_changed)`.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn drain_runtime_island_updates_checked<S: 'static>(
     rt: &mut crate::Runtime<S>,
     shared: &crate::app::Shared<S>,
     island_id: u64,
+    is_alive: &dyn Fn() -> bool,
 ) -> (bool, bool) {
-    let updates = shared.take_island_updates(island_id);
-    let had_updates = !updates.is_empty();
+    if !is_alive() || shared.core.is_closed() {
+        shared.purge_island_updates(island_id);
+        return (false, false);
+    }
+    let budget = shared.island_update_len(island_id);
+    if budget == 0 {
+        return (false, false);
+    }
+    let mut had_updates = false;
     let mut any_changed = false;
-    for update in updates {
+    for _ in 0..budget {
+        if !is_alive() || shared.core.is_closed() {
+            shared.purge_island_updates(island_id);
+            break;
+        }
+        let Some(update) = shared.pop_island_update(island_id) else {
+            break;
+        };
+        had_updates = true;
         any_changed |= rt.update_if(update);
+    }
+    if !is_alive() || shared.core.is_closed() {
+        shared.purge_island_updates(island_id);
     }
     (had_updates, any_changed)
 }

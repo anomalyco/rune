@@ -139,12 +139,17 @@ impl IslandManager {
                         let _receiving = r.shortcuts.receiving();
                         r.app.drain_updates_checked()
                     };
+                    let is_alive = || !slot.control.is_closed();
                     let (had_island_updates, any_island_updated) = {
                         let _island = r.panic_target.enter();
                         let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
                         let _receiving = r.shortcuts.receiving();
-                        r.app.drain_island_updates_checked(slot.id)
+                        r.app.drain_island_updates_checked(slot.id, &is_alive)
                     };
+                    if slot.control.is_closed() {
+                        to_unmount.push(slot.id);
+                        continue;
+                    }
                     let had_updates = had_app_updates || had_island_updates;
                     let any_updated = any_app_updated || any_island_updated;
                     if r.app.rt_mut().take_urgent_frame() {
@@ -247,12 +252,17 @@ impl IslandManager {
                     }
                 } else {
                     let stale_before = r.app.rt().stale();
+                    let is_alive = || !slot.control.is_closed();
                     let (had_updates, any_updated) = {
                         let _island = r.panic_target.enter();
                         let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
                         let _receiving = r.shortcuts.receiving();
-                        r.app.drain_island_updates_checked(slot.id)
+                        r.app.drain_island_updates_checked(slot.id, &is_alive)
                     };
+                    if slot.control.is_closed() {
+                        to_unmount.push(slot.id);
+                        continue;
+                    }
                     if had_updates {
                         let urgent_redraw = r.app.rt_mut().take_urgent_frame();
                         if urgent_redraw {

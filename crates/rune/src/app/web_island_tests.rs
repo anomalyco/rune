@@ -137,3 +137,38 @@ fn update_island_purges_on_mark_mounted_false_and_close_host() {
     });
     assert!(after_close_weak.upgrade().is_none());
 }
+
+#[test]
+fn shared_core_close_host_purges_queued_island_updates_while_handle_alive() {
+    let spec = crate::AppSpec::new("CoreClose", (200.0, 100.0), || 0u32, |_, _| crate::el());
+    let mut app = crate::App::new(spec).canvas_id("primary");
+    let handle = app.handle();
+    let island = app.web_island("island-core-close", |_, _| crate::el());
+
+    let tok = Arc::new(());
+    let weak: Weak<()> = Arc::downgrade(&tok);
+    handle.update_island(&island, move |s, _| {
+        let _keep = &tok;
+        *s += 1;
+    });
+    assert!(weak.upgrade().is_some());
+    assert_eq!(app.shared.island_update_count(island.inner.id()), 1);
+
+    // Web hosts close via `Arc<SharedCore>::close_host()` without holding `Shared<S>`.
+    // Ensure it purges typed per-island queues immediately while `AppHandle<S>` stays alive.
+    app.shared.core.close_host();
+    assert!(
+        weak.upgrade().is_none(),
+        "SharedCore::close_host() must immediately purge queued island updates",
+    );
+    assert_eq!(app.shared.total_island_update_queues(), 0);
+
+    let after = Arc::new(());
+    let after_weak: Weak<()> = Arc::downgrade(&after);
+    handle.update_island(&island, move |s, _| {
+        let _keep = &after;
+        *s += 1;
+    });
+    assert!(after_weak.upgrade().is_none());
+    assert_eq!(app.shared.total_island_update_queues(), 0);
+}

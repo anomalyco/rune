@@ -25,7 +25,7 @@ pub(crate) struct Shared<S: 'static> {
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     web_islands: Mutex<Vec<(WebIsland<S>, IslandHandle)>>,
     #[cfg(any(target_arch = "wasm32", test))]
-    island_updates: Mutex<std::collections::HashMap<u64, Vec<Update<S>>>>,
+    island_updates: Mutex<std::collections::HashMap<u64, std::collections::VecDeque<Update<S>>>>,
 }
 
 impl<S: 'static> Default for Shared<S> {
@@ -179,12 +179,9 @@ impl<S: 'static> Shared<S> {
         let dropped_updates = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.updates));
         let dropped_islands = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_islands));
         #[cfg(any(target_arch = "wasm32", test))]
-        let dropped_island_updates =
-            std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.island_updates));
+        self.purge_all_island_updates();
         #[cfg(not(target_arch = "wasm32"))]
         self.close_shared_windows();
-        #[cfg(any(target_arch = "wasm32", test))]
-        drop(dropped_island_updates);
         drop((dropped_updates, dropped_islands));
     }
 
@@ -220,6 +217,12 @@ impl<S: 'static> Shared<S> {
         {
             let island_id = handle.inner.id();
             handle.inner.bind_owner_app(self.core.id());
+            let weak_host = Arc::downgrade(self);
+            self.core.set_island_updates_purge(Box::new(move || {
+                if let Some(shared) = weak_host.upgrade() {
+                    shared.purge_all_island_updates();
+                }
+            }));
             let weak = Arc::downgrade(self);
             handle.inner.set_purge(Box::new(move || {
                 if let Some(shared) = weak.upgrade() {
@@ -267,7 +270,7 @@ impl<S: 'static> Shared<S> {
             if self.core.is_closed() || island.inner.is_closed() {
                 Some(f)
             } else {
-                queues.entry(island_id).or_default().push(f);
+                queues.entry(island_id).or_default().push_back(f);
                 None
             }
         };
@@ -278,12 +281,29 @@ impl<S: 'static> Shared<S> {
         island.inner.notify();
     }
 
-    /// Drains targeted FIFO updates queued for `island_id`, removing the empty queue entry.
+    /// Number of targeted updates currently queued for `island_id`.
     #[cfg(any(target_arch = "wasm32", test))]
-    pub(crate) fn take_island_updates(&self, island_id: u64) -> Vec<Update<S>> {
+    pub(crate) fn island_update_len(&self, island_id: u64) -> usize {
         crate::sync::lock_unpoisoned(&self.island_updates)
-            .remove(&island_id)
-            .unwrap_or_default()
+            .get(&island_id)
+            .map_or(0, std::collections::VecDeque::len)
+    }
+
+    /// Pops the next queued FIFO targeted update for `island_id`, removing the map entry once
+    /// empty so a reentrant `IslandHandle::unmount()` cancels and drops remaining callbacks.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn pop_island_update(&self, island_id: u64) -> Option<Update<S>> {
+        let mut queues = crate::sync::lock_unpoisoned(&self.island_updates);
+        let next = queues
+            .get_mut(&island_id)
+            .and_then(std::collections::VecDeque::pop_front);
+        if queues
+            .get(&island_id)
+            .is_some_and(std::collections::VecDeque::is_empty)
+        {
+            queues.remove(&island_id);
+        }
+        next
     }
 
     /// Purges and drops all queued targeted updates for `island_id` outside the queue mutex.
@@ -293,11 +313,16 @@ impl<S: 'static> Shared<S> {
         drop(dropped);
     }
 
+    /// Purges and drops all queued targeted updates across all islands outside the queue mutex.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn purge_all_island_updates(&self) {
+        let dropped = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.island_updates));
+        drop(dropped);
+    }
+
     #[cfg(test)]
     pub(crate) fn island_update_count(&self, island_id: u64) -> usize {
-        crate::sync::lock_unpoisoned(&self.island_updates)
-            .get(&island_id)
-            .map_or(0, Vec::len)
+        self.island_update_len(island_id)
     }
 
     #[cfg(test)]
