@@ -204,6 +204,7 @@ impl HeadlessOverlay {
             rt.set_window_key(Some(name));
             rt.set_system_dark(dark);
             rt.set_respect_user_font_smoothing(false);
+            rt.set_host_trackpad_momentum(false);
             if let Some(mode) = args.font_smoothing {
                 rt.set_font_smoothing(mode);
             }

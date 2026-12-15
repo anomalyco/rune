@@ -671,18 +671,17 @@ impl ScrollState {
     }
 }
 
-/// Computes `(next_offset, touch_origin_delta)` for a virtual-list anchor shift on one axis,
-/// clamping flush to `[0.0, max]` when `overscroll` is [`crate::OverscrollBehavior::None`].
+/// Computes `(next_offset, touch_origin_delta)` for a virtual-list anchor shift on one axis.
 fn shift_axis_offset(before: f64, max: &mut f64, delta: f64, touch: scroll_touch::TouchHold, overscroll: crate::OverscrollBehavior) -> (f64, f64) {
     let allow_rubber = overscroll.allows_rubber_band();
     match touch {
-        scroll_touch::TouchHold::Active => {
+        scroll_touch::TouchHold::Active(curve) => {
             let next_max = if *max > 0.0 { (*max + delta).max(0.0) } else { 0.0 };
-            let old_raw = scroll_touch::inv_rubber_band(before, *max);
+            let old_raw = curve.inv_stretch(before, *max);
             let to = old_raw + delta;
             *max = next_max;
             if allow_rubber {
-                (scroll_touch::rubber_band(to, next_max), delta)
+                (curve.stretch(to, next_max), delta)
             } else {
                 let clamped = to.clamp(0.0, next_max);
                 (clamped, clamped - old_raw)
@@ -698,9 +697,7 @@ fn shift_axis_offset(before: f64, max: &mut f64, delta: f64, touch: scroll_touch
     }
 }
 
-/// Shifts viewport `id`'s anchor offset on `horizontal` (or vertical) by `delta` points while
-/// keeping any active [`scroll_touch::TouchScroll`] origin and rubber-band overscroll aligned
-/// (clamping flush to `[0.0, max]` when `overscroll` is [`crate::OverscrollBehavior::None`]).
+/// Shifts viewport `id`'s anchor offset by `delta`, keeping any active `TouchScroll` aligned.
 pub(in crate::runtime) fn shift_scroll_anchor(
     scrolls: &mut HashMap<NodeId, ScrollState>,
     touch_scroll: &mut Option<scroll_touch::TouchScroll>,
@@ -712,12 +709,8 @@ pub(in crate::runtime) fn shift_scroll_anchor(
     if delta == 0.0 || !delta.is_finite() { return; }
     let Some(st) = scrolls.get_mut(&id) else { return };
     let hold = scroll_touch::TouchScroll::hold_for(*touch_scroll, id, horizontal);
-    let origin_delta = if horizontal {
-        st.shift_anchor_x(delta, hold, overscroll)
-    } else {
-        st.shift_anchor(delta, hold, overscroll)
-    };
-    if matches!(hold, scroll_touch::TouchHold::Active) && origin_delta != 0.0 && origin_delta.is_finite() {
+    let origin_delta = if horizontal { st.shift_anchor_x(delta, hold, overscroll) } else { st.shift_anchor(delta, hold, overscroll) };
+    if matches!(hold, scroll_touch::TouchHold::Active(_)) && origin_delta != 0.0 && origin_delta.is_finite() {
         let _ = scroll_touch::step(
             touch_scroll,
             scroll_touch::TouchEvent::AnchorShift { id, horizontal, delta: origin_delta },
