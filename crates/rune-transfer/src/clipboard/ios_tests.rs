@@ -588,6 +588,9 @@ fn ios_sync_paste_skips_worker_when_idle_and_falls_back_fifo_when_write_in_fligh
             self.0.backend_reads.fetch_add(1, Ordering::SeqCst);
             self.0.data.lock().unwrap().0.clone()
         }
+        fn available_formats(&mut self) -> Vec<String> {
+            Vec::new()
+        }
         fn revision(&self) -> Option<u64> {
             Some(self.0.data.lock().unwrap().1)
         }
@@ -734,12 +737,21 @@ fn ios_sync_paste_skips_worker_when_idle_and_falls_back_fifo_when_write_in_fligh
     }
     assert_eq!(live.backend_reads.load(Ordering::SeqCst), 1);
 
-    // 5. Generic `Request::Clear` advances `write_gen` without underflowing `in_flight_writes`.
+    // 5. Generic `Request::Clear` advances `mutation_gen` without underflowing `in_flight_writes`
+    //    or advancing `latest_write` (so unrelated pending `WriteStamp` writes are not superseded).
+    let writes_before_clear = slot.latest_write_gen();
+    assert_eq!(writes_before_clear, 3);
     assert!(slot.send(Request::Clear(None)));
     let (sync_tx3, sync_rx3) = mpsc::channel();
     assert!(slot.send(Request::FormatsDirect { reply: sync_tx3 }));
     let _ = sync_rx3.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(slot.ios_write_snapshot(), (0, 4));
+    assert_eq!(
+        slot.latest_write_gen(),
+        writes_before_clear,
+        "Request::Clear must advance mutation_gen without superseding pending writes via latest_write"
+    );
+    assert_eq!(live.backend_reads.load(Ordering::SeqCst), 1);
     slot.shutdown();
 }
 

@@ -21,7 +21,7 @@ pub enum Route {
     SystemTracked {
         sender: mpsc::Sender<Request>,
         in_flight_writes: Arc<AtomicU64>,
-        latest_write: Arc<AtomicU64>,
+        mutation_gen: Arc<AtomicU64>,
     },
     Memory(MemoryClipboard),
 }
@@ -31,10 +31,10 @@ impl Route {
             #[cfg(not(target_arch = "wasm32"))]
             Route::System(worker) => { worker.send(request).ok(); }
             #[cfg(not(target_arch = "wasm32"))]
-            Route::SystemTracked { sender, in_flight_writes, latest_write } => {
+            Route::SystemTracked { sender, in_flight_writes, mutation_gen } => {
                 let is_mutating = request.is_mutating();
                 if is_mutating {
-                    latest_write.fetch_add(1, Ordering::AcqRel);
+                    mutation_gen.fetch_add(1, Ordering::AcqRel);
                     in_flight_writes.fetch_add(1, Ordering::AcqRel);
                 }
                 if sender.send(request).is_err() && is_mutating {

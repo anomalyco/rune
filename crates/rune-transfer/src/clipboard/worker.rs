@@ -47,12 +47,15 @@ fn classify_request(req: &Request) -> ControlMsg {
 struct WorkerRetire {
     ctx: RetireContext<Request>,
     in_flight_writes: Arc<AtomicU64>,
-    initial_write_gen: u64,
+    initial_mutation_gen: u64,
 }
 
 pub(super) struct WorkerSlot {
     slot: RetireSlot<Request>,
+    /// Write-only generation for `WriteStamp::superseded()` (never advanced by `Request::Clear`).
     latest_write: Arc<AtomicU64>,
+    /// Mutation generation advanced by every write, clear, or supersede for `ReadPrefetched`.
+    mutation_gen: Arc<AtomicU64>,
     in_flight_writes: Arc<AtomicU64>,
 }
 
@@ -63,28 +66,29 @@ impl WorkerSlot {
     ) -> Self {
         let open = Arc::new(open);
         let latest_write = Arc::new(AtomicU64::new(0));
+        let mutation_gen = Arc::new(AtomicU64::new(0));
         let in_flight_writes = Arc::new(AtomicU64::new(0));
         let slot = {
-            let latest_write = Arc::clone(&latest_write);
+            let mutation_gen = Arc::clone(&mutation_gen);
             let in_flight_writes = Arc::clone(&in_flight_writes);
             RetireSlot::with_factory(
                 "rune-clipboard",
                 (forbid_in_test && cfg!(test)).then_some(FORBID_TEST_MSG),
                 move || {
                     let open = Arc::clone(&open);
-                    let initial_write_gen = latest_write.load(Ordering::Acquire);
+                    let initial_mutation_gen = mutation_gen.load(Ordering::Acquire);
                     let in_flight_writes = Arc::clone(&in_flight_writes);
                     move |recv, ctx| {
                         run_worker(
                             recv,
                             move || open(),
-                            Some(WorkerRetire { ctx, in_flight_writes, initial_write_gen }),
+                            Some(WorkerRetire { ctx, in_flight_writes, initial_mutation_gen }),
                         );
                     }
                 },
             )
         };
-        Self { slot, latest_write, in_flight_writes }
+        Self { slot, latest_write, mutation_gen, in_flight_writes }
     }
 
     #[cfg(test)]
@@ -95,12 +99,17 @@ impl WorkerSlot {
     fn send_tracked(
         sender: &mpsc::Sender<Request>,
         latest_write: &AtomicU64,
+        mutation_gen: &AtomicU64,
         in_flight_writes: &AtomicU64,
         request: Request,
     ) -> Option<Request> {
+        let is_write = matches!(request, Request::Write(..) | Request::WriteDirect { .. });
         let is_mutating = request.is_mutating();
-        if is_mutating {
+        if is_write {
             latest_write.fetch_add(1, Ordering::AcqRel);
+        }
+        if is_mutating {
+            mutation_gen.fetch_add(1, Ordering::AcqRel);
             in_flight_writes.fetch_add(1, Ordering::AcqRel);
         }
         match sender.send(request) {
@@ -116,7 +125,13 @@ impl WorkerSlot {
 
     pub(super) fn send(&self, request: Request) -> bool {
         let rejected = self.slot.with_sender(|sender| match sender {
-            Some(tx) => Self::send_tracked(tx, &self.latest_write, &self.in_flight_writes, request),
+            Some(tx) => Self::send_tracked(
+                tx,
+                &self.latest_write,
+                &self.mutation_gen,
+                &self.in_flight_writes,
+                request,
+            ),
             None => Some(request),
         });
         if let Some(rejected) = rejected {
@@ -129,7 +144,13 @@ impl WorkerSlot {
     pub(super) fn send_if_running(&self, request: Request) {
         let rejected = self.slot.with_existing_sender(|sender| {
             sender.and_then(|tx| {
-                Self::send_tracked(tx, &self.latest_write, &self.in_flight_writes, request)
+                Self::send_tracked(
+                    tx,
+                    &self.latest_write,
+                    &self.mutation_gen,
+                    &self.in_flight_writes,
+                    request,
+                )
             })
         });
         drop(rejected);
@@ -143,10 +164,11 @@ impl WorkerSlot {
             copy.bind(Route::SystemTracked {
                 sender: sender.clone(),
                 in_flight_writes: Arc::clone(&self.in_flight_writes),
-                latest_write: Arc::clone(&self.latest_write),
+                mutation_gen: Arc::clone(&self.mutation_gen),
             });
             let generation = self.latest_write.fetch_add(1, Ordering::AcqRel) + 1;
             copy.stamp(generation, Arc::clone(&self.latest_write), revision_before);
+            self.mutation_gen.fetch_add(1, Ordering::AcqRel);
             self.in_flight_writes.fetch_add(1, Ordering::AcqRel);
             match sender.send(Request::Write(copy, notify)) {
                 Ok(()) => None,
@@ -166,6 +188,7 @@ impl WorkerSlot {
             Some(tx) => Self::send_tracked(
                 tx,
                 &self.latest_write,
+                &self.mutation_gen,
                 &self.in_flight_writes,
                 Request::WriteDirect { offer, reply },
             ),
@@ -185,6 +208,7 @@ impl WorkerSlot {
     pub(super) fn note_external_write(&self) {
         self.slot.with_existing_sender(|sender| {
             self.latest_write.fetch_add(1, Ordering::AcqRel);
+            self.mutation_gen.fetch_add(1, Ordering::AcqRel);
             if let Some(tx) = sender {
                 tx.send(Request::SupersedeWrite).ok();
             }
@@ -213,9 +237,14 @@ impl WorkerSlot {
         self.slot.with_existing_sender(|_| {
             (
                 self.in_flight_writes.load(Ordering::Acquire),
-                self.latest_write.load(Ordering::Acquire),
+                self.mutation_gen.load(Ordering::Acquire),
             )
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn latest_write_gen(&self) -> u64 {
+        self.slot.with_existing_sender(|_| self.latest_write.load(Ordering::Acquire))
     }
 
     #[cfg(any(target_os = "ios", test))]
@@ -242,7 +271,7 @@ impl WorkerSlot {
         }
         let decision = self.slot.with_existing_sender(|sender| {
             let in_flight = self.in_flight_writes.load(Ordering::Acquire);
-            let latest = self.latest_write.load(Ordering::Acquire);
+            let latest = self.mutation_gen.load(Ordering::Acquire);
             if in_flight > 0 || latest != write_gen {
                 if let Some(tx) = sender {
                     return match tx.send(Request::Read { purpose, reply, wake }) {
@@ -314,7 +343,7 @@ impl WorkerSlot {
             }
             PreCheck::Proceed {
                 running: sender.is_some(),
-                write_gen: self.latest_write.load(Ordering::Acquire),
+                write_gen: self.mutation_gen.load(Ordering::Acquire),
                 purpose,
                 reply,
                 wake,
@@ -460,7 +489,7 @@ fn run_worker<B: Backend>(
     retire: Option<WorkerRetire>,
 ) {
     let mut clipboard: Option<B> = None;
-    let mut core = Core::with_write_gen(retire.as_ref().map_or(0, |ctx| ctx.initial_write_gen));
+    let mut core = Core::with_mutation_gen(retire.as_ref().map_or(0, |ctx| ctx.initial_mutation_gen));
     let mut idle_since: Option<Instant> = None;
     let mut pending: Option<Request> = None;
     loop {
@@ -524,12 +553,12 @@ fn run_worker<B: Backend>(
         );
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
         if matches!(request, Request::SupersedeWrite) && clipboard.is_none() && core.is_idle() {
-            core.write_gen = core.write_gen.wrapping_add(1);
+            core.mutation_gen = core.mutation_gen.wrapping_add(1);
             idle_since = Some(rune_core::time::now());
             continue;
         }
         if matches!(request, Request::Clear(_)) && core.hold.is_free() {
-            core.write_gen = core.write_gen.wrapping_add(1);
+            core.mutation_gen = core.mutation_gen.wrapping_add(1);
             if !clipboard.as_ref().is_some_and(Backend::holds_selection) {
                 idle_since = Some(rune_core::time::now());
             }
@@ -545,7 +574,7 @@ fn run_worker<B: Backend>(
         }
         let Some(cb) = &mut clipboard else {
             if is_mutating {
-                core.write_gen = core.write_gen.wrapping_add(1);
+                core.mutation_gen = core.mutation_gen.wrapping_add(1);
             }
             reply_no_clipboard(request);
             idle_since = Some(rune_core::time::now());
