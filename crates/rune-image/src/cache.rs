@@ -237,6 +237,10 @@ impl CacheEntries {
     /// Claims `(path, start_level, limits)` for `state` before KTX2 body I/O, or returns the
     /// live canonical `State` that already claimed it so this worker skips body decompression and
     /// follows the canonical decode (still registering `state` in `ktx2_headers.live`).
+    ///
+    /// If `state` was already evicted while in flight (its original `state.id` is absent or
+    /// points to a different `State`), skips registering both `ktx2_headers` and the canonical
+    /// `level_id` alias so an evicted handle can never re-enter the cache.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn claim_or_follow_ktx2_level(
         &mut self,
@@ -247,6 +251,10 @@ impl CacheEntries {
         state: &Arc<State>,
     ) -> Option<Arc<State>> {
         let weak = Arc::downgrade(state);
+        let still_cached = self.map.get(&state.id).is_some_and(|entry| Weak::ptr_eq(entry, &weak));
+        if !still_cached {
+            return None;
+        }
         self.register_ktx2_header_live(path, header, weak.clone());
         let level_id = load::file_scaled_level_id(path, start_level, limits);
         if let Some(existing) = self.map.get(&level_id).and_then(Weak::upgrade)

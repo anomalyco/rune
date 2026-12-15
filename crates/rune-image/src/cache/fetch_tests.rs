@@ -531,3 +531,46 @@ fn evict_removes_aliased_entries_for_same_state() {
     assert!(entries.get(&img.id()).is_none());
     assert!(entries.get(&alias_id).is_none(), "evict must also remove aliased keys for the same State");
 }
+
+#[test]
+fn evict_before_ktx2_alias_registration_prevents_reentry() {
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let png = encode_test_png(4, 4, [12, 34, 56, 255]);
+    let evicted = cache.load_keyed([0x79; 32], png.clone());
+    assert_eq!(evicted.wait(), Ok([4, 4]));
+
+    let path = std::path::Path::new("evicted-alias.ktx2");
+    let header = crate::ktx2::Ktx2FileHeader { width: 64, height: 64, level_count: 3 };
+    let level_id = super::super::load::file_scaled_level_id(path, 1, None);
+
+    // Evict before an in-flight worker tries to register its canonical KTX2 level alias.
+    assert!(cache.evict(evicted.id()));
+    {
+        let mut entries = cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let followed = entries.claim_or_follow_ktx2_level(path, None, header, 1, evicted.state());
+        assert!(followed.is_none());
+        assert!(
+            entries.get(&level_id).is_none(),
+            "evicted State must not re-enter CacheEntries under its KTX2 level_id alias"
+        );
+        assert!(
+            entries.lookup_live_ktx2_header(path).is_none(),
+            "evicted State must not register a live KTX2 header entry"
+        );
+    }
+
+    // Even after a replacement State occupies the same primary id, the evicted State still cannot
+    // register under level_id, whereas the live replacement can.
+    let replacement = cache.load_keyed([0x79; 32], png);
+    assert_eq!(replacement.wait(), Ok([4, 4]));
+    assert!(!Arc::ptr_eq(evicted.state(), replacement.state()));
+    {
+        let mut entries = cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(entries.claim_or_follow_ktx2_level(path, None, header, 1, evicted.state()).is_none());
+        assert!(entries.get(&level_id).is_none());
+
+        assert!(entries.claim_or_follow_ktx2_level(path, None, header, 1, replacement.state()).is_none());
+        let registered = entries.get(&level_id).and_then(std::sync::Weak::upgrade);
+        assert!(registered.as_ref().is_some_and(|s| Arc::ptr_eq(s, replacement.state())));
+    }
+}
