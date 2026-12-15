@@ -862,6 +862,7 @@ fn eager_edit_newline_cap_unit_and_exclusions() {
     assert_eq!(splice::eager_edit_newline_cap(&plain, true, Some(-1.0), Some(ascii.as_ref())), LAZY_MIN);
     assert_eq!(splice::eager_edit_newline_cap(&plain, true, Some(f32::NAN), Some(ascii.as_ref())), LAZY_MIN);
 
+    fn mk<'a>(d: &'a str, by_line: bool, st: TextStyle) -> TextInput<'a> { TextInput { by_line, ..editor_input(d, &[], st) } }
     let paste8: String = (0..8).map(|i| format!("paste {i:02} ascii\n")).collect();
     // 1. `by_line`, 2. indefinite width (`None`), 3. narrow min-content (`Some(0.0)`) keep `LAZY_MIN` (8).
     for (label, is_by_line, st, max_w, edit_line) in [
@@ -875,18 +876,17 @@ fn eager_edit_newline_cap_unit_and_exclusions() {
         let mut ts_c = local_text_system();
         let (model, h0) = (73220 + edit_line as u64 + u64::from(is_by_line) * 10, keying::fx_hash_bytes(doc.as_bytes()));
         ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, 1, h0, None);
-        let mk = |d: &str| TextInput { by_line: is_by_line, ..editor_input(d, &[], st) };
-        let pl0 = expect_pl(ts_c.layout_text_owned(&mk(&doc), true, 1.0, max_w, Alignment::Start, None), label);
+        let pl0 = expect_pl(ts_c.layout_text_owned(&mk(&doc, is_by_line, st), true, 1.0, max_w, Alignment::Start, None), label);
         assert!(pl0.waiting() && pl0.paragraphs[edit_line].is_shaped(), "{label}: target line must be shaped");
         let at = ranges[edit_line].0 + 5;
         doc.insert_str(at, &paste8);
         let _ = note_splice_edit(&doc, model, 1, h0, at, 0, paste8.len());
         let _ = layout::take_staged_found_stats();
-        let pl1 = expect_pl(ts_c.layout_text_owned(&mk(&doc), true, 1.0, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))), label);
+        let pl1 = expect_pl(ts_c.layout_text_owned(&mk(&doc, is_by_line, st), true, 1.0, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))), label);
         assert!(layout::take_staged_found_stats().0 > 0, "{label}: 8-newline paste must fall back at LAZY_MIN");
         let filled_inc = finish_fill(&mut local_text_system(), pl1);
         let mut cold_ts = local_text_system();
-        let cold_raw = expect_pl(cold_ts.layout_text(&mk(&doc), true, 1.0, max_w, Alignment::Start, None), label);
+        let cold_raw = expect_pl(cold_ts.layout_text(&mk(&doc, is_by_line, st), true, 1.0, max_w, Alignment::Start, None), label);
         assert_layouts_bit_exact(&filled_inc, &finish_fill(&mut cold_ts, cold_raw), label);
     }
 }
@@ -948,27 +948,33 @@ fn eager_paste_8_to_27_newlines_bidi_flip_into_waiting_tail_falls_back() {
     let style = TextStyle::new(14.0, 400.0);
     let (scale, max_w) = (1.0f32, Some(460.0));
 
-    // 1. 12-newline paste ending with strong RTL into a neutral waiting tail immediately falls back
-    //    so `lay_out_paragraphs` defers the neutral tail runs in `Flow::Rtl`.
-    let (mut doc, _) = build_doc_with_sep(160, "\n", |i| if i == 0 { "hello head".into() } else { format!("12345 {i:04} 67890") });
-    let mut ts = local_text_system();
-    let h0 = keying::fx_hash_bytes(doc.as_bytes());
-    ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), 732290, 1, h0, None);
-    let pl0 = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), "bidi-base");
-    assert!(pl0.waiting() && pl0.paragraphs.iter().all(|p| p.flow() == Flow::Ltr));
-
-    let mut paste: String = (0..12).map(|i| format!("paste ltr line {i:02}\n")).collect();
-    paste.push_str("مرحبا بالعالم ");
-    doc.replace_range(0.."hello".len(), &paste);
-    let _ = note_splice_edit(&doc, 732290, 1, h0, 0, "hello".len(), paste.len());
-    let shaped_before = ts.shaped;
-    let _ = layout::take_staged_found_stats();
-    let pl1 = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))), "bidi-flip");
-    assert!(layout::take_staged_found_stats().0 > 0, "BiDi flip on 12-newline paste into waiting tail must fall back");
-    assert!(pl1.waiting(), "neutral tail after BiDi flip must keep waiting runs");
-    assert!(ts.shaped - shaped_before < 50, "neutral tail must defer instead of shaping all 160 lines");
-    assert!(pl1.paragraphs[12..].iter().all(|p| p.flow() == Flow::Rtl), "RTL paste + neutral tail must inherit Flow::Rtl");
-    assert_pending_parity(&pl1, &doc, style, scale, max_w, "bidi-flip-12-newline-paste");
+    // 1. 12-newline paste ending with strong RTL immediately falls back both when line 1 is a shaped
+    //    strong-LTR paragraph (where bounded convergence would otherwise succeed in 1 step!) and when
+    //    the tail is all neutral waiting runs (which `lay_out_paragraphs` defers in `Flow::Rtl`).
+    let paste = format!("{}مرحبا بالعالم ", (0..12).map(|i| format!("paste ltr line {i:02}\n")).collect::<String>());
+    for (restore_ltr, model, label) in [(true, 732289u64, "bidi-flip-shaped-ltr-restore"), (false, 732290u64, "bidi-flip-neutral-waiting-tail")] {
+        let (mut doc, _) = build_doc_with_sep(160, "\n", |i| match i {
+            0 => "hello head".into(),
+            1 if restore_ltr => "still ltr shaped".into(),
+            _ => format!("12345 {i:04} 67890"),
+        });
+        let mut ts = local_text_system();
+        let h0 = keying::fx_hash_bytes(doc.as_bytes());
+        ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, 1, h0, None);
+        let pl0 = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), label);
+        assert!(pl0.waiting() && pl0.paragraphs[1].is_shaped() && pl0.paragraphs.iter().all(|p| p.flow() == Flow::Ltr));
+        doc.replace_range(0.."hello".len(), &paste);
+        let _ = note_splice_edit(&doc, model, 1, h0, 0, "hello".len(), paste.len());
+        let shaped_before = ts.shaped;
+        let _ = layout::take_staged_found_stats();
+        let pl1 = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))), label);
+        assert!(layout::take_staged_found_stats().0 > 0, "{label}: immediate fallback guard must fire");
+        assert!(pl1.waiting() && ts.shaped - shaped_before < 50, "{label}: tail must keep waiting runs");
+        let tail_flow = if restore_ltr { Flow::Ltr } else { Flow::Rtl };
+        assert_eq!(pl1.paragraphs[12].flow(), Flow::Rtl, "{label}: pasted RTL line must be Flow::Rtl");
+        assert!(pl1.paragraphs[13..].iter().all(|p| p.flow() == tail_flow), "{label}: tail flow mismatch");
+        assert_pending_parity(&pl1, &doc, style, scale, max_w, label);
+    }
 
     // 2. Same 12-newline RTL paste at EOF (`tail_start == ps.len()`) has no tail and stays on splice.
     let (mut eof_doc, _) = build_doc_with_sep(160, "\n", |i| format!("line {i:04} ltr tail"));
