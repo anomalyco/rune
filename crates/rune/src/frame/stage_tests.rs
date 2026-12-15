@@ -354,6 +354,7 @@ fn headless_run_emits_correlated_frame_stages_and_frame_encoded() {
     let s_sink = stages.clone();
     let e_sink = encoded.clone();
     let app = App::new(AppSpec::new("stage-headless", (32.0, 24.0), || (), |_, _| el().child(text("hi"))))
+        .cpu_first(crate::CpuFirst::Off)
         .on_frame_stage(move |e| s_sink.borrow_mut().push(e.clone()))
         .on_frame_encoded(move |f| e_sink.borrow_mut().push((f.seq(), f.outcome())));
     let snap = std::env::temp_dir().join(format!("rune-stage-headless-{}.png", std::process::id()));
@@ -367,14 +368,23 @@ fn headless_run_emits_correlated_frame_stages_and_frame_encoded() {
     assert!(!encoded.is_empty());
     let stages = stages.borrow();
     assert!(stages.iter().any(|e| e.stage() == FrameStage::TextWarm && e.seq().is_none()));
+    assert!(encoded.iter().any(|&(seq, _)| seq == 2), "expected captured snap frame seq=2: {encoded:?}");
     for &(seq, outcome) in encoded.iter() {
         assert_eq!(outcome, FrameOutcome::Drawn);
         let frame_events: Vec<_> = stages.iter().filter(|e| e.seq() == Some(seq)).cloned().collect();
         assert_balanced(&frame_events, Some(seq));
-        for required in [FrameStage::Redraw, FrameStage::Runtime, FrameStage::Upload, FrameStage::Encode, FrameStage::Submit] {
+        let required: &[FrameStage] = if seq == 0 {
+            &[FrameStage::Redraw, FrameStage::Runtime, FrameStage::Paint]
+        } else if seq < 2 {
+            &[FrameStage::Redraw, FrameStage::Runtime]
+        } else {
+            // Settled capture frame takes IdlePaintSkip (Paint already ran on seq=0).
+            &[FrameStage::Redraw, FrameStage::Runtime, FrameStage::Motion, FrameStage::Upload, FrameStage::Encode, FrameStage::Submit]
+        };
+        for &stage in required {
             assert!(
-                frame_events.iter().any(|e| e.stage() == required && e.boundary() == StageBoundary::Begin),
-                "headless frame {seq} missing {required:?}: {frame_events:?}"
+                frame_events.iter().any(|e| e.stage() == stage && e.boundary() == StageBoundary::Begin),
+                "headless frame {seq} missing {stage:?}: {frame_events:?}"
             );
         }
     }

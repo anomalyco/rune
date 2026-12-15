@@ -227,6 +227,7 @@ pub(super) fn create_pipelines(
     [wgpu::ComputePipeline; PIPELINE_COUNT],
     wgpu::BindGroupLayout,
 ) {
+    crate::metal::register_builtin_library();
     let cs = wgpu::ShaderStages::COMPUTE;
     let e = |binding, ty| wgpu::BindGroupLayoutEntry {
         binding,

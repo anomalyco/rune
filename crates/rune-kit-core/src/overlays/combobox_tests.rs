@@ -416,6 +416,7 @@ fn combobox_hover_and_wheel_scroll_zero_commits_and_decoupled_from_keyboard_acti
     assert_eq!(rt.state.combo.active(), Some("opt-0"));
     assert_eq!(search_active_descendant(&rt).as_deref(), Some("hc-option-opt-0"));
 
+    rt.check_live_only(false);
     let settled = builds.get();
 
     // Sweeping the pointer across enabled and disabled options causes zero view commits and leaves
@@ -444,6 +445,7 @@ fn combobox_hover_and_wheel_scroll_zero_commits_and_decoupled_from_keyboard_acti
     assert!(scrolled, "wheel scroll should scroll the combobox list");
     assert_eq!(builds.get(), settled, "Combobox wheel scroll must not commit the view");
     assert_eq!(rt.state.combo.active(), Some("opt-0"));
+    rt.check_live_only(true);
 
     // Keyboard navigation updates active + aria-activedescendant cleanly while pointer rests.
     send_key(&mut rt, Key::Down);
@@ -495,6 +497,7 @@ fn combobox_hover_and_wheel_scroll_zero_commits_and_decoupled_from_keyboard_acti
     rt.frame(0.0);
     assert!(!rt.state.combo.is_open());
     assert_eq!(rt.state.chosen, vec!["opt-1", "opt-23"]);
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
 }
 
 #[test]
@@ -604,6 +607,8 @@ fn multi_select_chips_wrap_preserve_filter_and_remove_by_button_and_backspace() 
     let (sx, sy) = rt.find("tags-option-sigma").expect("sigma option");
     rt.pointer_down(sx, sy);
     rt.pointer_up(sx, sy);
+    rt.frame(0.0);
+    rt.settle_all();
     rt.frame(0.0);
     assert!(rt.state.combo.is_open(), "pointer toggle must keep popover open");
     assert_eq!(rt.state.combo.search().text, "kit");

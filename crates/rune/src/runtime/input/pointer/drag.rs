@@ -21,6 +21,7 @@ impl RuntimeCore {
         self.cancel_drag();
         self.drop_drag_out_request();
         self.edit.clear_input_click();
+        self.edit.selectable.presses.clear();
         self.drop_press();
         self.pointer.clear_secondary();
         self.pointer.clear_tint();
@@ -161,7 +162,7 @@ impl RuntimeCore {
             let Some(vi) = self.live_index(vpath) else {
                 continue;
             };
-            if !self.allowed(vi) {
+            if !self.allowed(vi) || self.node_disabled(vi) {
                 continue;
             }
             if let Some(row_idx) = matching_virtual_row_index(v, rest)
@@ -183,12 +184,18 @@ impl RuntimeCore {
         self.sync_long_press();
         self.sync_held_gesture_arena(app);
         self.sync_pressing_observer(true);
-        let Some((path, button)) = self.pointer.press.held()
-            .filter(|h| h.drag_handler.is_some())
-            .map(|h| (h.path.clone(), h.button))
+        let Some((path, button, has_drag)) = self.pointer.press.held()
+            .map(|h| (h.path.clone(), h.button, h.drag_handler.is_some()))
         else { return };
+        if !has_drag {
+            if self.node_index(&path).is_some_and(|i| !self.allowed(i) || self.node_disabled(i)) {
+                self.drop_press();
+            }
+            return;
+        }
         if let Some(i) = self.node_index(&path)
             && self.allowed(i)
+            && !self.node_disabled(i)
             && self.drags_with(i, button)
         {
             let fresh = self.tree.nodes[i].handlers.on_drag.clone();
@@ -217,7 +224,7 @@ impl RuntimeCore {
         let Some(held) = self.pointer.press.held_mut() else { return false };
         held.drag_out = None;
         let (press, activation) = (held.at, held.activation);
-        let Some(i) = self.live_index(&path) else { return false };
+        let Some(i) = self.live_index(&path).filter(|&i| self.allowed(i) && !self.node_disabled(i)) else { return false };
         let Some(f) = self.tree.nodes[i].handlers.drag_out.clone() else { return false };
         let Some(item) = f(app.states_ref()).filter(|item| !item.is_empty()) else { return false };
         let n = &self.tree.nodes[i];

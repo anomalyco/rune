@@ -46,9 +46,6 @@ targets = [
     "wasm32-unknown-unknown",
 ]
 
-[package.metadata.cargo-machete]
-ignored = ["cfg_aliases"]
-
 [features]
 device_lost_panic = []
 dx12 = [
@@ -66,7 +63,6 @@ dx12 = [
     "gpu-allocator/d3d12",
     "naga/hlsl-out",
     "once_cell/std",
-    "windows/Win32_Devices_DeviceAndDriverInstallation",
     "windows/Win32_Devices_Display",
     "windows/Win32_Graphics_Direct3D_Dxc",
     "windows/Win32_Graphics_Direct3D_Fxc",
@@ -76,9 +72,6 @@ dx12 = [
     "windows/Win32_Graphics_Dxgi_Common",
     "windows/Win32_Graphics_Gdi",
     "windows/Win32_Security",
-    "windows/Win32_System_Diagnostics_Debug",
-    "windows/Win32_System_Kernel",
-    "windows/Win32_System_Performance",
     "windows/Win32_System_Threading",
     "windows/Win32_UI_WindowsAndMessaging",
 ]
@@ -266,9 +259,6 @@ features = [
 version = "0.30.8"
 features = ["android-native-activity"]
 
-[build-dependencies.cfg_aliases]
-version = "0.2.2"
-
 [target.'cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))'.dependencies.js-sys]
 version = "0.3.104"
 optional = true
@@ -331,7 +321,7 @@ optional = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.gpu-allocator]
 version = "0.28"
-features = ["hashbrown"]
+features = ["std"]
 optional = true
 default-features = false
 

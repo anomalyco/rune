@@ -125,6 +125,7 @@ fn large_markdown_close_and_rest_returns_near_start_page_baseline() {
     // Trigger rest once (as Host::give_back does after REST_AFTER).
     rt.rest();
     let rested = heap();
+    let rested_layouts = rt.text.cached_layout_count();
     #[cfg(target_os = "linux")]
     let rss_rested_before_trim = linux_vm_rss_kib();
     eprintln!(
@@ -191,6 +192,10 @@ fn large_markdown_close_and_rest_returns_near_start_page_baseline() {
     );
 
     // Post-rest live heap must be within 2 MiB of the start-page baseline and layouts <= 4.
+    assert!(
+        rested_layouts <= 4,
+        "after close + settle_exits + rest, cached layouts must drop to <= 4 (got {rested_layouts})"
+    );
     let delta = rested.live - baseline.live;
     assert!(
         delta <= 2 << 20,
@@ -231,6 +236,11 @@ fn rest_is_idempotent_with_zero_allocations_on_repeat() {
     settle_exits(&mut rt);
 
     rt.rest();
+    assert!(
+        rt.text.cached_layout_count() <= 4,
+        "close + settle_exits + rest must evict closed-document layouts (got {})",
+        rt.text.cached_layout_count()
+    );
     let live_after_first = heap().live;
     let allocs_before = procwatch::alloc::thread_allocations();
     rt.rest();

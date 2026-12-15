@@ -120,38 +120,71 @@ function domToRaw(offset, crlfs) {
     return offset + lo;
 }
 
+function isPrimaryShortcut(event, mac = isMac()) {
+    if (event.getModifierState?.('AltGraph')) return false;
+    return mac ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey);
+}
+
 function isPlainCopyChord(event) {
-    const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
-    return chord && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'c';
+    return isPrimaryShortcut(event) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'c';
 }
 
 function browserShortcut(event, inField = false) {
-    const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
     if (event.key === 'F5' || event.key === 'F12' || BROWSER_NAV_KEYS.includes(event.key)) return true;
-    if (!chord) return false;
-    const k = event.key.toLowerCase();
-    // With Alt only the developer tools' chords are the browser's: Ctrl+Alt+W and the like are
-    // the app's (its Close tab, where the browser keeps Ctrl+W). On macOS Option+I/J/U/C can
-    // produce Dead or accented glyphs in `event.key`, so fall back to `event.code`.
+    if (!inField && FUNCTION_KEY.test(event.key)) return true;
+    if (event.getModifierState?.('AltGraph')) return false;
+    const mac = isMac();
+    const k = typeof event.key === 'string' ? event.key.toLowerCase() : '';
+    const code = event.code ?? '';
+    const digit = /^[1-9]$/.test(event.key) || /^Digit[1-9]$/.test(code);
+    // Cross-platform tab cycling (Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+PageUp/PageDown).
+    if (event.ctrlKey && !event.metaKey && !event.altKey
+        && (event.key === 'Tab' || event.key === 'PageUp' || event.key === 'PageDown')) {
+        return !appWindow();
+    }
+    // Non-macOS Alt browser shortcuts: Alt+Left/Right/Home navigation, and outside text fields
+    // Alt+D (address bar) and Alt+1..9 (Firefox tab switching).
+    if (!mac && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        if (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.key === 'Home') return true;
+        if (!inField && (k === 'd' || digit)) return true;
+        return false;
+    }
+    if (!isPrimaryShortcut(event, mac)) return false;
+    // With Alt/Option only DevTools and macOS Downloads / tab-switching chords are the browser's:
+    // Ctrl+Alt+W and the like stay the app's. On macOS Option+I/J/U/C/L can produce Dead or
+    // accented glyphs in `event.key`, so fall back to `event.code`.
     if (event.altKey) {
         if (['i', 'j', 'u'].includes(k)) return true;
-        if (isMac()) {
-            if (k === 'c') return true;
-            if (!/^[a-z]$/i.test(event.key) && ['KeyI', 'KeyJ', 'KeyU', 'KeyC'].includes(event.code)) return true;
+        if (mac) {
+            if (k === 'c' || k === 'l') return true;
+            if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && !appWindow()) return true;
+            if (!/^[a-z]$/i.test(event.key) && ['KeyI', 'KeyJ', 'KeyU', 'KeyC', 'KeyL'].includes(code)) return true;
         }
         return false;
     }
-    // DevTools chords with Shift: Ctrl+Shift+I/J/C off macOS, Cmd+Shift+C on macOS.
-    if (event.shiftKey && (k === 'c' || (!isMac() && ['i', 'j'].includes(k)))) return true;
+    // Shift chords: DevTools (Ctrl+Shift+I/J/C off macOS, Cmd+Shift+C on macOS), bookmarks/downloads
+    // (Shift+B/O/J), hard reload / find previous / zoom in, and tab/window management outside PWAs.
+    if (event.shiftKey) {
+        if (k === 'c' || (!mac && ['i', 'j'].includes(k))) return true;
+        if (['b', 'o', 'j'].includes(k)) return true;
+        if (['t', 'w', 'n'].includes(k)) return !appWindow();
+        return ['r', 'g', '=', '+'].includes(k);
+    }
     // An installed app's window gives the page every key first (Chromium: "In Apps mode, no keys
     // are reserved"), and closes itself on a Ctrl+W the page lets through: there the tab, window
     // and new-session keys are the app's, as in its desktop build.
-    if (['t', 'w', 'n'].includes(k) && appWindow()) return false;
+    if (['t', 'w', 'n'].includes(k) || digit) return !appWindow();
     // Outside focused text fields, leave copy ('c') un-prevented so the browser fires its
     // synchronous `copy` event for read-only `El::selectable` selections. Inside a focused text
     // field, plain Cmd/Ctrl+C is a text-editing command handled by Rune.
     if (k === 'c') return !inField;
-    return ['r', 'l', 't', 'w', 'n', 'f', 'g', '=', '+', '-', '0'].includes(k);
+    if (['r', 'l', 'f', 'g', '=', '+', '-', '0', 'p', 's', 'd', 'o', 'j', 'h'].includes(k)) return true;
+    if (mac) {
+        if (['[', ']', 'y', ',', 'm', 'q'].includes(k)) return true;
+        if (!inField && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) return true;
+        return false;
+    }
+    return !inField && ['u', 'b'].includes(k);
 }
 
 function shouldPreventKeydown(event, inField, used, copyText) {
@@ -172,7 +205,15 @@ const FUNCTION_KEY = /^F([1-9]|1\d|2[0-4])$/;
 // Hardware media transport keys Rune parses when opted in via `App::media_keys`.
 const MEDIA_KEYS = ['MediaPlayPause', 'MediaPlay', 'MediaPause', 'MediaTrackNext', 'MediaTrackPrevious', 'MediaStop', 'MediaFastForward', 'MediaRewind'];
 // Dedicated browser/history navigation keys; left un-prevented unless a Rune handler consumes them.
-const BROWSER_NAV_KEYS = ['BrowserBack', 'BrowserForward'];
+const BROWSER_NAV_KEYS = [
+    'BrowserBack',
+    'BrowserForward',
+    'BrowserHome',
+    'BrowserRefresh',
+    'BrowserSearch',
+    'BrowserFavorites',
+    'BrowserStop',
+];
 
 const graphemeSegmenter = typeof Intl?.Segmenter === 'function'
     ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
@@ -506,11 +547,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
         fullScreen: false,
-        touchRing: new Float64Array(MAX_TOUCH_TIMESTAMPS * TOUCH_SAMPLE_STRIDE), touchHead: 0, touchLen: 0, pointerMoveTelemetry: [], lastPointerTelemetry: null, wheelMetaQueue: [], touchHoldConfirm: null, activeTouchId: null, activeTouchIds: new Set(), a11yTouchId: null,
+        touchRing: new Float64Array(MAX_TOUCH_TIMESTAMPS * TOUCH_SAMPLE_STRIDE), touchHead: 0, touchLen: 0, pointerMoveTelemetry: [], lastPointerTelemetry: null, wheelMetaQueue: [], touchHoldConfirm: null, activeTouchId: null, activeTouchIds: new Set(), activePointerIds: new Set(), a11yTouchId: null,
         hoverLink: null, hoverLinkLeave: null, hoverLinkBefore: null, hoverClientX: NaN, hoverClientY: NaN,
         forwarding: false, forwardedWheelSource: null, pendingLinkDrag: null, suppressLinkClickUntil: 0,
-        lastScrollAt: 0, staticTimer: 0, scrollEls: new Map(), band, mediaKeys: false, keyUsed: false,
-        visualViewport: null, appHandlesKeyboard: false, keyboardShiftY: 0, resettingScroll: false, pendingFieldBlur: false, domFocused: false, focusGen: 0, reconcileRaf: 0, reconcileTimer: 0, reconcileFollowUp: false,
+        lastScrollAt: 0, staticTimer: 0, scrollEls: new Map(), band, mediaKeys: false, keyUsed: false, wheelUsed: null,
+        visualViewport: null, appHandlesKeyboard: false, viewportDisplaced: false, keyboardShiftY: 0, resettingScroll: false, realignRaf: 0, realignTimer: 0, realignExhausted: false, pendingFieldBlur: false, domFocused: false, focusGen: 0, reconcileRaf: 0, reconcileTimer: 0, reconcileFollowUp: false,
         pressedPointers: new Map(), pointerEndTimers: new Map(), pointerGen: 0, gesture: { kind: 'idle' }, gestureQueue: [], syntheticGestureWheel: false,
         autoscroll: false, middleDownInAutoscroll: false, suppressMiddlePaste: false, middlePasteTimer: 0, autoscrollSwallowPointerId: null,
         fileDragActive: false, dropEffect: '', dropClaimed: false,
@@ -881,6 +922,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     };
     h.clearAllPointerEndTimers = clearAllPointerEndTimers;
     listen(window, 'pointerdown', event => {
+        if (typeof event.pointerId === 'number') {
+            h.activePointerIds.add(event.pointerId);
+        }
         if (ownsTarget(event.target) && typeof event.pointerId === 'number') {
             clearPointerEndTimer(event.pointerId);
             h.pressedPointers.set(event.pointerId, ++h.pointerGen);
@@ -988,6 +1032,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const checkFieldBlur = () => {
         if (!h.pendingFieldBlur) return;
         if (!reconcileFocus(false)) scheduleReconcile(true);
+        h.realignExhausted = false;
+        resetAppScrollDrift(h);
     };
     const reconcileOnActivity = () => {
         if (h.disposed || h.syncing || !h.key || !h.domFocused || typeof h.menu?.done === 'function') return;
@@ -1016,6 +1062,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         h.pressedPointers.delete(pid);
         if (h.disposed) return;
         if (h.pressedPointers.size === 0) {
+            if (!hasActiveTouchOrPointer(h)) h.realignExhausted = false;
             applyKeyboardShift(h);
             if (h.clickThroughEmpty) updateClickThrough(h, false);
         }
@@ -1032,6 +1079,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             h.autoscrollSwallowPointerId = null;
             if (event.target !== canvas) forwardPointerToCanvas(h, event.type, event);
         }
+        const hadActivePointer = typeof pid === 'number' && h.activePointerIds.delete(pid);
         if (event.pointerType === 'touch' && typeof pid === 'number') {
             h.activeTouchIds.delete(pid);
             if (pid === h.activeTouchId) h.activeTouchId = null;
@@ -1045,8 +1093,12 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 h.pointerEndTimers.delete(pid);
                 finishPointer(pid, gen);
             }, 0));
-        } else if (h.pendingFieldBlur) {
-            queueMicrotask(checkFieldBlur);
+        } else {
+            if ((hadActivePointer || event.pointerType === 'touch') && !h.disposed && !hasActiveTouchOrPointer(h)) {
+                h.realignExhausted = false;
+                resetAppScrollDrift(h);
+            }
+            if (h.pendingFieldBlur) queueMicrotask(checkFieldBlur);
         }
         recordTouchTimestamp(event.type === 'pointercancel' ? TOUCH_PHASE_CANCEL : TOUCH_PHASE_UP, event);
     };
@@ -1078,11 +1130,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         h.ctClientY = NaN;
         updateClickThrough(h, false);
     };
-    listen(window, 'blur', () => { h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession(); noteNativeViewIframeFocus(h); });
+    listen(window, 'blur', () => { h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.activePointerIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.realignExhausted = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession(); noteNativeViewIframeFocus(h); });
     listen(window, 'focus', () => { if (h.key && h.domFocused && !isFieldFocused(h)) scheduleReconcile(false); });
     listen(document, 'visibilitychange', () => {
         if (document.hidden) {
-            h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession();
+            h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.activePointerIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.realignExhausted = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession();
         } else if (h.key && h.domFocused && !isFieldFocused(h)) {
             scheduleReconcile(false);
         }
@@ -1539,9 +1591,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 if (field.selectionStart === 0 && field.selectionEnd === 0) editing.push('Backspace');
                 if (field.selectionStart === field.value.length && field.selectionEnd === field.value.length) editing.push('Delete');
             }
-            // Forward function keys other than what `browserShortcut` leaves to the browser so
-            // focused fields receive them as canvas focus does.
-            const functionKey = FUNCTION_KEY.test(event.key) && !browserShortcut(event, inField);
+            // Forward function keys other than F5/F12 (which stay browser-reserved on fields) so
+            // focused fields receive them as canvas focus does; outside fields, browserShortcut
+            // leaves unhandled function keys un-prevented unless Rune consumes them.
+            const functionKey = FUNCTION_KEY.test(event.key) && event.key !== 'F5' && event.key !== 'F12';
             const mediaKey = h.mediaKeys && MEDIA_KEYS.includes(event.key);
             const browserNavKey = BROWSER_NAV_KEYS.includes(event.key);
             // When no Rune text field is active, single printable characters are control/shortcut
@@ -1918,6 +1971,14 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         listen(window, 'scroll', () => {
             if (!h.disposed) resetAppScrollDrift(h);
         }, { passive: true });
+        const vv = window.visualViewport;
+        if (typeof vv?.addEventListener === 'function') {
+            const onVisualViewport = () => {
+                if (!h.disposed) resetAppScrollDrift(h);
+            };
+            listen(vv, 'resize', onVisualViewport, { passive: true });
+            listen(vv, 'scroll', onVisualViewport, { passive: true });
+        }
     }
     if (page) {
         const scrolled = () => {
@@ -1946,6 +2007,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // deltas to Rune before checking wheelUsed / preventDefault.
     const forwardPageWheel = event => {
         if (event.deltaMode !== 2) return;
+        h.wheelUsed = null;
         send({
             kind: 'wheel_page',
             dx: -event.deltaX,
@@ -1963,6 +2025,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // `stopImmediatePropagation()` before winit saw the event).
     listen(canvas, 'wheel', event => {
         if (h.syntheticGestureWheel) return;
+        h.wheelUsed = null;
         const source = h.forwardedWheelSource;
         h.forwardedWheelSource = null;
         // Suppress Safari's concurrent Ctrl+wheel directly at DOM capture while trackpad
@@ -1975,14 +2038,16 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         recordWheelMeta(h, source ?? event, event);
     }, { capture: true, passive: fitHeight });
     if (!fitHeight) {
-        // Ctrl+wheel (a touchpad's pinch) is the browser's zoom unless Rune pinched something with
-        // it: Rune hears the wheel first (winit's listener is older) and says so (`syncWheel`).
+        // Rune hears each wheel first (winit's listener is older, and DOM_DELTA_PAGE runs via
+        // `forwardPageWheel` above) and reports whether it claimed the gesture (`syncWheel`).
+        // Unclaimed Ctrl+wheel stays with browser zoom; unclaimed scroll/swipes (`used === false`)
+        // stay with the browser (e.g. sideways trackpad Back/Forward navigation).
         listen(canvas, 'wheel', event => {
             if (h.syntheticGestureWheel) return;
             markWheelMetaReached(h, event);
             forwardPageWheel(event);
             const used = h.wheelUsed;
-            h.wheelUsed = false;
+            h.wheelUsed = null;
             if (h.clickThroughEmpty && !h.forwarding) {
                 if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
                     h.ctClientX = event.clientX;
@@ -1993,7 +2058,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                     return;
                 }
             }
-            if (event.ctrlKey && !event.altKey && !used && h.gesture.kind !== 'forwarding') return;
+            if (event.ctrlKey && !event.altKey && used !== true && h.gesture.kind !== 'forwarding') return;
+            if (used === false) return;
             event.preventDefault();
         }, { passive: false });
         // Safari/WebKit trackpad and touchscreen pinch/rotation: leave browser zoom alone in
@@ -3395,9 +3461,9 @@ export function hideMenu(h) {
     closeMenu(h, false);
 }
 
-// Whether Rune pinched something with the Ctrl+wheel it just heard.
+// Whether Rune claimed the wheel or trackpad gesture it just heard.
 export function syncWheel(h, used) {
-    h.wheelUsed = used;
+    h.wheelUsed = Boolean(used);
 }
 
 // Consumes the oldest queued `DOM_DELTA_PIXEL` `WheelEvent` metadata whose logical pixel delta
@@ -3501,21 +3567,158 @@ function keyboardShift(h) {
     return Math.min(need, maxKeepTop, coveredBottom);
 }
 
-// Corrects iOS Safari document `window.scrollY` drift when a full-window app manages its own
-// keyboard layout (`appHandlesKeyboard`), guarded by a sub-pixel deadband and re-entrancy lock.
-function resetAppScrollDrift(h) {
-    if (!h.appHandlesKeyboard || h.embedded || h.page || h.disposed || h.resettingScroll) return;
-    if (h.pressedPointers.size > 0) return;
-    const win = globalThis.window;
-    if (!win || typeof win.scrollTo !== 'function') return;
+const REALIGN_BACKOFF_MS = [120, 350];
+
+function cancelViewportRealign(h) {
+    if (h.realignRaf) {
+        if (typeof globalThis.cancelAnimationFrame === 'function') globalThis.cancelAnimationFrame(h.realignRaf);
+        else clearTimeout(h.realignRaf);
+        h.realignRaf = 0;
+    }
+    if (h.realignTimer) {
+        clearTimeout(h.realignTimer);
+        h.realignTimer = 0;
+    }
+}
+
+function readViewportDrift(h, win) {
+    const sx = win.scrollX;
     const sy = win.scrollY;
-    if (!Number.isFinite(sy) || Math.abs(sy) <= 0.5) return;
+    const scrollDrifted = (Number.isFinite(sy) && Math.abs(sy) > 0.5)
+        || (Number.isFinite(sx) && Math.abs(sx) > 0.5);
+    const v = win.visualViewport;
+    const scale = v && typeof v.scale === 'number' && Number.isFinite(v.scale) && v.scale > 0 ? v.scale : 1;
+    const layoutH = Number.isFinite(win.innerHeight) && win.innerHeight > 0
+        ? win.innerHeight
+        : (Number.isFinite(globalThis.innerHeight) && globalThis.innerHeight > 0 ? globalThis.innerHeight : 0);
+    const vh = v && typeof v.height === 'number' && Number.isFinite(v.height) && v.height > 0 ? v.height : 0;
+    const keyboardClosed = !v || layoutH <= 0 || vh <= 0 || (layoutH - vh * scale) <= 80;
+    const vvOffsetDrifted = !!(v && (
+        (typeof v.offsetTop === 'number' && Number.isFinite(v.offsetTop) && Math.abs(v.offsetTop) > 0.5)
+        || (typeof v.offsetLeft === 'number' && Number.isFinite(v.offsetLeft) && Math.abs(v.offsetLeft) > 0.5)
+    ));
+    const vvDrifted = keyboardClosed && (vvOffsetDrifted || h.viewportDisplaced);
+    return { scrollDrifted, vvDrifted, keyboardClosed, scale };
+}
+
+function hasActiveTouchOrPointer(h) {
+    return h.pressedPointers.size > 0
+        || h.activeTouchId !== null
+        || h.activeTouchIds.size > 0
+        || h.activePointerIds.size > 0;
+}
+
+function attemptViewportScrollReset(h, win) {
     h.resettingScroll = true;
     try {
         win.scrollTo(0, 0);
     } finally {
         h.resettingScroll = false;
     }
+    h.viewportDisplaced = false;
+}
+
+function scheduleViewportRealign(h) {
+    if (h.realignRaf || h.realignTimer || h.realignExhausted) return;
+    const runShot = nextDelayIdx => {
+        if (h.resettingScroll) return;
+        if (!h.appHandlesKeyboard || h.embedded || h.page || h.clickThroughEmpty || h.disposed) {
+            cancelViewportRealign(h);
+            h.realignExhausted = false;
+            return;
+        }
+        const win = globalThis.window;
+        if (!win || typeof win.scrollTo !== 'function') {
+            cancelViewportRealign(h);
+            h.realignExhausted = false;
+            return;
+        }
+        const before = readViewportDrift(h, win);
+        if (!before.keyboardClosed) h.realignExhausted = false;
+        if (before.scale > 1.01 || (!before.scrollDrifted && !before.vvDrifted)) {
+            cancelViewportRealign(h);
+            h.realignExhausted = false;
+            return;
+        }
+        if (hasActiveTouchOrPointer(h)) {
+            cancelViewportRealign(h);
+            return;
+        }
+        attemptViewportScrollReset(h, win);
+        if (h.disposed || !h.appHandlesKeyboard || h.embedded || h.page || h.clickThroughEmpty) {
+            cancelViewportRealign(h);
+            h.realignExhausted = false;
+            return;
+        }
+        const after = readViewportDrift(h, win);
+        if (!after.keyboardClosed) h.realignExhausted = false;
+        if (after.scale > 1.01 || (!after.scrollDrifted && !after.vvDrifted)) {
+            cancelViewportRealign(h);
+            h.realignExhausted = false;
+            return;
+        }
+        if (nextDelayIdx < REALIGN_BACKOFF_MS.length) {
+            h.realignTimer = setTimeout(() => {
+                h.realignTimer = 0;
+                runShot(nextDelayIdx + 1);
+            }, REALIGN_BACKOFF_MS[nextDelayIdx]);
+        } else {
+            h.realignExhausted = true;
+        }
+    };
+    const onRaf = () => {
+        h.realignRaf = 0;
+        runShot(0);
+    };
+    if (typeof globalThis.requestAnimationFrame === 'function') {
+        h.realignRaf = globalThis.requestAnimationFrame(onRaf);
+    } else {
+        h.realignRaf = setTimeout(onRaf, 0);
+    }
+}
+
+// Corrects iOS Safari document `window.scrollY` drift and stuck `visualViewport.offsetTop` pan
+// when a full-window app manages its own keyboard layout (`appHandlesKeyboard`), guarded by a
+// sub-pixel deadband, pinch-zoom exclusion, pointer deferral, per-episode retry cap, and re-entrancy lock.
+function resetAppScrollDrift(h) {
+    if (h.resettingScroll) return;
+    if (!h.appHandlesKeyboard || h.embedded || h.page || h.clickThroughEmpty || h.disposed) {
+        cancelViewportRealign(h);
+        h.realignExhausted = false;
+        return;
+    }
+    const win = globalThis.window;
+    if (!win || typeof win.scrollTo !== 'function') {
+        cancelViewportRealign(h);
+        h.realignExhausted = false;
+        return;
+    }
+    const before = readViewportDrift(h, win);
+    if (!before.keyboardClosed) h.realignExhausted = false;
+    if (before.scale > 1.01 || (!before.scrollDrifted && !before.vvDrifted)) {
+        cancelViewportRealign(h);
+        h.realignExhausted = false;
+        return;
+    }
+    if (hasActiveTouchOrPointer(h)) {
+        cancelViewportRealign(h);
+        return;
+    }
+    if (h.realignRaf || h.realignTimer || h.realignExhausted) return;
+    attemptViewportScrollReset(h, win);
+    if (h.disposed || !h.appHandlesKeyboard || h.embedded || h.page || h.clickThroughEmpty) {
+        cancelViewportRealign(h);
+        h.realignExhausted = false;
+        return;
+    }
+    const after = readViewportDrift(h, win);
+    if (!after.keyboardClosed) h.realignExhausted = false;
+    if (after.scale > 1.01 || (!after.scrollDrifted && !after.vvDrifted)) {
+        cancelViewportRealign(h);
+        h.realignExhausted = false;
+        return;
+    }
+    scheduleViewportRealign(h);
 }
 
 function applyKeyboardShift(h) {
@@ -3560,9 +3763,11 @@ function visualViewportBox() {
 // `keyboardShiftY = 0` (matching `Cx::visible_viewport` / `Cx::keyboard_inset` / `El::anchored`
 // in one 1:1 coordinate frame) while resetting iOS `window.scrollY` drift.
 // Passing `layoutH <= 0` or `bottom <= top` clears any active shift.
-export function syncVisualViewport(h, top, bottom, layoutH, appHandlesKeyboard = false) {
+export function syncVisualViewport(h, top, bottom, layoutH, appHandlesKeyboard = false, displaced = false) {
     h.appHandlesKeyboard = !!appHandlesKeyboard;
     h.visualViewport = layoutH > 0 && bottom > top ? { top, bottom, layoutH } : null;
+    h.viewportDisplaced = !!displaced;
+    if (!h.appHandlesKeyboard) { cancelViewportRealign(h); h.realignExhausted = false; }
     applyKeyboardShift(h);
     if (h.key && h.domFocused && !isFieldFocused(h)) h.scheduleReconcile?.();
 }
@@ -6546,6 +6751,9 @@ export function destroy(h) {
     h.tabExiting = false;
     h.suppressTabEnter = false;
     h.cancelReconcile?.();
+    cancelViewportRealign(h);
+    h.realignExhausted = false;
+    h.viewportDisplaced = false;
     cancelTouchHoldConfirm(h);
     if (h.touchHandles) {
         h.touchHandles.drag = null;
@@ -6568,6 +6776,7 @@ export function destroy(h) {
     h.forwardedWheelSource = null;
     h.activeTouchId = null;
     h.activeTouchIds?.clear();
+    h.activePointerIds?.clear();
     h.clearGestureTimer?.();
     h.gesture = { kind: 'idle' };
     h.gestureQueue.length = 0;

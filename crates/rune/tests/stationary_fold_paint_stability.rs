@@ -10,7 +10,7 @@
 //!    every frame (#6620).
 
 use rune::render::{KIND_GLYPH, KIND_IMAGE, KIND_LAYER, KIND_LAYER_END, KIND_RECT, unpack_fade};
-use rune::{Color, Cx, El, Env, GesturePhase, GrowthSpec, InlineImage, Pixels, Runtime, ScrollSpec, Spring, TextStyle, WheelEvent, col, el, row, text};
+use rune::{Color, Cx, El, Env, FontSmoothing, GesturePhase, GrowthSpec, InlineImage, Pixels, Runtime, ScrollSpec, Spring, TextStyle, WheelEvent, col, el, row, text};
 
 fn sticky_fold_view(open: &bool, _: &mut Cx<bool>) -> El {
     let header = row()
@@ -275,6 +275,7 @@ fn horizontal_scroll_inline_image_glides_subpixel_on_x_and_keeps_y_snapped() {
         (300.0, 80.0),
         Env::new(true, 1.0),
     );
+    r.set_font_smoothing(FontSmoothing::WindfoilChromium);
     r.frame(0.0);
     for _ in 0..30 {
         r.frame(1.0 / 60.0);
@@ -783,6 +784,7 @@ fn detached_scrollport_fling_momentum_stays_identical_under_offscreen_growth() {
 
     let make = |scale: f32| {
         let mut r = Runtime::new(20.0_f32, view, (400.0, 600.0), Env::new(true, scale));
+        r.set_font_smoothing(FontSmoothing::WindfoilChromium);
         r.set_trackpad_momentum(true);
         r.frame(0.0);
         for _ in 0..75 {
@@ -883,6 +885,7 @@ fn detached_scrollport_offscreen_streaming_growth_keeps_above_label_identical() 
 
     let make = |scale: f32, wheel_glide: bool| {
         let mut r = Runtime::new(20.0_f32, view, (400.0, 600.0), Env::new(true, scale));
+        r.set_font_smoothing(FontSmoothing::WindfoilChromium);
         r.set_wheel_glide(wheel_glide);
         r.frame(0.0);
         for _ in 0..75 {

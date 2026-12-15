@@ -490,7 +490,7 @@ fn loop_step_opacity_slots_unblocked_with_rewind_and_match_fresh_clip() {
         rt.frame(0.0);
         rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
         rt.state.op.set(0.2);
-        rt.frame(DT);
+        rt.frame(0.0);
         rt
     };
     let (mut fast, mut ref_rt) = (make_spring(), make_spring());

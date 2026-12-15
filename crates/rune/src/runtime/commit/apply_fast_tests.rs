@@ -888,3 +888,59 @@ fn waiting_paragraph_layout_never_preserves_epoch_until_settled() {
     assert_eq!(id3, id2);
     assert_eq!((e3, repainted3), (e2, false), "settled ParagraphLayout must preserve epoch across unchanged rebuilds");
 }
+
+#[test]
+fn preserve_unchanged_epochs_handles_same_index_shifted_index_and_ptr_eq_single_layout() {
+    #[derive(Clone)]
+    struct State {
+        insert_before: bool,
+        tick: u32,
+        change_text: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().key("root").size(240.0, 120.0);
+        if s.insert_before {
+            root = root.child(el().key("prefix").size(20.0, 10.0));
+        }
+        root = root
+            .child(el().key(format!("t{}", s.tick)).size(10.0, 10.0))
+            .child(text(if s.change_text { "changed" } else { "steady" }).key("steady").w(120.0));
+        root
+    }
+
+    let mut rt = Runtime::new(
+        State { insert_before: false, tick: 0, change_text: false },
+        view,
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let steady0 = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("steady")).unwrap();
+    let e0 = steady0.epoch;
+    let layout0 = steady0.text_layout().and_then(TextLayout::single).unwrap().clone();
+
+    // Evict the layout's `LayoutIds` stamp (simulating > 8,192 live layouts): same-index rebuild
+    // with pointer-equal `Rc<Layout<Ink>>` still preserves epoch without probing `LayoutIds`.
+    rt.core_mut().text.forget_stamp_for_test(&layout0);
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(1.0 / 60.0);
+    let steady1 = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("steady")).unwrap();
+    assert_eq!(steady1.epoch, e0, "pointer-equal Single layout must preserve epoch even without LayoutId stamp");
+    assert!(!steady1.repainted());
+
+    // Inserting a sibling shifts `"steady"` to a different index (`oi != ni`), exercising the
+    // `node_index` fallback path in `preserve_unchanged_epochs`.
+    rt.update(|s, _| {
+        s.insert_before = true;
+        s.tick = 2;
+    });
+    rt.frame(2.0 / 60.0);
+    let steady2 = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("steady")).unwrap();
+    assert_eq!(steady2.epoch, e0, "shifted-index unchanged node must still preserve epoch via node_index");
+
+    // Changing text produces a new layout and must NOT preserve the old epoch.
+    rt.update(|s, _| s.change_text = true);
+    rt.frame(3.0 / 60.0);
+    let steady3 = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("steady")).unwrap();
+    assert_ne!(steady3.epoch, e0, "changed text must get a fresh epoch");
+}

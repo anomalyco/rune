@@ -10,6 +10,7 @@ use crate::time::Instant;
 use crate::window::Missed;
 use super::{Browser, Running, Wake, after, draw::HandingOver, error, full_faces, gpu::{self, Draw}, page_fonts, web_math::{self, handover_machine::{HandoverEffect, HandoverEvent}}};
 mod loops;
+mod quiet;
 pub(super) use super::panic_hook::run_with_island_recovery;
 pub(super) use super::surface::{CPU_MAX_DIM, ResizeRedraw, band_css, set_band_height};
 
@@ -29,11 +30,11 @@ impl<'a> WebFrameHost<'a> {
         let frame_scope = r.observability.enter_frame(&mut r.frame_reports);
         Self {
             r, window, proxy, frame_scope, first_presented_at: None, non_ambient_drawn_at: None,
-            now: None, commits: 0, had_input: false, ran_loop_step: false, loop_needs_input_sync: false, urgent_frame: false, looped: None, reblend_tried: None,
+            now: None, commits: 0, had_input: false, ran_loop_step: false, loop_needs_input_sync: false, urgent_frame: false, in_canvas_animating: false, looped: None, reblend_tried: None,
             touch: web_math::present::WebFrameTouch::Untouched,
             frame_decision: web_math::present::WebFrameDecision::Full,
             pose_plan: None, encoded_present_frame_id: None, pose_only_drawn: false,
-            drawn: false, flip_synced_gpu: false, handover_completed: false, retry_handover: false,
+            drawn: false, flip_synced_gpu: false, handover_gpu_error: false, retry_handover: false,
             cpu_needs_gpu_at: None, fatal_error: None, should_end: false, try_gpu_came: false,
         }
     }
@@ -54,6 +55,7 @@ struct WebFrameHost<'a> {
     ran_loop_step: bool,
     loop_needs_input_sync: bool,
     urgent_frame: bool,
+    in_canvas_animating: bool,
     looped: Option<Vec<u32>>,
     reblend_tried: Option<bool>,
     touch: web_math::present::WebFrameTouch,
@@ -63,7 +65,7 @@ struct WebFrameHost<'a> {
     pose_only_drawn: bool,
     drawn: bool,
     flip_synced_gpu: bool,
-    handover_completed: bool,
+    handover_gpu_error: bool,
     retry_handover: bool,
     cpu_needs_gpu_at: Option<Instant>,
     fatal_error: Option<String>,
@@ -75,28 +77,7 @@ impl FrameHost for WebFrameHost<'_> {
     type Drawable = WebDrawable;
     type Prepared = PreparedWeb;
 
-    fn gate(&mut self) -> Gate {
-        let kind = self.r.draw.kind();
-        if matches!(web_math::web_frame_gate(self.r.suspended, kind, false), Gate::Skip) {
-            return Gate::Skip;
-        }
-        let touch = self.r.frame_touch.take();
-        self.touch = touch;
-        self.frame_decision = self.r.evaluate_pose_gate(touch);
-        let pose_only = self.frame_decision == web_math::present::WebFrameDecision::PoseOnly;
-        let quiet_candidate = match &self.r.draw {
-            Draw::Gpu(side) if !pose_only && !touch.is_scroll_only() => {
-                let rt = self.r.app.rt();
-                self.r.last_presented.is_some() && !side.renderer.checking_gpu() && !self.r.app.compositor_draws_own()
-                    && !rt.has_busy_retained_layers() && !rt.has_pending_frame_captures()
-                    && !rt.has_pending_after_presented() && !self.r.in_canvas.manager.needs_composite_redraw()
-                    && !self.r.native_views.has_pending_focus_events()
-                    && side.renderer.srgb_blend() == rt.srgb_blend()
-            }
-            _ => false,
-        };
-        web_math::web_frame_gate(self.r.suspended, kind, quiet_candidate)
-    }
+    fn gate(&mut self) -> Gate { self.quiet_gate() }
 
     fn needs_reblend(&self) -> bool {
         matches!(&self.r.draw, Draw::Gpu(side) if side.renderer.srgb_blend() != self.r.app.rt().srgb_blend())
@@ -115,38 +96,9 @@ impl FrameHost for WebFrameHost<'_> {
     fn step_quiet(&mut self) -> StepInfo { crate::runtime::RuntimeCore::with_passive_shape_mode_in(self, |h| h.r.app.rt_mut(), crate::el::PassiveShapeMode::Hold, Self::step_runtime) }
     fn on_quiet_will_draw(&mut self) { if self.r.app.rt_mut().repaint_dirty_versioned_shapes() { self.looped = None; self.ran_loop_step = false; } }
 
-    fn is_unchanged(&mut self, info: &StepInfo) -> bool {
-        let Draw::Gpu(side) = &self.r.draw else { return false };
-        self.looped.is_none() && self.frame_decision != web_math::present::WebFrameDecision::PoseOnly
-            && !side.renderer.checking_gpu() && !self.r.app.compositor_draws_own()
-            && !self.r.app.compositor_animating() && !self.r.in_canvas.manager.needs_composite_redraw()
-            && !self.r.app.rt().has_busy_retained_layers() && side.renderer.srgb_blend() == self.r.app.rt().srgb_blend()
-            && self.r.last_presented.as_ref().is_some_and(|p| p.unchanged_core(self.r.app.rt(), &side.config, info.animating, None))
-    }
+    fn is_unchanged(&mut self, info: &StepInfo) -> bool { self.quiet_is_unchanged(info) }
 
-    fn on_unchanged(&mut self, info: &StepInfo) {
-        self.r.app.rt_mut().restore_unchanged_upload_prefix();
-        let mut info = *info;
-        self.sync_after_step(&mut info);
-        if let Draw::Gpu(side) = &mut self.r.draw {
-            crate::frame::host_step::watch_element_shaders(
-                &mut side.renderer,
-                &side.gpu,
-                self.r.app.rt_mut(),
-            );
-        }
-        let saved = self.frame_scope.saved_attempt();
-        self.frame_scope.end();
-        self.r.frame_reports.record_unchanged_no_report(saved);
-        self.r.sync_band(self.window);
-        self.r.sync_web_images();
-        self.r.sync_native_views();
-        if self.r.take_quit_or_consent() {
-            self.should_end = true;
-            return;
-        }
-        self.try_gpu_came = self.r.presented;
-    }
+    fn on_unchanged(&mut self, info: &StepInfo) { self.quiet_on_unchanged(info); }
 
     fn acquire(&mut self) -> Acquire<WebDrawable> {
         let _acquire = StageGuard::enter(FrameStage::Acquire);
@@ -184,7 +136,7 @@ impl FrameHost for WebFrameHost<'_> {
             }
         } else { None };
         if let Some(plan) = pose_stepped {
-            self.r.clock.hold(now); self.ran_loop_step = false; self.looped = None; self.pose_plan = Some(plan);
+            self.r.clock.hold(now); self.ran_loop_step = false; self.in_canvas_animating = false; self.looped = None; self.pose_plan = Some(plan);
             self.encoded_present_frame_id = Some(plan.encoded_frame_id);
             let animating = self.r.app.rt().retained_present_animating() || self.r.app.rt().touch_coast_animating();
             return StepInfo { runtime_animating: animating, animating, dt: 0.0, update_ms: 0.0, presents_at: None };
@@ -238,6 +190,7 @@ impl FrameHost for WebFrameHost<'_> {
         };
         self.urgent_frame = self.r.app.rt_mut().take_urgent_frame();
         let in_canvas_animating = self.r.in_canvas.step(dt);
+        self.in_canvas_animating = in_canvas_animating;
         let animating = animating || in_canvas_animating;
         StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: None }
     }
@@ -448,11 +401,13 @@ impl FrameHost for WebFrameHost<'_> {
                 // WaitingDone so animations never freeze. On a clean ReadyToFlip frame, skip the
                 // redundant CPU paint unless GPU acquisition missed or encoding triggers a new check.
                 if !*flipping || gpu.is_none() {
-                    paint_handover_cpu(&mut self.flip_synced_gpu, cpu, &mut *self.r.app, &mut self.r.in_canvas, size, has_comp, &mut self.drawn, &mut self.r.cpu_blocked_on_gpu);
+                    let mut restore = self.flip_synced_gpu || self.r.app.rt().renderer_kind() != crate::RendererKind::Cpu;
+                    paint_handover_cpu(&mut restore, cpu, &mut *self.r.app, &mut self.r.in_canvas, size, has_comp, &mut self.drawn, &mut self.r.cpu_blocked_on_gpu);
+                    self.flip_synced_gpu = restore;
                 }
                 let comp = gpu.as_mut().is_some_and(|pg| {
                     let c = gpu::encode_gpu_frame(side, &mut *self.r.app, &mut self.r.in_canvas, pg, &self.r.frame_capture, info.dt, info.update_ms);
-                    if !*flipping || side.renderer.checking_gpu() { self.r.app.rt_mut().text.atlas.resident_caches.clear(); }
+                    self.r.app.rt_mut().text.atlas.resident_caches.clear();
                     c
                 });
                 if *flipping && gpu.is_some() && side.renderer.checking_gpu() {
@@ -472,21 +427,22 @@ impl FrameHost for WebFrameHost<'_> {
 
     fn submit_and_present(&mut self, prepared: PreparedWeb, _info: &StepInfo) -> Instant {
         let _submit = StageGuard::enter(FrameStage::Submit);
-        let mut complete_handover = false;
         match (&mut self.r.draw, prepared) {
             (Draw::Cpu { cpu, .. }, PreparedWeb::Cpu) => {
                 if cpu.capture_pending_subtrees(self.r.app.rt_mut()) { self.r.frame_touch.mark_full(); }
             }
             (Draw::HandingOver(h), PreparedWeb::HandingOver { gpu, flipping }) => {
-                let HandingOver { cpu, side, seq, state, barrier } = &mut **h;
-                if let Some(prepared_gpu) = gpu {
+                let HandingOver { cpu, side, seq, state, baseline_error_gen, barrier } = &mut **h;
+                let mut gpu_failed = side.gpu.error_gen() != *baseline_error_gen;
+                if !gpu_failed && let Some(prepared_gpu) = gpu {
                     let window = self.window;
                     let submitted = if flipping {
                         gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify())
                     } else {
                         gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || {})
                     };
-                    if submitted.present_ok {
+                    gpu_failed = side.gpu.error_gen() != *baseline_error_gen;
+                    if !gpu_failed && submitted.present_ok {
                         let mut copy = submitted.copy;
                         let checking_gpu = side.renderer.checking_gpu();
                         let effects = state.step(seq, HandoverEvent::GpuSubmitted {
@@ -497,23 +453,21 @@ impl FrameHost for WebFrameHost<'_> {
                             crate::marks::mark("web.handover.warming");
                         }
                         for effect in effects {
-                            match effect {
-                                HandoverEffect::ArmFinishWait { attempt, delay } => {
-                                    if let Some(copy) = copy.take()
-                                        && web_math::cpu_canvas::should_count_handover_drift_for_size(self.drawn, cpu.last_degraded(), cpu.size(), copy.size)
-                                    {
-                                        copy.count(cpu.pixels().to_vec());
-                                    }
-                                    *barrier = Some(gpu::when_done(side, self.proxy, Wake::HandoverDone(attempt)));
-                                    let proxy = self.proxy.clone();
-                                    after(delay, move || { proxy.send_event(Wake::HandoverTimeout(attempt)).ok(); });
+                            if let HandoverEffect::ArmFinishWait { attempt, delay } = effect {
+                                if let Some(copy) = copy.take()
+                                    && web_math::cpu_canvas::should_count_handover_drift_for_size(self.drawn, cpu.last_degraded(), cpu.size(), copy.size)
+                                {
+                                    copy.count(cpu.pixels().to_vec());
+                                }
+                                *barrier = Some(gpu::when_done(side, self.proxy, Wake::HandoverDone(attempt)));
+                                let proxy = self.proxy.clone();
+                                after(delay, move || { proxy.send_event(Wake::HandoverTimeout(attempt)).ok(); });
+                                if !flipping {
                                     crate::marks::mark("web.handover.drawn");
                                 }
-                                HandoverEffect::Complete => { complete_handover = true; }
-                                _ => {}
                             }
                         }
-                    } else {
+                    } else if !gpu_failed {
                         // GPU submit/present failed (e.g. device lost mid-submit): never remove
                         // the visible CPU canvas; roll back any flip GPU sync and retry cleanly.
                         if flipping {
@@ -521,6 +475,15 @@ impl FrameHost for WebFrameHost<'_> {
                             paint_handover_cpu(&mut self.flip_synced_gpu, cpu, &mut *self.r.app, &mut self.r.in_canvas, size, has_comp, &mut self.drawn, &mut self.r.cpu_blocked_on_gpu);
                         }
                         self.retry_handover = true;
+                    }
+                }
+                if gpu_failed {
+                    if state.step(seq, HandoverEvent::GpuError).into_iter().any(|e| e == HandoverEffect::FailGpuError) {
+                        self.handover_gpu_error = true;
+                    }
+                    if flipping {
+                        let (size, has_comp) = (self.r.size, self.r.app.has_compositor());
+                        paint_handover_cpu(&mut self.flip_synced_gpu, cpu, &mut *self.r.app, &mut self.r.in_canvas, size, has_comp, &mut self.drawn, &mut self.r.cpu_blocked_on_gpu);
                     }
                 }
             }
@@ -556,21 +519,6 @@ impl FrameHost for WebFrameHost<'_> {
                 }
             }
             _ => {}
-        }
-        if complete_handover
-            && let Some(cpu) = self.r.draw.complete_handover()
-        {
-            // Flip canvas visibility atomically in the same rAF turn that presented the
-            // fresh GPU frame so active animations continue with zero freeze or jump.
-            if let Some(c) = self.window.canvas() { c.style().remove_property("opacity").ok(); }
-            cpu.remove();
-            self.flip_synced_gpu = false;
-            self.r.cpu_blocked_on_gpu = false;
-            self.r.last_presented = None;
-            self.r.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
-            self.drawn = true;
-            self.handover_completed = true;
-            crate::marks::mark("web.handover.done");
         }
         Instant::now()
     }
@@ -650,19 +598,7 @@ impl FrameHost for WebFrameHost<'_> {
         let checking = self.r.draw.gpu().is_some_and(|side| side.renderer.checking_gpu());
         let handing = matches!(self.r.draw, Draw::HandingOver(_));
         let comp_animating = self.r.app.compositor_animating();
-        if let Draw::Gpu(side) = &self.r.draw {
-            let rt = self.r.app.rt();
-            let moving = info.animating || comp_animating || checking;
-            if web_math::present::should_record_presented_with_pose(
-                self.drawn, moving, rt.stale(), rt.host.window_frame.is_some(), self.pose_only_drawn, rt.has_busy_retained_layers(),
-            ) {
-                crate::window::Presented::record_core(&mut self.r.last_presented, rt, &side.config, self.r.app.compositor_draws_own());
-            } else {
-                self.r.last_presented = None;
-            }
-        } else {
-            self.r.last_presented = None;
-        }
+        self.reconcile_presented_on_settle(info, comp_animating, checking);
         let wants_frame = {
             let rt = self.r.app.rt();
             web_math::handover_machine::web_wants_frame(
@@ -687,7 +623,7 @@ impl FrameHost for WebFrameHost<'_> {
             }
             self.r.publish_gpu_snapshots();
         }
-        let urgent_redraw = self.urgent_frame || self.r.app.rt_mut().take_urgent_frame() || self.retry_handover || self.handover_completed || self.r.app.rt().has_pending_frame_captures() || self.r.app.rt().has_pending_after_presented();
+        let urgent_redraw = self.urgent_frame || self.r.app.rt_mut().take_urgent_frame() || self.retry_handover || self.r.app.rt().has_pending_frame_captures() || self.r.app.rt().has_pending_after_presented();
         if urgent_redraw {
             self.r.request_redraw_uncapped(self.window);
         } else if wants_frame || rest_redraw || self.r.app.rt().retained_present_animating() || self.r.in_canvas.wants_redraw() || self.r.app.rt().has_pending_input() || !self.r.frame_touch.is_untouched() {
@@ -731,7 +667,7 @@ impl Browser {
         if self.terminal.failed() { return; }
         self.maybe_restore_webgl();
         self.poll_handover_timeout();
-        let Some((fatal_error, should_end, try_gpu_came, handover_completed, first_presented_at, non_ambient_drawn_at, cpu_needs_gpu_at, embedded, document)) = ({
+        let Some((fatal_error, should_end, try_gpu_came, handover_gpu_error, first_presented_at, non_ambient_drawn_at, cpu_needs_gpu_at, embedded, document)) = ({
             let mut running = self.running.borrow_mut();
             let (Some(window), Some(r)) = (&self.window, &mut *running) else { return };
             run_with_island_recovery(r, window, crate::PanicPhase::View, |r| {
@@ -744,7 +680,7 @@ impl Browser {
                 let _ = host_step::run(&mut host);
                 host.frame_scope.end();
                 host.r.frame_reports.end_attempt(saved);
-                (host.fatal_error, host.should_end, host.try_gpu_came, host.handover_completed, host.first_presented_at, host.non_ambient_drawn_at, host.cpu_needs_gpu_at, host.r.embedded, host.r.document)
+                (host.fatal_error, host.should_end, host.try_gpu_came, host.handover_gpu_error, host.first_presented_at, host.non_ambient_drawn_at, host.cpu_needs_gpu_at, host.r.embedded, host.r.document)
             })
         }) else { return };
         if let Some(msg) = fatal_error {
@@ -760,8 +696,8 @@ impl Browser {
             self.end(event_loop);
             return;
         }
-        if handover_completed {
-            self.arm_lose_gpu_harness();
+        if handover_gpu_error {
+            self.fail_handover_gpu_error();
         }
         if self.start.is_cpu_first() {
             if let Some(at) = cpu_needs_gpu_at {

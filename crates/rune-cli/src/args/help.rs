@@ -46,6 +46,10 @@ const BUILTIN_SUMMARIES: &[(&str, &str)] = &[
         "android",
         "Build, sign, install, and launch Android APKs (Windows, macOS, Linux)",
     ),
+    (
+        "bundle",
+        "Build signed, installable desktop app packages (macOS, Windows, Linux)",
+    ),
     ("help", "Show help for a command"),
     ("version", "Show version and pinned Rune revision"),
 ];
@@ -64,6 +68,7 @@ pub fn is_builtin_topic(topic: &str) -> bool {
             | "replay"
             | "inspect"
             | "android"
+            | "bundle"
             | "help"
             | "version"
     )
@@ -168,10 +173,11 @@ Options:
   -F, --features <a,b>          Extra Cargo features (repeatable or comma-separated)
   --patch <glob>                Relative source globs eligible for live fn-body patching (repeatable)
   --port <port>                 Devserver port for dx hot patching (default: 18745)
-  --mode <auto|hot|restart>     Dev loop mode (default: auto)
+  --mode <auto|cdylib|hot|restart>  Dev loop mode (default: auto)
+  --cdylib                      Opt into native cdylib hot reload (alias for --mode cdylib; also via [package.metadata.rune] hot = \"cdylib\")
   --interactive[=<bool>]        Enable or disable dx interactive TUI (default: auto on TTY)
   --no-interactive              Disable dx interactive TUI (alias for --interactive=false)
-  -j, --jobs <n>                Cargo build jobs (default: RUNE_DEV_JOBS / CARGO_BUILD_JOBS / 2)
+  -j, --jobs <n>                Cargo build jobs (default: RUNE_DEV_JOBS / CARGO_BUILD_JOBS / CPU count)
   --target-dir <dir>            Override Cargo target directory (default: <workspace>/target)
   -h, --help                    Show this help message
 
@@ -226,6 +232,7 @@ Notes:
 ",
         Some("inspect") => crate::inspect::INSPECT_HELP,
         Some("android") => crate::android::ANDROID_HELP,
+        Some("bundle") => crate::bundle::BUNDLE_HELP,
         Some("pins") => "Keep a downstream app's Rune pin, [patch.crates-io] entries, and Cargo.lock in step.
 
 Usage:
@@ -288,6 +295,7 @@ Commands:
   replay       Validate a declared fixture replay plan and pinpoint semantic divergence
   inspect      Query, control, capture, or bridge MCP over a live --inspect-socket
   android      Build, sign, install, and launch Android APKs (Windows, macOS, Linux)
+  bundle       Build signed, installable desktop app packages (macOS, Windows, Linux)
   help [cmd]   Show help for a command
 
 Flags:

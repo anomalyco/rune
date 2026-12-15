@@ -167,9 +167,11 @@ fn sortable_item_description_populates_slot_and_omits_blanks() {
             );
 
             // Dynamic update and clearing to blank reflected after re-frame.
-            rt.state.rows[0].descriptions = vec!["Reloading".into()];
-            rt.state.rows[1].descriptions = vec!["Modified externally".into()];
-            rt.state.version += 1;
+            rt.update(|s, _| {
+                s.rows[0].descriptions = vec!["Reloading".into()];
+                s.rows[1].descriptions = vec!["Modified externally".into()];
+                s.version += 1;
+            });
             step_frames(&mut rt, 2);
             assert_eq!(
                 slot_description(&rt, role, "site-plan.dwg").as_deref(),
@@ -182,8 +184,10 @@ fn sortable_item_description_populates_slot_and_omits_blanks() {
                 "newly added description should propagate ({mode_tag}, tree={tree_mode})"
             );
 
-            rt.state.rows[0].descriptions = vec!["  ".into()];
-            rt.state.version += 1;
+            rt.update(|s, _| {
+                s.rows[0].descriptions = vec!["  ".into()];
+                s.version += 1;
+            });
             step_frames(&mut rt, 2);
             assert_eq!(
                 slot_description(&rt, role, "site-plan.dwg"),

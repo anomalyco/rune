@@ -1,8 +1,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
-use super::{FileCache, is_ignored_file, scan_sources, walk_files};
+use crate::dev::mirror::discover_layout;
+
+use super::{
+    FileCache, FileWatcher, SETTLE_WINDOW, WatchEvent, WatchSignal, WatchWait, dedup_watch_roots,
+    is_ignored_event_path, is_ignored_file, plan_watch_roots, scan_incremental_paths, scan_sources,
+    scan_sources_arc, walk_files,
+};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -49,27 +58,78 @@ fn is_ignored_file_skips_git_pointer_files_and_preserves_git_config_files() {
 }
 
 #[test]
+fn is_ignored_file_filters_editor_swap_temp_and_backup_files() {
+    for ignored in [
+        ".view.rs.swp",
+        "src/.view.rs.swp",
+        "view.rs.swx",
+        "view.rs.tmp",
+        "view.rs.bak",
+        "view.rs~",
+        ".#view.rs",
+        "src/.#view.rs",
+        "#view.rs#",
+        "src/#view.rs#",
+        "4913",
+        "src/4913",
+        "view.rs___jb_tmp___",
+        "src/view.rs___jb_old___",
+    ] {
+        assert!(
+            is_ignored_file(Path::new(ignored)),
+            "expected editor noise file to be ignored: {ignored}"
+        );
+    }
+
+    for kept in [
+        "view.rs",
+        "src/view.rs",
+        "4913.rs",
+        "src/jb_helper.rs",
+        "#not_closed.rs",
+    ] {
+        assert!(
+            !is_ignored_file(Path::new(kept)),
+            "expected source file to be kept: {kept}"
+        );
+    }
+
+    let tmp = TempDir::new("editor-swap-walk");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("view.rs"), "pub fn view() {}\n").unwrap();
+    fs::write(src.join(".view.rs.swp"), "swap").unwrap();
+    fs::write(src.join("#view.rs#"), "autosave").unwrap();
+    fs::write(src.join(".#view.rs"), "lock").unwrap();
+    fs::write(src.join("4913"), "").unwrap();
+    fs::write(src.join("view.rs~"), "backup").unwrap();
+    fs::write(src.join("view.rs___jb_tmp___"), "jb").unwrap();
+
+    assert_eq!(walk_files(tmp.path()), vec!["src/view.rs"]);
+}
+
+#[test]
 fn walk_files_skips_root_and_nested_git_pointer_files_and_dirs() {
     let tmp = TempDir::new("worktree-and-submodules");
     let root = tmp.path();
 
-    // Linked worktree / submodule root .git regular pointer file.
     fs::write(root.join(".git"), "gitdir: ../.git/worktrees/demo\n").unwrap();
     fs::write(root.join(".gitignore"), "/target\n").unwrap();
     fs::write(root.join(".gitmodules"), "[submodule \"vendor/dep\"]\n").unwrap();
     fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
 
-    // Regular project source files.
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
 
-    // Nested git submodule with a .git regular pointer file.
     let submod = root.join("vendor/dep");
     fs::create_dir_all(submod.join("src")).unwrap();
-    fs::write(submod.join(".git"), "gitdir: ../../.git/modules/vendor/dep\n").unwrap();
+    fs::write(
+        submod.join(".git"),
+        "gitdir: ../../.git/modules/vendor/dep\n",
+    )
+    .unwrap();
     fs::write(submod.join("src/lib.rs"), "pub fn dep() {}\n").unwrap();
 
-    // Nested repo with a .git directory.
     let nested_repo = root.join("vendor/standalone");
     fs::create_dir_all(nested_repo.join(".git/objects")).unwrap();
     fs::write(nested_repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
@@ -123,5 +183,377 @@ fn scan_sources_skips_direct_git_pointer_file_entries() {
     assert_eq!(
         snap.keys().cloned().collect::<Vec<_>>(),
         vec!["external/src/main.rs"]
+    );
+}
+
+#[test]
+fn is_ignored_event_path_skips_build_and_vcs_dirs_relative_to_roots() {
+    let root = PathBuf::from("/tmp/target/my-app");
+    let roots = vec![root.clone()];
+
+    assert!(!is_ignored_event_path(&root.join("src/view.rs"), &roots));
+    assert!(!is_ignored_event_path(&root.join("Cargo.toml"), &roots));
+
+    assert!(is_ignored_event_path(
+        &root.join("target/debug/my_app.dll"),
+        &roots
+    ));
+    assert!(is_ignored_event_path(&root.join(".git/index"), &roots));
+    assert!(is_ignored_event_path(
+        &root.join("node_modules/pkg/index.js"),
+        &roots
+    ));
+    assert!(is_ignored_event_path(&root.join(".env.local"), &roots));
+    assert!(is_ignored_event_path(&root.join("certs/dev.key"), &roots));
+    assert!(is_ignored_event_path(
+        &root.join("src/.view.rs.swp"),
+        &roots
+    ));
+}
+
+#[test]
+fn dedup_watch_roots_drops_nested_duplicates() {
+    let roots = vec![
+        PathBuf::from("/ws/crates/app"),
+        PathBuf::from("/ws"),
+        PathBuf::from("/ws/crates/app"),
+        PathBuf::from("/other/dep"),
+    ];
+    let deduped = dedup_watch_roots(&roots);
+    assert_eq!(
+        deduped,
+        vec![PathBuf::from("/ws"), PathBuf::from("/other/dep")]
+    );
+}
+
+#[test]
+fn non_recursive_root_and_child_dir_watch_skips_target_and_git() {
+    let tmp = TempDir::new("split-watch-roots");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("assets")).unwrap();
+    fs::create_dir_all(root.join("target/debug")).unwrap();
+    fs::create_dir_all(root.join(".git/objects")).unwrap();
+    fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+    fs::create_dir_all(root.join("__pycache__")).unwrap();
+
+    let (rec, non_rec) = plan_watch_roots(&[root.to_path_buf()], &[]);
+    assert_eq!(non_rec, vec![root.to_path_buf()]);
+    assert_eq!(rec, vec![root.join("assets"), root.join("src")]);
+    assert!(!rec.iter().any(|p| p.ends_with("target")));
+    assert!(!rec.iter().any(|p| p.ends_with(".git")));
+    assert!(!rec.iter().any(|p| p.ends_with("node_modules")));
+    assert!(!rec.iter().any(|p| p.ends_with("__pycache__")));
+
+    let layout = discover_layout(&root.join("Cargo.toml")).unwrap();
+    let (layout_rec, layout_non_rec) = layout.watch_roots();
+    assert!(layout_non_rec.iter().any(|p| p == &layout.base));
+    assert!(layout_rec.iter().any(|p| p == &layout.base.join("src")));
+    assert!(layout_rec.iter().any(|p| p == &layout.base.join("assets")));
+    assert!(!layout_rec.iter().any(|p| p.ends_with("target")));
+    assert!(!layout_rec.iter().any(|p| p.ends_with(".git")));
+
+    let watcher = FileWatcher::from_roots(&layout_rec, &layout_non_rec);
+    if watcher.is_event_driven() {
+        let (reg_rec, reg_non_rec) = watcher.registered_roots();
+        assert!(reg_non_rec.iter().any(|p| p == &layout.base));
+        assert!(reg_rec.iter().any(|p| p == &layout.base.join("src")));
+        assert!(!reg_rec.iter().any(|p| p.ends_with("target")));
+        assert!(!reg_rec.iter().any(|p| p.ends_with(".git")));
+    }
+}
+
+#[test]
+fn incremental_single_path_diff_avoids_full_walk_and_shares_arc_buffers() {
+    let tmp = TempDir::new("incremental-diff");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let main_rs = root.join("src/main.rs");
+    let view_rs = root.join("src/view.rs");
+    let extra_rs = root.join("src/extra.rs");
+    fs::write(&main_rs, "fn main() {}\n").unwrap();
+    fs::write(&view_rs, "pub fn v() -> u32 { 1 }\n").unwrap();
+
+    let mut cache = FileCache::default();
+    let mut baseline = scan_sources_arc(
+        &mut cache,
+        &[
+            ("external/src/main.rs".to_string(), main_rs.clone()),
+            ("external/src/view.rs".to_string(), view_rs.clone()),
+        ],
+    )
+    .unwrap();
+    let main_arc_before = Arc::clone(&baseline["external/src/main.rs"]);
+
+    fs::write(&view_rs, "pub fn v() -> u32 { 22 }\n").unwrap();
+    let diff = scan_incremental_paths(
+        &mut cache,
+        &mut baseline,
+        &[
+            ("external/src/view.rs".to_string(), view_rs.clone()),
+            (
+                "external/src/.view.rs.swp".to_string(),
+                root.join("src/.view.rs.swp"),
+            ),
+        ],
+    )
+    .unwrap();
+    assert!(diff.added.is_empty());
+    assert!(diff.removed.is_empty());
+    assert_eq!(diff.modified, vec!["external/src/view.rs"]);
+    assert!(Arc::ptr_eq(
+        &main_arc_before,
+        &baseline["external/src/main.rs"]
+    ));
+
+    let noop = scan_incremental_paths(
+        &mut cache,
+        &mut baseline,
+        &[("external/src/view.rs".to_string(), view_rs.clone())],
+    )
+    .unwrap();
+    assert!(noop.is_empty());
+
+    fs::write(&extra_rs, "pub fn extra() {}\n").unwrap();
+    let added = scan_incremental_paths(
+        &mut cache,
+        &mut baseline,
+        &[("external/src/extra.rs".to_string(), extra_rs.clone())],
+    )
+    .unwrap();
+    assert_eq!(added.added, vec!["external/src/extra.rs"]);
+    assert!(baseline.contains_key("external/src/extra.rs"));
+
+    fs::remove_file(&extra_rs).unwrap();
+    let removed = scan_incremental_paths(
+        &mut cache,
+        &mut baseline,
+        &[("external/src/extra.rs".to_string(), extra_rs)],
+    )
+    .unwrap();
+    assert_eq!(removed.removed, vec!["external/src/extra.rs"]);
+    assert!(!baseline.contains_key("external/src/extra.rs"));
+}
+
+#[test]
+fn need_rescan_triggers_one_shot_rescan_without_latching_polling_fallback() {
+    let (tx, rx) = mpsc::channel::<WatchSignal>();
+    let watcher = FileWatcher::from_test_channel(rx);
+    assert!(watcher.is_event_driven());
+
+    let view = PathBuf::from("/ws/src/view.rs");
+    tx.send(WatchSignal::Paths(vec![view.clone()])).unwrap();
+    assert_eq!(
+        watcher.wait_for_events(Duration::from_millis(100)),
+        WatchEvent::Paths(vec![view.clone()])
+    );
+    assert!(watcher.is_event_driven());
+
+    tx.send(WatchSignal::Rescan).unwrap();
+    assert_eq!(
+        watcher.wait_for_events(Duration::from_millis(100)),
+        WatchEvent::FullRescan
+    );
+    assert!(
+        watcher.is_event_driven(),
+        "transient need_rescan() must not permanently latch fallback_polling"
+    );
+
+    let lib = PathBuf::from("/ws/src/lib.rs");
+    tx.send(WatchSignal::Paths(vec![lib.clone()])).unwrap();
+    assert_eq!(
+        watcher.wait_for_events(Duration::from_millis(100)),
+        WatchEvent::Paths(vec![lib])
+    );
+    assert!(watcher.is_event_driven());
+
+    tx.send(WatchSignal::FallbackToPoll).unwrap();
+    assert_eq!(
+        watcher.wait_for_events(Duration::from_millis(100)),
+        WatchEvent::FullRescan
+    );
+    assert!(!watcher.is_event_driven());
+}
+
+#[test]
+fn reconcile_watches_adds_new_dirs_prunes_removed_dirs_and_drops_watcher_on_fallback() {
+    let tmp = TempDir::new("reconcile-and-drop");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    let layout = discover_layout(&root.join("Cargo.toml")).unwrap();
+    let (rec, non_rec) = layout.watch_roots();
+    let watcher = FileWatcher::from_roots(&rec, &non_rec);
+    if !watcher.is_event_driven() {
+        return;
+    }
+    assert!(watcher.has_live_watcher());
+
+    // Simulate directories appearing during a kernel overflow (`need_rescan()`): `assets/` must
+    // be picked up while `target/` stays excluded.
+    let assets = layout.base.join("assets");
+    let target = layout.base.join("target");
+    fs::create_dir_all(&assets).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    watcher.force_reconcile_for_test();
+    let (reg_rec, _) = watcher.registered_roots();
+    assert!(reg_rec.contains(&assets));
+    assert!(!reg_rec.contains(&target));
+
+    // Removing `assets/` and reconciling prunes the stale watch entry.
+    fs::remove_dir_all(&assets).unwrap();
+    watcher.force_reconcile_for_test();
+    let (reg_rec_after, _) = watcher.registered_roots();
+    assert!(!reg_rec_after.contains(&assets));
+
+    // Transitioning permanently to polling drops the live OS watcher handle.
+    watcher.force_polling_fallback_for_test();
+    assert!(!watcher.is_event_driven());
+    assert!(!watcher.has_live_watcher());
+}
+
+#[test]
+fn recreated_directory_is_rewatched_and_reports_subsequent_edits() {
+    let tmp = TempDir::new("dir-recreate");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    let view = src.join("view.rs");
+    fs::write(&view, "pub fn v() -> u32 { 1 }\n").unwrap();
+
+    let layout = discover_layout(&root.join("Cargo.toml")).unwrap();
+    let (rec, non_rec) = layout.watch_roots();
+    let watcher = FileWatcher::from_roots(&rec, &non_rec);
+    if watcher.is_event_driven() {
+        let _ = watcher.wait_for_events(Duration::from_millis(25));
+    }
+
+    // Delete `src/` completely, recreate `src/`, and settle the structural watch update.
+    fs::remove_dir_all(&src).unwrap();
+    let _ = watcher.wait_for_events(Duration::from_millis(120));
+    fs::create_dir_all(&src).unwrap();
+    fs::write(&view, "pub fn v() -> u32 { 2 }\n").unwrap();
+    let _ = watcher.wait_for_events(Duration::from_millis(200));
+
+    // Subsequent edit inside the recreated `src/` must still be observed.
+    let writer_path = view.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        fs::write(&writer_path, "pub fn v() -> u32 { 3 }\n").unwrap();
+    });
+    let ev = watcher.wait_for_events(Duration::from_secs(2));
+    handle.join().unwrap();
+    assert_ne!(ev, WatchEvent::Timeout);
+    assert_eq!(
+        fs::read_to_string(&view).unwrap(),
+        "pub fn v() -> u32 { 3 }\n"
+    );
+}
+
+#[test]
+fn atomic_save_via_temp_rename_delivers_target_path_and_updates_incremental_diff() {
+    let tmp = TempDir::new("atomic-rename-save");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let view = root.join("src/view.rs");
+    fs::write(&view, "pub fn v() -> u32 { 1 }\n").unwrap();
+
+    let layout = discover_layout(&root.join("Cargo.toml")).unwrap();
+    let (rec, non_rec) = layout.watch_roots();
+    let watcher = FileWatcher::from_roots(&rec, &non_rec);
+    let mut cache = FileCache::default();
+    let mut baseline = scan_sources_arc(&mut cache, &layout.source_entries()).unwrap();
+
+    if watcher.is_event_driven() {
+        let _ = watcher.wait_for_events(Duration::from_millis(25));
+    }
+
+    let tmp_file = root.join("src/.view.rs.tmp");
+    let target = view.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        fs::write(&tmp_file, "pub fn v() -> u32 { 42 }\n").unwrap();
+        fs::rename(&tmp_file, &target).unwrap();
+    });
+    let ev = watcher.wait_for_events(Duration::from_secs(2));
+    handle.join().unwrap();
+
+    match ev {
+        WatchEvent::Paths(paths) => {
+            assert!(
+                paths.iter().all(|p| !is_ignored_file(p)),
+                "temp file must be filtered out: {paths:?}"
+            );
+            let candidates: Vec<(String, PathBuf)> = paths
+                .iter()
+                .filter_map(|p| layout.key_for_path(p).map(|k| (k, p.clone())))
+                .collect();
+            let diff = scan_incremental_paths(&mut cache, &mut baseline, &candidates).unwrap();
+            assert_eq!(diff.modified, vec!["external/src/view.rs"]);
+        }
+        WatchEvent::FullRescan => {
+            let next = scan_sources_arc(&mut cache, &layout.source_entries()).unwrap();
+            assert_eq!(
+                next["external/src/view.rs"].as_ref(),
+                b"pub fn v() -> u32 { 42 }\n"
+            );
+        }
+        WatchEvent::Timeout => panic!("expected filesystem event after atomic save-via-rename"),
+    }
+}
+
+#[test]
+fn file_watcher_coalesces_writes_without_120ms_poll_delay() {
+    assert!(SETTLE_WINDOW >= Duration::from_millis(5));
+    assert!(SETTLE_WINDOW <= Duration::from_millis(10));
+
+    let tmp = TempDir::new("event-watch");
+    let root = tmp.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let target_file = root.join("src/view.rs");
+    fs::write(&target_file, "pub fn view() -> u32 { 1 }\n").unwrap();
+
+    let watcher = FileWatcher::from_roots(&[root.clone()], &[]);
+    if watcher.is_event_driven() {
+        let _ = watcher.wait_for_change(Duration::from_millis(20));
+        assert_eq!(
+            watcher.wait_for_change(Duration::from_millis(25)),
+            WatchWait::Timeout
+        );
+    }
+
+    let writer_path = target_file.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        fs::write(&writer_path, "pub fn view() -> u32 { 2 }\n").unwrap();
+        fs::write(&writer_path, "pub fn view() -> u32 { 3 }\n").unwrap();
+    });
+
+    let wait = watcher.wait_for_change(Duration::from_secs(2));
+    handle.join().unwrap();
+    assert_eq!(wait, WatchWait::Changed);
+    assert_eq!(
+        fs::read_to_string(&target_file).unwrap(),
+        "pub fn view() -> u32 { 3 }\n"
     );
 }

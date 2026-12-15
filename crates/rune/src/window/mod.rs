@@ -227,6 +227,8 @@ pub(crate) use surface::{surface_config, surface_config_with_present_mode};
 pub(crate) use surface::surface_config_with;
 #[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
 pub(crate) use surface::{apply_wide_color_depth, surface_config_with_latency};
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+pub(crate) use surface::acquire_checked_capped;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{
     Backoff, BackoffEffect, BackoffEvent, ConfigureError, HiddenPace, acquire_checked,
@@ -252,10 +254,11 @@ pub(crate) use surface::{
     upgrade_metal_copy_src,
 };
 pub(crate) use surface::{Missed, Presented, TIMER_FRAME, rebuild_renderer_core};
+#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+pub(crate) use surface::PresentedSurface;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{
-    PresentedSurface, SurfaceParams, alpha_pass, build_renderer, configure_surface, drawable_size,
-    max_surface_dim,
+    SurfaceParams, alpha_pass, build_renderer, configure_surface, drawable_size, max_surface_dim,
 };
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(

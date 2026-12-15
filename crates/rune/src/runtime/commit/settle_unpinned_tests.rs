@@ -47,11 +47,25 @@ fn unpinned_settle_keep_scroll_and_scroll_key_to_defer_overscan_without_frame0_r
                     })
                 },
             );
-        col()
-            .key(format!("scroll-{tab}"))
+        // Keep each tab's scroll viewport mounted (`.hidden(tab != t)`) while unmounting the
+        // inactive tab's virtual list so Tab 0 parks its heights and returns with its unpinned
+        // scroll offset intact instead of resetting to a fresh bottom-pinned viewport.
+        let mut vp0 = col()
+            .key("scroll-0")
             .size(300.0, VIEW_H)
-            .scroll(ScrollSpec { stick_bottom: true })
-            .child(list)
+            .hidden(tab != 0)
+            .scroll(ScrollSpec { stick_bottom: true });
+        let mut vp1 = col()
+            .key("scroll-1")
+            .size(300.0, VIEW_H)
+            .hidden(tab != 1)
+            .scroll(ScrollSpec { stick_bottom: true });
+        if tab == 0 {
+            vp0 = vp0.child(list);
+        } else {
+            vp1 = vp1.child(list);
+        }
+        col().key("tabs").size(300.0, VIEW_H).child(vp0).child(vp1)
     }
 
     let built = Rc::new(RefCell::new(Vec::new()));
@@ -70,7 +84,7 @@ fn unpinned_settle_keep_scroll_and_scroll_key_to_defer_overscan_without_frame0_r
     // Scroll Tab 0 mid-history so row 40 sits at y = 30 pt (unpinned).
     rt.update(|_, tx| tx.scroll_key_to("t0-r40", 30.0));
     while rt.frame(1.0 / 120.0) {}
-    let path0 = "scroll-0/rows-0";
+    let path0 = "tabs/scroll-0/rows-0";
     let (_, pinned0) = {
         let v = &rt.core().commit.virtuals[path0];
         rt.core()
@@ -238,11 +252,22 @@ fn unpinned_zero_edge_fills_via_overscan_fill_and_no_scroll_anchor_skips_unpinne
             move |_: &State, i| Cow::Owned(format!("t{tab}-r{i}")),
             move |_: &State, _| el().w_full().h(ROW_H).fill(Color::WHITE),
         );
-        col()
-            .key(format!("scroll-{tab}"))
+        let mut vp0 = col()
+            .key("scroll-0")
             .size(300.0, VIEW_H)
-            .scroll(ScrollSpec { stick_bottom: true })
-            .child(list)
+            .hidden(tab != 0)
+            .scroll(ScrollSpec { stick_bottom: true });
+        let mut vp1 = col()
+            .key("scroll-1")
+            .size(300.0, VIEW_H)
+            .hidden(tab != 1)
+            .scroll(ScrollSpec { stick_bottom: true });
+        if tab == 0 {
+            vp0 = vp0.child(list);
+        } else {
+            vp1 = vp1.child(list);
+        }
+        col().key("tabs").size(300.0, VIEW_H).child(vp0).child(vp1)
     }
 
     // 1. Anchored unpinned list with `virtual_overscan(0.5, 0.0)` (`edge == 0.0`):
@@ -272,7 +297,7 @@ fn unpinned_zero_edge_fills_via_overscan_fill_and_no_scroll_anchor_skips_unpinne
         tx.scroll_key_to("t0-r40", 30.0);
     });
     let anim_f1 = rt.frame(1.0 / 120.0);
-    let path0 = "scroll-0/rows-0";
+    let path0 = "tabs/scroll-0/rows-0";
     let range_f1 = rt.core().commit.virtuals[path0].range.clone();
     assert!(
         range_f1.len() <= 13,

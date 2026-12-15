@@ -90,16 +90,29 @@ impl<S: 'static> HeadlessSharedWindows<S> {
         self.windows.iter().any(|w| w.key == key)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_spec(
         &mut self,
         primary_key: &str,
+        primary_open: bool,
         env: Env,
+        initial_network: crate::NetworkStatus,
+        initial_virtual_wall: Option<crate::time::SystemTime>,
         spec: SharedWindowSpec<S>,
         handle: WindowHandle,
     ) -> bool {
-        if spec.key.is_empty() || spec.key == primary_key || self.has_key(&spec.key) {
+        if spec.key.is_empty() {
+            let reason = "empty window key".to_owned();
             #[cfg(debug_assertions)]
-            eprintln!("rune: skipping invalid or duplicate shared window key {:?}", spec.key);
+            eprintln!("rune: {reason}");
+            handle.mark_closed(Some(reason));
+            return false;
+        }
+        if (primary_open && spec.key == primary_key) || self.has_key(&spec.key) {
+            let reason = format!("a window keyed {:?} is already open", spec.key);
+            #[cfg(debug_assertions)]
+            eprintln!("rune: {reason}");
+            handle.mark_closed(Some(reason));
             return false;
         }
         let win = HeadlessSecondaryWindow::from_spec(
@@ -109,6 +122,8 @@ impl<S: 'static> HeadlessSharedWindows<S> {
             self.turn_scope,
             env,
             self.revision,
+            initial_network,
+            initial_virtual_wall,
         );
         self.windows.push(win);
         true
@@ -130,6 +145,7 @@ struct HeadlessSecondaryWindow<S: 'static> {
 }
 
 impl<S: 'static> HeadlessSecondaryWindow<S> {
+    #[allow(clippy::too_many_arguments)]
     fn from_spec(
         spec: SharedWindowSpec<S>,
         handle: WindowHandle,
@@ -137,6 +153,8 @@ impl<S: 'static> HeadlessSecondaryWindow<S> {
         turn_scope: Option<crate::app::TurnScope<S>>,
         env: Env,
         revision: u64,
+        initial_network: crate::NetworkStatus,
+        initial_virtual_wall: Option<crate::time::SystemTime>,
     ) -> Self {
         let size = spec
             .options
@@ -160,6 +178,10 @@ impl<S: 'static> HeadlessSecondaryWindow<S> {
         core.host.set_resize_anchor(spec.resize_anchor);
         if let Some(pos) = spec.options.position {
             core.set_window_pixels(Some(pos));
+        }
+        let _ = core.sync_network_status(initial_network);
+        if let Some(at) = initial_virtual_wall {
+            core.set_wall_time_core(at);
         }
         let hidden = !spec.options.visible;
         if hidden {
@@ -255,9 +277,20 @@ impl<S: 'static> Runtime<S> {
         startup: Vec<(SharedWindowSpec<S>, WindowHandle)>,
     ) {
         let primary_key = self.core().window_key().unwrap_or("main").to_owned();
+        let primary_open = !self.window_closed();
+        let initial_network = self.network_status();
+        let initial_virtual_wall = self.core().frame.virtual_wall_now(self.core().clock);
         let mut host = HeadlessSharedWindows::new(shared, woken, defaults, self.hooks.turn_scope);
         for (spec, handle) in startup {
-            host.push_spec(&primary_key, env, spec, handle);
+            host.push_spec(
+                &primary_key,
+                primary_open,
+                env,
+                initial_network,
+                initial_virtual_wall,
+                spec,
+                handle,
+            );
         }
         self.hooks.shared_windows = Some(Box::new(HeadlessSharedState::Host(host)));
         self.drain_headless_shared_windows();
@@ -362,6 +395,16 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(crate) fn sync_headless_primary_focus(&mut self, focused: bool) {
         if self.hooks.shared_windows.is_some() { self.sync_headless_focus(None, focused); }
+    }
+
+    /// Closes the headless `AppHandle` shared-window open queue so any queued or subsequent
+    /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window) calls fail
+    /// immediately with `"parent window is closed"`.
+    pub(in crate::runtime::shared_state) fn close_headless_shared_window_queue(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(host) = self.headless_host() {
+            host.shared.close_shared_windows();
+        }
     }
 
     /// Fast inline guard draining headless shared-window opens, closes, focus, and handle requests.

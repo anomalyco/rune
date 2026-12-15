@@ -11,8 +11,8 @@ use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::core::{HSTRING, IInspectable, Interface, Ref};
 
 use super::{
-    SCHEME, app_id, decode, notifier_permission, run_in_winrt_mta, try_run_in_winrt_mta_async,
-    try_run_in_winrt_mta_sync, xml_with_images,
+    CallbackGuard, SCHEME, app_id, decode, notifier_permission, run_in_winrt_mta,
+    try_run_in_winrt_mta_async, try_run_in_winrt_mta_sync, xml_with_images,
 };
 use crate::windows_format::{
     self, ActivationGate, EventToken, HISTORY_OPEN_MAX_RETRIES, PostedTracker,
@@ -563,11 +563,23 @@ pub(crate) fn remove_group(group: &str) {
     });
 }
 
-pub(crate) fn delivered() -> Vec<DeliveredNotification> {
+pub(crate) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static) {
     let Some(app) = app_id() else {
-        return Vec::new();
+        cb(Vec::new());
+        return;
     };
-    run_in_winrt_mta(move || delivered_on_mta(&app)).unwrap_or_default()
+    delivered_for_app(app, cb);
+}
+
+pub(crate) fn delivered_for_app(
+    app: String,
+    cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static,
+) {
+    let guard = CallbackGuard::new(cb, Vec::new());
+    let _ = try_run_in_winrt_mta_async(Box::new(move || {
+        let list = delivered_on_mta(&app);
+        guard.deliver(list);
+    }));
 }
 
 fn delivered_on_mta(app: &str) -> Vec<DeliveredNotification> {

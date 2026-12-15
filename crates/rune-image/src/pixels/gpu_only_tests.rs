@@ -571,3 +571,59 @@ fn reload_callback_runs_outside_locks_once_per_episode_across_all_eviction_trigg
     assert_eq!(new_px, Some([99, 88, 77, 255]));
     assert_eq!(in_place.gpu_only_lease_bytes(), 0);
 }
+
+#[test]
+fn rgba_and_shared_rgba_lease_image_caches_gauge_without_double_counting() {
+    let (w, h) = (32u32, 16u32);
+    let byte_len = (w as usize) * (h as usize) * 4;
+
+    // 1. Owned `FrameData::Rgba` leases full `Vec::capacity()` and updates on in-place replace.
+    let mut raw = Vec::with_capacity(byte_len + 256);
+    raw.resize(byte_len, 42);
+    let cap1 = raw.capacity();
+    let px = Pixels::from_rgba(w, h, raw);
+    assert_eq!(px.rgba_lease_bytes(), cap1);
+    if procwatch::gauges_enabled() {
+        assert!(IMAGE_CACHES_GAUGE.get() >= cap1 as i64);
+    }
+
+    // Cloning the `Pixels` handle shares the same `Arc<LeasedRgba>` without double-counting.
+    let px_clone = px.clone();
+    assert_eq!(px_clone.rgba_lease_bytes(), cap1);
+    drop(px_clone);
+
+    // Replacing in place with a larger-capacity Vec updates the lease to the new capacity.
+    let mut larger = Vec::with_capacity(byte_len + 1024);
+    larger.resize(byte_len, 99);
+    let cap2 = larger.capacity();
+    let prev = px.replace(w, h, larger);
+    assert_eq!(prev.capacity(), cap1);
+    assert_eq!(px.rgba_lease_bytes(), cap2);
+
+    // Clearing to empty drops the lease to 0.
+    let reclaimed = px.replace(0, 0, Vec::new());
+    assert_eq!(reclaimed.capacity(), cap2);
+    assert_eq!(px.rgba_lease_bytes(), 0);
+
+    // 2. Shared `FrameData::SharedRgba` deduplicates across multiple `Pixels` handles sharing one `Arc<[u8]>`.
+    let shared: Arc<[u8]> = Arc::from(filled_rgba(w, h, [12, 34, 56, 255]));
+    let s1 = Pixels::from_shared(w, h, Arc::clone(&shared));
+    assert_eq!(s1.rgba_lease_bytes(), byte_len);
+    assert_eq!(shared_lease_entry(&shared), (1, byte_len));
+
+    let s2 = Pixels::new();
+    s2.set_shared(w, h, Arc::clone(&shared));
+    assert_eq!(s2.rgba_lease_bytes(), byte_len);
+    assert_eq!(
+        shared_lease_entry(&shared),
+        (2, byte_len),
+        "multiple Pixels sharing one Arc<[u8]> must charge IMAGE_CACHES_GAUGE once",
+    );
+
+    // Dropping/clearing handles releases the shared lease cleanly when the last handle lets go.
+    s1.set_shared(0, 0, Arc::from([]));
+    assert_eq!(s1.rgba_lease_bytes(), 0);
+    assert_eq!(shared_lease_entry(&shared), (1, byte_len));
+    drop(s2);
+    assert_eq!(shared_lease_entry(&shared), (0, 0));
+}

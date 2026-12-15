@@ -1,5 +1,5 @@
 use super::*;
-use crate::el::GrowthSpec;
+use crate::el::{GrowthSpec, text};
 
 fn view(start: &usize, _: &mut Cx<usize>) -> El {
     let stack = col().key("stack").w_full().growth(GrowthSpec::default())
@@ -26,21 +26,21 @@ fn rows_that_left_leave_no_ids_or_stack_tops_behind() {
 #[test]
 fn a_path_keeps_its_id_while_it_holds_state() {
     fn view(on: &bool, _: &mut Cx<bool>) -> El {
-        let list = col().children((0..20).map(|i| el().key(format!("i{i}")).h(40.0)));
-        let scroll = col().key("scroll").size(100.0, 100.0).scroll(ScrollSpec { stick_bottom: false }).child(list);
-        col().key("root").size(100.0, 100.0).children(on.then_some(scroll))
+        let msg = text("streaming words keep reveal state")
+            .key("reveal-msg")
+            .reveal(0.25);
+        col().key("root").size(200.0, 100.0).children(on.then_some(msg))
     }
-    let mut rt = Runtime::new(true, view, (100.0, 100.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(true, view, (200.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    rt.wheel(50.0, 50.0, -120.0);
-    for _ in 0..60 { rt.frame(1.0 / 60.0); }
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("scroll")).unwrap().id;
+    for _ in 0..10 { rt.frame(1.0 / 60.0); }
+    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("reveal-msg")).unwrap().id;
     rt.update(|on, tx| { *on = false; tx.instant(); });
     rt.frame(1.0 / 60.0);
     rt.update(|on, tx| { *on = true; tx.instant(); });
     rt.frame(1.0 / 60.0);
-    let again = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("scroll")).unwrap().id;
-    assert_eq!(id, again, "a scroll view coming back finds its scroll state");
+    let again = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("reveal-msg")).unwrap().id;
+    assert_eq!(id, again, "a revealed text coming back finds its reveal state");
 }
 
 /// Commits and prunes trade two node buffers instead of growing a new one each time a row

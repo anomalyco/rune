@@ -186,7 +186,7 @@ pub(crate) fn validate_recording_path(raw: &str) -> Result<(PathBuf, RecordForma
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
@@ -205,7 +205,7 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 fn allowed_output_roots() -> (Option<PathBuf>, Vec<(PathBuf, PathBuf)>) {
     let mut roots = Vec::with_capacity(6);
@@ -248,7 +248,7 @@ fn allowed_output_roots() -> (Option<PathBuf>, Vec<(PathBuf, PathBuf)>) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 fn check_output_target_with_roots(
     path: &Path,
@@ -407,7 +407,7 @@ fn check_output_target_with_roots(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 fn check_output_target_inner(
     path: &Path,
@@ -434,7 +434,7 @@ pub(crate) fn check_output_target_with_roots_for_test(
 /// does not already exist (refusing to overwrite existing files, symlinks, or directories),
 /// and resolves strictly inside either `std::env::current_dir()` or `std::env::temp_dir()`.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) fn check_output_target_for(path: &Path, method: &str) -> Result<(), String> {
     check_output_target_inner(path, method).map(|_| ())
@@ -449,7 +449,7 @@ pub(crate) fn check_output_target(path: &Path) -> Result<(), String> {
 /// Validates `path`, creates any missing subdirectories step-by-step without traversing symlinks,
 /// re-validates the complete parent chain, and returns the canonical absolute target file path.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) fn prepare_guarded_output_path(path: &Path, method: &str) -> Result<PathBuf, String> {
     let (mut dir, missing_dirs, leaf) = check_output_target_inner(path, method)?;
@@ -497,7 +497,7 @@ pub(crate) fn prepare_guarded_output_path(path: &Path, method: &str) -> Result<P
 /// guard, opening it with `create_new(true)` (plus `O_NOFOLLOW` on Unix) so no symlink swap or
 /// overwrite race can occur between validation and open.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) fn open_new_guarded_file(
     path: &Path,
@@ -525,7 +525,7 @@ pub(crate) fn open_new_guarded_file(
 /// atomically with `create_new(true)` (plus `O_NOFOLLOW` on Unix) so the check cannot race the
 /// write, existing files are never overwritten, and symlinks are never followed.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) fn write_guarded_file(path: &Path, bytes: &[u8], method: &str) -> Result<(), String> {
     let (target, mut file) = open_new_guarded_file(path, method)?;
@@ -543,14 +543,14 @@ pub(crate) fn write_guarded_file(path: &Path, bytes: &[u8], method: &str) -> Res
 /// `.mov`, `.webm`, `.gif`) inside a private directory unreachable by other local users before
 /// bytes are copied into the already-open guarded destination file handle.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) struct PrivateStagingDir {
     dir: PathBuf,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 impl PrivateStagingDir {
     pub(crate) fn create(prefix: &str) -> Result<Self, String> {

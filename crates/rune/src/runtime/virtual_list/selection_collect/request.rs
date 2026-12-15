@@ -52,7 +52,10 @@ impl RuntimeCore {
 
     /// `select_request`, recording what an `El::on_selection_change` callback changed as already
     /// heard so it doesn't fire again on its own request.
-    pub(crate) fn apply_select_request(&mut self, app: &dyn ViewDriver, request: SelectRequest, from_change: bool) {
+    pub(in crate::runtime) fn apply_select_request_impl(&mut self, app: &dyn ViewDriver, request: SelectRequest, from_change: bool) {
+        if !matches!(request, SelectRequest::Clear) {
+            self.materialize_all_eager_scroll_culls();
+        }
         self.select_request(app, request);
         if from_change {
             let _ = self.selection_changes(app);

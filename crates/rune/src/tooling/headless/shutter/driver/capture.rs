@@ -54,6 +54,7 @@ pub(super) fn run_shuttered_frame(
             let rt = win.app.rt_mut();
             rt.host.window_resting = state.frame_anim.is_none() && rt.host.window_frame.is_none();
         }
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if is_first_sub && let Some(g) = state.gate.as_mut() {
             win.app.gate_before(g);
         }
@@ -359,6 +360,7 @@ pub(super) fn run_shuttered_frame(
         win.app.rt_mut().paint.add_video_decode_ms(total_decode_ms);
         tr.frame_timed_core(win.app.rt_mut(), ctx.real_t * 1000.0, ms, FrameTiming::default());
     }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     if let Some(g) = state.gate.as_mut() {
         win.app.gate_frame(g, any_animating);
     }

@@ -246,24 +246,13 @@ fn locale_tag_helpers_parse_and_sanitize() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn compare_names_respects_set_language_and_is_thread_safe() {
-    use std::sync::Mutex;
-
     use super::compare_names;
-    use crate::fonts::language::set_language;
+    use crate::fonts::language::ThreadLanguageGuard;
 
-    static LANG_GUARD: Mutex<()> = Mutex::new(());
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            set_language(None);
-        }
-    }
-
-    let _lock = LANG_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let _reset = Reset;
+    let lang_guard = ThreadLanguageGuard::new();
 
     let sorted = |lang: Option<&str>, items: &[&str]| -> Vec<String> {
-        set_language(lang);
+        lang_guard.set(lang);
         let mut v: Vec<String> = items.iter().map(|s| (*s).to_owned()).collect();
         v.sort_by(|a, b| compare_names(a, b));
         v
@@ -290,17 +279,18 @@ fn compare_names_respects_set_language_and_is_thread_safe() {
     );
     // Invalid / unknown language tags do not panic and still sort accented letters before `z`.
     assert_eq!(compare_names("école", "zebra"), Ordering::Less);
-    set_language(Some("not a tag!!!"));
+    lang_guard.set(Some("not a tag!!!"));
     assert_eq!(compare_names("file2", "file10"), Ordering::Less);
     assert_eq!(compare_names("école", "zebra"), Ordering::Less);
     assert_eq!(compare_names("a\0b", "a\0c"), Ordering::Less);
     assert_eq!(compare_names("", ""), Ordering::Equal);
 
     // Concurrent calls across threads must not race or violate ordering.
-    set_language(Some("tr"));
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
+                let thread_lang = ThreadLanguageGuard::new();
+                thread_lang.set(Some("tr"));
                 let mut v = vec!["Zemin", "Çizim", "Dere", "Şev", "Sokak", "ılık", "Irmak", "file10", "file2"];
                 v.sort_by(|a, b| compare_names(a, b));
                 assert_eq!(v, ["Çizim", "Dere", "file2", "file10", "ılık", "Irmak", "Sokak", "Şev", "Zemin"]);

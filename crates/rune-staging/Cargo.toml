@@ -7,13 +7,13 @@ publish = false
 description = "Per-frame GPU uploads through reused staging memory, shared by Rune's renderers."
 
 [dependencies]
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+wgpu = { workspace = true, features = ["std", "wgsl"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wgpu = { workspace = true, features = ["webgpu"] }
 
-[target.'cfg(target_vendor = "apple")'.dependencies]
-wgpu = { workspace = true, features = ["metal", "custom"] }
+[target.'cfg(target_vendor = "apple")'.dev-dependencies]
+wgpu = { workspace = true, features = ["metal"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 wgpu = { workspace = true, features = ["dx12"] }

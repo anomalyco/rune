@@ -265,6 +265,7 @@ pub fn home_from(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
 }
 
 /// The base a [`crate::prefs::Prefs`] app folder goes in, without the id.
+#[cfg(any(feature = "json", test))]
 #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 pub(crate) fn config_base(var: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let config = Bases::resolve(var).map(|b| b.config.base);
@@ -283,6 +284,7 @@ pub(crate) fn config_base(var: &impl Fn(&str) -> Option<OsString>) -> Option<Pat
 
 /// An absolute `XDG_CONFIG_HOME` from `var`, ignoring empty or relative values as the XDG spec
 /// requires.
+#[cfg(any(feature = "json", test))]
 #[cfg_attr(
     any(all(target_arch = "wasm32", target_os = "unknown"), target_os = "macos", target_os = "ios", target_os = "windows", target_os = "android"),
     allow(dead_code)

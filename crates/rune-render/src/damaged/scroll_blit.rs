@@ -1,23 +1,27 @@
 //! GPU scroll-blit transfer geometry, lazy ping-pong backing texture (`ScrollBack`), and
-//! command-encoder copy emission for rigidly translating viewports and sliding panes.
+//! copy / render-pass shift emission for rigidly translating viewports and sliding panes.
 //!
-//! DX12, Vulkan, and WebGPU forbid copying a texture onto itself (`src == dst` on the same
-//! subresource), so executing a GPU scroll shift without reading back from the swap chain uses a
-//! lazy second viewport-sized render target (`ScrollBack`) ping-ponged against the retained
+//! DX12, Vulkan, Metal, and WebGPU forbid reading and writing the same texture subresource in
+//! place, so executing a GPU scroll shift without reading back from the swap chain uses a lazy
+//! second viewport-sized render target (`ScrollBack`) ping-ponged against the retained
 //! `"last frame"` texture:
 //!
-//! 1. Copy the stationary complement strips (`viewport \ dst_rect`, skipping any strip fully
-//!    covered by `dirty_rects`) and the shifted interior (`src_rect -> dst_rect`) from the
-//!    previous retained texture into `ScrollBack`.
-//! 2. Clear and redraw only the narrow `dirty_rects` into `ScrollBack` (`LoadOp::Load`).
-//! 3. Swap `Retained`'s primary surface with `ScrollBack`, then restore the updated retained
-//!    texture into the presentation target via [`super::CopyRing`].
+//! - **Copy path (non-Metal `COPY_DST` targets):** copy uncovered stationary complement strips
+//!   (`viewport \ dst_rect`) and the shifted interior (`src_rect -> dst_rect`) via
+//!   `copy_texture_to_texture`, clear and redraw only `dirty_rects` (`LoadOp::Load`), swap
+//!   `Retained` with `ScrollBack`, and restore into the drawable via [`super::CopyRing`].
+//! - **Render-pass path (Metal and non-`COPY_DST` targets with `BASE_VERTEX`):** open
+//!   `frame (damage)` on `ScrollBack` with `LoadOp::Clear(TRANSPARENT)` (avoiding a TBDR tile
+//!   load), emit at most 5 scissored fullscreen-triangle `textureLoad` draws reusing precompiled
+//!   `BACKDROP_BLIT_WGSL` (uncovered complement strips at offset `(0, 0)` + shifted `dst_rect`),
+//!   then clear and redraw only `dirty_rects` in the **same** render pass before restoring via
+//!   `damage blit` and swapping the ping-pong textures, views, and bind groups.
 //!
 //! `ScrollBack` is allocated lazily only when a `Current` retained texture actually executes a
-//! scroll-blit frame (within [`SCROLL_BACK_MAX_BYTES`] and only on `COPY_DST` non-Metal targets),
-//! survives transient catch-up whole draws while `Retained` remains allocated at the same
-//! `(size, format)`, and is retired after [`SCROLL_BACK_IDLE_FRAMES`] consecutive non-scroll
-//! frames or on any `Retained` trim, resize, format change, or release.
+//! scroll-blit frame (within [`SCROLL_BACK_MAX_BYTES`]), survives transient catch-up whole draws
+//! while `Retained` remains allocated at the same `(size, format, view_format, needs_blit)`, and
+//! is retired after [`SCROLL_BACK_IDLE_FRAMES`] consecutive non-scroll frames or on any `Retained`
+//! trim, resize, format change, or release.
 
 #![forbid(unsafe_code)]
 
@@ -27,9 +31,10 @@
 pub const SCROLL_BACK_MAX_BYTES: u64 = 32 << 20;
 
 /// Consecutive non-scroll armed frames before an allocated `ScrollBack` texture is released
-/// (`~1.8 s` at 165 Hz / `2.5 s` at 120 Hz / `5.0 s` at 60 Hz; still released immediately on any
+/// (`~0.38 s` at 120 Hz / `0.75 s` at 60 Hz; keeps active scroll bursts warm while reclaiming
+/// ping-pong VRAM promptly after scrolling settles, and still released immediately on any
 /// `Retained` active/idle trim, unfocused release, resize, or format change).
-pub const SCROLL_BACK_IDLE_FRAMES: u32 = 300;
+pub const SCROLL_BACK_IDLE_FRAMES: u32 = 45;
 const _: () = assert!(SCROLL_BACK_IDLE_FRAMES >= 2);
 
 /// Whether a `(width, height)` target of `format` fits within [`SCROLL_BACK_MAX_BYTES`] so the
@@ -110,6 +115,22 @@ impl ScrollBlit {
         (clamp_i64_i32(dx), clamp_i64_i32(dy))
     }
 
+    /// Packs signed `(src_x - dst_x, src_y - dst_y)` into `@builtin(instance_index)` for
+    /// [`crate::pass::blit::BACKDROP_BLIT_WGSL`] (`textureLoad(source, dst_px + offset, 0)`).
+    #[inline]
+    pub const fn pack_render_pass_offset(self) -> Option<u32> {
+        let dx = (self.src_x as i64) - (self.dst_x as i64);
+        let dy = (self.src_y as i64) - (self.dst_y as i64);
+        if dx < i32::MIN as i64
+            || dx > i32::MAX as i64
+            || dy < i32::MIN as i64
+            || dy > i32::MAX as i64
+        {
+            return None;
+        }
+        crate::pass::blit::pack_texel_offset(dx as i32, dy as i32)
+    }
+
     /// Computes up to four pairwise-disjoint `[x, y, width, height]` rectangles forming the exact
     /// complement `[0, 0, size.0, size.1] \ dst_rect`. The disjoint union of these strips and
     /// [`Self::dst_xywh`] partitions `[0, size.0) × [0, size.1)` with zero gaps and zero overlap.
@@ -178,30 +199,67 @@ const fn rect_xywh_to_i32(x: u32, y: u32, w: u32, h: u32) -> [i32; 4] {
 pub struct ScrollBack {
     pub texture: rune_staging::OwnedTexture,
     pub view: wgpu::TextureView,
+    pub view_format: wgpu::TextureFormat,
+    /// Cached fullscreen exact-texel restore bind group (`Blit`) for `self.view` when `needs_blit`.
+    pub blit_bind: Option<wgpu::BindGroup>,
+    /// Cached offset-blit source bind group (`OffsetBlit`) for `self.view` when `needs_blit`.
+    pub offset_blit_bind: Option<wgpu::BindGroup>,
+    /// Cached offset-blit source bind group (`OffsetBlit`) for the paired `Retained::view` when
+    /// `needs_blit`; swapped with `offset_blit_bind` whenever `Retained` and `ScrollBack` swap
+    /// textures/views so steady-state ping-pong scrolling allocates zero bind groups per frame.
+    pub kept_offset_blit_bind: Option<wgpu::BindGroup>,
     pub idle_frames: u32,
 }
 
 impl ScrollBack {
-    /// Whether this backing texture matches `size` and `format` and supports copy + render ops.
+    /// Whether this backing texture matches `(size, format, view_format, needs_blit)` and holds
+    /// the required usages and bind groups for its execution path.
     #[inline]
-    pub fn matches(&self, size: (u32, u32), format: wgpu::TextureFormat) -> bool {
+    pub fn matches(
+        &self,
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+        view_format: wgpu::TextureFormat,
+        needs_blit: bool,
+    ) -> bool {
+        let required = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | if needs_blit {
+                wgpu::TextureUsages::TEXTURE_BINDING
+            } else {
+                wgpu::TextureUsages::COPY_DST
+            };
         (self.texture.width(), self.texture.height()) == size
             && self.texture.format() == format
-            && self.texture.usage().contains(
-                wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST,
-            )
+            && self.view_format == view_format
+            && self.texture.usage().contains(required)
+            && (!needs_blit
+                || (self.blit_bind.is_some()
+                    && self.offset_blit_bind.is_some()
+                    && self.kept_offset_blit_bind.is_some()))
     }
 
-    /// Allocates a viewport-sized ping-pong texture matching `Retained`'s geometry and format.
+    /// Allocates a viewport-sized ping-pong texture matching `Retained`'s geometry, format,
+    /// `view_format`, and `needs_blit` usage (`TEXTURE_BINDING` + bind groups vs `COPY_DST`).
+    #[allow(clippy::too_many_arguments)]
     pub fn allocate(
         device: &wgpu::Device,
         size: (u32, u32),
         format: wgpu::TextureFormat,
         view_format: wgpu::TextureFormat,
+        needs_blit: bool,
+        blit: Option<&super::Blit>,
+        offset_blit: Option<&super::OffsetBlit>,
+        kept_view: Option<&wgpu::TextureView>,
     ) -> Self {
         let view_formats = if view_format != format { &[view_format][..] } else { &[] };
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | if needs_blit {
+                wgpu::TextureUsages::TEXTURE_BINDING
+            } else {
+                wgpu::TextureUsages::COPY_DST
+            };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("last frame scroll"),
             size: wgpu::Extent3d {
@@ -213,39 +271,122 @@ impl ScrollBack {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST,
+            usage,
             view_formats,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             format: (view_format != format).then_some(view_format),
             ..Default::default()
         });
-        Self { texture: texture.into(), view, idle_frames: 0 }
+        let blit_bind = needs_blit
+            .then(|| blit.map(|b| b.bind(device, &view)))
+            .flatten();
+        let offset_blit_bind = needs_blit
+            .then(|| offset_blit.map(|b| b.bind(device, &view)))
+            .flatten();
+        let kept_offset_blit_bind = needs_blit
+            .then(|| offset_blit.zip(kept_view).map(|(b, v)| b.bind(device, v)))
+            .flatten();
+        Self {
+            texture: texture.into(),
+            view,
+            view_format,
+            blit_bind,
+            offset_blit_bind,
+            kept_offset_blit_bind,
+            idle_frames: 0,
+        }
     }
 }
 
-/// Zero-sized in non-test builds; records the last [`ScrollBlit`] executed on the GPU by
-/// `draw_armed_with_timed`.
+/// Which GPU encoding path executed the last [`ScrollBlit`] shift.
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollBlitPath {
+    /// Non-Metal `COPY_DST` path using `CommandEncoder::copy_texture_to_texture`.
+    Copy,
+    /// Single-pass `textureLoad` render-pass shift (`BACKDROP_BLIT_WGSL`) on `LoadOp::Clear`.
+    RenderPass,
+}
+
+/// Zero-sized in non-test builds; records the last [`ScrollBlit`] and execution path executed on
+/// the GPU by `draw_armed_with_timed`.
 #[derive(Default)]
-pub struct ScrollBlitRecord(#[cfg(any(test, feature = "test-hooks"))] Option<ScrollBlit>);
+pub struct ScrollBlitRecord(
+    #[cfg(any(test, feature = "test-hooks"))] Option<(ScrollBlit, ScrollBlitPath)>,
+);
 
 impl ScrollBlitRecord {
     #[inline]
     #[cfg_attr(not(any(test, feature = "test-hooks")), allow(unused_variables))]
-    pub fn record(&mut self, blit: ScrollBlit) {
+    pub fn record(&mut self, blit: ScrollBlit, render_pass: bool) {
         #[cfg(any(test, feature = "test-hooks"))]
         {
-            self.0 = Some(blit);
+            self.0 = Some((
+                blit,
+                if render_pass {
+                    ScrollBlitPath::RenderPass
+                } else {
+                    ScrollBlitPath::Copy
+                },
+            ));
         }
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     #[inline]
     pub fn get(&self) -> Option<ScrollBlit> {
-        self.0
+        self.0.map(|(blit, _)| blit)
     }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[inline]
+    pub fn path(&self) -> Option<ScrollBlitPath> {
+        self.0.map(|(_, path)| path)
+    }
+}
+
+/// Lazily ensures `d.offset_blit` (when `needs_blit`) and a matching [`ScrollBack`] on a
+/// `Current` retained texture, returning any replaced backing texture to drop outside the mutex.
+pub(super) fn ensure_scroll_back(
+    d: &mut super::DamageState,
+    device: &wgpu::Device,
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+    view_format: wgpu::TextureFormat,
+    needs_blit: bool,
+) -> Option<ScrollBack> {
+    if !d.retained.is_current() {
+        return None;
+    }
+    if needs_blit
+        && d.offset_blit
+            .as_ref()
+            .is_none_or(|b| b.format != view_format)
+    {
+        d.offset_blit = Some(super::OffsetBlit::new(device, view_format));
+    }
+    let blit_pipe = d.blit.as_ref();
+    let offset_pipe = d.offset_blit.as_ref();
+    let Some((r, true)) = d.retained.as_allocated_mut() else {
+        return None;
+    };
+    if r.scroll_back
+        .as_ref()
+        .is_some_and(|b| b.matches(size, format, view_format, needs_blit))
+    {
+        return None;
+    }
+    r.scroll_back.replace(ScrollBack::allocate(
+        device,
+        size,
+        format,
+        view_format,
+        needs_blit,
+        blit_pipe,
+        offset_pipe,
+        Some(&r.view),
+    ))
 }
 
 /// Whether `[sx, sy, sw, sh]` is completely contained inside at least one `[dx, dy, dw, dh]` rect
@@ -301,6 +442,42 @@ pub(super) fn encode_scroll_blit_copy(
             depth_or_array_layers: 1,
         },
     );
+}
+
+/// Encodes the single-pass exact-texel `textureLoad` scroll shift at the top of
+/// `frame (damage)` (`LoadOp::Clear(TRANSPARENT)` on `ScrollBack`), emitting at most 5 scissored
+/// fullscreen-triangle draws (`<= 4` uncovered stationary complement strips at offset `(0, 0)` +
+/// `1` shifted interior `blit.dst_xywh()` at `shift_packed`) and returning the draw count.
+pub(super) fn encode_scroll_blit_pass(
+    pass: &mut wgpu::RenderPass<'_>,
+    pipeline: &wgpu::RenderPipeline,
+    kept_offset_blit_bind: &wgpu::BindGroup,
+    blit: ScrollBlit,
+    shift_packed: u32,
+    size: (u32, u32),
+    dirty_rects: &[[u32; 4]],
+) -> u32 {
+    let Some(zero_packed) = crate::pass::blit::pack_texel_offset(0, 0) else {
+        unreachable!("(0, 0) offset is always packable");
+    };
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, kept_offset_blit_bind, &[]);
+    let mut draws = 0u32;
+    let (strips, strip_count) = blit.complement_strips(size);
+    for &strip in &strips[..strip_count] {
+        if strip_covered_by_dirty(strip, dirty_rects) {
+            continue;
+        }
+        let [x, y, width, height] = strip;
+        pass.set_scissor_rect(x, y, width, height);
+        pass.draw(0..3, zero_packed..zero_packed + 1);
+        draws += 1;
+    }
+    let [x, y, width, height] = blit.dst_xywh();
+    pass.set_scissor_rect(x, y, width, height);
+    pass.draw(0..3, shift_packed..shift_packed + 1);
+    draws += 1;
+    draws
 }
 
 #[cfg(test)]

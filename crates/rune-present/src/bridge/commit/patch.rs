@@ -10,15 +10,15 @@ use crate::feedback::{MAX_FEEDBACK_QUEUE, PresenterFeedback, push_feedback_bound
 use crate::frame::PresentedFrame;
 use crate::geom::PresentRect;
 use crate::patch::{FallbackRejection, PropertyUpdate, ScenePatch, StructuralOp};
-use crate::types::{RetainedLayerDesc, RetainedLayerId};
+use crate::types::RetainedLayerDesc;
 
 impl PresentBridge {
     /// Diffs `eligible` and `fallbacks` against `self.committed` into one patch: fallbacks and
     /// removals first, then inserts and in-place updates, then a reorder when the order changed.
     pub(super) fn commit_as_patch(
         &mut self,
-        eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)>,
-        fallbacks: Vec<FallbackEntry>,
+        eligible: &mut Vec<(RetainedLayerSpec, RetainedLayerContent)>,
+        fallbacks: &mut Vec<FallbackEntry>,
         viewport: PresentRect,
         dpi_scale: f32,
         viewport_changed: bool,
@@ -42,8 +42,9 @@ impl PresentBridge {
 
         // Non-duplicate fallback for a previously-retained layer routes through Insert with traits
         // so the presenter removes the stale layer and emits LayerFallback (no double-draw).
-        let mut handled_removed: Vec<RetainedLayerId> = Vec::new();
-        for (id, traits, reason, _, duplicate_id) in fallbacks {
+        let mut handled_removed = core::mem::take(&mut self.capture_pool.scratch_handled_removed);
+        handled_removed.clear();
+        for (id, traits, reason, _, duplicate_id) in fallbacks.drain(..) {
             if !duplicate_id && let Some(old) = self.committed.remove(&id) {
                 for r in old.hit_regions.iter() {
                     self.bump_target_generation(r.target);
@@ -72,14 +73,20 @@ impl PresentBridge {
             }
         }
 
-        let live_ids: Vec<RetainedLayerId> = eligible.iter().map(|(s, _)| s.id).collect();
-        let gone: Vec<RetainedLayerId> = self
-            .committed
-            .keys()
-            .copied()
-            .filter(|id| !live_ids.contains(id) && !handled_removed.contains(id))
-            .collect();
-        for id in gone {
+        let mut live_ids = core::mem::take(&mut self.capture_pool.scratch_live_ids);
+        live_ids.clear();
+        live_ids.extend(eligible.iter().map(|(s, _)| s.id));
+        let mut gone = core::mem::take(&mut self.capture_pool.scratch_gone);
+        gone.clear();
+        gone.extend(
+            self.committed
+                .keys()
+                .copied()
+                .filter(|id| !live_ids.contains(id) && !handled_removed.contains(id)),
+        );
+        handled_removed.clear();
+        self.capture_pool.scratch_handled_removed = handled_removed;
+        for id in gone.drain(..) {
             if let Some(old) = self.committed.remove(&id) {
                 for r in old.hit_regions.iter() {
                     self.bump_target_generation(r.target);
@@ -89,8 +96,9 @@ impl PresentBridge {
             patch = patch.with_structural(StructuralOp::Remove { id });
             ops_added = true;
         }
+        self.capture_pool.scratch_gone = gone;
 
-        for (idx, (spec, content)) in eligible.into_iter().enumerate() {
+        for (idx, (spec, content)) in eligible.drain(..).enumerate() {
             self.capture_pool.fill_hit_regions_scratch(&content.targets);
             let existing = self.committed.remove(&spec.id);
             // Only re-insert when brand new or scrollability flips; bounds, clip, and
@@ -237,7 +245,10 @@ impl PresentBridge {
             }
             ops_added = true;
         }
+        live_ids.clear();
+        self.capture_pool.scratch_live_ids = live_ids;
 
+        self.last_commit_had_ops = ops_added;
         if !ops_added {
             return self.sample_or_latest(now_s);
         }

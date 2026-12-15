@@ -258,3 +258,130 @@ fn macos_exec_after_shell_sleep_excludes_pre_exec_time() {
         out.status
     );
 }
+
+#[test]
+fn android_zygote_launch_preserves_proc_age_across_dlopen_gap() {
+    // On Android, Zygote forks at `start_ticks` (1000.00 s at 100 Hz; tick end 1000.01 s) and
+    // ART initializes for 80-350 ms before `System.loadLibrary` (`dlopen`) runs `.init_array`.
+    // Android (`check_pre_init_cutoff = false`) keeps `/proc/self/stat`, while desktop Linux
+    // (`check_pre_init_cutoff = true`) still clips >= 50 ms pre-`execve` launcher time.
+    let start_ticks = 100_000.0;
+    let ticks = 100.0;
+
+    for (dlopen_gap_ms, ran_secs, expected_midpoint_s, expected_ran_blocked_s) in [
+        (180u64, 0.182f64, 0.180f64, 0.1835f64),
+        (350u64, 0.353f64, 0.350f64, 0.3540f64),
+    ] {
+        let image_start_ns = 1_000_000_000_000 + dlopen_gap_ms * 1_000_000;
+        let now_ns = image_start_ns + 5_000_000; // 5 ms after `dlopen` `.init_array`
+
+        // Without `schedstat` (`ran_secs = None`): midpoint of the 10 ms start tick.
+        let android_no_sched = launch::linux_process_age_with_cutoff(
+            Some((start_ticks, ticks)),
+            None,
+            false,
+            now_ns,
+            Some(image_start_ns),
+            false,
+        )
+        .expect("Android keeps /proc/self/stat age across Zygote/dlopen gap");
+        assert!(
+            (android_no_sched.as_secs_f64() - expected_midpoint_s).abs() < 1e-6,
+            "gap={dlopen_gap_ms}ms expected ~{expected_midpoint_s}s, got {android_no_sched:?}"
+        );
+
+        // With `schedstat` after blocking during ART startup: averaged with tick latest bound.
+        let android_with_sched = launch::linux_process_age_with_cutoff(
+            Some((start_ticks, ticks)),
+            Some(ran_secs),
+            false,
+            now_ns,
+            Some(image_start_ns),
+            false,
+        )
+        .expect("Android keeps /proc/self/stat + schedstat age across Zygote/dlopen gap");
+        assert!(
+            (android_with_sched.as_secs_f64() - expected_ran_blocked_s).abs() < 1e-6,
+            "gap={dlopen_gap_ms}ms expected ~{expected_ran_blocked_s}s, got {android_with_sched:?}"
+        );
+
+        // Desktop Linux (`check_pre_init_cutoff = true`) still clips the same gap to `image_age`.
+        let desktop_no_sched = launch::linux_process_age_with_cutoff(
+            Some((start_ticks, ticks)),
+            None,
+            false,
+            now_ns,
+            Some(image_start_ns),
+            true,
+        )
+        .expect("desktop Linux clips pre-execve gap");
+        assert_eq!(desktop_no_sched, Duration::from_millis(5));
+
+        let desktop_with_sched = launch::linux_process_age_with_cutoff(
+            Some((start_ticks, ticks)),
+            Some(ran_secs),
+            false,
+            now_ns,
+            Some(image_start_ns),
+            true,
+        )
+        .expect("desktop Linux clips pre-execve gap with schedstat");
+        assert_eq!(desktop_with_sched, Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn android_process_age_falls_back_to_init_array_when_proc_stat_unavailable() {
+    let image_start_ns = 1_000_180_000_000u64;
+    let now_ns = image_start_ns + 5_000_000;
+
+    // Missing `/proc/self/stat` falls back to `.init_array` `CLOCK_BOOTTIME` elapsed duration.
+    assert_eq!(
+        launch::linux_process_age_with_cutoff(None, None, false, now_ns, Some(image_start_ns), false),
+        Some(Duration::from_millis(5))
+    );
+
+    // Non-positive `sysconf(_SC_CLK_TCK)` (`0.0` or `-1.0`) also falls back to `.init_array`.
+    assert_eq!(
+        launch::linux_process_age_with_cutoff(
+            Some((100_000.0, 0.0)),
+            None,
+            false,
+            now_ns,
+            Some(image_start_ns),
+            false,
+        ),
+        Some(Duration::from_millis(5))
+    );
+    assert_eq!(
+        launch::linux_process_age_with_cutoff(
+            Some((100_000.0, -1.0)),
+            None,
+            false,
+            now_ns,
+            Some(image_start_ns),
+            false,
+        ),
+        Some(Duration::from_millis(5))
+    );
+
+    // Without either `/proc/self/stat` or `.init_array`, returns `None`; backward clock saturates.
+    assert_eq!(launch::linux_process_age_with_cutoff(None, None, false, now_ns, None, false), None);
+    assert_eq!(
+        launch::linux_process_age_with_cutoff(None, None, false, image_start_ns - 1_000_000, Some(image_start_ns), false),
+        Some(Duration::ZERO)
+    );
+}
+
+#[test]
+fn android_proc_stat_parses_package_and_nested_comm_names() {
+    let pkg = "12345 (com.example.tv:player) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 456789 20";
+    assert_eq!(launch::parse_linux_stat_start_ticks(pkg), Some(456_789.0));
+
+    let nested = "12345 (com.example.app (worker)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 654321 20";
+    assert_eq!(launch::parse_linux_stat_start_ticks(nested), Some(654_321.0));
+
+    let missing_close = "12345 (com.example.tv:player S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 456789 20";
+    assert_eq!(launch::parse_linux_stat_start_ticks(missing_close), None);
+    assert_eq!(launch::parse_linux_stat_start_ticks("12345 (com.example.tv:player) S 1 2 3"), None);
+}

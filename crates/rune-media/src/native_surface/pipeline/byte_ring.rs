@@ -116,6 +116,11 @@ impl ByteRingPool {
         self.scratch = Vec::new();
     }
 
+    /// True iff `surface` has an initialized ring in this pool.
+    pub(in crate::native_surface::pipeline) fn contains(&self, surface: usize) -> bool {
+        self.rings.iter().any(|r| r.surface == surface)
+    }
+
     /// True iff `surface`'s ring currently holds an uploaded slot matching `frame`'s exact
     /// allocation, plane buffers, and `staging_lost` counter.
     pub(in crate::native_surface::pipeline) fn is_frame_valid(

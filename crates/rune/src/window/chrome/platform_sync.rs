@@ -561,4 +561,87 @@ mod tests {
         assert!(macos_cursor.contains("sel!(columnResizeCursor)"));
         assert!(macos_cursor.contains("sel!(rowResizeCursor)"));
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn vendored_winit_macos_installs_mouse_moved_tracking_area_and_patch_matches() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cargo = std::fs::read_to_string(manifest.join("../../vendor/winit/Cargo.toml"))
+            .expect("read vendor/winit/Cargo.toml")
+            .replace("\r\n", "\n");
+        let view = std::fs::read_to_string(
+            manifest.join("../../vendor/winit/src/platform_impl/macos/view.rs"),
+        )
+        .expect("read vendor/winit macOS view.rs")
+        .replace("\r\n", "\n");
+        let patch = std::fs::read_to_string(manifest.join("../../vendor/winit.patch"))
+            .expect("read vendor/winit.patch")
+            .replace("\r\n", "\n");
+
+        assert!(
+            cargo.contains("\"NSTrackingArea\","),
+            "vendor/winit/Cargo.toml must enable the objc2-app-kit NSTrackingArea feature",
+        );
+
+        let new_start = view
+            .find("pub(super) fn new(")
+            .expect("find WinitView::new");
+        let new_end = view[new_start..]
+            .find("fn window(&self)")
+            .map_or(view.len(), |offset| new_start + offset);
+        let new_body = &view[new_start..new_end];
+        assert!(
+            new_body.contains("NSTrackingArea::initWithRect_options_owner_userInfo(")
+                && new_body.contains("NSTrackingArea::alloc(),")
+                && new_body.contains("NSRect::ZERO,")
+                && new_body.contains("mouse_moved_tracking_options(),")
+                && new_body.contains("Some(&this),")
+                && new_body.contains("this.addTrackingArea(&tracking_area)"),
+            "WinitView::new must install an NSTrackingArea covering the visible rect for mouseMoved:",
+        );
+
+        assert!(
+            view.contains("fn mouse_moved_tracking_options() -> NSTrackingAreaOptions")
+                && view.contains("NSTrackingAreaOptions::MouseMoved")
+                && view.contains("NSTrackingAreaOptions::ActiveAlways")
+                && view.contains("NSTrackingAreaOptions::InVisibleRect"),
+            "mouse_moved_tracking_options must combine MouseMoved | ActiveAlways | InVisibleRect",
+        );
+
+        let window = std::fs::read_to_string(
+            manifest.join("../../vendor/winit/src/platform_impl/macos/window.rs"),
+        )
+        .expect("read vendor/winit macOS window.rs")
+        .replace("\r\n", "\n");
+        assert!(
+            view.contains("pub(super) fn mouse_motion_if_changed(&self, event: &NSEvent)"),
+            "WinitView::mouse_motion_if_changed must be pub(super) for WinitWindow::sendEvent: forwarding",
+        );
+        assert!(
+            window.contains("#[unsafe(method(sendEvent:))]")
+                && window.contains("NSEventType::MouseMoved")
+                && window.contains("winit_view.mouse_motion_if_changed(event)"),
+            "WinitWindow::sendEvent: must forward subview MouseMoved events to WinitView::mouse_motion_if_changed",
+        );
+
+        for needle in [
+            "+    \"NSTrackingArea\",",
+            "+    NSTextInputContext, NSTrackingArea, NSTrackingAreaOptions, NSTrackingRectTag, NSView,",
+            "+            NSTrackingArea::initWithRect_options_owner_userInfo(",
+            "+                mouse_moved_tracking_options(),",
+            "+        this.addTrackingArea(&tracking_area);",
+            "+fn mouse_moved_tracking_options() -> NSTrackingAreaOptions {",
+            "+    NSTrackingAreaOptions::MouseMoved",
+            "+        | NSTrackingAreaOptions::ActiveAlways",
+            "+        | NSTrackingAreaOptions::InVisibleRect",
+            "+    pub(super) fn mouse_motion_if_changed(&self, event: &NSEvent) {",
+            "+        #[unsafe(method(sendEvent:))]",
+            "+                            winit_view.mouse_motion_if_changed(event);",
+        ] {
+            assert!(
+                patch.contains(needle),
+                "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves the fix",
+            );
+        }
+    }
 }

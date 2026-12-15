@@ -35,6 +35,20 @@ pub(super) fn taffy_visits(taffy: &LayoutEngine) -> usize {
     taffy.last_computed_nodes()
 }
 
+/// Cached tree-wide layout scan presence bits for consecutive `CommitKind::Relayout` passes,
+/// promoted only when a `Relayout` commit applies and stamped with private
+/// `(commit, nodes_gen, node_count)` so any rebuild, remount, retained splice, or mid-commit
+/// fallback invalidates it automatically without consulting publicly mutable `FrameStats`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RelayoutScanCache {
+    pub(super) commit: u64,
+    pub(super) nodes_gen: u64,
+    pub(super) node_count: usize,
+    pub(super) has_aspect_fit: bool,
+    pub(super) has_trailing: bool,
+    pub(super) has_auto_line_widgets: bool,
+}
+
 /// What tells a resize whether the last commit's tree still holds.
 #[derive(Default)]
 pub(in crate::runtime) struct Reuse {
@@ -56,6 +70,11 @@ pub(in crate::runtime) struct Reuse {
     /// Root element's authored `size.height` before `apply_root_sizing` clamped it to the viewport,
     /// preserved for static web export and subsequent `Relayout` passes.
     pub(in crate::runtime) root_authored_height: Option<Dimension>,
+    /// Cached presence of `aspect_fit`, `trailing_last_line`, and auto `line_widgets` across
+    /// consecutive `Relayout` commits on the same tree.
+    pub(super) layout_scan: Option<RelayoutScanCache>,
+    /// In-flight `Relayout` scan staged in `measure_commit` and promoted by `Reuse::built`.
+    pending_relayout_scan: Option<RelayoutScanCache>,
     #[cfg(test)]
     pub(in crate::runtime) force_full_remount_solve: bool,
     #[cfg(test)]
@@ -90,6 +109,7 @@ impl Reuse {
         if root_authored_height.is_some() {
             self.root_authored_height = root_authored_height;
         }
+        self.layout_scan = self.pending_relayout_scan.take();
     }
 }
 
@@ -163,14 +183,15 @@ impl RuntimeCore {
         if self.commit.retained.has_pending_live() {
             if self.commit.state_unchanged
                 && !self.commit.relayout
-                && self.commit.watch.cause & CommitWhy::VIRTUAL == 0
+                && (self.commit.watch.cause & CommitWhy::VIRTUAL == 0
+                    || !self.has_exterior_virtual_demand())
                 && self.retained_global_blocker(tx).is_none()
             {
                 return (CommitKind::Retained, None);
             }
             return (CommitKind::Rebuild, None);
         }
-        let unchanged = self.commit.state_unchanged && !tx.commit.lands() && !self.commit.reuse.read_moved
+        let unchanged = self.commit.state_unchanged && !tx.commit.lands() && !self.commit.reuse.read_moved && self.kbd.focus_request.is_none() && self.kbd.focus_owed.is_none()
             && self.commit.reuse.scale == self.env.scale
             && !self.window_size_moved()
             && self.commit.reuse.srgb == Some(self.paint.srgb_blend())
@@ -189,6 +210,23 @@ impl RuntimeCore {
             RemountCheck::GlobalBlocked => (CommitKind::Rebuild, None),
             RemountCheck::ListBlocked(path, blocker) => (CommitKind::Rebuild, Some((path, blocker))),
         }
+    }
+
+    /// Whether any virtual list or `virtual_items` container outside the pending dirty
+    /// `RetainedRegion`s currently wants a window update.
+    fn has_exterior_virtual_demand(&self) -> bool {
+        let focused = self.kbd.focus.path();
+        self.commit.virtuals.iter().any(|(path, v)| {
+            !self.commit.retained.path_under_pending_live(path) && self.wants_window(path, v)
+        }) || self.commit.virtual_items.iter().any(|(path, c)| {
+            !self.commit.retained.path_under_pending_live(path)
+                && !self
+                    .tree
+                    .id_of_path(path)
+                    .and_then(|id| self.tree.index_of_id(id))
+                    .is_some_and(|i| self.tree.nodes[i].hidden() || self.subtree_exiting(i))
+                && c.wants_window(path, focused)
+        })
     }
 
     /// Which way this commit measures. Both shortcuts need everything the view reads to be as
@@ -351,12 +389,44 @@ impl RuntimeCore {
             let selection = self.selection_by_path();
             let prev_above_fit = self.commit.reuse.above_fit_styles.clone();
             let prev_root_height = self.commit.reuse.root_authored_height;
+            let committed_text_epoch = self.commit.text_epoch;
+            let has_secure_nodes = self.tree.has_secure_nodes;
+            let (commit, nodes_gen_before, node_count) =
+                (self.commit.commits, self.tree.nodes_gen(), self.tree.nodes.len());
+            let prev_scan = self.commit.reuse.layout_scan.filter(|c| {
+                c.commit == commit && c.nodes_gen == nodes_gen_before && c.node_count == node_count
+            });
             let (m, text) = self.reused_measurement(app, false);
-            return match m.relayout(text, &prev_above_fit, prev_root_height, tx) {
-                Some(measured) => Measured { selection, ..measured },
-                None => { self.refresh_layout_seen(); self.measure(app, tx) }
+            let relayout_out = m.relayout(
+                text,
+                &prev_above_fit,
+                prev_root_height,
+                committed_text_epoch,
+                has_secure_nodes,
+                prev_scan,
+                tx,
+            );
+            let nodes_gen_after_measure = self.tree.nodes_gen();
+            return match relayout_out {
+                Some((measured, scan)) => {
+                    self.commit.reuse.pending_relayout_scan = Some(RelayoutScanCache {
+                        commit: commit.wrapping_add(1),
+                        nodes_gen: nodes_gen_after_measure.wrapping_add(1),
+                        node_count,
+                        ..scan
+                    });
+                    Measured { selection, ..measured }
+                }
+                None => {
+                    self.commit.reuse.pending_relayout_scan = None;
+                    self.commit.reuse.layout_scan = None;
+                    self.refresh_layout_seen();
+                    self.measure(app, tx)
+                }
             };
         }
+        self.commit.reuse.pending_relayout_scan = None;
+        self.commit.reuse.layout_scan = None;
         if kind == CommitKind::Remount {
             return self.with_view_scopes(|this| {
                 let selection = this.selection_by_path();
@@ -377,8 +447,35 @@ impl RuntimeCore {
                     #[cfg(test)]
                     inject_mid_pass_epoch_bump: std::mem::take(&mut this.commit.reuse.inject_mid_pass_epoch_bump),
                 };
+                let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
+                let retry_env = (!full_virtual_window).then(|| {
+                    #[cfg(test)]
+                    let mut env = boundary_env.clone();
+                    #[cfg(not(test))]
+                    let env = boundary_env.clone();
+                    #[cfg(test)]
+                    { env.inject_mid_pass_epoch_bump = false; }
+                    env
+                });
                 let (m, text) = this.reused_measurement(app, true);
-                match m.remount_virtuals(text, boundary_env) {
+                let outcome = match m.remount_virtuals_pass(
+                    text,
+                    boundary_env,
+                    full_virtual_window,
+                    retry_env.is_some(),
+                    false,
+                ) {
+                    commit::remount::RemountOutcome::Retry => {
+                        if let Some(env) = retry_env {
+                            let (m, text) = this.reused_measurement(app, true);
+                            m.remount_virtuals_pass(text, env, true, false, true)
+                        } else {
+                            commit::remount::RemountOutcome::Retry
+                        }
+                    }
+                    other => other,
+                };
+                match outcome {
                     commit::remount::RemountOutcome::Measured(measured) => Measured { selection, ..measured },
                     commit::remount::RemountOutcome::Retry => { this.refresh_layout_seen(); this.measure_retry(app, tx) }
                     commit::remount::RemountOutcome::Fallback => { this.refresh_layout_seen(); this.measure(app, tx) }
@@ -422,7 +519,9 @@ impl RuntimeCore {
                 if env_changed {
                     self.commit.retained.note_fallback(Reason::EnvironmentChanged);
                 } else if self.commit.state_unchanged {
-                    let reason = if self.commit.watch.cause & CommitWhy::VIRTUAL != 0 {
+                    let reason = if self.commit.watch.cause & CommitWhy::VIRTUAL != 0
+                        && self.has_exterior_virtual_demand()
+                    {
                         Reason::LayoutBoundsChanged
                     } else {
                         self.retained_global_blocker(tx).unwrap_or(Reason::GlobalBlocked)
@@ -469,9 +568,11 @@ impl RuntimeCore {
         // A selection, caret or mark needs the same line boxes as hit testing.
         // Rejoin normal live wrapping even if it appeared between commits.
         if !self.motion.wrap_glides.is_empty() {
+            let mut marks = paint_state::PooledRanges::take();
+            self.mark_ranges_into(marks.as_mut_vec());
             for i in self.selection_holder().into_iter()
                 .chain(self.selection_ranges().into_iter().map(|r| r.0))
-                .chain(self.mark_ranges().into_iter().map(|r| r.0))
+                .chain(marks.iter().map(|r| r.0))
             {
                 let id = self.tree.nodes[i].id;
                 if self.motion.wrap_glides.remove(&id).is_some() {
@@ -662,7 +763,11 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
                 return finish_text_layout(n, Some(TextLayout::Custom(custom)), elided, text.text_epoch());
             }
         } else {
-            let input = spec.as_text_input_with(n.input.as_deref(), scale);
+            let mut input = spec.as_text_input_with(n.input.as_deref(), scale);
+            if n.is_secure() || n.in_secure() {
+                input.redacted = true;
+                input.by_paragraph = false;
+            }
             if let Some(TextLayout::Custom(custom)) = text.try_layout_custom(&input, tw, pw, line_alignment(spec), spec.exact_lines, scale) {
                 let content = spec.display_str(n.input.as_deref());
                 let (custom, elided) = elide_custom_layout(text, spec, content, w, scale, custom);
@@ -685,10 +790,17 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
         return finish_text_layout(n, Some(TextLayout::Single(layout)), elided, text.text_epoch());
     }
     // A by-paragraph field keeps what its last layout (still on it) shares with this one.
+    let prev_layout = (!live).then(|| n.take_text_layout()).flatten();
+    let Some(spec) = n.text() else { n.set_text_layout(prev_layout); return; };
     let mut layout = if live {
         text.layout_live_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))
     } else {
-        match text.layout_text(&spec.as_text_input_with(n.input.as_deref(), scale), is_input, scale, wrap, line_alignment(spec), n.text_layout()) {
+        let mut input = spec.as_text_input_with(n.input.as_deref(), scale);
+        if n.is_secure() || n.in_secure() {
+            input.redacted = true;
+            input.by_paragraph = false;
+        }
+        match text.layout_text_owned(&input, is_input, scale, wrap, line_alignment(spec), prev_layout) {
             TextLayout::Single(l) => l,
             TextLayout::Custom(custom) => {
                 let content = spec.display_str(n.input.as_deref());

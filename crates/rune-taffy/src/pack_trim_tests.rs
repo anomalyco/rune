@@ -18,7 +18,7 @@ fn retained_slot_and_compact_cache_size_locks() {
     assert!(size_of::<RetainedSlot>() <= 144);
     #[cfg(target_pointer_width = "64")]
     assert_eq!(size_of::<RetainedSlot>(), 144);
-    assert_eq!(size_of::<CompactCache>(), 64);
+    assert_eq!(size_of::<CompactCache>(), 56);
     assert_eq!(size_of::<BoxLayout>(), 32);
 }
 
@@ -281,6 +281,7 @@ fn solve_scene(store: &mut LayoutStore, root: SlotId) {
 #[test]
 fn trim_active_and_idle_rest_remap_all_side_tables_and_shrink_on_two_x_slack() {
     let mut store = LayoutStore::with_capacity(256);
+    store.set_retain_grid_info(true);
 
     // Commit 1: 220 live nodes fill capacity=256.
     let s1 = sync_rich_scene(&mut store, 212);
@@ -449,6 +450,7 @@ fn storage_stats_accounts_for_by_key_side_tables_and_overflow_pool() {
     assert_eq!(empty.total_retained_bytes, 0);
 
     let mut store = LayoutStore::with_capacity(64);
+    store.set_retain_grid_info(true);
     let scene = sync_rich_scene(&mut store, 20);
     solve_scene(&mut store, scene.root);
 

@@ -277,7 +277,7 @@ impl VirtualList {
         }
 
         for _ in 0..3 {
-            let max = self.max_offset();
+            let max = self.camera_max_offset();
             let eff_offset = if ctx.pinned {
                 max
             } else {
@@ -332,10 +332,11 @@ impl VirtualList {
         if budget == 0 || rows == 0 || !self.extents.has_stale() {
             return ChunkOutcome::default();
         }
+        let max = self.camera_max_offset();
         let eff_offset = if pinned {
-            self.max_offset()
+            max
         } else {
-            offset.clamp(0.0, self.max_offset())
+            offset.clamp(0.0, max)
         };
         let (vis_lo, vis_hi) = self.overscan(eff_offset);
         let vis_lo = vis_lo.min(rows);

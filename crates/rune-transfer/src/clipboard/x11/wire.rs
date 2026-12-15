@@ -169,6 +169,17 @@ impl X11Board {
     /// Performs an on-demand X11 `PRIMARY` selection read for `mime` on the caller's thread
     /// without starting a persistent X11 worker thread (used when GNOME's `wl_data_device`
     /// window backend handles `CLIPBOARD` while XWayland still exposes `PRIMARY`).
+    /// Performs an on-demand X11 `CLIPBOARD` selection read for `mime` on the caller's thread
+    /// (used by the `arboard` fallback for `image/png` without `arboard/image-data`).
+    pub(in crate::clipboard) fn read_clipboard_format_once(mime: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        std::env::var_os("DISPLAY").filter(|v| !v.is_empty())?;
+        let mut state = X11State::connect()?;
+        let bytes = state.read_format_for(SelectionKind::Clipboard, mime, max_bytes);
+        state.conn.destroy_window(state.window).ok();
+        state.conn.flush().ok();
+        bytes
+    }
+
     pub(in crate::clipboard) fn read_primary_format_once(mime: &str) -> Option<Vec<u8>> {
         std::env::var_os("DISPLAY").filter(|v| !v.is_empty())?;
         let mut state = X11State::connect()?;

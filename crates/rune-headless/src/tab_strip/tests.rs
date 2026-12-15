@@ -28,9 +28,14 @@ fn tab_drag_state_enforces_slop_partitions_cancel_and_swallow() {
     assert_eq!(drag.dragged_index(), Some(1));
     assert_eq!(drag.target_index(), Some(2));
 
-    // Drag far left tries to enter pinned slot 0 -> clamped to lo = 1.
-    drag.update_drag(-120.0, 0.0, Some(40.0));
+    // Drag left toward pinned slot 0 while inside the lane -> clamped to lo = 1.
+    drag.update_drag(-80.0, 0.0, Some(40.0));
     assert_eq!(drag.target_index(), Some(1));
+
+    // Drag past min_d - pitch (-100.0) exits the lane cleanly.
+    drag.update_drag(-120.0, 0.0, Some(40.0));
+    assert!(matches!(drag.phase(), TabDragPhase::Dragging { over_lane: false, .. }));
+    assert_eq!(drag.target_index(), None);
 
     // Move back to slot 3 and release -> Reorder { 1 -> 3 }.
     drag.update_drag(180.0, 0.0, Some(40.0));

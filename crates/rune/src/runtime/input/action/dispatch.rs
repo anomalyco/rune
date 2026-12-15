@@ -56,9 +56,9 @@ impl RuntimeCore {
                 self.dispatch_physical(app, event, fallback, logical_modifier, one)
             }
             Action::FocusControl(path) => {
-                self.set_focus(app, Some(path), false);
+                let changed = self.set_focus(app, Some(path), false);
                 one.local_only = true;
-                true
+                changed
             }
             Action::HoverFocus(path) => match path {
                 Some(path) => {
@@ -491,59 +491,16 @@ impl RuntimeCore {
                     }
                     return false;
                 }
-                let hook = self.focused_input().and_then(|i| i.paste.clone());
+                #[cfg(not(any(target_os = "android", test)))]
+                let commit_content = false;
                 self.mark_wasm_own_pills(&mut content);
-                let own_pills = content.has_own_pills();
-                #[cfg(any(target_os = "android", test))]
-                let mut field_accepted = false;
-                let into_field = |mut state: crate::states::States<'_>,
-                                  access: &crate::el::EditFn,
-                                  tx: &mut Tx| {
-                    #[cfg(any(target_os = "android", test))]
-                    if commit_content && access(state.reborrow()).is_none_or(|e| e.is_secure()) {
-                        return EditOutcome::default();
-                    }
-                    if hook.is_some_and(|hook| hook(state.reborrow(), &content, tx)) {
-                        #[cfg(any(target_os = "android", test))]
-                        {
-                            field_accepted = true;
-                        }
-                        return EditOutcome::default();
-                    }
-                    let Some(edit) = access(state) else {
-                        return EditOutcome::default();
-                    };
-                    // A rich field keeps the paste's formatting. The HTML was sanitised when it
-                    // was read, and `from_html` keeps only its own safe subset anyway.
-                    if let Some(html) = content.html()
-                        && edit.is_rich()
-                        && !edit.is_secure()
-                    {
-                        #[cfg(any(target_os = "android", test))]
-                        {
-                            field_accepted = true;
-                        }
-                        return if own_pills {
-                            edit.paste_html_with_pills(html, content.text())
-                        } else {
-                            edit.paste_html(html, content.text())
-                        };
-                    }
-                    if !content.has_plain() {
-                        return EditOutcome::default();
-                    }
-                    #[cfg(any(target_os = "android", test))]
-                    {
-                        field_accepted = true;
-                    }
-                    edit.paste(content.text())
-                };
-                if !self.focused_input_read_only() && self.with_focused_state(app, into_field, one)
-                {
+                let (pasted, _field_accepted) =
+                    self.paste_into_focused_field(app, &content, commit_content, one);
+                if pasted {
                     log_event!(self, "paste field");
                     #[cfg(any(target_os = "android", test))]
                     {
-                        self.edit.last_paste_accepted = field_accepted;
+                        self.edit.last_paste_accepted = _field_accepted;
                     }
                     true
                 } else {
@@ -604,7 +561,7 @@ impl RuntimeCore {
                 true
             }
             Action::Focus(path, x, y) => self.focus_input(app, path, x, y, one),
-            Action::FieldMenu(path, at, local) => self.field_menu(app, path, at, local, one),
+            Action::FieldMenu(path, at, local, from_touch) => self.field_menu(app, path, at, local, from_touch, one),
             Action::HandleDrag(x, y) => self.drag_field_handle_view(app, x, y),
             Action::TextDrag(drop) => self.run_text_drag_drop(app, *drop, one),
             Action::Blur => {

@@ -494,7 +494,7 @@ fn el_and_node_sizes_unchanged() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(el_size, 160, "El must remain 160 bytes");
-        assert_eq!(node_size, 144, "Node must remain 144 bytes");
+        assert_eq!(node_size, 136, "Node must remain 136 bytes");
     }
-    assert!(el_size <= 160 && node_size <= 144);
+    assert!(el_size <= 160 && node_size <= 136);
 }

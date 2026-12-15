@@ -24,6 +24,8 @@ pub mod retained;
 pub mod scroll_blit;
 pub mod trim;
 pub use copy_ring::{CopyPlan, CopyRing, CopyRingTarget};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use scroll_blit::ScrollBlitPath;
 pub use scroll_blit::{
     SCROLL_BACK_IDLE_FRAMES, SCROLL_BACK_MAX_BYTES, ScrollBack, ScrollBlit, ScrollBlitRecord,
     scroll_blit_fits,
@@ -34,6 +36,7 @@ pub use hazards::{HazardScratch, RetainedHazards};
 pub use retained::{
     ACTIVE_TRIM_RELEASE_FRAMES, APPLE_TBDR_BEHIND_RELEASE_FRAMES, APPLE_TBDR_GATE_MIN_BYTES,
     APPLE_TBDR_RETAINED_MAX_BYTES, APPLE_TBDR_SMALL_AREA_FRAMES, Blit, Clear, ClearQuadCache,
+    OffsetBlit,
     IS_APPLE_SILICON_TBDR, LOW_FILL_RATE_UMA_GATE_MIN_BYTES, Retained, RetainedDamagePolicy,
     RetainedEffect, RetainedEvent, RetainedSpec, RetainedState, TbdrDamageGate,
     USE_TBDR_RETAINED_GATE, armed_rect_pixels, is_intel_pre_xe_integrated_device_id,
@@ -42,7 +45,7 @@ pub use retained::{
 pub use hazards::{EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, LayerPartialMode, f32_bits, f32x4_bits, hash_instances, mix_words, padded_edges_to_i32, rect_covers};
 pub use arm::gather_bounds_inline;
 #[cfg(not(target_arch = "wasm32"))]
-pub use restore::restore_via_copy;
+pub use restore::{restore_via_copy, supports_scroll_blit};
 pub use cull::{gather_bounds, patched_bounds};
 #[cfg(not(target_arch = "wasm32"))]
 pub use cull::{LoopUnitsState, PresentBaseline, Units, backdrop_effects_fit_present, loop_instance_geom_changed, patch_loop_units, units};
@@ -261,6 +264,7 @@ pub struct DamageState {
     /// Adapter-aware retained-damage gating policy (Apple TBDR, low-fill-rate UMA, or Standard).
     pub policy: RetainedDamagePolicy,
     pub blit: Option<Blit>,
+    pub offset_blit: Option<OffsetBlit>,
     pub clear_transparent: Option<Clear>,
     pub armed: Vec<[u32; 4]>,
     /// For each armed rectangle, the instances whose quads reach it (`arm_cycle`), when only

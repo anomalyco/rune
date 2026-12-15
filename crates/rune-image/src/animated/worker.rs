@@ -16,7 +16,7 @@ use rune_core::HashMap;
 
 use super::stream::{BeginDecision, FinishOutcome, SlotEffect, StreamMotion};
 #[cfg(any(feature = "gif", feature = "webp", feature = "png"))]
-use super::{CodecFrames, decode_frame_mips, open_frames};
+use super::{CodecFrames, RawAnimFrame, decode_frame_mips, open_frames};
 use crate::{ImageError, Mip};
 
 /// Maximum frames decoded in one turn while another animation is waiting in the queue.
@@ -64,18 +64,18 @@ struct RealCursor {
 
 #[cfg(any(feature = "gif", feature = "webp", feature = "png"))]
 impl FrameCursor for RealCursor {
-    type RawFrame = crate::image_crate::Frame;
+    type RawFrame = RawAnimFrame;
 
     fn next_raw(&mut self) -> Result<Option<Self::RawFrame>, ImageError> {
         match self.frames.next() {
             Some(Ok(frame)) => Ok(Some(frame)),
-            Some(Err(e)) => Err(ImageError(e.to_string())),
+            Some(Err(e)) => Err(e),
             None => Ok(None),
         }
     }
 
     fn finish_raw(&self, stream: &StreamMotion, raw: Self::RawFrame) -> Result<Arc<[Mip]>, ImageError> {
-        let mips = decode_frame_mips(raw.into_buffer(), stream.transform.as_ref(), stream.max_px, stream.limits)?;
+        let mips = decode_frame_mips(raw, stream.transform.as_ref(), stream.max_px, stream.limits)?;
         Ok(Arc::from(mips))
     }
 

@@ -2,7 +2,7 @@ use rune::{Color, El, Icon, RichStyle, Span, TextEdit, Tx, col, row};
 
 use crate::{Kit, ScrollBarStyle, State, TextAreaMetrics, headless};
 
-use super::{EditActs, editor_input, field_shell};
+use super::{EditActs, editor_input_owned, field_shell};
 
 // `Copy` per-view builder value; boxing would heap-allocate on every view build.
 #[allow(clippy::large_enum_variant)]
@@ -60,7 +60,7 @@ pub struct TextArea {
 impl TextArea {
     pub fn new(edit: &TextEdit) -> TextArea {
         TextArea {
-            edit: edit.clone(),
+            edit: edit.view_snapshot(),
             label: None,
             description: None,
             placeholder: String::new(),
@@ -302,7 +302,8 @@ impl TextArea {
         let red = self.invalid && !disabled && (k.invalid_text || self.plain);
         let ink = if red { c.danger.fg } else { c.text_base };
         let hint = if red { c.danger.fg } else { k.field_placeholder_color() };
-        let raw = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint)
+        let edit_focused = self.edit.focused;
+        let raw = editor_input_owned(k, self.edit, style, ink, self.placeholder.clone(), hint)
             .w_full()
             .wrap_anywhere();
         let field = headless::TextField::wrap(raw)
@@ -367,7 +368,7 @@ impl TextArea {
             Some(w) => e.w(w),
             None => e.w_full(),
         };
-        let mut e = field_shell(k, e, self.plain, self.state, self.invalid, self.edit.focused);
+        let mut e = field_shell(k, e, self.plain, self.state, self.invalid, edit_focused);
         if !disabled && let Some(preview) = self.key_preview {
             e = preview(e);
         }

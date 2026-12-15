@@ -10,7 +10,7 @@ use objc2::{
     AnyThread, ClassType, DefinedClass, MainThreadMarker, Message, define_class, msg_send,
 };
 use objc2_quartz_core::{CALayer, CALayerDelegate, CAMetalLayer};
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 
 use super::{MetalSurface, NS_WINDOW_OCCLUSION_STATE_VISIBLE};
 
@@ -111,20 +111,18 @@ fn set_view_window(view: &CacheTestView, window: Option<&NSObject>) {
 fn offscreen_metal_surface() -> (Retained<CAMetalLayer>, wgpu::Surface<'static>, wgpu::Device) {
     let instance = crate::metal::instance();
     let layer = CAMetalLayer::new();
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
-        Retained::as_ptr(&layer)
-            .cast_mut()
-            .cast::<std::ffi::c_void>(),
-    );
     // SAFETY: `layer` is returned alongside `surface` and callers drop `surface` before `layer`.
-    let surface = unsafe { instance.create_surface_unsafe(target) }.expect("MetalSurface");
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let surface = unsafe {
+        crate::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast())
+    }
+    .expect("MetalSurface");
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         compatible_surface: Some(&surface),
         ..Default::default()
     }))
     .expect("MetalAdapter");
     let (device, _queue) =
-        pollster::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
+        rune_core::task::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
     (layer, surface, device)
 }
 

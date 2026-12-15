@@ -407,14 +407,13 @@ impl CompositorPacer {
         let urgent = self.take_urgent();
 
         if self.state == CompositorPacerState::Idle {
-            if rested {
-                self.state = CompositorPacerState::Active;
-                self.last_claimed_tick = Some(clock_tick_seq);
-                self.last_claim_at = Some(now);
-                self.next_due = now.checked_add(self.period);
-                return (CompositorAdmission::RestedNow, rollback);
-            }
-            if tick_advanced && gap_ok {
+            let single_step_live_tick = self
+                .last_claimed_tick
+                .is_some_and(|prev| clock_tick_seq == prev.saturating_add(1))
+                && self
+                    .last_claim_at
+                    .is_some_and(|prev| now.saturating_duration_since(prev) < self.period.saturating_mul(2));
+            if tick_advanced && gap_ok && (!rested || single_step_live_tick) {
                 self.state = CompositorPacerState::Active;
                 self.last_claimed_tick = Some(clock_tick_seq);
                 self.last_claim_at = Some(now);
@@ -425,6 +424,13 @@ impl CompositorPacer {
                     },
                     rollback,
                 );
+            }
+            if rested {
+                self.state = CompositorPacerState::Active;
+                self.last_claimed_tick = Some(clock_tick_seq);
+                self.last_claim_at = Some(now);
+                self.next_due = now.checked_add(self.period);
+                return (CompositorAdmission::RestedNow, rollback);
             }
             if urgent {
                 self.state = CompositorPacerState::Active;

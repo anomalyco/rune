@@ -1,6 +1,14 @@
 //! GPU upload & readback tests for `Pixels::update_rects`.
 use super::*;
 
+#[cfg(not(target_arch = "wasm32"))]
+fn lock_image_budget_shared() -> std::sync::RwLockReadGuard<'static, ()> {
+    crate::render::image_upload_offthread_tests::lock_gpu_image_test_shared()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn lock_image_budget_shared() {}
+
 fn filled(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
     rgba.repeat((w * h) as usize)
 }
@@ -32,9 +40,11 @@ fn pixels_update_rects_uploads_only_dirty_subrects_on_gpu() {
     use crate::pixels::{Backing, ImageAtlas, Pixels};
     use crate::render::cpu_boot::{Scene, Target, paint};
 
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     let mut atlas = crate::text::Atlas::new();
 
     // 1. Shelf-placed 256x256 framebuffer beside a 32x32 neighbor on the same shelf row, plus a
@@ -139,6 +149,7 @@ fn pixels_update_rects_uploads_only_dirty_subrects_on_gpu() {
     drop(renderer);
     images.invalidate();
     let mut recovered = Renderer::new(device, OFFSCREEN_FORMAT);
+    recovered.attach_gpu(&gpu);
     let out2 = draw(&mut recovered, &mut images, &mut atlas, &insts);
     assert_near(&out2, target_w, 40, 56, [230, 40, 30, 255], "recovered shelf dirty rect 1");
     assert_near(&out2, target_w, 188, 208, [240, 210, 20, 255], "recovered shelf dirty rect 2");
@@ -170,23 +181,27 @@ fn pixels_update_rects_uploads_only_dirty_subrects_on_gpu() {
     assert_near(&out3, target_w, 200, 200, [180, 90, 220, 255], "resized far corner");
 }
 
-/// Image shelf textures include `COPY_SRC` only on non-Apple targets (keeping Apple Silicon native
-/// Metal in `MTLStorageMode::Shared` without blit encoders), and growing an existing shelf page
-/// preserves previously uploaded slots pixel-exact while staging only the new slot on non-Apple.
+/// Image shelf textures include `COPY_SRC` whenever `!rune_gpu::uses_shared_textures(device)`
+/// (keeping physical Apple Silicon native Metal in `MTLStorageMode::Shared` without blit encoders,
+/// while enabling `COPY_SRC` on Private backends including headless macOS Paravirtual Metal), and
+/// growing an existing shelf page preserves previously uploaded slots pixel-exact while staging
+/// only the new slot on non-Shared backends.
 #[test]
 fn image_shelf_growth_copies_existing_rows_on_non_apple_and_omits_copy_src_on_apple() {
     use crate::pixels::{Backing, ImageAtlas, Pixels};
+    let _image_lock = lock_image_budget_shared();
 
     let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let sample_tex = Renderer::image_texture(device, 64, 64);
     assert_eq!(
         sample_tex.usage().contains(wgpu::TextureUsages::COPY_SRC),
-        !cfg!(target_vendor = "apple"),
-        "image_texture COPY_SRC must be enabled only on non-Apple targets",
+        !rune_gpu::uses_shared_textures(device),
+        "image_texture COPY_SRC must match !rune_gpu::uses_shared_textures(device)",
     );
 
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     let mut atlas = crate::text::Atlas::new();
     let mut images = ImageAtlas::default();
     images.set_backing(Backing::Gpu);
@@ -239,11 +254,11 @@ fn image_shelf_growth_copies_existing_rows_on_non_apple_and_omits_copy_src_on_ap
     let before = renderer.uploads.stats();
     renderer.upload_images(device, queue, &mut images);
     let after = renderer.uploads.stats();
-    if !cfg!(target_vendor = "apple") {
+    if !rune_gpu::uses_shared_textures(device) {
         assert_eq!(
             after.writes - before.writes,
             1,
-            "non-Apple shelf growth must copy prior rows GPU-to-GPU and upload only the new slot",
+            "non-Shared shelf growth must copy prior rows GPU-to-GPU and upload only the new slot",
         );
     }
 
@@ -292,8 +307,10 @@ fn gpu_crossfade_rest_compacts_later_shelf_shrinks_page_and_renders_valid_uvs() 
         root
     }
 
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     let target = Offscreen::new(&gpu.device, 128, 64);
     let img_a = Pixels::from_rgba(640, 360, filled(640, 360, [220, 30, 40, 255]));
     let img_b = Pixels::from_rgba(640, 360, filled(640, 360, [30, 210, 60, 255]));
@@ -458,8 +475,10 @@ fn retained_layer_recomposite_after_atlas_compaction_renders_compacted_uvs() {
         (192.0, 64.0),
         Env::new(true, 1.0),
     );
+    let _image_lock = lock_image_budget_shared();
     let mut gpu_ctx = Gpu::test_headless().map(|gpu| {
-        let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        renderer.attach_gpu(&gpu);
         let target = Offscreen::new(&gpu.device, 192, 64);
         (gpu, renderer, target)
     });
@@ -640,10 +659,12 @@ fn retained_layer_recomposite_after_atlas_compaction_renders_compacted_uvs() {
 #[test]
 fn streaming_pixels_ring_rotates_with_zero_gpu_waits_and_zero_steady_allocations() {
     use crate::pixels::{ImageAtlas, Pixels};
+    let _image_lock = lock_image_budget_shared();
 
     let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     let mut atlas = crate::text::Atlas::new();
     let target = Offscreen::new(device, 128, 128);
     let px = Pixels::from_rgba(128, 128, filled(128, 128, [10, 20, 30, 255]));
@@ -753,10 +774,12 @@ fn streaming_pixels_ring_rotates_with_zero_gpu_waits_and_zero_steady_allocations
 #[test]
 fn streaming_pixels_subrect_update_rects_catches_up_across_ring_rotations() {
     use crate::pixels::{ImageAtlas, Pixels};
+    let _image_lock = lock_image_budget_shared();
 
     let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     let mut atlas = crate::text::Atlas::new();
     let target = Offscreen::new(device, 128, 128);
 
@@ -812,4 +835,59 @@ fn streaming_pixels_subrect_update_rects_catches_up_across_ring_rotations() {
             "sub-rect update_rects across ring rotations must incur 0 GPU waits"
         );
     }
+}
+
+/// Dropping an unsubmitted encoder increments `staging.lost()`; the subsequent `upload_images`
+/// call with the same `images.pages.len()` (`old_len == new_len`) must clear `self.images` and
+/// `mip_levels` alongside `keys`/`page_kinds`/`page_rings`, resize all parallel slots cleanly,
+/// and re-upload exact pixels without panicking out-of-bounds at `keys[index]`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn upload_images_recovers_after_staging_loss_without_oob_panic() {
+    use crate::pixels::{Backing, ImageAtlas, Pixels};
+    let _image_lock = lock_image_budget_shared();
+
+    let Some(gpu) = Gpu::test_headless_wgpu() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
+    let mut atlas = crate::text::Atlas::new();
+    let target = Offscreen::new(device, 64, 64);
+
+    let red = [220u8, 40, 50, 255];
+    let px = Pixels::from_rgba(64, 64, filled(64, 64, red));
+    let mut images = ImageAtlas::default();
+    images.set_backing(Backing::Gpu);
+    let placed = images.place(&px, [64.0, 64.0]).expect("places red image");
+    images.end_frame();
+    let inst = Instance {
+        rect: [0.0, 0.0, 64.0, 64.0],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [placed.page as f32, KIND_IMAGE, 0.0, 1.0],
+        uv: placed.rect.map(|v| v as f32),
+        clip: NO_CLIP,
+        ..Zeroable::zeroed()
+    };
+
+    // Frame 1: upload and flush into an encoder, then drop the encoder unsubmitted so staging.lost() increments.
+    renderer.upload_images(device, queue, &mut images);
+    renderer.prepare(device, queue, &mut atlas, &[inst], (64, 64));
+    let mut enc_dropped = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc_dropped, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    let lost_before = renderer.uploads.staging(device, queue).lost();
+    drop(enc_dropped);
+    assert!(
+        renderer.uploads.staging(device, queue).lost() > lost_before,
+        "dropping unsubmitted encoder must increment staging.lost()"
+    );
+
+    // Frame 2: same page count (old_len == new_len == 1) must recover without OOB panic at keys[0].
+    renderer.upload_images(device, queue, &mut images);
+    renderer.prepare(device, queue, &mut atlas, &[inst], (64, 64));
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    target.copy(&mut enc);
+    renderer.submit(queue, enc);
+    let out = target.read(device);
+    assert_near(&out, 64, 32, 32, red, "recovered image after staging loss");
 }

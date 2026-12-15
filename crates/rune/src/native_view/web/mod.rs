@@ -26,4 +26,4 @@ mod host;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use self::backend::Backend;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use self::host::NativeViews;
+pub(crate) use self::host::{NativeViews, register_native_views};

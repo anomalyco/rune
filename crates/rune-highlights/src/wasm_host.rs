@@ -532,7 +532,14 @@ impl Wasm {
     /// True linear memory owned by the browser `WebAssembly.Memory` plus small local scratch.
     pub(crate) fn memory_bytes(&self) -> usize {
         with_instance(self.id, |inst| guest_byte_len(&inst.memory))
-            .saturating_add(self.stage_buf.capacity())
+            .saturating_add(self.rust_heap_bytes())
+    }
+
+    /// Rust-allocator heap bytes owned directly by this wrapper (excluding browser-owned
+    /// `WebAssembly.Memory` linear memory so `procwatch::Gauge::heap` only counts Rust heap).
+    pub(crate) fn rust_heap_bytes(&self) -> usize {
+        self.stage_buf
+            .capacity()
             .saturating_add(self.line_buf.capacity())
             .saturating_add(self.aux_buf.capacity())
     }

@@ -197,8 +197,20 @@ pub(crate) fn ime_event_core_for(
 
 /// Translates a winit `Ime` event (plus any native reconversion range and clauses) into the
 /// runtime, returning whether the host must wake/redraw or resend its cursor area.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+#[inline]
 pub(crate) fn ime(
+    rt: &mut RuntimeCore,
+    has_on_ime: bool,
+    window: &Window,
+    ime_state: &mut ImeSync,
+    ime: WIme,
+) -> ImeOutcome {
+    crate::runtime::hooks::host_ime(rt, has_on_ime, window, ime_state, ime)
+}
+
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+pub(crate) fn ime_impl(
     rt: &mut RuntimeCore,
     has_on_ime: bool,
     window: &Window,

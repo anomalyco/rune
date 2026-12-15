@@ -14,12 +14,12 @@ pub(super) struct PaintFrameInit {
     pub(super) video_clock: VideoClock,
     pub(super) video_signature: u64,
     pub(super) n_nodes: usize,
-    pub(super) sel_ranges: Vec<(usize, usize, usize)>,
-    pub(super) mark_ranges: Vec<(usize, usize, usize)>,
+    pub(super) sel_ranges: paint_state::PooledRanges,
+    pub(super) mark_ranges: paint_state::PooledRanges,
     pub(super) now: f64,
     pub(super) vp: [f32; 4],
     pub(super) glyph_count: usize,
-    pub(super) ambient: Option<f32>,
+    pub(super) ambient: Option<f64>,
     pub(super) layers: Vec<(usize, usize, usize)>,
     pub(super) paint_state_hash: u64,
     pub(super) flying: bool,
@@ -43,6 +43,7 @@ pub(super) struct NodeFinish<'a> {
     pub(super) surface_start: usize,
     pub(super) faded_slot: Option<usize>,
     pub(super) text_start: Option<usize>,
+    pub(super) border_inset: [f32; 4],
     pub(super) glyphs_clear: bool,
     pub(super) r: [f32; 4],
     pub(super) r_exact: [f32; 4],
@@ -69,6 +70,7 @@ pub(super) struct NodeFinish<'a> {
     pub(super) fade: [f32; 4],
     pub(super) fade_origin: [f32; 4],
     pub(super) rounded: Option<([f32; 4], [f32; 4])>,
+    pub(super) own_round: Option<([f32; 4], [f32; 4])>,
     pub(super) layer_round: Option<([f32; 4], [f32; 4])>,
     pub(super) hit_clip: [f32; 4],
     pub(super) hit_fade: [f32; 4],
@@ -117,42 +119,22 @@ impl RuntimeCore {
     pub(super) fn finish_node_paint(&mut self, d: NodeFinish<'_>) {
         let NodeFinish {
             i, n_nodes, s, p, pinh, pinh_clip, pcold, parent_cold, parent_clip_id, first_instance, primitive_start,
-            surface_start, faded_slot, text_start, glyphs_clear, r, r_exact, r_paint_exact, rect_pt,
+            surface_start, faded_slot, text_start, border_inset, glyphs_clear, r, r_exact, r_paint_exact, rect_pt,
             screen_r, sc, scale_target, scale_lands_at_one, p_scale_tracked, unscaled, can_snap, gliding, pos_gliding, steps,
             snap_disabled, opens_snap_layer, snap_layer, snap_rest, off_d_rest, un_snapped_offset,
-            direct_shape_turn, mut clip, mut fade, mut fade_origin, mut rounded, layer_round, mut hit_clip,
+            direct_shape_turn, mut clip, mut fade, mut fade_origin, mut rounded, own_round, layer_round, mut hit_clip,
             mut hit_fade, mut hit_origin, mark, o, effective_opacity, hit_opacity, kids_fade,
             group, hover_owner, group_hidden, pressed, press_to, press_k, press_anchor,
             hit_press_off, press_off_by, anchor, anchor_to, exact_anchor, blur, m, visible, isolate, in_cache,
             open_cache, skip_paint, is_flight, raised, own_scale_moving, scale_motion, cover,
             own_turn, node_turn, turn_index, growth_bottom, in_open_layer, own_faded, loop_drawn, layers,
         } = d;
-            let eff_brightness = self.node_eff_brightness(i, pcold.brightness);
+            let (eff_brightness, smart_invert_exempt, eff_color_matrix) = self.node_eff_color_filters(i, pcold);
             if (eff_brightness - 1.0).abs() > 1e-6 {
                 if self.paint.is_snapshot() { self.snapshot_apply_brightness(i, eff_brightness); }
                 else { blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend); }
                 self.paint.keep.cycles.drop_slot_for(i);
             }
-            let smart_invert_exempt = if self.host.system_invert_colors {
-                self.tree.nodes[i].vis.cold.get().and_then(|c| c.ignores_invert_colors).unwrap_or(pcold.smart_invert_exempt)
-            } else {
-                false
-            };
-            let eff_color_matrix = {
-                let resolved = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
-                if smart_invert_exempt != pcold.smart_invert_exempt {
-                    let inv = crate::color_matrix::ColorMatrix::invert(1.0);
-                    match resolved {
-                        Some(m) => {
-                            let combined = m.then(inv);
-                            (!combined.is_identity()).then_some(combined)
-                        }
-                        None => Some(inv),
-                    }
-                } else {
-                    resolved
-                }
-            };
             if let Some(matrix) = eff_color_matrix {
                 if self.paint.is_snapshot() { self.snapshot_apply_color_matrix(i, matrix); }
                 else { blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend); }
@@ -165,29 +147,46 @@ impl RuntimeCore {
             if final_hit_opacity != effective_opacity {
                 self.paint.keep.cycles.sync_leaf_hit_scale(i, effective_opacity, final_hit_opacity);
             }
-            let packed_fade = crate::render::pack_fade(fade, fade_origin, clip);
-            for instance in &mut self.instances[first_instance..] {
-                instance.fade = if instance.clip == clip {
-                    packed_fade
+            if self.instances.len() > first_instance {
+                let has_fade =
+                    (fade[0].to_bits() | fade[1].to_bits() | fade[2].to_bits() | fade[3].to_bits()) != 0;
+                if has_fade {
+                    let packed_fade = crate::render::pack_fade(fade, fade_origin, clip);
+                    for instance in &mut self.instances[first_instance..] {
+                        instance.fade = if instance.clip == clip {
+                            packed_fade
+                        } else {
+                            crate::render::pack_fade(fade, fade_origin, instance.clip)
+                        };
+                    }
                 } else {
-                    crate::render::pack_fade(fade, fade_origin, instance.clip)
-                };
+                    debug_assert!(
+                        self.instances[first_instance..].iter().all(|inst| inst.fade == [0; 4]),
+                        "zero-fade node emitted an instance with non-zero fade"
+                    );
+                }
+                if text_start.is_some() {
+                    let text_clip = if self.tree.nodes[i].collapsing() && !self.tree.nodes[i].clips_both_axes() {
+                        intersect(clip, r)
+                    } else {
+                        clip
+                    };
+                    self.clip_text_instances(i, text_start, (r, r_paint_exact), sc, text_clip, fade, fade_origin);
+                }
             }
-            let text_clip = if self.tree.nodes[i].collapsing() && !self.tree.nodes[i].clips_both_axes() {
-                intersect(clip, r)
-            } else {
-                clip
-            };
-            self.clip_text_instances(i, text_start, (r, r_paint_exact), sc, text_clip, fade, fade_origin);
-            paint_content::clip::apply_node_rounded_clip(
-                &mut self.instances[primitive_start..],
-                &mut self.surfaces[surface_start..],
-                clip,
-                rounded,
-                layer_round,
-                glyphs_clear,
-                text_start.and_then(|ts| ts.checked_sub(primitive_start)),
-            );
+            if (rounded.is_some() || layer_round.is_some())
+                && (self.instances.len() > primitive_start || self.surfaces.len() > surface_start)
+            {
+                paint_content::clip::apply_node_rounded_clip(
+                    &mut self.instances[primitive_start..],
+                    &mut self.surfaces[surface_start..],
+                    clip,
+                    rounded,
+                    layer_round,
+                    glyphs_clear,
+                    text_start.and_then(|ts| ts.checked_sub(primitive_start)),
+                );
+            }
             // A faded effect slot's layer carries its clip; the slot and the layer's end don't.
             if let Some(at) = faded_slot {
                 for instance in &mut self.instances[at..at + 2] { instance.fade = [0; 4]; }
@@ -202,6 +201,7 @@ impl RuntimeCore {
                 self.finish_versioned_shape_slot(i, eff_brightness, eff_color_matrix, fade, fade_origin, clip, rounded.map(|(_, rad)| rad), layer_round, mark, isolate, own_faded, in_open_layer);
             }
             let (pre_child_clip, mut own_child_fade) = (clip, [0.0f32; 4]);
+            let child_round = border_paint::apply_border_child_clip(r, own_round, border_inset, &mut clip, &mut rounded);
             let n = &self.tree.nodes[i];
             // A scroll viewport clips its content with a hard edge unless it sets soft ones.
             // When this node is the root of an eligible retained scroll capture with a hard
@@ -318,7 +318,7 @@ impl RuntimeCore {
                 cover_offset = [dx - plain[0], dy - plain[1]];
                 outer = Some([pinh_clip, pcold.fade, pcold.fade_origin]);
             }
-            if self.paint.is_snapshot() { self.paint.snapshot_push_child_clip(i, n.key.as_deref(), pre_child_clip, clip, own_child_fade, skip_paint, effective_opacity, s); }
+            if self.paint.is_snapshot() { self.paint.snapshot_push_child_clip(i, n.key.as_deref(), pre_child_clip, clip, child_round, own_child_fade, skip_paint, effective_opacity, s); }
             let full_clip = intersect(hit_clip, clip);
             inherit_fade(&mut hit_fade, &mut hit_origin, full_clip, fade_origin, fade);
             if node_turn.is_some() {
@@ -459,13 +459,50 @@ impl RuntimeCore {
             }
     }
 
+    /// Composed `(eff_brightness, smart_invert_exempt, eff_color_matrix)` for node `i` under
+    /// inherited `pcold`, combining `El::brightness`, `El::color_matrix` presets, and Smart Invert.
+    #[inline]
+    pub(in crate::runtime::paint::build) fn node_eff_color_filters(
+        &self,
+        i: usize,
+        pcold: &InhCold,
+    ) -> (f32, bool, Option<crate::color_matrix::ColorMatrix>) {
+        let eff_brightness = self.node_eff_brightness(i, pcold.brightness);
+        let smart_invert_exempt = if self.host.system_invert_colors {
+            self.tree.nodes[i].vis.cold.get().and_then(|c| c.ignores_invert_colors).unwrap_or(pcold.smart_invert_exempt)
+        } else {
+            false
+        };
+        let eff_color_matrix = {
+            let resolved = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
+            if smart_invert_exempt != pcold.smart_invert_exempt {
+                let inv = crate::color_matrix::ColorMatrix::invert(1.0);
+                match resolved {
+                    Some(m) => {
+                        let combined = m.then(inv);
+                        (!combined.is_identity()).then_some(combined)
+                    }
+                    None => Some(inv),
+                }
+            } else {
+                resolved
+            }
+        };
+        (eff_brightness, smart_invert_exempt, eff_color_matrix)
+    }
+
     /// Composed `El::brightness` (including animated `P_BRIGHTNESS`, `hover_brightness`, and
     /// `press_brightness`) multiplied onto `inherited` and clamped `>= 0.0`.
     #[inline]
-    pub(super) fn node_eff_brightness(&self, i: usize, inherited: f32) -> f32 {
+    fn node_eff_brightness(&self, i: usize, inherited: f32) -> f32 {
         let n = &self.tree.nodes[i];
-        let mut own_b = self.scene.get(n.id, P_BRIGHTNESS).unwrap_or(n.vis.brightness);
-        if let Some(vc) = n.vis.cold.get() {
+        let has_tracks = self.scene.store().track_len() > 0;
+        let mut own_b = if has_tracks {
+            self.scene.get(n.id, P_BRIGHTNESS).unwrap_or(n.vis.brightness)
+        } else {
+            n.vis.brightness
+        };
+        if has_tracks && let Some(vc) = n.vis.cold.get() {
             let focus_flat = n.focus.flat_within && self.focus_within(i);
             if !focus_flat && let Some(hb) = vc.hover_brightness {
                 let hov_v = self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0);

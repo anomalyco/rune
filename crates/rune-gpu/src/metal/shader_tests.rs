@@ -272,7 +272,7 @@ fn every_wgsl_shader_compiles_to_a_metal_library() {
     }
     let passed = files.iter().filter(|(_, ok)| *ok).count();
     println!("{passed}/{} WGSL files compile in every module they are part of", files.len());
-    assert_eq!(files.len(), 28, "a WGSL file was added or removed: update this test");
+    assert_eq!(files.len(), 30, "a WGSL file was added or removed: update this test");
     assert!(failures.is_empty(), "failed: {failures:?}");
 }
 
@@ -281,12 +281,12 @@ fn every_wgsl_shader_compiles_to_a_metal_library() {
 #[test]
 fn translate_reports_a_missing_entry_point_instead_of_panicking() {
     let ir = super::shader::Ir::parse("missing", "@compute @workgroup_size(1) fn main() {}", wgpu::ShaderRuntimeChecks::checked());
-    let resources = msl::EntryPointResources::default();
-    let missing = super::shader::Point { kind: naga::ShaderStage::Compute, entry: Some("nope"), constants: &[] };
+    let resources = super::shader::EntryPointResources::default();
+    let missing = super::shader::Point { kind: super::shader::ShaderStage::Compute, entry: Some("nope"), constants: &[] };
     let Err(err) = super::shader::translate(&ir, &missing, &resources, false, (3, 0)) else { panic!("a missing entry point translated") };
     assert!(err.contains("nope"), "{err}");
     // The module's only entry point is a compute one, so a vertex stage without a name has none.
-    let wrong_stage = super::shader::Point { kind: naga::ShaderStage::Vertex, entry: None, constants: &[] };
+    let wrong_stage = super::shader::Point { kind: super::shader::ShaderStage::Vertex, entry: None, constants: &[] };
     let Err(err) = super::shader::translate(&ir, &wrong_stage, &resources, false, (3, 0)) else { panic!("a vertex stage found an entry point") };
     assert!(err.contains("Vertex"), "{err}");
 }
@@ -294,9 +294,9 @@ fn translate_reports_a_missing_entry_point_instead_of_panicking() {
 #[test]
 fn error_scope_captures_invalid_wgsl_shader_and_pipeline_without_panicking() {
     let instance = super::instance();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         .expect("a Metal adapter");
-    let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    let (device, _queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
         .expect("a Metal device");
 
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -326,8 +326,8 @@ fn error_scope_captures_invalid_wgsl_shader_and_pipeline_without_panicking() {
         multiview_mask: None,
         cache: None,
     });
-    let internal_err = pollster::block_on(internal.pop());
-    let validation_err = pollster::block_on(validation.pop());
+    let internal_err = rune_core::task::block_on(internal.pop());
+    let validation_err = rune_core::task::block_on(validation.pop());
     assert!(
         validation_err.is_some() || internal_err.is_some(),
         "an invalid shader or pipeline must be captured by the Metal error scope instead of panicking or succeeding silently"

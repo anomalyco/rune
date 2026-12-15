@@ -154,7 +154,7 @@ impl ThumbnailRequest {
     /// thumbnail backend yet, every slot settles immediately with an error and any waker fires
     /// once without spawning threads.
     pub fn start(self) -> Thumbnails {
-        #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
+        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
         {
             BatchState::start_queued(
                 self,
@@ -162,7 +162,7 @@ impl ThumbnailRequest {
                 None,
             )
         }
-        #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
+        #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media"))))]
         {
             BatchState::start_unsupported(self)
         }
@@ -361,7 +361,14 @@ impl Drop for Handle {
 }
 
 /// Decoded RGBA8 still frame returned by a platform backend or test decoder.
-#[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        all(target_os = "macos", feature = "macos-media"),
+        all(target_os = "windows", feature = "windows-media"),
+        test
+    )),
+    allow(dead_code)
+)]
 pub(crate) struct DecodedFrame {
     pub(crate) width: u32,
     pub(crate) height: u32,

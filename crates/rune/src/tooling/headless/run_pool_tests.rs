@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::Value;
 
-use super::{
-    headless_cpu_init_count, headless_gpu_init_count, headless_raster_frame_count, skip_gpu_upfront,
-};
+#[cfg(feature = "cpu-boot")]
+use super::headless_cpu_init_count;
+use super::{headless_gpu_init_count, headless_raster_frame_count, skip_gpu_upfront};
 use crate::tooling::{Args, headless_run};
 use crate::{App, AppSpec, Color, Cx, El, FrameOutcome, FrameStage, StageBoundary, StateRef, Tx, WindowSpec, col, el, open_window, text};
 
@@ -633,6 +633,7 @@ fn should_skip_raster_frame_skips_uncaptured_intermediate_frames_but_preserves_b
     assert!(!headless_cpu_eligible(false, false, false, false, true));
 }
 
+#[cfg(feature = "cpu-boot")]
 #[test]
 fn headless_cpu_only_renders_snap_and_answers_capture_frame_without_gpu() {
     let _turn = headless_run::test_turn();
@@ -700,6 +701,7 @@ fn headless_cpu_only_renders_snap_and_answers_capture_frame_without_gpu() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[cfg(feature = "cpu-boot")]
 #[test]
 fn headless_cpu_degrades_layer_blur_with_one_time_diagnostic_and_renders_snap() {
     let _turn = headless_run::test_turn();

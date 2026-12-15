@@ -144,7 +144,7 @@ impl RuntimeCore {
     /// `SelectionController::SelectClosestWordOrLinkFromMouseEvent` never selects a single word
     /// on a link either, and keeping any existing selection intact preserves multi-word links
     /// and selections spanning a link).
-    pub(in crate::runtime) fn open_link_menu(
+    pub(in crate::runtime) fn open_link_menu_impl(
         &mut self,
         app: &dyn ViewDriver,
         path: &str,

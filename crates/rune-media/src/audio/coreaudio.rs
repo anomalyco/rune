@@ -182,12 +182,210 @@ pub(crate) unsafe fn audio_buffer_list_buffers_mut<'a>(
     }
 }
 
+/// Shared macOS CoreAudio output pool-sizing, hardware-tail estimation, and smooth latency decay
+/// helpers. Compiled on macOS and in cross-platform unit tests.
+#[cfg(any(target_os = "macos", test))]
+mod output_timing {
+    use super::super::machine::duration_to_frames;
+    use rune_core::time::Instant;
+
+    /// Number of pre-allocated `AudioQueueBuffer`s cycled between the worker thread and AudioToolbox.
+    pub(crate) const NUM_AUDIO_QUEUE_BUFFERS: usize = 3;
+    /// Conservative CoreAudio HAL I/O cycle fallback (frames) when `kAudioDevicePropertyBufferFrameSize`
+    /// cannot be queried (matches macOS built-in speakers/headphones default 512-frame HAL slice).
+    pub(crate) const DEFAULT_HAL_BUFFER_FRAMES: u32 = 512;
+    /// Upper sanity clamp on a reported HAL buffer frame size (frames).
+    pub(crate) const MAX_HAL_BUFFER_FRAMES: u32 = 16_384;
+    /// Extra per-buffer frame headroom when AudioToolbox resamples between stream and device rates.
+    pub(crate) const RESAMPLE_LOOKAHEAD_FRAMES: usize = 64;
+    /// Minimum per-`AudioQueueBuffer` frame count.
+    pub(crate) const MIN_QUEUE_BUFFER_FRAMES: usize = 64;
+    /// Maximum per-`AudioQueueBuffer` frame count.
+    pub(crate) const MAX_QUEUE_BUFFER_FRAMES: usize = 32_768;
+    /// Upper clamp (seconds at the stream sample rate) on estimated downstream hardware tail latency.
+    pub(crate) const MAX_HW_TAIL_SECONDS: u64 = 2;
+
+    /// CoreAudio HAL timing properties queried for the active default output device.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct CoreAudioOutputTiming {
+        pub(crate) nominal_sample_rate: u32,
+        pub(crate) buffer_frame_size: u32,
+        pub(crate) safety_offset_frames: u32,
+        pub(crate) device_latency_frames: u32,
+        pub(crate) stream_latency_frames: u32,
+    }
+
+    /// Computed `AudioQueue` buffer-pool sizing and start-threshold plan for a CoreAudio output stream.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct CoreAudioPoolPlan {
+        pub(crate) frames_per_buf: usize,
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) hal_slice_frames: usize,
+        pub(crate) start_enqueued_buffers: usize,
+    }
+
+    /// Converts a frame count at `device_rate` Hz to the equivalent frame count at `stream_rate` Hz,
+    /// rounding up (`div_ceil`) so HAL slices and downstream hardware tails are never underestimated.
+    pub(crate) fn scale_device_frames(device_frames: u64, stream_rate: u32, device_rate: u32) -> u64 {
+        if device_frames == 0 || stream_rate == 0 || device_rate == 0 || stream_rate == device_rate {
+            return device_frames;
+        }
+        let scaled = u128::from(device_frames)
+            .saturating_mul(u128::from(stream_rate))
+            .div_ceil(u128::from(device_rate));
+        scaled.min(u128::from(u64::MAX)) as u64
+    }
+
+    /// Plans the `AudioQueue` per-buffer frame size and start threshold for `stream_rate` Hz and
+    /// `target_latency_ms` ms against the active HAL device's `timing`.
+    ///
+    /// Floors each `AudioQueueBuffer` to at least one scaled HAL I/O cycle (plus resampler lookahead
+    /// when `stream_rate != timing.nominal_sample_rate`) so pull mode's 10 ms default target never
+    /// shrinks the 3-buffer pool below a 512-frame HAL render slice.
+    pub(crate) fn plan_coreaudio_pool(
+        stream_rate: u32,
+        target_latency_ms: u64,
+        timing: CoreAudioOutputTiming,
+    ) -> CoreAudioPoolPlan {
+        let dev_buf = if timing.buffer_frame_size == 0 {
+            DEFAULT_HAL_BUFFER_FRAMES
+        } else {
+            timing.buffer_frame_size.min(MAX_HAL_BUFFER_FRAMES)
+        };
+        let hal_slice_frames = scale_device_frames(
+            u64::from(dev_buf),
+            stream_rate,
+            timing.nominal_sample_rate,
+        )
+        .min(usize::MAX as u64) as usize;
+        let resampling =
+            timing.nominal_sample_rate != 0 && timing.nominal_sample_rate != stream_rate;
+        let min_hal_buf = hal_slice_frames.saturating_add(if resampling {
+            RESAMPLE_LOOKAHEAD_FRAMES
+        } else {
+            0
+        });
+        let target_total_frames = u128::from(stream_rate)
+            .saturating_mul(u128::from(target_latency_ms))
+            .div_ceil(1_000)
+            .min(usize::MAX as u128) as usize;
+        let requested_per_buf = target_total_frames.div_ceil(NUM_AUDIO_QUEUE_BUFFERS);
+        let frames_per_buf = requested_per_buf
+            .max(min_hal_buf)
+            .clamp(MIN_QUEUE_BUFFER_FRAMES, MAX_QUEUE_BUFFER_FRAMES);
+        let start_enqueued_buffers = NUM_AUDIO_QUEUE_BUFFERS.saturating_sub(1).max(1);
+        CoreAudioPoolPlan {
+            frames_per_buf,
+            hal_slice_frames,
+            start_enqueued_buffers,
+        }
+    }
+
+    /// Estimates the downstream CoreAudio mixer + HAL + device + stream hardware tail (in stream
+    /// frames) still ahead of the physical speakers after `AudioQueue` returns a buffer callback.
+    pub(crate) fn compute_hardware_tail_frames(
+        stream_rate: u32,
+        timing: CoreAudioOutputTiming,
+    ) -> u64 {
+        let dev_buf = if timing.buffer_frame_size == 0 {
+            DEFAULT_HAL_BUFFER_FRAMES
+        } else {
+            timing.buffer_frame_size.min(MAX_HAL_BUFFER_FRAMES)
+        };
+        let device_frames = u64::from(dev_buf)
+            .saturating_mul(2)
+            .saturating_add(u64::from(timing.safety_offset_frames))
+            .saturating_add(u64::from(timing.device_latency_frames))
+            .saturating_add(u64::from(timing.stream_latency_frames));
+        let scaled = scale_device_frames(device_frames, stream_rate, timing.nominal_sample_rate);
+        let max_tail = u64::from(stream_rate).saturating_mul(MAX_HW_TAIL_SECONDS);
+        if max_tail > 0 {
+            scaled.min(max_tail)
+        } else {
+            scaled
+        }
+    }
+
+    /// Tracks queued `AudioQueue` frames together with the decaying downstream hardware tail after
+    /// the final callback drains, preventing premature `Ended` transitions and clipped clip tails.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct CoreAudioTail {
+        in_flight_frames: u64,
+        hw_tail_frames: u64,
+        sample_rate: u32,
+        tail_anchor: Option<Instant>,
+    }
+
+    impl CoreAudioTail {
+        pub(crate) fn new(sample_rate: u32, hw_tail_frames: u64) -> Self {
+            Self {
+                in_flight_frames: 0,
+                hw_tail_frames,
+                sample_rate,
+                tail_anchor: None,
+            }
+        }
+
+        pub(crate) fn in_flight_frames(&self) -> u64 {
+            self.in_flight_frames
+        }
+
+        pub(crate) fn on_enqueue(&mut self, frames: u64) {
+            if frames == 0 {
+                return;
+            }
+            self.in_flight_frames = self.in_flight_frames.saturating_add(frames);
+        }
+
+        pub(crate) fn on_enqueue_failed(&mut self, frames: u64) {
+            self.in_flight_frames = self.in_flight_frames.saturating_sub(frames);
+        }
+
+        pub(crate) fn on_callback_drain(&mut self, played_frames: u64, now: Instant) {
+            self.in_flight_frames = self.in_flight_frames.saturating_sub(played_frames);
+            if played_frames > 0 && self.hw_tail_frames > 0 {
+                self.tail_anchor = Some(now);
+            }
+        }
+
+        pub(crate) fn reset(&mut self) {
+            self.in_flight_frames = 0;
+            self.tail_anchor = None;
+        }
+
+        pub(crate) fn tail_remaining_at(&self, now: Instant) -> u64 {
+            if self.hw_tail_frames == 0 {
+                return 0;
+            }
+            if self.in_flight_frames > 0 {
+                return self.hw_tail_frames;
+            }
+            let Some(anchor) = self.tail_anchor else {
+                return 0;
+            };
+            let elapsed =
+                duration_to_frames(now.saturating_duration_since(anchor), self.sample_rate);
+            self.hw_tail_frames.saturating_sub(elapsed)
+        }
+
+        pub(crate) fn latency_frames_at(&self, staged_frames: usize, now: Instant) -> u64 {
+            (staged_frames as u64)
+                .saturating_add(self.in_flight_frames)
+                .saturating_add(self.tail_remaining_at(now))
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use output_timing::*;
+
 /// Shared macOS CoreAudio and AudioToolbox C-ABI types, framework bindings, and property readers
 /// used by both audio output (`audio::macos`) and audio input (`audio::input::macos`).
 #[cfg(target_os = "macos")]
 mod macos_ffi {
     use super::{
-        AUDIO_BUFFER_LIST_BUFFERS_OFFSET, AudioBufferList, audio_buffer_list_total_channels,
+        AUDIO_BUFFER_LIST_BUFFERS_OFFSET, AudioBufferList, CoreAudioOutputTiming,
+        audio_buffer_list_total_channels,
     };
     use std::ffi::c_void;
 
@@ -204,12 +402,17 @@ mod macos_ffi {
         u32::from_be_bytes(*b"nsrt");
     pub(crate) const K_AUDIO_DEVICE_PROPERTY_STREAM_CONFIGURATION: u32 =
         u32::from_be_bytes(*b"slay");
+    pub(crate) const K_AUDIO_DEVICE_PROPERTY_LATENCY: u32 = u32::from_be_bytes(*b"ltnc");
+    pub(crate) const K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE: u32 =
+        u32::from_be_bytes(*b"fsiz");
+    pub(crate) const K_AUDIO_DEVICE_PROPERTY_SAFETY_OFFSET: u32 = u32::from_be_bytes(*b"saft");
+    pub(crate) const K_AUDIO_DEVICE_PROPERTY_STREAMS: u32 = u32::from_be_bytes(*b"stm#");
+    pub(crate) const K_AUDIO_STREAM_PROPERTY_LATENCY: u32 = u32::from_be_bytes(*b"ltnc");
 
     pub(crate) const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
     pub(crate) const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
     pub(crate) const K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER: u32 = 1 << 2;
     pub(crate) const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 1 << 3;
-    pub(crate) const NUM_AUDIO_QUEUE_BUFFERS: usize = 3;
 
     #[repr(C)]
     pub(crate) struct AudioObjectPropertyAddress {
@@ -368,6 +571,11 @@ mod macos_ffi {
             in_num_packet_descs: u32,
             in_packet_descs: *const c_void,
         ) -> i32;
+        pub(crate) fn AudioQueuePrime(
+            in_aq: *mut c_void,
+            in_number_of_frames_to_prepare: u32,
+            out_number_of_frames_prepared: *mut u32,
+        ) -> i32;
         pub(crate) fn AudioQueueStart(in_aq: *mut c_void, in_start_time: *const c_void) -> i32;
         pub(crate) fn AudioQueueStop(in_aq: *mut c_void, in_immediate: u8) -> i32;
         pub(crate) fn AudioQueueReset(in_aq: *mut c_void) -> i32;
@@ -452,6 +660,109 @@ mod macos_ffi {
                 storage.as_ptr().cast::<AudioBufferList>(),
                 written_bytes,
             )
+        }
+    }
+
+    fn read_u32_property(object: u32, selector: u32, scope: u32) -> Option<u32> {
+        let address = AudioObjectPropertyAddress::scoped(selector, scope);
+        let mut value = 0u32;
+        let mut size = size_of::<u32>() as u32;
+        // SAFETY: `size` matches the 4-byte `u32` out-buffer.
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                object,
+                &address,
+                0,
+                std::ptr::null(),
+                &mut size,
+                (&raw mut value).cast::<c_void>(),
+            )
+        };
+        (status == 0 && size as usize >= size_of::<u32>()).then_some(value)
+    }
+
+    fn read_device_buffer_frame_size(device: u32) -> u32 {
+        read_u32_property(
+            device,
+            K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+        )
+        .filter(|&frames| frames > 0)
+        .or_else(|| {
+            read_u32_property(
+                device,
+                K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE,
+                K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            )
+            .filter(|&frames| frames > 0)
+        })
+        .unwrap_or(0)
+    }
+
+    fn read_first_output_stream_latency(device: u32) -> u32 {
+        let address = AudioObjectPropertyAddress::scoped(
+            K_AUDIO_DEVICE_PROPERTY_STREAMS,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+        );
+        let mut size = 0u32;
+        // SAFETY: Queries byte size of the device's output `AudioStreamID` array.
+        let status = unsafe {
+            AudioObjectGetPropertyDataSize(device, &address, 0, std::ptr::null(), &mut size)
+        };
+        let byte_len = size as usize;
+        if status != 0 || byte_len < size_of::<u32>() {
+            return 0;
+        }
+        let count = byte_len / size_of::<u32>();
+        let mut inline = [0u32; 8];
+        let mut spillover = Vec::new();
+        let streams: &mut [u32] = if count <= inline.len() {
+            &mut inline[..count]
+        } else {
+            spillover.resize(count, 0);
+            &mut spillover
+        };
+        let mut out_size = std::mem::size_of_val(streams) as u32;
+        // SAFETY: `streams` holds `out_size` writable bytes aligned for `u32` (`AudioStreamID`).
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                device,
+                &address,
+                0,
+                std::ptr::null(),
+                &mut out_size,
+                streams.as_mut_ptr().cast::<c_void>(),
+            )
+        };
+        let written = (out_size as usize).min(std::mem::size_of_val(streams)) / size_of::<u32>();
+        if status != 0 || written == 0 || streams[0] == 0 {
+            return 0;
+        }
+        read_u32_property(
+            streams[0],
+            K_AUDIO_STREAM_PROPERTY_LATENCY,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        )
+        .unwrap_or(0)
+    }
+
+    pub(crate) fn read_output_device_timing(device: u32) -> CoreAudioOutputTiming {
+        CoreAudioOutputTiming {
+            nominal_sample_rate: read_nominal_sample_rate(device),
+            buffer_frame_size: read_device_buffer_frame_size(device),
+            safety_offset_frames: read_u32_property(
+                device,
+                K_AUDIO_DEVICE_PROPERTY_SAFETY_OFFSET,
+                K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+            )
+            .unwrap_or(0),
+            device_latency_frames: read_u32_property(
+                device,
+                K_AUDIO_DEVICE_PROPERTY_LATENCY,
+                K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+            )
+            .unwrap_or(0),
+            stream_latency_frames: read_first_output_stream_latency(device),
         }
     }
 }

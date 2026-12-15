@@ -231,6 +231,7 @@ fn collapsed_caret_pending_typing_style_and_inheritance() {
     assert_eq!(color_ranges(&e), [(4, 7, "#0a84ff".into())]);
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn undo_redo_and_history_json_preserve_color() {
     let mut e = TextEdit::new("hello").rich().allow_color(true);

@@ -454,3 +454,62 @@ fn custom_font_cache_bounds_entries_at_max_custom_font_sets() {
         assert!(Arc::ptr_eq(prev, &hit));
     }
 }
+
+#[test]
+fn custom_font_cache_invalidates_when_face_weights_change_after_prewarm() {
+    const INTER_MED: &[u8] = include_bytes!("../../../rune/assets/Inter-Medium.ttf");
+    static OVERRIDES_A: [crate::FaceWeights; 1] = [crate::FaceWeights {
+        family: "Inter",
+        weight: 500.0,
+        range: (450.0, 599.0),
+    }];
+    static OVERRIDES_B: [crate::FaceWeights; 1] = [crate::FaceWeights {
+        family: "Inter",
+        weight: 500.0,
+        range: (450.0, 599.0),
+    }];
+
+    let cache = super::CustomFontCache::new();
+    // 1. Prewarm runs before `App::init` calls `set_face_weights` -> registers native weight 500.
+    let prewarmed = cache
+        .get_or_init_for_weights(&[INTER_MED], &[], || {
+            SharedDefaultFonts::with_fonts_and_weights(&[INTER_MED], &[])
+        })
+        .expect("prewarm caches under empty FaceWeights");
+    let mut w_pre = TextSystem::new_with_shared_custom(&prewarmed, ("Inter", "Inter"));
+    let pre_id = w_pre.font_cx.collection.family_id("Inter").expect("Inter in prewarmed store");
+    assert_eq!(w_pre.font_cx.collection.family(pre_id).unwrap().fonts()[0].weight().value(), 500.0);
+
+    // 2. `App::init` later declares `OVERRIDES_A`: cache must miss the stale prewarmed store and
+    //    register a fresh store carrying the overridden weight 599.
+    let overridden = cache
+        .get_or_init_for_weights(&[INTER_MED], &OVERRIDES_A, || {
+            SharedDefaultFonts::with_fonts_and_weights(&[INTER_MED], &OVERRIDES_A)
+        })
+        .expect("overridden FaceWeights caches separately");
+    assert!(
+        !Arc::ptr_eq(&prewarmed, &overridden),
+        "changing FaceWeights after prewarm must not reuse the stale prewarmed store",
+    );
+    assert_eq!(cache.len(), 2);
+    let mut w_ovr = TextSystem::new_with_shared_custom(&overridden, ("Inter", "Inter"));
+    let ovr_id = w_ovr.font_cx.collection.family_id("Inter").expect("Inter in overridden store");
+    assert_eq!(w_ovr.font_cx.collection.family(ovr_id).unwrap().fonts()[0].weight().value(), 599.0);
+
+    // 3. Subsequent lookups with identical FaceWeights (same pointer or distinct slice with equal
+    //    values) hit the cached overridden store in O(1) without rebuilding.
+    let hit_same_ptr = cache
+        .get_or_init_for_weights(&[INTER_MED], &OVERRIDES_A, || {
+            panic!("repeat lookup with identical FaceWeights pointer must hit cache")
+        })
+        .expect("hit same ptr");
+    assert!(Arc::ptr_eq(&overridden, &hit_same_ptr));
+
+    let hit_same_val = cache
+        .get_or_init_for_weights(&[INTER_MED], &OVERRIDES_B, || {
+            panic!("repeat lookup with equal FaceWeights values must hit cache")
+        })
+        .expect("hit same value");
+    assert!(Arc::ptr_eq(&overridden, &hit_same_val));
+    assert_eq!(cache.len(), 2);
+}

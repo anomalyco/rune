@@ -139,11 +139,12 @@ pub(in crate::tooling::headless) struct HeadlessCpu {
 }
 
 impl HeadlessCpu {
+    #[inline(never)]
     pub(in crate::tooling::headless) fn try_new(
         size: (f32, f32),
         scale: f32,
         args: &Args,
-    ) -> Result<(Self, (u32, u32)), String> {
+    ) -> Result<(Box<Self>, (u32, u32)), String> {
         #[cfg(test)]
         super::super::run_pool::note_headless_cpu_init();
 
@@ -163,7 +164,7 @@ impl HeadlessCpu {
             None
         };
         Ok((
-            Self {
+            Box::new(Self {
                 painter: CpuPainter::new(headless_painter_threads()),
                 buffer: vec![0u8; len],
                 size: (wp, hp),
@@ -171,7 +172,7 @@ impl HeadlessCpu {
                 overlay,
                 overlay_painter: None,
                 overlay_buffer: Vec::new(),
-            },
+            }),
             (wp, hp),
         ))
     }

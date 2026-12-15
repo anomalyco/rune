@@ -525,28 +525,21 @@ fn rtl_ruled_columns_glide_without_rule_or_glyph_detachment() {
         },
         1.0,
     );
+    let th0 = by_suffix(&rt, "/th/c1").rect;
+    let th_pad = (th0[0] + th0[2]) - cell_ink_bounds(&rt, th0, 1.0, "RTL header").1;
+    let r00 = by_suffix(&rt, "/r0/c1").rect;
+    let r0_pad = (r00[0] + r00[2]) - cell_ink_bounds(&rt, r00, 1.0, "RTL cell").1;
     push_chunk(&mut rt, "| ثاني | قيمة عربية طويلة جدا لتوسيع العمود الثاني بسلاسة |\n");
     for step in 0..120 {
         rt.frame(dt);
         let th_c1 = by_suffix(&rt, "/th/c1").rect;
         let rule = by_suffix(&rt, "/th/c1/rule").rect;
-        assert!(
-            ((rule[0] + rule[2]) - (th_c1[0] + th_c1[2])).abs() < 0.2,
-            "step {step}: RTL column rule {rule:?} detached from cell right edge {th_c1:?}"
-        );
-        let (_, th_ink_right) = cell_ink_bounds(&rt, th_c1, 1.0, "RTL header 'القيمة'");
-        assert!(
-            (th_ink_right - (th_c1[0] + th_c1[2] - 10.0)).abs() < 2.5,
-            "step {step}: RTL header ink ({th_ink_right}) detached from animated cell right padding ({}) in {th_c1:?}",
-            th_c1[0] + th_c1[2] - 10.0
-        );
+        assert!(((rule[0] + rule[2]) - (th_c1[0] + th_c1[2])).abs() < 0.2, "step {step}: RTL rule {rule:?} detached from {th_c1:?}");
+        let th_ink_right = cell_ink_bounds(&rt, th_c1, 1.0, "RTL header 'القيمة'").1;
+        assert!((((th_c1[0] + th_c1[2]) - th_ink_right) - th_pad).abs() < 2.0, "step {step}: RTL header ink ({th_ink_right}) detached (want pad {th_pad}) in {th_c1:?}");
         let r0_c1 = by_suffix(&rt, "/r0/c1").rect;
-        let (_, r0_ink_right) = cell_ink_bounds(&rt, r0_c1, 1.0, "RTL cell '١٠'");
-        assert!(
-            (r0_ink_right - (r0_c1[0] + r0_c1[2] - 10.0)).abs() < 2.5,
-            "step {step}: RTL ink ({r0_ink_right}) detached from animated cell right padding ({}) in {r0_c1:?}",
-            r0_c1[0] + r0_c1[2] - 10.0
-        );
+        let r0_ink_right = cell_ink_bounds(&rt, r0_c1, 1.0, "RTL cell '١٠'").1;
+        assert!((((r0_c1[0] + r0_c1[2]) - r0_ink_right) - r0_pad).abs() < 2.0, "step {step}: RTL ink ({r0_ink_right}) detached (want pad {r0_pad}) in {r0_c1:?}");
     }
     assert!(!rt.animating, "RTL table must rest at 0 Hz after settling");
 }
@@ -627,11 +620,11 @@ fn aligned_and_rtl_cell_ink_keeps_gliding_when_streaming_ends_mid_flight() {
             },
             1.0,
         );
-        // Account for each platform font's side bearings, as in the LTR case.
-        let pads = ["/th/c1", "/r0/c1", "/r0/c0"].map(|s| {
+        let suffixes = ["/th/c1", "/r0/c1", "/r0/c0"];
+        let want_pads: Vec<f32> = suffixes.iter().map(|&s| {
             let c = by_suffix(&rt, s).rect;
-            (s, c[0] + c[2] - cell_ink_bounds(&rt, c, 1.0, s).1)
-        });
+            (c[0] + c[2]) - cell_ink_bounds(&rt, c, 1.0, s).1
+        }).collect();
         push_chunk(&mut rt, "| crates/rune-kit/src/markdown/table/measure.rs | قيمة عربية طويلة جدا لتوسيع العمود الثاني |\n");
         rt.frame(dt);
         rt.frame(dt);
@@ -640,13 +633,10 @@ fn aligned_and_rtl_cell_ink_keeps_gliding_when_streaming_ends_mid_flight() {
         rt.update(|d, tx| { tx.instant(); d.streaming = false; });
         for step in 0..120 {
             rt.frame(dt);
-            for (suffix, pad) in pads {
+            for (&suffix, &want_pad) in suffixes.iter().zip(&want_pads) {
                 let c = by_suffix(&rt, suffix).rect;
-                let (_, ink_r) = cell_ink_bounds(&rt, c, 1.0, suffix);
-                assert!(
-                    (ink_r - (c[0] + c[2] - pad)).abs() < 2.0,
-                    "step {step} ({suffix}): RTL-table ink ({ink_r}) detached after streaming=false in {c:?}, rest inset {pad}"
-                );
+                let ink_r = cell_ink_bounds(&rt, c, 1.0, suffix).1;
+                assert!((((c[0] + c[2]) - ink_r) - want_pad).abs() < 2.0, "step {step} ({suffix}): RTL-table ink ({ink_r}) detached (want pad {want_pad}) in {c:?}");
             }
         }
         assert!(!rt.animating, "post-stream RTL table must rest at 0 Hz");

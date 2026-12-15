@@ -129,9 +129,9 @@ fn wgpu_cpu_gauge_tracks_device_lifecycle_entries_and_eviction_without_drift() {
 fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     if let Ok(adapter) =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         && let Ok(pair) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
     {
         return Some(pair);
     }
@@ -142,9 +142,9 @@ fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
         descriptor.backend_options.noop.enable = true;
         let instance = wgpu::Instance::new(descriptor);
         let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
                 .ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
     }
     #[cfg(not(feature = "test-gpu-noop"))]
     {
@@ -197,4 +197,54 @@ fn shader_purge_decrements_wgpu_cpu_gauge_by_purged_shader_modules() {
     }
     drop(cache);
     assert!(rune_gpu::WGPU_CPU_GAUGE.get() >= 0, "rune.gpu.wgpu_cpu must never underflow");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shader_release_drops_cached_uber_shader_immediately_and_keeps_layouts() {
+    use super::{CachedUber, DevicePipelineCache, ShaderEffect, UberKey};
+    use crate::{dxbc, variant};
+
+    let Some((device, _queue)) = test_device_and_queue() else {
+        return;
+    };
+    let wgsl = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } \
+                @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+    let uber_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("uber_release_test"),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+    let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("uber_release_bgl"),
+        entries: &[],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("uber_release_pl"),
+        bind_group_layouts: &[Some(&bind_layout)],
+        immediate_size: 0,
+    });
+    let cache = DevicePipelineCache::new(Some(test_device_id(0xC4)));
+    let key = UberKey::Windfoil { precompiled: true };
+    cache.put_uber(
+        key,
+        CachedUber {
+            bind_layout,
+            layout,
+            shader: Some(dxbc::Shaders::one(uber_mod)),
+            source: variant::Source::Precompiled,
+        },
+    );
+    assert!(cache.get_uber(key).unwrap().shader.is_some());
+
+    // Active trim within the 5 s cooldown keeps CachedUber.shader warm.
+    let mut effect = None;
+    cache.trim_shader_modules(rune_core::time::now(), |e| effect = Some(e));
+    assert_eq!(effect, Some(ShaderEffect::Keep));
+    assert!(cache.get_uber(key).unwrap().shader.is_some());
+
+    // Idle give_back(false) -> drop_shader_modules() (ShaderEvent::Release) drops CachedUber.shader
+    // immediately while preserving CachedUber layouts.
+    cache.drop_shader_modules();
+    let after = cache.get_uber(key).expect("CachedUber entry must stay cached");
+    assert!(after.shader.is_none(), "ShaderEvent::Release must drop CachedUber.shader");
 }

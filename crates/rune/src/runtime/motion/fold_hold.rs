@@ -110,10 +110,20 @@ impl RuntimeCore {
             if nodes[anc].scroll.is_some() && nodes[anc].scroll_axes.y() {
                 break;
             }
-            if let Some(g_anc) = self.motion.grows.get_mut(&nodes[anc].id)
-                && g_anc.shutting_fold()
-            {
-                g_anc.cut_nested_above(cut);
+            if let Some(g_anc) = self.motion.grows.get_mut(&nodes[anc].id) {
+                if g_anc.shutting_fold() {
+                    g_anc.cut_nested_above(cut);
+                } else if nodes[anc].parent().is_some_and(|p| nodes[p].growth.is_some()) {
+                    // Bottom-up `apply_growth_stacks` cuts inner folds before outer stacks run:
+                    // subtract the offscreen cut from the enclosing row now so outer delegation
+                    // sees only the animated nested deficit.
+                    let new_h = (nodes[anc].target[3] - nodes[anc].target[1]).max(0.0);
+                    let take = cut.min((g_anc.h - new_h).max(0.0));
+                    if take > 0.0 {
+                        g_anc.set_exact_h((g_anc.exact_h() - f64::from(take)).max(0.0));
+                        g_anc.target = (f64::from(g_anc.target) - f64::from(take)).max(f64::from(new_h)) as f32;
+                    }
+                }
             }
         }
     }
@@ -184,7 +194,7 @@ impl RuntimeCore {
         let Some(header) = self.motion.fold_headers.get(&row) else { return };
         for k in self.scroll.requests.keeps_mut().filter(|k| k.hold.as_ref().is_some_and(|h| h.path == *header)) {
             if let Some(h) = &mut k.hold {
-                h.just_finished_shut = true;
+                h.just_finished_shut_frames = 2;
             }
         }
     }
@@ -207,7 +217,10 @@ impl RuntimeCore {
             if h.just_finished_give || self.fold_header_giving(&h.path) {
                 return Some(st.laid().unwrap_or(st.max));
             }
-            if !(h.just_finished_shut || self.fold_header_shut(&h.path)) {
+            if !(h.just_finished_shut_frames > 0
+                || self.fold_header_shut(&h.path)
+                || self.fold_hold_spine_moving(&h.path, vp))
+            {
                 continue;
             }
             let Some(hi) = self.live_index(&h.path) else { continue };
@@ -227,6 +240,26 @@ impl RuntimeCore {
             }
         }
         None
+    }
+
+    /// Whether the shutting fold row for `header_path` or any ancestor up to (excluding)
+    /// `viewport_path` still has an active `prop::FRAME` or `prop::OFFSET` track.
+    #[inline]
+    pub(in crate::runtime) fn fold_hold_spine_moving(
+        &self,
+        header_path: &str,
+        viewport_path: &str,
+    ) -> bool {
+        let Some(hi) = self.live_index(header_path) else { return false };
+        let Some(vi) = self.live_index(viewport_path) else { return false };
+        let Some(fi) = self.fold_row_for_header(header_path, hi, vi) else { return false };
+        let store = self.scene.store();
+        std::iter::successors(Some(fi), |&a| self.tree.nodes[a].parent())
+            .take_while(|&a| a != vi)
+            .any(|a| {
+                let id = self.tree.nodes[a].id;
+                store.is_moving(id, prop::FRAME) || store.is_moving(id, prop::OFFSET)
+            })
     }
 
     fn fold_row_for_header(&self, header_path: &str, hi: usize, viewport: usize) -> Option<usize> {
@@ -295,7 +328,7 @@ impl RuntimeCore {
             })
             .reduce(f32::max)
             .unwrap_or(nodes[c].target[1] + stack_h);
-        (nodes[s].target[3] - content_bottom).max(0.0)
+        (nodes[s].target[3] - self.tree.tables.node_inset(&nodes[s])[3].max(0.0) - content_bottom).max(0.0)
     }
 
     /// Row `j` of the commit's `nodes`, a fold opening from rest or again while its contents

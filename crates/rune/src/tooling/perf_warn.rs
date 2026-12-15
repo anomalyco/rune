@@ -12,6 +12,7 @@ pub(crate) mod budget;
 mod commits;
 mod idle;
 pub(crate) mod launch;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 pub(crate) mod runq;
 
 #[cfg(debug_assertions)]
@@ -308,6 +309,19 @@ pub(crate) fn live_text_ignored(site: Option<&std::panic::Location>, reason: &st
             "`.live_text(..)`{at} was ignored because {reason}: bind a plain `text(..)` \
              element (wrap, truncate and `max_lines` are supported), or rebuild the rich text \
              from the view when the value changes"
+        )
+    });
+}
+
+/// `.wrap()`, `.set_wrap()`, or `.wrap_anywhere()`, called at `site`, was ignored because the
+/// element has no text (text wrapping is separate from flex-container child wrapping).
+#[cfg(debug_assertions)]
+pub(crate) fn text_wrap_ignored(method: &str, site: &std::panic::Location) {
+    warn_once(format!("text_wrap {method} {site}"), || {
+        format!(
+            "`{method}` at {site} was ignored because this element has no text: `{method}` wraps \
+             text inside `text(..)`, `rich(..)`, or `text_input(..)`; to wrap flex children onto \
+             new lines, use `.flex_wrap()` / `.set_flex_wrap()`"
         )
     });
 }

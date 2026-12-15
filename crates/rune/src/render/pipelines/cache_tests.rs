@@ -137,6 +137,9 @@ fn builtin_passes_share_pipelines_and_shaders_on_same_device() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut r1 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut r2 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    // BlurAtlasPipelines is an optional per-renderer batching pass outside DevicePipelineCache.
+    r1.breakers.blur_atlas = crate::render::breaker::Health::Broken;
+    r2.breakers.blur_atlas = crate::render::breaker::Health::Broken;
     r1.wait_pinned();
     r2.wait_pinned();
 
@@ -168,6 +171,9 @@ fn builtin_passes_share_pipelines_and_shaders_on_same_device() {
     let csd1 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut bb1 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r1.bind_layout, r1.uber_key, r1.layer_format());
     bb1.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+    let blit1 = r1
+        .prefer_backdrop_blit
+        .then(|| crate::render::pass::blit::BackdropBlit::new(&gpu.device, OFFSCREEN_FORMAT));
 
     #[cfg(feature = "test-gpu-counters")]
     let before = hal_counters(&gpu.device);
@@ -180,6 +186,9 @@ fn builtin_passes_share_pipelines_and_shaders_on_same_device() {
     let csd2 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut bb2 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r2.bind_layout, r2.uber_key, r2.layer_format());
     bb2.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+    let blit2 = r2
+        .prefer_backdrop_blit
+        .then(|| crate::render::pass::blit::BackdropBlit::new(&gpu.device, OFFSCREEN_FORMAT));
 
     #[cfg(feature = "test-gpu-counters")]
     assert_eq!(
@@ -192,7 +201,7 @@ fn builtin_passes_share_pipelines_and_shaders_on_same_device() {
     assert_eq!(r1.layers.additive, r2.layers.additive);
     assert!(r1.layers.additive.is_some());
     assert!(r1.layers.blur.is_some() && r2.layers.blur.is_some());
-    let _ = (lb1, lb2, alpha1, alpha2, bb1, bb2);
+    let _ = (lb1, lb2, alpha1, alpha2, bb1, bb2, blit1, blit2);
     #[cfg(not(target_arch = "wasm32"))]
     let _ = (csd1, csd2);
 
@@ -506,6 +515,9 @@ fn deferred_windfoil_fallback_leaves_cache_clean_and_marks_unavailable() {
 fn drop_shader_modules_clears_modules_keeps_pipelines_and_rebuilds_lazily() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut r1 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    // Keep startup auto-drop from releasing `r1.shader` during 2-frame priming on platforms
+    // without an async pinned worker (macOS), so `give_back` below exercises the drop path.
+    r1.effect_warm.startup_shader_drop = crate::render::effect_warm::StartupShaderDrop::Dropped;
     let mut atlas = crate::text::TextSystem::default().atlas;
     let target = Offscreen::new(&gpu.device, 32, 32);
     let rects = [rect([2.0, 2.0, 12.0, 12.0], [1.0, 0.5, 0.2, 1.0])];

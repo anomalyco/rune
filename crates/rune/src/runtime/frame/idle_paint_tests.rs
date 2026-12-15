@@ -512,7 +512,7 @@ fn quiet_idle_skip_still_repaints_on_caret_blink_and_in_place_pixels_and_env_cha
     assert_eq!(rt.core().paint.fast.idle_build_skips, 3);
 
     // Cross 530 ms deadline (0.30 + 0.25 = 0.55 s) with a dirty passive shape rev:
-    // caret blink toggles -> Hold build runs -> !unchanged -> splice updates chart in place!
+    // hard caret blink toggles in place without a full build -> !unchanged -> splice updates chart!
     rev.set(1);
     let anim = RuntimeCore::with_passive_shape_mode_in(
         &mut rt,
@@ -520,7 +520,12 @@ fn quiet_idle_skip_still_repaints_on_caret_blink_and_in_place_pixels_and_env_cha
         PassiveShapeMode::Hold,
         |r| r.frame(0.25),
     );
-    assert_eq!(rt.core().paint_count(), base_paints + 1, "due caret blink must run build");
+    assert_eq!(
+        rt.core().paint_count(),
+        base_paints,
+        "due hard caret blink must patch in place without running full build"
+    );
+    assert_eq!(rt.core().paint.fast.quiet_loop_patches, 1);
     assert!(!presented.as_ref().unwrap().unchanged(&rt, &cfg, anim, None));
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
     assert!(rt.core().paint.fast.last_repaint_spliced);

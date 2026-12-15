@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArmKind { Normal, ScrollBlit, SyntheticEmpty }
+
 impl Renderer {
     /// Whether non-scroll partial-damage arming is currently suppressed while unfocused
     /// (`ColdUnfocused`, `PrimingUnfocused`, or `PrimedUnfocused`). Unfocused scroll-blit arming
@@ -51,7 +54,7 @@ impl Renderer {
                 copy_dst,
             },
             None,
-            false,
+            ArmKind::Normal,
         );
     }
 
@@ -62,8 +65,10 @@ impl Renderer {
         rects: &[[u32; 4]],
         target: DamageTarget,
         precomputed_pixels: Option<u64>,
-        scroll_blit: bool,
+        kind: ArmKind,
     ) {
+        let scroll_blit = kind == ArmKind::ScrollBlit;
+        let synthetic_present = kind == ArmKind::SyntheticEmpty;
         let DamageTarget {
             clear,
             size,
@@ -102,25 +107,25 @@ impl Renderer {
             } else {
                 0
             };
-            RetainedEvent::Arm { spec, armed_pixels }
+            RetainedEvent::Arm { spec, armed_pixels, synthetic_present }
         };
         let (effect, retired) = d.retained.step_with_policy(event, policy);
-        if effect == RetainedEffect::None {
+        let cold_synthetic = effect == RetainedEffect::PrimeDirect
+            && (synthetic_present || d.retained.priming_spec().is_none());
+        if effect == RetainedEffect::None || cold_synthetic {
+            (d.loop_armed, d.layers_reached, d.use_copy) = (false, false, false);
             d.armed.clear();
-            d.loop_armed = false;
             d.hazard_scratch.reset_armed();
             let old_runs = d.runs.take();
             d.scratch.stash_runs(old_runs);
-            let reason = policy.reject_reason_for(
-                policy.exceeds_cap_for(size, format),
-                d.retained.is_suppressed_unfocused(),
-            );
-            (d.layers_reached, d.use_copy, d.drawn) = (false, false, Some(Err(reason)));
+            let reason = if cold_synthetic { "synthetic cold" } else {
+                policy.reject_reason_for(policy.exceeds_cap_for(size, format), d.retained.is_suppressed_unfocused())
+            };
+            d.drawn = Some(Err(reason));
             #[cfg(not(target_arch = "wasm32"))]
             d.present_baseline.begin_frame();
             d.sync_gauge();
-            drop(d);
-            drop(retired);
+            drop((d, retired));
             return;
         }
         if effect != RetainedEffect::PrimeDirect {
@@ -280,42 +285,42 @@ impl Renderer {
         format: wgpu::TextureFormat,
         copy_dst: bool,
     ) {
-        self.arm_damage_culled_inner(
-            device, queue, instances, rects, clear, size, format, copy_dst, false,
-        );
+        self.arm_damage_culled_inner(device, queue, instances, rects, clear, size, format, copy_dst, ArmKind::Normal);
+    }
+
+    /// Like [`Self::arm_damage_culled`], passing explicit empty-damage `synthetic_present` provenance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm_damage_culled_with_synthetic(
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance],
+        rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat,
+        copy_dst: bool, synthetic_present: bool,
+    ) {
+        let kind = if synthetic_present { ArmKind::SyntheticEmpty } else { ArmKind::Normal };
+        self.arm_damage_culled_inner(device, queue, instances, rects, clear, size, format, copy_dst, kind);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn arm_damage_culled_inner(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        instances: &[Instance],
-        rects: &[[u32; 4]],
-        clear: [f32; 4],
-        size: (u32, u32),
-        format: wgpu::TextureFormat,
-        copy_dst: bool,
-        scroll_blit: bool,
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance],
+        rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat,
+        copy_dst: bool, kind: ArmKind,
     ) {
-        let target = DamageTarget {
-            clear,
-            size,
-            format,
-            copy_dst,
-        };
-        let (policy, suppressed_unfocused) = {
+        let scroll_blit = kind == ArmKind::ScrollBlit;
+        let target = DamageTarget { clear, size, format, copy_dst };
+        let (policy, suppressed_unfocused, has_allocated) = {
             let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
-            (d.policy, d.retained.is_suppressed_unfocused())
+            (d.policy, d.retained.is_suppressed_unfocused(), d.retained.as_allocated().is_some())
         };
         let gate_cap = policy.exceeds_cap_for(size, format);
         let gate_pixels = (!scroll_blit && !gate_cap && policy.gates_small_area_for(size, format))
             .then(|| armed_rect_pixels(rects, size));
         let gate_skip = gate_cap
+            || (kind == ArmKind::SyntheticEmpty && !has_allocated)
             || (!scroll_blit && suppressed_unfocused)
-            || gate_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px));
+            || (kind != ArmKind::SyntheticEmpty
+                && gate_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px)));
         if !supports_clear(clear) || size.0 == 0 || size.1 == 0 || gate_skip {
-            self.arm_damage_target(device, queue, rects, target, gate_pixels, scroll_blit);
+            self.arm_damage_target(device, queue, rects, target, gate_pixels, kind);
             return;
         }
         let rect_count = rects.len().min(MAX_RECTS);
@@ -335,7 +340,7 @@ impl Renderer {
         } else {
             rects
         };
-        self.arm_damage_target(device, queue, armed_rects, target, gate_pixels, scroll_blit);
+        self.arm_damage_target(device, queue, armed_rects, target, gate_pixels, kind);
         let mut d = lock(&self.damage);
         if d.armed.is_empty() {
             if let Some((runs, _)) = culled {
@@ -353,10 +358,9 @@ impl Renderer {
 
     /// Arms a validated GPU [`ScrollBlit`] shift paired with culled dirty strip rectangles `rects`.
     ///
-    /// Lazily allocates [`ScrollBack`] only once the retained texture is already `Current`, and
-    /// fails closed (returning `false` without arming partial strips) when `copy_dst` is false,
-    /// `blit` is out of bounds, a custom compositor is active, or the viewport exceeds
-    /// [`SCROLL_BACK_MAX_BYTES`].
+    /// Lazily allocates [`ScrollBack`] (and `OffsetBlit` when `!copy_dst`) only once `Retained`
+    /// is `Current`; fails closed when `!copy_dst` lacks `BASE_VERTEX`, float-sampleable
+    /// `self.format`, or a packable offset, or when `blit` / compositor / size cap disallow it.
     #[allow(clippy::too_many_arguments)]
     pub fn arm_damage_scroll_culled(
         &mut self,
@@ -370,20 +374,22 @@ impl Renderer {
         format: wgpu::TextureFormat,
         copy_dst: bool,
     ) -> bool {
-        if !copy_dst
-            || !supports_clear(clear)
+        let needs_blit = !copy_dst;
+        if !supports_clear(clear)
             || size.0 == 0
             || size.1 == 0
             || !blit.is_valid_for(size)
             || RetainedSpec::logical_bytes_for(size, format) > SCROLL_BACK_MAX_BYTES
+            || (needs_blit
+                && (!self.supports_first_instance
+                    || !crate::pass::blit::supports_render_pass_blit(self.format)
+                    || blit.pack_render_pass_offset().is_none()))
+            || lock(&self.damage).slots != Slots::Off
         {
             return false;
         }
-        if lock(&self.damage).slots != Slots::Off {
-            return false;
-        }
         self.arm_damage_culled_inner(
-            device, queue, instances, rects, clear, size, format, copy_dst, true,
+            device, queue, instances, rects, clear, size, format, copy_dst, ArmKind::ScrollBlit,
         );
         let mut retired_scroll = None;
         let armed = {
@@ -393,20 +399,9 @@ impl Renderer {
                 d.scroll_blit = None;
                 false
             } else {
-                if let Some((r, true)) = d.retained.as_allocated_mut() {
-                    let needs_alloc = r
-                        .scroll_back
-                        .as_ref()
-                        .is_none_or(|b| !b.matches(size, format));
-                    if needs_alloc {
-                        retired_scroll = r.scroll_back.replace(ScrollBack::allocate(
-                            device,
-                            size,
-                            format,
-                            self.format,
-                        ));
-                    }
-                }
+                retired_scroll = scroll_blit::ensure_scroll_back(
+                    &mut d, device, size, format, self.format, needs_blit,
+                );
                 d.scroll_blit = Some(blit);
                 true
             }
@@ -448,12 +443,12 @@ impl Renderer {
         };
         let exceeded_cap = policy.exceeds_cap_for(target.size, target.format);
         if exceeded_cap || suppressed_unfocused {
-            self.arm_damage_target(device, queue, &[], target, None, false);
+            self.arm_damage_target(device, queue, &[], target, None, ArmKind::Normal);
             return Err(policy.reject_reason_for(exceeded_cap, suppressed_unfocused));
         }
         let (cull, out) = plan(self)?;
         let (draw, runs, layers) = cull.borrow();
-        self.arm_damage_target(device, queue, draw, target, None, false);
+        self.arm_damage_target(device, queue, draw, target, None, ArmKind::Normal);
         let mut d = lock(&self.damage);
         if d.armed.is_empty() {
             return Err(d
@@ -575,7 +570,7 @@ impl Renderer {
         };
         let exceeded_cap = policy.exceeds_cap_for(size, format);
         if exceeded_cap || suppressed_unfocused {
-            self.arm_damage_target(device, queue, &[], target, None, false);
+            self.arm_damage_target(device, queue, &[], target, None, ArmKind::Normal);
             return Err(policy.reject_reason_for(exceeded_cap, suppressed_unfocused));
         }
         let compositor = self.armed_for_compositor();
@@ -693,15 +688,18 @@ impl Renderer {
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .policy;
+        let arm_kind = if synthetic_present { ArmKind::SyntheticEmpty } else { ArmKind::Normal };
         let gate_pixels = policy
             .gates_small_area_for(size, format)
             .then(|| armed_rect_pixels(&draw[..rect_count], size));
-        if gate_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px)) {
+        if !synthetic_present
+            && gate_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px))
+        {
             #[cfg(not(target_arch = "wasm32"))]
             if geom_changed {
                 lock(&self.damage).loop_units.recycle();
             }
-            self.arm_damage_target(device, queue, &draw[..rect_count], target, gate_pixels, false);
+            self.arm_damage_target(device, queue, &draw[..rect_count], target, gate_pixels, arm_kind);
             return Err(policy.reject_reason(false));
         }
         if let Err(e) = self.check_i32_rects_in_place(
@@ -747,7 +745,7 @@ impl Renderer {
                 )?
             }
         };
-        self.arm_damage_target(device, queue, &draw[..rect_count], target, gate_pixels, false);
+        self.arm_damage_target(device, queue, &draw[..rect_count], target, gate_pixels, arm_kind);
         {
             let mut d = lock(&self.damage);
             if d.armed.is_empty() {

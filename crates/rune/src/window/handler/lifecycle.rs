@@ -32,7 +32,7 @@ impl Windows {
             let mut on_displays = Vec::new();
             this.hosts = start_all(specs, |slot, spec| {
                 let traced = trace_window.as_deref() == Some(spec.key());
-                spec.start(this.args.clone(), Start { proxy: this.proxy.clone(), slot, gpu: this.gpu.clone(), wayland, traced, dynamic: false, #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))] inspect_socket: this.inspect.is_some(), overlays: &mut overlays, on_display_close: &mut on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut pending_dev_states })
+                spec.start(this.args.clone(), Start { proxy: this.proxy.clone(), slot, gpu: this.gpu.clone(), wayland, traced, dynamic: false, #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))] inspect_socket: this.inspect.is_some(), overlays: &mut overlays, on_display_close: &mut on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut pending_dev_states })
             }, |host| host.resumed(event_loop));
             for (slot, host) in this.hosts.iter().enumerate() {
                 if host.is_some() {
@@ -162,12 +162,19 @@ impl Windows {
             if wayland && !event_loop.exiting() {
                 wayland_wake::dispatch_pending_queues(&mut this.hosts);
             }
-            // A window or overlay that closed, or an overlay queued via `AppHandle::overlay`,
+            // A window or overlay that closed, or a window/overlay queued this turn,
             // is reconciled before the loop sleeps.
-            if this.hosts.iter().flatten().any(|host| host.finished() || host.has_pending_overlays() || host.has_pending_focus_window())
-                || crate::quit::cleanup::has_pending_quit()
-                || this.needs_wayland_flash_cleanup()
-            {
+            if needs_turn_cleanup(
+                this.hosts.iter().flatten().map(|host| TurnCleanupHostFlags {
+                    finished: host.finished(),
+                    pending_overlays: host.has_pending_overlays(),
+                    pending_shared_windows: host.has_pending_shared_windows(),
+                    pending_focus_window: host.has_pending_focus_window(),
+                }),
+                crate::windows::has_opened(),
+                crate::quit::cleanup::has_pending_quit(),
+                this.needs_wayland_flash_cleanup(),
+            ) {
                 this.cleanup(event_loop);
             }
             this.poll_quit_cleanup(event_loop);
@@ -182,7 +189,7 @@ impl Windows {
                 this.memory_warning(event_loop);
                 this.cleanup(event_loop);
             }
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             if !event_loop.exiting()
                 && let Some(inspect) = this.inspect.as_mut()
             {
@@ -241,9 +248,9 @@ impl Windows {
             this.apply_wayland_wake(event_loop, effects);
             // Layer surfaces have no redraw events: keep turning while one animates (its vsync
             // paces the loop). Hosts whose only motion is an ambient loop sleep until its next step.
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             let inspect_deadline = this.inspect.as_ref().and_then(|i| i.next_deadline());
-            #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+            #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
             let inspect_deadline = None;
             let deadline = this
                 .hosts
@@ -337,7 +344,7 @@ impl Windows {
                 bridge.shutdown();
             }
         }
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         if let Some(inspect) = self.inspect.as_mut() {
             inspect.shutdown_with_hosts(&mut self.hosts);
         }
@@ -402,6 +409,31 @@ impl Windows {
             },
         );
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TurnCleanupHostFlags {
+    pub(super) finished: bool,
+    pub(super) pending_overlays: bool,
+    pub(super) pending_shared_windows: bool,
+    pub(super) pending_focus_window: bool,
+}
+
+/// Whether `Windows::finish_event_loop_turn` must run `Windows::cleanup` before sleeping so
+/// closed hosts, pending overlays, dynamically opened windows or shared windows, focus requests,
+/// pending quit cleanup, or Wayland flash-close waits are reconciled immediately.
+pub(super) fn needs_turn_cleanup(
+    hosts: impl IntoIterator<Item = TurnCleanupHostFlags>,
+    has_opened: bool,
+    has_pending_quit: bool,
+    needs_wayland_flash_cleanup: bool,
+) -> bool {
+    has_opened
+        || has_pending_quit
+        || needs_wayland_flash_cleanup
+        || hosts.into_iter().any(|h| {
+            h.finished || h.pending_overlays || h.pending_shared_windows || h.pending_focus_window
+        })
 }
 
 fn reconcile_file_dialog_suspension(

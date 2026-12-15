@@ -552,7 +552,7 @@ impl crate::runtime::tracks::MotionState {
         node_id: NodeId,
         lnow: f64,
         now: f64,
-        ambient: &mut Option<f32>,
+        ambient: &mut Option<f64>,
     ) {
         if let Some(track) = self.loop_track(node_id).copied() {
             let node_k = scene.store().node_time_scale(node_id) as f64;
@@ -578,7 +578,7 @@ impl crate::runtime::tracks::MotionState {
                 // Single timer wake at the end of the flat `Easing::Piecewise` dwell segment.
             } else if let Some(dt) = track.frame_interval().filter(|_| active) {
                 if wall_clock || running {
-                    *ambient = Some(ambient.map_or(dt as f32, |a| a.min(dt as f32)));
+                    *ambient = Some(ambient.map_or(dt, |a| a.min(dt)));
                     let wake = clock + dt;
                     self.arm_loop_wake(wake, now + dt * time_scale as f64);
                 }
@@ -765,7 +765,7 @@ pub(in crate::runtime) fn loop_visible(
     direct_shape_turn: bool,
 ) -> bool {
     let n = &nodes[i];
-    let home = match n.looping.as_ref().map(|l| l.kind) {
+    let (home, swept) = match n.looping.as_ref().map(|l| l.kind) {
         Some(rune_motion::LoopKind::Slide { .. } | rune_motion::LoopKind::SlideEased { .. } | rune_motion::LoopKind::SlidePaced { .. }) => {
             let mut o = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
             if let Some(p) = counter_parent {
@@ -773,9 +773,13 @@ pub(in crate::runtime) fn loop_visible(
                 o.x += po.x;
                 o.y += po.y;
             }
-            [r[0] - o.x * s, r[1] - o.y * s, r[2] - o.x * s, r[3] - o.y * s]
+            ([r[0] - o.x * s, r[1] - o.y * s, r[2] - o.x * s, r[3] - o.y * s], None)
         }
-        _ => r,
+        Some(rune_motion::LoopKind::Rotation | rune_motion::LoopKind::RotationPaced { .. }) => {
+            let (b, d) = Turn::swept_rotation(r, n.vis.origin);
+            (b, Some(d))
+        }
+        _ => (r, None),
     };
     match node_turn {
         None => clip[2] > clip[0] && clip[3] > clip[1]
@@ -783,7 +787,7 @@ pub(in crate::runtime) fn loop_visible(
             && home[3] > clip[1].max(vp[1] - filter_margin) && home[1] < clip[3].min(vp[3] + filter_margin),
         Some(t) if !t.is_singular() => {
             let lc = if direct_shape_turn { NO_CLIP } else { intersect(pinh_clip, clip) };
-            let sh = t.bbox(home);
+            let sh = swept.map_or_else(|| t.bbox(home), |(c, rad)| t.disk_bbox(c, rad));
             let oc = t.outer_clip;
             lc[2] > lc[0] && lc[3] > lc[1] && oc[2] > oc[0] && oc[3] > oc[1]
                 && home[2] > lc[0] - filter_margin && home[0] < lc[2] + filter_margin
@@ -794,4 +798,3 @@ pub(in crate::runtime) fn loop_visible(
         Some(_) => false,
     }
 }
-

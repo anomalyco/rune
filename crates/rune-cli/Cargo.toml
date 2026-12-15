@@ -11,8 +11,9 @@ name = "rune"
 path = "src/main.rs"
 
 [dependencies]
-blake3 = { workspace = true }
+rune-core = { workspace = true }
 miniz_oxide = { workspace = true }
+notify = "8.2"
 quote = "1"
 rune-preview = { workspace = true }
 serde_json = { workspace = true }

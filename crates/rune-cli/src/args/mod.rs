@@ -35,6 +35,7 @@ pub(crate) fn error_fmt(args: fmt::Arguments<'_>) -> CliError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DevMode {
     Auto,
+    Cdylib,
     Hot,
     Restart,
 }
@@ -43,10 +44,11 @@ impl DevMode {
     pub fn parse(value: &str) -> Result<Self, CliError> {
         match value {
             "auto" => Ok(Self::Auto),
+            "cdylib" => Ok(Self::Cdylib),
             "hot" => Ok(Self::Hot),
             "restart" => Ok(Self::Restart),
             other => Err(usage_fmt(format_args!(
-                "invalid --mode '{other}'; expected one of: auto, hot, restart"
+                "invalid --mode '{other}'; expected one of: auto, cdylib, hot, restart"
             ))),
         }
     }
@@ -54,6 +56,7 @@ impl DevMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::Cdylib => "cdylib",
             Self::Hot => "hot",
             Self::Restart => "restart",
         }
@@ -117,6 +120,7 @@ pub struct DoctorArgs {
 }
 
 pub use crate::android::{AndroidBuildArgs, AndroidCommand, AndroidRunArgs};
+pub use crate::bundle::BundleArgs;
 pub use crate::preview::PreviewArgs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +190,7 @@ pub enum Command {
     Replay(ReplayArgs),
     Inspect(InspectCommand),
     Android(AndroidCommand),
+    Bundle(BundleArgs),
     Help(Option<String>),
     Version,
     List,
@@ -283,6 +288,7 @@ fn parse_os_impl(
         "replay" => parse_replay(&os_args_to_utf8("replay", &slice[1..])?),
         "inspect" => crate::inspect::parse_inspect(&os_args_to_utf8("inspect", &slice[1..])?),
         "android" => crate::android::parse_android(&os_args_to_utf8("android", &slice[1..])?),
+        "bundle" => crate::bundle::parse_bundle(&os_args_to_utf8("bundle", &slice[1..])?),
         other => {
             if crate::external::is_valid_external_name(other) {
                 let program = match explicit_dirs {

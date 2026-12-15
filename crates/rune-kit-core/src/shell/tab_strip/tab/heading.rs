@@ -67,7 +67,7 @@ pub(super) fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook
         .isolate(0..title.len(), rune::Direction::Auto);
     let fade = k.text_size(FADE);
     let compact = at.density == TabDensity::Compact && has_slot;
-    let open = at.density == TabDensity::Compact && !has_slot;
+    let open = !has_slot;
     let end = if vertical { 0.0 } else { PLAIN_END };
     if at.content_width {
         // Content-width tabs reserve the close/status slot at rest so hovering never covers a

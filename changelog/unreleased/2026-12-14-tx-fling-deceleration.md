@@ -1,0 +1,1 @@
+- **`Tx::fling_with` & `ScrollFling::deceleration`:** Release keyed scroll viewports into constant-deceleration momentum (`pt/s²`) that brakes to exact finite-time rest (`v² / (2a)` over `|v| / a`), with radial 2D decomposition on `scroll_xy`, exact CSS Scroll Snap landing projection, and full elastic overscroll / interruption parity.

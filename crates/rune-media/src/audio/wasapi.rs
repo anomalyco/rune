@@ -267,7 +267,7 @@ pub(crate) unsafe fn write_wasapi_f32_buffer(
 
 /// Shared Windows COM, Win32 event, and WASAPI buffer RAII guards used by both audio output
 /// (`audio::windows`) and audio input (`audio::input::windows`).
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
 mod win {
     use ::windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
     use ::windows::Win32::Media::Audio::{
@@ -410,7 +410,7 @@ mod win {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
 pub(crate) use win::{
     CaptureBufferGuard, ComGuard, OwnedEvent, RenderBufferGuard, SHARED_STREAM_FLAGS,
     wave_format_ex,

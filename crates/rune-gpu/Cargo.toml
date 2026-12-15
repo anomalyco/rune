@@ -6,7 +6,12 @@ license.workspace = true
 description = "GPU adapter selection, backend dispatch, and native Apple Metal backend for Rune."
 
 [features]
-default = ["metal-backend"]
+default = ["gles", "metal-backend", "metal-ray-query", "metal-wgsl-compiler", "wgpu-metal-fallback"]
+# Linux: fall back to OpenGL/GLES when no hardware Vulkan adapter is available, and honor
+# `RUNE_GPU_BACKEND=gl`/`gles`. Off (for example with `default-features = false`), Vulkan-only
+# Linux builds omit `wgpu-hal/gles`, `glow`, `khronos-egl`, and `naga/glsl-out`. No effect on
+# other platforms (Windows never compiles GLES; Android keeps GLES unconditionally).
+gles = ["dep:wgpu-core"]
 # macOS and iOS: Rune's native Metal backend (research/34). Mac apps draw with it by default; an
 # app opts out with `App::gpu_backend(GpuBackend::Wgpu)`, or a launch with `RUNE_GPU_BACKEND=wgpu`,
 # and an app built with `default-features = false` draws with wgpu unless it adds this feature.
@@ -14,17 +19,35 @@ default = ["metal-backend"]
 # backend, which rune-gpu turns on for Apple targets alone. No effect on other platforms: its crates
 # are Apple-only dependencies.
 metal-backend = [
-    "dep:blake3",
     "dep:libc",
     "dep:objc2-core-foundation",
     "dep:objc2-core-graphics",
     "dep:objc2-foundation",
     "dep:objc2-metal",
     "dep:objc2-quartz-core",
-    "dep:parking_lot",
     "dep:raw-window-metal",
-    "dep:wgpu-naga-bridge",
 ]
+# macOS and iOS: runtime WGSL->MSL translation and derived pipeline layouts via `naga` for
+# custom shaders (`ElementShader`, custom `Compositor` WGSL, or unprecompiled shaders) on
+# Rune's native Metal backend. Enabled by `default` and implied by `wgpu-metal-fallback`.
+# Off (with `metal-backend` on), Apple builds omit `naga/msl-out` and `wgpu-naga-bridge` from
+# `rune-gpu` and serve all 46 built-in shaders from `builtin_native*.metallib` and
+# `uber*_native.metallib`, letting Thin LTO strip `naga` from native-Metal-only binaries.
+# macOS and iOS: hardware ray queries (`EXPERIMENTAL_RAY_QUERY`, BLAS/TLAS builds, refits,
+# compaction, and `MTLResidencySet` residency) on Rune's native Metal backend. Enabled by
+# `default`; off (for example `default-features = false, features = ["metal-backend"]`), Apple
+# builds omit `metal::ray_query` and ray-tracing `objc2-metal` modules at compile and link time.
+metal-ray-query = [
+    "objc2-metal?/MTLAccelerationStructure",
+    "objc2-metal?/MTLAccelerationStructureCommandEncoder",
+    "objc2-metal?/MTLAccelerationStructureTypes",
+    "objc2-metal?/MTLResidencySet",
+]
+metal-wgsl-compiler = ["dep:naga", "dep:wgpu-naga-bridge"]
+# macOS and iOS: compile `wgpu/metal` (`wgpu-hal/metal`) alongside `metal-backend` for
+# `GpuBackend::Wgpu`, iOS default wgpu, and runtime fallback. Off (with `metal-backend` on),
+# Apple builds omit `wgpu-hal/metal` and rely solely on Rune's native Metal backend.
+wgpu-metal-fallback = ["wgpu/metal", "metal-wgsl-compiler"]
 # Live GPU resource counters (`Device::get_internal_counters`) for the storage-swap buffer-count test.
 test-gpu-counters = ["wgpu/counters"]
 
@@ -34,29 +57,26 @@ procwatch = { workspace = true }
 rune-core = { workspace = true }
 # `health::poll` lives there, below every crate that waits on the GPU.
 rune-staging = { workspace = true }
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-pollster = { workspace = true }
+wgpu = { workspace = true, features = ["std", "wgsl"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wgpu = { workspace = true, features = ["webgpu"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-blake3 = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
+# Native Metal runtime WGSL->MSL translation (gated behind default `metal-wgsl-compiler`).
+naga = { version = "~30.0.1", default-features = false, features = ["msl-out", "wgsl-in"], optional = true }
 objc2 = { workspace = true }
 objc2-core-foundation = { workspace = true, optional = true, features = ["std", "CFCGTypes", "CFString", "objc2"] }
 objc2-core-graphics = { workspace = true, optional = true, features = ["std", "CGColorSpace"] }
 objc2-foundation = { workspace = true, optional = true, features = ["std", "NSArray", "NSData", "NSError", "NSObject", "NSProcessInfo", "NSRange", "NSString", "NSURL"] }
-objc2-metal = { workspace = true, optional = true, features = ["std", "MTLAccelerationStructure", "MTLAccelerationStructureCommandEncoder", "MTLAccelerationStructureTypes", "MTLAllocation", "MTLArgument", "MTLBinaryArchive", "MTLBlitCommandEncoder", "MTLBlitPass", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLComputeCommandEncoder", "MTLComputePass", "MTLComputePipeline", "MTLCounters", "MTLDepthStencil", "MTLDevice", "MTLDrawable", "MTLEvent", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResidencySet", "MTLResource", "MTLSampler", "MTLStageInputOutputDescriptor", "MTLTexture", "MTLTypes", "MTLVertexDescriptor"] }
+objc2-metal = { workspace = true, optional = true, features = ["std", "MTLArgument", "MTLBinaryArchive", "MTLBlitCommandEncoder", "MTLBlitPass", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLComputeCommandEncoder", "MTLComputePass", "MTLComputePipeline", "MTLCounters", "MTLDepthStencil", "MTLDevice", "MTLDrawable", "MTLEvent", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResource", "MTLSampler", "MTLStageInputOutputDescriptor", "MTLTexture", "MTLTypes", "MTLVertexDescriptor"] }
 objc2-quartz-core = { version = "0.3.2", optional = true, default-features = false, features = ["std", "bitflags", "CAEDRMetadata", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal"] }
-parking_lot = { version = "0.12", optional = true }
 raw-window-metal = { version = "1.1", optional = true }
 wgpu-naga-bridge = { workspace = true, optional = true }
-# wgpu's Metal backend and `custom` backend (`metal-backend` plugs into it), on Apple targets alone:
-# off Apple, wgpu compiles neither `wgpu-hal/metal` nor `naga/msl-out`, and dispatches with no branch.
-wgpu = { workspace = true, features = ["metal", "custom"] }
+# `custom` backend (`metal-backend` plugs into it), on Apple targets alone.
+# `wgpu/metal` fallback is gated behind the default `wgpu-metal-fallback` feature above.
+wgpu = { workspace = true, features = ["custom"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 wgpu = { workspace = true, features = ["dx12"] }
@@ -66,8 +86,12 @@ windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
-# Older Linux GPUs and VMs without hardware Vulkan fall back to OpenGL/GLES before CPU rendering.
-wgpu = { workspace = true, features = ["gles"] }
+# Older Linux GPUs and VMs without hardware Vulkan fall back to OpenGL/GLES before CPU rendering
+# (gated behind the default `gles` feature via Linux-only `wgpu-core/gles` so Vulkan-only Linux
+# builds omit `glow`/`khronos-egl` and Windows never pulls GLES; `wgpu-core::Instance::new`
+# registers `hal::api::Gles` from `wgpu-core/gles` directly while `wgpu/vulkan` satisfies
+# `wgpu::Instance::enabled_backend_features()`, though that helper itself only reflects `wgpu/gles`).
+wgpu-core = { version = "~30.0.1", default-features = false, features = ["gles"], optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Android emulators and older drivers may expose GLES without Vulkan.

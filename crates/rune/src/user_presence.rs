@@ -46,7 +46,7 @@ pub struct UserPresenceOptions {
 
 impl Default for UserPresenceOptions {
     fn default() -> Self {
-        Self {
+        crate::runtime::hooks::register_user_presence(); Self {
             reason: String::new(),
             cancel: None,
             allow_device_credential: true,
@@ -58,7 +58,7 @@ impl UserPresenceOptions {
     /// Creates options for the given caller-supplied `reason`, with `allow_device_credential`
     /// enabled (`true`) and no custom `cancel` label.
     pub fn new(reason: impl Into<String>) -> Self {
-        Self {
+        crate::runtime::hooks::register_user_presence(); Self {
             reason: reason.into(),
             cancel: None,
             allow_device_credential: true,
@@ -126,6 +126,7 @@ impl UserPresenceOptions {
         Ok(())
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub(crate) fn to_json(&self) -> serde_json::Value {
         let mut v = serde_json::json!({
             "reason": self.reason.trim(),
@@ -325,6 +326,7 @@ impl Tx {
         options: UserPresenceOptions,
         on_answer: impl FnOnce(&mut S, UserPresenceResult, &mut Tx) + 'static,
     ) {
+        crate::runtime::hooks::register_user_presence();
         let on_answer: AnswerFn = Box::new(move |s, result, tx| {
             // None once a playground stage that issued the request has been dropped.
             if let Some(s) = s.cast::<S>() {

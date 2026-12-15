@@ -34,8 +34,8 @@ fn enter_key_hint_variants_html_tokens_and_size_locks() {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
         assert_eq!(
             std::mem::size_of::<Node>(),
-            144,
-            "Node must remain 144 bytes"
+            136,
+            "Node must remain 136 bytes"
         );
     }
 }
@@ -382,24 +382,45 @@ fn web_key_drives_undo_and_redo_for_ios_and_non_mac_history_chords() {
     assert_eq!(rt.state.text, "start more");
 
     // Verify bridge.js's emitted Undo/Redo chords resolve cleanly on all three KeyPlatforms.
+    // On native test builds, `held(mods, platform)` folds `Mods::cmd` into the host build's own
+    // primary key (Super on macOS, Ctrl elsewhere) whereas on wasm32 it reads `(ctrl, logo)`
+    // directly; mirror `window::keys_tests::check_chords` by clearing `cmd` for cross-platform
+    // evaluation while asserting raw `web_mods` sets `cmd: true` and matches on the host platform.
     for (platform, ctrl, meta) in [
         (crate::KeyPlatform::Mac, false, true),
         (crate::KeyPlatform::Linux, true, false),
         (crate::KeyPlatform::Windows, true, false),
     ] {
         for shift in [false, true] {
+            let raw_matching = crate::input::key_table::web_mods(shift, ctrl, false, meta);
+            assert!(raw_matching.cmd);
             let matching = crate::KeyEvent {
                 key: crate::Key::Command('z'),
-                mods: crate::input::key_table::web_mods(shift, ctrl, false, meta),
+                mods: crate::Mods { cmd: false, ..raw_matching },
             };
             assert_eq!(matching.edit_command_on(platform), Some('z'));
             assert_eq!(matching.mods.shift, shift);
 
+            let raw_mismatched = crate::input::key_table::web_mods(shift, !ctrl, false, !meta);
+            assert!(raw_mismatched.cmd);
             let mismatched = crate::KeyEvent {
                 key: crate::Key::Command('z'),
-                mods: crate::input::key_table::web_mods(shift, !ctrl, false, !meta),
+                mods: crate::Mods { cmd: false, ..raw_mismatched },
             };
             assert_eq!(mismatched.edit_command_on(platform), None);
+
+            if platform == crate::KeyPlatform::current() {
+                let host_matching = crate::KeyEvent {
+                    key: crate::Key::Command('z'),
+                    mods: raw_matching,
+                };
+                assert_eq!(host_matching.edit_command_on(platform), Some('z'));
+                let host_mismatched = crate::KeyEvent {
+                    key: crate::Key::Command('z'),
+                    mods: raw_mismatched,
+                };
+                assert_eq!(host_mismatched.edit_command_on(platform), None);
+            }
         }
     }
 }

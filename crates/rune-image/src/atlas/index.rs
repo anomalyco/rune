@@ -58,7 +58,11 @@ impl ImageAtlas {
             && !page.touched
         {
             page.touched = true;
-            self.touched_pages.push(page_idx);
+            if self.gpu_budget_active() {
+                self.touched_pages.push(page_idx);
+            } else {
+                self.budget_indices_dirty = true;
+            }
         }
     }
 
@@ -67,8 +71,7 @@ impl ImageAtlas {
         let frame = self.frame;
         let (was_touched, page_idx) = {
             let slot = self.slots.get_mut(&key)?;
-            let was = slot.touched;
-            slot.touched = true;
+            let was = slot.exposure.touch(true);
             slot.last_frame = frame;
             (was, slot.page)
         };
@@ -91,14 +94,16 @@ impl ImageAtlas {
             if !list.contains(&key.1) {
                 list.push(key.1);
             }
-        } else {
+        } else if self.gpu_budget_active() {
             self.unmanaged_slots.insert(key);
             self.unmanaged_pages.insert(page_idx);
             self.budget_pages_dirty = true;
+        } else {
+            self.budget_indices_dirty = true;
         }
     }
 
-    fn unindex_slot_kind(&mut self, key: SlotKey, page_idx: usize) {
+    pub(super) fn unindex_slot_kind(&mut self, key: SlotKey, page_idx: usize) {
         let Some(page) = self.pages.get(page_idx) else { return };
         if page.is_standalone_image() {
             if let Some(list) = self.head_slots_by_source.get_mut(&key.0) {
@@ -114,15 +119,17 @@ impl ImageAtlas {
                     self.tail_slots_by_source.remove(&key.0);
                 }
             }
-        } else {
+        } else if self.gpu_budget_active() {
             self.unmanaged_slots.remove(&key);
             self.budget_pages_dirty = true;
+        } else {
+            self.budget_indices_dirty = true;
         }
     }
 
     pub(super) fn insert_indexed_slot(&mut self, key: SlotKey, slot: Slot) {
         let new_page = slot.page;
-        let touched = slot.touched;
+        let touched = slot.exposure.is_touched();
         if let Some(old) = self.slots.remove(&mut self.pages, &key) {
             self.unindex_slot_kind(key, old.page);
         }
@@ -172,6 +179,14 @@ impl ImageAtlas {
         // quad can sample `index` and any unmounted previous-frame quad is already diffed by
         // `Damage::plan`. Still mark `index` dirty so `upload_images` releases its GPU texture.
         self.mark_page_dirty(index);
+    }
+
+    /// Rebuilds budget indices once after non-budgeted frames if GPU residency budgeting reactivates.
+    #[inline]
+    pub(super) fn ensure_budget_indices(&mut self) {
+        if self.budget_indices_dirty {
+            self.rebuild_budget_indices();
+        }
     }
 
     /// Rebuilds the O(1) source/free/shown/unmanaged indices after a full-retain maintenance pass
@@ -225,13 +240,14 @@ impl ImageAtlas {
                 self.unmanaged_slots.insert(key);
                 self.unmanaged_pages.insert(slot.page);
             }
-            if slot.shown {
+            if slot.exposure.is_shown() {
                 self.shown_slots.push(key);
             }
-            if slot.touched {
+            if slot.exposure.is_touched() {
                 self.touched_slots.push(key);
             }
         }
+        self.budget_indices_dirty = false;
         self.budget_pages_dirty = true;
     }
 }

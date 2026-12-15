@@ -690,7 +690,8 @@ fn passive_scroll_keep_allows_idle_build_skip_and_moved_target_rebuilds() {
                 el().key(format!("r{i}"))
                     .w_full()
                     .h(if i >= 20 { 12.0 } else { 32.0 })
-                    .fill(if i % 2 == 0 { BG_EVEN } else { BG_ODD }),
+                    .fill(if i % 2 == 0 { BG_EVEN } else { BG_ODD })
+                    .transition(crate::Transition::none()),
             );
         }
         col()

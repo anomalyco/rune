@@ -79,13 +79,13 @@ impl RuntimeCore {
             if self.scroll.wheel_delta(now, dx, dy, ev.mods, pending) { self.trackpad_lost(); }
         }
         // A notch or not is the run's to decide, not each delta's: when an active `Precise` run
-        // overrides a mid-swipe notched event, clear `notch` and `ticks` and mark `precise = true`
+        // overrides a mid-swipe notched event, clear `notch`, `ticks`, and `ticks_x` and mark `precise = true`
         // so downstream routing (`wheel_x_from_vertical` / `El::scroll_x_wheel`) keeps treating it
         // as part of the trackpad run.
         let ev = if moved {
             let notched = self.scroll.wheel_notched(self.now_clock(), ev.notch);
             if ev.notch && !notched {
-                WheelEvent { notch: false, precise: true, ticks: None, ..ev }
+                WheelEvent { notch: false, precise: true, ticks: None, ticks_x: None, ..ev }
             } else {
                 WheelEvent { notch: notched, ..ev }
             }
@@ -114,27 +114,38 @@ impl RuntimeCore {
         }
     }
 
-    /// Dismisses an active modal ([`crate::El::modal_wheel_outside`]) or non-modal scrim
-    /// ([`crate::El::wheel_dismiss_below`]) on an outside non-momentum wheel and queues
-    /// [`Action::WheelRepost`] so the delta routes beneath once the dismissal commits.
-    pub(super) fn dismiss_modal_on_wheel(&mut self, gesture: Attempt, ev: WheelEvent, phased: bool) -> bool {
-        if ev.momentum { return false; }
+    pub(super) fn modal_wheel_dismiss_target(
+        &self,
+        gesture: Attempt,
+        ev: WheelEvent,
+        phased: bool,
+    ) -> Option<action::WheelRepostTarget> {
+        if ev.momentum { return None; }
         let owner_allows = (matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked { .. })
             && !(phased && self.scroll.wheel_forward_of(gesture).is_some()))
             || (!phased && matches!(self.scroll.wheel_owner(), WheelOwner::Vertical | WheelOwner::Horizontal(_)));
-        if !owner_allows { return false; }
-        let target = if let Some(i) = self.modal_blocking_point(ev.x, ev.y)
+        if !owner_allows { return None; }
+        if let Some(i) = self.modal_blocking_point(ev.x, ev.y)
             && self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.wheel_outside && m.dismiss.is_some())
         {
-            action::WheelRepostTarget::Modal { modal: self.tree.nodes[i].path.to_string(), outer: self.outer_modal_path(i) }
+            Some(action::WheelRepostTarget::Modal { modal: self.tree.nodes[i].path.to_string(), outer: self.outer_modal_path(i) })
         } else if let Some(i) = self.chain_start(ev.x, ev.y)
             && self.tree.nodes[i].focus.get().is_some_and(|f| f.wheel_dismiss)
             && self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_press.is_some())
             && !self.covered_by_overlay_above(i, ev.x, ev.y)
         {
             let outer = self.active_modal().map(|m| self.tree.nodes[m].path.to_string());
-            action::WheelRepostTarget::Scrim { scrim: self.tree.nodes[i].path.to_string(), outer }
+            Some(action::WheelRepostTarget::Scrim { scrim: self.tree.nodes[i].path.to_string(), outer })
         } else {
+            None
+        }
+    }
+
+    /// Dismisses an active modal ([`crate::El::modal_wheel_outside`]) or non-modal scrim
+    /// ([`crate::El::wheel_dismiss_below`]) on an outside non-momentum wheel and queues
+    /// [`Action::WheelRepost`] so the delta routes beneath once the dismissal commits.
+    pub(super) fn dismiss_modal_on_wheel(&mut self, gesture: Attempt, ev: WheelEvent, phased: bool) -> bool {
+        let Some(target) = self.modal_wheel_dismiss_target(gesture, ev, phased) else {
             return false;
         };
         if !matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked { .. }) {
@@ -494,8 +505,9 @@ impl RuntimeCore {
         let mut at = self.chain_start(x, y);
         while let Some(i) = at {
             if self.subtree_exiting(i) || !self.allowed(i) { break; }
-            if self.tree.nodes[i].handlers.gestures.as_deref()
-                .is_some_and(|g| g.magnify.is_some() || g.rotate.is_some())
+            if !self.node_disabled(i)
+                && self.tree.nodes[i].handlers.gestures.as_deref()
+                    .is_some_and(|g| g.magnify.is_some() || g.rotate.is_some())
             {
                 return true;
             }
@@ -517,7 +529,9 @@ impl RuntimeCore {
         while let Some(i) = at {
             if self.subtree_exiting(i) || !self.allowed(i) { break; }
             let n = &self.tree.nodes[i];
-            if n.handlers.gestures.as_deref().is_some_and(&has) { chain.push(n.path.to_string()); }
+            if !self.node_disabled(i) && n.handlers.gestures.as_deref().is_some_and(&has) {
+                chain.push(n.path.to_string());
+            }
             at = n.parent();
         }
         chain
@@ -551,7 +565,7 @@ impl RuntimeCore {
 
     /// Element `path` (not exiting or inert) and the handler `pick` takes from its canvas input.
     fn gesture_handler<F>(&self, path: &str, pick: impl Fn(&CanvasInput) -> Option<F>) -> Option<(usize, F)> {
-        let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.allowed(i))?;
+        let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.allowed(i) && !self.node_disabled(i))?;
         Some((i, pick(self.tree.nodes[i].handlers.gestures.as_deref()?)?))
     }
 
@@ -631,6 +645,7 @@ impl RuntimeCore {
         let target = std::iter::successors(hit, |&i| self.tree.nodes[i].parent())
             .take_while(|&i| !self.subtree_exiting(i) && self.allowed(i))
             .find_map(|i| {
+                if self.node_disabled(i) { return None; }
                 let h = &self.tree.nodes[i].handlers;
                 if self.takes_button(i, button) && (h.on_press.is_some() || h.on_drag.is_some()) { return Some((i, None)); }
                 if !middle { return None; }
@@ -702,7 +717,7 @@ impl RuntimeCore {
 
     /// Some reachable element has an `on_wheel` handler.
     pub(crate) fn hears_wheel(&self) -> bool {
-        self.tree.nodes.iter().enumerate().any(|(i, n)| n.handlers.get().is_some_and(|h| h.gestures.as_ref().is_some_and(|g| g.wheel.is_some())) && self.allowed(i))
+        self.tree.nodes.iter().enumerate().any(|(i, n)| n.handlers.get().is_some_and(|h| h.gestures.as_ref().is_some_and(|g| g.wheel.is_some())) && self.allowed(i) && !self.node_disabled(i))
     }
 }
 
@@ -721,3 +736,7 @@ mod modal_wheel_tests;
 #[cfg(test)]
 #[path = "wheel_passes_below_tests.rs"]
 mod wheel_passes_below_tests;
+
+#[cfg(test)]
+#[path = "disabled_gesture_tests.rs"]
+mod disabled_gesture_tests;

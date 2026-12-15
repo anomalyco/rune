@@ -265,6 +265,35 @@ impl PaintState {
         }
     }
 
+    /// Per-node causal pinned-growth prefix phase in points (`0.0` when inactive).
+    #[inline(always)]
+    pub(in crate::runtime) fn row_phase_pt_at(&self, i: usize) -> f64 {
+        self.row_phase_pt.get(i).copied().unwrap_or(0.0)
+    }
+
+    /// Per-node causal pinned-growth post-row phase in points (`0.0` when inactive).
+    #[inline(always)]
+    pub(in crate::runtime) fn row_after_phase_pt_at(&self, i: usize) -> f64 {
+        self.row_after_phase_pt.get(i).copied().unwrap_or(0.0)
+    }
+
+    /// Per-node exact `f64` growth row vertical shift (`0.0` when inactive).
+    #[inline(always)]
+    pub(in crate::runtime) fn row_dy_exact_at(&self, i: usize) -> f64 {
+        self.row_dy_exact.get(i).copied().unwrap_or(0.0)
+    }
+
+    /// Materializes `row_phase_pt`, `row_after_phase_pt`, and `row_dy_exact` lazily when any
+    /// stack has non-zero `row_dy` or pinned causal prefix phase.
+    #[inline]
+    pub(in crate::runtime) fn ensure_row_phases(&mut self, n_nodes: usize) {
+        if self.row_phase_pt.is_empty() && n_nodes > 0 {
+            self.row_phase_pt.resize(n_nodes, 0.0);
+            self.row_after_phase_pt.resize(n_nodes, 0.0);
+            self.row_dy_exact.resize(n_nodes, 0.0);
+        }
+    }
+
     /// Per-node painted scale (`1.0` when no non-unit scale was painted this frame).
     #[inline(always)]
     pub(crate) fn drawn_scale_at(&self, i: usize) -> f32 {

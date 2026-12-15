@@ -601,7 +601,7 @@ fn parse_length(raw: &str) -> SvgLength {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "svg")))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg")))]
 #[wasm_bindgen::prelude::wasm_bindgen(module = "/src/from_url.js")]
 extern "C" {
     /// Resolves to `[width, height, Uint8Array]`, straight sRGB RGBA rasterized natively by the
@@ -617,7 +617,7 @@ extern "C" {
 
 /// Validates and rasterizes SVG or SVGZ bytes natively in the browser through `decodeSvg`,
 /// returning `(width, height, intrinsic, straight_rgba8)`.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "svg")))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg")))]
 pub(crate) async fn rasterize_in_browser(
     label: &str,
     bytes: &[u8],

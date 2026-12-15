@@ -1,0 +1,1 @@
+- Step `code_editor` gutter numbers, aligned gutter lines, and fold disclosure buttons without springing during wrap-width refinement, skip pixel-snapping hidden zero-height `popup_list` empty rows during fractional shifts, and anchor scroll bar thumb grabs to exact unrounded geometry so grabbing or dragging never jumps the scroll offset.

@@ -22,6 +22,9 @@ mod abi_tests;
 pub mod cpu;
 pub mod glass;
 mod gpu;
+mod metal;
+#[cfg(test)]
+mod metal_tests;
 mod prim;
 mod render;
 mod resolve;
@@ -291,6 +294,7 @@ impl LightRenderer {
     /// `width`×`height` device px output in `output_format`. Pass times are recorded only once timing is on
     /// ([`LightRenderer::set_timing`]) and the device has `Features::TIMESTAMP_QUERY`.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32, output_format: wgpu::TextureFormat) -> LightRenderer {
+        crate::metal::register_builtin_library();
         use wgpu::ShaderStages as S;
         let c = S::COMPUTE;
         let f = S::FRAGMENT;

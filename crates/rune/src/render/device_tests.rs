@@ -140,7 +140,7 @@ fn dx12_presentation_system_env_child() {
     #[cfg(target_os = "windows")]
     {
         let instance = Gpu::instance();
-        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+        let adapters = rune_core::task::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
         assert!(!adapters.is_empty(), "DX12 instance ({expected:?}) must enumerate adapters offscreen");
     }
 }
@@ -235,7 +235,7 @@ fn surface_refused_falls_back_across_real_adapters_hardware_before_software() {
 
     if !Gpu::test_adapter_available() { return; }
     let instance = Gpu::instance();
-    let available = pollster::block_on(instance.enumerate_adapters(Gpu::default_backends()));
+    let available = rune_core::task::block_on(instance.enumerate_adapters(Gpu::default_backends()));
     if available.len() < 2 {
         return eprintln!("skipped: machine exposes fewer than two adapters ({})", available.len());
     }
@@ -503,7 +503,7 @@ fn rejected_classic_shader_falls_back_across_real_adapters_hardware_before_softw
 
     if !Gpu::test_adapter_available() { return; }
     let instance = Gpu::instance();
-    let available = pollster::block_on(instance.enumerate_adapters(Gpu::default_backends()));
+    let available = rune_core::task::block_on(instance.enumerate_adapters(Gpu::default_backends()));
     if available.len() < 2 {
         return eprintln!("skipped: machine exposes fewer than two adapters ({})", available.len());
     }
@@ -622,17 +622,18 @@ fn headless_run_rejected_shader_child() {
     use super::super::shader_check;
     let _turn = crate::tooling::headless_run::test_turn();
     let path = crate::env::var("RUNE_TEST_HEADLESS_SNAP").expect("snap path env");
-    shader_check::with_uber_shaders_refused(true, || {
-        crate::tooling::run_windows_with_args(
-            crate::RunOptions::default(),
-            ["--snap".into(), path],
-            |_| [crate::WindowSpec::from_app("main", crate::App::new(crate::AppSpec::new("test", (40.0, 30.0), || (), |_, _| crate::el())))],
-        )
+    crate::tooling::with_process_exit_allowed(|| {
+        shader_check::with_uber_shaders_refused(true, || {
+            crate::tooling::run_windows_with_args(
+                crate::RunOptions::default(),
+                ["--snap".into(), path],
+                |_| [crate::WindowSpec::from_app("main", crate::App::new(crate::AppSpec::new("test", (40.0, 30.0), || (), |_, _| crate::el())))],
+            )
+        });
     });
 }
 
-/// Fallible headless entry points (`App::try_run`, `try_run_windows_with_args`) return `Err`
-/// instead of ending the test process when GPU/shader setup fails.
+/// Fallible headless entry points return `Err` instead of exiting when GPU/shader setup fails.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn try_run_headless_returns_error_instead_of_exiting_process() {
@@ -658,8 +659,7 @@ fn try_run_headless_returns_error_instead_of_exiting_process() {
     assert!(!snap.exists(), "failed headless run must not write a snap image");
 }
 
-/// A headless run whose every adapter rejects the last-resort shader exits non-zero with the
-/// shader error on stderr instead of writing a blank image or panicking.
+/// Headless runs exit non-zero (die = 2) with stderr error when every adapter rejects shaders.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn headless_run_exits_nonzero_when_every_adapter_rejects_classic_shader() {
@@ -693,9 +693,7 @@ fn headless_run_exits_nonzero_when_every_adapter_rejects_classic_shader() {
     assert!(!snap.exists(), "failed headless run must not write a snap image");
 }
 
-/// Simulates a Linux direct-driver instance whose single driver cannot serve a surface: when
-/// `pick_first_adapter` finds no usable adapter on the restricted instance, the fallback chain
-/// widens once to the unlimited instance, recreates the surface, and succeeds.
+/// Linux direct-driver pick failure widens once to the unlimited instance and succeeds.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn direct_driver_pick_failure_widens_once_to_unlimited_instance() {

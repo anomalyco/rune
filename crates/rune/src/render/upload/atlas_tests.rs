@@ -4,6 +4,13 @@ use super::*;
 use crate::Icon;
 use crate::text::{ATLAS_SIZE, TextSystem, outline::{OutlineStore, WIDTH}};
 
+#[cfg(not(target_arch = "wasm32"))]
+fn lock_image_budget_shared() -> std::sync::RwLockReadGuard<'static, ()> {
+    crate::render::image_upload_offthread_tests::lock_gpu_image_test_shared()
+}
+#[cfg(target_arch = "wasm32")]
+fn lock_image_budget_shared() {}
+
 const SIZE: (u32, u32) = (64, 32);
 
 const ICON: Icon = Icon { name: "box", view: 16.0, body: r#"<rect x="2" y="2" width="12" height="12" fill="currentColor"/>"# };
@@ -62,6 +69,7 @@ fn assert_page_matches(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgp
 /// both icons' texels reach the page.
 #[test]
 fn a_small_icon_update_uploads_only_its_rectangle() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -93,6 +101,7 @@ fn a_small_icon_update_uploads_only_its_rectangle() {
 /// 0's icon comes back with them, and page 1's texels are the ones it uploaded before.
 #[test]
 fn a_page_zero_growth_resends_that_page_only() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -142,6 +151,7 @@ fn a_page_zero_growth_resends_that_page_only() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn secondary_atlas_page_grows_lazily_without_resending_page_zero() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -192,6 +202,7 @@ fn secondary_atlas_page_grows_lazily_without_resending_page_zero() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn give_back_partial_frees_atlas_rect_scratch_and_recovers_on_next_upload() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -226,6 +237,7 @@ fn give_back_partial_frees_atlas_rect_scratch_and_recovers_on_next_upload() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn give_back_all_frees_atlas_rect_scratch_and_recovers_on_next_upload() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -260,6 +272,7 @@ fn give_back_all_frees_atlas_rect_scratch_and_recovers_on_next_upload() {
 /// `mark_dirty_rect`) still upload full page width and never drop pixels.
 #[test]
 fn direct_dirty_mutation_uploads_full_width_pixels() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -290,6 +303,7 @@ fn direct_dirty_mutation_uploads_full_width_pixels() {
 /// A fresh renderer's first upload of a small icon sends only its narrow rectangle, not full rows.
 #[test]
 fn first_upload_of_small_icon_sends_only_its_rectangle() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut text = TextSystem::default();
@@ -313,6 +327,7 @@ fn first_upload_of_small_icon_sends_only_its_rectangle() {
 /// changed sub-rectangle and lands byte-exact texels for both filled masks and rasterized icons.
 #[test]
 fn fill_masks_tracks_dirty_rect_for_sub_rect_and_byte_exact_handover() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
 
@@ -403,6 +418,7 @@ fn fill_masks_tracks_dirty_rect_for_sub_rect_and_byte_exact_handover() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn explicit_dirty_rows_survive_windfoil_promotion_and_resend_uploads() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -458,6 +474,7 @@ fn explicit_dirty_rows_survive_windfoil_promotion_and_resend_uploads() {
 /// pixels across incremental updates, page growth, and fresh-renderer `invalidate()` recovery.
 #[test]
 fn gpu_prepare_drops_flat_cpu_page_shadows_and_survives_invalidate() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -509,6 +526,7 @@ fn gpu_prepare_drops_flat_cpu_page_shadows_and_survives_invalidate() {
 /// `atlas_content_gen` on both overflow drops and page-0-only resets even with zero new uploads.
 #[test]
 fn scale_purge_reclaims_overflow_gpu_pages_and_invalidates_layer_render_sig() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -558,6 +576,7 @@ fn scale_purge_reclaims_overflow_gpu_pages_and_invalidates_layer_render_sig() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -602,7 +621,7 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
     text.release_masks_keeping_backing();
     text.begin_frame();
     assert!(text.icon_quad(&ICON, 1900, [0.0, 0.0]).is_some());
-    assert!(text.icon_quad(&ICON, 100, [0.0, 0.0]).is_some());
+    assert!(text.icon_quad(&ICON, 200, [0.0, 0.0]).is_some());
     assert_eq!(text.atlas.page_count(), 2);
     assert!(text.atlas.page_rows(1) <= ATLAS_START_ROWS);
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
@@ -610,13 +629,19 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
     assert_eq!(renderer.atlas_pages[0].0.height(), 1024, "prepare defers non-empty 4x shrink until trim/rest");
 
     renderer.trim_unused(&mut text.atlas.resident_caches, &images);
-    if cfg!(target_vendor = "apple") {
-        assert_eq!(renderer.atlas_pages[0].0.height(), 1024, "Apple Silicon keeps non-empty page off blit shrink");
+    if cfg!(target_vendor = "apple")
+        || !renderer.atlas_pages[0].0.usage().contains(wgpu::TextureUsages::COPY_SRC)
+    {
+        assert_eq!(
+            renderer.atlas_pages[0].0.height(),
+            1024,
+            "Apple Silicon and non-COPY_SRC pages stay off blit shrink",
+        );
     } else {
         assert_eq!(
             renderer.atlas_pages[0].0.height(),
             ATLAS_START_ROWS,
-            "non-Apple trim_unused must shrink 4x oversized live glyph atlas page",
+            "non-Apple COPY_SRC trim_unused must shrink 4x oversized live glyph atlas page",
         );
         if gpu.backend() != wgpu::Backend::Noop {
             assert_page_matches(device, queue, &renderer.atlas_pages[0].0, &text.atlas, 1, "after 4x hysteresis shrink");
@@ -659,7 +684,9 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
         min_rows,
         "4x oversized OutlineStore must shrink GPU outline texture back to MIN_ROWS",
     );
-    if !cfg!(target_vendor = "apple") && gpu.backend() != wgpu::Backend::Noop {
+    if shrunk_outlines.usage().contains(wgpu::TextureUsages::COPY_SRC)
+        && gpu.backend() != wgpu::Backend::Noop
+    {
         let read_rows = 4u32;
         let bytes_per_row = WIDTH * 16;
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -701,6 +728,7 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
 #[cfg(all(not(target_arch = "wasm32"), not(target_vendor = "apple")))]
 #[test]
 fn gpu_mask_page_growth_preserves_promoted_texels_via_copy_src() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);

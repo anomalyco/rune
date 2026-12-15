@@ -185,7 +185,7 @@ impl ApplicationHandler<Wake> for Browser {
                 document.set_title(app.title);
                 if let Some(body) = document.body() {
                     let style = body.style();
-                    for (name, value) in [("margin", "0"), ("overflow", "hidden"), ("overscroll-behavior", "none")] {
+                    for (name, value) in [("margin", "0"), ("overflow", "hidden"), ("overscroll-behavior-y", "none")] {
                         style.set_property(name, value).ok();
                     }
                 }
@@ -198,9 +198,14 @@ impl ApplicationHandler<Wake> for Browser {
         // `CpuFirst::Only` by painting directly onto their own 2D canvas without an underlay or
         // opacity hand-off; document pages and inline canvases under Auto/Gpu/Off start on the GPU.
         let asked = cpu_first_asked();
+        let (web_cpu_first, web_asked) = if cfg!(feature = "cpu-boot") {
+            (app.cpu_first, asked.as_deref())
+        } else {
+            (crate::CpuFirst::Off, None)
+        };
         self.start = web_math::cpu_canvas::resolve_web_start(
-            app.cpu_first,
-            asked.as_deref(),
+            web_cpu_first,
+            web_asked,
             self.document,
             self.embedded,
             self.gpu_loss_policy,
@@ -542,12 +547,8 @@ impl ApplicationHandler<Wake> for Browser {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
         if panic_hook::is_panicked() { event_loop.exit(); return; }
-        if self.islands.has_window(window_id) {
-            self.islands.drain_lost_devices(&mut self.shared_webgpu);
-            self.islands.window_event(window_id, event, &self.proxy);
-            if self.islands.should_exit_loop() { event_loop.exit(); }
-            return;
-        }
+        let primary_id = self.window.as_deref().map(Window::id);
+        let Some(event) = self.islands.filter_primary_window_event(event_loop, primary_id, window_id, event, &self.proxy, &mut self.shared_webgpu) else { return };
         if matches!(event, WindowEvent::Focused(_)) { return; }
         if let WindowEvent::Occluded(occluded) = event {
             self.occluded = occluded;

@@ -30,6 +30,7 @@ impl AnimationStore {
                 self.l_layer[l] = Layer::REST;
                 self.l_target[l] = target;
                 self.l_origin[l] = target;
+                self.l_value[l] = target;
                 0.0
             }
             Curve::Decay(d) => {

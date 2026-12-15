@@ -19,6 +19,7 @@ mod layout;
 mod phase;
 mod presence;
 mod props;
+mod resting;
 mod sparse;
 mod storage;
 mod trailing;
@@ -28,7 +29,8 @@ mod tree;
 use intern::{TransitionId, TransitionTable, VisualId, VisualTable};
 use layout::D;
 use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
-use sparse::{FLAG_ALIVE, is_default_anchor};
+use resting::{PrevActivePose, RestingStore, SlotRef, decode_slot, encode_resting};
+use sparse::{FLAG_ALIVE, is_default_anchor, rect_edges_roundtrip_exact};
 use storage::{HotTrackSlab, LastPose, PresenceSlab, PresenceSlot, PresentedExtra};
 
 const NONE: u32 = u32::MAX;
@@ -328,13 +330,317 @@ const REST_ZERO: Rest = Rest {
     moving: false,
 };
 
+const EMPTY: u32 = NONE;
+const MIN_DENSE_CAP: usize = 256;
+const MAX_DENSE_CAP: usize = (isize::MAX as usize) / core::mem::size_of::<u32>();
+
+/// Hybrid dense/sparse `NodeId(u64) -> raw slot handle (u32)` index for [`Scene`].
+///
+/// Sequential node IDs (`0..N`) resolve via a single slice load in `dense` (`EMPTY = u32::MAX`
+/// sentinel), while high sparse IDs (`>= dense_cap`) spill into `sparse` so a single huge ID can
+/// never blow up `dense`.
+///
+/// Disjoint partition invariant:
+/// - Every key `k` with `usize::try_from(k) == Ok(idx)` and `idx < dense.len()` lives exclusively
+///   in `dense[idx]` (never in `sparse`).
+/// - Every key `k >= dense.len() as u64` lives exclusively in `sparse` (if present).
+/// - `dense_live` equals the exact count of `dense` slots `!= EMPTY`.
+/// - `sparse_min_key` is a lower bound on all keys currently in `sparse` (`u64::MAX` when empty).
+pub(super) struct SceneIndex {
+    dense: Vec<u32>,
+    sparse: FxMap<u64, u32>,
+    dense_live: usize,
+    sparse_min_key: u64,
+    #[cfg(test)]
+    promote_scans: usize,
+}
+
+impl Default for SceneIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SceneIndex {
+    pub(super) fn new() -> Self {
+        Self {
+            dense: Vec::new(),
+            sparse: FxMap::default(),
+            dense_live: 0,
+            sparse_min_key: u64::MAX,
+            #[cfg(test)]
+            promote_scans: 0,
+        }
+    }
+
+    pub(super) fn with_exact_parts(dense_len: usize, sparse_cap: usize) -> Self {
+        let dense = if dense_len == 0 { Vec::new() } else { vec![EMPTY; dense_len] };
+        let sparse = if sparse_cap == 0 {
+            FxMap::default()
+        } else {
+            FxMap::with_capacity_and_hasher(sparse_cap, Default::default())
+        };
+        Self {
+            dense,
+            sparse,
+            dense_live: 0,
+            sparse_min_key: u64::MAX,
+            #[cfg(test)]
+            promote_scans: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn dense_cap_for(live_or_cap: usize) -> usize {
+        live_or_cap.saturating_mul(4).clamp(MIN_DENSE_CAP, MAX_DENSE_CAP)
+    }
+
+    #[inline]
+    fn dense_cap(&self) -> usize {
+        Self::dense_cap_for(self.len()).max(self.dense.capacity()).min(MAX_DENSE_CAP)
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.dense_live + self.sparse.len()
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.dense_live == 0 && self.sparse.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn capacity(&self) -> usize {
+        self.dense.capacity().saturating_add(self.sparse.capacity())
+    }
+
+    pub(super) fn reserve(&mut self, additional: usize) {
+        let need = self.len().saturating_add(additional).min(MAX_DENSE_CAP);
+        if self.dense.capacity() < need {
+            let extra = need.saturating_sub(self.dense.len());
+            resting::arena::reserve_quarter_octave(&mut self.dense, extra);
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, key: &u64) -> Option<&u32> {
+        let k = *key;
+        if let Ok(idx) = usize::try_from(k)
+            && let Some(slot) = self.dense.get(idx)
+        {
+            return (*slot != EMPTY).then_some(slot);
+        }
+        if self.sparse.is_empty() {
+            return None;
+        }
+        self.sparse.get(key)
+    }
+
+    #[inline]
+    pub(super) fn contains_key(&self, key: &u64) -> bool {
+        self.get(key).is_some()
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, key: u64, value: u32) -> Option<u32> {
+        debug_assert_ne!(value, EMPTY, "SceneIndex cannot store EMPTY sentinel");
+        if let Ok(idx) = usize::try_from(key) {
+            let dense_len = self.dense.len();
+            if idx < dense_len {
+                let slot = &mut self.dense[idx];
+                let prev = *slot;
+                *slot = value;
+                if prev == EMPTY {
+                    self.dense_live += 1;
+                    return None;
+                }
+                return Some(prev);
+            }
+            let dense_cap = self.dense_cap();
+            if idx < dense_cap {
+                if self.sparse.is_empty() || key < self.sparse_min_key {
+                    if idx == dense_len {
+                        resting::arena::reserve_quarter_octave(&mut self.dense, 1);
+                        self.dense.push(value);
+                    } else {
+                        resting::arena::reserve_quarter_octave(&mut self.dense, (idx + 1) - dense_len);
+                        self.dense.resize(idx + 1, EMPTY);
+                        self.dense[idx] = value;
+                    }
+                    self.dense_live += 1;
+                    return None;
+                }
+                if self.grow_dense_geometrically(idx + 1, dense_cap) {
+                    let slot = &mut self.dense[idx];
+                    let prev = *slot;
+                    *slot = value;
+                    if prev == EMPTY {
+                        self.dense_live += 1;
+                        return None;
+                    }
+                    return Some(prev);
+                }
+            }
+        }
+        let prev = self.sparse.insert(key, value);
+        if prev.is_none() {
+            self.sparse_min_key = self.sparse_min_key.min(key);
+        }
+        prev
+    }
+
+    #[inline]
+    pub(super) fn remove(&mut self, key: &u64) -> Option<u32> {
+        let k = *key;
+        if let Ok(idx) = usize::try_from(k)
+            && let Some(slot) = self.dense.get_mut(idx)
+        {
+            let prev = *slot;
+            if prev == EMPTY {
+                return None;
+            }
+            *slot = EMPTY;
+            self.dense_live -= 1;
+            return Some(prev);
+        }
+        if self.sparse.is_empty() {
+            return None;
+        }
+        let prev = self.sparse.remove(key);
+        if self.sparse.is_empty() {
+            self.sparse_min_key = u64::MAX;
+        }
+        prev
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn clear(&mut self) {
+        self.dense.clear();
+        self.sparse.clear();
+        self.dense_live = 0;
+        self.sparse_min_key = u64::MAX;
+    }
+
+    pub(super) fn shrink_to_live(&mut self) {
+        let total_live = self.len();
+        if total_live == 0 {
+            if self.dense.capacity() > 0 {
+                self.dense = Vec::new();
+            } else {
+                self.dense.clear();
+            }
+            if self.sparse.capacity() > 0 {
+                self.sparse = FxMap::default();
+            } else {
+                self.sparse.clear();
+            }
+            self.dense_live = 0;
+            self.sparse_min_key = u64::MAX;
+            return;
+        }
+        let dense_cap = Self::dense_cap_for(total_live);
+        // Demote any surviving dense keys at or above `dense_cap` into `sparse` so a single
+        // surviving high ID can never pin a large `dense: Vec<u32>` at rest.
+        if self.dense.len() > dense_cap {
+            for (idx, &slot) in self.dense.iter().enumerate().skip(dense_cap) {
+                if slot != EMPTY {
+                    let k = idx as u64;
+                    self.sparse.insert(k, slot);
+                    self.sparse_min_key = self.sparse_min_key.min(k);
+                    self.dense_live -= 1;
+                }
+            }
+            self.dense.truncate(dense_cap);
+        }
+        let new_len = self.dense.iter().rposition(|&slot| slot != EMPTY).map_or(0, |last| last + 1);
+        self.dense.truncate(new_len);
+        if self.dense.is_empty() {
+            if self.dense.capacity() > 0 {
+                self.dense = Vec::new();
+            }
+        } else if self.dense.capacity() > new_len {
+            self.dense.shrink_to_fit();
+        }
+        if self.sparse.is_empty() {
+            if self.sparse.capacity() > 0 {
+                self.sparse = FxMap::default();
+            }
+            self.sparse_min_key = u64::MAX;
+        } else {
+            let target = self.sparse.len().saturating_mul(2).max(16);
+            if self.sparse.capacity() > target.saturating_mul(2) {
+                self.sparse.shrink_to(target);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn estimated_bytes(&self) -> usize {
+        self.dense
+            .capacity()
+            .saturating_mul(core::mem::size_of::<u32>())
+            .saturating_add(self.sparse.capacity().saturating_mul(core::mem::size_of::<(u64, u32)>() + 1))
+    }
+
+    /// Grows `dense` geometrically to cover at least `min_len` (within `dense_cap`) and promotes
+    /// all covered `sparse` keys in one pass. Returns `false` (leaving the key in `sparse`) if
+    /// `dense_cap` cannot accommodate a geometric doubling step, keeping sparse-to-dense promotion
+    /// strictly amortized O(1) even under adversarial interleaved sparse/dense insertions.
+    #[inline(never)]
+    fn grow_dense_geometrically(&mut self, min_len: usize, dense_cap: usize) -> bool {
+        let doubled = self.dense.len().saturating_mul(2).max(MIN_DENSE_CAP);
+        let target_len = min_len
+            .max(doubled)
+            .checked_next_power_of_two()
+            .unwrap_or(dense_cap)
+            .min(dense_cap);
+        if target_len < doubled {
+            return false;
+        }
+        let extra = target_len.saturating_sub(self.dense.len());
+        resting::arena::reserve_quarter_octave(&mut self.dense, extra);
+        self.dense.resize(target_len, EMPTY);
+        if !self.sparse.is_empty() && (target_len as u64) > self.sparse_min_key {
+            self.promote_sparse_below(target_len);
+        }
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn promote_sparse_below(&mut self, limit: usize) {
+        #[cfg(test)]
+        {
+            self.promote_scans += 1;
+        }
+        let mut next_min = u64::MAX;
+        let dense = &mut self.dense;
+        let dense_live = &mut self.dense_live;
+        self.sparse.retain(|&sk, &mut sv| {
+            if let Ok(si) = usize::try_from(sk)
+                && si < limit
+            {
+                debug_assert_eq!(dense[si], EMPTY);
+                dense[si] = sv;
+                *dense_live += 1;
+                false
+            } else {
+                next_min = next_min.min(sk);
+                true
+            }
+        });
+        self.sparse_min_key = next_min;
+    }
+}
+
 /// The render thread's animated tree.
 pub struct Scene {
     store: AnimationStore,
     nodes: Vec<Node>,
     rests: Vec<Rest>,
     free: Vec<u32>,
-    index: FxMap<u64, u32>,
+    index: SceneIndex,
     root_head: u32,
     root_tail: u32,
     order: Vec<u32>,
@@ -392,6 +698,8 @@ pub struct Scene {
     presence_opacity_tracks: FxMap<u64, TrackId>,
     /// `keep_flights`: landings leave motion already on its way to the same value.
     keep: bool,
+    /// Compact lazy resting-node tier for plain static `Mount::Initial` nodes.
+    resting: RestingStore,
     /// Monotonic counter bumped on presence-mutating operations (`insert`, `remove`, `unmount`,
     /// `reenter`, finished exit removal) so callers can detect external mutations.
     mutation_gen: u64,
@@ -410,7 +718,7 @@ impl Scene {
             nodes: Vec::new(),
             rests: Vec::new(),
             free: Vec::new(),
-            index: FxMap::default(),
+            index: SceneIndex::new(),
             root_head: NONE,
             root_tail: NONE,
             order: Vec::new(),
@@ -445,7 +753,12 @@ impl Scene {
             transition_opacity_motion: FxMap::default(),
             presence_opacity_tracks: FxMap::default(),
             keep: false,
+            resting: RestingStore::new(),
             mutation_gen: 0,
         }
     }
 }
+
+#[cfg(test)]
+#[path = "scene/index_tests.rs"]
+mod index_tests;

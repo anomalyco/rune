@@ -919,8 +919,9 @@ fn commit_free_growth_fold_and_reveal_fade_tail_defer_with_zero_mid_animation_sy
     }
     assert_eq!(mid_syncs, 0, "commit-free .growth unfold must emit 0 mid-animation syncs");
     assert!(saw_defer, "commit-free .growth unfold must enter State::Defer past cooldown");
-    while rt.core().a11y_streaming_active() {
+    while rt.core().a11y_streaming_active() || rt.core().a11y_motion_active() {
         rt.frame(1.0 / 60.0);
+        assert!(!rt.core().a11y_motion_active() || link.update_paced(rt.core_mut(), &mut throttle, now).is_none());
     }
     let settled = link
         .update_paced(rt.core_mut(), &mut throttle, now + Duration::from_millis(16))

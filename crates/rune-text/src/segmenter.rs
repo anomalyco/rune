@@ -1,14 +1,24 @@
 //! Platform word segmentation for Parley dictionaries and double-click / accessibility word
-//! boundaries: `icu.dll` on Windows and `libicucore.A.dylib` on macOS (unless
-//! `segmenter-dictionaries` is enabled), `Intl.Segmenter` on web, and ICU4X's compiled
-//! dictionaries on Linux, iOS and Android.
+//! boundaries: `icu.dll` on Windows, `libicucore.A.dylib` on macOS and iOS, and `libicuuc.so` on
+//! Linux (unless `segmenter-dictionaries` is enabled), `Intl.Segmenter` on web, and ICU4X's
+//! compiled dictionaries on Android and other native targets.
 
-#[cfg(all(target_os = "macos", not(feature = "segmenter-dictionaries")))]
+mod grapheme;
+#[cfg(all(target_vendor = "apple", not(feature = "segmenter-dictionaries")))]
 mod macos;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(target_os = "linux", not(feature = "segmenter-dictionaries")))]
+mod unix;
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 mod web;
 #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
 mod win32;
+
+#[doc(hidden)]
+pub use grapheme::{
+    GraphemeIndices, Graphemes, WordBoundIndices, ceil_grapheme_boundary, floor_grapheme_boundary,
+    grapheme_indices, graphemes, next_grapheme_boundary, prev_grapheme_boundary,
+    split_word_bound_indices,
+};
 
 /// Installs the platform dictionary word segmenter into Parley.
 #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
@@ -17,11 +27,19 @@ pub fn install() {
     win32::install();
 }
 
-/// Installs macOS's system ICU (`libicucore.A.dylib`) dictionary segmenter into Parley.
-#[cfg(all(target_os = "macos", not(feature = "segmenter-dictionaries")))]
+/// Installs Apple's system ICU (`libicucore.A.dylib`, macOS and iOS) dictionary segmenter into
+/// Parley.
+#[cfg(all(target_vendor = "apple", not(feature = "segmenter-dictionaries")))]
 #[doc(hidden)]
 pub fn install() {
     macos::install();
+}
+
+/// Installs Linux's system ICU (`libicuuc.so`) dictionary segmenter into Parley.
+#[cfg(all(target_os = "linux", not(feature = "segmenter-dictionaries")))]
+#[doc(hidden)]
+pub fn install() {
+    unix::install();
 }
 
 /// Opens Windows' cold-launch `icu.dll` gate after the first frame is on screen and dispatches
@@ -33,33 +51,53 @@ pub fn first_frame_presented() {
 }
 
 /// Installs the browser's `Intl.Segmenter` word segmenter into Parley.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 #[doc(hidden)]
 pub fn install() {
     web::install();
 }
 
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser")))]
+#[doc(hidden)]
+pub fn install() {}
+
 /// Where each of `text`'s words ends, in order, the last at `text.len()` (empty for empty `text`):
-/// ICU4X's dictionaries on Linux/iOS/Android (or when `segmenter-dictionaries` is enabled), the
-/// browser's (`Intl.Segmenter`) on web, Windows' own (`icu.dll`) on Windows, and system ICU
-/// (`libicucore.A.dylib`) on macOS.
+/// ICU4X's dictionaries on Android and other native targets (or when `segmenter-dictionaries` is
+/// enabled), the browser's (`Intl.Segmenter`) on web, Windows' own (`icu.dll`) on Windows, system
+/// ICU (`libicucore.A.dylib`) on macOS and iOS, and system ICU (`libicuuc.so`) on Linux.
 #[doc(hidden)]
 pub fn words(text: &str) -> Vec<usize> {
     #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
     {
         win32::words(text)
     }
-    #[cfg(all(target_os = "macos", not(feature = "segmenter-dictionaries")))]
+    #[cfg(all(target_vendor = "apple", not(feature = "segmenter-dictionaries")))]
     {
         macos::words(text)
     }
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(target_os = "linux", not(feature = "segmenter-dictionaries")))]
+    {
+        unix::words(text)
+    }
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     {
         web::words(text)
     }
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser"), not(feature = "segmenter-dictionaries")))]
+    {
+        use icu_segmenter::{WordSegmenter, options::WordBreakInvariantOptions};
+        WordSegmenter::new_for_non_complex_scripts(WordBreakInvariantOptions::default())
+            .segment_str(text)
+            .filter(|&b| b > 0)
+            .collect()
+    }
     #[cfg(not(any(
-        all(target_arch = "wasm32", target_os = "unknown"),
-        all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries")),
+        all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"),
+        all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser"), not(feature = "segmenter-dictionaries")),
+        all(
+            any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
+            not(feature = "segmenter-dictionaries"),
+        ),
     )))]
     {
         use icu_segmenter::{WordSegmenter, options::WordBreakInvariantOptions};
@@ -155,7 +193,7 @@ pub fn word_starts_for_lengths(text: &str, lengths: &[u8]) -> Vec<u8> {
 
 /// Converts ascending UTF-16 code-unit offsets into strictly ascending UTF-8 byte offsets in
 /// `text`. Offsets landing inside a surrogate pair, duplicates, and offsets past `text` are skipped.
-#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries"))))]
 pub(crate) fn utf16_to_utf8_offsets(text: &str, units: &[usize]) -> Vec<usize> {
     let mut out = Vec::with_capacity(units.len());
     let mut unit = 0usize;
@@ -174,7 +212,7 @@ pub(crate) fn utf16_to_utf8_offsets(text: &str, units: &[usize]) -> Vec<usize> {
 /// Whether byte offset `b` is a valid strictly interior dictionary break in `text` under UAX #14
 /// rules LB9 and LB21 (rejecting breaks after standalone combining marks or before non-starters,
 /// combining marks, and ZWJ).
-#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries"))))]
 pub(crate) fn is_valid_dictionary_boundary(text: &str, b: usize) -> bool {
     b > 0
         && b < text.len()
@@ -183,7 +221,7 @@ pub(crate) fn is_valid_dictionary_boundary(text: &str, b: usize) -> bool {
         && !no_break_before(&text[b..])
 }
 
-#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries"))))]
 fn no_break_before(rest: &str) -> bool {
     use icu_properties::{CodePointMapData, props::LineBreak};
     rest.chars().next().is_some_and(|c| {
@@ -194,7 +232,7 @@ fn no_break_before(rest: &str) -> bool {
     })
 }
 
-#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries"))))]
 fn marks_only(s: &str) -> bool {
     use icu_properties::{CodePointMapData, props::GeneralCategory};
     let category = CodePointMapData::<GeneralCategory>::new();
@@ -210,7 +248,7 @@ fn marks_only(s: &str) -> bool {
 
 /// Dictionary language code for scripts requiring dictionary word segmentation, matching
 /// `parley_engine::dictionary`.
-#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries"))))]
 fn dictionary_language(script: icu_properties::props::Script) -> Option<&'static str> {
     use icu_properties::props::Script;
     Some(match script {
@@ -223,7 +261,7 @@ fn dictionary_language(script: icu_properties::props::Script) -> Option<&'static
     })
 }
 
-#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries"))))]
 fn continues_run(
     ch: char,
     script: icu_properties::props::Script,
@@ -244,7 +282,7 @@ fn continues_run(
 /// Excludes UAX #29 `Numeric` digits (such as Thai/Lao/Khmer/Myanmar digits, preserving WB8 across
 /// mixed-script numbers like `1๑2`) and standalone combining marks / format / ZWJ characters
 /// (preserving WB4 when they follow a non-complex letter).
-#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries"))))]
 fn starts_complex_run(
     script: icu_properties::props::Script,
     wb: icu_properties::props::WordBreak,
@@ -262,7 +300,7 @@ fn starts_complex_run(
 /// Contiguous `(start, end, language)` byte ranges in `text` whose scripts need a dictionary.
 /// Callers skip invoking the dictionary segmenter on single-scalar runs since they have no
 /// strictly interior boundary.
-#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries"))))]
 pub(crate) fn complex_script_runs(text: &str) -> Vec<(usize, usize, &'static str)> {
     use icu_properties::{CodePointMapData, props::{GeneralCategory, Script, WordBreak}};
     if text.is_ascii() {
@@ -294,7 +332,7 @@ pub(crate) fn complex_script_runs(text: &str) -> Vec<(usize, usize, &'static str
 
 /// Whether `slice` joins with an adjacent `ExtendNumLet` character (such as `_`) under UAX #29
 /// rules WB4 + WB13a/WB13b (`Katakana × ExtendNumLet` / `ExtendNumLet × Katakana`).
-#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries"))))]
 fn katakana_edge_joins(
     run_slice: &str,
     neighbor: Option<char>,
@@ -318,11 +356,69 @@ fn katakana_edge_joins(
     edge.is_some_and(|c| wb.get(c) == WordBreak::Katakana)
 }
 
+/// Runs ICU4X's non-complex word segmenter over `slice`, preserving UAX #29 WB4 attachment for
+/// `LineBreak::ComplexContext` (`SA`) characters whose `WordBreak` property is `Extend`, `Format`,
+/// or `ZWJ` (such as Thai combining mark `U+0E31` inside `a\u{0E31}b`), which
+/// `WordSegmenter::new_for_non_complex_scripts` otherwise treats as isolated `SA` breaks.
+#[cfg(any(test, all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries"))))]
+fn segment_rule_slice(slice: &str, mut emit: impl FnMut(usize)) {
+    use icu_properties::{CodePointMapData, props::{LineBreak, WordBreak}};
+    let rule_seg = const {
+        icu_segmenter::WordSegmenter::new_for_non_complex_scripts(
+            icu_segmenter::options::WordBreakInvariantOptions::default(),
+        )
+    };
+    if slice.is_ascii() {
+        for b in rule_seg.segment_str(slice) {
+            emit(b);
+        }
+        return;
+    }
+    let lb = CodePointMapData::<LineBreak>::new();
+    let wb = CodePointMapData::<WordBreak>::new();
+    let needs_shadow = slice.chars().any(|c| {
+        !c.is_ascii()
+            && lb.get(c) == LineBreak::ComplexContext
+            && matches!(wb.get(c), WordBreak::Extend | WordBreak::Format | WordBreak::ZWJ)
+    });
+    if !needs_shadow {
+        for b in rule_seg.segment_str(slice) {
+            emit(b);
+        }
+        return;
+    }
+    let mut shadow = String::with_capacity(slice.len());
+    let mut shadow_to_orig: Vec<(usize, usize)> = Vec::with_capacity(slice.chars().count() + 1);
+    for (orig_b, ch) in slice.char_indices() {
+        shadow_to_orig.push((shadow.len(), orig_b));
+        if !ch.is_ascii() && lb.get(ch) == LineBreak::ComplexContext {
+            match wb.get(ch) {
+                WordBreak::Extend => shadow.push('\u{0300}'),
+                WordBreak::Format => shadow.push('\u{2060}'),
+                WordBreak::ZWJ => shadow.push('\u{200D}'),
+                _ => shadow.push(ch),
+            }
+        } else {
+            shadow.push(ch);
+        }
+    }
+    shadow_to_orig.push((shadow.len(), slice.len()));
+    let mut cursor = 0usize;
+    for sb in rule_seg.segment_str(&shadow) {
+        while cursor < shadow_to_orig.len() && shadow_to_orig[cursor].0 < sb {
+            cursor += 1;
+        }
+        if cursor < shadow_to_orig.len() && shadow_to_orig[cursor].0 == sb {
+            emit(shadow_to_orig[cursor].1);
+        }
+    }
+}
+
 /// Computes UAX #29 word end byte offsets for `text`, running ICU4X's rule-based segmenter only on
 /// non-complex gaps (avoiding missing-model log messages on complex runs) and delegating strictly
 /// interior boundaries of multi-scalar complex-script runs to `segment_run`. When `segment_run`
 /// returns `false`, the run stays intact as a fallback (matching `new_for_non_complex_scripts`).
-#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries"))))]
 pub(crate) fn words_with_complex_segmenter(
     text: &str,
     mut segment_run: impl FnMut(&str, &'static str, &mut Vec<usize>) -> bool,
@@ -330,14 +426,15 @@ pub(crate) fn words_with_complex_segmenter(
     if text.is_empty() {
         return Vec::new();
     }
-    let rule_seg = const {
-        icu_segmenter::WordSegmenter::new_for_non_complex_scripts(
-            icu_segmenter::options::WordBreakInvariantOptions::default(),
-        )
-    };
     let runs = complex_script_runs(text);
     if runs.is_empty() {
-        return rule_seg.segment_str(text).filter(|&b| b > 0).collect();
+        let mut out = Vec::new();
+        segment_rule_slice(text, |b| {
+            if b > 0 {
+                out.push(b);
+            }
+        });
+        return out;
     }
 
     let mut out = Vec::new();
@@ -355,12 +452,12 @@ pub(crate) fn words_with_complex_segmenter(
             && katakana_edge_joins(run_slice, text[cursor..start].chars().next_back(), false);
         if cursor < start {
             let gap = &text[cursor..start];
-            for b in rule_seg.segment_str(gap) {
+            segment_rule_slice(gap, |b| {
                 if b == 0 || (join_before && b == gap.len()) {
-                    continue;
+                    return;
                 }
                 push_ascending(&mut out, cursor + b);
-            }
+            });
         }
         if run_slice.chars().nth(1).is_some() {
             bounds.clear();
@@ -382,11 +479,11 @@ pub(crate) fn words_with_complex_segmenter(
 
     if cursor < text.len() {
         let tail = &text[cursor..];
-        for b in rule_seg.segment_str(tail) {
+        segment_rule_slice(tail, |b| {
             if b > 0 {
                 push_ascending(&mut out, cursor + b);
             }
-        }
+        });
     }
     if out.last() != Some(&text.len()) {
         out.push(text.len());
@@ -668,4 +765,8 @@ pub(crate) mod win32_state {
 }
 
 #[cfg(test)]
+mod grapheme_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unix_tests;

@@ -66,6 +66,7 @@ impl RuntimeCore {
     }
 
     fn select_all_inner(&mut self, app: &dyn ViewDriver) -> bool {
+        self.materialize_all_eager_scroll_culls();
         if let Some(h @ selectable::virtual_selection::EndRef::Offscreen(vi, _)) = self.selection_holder_end() {
             match self.end_group_path(h).map(str::to_owned) {
                 None => {

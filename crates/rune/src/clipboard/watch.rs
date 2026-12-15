@@ -15,9 +15,49 @@ pub(crate) use rune_transfer::clipboard::watch::{
 /// [`App::on_clipboard_change`](crate::App::on_clipboard_change)'s UI-thread hook signature.
 pub(crate) type OnClipboardChange<S> = fn(&mut S, &mut crate::Tx);
 
+#[cfg(not(target_arch = "wasm32"))]
+type WatchSubscribeFn = fn(Box<dyn Fn() + Send + Sync>) -> ClipboardSubscription;
+
+#[cfg(not(target_arch = "wasm32"))]
+static CLIPBOARD_WATCH_HOOK: crate::runtime::hooks::HookSlot<WatchSubscribeFn> =
+    crate::runtime::hooks::HookSlot::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+fn subscribe_boxed(cb: Box<dyn Fn() + Send + Sync>) -> ClipboardSubscription {
+    super::register_clipboard();
+    super::ensure_host_hooks();
+    rune_transfer::clipboard::on_changed(cb)
+}
+
+/// Registers the OS clipboard-change watcher hook on first `on_changed` or
+/// `App::on_clipboard_change` / `WindowSpec::on_clipboard_change` use.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn register_clipboard_watch() {
+    if CLIPBOARD_WATCH_HOOK.get().is_some() {
+        return;
+    }
+    register_clipboard_watch_cold();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn register_clipboard_watch_cold() {
+    CLIPBOARD_WATCH_HOOK.register(subscribe_boxed);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn clipboard_watch_hook_registered() -> bool {
+    CLIPBOARD_WATCH_HOOK.get().is_some()
+}
+
 /// Subscribes to OS clipboard change notifications.
 #[must_use = "dropping the subscription stops watching clipboard changes"]
 pub fn on_changed(callback: impl Fn() + Send + Sync + 'static) -> ClipboardSubscription {
+    #[cfg(not(target_arch = "wasm32"))]
+    register_clipboard_watch();
+    super::register_clipboard();
     super::ensure_host_hooks();
     rune_transfer::clipboard::on_changed(callback)
 }
@@ -39,6 +79,9 @@ impl ClipboardWatch {
         hosts: &[Option<Box<dyn crate::window::AnyHost>>],
         proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
     ) {
+        let Some(&subscribe) = CLIPBOARD_WATCH_HOOK.get() else {
+            return;
+        };
         let needed = hosts
             .iter()
             .flatten()
@@ -51,11 +94,11 @@ impl ClipboardWatch {
             return;
         }
         let wake_proxy = proxy.clone();
-        self.subscription = Some(on_changed(move || {
+        self.subscription = Some(subscribe(Box::new(move || {
             wake_proxy
                 .send_event(crate::window::WakeEvent::ClipboardChange)
                 .ok();
-        }));
+        })));
     }
 
     /// Stops watching before the event loop closes.

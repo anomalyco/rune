@@ -8,7 +8,7 @@ use crate::blocks::{BlockGpuOnlyMeta, BlockMipChain, BlockPageMeta};
 use crate::pixels::{FrameData, Pixels};
 use crate::place::ImageFilter;
 use crate::shelf::{PendingData, PendingWrite};
-use crate::slots::Slot;
+use crate::slots::{Slot, SlotExposure};
 use crate::{ColorGamut, Decoded, GpuOnlyImage};
 
 /// Snapshot of a block-compressed image's CPU mip levels handed to the renderer during GPU upload.
@@ -73,7 +73,7 @@ impl ImageAtlas {
             s.w != mw || s.h != mh || !self.pages.get(s.page).is_some_and(ImagePage::is_block)
         }) && let Some(old) = self.remove_indexed_slot(&key)
         {
-            if old.touched {
+            if old.exposure.is_touched() {
                 self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
             } else {
                 self.pages[old.page].free_rect(old.x, old.y, old.w);
@@ -97,8 +97,7 @@ impl ImageAtlas {
                     upload_rev: 0,
                     frame: 0,
                     live: Arc::downgrade(&pixels.inner),
-                    shown: false,
-                    touched: false,
+                    exposure: SlotExposure::Cold,
                     last_frame: self.frame,
                     relocate: false,
                     gamut,
@@ -223,7 +222,7 @@ impl ImageAtlas {
             s.w != mw || s.h != mh || !self.pages.get(s.page).is_some_and(ImagePage::is_block)
         }) && let Some(old) = self.remove_indexed_slot(&key)
         {
-            if old.touched {
+            if old.exposure.is_touched() {
                 self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
             } else {
                 self.pages[old.page].free_rect(old.x, old.y, old.w);
@@ -247,8 +246,7 @@ impl ImageAtlas {
                     upload_rev: 0,
                     frame: 0,
                     live: Arc::downgrade(&pixels.inner),
-                    shown: false,
-                    touched: false,
+                    exposure: SlotExposure::Cold,
                     last_frame: self.frame,
                     relocate: false,
                     gamut,
@@ -398,8 +396,7 @@ impl ImageAtlas {
                     upload_rev,
                     frame: 0,
                     live: Arc::downgrade(&pixels.inner),
-                    shown: false,
-                    touched: true,
+                    exposure: SlotExposure::VisibleTouched,
                     last_frame: self.frame,
                     relocate: false,
                     gamut,

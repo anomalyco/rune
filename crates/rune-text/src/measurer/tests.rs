@@ -199,8 +199,22 @@ impl TextMeasurer for GridMeasurer {
 
 #[test]
 fn font_config_isolated_instances_do_not_leak_state_or_mutate_globals() {
+    // Serialize snapshot reads with a poison-safe test lock and bracket `font_epoch()` with
+    // monotonic `full_faces::count()` checks so a concurrent process-wide `add_font` between the
+    // two reads can never skew the scoped epoch.
+    static FONT_EPOCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _epoch_lock = FONT_EPOCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _fonts_guard = crate::with_fonts(&[INTER], ("Inter", "ui-monospace"));
+    let scoped_epoch = || loop {
+        let before = crate::fonts::full_faces::count() as u64;
+        let ep = font_epoch();
+        let after = crate::fonts::full_faces::count() as u64;
+        if before == after {
+            return (ep & 0xFFFF_FFFF_0000_0000) | (ep.wrapping_sub(before) & 0xFFFF_FFFF);
+        }
+    };
     let global_sys_before = system_fonts_enabled();
-    let global_epoch_before = font_epoch();
+    let global_epoch_before = scoped_epoch();
 
     let mut a = TextSystem::with_config(
         FontConfig::new()
@@ -226,7 +240,7 @@ fn font_config_isolated_instances_do_not_leak_state_or_mutate_globals() {
     assert!(!a.system_fonts_allowed());
     assert!(!b.system_fonts_allowed());
     assert_eq!(system_fonts_enabled(), global_sys_before);
-    assert_eq!(font_epoch(), global_epoch_before);
+    assert_eq!(scoped_epoch(), global_epoch_before);
 
     // Distinct per-instance metadata.
     assert_eq!(a.families(), ("Inter", "ui-monospace"));
@@ -255,7 +269,7 @@ fn font_config_isolated_instances_do_not_leak_state_or_mutate_globals() {
     assert_eq!(b.families(), ("IBM Plex Mono", "IBM Plex Mono"));
     assert_eq!(b.emoji_family(), Some("MockEmojiB"));
     assert!(b.script_fallback(*b"Arab").is_empty());
-    assert_eq!(font_epoch(), global_epoch_before);
+    assert_eq!(scoped_epoch(), global_epoch_before);
 
     // `system_fonts(false)` keeps `ui-monospace` and unknown installed families on Inter only.
     let (wa_sans, _) = a.measure("iiii mmmm", style, 1.0);
@@ -271,7 +285,7 @@ fn font_config_isolated_instances_do_not_leak_state_or_mutate_globals() {
     let (wa_mono_i, _) = a.measure("iiii", style.mono(), 1.0);
     let (wa_mono_m, _) = a.measure("mmmm", style.mono(), 1.0);
     assert!((wa_mono_m - wa_mono_i).abs() < 0.05);
-    assert_eq!(font_epoch(), global_epoch_before);
+    assert_eq!(scoped_epoch(), global_epoch_before);
 
     // Isolated instances ignore global `choose_families` / `follow_chosen` / `follow_full_faces`.
     assert!(!a.follow_chosen());
@@ -851,4 +865,91 @@ fn styled_decorations_custom_preserves_metrics_clamps_max_lines_and_clips_rows()
         &mut skipped,
     );
     assert!(skipped.is_empty());
+}
+
+#[test]
+fn custom_text_layout_leases_real_vec_capacity_on_layouts_gauge_and_releases_on_drop() {
+    use std::rc::Rc;
+
+    static TEST_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("test.custom_text_layout");
+
+    let build_measured = || {
+        let mut lines = Vec::with_capacity(8);
+        for row in 0..3usize {
+            let mut clusters = Vec::with_capacity(16);
+            let mut carets = Vec::with_capacity(17);
+            for col in 0..4usize {
+                let start = row * 5 + col;
+                clusters.push(VisualCluster { bytes: start..start + 1, x: (col as f32 * 8.0)..((col + 1) as f32 * 8.0) });
+                carets.push(CaretStop { byte: start, side: CaretSide::Downstream, x: col as f32 * 8.0 });
+            }
+            carets.push(CaretStop { byte: row * 5 + 4, side: CaretSide::Upstream, x: 32.0 });
+            lines.push(MeasuredLine {
+                bytes: (row * 5)..(row * 5 + 4),
+                end: if row < 2 { LineEnd::HardBreak } else { LineEnd::EndOfText },
+                top: row as f32 * 16.0,
+                height: 16.0,
+                baseline: row as f32 * 16.0 + 12.0,
+                advance: 32.0,
+                full_advance: 32.0,
+                clusters,
+                carets,
+            });
+        }
+        let expected = std::mem::size_of::<CustomTextLayout>()
+            + lines.capacity() * std::mem::size_of::<MeasuredLine>()
+            + lines
+                .iter()
+                .map(|l| {
+                    l.clusters.capacity() * std::mem::size_of::<VisualCluster>()
+                        + l.carets.capacity() * std::mem::size_of::<CaretStop>()
+                })
+                .sum::<usize>();
+        (MeasuredText { lines }, expected)
+    };
+
+    // Exact 0 -> expected -> expected (Rc::clone) -> 0 (last Rc drop) lifecycle on an isolated gauge.
+    let (measured_iso, expected) = build_measured();
+    assert!(expected > std::mem::size_of::<CustomTextLayout>());
+    assert_eq!(TEST_GAUGE.get(), 0);
+    let iso = Rc::new(CustomTextLayout::new_with_gauge(measured_iso, 2.0, &TEST_GAUGE));
+    assert!(iso.heap_bytes() > 0);
+    assert_eq!(
+        iso.heap_bytes(),
+        expected,
+        "CustomTextLayout must measure exact Vec capacities of lines, clusters, and carets",
+    );
+    if procwatch::gauges_enabled() {
+        assert_eq!(TEST_GAUGE.get(), expected as i64);
+    }
+    let iso_shared = Rc::clone(&iso);
+    assert_eq!(iso_shared.heap_bytes(), expected);
+    if procwatch::gauges_enabled() {
+        assert_eq!(TEST_GAUGE.get(), expected as i64, "Rc::clone must not double-count lease");
+    }
+    drop(iso_shared);
+    if procwatch::gauges_enabled() {
+        assert_eq!(TEST_GAUGE.get(), expected as i64, "lease stays active while one Rc remains");
+    }
+    drop(iso);
+    if procwatch::gauges_enabled() {
+        assert_eq!(TEST_GAUGE.get(), 0, "dropping final Rc must release exact lease bytes to 0");
+    }
+
+    // Verify `CustomTextLayout::new` routes to `rune.text.layouts` (`LAYOUTS_GAUGE`) and deep
+    // `Clone` leases the compacted clone's real capacity cleanly.
+    let (measured_live, live_expected) = build_measured();
+    let custom = Rc::new(CustomTextLayout::new(measured_live, 2.0));
+    assert!(custom.heap_bytes() > 0);
+    assert_eq!(custom.heap_bytes(), live_expected);
+    if procwatch::gauges_enabled() {
+        assert!(
+            crate::layout::cache::LAYOUTS_GAUGE.get() >= live_expected as i64,
+            "CustomTextLayout::new must lease its heap bytes on rune.text.layouts",
+        );
+    }
+    let deep_clone = (*custom).clone();
+    assert!(deep_clone.heap_bytes() > 0 && deep_clone.heap_bytes() <= live_expected);
+    drop(deep_clone);
+    drop(custom);
 }

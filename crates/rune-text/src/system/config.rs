@@ -8,7 +8,7 @@ use std::sync::Arc;
 use parley::fontique::{Blob, Collection, CollectionOptions, Language, SourceCache};
 
 use crate::fonts::aliases::FamilyAliases;
-use crate::fonts::default_fonts::DEFAULT_FONTS;
+use crate::fonts::default_fonts;
 use crate::fonts::face_weights;
 use crate::fonts::families::normalize_emoji_family;
 use crate::fonts::family_features::{FamilyFeatureMap, normalize_family_feature_key, normalize_feature_list};
@@ -243,7 +243,7 @@ impl TextSystem {
     /// font collection and zero mutation of process-wide or thread-local font/measurement state.
     pub fn with_config(config: FontConfig) -> Self {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
-        #[cfg(all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries")))]
+        #[cfg(all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries")))]
         crate::segmenter::install();
 
         let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
@@ -264,14 +264,13 @@ impl TextSystem {
         }
 
         if include_bundled {
-            for data in DEFAULT_FONTS {
-                let mut added = face_weights::register(&mut collection, &mut family_aliases, data);
-                added.sort_unstable();
-                registered.extend(added);
-            }
+            registered.extend(default_fonts::register_bundled_fonts(
+                &mut collection,
+                &mut family_aliases,
+            ));
         }
 
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         crate::fonts::platform_face::register(&mut collection);
 
         let is_default_fonts = config.fonts.is_empty() && include_bundled && config.sans == "Inter" && config.mono == "ui-monospace";
@@ -358,6 +357,9 @@ impl TextSystem {
             }
         }
         if !names.is_empty() {
+            if let Some(shared) = &self.shared_fonts {
+                shared.bump_mutation_epoch();
+            }
             self.fallbacks.clear_color_family_cache();
             self.sync_cjk_fallbacks();
             self.drop_shaped();

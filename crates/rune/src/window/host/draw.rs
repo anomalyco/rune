@@ -41,13 +41,11 @@ mod quiet_app;
 mod reacquire;
 pub(super) mod settle;
 pub(in crate::window) mod settle_pace;
-#[cfg_attr(
-    not(any(target_os = "windows", target_os = "linux", target_os = "macos")),
-    allow(unused_imports)
-)]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub(in crate::window) use quiet::loop_step;
 #[cfg(test)]
 pub(in crate::window) use frame::macos_live_resize_transaction;
+use quiet::QuietTick;
 #[cfg(test)]
 use quiet::{UnchangedPacing, quiet_tick_eligible, settle_unchanged_core};
 #[cfg(test)]
@@ -215,6 +213,8 @@ impl Host {
         self.meter.set_pacing(l.pacing_state(!occluded));
         if occluded {
             self.app.set_live_visible(false);
+            #[cfg(target_os = "macos")]
+            self.shrink_macos_unseen_drawable();
         }
     }
 
@@ -279,6 +279,8 @@ impl Host {
             self.frame_reports.skipped(crate::FrameSkip::Covered);
         }
         crate::haptics::flush_live(self.app.rt_mut(), false);
+        #[cfg(target_os = "macos")]
+        self.shrink_macos_unseen_drawable();
         self.apply_post_frame_cold_trim();
     }
 
@@ -331,7 +333,9 @@ impl Host {
         // macOS: a window opened on the CPU renderer (no Metal device or `CpuFirst::Only`).
         #[cfg(target_os = "macos")]
         if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) {
-            return self.draw_cpu(resizing);
+            self.draw_cpu(resizing);
+            self.sync_macos_launch_activity();
+            return;
         }
         let frame_scope = self.observability.enter_frame(&mut self.frame_reports);
         let saved_attempt = frame_scope.saved_attempt();
@@ -345,6 +349,8 @@ impl Host {
             },
         };
         let _outcome = host_step::run(&mut frame);
+        #[cfg(target_os = "macos")]
+        self.sync_macos_launch_activity();
         #[cfg(target_os = "windows")]
         if _outcome == host_step::Outcome::Presented
             && let Some(l) = self.win.as_ref()
@@ -355,6 +361,17 @@ impl Host {
             crate::platform::win32::paint_wake::acknowledge_os_expose(hwnd);
         }
         self.frame_reports.end_attempt(saved_attempt);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_macos_launch_activity(&self) {
+        let active = !self.life.covered()
+            && !self.life.finished()
+            && (!self.idle
+                || self.app.rt().scrolling()
+                || !self.after_presented.is_empty()
+                || self.app.rt().has_pending_after_presented());
+        crate::platform::macos::launch::set_window_active(self.slot as u64, active);
     }
 }
 
@@ -389,7 +406,7 @@ struct FrameState {
     frame_decision: crate::window::surface::FrameDecision,
     pose_plan: Option<crate::present::PosePlan>,
     encoded_present_frame_id: Option<crate::present::FrameId>,
-    quiet_tick: bool,
+    quiet_tick: QuietTick,
     ran_loop_step: bool,
     looped: Option<Vec<u32>>,
     profile: FrameProfile,
@@ -425,6 +442,8 @@ struct FrameState {
         ),
     ))]
     external_wake: bool,
+    #[cfg(target_os = "windows")]
+    under_alpha_checked: bool,
     #[cfg(target_os = "windows")]
     win32_ime: reacquire::DeferredIme,
 }
@@ -700,21 +719,6 @@ impl WindowFrame<'_> {
     }
 
 
-    #[cfg(target_os = "macos")]
-    fn settle_launch_drawables(&mut self, now: Instant) {
-        let Some(l) = self.host.win.as_mut() else {
-            return;
-        };
-        if self.state.hidden || !l.native.launch_drawables.is_capped() {
-            return;
-        }
-        let Some(steady) = l.native.launch_drawables.settle(self.host.idle, now) else {
-            return;
-        };
-        if steady != l.config.desired_maximum_frame_latency {
-            self.host.apply_frame_latency(steady);
-        }
-    }
 }
 
 /// Pre-acquire readiness decision for a window surface before calling `surface::acquire`.

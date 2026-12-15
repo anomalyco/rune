@@ -19,11 +19,10 @@ pub(in crate::a11y::text) fn strip_trailing_break<'a>(text: &'a str, lengths: &'
 /// Full-run Unicode (UAX #29) word-start character indices (`1..lengths.len()`) computed once
 /// over the complete logical run so `> 255`-char chunk splits never sever contractions or words.
 fn full_word_starts(text: &str, lengths: &[u8]) -> Vec<usize> {
-    use unicode_segmentation::UnicodeSegmentation;
     let mut out = Vec::new();
     let mut byte_pos = 0usize;
     let mut char_idx = 0usize;
-    for (w, _) in text.split_word_bound_indices() {
+    for (w, _) in rune_text::segmenter::split_word_bound_indices(text) {
         if w == 0 || w >= text.len() {
             continue;
         }

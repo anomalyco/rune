@@ -109,7 +109,7 @@ impl WindowMonitor {
 
         let epoch = *self.epoch.get_or_insert(at);
         self.activity.on_outcome(at, outcome);
-        let (stages, ui_alloc) = self.attempt.take_for_encoded(seq);
+        let (stages, stage_alloc, ui_alloc) = self.attempt.take_for_encoded(seq);
         let host_attr = self.spans.take_for_encoded(seq);
         self.last_host_attribution = Some(host_attr);
 
@@ -158,6 +158,7 @@ impl WindowMonitor {
                 outcome,
                 work,
                 stages,
+                stage_alloc,
                 host_attr,
                 input_to_frame,
                 ui_alloc,
@@ -472,11 +473,8 @@ fn merge_traffic(
     extra: procwatch::alloc::ThreadTraffic,
 ) -> Option<procwatch::alloc::ThreadTraffic> {
     match prev {
-        Some(base) => Some(procwatch::alloc::ThreadTraffic {
-            requests: base.requests.saturating_add(extra.requests),
-            bytes: base.bytes.saturating_add(extra.bytes),
-        }),
-        None if extra.bytes > 0 || extra.requests > 0 => Some(extra),
+        Some(base) => Some(base.saturating_add(extra)),
+        None if extra.bytes > 0 || extra.dealloc_bytes > 0 || extra.requests > 0 => Some(extra),
         None => None,
     }
 }
@@ -515,9 +513,10 @@ mod tests {
             outcome: FrameOutcome::Drawn,
             work: Some(Duration::from_millis(2)),
             stages: None,
+            stage_alloc: None,
             host_attr: HostAttribution::Unavailable(crate::spans::HostSpanInvalidReason::NoAttempt),
             input_to_frame: None,
-            ui_alloc: Some(ThreadTraffic { requests: 10, bytes: 4_096 }),
+            ui_alloc: Some(ThreadTraffic { requests: 10, bytes: 4_096, dealloc_bytes: 1_024 }),
             cache: None,
             gpu_stats: None,
             exec_path: FrameExecPath::Commit,
@@ -528,7 +527,7 @@ mod tests {
             trigger_hit: false,
             quiet_threshold_us: 0,
         });
-        let delta = ThreadTraffic { requests: 45, bytes: 131_072 };
+        let delta = ThreadTraffic { requests: 45, bytes: 131_072, dealloc_bytes: 31_072 };
         let held = ring
             .backfill_stage(
                 Some(7),
@@ -543,6 +542,8 @@ mod tests {
         assert!(held.frame.has_alloc());
         assert_eq!(held.frame.ui_alloc_bytes(), 4_096 + 131_072);
         assert_eq!(held.frame.ui_alloc_count, 10 + 45);
+        assert_eq!(held.frame.ui_net_alloc_bytes(), 3_072 + 100_000);
+        assert_eq!(ring.stage_alloc().get(FrameStage::A11y), (131_072, 100_000));
         assert!(!held.frame.is_saturated());
 
         // Saturation clamps cleanly at u32::MAX and sets EXPORT_FLAG_SATURATED.
@@ -552,7 +553,11 @@ mod tests {
                 FrameStage::A11y,
                 Duration::from_millis(1),
                 None,
-                Some(ThreadTraffic { requests: u64::from(u32::MAX), bytes: u64::from(u32::MAX) }),
+                Some(ThreadTraffic {
+                    requests: u64::from(u32::MAX),
+                    bytes: u64::from(u32::MAX),
+                    dealloc_bytes: 0,
+                }),
                 true,
                 false,
             )

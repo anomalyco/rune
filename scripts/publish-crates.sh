@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Stage, package, verify, and (optionally) publish Rune's 23-crate development build
-# (`rune-ui`, eighteen `rune-ui-*` internal crates and four `rune-ui-*` vendored forks, the
-# AccessKit adapters) to crates.io without modifying any committed manifest in the repository.
+# Stage, package, verify, and (optionally) publish Rune's 30-crate development build
+# (`rune-ui`, eighteen `rune-ui-*` internal crates, five `rune-ui-*` vendored forks, and six
+# public `rune-ui-*` companion crates) to crates.io without modifying any committed manifest in the repository.
 #
 # Usage:
 #   scripts/publish-crates.sh --version 0.0.0-dev.1 [--rev <git-ref>] [--stage-dir <dir>]
@@ -18,11 +18,11 @@ usage() {
 Usage: scripts/publish-crates.sh --version <semver> [options]
 
 Stages a clean git archive of <rev> outside the repository, rewrites only the
-staged manifests for the 23-crate core closure (rune-ui, eighteen rune-ui-*
-internal crates and four rune-ui-* vendored forks), scans for public-repo
-hygiene and secrets, packages all 23 .crate archives in dependency order,
-verifies an isolated unpacked consumer build, and publishes only when --publish
-is explicitly passed.
+staged manifests for the 30-crate publish closure (rune-ui, eighteen rune-ui-*
+internal crates, five rune-ui-* vendored forks, and six public rune-ui-*
+companion crates), scans for public-repo hygiene and secrets, packages all 30
+.crate archives in dependency order, verifies an isolated unpacked consumer
+build, and publishes only when --publish is explicitly passed.
 
 Options:
   --version <semver>   Required. SemVer 2.0.0 version (e.g. 0.0.0-dev.1).
@@ -158,14 +158,14 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 23-crate minimal core closure in topological publish order:
+# 30-crate publish closure (core + public companion crates) in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-motion|rune-motion|rune-ui-motion|rune_ui_motion|MIT"
   "crates/rune-justify|rune-justify|rune-ui-justify|rune_ui_justify|MIT"
   "crates/rune-staging|rune-staging|rune-ui-staging|rune_ui_staging|MIT"
-  "crates/rune-taffy|rune-taffy|rune-ui-taffy|rune_ui_taffy|MIT"
   "crates/procwatch|procwatch|rune-ui-procwatch|rune_ui_procwatch|MIT"
+  "crates/rune-taffy|rune-taffy|rune-ui-taffy|rune_ui_taffy|MIT"
   "vendor/tiny-skia-path|rune-tiny-skia-path|rune-ui-tiny-skia-path|rune_ui_tiny_skia_path|BSD-3-Clause"
   "vendor/accesskit_atspi_common|rune-accesskit-atspi-common|rune-ui-accesskit-atspi-common|accesskit_atspi_common|MIT OR Apache-2.0"
   "vendor/accesskit_macos|rune-accesskit-macos|rune-ui-accesskit-macos|accesskit_macos|MIT OR Apache-2.0"
@@ -185,6 +185,12 @@ CRATES=(
   "crates/rune-render|rune-render|rune-ui-render|rune_ui_render|MIT"
   "crates/rune-preview|rune-preview|rune-ui-preview|rune_ui_preview|MIT"
   "crates/rune|rune|rune-ui|rune|MIT"
+  "crates/rune-register|rune-register|rune-ui-register|rune_register|MIT"
+  "crates/rune-highlights|rune-highlights|rune-ui-highlights|rune_highlights|MIT AND Apache-2.0"
+  "crates/rune-headless|rune-headless|rune-ui-headless|rune_headless|MIT"
+  "crates/rune-mermaid|rune-mermaid|rune-ui-mermaid|rune_mermaid|MIT"
+  "crates/rune-kit-core|rune-kit-core|rune-ui-kit-core|rune_kit_core|MIT AND OFL-1.1 AND (MIT OR Apache-2.0) AND Unicode-3.0"
+  "crates/rune-kit|rune-kit|rune-ui-kit|rune_kit|MIT"
 )
 CRATE_COUNT="${#CRATES[@]}"
 
@@ -264,9 +270,10 @@ else
   exit 1
 fi
 
-# 2. Copy default fonts and OFL licenses into staged crates/rune-text/assets/
-#    and rewrite include_bytes! paths in default_fonts.rs.
-echo "==> Copying default fonts into staged rune-ui-text"
+# 2. Verify crate-local default fonts and OFL licenses in crates/rune-text/assets/
+#    exist and match crates/rune/assets/ byte-for-byte, and verify default_fonts.rs
+#    uses crate-local paths.
+echo "==> Verifying crate-local default fonts in staged rune-ui-text"
 FONT_FILES=(
   "Inter-Regular.ttf"
   "Inter-Medium.ttf"
@@ -274,42 +281,39 @@ FONT_FILES=(
   "IBMPlexMono-Regular.ttf"
   "Inter-LICENSE.txt"
   "IBMPlexMono-LICENSE.txt"
+  "web/Inter-Regular.ttf"
+  "web/Inter-Medium.ttf"
+  "web/Inter-SemiBold.ttf"
   "web/first/Inter-Regular.ttf"
   "web/first/Inter-Medium.ttf"
   "web/first/Inter-SemiBold.ttf"
 )
-mkdir -p "$SRC/crates/rune-text/assets/web/first"
 for rel in "${FONT_FILES[@]}"; do
   src_f="$SRC/crates/rune/assets/$rel"
   dst_f="$SRC/crates/rune-text/assets/$rel"
   [ -f "$src_f" ] || { printf 'error: expected font asset missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
-  cp "$src_f" "$dst_f"
+  [ -f "$dst_f" ] || { printf 'error: expected crate-local rune-text font asset missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
+  if ! cmp -s "$src_f" "$dst_f"; then
+    printf 'error: crates/rune-text/assets/%s differs from crates/rune/assets/%s at %s\n' "$rel" "$rel" "$SHORT_SHA" >&2
+    exit 1
+  fi
 done
 
 DEFAULT_FONTS_RS="$SRC/crates/rune-text/src/fonts/default_fonts.rs"
 [ -f "$DEFAULT_FONTS_RS" ] || { echo "error: missing crates/rune-text/src/fonts/default_fonts.rs" >&2; exit 1; }
-awk '
-  {
-    sub(/\r$/, "")
-    gsub(/include_bytes!\("..\/..\/..\/rune\/assets\//, "include_bytes!(\"../../assets/")
-    print
-  }
-' "$DEFAULT_FONTS_RS" > "$DEFAULT_FONTS_RS.tmp"
-mv "$DEFAULT_FONTS_RS.tmp" "$DEFAULT_FONTS_RS"
-
 if grep -q '../../../rune/assets/' "$DEFAULT_FONTS_RS"; then
   echo "error: leftover ../../../rune/assets/ path in staged default_fonts.rs" >&2
   exit 1
 fi
-rewritten_count="$(grep -c 'include_bytes!("../../assets/' "$DEFAULT_FONTS_RS" || true)"
-if [ "$rewritten_count" -lt 7 ]; then
-  printf 'error: expected at least 7 rewritten font include_bytes! paths, found %s\n' "$rewritten_count" >&2
+local_font_count="$(grep -c 'include_bytes!("../../assets/' "$DEFAULT_FONTS_RS" || true)"
+if [ "$local_font_count" -lt 7 ]; then
+  printf 'error: expected at least 7 crate-local font include_bytes! paths, found %s\n' "$local_font_count" >&2
   exit 1
 fi
 
-# Copy canonical WGSL shader sources into staged crates/rune-paint/shaders/ so rune-paint's
-# build.rs derives shader_consts strictly inside the packaged .crate archive.
-echo "==> Copying WGSL shader sources into staged rune-ui-paint"
+# Verify crate-local WGSL shader copies in crates/rune-paint/shaders/ exist and match the
+# canonical shaders in crates/rune-render/src/shaders/ (byte-exact after CRLF -> LF).
+echo "==> Verifying crate-local WGSL shader sources in staged rune-ui-paint"
 PAINT_SHADER_FILES=(
   "clip.wgsl"
   "shader.wgsl"
@@ -318,12 +322,36 @@ PAINT_SHADER_FILES=(
   "backdrop_blur.wgsl"
   "backdrop_composite.wgsl"
 )
-mkdir -p "$SRC/crates/rune-paint/shaders"
+if python3 -c 'import sys' >/dev/null 2>&1; then
+  shader_cmp_mode="python3"
+elif command -v perl >/dev/null 2>&1; then
+  shader_cmp_mode="perl"
+else
+  echo "error: python3 or perl is required to verify CRLF-normalized shader parity" >&2
+  exit 1
+fi
+shaders_equal_lf() {
+  case "$shader_cmp_mode" in
+    python3)
+      python3 -c 'import pathlib, sys; a, b = (pathlib.Path(p).read_bytes().replace(b"\r\n", b"\n") for p in sys.argv[1:3]); sys.exit(0 if a == b else 1)' "$1" "$2"
+      ;;
+    perl)
+      perl -0777 -e '
+        sub rd { open my $fh, "<:raw", $_[0] or exit 2; local $/; my $s = <$fh>; $s =~ s/\r\n/\n/g; $s }
+        exit(rd($ARGV[0]) eq rd($ARGV[1]) ? 0 : 1);
+      ' "$1" "$2"
+      ;;
+  esac
+}
 for rel in "${PAINT_SHADER_FILES[@]}"; do
   src_f="$SRC/crates/rune-render/src/shaders/$rel"
   dst_f="$SRC/crates/rune-paint/shaders/$rel"
   [ -f "$src_f" ] || { printf 'error: expected shader source missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
-  cp "$src_f" "$dst_f"
+  [ -f "$dst_f" ] || { printf 'error: expected crate-local rune-paint shader missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
+  if ! shaders_equal_lf "$src_f" "$dst_f"; then
+    printf 'error: crates/rune-paint/shaders/%s differs from crates/rune-render/src/shaders/%s at %s\n' "$rel" "$rel" "$SHORT_SHA" >&2
+    exit 1
+  fi
 done
 
 # Copy MIT LICENSE into each MIT crate folder so every .crate tarball includes its license text.
@@ -538,14 +566,24 @@ done
 rewrite_crate_manifest() {
   local dir="$1"
   local pub_name="$2"
-  local lic="$3"
+  local lib_name="$3"
+  local lic="$4"
   local manifest="$SRC/$dir/Cargo.toml"
 
-  awk -v pub_name="$pub_name" -v ver="$VERSION" -v lic="$lic" '
+  awk -v pub_name="$pub_name" -v lib_name="$lib_name" -v ver="$VERSION" -v lic="$lic" '
     BEGIN {
       section = ""
       skip_section = 0
       pkg_flushed = 0
+      default_lib = pub_name
+      gsub(/-/, "_", default_lib)
+      is_public_crate = (pub_name == "rune-ui" || \
+        pub_name == "rune-ui-register" || \
+        pub_name == "rune-ui-highlights" || \
+        pub_name == "rune-ui-headless" || \
+        pub_name == "rune-ui-mermaid" || \
+        pub_name == "rune-ui-kit-core" || \
+        pub_name == "rune-ui-kit")
     }
     function flush_pkg() {
       if (pkg_flushed) return
@@ -564,12 +602,18 @@ rewrite_crate_manifest() {
         print ""
         print "[package.metadata.docs.rs]"
         print "targets = [\"x86_64-unknown-linux-gnu\"]"
-        print ""
-        print "[lib]"
-        print "name = \"rune\""
       } else {
         print "readme = false"
-        print "exclude = [\"tests/*\", \"examples/*\", \"benches/*\"]"
+        if (pub_name == "rune-ui-mermaid") {
+          print "exclude = [\"tests/*\", \"examples/*\", \"benches/*\", \"fixtures/*\"]"
+        } else {
+          print "exclude = [\"tests/*\", \"examples/*\", \"benches/*\"]"
+        }
+      }
+      if (lib_name != "" && lib_name != default_lib) {
+        print ""
+        print "[lib]"
+        print "name = \"" lib_name "\""
       }
     }
     {
@@ -595,11 +639,11 @@ rewrite_crate_manifest() {
         if ($0 ~ /^publish[ \t]*=/) { next }
         if ($0 ~ /^(autotests|autoexamples|autobenches)[ \t]*=/) { next }
         if ($0 ~ /^repository[ \t]*=|^homepage[ \t]*=|^documentation[ \t]*=|^readme[ \t]*=|^exclude[ \t]*=/) { next }
-        if (pub_name == "rune-ui-text" && $0 ~ /^license(\.workspace)?[ \t]*=/) {
+        if ($0 ~ /^license(\.workspace)?[ \t]*=/) {
           print "license = \"" lic "\""
           next
         }
-        if (pub_name != "rune-ui" && $0 ~ /^description[ \t]*=[ \t]*"/) {
+        if (!is_public_crate && $0 ~ /^description[ \t]*=[ \t]*"/) {
           desc = $0
           sub(/^description[ \t]*=[ \t]*"/, "", desc)
           sub(/"[ \t]*$/, "", desc)
@@ -642,10 +686,10 @@ rewrite_crate_manifest() {
 }
 
 for entry in "${CRATES[@]}"; do
-  IFS='|' read -r dir _repo_pkg pub_name _lib_name lic <<< "$entry"
+  IFS='|' read -r dir _repo_pkg pub_name lib_name lic <<< "$entry"
   case "$dir" in
     vendor/*) ;;
-    *) rewrite_crate_manifest "$dir" "$pub_name" "$lic" ;;
+    *) rewrite_crate_manifest "$dir" "$pub_name" "$lib_name" "$lic" ;;
   esac
 done
 
@@ -773,7 +817,8 @@ scan_tree() {
         ! -name '*.crate' \
         -print0 \
       | xargs -0 grep -HnE -- "$HYGIENE_RE" 2>/dev/null \
-      | grep -Fv 'host.example.ts.net' || true
+      | grep -Fv 'host.example.ts.net' \
+      | grep -Ev '(^|/)src/tray/file_drop_tests\.rs:[0-9]+:.*(/Users/alice/)' || true
     find "$@" -type f \
         ! -path '*/tests/*' \
         ! -path '*/examples/*' \
@@ -880,6 +925,10 @@ embedded-fonts = ["rune-ui/embedded-fonts"]
 
 [dependencies]
 rune-ui = { version = "=$VERSION", default-features = false }
+rune-ui-headless = "=$VERSION"
+rune-ui-kit-core = { version = "=$VERSION", features = ["markdown", "mermaid", "math"] }
+rune-ui-kit = "=$VERSION"
+rune-ui-register = "=$VERSION"
 
 [patch.crates-io]
 EOF
@@ -894,21 +943,48 @@ EOF
 } > "$CONSUMER_DIR/Cargo.toml"
 
 cat > "$CONSUMER_DIR/src/main.rs" <<'EOF'
+use std::any::TypeId;
+
 use rune::render::cpu_boot::{CpuPainter, Scene, Target};
 use rune::{AppSpec, Color, Cx, El, Env, Runtime, col, text};
+use rune_headless::Placement;
+use rune_kit::{Button, Kit};
+use rune_register::{collect, register, slice};
+
+slice!(SMOKE_ITEMS: &'static str);
+register!(SMOKE_ITEMS: &'static str = ["smoke"]);
 
 fn view(_: &(), _: &mut Cx<()>) -> El {
+    let kit = Kit::neutral(true);
+    let _placement = Placement::BottomStart;
     col()
         .w_full()
         .h_full()
         .center()
+        .gap(8.0)
         .fill(Color { r: 0.1, g: 0.12, b: 0.16, a: 1.0 })
         .child(text("Hello, Rune").color(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }))
+        .child(Button::new("Hello").build(&kit))
 }
 
 #[allow(dead_code)]
 fn readme_example_compiles() {
     let _spec = AppSpec::new("Hello", (400.0, 240.0), || (), view);
+}
+
+fn verify_companions() {
+    assert_eq!(
+        TypeId::of::<rune_kit::Kit>(),
+        TypeId::of::<rune_kit_core::Kit>(),
+        "rune-ui-kit and rune-ui-kit-core must share one canonical Kit TypeId",
+    );
+    let _btn = Button::new("Hello").build(&Kit::neutral(true));
+    let _placement = Placement::BottomStart;
+    let items = collect(&SMOKE_ITEMS);
+    #[cfg(not(target_family = "wasm"))]
+    assert_eq!(items, ["smoke"]);
+    #[cfg(target_family = "wasm")]
+    assert!(items.is_empty());
 }
 
 fn render_offscreen() -> usize {
@@ -936,6 +1012,7 @@ fn render_offscreen() -> usize {
 }
 
 fn main() {
+    verify_companions();
     let lit = render_offscreen();
     println!("rune-ui consumer smoke ok: {lit} lit pixels");
 }
@@ -944,6 +1021,7 @@ fn main() {
 mod tests {
     #[test]
     fn renders_offscreen_frame() {
+        super::verify_companions();
         assert!(super::render_offscreen() > 0);
     }
 }

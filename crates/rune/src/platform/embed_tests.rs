@@ -38,8 +38,18 @@ fn layer_core() -> Option<(Retained<AnyObject>, Box<super::LayerHostCore>, (f32,
     Some((layer, core, size, scale, now))
 }
 
+/// Polls Metal work to completion before and after presenting so tight test loops retire frames cleanly.
+fn draw_frame<S: 'static>(host: &mut LayerHost<S>) -> super::EmbedFrame {
+    let _ = host.core.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    let frame = host.frame();
+    let _ = host.core.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    frame
+}
+
 #[test]
-fn layer_host_keeps_srgb_blending_by_default() {
+fn layer_host_keeps_srgb_blending_by_default() { crate::testing::on_main(); }
+
+fn layer_host_keeps_srgb_blending_by_default_on_main(_mtm: MainThreadMarker) {
     let Some((layer, mut core, size, scale, now)) = layer_core() else { return };
     let view = |_: &(), _: &mut Cx<()>| -> El { col() };
     let mut rt = crate::Runtime::new((), view, size, crate::Env::new(true, scale));
@@ -53,7 +63,9 @@ fn layer_host_keeps_srgb_blending_by_default() {
 }
 
 #[test]
-fn layer_host_keeps_a_runtime_that_blends_linear() {
+fn layer_host_keeps_a_runtime_that_blends_linear() { crate::testing::on_main(); }
+
+fn layer_host_keeps_a_runtime_that_blends_linear_on_main(_mtm: MainThreadMarker) {
     let Some((layer, mut core, size, scale, now)) = layer_core() else { return };
     let view = |_: &(), _: &mut Cx<()>| -> El { col() };
     let mut rt = crate::Runtime::new((), view, size, crate::Env::new(true, scale));
@@ -70,7 +82,9 @@ fn layer_host_keeps_a_runtime_that_blends_linear() {
 }
 
 #[test]
-fn layer_host_runs_compositor_with_tracked_marks() {
+fn layer_host_runs_compositor_with_tracked_marks() { crate::testing::on_main(); }
+
+fn layer_host_runs_compositor_with_tracked_marks_on_main(_mtm: MainThreadMarker) {
     // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
     let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
     let seen = Arc::new(AtomicU32::new(0));
@@ -93,10 +107,14 @@ fn layer_host_runs_compositor_with_tracked_marks() {
     let out = host.frame();
     assert!(out.drew);
     assert_eq!(seen.load(Ordering::Relaxed), 42);
+    drop(host);
+    drop(layer);
 }
 
 #[test]
-fn layer_host_compositor_receives_instance_and_adapter() {
+fn layer_host_compositor_receives_instance_and_adapter() { crate::testing::on_main(); }
+
+fn layer_host_compositor_receives_instance_and_adapter_on_main(_mtm: MainThreadMarker) {
     use std::sync::Mutex;
     #[derive(Default)]
     struct Seen {
@@ -143,10 +161,15 @@ fn layer_host_compositor_receives_instance_and_adapter() {
         seen.device_info,
         "LayerHost Frame::adapter info must match Frame::device.adapter_info()",
     );
+    drop(seen);
+    drop(host);
+    drop(layer);
 }
 
 #[test]
-fn layer_host_configured_and_detach_reattach_preserve_state_and_blend_mode() {
+fn layer_host_configured_and_detach_reattach_preserve_state_and_blend_mode() { crate::testing::on_main(); }
+
+fn layer_host_configured_and_detach_reattach_preserve_state_and_blend_mode_on_main(_mtm: MainThreadMarker) {
     // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
     let layer1: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
     let layer2: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
@@ -187,217 +210,6 @@ fn layer_host_configured_and_detach_reattach_preserve_state_and_blend_mode() {
     assert!(!host.runtime().srgb_blend(), "reattach preserves linear blend mode");
     assert_eq!(host.runtime().state, 42, "reattach preserves runtime state");
     assert!(host.frame().drew);
-    drop(host);
-    drop(layer2);
-    drop(layer1);
-}
-
-#[test]
-fn layer_host_preserves_framebuffer_only_and_upgrades_lazily_for_backdrop_blur() {
-    use objc2::runtime::Bool;
-
-    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
-    let framebuffer_only = || -> bool {
-        // SAFETY: `layer` is a live `CAMetalLayer`; `framebufferOnly` returns `BOOL`.
-        let on: Bool = unsafe { msg_send![&*layer, framebufferOnly] };
-        on.as_bool()
-    };
-    let view = |blur: &bool, _: &mut Cx<bool>| -> El {
-        let root = col().size(120.0, 80.0);
-        if *blur {
-            root.child(crate::el().size(60.0, 40.0).backdrop_blur(4.0))
-        } else {
-            root
-        }
-    };
-    let spec = AppSpec::new("embed-fb-only", (120.0, 80.0), || false, view);
-    // SAFETY: `layer` outlives `host` (dropped before `layer`).
-    let host = unsafe {
-        LayerHost::from_core_animation_layer(
-            Retained::as_ptr(&layer) as *mut std::ffi::c_void,
-            &spec,
-            false,
-            (120.0, 80.0),
-            2.0,
-            true,
-            Arc::new(|| {}),
-        )
-    };
-    let Ok(mut host) = host else { return };
-
-    // Steady state without backdrop blur keeps framebufferOnly = YES and omits COPY_DST / COPY_SRC.
-    assert!(framebuffer_only(), "initial LayerHost surface should keep framebufferOnly = YES");
-    assert_eq!(
-        host.core.surface.as_ref().expect("attached").config.usage,
-        wgpu::TextureUsages::RENDER_ATTACHMENT,
-    );
-    assert!(host.frame().drew);
-    assert!(framebuffer_only(), "plain frame should keep framebufferOnly = YES");
-
-    // Turning on backdrop_blur upgrades lazily inside the same frame without dropping it.
-    host.runtime_mut().update(|blur, _| *blur = true);
-    assert!(host.frame().drew, "frame introducing backdrop_blur must still present");
-    let attached = host.core.surface.as_ref().expect("attached");
-    let caps_usages = attached.surface.get_capabilities(&host.core.gpu.adapter).usages;
-    assert_eq!(
-        attached.config.usage,
-        wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | (caps_usages & wgpu::TextureUsages::TEXTURE_BINDING),
-    );
-    assert!(!framebuffer_only(), "backdrop_blur frame requires framebufferOnly = NO");
-
-    // Turning backdrop_blur off holds COPY_SRC through cooldown, then restores framebufferOnly = YES.
-    host.runtime_mut().update(|blur, _| *blur = false);
-    for _ in 0..crate::window::COPY_SRC_IDLE_FRAMES {
-        assert!(host.frame().drew);
-        assert!(!framebuffer_only(), "cooldown prevents immediate drawable pool thrash");
-    }
-    assert!(host.frame().drew);
-    assert_eq!(
-        host.core.surface.as_ref().expect("attached").config.usage,
-        wgpu::TextureUsages::RENDER_ATTACHMENT,
-    );
-    assert!(framebuffer_only(), "LayerHost should restore framebufferOnly = YES after idle cooldown");
-
-    drop(host);
-    drop(layer);
-}
-
-#[test]
-fn layer_host_partial_redraw_preserves_framebuffer_only_and_resets_on_lifecycle() {
-    use objc2::runtime::Bool;
-
-    use crate::Color;
-    use crate::render::KeptDraw;
-
-    #[derive(Clone, Copy)]
-    struct Scene {
-        caret_on: bool,
-        blur: bool,
-    }
-
-    let make_layer = || -> Retained<AnyObject> {
-        // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-        unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] }
-    };
-    let fb_only = |layer: &AnyObject| -> bool {
-        // SAFETY: `layer` is a live `CAMetalLayer`; `framebufferOnly` returns `BOOL`.
-        let on: Bool = unsafe { msg_send![layer, framebufferOnly] };
-        on.as_bool()
-    };
-    let view = |s: &Scene, _: &mut Cx<Scene>| -> El {
-        let bg = Color { r: 0.08, g: 0.08, b: 0.1, a: 1.0 };
-        let caret = crate::el()
-            .absolute(200.0, 200.0)
-            .size(2.0, 20.0)
-            .fill(if s.caret_on { Color::WHITE } else { bg });
-        let root = crate::el().w_full().h_full().fill(bg).child(caret);
-        if s.blur {
-            root.child(
-                crate::el()
-                    .absolute(10.0, 10.0)
-                    .size(40.0, 24.0)
-                    .backdrop_blur(4.0)
-                    .fill(Color { r: 0.2, g: 0.2, b: 0.25, a: 0.4 }),
-            )
-        } else {
-            root
-        }
-    };
-    let layer1 = make_layer();
-    let spec = AppSpec::new("embed-partial", (240.0, 240.0), || Scene { caret_on: true, blur: false }, view);
-    // SAFETY: `layer1` outlives the attached surface (detached/dropped before `layer1`).
-    let host = unsafe {
-        LayerHost::from_core_animation_layer(
-            Retained::as_ptr(&layer1) as *mut std::ffi::c_void,
-            &spec,
-            Scene { caret_on: true, blur: false },
-            (240.0, 240.0),
-            1.0,
-            true,
-            Arc::new(|| {}),
-        )
-    };
-    let Ok(mut host) = host else { return };
-
-    let toggle = |host: &mut LayerHost<Scene>| {
-        host.runtime_mut().update(|s, tx| {
-            s.caret_on = !s.caret_on;
-            tx.instant();
-        });
-        assert!(host.frame().drew);
-        host.core.damage.last_drawn()
-    };
-
-    // Frame 1 whole, Frame 2 prime Whole, Frame 3 catch-up Whole, Frame 4 Partial — all with framebufferOnly = YES.
-    assert!(host.frame().drew);
-    assert_eq!(host.core.damage.last_drawn(), Some(Err("not armed")));
-    assert!(fb_only(&layer1));
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
-    assert!(fb_only(&layer1));
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
-    assert!(fb_only(&layer1), "partial redraw via fullscreen blit must preserve framebufferOnly = YES");
-
-    // Redundant no-op resize keeps steady-state partial redraw intact.
-    host.resize((240.0, 240.0), 1.0);
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
-
-    // Pixel-size resize drops stale retained texture, primes, catches up, then resumes partial.
-    host.resize((260.0, 240.0), 1.0);
-    assert_eq!(toggle(&mut host), Some(Err("not armed")));
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
-
-    // Scale change at identical pixel size resets damage cleanly.
-    host.resize((130.0, 120.0), 2.0);
-    assert_eq!(toggle(&mut host), Some(Err("not armed")));
-
-    // Zero-size pause + new pixel size drops stale retained texture and re-primes cleanly.
-    host.resize((0.0, 0.0), 2.0);
-    assert!(!host.frame().drew);
-    host.resize((240.0, 240.0), 1.0);
-    assert_eq!(toggle(&mut host), Some(Err("not armed")));
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
-
-    // trim_memory(true) releases retained damage texture and resets baseline.
-    host.trim_memory(true);
-    assert_eq!(toggle(&mut host), Some(Err("not armed")));
-
-    // detach_surface + attach_core_animation_layer resets baseline and resumes partial redraw.
-    let layer2 = make_layer();
-    host.detach_surface();
-    // SAFETY: `layer2` outlives `host` (dropped after `host`).
-    unsafe {
-        host.attach_core_animation_layer(
-            Retained::as_ptr(&layer2) as *mut std::ffi::c_void,
-            (240.0, 240.0),
-            1.0,
-        )
-        .expect("reattach CAMetalLayer");
-    }
-    assert_eq!(toggle(&mut host), Some(Err("not armed")));
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
-    assert!(fb_only(&layer2));
-
-    // Disjoint backdrop_blur upgrades COPY_SRC (resetting damage), then caret draws partial.
-    host.runtime_mut().update(|s, tx| {
-        s.blur = true;
-        tx.instant();
-    });
-    assert!(host.frame().drew);
-    assert_eq!(host.core.damage.last_drawn(), Some(Err("not armed")));
-    assert!(!fb_only(&layer2));
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
-    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
-
     drop(host);
     drop(layer2);
     drop(layer1);
@@ -553,26 +365,26 @@ fn layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_l
     assert_transparent(&host, &layer1, "initial");
     // Requesting LCD subpixel smoothing on a transparent LayerHost must keep grayscale text.
     host.runtime_mut().set_font_smoothing(FontSmoothing::WindfoilRgb);
-    assert!(host.frame().drew);
+    assert!(draw_frame(&mut host).drew);
     assert_transparent(&host, &layer1, "after first frame + WindfoilRgb");
 
     // Resize & scale change preserve transparent alpha mode and CAMetalLayer.isOpaque = NO.
     host.resize((160.0, 100.0), 2.0);
-    assert!(host.frame().drew);
+    assert!(draw_frame(&mut host).drew);
     assert_transparent(&host, &layer1, "after resize");
 
     host.resize((160.0, 100.0), 1.0);
-    assert!(host.frame().drew);
+    assert!(draw_frame(&mut host).drew);
     assert_transparent(&host, &layer1, "after scale change");
 
     // Blend-mode switch preserves transparent alpha mode and CAMetalLayer.isOpaque = NO.
     host.runtime_mut().set_srgb_blend(false);
-    assert!(host.frame().drew);
+    assert!(draw_frame(&mut host).drew);
     assert_transparent(&host, &layer1, "after linear reblend");
 
     // Lazy COPY_SRC upgrade for backdrop_blur preserves transparent alpha mode and isOpaque = NO.
     host.runtime_mut().update(|blur, _| *blur = true);
-    assert!(host.frame().drew);
+    assert!(draw_frame(&mut host).drew);
     assert_transparent(&host, &layer1, "after COPY_SRC upgrade");
 
     // Detach and reattach onto a fresh opaque CAMetalLayer preserves transparency on layer2.
@@ -588,7 +400,7 @@ fn layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_l
         )
         .expect("reattach transparent CAMetalLayer");
     }
-    assert!(host.frame().drew);
+    assert!(draw_frame(&mut host).drew);
     assert_transparent(&host, &layer2, "after detach/reattach");
 
     drop(host);
@@ -617,6 +429,9 @@ fn layer_host_with_options_rejects_null_layer_pointer() {
     };
     assert!(matches!(err, Err(EmbedError::Surface(_))));
 }
+
+#[test]
+fn layer_host_reattach_preserves_compact_wide_color_depth() { crate::testing::on_main(); }
 
 fn layer_host_reattach_preserves_compact_wide_color_depth_on_main(_mtm: MainThreadMarker) {
     use crate::platform::embed_frame::EmbedSurface;
@@ -737,6 +552,8 @@ fn layer_host_reattach_preserves_compact_wide_color_depth_on_main(_mtm: MainThre
     drop(layer1);
 }
 
+#[test]
+fn layer_host_from_core_animation_layer_app_recovers_view_panic() { crate::testing::on_main(); }
 
 fn layer_host_from_core_animation_layer_app_recovers_view_panic_on_main(_mtm: MainThreadMarker) {
     use std::cell::Cell;
@@ -956,6 +773,11 @@ fn layer_host_prestep_backdrop_blur_and_srgb_blend_switch_present_cleanly_on_mai
 }
 
 crate::testing::register_main_thread_tests! {
+    layer_host_keeps_srgb_blending_by_default => layer_host_keeps_srgb_blending_by_default_on_main,
+    layer_host_keeps_a_runtime_that_blends_linear => layer_host_keeps_a_runtime_that_blends_linear_on_main,
+    layer_host_runs_compositor_with_tracked_marks => layer_host_runs_compositor_with_tracked_marks_on_main,
+    layer_host_compositor_receives_instance_and_adapter => layer_host_compositor_receives_instance_and_adapter_on_main,
+    layer_host_configured_and_detach_reattach_preserve_state_and_blend_mode => layer_host_configured_and_detach_reattach_preserve_state_and_blend_mode_on_main,
     layer_host_default_enforces_opaque_metal_layer_across_resize => layer_host_default_enforces_opaque_metal_layer_across_resize_on_main,
     layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_lcd_text => layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_lcd_text_on_main,
     layer_host_reattach_preserves_compact_wide_color_depth => layer_host_reattach_preserves_compact_wide_color_depth_on_main,

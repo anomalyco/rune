@@ -453,7 +453,7 @@ fn vendored_winit_macos_captures_do_command_by_selector_and_syncs_patch() {
         .expect("read vendor/winit.patch");
 
     assert!(view_rs.contains("key_commands: RefCell<Vec<String>>"));
-    assert!(view_rs.contains("self.ivars().key_commands.borrow_mut().push(command.name().to_owned())"));
+    assert!(view_rs.contains(".push(command.name().to_string_lossy().into_owned())"));
     assert!(view_rs.contains("super::ime_text::KEY_COMMANDS"));
     assert!(ime_text_rs.contains("pub(crate) static KEY_COMMANDS"));
     assert!(macos_rs.contains("pub fn take_key_commands(window_id: crate::window::WindowId) -> Vec<String>"));
@@ -462,7 +462,7 @@ fn vendored_winit_macos_captures_do_command_by_selector_and_syncs_patch() {
         "pub(crate) static KEY_COMMANDS",
         "pub fn take_key_commands(window_id: crate::window::WindowId) -> Vec<String>",
         "key_commands: RefCell<Vec<String>>",
-        "self.ivars().key_commands.borrow_mut().push(command.name().to_owned())",
+        ".push(command.name().to_string_lossy().into_owned())",
         "pub(crate) fn do_command_by_selector(&mut self, has_marked_text: bool, is_noop: bool) -> bool",
     ] {
         assert!(

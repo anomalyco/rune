@@ -15,7 +15,8 @@ use std::fmt;
 mod walk;
 
 use super::subtree::{
-    MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, SavedNodeScratch, restore_node_scratch, save_node_scratch,
+    MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, SavedNodeScratch, WalkOrder, restore_node_scratch,
+    save_node_scratch,
 };
 use super::*;
 
@@ -253,7 +254,7 @@ struct ScaledGuard<'a> {
     selection_rect_indices: Vec<usize>,
     surfaces: Vec<crate::render::PaintSurfaceDraw>,
     marks: Vec<u32>,
-    text_quads: quads::TextQuads,
+    text_quads_swapped: bool,
     text_rows: HashMap<NodeId, (f32, f32)>,
     pending_shape_slot: Option<super::super::content::shape_patch::PendingShapeSlot>,
     caret_pulse: Option<paint_keep::cycle::CaretPulseSlot>,
@@ -261,50 +262,49 @@ struct ScaledGuard<'a> {
     caret_blink_seen: bool,
     input_scroll: Option<HashMap<String, f32>>,
     stuck: Option<Vec<[f32; 2]>>,
-    nodes: SavedNodeScratch,
+    nodes: Option<SavedNodeScratch>,
     smoothing: (crate::text::FontSmoothing, bool, bool),
     switched_smoothing: bool,
+    isolated_scale_ratio: Option<f32>,
 }
 
 impl<'a> ScaledGuard<'a> {
-    fn enter(core: &'a mut RuntimeCore, order: &[usize]) -> Self {
-        let instances = std::mem::take(&mut core.instances);
+    fn enter(core: &'a mut RuntimeCore, order: WalkOrder<'_>, ratio: f32, reserve_cap: usize) -> Self {
+        // Perform allocating snapshots before mutating `core` so any panic leaves `core` untouched.
+        let next_instances = Vec::with_capacity(reserve_cap);
+        let has_inputs = !core.edit.input_scroll.is_empty()
+            || match core.tree.fresh_input_indices() {
+                Some(ix) => !ix.inputs.is_empty(),
+                None => (0..order.len()).any(|pos| {
+                    let idx = order.at(pos, &core.paint.layer_paint_order);
+                    core.tree.nodes[idx].input.is_some()
+                }),
+            };
+        let input_scroll = has_inputs.then(|| core.edit.input_scroll.clone());
+        let stuck = core.tree.has_sticky.then(|| core.scroll.stuck.clone());
+        let prev_req = core.text.font_smoothing();
+        let prev_lcd = core.text.atlas.lcd;
+        let prev_lcd_wanted = core.text.atlas.lcd_wanted;
+
+        // Construct the RAII guard before swapping caches or mutating per-node scratch / font
+        // smoothing so any setup panic still unwinds through `Drop` and restores live state.
+        let instances = std::mem::replace(&mut core.instances, next_instances);
         let selection_rect_indices = std::mem::take(&mut core.paint.selection_rect_indices);
         let surfaces = std::mem::take(&mut core.surfaces);
         let marks = std::mem::take(&mut core.marks);
-        let text_quads = std::mem::replace(&mut core.paint.text_quads, quads::TextQuads::new());
         let text_rows = std::mem::take(&mut core.paint.text_rows);
         let pending_shape_slot = core.paint.fast.pending_shape_slot.take();
         let caret_pulse = core.paint.keep.cycles.caret_pulse.take();
         let node_image = std::mem::replace(&mut core.paint.node_image, paint_keep::NodeImage::None);
         let caret_blink_seen = core.paint.caret_blink_seen;
-        let has_inputs = !core.edit.input_scroll.is_empty()
-            || order.iter().any(|&idx| core.tree.nodes[idx].input.is_some());
-        let input_scroll = has_inputs.then(|| core.edit.input_scroll.clone());
-        let stuck = core.tree.has_sticky.then(|| core.scroll.stuck.clone());
-        // Clear `drawn` for nodes about to be painted so forward anchor lookups fall back to
-        // scaled layout coordinates instead of mixing unscaled live-frame rects.
-        let nodes = save_node_scratch(&mut core.paint, order, true);
-        let prev_req = core.text.font_smoothing();
-        let prev_lcd = core.text.atlas.lcd;
-        let prev_lcd_wanted = core.text.atlas.lcd_wanted;
-        let switched_smoothing = if let Some(gray) = grayscale_twin(prev_req) {
-            core.text.set_font_smoothing(gray);
-            true
-        } else if prev_lcd || prev_lcd_wanted {
-            core.text.atlas.lcd = false;
-            core.text.atlas.lcd_wanted = false;
-            true
-        } else {
-            false
-        };
-        Self {
+        let isolated_scale_ratio = core.paint.fast.isolated_scale_ratio.replace(ratio);
+        let mut guard = Self {
             core,
             instances,
             selection_rect_indices,
             surfaces,
             marks,
-            text_quads,
+            text_quads_swapped: false,
             text_rows,
             pending_shape_slot,
             caret_pulse,
@@ -312,21 +312,41 @@ impl<'a> ScaledGuard<'a> {
             caret_blink_seen,
             input_scroll,
             stuck,
-            nodes,
+            nodes: None,
             smoothing: (prev_req, prev_lcd, prev_lcd_wanted),
-            switched_smoothing,
+            switched_smoothing: false,
+            isolated_scale_ratio,
+        };
+        // Swap live `text_quads` with persistent `isolated_text_quads` only after `guard` is live
+        // so repeated scaled repaints hit warm grayscale glyph quads and always swap back on drop.
+        std::mem::swap(&mut guard.core.paint.text_quads, &mut guard.core.paint.isolated_text_quads);
+        guard.text_quads_swapped = true;
+        guard.core.paint.text_quads.begin_frame();
+        // Clear `drawn` for nodes about to be painted so forward anchor lookups fall back to
+        // scaled layout coordinates instead of mixing unscaled live-frame rects.
+        guard.nodes = Some(save_node_scratch(&mut guard.core.paint, order, true));
+        if let Some(gray) = grayscale_twin(prev_req) {
+            guard.switched_smoothing = true;
+            guard.core.text.set_font_smoothing(gray);
+        } else if prev_lcd || prev_lcd_wanted {
+            guard.switched_smoothing = true;
+            guard.core.text.atlas.lcd = false;
+            guard.core.text.atlas.lcd_wanted = false;
         }
+        guard
     }
-
 }
 
 impl Drop for ScaledGuard<'_> {
     fn drop(&mut self) {
+        self.core.paint.fast.isolated_scale_ratio = self.isolated_scale_ratio;
         self.core.instances = std::mem::take(&mut self.instances);
         self.core.paint.selection_rect_indices = std::mem::take(&mut self.selection_rect_indices);
         self.core.surfaces = std::mem::take(&mut self.surfaces);
         self.core.marks = std::mem::take(&mut self.marks);
-        self.core.paint.text_quads = std::mem::replace(&mut self.text_quads, quads::TextQuads::new());
+        if self.text_quads_swapped {
+            std::mem::swap(&mut self.core.paint.text_quads, &mut self.core.paint.isolated_text_quads);
+        }
         self.core.paint.text_rows = std::mem::take(&mut self.text_rows);
         self.core.paint.fast.pending_shape_slot = self.pending_shape_slot;
         self.core.paint.keep.cycles.caret_pulse = self.caret_pulse.take();
@@ -338,7 +358,9 @@ impl Drop for ScaledGuard<'_> {
         if let Some(stuck) = self.stuck.take() {
             self.core.scroll.stuck = stuck;
         }
-        restore_node_scratch(&mut self.core.paint, &self.nodes);
+        if let Some(nodes) = self.nodes.as_mut() {
+            restore_node_scratch(&mut self.core.paint, nodes);
+        }
         if self.switched_smoothing {
             let (prev_req, prev_lcd, prev_lcd_wanted) = self.smoothing;
             self.core.text.set_font_smoothing(prev_req);
@@ -428,26 +450,37 @@ impl RuntimeCore {
     /// Computes a bounded window-clamped halo around `(origin_px, size)` when the tree contains
     /// active `El::backdrop_blur` nodes so outside-crop background contributors survive culling
     /// and blur seamlessly into crop edges.
-    fn backdrop_blur_crop_pad(&self, origin_px: [f32; 2], size: (u32, u32), scale: f32) -> [u32; 4] {
+    fn backdrop_blur_crop_pad(&mut self, origin_px: [f32; 2], size: (u32, u32), scale: f32) -> [u32; 4] {
         if self.host.system_reduced_transparency {
             return [0; 4];
         }
-        let mut max_sigma_pt = 0.0_f32;
-        for n in &self.tree.nodes {
-            if !n.hidden() && n.vis.backdrop_blur > 0.0 {
-                max_sigma_pt = max_sigma_pt.max(n.vis.backdrop_blur);
-            }
-        }
-        if max_sigma_pt <= 0.0 {
-            return [0; 4];
-        }
-        let reach = ((max_sigma_pt * scale).min(MAX_BACKDROP_SIGMA) * 3.0 + 2.0).ceil() as u32;
         let win_w = self.viewport.0 * scale;
         let win_h = self.viewport.1 * scale;
         let avail_l = origin_px[0].max(0.0).floor() as u32;
         let avail_t = origin_px[1].max(0.0).floor() as u32;
         let avail_r = (win_w - (origin_px[0] + size.0 as f32)).max(0.0).ceil() as u32;
         let avail_b = (win_h - (origin_px[1] + size.1 as f32)).max(0.0).ceil() as u32;
+        if (avail_l | avail_t | avail_r | avail_b) == 0 {
+            return [0; 4];
+        }
+        let key = (self.tree.build_gen, self.tree.nodes_gen(), self.tree.nodes.len());
+        let max_sigma_pt = match self.paint.isolated_backdrop_blur {
+            Some((bg, ng, len, sigma)) if (bg, ng, len) == key => sigma,
+            _ => {
+                let mut sigma = 0.0_f32;
+                for n in &self.tree.nodes {
+                    if !n.hidden() && n.vis.backdrop_blur > 0.0 {
+                        sigma = sigma.max(n.vis.backdrop_blur);
+                    }
+                }
+                self.paint.isolated_backdrop_blur = Some((key.0, key.1, key.2, sigma));
+                sigma
+            }
+        };
+        if max_sigma_pt <= 0.0 {
+            return [0; 4];
+        }
+        let reach = ((max_sigma_pt * scale).min(MAX_BACKDROP_SIGMA) * 3.0 + 2.0).ceil() as u32;
         clamp_pad_to_capture_limits(
             size,
             [
@@ -467,16 +500,16 @@ impl RuntimeCore {
         scale: f32,
         ratio: f32,
     ) -> Result<ScaledPaint, String> {
-        let order: Vec<usize> = if !self.paint.layer_paint_order.is_empty() {
-            self.paint.layer_paint_order.iter().map(|&idx| idx as usize).collect()
+        let order = if !self.paint.layer_paint_order.is_empty() {
+            WalkOrder::Indexed(self.paint.layer_paint_order.len())
         } else {
-            (0..self.tree.nodes.len()).collect()
+            WalkOrder::Sequential(self.tree.nodes.len())
         };
         if order.is_empty() {
             return Ok(self.empty_scaled_paint(size, scale));
         }
 
-        self.run_scaled_walk(&order, scale, ratio, WalkScope::Window { origin_px, size, cull_pad_px })
+        self.run_scaled_walk(order, scale, ratio, WalkScope::Window { origin_px, size, cull_pad_px })
     }
 
     /// Repaints the mounted element subtree named `key` into an isolated, origin-translated
@@ -491,12 +524,12 @@ impl RuntimeCore {
         root_pinh.scale_motion = ScaleMotion::Still;
         (root_pcold.anchor, root_pcold.anchor_to) = ([0.0; 2], [0.0; 2]);
 
-        self.run_scaled_walk(&order, scale, ratio, WalkScope::Subtree { key, root_idx, root_pinh, root_pcold })
+        self.run_scaled_walk(WalkOrder::Subtree(&order), scale, ratio, WalkScope::Subtree { key, root_idx, root_pinh, root_pcold })
     }
 
     fn run_scaled_walk(
         &mut self,
-        order: &[usize],
+        order: WalkOrder<'_>,
         scale: f32,
         ratio: f32,
         scope: WalkScope<'_>,
@@ -505,14 +538,33 @@ impl RuntimeCore {
             WalkScope::Window { cull_pad_px, .. } => cull_pad_px,
             WalkScope::Subtree { .. } => [0; 4],
         };
+        let reserve_cap = match scope {
+            WalkScope::Window { .. } => {
+                if self.paint.isolated_instance_cap > 0 {
+                    self.paint.isolated_instance_cap
+                } else {
+                    self.instances.len()
+                }
+            }
+            WalkScope::Subtree { .. } => {
+                if self.paint.isolated_instance_cap > 0 {
+                    self.paint.isolated_instance_cap
+                } else {
+                    order.len().saturating_mul(2).min(self.instances.len()).max(16)
+                }
+            }
+        };
         let (srgb_blend, fade_stops) = (self.paint.srgb_blend(), self.fade_stops());
         let mode = IsolatedScaleMode::Scaled { target_scale: scale, ratio };
-        let guard = ScaledGuard::enter(self, order);
+        let guard = ScaledGuard::enter(self, order, ratio, reserve_cap);
         let walk_res = guard.core.run_isolated_paint_walk(order, mode, scope);
         let mut instances = std::mem::take(&mut guard.core.instances);
         let marks = std::mem::take(&mut guard.core.marks);
         let mut surfaces = std::mem::take(&mut guard.core.surfaces);
         drop(guard);
+        if !instances.is_empty() {
+            self.paint.isolated_instance_cap = instances.len();
+        }
 
         let mut out = walk_res?;
         out.translate_to_origin(&mut instances, &mut surfaces);

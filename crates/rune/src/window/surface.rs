@@ -73,6 +73,8 @@ pub(crate) use pacing::{
 };
 #[cfg(all(not(target_arch = "wasm32"), any(test, not(target_os = "macos"))))]
 pub(crate) use pacing::acquire;
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+pub(crate) use pacing::acquire_checked_capped;
 #[cfg(all(
     not(target_arch = "wasm32"),
     any(
@@ -105,12 +107,14 @@ pub(crate) use policy::{
     resolve_present_mode_with_compositor_clock, win32_compositor_clock_default_mailbox,
     win32_compositor_clock_supported,
 };
-#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "windows")))]
+#[cfg(target_os = "windows")]
 pub(crate) use policy::should_use_win32_compositor_pacer;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use policy::resolve_present_mode;
+#[cfg(target_os = "macos")]
+pub(crate) use policy::present_mode_implies_vsync;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
-pub(crate) use policy::{present_mode_implies_vsync, present_mode_tracks_fifo_drain};
+pub(crate) use policy::present_mode_tracks_fifo_drain;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use policy::{present_mode, present_mode_with, present_mode_with_latency};
 #[cfg(not(target_arch = "wasm32"))]
@@ -254,7 +258,7 @@ pub(in crate::window) const CPU_MAX_SURFACE_DIM: u32 = 16_384;
 /// attached yet.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn max_surface_dim(gpu: Option<&Gpu>) -> u32 {
-    gpu.map_or(CPU_MAX_SURFACE_DIM, |gpu| gpu.device.limits().max_texture_dimension_2d.max(1))
+    gpu.map_or(CPU_MAX_SURFACE_DIM, |gpu| gpu.max_texture_dimension_2d().max(1))
 }
 
 /// The physical drawable size for a platform-reported extent under `max_dim`.
@@ -281,8 +285,7 @@ pub(crate) fn drawable_size(current: Option<(u32, u32)>, reported: (u32, u32), m
 /// when the surface paces every frame on Wayland's `wl_surface.frame` callback so
 /// [`present_mode`] can pick `Mailbox` when offered instead of stacking a `wp_fifo_v1` barrier on
 /// top of it.
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[cfg(any(target_os = "android", all(test, target_os = "macos")))]
 pub(crate) fn surface_config(
     surface: &wgpu::Surface,
     adapter: &wgpu::Adapter,
@@ -302,8 +305,7 @@ pub(crate) fn surface_config(
 /// `vsync == false` selects `PresentMode::AutoNoVsync` (resolving `Immediate -> Mailbox -> Fifo`
 /// per surface capabilities, and disabling `CAMetalLayer.displaySyncEnabled` on macOS). Mobile
 /// platforms and the web keep default vsync pacing.
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[cfg(any(target_os = "android", all(test, target_os = "macos")))]
 pub(crate) fn surface_config_with(
     surface: &wgpu::Surface,
     adapter: &wgpu::Adapter,
@@ -496,7 +498,7 @@ pub(crate) fn surface_config_with_present_mode(
     Some((config, crate::render::translucency::mode_of(&caps, adapter)))
 }
 
-/// Like [`surface_config_with_blend`], using an explicit `frame_latency` so both
+/// Like `surface_config_with_blend`, using an explicit `frame_latency` so both
 /// `desired_maximum_frame_latency` and Wayland present-mode selection reflect it.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(target_vendor = "apple", target_os = "android", desktop_embed, test)), allow(dead_code))]
@@ -528,8 +530,7 @@ pub(crate) fn surface_config_with_latency(
 
 /// Like [`surface_config_with`], selecting `ExtendedSrgb` when `wide_color` is set and
 /// `wide_color_blend == WideColorBlend::Srgb` (honouring `srgb_blend`).
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[cfg(any(target_os = "android", all(test, target_os = "macos")))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn surface_config_with_blend(
     surface: &wgpu::Surface,

@@ -527,6 +527,7 @@ struct VsOut {
 }
 
 fn compile_module(device: &wgpu::Device, label: &str, wgsl: &str) -> wgpu::ShaderModule {
+    rune_gpu::register_metal_wgsl_compiler();
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(wgsl.into()),

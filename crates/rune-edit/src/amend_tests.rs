@@ -350,6 +350,7 @@ fn remaps_inline_marks_pills_blocks_soft_breaks_and_display_transforms() {
     assert_eq!(d.concealed(), std::slice::from_ref(&hidden));
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn undo_group_and_history_json_round_trip_after_amend() {
     let mut e = TextEdit::new("ab");

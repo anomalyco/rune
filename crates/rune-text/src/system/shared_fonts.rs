@@ -7,13 +7,15 @@
 //! `TextSystem::with_config`, overflow custom font sets, and isolated unit-test instances keep
 //! private collections so independent apps and parallel tests never interfere with each other.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use parley::fontique::{Collection, CollectionOptions, FamilyId, SourceCache};
 
 use crate::fonts::aliases::FamilyAliases;
 use crate::fonts::default_fonts;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+use crate::fonts::face_weights::{self, FaceWeights};
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 use crate::fonts::platform_face;
 use crate::fonts::system_fonts::LoadedFiles;
 
@@ -21,7 +23,21 @@ use crate::fonts::system_fonts::LoadedFiles;
 /// Callers beyond this bound fall back to an isolated per-`TextSystem` collection.
 pub(crate) const MAX_CUSTOM_FONT_SETS: usize = 8;
 
-type FontSetKey = Box<[(usize, usize)]>;
+/// Cache key pairing the exact `(ptr, len)` slice identities of a custom font set with the
+/// [`FaceWeights`] declaration snapshot active when it was registered, so a startup prewarm run
+/// before `App::init` calls [`face_weights::set_face_weights`] never serves stale weights.
+struct FontSetKey {
+    slices: Box<[(usize, usize)]>,
+    face_weights: &'static [FaceWeights],
+}
+
+impl FontSetKey {
+    fn matches(&self, fonts: &[&'static [u8]], faces: &[FaceWeights]) -> bool {
+        self.slices.iter().copied().eq(fonts.iter().copied().map(slice_identity))
+            && face_weights::same_declared(self.face_weights, faces)
+    }
+}
+
 type FontSetSlot = Arc<OnceLock<Arc<SharedDefaultFonts>>>;
 
 #[inline]
@@ -56,6 +72,10 @@ pub(crate) struct SharedCollectionState {
     /// Shared `rune.text.fonts` lease for this shared `Collection`'s metadata (counted once across
     /// all windows sharing the collection).
     collection_gauge: Mutex<procwatch::Lease>,
+    /// Monotonic counter bumped whenever any `TextSystem` sharing this collection registers new
+    /// font faces, weights, or aliases into it, so sibling `TextSystem`s invalidate cached
+    /// plain-ASCII plans and primary face lookups even when family/file counts are unchanged.
+    mutation_epoch: AtomicU64,
 }
 
 impl Default for SharedCollectionState {
@@ -65,6 +85,7 @@ impl Default for SharedCollectionState {
             cjk_fallbacks: Mutex::new(Vec::new()),
             script_fallbacks: Mutex::new(()),
             collection_gauge: Mutex::new(procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE)),
+            mutation_epoch: AtomicU64::new(0),
         }
     }
 }
@@ -74,6 +95,16 @@ impl SharedCollectionState {
         if procwatch::gauges_enabled() {
             self.collection_gauge.lock().unwrap_or_else(|e| e.into_inner()).set(bytes);
         }
+    }
+
+    #[inline]
+    pub(crate) fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn bump_mutation_epoch(&self) {
+        self.mutation_epoch.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -112,12 +143,22 @@ impl SharedDefaultFonts {
     /// empty), keeping web's fallback fill-in and `platform_face` registration identical to
     /// `TextSystem::new_isolated`.
     pub(crate) fn with_fonts(fonts: &[&'static [u8]]) -> Self {
+        Self::with_fonts_and_weights(fonts, face_weights::declared_snapshot())
+    }
+
+    /// Builds a fresh shared font store containing `fonts` registered consistently against a
+    /// single [`FaceWeights`] declaration snapshot `faces`.
+    pub(crate) fn with_fonts_and_weights(fonts: &[&'static [u8]], faces: &[FaceWeights]) -> Self {
         let mut collection =
             Collection::new(CollectionOptions { shared: false, system_fonts: false });
         let mut family_aliases = FamilyAliases::new_shared();
-        let (registered, has_embedded_inter) =
-            default_fonts::register_boot_fonts(&mut collection, &mut family_aliases, fonts);
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let (registered, has_embedded_inter) = default_fonts::register_boot_fonts_with(
+            &mut collection,
+            &mut family_aliases,
+            fonts,
+            faces,
+        );
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         platform_face::register(&mut collection);
         // Promote to a shared collection after initial registration so the template's local
         // `CommonData` starts synchronized with the shared backing store at version 0.
@@ -178,28 +219,44 @@ impl CustomFontCache {
         Self { entries: Mutex::new(Vec::new()) }
     }
 
-    /// Returns the shared store for `fonts`, or `None` when [`MAX_CUSTOM_FONT_SETS`] distinct
-    /// custom font sets are already cached.
+    /// Returns the shared store for `fonts` under the current [`face_weights::declared_snapshot`],
+    /// or `None` when [`MAX_CUSTOM_FONT_SETS`] distinct custom font sets are already cached.
     pub(crate) fn get_or_init(&self, fonts: &[&'static [u8]]) -> Option<Arc<SharedDefaultFonts>> {
-        self.get_or_init_with(fonts, || SharedDefaultFonts::with_fonts(fonts))
+        let faces = face_weights::declared_snapshot();
+        self.get_or_init_for_weights(fonts, faces, || {
+            SharedDefaultFonts::with_fonts_and_weights(fonts, faces)
+        })
     }
 
-    /// Returns the shared store for `fonts`, running `build` at most once outside the cache mutex
-    /// on first insertion, or `None` once [`MAX_CUSTOM_FONT_SETS`] entries are cached.
+    /// Returns the shared store for `fonts` under the current [`face_weights::declared_snapshot`],
+    /// running `build` at most once outside the cache mutex on first insertion, or `None` once
+    /// [`MAX_CUSTOM_FONT_SETS`] entries are cached.
+    #[cfg(test)]
     pub(crate) fn get_or_init_with(
         &self,
         fonts: &[&'static [u8]],
         build: impl FnOnce() -> SharedDefaultFonts,
     ) -> Option<Arc<SharedDefaultFonts>> {
+        self.get_or_init_for_weights(fonts, face_weights::declared_snapshot(), build)
+    }
+
+    /// Returns the shared store for `(fonts, faces)`, running `build` at most once outside the
+    /// cache mutex on first insertion, or `None` once [`MAX_CUSTOM_FONT_SETS`] entries are cached.
+    pub(crate) fn get_or_init_for_weights(
+        &self,
+        fonts: &[&'static [u8]],
+        faces: &'static [FaceWeights],
+        build: impl FnOnce() -> SharedDefaultFonts,
+    ) -> Option<Arc<SharedDefaultFonts>> {
         let slot = {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, slot)) = entries
-                .iter()
-                .find(|(k, _)| k.iter().copied().eq(fonts.iter().copied().map(slice_identity)))
-            {
+            if let Some((_, slot)) = entries.iter().find(|(k, _)| k.matches(fonts, faces)) {
                 Arc::clone(slot)
             } else if entries.len() < MAX_CUSTOM_FONT_SETS {
-                let key: FontSetKey = fonts.iter().copied().map(slice_identity).collect();
+                let key = FontSetKey {
+                    slices: fonts.iter().copied().map(slice_identity).collect(),
+                    face_weights: faces,
+                };
                 let slot = Arc::new(OnceLock::new());
                 entries.push((key, Arc::clone(&slot)));
                 slot

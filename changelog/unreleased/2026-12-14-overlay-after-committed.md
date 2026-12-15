@@ -1,0 +1,1 @@
+- Add `OverlayHandle::after_committed` and `CommittedOutcome` to report when an overlay's latest state has been committed to its native surface, including one-shot non-blocking commits for covered Wayland `Mailbox`/`Immediate` layer surfaces and immediate `CommittedOutcome::NotCommitted` resolution for blocking FIFO modes or teardown.

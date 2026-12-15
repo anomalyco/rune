@@ -791,6 +791,7 @@ fn size_and_scale_must_be_positive() {
     for bad in ["0", "-2", "NaN", "inf", "x"] { assert!(parse_scale(bad).is_err(), "{bad}"); }
 }
 
+#[cfg(feature = "keys-overlay")]
 #[test]
 fn keycaps_draw_over_frames_but_never_enter_the_tree() {
     if !crate::render::Gpu::test_adapter_available() { return; }

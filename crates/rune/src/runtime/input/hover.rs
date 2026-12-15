@@ -84,25 +84,26 @@ impl RuntimeCore {
     fn refresh_hover_inner(&mut self, x: f32, y: f32, for_build: bool, known_top: Option<Option<usize>>) -> bool {
         self.pointer.hover_hold.flips_ready = false;
         if self.pointer.hover_hold.released() && !self.layout_moving() { self.pointer.hover_hold.settled(); }
-        let touch = self.pointer.is_touch_input();
+        let hovers = self.pointer.hovers();
         let captured = self.hover_captured_path();
-        let top = if self.pointer.left() { None } else {
+        let top = if !hovers { None } else {
             match known_top {
                 Some(None) => None,
                 Some(Some(i)) if !self.tree.nodes[i].focus.hover_below => Some(i),
                 _ => self.top_hover_hit(x, y),
             }
         };
-        let hover_top = (!touch).then_some(top).flatten()
+        let hover_top = hovers.then_some(top).flatten()
             .filter(|&i| self.capture_allows_within(i, captured, self.pointer.hover_hit.as_deref() == Some(self.tree.nodes[i].path.as_str())));
-        let hovered = (!touch && !self.pointer.left()).then(|| self.hover_target(top, x, y)).flatten()
+        let hovered = hovers.then(|| self.hover_target(top, x, y)).flatten()
             .filter(|&i| self.capture_allows_hovered(i, captured));
         // What `within_next` and `decide_hold` read under the pointer's own position.
         let tracked = self.within_tracked();
-        let pos_top = if self.pointer.pos == Some((x, y)) { top }
+        let pos_top = if !hovers { None }
+            else if self.pointer.pos == Some((x, y)) { top }
             else if tracked || self.pointer.hover_may_hold() { self.pos_top() }
             else { None };
-        let within_top = (!touch).then_some(pos_top).flatten();
+        let within_top = hovers.then_some(pos_top).flatten();
         let mut within = std::mem::take(&mut self.pointer.hover_hold.within);
         if tracked { self.within_next(within_top, &mut within); }
         if self.tree.has_group_motion || self.tree.has_hover_share || self.tree.has_group_scale {
@@ -126,7 +127,7 @@ impl RuntimeCore {
             if self.tree.has_hover_alone && !h && self.tree.built_matches() {
                 let mut candidates = std::mem::take(&mut self.pointer.hover_hold.candidates);
                 self.fill_candidates(pos_top, hovered, &mut candidates);
-                let next_alone = (!touch).then(|| self.hovered_alone_in(pos_top, &candidates).map(|i| self.tree.nodes[i].id)).flatten();
+                let next_alone = hovers.then(|| self.hovered_alone_in(pos_top, &candidates).map(|i| self.tree.nodes[i].id)).flatten();
                 self.pointer.hover_hold.candidates = candidates;
                 self.pointer.hover_hold.active_alone = next_alone;
             }
@@ -152,17 +153,17 @@ impl RuntimeCore {
     /// Queue `on_hover_change` for elements the pointer entered or left.
     pub(in crate::runtime) fn refresh_hover_within(&mut self) {
         self.pointer.hover_hold.flips_ready = false;
-        if self.pointer.left() || self.pointer.pos.is_none() { self.pointer.hover_hold.active_alone = None; }
+        let hovers = self.pointer.hovers();
+        if !hovers || self.pointer.pos.is_none() { self.pointer.hover_hold.active_alone = None; }
         if !self.within_tracked() { return; }
-        let touch = self.pointer.is_touch_input();
-        let top = (!touch).then(|| self.pos_top()).flatten();
+        let top = self.pos_top();
         let had_none = self.pointer.hover_within.is_empty() && self.pointer.hover_delays.is_empty();
         if had_none && top.is_none() { return; }
         let mut within = std::mem::take(&mut self.pointer.hover_hold.within);
         self.within_next(top, &mut within);
         if had_none && within.inside.is_empty() { self.pointer.hover_hold.within = within; return; }
         let captured = self.hover_captured_path();
-        let hovered = (!touch && !self.pointer.left()).then_some(self.pointer.pos).flatten().filter(|_| self.pointer.hover_may_hold()).and_then(|(x, y)| self.hover_target(top, x, y)).filter(|&i| self.capture_allows_hovered(i, captured));
+        let hovered = hovers.then_some(self.pointer.pos).flatten().filter(|_| self.pointer.hover_may_hold()).and_then(|(x, y)| self.hover_target(top, x, y)).filter(|&i| self.capture_allows_hovered(i, captured));
         let held = self.decide_hold(hovered, Some(&within), None, top);
         self.pointer.hover_hold.set_held(held);
         self.apply_within(&within.inside, held);
@@ -172,7 +173,7 @@ impl RuntimeCore {
 
     /// The topmost hover hit under the pointer, while it's in the window.
     fn pos_top(&self) -> Option<usize> {
-        (!self.pointer.left()).then_some(self.pointer.pos).flatten().and_then(|(x, y)| self.top_hover_hit(x, y))
+        self.pointer.hovers().then_some(self.pointer.pos).flatten().and_then(|(x, y)| self.top_hover_hit(x, y))
     }
 
     fn apply_hovered(&mut self, mut hovered: Option<usize>, held: bool) {
@@ -242,7 +243,7 @@ impl RuntimeCore {
         // A held press or active `on_long_press_drag` stays inside what holds it until it
         // releases, unless that element opted into tracking bounds (`El::hover_tracks_bounds`) or
         // is a pure `press_on_down` trigger.
-        if !self.pointer.is_touch_input() && let Some(captured) = self.within_captured_path() {
+        if !self.pointer.is_touch_input() && !self.pointer.is_touch_coasting() && let Some(captured) = self.within_captured_path() {
             for path in &self.pointer.hover_within {
                 if !has(&w.inside, path) && holds(path, captured)
                     && let Some(i) = self.tree.find_path(path, |i| self.allowed(i) && !self.tree.nodes[i].handlers.hover_tracks_bounds)
@@ -292,7 +293,7 @@ impl RuntimeCore {
         let pressing = self.pointer.any_button_down();
         // Touch has no hover: an active finger never starts a link hover and ends any
         // mouse-driven link hover that was open before the touch landed.
-        let next = if self.pointer.is_touch_input() || self.pointer.left() {
+        let next = if !self.pointer.hovers() {
             None
         } else if held {
             self.pointer.link_hover.as_deref().and_then(|cur| {
@@ -397,3 +398,6 @@ mod capture_tests;
 #[cfg(test)]
 #[path = "../hover_shared_capture_tests.rs"]
 mod shared_capture_tests;
+#[cfg(test)]
+#[path = "hover/touch_hover_tests.rs"]
+mod touch_hover_tests;

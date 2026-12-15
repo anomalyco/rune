@@ -3,18 +3,29 @@
 //! re-show, and zero-rewrite shelf growth (#6107).
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
 use std::time::Duration;
 
-/// Serializes tests that register live `Gpu` upload workers in the process-global uploader
-/// registry so broadcast `Image::warm()` calls, device-loss evictions, and half-write hooks from
-/// one test never cross-contaminate another parallel test.
-static GPU_UPLOAD_TEST_LOCK: Mutex<()> = Mutex::new(());
+/// Coordinates GPU image tests across `rune::render`: tests that mutate process-global
+/// `ImageCache::set_gpu_budget`, reset residency, or rely on exclusive upload-worker state hold
+/// the write lock, while default unbudgeted image tests hold a shared read lock so they still run
+/// in parallel with each other without observing transient budgets or foreign-device tails.
+static GPU_IMAGE_TEST_LOCK: RwLock<()> = RwLock::new(());
 
-fn lock_gpu_upload_test() -> MutexGuard<'static, ()> {
-    GPU_UPLOAD_TEST_LOCK
-        .lock()
+pub(crate) fn lock_gpu_image_test_exclusive() -> RwLockWriteGuard<'static, ()> {
+    GPU_IMAGE_TEST_LOCK
+        .write()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn lock_gpu_image_test_shared() -> RwLockReadGuard<'static, ()> {
+    GPU_IMAGE_TEST_LOCK
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_gpu_upload_test() -> RwLockWriteGuard<'static, ()> {
+    lock_gpu_image_test_exclusive()
 }
 
 use crate::pixels::{Backing, ImageAtlas};
@@ -89,6 +100,7 @@ fn warm_image_draws_on_first_frame_with_zero_ui_thread_gpu_work() {
     assert!(woken.load(Ordering::Acquire), "warm upload must wake app");
 
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     let mut rt = Runtime::new(
         (big.clone(), small.clone()),
         |(b, s), _| {
@@ -101,6 +113,7 @@ fn warm_image_draws_on_first_frame_with_zero_ui_thread_gpu_work() {
         (128.0, 64.0),
         Env::new(true, 1.0),
     );
+    rt.images.set_gpu_device_key(Some(key));
     let target = Offscreen::with_format(&gpu.device, 128, 64, OFFSCREEN_FORMAT);
 
     // Reset UI-thread counters right before first frame placement + upload.
@@ -132,16 +145,17 @@ fn never_draws_half_written_texture_during_upload_pause() {
     let key = gpu.device_key().as_u64();
     let cache = ImageCache::new(Arc::new(|| {}));
 
-    // Top half red, bottom half green (320x200).
-    let mut rgba = Vec::with_capacity(320 * 200 * 4);
+    // Top half red, bottom half green (> STANDALONE_IMAGE_THRESHOLD so it takes the standalone path).
+    let w = rune_image::STANDALONE_IMAGE_THRESHOLD + 64;
+    let mut rgba = Vec::with_capacity((w * 200 * 4) as usize);
     for y in 0..200u32 {
         let px = if y < 100 { [220u8, 40, 40, 255] } else { [40u8, 220, 40, 255] };
-        for _ in 0..320 {
+        for _ in 0..w {
             rgba.extend_from_slice(&px);
         }
     }
-    let img = cache.rgba(320, 200, rgba);
-    assert_eq!(img.wait(), Ok([320, 200]));
+    let img = cache.rgba(w, 200, rgba);
+    assert_eq!(img.wait(), Ok([w, 200]));
 
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -157,6 +171,7 @@ fn never_draws_half_written_texture_during_upload_pause() {
     );
 
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     let mut rt = Runtime::new(
         img.clone(),
         |img, _| {
@@ -238,15 +253,16 @@ fn scroll_fling_and_reshow_perform_zero_ui_thread_image_gpu_work() {
 
     const TOTAL: usize = 16;
     const VISIBLE: usize = 4;
+    let w = rune_image::STANDALONE_IMAGE_THRESHOLD + 64;
     let colors: Vec<[u8; 4]> = (0..TOTAL)
         .map(|i| [((i * 37 + 40) % 240) as u8, ((i * 73 + 60) % 240) as u8, ((i * 113 + 80) % 240) as u8, 255])
         .collect();
     let images: Vec<Image> = colors
         .iter()
-        .map(|&c| cache.rgba(512, 288, c.repeat(512 * 288)))
+        .map(|&c| cache.rgba(w, 288, c.repeat((w * 288) as usize)))
         .collect();
     for img in &images {
-        assert_eq!(img.wait(), Ok([512, 288]));
+        assert_eq!(img.wait(), Ok([w, 288]));
     }
 
     struct State {
@@ -254,6 +270,7 @@ fn scroll_fling_and_reshow_perform_zero_ui_thread_image_gpu_work() {
         offset: usize,
     }
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     let mut rt = Runtime::new(
         State { images: images.clone(), offset: 0 },
         |s, _| {
@@ -354,6 +371,7 @@ fn gpu_only_small_image_survives_shelf_growth_with_zero_rewrites_and_zero_redeco
     assert_eq!(pinned.decoded_bytes(), 32 * 32 * 4);
 
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     let mut images = ImageAtlas::default();
     let mut atlas = crate::text::Atlas::new();
     let target = Offscreen::with_format(&gpu.device, 32, 32, OFFSCREEN_FORMAT);
@@ -533,12 +551,14 @@ fn second_warm_keeps_gpu_only_zero_ram_and_cpu_painter_matches_gpu() {
     assert_eq!(wakes.load(Ordering::Acquire), wakes_after_warm);
 
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     let mut rt = Runtime::new(
         img.clone(),
         |img, _| el().size(64.0, 64.0).fill(Color::BLACK).pixels(img.pixels()),
         (64.0, 64.0),
         Env::new(true, 1.0),
     );
+    rt.images.set_gpu_device_key(Some(key));
     rt.set_srgb_blend(true);
     let target = Offscreen::with_format(&gpu.device, 64, 64, OFFSCREEN_FORMAT);
 

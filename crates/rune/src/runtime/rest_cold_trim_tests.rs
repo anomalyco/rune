@@ -32,7 +32,7 @@ fn cold_trim_view(s: &ColdTrimState, _: &mut Cx<ColdTrimState>) -> El {
     );
     *s.probe.borrow_mut() = Some(Rc::downgrade(&slot));
 
-    let mounted = memo("mounted-header", 1u32, || {
+    let mounted = memo("hdr", 1u32, || {
         el().key("hdr")
             .h(24.0)
             .child(text("Mounted workspace header").key("hdr_text"))
@@ -53,7 +53,7 @@ fn cold_trim_view(s: &ColdTrimState, _: &mut Cx<ColdTrimState>) -> El {
         .child(close_btn);
     if s.heavy_open {
         root = root.child(col().key("heavy_view").children((0..240).map(|i| {
-            memo(format!("heavy-row-{i}"), i, move || {
+            memo(format!("hr{i}"), i, move || {
                 el().key(format!("hr{i}"))
                     .h(20.0)
                     .child(text(format!("Code review line {i:04}: fn handle_request() -> Result<(), Error>")))

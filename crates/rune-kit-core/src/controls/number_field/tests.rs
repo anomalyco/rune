@@ -508,3 +508,419 @@ fn kit_number_field_forwards_decimal_separator_and_preserves_exact_value() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.nf.text(), "9,125");
 }
+
+#[test]
+fn kit_number_field_on_edit_opt_edits_some_and_drops_same_turn_none() {
+    use rune::accesskit::{Action, ActionData};
+    use rune::{Key, KeyEvent, Mods, TextEdit, TextStyle, text_input};
+
+    use super::ScrubPhase;
+
+    struct App {
+        dialog: Option<NumberFieldState>,
+        fallback: NumberFieldState,
+        other: TextEdit,
+        controlled: Option<f64>,
+        close_on_scrub_began: bool,
+        declines: usize,
+        changes: Vec<Option<f64>>,
+        commits: Vec<Option<f64>>,
+        scrubs: Vec<(f64, ScrubPhase)>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let snap = s.dialog.as_ref().unwrap_or(&s.fallback);
+        let mut nf = NumberField::new(snap)
+            .label("Price")
+            .prefix("$")
+            .range(0.0..=100.0)
+            .step(1.0)
+            .integer()
+            .stepper(true)
+            .scrub(true)
+            .scrub_rate(4.0)
+            .on_edit_opt(|a: &mut App| {
+                if a.dialog.is_none() {
+                    a.declines += 1;
+                }
+                a.dialog.as_mut()
+            })
+            .on_change(|a: &mut App, v| a.changes.push(v))
+            .on_commit(|a: &mut App, v| a.commits.push(v))
+            .on_scrub(|a: &mut App, v, phase, _| {
+                a.scrubs.push((v, phase));
+                if a.close_on_scrub_began && phase == ScrubPhase::Began {
+                    a.dialog = None;
+                }
+            });
+        if let Some(cv) = s.controlled {
+            nf = nf.controlled_value(Some(cv));
+        }
+        col()
+            .gap(8.0)
+            .child(nf.build(&k).key("nf"))
+            .child(
+                text_input(&s.other, TextStyle::new(14.0, 400.0))
+                    .single_line()
+                    .key("other")
+                    .size(160.0, 28.0)
+                    .on_edit(|a: &mut App| &mut a.other),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            dialog: Some(NumberFieldState::new(Some(5.0))),
+            fallback: NumberFieldState::new(Some(88.0)),
+            other: TextEdit::new("other"),
+            controlled: Some(10.0),
+            close_on_scrub_began: false,
+            declines: 0,
+            changes: vec![],
+            commits: vec![],
+            scrubs: vec![],
+        },
+        view,
+        (260.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Controlled sync + stepper press when `Some`.
+    let inc = find_path(&rt, "nf/stepper/increment").rect;
+    let (ix, iy) = (inc[0] + inc[2] * 0.5, inc[1] + inc[3] * 0.5);
+    rt.pointer_move(ix, iy);
+    rt.pointer_down(ix, iy);
+    rt.pointer_up(ix, iy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.dialog.as_ref().unwrap().value(), Some(11.0));
+
+    // Typing, Enter submit, keyboard step, prefix scrub, and a11y when `Some`.
+    rt.update(|s, _| {
+        s.controlled = None;
+        s.changes.clear();
+        s.commits.clear();
+        s.dialog.as_mut().unwrap().edit_mut().replace_text("");
+    });
+    rt.frame(1.0 / 60.0);
+    let inp = find_path(&rt, "nf/value/input").rect;
+    rt.pointer_move(inp[0] + 8.0, inp[1] + inp[3] * 0.5);
+    rt.pointer_down(inp[0] + 8.0, inp[1] + inp[3] * 0.5);
+    rt.pointer_up(inp[0] + 8.0, inp[1] + inp[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    for ch in "24".chars() {
+        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+    }
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.dialog.as_ref().unwrap().value(), Some(24.0));
+    rt.key(KeyEvent { key: Key::Up, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.dialog.as_ref().unwrap().value(), Some(25.0));
+
+    let pfx = find_path(&rt, "nf/value/prefix").rect;
+    let (px, py) = (pfx[0] + pfx[2] * 0.5, pfx[1] + pfx[3] * 0.5);
+    rt.pointer_move(px, py);
+    rt.pointer_down(px, py);
+    rt.pointer_move(px + 12.0, py);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(px + 12.0, py);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.dialog.as_ref().unwrap().value(), Some(28.0));
+    assert_eq!(
+        rt.state.scrubs,
+        vec![(25.0, ScrubPhase::Began), (28.0, ScrubPhase::Changed), (28.0, ScrubPhase::Ended)]
+    );
+
+    assert!(rt.accessibility_action("input", Action::SetValue, Some(ActionData::NumericValue(40.0))));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.dialog.as_ref().unwrap().value(), Some(40.0));
+
+    // Mid-turn dismissal inside `on_scrub` on `Began` drops trailing `Changed`.
+    rt.update(|s, _| {
+        s.scrubs.clear();
+        s.declines = 0;
+        s.close_on_scrub_began = true;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(px, py);
+    rt.pointer_down(px, py);
+    rt.pointer_move(px + 12.0, py);
+    rt.pointer_up(px + 12.0, py);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.dialog.is_none());
+    assert_eq!(rt.state.scrubs, vec![(40.0, ScrubPhase::Began)]);
+    assert!(rt.state.declines > 0);
+
+    // Same-turn `None` dismissal across typing, submit, step, steppers, scrub, a11y, and blur.
+    rt.update(|s, _| {
+        let mut nf = NumberFieldState::new(Some(15.0));
+        nf.edit_mut().focused = true;
+        s.dialog = Some(nf);
+        s.controlled = Some(15.0);
+        s.close_on_scrub_began = false;
+        s.changes.clear();
+        s.commits.clear();
+        s.scrubs.clear();
+        s.declines = 0;
+    });
+    rt.frame(1.0 / 60.0);
+    let dec = find_path(&rt, "nf/stepper/decrement").rect;
+    let nf_r = find(&rt, "nf").rect;
+    let other = find(&rt, "other").rect;
+
+    rt.state.dialog = None;
+    rt.key(KeyEvent { key: Key::Text("9".into()), mods: Mods::default() });
+    rt.key(KeyEvent { key: Key::Up, mods: Mods::default() });
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.pointer_move(ix, iy);
+    rt.pointer_down(ix, iy);
+    rt.pointer_up(ix, iy);
+    rt.pointer_move(dec[0] + dec[2] * 0.5, dec[1] + dec[3] * 0.5);
+    rt.pointer_down(dec[0] + dec[2] * 0.5, dec[1] + dec[3] * 0.5);
+    rt.pointer_up(dec[0] + dec[2] * 0.5, dec[1] + dec[3] * 0.5);
+    rt.pointer_move(px, py);
+    rt.pointer_down(px, py);
+    rt.pointer_move(px + 16.0, py);
+    rt.pointer_up(px + 16.0, py);
+    rt.pointer_move(nf_r[0] + 40.0, nf_r[1] + nf_r[3] * 0.5);
+    let _ = rt.accessibility_action("input", Action::SetValue, Some(ActionData::NumericValue(60.0)));
+    let _ = rt.accessibility_action("input", Action::Increment, None);
+    rt.pointer_move(other[0] + 8.0, other[1] + other[3] * 0.5);
+    rt.pointer_down(other[0] + 8.0, other[1] + other[3] * 0.5);
+    rt.pointer_up(other[0] + 8.0, other[1] + other[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.state.dialog.is_none());
+    assert!(rt.state.declines > 0, "stale kit NumberField events must consult fallible lens");
+    assert!(rt.state.changes.is_empty());
+    assert!(rt.state.commits.is_empty());
+    assert!(rt.state.scrubs.is_empty());
+    assert_eq!(rt.state.fallback.value(), Some(88.0));
+    assert!(!rt.state.fallback.is_focused());
+    assert!(rt.state.other.focused);
+}
+
+#[test]
+fn kit_number_field_on_edit_opt_codec_drops_same_turn_none() {
+    use rune::accesskit::{Action, ActionData};
+    use rune::{Key, KeyEvent, Mods, TextEdit, TextStyle, text_input};
+
+    use super::{Int64Codec, ScrubPhase};
+
+    struct App {
+        dialog: Option<NumberFieldState>,
+        fallback: NumberFieldState,
+        other: TextEdit,
+        declines: usize,
+        changes: Vec<Option<String>>,
+        commits: Vec<Option<String>>,
+        scrubs: Vec<(Option<String>, ScrubPhase)>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let snap = s.dialog.as_ref().unwrap_or(&s.fallback);
+        col()
+            .gap(8.0)
+            .child(
+                NumberField::new(snap)
+                    .label("Id")
+                    .codec(Int64Codec::new().range(0..=100))
+                    .prefix("#")
+                    .stepper(true)
+                    .scrub(true)
+                    .scrub_rate(4.0)
+                    .on_edit_opt(|a: &mut App| {
+                        if a.dialog.is_none() {
+                            a.declines += 1;
+                        }
+                        a.dialog.as_mut()
+                    })
+                    .on_change_text(|a: &mut App, t| a.changes.push(t.map(str::to_owned)))
+                    .on_commit_text(|a: &mut App, t| a.commits.push(t.map(str::to_owned)))
+                    .on_scrub_text(|a: &mut App, t, phase, _| {
+                        a.scrubs.push((t.map(str::to_owned), phase));
+                    })
+                    .build(&k)
+                    .key("nf"),
+            )
+            .child(
+                text_input(&s.other, TextStyle::new(14.0, 400.0))
+                    .single_line()
+                    .key("other")
+                    .size(160.0, 28.0)
+                    .on_edit(|a: &mut App| &mut a.other),
+            )
+    }
+
+    let codec = Int64Codec::new().range(0..=100);
+    let mut nf = NumberFieldState::with_codec(Some("12"), &codec);
+    nf.edit_mut().focused = true;
+    let mut rt = Runtime::new(
+        App {
+            dialog: Some(nf),
+            fallback: NumberFieldState::with_codec(Some("77"), &codec),
+            other: TextEdit::new("other"),
+            declines: 0,
+            changes: vec![],
+            commits: vec![],
+            scrubs: vec![],
+        },
+        view,
+        (260.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Stepper works while `Some`.
+    let inc = find_path(&rt, "nf/stepper/increment").rect;
+    let (ix, iy) = (inc[0] + inc[2] * 0.5, inc[1] + inc[3] * 0.5);
+    rt.pointer_move(ix, iy);
+    rt.pointer_down(ix, iy);
+    rt.pointer_up(ix, iy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.dialog.as_ref().unwrap().committed_text(), Some("13"));
+
+    // Drop `dialog = None` in the same turn and fire codec Escape, typing, submit, stepper, scrub,
+    // a11y, and blur.
+    rt.update(|s, _| {
+        s.changes.clear();
+        s.commits.clear();
+        s.scrubs.clear();
+    });
+    rt.frame(1.0 / 60.0);
+    let pfx = find_path(&rt, "nf/value/prefix").rect;
+    let (px, py) = (pfx[0] + pfx[2] * 0.5, pfx[1] + pfx[3] * 0.5);
+    let other = find(&rt, "other").rect;
+
+    rt.state.dialog = None;
+    rt.key(KeyEvent { key: Key::Text("5".into()), mods: Mods::default() });
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.pointer_move(ix, iy);
+    rt.pointer_down(ix, iy);
+    rt.pointer_up(ix, iy);
+    rt.pointer_move(px, py);
+    rt.pointer_down(px, py);
+    rt.pointer_move(px + 16.0, py);
+    rt.pointer_up(px + 16.0, py);
+    let _ = rt.accessibility_action("input", Action::SetValue, Some(ActionData::NumericValue(42.0)));
+    let _ = rt.accessibility_action("input", Action::Decrement, None);
+    rt.pointer_move(other[0] + 8.0, other[1] + other[3] * 0.5);
+    rt.pointer_down(other[0] + 8.0, other[1] + other[3] * 0.5);
+    rt.pointer_up(other[0] + 8.0, other[1] + other[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.state.dialog.is_none());
+    assert!(rt.state.declines > 0);
+    assert!(rt.state.changes.is_empty());
+    assert!(rt.state.commits.is_empty());
+    assert!(rt.state.scrubs.is_empty());
+    assert_eq!(rt.state.fallback.committed_text(), Some("77"));
+    assert!(rt.state.other.focused);
+}
+
+#[test]
+fn kit_number_field_on_edit_opt_suppresses_trailing_callbacks_and_stale_focus_change() {
+    use rune::{TextEdit, TextStyle, text_input};
+
+    struct App {
+        dialog: Option<NumberFieldState>,
+        fallback: NumberFieldState,
+        other: TextEdit,
+        dismiss_on_change: bool,
+        changes: Vec<Option<f64>>,
+        change_texts: Vec<Option<String>>,
+        commits: Vec<Option<f64>>,
+        commit_texts: Vec<Option<String>>,
+        focus_events: Vec<bool>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let snap = s.dialog.as_ref().unwrap_or(&s.fallback);
+        col()
+            .gap(8.0)
+            .child(
+                NumberField::new(snap)
+                    .label("Qty")
+                    .range(0.0..=100.0)
+                    .step(1.0)
+                    .integer()
+                    .stepper(true)
+                    .on_edit_opt(|a: &mut App| a.dialog.as_mut())
+                    .on_change(|a: &mut App, v| {
+                        a.changes.push(v);
+                        if a.dismiss_on_change {
+                            a.dialog = None;
+                        }
+                    })
+                    .on_change_text(|a: &mut App, t| a.change_texts.push(t.map(str::to_owned)))
+                    .on_commit(|a: &mut App, v| a.commits.push(v))
+                    .on_commit_text(|a: &mut App, t| a.commit_texts.push(t.map(str::to_owned)))
+                    .on_focus_change(|a: &mut App, focused, _| a.focus_events.push(focused))
+                    .build(&k)
+                    .key("nf"),
+            )
+            .child(
+                text_input(&s.other, TextStyle::new(14.0, 400.0))
+                    .single_line()
+                    .key("other")
+                    .size(160.0, 28.0)
+                    .on_edit(|a: &mut App| &mut a.other),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            dialog: Some(NumberFieldState::new(Some(10.0))),
+            fallback: NumberFieldState::new(Some(0.0)),
+            other: TextEdit::new("other"),
+            dismiss_on_change: true,
+            changes: vec![],
+            change_texts: vec![],
+            commits: vec![],
+            commit_texts: vec![],
+            focus_events: vec![],
+        },
+        view,
+        (260.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Dismissing in `on_change` on stepper click suppresses `on_change_text`, `on_commit`, `on_commit_text`.
+    let inc = find_path(&rt, "nf/stepper/increment").rect;
+    rt.pointer_move(inc[0] + inc[2] * 0.5, inc[1] + inc[3] * 0.5);
+    rt.pointer_down(inc[0] + inc[2] * 0.5, inc[1] + inc[3] * 0.5);
+    rt.pointer_up(inc[0] + inc[2] * 0.5, inc[1] + inc[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.dialog.is_none());
+    assert_eq!(rt.state.changes, vec![Some(11.0)]);
+    assert!(rt.state.change_texts.is_empty());
+    assert!(rt.state.commits.is_empty());
+    assert!(rt.state.commit_texts.is_empty());
+
+    // Stale blur after `dialog = None` drops `on_focus_change(false)`.
+    rt.update(|s, _| {
+        let mut nf = NumberFieldState::new(Some(5.0));
+        nf.edit_mut().focused = true;
+        s.dialog = Some(nf);
+        s.dismiss_on_change = false;
+        s.focus_events.clear();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.focus_events, vec![true]);
+    rt.state.focus_events.clear();
+    let other = find(&rt, "other").rect;
+    rt.state.dialog = None;
+    rt.pointer_move(other[0] + 8.0, other[1] + other[3] * 0.5);
+    rt.pointer_down(other[0] + 8.0, other[1] + other[3] * 0.5);
+    rt.pointer_up(other[0] + 8.0, other[1] + other[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.other.focused);
+    assert!(rt.state.focus_events.is_empty());
+}

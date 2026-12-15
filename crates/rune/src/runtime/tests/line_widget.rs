@@ -754,11 +754,13 @@ fn line_widget_auto_remeasures_during_live_width_resize() {
             .w_full()
             .padding(8.0)
             .line_widget_auto(0, sample_table_widget(3));
-        col()
-            .key("pane")
-            .w(320.0)
-            .live_width(&s.pane_w)
-            .child(field)
+        col().key("root").w_full().h_full().child(
+            col()
+                .key("pane")
+                .w(320.0)
+                .live_width(&s.pane_w)
+                .child(field),
+        )
     }
 
     let mut rt = Runtime::new(

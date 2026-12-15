@@ -1,12 +1,25 @@
 use std::sync::Arc;
 
-use crate::pixels::Pixels;
+use crate::pixels::{ImageAtlas, Pixels};
+use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+use crate::text::Atlas;
+use crate::{Cx, El, Env, Runtime, el};
+
+#[cfg(not(target_arch = "wasm32"))]
+fn image_lock() -> std::sync::RwLockReadGuard<'static, ()> { super::image_upload_offthread_tests::lock_gpu_image_test_shared() }
+#[cfg(target_arch = "wasm32")]
+fn image_lock() {}
+
+fn renderer_for(gpu: &Gpu, format: wgpu::TextureFormat) -> Renderer {
+    let mut renderer = Renderer::new(&gpu.device, format);
+    renderer.attach_gpu(gpu);
+    renderer
+}
 
 #[cfg(feature = "media")] #[test]
 fn gpu_pages_interleave_with_video() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceFit};
-    use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
-    use crate::{Cx, El, Env, Runtime, el};
+    let _lock = image_lock();
     type State = ([Pixels; 3], NativeSurface);
     fn view(s: &State, _: &mut Cx<State>) -> El {
         el().size(8.0, 8.0).pixels(&s.0[0]).child(
@@ -31,7 +44,7 @@ fn gpu_pages_interleave_with_video() {
     rt.frame(0.0);
     assert_eq!(rt.images.pages.len(), 2);
     let Some(gpu) = Gpu::test_headless() else { return };
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut renderer = renderer_for(&gpu, OFFSCREEN_FORMAT);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (8, 8));
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (8, 8));
@@ -49,8 +62,8 @@ fn gpu_pages_interleave_with_video() {
 /// An emoji in a text element reaches the screen in colour, from the image atlas.
 #[test]
 fn gpu_emoji_in_text_draws_in_colour() {
-    use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
-    use crate::{Color, Cx, El, Env, Runtime, TextStyle, el, text};
+    use crate::{Color, TextStyle, text};
+    let _lock = image_lock();
     fn view(_: &(), _: &mut Cx<()>) -> El {
         el().size(80.0, 24.0).fill(Color::BLACK).child(text("Hi 🎉").font(TextStyle::new(16.0, 400.0)).color(Color::WHITE))
     }
@@ -62,7 +75,7 @@ fn gpu_emoji_in_text_draws_in_colour() {
     }
     let (w, h) = (160, 48);
     let Some(gpu) = Gpu::test_headless() else { return };
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut renderer = renderer_for(&gpu, OFFSCREEN_FORMAT);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (w, h));
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     let target = Offscreen::new(&gpu.device, w, h);
@@ -81,8 +94,8 @@ fn gpu_emoji_in_text_draws_in_colour() {
 #[test]
 fn an_image_over_its_fill_fades_into_a_soft_edge_like_a_flat_fill() {
     use crate::color::hex;
-    use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
-    use crate::{Cx, El, Env, Runtime, ScrollSpec, col, el, image::ImageCache, row};
+    use crate::{ScrollSpec, col, image::ImageCache, row};
+    let _lock = image_lock();
     // A dark image on a lighter placeholder with a border, as a chat thumbnail, beside a
     // flat fill of the image's colour, under a scroll's 16 pt top fade.
     fn view(s: &Pixels, _: &mut Cx<Pixels>) -> El {
@@ -98,7 +111,7 @@ fn an_image_over_its_fill_fades_into_a_soft_edge_like_a_flat_fill() {
     let image = cache.rgba(80, 120, [40u8, 40, 40, 255].repeat(80 * 120));
     image.wait().unwrap();
     let Some(gpu) = Gpu::test_headless() else { return };
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut renderer = renderer_for(&gpu, OFFSCREEN_FORMAT);
     let target = Offscreen::new(&gpu.device, 100, 60);
     let mut rt = Runtime::new(image.pixels().clone(), view, (100.0, 60.0), Env::new(true, 1.0));
     rt.frame(0.0);
@@ -117,8 +130,9 @@ fn an_image_over_its_fill_fades_into_a_soft_edge_like_a_flat_fill() {
 
 #[test]
 fn gpu_static_mips_alpha_clip_and_page_order_match_pixels() {
-    use crate::render::{Gpu, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
-    use crate::{Cx, El, Env, Runtime, el, image::ImageCache};
+    use crate::render::OFFSCREEN_FORMAT_LINEAR;
+    use crate::image::ImageCache;
+    let _lock = image_lock();
     type State = (Pixels, Pixels, bool);
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let base = el().size(8.0, 8.0).pixels(&s.0);
@@ -136,7 +150,7 @@ fn gpu_static_mips_alpha_clip_and_page_order_match_pixels() {
     let image = cache.rgba(64, 64, checker);
     image.wait().unwrap();
     let Some(gpu) = Gpu::test_headless() else { return };
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    let mut renderer = renderer_for(&gpu, OFFSCREEN_FORMAT_LINEAR);
     let target = Offscreen::with_format(&gpu.device, 8, 8, OFFSCREEN_FORMAT_LINEAR);
     let mut rt = Runtime::new((image.pixels().clone(), Pixels::new(), false), view, (8.0, 8.0), Env::new(true, 1.0));
     rt.set_srgb_blend(false);
@@ -185,9 +199,7 @@ fn gpu_static_mips_alpha_clip_and_page_order_match_pixels() {
 
 #[test]
 fn gpu_draws_pixels_texel_for_texel_and_follows_new_frames() {
-    use crate::el::{El, el};
-    use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
-    use crate::runtime::{Cx, Env, Runtime};
+    let _lock = image_lock();
     fn view(px: &Pixels, _: &mut Cx<Pixels>) -> El {
         el().size(4.0, 4.0).pixels(px)
     }
@@ -199,7 +211,7 @@ fn gpu_draws_pixels_texel_for_texel_and_follows_new_frames() {
     px.set(4, 4, rgba.clone());
     let mut rt = Runtime::new(px.clone(), view, (4.0, 4.0), Env::new(true, 1.0));
     let Some(gpu) = Gpu::test_headless() else { return };
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut renderer = renderer_for(&gpu, OFFSCREEN_FORMAT);
     let target = Offscreen::new(&gpu.device, 4, 4);
     let mut draw = |rt: &mut Runtime<Pixels>| {
         rt.frame(1.0 / 60.0);
@@ -222,12 +234,11 @@ fn gpu_draws_pixels_texel_for_texel_and_follows_new_frames() {
 
 #[test]
 fn gpu_shared_page_eviction_rest_shrink_and_reupload_draw_exact_pixels() {
-    use crate::pixels::ImageAtlas;
-    use crate::render::{Gpu, Instance, KIND_IMAGE, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer};
-    use crate::text::Atlas;
+    use crate::render::{Instance, KIND_IMAGE, NO_CLIP};
+    let _lock = image_lock();
 
     let Some(gpu) = Gpu::test_headless() else { return };
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut renderer = renderer_for(&gpu, OFFSCREEN_FORMAT);
     let mut images = ImageAtlas::default();
     let pin = Pixels::new();
     pin.set(64, 64, [20, 220, 80, 255].repeat(64 * 64));
@@ -282,16 +293,14 @@ fn gpu_shared_page_eviction_rest_shrink_and_reupload_draw_exact_pixels() {
 
 #[test]
 fn gpu_pixels_fit_letterboxes_and_fill_crops() {
-    use crate::el::{El, el};
-    use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
-    use crate::runtime::{Cx, Env, Runtime};
+    let _lock = image_lock();
     type State = (Pixels, crate::SurfaceFit);
     fn view(s: &State, _: &mut Cx<State>) -> El { el().size(4.0, 4.0).pixels_fit(&s.0, s.1) }
     // Four columns, red green blue white, two rows tall.
     let px = Pixels::new();
     px.set(4, 2, [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255; 4]].concat().repeat(2));
     let Some(gpu) = Gpu::test_headless() else { return };
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut renderer = renderer_for(&gpu, OFFSCREEN_FORMAT);
     let target = Offscreen::new(&gpu.device, 4, 4);
     let mut draw = |fit| {
         let mut rt = Runtime::new((px.clone(), fit), view, (4.0, 4.0), Env::new(true, 1.0));
@@ -323,16 +332,14 @@ fn gpu_pixels_fit_letterboxes_and_fill_crops() {
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 #[test]
 fn clear_for_park_drops_image_textures_and_reuploads_cleanly() {
-    use crate::el::{El, el};
-    use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
-    use crate::runtime::{Cx, Env, Runtime};
+    let _lock = image_lock();
     fn view(px: &Pixels, _: &mut Cx<Pixels>) -> El { el().size(4.0, 4.0).pixels(px) }
     let px = Pixels::new();
     px.set(4, 4, [240, 30, 80, 255].repeat(16));
     let mut rt = Runtime::new(px, view, (4.0, 4.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let Some(gpu) = Gpu::test_headless() else { return };
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut renderer = renderer_for(&gpu, OFFSCREEN_FORMAT);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (4, 4));
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     assert!(renderer.has_images());
@@ -354,12 +361,11 @@ fn clear_for_park_drops_image_textures_and_reuploads_cleanly() {
 
 #[test]
 fn gpu_empty_middle_shelf_page_drops_texture_on_upload() {
-    use crate::pixels::ImageAtlas;
-    use crate::render::{Gpu, Instance, KIND_IMAGE, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer};
-    use crate::text::Atlas;
+    use crate::render::{Instance, KIND_IMAGE, NO_CLIP};
+    let _lock = image_lock();
 
     let Some(gpu) = Gpu::test_headless() else { return };
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut renderer = renderer_for(&gpu, OFFSCREEN_FORMAT);
     let mut images = ImageAtlas::default();
 
     let p0: Vec<Pixels> = (0..4)
@@ -438,12 +444,11 @@ fn gpu_empty_middle_shelf_page_drops_texture_on_upload() {
 
 #[test]
 fn gpu_sub_texel_image_crop_samples_own_texel_not_atlas_neighbour() {
-    use crate::pixels::ImageAtlas;
     use crate::render::{
-        Gpu, Instance, KIND_IMAGE, NO_CLIP, Offscreen, Renderer,
+        Instance, KIND_IMAGE, NO_CLIP,
         cpu_boot::{Pixels as BootPixels, Scene, Target, drift, paint},
     };
-    use crate::text::Atlas;
+    let _lock = image_lock();
 
     let (w, h) = (32u32, 32u32);
     let clear = [0.0, 0.0, 0.0, 1.0];
@@ -467,7 +472,7 @@ fn gpu_sub_texel_image_crop_samples_own_texel_not_atlas_neighbour() {
     let oy = (placed.rect[1] + 4) as f32;
 
     let format = wgpu::TextureFormat::Bgra8Unorm;
-    let mut renderer = Renderer::new(&gpu.device, format);
+    let mut renderer = renderer_for(&gpu, format);
     renderer.set_srgb_blend(true);
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
     let target = Offscreen::with_format(&gpu.device, w, h, format);
@@ -514,10 +519,10 @@ fn gpu_sub_texel_image_crop_samples_own_texel_not_atlas_neighbour() {
 
 #[test]
 fn gpu_image_filter_nearest_keeps_crisp_blocks_and_mip_zero() {
-    use crate::el::{El, el, row};
-    use crate::render::{Gpu, KIND_IMAGE, OFFSCREEN_FORMAT, Offscreen, Renderer, instance::shader_consts as sc};
-    use crate::runtime::{Cx, Env, Runtime};
+    use crate::el::row;
+    use crate::render::{KIND_IMAGE, instance::shader_consts as sc};
     use crate::ImageFilter;
+    let _lock = image_lock();
 
     // 4x4 black/white checkerboard drawn at 64x64: Nearest produces 2 levels in hard 16 px blocks,
     // while default Linear smooths the transitions into many intermediate grey levels.
@@ -540,7 +545,7 @@ fn gpu_image_filter_nearest_keeps_crisp_blocks_and_mip_zero() {
         let inst = rt.instances.iter().find(|i| i.params[1] == KIND_IMAGE).expect("image instance");
         let params = inst.params;
         let Some(gpu) = Gpu::test_headless() else { return (Vec::new(), params) };
-        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let mut renderer = renderer_for(&gpu, OFFSCREEN_FORMAT);
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (64, 64));
         renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
         let target = Offscreen::new(&gpu.device, 64, 64);
@@ -600,10 +605,10 @@ fn gpu_image_filter_nearest_keeps_crisp_blocks_and_mip_zero() {
 #[test]
 fn gpu_pixels_tint_recolors_alpha_mask_in_linear_and_srgb_blend() {
     use crate::color::Color;
-    use crate::el::{El, el, row};
-    use crate::render::{Gpu, KIND_IMAGE, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, instance::shader_consts as sc};
-    use crate::runtime::{Cx, Env, Runtime};
+    use crate::el::row;
+    use crate::render::{KIND_IMAGE, OFFSCREEN_FORMAT_LINEAR, instance::shader_consts as sc};
     use crate::ImageFilter;
+    let _lock = image_lock();
 
     // 4x4 dark-grey (#2e3436) symbolic icon: left half opaque, top-right half-alpha, bottom-right transparent.
     let mut icon_rgba = Vec::with_capacity(4 * 4 * 4);
@@ -653,7 +658,7 @@ fn gpu_pixels_tint_recolors_alpha_mask_in_linear_and_srgb_blend() {
 
         let Some(gpu) = Gpu::test_headless() else { continue };
         let format = if srgb_blend { wgpu::TextureFormat::Bgra8Unorm } else { OFFSCREEN_FORMAT_LINEAR };
-        let mut renderer = Renderer::new(&gpu.device, format);
+        let mut renderer = renderer_for(&gpu, format);
         renderer.set_srgb_blend(srgb_blend);
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (64, 16));
         renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
@@ -695,10 +700,8 @@ fn gpu_pixels_tint_recolors_alpha_mask_in_linear_and_srgb_blend() {
 #[test]
 fn memo_reuse_invalidates_when_pixels_tint_or_image_filter_changes() {
     use crate::color::Color;
-    use crate::el::{El, el};
     use crate::memo::memo;
     use crate::render::{KIND_IMAGE, instance::shader_consts as sc};
-    use crate::runtime::{Cx, Env, Runtime};
     use crate::ImageFilter;
 
     struct State {
@@ -747,10 +750,10 @@ fn memo_reuse_invalidates_when_pixels_tint_or_image_filter_changes() {
 #[test]
 fn gpu_pixels_wrap_and_tile_modes_and_atlas_isolation() {
     use crate::color::Color;
-    use crate::el::{El, el, row};
-    use crate::render::{Gpu, KIND_IMAGE, OFFSCREEN_FORMAT, Offscreen, Renderer, instance::shader_consts as sc};
-    use crate::runtime::{Cx, Env, Runtime};
+    use crate::el::row;
+    use crate::render::{KIND_IMAGE, instance::shader_consts as sc};
     use crate::{ImageFilter, PixelsWrap};
+    let _lock = image_lock();
 
     // 4x4 asymmetric tile: distinct (R, G) per texel, blue = 40.
     let tile = Pixels::new();
@@ -810,7 +813,7 @@ fn gpu_pixels_wrap_and_tile_modes_and_atlas_isolation() {
     assert_eq!(imgs[5].params[3], 1.0);
 
     let Some(gpu) = Gpu::test_headless() else { return };
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut renderer = renderer_for(&gpu, OFFSCREEN_FORMAT);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (124, 24));
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     let target = Offscreen::new(&gpu.device, 124, 24);
@@ -880,11 +883,11 @@ fn gpu_pixels_wrap_and_tile_modes_and_atlas_isolation() {
 
 #[test]
 fn pixels_wrap_and_tile_layout_mip_edges_and_memo() {
-    use crate::el::{El, col, el};
+    use crate::el::col;
     use crate::memo::memo;
     use crate::render::{KIND_IMAGE, instance::shader_consts as sc};
-    use crate::runtime::{Cx, Env, Runtime};
     use crate::{ImageFilter, PixelsWrap};
+    let _lock = image_lock();
 
     // 1. Layout: pixels_wrap and pixels_tile must NOT supply an intrinsic aspect ratio,
     // while El::pixels still does.
@@ -970,6 +973,7 @@ fn pixels_wrap_and_tile_layout_mip_edges_and_memo() {
 
 #[test]
 fn load_keyed_and_with_limits_render_via_rune_reexports() {
+    let _lock = image_lock();
     let mut png = Vec::new();
     let mut enc = png::Encoder::new(&mut png, 8, 4);
     enc.set_color(png::ColorType::Rgba);

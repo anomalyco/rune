@@ -358,9 +358,12 @@ impl Renderer {
                 );
                 self.add_format(device, format);
                 self.add_layer_format(device, format);
+                // Match `Renderer::globals` sizing (`globals_target_offset + 16`) so
+                // `Self::bind_group(..., None)` binds the trailing 16-byte fallback slot at
+                // `blit_globals.size() - 16` with proper uniform-buffer offset alignment.
                 let blit_globals = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("scaled backdrop blit globals"),
-                    size: std::mem::size_of::<Globals>() as u64,
+                    size: self.globals.size(),
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });

@@ -228,6 +228,7 @@ fn paced_link_coalesces_back_to_back_poll_commits_without_reveal_and_flushes_urg
                     .role("dialog")
                     .label("Alert")
                     .size(200.0, 100.0)
+                    .transition(crate::Transition::none())
                     .modal(true, |s: &mut PollStreamApp| s.modal_open = false),
             );
         }
@@ -520,6 +521,7 @@ fn poll_commits_flush_immediately_on_proxy_focus_a11y_modal_live_region_and_moti
                     .role("dialog")
                     .label("Proxy Modal")
                     .a11y_modal()
+                    .transition(crate::Transition::none())
                     .size(200.0, 80.0),
             );
         }

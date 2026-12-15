@@ -1,17 +1,18 @@
-//! Horizontal column windowing and frozen leading columns for wide [`Table`](super::Table)s.
+//! Horizontal column windowing and frozen leading/trailing columns for wide [`Table`](super::Table)s.
 //!
 //! When [`Table::scroll_wide`](super::Table::scroll_wide) and
 //! [`Table::virtual_columns`](super::Table::virtual_columns) are enabled and the visible columns'
 //! total width exceeds the viewport width, every column resolves to its exact fixed or minimum
 //! width. [`ColumnPlan`] partitions the visible columns into:
 //!
-//! - Leading frozen columns (`0..frozen`), always mounted with `El::sticky_left(col_x)`.
-//! - A horizontal window of non-frozen columns covering the viewport plus overscan on each side,
-//!   together with any non-frozen column currently pinned by resize, reorder, or keyboard focus
-//!   (including caret browsing).
-//! - Fixed-width `a11y_hidden` spacers filling the exact pixel spans of unmounted columns so total
-//!   scrollable width and every mounted column's x-position stay identical to a non-virtualised
-//!   wide table.
+//! - Leading frozen columns (`0..lead`), always mounted with `El::sticky_left(inset)`.
+//! - A horizontal window of non-frozen middle columns (`lead..trail_start`) covering the viewport
+//!   plus overscan on each side, together with any non-frozen column currently pinned by resize,
+//!   reorder, or keyboard focus (including caret browsing).
+//! - Trailing frozen columns (`trail_start..n`), always mounted with `El::sticky_right(inset)`.
+//! - Fixed-width `a11y_hidden` spacers filling the exact pixel spans of unmounted middle columns
+//!   so total scrollable width and every mounted column's x-position stay identical to a
+//!   non-virtualised wide table.
 //!
 //! Horizontal scroll offsets are observed via `content`'s `on_layout_tx` and checked against
 //! [`BandParams`]: offsets staying within the hysteresis band call `Tx::live_only()` so vertical
@@ -48,9 +49,9 @@ pub(super) struct ColumnWindow {
     /// Viewport width in window points (updated from `viewport`'s `on_layout_tx`).
     /// Never read by `Table::build`.
     viewport_w: f32,
-    /// Live `(offset_x, max_x)` from `viewport`'s `on_scroll_offset`, updated without view
+    /// Live `(offset_x, max_x, rtl)` from `viewport`'s `on_scroll_offset`, updated without view
     /// rebuilds and never read by `Table::build`.
-    live_x: Rc<Cell<(f32, f32)>>,
+    live_x: Rc<Cell<(f32, f32, bool)>>,
     /// Committed horizontal scroll offset the current column window was built around.
     /// Only updated when `scroll_x` leaves the active [`BandParams`] (which triggers a commit).
     anchor_x: f32,
@@ -65,7 +66,7 @@ impl ColumnWindow {
         self.viewport_w = w;
     }
 
-    pub(super) fn live_x_handle(&self) -> Rc<Cell<(f32, f32)>> {
+    pub(super) fn live_x_handle(&self) -> Rc<Cell<(f32, f32, bool)>> {
         Rc::clone(&self.live_x)
     }
 
@@ -87,7 +88,7 @@ impl ColumnWindow {
         {
             return false;
         }
-        let (cur_x, live_max) = self.live_x.get();
+        let (cur_x, live_max, rtl) = self.live_x.get();
         let max_x = if live_max > 0.0 { live_max } else { (total_width - self.viewport_w).max(0.0) };
         if max_x <= 0.5 {
             return false;
@@ -101,7 +102,7 @@ impl ColumnWindow {
         } else {
             (cur_x - HORIZONTAL_KEY_STEP).max(0.0)
         };
-        self.live_x.set((next, max_x));
+        self.live_x.set((next, max_x, rtl));
         tx.scroll_to_x(viewport_path, next);
         tx.live_only();
         true
@@ -142,11 +143,11 @@ impl ColumnWindow {
     }
 
     /// Observes `content`'s laid-out `x` coordinate inside `viewport`. Calls `tx.live_only()`
-    /// while `scroll_x` stays inside `band`; otherwise updates `anchor_x` and commits instantly
-    /// so the column window re-centres around the new scroll position.
+    /// while logical `scroll_x` stays inside `band`; otherwise updates `anchor_x` and commits
+    /// instantly so the column window re-centres around the new logical scroll position.
     pub(super) fn observe_content_x(&mut self, content_x: f32, band: BandParams, tx: &mut Tx) {
-        let max_scroll = (band.total - band.effective_w).max(0.0);
-        let scroll_x = (self.viewport_x - content_x).clamp(0.0, max_scroll);
+        let (_, _, rtl) = self.live_x.get();
+        let scroll_x = logical_scroll_x(self.viewport_x, self.viewport_w, content_x, band, rtl);
         if band.contains(scroll_x) {
             tx.live_only();
         } else {
@@ -156,11 +157,24 @@ impl ColumnWindow {
     }
 }
 
+/// Maps `content`'s physical laid-out `content_x` to the logical horizontal scroll offset in
+/// `[0.0, max_scroll]`. In LTR, `content` starts flush with `viewport_x` (`0.0` at start,
+/// `max_scroll` at end); in RTL, `content` starts flush with the viewport's right edge so its
+/// physical left edge sits at `viewport_x - max_scroll` at logical start (`0.0`) and reaches
+/// `viewport_x` at logical end (`max_scroll`).
+fn logical_scroll_x(viewport_x: f32, viewport_w: f32, content_x: f32, band: BandParams, rtl: bool) -> f32 {
+    let view_w = if viewport_w > 0.0 { viewport_w } else { band.effective_w };
+    let max_scroll = (band.total - view_w).max(0.0);
+    let raw = (viewport_x - content_x).clamp(0.0, max_scroll);
+    if rtl { (max_scroll - raw).clamp(0.0, max_scroll) } else { raw }
+}
+
 /// Safe horizontal scroll band for the currently mounted column window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct BandParams {
     pub(super) total: f32,
     pub(super) frozen_w: f32,
+    pub(super) frozen_trail_w: f32,
     pub(super) effective_w: f32,
     pub(super) anchor_x: f32,
     pub(super) win_start_x: f32,
@@ -175,10 +189,18 @@ impl BandParams {
         if (scroll_x - self.anchor_x).abs() < 1.0 {
             return true;
         }
+        let visible_right = (self.effective_w - self.frozen_trail_w).max(self.frozen_w);
         let left_ok = self.at_start || self.win_start_x <= scroll_x + self.frozen_w - self.margin + 0.5;
-        let right_ok = self.at_end || self.win_end_x >= scroll_x + self.effective_w + self.margin - 0.5;
+        let right_ok = self.at_end || self.win_end_x >= scroll_x + visible_right + self.margin - 0.5;
         left_ok && right_ok
     }
+}
+
+/// Sticky edge pinning applied to a frozen leading or trailing column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum FrozenPin {
+    Leading { inset: f32, divider: bool },
+    Trailing { inset: f32, divider: bool },
 }
 
 /// One emitted child of a table header row or body row.
@@ -189,10 +211,8 @@ pub(super) enum ColumnItem {
     /// Visible column `index` (`0..cols.len()`).
     Col {
         index: usize,
-        /// When `Some(x)`, this column is frozen and pinned `x` points from the viewport's left edge.
-        sticky_left: Option<f32>,
-        /// True for the rightmost frozen column (draws the stuck right divider).
-        frozen_last: bool,
+        /// When `Some(pin)`, this column is frozen to the leading or trailing viewport edge.
+        frozen: Option<FrozenPin>,
         /// True when this column is mounted even without focus pinning (frozen or inside the base
         /// horizontal window), so focusing or blurring it needs no column-window rebuild.
         in_base_window: bool,
@@ -234,9 +254,25 @@ pub(super) fn spacer_el(key: &str, width: f32) -> El {
     el().key(key.to_owned()).w(width).min_w(width).h(0.0).a11y_hidden()
 }
 
-/// 1 pt right-edge divider faded in while the rightmost frozen column is stuck.
-pub(super) fn frozen_divider(rule: Color) -> Shadow {
-    Shadow { x: 1.0, y: 0.0, blur: 0.0, spread: 0.0, color: rule, inset: false }
+/// 1 pt inward divider faded in while the innermost frozen column is stuck (`1.0` for leading,
+/// `-1.0` for trailing; mirrors automatically under `Direction::Rtl`).
+pub(super) fn frozen_divider(rule: Color, x: f32) -> Shadow {
+    Shadow { x, y: 0.0, blur: 0.0, spread: 0.0, color: rule, inset: false }
+}
+
+/// Pins a frozen header or body cell to its leading or trailing edge with an opaque fill and
+/// optional stuck divider shadow.
+pub(super) fn apply_frozen(el: El, pin: FrozenPin, fill: Color, rule: Color) -> El {
+    let (el, divider, shadow_x) = match pin {
+        FrozenPin::Leading { inset, divider } => (el.sticky_left(inset), divider, 1.0),
+        FrozenPin::Trailing { inset, divider } => (el.sticky_right(inset), divider, -1.0),
+    };
+    let el = el.fill(fill);
+    if divider {
+        el.stuck_shadow(frozen_divider(rule, shadow_x))
+    } else {
+        el
+    }
 }
 
 /// Visible indices of non-frozen columns that must remain mounted (resizing, reordering, or focused).
@@ -264,8 +300,7 @@ impl ColumnPlan {
         let items = (0..columns.len())
             .map(|index| ColumnItem::Col {
                 index,
-                sticky_left: None,
-                frozen_last: false,
+                frozen: None,
                 in_base_window: true,
             })
             .collect();
@@ -285,13 +320,13 @@ impl ColumnPlan {
         sizes: &[Width],
         scroll_wide: bool,
         virtual_columns: bool,
-        frozen_columns: usize,
+        (frozen_leading, frozen_trailing): (usize, usize),
         view_w: f32,
         anchor_x: f32,
         pinned: &[usize],
     ) -> ColumnPlan {
         let n = columns.len();
-        let grid_coords = virtual_columns || frozen_columns > 0;
+        let grid_coords = virtual_columns || frozen_leading > 0 || frozen_trailing > 0;
         if !scroll_wide || n == 0 {
             return ColumnPlan::all(columns, grid_coords);
         }
@@ -305,20 +340,28 @@ impl ColumnPlan {
         let total = xs[n];
         let effective_w = if view_w > 0.0 { view_w } else { INITIAL_VIEW_W };
         let overflowing = total > effective_w + 0.5;
-        let frozen = frozen_columns.min(n);
-        let frozen_active = overflowing && frozen > 0;
-        let windowing_active = overflowing && virtual_columns && n > frozen;
+        let lead = frozen_leading.min(n);
+        let trail = frozen_trailing.min(n - lead);
+        let trail_start = n - trail;
+        let frozen_active = overflowing && (lead > 0 || trail > 0);
+        let windowing_active = overflowing && virtual_columns && lead < trail_start;
 
         if !windowing_active {
             let items = (0..n)
                 .map(|index| {
-                    let is_frozen = frozen_active && index < frozen;
-                    ColumnItem::Col {
-                        index,
-                        sticky_left: is_frozen.then_some(xs[index]),
-                        frozen_last: is_frozen && index + 1 == frozen,
-                        in_base_window: true,
-                    }
+                    let frozen = if !frozen_active {
+                        None
+                    } else if index < lead {
+                        Some(FrozenPin::Leading { inset: xs[index], divider: index + 1 == lead })
+                    } else if index >= trail_start {
+                        Some(FrozenPin::Trailing {
+                            inset: (total - xs[index + 1]).max(0.0),
+                            divider: index == trail_start,
+                        })
+                    } else {
+                        None
+                    };
+                    ColumnItem::Col { index, frozen, in_base_window: true }
                 })
                 .collect();
             return ColumnPlan {
@@ -336,31 +379,33 @@ impl ColumnPlan {
         let margin = (overscan - edge).max(0.0);
         let max_scroll = (total - effective_w).max(0.0);
         let clamped_anchor = anchor_x.clamp(0.0, max_scroll);
-        let frozen_w = xs[frozen];
-        let win_left = (clamped_anchor + frozen_w - overscan).max(frozen_w);
-        let win_right = (clamped_anchor + effective_w + overscan).min(total).max(win_left);
+        let frozen_w = xs[lead];
+        let mid_end_x = xs[trail_start];
+        let frozen_trail_w = (total - mid_end_x).max(0.0);
+        let visible_right = (effective_w - frozen_trail_w).max(frozen_w);
+        let win_left = (clamped_anchor + frozen_w - overscan).clamp(frozen_w, mid_end_x);
+        let win_right = (clamped_anchor + visible_right + overscan).min(mid_end_x).max(win_left);
 
-        // First non-frozen column whose right edge exceeds win_left.
-        let win_start = (frozen + xs[frozen + 1..=n].partition_point(|&right| right <= win_left)).min(n);
-        // First non-frozen column whose left edge is at or past win_right.
-        let win_end = (frozen + xs[frozen..n].partition_point(|&left| left < win_right)).clamp(win_start, n);
+        // First non-frozen middle column whose right edge exceeds win_left.
+        let win_start = (lead + xs[lead + 1..=trail_start].partition_point(|&right| right <= win_left)).min(trail_start);
+        // First non-frozen middle column whose left edge is at or past win_right.
+        let win_end = (lead + xs[lead..trail_start].partition_point(|&left| left < win_right)).clamp(win_start, trail_start);
 
         // Merge pinned non-frozen columns (resizing, reordering, focused/caret-browsing) with the
         // contiguous window `win_start..win_end` in strictly increasing column order.
         let mut extra: Vec<usize> = pinned
             .iter()
             .copied()
-            .filter(|&idx| idx >= frozen && idx < n && !(win_start..win_end).contains(&idx))
+            .filter(|&idx| idx >= lead && idx < trail_start && !(win_start..win_end).contains(&idx))
             .collect();
         extra.sort_unstable();
         extra.dedup();
 
-        let mut items = Vec::with_capacity(frozen + (win_end - win_start) + extra.len() + 4);
-        for (index, &left) in xs[..frozen].iter().enumerate() {
+        let mut items = Vec::with_capacity(lead + trail + (win_end - win_start) + extra.len() + 4);
+        for (index, &left) in xs[..lead].iter().enumerate() {
             items.push(ColumnItem::Col {
                 index,
-                sticky_left: Some(left),
-                frozen_last: index + 1 == frozen,
+                frozen: Some(FrozenPin::Leading { inset: left, divider: index + 1 == lead }),
                 in_base_window: true,
             });
         }
@@ -380,28 +425,35 @@ impl ColumnPlan {
                 items.push(ColumnItem::Spacer { key: format!("__rune_sp_{spacer_n}"), width: gap });
                 spacer_n += 1;
             }
-            items.push(ColumnItem::Col {
-                index,
-                sticky_left: None,
-                frozen_last: false,
-                in_base_window,
-            });
+            items.push(ColumnItem::Col { index, frozen: None, in_base_window });
             cur_x = xs[index + 1];
         }
-        let tail = total - cur_x;
+        let tail = mid_end_x - cur_x;
         if tail > 0.01 {
             items.push(ColumnItem::Spacer { key: format!("__rune_sp_{spacer_n}"), width: tail });
+        }
+
+        for index in trail_start..n {
+            items.push(ColumnItem::Col {
+                index,
+                frozen: Some(FrozenPin::Trailing {
+                    inset: (total - xs[index + 1]).max(0.0),
+                    divider: index == trail_start,
+                }),
+                in_base_window: true,
+            });
         }
 
         let band = BandParams {
             total,
             frozen_w,
+            frozen_trail_w,
             effective_w,
             anchor_x: clamped_anchor,
             win_start_x: xs[win_start],
             win_end_x: xs[win_end],
-            at_start: win_start == frozen,
-            at_end: win_end == n,
+            at_start: win_start == lead,
+            at_end: win_end == trail_start,
             margin,
         };
 
@@ -442,7 +494,7 @@ mod tests {
     fn wide_table_mounts_bounded_window_and_preserves_exact_total_width() {
         let (cols, sizes) = fixed_cols(200, 100.0);
         let widths = vec![100.0; 200];
-        let plan = ColumnPlan::compute(&cols, &sizes, true, true, 2, 1000.0, 5000.0, &[]);
+        let plan = ColumnPlan::compute(&cols, &sizes, true, true, (2, 0), 1000.0, 5000.0, &[]);
         assert!(plan.windowing_active && plan.frozen_active && plan.grid_coords);
         assert_eq!(plan.total_width, 20_000.0);
         assert!((plan_width(&plan, &widths) - 20_000.0).abs() < 0.01);
@@ -473,7 +525,7 @@ mod tests {
     fn pinned_out_of_window_column_stays_mounted_at_exact_offset() {
         let (cols, sizes) = fixed_cols(200, 100.0);
         let widths = vec![100.0; 200];
-        let plan = ColumnPlan::compute(&cols, &sizes, true, true, 1, 1000.0, 5000.0, &[5, 180]);
+        let plan = ColumnPlan::compute(&cols, &sizes, true, true, (1, 0), 1000.0, 5000.0, &[5, 180]);
         assert!((plan_width(&plan, &widths) - 20_000.0).abs() < 0.01);
 
         let mut x = 0.0f32;
@@ -497,15 +549,140 @@ mod tests {
     #[test]
     fn fitting_empty_and_all_frozen_tables_do_not_window() {
         let (cols, sizes) = fixed_cols(3, 100.0);
-        let fits = ColumnPlan::compute(&cols, &sizes, true, true, 1, 800.0, 0.0, &[]);
+        let fits = ColumnPlan::compute(&cols, &sizes, true, true, (1, 1), 800.0, 0.0, &[]);
         assert!(!fits.windowing_active && !fits.frozen_active);
         assert_eq!(fits.items.len(), 3);
 
-        let all_frozen = ColumnPlan::compute(&cols, &sizes, true, true, 10, 200.0, 0.0, &[]);
+        let all_frozen = ColumnPlan::compute(&cols, &sizes, true, true, (10, 0), 200.0, 0.0, &[]);
         assert!(!all_frozen.windowing_active && all_frozen.frozen_active);
         assert_eq!(all_frozen.items.len(), 3);
 
-        let empty = ColumnPlan::compute(&[], &[], true, true, 2, 500.0, 0.0, &[]);
+        let clamped_pair = ColumnPlan::compute(&cols, &sizes, true, true, (2, 5), 200.0, 0.0, &[]);
+        assert!(!clamped_pair.windowing_active && clamped_pair.frozen_active);
+        assert_eq!(
+            clamped_pair.items,
+            vec![
+                ColumnItem::Col { index: 0, frozen: Some(FrozenPin::Leading { inset: 0.0, divider: false }), in_base_window: true },
+                ColumnItem::Col { index: 1, frozen: Some(FrozenPin::Leading { inset: 100.0, divider: true }), in_base_window: true },
+                ColumnItem::Col { index: 2, frozen: Some(FrozenPin::Trailing { inset: 0.0, divider: true }), in_base_window: true },
+            ],
+        );
+
+        let all_trailing = ColumnPlan::compute(&cols, &sizes, true, true, (0, 10), 200.0, 0.0, &[]);
+        assert!(!all_trailing.windowing_active && all_trailing.frozen_active);
+        assert_eq!(
+            all_trailing.items,
+            vec![
+                ColumnItem::Col { index: 0, frozen: Some(FrozenPin::Trailing { inset: 200.0, divider: true }), in_base_window: true },
+                ColumnItem::Col { index: 1, frozen: Some(FrozenPin::Trailing { inset: 100.0, divider: false }), in_base_window: true },
+                ColumnItem::Col { index: 2, frozen: Some(FrozenPin::Trailing { inset: 0.0, divider: false }), in_base_window: true },
+            ],
+        );
+
+        let empty = ColumnPlan::compute(&[], &[], true, true, (2, 2), 500.0, 0.0, &[]);
         assert!(!empty.windowing_active && empty.items.is_empty());
+    }
+
+    #[test]
+    fn trailing_frozen_columns_partition_insets_dividers_and_narrow_hysteresis() {
+        let (cols, sizes) = fixed_cols(200, 100.0);
+        let widths = vec![100.0; 200];
+        let plan = ColumnPlan::compute(&cols, &sizes, true, true, (2, 2), 1000.0, 5000.0, &[5, 198, 199]);
+        assert!(plan.windowing_active && plan.frozen_active && plan.grid_coords);
+        assert_eq!(plan.total_width, 20_000.0);
+        assert!((plan_width(&plan, &widths) - 20_000.0).abs() < 0.01);
+
+        let mut x = 0.0f32;
+        let mut seen = Vec::new();
+        for item in &plan.items {
+            match item {
+                ColumnItem::Spacer { width, .. } => x += *width,
+                ColumnItem::Col { index, .. } => {
+                    assert!((x - (*index as f32) * 100.0).abs() < 0.01, "col {index} landed at {x}");
+                    seen.push(*index);
+                    x += widths[*index];
+                }
+            }
+        }
+        assert_eq!(&seen[..2], &[0, 1]);
+        assert_eq!(&seen[seen.len() - 2..], &[198, 199]);
+        assert!(seen.contains(&5) && seen.contains(&55));
+        assert!(!seen.contains(&10) && !seen.contains(&190));
+
+        assert_eq!(
+            plan.items[0],
+            ColumnItem::Col { index: 0, frozen: Some(FrozenPin::Leading { inset: 0.0, divider: false }), in_base_window: true },
+        );
+        assert_eq!(
+            plan.items[1],
+            ColumnItem::Col { index: 1, frozen: Some(FrozenPin::Leading { inset: 100.0, divider: true }), in_base_window: true },
+        );
+        assert_eq!(
+            plan.items[plan.items.len() - 2],
+            ColumnItem::Col { index: 198, frozen: Some(FrozenPin::Trailing { inset: 100.0, divider: true }), in_base_window: true },
+        );
+        assert_eq!(
+            plan.items[plan.items.len() - 1],
+            ColumnItem::Col { index: 199, frozen: Some(FrozenPin::Trailing { inset: 0.0, divider: false }), in_base_window: true },
+        );
+
+        let band = plan.band.expect("windowed trailing plan has band");
+        assert_eq!((band.frozen_w, band.frozen_trail_w), (200.0, 200.0));
+        assert!(!band.at_start && !band.at_end);
+        assert!(band.contains(5000.0) && band.contains(5100.0) && band.contains(4900.0));
+        assert!(!band.contains(5400.0) && !band.contains(4600.0));
+
+        // Non-uniform widths compute exact cumulative trailing insets from the right edge.
+        let var_w = [80.0, 100.0, 100.0, 100.0, 90.0, 60.0];
+        let var_cols: Vec<_> = var_w.iter().enumerate()
+            .map(|(i, &w)| TableColumn::new(format!("v{i}"), format!("V{i}")).width(w))
+            .collect();
+        let var_sizes: Vec<_> = var_w.iter().map(|&w| Width::Fixed(w)).collect();
+        let var_plan = ColumnPlan::compute(&var_cols, &var_sizes, true, false, (1, 2), 320.0, 0.0, &[]);
+        assert!(var_plan.frozen_active && !var_plan.windowing_active);
+        assert_eq!(
+            var_plan.items[4],
+            ColumnItem::Col { index: 4, frozen: Some(FrozenPin::Trailing { inset: 60.0, divider: true }), in_base_window: true },
+        );
+        assert_eq!(
+            var_plan.items[5],
+            ColumnItem::Col { index: 5, frozen: Some(FrozenPin::Trailing { inset: 0.0, divider: false }), in_base_window: true },
+        );
+
+        // Narrow viewport where frozen_w + frozen_trail_w > effective_w preserves +-90 pt hysteresis.
+        let narrow = ColumnPlan::compute(&cols, &sizes, true, true, (2, 2), 260.0, 5000.0, &[]);
+        assert!((plan_width(&narrow, &widths) - 20_000.0).abs() < 0.01);
+        let narrow_band = narrow.band.expect("narrow viewport still produces band");
+        assert!(narrow_band.contains(5000.0));
+        assert!(narrow_band.contains(5090.0), "narrow viewport keeps +90 pt hysteresis");
+        assert!(narrow_band.contains(4910.0), "narrow viewport keeps -90 pt hysteresis");
+        assert!(!narrow_band.contains(5300.0));
+        assert!(!narrow_band.contains(4700.0));
+    }
+
+    #[test]
+    fn rtl_logical_scroll_x_normalizes_start_mid_and_max_for_band_and_compute() {
+        let (cols, sizes) = fixed_cols(40, 100.0);
+        let plan = ColumnPlan::compute(&cols, &sizes, true, true, (1, 2), 600.0, 0.0, &[]);
+        let band = plan.band.expect("windowed plan has band");
+        // Total 4000 pt, viewport 600 pt at viewport_x = 24 pt -> max_scroll = 3400 pt.
+        // RTL start: content_x = 24 - 3400 = -3376 -> logical 0.0 (stays in start band).
+        assert_eq!(logical_scroll_x(24.0, 600.0, -3376.0, band, true), 0.0);
+        assert!(band.contains(logical_scroll_x(24.0, 600.0, -3376.0, band, true)));
+        // RTL intermediate (+1500 right): content_x = -1876 -> logical 1500.0.
+        assert_eq!(logical_scroll_x(24.0, 600.0, -1876.0, band, true), 1500.0);
+        assert!(!band.contains(logical_scroll_x(24.0, 600.0, -1876.0, band, true)));
+        // RTL max (+3400 right): content_x = 24 -> logical 3400.0.
+        assert_eq!(logical_scroll_x(24.0, 600.0, 24.0, band, true), 3400.0);
+        // Frame-0 stale INITIAL_VIEW_W band still normalizes using actual viewport_w = 600.
+        let frame0_band = ColumnPlan::compute(&cols, &sizes, true, true, (1, 2), 0.0, 0.0, &[])
+            .band
+            .expect("frame0 band");
+        assert_eq!(logical_scroll_x(0.0, 600.0, -3400.0, frame0_band, true), 0.0);
+        assert_eq!(logical_scroll_x(0.0, 600.0, -1900.0, frame0_band, true), 1500.0);
+        // LTR remains identical to raw physical left-edge distance.
+        assert_eq!(logical_scroll_x(24.0, 600.0, 24.0, band, false), 0.0);
+        assert_eq!(logical_scroll_x(24.0, 600.0, -1476.0, band, false), 1500.0);
+        assert_eq!(logical_scroll_x(24.0, 600.0, -3376.0, band, false), 3400.0);
     }
 }

@@ -29,6 +29,8 @@ pub struct MeasuredLineMetrics {
     pub block_min: f32,
     /// Bottom vertical bound of the line box in points (`block_max_coord`).
     pub block_max: f32,
+    /// Exact unrounded typographic line height in points (`LineMetrics::line_height`).
+    pub line_height: f32,
 }
 
 /// Visual lines of `text` laid out in `style` at `max_width` points: each line's UTF-8 byte
@@ -75,6 +77,7 @@ pub fn measure_line_metrics_with(
                         baseline: line.baseline,
                         block_min,
                         block_max: block_min + height,
+                        line_height: height,
                     }
                 }).collect();
             }
@@ -92,6 +95,7 @@ pub fn measure_line_metrics_with(
                     baseline: m.baseline,
                     block_min: m.block_min_coord,
                     block_max: m.block_max_coord,
+                    line_height: m.line_height,
                 }
             })
             .collect()

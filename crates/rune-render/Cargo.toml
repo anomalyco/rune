@@ -6,17 +6,21 @@ license.workspace = true
 description = "Window-free instanced wgpu renderer, offscreen layer compositor, partial-damage tracker, shader/pipeline caches, and GPU residency accounting for Rune."
 
 [features]
-default = ["media", "metal-backend", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-text/default"]
+default = ["gles", "media", "metal-backend", "metal-wgsl-compiler", "wgpu-metal-fallback", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-text/default"]
 # A measuring build's heap dumps (`procwatch`'s `alloc-sites`) also list renderer GPU pool allocations.
 alloc-sites = ["procwatch/alloc-sites", "wgpu/counters"]
 # Headless benchmark instrumentation; ordinary builds contain no phase clocks.
 frame-profile = []
+# Linux: enable `wgpu/gles` fallback for GPUs/VMs without Vulkan; off omits `glow` and `wgpu-hal/gles`.
+gles = ["rune-gpu/gles"]
 # Zero-copy native video/external surfaces (`SurfaceRenderer`, `SurfaceImporter`, `SurfaceDraw`,
 # `Renderer::{build_surfaces,prepare_surfaces,surface_texture}`). On by default; off, `rune-media`
 # is omitted from the dependency graph and native-surface renderer hooks compile out.
 media = ["dep:rune-media"]
 # macOS and iOS: interoperate with Rune's native Metal backend (precompiled native metallibs and raw device checks).
 metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend"]
+# macOS and iOS: runtime WGSL->MSL translation via `naga` on Rune's native Metal backend.
+metal-wgsl-compiler = ["rune-gpu/metal-wgsl-compiler"]
 # Live GPU resource counters (`Device::get_internal_counters`) for upload tests and `upload_bench`.
 test-gpu-counters = ["wgpu/counters"]
 # GPU-free wgpu noop backend for Linux surface-failure and device-loss tests.
@@ -25,9 +29,10 @@ test-gpu-noop = ["wgpu/noop"]
 test-hooks = ["rune-image/test-hooks"]
 # Fall back to WebGL2 on wasm32 when WebGPU is unavailable.
 webgl = ["wgpu/webgl"]
+# macOS and iOS: keep `wgpu/metal` fallback and its precompiled wgpu metallibs alongside `metal-backend`.
+wgpu-metal-fallback = ["wgpu/metal", "metal-wgsl-compiler", "rune-gpu/wgpu-metal-fallback", "rune-media?/wgpu-metal-fallback"]
 
 [dependencies]
-blake3 = { workspace = true }
 bytemuck = { workspace = true }
 procwatch = { workspace = true }
 rune-core = { workspace = true }
@@ -40,10 +45,9 @@ rune-present = { workspace = true }
 rune-staging = { workspace = true }
 rune-text = { workspace = true }
 rustc-hash = { workspace = true }
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+wgpu = { workspace = true, features = ["std", "wgsl"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-pollster = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-sys = { workspace = true, features = ["console"] }
@@ -51,7 +55,6 @@ wgpu = { workspace = true, features = ["webgpu"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = { workspace = true }
-wgpu = { workspace = true, features = ["metal"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -60,18 +63,19 @@ libc = { workspace = true }
 wgpu = { workspace = true, features = ["dx12"] }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
-[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+[target.'cfg(target_os = "android")'.dependencies]
 wgpu = { workspace = true, features = ["gles"] }
 
 [target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
 wgpu = { workspace = true, features = ["vulkan"] }
 
-[build-dependencies]
-blake3 = { workspace = true }
-
 [dev-dependencies]
 # WebGL2 GLSL ES 3.00 shader translation check (`webgl_shader_tests.rs`).
 naga = { version = "~30.0.1", default-features = false, features = ["wgsl-in", "glsl-out"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# `metallib::uber_msl` test helper even under `--no-default-features --tests`.
+naga = { version = "~30.0.1", default-features = false, features = ["msl-out"] }
 
 [lints]
 workspace = true

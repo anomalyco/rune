@@ -82,6 +82,8 @@ members = [
     "examples/motion-bento/chaos",
     "examples/site-scenes",
     "examples/psychoscript-panel",
+    "examples/perf-bench",
+    "examples/shelf-bench",
 ]
 # Default cargo check/test targets: the core framework, libraries and theme.
 # Excludes examples/*, www/app, rune-psychoscript (optional pure-Rust JS scripting crate), rune-notify/rune-mac
@@ -121,7 +123,7 @@ default-members = [
     "crates/rune-taffy",
     "themes/opencode",
 ]
-exclude = ["tools/rune-dev-guard", "tools/mermaid-wasm", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/sctk-adwaita", "vendor/tiny-skia-path", "vendor/wgpu-hal", "vendor/winit"]
+exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/resvg", "vendor/sctk-adwaita", "vendor/tiny-skia-path", "vendor/usvg", "vendor/wgpu", "vendor/wgpu-hal", "vendor/winit"]
 
 # wgpu-hal as published plus `vendor/wgpu-hal.patch`: `dx12::Instance::expose_adapter` (validated via `EnumAdapterByLuid`, a `wgpu::Adapter` for the
 # one adapter Rune picks through DXGI, with no device made on the others, `crates/rune-gpu/src/pick.rs`), pre-`CreateSwapChainFor*` `EnumAdapterByLuid` guard in `dx12::Surface::configure` (preventing Windows 11 `dxgi!InternalGetAdapterDesc` null-deref), FXC loaded on
@@ -139,6 +141,14 @@ exclude = ["tools/rune-dev-guard", "tools/mermaid-wasm", "tools/mermaid-wasm/run
 # `scripts/vendor-wgpu-hal.sh <version>` when wgpu is bumped. An app that builds Rune patches it too:
 # a dependency's `[patch]` doesn't apply to the workspace that depends on it.
 [patch.crates-io]
+# wgpu as published plus `vendor/wgpu.patch`: on Apple targets (`target_vendor = "apple"`),
+# `wgpu-core`, `wgpu-hal`, and `smallvec` are optional and activated only by `metal`, `angle`,
+# `vulkan-portability`, or `noop`, so `custom`-only Apple native-Metal builds (`metal-backend`
+# without `wgpu-metal-fallback`) collapse `Dispatch*` to `Custom(...)` and omit `wgpu-core`,
+# `wgpu-hal`, `wgpu-naga-bridge`, and `naga` from the dependency graph while keeping non-Apple
+# native, WebGPU-only wasm32, WebGL, and Apple `wgpu-metal-fallback` builds unchanged. Apps that
+# build Rune patch it too.
+wgpu = { path = "vendor/wgpu" }
 wgpu-hal = { path = "vendor/wgpu-hal" }
 # naga as published plus `vendor/naga.patch`: `back::pipeline_constants::process_function` remaps
 # `Statement::Emit` ranges from the per-expression index spans newly appended to
@@ -188,7 +198,7 @@ license = "MIT"
 procwatch = { path = "crates/procwatch" }
 rune = { path = "crates/rune", default-features = false }
 rune-core = { path = "crates/rune-core", default-features = false }
-rune-edit = { path = "crates/rune-edit" }
+rune-edit = { path = "crates/rune-edit", default-features = false }
 rune-embed = { path = "crates/rune-embed" }
 rune-fx = { path = "crates/rune-fx" }
 rune-gpu = { path = "crates/rune-gpu", default-features = false }
@@ -210,8 +220,9 @@ rune-perf = { path = "crates/rune-perf" }
 rune-present = { path = "crates/rune-present" }
 rune-perf-monitor = { path = "crates/rune-perf-monitor" }
 rune-preview = { path = "crates/rune-preview" }
-rune-render = { path = "crates/rune-render", default-features = false }
 rune-ref = { path = "crates/rune-ref" }
+rune-register = { path = "crates/rune-register" }
+rune-render = { path = "crates/rune-render", default-features = false }
 rune-speech = { path = "crates/rune-speech" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-staging = { path = "crates/rune-staging" }
@@ -222,7 +233,6 @@ rune-update = { path = "crates/rune-update", default-features = false }
 rune-theme-opencode = { path = "themes/opencode" }
 
 # Shared external crates.
-blake3 = "1"
 block2 = "0.6"
 brotli-decompressor = { version = "5", default-features = false, features = ["std"] }
 bytemuck = { version = "1.25", features = ["derive"] }
@@ -243,9 +253,8 @@ objc2-metal = { version = "0.3", default-features = false }
 parley = { version = "0.12", default-features = false }
 parley_engine = { version = "0.12", default-features = false }
 png = "0.18"
-pollster = "1"
 psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "4afd35dcbc47fad83a18cbe259e9de957f16a6f7", default-features = false }
-resvg = { version = "0.50", default-features = false }
+resvg = { package = "rune-resvg", path = "vendor/resvg", default-features = false }
 rustc-hash = "2"
 serde = "1"
 serde_json = "1"
@@ -274,12 +283,17 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
-# Tests inherit dev (line tables, debug assertions, overflow checks) but compile optimised,
-# dependencies included: exhaustive walks and layout-heavy suites ran 10-20x slower unoptimised.
+# Tests keep debug assertions and overflow checks from dev, compile optimised (dependencies
+# included, as exhaustive walks and layout-heavy suites ran 10-20x slower unoptimised), and drop
+# debuginfo with 16 codegen units (matching CI's CARGO_PROFILE_TEST_DEBUG=0 / STRIP=debuginfo
+# overrides) to keep rustc/rust-lld memory and target disk usage lower on large test binaries.
 # opt-level 2, not 1: rustc 1.99.1 on aarch64 miscompiles a safe `#[derive(PartialEq)]` comparison
 # at opt-level 1 (rune-media's `video::phases::tests` fail on identical values; 0 and 2 pass).
 [profile.test]
 opt-level = 2
+debug = 0
+strip = "debuginfo"
+codegen-units = 16
 
 [profile.test.package."*"]
 opt-level = 2
@@ -296,8 +310,61 @@ strip = "debuginfo"
 opt-level = 0
 
 [profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.build-override]
+opt-level = 2
+
+# Parallelize LLVM backend codegen on critical-path workspace and dependency crates while keeping
+# `opt-level = "s"` and `lto = "thin"` so ThinLTO's cross-module summary preserves dead-code
+# stripping and binary size without serializing the tail onto one core.
+[profile.release.package.rune]
 codegen-units = 16
-incremental = true
+
+[profile.release.package.rune-text]
+codegen-units = 8
+
+[profile.release.package.rune-render]
+codegen-units = 8
+
+[profile.release.package.rune-image]
+codegen-units = 8
+
+[profile.release.package.rune-core]
+codegen-units = 8
+
+[profile.release.package.rune-gpu]
+codegen-units = 8
+
+[profile.release.package.winit]
+codegen-units = 8
+
+[profile.release.package.wgpu]
+codegen-units = 8
+
+[profile.release.package.naga]
+codegen-units = 8
+
+[profile.release.package.wgpu-core]
+codegen-units = 8
+
+[profile.release.package.wgpu-hal]
+codegen-units = 8
+
+[profile.release.package.rune-present]
+codegen-units = 4
+
+[profile.release.package.harfrust]
+codegen-units = 4
+
+[profile.release.package.skrifa]
+codegen-units = 4
+
+[profile.release.package.read-fonts]
+codegen-units = 4
 
 # Keep the optional `math` sandbox interpreter compact (saves ~558 KiB in FAT-LTO release builds
 # with zero effect on the UI thread since math typesets on a background worker and caches results).
@@ -312,19 +379,41 @@ opt-level = "z"
 [profile.release.package.wasmparser]
 opt-level = "z"
 
-# Benchmarks and perf numbers. Same codegen as release, without incremental, which can move
-# frame timings. The runtime bench scripts refuse binaries built with any other profile.
+# Keep small, compute-dense inner-loop leaf crates at -O3 so motion springs, instance packing,
+# layout, and glyph/path rasterization stay fast while the workspace builds at -Os
+# (and so `[profile.perf]`, which inherits `release`, keeps all five crates at `opt-level = 3`).
+[profile.release.package.rune-motion]
+opt-level = 3
+[profile.release.package.rune-paint]
+opt-level = 3
+[profile.release.package.rune-taffy]
+opt-level = 3
+[profile.release.package.zeno]
+opt-level = 3
+[profile.release.package.rune-tiny-skia-path]
+opt-level = 3
+
+# Benchmarks and perf numbers. Same codegen as release, keeping symbols for profiling and
+# pinned flags for comparable timings. The runtime bench scripts refuse binaries built with any other profile.
 [profile.perf]
 inherits = "release"
 opt-level = 3
 codegen-units = 16
 lto = false
 debug = false
+strip = "none"
 incremental = false
 
+[profile.perf.package.rune-text]
+codegen-units = 16
+
+[profile.perf.package.rune-render]
+codegen-units = 16
+
 # `cargo bench` inherits release; scripts/check-reference-instructions.sh compares its instruction
-# counts across revisions.
+# counts across revisions (Gungraun/Callgrind needs symbols).
 [profile.bench]
+strip = "none"
 incremental = false
 
 [profile.rune-hot]

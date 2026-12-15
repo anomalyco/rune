@@ -25,6 +25,7 @@ pub(super) struct Snapshot {
     pub(super) soft_breaks: SharedSlice<u32>,
 }
 
+#[cfg(feature = "json")]
 impl Snapshot {
     pub(super) fn from_text_and_meta(text: Arc<Wiped>, meta: Meta) -> Self {
         Self {
@@ -204,6 +205,7 @@ impl Change {
     }
 
     /// The step from `before` to `after`.
+    #[cfg(feature = "json")]
     pub(super) fn between(before: &Snapshot, after: &Snapshot) -> Change {
         Change::to_text(before, &after.text, Meta::of(after), &[])
     }
@@ -282,6 +284,11 @@ impl Change {
         self.join_parts(mid, next.at, &next.removed, &next.inserted, next.lens[1], &next.shifts);
         self.after = next.after;
     }
+}
+
+pub(super) fn empty_history() -> Arc<History> {
+    static EMPTY: OnceLock<Arc<History>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(History::default())))
 }
 
 fn empty_wiped() -> Arc<Wiped> {

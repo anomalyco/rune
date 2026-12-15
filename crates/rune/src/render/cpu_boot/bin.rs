@@ -280,9 +280,13 @@ fn plan_layers_inner(
                 if !(raw_t[2] > raw_t[0] && raw_t[3] > raw_t[1]) { l.show = Show::Hidden; continue; }
                 let t = [raw_t[0].floor(), raw_t[1].floor(), raw_t[2].ceil(), raw_t[3].ceil()];
                 let turned = turn_rect(t, cs, pivot);
-                let c = [o.clip[0].max(o.limit[0]), o.clip[1].max(o.limit[1]), o.clip[2].min(o.limit[2]), o.clip[3].min(o.limit[3])];
-                let raw_s = [turned[0].max(c[0]).max(0.0), turned[1].max(c[1]).max(0.0),
-                    turned[2].min(c[2]).min(viewport.0 as f32), turned[3].min(c[3]).min(viewport.1 as f32)];
+                let (c, raw_s) = if let Some(p) = open.last().filter(|p| p.free) {
+                    let c = [o.clip[0].max(p.frame[0]), o.clip[1].max(p.frame[1]), o.clip[2].min(p.frame[2]), o.clip[3].min(p.frame[3])];
+                    (c, [turned[0].max(c[0]), turned[1].max(c[1]), turned[2].min(c[2]), turned[3].min(c[3])])
+                } else {
+                    let c = [o.clip[0].max(o.limit[0]), o.clip[1].max(o.limit[1]), o.clip[2].min(o.limit[2]), o.clip[3].min(o.limit[3])];
+                    (c, [turned[0].max(c[0]).max(0.0), turned[1].max(c[1]).max(0.0), turned[2].min(c[2]).min(viewport.0 as f32), turned[3].min(c[3]).min(viewport.1 as f32)])
+                };
                 if !(c[2] > c[0] && c[3] > c[1] && raw_s[2] > raw_s[0] && raw_s[3] > raw_s[1]) {
                     l.show = Show::Hidden; continue;
                 }
@@ -330,6 +334,7 @@ fn plan_layers_inner(
                 l.edges = l.bounds;
             }
             if edges[2] <= edges[0] || edges[3] <= edges[1] || (o.cache && (vis[2] <= vis[0] || vis[3] <= vis[1])) { l.show = Show::Hidden; }
+            if l.show == Show::Hidden { l.bounds = [0; 4]; l.vis = [0; 4]; }
             let child_visible = l.show != Show::Hidden;
             let child_blends = child_visible && !l.blend_mode.is_normal();
             if child_visible && let Some(p) = open.last_mut() {

@@ -329,7 +329,7 @@ fn plan_menu_bar_dyn(descriptions: &[Description], label_menu: &dyn Fn(&str) -> 
 mod imp;
 
 #[cfg(target_os = "windows")]
-pub(crate) use imp::{Native, OwnedMenu, wide};
+pub(crate) use imp::{ModalTurnsGuard, Native, OwnedMenu, wide};
 
 #[cfg(test)]
 #[path = "win32_tests.rs"]

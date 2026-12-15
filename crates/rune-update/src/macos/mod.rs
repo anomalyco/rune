@@ -38,7 +38,10 @@ pub mod supervisor;
 mod timing;
 pub mod warm;
 
-pub use self::bundle::{BundleInfo, bundle_info, bundle_root_from_exe, verify_bundle};
+pub use self::bundle::{
+    BundleInfo, DEFAULT_VERSION_KEY, bundle_info, bundle_info_with_key, bundle_root_from_exe,
+    verify_bundle,
+};
 pub use self::ls_fallback::drain_prev_pid_asn;
 pub use self::receipt::updates_disabled_by_policy;
 pub use self::supervisor::{SupervisorOptions, run_if_asked, run_if_asked_with, run_supervisor};
@@ -73,6 +76,11 @@ pub struct MacUpdateConfig {
     /// Suffix appended to `macos-arm64` / `macos-x64` when resolving an external download URL
     /// for non-replaceable or translocated bundles (defaults to `"-dmg"`).
     pub external_target_suffix: String,
+    /// Top-level `Info.plist` string key read as the bundle version (defaults to
+    /// [`DEFAULT_VERSION_KEY`], i.e. `"CFBundleShortVersionString"`). Apps that keep
+    /// `CFBundleShortVersionString` fixed (e.g. `"0.0.0"`) and carry the updater version in
+    /// `"CFBundleVersion"` or another top-level string key can override this here.
+    pub version_key: String,
 }
 
 impl Default for MacUpdateConfig {
@@ -87,6 +95,7 @@ impl Default for MacUpdateConfig {
             allowed_bundle_ids: Vec::new(),
             preferred_targets: Vec::new(),
             external_target_suffix: DEFAULT_EXTERNAL_TARGET_SUFFIX.to_owned(),
+            version_key: DEFAULT_VERSION_KEY.to_owned(),
         }
     }
 }
@@ -159,7 +168,7 @@ impl MacPlatform {
         let exe_canon = exe.canonicalize().ok()?;
         let app = bundle_root_from_exe(&exe_canon)?;
         let exe_rel = exe_canon.strip_prefix(&app).ok()?.to_path_buf();
-        let bundle = bundle_info(&app).ok()?;
+        let bundle = bundle_info_with_key(&app, &mac_config.version_key).ok()?;
 
         let bundle_id_allowed = mac_config.allow_any_bundle_id
             || config.bundle_id.is_empty()
@@ -256,13 +265,14 @@ impl MacPlatform {
     }
 
     fn verify_quick(&self, staged: &Staged) -> Result<(), String> {
-        receipt::verify_quick_stage(
+        receipt::verify_quick_stage_with_key(
             &staged.dir,
             &staged.app,
             &self.exe_rel,
             staged.meta,
             &self.bundle.id,
             &staged.version,
+            &self.mac_config.version_key,
         )
     }
 
@@ -279,7 +289,8 @@ impl MacPlatform {
             check_gatekeeper,
         )
         .map_err(crate::model::UpdateError::verification)?;
-        let info = bundle_info(app).map_err(crate::model::UpdateError::verification)?;
+        let info = bundle_info_with_key(app, &self.mac_config.version_key)
+            .map_err(crate::model::UpdateError::verification)?;
         if info.version != expected_version {
             return Err(crate::model::UpdateError::verification(format!(
                 "staged bundle version {} did not match expected {expected_version}",

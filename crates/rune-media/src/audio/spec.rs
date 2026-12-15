@@ -128,6 +128,12 @@ impl AudioOutputSpec {
         self
     }
 
+    /// Returns the configured initial `(volume, muted)` pair so wrappers that own per-sample
+    /// gain ramping can capture it before opening the underlying output at unity gain.
+    pub(super) fn configured_gain(&self) -> (f32, bool) {
+        (self.volume, self.muted)
+    }
+
     /// Sets the application name reported to the system audio mixer.
     pub fn app_name(mut self, name: impl Into<String>) -> Self {
         self.app_name = name.into();
@@ -324,6 +330,12 @@ pub(crate) trait SinkDevice: Send {
     /// Writes interleaved post-gain PCM bytes (a whole number of frames). Returns the number of
     /// frames confirmed accepted by the OS device.
     fn write(&mut self, pcm: &[u8]) -> Result<usize, SinkError>;
+
+    /// Flushes any sub-buffer PCM frames staged inside the sink into the OS device so short clips
+    /// and trailing stream tails start and drain cleanly.
+    fn flush_pending(&mut self) -> Result<(), SinkError> {
+        Ok(())
+    }
 
     /// Frames already accepted by [`write`](Self::write) that have not yet reached the speakers.
     fn latency_frames(&mut self) -> Result<u64, SinkError>;

@@ -19,7 +19,7 @@ mod many_flat;
 #[path = "primitive_clusters.rs"]
 mod primitive_clusters;
 
-use fast::try_same_len_fast_diff;
+use fast::{FastDiffOutcome, try_same_len_fast_diff};
 use flat_rect::{SymPair, finalize_with_holes_inline, middle_layers_safe, push_sym_diff_strips};
 use layers::{
     expand_changed_layers, middle_union_with_occlude, prefix_has_open_spatial_layer,
@@ -192,9 +192,21 @@ pub(super) fn changed_with_prefix(
 /// can verify exact parity against the same-length fast path.
 #[cfg(test)]
 pub(super) fn changed_general(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &mut Scratch) -> Area {
-    let (area, _, used) = changed_inner_inline(old_full, new_full, size, s, false, true, 0, MOST_PCT);
+    changed_general_with_most(old_full, new_full, size, s, MOST_PCT).0.into_area()
+}
+
+/// Test-only entry point exercising the general streaming multiset diff with an explicit `most_pct`.
+#[cfg(test)]
+pub(super) fn changed_general_with_most(
+    old_full: &[Instance],
+    new_full: &[Instance],
+    size: (u32, u32),
+    s: &mut Scratch,
+    most_pct: u32,
+) -> (InlineArea, bool) {
+    let (area, raw_unchanged, used) = changed_inner_inline(old_full, new_full, size, s, false, true, 0, most_pct);
     s.record_usage(used);
-    area.into_area()
+    (area, raw_unchanged)
 }
 
 pub(super) fn finalize_each_inline(each: &mut Vec<[u32; 4]>, size: (u32, u32)) -> InlineArea {
@@ -256,15 +268,21 @@ fn changed_inner_inline(
     if old.is_empty() && new.is_empty() {
         return (InlineArea::Rects(RectList::new()), true, 0);
     }
-    if allow_fast && old.len() == new.len()
-        && let Some((area, used)) = try_same_len_fast_diff(&old_full[..start], old, new, size, s, most_pct)
-    {
-        return match area {
-            InlineArea::Rects(r) if r.is_empty() => (InlineArea::Rects(r), true, used),
-            InlineArea::Rects(r) if allow_suffix_occlude => (narrow_with_suffix_inline(old_full, new_full, start, end, size, r, s), false, used),
-            InlineArea::Rects(r) => (InlineArea::Rects(r), false, used),
-            other => (other, false, used),
-        };
+    if allow_fast && old.len() == new.len() {
+        match try_same_len_fast_diff(&old_full[..start], old, new, size, s, most_pct) {
+            FastDiffOutcome::Done(area, used) => {
+                return match area {
+                    InlineArea::Rects(r) if r.is_empty() => (InlineArea::Rects(r), true, used),
+                    InlineArea::Rects(r) if allow_suffix_occlude => (narrow_with_suffix_inline(old_full, new_full, start, end, size, r, s), false, used),
+                    InlineArea::Rects(r) => (InlineArea::Rects(r), false, used),
+                    other => (other, false, used),
+                };
+            }
+            FastDiffOutcome::BulkShifted => {
+                return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude, most_pct)), false, 0);
+            }
+            FastDiffOutcome::DelegateGeneral => {}
+        }
     }
     // Pigeonhole fast bail: adding or removing > MANY instances skips all hashing and map clears.
     if old.len().abs_diff(new.len()) > MANY {

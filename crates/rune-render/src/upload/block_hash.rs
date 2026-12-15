@@ -188,6 +188,25 @@ impl Baseline {
         quiet && self.demote_to_hashes()
     }
 
+    pub fn diff_non_ui_with(
+        &mut self,
+        promoted: &mut Vec<Instance>,
+        instances: &[Instance],
+        batched: bool,
+        write_span: impl FnMut(u64, &[u8]),
+    ) -> DiffOutcome {
+        self.demote_to_hashes();
+        let (mut digests, prev_len) = match std::mem::take(self) {
+            Self::Hashes { digests, gpu_len, .. } => (digests, gpu_len),
+            Self::Empty => (Vec::new(), 0),
+            Self::Shadow { .. } => unreachable!(),
+        };
+        let mut res = diff_with_hashes_with(&mut digests, promoted, instances, prev_len, write_span);
+        if !batched { res.rebatch = true; }
+        *self = Self::Hashes { digests, gpu_len: instances.len(), wake: HashesWake::Fresh };
+        res
+    }
+
     pub fn diff_non_ui(
         &mut self,
         buffer: &wgpu::Buffer,
@@ -196,16 +215,9 @@ impl Baseline {
         instances: &[Instance],
         batched: bool,
     ) -> DiffOutcome {
-        self.demote_to_hashes();
-        let (mut digests, prev_len) = match std::mem::take(self) {
-            Self::Hashes { digests, gpu_len, .. } => (digests, gpu_len),
-            Self::Empty => (Vec::new(), 0),
-            Self::Shadow { .. } => unreachable!(),
-        };
-        let mut res = diff_with_hashes(buffer, &mut digests, promoted, staging, instances, prev_len);
-        if !batched { res.rebatch = true; }
-        *self = Self::Hashes { digests, gpu_len: instances.len(), wake: HashesWake::Fresh };
-        res
+        self.diff_non_ui_with(promoted, instances, batched, |offset, bytes| {
+            staging.write_buffer(buffer, offset, bytes);
+        })
     }
 }
 

@@ -391,12 +391,12 @@ fn web_mirror_exposes_custom_actions_patches_incrementally_and_dispatches() {
 #[test]
 fn vendored_macos_and_atspi_adapters_expose_custom_actions_and_patches_preserve_them() {
     assert!(MACOS_CARGO.contains("\"NSAccessibilityCustomAction\""));
-    assert!(MACOS_NODE_RS.contains("#[method_id(accessibilityCustomActions)]"));
+    assert!(MACOS_NODE_RS.contains("#[unsafe(method_id(accessibilityCustomActions))]"));
     assert!(MACOS_NODE_RS.contains("NSAccessibilityCustomAction::initWithName_target_selector"));
     assert!(MACOS_NODE_RS.contains("selector == sel!(accessibilityCustomActions)"));
     assert!(MACOS_NODE_RS.contains("Action::CustomAction"));
     assert!(MACOS_PATCH.contains("+    \"NSAccessibilityCustomAction\","));
-    assert!(MACOS_PATCH.contains("+#[method_id(accessibilityCustomActions)]") || MACOS_PATCH.contains("+        #[method_id(accessibilityCustomActions)]"));
+    assert!(MACOS_PATCH.contains("+#[unsafe(method_id(accessibilityCustomActions))]") || MACOS_PATCH.contains("+        #[unsafe(method_id(accessibilityCustomActions))]"));
 
     assert!(ATSPI_NODE_RS.contains("fn custom_actions(&self)"));
     assert!(ATSPI_NODE_RS.contains("ActionData::CustomAction(ca.id)"));

@@ -131,7 +131,14 @@ pub(super) trait InCanvasWindow {
     fn set_resize_anchor(&mut self, anchor: ResizeAnchor);
     fn resolve_initial_frame(&mut self, canvas: (f32, f32), scale: f32, cascade: u32) -> bool;
     fn connect_shared(&mut self, wake: Waker);
-    fn ensure_started(&mut self, canvas: (f32, f32), env: Env, wake: Waker, live_wake: Waker);
+    fn ensure_started(
+        &mut self,
+        canvas: (f32, f32),
+        env: Env,
+        wake: Waker,
+        live_wake: Waker,
+        wall_start: crate::time::Instant,
+    );
     fn is_started(&self) -> bool;
     fn rt(&self) -> Option<&RuntimeCore>;
     fn rt_mut(&mut self) -> Option<&mut RuntimeCore>;
@@ -293,7 +300,14 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
         self.shared.core.connect(wake);
     }
 
-    fn ensure_started(&mut self, canvas: (f32, f32), env: Env, wake: Waker, live_wake: Waker) {
+    fn ensure_started(
+        &mut self,
+        canvas: (f32, f32),
+        env: Env,
+        wake: Waker,
+        live_wake: Waker,
+        wall_start: crate::time::Instant,
+    ) {
         if self.rt.is_some() {
             return;
         }
@@ -317,6 +331,7 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
             core.set_live_waker(live_wake);
             core.host.open_urls_natively = true;
             core.enable_live_page_url();
+            core.wall_start = Some(wall_start);
             core.frame.set_record_events(false);
             let _ = core.set_window_origin((content[0], content[1]));
             crate::render::cpu_boot::attach_text(&mut core.text.atlas);

@@ -60,11 +60,14 @@ fn stage_build_auto_measures_flex_pane_resizes_and_avoids_rebuild_loops() {
     }
     assert_eq!(rt.state.builds.get(), settled_builds, "build_auto must not loop on unchanged size");
 
-    // Display-scale change with unchanged logical pane size stays live_only (zero extra builds).
+    // Display-scale change rebuilds once for DPI; its unchanged-size layout report stays live_only.
     rt.set_viewport((600.0, 300.0), 2.0);
     rt.frame(1.0 / 60.0);
+    let after_scale_builds = rt.state.builds.get();
+    rt.check_live_only(false);
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.builds.get(), settled_builds, "scale-only layout report must not rebuild");
+    assert_eq!(rt.state.builds.get(), after_scale_builds, "scale-only layout report must not rebuild");
+    rt.check_live_only(true);
     assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
 
     // Resizing the flex pane re-measures once and updates the fitted image rect.
@@ -203,11 +206,14 @@ fn preview_build_auto_measures_flex_pane_resizes_and_preserves_size_across_reset
     }
     assert_eq!(rt.state.builds.get(), settled, "Preview::build_auto must not loop");
 
-    // Scale-only change triggers zero extra builds.
+    // Scale-only layout report triggers zero extra builds after the scale-change frame.
     rt.set_viewport((800.0, 600.0), 2.0);
     rt.frame(1.0 / 60.0);
+    let after_scale_builds = rt.state.builds.get();
+    rt.check_live_only(false);
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.builds.get(), settled);
+    assert_eq!(rt.state.builds.get(), after_scale_builds);
+    rt.check_live_only(true);
     assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
 
     // Shrinking the flex pane updates measured_size and image rect, then settles.

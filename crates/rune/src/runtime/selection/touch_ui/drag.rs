@@ -213,7 +213,7 @@ impl RuntimeCore {
     }
 
     /// Moves a grabbed field handle to view point `(x, y)`, stopping short of the opposite end.
-    pub(in crate::runtime) fn drag_field_handle_view(
+    pub(in crate::runtime) fn drag_field_handle_view_impl(
         &mut self,
         app: &mut dyn AppDriver,
         x: f32,

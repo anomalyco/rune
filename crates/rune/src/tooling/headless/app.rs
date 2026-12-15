@@ -51,8 +51,11 @@ pub(super) trait HeadlessApp {
     fn text_idle_owed(&self) -> bool { false }
     #[cfg(not(target_arch = "wasm32"))]
     fn text_idle_turn(&mut self) -> bool { false }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler;
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler);
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool);
     #[cfg(not(target_arch = "wasm32"))]
     fn overlay_ref(&self) -> Option<&crate::overlay::headless::HeadlessOverlay> { None }
@@ -323,12 +326,15 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
     fn text_idle_owed(&self) -> bool { self.rt.text_idle_owed() }
     #[cfg(not(target_arch = "wasm32"))]
     fn text_idle_turn(&mut self) -> bool { self.rt.text_idle_turn() }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler {
         self.rt.with_runtime_mut(|rt| crate::motion_gate::Sampler::new(rt, hz))
     }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) {
         self.rt.with_runtime_mut(|rt| gate.before(rt));
     }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) {
         self.rt.with_runtime_mut(|rt| gate.frame(rt, awake));
     }

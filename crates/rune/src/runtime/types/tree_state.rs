@@ -1,8 +1,80 @@
 //! Retained node tree, id/key lookup tables, and per-commit node capability flags.
 
 mod gauges;
+pub(in crate::runtime) use gauges::sync_tracked_slab_gauge;
+#[cfg(test)]
+#[path = "tree_state/arena_tests.rs"]
+mod arena_tests;
 
 use super::*;
+
+pub(super) static NODES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.nodes");
+
+const QUARTER_OCTAVE_THRESHOLD_BYTES: usize = 128 * 1024;
+const QUARTER_OCTAVE_PAGE_BYTES: usize = 4096;
+
+/// Rounds `n` up to the next 3-bit binary-mantissa step (`4/4, 5/4, 6/4, 7/4, 8/4` of each
+/// power-of-two octave: e.g. `131_072 -> 163_840 -> 196_608 -> 229_376 -> 262_144`).
+#[inline]
+fn ceil_quarter_octave(n: usize) -> usize {
+    if n <= 4 {
+        return n;
+    }
+    let msb = (usize::BITS - 1) - n.leading_zeros();
+    let step = 1usize << (msb - 2);
+    let mask = step - 1;
+    n.checked_add(mask).map_or(usize::MAX, |v| v & !mask)
+}
+
+/// Reserves capacity for at least `additional` more elements, keeping standard doubling below
+/// `128 KiB` and stepping by 3-bit quarter-octave increments (`1.25x` at power-of-two boundaries,
+/// rounded to `4096 B` page multiples) above `128 KiB` to cap large-arena over-allocation.
+#[inline(always)]
+pub(in crate::runtime) fn reserve_quarter_octave<T>(v: &mut Vec<T>, additional: usize) {
+    let elem_size = size_of::<T>();
+    if elem_size == 0 || additional == 0 {
+        return;
+    }
+    if v.capacity().saturating_sub(v.len()) >= additional {
+        return;
+    }
+    reserve_quarter_octave_slow(v, additional);
+}
+
+#[cold]
+#[inline(never)]
+fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
+    let elem_size = size_of::<T>();
+    let len = v.len();
+    let Some(needed) = len.checked_add(additional) else {
+        v.reserve(additional);
+        return;
+    };
+    let Some(needed_bytes) = needed.checked_mul(elem_size) else {
+        v.reserve(additional);
+        return;
+    };
+    if needed_bytes < QUARTER_OCTAVE_THRESHOLD_BYTES {
+        v.reserve(additional);
+        return;
+    }
+    let mut target = ceil_quarter_octave(needed);
+    if let Some(raw_bytes) = target.checked_mul(elem_size)
+        && let Some(aligned_bytes) = raw_bytes
+            .checked_add(QUARTER_OCTAVE_PAGE_BYTES - 1)
+            .map(|b| b & !(QUARTER_OCTAVE_PAGE_BYTES - 1))
+    {
+        let aligned_elems = aligned_bytes / elem_size;
+        if aligned_elems > target {
+            target = aligned_elems;
+        }
+    }
+    let target = target.max(needed);
+    let extra = target - len;
+    if v.try_reserve_exact(extra).is_err() {
+        v.reserve_exact(additional);
+    }
+}
 
 /// Retained node tree, id/key lookup tables and per-commit node capability flags.
 /// Ordered hot-first under `#[repr(C)]` so `nodes`, per-commit capability flags and `node_index`
@@ -107,8 +179,19 @@ pub(crate) struct TreeState {
     /// Per-tree interned lookup tables for `Node`'s `motion`, `hover_within`, and `inset`
     /// indices (cold tail keeps hot fields inside `disp8`).
     pub(crate) tables: NodeTables,
+    /// Non-parked unmounted path keys still pinned in `path_ids` (by reveals, scrolls, stacks, or
+    /// grows), stored as owned `String`s (zero extra `Rc` strong refs) for O(pinned) re-checks.
+    pub(in crate::runtime) pinned_unmounted_paths: Vec<String>,
+    /// Runtime-scoped path keys retired by `prune_exited`, drained on the next `path_ids` prune.
+    pub(in crate::runtime) retired_paths: Vec<String>,
+    /// `true` while every `ParkedSubtrees::parked_ids` entry is guaranteed resident in `path_ids`;
+    /// cleared when `prune_path_ids()` strips parked entries so `parked_id_count()` never hides
+    /// detached `Picked` paths.
+    pub(in crate::runtime) parked_paths_exact: bool,
     /// `rune.runtime.nodes` heap-breakdown lease (cold tail keeps hot fields inside `disp8`).
     nodes_gauge: procwatch::Lease,
+    /// Reused pointer-dedup scratch for `retained_bytes_with_memo` so repeat `rest()` allocates 0.
+    seen_scratch: std::cell::RefCell<HashSet<usize>>,
 }
 
 /// Previous paint's hit/order/text-row metadata snapshot used by `update_hit_geom_gens`.
@@ -225,7 +308,6 @@ impl TreeState {
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
     pub(in crate::runtime) fn new() -> Self {
-        static NODES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.nodes");
         Self {
             nodes: Vec::new(),
             has_sticky: false,
@@ -285,7 +367,11 @@ impl TreeState {
             input_indices: InputIndices::default(),
             exit_slots: HashMap::default(),
             tables: NodeTables::default(),
+            pinned_unmounted_paths: Vec::new(),
+            retired_paths: Vec::new(),
+            parked_paths_exact: true,
             nodes_gauge: procwatch::Lease::empty(&NODES_GAUGE),
+            seen_scratch: std::cell::RefCell::new(HashSet::default()),
         }
     }
 
@@ -437,6 +523,7 @@ impl TreeState {
             return;
         }
         self.built_ids.clear();
+        reserve_quarter_octave(&mut self.built_ids, self.nodes.len());
         self.built_ids.extend(self.nodes.iter().map(|n| n.id));
         self.built_nodes_gen = self.nodes_gen;
     }

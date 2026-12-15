@@ -355,6 +355,228 @@ impl RuntimeCore {
         }
         Some(out)
     }
+
+    /// Window point `(x, y)` in field-local logical points from node `i`'s top-left, matching
+    /// [`crate::el::TextGeometryLine`] coordinates.
+    pub(in crate::runtime) fn input_geometry_point(&self, i: usize, x: f32, y: f32) -> Option<[f32; 2]> {
+        let n = self.tree.nodes.get(i)?;
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
+        let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (n.target, x, y) };
+        let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
+        Some([(ux - rect[0]) / z, (uy - rect[1]) / z])
+    }
+
+    /// Hit-tests window point `(x, y)` against text field `i`, preferring explicit
+    /// `El::text_geometry` over `TextLayout`.
+    pub(in crate::runtime) fn input_hit_at(
+        &self,
+        i: usize,
+        edit: &crate::edit::TextEdit,
+        x: f32,
+        y: f32,
+        single: bool,
+    ) -> Option<super::click::Hit> {
+        let n = self.tree.nodes.get(i)?;
+        let g = n.input.as_deref().and_then(|inp| inp.geometry.as_deref());
+        resolve_input_hit(
+            edit,
+            g.zip(self.input_geometry_point(i, x, y)),
+            n.text_layout().zip(self.input_text_point(i, x, y)),
+            self.env.scale,
+            single,
+        )
+    }
+}
+
+/// Hit-tests field-local logical point `(gx, gy)` against app-supplied
+/// [`crate::el::TextGeometryLine`]s, returning `(display_byte, affinity, before_cluster_byte)`.
+pub(super) fn geometry_hit(
+    lines: &[crate::el::TextGeometryLine],
+    content: &str,
+    gx: f32,
+    gy: f32,
+) -> Option<(usize, parley::Affinity, Option<usize>)> {
+    if lines.is_empty() || !gx.is_finite() || !gy.is_finite() {
+        return None;
+    }
+    let mut best_line: Option<&crate::el::TextGeometryLine> = None;
+    let mut best_dy = f32::INFINITY;
+    for l in lines {
+        if !l.rect[1].is_finite() || !l.rect[3].is_finite() {
+            continue;
+        }
+        let top = l.rect[1];
+        let bot = top + l.rect[3].max(0.0);
+        let dy = if gy < top { top - gy } else if gy > bot { gy - bot } else { 0.0 };
+        if dy < best_dy {
+            best_dy = dy;
+            best_line = Some(l);
+        }
+    }
+    let line = best_line?;
+    if line.range.start > line.range.end
+        || line.range.end > content.len()
+        || !content.is_char_boundary(line.range.start)
+        || !content.is_char_boundary(line.range.end)
+        || line.carets.is_empty()
+    {
+        return None;
+    }
+    let slice = &content[line.range.clone()];
+    let mut stops = Vec::with_capacity(line.carets.len().min(slice.len().saturating_add(1)));
+    for (rel, _) in slice.char_indices() {
+        stops.push(line.range.start + rel);
+    }
+    stops.push(line.range.end);
+    let n = stops.len().min(line.carets.len());
+    if n == 0 {
+        return None;
+    }
+    let mut best_k = 0usize;
+    let mut best_dx = f32::INFINITY;
+    for (k, &cx) in line.carets[..n].iter().enumerate() {
+        if !cx.is_finite() {
+            continue;
+        }
+        let dx = (cx - gx).abs();
+        if dx < best_dx {
+            best_dx = dx;
+            best_k = k;
+        }
+    }
+    if !best_dx.is_finite() {
+        return None;
+    }
+    let before = if n >= 2 {
+        let mut cell = best_k.min(n - 2);
+        for (k, w) in line.carets[..n].windows(2).enumerate() {
+            let (a, b) = (w[0], w[1]);
+            if a.is_finite() && b.is_finite() && gx >= a.min(b) && gx <= a.max(b) {
+                cell = k;
+                break;
+            }
+        }
+        Some(stops[cell])
+    } else {
+        None
+    };
+    let side = if best_k + 1 == n && line.range.end < content.len() && !slice.ends_with('\n') {
+        parley::Affinity::Upstream
+    } else {
+        parley::Affinity::Downstream
+    };
+    Some((stops[best_k], side, before))
+}
+
+/// Hit-tests field-local `(gx, gy)` against explicit `El::text_geometry` lines into a `Hit`.
+pub(in crate::runtime) fn hit_input_geometry(
+    e: &crate::edit::TextEdit,
+    lines: &[crate::el::TextGeometryLine],
+    gx: f32,
+    gy: f32,
+) -> Option<super::click::Hit> {
+    let content: std::borrow::Cow<'_, str> = if e.is_direct_display() {
+        std::borrow::Cow::Borrowed(e.text.as_str())
+    } else {
+        std::borrow::Cow::Owned(e.display().0)
+    };
+    let (index, side, before) = geometry_hit(lines, &content, gx, gy)?;
+    Some(super::click::Hit::from_display(e, index, side, before))
+}
+
+/// Strict glyph-box containment for explicit `El::text_geometry` lines, matching
+/// [`crate::InputPress::glyph_offset`]: returns `Some(model_byte)` only when `(gx, gy)` lies
+/// within an actual non-newline glyph cell, and `None` in blank space or outside line bounds.
+pub(in crate::runtime) fn geometry_glyph_offset(
+    edit: &crate::edit::TextEdit,
+    lines: &[crate::el::TextGeometryLine],
+    gx: f32,
+    gy: f32,
+) -> Option<usize> {
+    if edit.is_secure() || edit.text.is_empty() || lines.is_empty() || !gx.is_finite() || !gy.is_finite() {
+        return None;
+    }
+    let content: std::borrow::Cow<'_, str> = if edit.is_direct_display() {
+        std::borrow::Cow::Borrowed(edit.text.as_str())
+    } else {
+        std::borrow::Cow::Owned(edit.display().0)
+    };
+    if content.is_empty() {
+        return None;
+    }
+    for line in lines {
+        if !line.rect[1].is_finite() || !line.rect[3].is_finite() || line.rect[3] <= 0.0 {
+            continue;
+        }
+        let top = line.rect[1];
+        let bot = top + line.rect[3];
+        if gy < top || gy > bot {
+            continue;
+        }
+        if line.range.start >= line.range.end
+            || line.range.end > content.len()
+            || !content.is_char_boundary(line.range.start)
+            || !content.is_char_boundary(line.range.end)
+            || line.carets.len() < 2
+        {
+            continue;
+        }
+        let slice = &content[line.range.clone()];
+        let mut stops = Vec::with_capacity(line.carets.len().min(slice.len().saturating_add(1)));
+        for (rel, _) in slice.char_indices() {
+            stops.push(line.range.start + rel);
+        }
+        stops.push(line.range.end);
+        let n = stops.len().min(line.carets.len());
+        if n < 2 {
+            continue;
+        }
+        for (k, w) in line.carets[..n].windows(2).enumerate() {
+            let (a, b) = (w[0], w[1]);
+            if !a.is_finite() || !b.is_finite() {
+                continue;
+            }
+            if gx >= a.min(b) && gx <= a.max(b) {
+                let da = stops[k];
+                if content[da..].starts_with(['\n', '\r']) {
+                    return None;
+                }
+                return Some(edit.replacement_at_display(da).map_or_else(|| edit.model_index(da), |r| r.start));
+            }
+        }
+    }
+    None
+}
+
+/// Word under `(gx, gy)` in an `El::text_geometry` field when the point strictly hits a glyph
+/// inside that non-whitespace word (leaving blank space beside the text as a caret).
+pub(in crate::runtime) fn geometry_word_hit(
+    e: &crate::edit::TextEdit,
+    lines: &[crate::el::TextGeometryLine],
+    h: super::click::Hit,
+    gx: f32,
+    gy: f32,
+) -> Option<(usize, usize)> {
+    let glyph = geometry_glyph_offset(e, lines, gx, gy)?;
+    let (wa, wb) = super::click::unit_at(e, h, super::selectable::Unit::Word);
+    (wa < wb && glyph >= wa && glyph < wb && !e.text[wa..wb].trim().is_empty()).then_some((wa, wb))
+}
+
+/// Resolves an input pointer hit, preferring explicit `El::text_geometry` over `TextLayout`.
+pub(in crate::runtime) fn resolve_input_hit(
+    e: &crate::edit::TextEdit,
+    geom: Option<(&[crate::el::TextGeometryLine], [f32; 2])>,
+    layout_pt: Option<(&crate::text::TextLayout, [f32; 2])>,
+    s: f32,
+    single: bool,
+) -> Option<super::click::Hit> {
+    if let Some((lines, [gx, gy])) = geom
+        && let Some(h) = hit_input_geometry(e, lines, gx, gy)
+    {
+        return Some(h);
+    }
+    let (l, [tx, ty]) = layout_pt?;
+    Some(super::click::hit(e, l.view(), tx, ty, s, single))
 }
 
 #[cfg(test)]

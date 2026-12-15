@@ -16,6 +16,11 @@ mod accessibility_prefs_tests;
 mod back_gesture_tests;
 #[cfg(target_os = "android")]
 pub(crate) mod bridge;
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "android/bridge/thread_name.rs"]
+mod bridge_thread_name;
+#[cfg(test)]
+mod bridge_tests;
 #[cfg(target_os = "android")]
 pub(crate) mod credentials_jni;
 #[cfg(test)]
@@ -91,7 +96,7 @@ pub(crate) mod touch;
 mod touch_tests;
 
 #[cfg(target_os = "android")]
-pub(crate) use bridge::{clipboard_revision, open_url};
+pub(crate) use bridge::open_url;
 #[cfg(target_os = "android")]
 pub use dirs::{cache_dir, files_dir, set_app_dirs, set_cache_dir, set_files_dir};
 #[cfg(target_os = "android")]

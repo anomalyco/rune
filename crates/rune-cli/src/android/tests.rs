@@ -858,3 +858,61 @@ fn native_so_checker_verifies_exports_transitive_dt_needed_and_weak_symbols() {
     assert!(fail.errors[0].contains("JNI_OnLoad"));
     assert!(fail.errors[1].contains("missing_fn"));
 }
+
+#[test]
+fn universal_arm64_and_armeabi_v7a_plan_and_cargo_specs() {
+    let tmp = TempDir::new("universal-arm");
+    let (sdk, _ndk, jdk, kotlin) = build_mock_sdk(tmp.path(), HostOs::Linux);
+    let tc = discover_toolchain(
+        HostOs::Linux,
+        None,
+        None,
+        None,
+        &ToolEnv {
+            android_home: Some(sdk),
+            java_home: Some(jdk),
+            kotlin_home: Some(kotlin),
+            ..ToolEnv::default()
+        },
+    )
+    .unwrap();
+
+    fs::write(
+        tmp.path().join("Cargo.toml"),
+        r#"[package]
+name = "tv-app"
+version = "0.1.0"
+edition = "2024"
+"#,
+    )
+    .unwrap();
+    let cfg = resolve_android_config_with_env(
+        &AndroidBuildArgs {
+            release: true,
+            abis: vec![AndroidAbi::Arm64V8a, AndroidAbi::ArmeabiV7a],
+            ..AndroidBuildArgs::default()
+        },
+        tmp.path(),
+        &SigningEnv::default(),
+    )
+    .unwrap();
+    assert_eq!(cfg.abis, vec![AndroidAbi::Arm64V8a, AndroidAbi::ArmeabiV7a]);
+
+    let work = tmp.path().join("work");
+    let out = tmp.path().join("out");
+    let universal = plan_apk_outputs(&cfg.package, &cfg.abis, false, &work, &out);
+    assert_eq!(universal.len(), 1);
+    assert_eq!(universal[0].label, "universal");
+    assert_eq!(universal[0].output_path, out.join("tv-app-universal.apk"));
+    assert_eq!(universal[0].abis, vec![AndroidAbi::Arm64V8a, AndroidAbi::ArmeabiV7a]);
+    assert_eq!(select_apk_for_device(&universal, Some(AndroidAbi::ArmeabiV7a)).unwrap().label, "universal");
+
+    let arm64_tools = tc.resolve_ndk_abi_tools(AndroidAbi::Arm64V8a, 26).unwrap();
+    let armv7_tools = tc.resolve_ndk_abi_tools(AndroidAbi::ArmeabiV7a, 26).unwrap();
+    let (arm64_args, arm64_env) = build_cargo_command_spec(&cfg, &arm64_tools);
+    let (armv7_args, armv7_env) = build_cargo_command_spec(&cfg, &armv7_tools);
+    assert!(arm64_args.contains(&OsString::from("aarch64-linux-android")));
+    assert!(armv7_args.contains(&OsString::from("armv7-linux-androideabi")));
+    assert!(arm64_env.iter().any(|(k, v)| k == "CC_aarch64_linux_android" && v.to_string_lossy().contains("aarch64-linux-android26-clang")));
+    assert!(armv7_env.iter().any(|(k, v)| k == "CC_armv7_linux_androideabi" && v.to_string_lossy().contains("armv7a-linux-androideabi26-clang")));
+}

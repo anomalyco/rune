@@ -84,6 +84,12 @@ struct ActiveArena {
     held_contenders: Vec<ArenaMemberId>,
     /// Mouse press activation verdict carried to queued [`Action::GestureArena`] entries.
     activation: Option<crate::PressActivation>,
+    /// Fresh shadow arena built alongside Press 2 during a `Held` window so recognizers that
+    /// rejected on Press 1 (`Pan`, `LongPress`, `PinchRotate`) can take over if the held
+    /// contenders reject or the standby arena accepts first.
+    standby: Option<Box<ActiveArena>>,
+    /// Outputs buffered while this arena runs as a standby shadow, flushed on promotion.
+    deferred_outputs: Vec<ArenaOutput>,
 }
 
 impl ActiveArena {
@@ -92,9 +98,58 @@ impl ActiveArena {
         self.arena
             .entries
             .iter()
-            .filter(|e| e.status == ArenaMemberStatus::Pending && e.member.wants_hold())
+            .filter(|e| {
+                e.status == ArenaMemberStatus::Pending
+                    && (e.member.wants_hold() || self.arena.holds.contains(&e.id))
+            })
             .map(|e| e.id)
             .collect()
+    }
+
+    #[inline]
+    fn any_held_contender_won(&self) -> bool {
+        self.held_contenders
+            .iter()
+            .any(|id| self.arena.winners().contains(id))
+    }
+
+    #[inline]
+    fn has_pending_held_contender(&self) -> bool {
+        self.held_contenders
+            .iter()
+            .any(|&id| self.arena.member_status(id) == Some(ArenaMemberStatus::Pending))
+    }
+
+    #[inline]
+    fn next_deadline(&self) -> Option<f64> {
+        match (
+            self.arena.next_deadline(),
+            self.standby.as_deref().and_then(ActiveArena::next_deadline),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    fn window_moved(&mut self, dx: f32, dy: f32) {
+        for p in &mut self.participants {
+            p.last_window = (p.last_window.0 - dx, p.last_window.1 - dy);
+        }
+        if let Some(standby) = self.standby.as_deref_mut() {
+            standby.window_moved(dx, dy);
+        }
+    }
+
+    fn rebind_path(&mut self, old: &str, next: &str) {
+        for p in &mut self.participants {
+            if p.path == old {
+                next.clone_into(&mut p.path);
+            }
+        }
+        if let Some(standby) = self.standby.as_deref_mut() {
+            standby.rebind_path(old, next);
+        }
     }
 
     #[inline]
@@ -136,7 +191,7 @@ impl GestureArenaState {
 
     #[inline]
     pub(in crate::runtime) fn next_deadline(&self) -> Option<f64> {
-        self.active.as_deref().and_then(|a| a.arena.next_deadline())
+        self.active.as_deref().and_then(ActiveArena::next_deadline)
     }
 
     #[inline]
@@ -161,20 +216,14 @@ impl GestureArenaState {
     #[inline]
     pub(in crate::runtime) fn window_moved(&mut self, dx: f32, dy: f32) {
         if let Some(active) = self.active.as_deref_mut() {
-            for p in &mut active.participants {
-                p.last_window = (p.last_window.0 - dx, p.last_window.1 - dy);
-            }
+            active.window_moved(dx, dy);
         }
     }
 
     #[inline]
     pub(in crate::runtime) fn rebind_path(&mut self, old: &str, next: &str) {
         if let Some(active) = self.active.as_deref_mut() {
-            for p in &mut active.participants {
-                if p.path == old {
-                    next.clone_into(&mut p.path);
-                }
-            }
+            active.rebind_path(old, next);
         }
     }
 

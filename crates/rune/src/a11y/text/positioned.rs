@@ -268,7 +268,7 @@ pub(super) fn positioned_lines(pt: &PositionedText, tf: PositionedTransform) -> 
             positions,
             widths,
             word_starts: word_starts.chunk(idx).to_vec(),
-            rtl: false,
+            rtl: chunk.rtl,
             continues_line: chunk.continues_line,
             spelling_error: false,
         });

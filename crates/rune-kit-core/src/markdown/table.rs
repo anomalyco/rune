@@ -481,7 +481,7 @@ impl Renderer<'_> {
             // Capped at the natural width either way, so a row still streaming in can't widen
             // the frame in the viewport's max-content pass and shift every column.
             let frame = if s.table_full_width { frame.max_w(prose_cap.unwrap_or(card)) } else { frame.w(card) };
-            let mut viewport = col().key("scroll").w_full();
+            let mut viewport = col().w_full();
             if let Some(cap) = prose_cap {
                 viewport = viewport.max_w(cap).self_center();
             } else if !s.table_full_width {

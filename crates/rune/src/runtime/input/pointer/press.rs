@@ -157,8 +157,12 @@ impl RuntimeCore {
         self.pointer.pos = Some((x, y));
         self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
         self.sync_presented_scroll_chrome_for_input();
-        let target = self.primary_target(x, y);
         let modified_target = self.modified_press_target(x, y);
+        let target = self.primary_target(x, y).filter(|&ti| {
+            !(modified_target.is_none()
+                && crate::edit::held(self.kbd.held_mods, self.kbd.key_platform) != 0
+                && self.top_hit(x, y).is_some_and(|top| !self.node_holds(ti, top)))
+        });
         if !touch {
             let defer_ime_to_input_down = modified_target.is_none()
                 && !self.edit.app_ime_composing()
@@ -248,7 +252,7 @@ impl RuntimeCore {
         if !touch {
             self.press_selection_for(target, x, y, false);
             // Inside a draggable row, dragging drags the row; clicks still select words and lines.
-            if target.is_some_and(|t| self.tree.nodes[t].handlers.on_drag.is_some() || self.tree.nodes[t].handlers.drag_out.is_some() || self.tree.nodes[t].handlers.app_drag.is_some()) {
+            if target.is_some_and(|t| !self.node_disabled(t) && (self.tree.nodes[t].handlers.on_drag.is_some() || self.tree.nodes[t].handlers.drag_out.is_some() || self.tree.nodes[t].handlers.app_drag.is_some())) {
                 self.select_step(selectable::phase::Event::Release);
             }
         }
@@ -261,15 +265,29 @@ impl RuntimeCore {
             }
             return true;
         };
-        let link = self.link_at(ti, x, y).filter(|_| !self.edit.selectable.phase.dragging());
-        let on_link = link.is_some();
         // Any press breaks a pending pair unless it's the second press of it.
         let pending = self.pointer.press.take_first();
+        if self.node_disabled(ti) {
+            self.pointer.clear_press_clicks();
+            self.host.titlebar.other_press();
+            if !touch {
+                if let Some(tb) = self.textbox_input(ti) {
+                    self.frame.queue.push(Action::FocusControl(self.tree.nodes[tb].path.to_string()));
+                } else {
+                    self.apply_press_focus(ti, x, y, false);
+                }
+                if prev_pos.is_some_and(|p| p != (x, y)) { self.refresh_hover(x, y); }
+            }
+            return true;
+        }
+        let link = self.link_at(ti, x, y).filter(|_| !self.edit.selectable.phase.dragging());
+        let on_link = link.is_some();
         if self.bare_drag_region(ti) {
             self.pointer.clear_press_clicks();
             let now = self.input_clock();
             let defer = !touch && self.host.titlebar.defer_mouse_drag();
-            self.host.titlebar.press_region(now, x, y, self.double_click_interval, defer, touch);
+            let double_click = self.tree.nodes[ti].window_drag() == crate::el::WindowDrag::Drag;
+            self.host.titlebar.press_region(now, x, y, self.double_click_interval, defer, touch, double_click);
             if !touch && self.kbd.focus.path().is_some() && !self.press_keeps_focus(ti) {
                 self.frame.queue.push(Action::Blur);
             }
@@ -566,6 +584,7 @@ impl RuntimeCore {
             if sync_hover && !left { self.refresh_hover(x, y); }
             return moved;
         }
+        let disabled = self.node_disabled(i);
         let n = &self.tree.nodes[i];
         // A button the element didn't opt in to is the middle button's click on a link or on
         // `on_middle_press`: neither its `on_press` nor its `on_drag` hears it. Secondary
@@ -574,10 +593,10 @@ impl RuntimeCore {
         let secondary = button == crate::PointerButton::Secondary;
         let (has_drag, has_press, has_double) = (
             drag_handler.is_some() && self.drags_with(i, button),
-            !secondary && opted && n.handlers.on_press.is_some(),
-            n.handlers.on_double_press.is_some(),
+            !disabled && !secondary && opted && n.handlers.on_press.is_some(),
+            !disabled && n.handlers.on_double_press.is_some(),
         );
-        let middle_press = button == crate::PointerButton::Middle && !opted && link.is_none() && n.handlers.on_middle_press.is_some();
+        let middle_press = !disabled && button == crate::PointerButton::Middle && !opted && link.is_none() && n.handlers.on_middle_press.is_some();
         if has_drag {
             let (dx, dy) = (x - at.0, y - at.1);
             let [lx, ly] = self.to_local(i, x, y);
@@ -585,7 +604,7 @@ impl RuntimeCore {
         }
         // A press that travelled past `CLICK_SLOP` (mouse) or `TOUCH_SLOP` (touch) latched
         // `moved = true` in `move_pointer`: even if it returns before release, it is a drag.
-        if let Some(k) = link.filter(|_| inside && !moved) { self.link_up(&path, k, x, y, button, held.touch, press_clicks, activation); }
+        if !disabled && let Some(k) = link.filter(|_| inside && !moved) { self.link_up(&path, k, x, y, button, held.touch, press_clicks, activation); }
         let press = has_press && inside && !selected && !pressed_on_down && !(has_drag && moved);
         let middle = middle_press && inside;
         let click = !moved && now - down_at <= interval;
@@ -661,6 +680,7 @@ impl RuntimeCore {
     /// Delivers `false` to any already-notified `El::on_pressing_change` observer while the leaving
     /// playground stage's state is still alive, and discards any un-notified observer so queued
     /// `PressingChange` actions from the leaving stage cannot fire on the next stage.
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(in crate::runtime) fn finish_pressing_for_stage(&mut self, app: &mut dyn AppDriver) {
         let mut calls: Vec<(crate::el::WindowFocusFn, bool)> = Vec::new();
         let gone_list = self.pointer.take_all_pressing_gone();
@@ -691,10 +711,7 @@ impl RuntimeCore {
             f(app.states(), false, &mut one);
             if node_local { one.local_only = true; }
             if std::mem::take(&mut one.live_only) {
-                one.commit = Commit::Animate;
-                one.motion = None;
-                one.follow_edge = false;
-                one.color_motion = None;
+                one.strip_live_only_motion();
             } else {
                 dirty = true;
                 if !one.local_only { shared_dirty = true; }

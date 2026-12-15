@@ -267,7 +267,7 @@ fn clear_bare_click_cancel_focus_flag_off_and_unmount_release_and_relayout() {
 
     // 3. Cancelled gesture before drag releases immediately.
     rt.update(|s, _| s.value = "1234".into());
-    rt.frame(0.0);
+    rt.frame(1.0);
     let y = mid_y(&rt, "counter");
     let x0 = byte_x(&rt, "counter", 0);
     rt.pointer_move(x0, y);
@@ -282,7 +282,7 @@ fn clear_bare_click_cancel_focus_flag_off_and_unmount_release_and_relayout() {
 
     // 4. Programmatic `Tx::clear_text_selection()` reveals latest value in one frame.
     rt.update(|s, _| s.value = "1234".into());
-    rt.frame(0.0);
+    rt.frame(1.0);
     let y = mid_y(&rt, "counter");
     let x0 = byte_x(&rt, "counter", 0);
     let x2 = byte_x(&rt, "counter", 2);

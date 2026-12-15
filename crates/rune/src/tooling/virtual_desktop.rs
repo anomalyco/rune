@@ -9,7 +9,7 @@ use crate::render::Gpu;
 use crate::tooling::headless_run::WindowFrame;
 use crate::tooling::{Args, Kind, StartError};
 #[cfg(test)]
-use crate::tooling::{Ev, Pos, Trace};
+use crate::tooling::Trace;
 
 mod composite;
 pub(crate) mod displays;

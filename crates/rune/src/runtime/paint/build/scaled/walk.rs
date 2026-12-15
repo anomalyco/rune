@@ -2,10 +2,27 @@
 //! `RuntimeCore::paint_at_scale`, `RuntimeCore::paint_rect_at_scale`, and
 //! `RuntimeCore::paint_subtree_at_scale`.
 
+use super::super::subtree::WalkOrder;
 use super::{IsolatedScaleMode, WalkScope};
 use super::super::*;
 
 mod node;
+
+/// RAII guard returning the pooled `layers` stack to `PaintState` on return, error, or unwind.
+struct IsolatedPassGuard<'a> {
+    core: &'a mut RuntimeCore,
+    pass: PaintPass,
+}
+
+impl Drop for IsolatedPassGuard<'_> {
+    fn drop(&mut self) {
+        let mut layers = std::mem::take(&mut self.pass.layers);
+        layers.clear();
+        if self.core.paint.isolated_layers_scratch.capacity() < layers.capacity() {
+            self.core.paint.isolated_layers_scratch = layers;
+        }
+    }
+}
 
 /// State shared by all nodes of one isolated paint pass.
 struct PaintPass {
@@ -16,8 +33,8 @@ struct PaintPass {
     video_clock: super::super::finish::VideoClock,
     video_signature: u64,
     glyph_count: usize,
-    sel_ranges: Vec<(usize, usize, usize)>,
-    mark_ranges: Vec<(usize, usize, usize)>,
+    sel_ranges: paint_state::PooledRanges,
+    mark_ranges: paint_state::PooledRanges,
     default_ring: Option<usize>,
     emit_caret: bool,
     track_marks: bool,
@@ -90,13 +107,19 @@ struct IsolatedNode<'a> {
 impl RuntimeCore {
     pub(in crate::runtime::paint::build) fn paint_isolated_nodes(
         &mut self,
-        order: &[usize],
+        order: WalkOrder<'_>,
         mode: IsolatedScaleMode,
         scope: WalkScope<'_>,
     ) -> Result<([f32; 2], (u32, u32)), String> {
         let _blend = crate::theme::scope(self.paint.srgb_blend);
         let s = self.env.scale;
-        let mut pass = PaintPass {
+        let mut sel_ranges = paint_state::PooledRanges::take();
+        self.painted_selection_ranges_into(sel_ranges.as_mut_vec());
+        let mut mark_ranges = paint_state::PooledRanges::take();
+        self.mark_ranges_into(mark_ranges.as_mut_vec());
+        let mut layers = std::mem::take(&mut self.paint.isolated_layers_scratch);
+        layers.clear();
+        let pass = PaintPass {
             mode,
             scale: s,
             n_nodes: self.tree.nodes.len(),
@@ -107,14 +130,26 @@ impl RuntimeCore {
             video_clock: super::super::finish::VideoClock,
             video_signature: 0,
             glyph_count: 0,
-            sel_ranges: self.painted_selection_ranges(),
-            mark_ranges: self.mark_ranges(),
+            sel_ranges,
+            mark_ranges,
             default_ring: self.default_ring_owner(),
             emit_caret: !mode.is_live() && self.caret_window_focused(),
             track_marks: self.track_marks,
-            layers: Vec::new(),
+            layers,
             active_cache: None,
         };
+        let mut guard = IsolatedPassGuard { core: self, pass };
+        guard.core.paint_isolated_nodes_inner(&mut guard.pass, order, scope)
+    }
+
+    fn paint_isolated_nodes_inner(
+        &mut self,
+        pass: &mut PaintPass,
+        order: WalkOrder<'_>,
+        scope: WalkScope<'_>,
+    ) -> Result<([f32; 2], (u32, u32)), String> {
+        let mode = pass.mode;
+        let s = pass.scale;
         let flying = !self.motion.flying.is_empty();
         let tree_order = !self.paint.layer_paint_order.is_empty();
         let base_root_inh = mode.base_root_inh(self.root_inh());
@@ -127,7 +162,8 @@ impl RuntimeCore {
             }
         };
 
-        for (pos, &i) in order.iter().enumerate() {
+        for pos in 0..order.len() {
+            let i = order.at(pos, &self.paint.layer_paint_order);
             let is_sub_root = subtree_root == Some(i);
             let node_id = self.tree.nodes[i].id;
             let node_parent = self.tree.nodes[i].parent();
@@ -280,7 +316,8 @@ impl RuntimeCore {
                 subtree_key: is_sub_root.then_some(subtree_key),
                 p, pinh, pinh_clips, pcold, parent_cold, parent_clip_id, kids_fade, snap_disabled, is_flight, flight_dest,
             };
-            self.paint_isolated_node(&mut pass, &mut target, node, order.get(pos + 1).copied())?;
+            let next = order.get(pos + 1, &self.paint.layer_paint_order);
+            self.paint_isolated_node(pass, &mut target, node, next)?;
         }
 
         self.close_layers(None, &mut pass.layers, &mut pass.active_cache, &mut pass.glyph_count);

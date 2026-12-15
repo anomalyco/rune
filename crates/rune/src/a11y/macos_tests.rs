@@ -253,12 +253,12 @@ fn outline_treegrid_and_disclosure_emit_accesskit_state_for_macos_ax_attributes(
 #[test]
 fn vendored_accesskit_macos_exposes_outline_row_ax_attributes_and_patch_preserves_them() {
     for snippet in [
-        "#[method(accessibilityIndex)]",
-        "#[method(accessibilityDisclosureLevel)]",
-        "#[method(isAccessibilityDisclosed)]",
-        "#[method(setAccessibilityDisclosed:)]",
-        "#[method(isAccessibilityExpanded)]",
-        "#[method_id(accessibilityVisibleRows)]",
+        "#[unsafe(method(accessibilityIndex))]",
+        "#[unsafe(method(accessibilityDisclosureLevel))]",
+        "#[unsafe(method(isAccessibilityDisclosed))]",
+        "#[unsafe(method(setAccessibilityDisclosed:))]",
+        "#[unsafe(method(isAccessibilityExpanded))]",
+        "#[unsafe(method_id(accessibilityVisibleRows))]",
         "if selector == sel!(accessibilityIndex)",
         "if selector == sel!(accessibilityDisclosureLevel)",
         "if selector == sel!(isAccessibilityDisclosed)",
@@ -615,9 +615,9 @@ fn table_and_grid_headers_emit_accesskit_roles_indices_and_spans_for_macos() {
 #[test]
 fn vendored_accesskit_macos_exposes_table_header_ax_attributes_and_patch_preserves_them() {
     for snippet in [
-        "#[method_id(accessibilityColumnHeaderUIElements)]",
-        "#[method_id(accessibilityRowHeaderUIElements)]",
-        "#[method_id(accessibilityHeader)]",
+        "#[unsafe(method_id(accessibilityColumnHeaderUIElements))]",
+        "#[unsafe(method_id(accessibilityRowHeaderUIElements))]",
+        "#[unsafe(method_id(accessibilityHeader))]",
         "if selector == sel!(accessibilityColumnHeaderUIElements)",
         "|| selector == sel!(accessibilityRowHeaderUIElements)",
         "if selector == sel!(accessibilityHeader)",

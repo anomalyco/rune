@@ -453,7 +453,9 @@ fn scaled_tooltip_fade_uses_outline_emit_and_motion_wake_without_poll_timer_or_a
     }
 
     // Finish fade-in: k == 1.0 lands on crisp atlas masks (still via overlay-only redraw) and clears all wakes.
-    rt.frame(0.20);
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
     assert_eq!(rt.tree.build_gen, build_gen_before_fade, "fade-in landing must stay overlay-only");
     let settled_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
     assert!(!settled_glyphs.is_empty());

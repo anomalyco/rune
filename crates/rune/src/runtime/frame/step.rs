@@ -20,6 +20,7 @@ impl RuntimeCore {
     ) -> bool {
         // Each queued action runs with its own input's arrival time; nothing else has one.
         let _input = crate::input::time::scope(None);
+        self.frame.frame_seq = self.frame.frame_seq.wrapping_add(1);
         self.commit.panic.clear_caught_in_frame();
         self.interaction_frame_begins();
         let mut live_woke = self.take_live_wake();
@@ -27,9 +28,7 @@ impl RuntimeCore {
         self.follow_font_families();
         // Sync live page URL in case a programmatic `web::push_url` / `replace_url` ran reentrantly.
         self.sync_live_page_url();
-        for v in self.commit.virtuals.values_mut() {
-            v.frame_begins();
-        }
+        hooks::virtual_frame_begins(&mut self.commit.virtuals);
         self.frame.cache_counts = crate::FrameCacheCounts::default();
         let (memo_hits0, memo_misses0) = self.commit.memo_counts();
         self.paint.reset_keep_frame_counts();
@@ -38,19 +37,26 @@ impl RuntimeCore {
             .begin_frame_telemetry(crate::frame::stage::obs_active());
         #[cfg(feature = "hot")]
         if self.frame.hot_changed() {
-            if app.has_hot_setup() {
-                // Re-run `setup` through the patch table so theme, font, and state setup
-                // edits take effect before the patched view commits.
-                let ((), setup) = crate::with_scene_setup(|| {
-                    crate::text::lend(&mut self.text, || app.run_hot_setup())
-                });
-                self.frame.merge_scene_setup(setup);
-                self.follow_font_families();
+            #[cfg(not(target_arch = "wasm32"))]
+            let restart_required =
+                app.poll_hot_slot_in_frame() == super::driver::HotSlotPoll::RestartRequired;
+            #[cfg(target_arch = "wasm32")]
+            let restart_required = false;
+            if !restart_required {
+                if app.has_hot_setup() {
+                    // Re-run `setup` through the patch table so theme, font, and state setup
+                    // edits take effect before the patched view commits.
+                    let ((), setup) = crate::with_scene_setup(|| {
+                        crate::text::lend(&mut self.text, || app.run_hot_setup())
+                    });
+                    self.frame.merge_scene_setup(setup);
+                    self.follow_font_families();
+                }
+                // Replace handler trait objects before queued input can call an old vtable.
+                // A regular commit preserves keyed nodes, scrolls and spring velocities.
+                self.commit.clear_memo();
+                self.commit(app, &Tx::default());
             }
-            // Replace handler trait objects before queued input can call an old vtable.
-            // A regular commit preserves keyed nodes, scrolls and spring velocities.
-            self.commit.clear_memo();
-            self.commit(app, &Tx::default());
         }
         let mut tx = std::mem::take(&mut self.frame.pending);
         let mut ran = false;
@@ -114,8 +120,12 @@ impl RuntimeCore {
                 self.catch_up_motion(catch_up);
             }
             self.step_keyboard_inset(catch_up + dt);
-            self.motion
-                .keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
+            if let Some(target_t) = check_t {
+                self.motion.keep_loops_on_checked_clock(self.clock, target_t, self.time_scale, dt);
+            } else {
+                self.motion
+                    .keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
+            }
         }
         let (polled, due) = self.frame.begin_frame_poll(self.clock);
         let due_touch = self
@@ -181,7 +191,7 @@ impl RuntimeCore {
         // Marks are paint's (`paint::content`), and this frame paints: a pause that ends or words
         // the checker brought back show without the view running again.
         let (wake, spell_marked) =
-            crate::spell::pause::tick(&mut self.edit.spell_watch, self.clock);
+            hooks::spell_pause_tick(&mut self.edit.spell_watch, self.clock);
         if let Some(at) = wake
             && let Some(delay) = Tx::wake_delay(at, self.clock)
         {
@@ -321,7 +331,8 @@ impl RuntimeCore {
             );
         }
         input_stage.end();
-        if app.has_poll() {
+        let cold_follow = |t: &Tx| t.cold().is_some_and(|c| !c.keys.is_empty() || !c.dispatch_actions.is_empty() || c.keymap_op.is_some() || c.cancel_pending_key_sequence);
+        if app.has_poll() || cold_follow(&tx) {
             self.poll_follow_ups_staged(
                 app,
                 &mut tx,
@@ -377,8 +388,7 @@ impl RuntimeCore {
                     }
                 }
                 popup_input.end();
-                if app.has_poll() && !self.frame.poll_capped() && (popup_handler_ran || tx.request_poll)
-                {
+                if !self.frame.poll_capped() && ((app.has_poll() && (popup_handler_ran || tx.request_poll)) || cold_follow(&tx)) {
                     self.poll_follow_ups_staged(
                         app,
                         &mut tx,
@@ -631,8 +641,9 @@ impl RuntimeCore {
         if !self.tree.has_pixel_aspect && !self.text.async_fallbacks_ready() {
             live_woke |= self.take_live_wake();
         }
+        let dt = if self.fit_frame_holds() { 0.0 } else { dt };
         let live_pending = live_woke || self.live_pending();
-        let live_animating = self.latch_live(live_pending);
+        let live_animating = self.latch_live_with_lead(live_pending, dt * f64::from(self.time_scale));
         let live_mutated = self.frame.last_latch_mutated;
         let live_size = {
             let _layout = stage_if(
@@ -653,7 +664,6 @@ impl RuntimeCore {
             }
         }
         self.sync_app_drag_preview(app, self.commit.commits != commits0);
-        let dt = if self.fit_frame_holds() { 0.0 } else { dt };
         let instant_scroll = tx.commit.snaps() || self.settled;
         let frame_no_commit = !ran
             && !handler_ran
@@ -675,20 +685,22 @@ impl RuntimeCore {
             && !self.needs_commit()
             && !self.commit.relayout
             && !self.text.async_fallbacks_ready();
-        let mut animating = self.step_motion(app, dt, instant_scroll)
-            || live_animating
-            || live_size.layout_reads_moved
-            || self.host.keyboard_inset_animating();
+        let mut animating = self.step_motion(app, dt, instant_scroll);
+        let mut extra_anim =
+            live_animating || live_size.layout_reads_moved || self.host.keyboard_inset_animating();
         if self.paint.has_presenter() {
             let _motion = StageGuard::enter(FrameStage::Motion);
-            animating |= self.step_retained_present_after_motion();
+            extra_anim |= self.step_retained_present_after_motion();
         }
+        animating |= extra_anim;
+        let prev_non_text_fill = self.motion.non_text_fill_animating() || extra_anim;
         self.paint.fast.frame_quiet = false;
         self.paint.fast.frame_pixels_candidate = false;
         self.paint.fast.frame_active_shape_candidate = false;
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true);
         }
+        self.motion.or_non_text_fill_animating(prev_non_text_fill);
         if tx.cold().is_some_and(|cold| !cold.highlight_reads.is_empty()) {
             let _motion = StageGuard::enter(FrameStage::Motion);
             self.run_post_layout_highlight_reads(app, &mut tx);
@@ -719,9 +731,11 @@ impl RuntimeCore {
         }
         if self.time_scale <= 0.0 {
             self.motion.set_anim_sources(0);
+            self.motion.set_non_text_fill_animating(false);
         }
         if filling {
             self.motion.add_anim_sources(AnimSource::VIRTUAL_FILL);
+            self.motion.or_non_text_fill_animating(true);
         }
         self.animating = (animating && self.time_scale > 0.0) || filling;
         self.finish_keep_frame_telemetry(

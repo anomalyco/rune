@@ -55,6 +55,26 @@ impl Renderer {
         )
     }
 
+    /// Hash of `image_structural_gen` plus per-page `image_bind_version(page)` for every image
+    /// page referenced by the currently armed `PoseGpuState::image_binds`. Advances whenever any
+    /// armed page texture is recreated, replaced, unbound, or rotated in `page_rings`, while
+    /// staying unchanged across in-place disjoint shelf writes and unrelated offscreen page appends.
+    #[inline]
+    pub fn armed_pose_image_binding_hash(&self) -> u64 {
+        let Some(pose) = self.pose.as_deref() else {
+            return 0;
+        };
+        let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ self.layers.image_structural_gen;
+        for (page, bind) in pose.image_binds.iter().enumerate() {
+            if bind.is_some() {
+                let ver = self.layers.page_bindings.image_bind_version(page);
+                h = ((h ^ (page as u64)).wrapping_mul(0x0000_0100_0000_01b3) ^ ver)
+                    .wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
+    }
+
     /// Charges the lazily allocated 16-byte pose projection uniform buffer (when present) to the
     /// R3 residency ledger under `ResourceOwner::InstanceBuffers`.
     #[inline]
