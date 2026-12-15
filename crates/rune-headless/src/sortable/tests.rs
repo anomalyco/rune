@@ -746,3 +746,105 @@ fn keyboard_drop_cancels_and_restores_when_origin_or_target_group_locks_after_li
         SortableEffect::Announce(m) if m.contains("Reorder cancelled") && !m.contains("Dropped")
     )));
 }
+
+#[test]
+fn auto_scroll_tick_in_groups_revalidates_locks_before_clock_init_and_zero_delta() {
+    let items = kanban_items();
+    let mixed_ids = vec!["t0".to_owned(), "l0".to_owned()];
+
+    // Case 1: first tick (last_scroll_clock == None) sees carried item's group became locked ->
+    // clears stale target immediately so PointerUp restores instead of committing.
+    let mut unlocked = kanban_groups();
+    unlocked[1].locked = false;
+    let mut st = SortableState::new();
+    st.step(SortableEvent::PointerDown {
+        item_ids: mixed_ids.clone(),
+        group: Some("todo".into()),
+        index: 0,
+        pointer: [50.0, 40.0],
+        scroll_offset: 50.0,
+    });
+    st.step(SortableEvent::PointerMoveInGroups {
+        pointer: [50.0, 290.0],
+        items: &items,
+        groups: &unlocked,
+        scroll_offset: 50.0,
+    });
+    assert_eq!(st.target(), Some(SortableTarget::gap(Some("empty".into()), 0)));
+
+    let relocked = kanban_groups();
+    assert!(st
+        .step(SortableEvent::AutoScrollTickInGroups {
+            now: 1.0,
+            viewport_start: 0.0,
+            viewport_extent: 400.0,
+            max_scroll: 300.0,
+            items: &items,
+            groups: &relocked,
+        })
+        .is_empty());
+    assert!(st.target().is_none(), "initial tick must clear target when a dragged item locks");
+    let fx: Vec<_> = st.step(SortableEvent::PointerUp { cancelled: false }).into_iter().collect();
+    assert_eq!(
+        fx,
+        vec![SortableEffect::RestoreOrder {
+            item_ids: mixed_ids,
+            origin_group: Some("todo".into()),
+            origin_index: 0,
+        }]
+    );
+
+    // Case 2: zero-scroll-delta tick (pointer centered in viewport) sees existing target group
+    // became locked -> clears stale target immediately so PointerUp restores instead of committing.
+    let base_groups = kanban_groups();
+    st.step(SortableEvent::PointerDown {
+        item_ids: vec!["t0".into()],
+        group: Some("todo".into()),
+        index: 0,
+        pointer: [50.0, 40.0],
+        scroll_offset: 50.0,
+    });
+    st.step(SortableEvent::PointerMoveInGroups {
+        pointer: [50.0, 290.0],
+        items: &items,
+        groups: &base_groups,
+        scroll_offset: 50.0,
+    });
+    assert_eq!(st.target(), Some(SortableTarget::gap(Some("empty".into()), 0)));
+    // Seed clock while target is still unlocked (pointer y=290 is center of 0..600 -> zero scroll).
+    assert!(st
+        .step(SortableEvent::AutoScrollTickInGroups {
+            now: 1.0,
+            viewport_start: 0.0,
+            viewport_extent: 600.0,
+            max_scroll: 300.0,
+            items: &items,
+            groups: &base_groups,
+        })
+        .is_empty());
+    assert_eq!(st.target(), Some(SortableTarget::gap(Some("empty".into()), 0)));
+
+    // Lock target group "empty" and tick again with zero scroll delta.
+    let mut target_locked = kanban_groups();
+    target_locked[2].locked = true;
+    assert!(st
+        .step(SortableEvent::AutoScrollTickInGroups {
+            now: 1.05,
+            viewport_start: 0.0,
+            viewport_extent: 600.0,
+            max_scroll: 300.0,
+            items: &items,
+            groups: &target_locked,
+        })
+        .is_empty());
+    assert!(st.target().is_none(), "zero-delta tick must clear target when target group locks");
+    let fx: Vec<_> = st.step(SortableEvent::PointerUp { cancelled: false }).into_iter().collect();
+    assert_eq!(
+        fx,
+        vec![SortableEffect::RestoreOrder {
+            item_ids: vec!["t0".into()],
+            origin_group: Some("todo".into()),
+            origin_index: 0,
+        }]
+    );
+}

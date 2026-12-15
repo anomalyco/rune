@@ -30,7 +30,7 @@ use std::rc::Rc;
 use rune::machine::Effects;
 
 use announce::{AnnouncementFormatter, CanDropOntoPredicate};
-use layout::any_dragged_in_locked_group;
+use layout::{any_dragged_in_locked_group, is_group_locked};
 
 /// Pointer travel in points required before a press transitions into an active drag.
 pub const SORTABLE_DRAG_SLOP: f32 = 4.0;
@@ -552,8 +552,33 @@ impl SortableState {
         items: &[SortableItemBounds],
         groups: &[SortableGroupBounds],
     ) -> Effects<SortableEffect> {
-        let pointer = match &self.phase {
-            SortablePhase::PointerDragging { pointer, out_of_bounds: false, .. } => *pointer,
+        let pointer = match &mut self.phase {
+            SortablePhase::PointerDragging {
+                item_ids,
+                origin_group,
+                pointer,
+                target,
+                out_of_bounds,
+                ..
+            } => {
+                if !groups.is_empty()
+                    && (any_dragged_in_locked_group(
+                        items,
+                        groups,
+                        item_ids,
+                        origin_group.as_deref(),
+                    ) || is_group_locked(groups, target.group.as_deref()))
+                {
+                    *out_of_bounds = true;
+                    self.last_scroll_clock = None;
+                    return Effects::none();
+                }
+                if *out_of_bounds {
+                    self.last_scroll_clock = None;
+                    return Effects::none();
+                }
+                *pointer
+            }
             _ => {
                 self.last_scroll_clock = None;
                 return Effects::none();
