@@ -426,7 +426,7 @@ impl WindowFrame<'_> {
         if !self.state.hidden {
             #[cfg(target_os = "macos")]
             rest::note_active_frame_at(now);
-            let _ = rest::step(&mut self.host.rest, RestEvent::Drew { now, low: rest::low_memory() });
+            let _ = rest::step_with_delay(&mut self.host.rest, RestEvent::Drew { now, low: rest::low_memory() }, self.host.rest_after);
         }
         #[cfg(target_os = "macos")]
         let gesture_active = self.host.app.rt().wheel_gesture_active();

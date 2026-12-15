@@ -20,10 +20,13 @@ use super::unicode::{is_neutral_script, script_to_harfrust, script_to_iso15924};
 use super::{BidiLevel, FontMetrics, InlineBox, Variation};
 
 pub mod cluster_map;
+mod segmented;
+#[cfg(test)]
+mod segmented_tests;
 
 use cluster_map::{
-    GraphemeCluster, SelectedFace, emit_ascii_run, emit_harfrust_run, face_covers_ascii,
-    select_face_for_cluster,
+    GraphemeCluster, SelectedFace, emit_ascii_run, emit_harfrust_run, emit_segmented_ascii_run,
+    face_covers_ascii, select_face_for_cluster,
 };
 
 const DATA_CACHE_CAP: usize = 64;
@@ -55,20 +58,34 @@ pub struct AsciiFontHint {
 struct DataKey { blob_id: u64, index: u32 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct InstanceKey {
+pub(super) struct InstanceKey {
     blob_id: u64,
     index: u32,
     synth_bits: Vec<([u8; 4], u32)>,
     var_bits: Vec<([u8; 4], u32)>,
 }
 
+impl InstanceKey {
+    fn heap_bytes(&self) -> usize {
+        (self.synth_bits.capacity() + self.var_bits.capacity()) * std::mem::size_of::<([u8; 4], u32)>()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct PlanKey {
+pub(super) struct PlanKey {
     instance: InstanceKey,
     dir: u8,
     script: [u8; 4],
     lang: Option<String>,
     features: Vec<([u8; 4], u32)>,
+}
+
+impl PlanKey {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.instance.heap_bytes()
+            + self.lang.as_ref().map_or(0, String::capacity)
+            + self.features.capacity() * std::mem::size_of::<([u8; 4], u32)>()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -118,10 +135,14 @@ pub struct Shaper {
     metrics_cache: SmallLru<MetricsKey, (FontMetrics, f32)>,
     ascii_cache: SmallLru<PlanKey, AsciiTableState>,
     buffer: Option<harfrust::UnicodeBuffer>,
+    seg_scratch: segmented::SegmentedAsciiScratch,
     features_scratch: Vec<harfrust::Feature>,
     cluster_scratch: GraphemeCluster,
     family_scratch: Vec<FamilyId>,
     char_bytes_scratch: Vec<u32>,
+    char_offsets_scratch: Vec<usize>,
+    peak_buffer_chars: usize,
+    harf_bytes_submitted: usize,
     pub ascii_fast_path: bool,
     pub ascii_font_hint: Option<AsciiFontHint>,
     pub ascii_hits: u64,
@@ -147,10 +168,14 @@ impl Shaper {
             metrics_cache: SmallLru::new(METRICS_CACHE_CAP),
             ascii_cache: SmallLru::new(ASCII_CACHE_CAP),
             buffer: Some(harfrust::UnicodeBuffer::new()),
+            seg_scratch: segmented::SegmentedAsciiScratch::new(),
             features_scratch: Vec::new(),
             cluster_scratch: GraphemeCluster::default(),
             family_scratch: Vec::new(),
             char_bytes_scratch: Vec::new(),
+            char_offsets_scratch: Vec::new(),
+            peak_buffer_chars: 0,
+            harf_bytes_submitted: 0,
             ascii_fast_path: true,
             ascii_font_hint: None,
             ascii_hits: 0,
@@ -158,24 +183,66 @@ impl Shaper {
         }
     }
 
+    #[doc(hidden)] #[inline]
+    pub fn harf_bytes_submitted(&self) -> usize { self.harf_bytes_submitted.saturating_add(self.seg_scratch.harf_bytes()) }
+
+    #[doc(hidden)] #[inline]
+    pub fn ascii_segmented_harf_calls(&self) -> usize { self.seg_scratch.harf_calls() }
+
+    #[doc(hidden)] #[inline]
+    pub fn ascii_segmented_reused_spans(&self) -> usize { self.seg_scratch.reused_spans() }
+
+    #[doc(hidden)] #[inline]
+    pub fn set_ascii_segment_reuse_enabled(&mut self, enabled: bool) {
+        let before = self.seg_scratch.retained_bytes();
+        self.seg_scratch.set_reuse_enabled(enabled);
+        if self.seg_scratch.retained_bytes() != before { self.sync_retained_bytes(); }
+    }
+
     pub fn clear_caches(&mut self) {
+        fn drop_vec<T>(v: &mut Vec<T>) { v.clear(); v.shrink_to(0); }
         self.data_cache.clear();
         self.instance_cache.clear();
         self.plan_cache.clear();
         self.metrics_cache.clear();
         self.ascii_cache.clear();
+        self.seg_scratch.clear_and_shrink();
+        self.buffer = Some(harfrust::UnicodeBuffer::new());
+        self.peak_buffer_chars = 0;
+        drop_vec(&mut self.features_scratch);
+        drop_vec(&mut self.cluster_scratch.chars);
+        drop_vec(&mut self.family_scratch);
+        drop_vec(&mut self.char_bytes_scratch);
+        drop_vec(&mut self.char_offsets_scratch);
         self.sync_retained_bytes();
     }
 
     pub fn retained_bytes(&self) -> usize {
         let ascii_bytes: usize = self.ascii_cache.entries.iter()
-            .map(|(_, v)| match v { AsciiTableState::Ready(t) => t.heap_bytes(), _ => 0 })
+            .map(|(k, v)| k.heap_bytes() + match v { AsciiTableState::Ready(t) => t.heap_bytes(), _ => 0 })
             .sum();
+        let inst_key_bytes: usize = self.instance_cache.entries.iter().map(|(k, _)| k.heap_bytes()).sum();
+        let plan_key_bytes: usize = self.plan_cache.entries.iter().map(|(k, _)| k.heap_bytes()).sum();
+        let metrics_key_bytes: usize = self.metrics_cache.entries.iter()
+            .map(|(k, _)| k.coords.capacity() * std::mem::size_of::<i16>())
+            .sum();
+        let unicode_buffer_bytes = self.peak_buffer_chars
+            * (std::mem::size_of::<harfrust::GlyphInfo>() + std::mem::size_of::<harfrust::GlyphPosition>());
         self.data_cache.entries.len() * EST_SHAPER_DATA_BYTES
             + self.plan_cache.entries.len() * EST_SHAPE_PLAN_BYTES
             + self.instance_cache.entries.len() * 128
             + self.metrics_cache.entries.len() * 96
+            + inst_key_bytes
+            + plan_key_bytes
+            + metrics_key_bytes
             + ascii_bytes
+            + self.seg_scratch.retained_bytes()
+            + self.features_scratch.capacity() * std::mem::size_of::<harfrust::Feature>()
+            + self.cluster_scratch.chars.capacity() * std::mem::size_of::<(char, bool, bool)>()
+            + self.family_scratch.capacity() * std::mem::size_of::<FamilyId>()
+            + self.char_bytes_scratch.capacity() * std::mem::size_of::<u32>()
+            + self.char_offsets_scratch.capacity() * std::mem::size_of::<usize>()
+            + unicode_buffer_bytes
     }
 
     fn sync_retained_bytes(&mut self) {
@@ -197,6 +264,8 @@ impl Shaper {
         builder: &mut ShapedParagraphBuilder,
     ) {
         if text.is_empty() || flattened.styles.is_empty() { return; }
+        let char_count = analysis.char_info().len();
+        self.seg_scratch.on_shape_text_start(char_count);
         let segments = itemize_segments(text, analysis, flattened, inline_boxes);
         let mut grew = false;
         for seg in segments {
@@ -207,7 +276,10 @@ impl Shaper {
                 collection, builder, &mut grew,
             );
         }
-        if grew { self.sync_retained_bytes(); }
+        let shrunk = self.seg_scratch.on_shape_text_end(char_count);
+        if grew || shrunk || self.retained_bytes() != self.last_reported_bytes {
+            self.sync_retained_bytes();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -249,7 +321,9 @@ impl Shaper {
         }
 
         let infos = analysis.char_info();
-        let mut char_offsets: Vec<usize> = Vec::with_capacity(char_range.len() + 1);
+        let mut char_offsets = std::mem::take(&mut self.char_offsets_scratch);
+        char_offsets.clear();
+        char_offsets.reserve(char_range.len() + 1);
         for (rel_b, _) in seg_text.char_indices() { char_offsets.push(byte_range.start + rel_b); }
         char_offsets.push(byte_range.end);
 
@@ -290,6 +364,7 @@ impl Shaper {
                 rb, rc, script, bidi_level, face, None, builder, grew,
             );
         }
+        self.char_offsets_scratch = char_offsets;
     }
 
     fn select_ascii_face(&self, collection: &FontCollection, style: &SpanInput<'_>, used_mask: u128) -> Option<SelectedFace> {
@@ -433,17 +508,78 @@ impl Shaper {
             }
         }
 
-        // Standard HarfRust shaping pass (also handles dirty-segmented runs cleanly).
-        let _ = seg_plan.as_ref().map(|p| (p.dirty_spans().len(), p.dirty_bytes()));
+        if let Some(splan) = seg_plan
+            && let Some(AsciiTableState::Ready(table)) = self.ascii_cache.get_mut(&plan_key)
+        {
+            let seg_ctx = segmented::SegmentedShapeCtx {
+                text,
+                text_is_plain_ascii: analysis.is_plain_ascii,
+                byte_range: byte_range.clone(),
+                font_size: style.font_size,
+                direction,
+                hb_script,
+                language: hb_lang.as_ref(),
+                features: &self.features_scratch,
+                harf_shaper: &harf_shaper,
+                shaper_plan: plan,
+                table,
+            };
+            let (result, returned_buf) = self.seg_scratch.try_shape(
+                &seg_ctx,
+                &plan_key,
+                &splan,
+                buffer,
+                &mut self.peak_buffer_chars,
+                grew,
+            );
+            buffer = returned_buf;
+            if !matches!(result, segmented::SegmentedShapeResult::Fallback) {
+                let (metrics, upem) = resolve_metrics_in(
+                    &mut self.metrics_cache, &blob, face_index, style.font_size, table.normalized_coords(), grew,
+                );
+                let metrics_index = builder.intern_metrics(metrics);
+                let (sg, gi, gp) = match &result {
+                    segmented::SegmentedShapeResult::Retained => self.seg_scratch.output(),
+                    segmented::SegmentedShapeResult::Transient { span_glyphs, glyph_infos, glyph_positions } => {
+                        (span_glyphs.as_slice(), glyph_infos.as_slice(), glyph_positions.as_slice())
+                    }
+                    segmented::SegmentedShapeResult::Fallback => unreachable!(),
+                };
+                emit_segmented_ascii_run(
+                    builder, text, byte_range, char_range, analysis.char_info(),
+                    &flattened.char_style_indices, style, run_style_idx, face_id,
+                    metrics_index, upem, bidi_level, table, run_ascii_mask.unwrap_or(0),
+                    sg, gi, gp,
+                );
+                self.ascii_hits += 1;
+                self.buffer = Some(buffer);
+                return;
+            }
+        }
+
+        // Standard HarfRust shaping pass.
         buffer.clear();
         buffer.set_cluster_level(harfrust::BufferClusterLevel::MonotoneCharacters);
+        let run_chars = char_range.len();
+        buffer.reserve(run_chars);
+        if run_chars > self.peak_buffer_chars {
+            self.peak_buffer_chars = run_chars;
+            *grew = true;
+        }
         for (char_idx, ch) in run_text.chars().enumerate() { buffer.add(ch, char_idx as u32); }
+        // Must run after `buffer.add(...)` because `UnicodeBuffer::add` resets post-context.
+        buffer.set_pre_context(&text[..byte_range.start]);
+        buffer.set_post_context(&text[byte_range.end..]);
         buffer.set_direction(direction);
         buffer.set_script(hb_script);
         if let Some(lang) = hb_lang { buffer.set_language(lang); }
+        self.harf_bytes_submitted = self.harf_bytes_submitted.saturating_add(run_text.len());
         let gbuf = harf_shaper.shape(
             buffer,
-            harfrust::ShapeOptions::new().plan(Some(plan)).features(&self.features_scratch),
+            harfrust::ShapeOptions::new()
+                .plan(Some(plan))
+                .features(&self.features_scratch)
+                .point_size(Some(style.font_size)),
         );
         let coords = harf_shaper.coords().to_vec();
         let (metrics, upem) = resolve_metrics_in(&mut self.metrics_cache, &blob, face_index, style.font_size, &coords, grew);
@@ -584,81 +720,45 @@ fn emit_platform_run(
         }
     }
     let glyphs = crate::fonts::platform_face::shape_engine_run(
-        run_text,
-        style.font_size,
-        style.weight.value(),
-        style.font_style != crate::fonts::locale::FontStyle::Normal,
-        bidi_level.is_rtl(),
-        style.locale.as_ref().map(|l| l.as_str()),
-        &units,
-        &graphemes,
+        run_text, style.font_size, style.weight.value(),
+        style.font_style != crate::fonts::locale::FontStyle::Normal, bidi_level.is_rtl(),
+        style.locale.as_ref().map(|l| l.as_str()), &units, &graphemes,
     );
-    let cluster_start = builder.clusters.len() as u32;
-    let glyph_start = builder.glyphs.len() as u32;
-    let mut run_advance = 0.0_f32;
-    let mut run_multi_span = false;
+    let (cluster_start, glyph_start) = (builder.clusters.len() as u32, builder.glyphs.len() as u32);
+    let (mut run_advance, mut run_multi_span) = (0.0_f32, false);
     for (gi, &g_rel) in graphemes.iter().enumerate() {
         let b_start = byte_range.start + g_rel as usize;
         let b_end = graphemes.get(gi + 1).map_or(byte_range.end, |&n| byte_range.start + n as usize);
         let info = infos[char_range.start + g_char_starts[gi]];
         let c_style = char_style_indices[char_range.start + g_char_starts[gi]];
-        if c_style != run_style_idx {
-            run_multi_span = true;
-            builder.has_multi_span_cluster = true;
-        }
+        if c_style != run_style_idx { run_multi_span = true; builder.has_multi_span_cluster = true; }
         let (gid, adv, _x_off) = glyphs.get(gi).copied().unwrap_or((1, 0.0, 0.0));
         let is_nl = info.whitespace == super::unicode::Whitespace::Newline;
         let first_ch = text[b_start..].chars().next().unwrap_or('\0');
-        let cluster_idx = builder.clusters.len() as u32;
-        cluster_map::record_cluster_l1(builder, cluster_idx, info, first_ch);
-        let spacing_extra = if is_nl {
-            0.0
-        } else {
+        cluster_map::record_cluster_l1(builder, builder.clusters.len() as u32, info, first_ch);
+        let spacing_extra = if is_nl { 0.0 } else {
             let mut extra = 0.0_f32;
-            if style.letter_spacing != 0.0 && !super::unicode::is_zero_width_format_control(first_ch) {
-                extra += style.letter_spacing;
-            }
-            if style.word_spacing != 0.0 && info.whitespace.is_space_or_nbsp() {
-                extra += style.word_spacing;
-            }
+            if style.letter_spacing != 0.0 && !super::unicode::is_zero_width_format_control(first_ch) { extra += style.letter_spacing; }
+            if style.word_spacing != 0.0 && info.whitespace.is_space_or_nbsp() { extra += style.word_spacing; }
             extra
         };
         let final_adv = if is_nl { 0.0 } else { adv + spacing_extra };
         run_advance += final_adv;
         builder.clusters.push(super::shaped::ShapedCluster::new(
-            b_start as u32,
-            (b_end - b_start).min(u16::MAX as usize) as u16,
-            final_adv,
-            gid,
-            if is_nl { 0 } else { 1 },
-            !is_nl,
-            info.whitespace,
-            info.is_soft_wrap_before(),
-            info.is_word_boundary(),
-            false,
-            true,
+            b_start as u32, (b_end - b_start).min(u16::MAX as usize) as u16, final_adv, gid,
+            if is_nl { 0 } else { 1 }, !is_nl, info.whitespace, info.is_soft_wrap_before(),
+            info.is_word_boundary(), false, true,
         ));
         builder.cluster_style_indices.push(c_style);
     }
     let flags = if run_multi_span { super::shaped::RUN_FLAG_HAS_MULTI_SPAN } else { 0 };
     builder.run_style_indices.push(run_style_idx);
     builder.runs.push(super::shaped::ShapedRun {
-        byte_start: byte_range.start as u32,
-        byte_end: byte_range.end as u32,
-        cluster_start,
-        cluster_end: builder.clusters.len() as u32,
-        glyph_start,
-        glyph_end: builder.glyphs.len() as u32,
-        face_id,
-        span_id: style.span_id,
-        font_size: style.font_size,
-        advance: run_advance,
-        mono_shift_px: style.mono_shift_px,
-        metrics_index,
-        coords_start: 0,
-        coords_len: 0,
-        bidi_level,
-        synth_bold: style.synth_bold,
-        flags,
+        byte_start: byte_range.start as u32, byte_end: byte_range.end as u32,
+        cluster_start, cluster_end: builder.clusters.len() as u32,
+        glyph_start, glyph_end: builder.glyphs.len() as u32,
+        face_id, span_id: style.span_id, font_size: style.font_size, advance: run_advance,
+        mono_shift_px: style.mono_shift_px, metrics_index, coords_start: 0, coords_len: 0,
+        bidi_level, synth_bold: style.synth_bold, flags,
     });
 }

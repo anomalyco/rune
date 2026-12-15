@@ -349,7 +349,8 @@ impl InCanvasManager {
         if !win.is_started() {
             return out;
         }
-        for effect in crate::window::rest::step(win.rest_mut(), event) {
+        let rest_after = win.rest_after();
+        for effect in crate::window::rest::step_with_delay(win.rest_mut(), event, rest_after) {
             match effect {
                 RestEffect::TrimUnused => {
                     if let Some(rt) = win.rt_mut() {

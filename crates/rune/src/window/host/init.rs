@@ -93,6 +93,7 @@ pub(super) struct HostInit {
     pub(super) resize_anchor: crate::ResizeAnchor,
     pub(super) aspect_ratio: Option<(f32, f32)>,
     pub(super) frame_latency: Option<u32>,
+    pub(super) rest_after: std::time::Duration,
     pub(super) wide_color: bool,
     pub(super) wide_color_blend: crate::WideColorBlend,
     pub(super) wide_color_depth: crate::WideColorDepth,
@@ -152,13 +153,15 @@ impl Host {
         incoming: crate::open_url::incoming::Listeners,
     ) -> Self {
         let WindowSpec { mut app, mut options, key, on_created } = window_spec;
-        options.apply_pending_extra(
+        if let Some(after) = options.apply_pending_extra(
             &mut app.macos_window,
             &mut app.windows_window,
             &mut app.linux_window,
             &mut app.resize_edges,
             &mut app.transient,
-        );
+        ) {
+            app.rest_after = after;
+        }
         let mut args = app.resolve_args(args);
         if let Some(hook) = app.on_display_close.take() {
             cx.on_display_close.push(hook);
@@ -207,6 +210,7 @@ impl Host {
         let resize_anchor = app.resize_anchor;
         let aspect_ratio = app.aspect_ratio;
         let frame_latency = app.frame_latency;
+        let rest_after = app.rest_after;
         let wide_color = app.wide_color;
         let wide_color_blend = app.wide_color_blend;
         let wide_color_depth = app.wide_color_depth;
@@ -363,6 +367,7 @@ impl Host {
             resize_anchor,
             aspect_ratio,
             frame_latency,
+            rest_after,
             wide_color,
             wide_color_blend,
             wide_color_depth,
@@ -440,6 +445,7 @@ impl Host {
             resize_anchor,
             aspect_ratio,
             frame_latency,
+            rest_after,
             wide_color,
             wide_color_blend,
             wide_color_depth,
@@ -708,6 +714,7 @@ impl Host {
             in_sync_resize_draw: false,
             frame_hold: Default::default(),
             rest: Rest::default(),
+            rest_after,
             retire: Default::default(),
             gpu_dropped: false,
             mods: ModifiersState::empty(),

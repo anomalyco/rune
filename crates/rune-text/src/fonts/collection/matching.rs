@@ -3,6 +3,7 @@
 //! synthesis.
 
 use std::cmp::Ordering;
+use std::ops::ControlFlow;
 
 use super::FaceInfo;
 use crate::fonts::locale::{Attributes, FontStyle, Synthesis};
@@ -372,21 +373,44 @@ pub(crate) fn match_face(
     select_weight(set.as_slice(), attrs.weight.value())
 }
 
-/// Iterates over every face index in `faces` matching the winning `(width, style, weight)`
-/// bucket (preserving multi-subset faces such as split icon fonts).
-pub(crate) fn match_faces(
+/// Visits every face in `faces` matching the winning `(width_range, style, weight_range)` bucket
+/// in registration order (preserving multi-subset faces such as split icon fonts), then lazily
+/// visits the `Attributes::default()` fallback face only if `visit` never returned `Break`,
+/// `attrs != Attributes::default()`, and the default face lies outside the winning bucket.
+pub(crate) fn visit_matching_faces<B>(
     faces: &[FaceInfo],
     attrs: Attributes,
     synthesize_style: bool,
-) -> impl Iterator<Item = usize> + '_ {
-    let best = match_face(faces, attrs, synthesize_style).map(|idx| {
-        let f = &faces[idx];
-        (f.width_range(), f.style(), f.weight_range())
-    });
-    faces.iter().enumerate().filter_map(move |(idx, f)| {
-        let (bw, bs, bwt) = best?;
-        (f.width_range() == bw && f.style() == bs && f.weight_range() == bwt).then_some(idx)
-    })
+    mut visit: impl FnMut(&FaceInfo) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    match faces.len() {
+        0 => return ControlFlow::Continue(()),
+        1 => return visit(&faces[0]),
+        _ => {}
+    }
+    let winning_bucket = if let Some(best_idx) = match_face(faces, attrs, synthesize_style) {
+        let best = &faces[best_idx];
+        let bucket = (best.width_range(), best.style(), best.weight_range());
+        for face in faces {
+            if (face.width_range(), face.style(), face.weight_range()) == bucket {
+                visit(face)?;
+            }
+        }
+        Some(bucket)
+    } else {
+        None
+    };
+    let default_attrs = Attributes::default();
+    if (winning_bucket.is_none() || attrs != default_attrs)
+        && let Some(def_idx) = match_face(faces, default_attrs, synthesize_style)
+    {
+        let def = &faces[def_idx];
+        let def_bucket = (def.width_range(), def.style(), def.weight_range());
+        if winning_bucket != Some(def_bucket) {
+            visit(def)?;
+        }
+    }
+    ControlFlow::Continue(())
 }
 
 /// Computes variable-axis settings and faux bold/oblique synthesis for `face` against `attrs`.
