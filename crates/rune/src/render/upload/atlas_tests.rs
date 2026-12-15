@@ -627,7 +627,7 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     renderer.submit_uploads();
     if gpu.backend() != wgpu::Backend::Noop {
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll");
     }
     assert_eq!(renderer.atlas_pages[0].0.height(), 1024, "prepare defers non-empty 4x shrink until trim/rest");
 
@@ -685,7 +685,7 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
         };
         shared_renderer.prepare(device, queue, &mut shared_text.atlas, &[glyph_inst], (256, 256));
         shared_renderer.submit_uploads();
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll");
 
         // Hold an unsubmitted draw referencing page 1 so is_shared_texture_idle is false.
         let target = Offscreen::new(device, 256, 256);
@@ -706,7 +706,7 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
         target.copy(&mut inflight);
         shared_renderer.submit(queue, inflight);
         let before_px = target.read(device);
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll");
         assert!(rune_gpu::is_shared_texture_idle(&shared_renderer.atlas_pages[0].0));
 
         shared_renderer.trim_unused(&mut shared_text.atlas.resident_caches, &images);
