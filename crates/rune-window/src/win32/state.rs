@@ -2,7 +2,7 @@
 
 use std::io;
 use std::mem;
-use std::sync::MutexGuard;
+use std::sync::{Mutex, MutexGuard};
 
 use bitflags::bitflags;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -83,14 +83,25 @@ impl MouseProperties {
         self.cursor_flags
     }
 
-    pub(crate) fn set_cursor_flags<F>(&mut self, window: HWND, f: F) -> io::Result<()>
+    pub(crate) fn set_cursor_flags_unlocked<F>(
+        state: &Mutex<WindowState>,
+        window: HWND,
+        f: F,
+    ) -> io::Result<()>
     where
         F: FnOnce(&mut CursorFlags),
     {
-        let old = self.cursor_flags;
-        f(&mut self.cursor_flags);
-        if let Err(err) = self.cursor_flags.refresh_os_cursor(window) {
-            self.cursor_flags = old;
+        let (old, new) = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let old = guard.mouse.cursor_flags;
+            f(&mut guard.mouse.cursor_flags);
+            (old, guard.mouse.cursor_flags)
+        };
+        if let Err(err) = new.refresh_os_cursor(window) {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.mouse.cursor_flags == new {
+                guard.mouse.cursor_flags = old;
+            }
             return Err(err);
         }
         Ok(())

@@ -155,81 +155,6 @@ fn imr_querycharposition_clamps_bounds_enforces_min_line_height_and_rejects_inva
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn windows_ime_candidate_placement_wiring_and_winit_patch_stay_in_sync() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let read_lf = |rel: &str| match std::fs::read_to_string(root.join(rel)) {
-        Ok(s) => s.replace("\r\n", "\n"),
-        Err(err) => panic!("read {rel}: {err}"),
-    };
-
-    let win_ime = read_lf("crates/rune/src/platform/ime/windows.rs");
-    for needle in [
-        "WM_IME_REQUEST if wparam as u32 == IMR_QUERYCHARPOSITION && lparam != 0",
-        "assert!(IMR_QUERYCHARPOSITION == super::WINDOWS_IMR_QUERYCHARPOSITION);",
-        "pub(crate) fn sync_cursor_area(",
-        "caller_size < expected_size",
-        "ClientToScreen(hwnd, &mut origin)",
-        "GetClientRect(hwnd, &mut client)",
-    ] {
-        assert!(
-            win_ime.contains(needle),
-            "platform/ime/windows.rs must include `{needle}` for #5050",
-        );
-    }
-
-    let host_ime = read_lf("crates/rune/src/input/host_events/ime.rs");
-    assert!(
-        host_ime.contains("crate::platform::ime::sync_cursor_area(window, None)")
-            && host_ime.contains("crate::platform::ime::sync_cursor_area(window, Some((a, window.scale_factor())))"),
-        "input/host_events/ime.rs must sync cursor area to platform::ime for IMR_QUERYCHARPOSITION",
-    );
-
-    let winit_el = read_lf("vendor/winit/src/platform_impl/windows/event_loop.rs");
-    for needle in [
-        "WM_IME_NOTIFY => {",
-        "ImeContext::handle_ime_notify(window, wparam as u32, lparam, scale_factor);",
-        "ImeContext::on_end_composition(window);",
-        "ImeContext::remove_window_state(window);",
-    ] {
-        assert!(
-            winit_el.contains(needle),
-            "vendor/winit Windows event_loop.rs must include `{needle}` for #5050",
-        );
-    }
-
-    let winit_ime = read_lf("vendor/winit/src/platform_impl/windows/ime.rs");
-    for needle in [
-        "pub(crate) const MAX_CANDIDATE_LISTS: u32 = 4;",
-        "ptCurrentPos: POINT { x: rc_area.left, y: rc_area.bottom }",
-        "for dw_index in candidate_indices(mask)",
-        "IMN_OPENCANDIDATE | IMN_CHANGECANDIDATE =>",
-        "IMN_CLOSECANDIDATE =>",
-    ] {
-        assert!(
-            winit_ime.contains(needle),
-            "vendor/winit Windows ime.rs must include `{needle}` for #5050",
-        );
-    }
-
-    let patch = read_lf("vendor/winit.patch");
-    for needle in [
-        "+        WM_IME_NOTIFY => {",
-        "+                    ImeContext::handle_ime_notify(window, wparam as u32, lparam, scale_factor);",
-        "+            ImeContext::on_end_composition(window);",
-        "+            ImeContext::remove_window_state(window);",
-        "+        ptCurrentPos: POINT { x: rc_area.left, y: rc_area.bottom },",
-        "+            for dw_index in candidate_indices(mask) {",
-        "+            IMN_OPENCANDIDATE | IMN_CHANGECANDIDATE => {",
-    ] {
-        assert!(
-            patch.contains(needle),
-            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves #5050",
-        );
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
 fn runi_preserves_wm_ime_setcontext_candidate_ui_and_sync_ime_publishes_area_before_set_allowed() {
     const ISC_SHOWUICANDIDATEWINDOW: u32 = 0x0000_0001;
     const ISC_SHOWUIALLCANDIDATEWINDOW: u32 = 0x0000_000F;
@@ -279,19 +204,19 @@ fn runi_preserves_wm_ime_setcontext_candidate_ui_and_sync_ime_publishes_area_bef
         "platform/ime/windows.rs must keep unfocused per-message suppression and WM_INPUTLANGCHANGE",
     );
 
-    // Vendored winit must strip only ISC_SHOWUICOMPOSITIONWINDOW in WM_IME_SETCONTEXT.
-    let winit_el = read_lf("vendor/winit/src/platform_impl/windows/event_loop.rs");
-    let setctx = winit_el
+    // rune-window's Win32 backend must strip only ISC_SHOWUICOMPOSITIONWINDOW in WM_IME_SETCONTEXT.
+    let wndproc = read_lf("crates/rune-window/src/win32/wndproc.rs");
+    let setctx = wndproc
         .split("WM_IME_SETCONTEXT => {")
         .nth(1)
         .and_then(|s| s.split("WM_SYSCOMMAND => {").next())
-        .expect("winit WM_IME_SETCONTEXT handler");
+        .expect("rune-window WM_IME_SETCONTEXT handler");
     assert!(
-        setctx.contains("let lparam = lparam & !(ISC_SHOWUICOMPOSITIONWINDOW as isize);")
-            && setctx.contains("DefWindowProcW(window, msg, wparam, lparam)")
+        setctx.contains("!(ISC_SHOWUICOMPOSITIONWINDOW as isize)")
+            && setctx.contains("DefWindowProcW(window, msg, wparam, masked)")
             && !setctx.contains("ISC_SHOWUIALLCANDIDATEWINDOW")
             && !setctx.contains("ISC_SHOWUICANDIDATEWINDOW"),
-        "vendored winit WM_IME_SETCONTEXT must preserve candidate window flags",
+        "rune-window WM_IME_SETCONTEXT must preserve candidate window flags",
     );
 
     // sync_ime must publish RUNI cursor_area and ime_text BEFORE calling window.set_ime_allowed

@@ -21,12 +21,12 @@ use rune::color::Color;
 use rune::render::Renderer;
 use rune::text::TextSystem;
 use rune_light::{LightRenderer, Scene};
-use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowId};
+use rune_window::application::ApplicationHandler;
+use rune_window::dpi::LogicalSize;
+use rune_window::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use rune_window::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use rune_window::keyboard::{Key, NamedKey};
+use rune_window::window::{Window, WindowId};
 
 /// The scenes are laid out on a 1280×800 pt canvas.
 const PT_W: f32 = 1280.0;
@@ -571,7 +571,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(false) => l.window.request_redraw(),
             WindowEvent::CursorMoved { position, .. } => {
-                // winit reports physical px from the content view's top-left; undo the centring, then px → pt.
+                // rune-window reports physical px from the content view's top-left; undo the centring, then px → pt.
                 let (k, o) = (l.k(), l.offset());
                 st.pointer_move([(position.x as f32 - o[0]) / k, (position.y as f32 - o[1]) / k]);
                 l.window.request_redraw();
