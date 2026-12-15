@@ -289,3 +289,48 @@ fn media_feature_reexports_timeline_audio_clock_frame_thumbnail_and_voice_helper
     assert_eq!(TypeId::of::<AudioTrackId>(), TypeId::of::<rune::media::TrackId>());
     assert_eq!(TypeId::of::<AudioTrackId>(), TypeId::of::<rune::media::audio::TrackId>());
 }
+
+#[test]
+fn apple_gpu_backend_features_stay_default_on_and_docs_match_contract() {
+    let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("read crates/rune/Cargo.toml");
+    let gpu_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-gpu/Cargo.toml"
+    ))
+    .expect("read crates/rune-gpu/Cargo.toml");
+
+    for (name, manifest) in [
+        ("crates/rune/Cargo.toml", &rune_manifest),
+        ("crates/rune-gpu/Cargo.toml", &gpu_manifest),
+    ] {
+        let default_line = manifest
+            .lines()
+            .find(|line| line.trim_start().starts_with("default = ["))
+            .unwrap_or_else(|| panic!("{name} must define default features"));
+        assert!(
+            default_line.contains(r#""metal-backend""#),
+            "metal-backend must stay enabled in default in {name}: {default_line}"
+        );
+        assert!(
+            !default_line.contains(r#""wgpu-metal-fallback""#),
+            "retired no-op wgpu-metal-fallback must stay out of default in {name}: {default_line}"
+        );
+        assert!(
+            !manifest.contains("default-features = false` draws with wgpu")
+                && !manifest.contains("default-features = false draws with wgpu"),
+            "{name} must not contain stale 'default-features = false draws with wgpu' wording"
+        );
+    }
+
+    if let Ok(pages) = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../site/src/pages.tsx"
+    )) {
+        assert!(
+            !pages.contains("default-features = false</code> draws with wgpu")
+                && !pages.contains("default-features = false draws with wgpu"),
+            "site/src/pages.tsx must not contain stale 'default-features = false draws with wgpu' wording"
+        );
+    }
+}

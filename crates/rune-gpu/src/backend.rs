@@ -1,20 +1,24 @@
-//! Which backend an Apple app draws with: Rune's native Metal backend (`metal-backend`, on by
-//! default, and the default on macOS), or wgpu's.
+//! Which backend an Apple app draws with: Rune's direct native Metal backend (`metal-backend`,
+//! on by default), plus the legacy `GpuBackend::Wgpu` compatibility variant.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// The GPU backend an app draws with on macOS (`App::gpu_backend`) and iOS (`prewarm_gpu_on`, before
-/// the first `embed::LayerHost`). Elsewhere wgpu picks one.
+/// the first `embed::LayerHost`). Elsewhere Rune uses its direct platform backend.
 ///
-/// A Mac app that chooses neither draws with `Metal` when Rune's `metal-backend` feature is on (it
-/// is by default), and with `Wgpu` when it's off; an iOS app draws with `Wgpu`. `Default` stays `Wgpu`; passing it to
-/// `App::gpu_backend` opts out of the native backend.
+/// `default` enables `metal-backend`; `default-features = false` leaves it off so library crates
+/// stay backend-neutral, so Apple GPU apps must enable `metal-backend`. With `metal-backend` on
+/// and without the deprecated no-op `wgpu-metal-fallback` alias, both macOS and iOS default to
+/// `Metal` (there is no `wgpu` Metal fallback after retiring `wgpu`, `wgpu-hal`, and `naga`).
+/// `Default` stays `Wgpu` for compatibility; selecting `GpuBackend::Wgpu` without
+/// `wgpu-metal-fallback` is rejected because no fallback backend is compiled in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GpuBackend {
-    /// wgpu's Metal backend.
+    /// Legacy `wgpu` Metal backend variant (retained for compatibility after retiring `wgpu`;
+    /// rejected on Apple targets unless the deprecated no-op `wgpu-metal-fallback` alias is set).
     #[default]
     Wgpu,
-    /// Rune's native Metal backend, with Rune's `metal-backend` feature; without it, wgpu.
+    /// Rune's direct native Metal backend (requires `metal-backend`, enabled by `default`).
     Metal,
 }
 

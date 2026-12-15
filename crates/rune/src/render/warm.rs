@@ -331,7 +331,27 @@ fn make_owned(
     owner: Option<Arc<GpuLossLatch>>,
     hardware_only: bool,
 ) -> BuildOutcome<Warmed> {
+    make_owned_with_backend_error(
+        features,
+        owner,
+        hardware_only,
+        super::surface_setup::apple_unavailable_backend_error,
+    )
+}
+
+pub(super) fn make_owned_with_backend_error(
+    features: rune_gpu::Features,
+    owner: Option<Arc<GpuLossLatch>>,
+    hardware_only: bool,
+    unavailable_backend: impl FnOnce() -> Option<super::SurfaceSetupError>,
+) -> BuildOutcome<Warmed> {
     if SLOT.is_stopped() || owner.as_ref().is_some_and(|l| l.is_failed()) {
+        return BuildOutcome::Failed;
+    }
+    if let Some(err) = unavailable_backend() {
+        if let Some(owner) = &owner {
+            let _ = owner.record_failure(GpuFailureKind::InitFailed, err.message);
+        }
         return BuildOutcome::Failed;
     }
     #[cfg(target_os = "linux")]
