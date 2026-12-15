@@ -5,10 +5,12 @@
 
 use crate::{ControlSize, Kit};
 
+mod containers;
 mod controls;
 mod inputs;
 mod overlays;
 
+pub use containers::{AccordionMetrics, TabStripMetrics};
 pub use controls::{BadgeMetrics, CalloutMetrics, FocusRingMetrics, IconButtonLook, ImageZoomMetrics, RadioLook};
 pub use inputs::{
     CheckboxColors, FieldMetrics, KeybindMetrics, ProgressMetrics, SegmentedMetrics, StandardSwitchMetrics, SwitchLook,
@@ -231,6 +233,11 @@ pub struct Metrics {
     /// [`Preview`](crate::Preview), [`PreviewFrame`](crate::PreviewFrame), and
     /// [`Stage`](crate::Stage) control-bar and backdrop surfaces; else [`ImageZoomMetrics::kit`].
     pub image_zoom: Option<ImageZoomMetrics>,
+    /// [`Accordion`](crate::Accordion) corners, borders, padding, gap, chevron, and surfaces; else
+    /// [`AccordionMetrics::kit`].
+    pub accordion: Option<AccordionMetrics>,
+    /// [`TabStrip`](crate::TabStrip) tab pill corner radius; else [`TabStripMetrics::kit`].
+    pub tab_strip: Option<TabStripMetrics>,
 
     // Overlays (#2362, #2364).
     /// [`Dialog`](crate::Dialog) radius, header padding, and title style; else [`DialogMetrics::kit`].

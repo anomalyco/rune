@@ -171,3 +171,90 @@ fn tab_strip_erased_mounts_without_generic_state_type() {
         .is_some_and(|a| a.iter().any(|x| x == "focus"));
     assert!(!has_focus, "close_tab_stop(false) keeps close button out of Tab order");
 }
+
+#[test]
+fn tab_drag_state_default_and_custom_drag_threshold() {
+    let def = TabDragState::default();
+    assert_eq!(def.drag_threshold(), TAB_DRAG_SLOP);
+
+    let mut custom = TabDragState::new().with_drag_threshold(10.0);
+    assert_eq!(custom.drag_threshold(), 10.0);
+    custom.begin_press(0, false, vec![80.0, 80.0], 0, 2);
+    custom.update_drag(6.0, 0.0, None);
+    assert!(!custom.is_dragging(), "6 pt < 10 pt custom threshold");
+    custom.update_drag(12.0, 0.0, None);
+    assert!(custom.is_dragging(), "12 pt >= 10 pt promotes to dragging");
+
+    custom.set_drag_threshold(-5.0);
+    assert_eq!(custom.drag_threshold(), 0.0);
+}
+
+#[test]
+fn tab_strip_sibling_close_custom_labels_alt_shift_and_rtl() {
+    struct App {
+        tabs: Vec<(&'static str, &'static str)>,
+        active: usize,
+        dir: rune::Direction,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut strip = TabStrip::new("sib")
+            .orientation(Orientation::Horizontal)
+            .selected(s.active)
+            .sibling_close(true)
+            .drag_threshold(8.0)
+            .on_reorder(|a: &mut App, from, to| {
+                if apply_tab_reorder(&mut a.tabs, from, to) {
+                    a.active = to;
+                }
+            })
+            .render_tab(|st| row().size(60.0, 24.0).child(text(st.label)))
+            .render_tab_wrapper(|st| row().key(format!("wrap-{}", st.id)).role("none"))
+            .render_close(|st| {
+                let mut el = row().size(12.0, 12.0).child(text("x"));
+                if st.id == "a" {
+                    el = el.label("Dismiss Alpha explicit");
+                }
+                el
+            });
+
+        for &(id, lbl) in &s.tabs {
+            let mut item = TabStripItem::new(id, lbl).closable(true);
+            if id == "b" {
+                item = item.close_label("Remove Beta");
+            }
+            strip = strip.tab(item);
+        }
+        rune::col().dir(s.dir).size(260.0, 40.0).child(strip.build())
+    }
+
+    let mut rt = Runtime::new(
+        App { tabs: vec![("a", "Alpha"), ("b", "Beta")], active: 0, dir: rune::Direction::Ltr },
+        view,
+        (260.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let a11y = rt.accessibility_json();
+    let tab0 = find_a11y(&a11y, "sib-tab-0").expect("tab 0");
+    let close0 = find_a11y(&a11y, "sib-close-0").expect("close 0");
+    let close1 = find_a11y(&a11y, "sib-close-1").expect("close 1");
+    assert_eq!(tab0["role"], "tab");
+    assert!(find_a11y(tab0, "sib-close-0").is_none(), "sibling_close must never nest close inside role=tab");
+    assert_eq!(close0["name"], "Dismiss Alpha explicit");
+    assert_eq!(close1["name"], "Remove Beta");
+
+    // Alt+Shift+Right reorders in LTR, and Alt+Shift+Right moves backward in RTL.
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.016);
+    rt.key(KeyEvent { key: Key::Right, mods: Mods { alt: true, shift: true, ..Mods::default() } });
+    rt.frame(0.032);
+    assert_eq!(rt.state.tabs.iter().map(|t| t.0).collect::<Vec<_>>(), vec!["b", "a"]);
+
+    rt.update(|s, _| s.dir = rune::Direction::Rtl);
+    rt.frame(0.048);
+    rt.key(KeyEvent { key: Key::Right, mods: Mods { alt: true, shift: true, ..Mods::default() } });
+    rt.frame(0.064);
+    assert_eq!(rt.state.tabs.iter().map(|t| t.0).collect::<Vec<_>>(), vec!["a", "b"]);
+}

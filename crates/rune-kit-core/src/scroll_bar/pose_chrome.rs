@@ -30,6 +30,7 @@ impl ScrollBarStyle {
             && (self.width - self.hover_width).abs() <= 1e-4
             && (self.track.area_reveals || self.track.effective_hold().is_zero());
         !self.track.x
+            && !self.track.start_edge
             && self.arrows.is_none()
             && self.track.arrow == 0.0
             && self.track_fill.is_none()

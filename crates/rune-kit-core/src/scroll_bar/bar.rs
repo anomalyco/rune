@@ -266,9 +266,11 @@ impl Bar {
         let style = self.style();
         let w = if self.wide() { style.hover_width } else { style.width };
         let (slot, across) = if style.track.thumb_only {
-            (style.strip(), style.strip() - style.track.edge - w)
+            (style.strip(), if style.track.start_edge { style.track.edge } else { style.strip() - style.track.edge - w })
         } else if style.track.centered {
             (style.widest(), (style.widest() - w) * 0.5)
+        } else if style.track.start_edge {
+            (style.widest(), 0.0)
         } else {
             (style.widest(), style.widest() - w)
         };
@@ -298,8 +300,12 @@ impl Bar {
         let style = self.style();
         let t = style.track;
         let a = t.along();
-        let across = at.viewport[1 - a] - t.end;
-        let from = if t.gutter { across } else { across - style.strip() };
+        let from = if t.start_edge {
+            if t.gutter { t.end - style.strip() } else { t.end }
+        } else {
+            let across = at.viewport[1 - a] - t.end;
+            if t.gutter { across } else { across - style.strip() }
+        };
         self.flowed(turned(&t, [from, t.top + t.inset, style.strip(), len]), at.viewport[0])
     }
 
@@ -426,6 +432,8 @@ impl Bar {
             (0.0, style.strip())
         } else if t.centered {
             ((style.strip() - style.widest()) * 0.5, style.widest())
+        } else if t.start_edge {
+            (t.edge, style.widest())
         } else {
             (style.strip() - t.edge - style.widest(), style.widest())
         };
@@ -582,7 +590,13 @@ impl Bar {
         let (w, h_all) = (at.viewport[1 - a], at.viewport[a]);
         let gutter = if t.gutter { style.strip() } else { 0.0 };
         let track = style.strip();
-        let bar_end = w + gutter - t.end;
+        let (strip_lo, strip_hi) = if t.start_edge {
+            let lo_a = if t.gutter { t.end - track } else { t.end };
+            (lo_a, lo_a + track)
+        } else {
+            let hi_a = w + gutter - t.end;
+            (hi_a - track, hi_a)
+        };
         // Where the strip starts down the viewport.
         let lo = t.top + t.inset;
         // Measured from the viewport's start edge, its right when it runs right to left.
@@ -591,7 +605,7 @@ impl Bar {
         let track_len = len.max(0.0);
         let (top, h) = thumb_along(at, track_len, t.min_thumb_for(track_len), a, t.pixels);
         let in_strip = |across: f32, along: f32| {
-            (bar_end - track..=bar_end).contains(&across) && (lo..=lo + strip_len).contains(&along)
+            (strip_lo..=strip_hi).contains(&across) && (lo..=lo + strip_len).contains(&along)
         };
         let hit_arrow = |(across, along): (f32, f32)| -> ArrowHit {
             if t.arrow <= 0.0 || !shows || !in_strip(across, along) {
@@ -620,9 +634,17 @@ impl Bar {
                 // A scroll-only thumb holds while the pointer is on it as it shows.
                 _ if t.scroll_only => on_thumb((across, along)) && (self.reach.get().near() || seen),
                 (true, _) => on_thumb((across, along)),
-                (false, true) => (0.0..=w + gutter).contains(&across) && (0.0..=h_all).contains(&along),
+                (false, true) => {
+                    let (a_lo, a_hi) = if t.start_edge && t.gutter { (-gutter, w) } else { (0.0, w + gutter) };
+                    (a_lo..=a_hi).contains(&across) && (0.0..=h_all).contains(&along)
+                }
                 (false, false) => {
-                    across >= bar_end - REVEAL.max(track) && across <= bar_end && (lo..=lo + strip_len).contains(&along)
+                    let near_edge = if t.start_edge {
+                        across >= strip_lo && across <= strip_lo + REVEAL.max(track)
+                    } else {
+                        across >= strip_hi - REVEAL.max(track) && across <= strip_hi
+                    };
+                    near_edge && (lo..=lo + strip_len).contains(&along)
                 }
             });
         let arrow_hover = if near || seen { p.map_or(ArrowHit::None, hit_arrow) } else { ArrowHit::None };

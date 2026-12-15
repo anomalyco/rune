@@ -1,0 +1,248 @@
+//! Tests for [`Accordion`], [`AccordionItem`], and [`AccordionMetrics`].
+
+use std::f32::consts::PI;
+
+use rune::{Color, Cx, El, Env, PaintCommand, Runtime, col, row, text};
+use serde_json::{Value, json};
+
+use super::{Accordion, AccordionItem};
+use crate::{AccordionMetrics, Button, Kit};
+
+fn settle<S: 'static>(rt: &mut Runtime<S>) {
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+}
+
+fn find_el<S: 'static>(rt: &Runtime<S>, suffix: &str) -> rune::ElementInfo {
+    let els = rt.elements();
+    match els.iter().find(|e| e.path.ends_with(suffix)) {
+        Some(found) => found.clone(),
+        None => {
+            let paths: Vec<&str> = els.iter().map(|e| e.path.as_str()).collect();
+            panic!("missing element ending with {suffix:?} in {paths:?}");
+        }
+    }
+}
+
+fn click_rect<S: 'static>(rt: &mut Runtime<S>, rect: [f32; 4]) {
+    let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(rt);
+}
+
+fn find_a11y<'a>(node: &'a Value, key: &str) -> Option<&'a Value> {
+    if node["key"] == key {
+        return Some(node);
+    }
+    node["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
+}
+
+fn req_a11y<'a>(root: &'a Value, key: &str) -> &'a Value {
+    find_a11y(root, key).unwrap_or_else(|| panic!("missing a11y node {key:?} in {root}"))
+}
+
+#[test]
+fn accordion_preserves_aria_controls_and_custom_item_key_and_a11y_label() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        Accordion::new()
+            .item(
+                AccordionItem::new("General")
+                    .key("general-section")
+                    .a11y_label("General settings")
+                    .expanded(true)
+                    .child(text("Body")),
+            )
+            .item(AccordionItem::new("Blank Key").key("   ").a11y_label("  "))
+            .build(&k)
+            .key("acc")
+    }
+
+    let mut rt = Runtime::new((), view, (360.0, 200.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let tree = rt.accessibility_json();
+    let general = req_a11y(&tree, "general-section");
+    let trig = req_a11y(general, "trigger");
+    assert_eq!(trig["name"], "General settings");
+    assert_eq!(trig["controls"], json!(["content"]));
+    assert_eq!(req_a11y(general, "content")["name"], "General settings");
+
+    let item1 = req_a11y(&tree, "item1");
+    let trig1 = req_a11y(item1, "trigger");
+    assert_eq!(trig1["name"], "Blank Key");
+    assert!(trig1.get("controls").is_none());
+}
+
+#[test]
+fn accordion_inline_trailing_and_trailing_stay_siblings_of_trigger_button() {
+    #[derive(Default)]
+    struct App {
+        toggles: u32,
+        inline_clicks: u32,
+        trailing_clicks: u32,
+    }
+
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        Accordion::new()
+            .chevron(true)
+            .item(
+                AccordionItem::new("Audio")
+                    .key("audio")
+                    .on_toggle(|s: &mut App| s.toggles += 1)
+                    .leading(text("L").key("lead-dot"))
+                    .inline_trailing(
+                        Button::new("Info")
+                            .on_press(|s: &mut App| s.inline_clicks += 1)
+                            .build(&k)
+                            .key("info-btn"),
+                    )
+                    .trailing(
+                        Button::new("Reset")
+                            .on_press(|s: &mut App| s.trailing_clicks += 1)
+                            .build(&k)
+                            .key("reset-btn"),
+                    ),
+            )
+            .build(&k)
+            .key("acc")
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (420.0, 160.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let tree = rt.accessibility_json();
+    let audio = req_a11y(&tree, "audio");
+    let trig = req_a11y(audio, "trigger");
+    assert_eq!(trig["role"], "button");
+    // Neither inline_trailing nor trailing may be nested inside role="button".
+    assert!(find_a11y(trig, "info-btn").is_none(), "inline_trailing must not nest inside trigger: {trig}");
+    assert!(find_a11y(trig, "reset-btn").is_none(), "trailing must not nest inside trigger: {trig}");
+    assert_eq!(req_a11y(audio, "info-btn")["role"], "button");
+    assert_eq!(req_a11y(audio, "reset-btn")["role"], "button");
+
+    click_rect(&mut rt, find_el(&rt, "/info-btn").rect);
+    assert_eq!(rt.state.inline_clicks, 1);
+    assert_eq!(rt.state.toggles, 0);
+
+    click_rect(&mut rt, find_el(&rt, "/reset-btn").rect);
+    assert_eq!(rt.state.trailing_clicks, 1);
+    assert_eq!(rt.state.toggles, 0);
+
+    click_rect(&mut rt, find_el(&rt, "/audio/header/trigger").rect);
+    assert_eq!(rt.state.toggles, 1);
+}
+
+#[test]
+fn accordion_chevron_metrics_gap_and_borderless_disable_overlap() {
+    #[derive(Default)]
+    struct App {
+        open: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut k = Kit::neutral(true);
+        k.metrics.accordion = Some(AccordionMetrics {
+            chevron: true,
+            gap: 8.0,
+            border_width: 0.0,
+            radius: 10.0,
+            ..AccordionMetrics::kit(&k)
+        });
+        col().size(320.0, 260.0).child(
+            Accordion::new()
+                .header_padding(16.0, 6.0)
+                .header_fill(Color { r: 0.2, g: 0.2, b: 0.2, a: 1.0 })
+                .content_fill(Color { r: 0.1, g: 0.1, b: 0.1, a: 1.0 })
+                .item(
+                    AccordionItem::new("First")
+                        .expanded(s.open)
+                        .chevron_icon(k.glyph.chevron_down)
+                        .chevron_color(k.c.icon_base)
+                        .title_with(|font, ink| row().child(text("Custom First").font(font).color(ink)))
+                        .child(text("Body 1")),
+                )
+                .item(AccordionItem::new("Second").chevron(false))
+                .build(&k)
+                .key("acc"),
+        )
+    }
+
+    let mut rt = Runtime::new(App { open: false }, view, (320.0, 260.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(true);
+    settle(&mut rt);
+
+    // Item 1 starts 8 pt below Item 0 (gap = 8.0, no -1.0 border overlap).
+    let r0 = find_el(&rt, "/acc/item0").rect;
+    let r1 = find_el(&rt, "/acc/item1").rect;
+    assert!(
+        (r1[1] - (r0[1] + r0[3]) - 8.0).abs() < 0.5,
+        "gap=8.0 must not overlap items: r0={r0:?}, r1={r1:?}",
+    );
+
+    // Item 0 has chevron, Item 1 opted out via `.chevron(false)`.
+    assert!(rt.elements().iter().any(|e| e.path.ends_with("/acc/item0/trigger/chevron")));
+    assert!(!rt.elements().iter().any(|e| e.path.ends_with("/acc/item1/trigger/chevron")));
+
+    // Expanding rotates the chevron icon to PI under reduced motion.
+    rt.update(|s, _| s.open = true);
+    let snap = rt.frame_snapshot(1.0 / 60.0);
+    let chev_idx = rt
+        .elements()
+        .iter()
+        .position(|e| e.path.ends_with("/acc/item0/trigger/chevron"))
+        .expect("chevron element");
+    let rot = snap
+        .snapshot
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            PaintCommand::Icon { element_index: Some(ei), rotation, .. } if *ei == chev_idx => Some(*rotation),
+            _ => None,
+        })
+        .expect("chevron paint command");
+    assert!((rot - PI).abs() < 1e-3, "expanded chevron should rotate PI, got {rot}");
+}
+
+#[test]
+fn accordion_wrap_and_grow_header_expand_past_min_height() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        col().size(140.0, 200.0).child(
+            Accordion::new()
+                .width(140.0)
+                .border(0.0, Color::TRANSPARENT)
+                .item(
+                    AccordionItem::new("A long accordion header title that wraps across several lines")
+                        .wrap()
+                        .grow_header(),
+                )
+                .build(&k)
+                .key("acc"),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (140.0, 200.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let trig = find_el(&rt, "/acc/item0/trigger").rect;
+    assert!(trig[3] > 32.0, "wrapping header should grow past 32 pt minimum height: {trig:?}");
+}
+
+#[test]
+fn accordion_metrics_kit_defaults_keep_chevron_false() {
+    let k = Kit::neutral(true);
+    let m = AccordionMetrics::kit(&k);
+    assert!(!m.chevron);
+    assert_eq!(m.radius, k.radius.lg);
+    assert_eq!(m.border_width, 1.0);
+    assert_eq!(m.header_padding_x, 12.0);
+    assert_eq!(m.header_padding_y, 8.0);
+    assert_eq!(m.gap, 0.0);
+    assert!(m.header_fill.is_none());
+    assert!(m.content_fill.is_none());
+}
