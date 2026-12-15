@@ -110,7 +110,7 @@ impl SlotCpu {
 pub(super) struct WebWindows {
     pub(super) manager: InCanvasManager,
     pub(super) overlay_defaults: WebOverlayDefaults,
-    gpu: Vec<Option<SlotGpu>>,
+    pub(super) gpu: Vec<Option<SlotGpu>>,
     cpu: Vec<Option<SlotCpu>>,
     staged: Vec<Instance>,
     /// True when the last `step_all` reported animating or pending redraw work.
