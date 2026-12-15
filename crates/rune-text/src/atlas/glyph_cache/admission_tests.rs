@@ -214,11 +214,12 @@ fn oversized_band_evicts_sibling_ink_keys_and_drops_all_weak_refs() {
     let layout = owned_layout(&mut ts, &doc, &[], 1.0);
     assert!(layout.len() >= 36);
 
-    // Populate two distinct ink entries for the same layout (each 2,000 glyphs = 64 KiB).
+    // Populate two distinct ink entries for the same layout (one line = 1,000 glyphs each,
+    // staying comfortably under the 128 KiB wasm32 spare_ring budget across both entries).
     ts.set_glyph_inks(Color::WHITE, &[]);
-    let _ = cached_lines(&mut ts, &layout, 0..2, [0.0, 0.0], 1.0, false);
+    let _ = cached_lines(&mut ts, &layout, 0..1, [0.0, 0.0], 1.0, false);
     ts.set_glyph_inks(Color::BLACK, &[]);
-    let _ = cached_lines(&mut ts, &layout, 0..2, [0.0, 0.0], 1.0, false);
+    let _ = cached_lines(&mut ts, &layout, 0..1, [0.0, 0.0], 1.0, false);
     assert_eq!(ts.glyph_cache.len(), 2, "two sibling ink entries cached");
     assert_eq!(Rc::weak_count(&layout), 2, "two Weak<Layout> handles held");
 
@@ -240,9 +241,9 @@ fn oversized_band_evicts_sibling_ink_keys_and_drops_all_weak_refs() {
     // Re-populate both sibling inks and trigger oversized band on an already-cached ink key too.
     ts.begin_frame();
     ts.set_glyph_inks(Color::WHITE, &[]);
-    let _ = cached_lines(&mut ts, &layout, 0..2, [0.0, 0.0], 1.0, false);
+    let _ = cached_lines(&mut ts, &layout, 0..1, [0.0, 0.0], 1.0, false);
     ts.set_glyph_inks(Color::BLACK, &[]);
-    let _ = cached_lines(&mut ts, &layout, 0..2, [0.0, 0.0], 1.0, false);
+    let _ = cached_lines(&mut ts, &layout, 0..1, [0.0, 0.0], 1.0, false);
     assert_eq!(ts.glyph_cache.len(), 2);
     assert_eq!(Rc::weak_count(&layout), 2);
 
