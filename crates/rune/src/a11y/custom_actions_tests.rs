@@ -11,8 +11,8 @@ use crate::{Cx, El, Env, Runtime, col, el, text};
 const MACOS_NODE_RS: &str = include_str!("../../../rune-a11y/src/macos/node.rs");
 const MACOS_NODE_ACTIONS_RS: &str = include_str!("../../../rune-a11y/src/macos/node/actions.rs");
 const MACOS_CARGO: &str = include_str!("../../../rune-a11y/Cargo.toml");
-const ATSPI_NODE_RS: &str = include_str!("../../../../vendor/accesskit_atspi_common/src/node.rs");
-const ATSPI_PATCH: &str = include_str!("../../../../vendor/accesskit_atspi_common.patch");
+const LINUX_WRAPPER_RS: &str = include_str!("../../../rune-a11y/src/linux/wrapper.rs");
+const LINUX_NODE_RS: &str = include_str!("../../../rune-a11y/src/linux/node.rs");
 
 fn node_by_key<'a>(tree: &'a TreeUpdate, key: &str) -> &'a Node {
     tree.nodes
@@ -396,7 +396,6 @@ fn vendored_macos_and_atspi_adapters_expose_custom_actions_and_patches_preserve_
     assert!(MACOS_NODE_ACTIONS_RS.contains("selector == sel!(accessibilityCustomActions)"));
     assert!(MACOS_NODE_ACTIONS_RS.contains("Action::CustomAction"));
 
-    assert!(ATSPI_NODE_RS.contains("fn custom_actions(&self)"));
-    assert!(ATSPI_NODE_RS.contains("ActionData::CustomAction(ca.id)"));
-    assert!(ATSPI_PATCH.contains("+    fn custom_actions(&self)"));
+    assert!(LINUX_WRAPPER_RS.contains("pub(crate) fn custom_actions(&self)"));
+    assert!(LINUX_NODE_RS.contains("ActionData::CustomAction(ca.id)"));
 }
