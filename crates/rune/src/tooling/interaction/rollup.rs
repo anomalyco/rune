@@ -1,7 +1,7 @@
 //! Every timed interaction, fast or slow, counted per signature in a fixed histogram, so the
 //! collector learns the baseline and which controls people use, not only the slow frames.
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::names::Name;
 
@@ -47,7 +47,7 @@ fn bucket(ms: f64) -> usize {
 
 fn fx(s: &str) -> u64 {
     use std::hash::Hasher;
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     h.write(s.as_bytes());
     h.finish()
 }

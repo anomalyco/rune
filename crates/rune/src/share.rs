@@ -448,7 +448,7 @@ impl Sharing {
 
 /// Shows a window's requested share through `SHARE_HOOK`: no-op when no share API was used.
 /// Returns `true` when an answer was queued immediately and the window should redraw to deliver it.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[inline]
 pub(crate) fn show_in_window(
     rt: &mut crate::runtime::RuntimeCore,
@@ -458,7 +458,7 @@ pub(crate) fn show_in_window(
     crate::runtime::hooks::share_show_in_window(rt, window, wake)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn show_in_window_impl(
     rt: &mut crate::runtime::RuntimeCore,
     window: Option<&winit::window::Window>,

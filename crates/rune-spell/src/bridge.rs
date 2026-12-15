@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 
 use js_sys::{Uint8Array, WebAssembly};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 
 use crate::wasm_state::{

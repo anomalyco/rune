@@ -4,6 +4,8 @@
 //! unless `GpuBackend::Wgpu` or `RUNE_GPU_BACKEND=wgpu` selects wgpu's, and an iOS app draws with
 //! wgpu's unless it chooses `GpuBackend::Metal`. Apps normally reach this crate through `rune`.
 
+#[cfg(all(test, wgpu_backend))]
+mod api_parity_tests;
 pub mod backend;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod binding_array;
@@ -16,6 +18,7 @@ pub mod configure;
 #[cfg(any(target_os = "windows", test))]
 #[doc(hidden)]
 pub mod d3d11_interop;
+pub mod direct;
 pub mod dx12_compiler;
 pub mod experimental;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
@@ -54,6 +57,10 @@ mod shared_texture;
 mod surface_hdr;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod texture_clear;
+#[cfg(any(test, direct_metal, apple_stub))]
+pub(crate) mod types;
+#[cfg(wgpu_backend)]
+mod wgpu_backend;
 
 pub use backend::GpuBackend;
 pub use backend::describe as describe_gpu;
@@ -64,6 +71,8 @@ pub use compact_wide_color::{
 pub use memory::GpuMemoryPolicy;
 pub use mipmap::{MipmapError, MipmapGenerator, generate_mipmaps};
 pub use purgeable::{PurgeableState, set_texture_purgeable, supports_purgeable_textures};
+#[cfg(wgpu_backend)]
+pub use wgpu_backend::*;
 
 /// A precompiled native Metal pipeline entry (`builtin_table.rs` / crate-local `metal_table.rs`):
 /// `(pipeline_key, msl_function, sized_bindings, workgroup_size, workgroup_memory_bytes)`.
@@ -93,6 +102,20 @@ pub fn register_builtin_metal_library(
     metal::register_builtin_library(metallib, sources, functions);
     #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
     let _ = (metallib, sources, functions);
+}
+
+/// Lazily registers Rune's precompiled offscreen layer-effects, backdrop-blur, and mipmap native
+/// Metal shader library (`effects_native*.metallib`) with Rune's native Metal backend.
+///
+/// Called automatically on first use of offscreen layer effects, backdrop blur, or
+/// [`MipmapGenerator`]. Plain flat-frame binaries that never touch those subsystems never call
+/// this, letting Thin LTO dead-strip `effects_native*.metallib` and its lookup table from
+/// `__TEXT,__const` and skipping `MTLLibrary` mapping at launch. Idempotent; no-op on non-Apple
+/// targets or when `metal-backend` is disabled.
+#[inline]
+pub fn register_effects_metallib() {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    metal::register_effects_metallib();
 }
 
 /// Registers Rune's native Metal runtime WGSL->MSL compiler hook when compiled on Apple with

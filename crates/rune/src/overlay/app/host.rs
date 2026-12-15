@@ -231,8 +231,9 @@ pub(super) fn build_parts<T: 'static>(
         in_window_popup_menus.unwrap_or(defaults.app.in_window_popup_menus);
 
     let text = TextSystem::for_window(defaults.fonts, defaults.families);
-    let mut rt = Runtime::with_text(state, view, size, Env::default(), text);
+    let mut rt = Runtime::with_text_hosted(state, view, size, Env::default(), text);
     rt.configure(runtime);
+    rt.core_mut().set_host_trackpad_momentum(cfg!(target_os = "macos"));
     rt.track_marks = compositor.is_some();
     rt.on_key = on_key;
     // App and overlay may use different state types. Downcast the function pointer

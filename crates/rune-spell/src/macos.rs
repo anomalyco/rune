@@ -19,7 +19,7 @@ use objc2_foundation::{
     NSArray, NSDictionary, NSInteger, NSNumber, NSOrthography, NSRange, NSString,
     NSTextCheckingResult, NSTextCheckingType, NSUserDefaults,
 };
-use rustc_hash::FxHashSet as HashSet;
+use rune_core::fx::FxHashSet as HashSet;
 
 /// AppKit's `NSSpellChecker` must be initialized on the main thread; async XPC checking is
 /// handled natively via `requestCheckingOfString:...`, not a Rust background thread.

@@ -133,6 +133,7 @@ fn detached_stick_bottom_virtual_list_runs_pose_only_and_repins_at_bottom_thresh
         .present_layer_content(RetainedLayerId(1))
         .expect("detached stick_bottom layer content")
         .virtual_window
+        .clone()
         .expect("detached stick_bottom must produce VirtualWindowCertificate");
     assert_eq!(cert.offset_max_pt, cert.scroll_max_y_pt - 1.0);
     assert!(!cert.offset_max_inclusive);
@@ -263,6 +264,7 @@ fn on_near_top_if_and_far_from_bottom_if_bound_certificate_and_fire_once_on_cros
         .present_layer_content(RetainedLayerId(2))
         .unwrap()
         .virtual_window
+        .clone()
         .expect("certificate at y = 0");
     assert_eq!(cert0.offset_max_pt, 80.0);
     assert!(!cert0.offset_max_inclusive);
@@ -293,6 +295,7 @@ fn on_near_top_if_and_far_from_bottom_if_bound_certificate_and_fire_once_on_cros
         .present_layer_content(RetainedLayerId(2))
         .unwrap()
         .virtual_window
+        .clone()
         .expect("re-armed certificate on [80, 350)");
     assert_eq!(cert1.offset_min_pt, 80.0);
     assert!(cert1.offset_min_inclusive);

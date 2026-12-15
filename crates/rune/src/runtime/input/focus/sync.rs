@@ -422,7 +422,7 @@ impl RuntimeCore {
             .or_else(|| entered.clone().map(|p| (p, true)))
             .or_else(|| keep_focus.then(|| self.kbd.focus.owned().filter(|p| {
                 any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |j, n| {
-                    (self.takes_focus(n) || (!n.focus.disabled && !n.focus.opt_out && n.input.as_ref().is_some_and(|i| i.edit.focused)))
+                    self.locally_focusable(n)
                         && (node_sized(nodes, j) || n.input.is_some())
                         && node_visible(nodes, j)
                         && !ancestor_disabled(nodes, j)
@@ -505,9 +505,11 @@ impl RuntimeCore {
         self.kbd.modal_scope = saved_modal_scope;
         self.tree.built = was_built;
         self.nodes_replaced();
-        self.commit.a11y_reused.on_identity_gen(before_swap_gen, self.tree.nodes_gen());
+        let after_swap_gen = self.tree.nodes_gen();
+        self.commit.a11y_reused.on_identity_gen(before_swap_gen, after_swap_gen);
+        self.paint.keep.on_identity_nodes_gen(before_swap_gen, after_swap_gen);
         if summary_ready {
-            self.commit.advance_summary_gen(self.tree.nodes_gen(), true);
+            self.commit.advance_summary_gen(after_swap_gen, true);
         }
         if let Some((dirty, cb_shared, mut cb_tx)) = cb {
             changed |= dirty;

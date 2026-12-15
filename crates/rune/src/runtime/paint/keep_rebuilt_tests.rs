@@ -710,7 +710,7 @@ fn paint_keep_repaints_children_inside_rotated_layer_and_preserves_unturned_draw
             "{label}: unturned_drawn differs",
         );
         let dot = idx_of(&copy, "dot");
-        assert_eq!(copy.core().paint.keep.recs[dot].keep, angle == 0.0, "{label}: dot keep flag");
+        assert_eq!(copy.core().paint.keep.recs[dot].keep(), angle == 0.0, "{label}: dot keep flag");
         if angle != 0.0 {
             assert_ne!(copy.core().paint.unturned_drawn[dot].0, [0.0; 4], "{label}: dot unturned_drawn zeroed");
         }
@@ -814,8 +814,8 @@ fn viewport_resize_keeps_interior_and_repaints_edge_straddling_and_offscreen_scr
             let fh = &fresh.core().paint.inh_scratch[idx];
             let cc = copy.core().paint.inh_cold_of(ch);
             let fc = fresh.core().paint.inh_cold_of(fh);
-            let ck = inh_keys(ch, cc, cc.is_default_sans_clip_spill(), copy.core().paint.inh_clips_of(ch));
-            let fk = inh_keys(fh, fc, fc.is_default_sans_clip_spill(), fresh.core().paint.inh_clips_of(fh));
+            let ck = inh_keys(ch, copy.core().paint.inh_mod_of(ch), cc, cc.is_default_sans_clip_spill(), copy.core().paint.inh_clips_of(ch));
+            let fk = inh_keys(fh, fresh.core().paint.inh_mod_of(fh), fc, fc.is_default_sans_clip_spill(), fresh.core().paint.inh_clips_of(fh));
             assert_eq!(ck, fk, "{label}: inh_scratch[{idx}] differs");
         }
     };

@@ -931,3 +931,30 @@ fn paragraph_eviction_preserves_shared_ids_keeps_recycled_cap_and_preserves_prom
         "fill_paragraphs must preserve PROMOTED_BIT on partial-fill replacement",
     );
 }
+
+#[test]
+fn idle_rest_held_only_evicts_unheld_commit_probes_while_keeping_live_node_rcs() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Commit 0: one visible wrapped layout (Rc held by a node), an unreferenced MaxContent width
+    // probe, and an overscan layout whose Rc was dropped before idle rest.
+    let wrapped = "Visible wrapped paragraph that spans multiple lines at narrow width for probing";
+    let visible = text.layout_rich(wrapped, &[], style, 1.0, Some(120.0));
+    drop(text.layout_rich(wrapped, &[], style, 1.0, None));
+    drop(text.layout_rich("Deferred overscan row", &[], style, 1.0, Some(300.0)));
+    text.end_commit();
+    assert_eq!(text.cached_layout_count(), 3);
+
+    // Standalone rest() keeps last-commit entries; runtime rest_held_only() keeps only Rc > 1.
+    text.rest();
+    assert_eq!(text.cached_layout_count(), 3);
+    text.rest_held_only();
+    assert_eq!(
+        text.cached_layout_count(),
+        1,
+        "rest_held_only must retain live held Rc layouts and evict unheld probes/overscan",
+    );
+    assert!(text.layouts.values().any(|e| std::rc::Rc::ptr_eq(&e.value, &visible)));
+    drop(visible);
+}

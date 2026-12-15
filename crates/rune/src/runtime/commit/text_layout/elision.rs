@@ -438,12 +438,12 @@ pub(super) fn spec_elide_keys(spec: &TextSpec, content: &str, scale: f32, mode: 
     key = crate::text::mix_line_layouts(key, &spec.cold.line_layouts);
     let cb = spec.cold.code_block_style.layout();
     if !cb.is_default() && blocks.is_some_and(|b| b.contains(&crate::edit::Block::Code)) {
-        let mut h = rustc_hash::FxHasher::default();
+        let mut h = rune_core::fx::FxHasher::default();
         std::hash::Hash::hash(&(key, cb.pad_x.map(f32::to_bits), cb.pad_y.map(f32::to_bits), cb.margin_y.to_bits(), cb.line_numbers), &mut h);
         key = std::hash::Hasher::finish(&h);
     }
     if let Some(mt) = spec_middle_options(spec) {
-        let mut h = rustc_hash::FxHasher::default();
+        let mut h = rune_core::fx::FxHasher::default();
         std::hash::Hash::hash(&(key, 0x6d69_645f_7472_756eu64, mt.tail_graphemes, mt.ellipsis_str()), &mut h);
         key = std::hash::Hasher::finish(&h);
     }

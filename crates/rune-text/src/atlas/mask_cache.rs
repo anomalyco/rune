@@ -56,7 +56,7 @@ impl StableKey {
     /// An icon's drawing at `size` (canvas, shortfall and facing) and quantized `stroke_scale`.
     fn icon(icon: &Icon, size: u32, stroke_scale: u16) -> StableKey {
         use std::hash::{Hash, Hasher};
-        let mut h = rustc_hash::FxHasher::default();
+        let mut h = rune_core::fx::FxHasher::default();
         icon.body.hash(&mut h);
         icon.view.to_bits().hash(&mut h);
         Self::from_icon_id(h.finish(), size, stroke_scale)
@@ -307,6 +307,9 @@ pub(crate) struct Masks {
     fonts: FxHashMap<u64, (parley::fontique::Blob<u8>, Option<u64>)>,
     /// Each icon the atlas was asked for (its `icons` key), by the key a write stores it under.
     icons: FxHashMap<super::IconKey, StableKey>,
+    /// Reusable live-font scratch set for `TextSystem::trim_masks` so repeat `rest()` calls
+    /// perform zero temporary allocations.
+    live_fonts_scratch: FxHashSet<u64>,
     saving: Saving,
 }
 
@@ -344,7 +347,7 @@ impl Masks {
         }
         self.icons.retain(|k, _| live.contains_key(k));
         let cap = self.icons.len().saturating_mul(2).max(16);
-        if self.icons.capacity() > cap {
+        if self.icons.capacity() > crate::hash_usable_cap(cap) {
             self.icons.shrink_to(cap);
         }
     }
@@ -356,7 +359,7 @@ impl Masks {
         }
         self.fonts.retain(|id, _| live.contains(id));
         let cap = self.fonts.len().saturating_mul(2).max(8);
-        if self.fonts.capacity() > cap {
+        if self.fonts.capacity() > crate::hash_usable_cap(cap) {
             self.fonts.shrink_to(cap);
         }
     }
@@ -419,7 +422,7 @@ const _: () = {
 fn font_identity(bytes: &[u8]) -> u64 {
     use std::hash::Hasher;
     const EDGE: usize = 64 * 1024;
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     h.write_usize(bytes.len());
     h.write(&bytes[..bytes.len().min(EDGE)]);
     h.write(&bytes[bytes.len().saturating_sub(EDGE)..]);

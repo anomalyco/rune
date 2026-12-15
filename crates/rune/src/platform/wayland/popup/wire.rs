@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 
 use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 use winit::platform::wayland::WindowExtWayland;
 use winit::window::Window;
 

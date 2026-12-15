@@ -192,11 +192,11 @@ fn session(p: &Pending) -> Option<DragOutcome> {
 const MAX_CUSTOM_FORMATS: usize = 256;
 
 struct FormatCache {
-    by_name: rustc_hash::FxHashMap<String, u16>,
+    by_name: rune_core::fx::FxHashMap<String, u16>,
 }
 
 impl FormatCache {
-    fn new() -> Self { Self { by_name: rustc_hash::FxHashMap::default() } }
+    fn new() -> Self { Self { by_name: rune_core::fx::FxHashMap::default() } }
 
     fn get_or_register(&mut self, mime: &str, register: impl FnOnce(&str) -> u16) -> Option<u16> {
         let key: std::borrow::Cow<'_, str> = if mime.bytes().any(|b| b.is_ascii_uppercase()) {

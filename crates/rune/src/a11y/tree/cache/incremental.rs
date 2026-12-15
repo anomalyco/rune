@@ -1,7 +1,7 @@
 //! The incremental accessibility walk over [`WalkCache`]: matches last turn's nodes, propagates
 //! clean subtrees bottom-up, and walks top-down reusing every subtree that didn't change.
 
-use accesskit::Role;
+use rune_a11y::Role;
 
 use super::super::super::key_index::{NodeIx, Relations};
 use super::super::super::node::{self, A11yModalMask};

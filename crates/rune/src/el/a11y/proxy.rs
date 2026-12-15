@@ -2,6 +2,8 @@
 //! `El::a11y_scroll_y`, `El::a11y_selected`, `El::a11y_actions`, `El::a11y_omit_bounds`,
 //! `El::a11y_focused`, `El::a11y_modal`).
 
+use crate::accesskit;
+
 use super::*;
 
 /// Cold-stored AccessKit proxy state inside [`A11yMore`]. Elements that do not call any

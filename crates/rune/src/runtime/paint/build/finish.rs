@@ -387,18 +387,22 @@ impl RuntimeCore {
             });
             let clip_id = self.paint.store_inh_clips(parent_clip_id, full_clip, clip, &mut next_cold);
             let cold_idx = self.paint.store_inh_cold(parent_cold, next_cold);
-            self.paint.inh_scratch[i] = Inh {
-                opacity: effective_opacity,
+            let mod_id = self.paint.store_inh_mod(pinh.mod_id, inh::InhMod {
                 paint_opacity: o,
                 hit_opacity: hit_opacity * kids_fade,
                 scale,
-                dx,
-                dy,
                 group,
                 mark,
                 turn: turn_index,
-                cold: cold_idx,
+            });
+            self.paint.inh_scratch[i] = Inh {
+                opacity: effective_opacity,
+                dx,
+                dy,
                 rigid: next_rigid,
+                cold: cold_idx,
+                mod_id,
+                clip_id,
                 scale_motion,
                 flags: Inh::pack_flags(
                     held_moving,
@@ -410,7 +414,6 @@ impl RuntimeCore {
                     steps,
                     pinh.snap_shifted() || un_snapped_offset,
                 ),
-                clip_id,
             };
             // Shown only under its group's hover, it takes presses where the pointer hovers the
             // group: a press in the same frame as the move that reveals it finds it, as a page's

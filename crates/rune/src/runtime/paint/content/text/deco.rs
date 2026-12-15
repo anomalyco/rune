@@ -183,6 +183,8 @@ impl RuntimeCore {
                     let base_line = flow.piece_line_offset(&piece) as u32;
                     for d in &mut self.paint.deco_scratch[from..] {
                         d.byte = piece.content(d.byte as usize) as u32;
+                        d.start_byte = piece.content(d.start_byte as usize) as u32;
+                        d.end_byte = piece.content(d.end_byte as usize) as u32;
                         d.line_index += base_line;
                     }
                     for pi in &mut self.paint.pill_icons_scratch[icons_from..] {
@@ -386,6 +388,8 @@ impl RuntimeCore {
                         let base_line = flow.piece_line_offset(&piece) as u32;
                         for d in &mut self.paint.deco_scratch[from..] {
                             d.byte = piece.content(d.byte as usize) as u32;
+                            d.start_byte = piece.content(d.start_byte as usize) as u32;
+                            d.end_byte = piece.content(d.end_byte as usize) as u32;
                             d.line_index += base_line;
                         }
                     }

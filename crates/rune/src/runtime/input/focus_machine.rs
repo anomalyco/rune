@@ -513,7 +513,7 @@ pub(crate) struct KeyboardState {
     pub(super) unmounted_focused: Vec<std::sync::Weak<crate::edit::History>>,
     /// Requested flags last synced per bound input path, paired with a commit generation for O(1)
     /// pruning when inputs unmount.
-    pub(super) synced_inputs: rustc_hash::FxHashMap<String, (SyncedInputFlags, u64)>,
+    pub(super) synced_inputs: rune_core::fx::FxHashMap<String, (SyncedInputFlags, u64)>,
     /// Monotonic generation bumped on every full focus sync pass to prune unmounted inputs.
     pub(super) synced_inputs_gen: u64,
     /// The modifiers `App::on_modifiers` last heard.
@@ -597,7 +597,7 @@ impl KeyboardState {
             in_back_gesture: false,
             native_view_focus: crate::native_view::focus::NativeViewFocus::default(),
             unmounted_focused: Vec::new(),
-            synced_inputs: rustc_hash::FxHashMap::default(),
+            synced_inputs: rune_core::fx::FxHashMap::default(),
             synced_inputs_gen: 0,
             modal_scope: None,
         }

@@ -104,7 +104,7 @@ pub struct App<S: 'static> {
     pub(crate) spec: AppSpec<S>,
     pub(crate) chrome: crate::Chrome,
     pub(crate) titlebar: Option<crate::Titlebar>,
-    init: Option<Box<dyn FnOnce() -> S>>,
+    init: run::AppInit<S>,
     argv: Option<Vec<String>>,
     pub(crate) open: bool,
     pub(crate) release_gpu: bool,
@@ -163,7 +163,7 @@ pub struct App<S: 'static> {
     /// windows over `S` at startup.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) shared_state: Option<std::rc::Rc<crate::runtime::SharedState<S>>>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) web_overlays: Vec<crate::platform::web_math::in_canvas::PendingWebOverlay>,
@@ -205,6 +205,7 @@ pub struct App<S: 'static> {
     pub(crate) on_gpu_fallback: Option<OnGpuFallback>,
     pub(crate) macos_window: crate::MacWindowOptions,
     pub(crate) windows_window: crate::WindowsWindowOptions,
+    pub(crate) linux_window: crate::LinuxWindowOptions,
     pub(crate) exclude_from_capture: Option<bool>,
     pub(crate) keep_awake: bool,
     pub(crate) system_chrome: crate::SystemChrome,
@@ -285,7 +286,7 @@ impl<S: 'static> App<S> {
             spec,
             chrome: crate::Chrome::DEFAULT,
             titlebar: None,
-            init: None,
+            init: run::AppInit::Spec,
             argv: None,
             open: true,
             release_gpu: false,
@@ -328,7 +329,7 @@ impl<S: 'static> App<S> {
             single_instance_dbus: true,
             shared,
             shared_state: None,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             overlays: Vec::new(),
             #[cfg(target_arch = "wasm32")]
             web_overlays: Vec::new(),
@@ -359,6 +360,7 @@ impl<S: 'static> App<S> {
             on_gpu_fallback: None,
             macos_window: crate::MacWindowOptions::default(),
             windows_window: crate::WindowsWindowOptions::default(),
+            linux_window: crate::LinuxWindowOptions::default(),
             exclude_from_capture: None,
             keep_awake: false,
             system_chrome: crate::SystemChrome::default(),
@@ -431,7 +433,7 @@ impl<S: 'static> App<S> {
     /// Headless runs host overlays under `spec.name` (listed by `--list-windows`,
     /// selectable with `--window` and script `"window"`, and composited on `--desktop`).
     pub fn overlay<T: 'static>(&mut self, spec: crate::OverlaySpec<T>, state: T) -> crate::overlay::OverlayHandle<T> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             let mut spec = spec;
             if spec.runtime.emoji_family.is_none() {
@@ -467,6 +469,11 @@ impl<S: 'static> App<S> {
             self.web_overlays.push(pending);
             handle
         }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let _ = (spec, state);
+            crate::overlay::OverlayHandle::disconnected()
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -488,9 +495,9 @@ impl<S: 'static> App<S> {
 
     #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
     pub(crate) fn has_pending_headless_overlays(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         { !self.overlays.is_empty() || self.shared.core.has_overlays() }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         false
     }
 

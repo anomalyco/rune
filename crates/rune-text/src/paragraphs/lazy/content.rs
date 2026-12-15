@@ -65,6 +65,17 @@ impl LazyContent {
         self.len
     }
 
+    /// Returns the underlying whole-document `Rc<str>` when backed by a single unsliced piece
+    /// covering the entire buffer (`start == 0` and `end == src.len()`), never exposing sliced
+    /// or multi-piece backing buffers.
+    #[inline]
+    pub(in crate::paragraphs) fn as_whole_rc(&self) -> Option<&Rc<str>> {
+        match self.pieces.as_ref() {
+            [p] if p.start == 0 && p.end as usize == p.src.len() => Some(&p.src),
+            _ => None,
+        }
+    }
+
     /// Slices document byte range `range`: returns `Cow::Borrowed` in O(log P) when contained in a
     /// single piece, or concatenates across piece boundaries into `Cow::Owned`.
     pub(in crate::paragraphs) fn slice(&self, range: Range<usize>) -> Cow<'_, str> {

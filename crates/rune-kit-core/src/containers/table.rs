@@ -277,13 +277,13 @@ impl TableColumn {
 /// A cell's content: text that truncates (its whole text shows as a tooltip when cut short), or
 /// any element.
 pub struct Cell {
-    content: CellContent,
-    color: Option<Color>,
-    mono: bool,
-    muted: bool,
+    pub(crate) content: CellContent,
+    pub(crate) color: Option<Color>,
+    pub(crate) mono: bool,
+    pub(crate) muted: bool,
 }
 
-enum CellContent {
+pub(crate) enum CellContent {
     Text(String),
     El(El),
 }

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use rune_motion::{NodeId, Vec2};
 use rune_paint::Instance;
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::composite::CompositeShifts;
 use super::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
@@ -38,6 +38,7 @@ mod pool;
 #[cfg(test)]
 mod pool_tests;
 mod pose;
+pub use pose::{ArmAttemptEvent, ArmAttemptState, step_arm_attempt};
 
 /// Maximum in-flight host drawable-to-[`FrameId`] correlations retained per window.
 const MAX_PENDING_HOST_FRAMES: usize = 64;
@@ -285,9 +286,8 @@ pub struct PresentBridge {
     last_commit_had_ops: bool,
     /// Fingerprint of the previous frame's base stream captured in `begin_paint` before swap.
     prev_base_fingerprint: Option<host_hit::BaseStreamFingerprint>,
-    /// Last `base_stream_rev` for which host arming was already attempted (prevents re-arming on
-    /// repeated non-pose frames that did not rebuild the retained scene).
-    last_arm_attempted_rev: u64,
+    /// Explicit state machine tracking host arming outcomes against `base_stream_rev`.
+    arm_attempt: pose::ArmAttemptState,
     /// Set when at least one pose-only frame ran in the current gesture burst so gesture end
     /// triggers a trailing hover refresh.
     pose_burst_needs_hover_refresh: bool,
@@ -400,7 +400,7 @@ impl PresentBridge {
             base_stream_rev: 0,
             last_commit_had_ops: true,
             prev_base_fingerprint: None,
-            last_arm_attempted_rev: 0,
+            arm_attempt: pose::ArmAttemptState::Untried,
             pose_burst_needs_hover_refresh: false,
             chrome_pose_dirty: false,
             last_applied_chrome: None,

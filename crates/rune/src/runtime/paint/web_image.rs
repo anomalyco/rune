@@ -99,7 +99,7 @@ impl RuntimeCore {
         while let Some(p) = parent {
             let anc = &self.tree.nodes[p];
             parent = anc.parent();
-            if self.paint.inh_scratch[p].turn != 0 {
+            if self.paint.inh_mod_of(&self.paint.inh_scratch[p]).turn != 0 {
                 continue;
             }
             if anc.vis.clip_radius.is_none() && anc.vis.clip_corners.is_none() {
@@ -125,7 +125,7 @@ impl RuntimeCore {
                 }
             });
             let half_px = mw.min(mh) * 0.5;
-            let sc_p = self.paint.inh_scratch[p].scale;
+            let sc_p = self.paint.inh_mod_of(&self.paint.inh_scratch[p]).scale;
             let own_radii_px = raw_radii.map(|v| (v.max(0.0) * sc_p * s).min(half_px));
             let border_inset_px = self.node_active_border_inset_px(p, s);
             let (mask_px, radii_px) = if border_inset_px != [0.0; 4] {

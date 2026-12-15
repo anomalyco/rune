@@ -1,0 +1,1 @@
+- Web: move the `aria-activedescendant` focus proxy out of `<canvas>` fallback content into a canvas-aligned overlay owned via single-owner `aria-owns` and emit live CSS-pixel bounds (`r`) so assistive tech, magnifiers, and browser focus rings receive accurate position and size across scroll, resize, zoom, active-descendant rows, and inline links (Fixes #7477).

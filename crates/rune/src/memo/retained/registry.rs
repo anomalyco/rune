@@ -158,6 +158,11 @@ impl RetainedRegistry {
     }
 
     #[inline]
+    pub(crate) fn window_focused_read(&self) -> bool {
+        self.region_reads.window_focused
+    }
+
+    #[inline]
     pub(crate) fn clock_generation_read(&self) -> bool {
         self.region_reads.clock_generation
     }
@@ -191,6 +196,7 @@ impl RetainedRegistry {
         self.staging_pass = true;
         if let Some(existing) = self.staged.iter_mut().find(|s| s.id == staged.id) {
             existing.duplicate_in_pass = true;
+            existing.region_reads = existing.region_reads.merge(staged.region_reads);
             return;
         }
         self.staged_path_to_id.insert(staged.path.clone(), staged.id);

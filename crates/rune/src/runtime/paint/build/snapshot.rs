@@ -16,6 +16,8 @@ mod custom_text_tests;
 #[cfg(test)]
 mod dot_cycle_tests;
 #[cfg(test)]
+mod fill_text_bytes_tests;
+#[cfg(test)]
 mod metadata_tests;
 #[cfg(test)]
 mod provenance_tests;
@@ -177,7 +179,7 @@ pub enum PaintCommand {
     ///
     /// `role` identifies semantic intent: `"surface"`, `"dot_cycle"`, `"selection"`, `"highlight"`,
     /// `"span_background"`, `"underline"`, `"strikethrough"`, `"overline"`, `"composition"`,
-    /// `"spelling"`, `"block_background"`, `"line_fill"`, or `"tooltip"`.
+    /// `"spelling"`, `"block_background"`, `"line_fill"`, `"tooltip"`, or `"tooltip_keycap"`.
     #[non_exhaustive]
     Fill {
         /// Owning element's index in [`Runtime::elements`](crate::Runtime::elements), or `None`
@@ -191,9 +193,16 @@ pub enum PaintCommand {
         /// (`"underline"`, `"strikethrough"`, `"overline"`, `"highlight"`, `"selection"`,
         /// `"span_background"`, `"spelling"`, `"composition"`), or `None` otherwise.
         text_line_index: Option<usize>,
+        /// UTF-8 byte range within the owning text element's drawn display string covered by this
+        /// text-bound fill (empty `byte..byte` for collapsed caret highlights; `0..mask_len` for
+        /// masked secure selections), or `None` for non-text fills.
+        text_bytes: Option<std::ops::Range<usize>>,
         /// Stroke pattern for line-decoration fills (`"underline"`, `"strikethrough"`,
         /// `"overline"`, `"spelling"`, `"composition"`), or `None` for area fills.
         decoration_style: Option<crate::DecorationStyle>,
+        /// Whether an IME `"composition"` underline marks the active target clause (`true` when
+        /// `clause.is_target()` on `"composition"` fills, `false` elsewhere).
+        composition_target: bool,
     },
     /// Draws a border ring with per-side widths `[top, right, bottom, left]` in logical view
     /// points and a single resolved straight-alpha colour.
@@ -691,7 +700,9 @@ impl RuntimeCore {
                     shape,
                     color: fc,
                     text_line_index: None,
+                    text_bytes: None,
                     decoration_style: None,
+                    composition_target: false,
                 });
             }
             if let Some((rw, rc)) = ring {

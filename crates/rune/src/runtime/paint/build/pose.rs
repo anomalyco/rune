@@ -357,7 +357,7 @@ impl crate::runtime::tracks::MotionState {
         &self,
         node_id: NodeId,
         node_parent: Option<usize>,
-        paint: &paint_state::PaintState,
+        paint: &mut paint_state::PaintState,
         pinh: &mut Inh,
         pinh_clips: &mut ([f32; 4], [f32; 4]),
         pcold: &mut InhCold,
@@ -370,22 +370,19 @@ impl crate::runtime::tracks::MotionState {
             [crate::render::NO_CLIP, [0.0; 4], pcold.fade_origin]
         } else {
             pcold.outer.unwrap_or_else(|| {
-                let clip = if pinh.turn != 0 { screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch) } else { pinh_clips.0 };
+                let clip = if paint.inh_mod_of(pinh).turn != 0 { screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch) } else { pinh_clips.0 };
                 [clip, pcold.fade, pcold.fade_origin]
             })
         };
         pinh.opacity = 1.0;
-        pinh.paint_opacity = 1.0;
-        pinh.hit_opacity = 1.0;
         *pinh_clips = (clip, clip);
-        pinh.scale = scale;
+        paint.update_inh_mod(pinh, |m| { m.paint_opacity = 1.0; m.hit_opacity = 1.0; m.scale = scale; m.turn = 0; });
         pinh.dx = dxy[0];
         pinh.dy = dxy[1];
         pinh.scale_motion = ScaleMotion::Still;
         pinh.set_scale_tracked(false);
         pinh.set_in_cache(false);
         pinh.set_skip_paint(false);
-        pinh.turn = 0;
         pcold.fade = fade;
         pcold.fade_origin = fade_origin;
         pcold.paint_fade = fade;
@@ -410,7 +407,7 @@ impl crate::runtime::tracks::MotionState {
     pub(super) fn flight_inh(
         &mut self,
         nodes: &[Node],
-        paint: &paint_state::PaintState,
+        paint: &mut paint_state::PaintState,
         scene: &Scene,
         commit_gen: u64,
         node_id: NodeId,
@@ -429,8 +426,8 @@ impl crate::runtime::tracks::MotionState {
     ) -> Option<FlightDest> {
         let dxy = [pinh.dx - pcold.cover[0], pinh.dy - pcold.cover[1]];
         if lifted && self.launches().launched(node_id) {
-            let orig_clip_top = if pinh.turn != 0 {
-                screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch)[1]
+            let orig_clip_top = if paint.inh_mod_of(pinh).turn != 0 {
+                screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch)[1]
             } else {
                 pinh_clips.0[1]
             };
@@ -524,7 +521,7 @@ impl crate::runtime::tracks::MotionState {
             self.settle_lifted(node_id, node_parent, paint, pinh, pinh_clips, pcold, scale, dxy, [0.0; 2], [0.0; 2]);
             self.flight_clips_mut().apply(node_id, travel, clip_scale, viewport, live, pinh_clips, pcold);
         } else {
-            pinh.scale = scale;
+            paint.update_inh_mod(pinh, |m| m.scale = scale);
             pinh.dx = dxy[0];
             pinh.dy = dxy[1];
             pinh.scale_motion = ScaleMotion::Still;
@@ -720,6 +717,7 @@ pub(super) fn resolve_screen_scale_at(
 /// its subtree snap and paint in screen units without inheriting an ancestor's settling snap layer.
 #[inline]
 pub(super) fn rebase_screen_box(
+    inh_mods: &mut Vec<inh::InhMod>,
     pinh: &mut Inh,
     pcold: &mut InhCold,
     centre: [f32; 2],
@@ -733,7 +731,9 @@ pub(super) fn rebase_screen_box(
         pinh.dy += shift[1];
         pcold.snap_parent = None;
     }
-    pinh.scale = target_ratio;
+    let mut m = *inh::resolve_inh_mod(pinh, inh_mods);
+    m.scale = target_ratio;
+    pinh.mod_id = inh::store_inh_mod_in(inh_mods, pinh.mod_id, m);
     pinh.set_held_moving(false);
     pcold.snap_layer = 0;
     pcold.has_exact_anchor = false;

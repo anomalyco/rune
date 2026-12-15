@@ -13,6 +13,9 @@ impl OverlayCore {
     /// Answers what assistive clients asked of the overlay and sends its tree's changes. An
     /// action draws the frame that runs it.
     fn a11y_turn(&mut self, rt: &mut RuntimeCore) -> bool {
+        if crate::a11y::env_a11y_disabled() {
+            return false;
+        }
         #[cfg(target_os = "windows")]
         let adapter = self.surface.live_mut().and_then(|l| l.a11y.as_mut()).or_else(|| self.cpu.as_mut().and_then(|c| c.a11y.as_mut()));
         #[cfg(not(target_os = "windows"))]

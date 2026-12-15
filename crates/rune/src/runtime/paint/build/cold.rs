@@ -238,8 +238,7 @@ impl RuntimeCore {
         }
         pinh.set_anchor_hidden(true);
         pinh.opacity = 0.0;
-        pinh.paint_opacity = 0.0;
-        pinh.hit_opacity = 0.0;
+        self.paint.update_inh_mod(&mut pinh, |m| { m.paint_opacity = 0.0; m.hit_opacity = 0.0; });
         if let Some(pc) = pcold_buf {
             pinh.cold = self.paint.store_inh_cold(parent_cold, pc);
         }
@@ -520,7 +519,7 @@ impl RuntimeCore {
             .paint
             .unturned_drawn
             .get(v)
-            .filter(|_| self.paint.inh_scratch[v].turn != 0)
+            .filter(|_| self.paint.inh_mod_of(&self.paint.inh_scratch[v]).turn != 0)
             .map_or_else(
                 || self.paint.drawn[v],
                 |&(b, _)| [b[0], b[1], b[2] - b[0], b[3] - b[1]],
@@ -561,7 +560,8 @@ impl RuntimeCore {
             return;
         }
         // Out of its ancestors' layers: their opacity applies directly instead.
-        pinh.paint_opacity = pinh.opacity;
+        let pinh_op = pinh.opacity;
+        self.paint.update_inh_mod(pinh, |m| m.paint_opacity = pinh_op);
         pinh_clips.1 = pinh_clips.0;
         pcold.paint_fade = pcold.fade;
         pcold.paint_fade_origin = pcold.fade_origin;
@@ -586,11 +586,11 @@ impl RuntimeCore {
         for &p_u32 in chain.iter().rev() {
             let p = p_u32 as usize;
             let ancestor = &self.tree.nodes[p];
-            let k = self.paint.inh_scratch[p].turn;
+            let k = self.paint.inh_mod_of(&self.paint.inh_scratch[p]).turn;
             if k != 0
                 && ancestor
                     .parent()
-                    .map_or(0, |pp| self.paint.inh_scratch[pp].turn)
+                    .map_or(0, |pp| self.paint.inh_mod_of(&self.paint.inh_scratch[pp]).turn)
                     != k
             {
                 let t = self.paint.turn_scratch[k as usize - 1];
@@ -631,7 +631,7 @@ impl RuntimeCore {
                         }
                     })
                     .map(|radius| {
-                        let radius = (radius.max(0.0) * self.paint.inh_scratch[p].scale * s)
+                        let radius = (radius.max(0.0) * self.paint.inh_mod_of(&self.paint.inh_scratch[p]).scale * s)
                             .min(mw.min(mh) * 0.5);
                         if ancestor.vis_flags.continuous_corners() && radius > 0.0 {
                             -radius

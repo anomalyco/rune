@@ -428,7 +428,7 @@ pub(in crate::render) mod bin {
     pub(in crate::render) fn plan_layers(
         _instances: &[Instance],
         _viewport: (u32, u32),
-    ) -> (Vec<Layer>, rustc_hash::FxHashMap<u32, u32>) {
-        (Vec::new(), rustc_hash::FxHashMap::default())
+    ) -> (Vec<Layer>, rune_core::fx::FxHashMap<u32, u32>) {
+        (Vec::new(), rune_core::fx::FxHashMap::default())
     }
 }

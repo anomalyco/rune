@@ -801,3 +801,129 @@ fn text_field_and_edit_acts_forward_multi_caret_click_and_default_off() {
     click(&mut rt, "alt", 2.0, alt);
     assert_eq!(rt.state.alt_acts.carets().len(), 2, "EditActs::multi_caret_click(Alt) enables Alt+click");
 }
+
+#[test]
+fn headless_text_field_required_and_required_opt_forward_and_toggle() {
+    struct State {
+        unset: TextEdit,
+        req_input: TextEdit,
+        req_area: TextEdit,
+        opt_field: TextEdit,
+        wrapped_keep: TextEdit,
+        wrapped_clear: TextEdit,
+        ortho: TextEdit,
+        required: bool,
+        opt_required: Option<bool>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let st = style();
+        col()
+            .size(320.0, 260.0)
+            .child(
+                TextField::input(&s.unset, st)
+                    .key("unset")
+                    .label("Unset")
+                    .build()
+                    .size(200.0, 24.0),
+            )
+            .child(
+                TextField::input(&s.req_input, st)
+                    .key("req-input")
+                    .label("Email")
+                    .required(s.required)
+                    .build()
+                    .size(200.0, 24.0),
+            )
+            .child(
+                TextField::area(&s.req_area, st)
+                    .key("req-area")
+                    .label("Summary")
+                    .required(true)
+                    .build()
+                    .size(200.0, 48.0),
+            )
+            .child(
+                TextField::input(&s.opt_field, st)
+                    .key("opt-field")
+                    .label("Optional")
+                    .required_opt(s.opt_required)
+                    .build()
+                    .size(200.0, 24.0),
+            )
+            .child(
+                TextField::wrap(text_input(&s.wrapped_keep, st).single_line().required(true))
+                    .key("wrapped-keep")
+                    .label("Keep")
+                    .required_opt(None)
+                    .build()
+                    .size(200.0, 24.0),
+            )
+            .child(
+                TextField::wrap(text_input(&s.wrapped_clear, st).single_line().required(true))
+                    .key("wrapped-clear")
+                    .label("Clear")
+                    .required_opt(Some(false))
+                    .build()
+                    .size(200.0, 24.0),
+            )
+            .child(
+                TextField::input(&s.ortho, st)
+                    .key("ortho")
+                    .label("Locked")
+                    .required(true)
+                    .invalid(true)
+                    .read_only(true)
+                    .disabled(true)
+                    .build()
+                    .size(200.0, 24.0),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            unset: TextEdit::default(),
+            req_input: TextEdit::default(),
+            req_area: TextEdit::default(),
+            opt_field: TextEdit::default(),
+            wrapped_keep: TextEdit::default(),
+            wrapped_clear: TextEdit::default(),
+            ortho: TextEdit::default(),
+            required: true,
+            opt_required: Some(true),
+        },
+        view,
+        (320.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let tree = rt.accessibility_json();
+    assert!(!has_state(find_a11y(&tree, "unset").unwrap(), "required"));
+    assert!(has_state(find_a11y(&tree, "req-input").unwrap(), "required"));
+    assert!(has_state(find_a11y(&tree, "req-area").unwrap(), "required"));
+    assert!(has_state(find_a11y(&tree, "opt-field").unwrap(), "required"));
+    assert!(has_state(find_a11y(&tree, "wrapped-keep").unwrap(), "required"));
+    assert!(!has_state(find_a11y(&tree, "wrapped-clear").unwrap(), "required"));
+
+    let ortho = find_a11y(&tree, "ortho").unwrap();
+    assert!(has_state(ortho, "required"));
+    assert!(has_state(ortho, "invalid"));
+    assert!(has_state(ortho, "read-only"));
+    assert!(has_state(ortho, "disabled"));
+
+    // Toggle `required(false)` and `required_opt(Some(false))` / `required_opt(None)`.
+    rt.update(|s, _| {
+        s.required = false;
+        s.opt_required = Some(false);
+    });
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    assert!(!has_state(find_a11y(&tree, "req-input").unwrap(), "required"));
+    assert!(!has_state(find_a11y(&tree, "opt-field").unwrap(), "required"));
+
+    rt.update(|s, _| s.opt_required = None);
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    assert!(!has_state(find_a11y(&tree, "opt-field").unwrap(), "required"));
+}

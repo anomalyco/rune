@@ -52,6 +52,9 @@ pub struct TextArea {
     stick_bottom: bool,
     invalid: bool,
     read_only: bool,
+    required: Option<bool>,
+    auto_complete: Option<rune::AutoComplete>,
+    active: Option<String>,
     state: State,
     edits: EditActs,
     key_preview: Option<Box<dyn FnOnce(El) -> El>>,
@@ -74,6 +77,9 @@ impl TextArea {
             stick_bottom: false,
             invalid: false,
             read_only: false,
+            required: None,
+            auto_complete: None,
+            active: None,
             state: State::Rest,
             edits: EditActs::default(),
             key_preview: None,
@@ -313,6 +319,9 @@ impl TextArea {
             .disabled(disabled)
             .invalid(self.invalid)
             .read_only(self.read_only)
+            .required_opt(self.required)
+            .auto_complete_opt(self.auto_complete)
+            .active_descendant(self.active)
             .with_edits(self.edits)
             .build();
         let line = style.line_px();

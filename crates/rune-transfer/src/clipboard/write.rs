@@ -268,6 +268,12 @@ impl ClipboardWrite {
         self.clear_after.is_some()
     }
 
+    /// Whether this queued secret write has been cancelled (for example via
+    /// [`SecretCopy::clear_now`]) before reaching the clipboard backend.
+    pub fn is_cancelled(&self) -> bool {
+        self.slot().is_some_and(|s| s.cancelled())
+    }
+
     #[doc(hidden)]
     pub fn slot(&self) -> Option<&Arc<Slot>> {
         self.secret.as_ref().map(|u| &u.0)

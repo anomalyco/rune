@@ -614,7 +614,7 @@ impl RuntimeCore {
             let parent_group = n
                 .parent()
                 .and_then(|p| self.paint.inh_scratch.get(p))
-                .map_or(0.0, |h| h.group);
+                .map_or(0.0, |h| self.paint.inh_mod_of(h).group);
             group_paint_lit(
                 &self.scene,
                 self.kbd.focus.keyboard(),

@@ -19,14 +19,15 @@ use rune::{
 };
 
 use crate::layout::{
-    CARD_GAP, FILTER_BAR_H, HEADER_H, LayoutMode, MasonryPlan, Palette, SHELF_OVERSCAN_EDGE,
-    SHELF_OVERSCAN_VP, SHELF_PAD, STRIP_H, UNIFORM_CARD_H, UNIFORM_MEDIA_H, WINDOW_H, WINDOW_W,
-    build_card, empty_shelf_state, mode_pill, shelf_columns, tag_chip, tile_mask_for_band,
+    CARD_GAP, FILTER_BAR_H, HEADER_H, LaunchOverscanEffect, LaunchOverscanEvent,
+    LaunchOverscanState, LayoutMode, MasonryPlan, Palette, PrewarmedShelf, SHELF_OVERSCAN_EDGE,
+    SHELF_PAD, STRIP_H, UNIFORM_CARD_H, UNIFORM_MEDIA_H, WINDOW_H, WINDOW_W, build_card,
+    empty_shelf_state, mode_pill, shelf_columns, tag_chip, tile_mask_for_band,
 };
 use crate::probes::{
-    FirstPixelsPhase, FrameKind, IdleRamPhase, MAX_DISCARD_RETRIES, ProbeKind, ProbeRecorder,
-    ProbeState, SHELF_SCROLL_KEY, ScrollStep, emit_json_line, first_pixels_elapsed,
-    first_pixels_json, idle_ram_json, parse_args,
+    FirstPixelsPhase, FrameKind, IdleRamPhase, MAX_DISCARD_RETRIES, ProbeRecorder, ProbeState,
+    SHELF_SCROLL_KEY, ScrollStep, emit_json_line, first_pixels_elapsed, first_pixels_json,
+    idle_ram_json, parse_args,
 };
 use crate::tiles::{Catalog, ITEM_COUNT, TAG_KEYS, TAGS, format_prefixed_usize};
 
@@ -47,6 +48,7 @@ struct AppState {
     scroll_y: Cell<f32>,
     status_cache: RefCell<Option<((LayoutMode, usize, Option<usize>), Rc<str>)>>,
     handle: AppHandle<AppState>,
+    overscan: LaunchOverscanState,
     probe: ProbeState,
     recorder: Rc<RefCell<ProbeRecorder>>,
     exit_code: Rc<Cell<i32>>,
@@ -55,53 +57,6 @@ struct AppState {
 }
 
 impl AppState {
-    fn new(
-        mode: LayoutMode,
-        probe: ProbeKind,
-        handle: AppHandle<AppState>,
-        recorder: Rc<RefCell<ProbeRecorder>>,
-        exit_code: Rc<Cell<i32>>,
-        boot_instant: Instant,
-        boot_age: Duration,
-    ) -> Self {
-        let catalog = Catalog::build();
-        let visible: Vec<usize> = (0..catalog.items.len()).collect();
-        let mut masonry = MasonryPlan::empty();
-        if mode == LayoutMode::Masonry {
-            masonry.ensure(&catalog, &visible, WINDOW_W - SHELF_PAD * 2.0, 1);
-        }
-        let initial_tiles = tile_mask_for_band(
-            &catalog,
-            &visible,
-            mode,
-            &masonry,
-            (WINDOW_W, WINDOW_H),
-            0.0,
-            SHELF_OVERSCAN_VP,
-        );
-        catalog.prewarm_tiles(initial_tiles);
-        Self {
-            catalog,
-            mode,
-            search: TextEdit::new(""),
-            last_query: String::new(),
-            tag_filter: None,
-            visible,
-            filter_version: 1,
-            selected_id: None,
-            masonry: RefCell::new(masonry),
-            viewport_size: Cell::new((WINDOW_W, WINDOW_H)),
-            scroll_y: Cell::new(0.0),
-            status_cache: RefCell::new(None),
-            handle,
-            probe: ProbeState::from_kind(probe),
-            recorder,
-            exit_code,
-            boot_instant,
-            boot_age,
-        }
-    }
-
     fn fail_and_quit(&self, msg: &str, tx: &mut Tx) {
         self.recorder.borrow_mut().current_kind = FrameKind::Ignore;
         eprintln!("shelf-bench: {msg}");
@@ -354,8 +309,30 @@ fn on_static_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx)
     }
 }
 
+fn on_overscan_promoted(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
+    if outcome.is_discarded() {
+        tx.live_only();
+        if s.overscan == LaunchOverscanState::Frame0Armed {
+            tx.after_presented(on_overscan_promoted);
+        }
+        return;
+    }
+    if s.overscan
+        .step(LaunchOverscanEvent::FirstFramePresented)
+        .is_none()
+    {
+        tx.live_only();
+    }
+}
+
 fn poll(s: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    if !matches!(s.probe, ProbeState::FirstPixels(_))
+        && s.overscan.step(LaunchOverscanEvent::PollFrame0)
+            == Some(LaunchOverscanEffect::ArmAfterPresented)
+    {
+        tx.after_presented(on_overscan_promoted);
+    }
     if s.search.text != s.last_query {
         s.rebuild_filter();
         s.scroll_y.set(0.0);
@@ -643,7 +620,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             })
             .virtual_row_heights_version(plan_version)
             .virtual_rows_version(plan_version)
-            .virtual_overscan(SHELF_OVERSCAN_VP, SHELF_OVERSCAN_EDGE)
+            .virtual_overscan(s.overscan.overscan_vp(), SHELF_OVERSCAN_EDGE)
     } else {
         let version = (s.filter_version, uniform_cols, uniform_col_w.round() as u32);
         col()
@@ -684,7 +661,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             )
             .virtual_grid_cols(uniform_cols)
             .virtual_rows_version(version)
-            .virtual_overscan(SHELF_OVERSCAN_VP, SHELF_OVERSCAN_EDGE)
+            .virtual_overscan(s.overscan.overscan_vp(), SHELF_OVERSCAN_EDGE)
     };
 
     col()
@@ -776,17 +753,34 @@ fn main() {
     let handle = app.handle();
     let (mode, probe) = (cfg.mode, cfg.probe);
     let state_exit = Rc::clone(&exit_code);
-    app.init(move || {
-        AppState::new(
+    app.init_send(
+        move || PrewarmedShelf::build(mode),
+        move |PrewarmedShelf {
+                  catalog,
+                  visible,
+                  masonry,
+              }| AppState {
+            catalog,
             mode,
-            probe,
+            search: TextEdit::new(""),
+            last_query: String::new(),
+            tag_filter: None,
+            visible,
+            filter_version: 1,
+            selected_id: None,
+            masonry: RefCell::new(masonry),
+            viewport_size: Cell::new((WINDOW_W, WINDOW_H)),
+            scroll_y: Cell::new(0.0),
+            status_cache: RefCell::new(None),
             handle,
+            overscan: LaunchOverscanState::Frame0Pending,
+            probe: ProbeState::from_kind(probe),
             recorder,
-            state_exit,
+            exit_code: state_exit,
             boot_instant,
             boot_age,
-        )
-    })
+        },
+    )
     .run();
     if exit_code.get() != 0 {
         std::process::exit(exit_code.get());

@@ -1,7 +1,7 @@
 //! Headless tests for `El::aria_disabled`, `HasPopup`, `Orientation`, and the WAI-ARIA
 //! setters `multiselectable`, `required`, `has_popup`, `orientation`, `controls`, and `owns`.
 
-use accesskit::{Action as Ak, HasPopup as AkHasPopup, Orientation as AkOrientation};
+use rune_a11y::{Action as Ak, HasPopup as AkHasPopup, Orientation as AkOrientation};
 use serde_json::{Value, json};
 
 use crate::edit::Key;
@@ -840,7 +840,7 @@ fn scrollbar_role_maps_to_accesskit_scrollbar_for_plain_and_interactive_elements
     let (content_id, _) = ak_node(&tree, "content");
 
     let (_, plain) = ak_node(&tree, "bar-plain");
-    assert_eq!(plain.role(), accesskit::Role::ScrollBar);
+    assert_eq!(plain.role(), rune_a11y::Role::ScrollBar);
     assert_eq!(plain.label(), Some("Document position"));
     assert_eq!(plain.value(), Some("Line 25 of 100"));
     assert_eq!(plain.numeric_value(), Some(25.0));
@@ -851,7 +851,7 @@ fn scrollbar_role_maps_to_accesskit_scrollbar_for_plain_and_interactive_elements
     assert_eq!(plain.controls(), &[content_id]);
 
     let (_, interactive) = ak_node(&tree, "bar-interactive");
-    assert_eq!(interactive.role(), accesskit::Role::ScrollBar);
+    assert_eq!(interactive.role(), rune_a11y::Role::ScrollBar);
     assert_eq!(interactive.label(), Some("Code position"));
     assert_eq!(interactive.value(), Some("Line 25 of 100"));
     assert_eq!(interactive.numeric_value(), Some(25.0));
@@ -863,9 +863,9 @@ fn scrollbar_role_maps_to_accesskit_scrollbar_for_plain_and_interactive_elements
 
     // Existing slider and unknown-role fallback defaults stay unchanged.
     let (_, slider) = ak_node(&tree, "slider-ref");
-    assert_eq!(slider.role(), accesskit::Role::Slider);
+    assert_eq!(slider.role(), rune_a11y::Role::Slider);
     let (_, unknown) = ak_node(&tree, "unknown-role");
-    assert_eq!(unknown.role(), accesskit::Role::Button);
+    assert_eq!(unknown.role(), rune_a11y::Role::Button);
 
     let dump = rt.accessibility_json();
     let plain_json = find(&dump, "bar-plain").expect("bar-plain in accessibility_json");

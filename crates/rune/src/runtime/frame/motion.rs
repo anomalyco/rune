@@ -191,7 +191,7 @@ impl RuntimeCore {
         res.relaid_out || res.needs_virtual_commit
     }
 
-    fn sync_scroll_updates(
+    pub(in crate::runtime) fn sync_scroll_updates(
         &mut self,
         app: &mut dyn AppDriver,
         completions_queued: bool,
@@ -427,6 +427,9 @@ impl RuntimeCore {
             self.commit.sync_scene_gauge(&self.scene);
             return animating;
         }
+        let scroll_moved = scroll_anim || snap_moved || told_scroll || self.scroll.scrolls.values().any(|st| st.frame_scroll_motion);
+        let pre_obs_dirty = scroll_moved
+            && self.sync_scroll_observers_before_build(app, completions_queued, &mut sources, &mut waits, &mut animating);
         self.paint.begin_frame();
         self.begin_exit_mask();
         let forced_off = self.paint.keep_off_once();
@@ -462,7 +465,7 @@ impl RuntimeCore {
         self.finish_keeps();
         self.paint.drawn_rect_wrote = self.write_drawn_rects();
         self.step_placeholder_clearance();
-        let mut post_anim = build_anim | self.paint.drawn_rect_wrote;
+        let mut post_anim = build_anim | self.paint.drawn_rect_wrote | pre_obs_dirty;
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         let edge = self.laid_edge_scroll(app);
         if edge.repaint {

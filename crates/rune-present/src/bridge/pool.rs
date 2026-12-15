@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use rune_motion::NodeId;
 use rune_paint::Instance;
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::{FallbackPose, PresentBridge};
 use super::commit::FallbackEntry;

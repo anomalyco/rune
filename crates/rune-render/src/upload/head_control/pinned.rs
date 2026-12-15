@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::atomic::AtomicUsize;
 use std::thread::LocalKey;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 static NEXT_THREAD_KEY: AtomicU64 = AtomicU64::new(1);
 static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);

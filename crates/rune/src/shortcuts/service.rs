@@ -41,6 +41,7 @@ type Connect = fn(bool, Sink) -> Result<NativeBackend, ShortcutError>;
 struct ShortcutsHooks {
     connect: Connect,
     system_owner: fn(&super::Shortcut) -> Option<String>,
+    release: fn(&mut Engine),
 }
 
 static SHORTCUTS_HOOK: crate::runtime::hooks::HookSlot<ShortcutsHooks> =
@@ -62,6 +63,7 @@ fn register_shortcuts_cold() {
     SHORTCUTS_HOOK.register(ShortcutsHooks {
         connect: super::backend,
         system_owner: super::system_owner,
+        release: Engine::release,
     });
 }
 
@@ -412,8 +414,8 @@ impl Guard {
                 // The close ends every host counted by now. None installed since this one, or the
                 // slot would hold its engine.
                 closing.ended = self.control.hosts.load(Ordering::Relaxed);
-                if SHORTCUTS_HOOK.get().is_some() {
-                    own.engine.lock().unwrap().release();
+                if let Some(h) = SHORTCUTS_HOOK.get() {
+                    (h.release)(&mut own.engine.lock().unwrap());
                 }
             }
         }

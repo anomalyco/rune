@@ -17,9 +17,17 @@ mod commit;
 mod slot;
 mod tables;
 mod trim;
+mod uniform_grid;
 
 pub(crate) use slot::RetainedSlot;
 pub use slot::{BoxLayout, SlotChildIter, SlotId};
+pub(crate) use uniform_grid::{
+    ChildPlacementStyle, MAX_UNIFORM_GRID_DIRTY, OverflowEdges, UniformDirtyEvent,
+    UniformDirtyState, UniformGridCache, UniformGridSig, align_uniform_item_axis,
+    compute_uniform_track_offsets, fixed_track_length, inspect_uniform_explicit_axis,
+    invalidate_uniform_grid_ancestor, non_neg_length, rect_bits, uniform_track_sum,
+    validate_uniform_child,
+};
 
 use taffy::DetailedGridInfo;
 use taffy::compute::compute_root_layout;
@@ -34,11 +42,12 @@ use crate::view::LayoutStoreView;
 use slot::{INSET_INLINE_PAD, INSET_SIDE, INSET_ZERO, MUTATED_BIT, reserve_quarter_octave};
 use tables::{KeyMap, preserve_inline_inset};
 
-/// Self-contained detached layout snapshot for one node in a parked subtree (`CompactCache`
-/// without overflow slab handles, plus resolved unrounded `box_rect` and `inset`).
+/// Self-contained detached layout snapshot for one node in a parked subtree (`CompactCache`,
+/// optional OOF-free `ParkedColdFinal`, plus resolved unrounded `box_rect` and `inset`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ParkedSlotLayout {
     pub cache: crate::cache::CompactCache,
+    pub(crate) cold_final: Option<crate::cache::ParkedColdFinal>,
     pub box_rect: [f32; 4],
     pub inset: [f32; 4],
 }
@@ -86,6 +95,8 @@ pub struct LayoutStore {
     prev_children: Vec<u32>,
     pub(crate) curr_children: Vec<u32>,
     child_scratch: Vec<u32>,
+    commit_dirty_slots: Vec<u32>,
+    dirty_child_positions: Vec<u32>,
     mutated_slots: Vec<u32>,
     /// Dense lists of mounted slot indices from the current and previous commits so
     /// `finish_flatten` unmounts only slots whose `node_idx[s] == UNMOUNTED`.
@@ -99,6 +110,7 @@ pub struct LayoutStore {
     pub(crate) boxes_clean_since_apply: bool,
     pub(crate) cache_overflows: CacheOverflowPool,
     pub(crate) grid_infos: KeyMap<DetailedLayoutInfo>,
+    pub(crate) uniform_grids: KeyMap<UniformGridCache>,
     /// Whether to retain `DetailedGridInfo` for grids without out-of-flow children (inspector opt-in).
     pub(crate) retain_grid_info: bool,
     resolved_insets: KeyMap<[f32; 4]>,
@@ -132,6 +144,8 @@ impl LayoutStore {
             prev_children: Vec::with_capacity(capacity),
             curr_children: Vec::with_capacity(capacity),
             child_scratch: Vec::with_capacity(if capacity == 0 { 0 } else { 64 }),
+            commit_dirty_slots: Vec::new(),
+            dirty_child_positions: Vec::new(),
             mutated_slots: Vec::new(),
             curr_live_slots: Vec::with_capacity(capacity),
             prev_live_slots: Vec::with_capacity(capacity),
@@ -139,6 +153,7 @@ impl LayoutStore {
             boxes_clean_since_apply: false,
             cache_overflows: CacheOverflowPool::new(),
             grid_infos: KeyMap::default(),
+            uniform_grids: KeyMap::default(),
             retain_grid_info: false,
             resolved_insets: KeyMap::default(),
             scroll_cull_targets: Vec::new(),
@@ -242,14 +257,22 @@ impl LayoutStore {
     pub fn mounted_style(&self, key: u64, id: SlotId) -> Option<&CompactStyle> {
         let idx = id.0 as usize;
         if self.slot_owns_key(key, id)
-            && self.node_idx.get(idx).copied().is_some_and(|n| n != UNMOUNTED)
+            && self
+                .node_idx
+                .get(idx)
+                .copied()
+                .is_some_and(|n| n != UNMOUNTED)
         {
             debug_assert_eq!(self.key_get(key), Some(id.0));
             self.slots.get(idx).map(|s| &s.style)
         } else {
             debug_assert!(
                 self.key_get(key) != Some(id.0)
-                    || self.node_idx.get(idx).copied().is_none_or(|n| n == UNMOUNTED)
+                    || self
+                        .node_idx
+                        .get(idx)
+                        .copied()
+                        .is_none_or(|n| n == UNMOUNTED)
             );
             None
         }
@@ -304,6 +327,7 @@ impl LayoutStore {
             self.resolved_insets.remove(&(idx as u64));
         }
         slot.set_inset_mode(INSET_ZERO);
+        self.uniform_grids.clear();
         self.mark_box_written(idx);
     }
 
@@ -364,28 +388,27 @@ impl LayoutStore {
     }
 
     /// Captures a self-contained [`ParkedSlotLayout`] (`CompactCache` with overflow measures
-    /// stripped + `box_rect` + `inset`) for an outgoing slot before `finish_flatten` recycles it.
-    /// Clears the snapshotted cache when `cold_final` or `DetailedGridInfo` would be required.
+    /// stripped, optional OOF-free `ParkedColdFinal`, `box_rect`, and `inset`) before recycling.
+    /// Clears the snapshotted cache only when `DetailedGridInfo` or `OofCandidates` are present.
     #[inline]
     pub fn snapshot_parked_slot(&mut self, id: SlotId) -> ParkedSlotLayout {
         let idx = id.0 as usize;
-        let box_rect = self.slots[idx].box_rect;
-        let inset = self.box_layout(id).inset;
+        let (box_rect, inset) = (self.slots[idx].box_rect, self.box_layout(id).inset);
         let has_grid_info =
             !self.grid_infos.is_empty() && self.grid_infos.contains_key(&(id.0 as u64));
         let slot = &mut self.slots[idx];
         slot.cache
             .strip_overflow_measures(&mut slot.cache_overflow, &mut self.cache_overflows);
-        let cache = if slot.cache_overflow == NO_OVERFLOW && !has_grid_info {
-            slot.cache
+        let (cache, cold_final) = if has_grid_info {
+            (crate::cache::CompactCache::new(), None)
+        } else if slot.cache_overflow == NO_OVERFLOW {
+            (slot.cache, None)
+        } else if let Some(cf) = self.cache_overflows.parked_cold_final(slot.cache_overflow) {
+            (slot.cache, Some(cf))
         } else {
-            crate::cache::CompactCache::new()
+            (crate::cache::CompactCache::new(), None)
         };
-        ParkedSlotLayout {
-            cache,
-            box_rect,
-            inset,
-        }
+        ParkedSlotLayout { cache, cold_final, box_rect, inset }
     }
 
     #[inline(always)]
@@ -395,7 +418,11 @@ impl LayoutStore {
         let inset = match slot.inset_mode() {
             INSET_ZERO => [0.0; 4],
             INSET_INLINE_PAD => slot.style.inline_length_padding().unwrap_or([0.0; 4]),
-            _ => self.resolved_insets.get(&(id.0 as u64)).copied().unwrap_or([0.0; 4]),
+            _ => self
+                .resolved_insets
+                .get(&(id.0 as u64))
+                .copied()
+                .unwrap_or([0.0; 4]),
         };
         BoxLayout { x, y, w, h, inset }
     }
@@ -480,6 +507,7 @@ impl LayoutStore {
             mutated_slots,
             cache_overflows,
             grid_infos,
+            uniform_grids,
             resolved_insets,
             ..
         } = self;
@@ -489,17 +517,26 @@ impl LayoutStore {
             mutated_slots.push(id.0);
         }
         preserve_inline_inset(slot, id.0, &style, resolved_insets);
+        let is_oof = style.position().is_out_of_flow();
         slot.style = style;
         if !grid_infos.is_empty() && slot.style.display() != Display::Grid {
             grid_infos.remove(&(id.0 as u64));
         }
+        if !uniform_grids.is_empty() {
+            uniform_grids.remove(&(id.0 as u64));
+        }
         slot.cache.clear(&mut slot.cache_overflow, cache_overflows);
         for anc in ancestors {
             let anc_slot = &mut slots[anc.0 as usize];
-            if matches!(
-                anc_slot.cache.clear(&mut anc_slot.cache_overflow, cache_overflows),
+            let was_empty = matches!(
+                anc_slot
+                    .cache
+                    .clear(&mut anc_slot.cache_overflow, cache_overflows),
                 ClearState::AlreadyEmpty
-            ) {
+            );
+            if !uniform_grids.is_empty() {
+                invalidate_uniform_grid_ancestor(uniform_grids, anc.0, is_oof);
+            } else if was_empty {
                 break;
             }
         }
@@ -513,40 +550,47 @@ impl LayoutStore {
     /// the temporary pinned style.
     #[inline]
     pub fn restore_style_after_subtree(&mut self, id: SlotId, style: CompactStyle) {
-        let Self {
-            slots,
-            cache_overflows,
-            grid_infos,
-            resolved_insets,
-            ..
-        } = self;
-        let slot = &mut slots[id.0 as usize];
-        preserve_inline_inset(slot, id.0, &style, resolved_insets);
+        let slot = &mut self.slots[id.0 as usize];
+        preserve_inline_inset(slot, id.0, &style, &mut self.resolved_insets);
         slot.style = style;
-        if !grid_infos.is_empty() && slot.style.display() != Display::Grid {
-            grid_infos.remove(&(id.0 as u64));
+        if !self.grid_infos.is_empty() && slot.style.display() != Display::Grid {
+            self.grid_infos.remove(&(id.0 as u64));
         }
+        self.uniform_grids.clear();
         slot.cache
-            .invalidate_for_style_restore(&mut slot.cache_overflow, cache_overflows);
+            .invalidate_for_style_restore(&mut slot.cache_overflow, &mut self.cache_overflows);
         self.mark_box_written(id.0 as usize);
     }
 
     /// Clears `id`'s and its ancestors' layout caches without modifying style.
     #[inline]
-    pub fn mark_dirty_and_ancestors(&mut self, id: SlotId, ancestors: impl IntoIterator<Item = SlotId>) {
+    pub fn mark_dirty_and_ancestors(
+        &mut self,
+        id: SlotId,
+        ancestors: impl IntoIterator<Item = SlotId>,
+    ) {
         let Self {
             slots,
             cache_overflows,
+            uniform_grids,
             ..
         } = self;
         let slot = &mut slots[id.0 as usize];
         slot.cache.clear(&mut slot.cache_overflow, cache_overflows);
+        if !uniform_grids.is_empty() {
+            invalidate_uniform_grid_ancestor(uniform_grids, id.0, false);
+        }
         for anc in ancestors {
             let anc_slot = &mut slots[anc.0 as usize];
-            if matches!(
-                anc_slot.cache.clear(&mut anc_slot.cache_overflow, cache_overflows),
+            let was_empty = matches!(
+                anc_slot
+                    .cache
+                    .clear(&mut anc_slot.cache_overflow, cache_overflows),
                 ClearState::AlreadyEmpty
-            ) {
+            );
+            if !uniform_grids.is_empty() {
+                invalidate_uniform_grid_ancestor(uniform_grids, anc.0, false);
+            } else if was_empty {
                 break;
             }
         }
@@ -556,22 +600,16 @@ impl LayoutStore {
     /// offscreen definite-height row so its next entry into the active window solves cleanly.
     #[inline]
     pub fn clear_slot_cache(&mut self, id: SlotId) {
-        let Self {
-            slots,
-            cache_overflows,
-            ..
-        } = self;
-        if let Some(slot) = slots.get_mut(id.0 as usize) {
-            slot.cache.clear(&mut slot.cache_overflow, cache_overflows);
+        if let Some(slot) = self.slots.get_mut(id.0 as usize) {
+            slot.cache
+                .clear(&mut slot.cache_overflow, &mut self.cache_overflows);
         }
+        self.overflow_uniform_grids(None);
     }
 
     /// Installs active offscreen scroll-cull targets for the upcoming layout solve.
     #[inline]
-    pub fn set_scroll_cull_targets(
-        &mut self,
-        targets: Vec<crate::flex::cull::ScrollCullTarget>,
-    ) {
+    pub fn set_scroll_cull_targets(&mut self, targets: Vec<crate::flex::cull::ScrollCullTarget>) {
         self.scroll_cull_targets = targets;
     }
 
@@ -612,6 +650,7 @@ impl LayoutStore {
             let slot = &mut slots[s as usize];
             slot.cache.clear(&mut slot.cache_overflow, cache_overflows);
         }
+        self.uniform_grids.clear();
     }
 
     /// Number of cache-miss node layout evaluations executed by the most recent
@@ -674,6 +713,7 @@ impl LayoutStore {
     ) where
         F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
     {
+        self.overflow_uniform_grids(Some(subroot.0 as u64));
         let (orig_x, orig_y) = {
             let r = self.slots[subroot.0 as usize].box_rect;
             (r[0], r[1])
@@ -697,8 +737,12 @@ impl LayoutStore {
         self.total_computed = self.total_computed.saturating_add(computed);
     }
 
-    pub fn compute_layout<F>(&mut self, root: SlotId, available_space: Size<AvailableSpace>, measure_leaf: F)
-    where
+    pub fn compute_layout<F>(
+        &mut self,
+        root: SlotId,
+        available_space: Size<AvailableSpace>,
+        measure_leaf: F,
+    ) where
         F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
     {
         self.compute_layout_inner(root, available_space, measure_leaf, false);
@@ -747,610 +791,7 @@ impl LayoutStore {
 }
 
 #[cfg(test)]
-mod store_tests {
-    use super::LayoutStore;
-
-    #[test]
-    fn with_capacity_zero_allocates_no_child_scratch() {
-        let zero = LayoutStore::with_capacity(0);
-        assert_eq!(zero.slots.capacity(), 0);
-        assert_eq!(zero.node_idx.capacity(), 0);
-        assert_eq!(zero.slot_keys.capacity(), 0);
-        assert_eq!(zero.box_written_slots.capacity(), 0);
-        assert!(!zero.boxes_clean_since_apply());
-        assert_eq!(zero.dense_by_key.capacity(), 0);
-        assert_eq!(zero.sparse_by_key.capacity(), 0);
-        assert_eq!(zero.prev_children.capacity(), 0);
-        assert_eq!(zero.curr_children.capacity(), 0);
-        assert_eq!(zero.child_scratch.capacity(), 0);
-        assert_eq!(zero.curr_live_slots.capacity(), 0);
-        assert_eq!(zero.prev_live_slots.capacity(), 0);
-        assert_eq!(zero.grid_infos.capacity(), 0);
-        assert_eq!(zero.resolved_insets.capacity(), 0);
-        assert_eq!(zero.cache_overflows.capacity(), 0);
-        assert_eq!(zero.scratch.heap_bytes(), 0);
-
-        let nonzero = LayoutStore::with_capacity(8);
-        assert!(nonzero.child_scratch.capacity() >= 64);
-    }
-
-    #[test]
-    fn first_baseline_reads_cached_perform_layout_entry() {
-        use taffy::geometry::Size;
-        use taffy::style::AvailableSpace;
-        use taffy::tree::{Baselines, LayoutOutput};
-        use crate::style::CompactStyle;
-
-        let mut store = LayoutStore::new();
-        store.begin_commit();
-        let mark = store.begin_children();
-        let (mut root, _) = store.sync_node(1, 0, CompactStyle::default(), Some(7), false, mark, false);
-        store.end_commit(&mut root, |_, _| {});
-        assert_eq!(store.first_baseline(root), None);
-
-        let room = Size {
-            width: AvailableSpace::MaxContent,
-            height: AvailableSpace::MaxContent,
-        };
-        store.compute_layout(root, room, |_, _, _| {
-            let mut out = LayoutOutput::from_outer_size(Size { width: 40.0, height: 20.0 });
-            out.baselines = Baselines::from_first(Some(14.5));
-            out
-        });
-        assert_eq!(store.first_baseline(root), Some(14.5));
-
-        store.mark_all_dirty();
-        assert_eq!(store.first_baseline(root), None);
-    }
-
-    #[test]
-    fn mounted_style_rejects_retired_and_compacted_slots() {
-        use crate::style::CompactStyle;
-
-        let mut store = LayoutStore::new();
-        store.begin_commit();
-        let mut stale_slot = None;
-        let mark_root = store.begin_children();
-        for i in 1..=200u64 {
-            let m = store.begin_children();
-            let (s, _) = store.sync_node(i + 1, i as u32, CompactStyle::default(), None, false, m, false);
-            if i == 200 {
-                stale_slot = Some((i + 1, s));
-            }
-            store.push_child(s);
-        }
-        let (mut root, _) = store.sync_node(1, 0, CompactStyle::default(), None, false, mark_root, false);
-        store.end_commit(&mut root, |_, _| {});
-        let (stale_key, stale_id) = stale_slot.unwrap();
-        assert!(store.mounted_style(stale_key, stale_id).is_some());
-
-        // Drop all 200 children so compaction shrinks `slots` well below `stale_id`.
-        store.begin_commit();
-        let mark_root = store.begin_children();
-        let (mut root2, _) = store.sync_node(1, 0, CompactStyle::default(), None, false, mark_root, false);
-        store.end_commit(&mut root2, |_, _| {});
-        assert!(
-            (stale_id.0 as usize) >= store.slots.len(),
-            "compaction should shrink slots below stale_id ({} >= {})",
-            stale_id.0,
-            store.slots.len()
-        );
-        assert!(store.mounted_style(stale_key, stale_id).is_none());
-        assert!(store.mounted_style(1, root2).is_some());
-    }
-
-    #[test]
-    fn total_computed_nodes_accumulates_across_multi_pass_and_subtree_solves() {
-        use taffy::geometry::Size;
-        use taffy::style::{AvailableSpace, Dimension};
-        use taffy::tree::LayoutOutput;
-        use crate::style::CompactStyle;
-
-        let mut store = LayoutStore::new();
-        store.begin_commit();
-        let m_leaf = store.begin_children();
-        let (leaf, _) = store.sync_node(3, 2, CompactStyle::default(), Some(1), false, m_leaf, false);
-        let m_sub = store.begin_children();
-        store.push_child(leaf);
-        let mut sub_style = CompactStyle::default();
-        sub_style.set_width(Dimension::length(120.0));
-        sub_style.set_height(Dimension::length(80.0));
-        let (sub, _) = store.sync_node(2, 1, sub_style, None, false, m_sub, true);
-        let m_root = store.begin_children();
-        store.push_child(sub);
-        let (mut root, _) = store.sync_node(1, 0, CompactStyle::default(), None, false, m_root, true);
-        store.end_commit(&mut root, |_, _| {});
-
-        store.reset_computed_nodes();
-        let room_a = Size {
-            width: AvailableSpace::Definite(300.0),
-            height: AvailableSpace::Definite(200.0),
-        };
-        store.compute_layout(root, room_a, |_, _, _| {
-            LayoutOutput::from_outer_size(Size { width: 40.0, height: 20.0 })
-        });
-        let pass1 = store.last_computed_nodes();
-        assert!(pass1 >= 3);
-        assert_eq!(store.total_computed_nodes(), pass1);
-
-        // Second pass inside the same commit (e.g. subtree refit) adds onto total_computed_nodes
-        // while last_computed_nodes reflects only the most recent pass.
-        store.mark_dirty_and_ancestors(leaf, [sub]);
-        let sub_room = Size {
-            width: AvailableSpace::Definite(120.0),
-            height: AvailableSpace::Definite(80.0),
-        };
-        store.compute_subtree_layout(sub, sub_room, |_, _, _| {
-            LayoutOutput::from_outer_size(Size { width: 48.0, height: 22.0 })
-        });
-        let pass2 = store.last_computed_nodes();
-        assert!(pass2 >= 2);
-        assert_eq!(store.total_computed_nodes(), pass1 + pass2);
-
-        store.reset_computed_nodes();
-        assert_eq!(store.total_computed_nodes(), 0);
-    }
-
-    #[test]
-    fn slot_keys_sync_across_insert_reuse_remove_key_zero_rekey_and_clear() {
-        use crate::style::CompactStyle;
-
-        let mut store = LayoutStore::new();
-        // Commit 1: mount keys 0, 1, 2, and u64::MAX under root key 10.
-        store.begin_commit();
-        let m0 = store.begin_children();
-        let (s0, _) = store.sync_node(0, 1, CompactStyle::default(), None, false, m0, false);
-        let m1 = store.begin_children();
-        let (s1, _) = store.sync_node(1, 2, CompactStyle::default(), None, false, m1, false);
-        let m2 = store.begin_children();
-        let (s2, _) = store.sync_node(2, 3, CompactStyle::default(), None, false, m2, false);
-        let mmax = store.begin_children();
-        let (smax, _) = store.sync_node(u64::MAX, 4, CompactStyle::default(), None, false, mmax, false);
-        let mroot = store.begin_children();
-        store.push_child(s0);
-        store.push_child(s1);
-        store.push_child(s2);
-        store.push_child(smax);
-        let (mut root, _) = store.sync_node(10, 0, CompactStyle::default(), None, false, mroot, true);
-        store.end_commit(&mut root, |_, _| {});
-
-        assert!(store.mounted_style(0, s0).is_some());
-        assert!(store.mounted_style(0, s1).is_none());
-        assert!(store.mounted_style(1, s1).is_some());
-        assert!(store.mounted_style(u64::MAX, smax).is_some());
-
-        // Commit 2: drop key 0 and key 2; verify neither false-matches after retirement.
-        store.begin_commit();
-        assert!(store.can_reuse(0, s0));
-        assert!(store.can_reuse(1, s1));
-        assert!(store.can_reuse(u64::MAX, smax));
-        assert!(!store.can_reuse(0, s2));
-        store.reuse_slot(s1, 1);
-        store.reuse_slot(smax, 2);
-        let mroot = store.begin_children();
-        store.push_child(s1);
-        store.push_child(smax);
-        let (mut root, _) = store.sync_node(10, 0, CompactStyle::default(), None, false, mroot, true);
-        store.end_commit(&mut root, |_, _| {});
-
-        assert!(store.mounted_style(0, s0).is_none());
-        assert!(store.mounted_style(0, s2).is_none());
-        assert!(store.mounted_style(2, s2).is_none());
-        assert!(store.mounted_style(1, s1).is_some());
-        assert!(store.mounted_style(u64::MAX, smax).is_some());
-
-        // Commit 3: freed slots (with slot_keys[idx] == 0) must NEVER false-match key 0 in can_reuse.
-        store.begin_commit();
-        assert!(!store.can_reuse(0, s0));
-        assert!(!store.can_reuse(0, s2));
-        assert!(!store.can_reuse(2, s2));
-        // Rekey s1 (key 1 -> key 0) and smax (u64::MAX -> key 77), and recycle a freed slot for key 99.
-        let rekeys = [(1u64, 0u64, s1, 1u32), (u64::MAX, 77u64, smax, 2u32)];
-        store.rekey_and_reuse_batch(rekeys.into_iter());
-        let m99 = store.begin_children();
-        let (s99, _) = store.sync_node(99, 3, CompactStyle::default(), None, false, m99, false);
-        let mroot = store.begin_children();
-        store.push_child(s1);
-        store.push_child(smax);
-        store.push_child(s99);
-        let (mut root, _) = store.sync_node(10, 0, CompactStyle::default(), None, false, mroot, true);
-        store.end_commit(&mut root, |_, _| {});
-
-        assert!(store.mounted_style(0, s1).is_some());
-        assert!(store.mounted_style(0, s0).is_none());
-        assert!(store.mounted_style(1, s1).is_none());
-        assert!(store.mounted_style(77, smax).is_some());
-        assert!(store.mounted_style(u64::MAX, smax).is_none());
-        assert!(store.mounted_style(99, s99).is_some());
-
-        // Grow past the 64-slot compaction threshold, drop the fillers without compacting, then
-        // compact via `trim` so `compact_slots_inner` remaps key `0` alongside non-zero keys.
-        store.begin_commit();
-        store.reuse_slot(s1, 1);
-        store.reuse_slot(smax, 2);
-        store.reuse_slot(s99, 3);
-        let mut fillers = Vec::new();
-        for f in 0..80u32 {
-            let mf = store.begin_children();
-            let (sf, _) = store.sync_node(1000 + f as u64, 4 + f, CompactStyle::default(), None, false, mf, false);
-            fillers.push(sf);
-        }
-        let mroot = store.begin_children();
-        store.push_child(s1);
-        store.push_child(smax);
-        store.push_child(s99);
-        for sf in fillers {
-            store.push_child(sf);
-        }
-        let _ = store.sync_node(10, 0, CompactStyle::default(), None, false, mroot, true);
-        store.finish_flatten();
-
-        store.begin_commit();
-        store.reuse_slot(s1, 1);
-        store.reuse_slot(smax, 2);
-        store.reuse_slot(s99, 3);
-        let mroot = store.begin_children();
-        store.push_child(s1);
-        store.push_child(smax);
-        store.push_child(s99);
-        let (mut root_slot, _) = store.sync_node(10, 0, CompactStyle::default(), None, false, mroot, true);
-        store.finish_flatten();
-        assert!(store.needs_compact());
-
-        let mut remapped = [root_slot, s1, smax, s99];
-        store.trim(false, Some(&mut root_slot), |me, s| remapped[me as usize] = s);
-        assert_eq!(remapped[0], root_slot);
-        assert!(store.mounted_style(10, remapped[0]).is_some());
-        assert!(store.mounted_style(0, remapped[1]).is_some());
-        assert!(store.mounted_style(77, remapped[2]).is_some());
-        assert!(store.mounted_style(99, remapped[3]).is_some());
-
-        // Clear all nodes (live == 0) and trim both active and idle_rest.
-        store.begin_commit();
-        store.finish_flatten();
-        store.trim(false, None, |_, _| {});
-        assert!(store.mounted_style(0, remapped[1]).is_none());
-        assert!(store.zero_key_slot.is_none());
-        store.trim(true, None, |_, _| {});
-        assert_eq!(store.slot_keys.capacity(), 0);
-        assert!(store.zero_key_slot.is_none());
-    }
-
-    #[test]
-    fn box_written_slots_persist_across_discarded_passes_until_clear_box_written() {
-        use taffy::geometry::Size;
-        use taffy::style::{AvailableSpace, Dimension};
-        use taffy::tree::LayoutOutput;
-        use crate::style::CompactStyle;
-
-        let mut store = LayoutStore::new();
-        store.begin_commit();
-        let mut kids = Vec::new();
-        for i in 1..=70u32 {
-            let m = store.begin_children();
-            let mut st = CompactStyle::default();
-            st.set_width(Dimension::length(10.0));
-            st.set_height(Dimension::length(10.0));
-            let (s, _) = store.sync_node(i as u64 + 1, i, st, None, false, m, false);
-            kids.push(s);
-        }
-        let mroot = store.begin_children();
-        for &k in &kids {
-            store.push_child(k);
-        }
-        let (mut root, _) = store.sync_node(1, 0, CompactStyle::default(), None, false, mroot, true);
-        store.end_commit(&mut root, |_, _| {});
-
-        // Fresh store reports written until the first committed `clear_box_written()`.
-        assert!(!store.boxes_clean_since_apply());
-        assert!(store.is_box_written(root));
-        assert!(store.is_box_written(kids[69]));
-
-        store.clear_box_written();
-        assert!(store.boxes_clean_since_apply());
-        assert!(!store.is_box_written(root));
-        assert!(!store.is_box_written(kids[63]));
-        assert!(!store.is_box_written(kids[64]));
-
-        let room = Size {
-            width: AvailableSpace::Definite(200.0),
-            height: AvailableSpace::Definite(200.0),
-        };
-        store.compute_layout(root, room, |_, _, _| {
-            LayoutOutput::from_outer_size(Size { width: 10.0, height: 10.0 })
-        });
-        assert!(store.is_box_written(root));
-        assert!(store.is_box_written(kids[62]));
-        assert!(store.is_box_written(kids[63]));
-        assert!(store.is_box_written(kids[69]));
-
-        // Simulating a discarded pass (`reset_computed_nodes` + `begin_commit` without
-        // `clear_box_written`) MUST retain every written slot bit.
-        store.reset_computed_nodes();
-        store.begin_commit();
-        assert!(store.is_box_written(root));
-        assert!(store.is_box_written(kids[63]));
-        assert!(store.is_box_written(kids[69]));
-
-        // Landing `apply` clears the bitset cleanly.
-        store.clear_box_written();
-        assert!(!store.is_box_written(root));
-        assert!(!store.is_box_written(kids[63]));
-        assert!(!store.is_box_written(kids[69]));
-    }
-
-    #[test]
-    fn splice_parked_subtree_hits_compact_cache_at_same_width_and_reflows_on_resize() {
-        use super::SlotId;
-        use taffy::geometry::Size;
-        use taffy::style::{AvailableSpace, Dimension, FlexDirection};
-        use taffy::tree::LayoutOutput;
-        use crate::style::CompactStyle;
-
-        let make_styles = || {
-            let mut root_st = CompactStyle::default();
-            root_st.set_flex_direction(FlexDirection::Column);
-            root_st.set_width(Dimension::percent(1.0));
-            root_st.set_height(Dimension::percent(1.0));
-
-            let mut panel_st = CompactStyle::default();
-            panel_st.set_flex_direction(FlexDirection::Column);
-            panel_st.set_width(Dimension::percent(1.0));
-            panel_st.set_padding_all(8.0);
-            panel_st.set_border([1.0, 1.0, 1.0, 1.0]);
-
-            let mut leaf_st = CompactStyle::default();
-            leaf_st.set_width(Dimension::percent(1.0));
-            (root_st, panel_st, leaf_st)
-        };
-        let (root_st, panel_st, leaf_st) = make_styles();
-
-        // Wrapping leaf measure: height grows when available width shrinks.
-        let measure_fn = |input: taffy::tree::LayoutInput, _ctx: Option<usize>, _: &CompactStyle| {
-            let w = input
-                .known_dimensions
-                .width
-                .or(match input.available_space.width {
-                    AvailableSpace::Definite(w) => Some(w),
-                    _ => None,
-                })
-                .unwrap_or(200.0);
-            let h = if w >= 220.0 { 24.0 } else { 48.0 };
-            LayoutOutput::from_outer_size(Size { width: w, height: h })
-        };
-
-        // Commit 1: mount outer root(1) -> panel(10) -> [leaf(11), leaf(12)].
-        let mut store = LayoutStore::new();
-        store.begin_commit();
-        let m11 = store.begin_children();
-        let (s11, _) = store.sync_node(11, 2, leaf_st.clone(), Some(101), false, m11, false);
-        let m12 = store.begin_children();
-        let (s12, _) = store.sync_node(12, 3, leaf_st.clone(), Some(102), false, m12, false);
-        let m10 = store.begin_children();
-        store.push_child(s11);
-        store.push_child(s12);
-        let (s10, _) = store.sync_node(10, 1, panel_st.clone(), None, false, m10, true);
-        let m1 = store.begin_children();
-        store.push_child(s10);
-        let (mut root, _) = store.sync_node(1, 0, root_st.clone(), None, false, m1, true);
-        store.end_commit(&mut root, |_, _| {});
-
-        let room_wide = Size {
-            width: AvailableSpace::Definite(300.0),
-            height: AvailableSpace::Definite(200.0),
-        };
-        store.compute_layout(root, room_wide, measure_fn);
-        let orig_panel = store.box_layout(s10);
-        let orig_l11 = store.box_layout(s11);
-        let orig_l12 = store.box_layout(s12);
-
-        // Commit 2: unmount panel(10) -> snapshot warm slots before finish_flatten recycles them.
-        store.begin_commit();
-        let m1 = store.begin_children();
-        let (root2, _) = store.sync_node(1, 0, root_st.clone(), None, false, m1, true);
-        let snap = [
-            store.snapshot_parked_slot(s10),
-            store.snapshot_parked_slot(s11),
-            store.snapshot_parked_slot(s12),
-        ];
-        store.finish_flatten();
-        assert_eq!(store.live_count(), 1, "only outer root remains live while parked");
-        assert!(!snap[0].cache.is_empty(), "panel snapshot keeps warm CompactCache");
-        assert!(!snap[1].cache.is_empty(), "leaf snapshot keeps warm CompactCache");
-
-        // Commit 3: warm-splice panel(10) back under root(1) at identical width (300x200).
-        store.begin_commit();
-        let mut parked_nodes = [(10u64, SlotId(0)), (11u64, SlotId(0)), (12u64, SlotId(0))];
-        let styles = [panel_st.clone(), leaf_st.clone(), leaf_st.clone()];
-        let measures = [(1u32, 101u64), (2u32, 102u64)];
-        let child_ends = [2u32, 2u32, 2u32];
-        let children = [1u32, 2u32];
-        let (sp_root, sp_dirty) = store.splice_parked_subtree(
-            &mut parked_nodes,
-            1,
-            &styles,
-            &measures,
-            &child_ends,
-            &children,
-            Some(&snap),
-            |n| n.0,
-            |n| n.1,
-            |n, s| n.1 = s,
-        );
-        assert!(!sp_dirty, "interior parked slots stay clean on warm splice");
-        let m1 = store.begin_children();
-        store.push_child(sp_root);
-        let (root3, _) = store.sync_node(1, 0, root_st.clone(), None, false, m1, true);
-        store.finish_flatten();
-        assert_eq!(root3, root2);
-
-        let mut leaf_calls = 0usize;
-        store.compute_layout(root3, room_wide, |inp, ctx, st| {
-            leaf_calls += 1;
-            measure_fn(inp, ctx, st)
-        });
-        assert_eq!(leaf_calls, 0, "warm parked splice must incur 0 interior leaf_measure calls at same width");
-        assert_eq!(store.last_computed_nodes(), 1, "only outer root computes; parked root hits CompactCache");
-        assert_eq!(store.box_layout(parked_nodes[0].1), orig_panel);
-        assert_eq!(store.box_layout(parked_nodes[1].1), orig_l11);
-        assert_eq!(store.box_layout(parked_nodes[2].1), orig_l12);
-
-        // Resize viewport to narrow width (180x200): CacheKey must miss and reflow identically to cold build.
-        let room_narrow = Size {
-            width: AvailableSpace::Definite(180.0),
-            height: AvailableSpace::Definite(200.0),
-        };
-        store.compute_layout(root3, room_narrow, |inp, ctx, st| {
-            leaf_calls += 1;
-            measure_fn(inp, ctx, st)
-        });
-        assert!(leaf_calls >= 2, "viewport width change must miss CompactCache and re-measure leaves");
-
-        let mut cold = LayoutStore::new();
-        cold.begin_commit();
-        let m11 = cold.begin_children();
-        let (c11, _) = cold.sync_node(11, 2, leaf_st.clone(), Some(101), false, m11, false);
-        let m12 = cold.begin_children();
-        let (c12, _) = cold.sync_node(12, 3, leaf_st.clone(), Some(102), false, m12, false);
-        let m10 = cold.begin_children();
-        cold.push_child(c11);
-        cold.push_child(c12);
-        let (c10, _) = cold.sync_node(10, 1, panel_st, None, false, m10, true);
-        let m1 = cold.begin_children();
-        cold.push_child(c10);
-        let (mut croot, _) = cold.sync_node(1, 0, root_st, None, false, m1, true);
-        cold.end_commit(&mut croot, |_, _| {});
-        cold.compute_layout(croot, room_narrow, measure_fn);
-
-        assert_eq!(store.box_layout(parked_nodes[0].1), cold.box_layout(c10));
-        assert_eq!(store.box_layout(parked_nodes[1].1), cold.box_layout(c11));
-        assert_eq!(store.box_layout(parked_nodes[2].1), cold.box_layout(c12));
-    }
-
-    #[test]
-    fn splice_parked_subtree_overwrites_intervening_view_geometry_on_existing_slots() {
-        use super::SlotId;
-        use taffy::geometry::Size;
-        use taffy::style::{AvailableSpace, Dimension, FlexDirection};
-        use taffy::tree::LayoutOutput;
-        use crate::style::CompactStyle;
-
-        let mut root_st = CompactStyle::default();
-        root_st.set_flex_direction(FlexDirection::Column);
-        root_st.set_width(Dimension::percent(1.0));
-        root_st.set_height(Dimension::percent(1.0));
-
-        let mut panel_a = CompactStyle::default();
-        panel_a.set_flex_direction(FlexDirection::Column);
-        panel_a.set_width(Dimension::percent(1.0));
-        panel_a.set_padding_all(8.0);
-
-        let mut panel_b = CompactStyle::default();
-        panel_b.set_flex_direction(FlexDirection::Column);
-        panel_b.set_width(Dimension::percent(1.0));
-        panel_b.set_padding_all(24.0);
-
-        let mut leaf_st = CompactStyle::default();
-        leaf_st.set_width(Dimension::percent(1.0));
-
-        let measure_fn = |input: taffy::tree::LayoutInput, _: Option<usize>, _: &CompactStyle| {
-            let w = input
-                .known_dimensions
-                .width
-                .or(match input.available_space.width {
-                    AvailableSpace::Definite(w) => Some(w),
-                    _ => None,
-                })
-                .unwrap_or(200.0);
-            LayoutOutput::from_outer_size(Size { width: w, height: 24.0 })
-        };
-        let room = Size {
-            width: AvailableSpace::Definite(300.0),
-            height: AvailableSpace::Definite(200.0),
-        };
-
-        // Commit 1: panel_a (padding 8) -> [leaf 11, leaf 12].
-        let mut store = LayoutStore::new();
-        store.begin_commit();
-        let m11 = store.begin_children();
-        let (s11, _) = store.sync_node(11, 2, leaf_st.clone(), Some(101), false, m11, false);
-        let m12 = store.begin_children();
-        let (s12, _) = store.sync_node(12, 3, leaf_st.clone(), Some(102), false, m12, false);
-        let m10 = store.begin_children();
-        store.push_child(s11);
-        store.push_child(s12);
-        let (s10, _) = store.sync_node(10, 1, panel_a.clone(), None, false, m10, true);
-        let m1 = store.begin_children();
-        store.push_child(s10);
-        let (mut root, _) = store.sync_node(1, 0, root_st.clone(), None, false, m1, true);
-        store.end_commit(&mut root, |_, _| {});
-        store.compute_layout(root, room, measure_fn);
-        let orig_l11 = store.box_layout(s11);
-        let orig_l12 = store.box_layout(s12);
-        assert_eq!(orig_l11.x, 8.0);
-        assert_eq!(orig_l11.w, 284.0);
-
-        // Snapshot panel_a + [11, 12] right before Commit 2 mounts panel_b (padding 24) reusing
-        // the exact same child keys 11 and 12.
-        let snap = [
-            store.snapshot_parked_slot(s10),
-            store.snapshot_parked_slot(s11),
-            store.snapshot_parked_slot(s12),
-        ];
-
-        store.begin_commit();
-        let m11 = store.begin_children();
-        let (b11, d11) = store.sync_node(11, 2, leaf_st.clone(), Some(101), false, m11, false);
-        let m12 = store.begin_children();
-        let (b12, d12) = store.sync_node(12, 3, leaf_st.clone(), Some(102), false, m12, false);
-        let m20 = store.begin_children();
-        store.push_child(b11);
-        store.push_child(b12);
-        let (s20, _) = store.sync_node(20, 1, panel_b, None, false, m20, d11 || d12);
-        let m1 = store.begin_children();
-        store.push_child(s20);
-        let (mut root2, _) = store.sync_node(1, 0, root_st.clone(), None, false, m1, true);
-        store.end_commit(&mut root2, |_, _| {});
-        store.compute_layout(root2, room, measure_fn);
-        assert_eq!(store.box_layout(b11).x, 24.0);
-        assert_eq!(store.box_layout(b11).w, 252.0);
-
-        // Commit 3: splice parked panel_a -> [11, 12] back while keys 11 and 12 still exist live
-        // in `by_key` from panel_b at x=24, w=252. Must restore exact panel_a geometry (x=8, w=284).
-        store.begin_commit();
-        let mut parked_nodes = [(10u64, SlotId(0)), (11u64, SlotId(0)), (12u64, SlotId(0))];
-        let styles = [panel_a, leaf_st.clone(), leaf_st];
-        let measures = [(1u32, 101u64), (2u32, 102u64)];
-        let child_ends = [2u32, 2u32, 2u32];
-        let children = [1u32, 2u32];
-        let (sp_root, sp_dirty) = store.splice_parked_subtree(
-            &mut parked_nodes,
-            1,
-            &styles,
-            &measures,
-            &child_ends,
-            &children,
-            Some(&snap),
-            |n| n.0,
-            |n| n.1,
-            |n, s| n.1 = s,
-        );
-        assert!(!sp_dirty);
-        let m1 = store.begin_children();
-        store.push_child(sp_root);
-        let (mut root3, _) = store.sync_node(1, 0, root_st, None, false, m1, true);
-        store.end_commit(&mut root3, |_, _| {});
-
-        let mut leaf_calls = 0usize;
-        store.compute_layout(root3, room, |inp, ctx, st| {
-            leaf_calls += 1;
-            measure_fn(inp, ctx, st)
-        });
-        assert_eq!(leaf_calls, 0);
-        assert_eq!(store.box_layout(parked_nodes[1].1), orig_l11);
-        assert_eq!(store.box_layout(parked_nodes[2].1), orig_l12);
-    }
-}
+mod tests;
 
 #[cfg(test)]
 mod dense_index_tests;

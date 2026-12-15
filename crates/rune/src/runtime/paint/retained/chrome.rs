@@ -234,8 +234,9 @@ impl RuntimeCore {
         }
         let outer_inh = *self.paint.inh_scratch.get(outer_idx)?;
         let outer_cold = self.paint.inh_cold_of(&outer_inh);
-        if outer_inh.turn != 0
-            || (outer_inh.scale - 1.0).abs() > 1e-5
+        let outer_mod = self.paint.inh_mod_of(&outer_inh);
+        if outer_mod.turn != 0
+            || (outer_mod.scale - 1.0).abs() > 1e-5
             || outer_inh.in_cache()
             || outer_inh.skip_paint()
             || outer_inh.held_moving()
@@ -408,10 +409,11 @@ impl RuntimeCore {
             }
             let tr_rec = self.paint.keep.recs.get(track_idx)?;
             let th_rec = self.paint.keep.recs.get(thumb_idx)?;
-            if tr_rec.capture_slot != 0 || th_rec.capture_slot != 0 {
+            if tr_rec.capture_slot() != 0 || th_rec.capture_slot() != 0 {
                 return None;
             }
-            let (tr, th) = (tr_rec.inst, th_rec.inst);
+            let ex = &self.paint.keep.rec_extras;
+            let (tr, th) = (tr_rec.inst(ex), th_rec.inst(ex));
             if tr[1] < tr[0] || th[1] < th[0] || th[0] < tr[0] || th[1] > tr[1] {
                 return None;
             }
@@ -513,7 +515,7 @@ impl RuntimeCore {
                             .paint
                             .inh_scratch
                             .get(press_idx)
-                            .is_some_and(|h| h.hit_opacity <= 0.001);
+                            .is_some_and(|h| self.paint.inh_mod_of(h).hit_opacity <= 0.001);
                     if !hit_gated_off {
                         return None;
                     }

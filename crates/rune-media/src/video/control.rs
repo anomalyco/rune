@@ -1,12 +1,12 @@
 //! A clip's shared state: the control a `step` machine drives, the facts read once when it
 //! opens, and what one pull tells the runtime.
 
-use super::phases::{Effect, Event, Run, Stage, step};
+use super::phases::{Event, Run, Stage, step};
 use super::player::{Clock, Kind, PlayerState};
 use super::source::MediaSource;
 use super::{Backend, DEFAULT_FRAME, VirtualFrameRequest, WakerSlot, backend, playback_enabled};
 use crate::lock::lock;
-use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface};
+use crate::native_surface::NativeSurface;
 use rune_core::machine::Seq;
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -190,15 +190,15 @@ impl Shared {
             }
             Clock::Display(target) => ((self.backend.pull)(self, surface, target), (self.backend.due)(self), Duration::ZERO),
         };
-        let pulled = {
+        let (pulled, clear_surface) = {
             let mut c = lock(&self.ctl);
-            for effect in step(&mut c, Event::Drawn) {
-                if effect == Effect::Placeholder {
-                    push_placeholder(surface);
-                }
-            }
-            Pulled { active: active && !c.failed(), generation: c.generation, due, decode }
+            let clear_surface = matches!(c.run, Run::Failed { drawn: false, .. });
+            let _ = step(&mut c, Event::Drawn);
+            (Pulled { active: active && !c.failed(), generation: c.generation, due, decode }, clear_surface)
         };
+        if clear_surface && surface.latest().is_some() {
+            surface.clear();
+        }
         self.settle(false);
         pulled
     }
@@ -384,19 +384,4 @@ impl Default for Control {
             shown: None,
         }
     }
-}
-
-/// A 16:9 mid-grey frame for videos that can't play.
-fn push_placeholder(surface: &NativeSurface) {
-    let (w, h) = (32, 18);
-    let grey = [0x46u8, 0x46, 0x46, 0xff];
-    let rgba: Vec<u8> = grey.repeat(w * h);
-    let frame = ByteFrame {
-        width: w as u32,
-        height: h as u32,
-        format: Format::Bgra,
-        color: ColorInfo::default(),
-        planes: [rgba, Vec::new()],
-    };
-    surface.push_bytes(frame, u64::MAX).ok();
 }

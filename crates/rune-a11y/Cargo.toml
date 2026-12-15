@@ -1,0 +1,52 @@
+[package]
+name = "rune-a11y"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Rune's owned accessibility tree, text navigation, long-text range model, and native macOS NSAccessibility bridge."
+
+[features]
+default = []
+# Temporary M4-1..M4-3 compatibility bridge converting between `rune-a11y` and `accesskit` 0.25
+# for platforms whose native bridges have not yet been promoted (Windows, Linux, Android).
+# Never enabled on macOS, iOS, or wasm32.
+accesskit-compat = ["dep:accesskit"]
+# Native macOS NSAccessibility bridge (`rune_a11y::macos`), compiled only on macOS.
+macos = ["dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
+
+[dependencies]
+rune-core = { workspace = true }
+accesskit = { version = "0.25.2", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { workspace = true, optional = true }
+objc2-app-kit = { workspace = true, optional = true, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSAccessibility",
+    "NSAccessibilityConstants",
+    "NSAccessibilityCustomAction",
+    "NSAccessibilityElement",
+    "NSAccessibilityProtocols",
+    "NSColor",
+    "NSResponder",
+    "NSText",
+    "NSView",
+    "NSWindow",
+] }
+objc2-foundation = { workspace = true, optional = true, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSArray",
+    "NSAttributedString",
+    "NSDictionary",
+    "NSGeometry",
+    "NSObject",
+    "NSRange",
+    "NSString",
+    "NSURL",
+    "NSValue",
+] }
+
+[lints]
+workspace = true

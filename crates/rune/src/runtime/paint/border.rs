@@ -97,7 +97,7 @@ impl RuntimeCore {
         if o <= 0.001 {
             return [0.0; 4];
         }
-        let sc = inh.scale;
+        let sc = self.paint.inh_mod_of(inh).scale;
         let pcold = self.paint.inh_cold_of(inh);
         let stroke_user_sc = if pcold.screen_units.non_scaling_strokes && sc > 1e-6 { 1.0 } else { sc };
         let bw = pixel_snap::line_width(n.vis.border_width() * s) * stroke_user_sc;
@@ -108,7 +108,7 @@ impl RuntimeCore {
         let focus_border = n.focus.border.filter(|_| self.focus_ring_visible(p));
         let group_border = n.vis.cold.get().and_then(|c| c.group_border);
         let grp_v = if group_border.is_some() {
-            let parent_group = n.parent().map_or(0.0, |pp| self.paint.inh_scratch[pp].group);
+            let parent_group = n.parent().map_or(0.0, |pp| self.paint.inh_mod_of(&self.paint.inh_scratch[pp]).group);
             group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, parent_group)
         } else {
             0.0

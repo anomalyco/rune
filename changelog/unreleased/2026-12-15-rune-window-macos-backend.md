@@ -1,0 +1,1 @@
+- Add native macOS AppKit backend (`objc2 0.6` / `objc2-app-kit 0.3` / `objc2-foundation 0.3`) in `rune-window` and switch `rune` on macOS off vendored `winit`, dropping `winit`, `smol_str`, `dpi`, and `cursor-icon` from macOS builds while preserving Rune's native IME, gesture, Quick Look, cursor-rect, fullscreen, KVO appearance, and launch-policy behavior.

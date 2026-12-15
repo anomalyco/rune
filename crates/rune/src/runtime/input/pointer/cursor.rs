@@ -646,7 +646,7 @@ impl RuntimeCore {
                 let Some(h) = self.paint.inh_scratch.get(i) else {
                     continue;
                 };
-                if h.anchor_hidden() || (h.opacity <= 0.001 && h.hit_opacity <= 0.001) {
+                if h.anchor_hidden() || (h.opacity <= 0.001 && self.paint.inh_mod_of(h).hit_opacity <= 0.001) {
                     continue;
                 }
                 if let Some((rect, _)) = self.node_conservative_screen_rect(i) {

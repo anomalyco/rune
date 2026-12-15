@@ -589,7 +589,7 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
             .sticky_top(0.0)
             .child(text("Header").color(Color::BLACK));
         let steps = col().key("steps").w_full().children([
-            el().w_full().h(572.0),
+            el().w_full().h(424.0),
             row()
                 .key("lifted-last")
                 .w_full()
@@ -597,6 +597,7 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
                 .center_y()
                 .fill(BLUE)
                 .child(text("Lifted line").color(GREEN)),
+            el().w_full().h(148.0),
         ]);
         let body = col()
             .key("steps-box")

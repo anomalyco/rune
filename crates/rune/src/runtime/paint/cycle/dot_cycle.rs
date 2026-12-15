@@ -505,7 +505,7 @@ impl RuntimeCore {
             && !p.in_open_layer && !p.isolate && !in_cached_subtree && !p.skip_paint
             && p.turn_index == 0 && p.direct_shape_turn.is_none() && p.cover.is_none() && (p.sc - 1.0).abs() <= 1e-5
             && p.effective_opacity >= 1.0 - 1e-4 && p.o >= 1.0 - 1e-4 && p.pinh.opacity >= 1.0 - 1e-4
-            && p.pinh.paint_opacity >= 1.0 - 1e-4 && n.vis.layer_opacity >= 1.0 - 1e-4
+            && self.paint.inh_mod_of(p.pinh).paint_opacity >= 1.0 - 1e-4 && n.vis.layer_opacity >= 1.0 - 1e-4
             && n.vis.paint_alpha >= 1.0 - 1e-4 && p.hairline_alpha >= 1.0 - 1e-4
             && p.pcold.blur == 0.0 && n.vis.blur == 0.0 && n.vis.backdrop_blur == 0.0
             && p.pcold.rounded.is_none() && n.vis.clip_radius.is_none() && n.vis.clip_corners.is_none()
@@ -563,7 +563,7 @@ impl RuntimeCore {
                     kind: KeptDotKind::Gpu(KeptGpuDot { slot: s, wakes, node_time_scale, steppable }),
                 });
             } else if wakes {
-                self.paint.keep.recs[p.i].keep = false;
+                self.paint.keep.recs[p.i].set_keep(false);
             }
         }
     }
@@ -619,7 +619,7 @@ impl RuntimeCore {
         k: &mut PaintKeep, start: usize, owner_slot: u8, layer_opacity: f32,
     ) {
         for kd in &mut k.dot_cycles {
-            if k.recs.get(kd.node).is_some_and(|r| r.capture_slot != owner_slot) { continue; }
+            if k.recs.get(kd.node).is_some_and(|r| r.capture_slot() != owner_slot) { continue; }
             match &mut kd.kind {
                 KeptDotKind::Gpu(g) if g.slot.first_inst > start => {
                     g.slot.first_inst -= 1;
@@ -637,7 +637,7 @@ impl RuntimeCore {
     ) {
         for kd in &mut k.dot_cycles {
             if kd.node < start_node || kd.node >= end_node { continue; }
-            if k.recs.get(kd.node).is_none_or(|r| r.capture_slot != slot) { continue; }
+            if k.recs.get(kd.node).is_none_or(|r| r.capture_slot() != slot) { continue; }
             if let KeptDotKind::Gpu(g) = &mut kd.kind {
                 g.slot.first_inst = g.slot.first_inst.saturating_sub(inst_start);
                 g.steppable = false;

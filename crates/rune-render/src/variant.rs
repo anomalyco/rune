@@ -15,6 +15,9 @@ pub mod pinned;
 
 pub use lcd::Lcd;
 pub use pinned::PinnedState;
+pub use super::outlines::register_windfoil_render;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use super::outlines::windfoil_render_registered;
 
 use super::instance::shader_consts;
 use super::*;
@@ -465,13 +468,16 @@ impl Renderer {
                                 // FillPass stays lazy until the first pending outline fill arrives.
                                 let fill = fill::FillPass::lazy();
                                 let event = Event::Built { source: cached.source, outlines, fill };
-                                built = Some(Built {
+                                let built_val = Built {
                                     bind_layout: cached.bind_layout,
                                     layout: cached.layout,
                                     shader,
                                     pipeline,
                                     source: cached.source,
-                                });
+                                };
+                                #[cfg(any(target_os = "linux", target_os = "android"))]
+                                Self::warm_fill_pipeline_async(device, &device_cache, uber_key, &built_val);
+                                built = Some(built_val);
                                 event
                             }
                             Err(why) => Event::Refused(why),
@@ -480,8 +486,9 @@ impl Renderer {
                         continue;
                     }
 
-                    // Build only the Windfoil uber pipeline before Frame 1; FillPass compiles its
-                    // R8Unorm PSO and allocates its buffers lazily on the first pending outline fill.
+                    // Build only the Windfoil uber pipeline before Frame 1; FillPass allocates its
+                    // GPU buffers lazily on the first pending outline fill (hardware Vulkan on
+                    // Linux/Android warms the R8Unorm fill PSO asynchronously in parallel).
                     let next = match Self::build_windfoil_only(device, cx.format, cx.vertex_entry) {
                         Ok(b) => {
                             let fill = fill::FillPass::lazy();
@@ -494,6 +501,8 @@ impl Renderer {
                                 });
                                 c.put_uber_pipeline(pipe_key, b.pipeline.clone());
                             }
+                            #[cfg(any(target_os = "linux", target_os = "android"))]
+                            Self::warm_fill_pipeline_async(device, &device_cache, uber_key, &b);
                             let event = Event::Built { source: b.source, outlines, fill };
                             built = Some(b);
                             event
@@ -517,8 +526,35 @@ impl Renderer {
         }
         built
     }
+    /// Submits background `R8Unorm` fill-pipeline compilation on Linux/Android hardware Vulkan so
+    /// the fill PSO warms concurrently alongside Frame 1 while `FillPass` GPU buffers stay lazy.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn warm_fill_pipeline_async(
+        device: &wgpu::Device,
+        device_cache: &Option<super::pipelines::cache::CacheHandle>,
+        uber_key: super::pipelines::cache::UberKey,
+        built: &Built,
+    ) {
+        let Some(c) = device_cache else { return };
+        if c.get_fill_pipeline(uber_key).is_some() {
+            return;
+        }
+        let Some(shader) = built.shader.as_ref() else { return };
+        let info = device.adapter_info();
+        if !should_build_vulkan_pinned(info.backend, info.device_type) {
+            return;
+        }
+        c.submit_fill_pipeline_warmup(
+            uber_key,
+            device.clone(),
+            built.layout.clone(),
+            shader.clone(),
+        );
+    }
+
     /// A new renderer's shader machine, asked for Windfoil at once.
     pub fn start_windfoil(device: &wgpu::Device, cx: &BuildContext<'_>) -> (Uber, Option<Built>) {
+        register_windfoil_render();
         let mut state = Uber::Classic;
         let built = Self::run(device, cx, &mut state, Event::OutlinesWanted);
         (state, built)
@@ -550,9 +586,22 @@ impl Renderer {
         device: &wgpu::Device,
         atlas: &mut Atlas,
     ) -> (bool, bool, bool) {
-        if !atlas.outlines.has_records()
-            || !self.select_without_rebind(device, Event::OutlinesWanted)
-        {
+        if !atlas.outlines.has_records() {
+            return (false, false, false);
+        }
+        register_windfoil_render();
+        match super::outlines::windfoil_hooks() {
+            Some(h) => (h.adopt_windfoil_for_atlas)(self, device, atlas),
+            None => (false, false, false),
+        }
+    }
+
+    pub(crate) fn adopt_windfoil_for_atlas_impl(
+        &mut self,
+        device: &wgpu::Device,
+        atlas: &mut Atlas,
+    ) -> (bool, bool, bool) {
+        if !self.select_without_rebind(device, Event::OutlinesWanted) {
             return (false, false, false);
         }
         let mut glyph_dropped_or_replaced = false;
@@ -592,6 +641,9 @@ impl Renderer {
     /// Steps this renderer's shader machine on `event`, taking any Windfoil pipeline it builds;
     /// whether it took one (the caller then makes its atlas pages ones the GPU can fill).
     pub fn select(&mut self, device: &wgpu::Device, event: Event) -> bool {
+        if matches!(event, Event::OutlinesWanted) {
+            register_windfoil_render();
+        }
         if self.select_without_rebind(device, event) {
             self.rebind_all(device);
             return true;
@@ -604,6 +656,7 @@ impl Renderer {
     /// that shader and layout (the atlas fill pass's pipeline) while the pipeline is made
     /// ([`beside`]); it runs again for each shader tried.
     pub fn build_windfoil(device: &wgpu::Device, format: wgpu::TextureFormat, vertex_entry: &'static str, with: &With<'_>) -> Result<Built, String> {
+        register_windfoil_render();
         Self::build_windfoil_with(device, format, vertex_entry, Some(with))
     }
 

@@ -6,11 +6,13 @@ use std::io::{self, Write};
 use crate::json_fmt::{write_f64, write_json_str, write_ns_as_us, write_u64};
 use crate::stages::stage_name_by_index;
 
+use super::build_events::{write_layer_target_alloc_json, write_pipeline_build_json};
 use super::{ChromeTraceExport, TraceEvent, TraceEventKind};
 
 const PID: u64 = 1;
 const TID_UI: u64 = 1;
 const TID_GPU: u64 = 2;
+const TID_EFFECT_WARM: u64 = 3;
 
 const OUTCOME_NAMES: [&str; 3] = ["drawn", "unchanged", "skipped"];
 const SKIP_NAMES: [&str; 3] = ["timeout", "covered", "surface"];
@@ -23,6 +25,12 @@ pub(super) fn write_chrome_trace_json(
         .events
         .iter()
         .any(|ev| matches!(ev.kind, TraceEventKind::GpuFrame { .. }));
+    let has_warm_track = export.events.iter().any(|ev| {
+        matches!(
+            ev.kind,
+            TraceEventKind::PipelineBuild(pb) if pb.warm_thread
+        )
+    });
 
     out.write_all(b"{\"traceEvents\":[")?;
     let mut first = true;
@@ -33,6 +41,10 @@ pub(super) fn write_chrome_trace_json(
     if has_gpu_track {
         write_meta_name(out, &mut first, "thread_name", TID_GPU, "GPU")?;
         write_meta_sort_index(out, &mut first, TID_GPU, 1)?;
+    }
+    if has_warm_track {
+        write_meta_name(out, &mut first, "thread_name", TID_EFFECT_WARM, "EffectWarm")?;
+        write_meta_sort_index(out, &mut first, TID_EFFECT_WARM, 2)?;
     }
 
     for ev in export.events.iter() {
@@ -232,6 +244,12 @@ fn write_event(out: &mut impl Write, ev: &TraceEvent) -> io::Result<()> {
                 out.write_all(b"}")?;
             }
             out.write_all(b"}}")
+        }
+        TraceEventKind::PipelineBuild(pb) => {
+            write_pipeline_build_json(out, ev.ts_ns, pb, PID, TID_UI, TID_EFFECT_WARM)
+        }
+        TraceEventKind::LayerTargetAlloc(la) => {
+            write_layer_target_alloc_json(out, ev.ts_ns, la, PID, TID_UI)
         }
         TraceEventKind::Interrupted => {
             out.write_all(b"{\"name\":\"interrupted\",\"cat\":\"stage\",\"ph\":\"i\",\"s\":\"t\",\"pid\":")?;

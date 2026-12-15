@@ -523,6 +523,7 @@ fn pose_only_touch_coast_hands_back_and_stops_on_exact_10_pt_per_sec_crossing() 
         id: vp,
         horizontal: false,
         touch_origin: false,
+        curve: crate::runtime::scroll::touch::StretchCurve::Touch,
     });
     assert_eq!(
         rt.core().can_pose_only_frame_with_touch_coast(),

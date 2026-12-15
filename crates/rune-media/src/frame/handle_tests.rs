@@ -219,15 +219,15 @@ fn byte_frame_validation_rejects_bad_dimensions_and_plane_lengths() {
 fn gpu_render_applies_crop_and_rotations_without_padding_bleed() {
     use crate::native_surface::{SurfaceDraw, SurfaceFit, SurfacePlace, SurfaceRenderer};
 
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions {
+        power_preference: rune_gpu::PowerPreference::LowPower,
         ..Default::default()
     })) else {
         return;
     };
     let Ok((device, queue)) =
-        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
     else {
         return;
     };
@@ -262,7 +262,7 @@ fn gpu_render_applies_crop_and_rotations_without_padding_bleed() {
         }
     };
 
-    let mut renderer = SurfaceRenderer::new(&device, wgpu::TextureFormat::Bgra8Unorm);
+    let mut renderer = SurfaceRenderer::new(&device, rune_gpu::TextureFormat::Bgra8Unorm);
     let surface = NativeSurface::new();
 
     // Test 0°, 90°, 180°, 270° rotated renders at exact 1:1 display size AND 2x scaled size.
@@ -286,14 +286,14 @@ fn gpu_render_applies_crop_and_rotations_without_padding_bleed() {
 
         for scale in [1u32, 2u32] {
             let (tw, th) = (dw * scale, dh * scale);
-            let target = device.create_texture(&wgpu::TextureDescriptor {
+            let target = device.create_texture(&rune_gpu::TextureDescriptor {
                 label: Some("crop-test-target"),
-                size: wgpu::Extent3d { width: tw, height: th, depth_or_array_layers: 1 },
+                size: rune_gpu::Extent3d { width: tw, height: th, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Bgra8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                dimension: rune_gpu::TextureDimension::D2,
+                format: rune_gpu::TextureFormat::Bgra8Unorm,
+                usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             let draw = SurfaceDraw {
@@ -305,15 +305,15 @@ fn gpu_render_applies_crop_and_rotations_without_padding_bleed() {
             let mut encoder = device.create_command_encoder(&Default::default());
             {
                 let view = target.create_view(&Default::default());
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                     label: Some("crop-test-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                         view: &view,
                         depth_slice: None,
                         resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
+                        ops: rune_gpu::Operations {
+                            load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                            store: rune_gpu::StoreOp::Store,
                         },
                     })],
                     depth_stencil_attachment: None,
@@ -324,30 +324,30 @@ fn gpu_render_applies_crop_and_rotations_without_padding_bleed() {
                 renderer.draw(&mut pass, 0);
             }
             let bpr = (tw * 4).next_multiple_of(256);
-            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            let readback = device.create_buffer(&rune_gpu::BufferDescriptor {
                 label: Some("crop-readback"),
                 size: u64::from(bpr * th),
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
             encoder.copy_texture_to_buffer(
                 target.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
+                rune_gpu::TexelCopyBufferInfo {
                     buffer: &readback,
-                    layout: wgpu::TexelCopyBufferLayout {
+                    layout: rune_gpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(bpr),
                         rows_per_image: Some(th),
                     },
                 },
-                wgpu::Extent3d { width: tw, height: th, depth_or_array_layers: 1 },
+                rune_gpu::Extent3d { width: tw, height: th, depth_or_array_layers: 1 },
             );
             let sub = renderer.submit(&queue, encoder);
             let (tx, rx) = std::sync::mpsc::channel();
-            readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            readback.slice(..).map_async(rune_gpu::MapMode::Read, move |r| {
                 drop(tx.send(r));
             });
-            drop(device.poll(wgpu::PollType::Wait {
+            drop(device.poll(rune_gpu::PollType::Wait {
                 submission_index: Some(sub),
                 timeout: None,
             }));

@@ -106,6 +106,7 @@ impl Measurement<'_> {
             self.memo_chrome_bits(),
             self.window_size,
             self.viewport_metrics,
+            self.window_focused,
             self.caret.clone(),
             self.layout_seen.clone(),
         );
@@ -179,6 +180,7 @@ impl Measurement<'_> {
                     extra_caret_read |= child_cx.caret_read.get();
                     plan.region_reads = crate::memo::RetainedRegionReads {
                         window_size: child_cx.window_size_read.get(),
+                        window_focused: child_cx.window_focused_read.get(),
                         clock_generation: child_cx.clock_generation_read.get(),
                         wall_wake: child_cx.wall_wake.get(),
                     }
@@ -669,6 +671,7 @@ impl Measurement<'_> {
             caret_read: self.caret_read,
             window_size_read: None,
             wm_state_read: None,
+            window_focused_read: None,
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),

@@ -2,7 +2,7 @@
 //! `keep_copy_siblings` coalescing under both `strict` verify and `force_copy` modes.
 
 use super::*;
-use crate::{Color, Cx, Direction, El, Env, Runtime, ScrollSpec, TextStyle, col, row, text};
+use crate::{Color, Cx, Direction, El, Env, Runtime, ScrollSpec, TextStyle, col, el, row, text};
 
 fn assert_instances_bit_identical(
     a: &[crate::render::Instance],
@@ -401,5 +401,216 @@ fn bulk_sibling_keep_copy_rebases_mixed_hits_accurately() {
     assert_eq!(
         rt.state.clicks, 1,
         "click on bulk-copied sibling must fire handler"
+    );
+}
+
+#[test]
+fn keep_swap_no_zerofill_matches_fresh_across_bulk_hidden_shrink_grow_and_lifted_layers() {
+    #[derive(Clone)]
+    struct State {
+        count: usize,
+        active: usize,
+        hide_odd: bool,
+        show_lifted: bool,
+        fold_opacity: f32,
+    }
+    const BG: Color = Color {
+        r: 0.08,
+        g: 0.09,
+        b: 0.12,
+        a: 1.0,
+    };
+    const HI: Color = Color {
+        r: 0.25,
+        g: 0.45,
+        b: 0.78,
+        a: 1.0,
+    };
+    const BADGE: Color = Color {
+        r: 0.75,
+        g: 0.25,
+        b: 0.2,
+        a: 1.0,
+    };
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let font = TextStyle::new(12.0, 400.0);
+        let mut root = col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .gap(2.0)
+            .child(
+                col()
+                    .key("fold-wrap")
+                    .w_full()
+                    .h(26.0)
+                    .layer_opacity(s.fold_opacity)
+                    .child(el().key("fold-box").size(80.0, 20.0).fill(BADGE)),
+            )
+            .children((0..s.count).map(|i| {
+                let mut r = row()
+                    .key(format!("r-{i}"))
+                    .w_full()
+                    .h(20.0)
+                    .fill(if i == s.active { HI } else { BG })
+                    .child(text(format!("Row {i}")).font(font).color(Color::WHITE));
+                if s.hide_odd && i % 2 == 1 {
+                    r = r.hidden(true);
+                }
+                r
+            }));
+        if s.show_lifted {
+            root = root.child(
+                el().key("lifted-badge")
+                    .raise()
+                    .size(40.0, 20.0)
+                    .fill(BADGE),
+            );
+        }
+        root
+    }
+
+    let env = Env::new(true, 1.0);
+    let steps: &[(&str, fn(&mut State))] = &[
+        ("bulk-copy-steady-len", |s| s.active = 12),
+        ("hidden-nodes-with-fold", |s| {
+            s.hide_odd = true;
+            s.active = 14;
+        }),
+        ("shrink-tree", |s| {
+            s.count = 10;
+            s.hide_odd = false;
+            s.active = 4;
+        }),
+        ("grow-tree", |s| {
+            s.count = 40;
+            s.active = 18;
+        }),
+        ("lifted-overlay-on", |s| {
+            s.show_lifted = true;
+            s.active = 19;
+        }),
+        ("lifted-overlay-off", |s| {
+            s.show_lifted = false;
+            s.active = 20;
+            s.fold_opacity = 0.6;
+        }),
+    ];
+
+    for (mode, force_copy) in [("strict-verify", false), ("force-copy", true)] {
+        let mut rt = Runtime::new(
+            State {
+                count: 32,
+                active: 0,
+                hide_odd: false,
+                show_lifted: false,
+                fold_opacity: 0.85,
+            },
+            view,
+            (320.0, 240.0),
+            env,
+        );
+        rt.set_paint_keep_strict(true);
+        rt.set_paint_keep_copies(force_copy);
+        rt.frame(0.0);
+
+        for (idx, &(label, mutate)) in steps.iter().enumerate() {
+            rt.update(|s, tx| {
+                tx.instant();
+                mutate(s);
+            });
+            rt.frame((idx + 1) as f64 / 60.0);
+            assert_eq!(
+                rt.paint_keep_mismatches(),
+                0,
+                "{mode}/{label}: strict mismatches"
+            );
+            let k = &rt.core().paint.keep;
+            assert_eq!(
+                k.recs.len(),
+                rt.tree.nodes.len(),
+                "{mode}/{label}: recs len"
+            );
+            assert_eq!(
+                k.shift.len(),
+                rt.tree.nodes.len(),
+                "{mode}/{label}: shift len"
+            );
+            assert!(
+                k.recs.iter().all(|r| r.id != NodeId(u64::MAX - 1)),
+                "{mode}/{label}: poisoned PaintRec remained after paint"
+            );
+            assert!(
+                k.shift.iter().all(|sr| sr.inh_base != u64::MAX),
+                "{mode}/{label}: poisoned ShiftRec remained after paint"
+            );
+            let mut fresh = Runtime::new(rt.state.clone(), view, (320.0, 240.0), env);
+            fresh.frame(0.0);
+            assert_paint_parity(&rt, &fresh, &format!("{mode}/{label}"));
+        }
+    }
+}
+#[test]
+fn on_identity_nodes_gen_chains_paint_keep_and_prev_summary_across_measure_bumps() {
+    #[derive(Clone, Default)]
+    struct S {
+        tick: u32,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let style = TextStyle::new(13.0, 400.0);
+        col()
+            .key("root")
+            .size(280.0, 160.0)
+            .child(el().key("hdr").size(260.0, 24.0).child(text(format!("t={}", s.tick)).font(style)))
+            .child(crate::memo("stable", 0u32, move || {
+                col()
+                    .key("stable-box")
+                    .size(260.0, 80.0)
+                    .child(el().key("row-0").size(240.0, 24.0).child(text("Row 0").font(style)))
+                    .child(el().key("row-1").size(240.0, 24.0).child(text("Row 1").font(style)))
+            }))
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (280.0, 160.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    // Frame 1: warm `fits_stamp`, `end_nodes_gen`, and `same_topo`.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tick = 1;
+    });
+    rt.frame(1.0 / 60.0);
+    let g0 = rt.core().tree.nodes_gen();
+    assert!(rt.core().paint.keep.matches_cur_nodes_gen(g0));
+    assert_eq!(rt.core().paint.keep.end_nodes_gen, Some(g0));
+    assert!(rt.core().paint.keep.fits_stamp.is_some_and(|(g, ..)| g == g0));
+
+    // Identity generation bump (measurement / retry restore) must keep PaintKeep & prev_summary chained.
+    rt.core_mut().advance_measure_nodes_gen();
+    let g1 = rt.core().tree.nodes_gen();
+    assert!(g1 > g0);
+    assert!(rt.core().paint.keep.matches_cur_nodes_gen(g1));
+    assert_eq!(rt.core().paint.keep.end_nodes_gen, Some(g1));
+    assert!(rt.core().paint.keep.fits_stamp.is_some_and(|(g, ..)| g == g1));
+    assert!(rt.core().commit.prev_summary_matches(
+        g1,
+        rt.core().commit.memo.present_len,
+        rt.core().tree.nodes.len(),
+        rt.core().tree.nodes.as_ptr() as usize,
+    ));
+
+    // Next same-topology commit still hits `same_topo_known` fast path with zero mismatches.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tick = 2;
+    });
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert!(
+        rt.core().paint.keep.last_same_topo_fast,
+        "same_topo_known fast path must stay active after identity nodes_gen bump"
     );
 }

@@ -1,0 +1,1 @@
+- Multi-paragraph text inputs now transfer uniquely owned paragraph layouts in place across positive width and same-commit alignment changes, avoiding redundant per-row `Layout<Ink>` clones during window resize while keeping shared templates, externally held snapshots, intrinsic probes, and small-document width-reversal cache hits intact.

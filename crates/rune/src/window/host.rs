@@ -86,6 +86,8 @@ pub(crate) struct Host {
     pub(in crate::window) macos_window: crate::MacWindowOptions,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(in crate::window) windows_window: crate::WindowsWindowOptions,
+    #[cfg_attr(not(x11), allow(dead_code))]
+    pub(in crate::window) linux_window: crate::LinuxWindowOptions,
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub(in crate::window) exclude_from_capture: Option<bool>,
     /// Per-window native color scheme (`App::color_scheme`, `Tx::set_color_scheme`,

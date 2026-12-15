@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use parley::fontique::{Collection, CollectionOptions};
+use crate::fonts::collection::FontCollection as Collection;
 
 use super::*;
 use crate::fonts::system_fonts::installed::{finalize, reader_sfnt_meta};
@@ -482,11 +482,15 @@ fn load_from_paths_prefers_font_fallback_xml_and_rejects_parent_traversal() {
     assert!(!inter.monospace());
     assert_eq!(inter.weights(), &[400, 500, 600]);
 
-    let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    let mut collection = Collection::new();
     for fam in &installed {
         let files = cfg.family_files(&[fam.name()]);
         assert!(!files.is_empty(), "installed family {} must resolve via family_files", fam.name());
-        collection.load_fonts_from_paths(files);
+        for path in files {
+            if let Some(blob) = crate::fonts::system_fonts::blobs::load_blob(&path) {
+                collection.register_fonts(blob, None);
+            }
+        }
         assert!(
             collection.family_id(fam.name()).is_some(),
             "installed family {} must register in fontique::Collection under the same name",

@@ -81,17 +81,18 @@ impl std::fmt::Debug for CopyImageCallback {
 }
 
 impl Tx {
+    #[inline(never)]
     fn set_copy(&mut self, write: crate::ClipboardWrite, cb: Option<CopyImageCallback>) {
         super::register_clipboard();
         let cold = self.cold_mut();
-        if let Some(old_copy) = cold.copy.take() {
-            old_copy.fire_lost();
-        }
+        if let Some(old_copy) = cold.copy.take() { old_copy.fire_lost(); }
         if let Some(old) = cold.copy_image_callback.take() {
             cold.superseded_copy_images.push(old);
         }
         cold.copy = Some(write);
         cold.copy_image_callback = cb;
+        // Count writes queued on this Tx so hooks can detect an in-hook clipboard takeover.
+        cold.copy_writes = cold.copy_writes.wrapping_add(1);
     }
 
     fn map_copy_result(result: Result<(), crate::CopyImageError>) -> Result<(), crate::CopyError> {
@@ -100,6 +101,41 @@ impl Tx {
             crate::CopyImageError::Failed(msg) => crate::CopyError::Failed(msg),
             other => crate::CopyError::Failed(other.to_string()),
         })
+    }
+
+    #[inline(never)]
+    fn set_primary_selection_inner(&mut self, provider: PrimaryProvider) {
+        crate::runtime::hooks::register_selection();
+        super::register_clipboard();
+        self.cold_mut().primary_selection = Some(provider);
+    }
+
+    #[inline(never)]
+    fn set_copy_with_fn(&mut self, write: crate::ClipboardWrite, f: CopyImageFn) {
+        let cb = CopyImageCallback(Rc::new(std::cell::Cell::new(Some(f))));
+        self.set_copy(write, Some(cb));
+    }
+
+    #[inline(never)]
+    fn copy_text_inner(&mut self, text: String) {
+        self.set_copy(crate::ClipboardWrite::new(crate::ClipboardContent::new(text)), None);
+    }
+
+    #[inline(never)]
+    fn copy_text_then_inner(&mut self, text: String, f: CopyImageFn) {
+        self.set_copy_with_fn(crate::ClipboardWrite::new(crate::ClipboardContent::new(text)), f);
+    }
+
+    #[inline(never)]
+    fn copy_image_then_inner(&mut self, image: &crate::Image, f: CopyImageFn) {
+        self.set_copy_with_fn(crate::ClipboardWrite::image(image.clone()), f);
+    }
+
+    #[inline(never)]
+    fn copy_secret_inner(&mut self, text: String, clear_after: std::time::Duration) -> crate::SecretCopy {
+        let (write, copy) = crate::ClipboardWrite::secret(text, clear_after);
+        self.set_copy(write, None);
+        copy
     }
 
     /// Offers the app's own selection as Linux's primary selection (Wayland's
@@ -121,15 +157,14 @@ impl Tx {
     /// # }
     /// ```
     pub fn offer_primary_selection<S: 'static>(&mut self, text: impl Fn(&S) -> String + 'static) {
-        crate::runtime::hooks::register_selection();
-        super::register_clipboard();
-        let provider = PrimaryProvider(Rc::new(move |states| states.cast::<S>().map(|s| text(s))));
-        self.cold_mut().primary_selection = Some(provider);
+        self.set_primary_selection_inner(PrimaryProvider(Rc::new(move |states| {
+            states.cast::<S>().map(|s| text(s))
+        })));
     }
 
     /// Request a clipboard write from the shell after this handler finishes.
     pub fn copy(&mut self, text: impl Into<String>) {
-        self.set_copy(crate::ClipboardWrite::new(crate::ClipboardContent::new(text)), None);
+        self.copy_text_inner(text.into());
     }
 
     /// Like [`Tx::copy`], and calls `on_result` on a later frame with `Ok(())` once the OS or
@@ -151,7 +186,9 @@ impl Tx {
         text: impl Into<String>,
         on_result: impl FnOnce(&mut S, Result<(), crate::CopyError>, &mut Tx) + 'static,
     ) {
-        self.copy_rich_then(crate::ClipboardContent::new(text), on_result);
+        self.copy_text_then_inner(text.into(), Box::new(move |s, result, tx| {
+            if let Some(s) = s.cast::<S>() { on_result(s, Self::map_copy_result(result), tx); }
+        }));
     }
 
     /// [`Self::copy_then`] delivering the active state via [`StateAccess`] so non-generic handlers
@@ -164,7 +201,9 @@ impl Tx {
         text: impl Into<String>,
         on_result: impl FnOnce(StateAccess<'_>, Result<(), crate::CopyError>, &mut Tx) + 'static,
     ) {
-        self.copy_rich_then_erased(crate::ClipboardContent::new(text), on_result);
+        self.copy_text_then_inner(text.into(), Box::new(move |s, result, tx| {
+            on_result(StateAccess::new(s), Self::map_copy_result(result), tx);
+        }));
     }
 
     /// Copy several forms at once: plain text for every app, HTML and RTF for apps that paste
@@ -217,11 +256,9 @@ impl Tx {
         content: crate::ClipboardContent,
         on_result: impl FnOnce(&mut S, Result<(), crate::CopyError>, &mut Tx) + 'static,
     ) {
-        let f: CopyImageFn = Box::new(move |s, result, tx| {
+        self.set_copy_with_fn(crate::ClipboardWrite::new(content), Box::new(move |s, result, tx| {
             if let Some(s) = s.cast::<S>() { on_result(s, Self::map_copy_result(result), tx); }
-        });
-        let cb = CopyImageCallback(Rc::new(std::cell::Cell::new(Some(f))));
-        self.set_copy(crate::ClipboardWrite::new(content), Some(cb));
+        }));
     }
 
     /// [`Self::copy_rich_then`] delivering the active state via [`StateAccess`] so non-generic
@@ -234,11 +271,9 @@ impl Tx {
         content: crate::ClipboardContent,
         on_result: impl FnOnce(StateAccess<'_>, Result<(), crate::CopyError>, &mut Tx) + 'static,
     ) {
-        let f: CopyImageFn = Box::new(move |s, result, tx| {
+        self.set_copy_with_fn(crate::ClipboardWrite::new(content), Box::new(move |s, result, tx| {
             on_result(StateAccess::new(s), Self::map_copy_result(result), tx);
-        });
-        let cb = CopyImageCallback(Rc::new(std::cell::Cell::new(Some(f))));
-        self.set_copy(crate::ClipboardWrite::new(content), Some(cb));
+        }));
     }
 
     /// Copy an image an [`ImageCache`](crate::ImageCache) decoded as PNG, encoded off the event
@@ -289,11 +324,9 @@ impl Tx {
         image: &crate::Image,
         on_result: impl FnOnce(&mut S, Result<(), crate::CopyImageError>, &mut Tx) + 'static,
     ) {
-        let f: CopyImageFn = Box::new(move |s, result, tx| {
+        self.copy_image_then_inner(image, Box::new(move |s, result, tx| {
             if let Some(s) = s.cast::<S>() { on_result(s, result, tx); }
-        });
-        let cb = CopyImageCallback(Rc::new(std::cell::Cell::new(Some(f))));
-        self.set_copy(crate::ClipboardWrite::image(image.clone()), Some(cb));
+        }));
     }
 
     /// [`Self::copy_image_then`] delivering the active state via [`StateAccess`] so non-generic
@@ -306,11 +339,9 @@ impl Tx {
         image: &crate::Image,
         on_result: impl FnOnce(StateAccess<'_>, Result<(), crate::CopyImageError>, &mut Tx) + 'static,
     ) {
-        let f: CopyImageFn = Box::new(move |s, result, tx| {
+        self.copy_image_then_inner(image, Box::new(move |s, result, tx| {
             on_result(StateAccess::new(s), result, tx);
-        });
-        let cb = CopyImageCallback(Rc::new(std::cell::Cell::new(Some(f))));
-        self.set_copy(crate::ClipboardWrite::image(image.clone()), Some(cb));
+        }));
     }
 
     /// State-independent `copy_image_then`, for Rune's built-in image context menu.
@@ -319,17 +350,13 @@ impl Tx {
         image: &crate::Image,
         on_result: impl FnOnce(Result<(), crate::CopyImageError>, &mut Tx) + 'static,
     ) {
-        let f: CopyImageFn = Box::new(move |_, result, tx| on_result(result, tx));
-        let cb = CopyImageCallback(Rc::new(std::cell::Cell::new(Some(f))));
-        self.set_copy(crate::ClipboardWrite::image(image.clone()), Some(cb));
+        self.copy_image_then_inner(image, Box::new(move |_, result, tx| on_result(result, tx)));
     }
 
     /// Exclude this text from clipboard histories and clear it after `clear_after` if unchanged.
     /// The handle reports whether the copy still holds the clipboard, and can clear it early.
     pub fn copy_secret(&mut self, text: impl Into<String>, clear_after: std::time::Duration) -> crate::SecretCopy {
-        let (write, copy) = crate::ClipboardWrite::secret(text.into(), clear_after);
-        self.set_copy(write, None);
-        copy
+        self.copy_secret_inner(text.into(), clear_after)
     }
 
     /// Clear the secret Rune copied last, from any window, if the clipboard still holds it
@@ -372,11 +399,9 @@ impl Tx {
         offer: crate::ClipboardOffer,
         on_result: impl FnOnce(&mut S, Result<(), crate::CopyError>, &mut Tx) + 'static,
     ) {
-        let f: CopyImageFn = Box::new(move |s, result, tx| {
+        self.set_copy_with_fn(crate::ClipboardWrite::offer(offer), Box::new(move |s, result, tx| {
             if let Some(s) = s.cast::<S>() { on_result(s, Self::map_copy_result(result), tx); }
-        });
-        let cb = CopyImageCallback(Rc::new(std::cell::Cell::new(Some(f))));
-        self.set_copy(crate::ClipboardWrite::offer(offer), Some(cb));
+        }));
     }
 
     /// [`Self::copy_formats_then`] delivering the active state via [`StateAccess`] so non-generic
@@ -389,16 +414,52 @@ impl Tx {
         offer: crate::ClipboardOffer,
         on_result: impl FnOnce(StateAccess<'_>, Result<(), crate::CopyError>, &mut Tx) + 'static,
     ) {
-        let f: CopyImageFn = Box::new(move |s, result, tx| {
+        self.set_copy_with_fn(crate::ClipboardWrite::offer(offer), Box::new(move |s, result, tx| {
             on_result(StateAccess::new(s), Self::map_copy_result(result), tx);
-        });
-        let cb = CopyImageCallback(Rc::new(std::cell::Cell::new(Some(f))));
-        self.set_copy(crate::ClipboardWrite::offer(offer), Some(cb));
+        }));
     }
 
+    #[inline(never)]
     fn push_clipboard_read(&mut self, read: PendingClipboardRead) {
         super::register_clipboard();
         self.cold_mut().clipboard_reads.push(read);
+    }
+
+    #[inline(never)]
+    fn push_read_content(&mut self, f: ReadFn) {
+        self.push_clipboard_read(PendingClipboardRead::Content(
+            ClipboardRead(Rc::new(std::cell::Cell::new(Some(f)))),
+        ));
+    }
+
+    #[inline(never)]
+    fn push_read_formats(&mut self, f: FormatsFn) {
+        self.push_clipboard_read(PendingClipboardRead::Formats(
+            ClipboardFormatsRead(Rc::new(std::cell::Cell::new(Some(f)))),
+        ));
+    }
+
+    #[inline(never)]
+    fn push_read_format(&mut self, mime: String, f: FormatReadFn) {
+        self.push_clipboard_read(PendingClipboardRead::Format {
+            mime,
+            cb: ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
+        });
+    }
+
+    #[inline(never)]
+    fn push_read_primary(&mut self, f: PrimaryReadFn) {
+        self.push_clipboard_read(PendingClipboardRead::PrimarySelection(
+            PrimarySelectionRead(Rc::new(std::cell::Cell::new(Some(f)))),
+        ));
+    }
+
+    #[inline(never)]
+    fn push_read_primary_format(&mut self, mime: String, f: FormatReadFn) {
+        self.push_clipboard_read(PendingClipboardRead::PrimarySelectionFormat {
+            mime,
+            cb: ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
+        });
     }
 
     /// Read the clipboard off the event thread and hand what it holds to `f`, as an update,
@@ -414,12 +475,9 @@ impl Tx {
     /// # }
     /// ```
     pub fn read_clipboard<S: 'static>(&mut self, f: impl FnOnce(&mut S, &crate::ClipboardContent, &mut Tx) + 'static) {
-        let f: ReadFn = Box::new(move |s, content, tx| {
+        self.push_read_content(Box::new(move |s, content, tx| {
             if let Some(s) = s.cast::<S>() { f(s, content, tx); }
-        });
-        self.push_clipboard_read(PendingClipboardRead::Content(
-            ClipboardRead(Rc::new(std::cell::Cell::new(Some(f)))),
-        ));
+        }));
     }
 
     /// [`Self::read_clipboard`] delivering the active state via [`StateAccess`] so non-generic
@@ -430,21 +488,15 @@ impl Tx {
         &mut self,
         f: impl FnOnce(StateAccess<'_>, &crate::ClipboardContent, &mut Tx) + 'static,
     ) {
-        let f: ReadFn = Box::new(move |s, content, tx| f(StateAccess::new(s), content, tx));
-        self.push_clipboard_read(PendingClipboardRead::Content(
-            ClipboardRead(Rc::new(std::cell::Cell::new(Some(f)))),
-        ));
+        self.push_read_content(Box::new(move |s, content, tx| f(StateAccess::new(s), content, tx)));
     }
 
     /// Inspects the MIME types currently offered by the OS clipboard off the event thread and
     /// delivers them to `f` on a later frame.
     pub fn clipboard_formats<S: 'static>(&mut self, f: impl FnOnce(&mut S, Vec<String>, &mut Tx) + 'static) {
-        let f: FormatsFn = Box::new(move |s, formats, tx| {
+        self.push_read_formats(Box::new(move |s, formats, tx| {
             if let Some(s) = s.cast::<S>() { f(s, formats, tx); }
-        });
-        self.push_clipboard_read(PendingClipboardRead::Formats(
-            ClipboardFormatsRead(Rc::new(std::cell::Cell::new(Some(f)))),
-        ));
+        }));
     }
 
     /// [`Self::clipboard_formats`] delivering the active state via [`StateAccess`] so non-generic
@@ -455,10 +507,7 @@ impl Tx {
         &mut self,
         f: impl FnOnce(StateAccess<'_>, Vec<String>, &mut Tx) + 'static,
     ) {
-        let f: FormatsFn = Box::new(move |s, formats, tx| f(StateAccess::new(s), formats, tx));
-        self.push_clipboard_read(PendingClipboardRead::Formats(
-            ClipboardFormatsRead(Rc::new(std::cell::Cell::new(Some(f)))),
-        ));
+        self.push_read_formats(Box::new(move |s, formats, tx| f(StateAccess::new(s), formats, tx)));
     }
 
     /// Reads raw bytes for a specific `mime` type from the OS clipboard off the event thread and
@@ -468,13 +517,9 @@ impl Tx {
         mime: impl Into<String>,
         f: impl FnOnce(&mut S, Option<Vec<u8>>, &mut Tx) + 'static,
     ) {
-        let f: FormatReadFn = Box::new(move |s, data, tx| {
+        self.push_read_format(mime.into(), Box::new(move |s, data, tx| {
             if let Some(s) = s.cast::<S>() { f(s, data, tx); }
-        });
-        self.push_clipboard_read(PendingClipboardRead::Format {
-            mime: mime.into(),
-            cb: ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
-        });
+        }));
     }
 
     /// [`Self::read_clipboard_format`] delivering the active state via [`StateAccess`] so
@@ -486,11 +531,7 @@ impl Tx {
         mime: impl Into<String>,
         f: impl FnOnce(StateAccess<'_>, Option<Vec<u8>>, &mut Tx) + 'static,
     ) {
-        let f: FormatReadFn = Box::new(move |s, data, tx| f(StateAccess::new(s), data, tx));
-        self.push_clipboard_read(PendingClipboardRead::Format {
-            mime: mime.into(),
-            cb: ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
-        });
+        self.push_read_format(mime.into(), Box::new(move |s, data, tx| f(StateAccess::new(s), data, tx)));
     }
 
     /// Reads the Linux primary selection (Wayland's `PRIMARY` / X11's `PRIMARY`) off the event
@@ -512,12 +553,9 @@ impl Tx {
         &mut self,
         f: impl FnOnce(&mut S, Option<String>, &mut Tx) + 'static,
     ) {
-        let f: PrimaryReadFn = Box::new(move |s, text, tx| {
+        self.push_read_primary(Box::new(move |s, text, tx| {
             if let Some(s) = s.cast::<S>() { f(s, text, tx); }
-        });
-        self.push_clipboard_read(PendingClipboardRead::PrimarySelection(
-                PrimarySelectionRead(Rc::new(std::cell::Cell::new(Some(f)))),
-            ));
+        }));
     }
 
     /// [`Self::read_primary_selection`] delivering the active state via [`StateAccess`] so
@@ -528,10 +566,7 @@ impl Tx {
         &mut self,
         f: impl FnOnce(StateAccess<'_>, Option<String>, &mut Tx) + 'static,
     ) {
-        let f: PrimaryReadFn = Box::new(move |s, text, tx| f(StateAccess::new(s), text, tx));
-        self.push_clipboard_read(PendingClipboardRead::PrimarySelection(
-                PrimarySelectionRead(Rc::new(std::cell::Cell::new(Some(f)))),
-            ));
+        self.push_read_primary(Box::new(move |s, text, tx| f(StateAccess::new(s), text, tx)));
     }
 
     /// Reads raw bytes for a specific `mime` type from the Linux primary selection off the event
@@ -552,13 +587,9 @@ impl Tx {
         mime: impl Into<String>,
         f: impl FnOnce(&mut S, Option<Vec<u8>>, &mut Tx) + 'static,
     ) {
-        let f: FormatReadFn = Box::new(move |s, data, tx| {
+        self.push_read_primary_format(mime.into(), Box::new(move |s, data, tx| {
             if let Some(s) = s.cast::<S>() { f(s, data, tx); }
-        });
-        self.push_clipboard_read(PendingClipboardRead::PrimarySelectionFormat {
-                mime: mime.into(),
-                cb: ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
-            });
+        }));
     }
 
     /// [`Self::read_primary_selection_format`] delivering the active state via [`StateAccess`] so
@@ -570,19 +601,19 @@ impl Tx {
         mime: impl Into<String>,
         f: impl FnOnce(StateAccess<'_>, Option<Vec<u8>>, &mut Tx) + 'static,
     ) {
-        let f: FormatReadFn = Box::new(move |s, data, tx| f(StateAccess::new(s), data, tx));
-        self.push_clipboard_read(PendingClipboardRead::PrimarySelectionFormat {
-                mime: mime.into(),
-                cb: ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
-            });
+        self.push_read_primary_format(mime.into(), Box::new(move |s, data, tx| f(StateAccess::new(s), data, tx)));
     }
 
     /// Queues a plain-text clipboard write only when `CLIPBOARD_HOOK` is already registered,
     /// avoiding statically rooting `rune-transfer` from built-in fallback UI (such as panic recovery).
     pub(crate) fn copy_if_registered(&mut self, text: impl Into<String>) {
-        if !super::clipboard_hook_registered() {
-            return;
+        if super::clipboard_hook_registered() {
+            self.copy_if_registered_inner(text.into());
         }
+    }
+
+    #[inline(never)]
+    fn copy_if_registered_inner(&mut self, text: String) {
         let cold = self.cold_mut();
         if let Some(old_copy) = cold.copy.take() {
             old_copy.fire_lost();
@@ -592,5 +623,13 @@ impl Tx {
         }
         cold.copy = Some(crate::ClipboardWrite::new(crate::ClipboardContent::new(text)));
         cold.copy_image_callback = None;
+    }
+
+    pub(crate) fn copy_write_count(&self) -> u32 {
+        self.cold().map_or(0, |c| c.copy_writes)
+    }
+
+    pub(crate) fn has_pending_copy(&self) -> bool {
+        self.cold().is_some_and(|c| c.copy.as_ref().is_some_and(|w| !w.is_cancelled()))
     }
 }

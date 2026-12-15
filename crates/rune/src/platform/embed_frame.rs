@@ -113,6 +113,9 @@ pub(crate) trait EmbedSurface {
     /// Whether the embedding host drains `rt.shell_request` and `rt.host.user_close_request`
     /// itself after the frame (Android page stack) instead of discarding them in `flush_requests`.
     fn preserve_shell_requests(&self) -> bool { false }
+    /// Returns `true` once when post-present GPU-loss recovery replaced the swapchain surface and
+    /// requires a replacement redraw on the next tick instead of treating this frame as presented.
+    fn take_post_present_redraw(&mut self) -> bool { false }
     /// Synchronizes lazy Metal `COPY_SRC` usage before acquiring a drawable.
     #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
     fn sync_copy_src_before_acquire(&mut self) -> bool { true }
@@ -305,10 +308,16 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
     fn settle(&mut self, submitted: Instant, info: &StepInfo) {
         let t0 = self.t0.unwrap_or(submitted);
         self.surface.surface_health_mut().step(EmbedSurfaceEvent::Presented);
+        let needs_redraw = self.surface.take_post_present_redraw();
         #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
-        self.surface.settle_copy_src();
+        if !needs_redraw {
+            self.surface.settle_copy_src();
+        }
         let (_, rt) = self.surface.clock_and_rt_mut();
-        let mut summary = frame_summary_presented(rt, submitted, t0, info.animating);
+        let mut summary = frame_summary_presented(rt, submitted, t0, info.animating || needs_redraw);
+        if needs_redraw {
+            summary.drew = false;
+        }
         summary.cpu_us = summary.cpu_us.saturating_sub(self.acquire_us);
         self.summary = summary;
     }
@@ -744,115 +753,6 @@ impl EmbedDamage {
     #[cfg(test)]
     pub(crate) fn last_drawn(&self) -> Option<Result<crate::render::KeptDraw, &'static str>> {
         self.last_drawn
-    }
-}
-
-#[cfg(target_vendor = "apple")]
-pub(super) fn sync_embed_copy_src(
-    gpu: &crate::render::Gpu,
-    attached: Option<(&wgpu::Surface<'_>, &mut wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
-    damage: &mut EmbedDamage,
-    instances: &[crate::render::Instance],
-    has_compositor: bool,
-    has_pending_captures: bool,
-) -> bool {
-    let Some((surface, config, copy_src)) = attached else { return true };
-    let size = (config.width, config.height);
-    match crate::window::sync_metal_copy_src_before_acquire(
-        surface,
-        gpu,
-        config,
-        copy_src,
-        || crate::window::frame_needs_drawable_copy_src(instances, size, has_compositor, has_pending_captures, false),
-        None,
-    ) {
-        Ok(reconfigured) => {
-            if reconfigured {
-                damage.reset();
-            }
-            true
-        }
-        Err(error) => {
-            let msg = format!("embedded layer surface refused COPY_SRC reconfiguration: {error}");
-            eprintln!("rune: {msg}");
-            rune_core::diagnostic::emit(
-                rune_core::diagnostic::DiagnosticSubsystem::Surface,
-                rune_core::diagnostic::DiagnosticSeverity::Degraded,
-                rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
-                None,
-                &msg,
-            );
-            false
-        }
-    }
-}
-
-#[cfg(target_vendor = "apple")]
-pub(super) fn embed_needs_copy_src_upgrade(
-    gpu: &crate::render::Gpu,
-    attached: Option<(&wgpu::SurfaceConfiguration, crate::window::MetalCopySrc)>,
-    instances: &[crate::render::Instance],
-    has_compositor: bool,
-    has_pending_captures: bool,
-) -> bool {
-    let Some((config, copy_src)) = attached else { return false };
-    gpu.backend() == wgpu::Backend::Metal
-        && copy_src.needs_post_step_check()
-        && crate::window::frame_needs_drawable_copy_src(
-            instances,
-            (config.width, config.height),
-            has_compositor,
-            has_pending_captures,
-            false,
-        )
-}
-
-#[cfg(target_vendor = "apple")]
-pub(super) fn upgrade_embed_copy_src(
-    gpu: &crate::render::Gpu,
-    attached: Option<(&wgpu::Surface<'_>, &mut wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
-    damage: &mut EmbedDamage,
-) -> bool {
-    let Some((surface, config, copy_src)) = attached else { return false };
-    match crate::window::upgrade_metal_copy_src(surface, gpu, config, copy_src, None) {
-        Ok(reconfigured) => {
-            if reconfigured {
-                damage.reset();
-            }
-            true
-        }
-        Err(error) => {
-            let msg = format!("embedded layer surface refused COPY_SRC upgrade: {error}");
-            eprintln!("rune: {msg}");
-            rune_core::diagnostic::emit(
-                rune_core::diagnostic::DiagnosticSubsystem::Surface,
-                rune_core::diagnostic::DiagnosticSeverity::Degraded,
-                rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
-                None,
-                &msg,
-            );
-            false
-        }
-    }
-}
-
-#[cfg(target_vendor = "apple")]
-pub(super) fn settle_embed_copy_src(
-    attached: Option<(&wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
-    instances: &[crate::render::Instance],
-    has_compositor: bool,
-    had_pending_captures: bool,
-) {
-    let Some((config, copy_src)) = attached else { return };
-    if copy_src.tracks_presented() {
-        let used = crate::window::frame_needs_drawable_copy_src(
-            instances,
-            (config.width, config.height),
-            has_compositor,
-            had_pending_captures,
-            false,
-        );
-        copy_src.note_presented(used);
     }
 }
 

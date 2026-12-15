@@ -48,7 +48,7 @@ use std::fmt;
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(any(test, target_os = "linux"))]
-mod linux;
+pub(crate) mod linux;
 #[cfg(any(test, target_os = "macos"))]
 mod macos;
 #[cfg(test)]

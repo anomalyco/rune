@@ -428,6 +428,7 @@ impl RuntimeCore {
         // When a scroll request is about to move viewports and nothing else needs a commit,
         // wait for the request so we remount once at the new offset instead of filling the old one.
         let defer_shift = shifted
+            && !self.has_unhydrated_virtual_prefix()
             && !ran
             && !ran_layout
             && !read_moved

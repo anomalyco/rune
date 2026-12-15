@@ -135,7 +135,7 @@ impl PresentBridge {
             total_instances: total_u32,
             base_scroll_offset: content.base_scroll_offset,
             painted_coverage: content.painted_coverage,
-            virtual_window: content.virtual_window,
+            virtual_window: content.virtual_window.clone(),
             scroll_chrome: content.scroll_chrome,
             atlas_epoch,
             binding_epoch,

@@ -119,7 +119,7 @@ impl ImagePage {
     fn initial_size_for(w: u32, h: u32, full_shelf: bool) -> (u32, u32) {
         if w > IMAGE_ATLAS_SIZE || h > IMAGE_ATLAS_SIZE { (w, h) }
         else if full_shelf { (IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE) }
-        else { (IMAGE_ATLAS_SIZE, h.next_power_of_two().max(IMAGE_PAGE_START_ROWS)) }
+        else { (IMAGE_ATLAS_SIZE, Self::rounded_rows(h)) }
     }
 
     pub(crate) fn initial_bytes_for(w: u32, h: u32, full_shelf: bool) -> usize {
@@ -609,13 +609,22 @@ impl ImagePage {
         self.bump_content_gen();
     }
 
+    /// Quantizes shelf height: power-of-two (`64, 128, 256`) up to `256` rows, and `128`-row
+    /// (`512 KiB`) increments above `256` (`384, 512, 640, 768, 896, 1024`), clamped at max height.
     pub(crate) fn rounded_rows(rows: u32) -> u32 {
-        rows.next_power_of_two().clamp(IMAGE_PAGE_START_ROWS, IMAGE_ATLAS_SIZE)
+        if rows <= 256 {
+            rows.next_power_of_two().clamp(IMAGE_PAGE_START_ROWS, IMAGE_ATLAS_SIZE)
+        } else {
+            rows.min(IMAGE_ATLAS_SIZE).next_multiple_of(128).min(IMAGE_ATLAS_SIZE)
+        }
     }
 
-    pub(crate) fn target_rows(&self) -> u32 {
-        Self::rounded_rows(self.shelves.used_rows())
+    /// Tight `64`-row (`256 KiB`) fit used at `Rest::Idle` to drop oversized idle GPU textures.
+    pub(crate) fn tight_rows(rows: u32) -> u32 {
+        rows.min(IMAGE_ATLAS_SIZE).next_multiple_of(IMAGE_PAGE_START_ROWS).clamp(IMAGE_PAGE_START_ROWS, IMAGE_ATLAS_SIZE)
     }
+
+    pub(crate) fn target_rows(&self) -> u32 { Self::rounded_rows(self.shelves.used_rows()) }
 
     /// Shifts CPU pixel rows in place for vertically compacted bands `(old_y, new_y, h)` (sorted
     /// by ascending `old_y` with `new_y < old_y`).
@@ -698,30 +707,31 @@ impl ImagePage {
         }
     }
 
-    pub(crate) fn shrink_to_fit_rows(&mut self) {
-        if !self.active || !self.is_shelf() { return; }
-        let target_h = self.target_rows();
-        if target_h < self.height {
-            self.height = target_h;
-            if !self.data.is_empty() {
-                self.data.truncate(self.width as usize * self.height as usize * 4);
-                self.data.shrink_to_fit();
-            }
-            self.shelves.reset_virgin_after_recreate();
-            self.full_upload = true;
-            self.resized = false;
-            self.gpu_uploaded = false;
-            self.reset_deferred_gpu_only_uploaded();
-            self.dirty = Some((0, self.height));
-            self.dirty_rects.clear();
-            self.dirty_overflow = false;
-            let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
-            self.bump_content_gen();
+    fn shrink_to_rows(&mut self, target_h: u32) {
+        if !self.active || !self.is_shelf() || target_h >= self.height { return; }
+        self.height = target_h;
+        if !self.data.is_empty() {
+            self.data.truncate(self.width as usize * self.height as usize * 4);
+            self.data.shrink_to_fit();
         }
+        self.shelves.reset_virgin_after_recreate();
+        self.full_upload = true;
+        self.resized = false;
+        self.gpu_uploaded = false;
+        self.reset_deferred_gpu_only_uploaded();
+        self.dirty = Some((0, self.height));
+        self.dirty_rects.clear();
+        self.dirty_overflow = false;
+        let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
+        self.bump_content_gen();
     }
 
+    pub(crate) fn shrink_to_fit_rows(&mut self) { self.shrink_to_rows(self.target_rows()); }
+
+    pub(crate) fn shrink_to_tight_rows(&mut self) { self.shrink_to_rows(Self::tight_rows(self.shelves.used_rows())); }
+
     /// Shrinks an active shelf page during sustained drawing: immediately when `>= 4×` oversized
-    /// relative to its rounded power-of-two target height, or after 2 consecutive sparse active
+    /// relative to its quantized target height, or after 2 consecutive sparse active
     /// trims when `>= 2×` oversized (`used_rows <= height / 2`, `height > IMAGE_PAGE_START_ROWS`).
     pub(crate) fn shrink_if_oversized(&mut self) -> bool {
         if !self.active || !self.is_shelf() { return false; }
@@ -755,7 +765,7 @@ impl ImagePage {
         }
         let at = self.shelves.alloc_shelf_checked(w, h, self.data.is_empty())?;
         if self.shelves.used_rows() > self.height {
-            self.height = self.shelves.used_rows().next_power_of_two().min(IMAGE_ATLAS_SIZE);
+            self.height = Self::rounded_rows(self.shelves.used_rows());
             if !self.data.is_empty() {
                 self.data.resize(self.width as usize * self.height as usize * 4, 0);
             }
@@ -804,5 +814,23 @@ mod tests {
         page.data_mut()[0] = 42;
         assert_eq!(page.content_gen(), gen0 + 1);
         assert_eq!(page.data()[0], 42);
+    }
+
+    #[test]
+    fn rounded_rows_uses_128_row_steps_above_256_and_tight_rows_uses_64_row_steps() {
+        for (rows, expected) in [
+            (0, 64), (1, 64), (64, 64), (65, 128), (128, 128), (129, 256), (256, 256),
+            (257, 384), (360, 384), (384, 384), (385, 512), (512, 512),
+            (513, 640), (640, 640), (641, 768), (768, 768),
+            (769, 896), (896, 896), (897, 1024), (1024, 1024), (u32::MAX, 1024),
+        ] {
+            assert_eq!(ImagePage::rounded_rows(rows), expected, "rounded_rows({rows})");
+        }
+        for (rows, expected) in [
+            (0, 64), (64, 64), (65, 128), (129, 192), (192, 192), (193, 256),
+            (257, 320), (360, 384), (392, 448), (513, 576), (769, 832), (1024, 1024), (u32::MAX, 1024),
+        ] {
+            assert_eq!(ImagePage::tight_rows(rows), expected, "tight_rows({rows})");
+        }
     }
 }

@@ -110,7 +110,7 @@ impl Places {
 
     pub(super) fn hash(key: &str) -> u32 {
         use std::hash::BuildHasher;
-        let h = rustc_hash::FxBuildHasher.hash_one(key);
+        let h = rune_core::fx::FxBuildHasher.hash_one(key);
         (h ^ (h >> 32)) as u32
     }
 

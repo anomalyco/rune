@@ -5,7 +5,7 @@ use super::damage::TrackedSurfaceDraw;
 use super::{Prepared, SurfaceRenderer};
 use bytemuck::{Pod, Zeroable};
 use rune_core::Blend;
-use wgpu::util::DeviceExt;
+use rune_gpu::util::DeviceExt;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -49,10 +49,10 @@ const _: () = {
 pub(super) const UNIFORM_BYTES: usize = std::mem::size_of::<Uniforms>();
 
 #[inline]
-fn is_float_target(format: wgpu::TextureFormat) -> bool {
+fn is_float_target(format: rune_gpu::TextureFormat) -> bool {
     matches!(
         format,
-        wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgba32Float
+        rune_gpu::TextureFormat::Rgba16Float | rune_gpu::TextureFormat::Rgba32Float
     )
 }
 
@@ -153,8 +153,8 @@ const KEPT_BINDS: usize = 8;
 
 fn write_uniform(
     staging: Option<&rune_staging::Staging>,
-    queue: &wgpu::Queue,
-    buffer: &wgpu::Buffer,
+    queue: &rune_gpu::Queue,
+    buffer: &rune_gpu::Buffer,
     data: &[u8],
     #[cfg(test)] writes: &std::sync::atomic::AtomicUsize,
 ) {
@@ -169,8 +169,8 @@ fn write_uniform(
 impl SurfaceRenderer {
     pub fn prepare(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         draws: &[SurfaceDraw],
         viewport: (u32, u32),
     ) {
@@ -287,7 +287,7 @@ impl SurfaceRenderer {
                 p.surface.key() == d.surface.key() || Arc::ptr_eq(&p.imported, &imported)
             }) {
                 *p.drawn.get_mut() = false;
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
                 {
                     *p.wait_encoded.get_mut() = false;
                 }
@@ -359,15 +359,15 @@ impl SurfaceRenderer {
                 p.surface = d.surface.clone();
                 p.filter = filter;
             } else {
-                let uniform = rune_staging::OwnedBuffer::from(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                let uniform = rune_staging::OwnedBuffer::from(device.create_buffer_init(&rune_gpu::util::BufferInitDescriptor {
                     label: Some("video node"),
                     contents: &uniform_bytes,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
                 }));
                 let bind = bind_group(device, &self.layout, sampler, &uniform, &imported.textures);
                 let p = Prepared {
                     drawn: std::sync::atomic::AtomicBool::new(false),
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "ios"))]
                     wait_encoded: std::sync::atomic::AtomicBool::new(false),
                     before: d.before_instance,
                     bind,
@@ -448,8 +448,8 @@ impl SurfaceRenderer {
     /// Encodes producer acquire-fence waits onto `encoder` ahead of the first pass sampling any
     /// prepared or direct-imported frame (Rune's native Metal backend on macOS; idempotent per
     /// frame, no-op when no fence is attached or on queue-wait backends).
-    pub fn encode_waits(&self, encoder: &mut wgpu::CommandEncoder) {
-        #[cfg(target_os = "macos")]
+    pub fn encode_waits(&self, encoder: &mut rune_gpu::CommandEncoder) {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             let mut seen: Vec<usize> = Vec::new();
             for p in &self.draws {
@@ -489,7 +489,7 @@ impl SurfaceRenderer {
     /// Submit that encoder through [`Self::submit`] before the next [`Self::prepare`].
     /// Plain `Queue::submit` does not retain the timing slot and may let it be reused
     /// while the recorded pass is still in flight.
-    pub fn timestamp_writes(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+    pub fn timestamp_writes(&self) -> Option<rune_gpu::RenderPassTimestampWrites<'_>> {
         #[cfg(target_arch = "wasm32")]
         {
             None
@@ -502,7 +502,7 @@ impl SurfaceRenderer {
             self.queries.as_ref().map(|slot| {
                 self.queries_used
                     .store(true, std::sync::atomic::Ordering::Relaxed);
-                wgpu::RenderPassTimestampWrites {
+                rune_gpu::RenderPassTimestampWrites {
                     query_set: &slot.pool.queries,
                     beginning_of_pass_write_index: Some(slot.start),
                     end_of_pass_write_index: Some(slot.start + 1),
@@ -526,9 +526,9 @@ impl SurfaceRenderer {
     #[doc(hidden)]
     pub fn draw_main(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
+        pass: &mut rune_gpu::RenderPass<'_>,
         index: usize,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         blend: Blend,
     ) {
         match (&self.punch, self.draws[index].punch) {
@@ -548,9 +548,9 @@ impl SurfaceRenderer {
     #[doc(hidden)]
     pub fn draw_isolated(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
+        pass: &mut rune_gpu::RenderPass<'_>,
         index: usize,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         blend: Blend,
     ) {
         self.draws[index]
@@ -564,7 +564,7 @@ impl SurfaceRenderer {
     }
     /// Reproject one draw into a bounded layer without moving its screen-space clip or UVs.
     #[doc(hidden)]
-    pub fn target(&self, queue: &wgpu::Queue, index: usize, bounds: [f32; 4]) {
+    pub fn target(&self, queue: &rune_gpu::Queue, index: usize, bounds: [f32; 4]) {
         let viewport: [u8; 16] = bytemuck::cast([bounds[2], bounds[3], bounds[0], bounds[1]]);
         let staging_ref = self.staging_handle();
         let staging_lost = staging_ref.map_or(0, rune_staging::Staging::lost);
@@ -584,24 +584,24 @@ impl SurfaceRenderer {
             );
         }
     }
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, index: usize) {
+    pub fn draw(&self, pass: &mut rune_gpu::RenderPass<'_>, index: usize) {
         self.draw_format(pass, index, self.format);
     }
     #[doc(hidden)]
     pub fn draw_format(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
+        pass: &mut rune_gpu::RenderPass<'_>,
         index: usize,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
     ) {
         self.draw_blended(pass, index, format, Blend::SourceOver);
     }
     #[doc(hidden)]
     pub fn draw_blended(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
+        pass: &mut rune_gpu::RenderPass<'_>,
         index: usize,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         blend: Blend,
     ) {
         self.draws[index]
@@ -627,47 +627,47 @@ impl SurfaceRenderer {
 }
 
 fn bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    sampler: &wgpu::Sampler,
-    uniform: &wgpu::Buffer,
-    textures: &[wgpu::Texture; 2],
-) -> wgpu::BindGroup {
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::BindGroupLayout,
+    sampler: &rune_gpu::Sampler,
+    uniform: &rune_gpu::Buffer,
+    textures: &[rune_gpu::Texture; 2],
+) -> rune_gpu::BindGroup {
     let views = textures
         .each_ref()
         .map(|t| t.create_view(&Default::default()));
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
+    device.create_bind_group(&rune_gpu::BindGroupDescriptor {
         label: Some("video frame"),
         layout,
         entries: &[
-            wgpu::BindGroupEntry {
+            rune_gpu::BindGroupEntry {
                 binding: 0,
                 resource: uniform.as_entire_binding(),
             },
-            wgpu::BindGroupEntry {
+            rune_gpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(&views[0]),
+                resource: rune_gpu::BindingResource::TextureView(&views[0]),
             },
-            wgpu::BindGroupEntry {
+            rune_gpu::BindGroupEntry {
                 binding: 2,
-                resource: wgpu::BindingResource::TextureView(&views[1]),
+                resource: rune_gpu::BindingResource::TextureView(&views[1]),
             },
-            wgpu::BindGroupEntry {
+            rune_gpu::BindGroupEntry {
                 binding: 3,
-                resource: wgpu::BindingResource::Sampler(sampler),
+                resource: rune_gpu::BindingResource::Sampler(sampler),
             },
         ],
     })
 }
 
 #[cfg(test)]
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(not(target_vendor = "apple"), feature = "wgpu-metal-fallback")))]
 mod abi_tests {
     use super::Uniforms;
 
     #[test]
     fn wgsl_video_uniforms_layout_matches_rust() {
-        use wgpu::naga::{
+        use rune_gpu::naga::{
             TypeInner,
             front::wgsl,
             proc::Layouter,

@@ -109,7 +109,8 @@ impl RuntimeCore {
         pcold: &mut InhCold,
     ) {
         // Out of its ancestors' layers: their opacity applies directly instead.
-        pinh.paint_opacity = pinh.opacity;
+        let pinh_op = pinh.opacity;
+        self.paint.update_inh_mod(pinh, |m| m.paint_opacity = pinh_op);
         pinh_clips.1 = pinh_clips.0;
         pcold.paint_fade = pcold.fade;
         pcold.paint_fade_origin = pcold.fade_origin;
@@ -227,7 +228,8 @@ impl RuntimeCore {
         let (mut hit_fade, mut hit_origin) = (pcold.fade, pcold.fade_origin);
         inherit_fade(&mut hit_fade, &mut hit_origin, hit_clip, *fade_origin, *fade);
 
-        let paint_visible_alpha = (paint_own * pinh.paint_opacity) > 0.001;
+        let pinh_paint_opacity = self.paint.inh_mod_of(pinh).paint_opacity;
+        let paint_visible_alpha = (paint_own * pinh_paint_opacity) > 0.001;
         let shader_isolate =
             own_shader.is_some() && effective_opacity > 0.001 && w > 0.0 && h > 0.0;
         if let Some(shader) = own_shader.as_ref()
@@ -250,7 +252,7 @@ impl RuntimeCore {
             && !skip_paint
             && visible
             && effective_opacity > 0.001
-            && paint_own * pinh.paint_opacity * n.vis.paint_alpha > 0.001;
+            && paint_own * pinh_paint_opacity * n.vis.paint_alpha > 0.001;
         let backdrop_effect = n.vis.effect.is_some_and(|e| e.backdrop && e.applies_opacity)
             && !skip_paint
             && visible
@@ -340,7 +342,7 @@ impl RuntimeCore {
         if !paint_visible_alpha {
             *isolate = false;
         }
-        let group_alpha = (paint_own * pinh.paint_opacity).clamp(0.0, 1.0);
+        let group_alpha = (paint_own * pinh_paint_opacity).clamp(0.0, 1.0);
         let push_opacity = !skip_paint && *isolate && group_alpha < 0.9999;
         let o = if push_opacity { 1.0 } else { group_alpha };
 

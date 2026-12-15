@@ -52,7 +52,7 @@ impl RuntimeCore {
 
     /// The turn node `i` draws inside (`Inh::turn` is 1-based, 0 for none).
     pub(in crate::runtime) fn turn_of(&self, i: usize) -> Option<Turn> {
-        self.paint.inh_scratch.get(i).and_then(|h| h.turn.checked_sub(1)).and_then(|k| self.paint.turn_scratch.get(k as usize)).copied()
+        self.paint.inh_scratch.get(i).and_then(|h| self.paint.inh_mod_of(h).turn.checked_sub(1)).and_then(|k| self.paint.turn_scratch.get(k as usize)).copied()
     }
 
     /// Node `i`'s unturned border box (points, x0 y0 x1 y1) and window point (x, y) unturned into
@@ -176,7 +176,7 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn node_contains(&self, i: usize, x: f32, y: f32) -> bool {
         if !self.paint.turn_scratch.is_empty()
-            && let Some(turn_k) = self.paint.inh_scratch.get(i).map(|h| h.turn).filter(|&k| k != 0)
+            && let Some(turn_k) = self.paint.inh_scratch.get(i).map(|h| self.paint.inh_mod_of(h).turn).filter(|&k| k != 0)
             && let Some(&t) = self.paint.turn_scratch.get(turn_k as usize - 1)
             && let Some(&(b, _)) = self.paint.unturned_drawn.get(i)
         {
@@ -185,7 +185,7 @@ impl RuntimeCore {
                 return false;
             }
             let lc = self.tree.nodes[i].parent()
-                .filter(|&p| self.paint.inh_scratch.get(p).is_some_and(|h| h.turn == turn_k))
+                .filter(|&p| self.paint.inh_scratch.get(p).is_some_and(|h| self.paint.inh_mod_of(h).turn == turn_k))
                 .and_then(|p| self.paint.unturned_drawn.get(p))
                 .map_or(NO_CLIP, |u| u.1)
                 .map(|v| v / s);
@@ -212,12 +212,12 @@ impl RuntimeCore {
     pub(in crate::runtime) fn node_conservative_screen_rect(&self, i: usize) -> Option<([f32; 4], bool)> {
         let s = self.env.scale;
         if !self.paint.turn_scratch.is_empty()
-            && let Some(turn_k) = self.paint.inh_scratch.get(i).map(|h| h.turn).filter(|&k| k != 0)
+            && let Some(turn_k) = self.paint.inh_scratch.get(i).map(|h| self.paint.inh_mod_of(h).turn).filter(|&k| k != 0)
             && let Some(&t) = self.paint.turn_scratch.get(turn_k as usize - 1)
             && let Some(&(b, _)) = self.paint.unturned_drawn.get(i)
         {
             let lc = self.tree.nodes[i].parent()
-                .filter(|&p| self.paint.inh_scratch.get(p).is_some_and(|h| h.turn == turn_k))
+                .filter(|&p| self.paint.inh_scratch.get(p).is_some_and(|h| self.paint.inh_mod_of(h).turn == turn_k))
                 .and_then(|p| self.paint.unturned_drawn.get(p))
                 .map_or(NO_CLIP, |u| u.1)
                 .map(|v| v / s);
@@ -243,7 +243,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn screen_clip_of_parent(&self, parent: Option<usize>) -> [f32; 4] {
-        screen_clip_of(parent, &self.paint.inh_scratch, &self.paint.inh_clips, &self.paint.inh_cold, &self.paint.turn_scratch)
+        screen_clip_of(parent, &self.paint.inh_scratch, &self.paint.inh_mods, &self.paint.inh_clips, &self.paint.inh_cold, &self.paint.turn_scratch)
     }
 
     /// Unmounted in this commit (an instant removal), though still listed until the next.
@@ -630,7 +630,7 @@ impl RuntimeCore {
             return false;
         }
         if h.opacity <= 0.001 {
-            if h.hit_opacity <= 0.001 {
+            if self.paint.inh_mod_of(h).hit_opacity <= 0.001 {
                 return false;
             }
             let c = self.paint.inh_cold_of(h);

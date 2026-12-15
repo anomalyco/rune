@@ -977,3 +977,24 @@ mod gpu_parity {
         }
     }
 }
+
+#[test]
+fn held_overlay_bar_admits_mid_fade_opacity_when_thumb_settled_and_rejects_unsettled_thumb() {
+    let style = ScrollBarStyle::scroll_view(&Kit::neutral(true)).hover_target();
+    let mut rt = Runtime::new(NativeHtmlState::new(style, Direction::Ltr, true), |s, cx| native_html_view(s, cx).scroll_bar_hover("html-scroller"), (280.0, 200.0), Env::new(true, 1.0));
+    let _ = rt.frame(0.0);
+    rt.pointer_move(100.0, 80.0);
+    let _ = rt.frame(1.0 / 60.0);
+    let bar = rt.state.bar.borrow().clone().expect("bar");
+    let drv = super::pose_chrome::driver(bar.clone(), true);
+    bar.state.set(super::visibility::BarState::Overlay {
+        phase: super::visibility::Phase::Held,
+        glide: super::visibility::Glide::Idle,
+    });
+    bar.opacity.store_quiet(0.45);
+    assert!(drv.snapshot_vertical_native(0.5).is_some(), "0 < opacity < 1 with settled thumb must admit PoseOnly");
+    let mut bad = bar.thumb.get();
+    bad[2] += 3.0;
+    bar.thumb.store_quiet(bad);
+    assert!(drv.snapshot_vertical_native(0.5).is_none(), "unsettled thumb width must still veto PoseOnly");
+}

@@ -463,7 +463,7 @@ mod tests {
         #[cfg(feature = "accessibility")]
         fn send_escape(&mut self) -> bool { false }
         #[cfg(feature = "accessibility")]
-        fn perform_magic_tap(&mut self, _target: Option<accesskit::NodeId>) -> bool { false }
+        fn perform_magic_tap(&mut self, _target: Option<rune_a11y::NodeId>) -> bool { false }
         fn take_file_dialog(&mut self) -> Option<IosModalPick> { None }
         fn answer_file_dialog(&mut self, _id: u64, _outcome: DialogOutcome) {}
         fn cancel_file_dialogs(&mut self) {}

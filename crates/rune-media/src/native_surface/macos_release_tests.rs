@@ -57,26 +57,26 @@ fn fill_bgra_cv(cv: &CVPixelBuffer, width: usize, height: usize, bgra: [u8; 4]) 
 }
 
 fn begin_clear_pass<'e>(
-    encoder: &'e mut wgpu::CommandEncoder,
-    view: &wgpu::TextureView,
-    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
-) -> wgpu::RenderPass<'e> {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+    encoder: &'e mut rune_gpu::CommandEncoder,
+    view: &rune_gpu::TextureView,
+    timestamp_writes: Option<rune_gpu::RenderPassTimestampWrites<'_>>,
+) -> rune_gpu::RenderPass<'e> {
+    encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+        color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
             view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
         })],
         timestamp_writes,
         ..Default::default()
     })
 }
 
-fn encode_sample_texture(device: &wgpu::Device, texture: &wgpu::Texture, target: &Offscreen) -> wgpu::CommandEncoder {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+fn encode_sample_texture(device: &rune_gpu::Device, texture: &rune_gpu::Texture, target: &Offscreen) -> rune_gpu::CommandEncoder {
+    let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("release-sample-test"),
-        source: wgpu::ShaderSource::Wgsl(
+        source: rune_gpu::ShaderSource::Wgsl(
             r#"
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
@@ -95,23 +95,23 @@ fn fs() -> @location(0) vec4<f32> {
             .into(),
         ),
     });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipeline = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
         label: Some("release-sample-test"),
         layout: None,
-        vertex: wgpu::VertexState {
+        vertex: rune_gpu::VertexState {
             module: &shader,
             entry_point: Some("vs"),
             compilation_options: Default::default(),
             buffers: &[],
         },
-        fragment: Some(wgpu::FragmentState {
+        fragment: Some(rune_gpu::FragmentState {
             module: &shader,
             entry_point: Some("fs"),
             compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
+            targets: &[Some(rune_gpu::ColorTargetState {
                 format: OFFSCREEN_FORMAT,
                 blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: rune_gpu::ColorWrites::ALL,
             })],
         }),
         primitive: Default::default(),
@@ -121,13 +121,13 @@ fn fs() -> @location(0) vec4<f32> {
         cache: None,
     });
     let view = texture.create_view(&Default::default());
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
-    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor::default());
+    let bind = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
         label: Some("release-sample-test"),
         layout: &pipeline.get_bind_group_layout(0),
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+            rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(&view) },
+            rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(&sampler) },
         ],
     });
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -241,7 +241,7 @@ fn assert_rendered_release_after_gpu(gpu: Gpu) {
     drop(nv12);
     assert_eq!(seen_planes.load(Ordering::SeqCst), usize::MAX, "GPU plane owners must keep buffer live");
     drop(textures);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     assert_eq!(seen_planes.load(Ordering::SeqCst), 0, "all CVMetalTextures must drop before on_release");
 
     // Rendered BGRA (1 plane) and NV12 (2 planes) via SurfaceRenderer, including with FrameObserver.
@@ -311,7 +311,7 @@ fn assert_rendered_release_after_gpu(gpu: Gpu) {
     assert!(enc_rx.try_recv().is_err(), "encoded unsubmitted frame released too early");
     assert_eq!(renderer.live_planes(), 2);
     gpu.queue.submit([encoder.finish()]);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     gpu.wait(&enc_rx, WAIT_TIMEOUT).expect("released after plain submit + poll");
     assert_eq!(renderer.live_planes(), 0);
 

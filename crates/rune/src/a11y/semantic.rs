@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use accesskit::NodeId as AkId;
+use rune_a11y::NodeId as AkId;
 use rune_motion::NodeId;
 
 /// Monotonic per-runtime revision assigned to each emitted accessibility `TreeUpdate`.

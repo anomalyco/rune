@@ -204,6 +204,7 @@ fn slowly_settling_scroll_below_catch_threshold_still_taps_cleanly() {
         id: list,
         horizontal: false,
         touch_origin: true,
+        curve: scroll_touch::StretchCurve::Touch,
     });
 
     rt.touch(1, TouchPhase::Started, 120.0, 140.0, 0.0);
@@ -252,6 +253,7 @@ fn slowly_settling_scroll_below_catch_threshold_still_taps_cleanly() {
         id: strip,
         horizontal: true,
         touch_origin: true,
+        curve: scroll_touch::StretchCurve::Touch,
     });
 
     rt_x.touch(1, TouchPhase::Started, 150.0, 50.0, 0.0);
@@ -354,6 +356,7 @@ fn catch_overscroll_rebound_and_pull_outward_moves_monotonically_without_snap() 
         id: list,
         horizontal: false,
         touch_origin: true,
+        curve: scroll_touch::StretchCurve::Touch,
     });
 
     rt.touch(1, TouchPhase::Started, 120.0, 120.0, 0.0);
@@ -399,6 +402,7 @@ fn catch_overscroll_rebound_and_pull_outward_moves_monotonically_without_snap() 
         id: strip,
         horizontal: true,
         touch_origin: true,
+        curve: scroll_touch::StretchCurve::Touch,
     });
 
     rt_x.touch(1, TouchPhase::Started, 120.0, 50.0, 0.0);
@@ -611,6 +615,7 @@ fn stationary_wheel_passes_below_overlay_and_wheel_scrolls_thumb_bypass_catch() 
         id: list,
         horizontal: false,
         touch_origin: true,
+        curve: scroll_touch::StretchCurve::Touch,
     });
     rt.touch(5, TouchPhase::Started, 100.0, 20.0, 0.50);
     assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Drag));
