@@ -257,3 +257,41 @@ fn slack_width_text_leaf_elided_transitions_fail_closed_and_resume_reuse() {
         }
     }
 }
+
+#[test]
+fn slack_width_text_leaf_reuses_with_tight_px8_padding_on_resize() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let title = text("Short title")
+            .key("tight-title")
+            .font(TextStyle::new(13.0, 500.0))
+            .color(Color::WHITE)
+            .grow(1.0)
+            .shrink()
+            .truncate();
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .clip_x()
+            .child(row().w_full().h(28.0).px(8.0).center_y().child(title))
+    }
+
+    for scale in [1.0f32, 1.5, 2.0] {
+        let mut rts = make_triple((), view, (480.0, 100.0), scale);
+        for (step, width) in [640.0f32, 420.0, 560.0].into_iter().enumerate() {
+            resize_triple(&mut rts, width, 100.0, scale);
+            assert_parity(
+                &rts,
+                &format!("tight-px8 scale={scale} step={step} w={width}"),
+            );
+            assert_eq!(
+                rts[0].paint.keep.last_slack_text_hits, 1,
+                "scale={scale} step={step}: tight .px(8.0) slack-width text leaf must verify-reuse",
+            );
+            assert_eq!(
+                rts[1].paint.keep.last_slack_text_hits, 1,
+                "scale={scale} step={step}: tight .px(8.0) slack-width text leaf must copy-reuse",
+            );
+        }
+    }
+}

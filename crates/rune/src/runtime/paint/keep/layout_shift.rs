@@ -185,19 +185,20 @@ fn visible_safe_bounds_x(
     if let Some((mask, radii)) = pcold.rounded {
         let e = radii.map(crate::render::corner_extent);
         for safe in [&mut old_safe, &mut new_safe] {
-            if check_x0 || check_x1 { (safe[0], safe[2]) = (safe[0].max(mask[0] + e[0].max(e[3])), safe[2].min(mask[2] - e[1].max(e[2]))); }
-            if (edges & 0b1010) != 0 { (safe[1], safe[3]) = (safe[1].max(mask[1] + e[0].max(e[1])), safe[3].min(mask[3] - e[2].max(e[3]))); }
+            if check_x0 || check_x1 || slack_text.is_some() { (safe[0], safe[2]) = (safe[0].max(mask[0] + e[0].max(e[3])), safe[2].min(mask[2] - e[1].max(e[2]))); }
+            if (edges & 0b1010) != 0 || slack_text.is_some() { (safe[1], safe[3]) = (safe[1].max(mask[1] + e[0].max(e[1])), safe[3].min(mask[3] - e[2].max(e[3]))); }
         }
     }
-    let inside = |b: [f32; 4], safe: [f32; 4]| {
-        !((check_x0 && b[0] < safe[0] + 3.0)
-            || (check_x1 && b[2] > safe[2] - 3.0)
-            || ((edges & 0b0010) != 0 && b[1] < safe[1] + 3.0)
-            || ((edges & 0b1000) != 0 && b[3] > safe[3] - 3.0))
-    };
     if let Some(sw) = slack_text {
-        return inside(sr.bounds, old_safe)
-            && inside(sw.new_bounds, new_safe)
+        let has_round = pcold.rounded.is_some();
+        let inside = |b: [f32; 4], safe: [f32; 4]| {
+            !(((has_round || (edges & 0b0001) != 0) && b[0] < safe[0] + 3.0)
+                || ((has_round || (edges & 0b0010) != 0) && b[1] < safe[1] + 3.0)
+                || ((has_round || (edges & 0b0100) != 0) && b[2] > safe[2] - 3.0)
+                || ((has_round || (edges & 0b1000) != 0) && b[3] > safe[3] - 3.0))
+        };
+        return inside(sw.ink_bounds, old_safe)
+            && inside(sw.ink_bounds, new_safe)
             && sw.inst_bounds.is_none_or(|ib| inside(ib, old_safe) && inside(ib, new_safe));
     }
     !((check_x0 && (sr.bounds[0] < old_safe[0] + 3.0 || sr.bounds[0] + ddx_px.min(shift_x) < new_safe[0] + 3.0))

@@ -5,7 +5,7 @@ use crate::render::{KIND_LAYER, KIND_LAYER_END};
 use super::*;
 
 /// Populates `ShiftRec` for node `i` after it painted itself.
-pub(super) fn note_painted(
+pub(in crate::runtime::paint::keep) fn note_painted(
     rt: &mut RuntimeCore,
     i: usize,
     info: ShiftNode,

@@ -280,7 +280,9 @@ pub(super) fn plan(
         && (pinh.dy.abs() >= 8192.0
             || sr_origin[1].abs() >= 8192.0
             || pinh.rigid[1].abs() >= 8192.0
-            || sr_origin[3].abs() >= 8192.0);
+            || sr_origin[3].abs() >= 8192.0
+            || pcold.snap_shift_int != 0
+            || old_cold.snap_shift_int != 0);
     let has_scroll_err = raw_scroll_err || deep_scroll_y;
     if has_scroll_err
         && (!pcold.in_scroll

@@ -9,6 +9,7 @@ pub(in crate::runtime::paint::keep) struct SlackTextPatch {
     pub(super) new_drawn_w: f32,
     pub(super) new_bounds: [f32; 4],
     pub(super) new_cull: [f32; 4],
+    pub(super) ink_bounds: [f32; 4],
     pub(super) inst_bounds: Option<[f32; 4]>,
 }
 
@@ -221,6 +222,12 @@ pub(super) fn check_slack_text_leaf(
         new_r[3].max(new_r[1] + full_h) + pad_y,
     ];
     new_bounds = shift::union_bounds(new_bounds, tb);
+    let mut ink_bounds = [
+        new_r[0] - pad_x,
+        new_r[1].min(new_r[3] - full_h) - pad_y,
+        (new_r[0] + full_w) + pad_x,
+        new_r[3].max(new_r[1] + full_h) + pad_y,
+    ];
 
     let k = &rt.paint.keep;
     let prev_inst = r.inst(&k.prev_rec_extras);
@@ -236,10 +243,14 @@ pub(super) fn check_slack_text_leaf(
             None => rq,
         });
     }
+    if let Some(ib) = inst_bounds {
+        ink_bounds = shift::union_bounds(ink_bounds, ib);
+    }
     Some(SlackTextPatch {
         new_drawn_w: cur_drawn0[2],
         new_bounds,
         new_cull,
+        ink_bounds,
         inst_bounds,
     })
 }
