@@ -28,6 +28,7 @@ mod mac {
         Retained, Sel, YES, autoreleasepool, class, from_objc_bool, lookup_class, msg_send,
         msg_send_super, sel,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
@@ -36,8 +37,19 @@ mod mac {
         fn object_setClass(obj: *mut AnyObject, cls: *const Class) -> *const Class;
     }
 
+    const PACE_KEY: WakeKey = WakeKey::new(1);
+
     #[derive(Default)]
-    struct State { n: u32 }
+    struct State { n: u32, pace_active: bool }
+
+    fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
+        if s.pace_active {
+            tx.wake_after_key(PACE_KEY, Duration::from_millis(1));
+        } else {
+            tx.cancel_wake(PACE_KEY);
+        }
+        false
+    }
 
     fn bar(label: &str, color: Color) -> El {
         row().w_full().h(44.0).center().fill(color).child(text(label).color(Color::WHITE))
@@ -71,13 +83,24 @@ mod mac {
         /// `nextDrawable`: the drawable's size, whether it presents with the transaction, and
         /// how long the call blocked.
         Acquire { at: Instant, px: (f64, f64), sync: bool, wait: Duration },
+        /// An unchanged frame skipped `nextDrawable()`, and whether AppKit was in live resize.
+        Unchanged { live: bool },
     }
 
     static LOG: Mutex<Vec<Ev>> = Mutex::new(Vec::new());
     static LAYER_BASE: OnceLock<&'static Class> = OnceLock::new();
     /// The window's frame in screen points, kept on the main thread for the thread posting events.
     static FRAME: Mutex<[f64; 4]> = Mutex::new([0.0; 4]);
+    static WINDOW_PTR: AtomicUsize = AtomicUsize::new(0);
     static FAILED: Mutex<bool> = Mutex::new(false);
+
+    fn window_in_live_resize() -> bool {
+        let ptr = WINDOW_PTR.load(Ordering::Relaxed);
+        if ptr == 0 { return false; }
+        // SAFETY: the window is forgotten for the run and queried on the AppKit main thread.
+        let live: BOOL = unsafe { msg_send![&*(ptr as *const AnyObject), inLiveResize] };
+        from_objc_bool(live)
+    }
 
     fn log(ev: Ev) { LOG.lock().unwrap().push(ev); }
 
@@ -293,7 +316,7 @@ mod mac {
                     };
                     println!("  {name} {:>4}x{:<4} px  {shown}", px.0, px.1);
                 }
-                Ev::Mark(_) => {}
+                Ev::Mark(_) | Ev::Unchanged { .. } => {}
             }
         }
         let late_note = if late.is_empty() { String::new() } else {
@@ -305,12 +328,13 @@ mod mac {
         println!("  {name}: {sizes} sizes, longest between sizes {:.1} ms, longest drawable wait {:.1} ms", ms(gap), ms(wait));
     }
 
-    /// Reports the reversal + 20–60 ms pause torture phase: asserts 0 unchanged pause
-    /// `nextDrawable` acquisitions, `drawn == sizes`, max wait < 50 ms, and `presentsWithTransaction`
-    /// kept `YES` across every live-resize acquisition.
+    /// Reports the reversal + 20–60 ms pause torture phase: asserts active pacing actually fired
+    /// unchanged live-resize ticks (`pause_ticks > 0`), 0 unchanged pause `nextDrawable` acquisitions,
+    /// `drawn == sizes`, max wait < 50 ms, and `presentsWithTransaction` kept `YES` across every
+    /// live-resize acquisition.
     fn report_torture(name: &str, events: &[Ev]) {
         let (mut sizes, mut drawn, mut wait) = (0usize, 0usize, Duration::ZERO);
-        let (mut unchanged_pause_acquires, mut all_sync) = (0usize, true);
+        let (mut pause_ticks, mut unchanged_pause_acquires, mut all_sync) = (0usize, 0usize, true);
         let mut last_live_px: Option<(f64, f64)> = None;
         let mut since: Vec<((f64, f64), bool)> = Vec::new();
         for ev in events {
@@ -332,11 +356,14 @@ mod mac {
                     }
                     last_live_px = Some(*px);
                 }
-                Ev::Mark(_) => {}
+                Ev::Unchanged { live: true } => { pause_ticks += 1; }
+                Ev::Unchanged { live: false } | Ev::Mark(_) => {}
             }
         }
         all_sync &= since.iter().all(|&(_, sync)| sync);
         unchanged_pause_acquires += since.len();
+        check(&format!("{name}: active pacing fired unchanged ticks during live-resize pauses"), pause_ticks > 0,
+            format!("pause_ticks={pause_ticks}"));
         check(&format!("{name}: 0 unchanged pause nextDrawable acquisitions"), unchanged_pause_acquires == 0,
             format!("{unchanged_pause_acquires} unchanged pause acquisitions"));
         check(&format!("{name}: every size the drag reached is drawn with its resize"), sizes > 0 && drawn == sizes,
@@ -345,7 +372,7 @@ mod mac {
             format!("waited {:.1} ms", ms(wait)));
         check(&format!("{name}: presentsWithTransaction stays YES during live resize"), sizes > 0 && all_sync,
             format!("all_sync={all_sync}, sizes={sizes}"));
-        println!("  {name}: {sizes} sizes, {unchanged_pause_acquires} unchanged pause acquires, longest drawable wait {:.1} ms", ms(wait));
+        println!("  {name}: {sizes} sizes, {pause_ticks} live pause ticks, {unchanged_pause_acquires} unchanged pause acquires, longest drawable wait {:.1} ms", ms(wait));
     }
 
     /// A resize the user didn't drag: it ends with a frame at the window's final size, and no
@@ -364,8 +391,12 @@ mod mac {
 
     pub fn run() {
         let slow = rune::env::var("RUNE_LIVE_RESIZE_SLOW_MS").and_then(|ms| ms.parse().ok()).map(Duration::from_millis);
-        let spec = AppSpec { min_size: Some((200.0, 200.0)), ..AppSpec::new("Live resize check", (480.0, 400.0), State::default, view) };
-        let mut app = App::new(spec).args(vec![]);
+        let spec = AppSpec { min_size: Some((200.0, 200.0)), poll: Some(poll), ..AppSpec::new("Live resize check", (480.0, 400.0), State::default, view) };
+        let mut app = App::new(spec).args(vec![]).on_frame_encoded(|f| {
+            if f.outcome() == FrameOutcome::Unchanged {
+                log(Ev::Unchanged { live: window_in_live_resize() });
+            }
+        });
         if let Some(slow) = slow { app = app.compositor(Slow(slow)); }
         let handle = app.handle();
         std::thread::spawn(move || {
@@ -389,6 +420,7 @@ mod mac {
                     let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
                     let _: () = msg_send![app, activateIgnoringOtherApps: YES];
                     let _: () = msg_send![&window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+                    WINDOW_PTR.store(std::ptr::from_ref(&*window) as usize, Ordering::Relaxed);
                     store_frame(&window);
                     hook_layer(&layer);
                     watch_resizes(&window, &view);
@@ -421,13 +453,19 @@ mod mac {
                 s.n += 1;
             });
             std::thread::sleep(Duration::from_millis(300));
-            // Reversal + 20–60 ms pause torture with active DisplayLink pacing.
-            on_main(&handle, |s, _| s.n += 1);
+            // Reversal + 20–60 ms pause torture with sustained active DisplayLink pacing.
+            on_main(&handle, |s, t| {
+                s.pace_active = true;
+                t.wake_after_key(PACE_KEY, Duration::from_millis(1));
+                s.n += 1;
+            });
             std::thread::sleep(Duration::from_millis(20));
             log(Ev::Mark("torture"));
             drag_with_pauses(number, |start, _, d| CGPoint { x: start[2] + 2.0 + d, y: start[3] / 2.0 });
             log(Ev::Mark("torture_after"));
-            on_main(&handle, |s, _| {
+            on_main(&handle, |s, t| {
+                s.pace_active = false;
+                t.cancel_wake(PACE_KEY);
                 let (_, _, layer) = window().expect("Rune's window and its Metal layer");
                 // SAFETY: `layer` is a live `CAMetalLayer` queried on the AppKit main thread.
                 let sync: BOOL = unsafe { msg_send![&layer, presentsWithTransaction] };

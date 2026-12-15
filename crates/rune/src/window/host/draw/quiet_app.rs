@@ -46,6 +46,7 @@ pub(super) fn quiet_surface_matches_geometry(
     runtime_scale: f32,
 ) -> bool {
     surface_ok
+        && inner_size == config_size
         && super::prepare_window_acquire(minimized, inner_size, config_size, surface_ok, max_dim)
             == super::AcquirePrep::Ready
         && window_scale.is_finite()

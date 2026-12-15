@@ -175,6 +175,11 @@ fn quiet_surface_matches_geometry_fails_closed_on_extent_scale_minimized_or_unco
     assert!(!quiet_surface_matches_geometry(false, (972, 800), (960, 800), true, 8192, 2.0, 2.0));
     assert!(!quiet_surface_matches_geometry(false, (960, 812), (960, 800), true, 8192, 2.0, 2.0));
 
+    // Oversized window extent fails closed even though `drawable_size` preserves the prior config.
+    assert!(!quiet_surface_matches_geometry(false, (9000, 800), (960, 800), true, 8192, 2.0, 2.0));
+    assert!(!quiet_surface_matches_geometry(false, (960, 9000), (960, 800), true, 8192, 2.0, 2.0));
+    assert!(!quiet_surface_matches_geometry(false, (9000, 800), (9000, 800), true, 8192, 2.0, 2.0));
+
     // Backing scale divergence or non-finite scale fails closed.
     assert!(!quiet_surface_matches_geometry(false, (960, 800), (960, 800), true, 8192, 2.0, 1.0));
     assert!(!quiet_surface_matches_geometry(false, (960, 800), (960, 800), true, 8192, f32::NAN, 2.0));
@@ -213,7 +218,7 @@ fn live_resize_display_tick_skips_unchanged_and_acquires_transactionally_when_ch
                 0u32,
                 |n, _| {
                     let shade = if *n % 2 == 0 { 0.2 } else { 0.8 };
-                    el().size(400.0, 300.0).fill(Color::rgb(shade, 0.3, 0.4))
+                    el().size(400.0, 300.0).fill(Color { r: shade, g: 0.3, b: 0.4, a: 1.0 })
                 },
                 (400.0, 300.0),
                 Env::default(),
