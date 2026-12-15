@@ -888,3 +888,75 @@ fn hold_first_frame_stays_held_after_take_frame_until_gpu_submit_clears_it() {
         FirstFrameHold::Inactive
     );
 }
+
+#[test]
+fn linux_pts0_frame_preserved_across_initial_start_and_loop_restart() {
+    let source = MediaSource::Url("https://example.com/loop.mp4".into());
+    let mut ctl = video_control();
+    ctl.looping = true;
+    let _ = step(&mut ctl, Event::Play);
+    let mut host = MockGstHost::new();
+    let t0 = rune_core::time::now();
+
+    // Start-of-clip classification covers 0, negative/NaN sanitized to 0, and any loop restart,
+    // while mid-clip seeks do not arm the pts == 0 hold.
+    assert!(is_start_seek(0.0, false));
+    assert!(is_start_seek(-0.5, false));
+    assert!(is_start_seek(f64::NAN, false));
+    assert!(is_start_seek(0.0, true));
+    assert!(is_start_seek(1.5, true));
+    assert!(!is_start_seek(0.002, false));
+
+    // Turn 1: worker starts; no frame has been pushed yet while loading.
+    assert!(run_linux_turn(&mut ctl, &source, &[], &mut host, t0, true));
+    assert_eq!(ctl.presented, None);
+    assert!(host.pushed_ids.is_empty());
+
+    // Initial start preroll arms FirstFrameHold until UI consumes and submits pts == 0.
+    let t_hold = t0 + Duration::from_millis(10);
+    assert_eq!(
+        check_first_frame_hold(true, Some(t_hold), true, t_hold + Duration::from_millis(16)),
+        FirstFrameHold::Hold(FIRST_FRAME_HOLD_MAX - Duration::from_millis(16))
+    );
+
+    // Turn 2: initial pts == 0 frame lands on surface; hold releases once submitted.
+    let t1 = t_hold + Duration::from_millis(20);
+    host.item = Some(Item::Ready);
+    host.meta = Some(video_meta());
+    host.current_time = 0.0;
+    host.next_frame = Some((sample_bgra_frame(4, 4), 0.0));
+    assert!(run_linux_turn(&mut ctl, &source, &[], &mut host, t1, true));
+    assert_eq!(ctl.state(), PlayerState::Playing);
+    assert_eq!(ctl.presented, Some(0.0));
+    assert_eq!(ctl.time, 0.0);
+    assert_eq!(host.pushed_ids, vec![1]);
+    assert_eq!(
+        check_first_frame_hold(false, None, false, t1 + Duration::from_millis(4)),
+        FirstFrameHold::Inactive
+    );
+
+    // Turn 3: clip reaches EOS while looping -> emits Restart(1.0), re-entering seeking for pts == 0.
+    let t2 = t1 + Duration::from_millis(40);
+    host.current_time = 4.0;
+    host.ended = true;
+    assert!(run_linux_turn(&mut ctl, &source, &[], &mut host, t2, true));
+    assert_eq!(host.restarts, vec![1.0]);
+    assert!(ctl.is_seeking(), "loop restart waits for post-flush pts == 0 frame");
+    assert_eq!(ctl.time, 0.0);
+
+    // Loop restart triggers is_start_seek(_, true) -> re-arms FirstFrameHold for the second pts == 0.
+    assert_eq!(
+        check_first_frame_hold(true, Some(t2), true, t2 + Duration::from_millis(16)),
+        FirstFrameHold::Hold(FIRST_FRAME_HOLD_MAX - Duration::from_millis(16))
+    );
+
+    // Turn 4: post-restart pts == 0 frame lands cleanly and clears seeking.
+    let t3 = t2 + Duration::from_millis(20);
+    host.next_frame = Some((sample_bgra_frame(4, 4), 0.0));
+    assert!(run_linux_turn(&mut ctl, &source, &[], &mut host, t3, true));
+    assert!(!ctl.is_seeking());
+    assert_eq!(ctl.state(), PlayerState::Playing);
+    assert_eq!(ctl.presented, Some(0.0));
+    assert_eq!(ctl.time, 0.0);
+    assert_eq!(host.pushed_ids, vec![1, 2]);
+}
