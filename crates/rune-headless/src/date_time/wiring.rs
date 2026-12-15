@@ -12,22 +12,36 @@ use rune::{
     ValueHandler, row, text,
 };
 
-thread_local! {
-    static LIVE_WIRING: RefCell<HashMap<u64, Option<Rc<dyn Any>>>> =
-        RefCell::new(HashMap::default());
+#[derive(Default)]
+struct LiveRegistry {
+    by_id: HashMap<u64, Option<Rc<dyn Any>>>,
+    by_prefix: HashMap<Box<str>, u64>,
 }
 
-fn record_live_wiring(id: u64, wiring: Option<Rc<dyn Any>>) {
-    LIVE_WIRING.with_borrow_mut(|map| {
-        if map.len() >= 4096 && !map.contains_key(&id) {
-            map.clear();
+thread_local! {
+    static LIVE_WIRING: RefCell<LiveRegistry> = RefCell::new(LiveRegistry::default());
+}
+
+fn record_live_wiring(id: u64, prefix: Option<&str>, wiring: Option<Rc<dyn Any>>) {
+    LIVE_WIRING.with_borrow_mut(|reg| {
+        if reg.by_id.len() >= 4096 && !reg.by_id.contains_key(&id) {
+            reg.by_id.clear();
+            reg.by_prefix.clear();
         }
-        map.insert(id, wiring);
+        if let Some(p) = prefix {
+            if let Some(prev_id) = reg.by_prefix.insert(Box::from(p), id)
+                && prev_id != id
+            {
+                reg.by_id.remove(&prev_id);
+            }
+        }
+        reg.by_id.insert(id, wiring);
     });
 }
 
 fn latest_live_wiring<B: FieldBackend>(id: u64) -> Option<Rc<WiringInner<B>>> {
-    let any = LIVE_WIRING.with_borrow(|map| map.get(&id).and_then(|v| v.as_ref().map(Rc::clone)))?;
+    let any = LIVE_WIRING
+        .with_borrow(|reg| reg.by_id.get(&id).and_then(|v| v.as_ref().map(Rc::clone)))?;
     Rc::downcast::<WiringInner<B>>(any).ok()
 }
 
@@ -156,7 +170,8 @@ impl<State, Value, Seg: FieldSegment> FieldCommon<State, Value, Seg> {
         let live = (!self.disabled && !self.read_only)
             .then(|| wire.map(|w| Rc::clone(&w.0) as Rc<dyn Any>))
             .flatten();
-        record_live_wiring(B::state_id(&self.state), live);
+        let prefix = wire.map(|w| w.0.prefix.as_ref()).or(self.key.as_deref());
+        record_live_wiring(B::state_id(&self.state), prefix, live);
         let (container, off) = (self.container.take().unwrap_or_else(row), self.disabled);
         let mut box_el = container.role("group").invalid(show_invalid).disabled(off);
         if let Some(key) = self.key.take()
@@ -439,23 +454,16 @@ impl<B: FieldBackend> SegmentFieldWiring<B> {
             }
             if is_paste_key(ev) {
                 if !w.read_only {
-                    let w_paste = Rc::clone(&w);
+                    let orig_id = B::state_id((w.lens)(s.reborrow()));
                     tx.read_clipboard_erased(move |mut s, content, tx| {
-                        let state_id = {
-                            let state = (w_paste.lens)(s.reborrow());
-                            if !B::phase(state).is_focused() {
-                                return;
-                            }
-                            B::state_id(state)
-                        };
-                        // Revalidate against the latest rendered wiring so tightened min/max/
-                        // disabled constraints, format changes, read-only/disabled transitions,
-                        // or unmounts during the async clipboard read are always respected.
-                        let Some(latest) = latest_live_wiring::<B>(state_id) else {
+                        // Validate the captured field identity against the live registry BEFORE
+                        // resolving any lens so replacing, disabling, or unmounting the original
+                        // field during an async clipboard read can never touch a replacement field.
+                        let Some(latest) = latest_live_wiring::<B>(orig_id) else {
                             return;
                         };
                         let state = (latest.lens)(s.reborrow());
-                        if !B::phase(state).is_focused() {
+                        if B::state_id(state) != orig_id || !B::phase(state).is_focused() {
                             return;
                         }
                         if let Some((changed, committed)) =

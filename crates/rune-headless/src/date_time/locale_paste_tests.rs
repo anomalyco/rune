@@ -84,7 +84,7 @@ fn date_field_locale_separators_trailing_and_unpadded_leading_zero() {
     assert!(rt.find("sep-2:.").is_some());
 
     // US (`en-US`): MDY unpadded (`"3"` / `"9"`), while typing `'0'` preserves `"0"` mid-entry.
-    rt.state.locale = "en-US";
+    rt.update(|s, _| s.locale = "en-US");
     rt.frame(1.0 / 60.0);
     let tree = rt.accessibility_json();
     assert_eq!(find_a11y(&tree, "df-month").unwrap()["value"], "3");
@@ -285,7 +285,7 @@ fn async_paste_revalidates_read_only_and_partial_dt_paste_settles_typing() {
     // Queue clipboard read while writable, then switch to read_only before completion -> ignored!
     click_key(&mut rt, "df-day");
     send_key(&mut rt, Key::Command('v'), Mods::default());
-    rt.state.read_only = true;
+    rt.update(|s, _| s.read_only = true);
     rt.frame(1.0 / 60.0);
     deliver_paste(&mut rt, "09.03.2026");
     assert_eq!(rt.state.date.value(), initial);
@@ -342,17 +342,29 @@ fn async_paste_uses_latest_tightened_bounds_and_disabled_predicate() {
     // Queue paste while max is Dec 31, tighten max to Mar 5 before completion -> clamps to Mar 5!
     click_key(&mut rt, "df-day");
     send_key(&mut rt, Key::Command('v'), Mods::default());
-    rt.state.max = DateValue::new(2026, 3, 5);
+    rt.update(|s, _| s.max = DateValue::new(2026, 3, 5));
     rt.frame(1.0 / 60.0);
     deliver_paste(&mut rt, "09.03.2026");
     assert_eq!(rt.state.date.value(), DateValue::new(2026, 3, 5));
 
     // Queue paste while Mar 9 is allowed, then disable Mar 9 before completion -> rejected!
-    rt.state.max = DateValue::new(2026, 12, 31);
+    rt.update(|s, _| s.max = DateValue::new(2026, 12, 31));
     rt.frame(1.0 / 60.0);
     send_key(&mut rt, Key::Command('v'), Mods::default());
-    rt.state.block_mar9 = true;
+    rt.update(|s, _| s.block_mar9 = true);
     rt.frame(1.0 / 60.0);
     deliver_paste(&mut rt, "09.03.2026");
     assert_eq!(rt.state.date.value(), DateValue::new(2026, 3, 5));
+
+    // Replacing the field state mid-async read (even if the replacement field is focused at the
+    // same key) must never apply the stale clipboard paste into the replacement field!
+    let replacement = DateValue::new(2026, 6, 15);
+    rt.update(|s, _| s.block_mar9 = false);
+    rt.frame(1.0 / 60.0);
+    send_key(&mut rt, Key::Command('v'), Mods::default());
+    rt.update(move |s, _| s.date = DateFieldState::new(replacement));
+    rt.frame(1.0 / 60.0);
+    click_key(&mut rt, "df-day");
+    deliver_paste(&mut rt, "09.03.2026");
+    assert_eq!(rt.state.date.value(), replacement);
 }
