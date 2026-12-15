@@ -134,6 +134,7 @@ impl InlineCutoutPipelines {
         bind_layout: &wgpu::BindGroupLayout,
         uber_key: Option<cache::UberKey>,
     ) -> Self {
+        rune_gpu::register_effects_metallib();
         let cutout_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("inline cutout bind layout"),
             entries: &bind_entries(),

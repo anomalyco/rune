@@ -84,7 +84,6 @@ mod depth_msaa_tests;
 #[cfg(all(test, feature = "metal-wgsl-compiler"))]
 mod derive_tests;
 mod device;
-mod effects_table;
 mod encode;
 #[cfg(test)]
 mod encode_tests;
@@ -249,35 +248,13 @@ pub fn register_wgsl_compiler() { #[cfg(feature = "metal-wgsl-compiler")] wgsl_c
 #[inline]
 pub fn wgsl_compiler_registered() -> bool { shader::wgsl_compiler_hooks().is_some() }
 
-/// The MSL this backend compiles `wgsl`'s `vs` and `fs` to, in MSL `lang`, for a render
-/// pipeline whose one bind group has `entries`.
 #[cfg(feature = "metal-wgsl-compiler")]
-#[doc(hidden)]
-pub fn render_msl(wgsl: &str, entries: &[wgpu::BindGroupLayoutEntry], lang: (u8, u8)) -> [String; 2] {
-    register_wgsl_compiler();
-    let ir = shader::Ir::parse("render_msl", wgsl, wgpu::ShaderRuntimeChecks::checked());
-    let group = layout::BindGroupLayout::from_entries_unchecked(entries);
-    let layout = layout::PipelineLayout::try_from_groups(&[Some(&group)], 0).unwrap_or_else(|e| panic!("{e}"));
-    [(shader::ShaderStage::Vertex, "vs", 0), (shader::ShaderStage::Fragment, "fs", 1)].map(|(kind, entry, s)| {
-        let point = shader::Point { kind, entry: Some(entry), constants: &[] };
-        shader::translate_with_lengths(&ir, &point, &layout.raw.stages[s], &layout.raw.binding_array_lengths, false, lang).unwrap_or_else(|e| panic!("{e}")).source
-    })
-}
+pub use wgsl_compiler::render_msl;
 
-pub use builtin::{register_builtin_library, register_effects_metallib};
-
-/// How many pipelines compiled at runtime because the precompiled library lacked them.
-#[doc(hidden)]
-pub fn builtin_misses() -> usize { builtin::misses() }
-
-/// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` on `device` when it
-/// belongs to Rune's native Metal backend (`Loaded -> Cold`), dropping the Metal object outside
-/// the mutex inside an autoreleasepool. Returns `true` if a loaded library was released.
-pub fn drop_builtin_shader_library(device: &wgpu::Device) -> bool {
-    device
-        .as_custom::<MetalDevice>()
-        .is_some_and(MetalDevice::drop_builtin_shader_library)
-}
+pub use builtin::{
+    builtin_misses, drop_builtin_shader_library, register_builtin_library,
+    register_effects_metallib,
+};
 
 /// The wgpu features this backend can offer when supported by the `MTLDevice`: a compositor
 /// that wants others draws with wgpu unless the app or `RUNE_GPU_BACKEND` asked for this

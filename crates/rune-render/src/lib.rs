@@ -637,54 +637,63 @@ impl Renderer {
     /// Makes and drops the 5x4 color-matrix filtered backdrop composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_backdrop_filter_composite(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
         backdrop_blur::filter::compile_wgsl_now(device, &self.bind_layout, self.format);
     }
 
     /// Makes and drops the affine/perspective layer composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_affine_layer(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
         layers::affine::compile_wgsl_now(device, &self.bind_layout, self.format);
     }
 
     /// Makes and drops the linear-mask layer composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_layer_mask(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
         layers::mask::compile_wgsl_now(device, &self.bind_layout, self.format);
     }
 
     /// Makes and drops the `ScrollFade::blur` Pass 1 pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_scroll_fade_blur_pass1(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
         layers::scroll_fade_blur::compile_pass1_wgsl_now(device, self.layer_format());
     }
 
     /// Makes and drops the `ScrollFade::blur` Pass 2 composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_scroll_fade_blur_composite(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
         layers::scroll_fade_blur::compile_composite_wgsl_now(device, &self.bind_layout, self.format);
     }
 
     /// Makes and drops the drop-shadow `R8Unorm` alpha blur pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_drop_shadow_alpha_blur(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
         layers::drop_shadow::compile_blur_wgsl_now(device);
     }
 
     /// Makes and drops the drop-shadow composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_drop_shadow_composite(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
         layers::drop_shadow::compile_composite_wgsl_now(device, &self.bind_layout, self.format);
     }
 
     /// Makes and drops the inline leaf cutout pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_cutout(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
         layers::cutout::compile_wgsl_now(device, &self.bind_layout, self.format);
     }
 
     /// Makes and drops the motion-blur layer composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_motion_blur(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
         layers::motion_blur::compile_wgsl_now(device, &self.bind_layout, self.format);
     }
 }

@@ -180,14 +180,16 @@ fn core_lookup_excludes_effects_and_register_effects_metallib_resolves_lazily() 
         "effects source must not reside in core SOURCES"
     );
 
-    // Registering effects is idempotent and makes effects sources & keys resolve on a non-core slot.
+    // Registering effects is idempotent (exact single entry even under parallel tests) and makes
+    // effects sources & pipeline keys resolve on a stable non-core slot.
     builtin::register_effects_metallib();
-    let count_after_first = builtin::registered_count();
+    let (slot_first, bytes_first, entry_first) = builtin::lookup_key(effects_key)
+        .expect("effects key must resolve after register_effects_metallib()");
     builtin::register_effects_metallib();
     assert_eq!(
-        builtin::registered_count(),
-        count_after_first,
-        "register_effects_metallib must be idempotent"
+        builtin::registered_occurrences_for_sources(builtin::effects_source_hashes()),
+        1,
+        "register_effects_metallib must register effects_table exactly once"
     );
 
     assert!(
@@ -195,14 +197,24 @@ fn core_lookup_excludes_effects_and_register_effects_metallib_resolves_lazily() 
         "DOWNSAMPLE_WGSL must be known after register_effects_metallib()"
     );
     let (slot, bytes, entry) = builtin::lookup_key(effects_key)
-        .expect("effects key must resolve after register_effects_metallib()");
+        .expect("effects key must resolve after repeated register_effects_metallib()");
     assert!(
         slot >= 1,
         "effects library must occupy a non-core slot (got {slot})"
     );
+    assert_eq!(slot, slot_first);
+    assert!(std::ptr::eq(bytes, bytes_first));
+    assert_eq!(entry.0, entry_first.0);
     assert_eq!(bytes.len(), builtin::effects_library_bytes().len());
     assert!(bytes.starts_with(b"MTLB"));
     assert_eq!(entry.0, effects_key);
+    for expected in builtin::effects_functions() {
+        let (fn_slot, fn_bytes, resolved) = builtin::lookup_key(expected.0)
+            .unwrap_or_else(|| panic!("effects key {} missing after registration", expected.0));
+        assert_eq!(fn_slot, slot);
+        assert!(std::ptr::eq(fn_bytes, bytes));
+        assert_eq!(resolved.1, expected.1);
+    }
 }
 
 #[test]
@@ -217,19 +229,27 @@ fn register_builtin_library_is_idempotent_and_resolves_registered_entries() {
         &[],
     )];
 
-    let before = builtin::registered_count();
     // Empty metallib or empty function table is ignored.
     builtin::register_builtin_library(&[], DUMMY_SOURCES, DUMMY_FUNCTIONS);
     builtin::register_builtin_library(DUMMY_METALLIB, DUMMY_SOURCES, &[]);
-    assert_eq!(builtin::registered_count(), before);
+    assert_eq!(
+        builtin::registered_occurrences(DUMMY_METALLIB, DUMMY_SOURCES, DUMMY_FUNCTIONS),
+        0
+    );
+    assert!(builtin::lookup_key("kffffffffffffffffffffffffffffffff").is_none());
 
     builtin::register_builtin_library(DUMMY_METALLIB, DUMMY_SOURCES, DUMMY_FUNCTIONS);
-    let after_first = builtin::registered_count();
-    assert!(after_first >= before);
+    assert_eq!(
+        builtin::registered_occurrences(DUMMY_METALLIB, DUMMY_SOURCES, DUMMY_FUNCTIONS),
+        1
+    );
 
     // Registering the same static slices again must be a no-op.
     builtin::register_builtin_library(DUMMY_METALLIB, DUMMY_SOURCES, DUMMY_FUNCTIONS);
-    assert_eq!(builtin::registered_count(), after_first);
+    assert_eq!(
+        builtin::registered_occurrences(DUMMY_METALLIB, DUMMY_SOURCES, DUMMY_FUNCTIONS),
+        1
+    );
 
     let (slot, bytes, entry) = builtin::lookup_key("kffffffffffffffffffffffffffffffff")
         .expect("registered key must resolve through lookup_key");

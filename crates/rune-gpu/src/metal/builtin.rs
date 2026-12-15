@@ -40,6 +40,9 @@ use super::{Obj, Shared};
 
 include!("builtin_table.rs");
 
+#[path = "effects_table.rs"]
+mod effects_table;
+
 #[cfg(target_os = "macos")]
 const LIBRARY: &[u8] = include_bytes!("../shaders/builtin_native.metallib");
 #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
@@ -111,10 +114,25 @@ pub fn register_effects_metallib() {
     REGISTERED.get_or_init(|| {
         register_builtin_library(
             EFFECTS_LIBRARY,
-            super::effects_table::SOURCES,
-            super::effects_table::FUNCTIONS,
+            effects_table::SOURCES,
+            effects_table::FUNCTIONS,
         );
     });
+}
+
+/// How many pipelines compiled at runtime because the precompiled library lacked them.
+#[doc(hidden)]
+pub fn builtin_misses() -> usize {
+    misses()
+}
+
+/// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` on `device` when it
+/// belongs to Rune's native Metal backend (`Loaded -> Cold`), dropping the Metal object outside
+/// the mutex inside an autoreleasepool. Returns `true` if a loaded library was released.
+pub fn drop_builtin_shader_library(device: &wgpu::Device) -> bool {
+    device
+        .as_custom::<super::MetalDevice>()
+        .is_some_and(super::MetalDevice::drop_builtin_shader_library)
 }
 
 fn capture_dir() -> Option<&'static std::path::Path> {
@@ -181,12 +199,12 @@ pub(super) fn ios_functions() -> &'static [BuiltinMetalFunction] {
 
 #[cfg(test)]
 pub(super) fn effects_source_hashes() -> &'static [&'static str] {
-    super::effects_table::SOURCES
+    effects_table::SOURCES
 }
 
 #[cfg(test)]
 pub(super) fn effects_functions() -> &'static [BuiltinMetalFunction] {
-    super::effects_table::FUNCTIONS
+    effects_table::FUNCTIONS
 }
 
 #[cfg(test)]
@@ -229,8 +247,29 @@ pub(super) fn core_lookup_key(key: &str) -> Option<(usize, &'static [u8], Builti
 }
 
 #[cfg(test)]
-pub(super) fn registered_count() -> usize {
-    EXTRA_COUNT.load(Ordering::Acquire)
+pub(super) fn registered_occurrences(
+    metallib: &'static [u8],
+    sources: &'static [&'static str],
+    functions: &'static [BuiltinMetalFunction],
+) -> usize {
+    EXTRA_LIBRARIES
+        .read()
+        .iter()
+        .filter(|existing| {
+            std::ptr::eq(existing.metallib, metallib)
+                && std::ptr::eq(existing.sources, sources)
+                && std::ptr::eq(existing.functions, functions)
+        })
+        .count()
+}
+
+#[cfg(test)]
+pub(super) fn registered_occurrences_for_sources(sources: &'static [&'static str]) -> usize {
+    EXTRA_LIBRARIES
+        .read()
+        .iter()
+        .filter(|existing| std::ptr::eq(existing.sources, sources))
+        .count()
 }
 
 #[cfg(test)]

@@ -190,16 +190,27 @@ if not groups_tsv.exists():
     raise SystemExit("missing groups.tsv in capture directory")
 
 source_to_group = {}
+source_names = {}
 for line in groups_tsv.read_text().splitlines():
     if not line.strip():
         continue
-    h, grp, _name = line.split("\t", 2)
+    h, grp, name = line.split("\t", 2)
     source_to_group[h] = grp
+    source_names[h] = name
 
 captured_sources = sorted(p.stem for p in cap.glob("*.source"))
 unknown = [h for h in captured_sources if h not in source_to_group]
 if unknown:
     raise SystemExit(f"captured unclassified shader hashes (add to builtin_shader_inventory): {unknown}")
+captured_set = set(captured_sources)
+missing_sources = sorted(
+    (grp, source_names[h], h)
+    for h, grp in source_to_group.items()
+    if h not in captured_set
+)
+if missing_sources:
+    summary = ", ".join(f"{grp}:{name} ({h})" for grp, name, h in missing_sources)
+    raise SystemExit(f"expected shaders from groups.tsv were not captured: {summary}")
 
 buckets = {
     "core_macos": {"sources": set(), "rows": [], "spaces": set()},
@@ -222,6 +233,7 @@ for h in captured_sources:
     else:
         raise SystemExit(f"unknown shader group {grp!r} for {h}")
 
+sources_with_rows = set()
 for row_path in sorted(cap.glob("*.row")):
     key = row_path.stem
     meta_path = cap / f"{key}.meta"
@@ -231,6 +243,7 @@ for row_path in sorted(cap.glob("*.row")):
     grp = source_to_group.get(src_hash)
     if grp is None:
         raise SystemExit(f"pipeline {key} references unclassified source {src_hash}")
+    sources_with_rows.add(src_hash)
     row = row_path.read_text()
     if grp == "core":
         target_buckets = ("core_macos", "core_ios")
@@ -243,6 +256,22 @@ for row_path in sorted(cap.glob("*.row")):
     for b in target_buckets:
         buckets[b]["rows"].append(row)
         buckets[b]["spaces"].add(space)
+
+missing_pipelines = sorted(
+    (grp, source_names[h], h)
+    for h, grp in source_to_group.items()
+    if h not in sources_with_rows
+)
+if missing_pipelines:
+    summary = ", ".join(f"{grp}:{name} ({h})" for grp, name, h in missing_pipelines)
+    raise SystemExit(f"expected shaders emitted zero precompiled pipelines: {summary}")
+
+for bucket_name, data in buckets.items():
+    if not data["sources"] or not data["rows"] or not data["spaces"]:
+        raise SystemExit(
+            f"incomplete bucket {bucket_name!r}: sources={len(data['sources'])}, "
+            f"rows={len(data['rows'])}, spaces={len(data['spaces'])}"
+        )
 
 link_plan = [
     ("macosx", "core_macos", "crates/rune-gpu/src/shaders/builtin_native.metallib"),
