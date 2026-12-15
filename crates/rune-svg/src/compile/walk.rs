@@ -77,7 +77,7 @@ pub(super) enum WalkTask {
         doc_idx: usize,
         marker_node: NodeId,
         ctm: Transform,
-        clip: Option<[f32; 4]>,
+        clip: Option<([f32; 4], Transform)>,
         vp: [f32; 2],
         color: [u8; 4],
         sub_depth: usize,
@@ -253,17 +253,17 @@ impl CompileEngine {
                     });
                     self.tasks.push(WalkTask::PopResourceGuard);
 
-                    if let Some(c) = clip {
+                    if let Some((c, clip_ctm)) = clip {
                         let sink = self.sinks.last_mut().expect("active sink");
-                        record_bbox(&mut sink.layer_stack, ctm, c);
+                        record_bbox(&mut sink.layer_stack, clip_ctm, c);
                         sink.cmds.push(DrawCmd::PushLayer {
                             opacity: 1.0,
                             blend_mode: crate::blit::pixmap::BlendMode::Normal,
-                            rect_clip: Some((c, ctm)),
+                            rect_clip: Some((c, clip_ctm)),
                             clip: None,
                             mask: None,
                             filter: None,
-                            layer_bbox_root: Some(transform_rect_aabb(ctm, c)),
+                            layer_bbox_root: Some(transform_rect_aabb(clip_ctm, c)),
                         });
                         self.tasks.push(WalkTask::PushCmd(DrawCmd::PopLayer));
                     }

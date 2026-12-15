@@ -7,7 +7,7 @@ use super::conic::AutoConicToQuads;
 use super::dash::{DashScratch, EmitDashResult, emit_dashed, measure_contours};
 use super::geom::{
     NormalizedF32, SCALAR_ROOT_2_OVER_2, eval_cubic_pos_at, eval_cubic_tangent_at,
-    find_cubic_max_curvature, set_point_length,
+    find_cubic_cusp, find_cubic_max_curvature, set_point_length,
 };
 use super::{PathBuf, PathBuilder, PathStroker, Rect, Segment, Stroke, compute_resolution_scale};
 
@@ -292,5 +292,266 @@ fn sub_ulp_gap_does_not_truncate_dash_pattern() {
     assert!(
         (max_x - 16.0).abs() < 1e-4,
         "expected dashes to reach x=16, got {max_x}"
+    );
+}
+
+#[test]
+fn leading_degenerate_line_to_matches_clean_segment_for_non_butt_caps() {
+    let mut pb_degen = PathBuilder::new();
+    pb_degen.move_to(10.0, 10.0);
+    pb_degen.line_to(10.0, 10.0);
+    pb_degen.line_to(50.0, 10.0);
+    let degen = pb_degen.finish().unwrap();
+
+    let mut pb_clean = PathBuilder::new();
+    pb_clean.move_to(10.0, 10.0);
+    pb_clean.line_to(50.0, 10.0);
+    let clean = pb_clean.finish().unwrap();
+
+    // Iterator lookahead must inspect previous point before advancing to the next segment.
+    let mut iter = degen.segments();
+    assert_eq!(iter.next(), Some(Segment::MoveTo(Point::new(10.0, 10.0))));
+    assert!(iter.has_valid_tangent());
+    assert_eq!(iter.next(), Some(Segment::LineTo(Point::new(10.0, 10.0))));
+    assert!(iter.has_valid_tangent());
+    assert_eq!(iter.next(), Some(Segment::LineTo(Point::new(50.0, 10.0))));
+    assert!(!iter.has_valid_tangent());
+
+    for cap in [Cap::Round, Cap::Square] {
+        let stroke = Stroke {
+            width: 8.0,
+            cap,
+            ..Stroke::default()
+        };
+        let stroked_degen = PathStroker::new().stroke(&degen, &stroke, 1.0).unwrap();
+        let stroked_clean = PathStroker::new().stroke(&clean, &stroke, 1.0).unwrap();
+        assert_eq!(
+            stroked_degen, stroked_clean,
+            "M 10 10 L 10 10 L 50 10 must match M 10 10 L 50 10 for {cap:?}"
+        );
+    }
+
+    // Leading point-reduced quadratic, cubic, and conic curves before a real segment must also
+    // skip via tangent lookahead instead of locking in a bogus horizontal cap normal.
+    let mut pb_quad_degen = PathBuilder::new();
+    pb_quad_degen.move_to(10.0, 10.0);
+    pb_quad_degen.quad_to(10.0, 10.0, 10.0, 10.0);
+    pb_quad_degen.line_to(50.0, 10.0);
+    let quad_degen = pb_quad_degen.finish().unwrap();
+
+    let mut pb_cubic_degen = PathBuilder::new();
+    pb_cubic_degen.move_to(10.0, 10.0);
+    pb_cubic_degen.cubic_to(10.0, 10.0, 10.0, 10.0, 10.0, 10.0);
+    pb_cubic_degen.line_to(50.0, 10.0);
+    let cubic_degen = pb_cubic_degen.finish().unwrap();
+
+    let mut pb_conic_degen = PathBuilder::new();
+    pb_conic_degen.set_keep_conics(true);
+    pb_conic_degen.move_to(10.0, 10.0);
+    pb_conic_degen.conic_to(10.0, 10.0, 10.0, 10.0, SCALAR_ROOT_2_OVER_2);
+    pb_conic_degen.line_to(50.0, 10.0);
+    let conic_degen = pb_conic_degen.finish().unwrap();
+
+    for cap in [Cap::Round, Cap::Square] {
+        let stroke = Stroke {
+            width: 8.0,
+            cap,
+            ..Stroke::default()
+        };
+        let stroked_clean = PathStroker::new().stroke(&clean, &stroke, 1.0).unwrap();
+        assert_eq!(
+            PathStroker::new().stroke(&quad_degen, &stroke, 1.0).unwrap(),
+            stroked_clean,
+            "M 10 10 Q 10 10 10 10 L 50 10 must match M 10 10 L 50 10 for {cap:?}"
+        );
+        assert_eq!(
+            PathStroker::new().stroke(&cubic_degen, &stroke, 1.0).unwrap(),
+            stroked_clean,
+            "M 10 10 C 10 10 10 10 10 10 L 50 10 must match M 10 10 L 50 10 for {cap:?}"
+        );
+        assert_eq!(
+            PathStroker::new().stroke(&conic_degen, &stroke, 1.0).unwrap(),
+            stroked_clean,
+            "leading degenerate conic before L 50 10 must match M 10 10 L 50 10 for {cap:?}"
+        );
+    }
+
+    // Standalone zero-length segment still emits a non-Butt cap dot when no valid tangent follows.
+    let mut pb_dot = PathBuilder::new();
+    pb_dot.move_to(10.0, 10.0);
+    pb_dot.line_to(10.0, 10.0);
+    let dot = pb_dot.finish().unwrap();
+    let round_stroke = Stroke {
+        width: 8.0,
+        cap: Cap::Round,
+        ..Stroke::default()
+    };
+    assert!(PathStroker::new().stroke(&dot, &round_stroke, 1.0).is_some());
+}
+
+#[test]
+fn cubic_cusp_and_folded_linear_cubic_keep_distinct_root_after_leading_duplicates() {
+    // Crossing cusp cubic whose curvature roots clamp to [0.0, 0.0, 0.5]; deduplicating the
+    // leading 0.0 pair must preserve the cusp root at t = 0.5.
+    let cusp_cubic = [
+        Point::new(0.0, 0.0),
+        Point::new(20.0, 10.0),
+        Point::new(30.0, 20.0),
+        Point::new(-10.0, -10.0),
+    ];
+    let mut ts = [NormalizedF32::ZERO; 3];
+    let roots = find_cubic_max_curvature(&cusp_cubic, &mut ts);
+    assert_eq!(roots.len(), 2, "expected [0.0, 0.5], got {roots:?}");
+    assert_eq!(roots[0], NormalizedF32::ZERO);
+    assert!(
+        (roots[1].get() - 0.5).abs() < 1e-4,
+        "expected second root ~0.5, got {}",
+        roots[1].get()
+    );
+
+    let cusp = find_cubic_cusp(&cusp_cubic).expect("cusp at t=0.5 must be detected");
+    assert!(
+        (cusp.get() - 0.5).abs() < 1e-4,
+        "expected cusp near t=0.5, got {}",
+        cusp.get()
+    );
+
+    // Folded linear cubic along the x-axis with curvature roots at -1.0, -0.25, and +0.5
+    // (clamped to [0.0, 0.0, 0.5]).
+    let folded_linear = [
+        Point::new(0.0, 0.0),
+        Point::new(-20.0, 0.0),
+        Point::new(-30.0, 0.0),
+        Point::new(10.0, 0.0),
+    ];
+    let mut linear_ts = [NormalizedF32::ZERO; 3];
+    let linear_roots = find_cubic_max_curvature(&folded_linear, &mut linear_ts);
+    assert_eq!(
+        linear_roots.len(),
+        2,
+        "folded linear cubic must retain t=0.5 after clamping duplicate leading zeros: {linear_roots:?}"
+    );
+    assert_eq!(linear_roots[0], NormalizedF32::ZERO);
+    assert!(
+        (linear_roots[1].get() - 0.5).abs() < 1e-4,
+        "expected folded-cubic reversal at ~0.5, got {}",
+        linear_roots[1].get()
+    );
+}
+
+#[test]
+fn mixed_quad_line_and_multi_subpath_square_caps_track_first_segment_kind() {
+    let square_stroke = Stroke {
+        width: 10.0,
+        cap: Cap::Square,
+        join: Join::Miter,
+        miter_limit: 4.0,
+    };
+
+    // Open contour starting with a quad and ending with a line: the start cap must treat the
+    // first segment as a curve (not mutate the reversed quad endpoint via set_last_point).
+    let mut pb_quad = PathBuilder::new();
+    pb_quad.move_to(0.0, 0.0);
+    pb_quad.quad_to(20.0, 30.0, 40.0, 0.0);
+    let quad_only = pb_quad.finish().unwrap();
+
+    let mut pb_mixed = PathBuilder::new();
+    pb_mixed.move_to(0.0, 0.0);
+    pb_mixed.quad_to(20.0, 30.0, 40.0, 0.0);
+    pb_mixed.line_to(80.0, 0.0);
+    let quad_then_line = pb_mixed.finish().unwrap();
+
+    let stroked_quad = PathStroker::new().stroke(&quad_only, &square_stroke, 1.0).unwrap();
+    let stroked_mixed = PathStroker::new()
+        .stroke(&quad_then_line, &square_stroke, 1.0)
+        .unwrap();
+
+    let last_quad_end = |path: &PathBuf| -> Point {
+        path.segments()
+            .filter_map(|seg| match seg {
+                Segment::QuadTo(_, p2) => Some(p2),
+                _ => None,
+            })
+            .last()
+            .expect("stroked quad contour must emit QuadTo segments")
+    };
+    assert_eq!(
+        last_quad_end(&stroked_mixed),
+        last_quad_end(&stroked_quad),
+        "start square cap must not overwrite the reversed opening quad endpoint"
+    );
+
+    // Closed mixed quad+line contours in both orders must produce two finite closed rings.
+    for reversed_order in [false, true] {
+        let mut pb = PathBuilder::new();
+        pb.move_to(0.0, 0.0);
+        if reversed_order {
+            pb.line_to(40.0, 0.0);
+            pb.quad_to(20.0, 30.0, 0.0, 0.0);
+        } else {
+            pb.quad_to(20.0, 30.0, 40.0, 0.0);
+            pb.line_to(0.0, 0.0);
+        }
+        pb.close();
+        let closed = pb.finish().unwrap();
+        let stroked = PathStroker::new().stroke(&closed, &square_stroke, 1.0).unwrap();
+        let closes = stroked
+            .segments()
+            .filter(|s| matches!(s, Segment::Close))
+            .count();
+        assert_eq!(closes, 2, "closed mixed contour must emit outer and inner rings");
+    }
+
+    // Multi-subpath Cap::Square: move_to finishing the first subpath must use its real
+    // prev_is_line / first_is_line flags rather than hardcoding false.
+    let thin_square = Stroke {
+        width: 4.0,
+        cap: Cap::Square,
+        ..Stroke::default()
+    };
+    let mut pb_single = PathBuilder::new();
+    pb_single.move_to(0.0, 0.0);
+    pb_single.line_to(20.0, 0.0);
+    let single = pb_single.finish().unwrap();
+
+    let mut pb_multi = PathBuilder::new();
+    pb_multi.move_to(0.0, 0.0);
+    pb_multi.line_to(20.0, 0.0);
+    pb_multi.move_to(0.0, 20.0);
+    pb_multi.line_to(20.0, 20.0);
+    let multi = pb_multi.finish().unwrap();
+
+    let single_segs: Vec<Segment> = PathStroker::new()
+        .stroke(&single, &thin_square, 1.0)
+        .unwrap()
+        .segments()
+        .collect();
+    let multi_stroked = PathStroker::new().stroke(&multi, &thin_square, 1.0).unwrap();
+
+    let mut contours: Vec<Vec<Segment>> = Vec::new();
+    let mut cur: Vec<Segment> = Vec::new();
+    for seg in multi_stroked.segments() {
+        let is_close = matches!(seg, Segment::Close);
+        cur.push(seg);
+        if is_close {
+            contours.push(std::mem::take(&mut cur));
+        }
+    }
+    assert_eq!(contours.len(), 2, "expected two stroked subpaths");
+    assert_eq!(
+        contours[0], single_segs,
+        "first subpath finished by move_to must match standalone Cap::Square stroke"
+    );
+    let shifted_single: Vec<Segment> = single_segs
+        .into_iter()
+        .map(|seg| match seg {
+            Segment::MoveTo(p) => Segment::MoveTo(Point::new(p.x, p.y + 20.0)),
+            Segment::LineTo(p) => Segment::LineTo(Point::new(p.x, p.y + 20.0)),
+            other => other,
+        })
+        .collect();
+    assert_eq!(
+        contours[1], shifted_single,
+        "second subpath must match standalone Cap::Square stroke translated by (0, 20)"
     );
 }
