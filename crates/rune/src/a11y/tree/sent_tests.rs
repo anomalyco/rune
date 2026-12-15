@@ -1,8 +1,8 @@
-//! Unit tests for compact [`super::Sent`] metadata, 128-bit `accesskit::Node` content hashing,
+//! Unit tests for compact [`super::Sent`] metadata, 128-bit `rune_a11y::Node` content hashing,
 //! lazy rare-block allocation/in-place reuse, O(1) sticky-relation scroll updates, and `A11yTree`
 //! heap accounting.
 
-use accesskit::{
+use rune_a11y::{
     Action, Affine, AriaCurrent, AutoComplete, Color, CustomAction, HasPopup, Invalid, ListStyle,
     Live, Node as AkNode, NodeId as AkId, Orientation, Rect as AkRect, Role, SortDirection,
     TextAlign, TextDecoration, TextDecorationStyle, TextDirection, TextPosition, TextSelection,

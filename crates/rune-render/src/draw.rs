@@ -102,40 +102,149 @@ impl Renderer {
     /// `draw_instances`, split after each effect slot in `range` so `hook` runs at its place.
     pub fn draw_with_effects(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
         let first = self.effects.partition_point(|(at, _)| *at < range.start);
+        let end_idx = first + self.effects[first..].partition_point(|(at, _)| *at < range.end);
         let mut cursor = range.start;
-        for (at, instance) in self.effects[first..].iter().take_while(|(at, _)| *at < range.end) {
+        let mut i = first;
+        while i < end_idx {
+            let (at, instance) = &self.effects[i];
             let unscaled = pass.is_unscaled_viewport();
             self.draw_instances_inner(pass, format, cursor..*at + 1, target, range.end, unscaled);
             cursor = *at + 1;
             if instance.kind() == Some(Kind::BackdropBlur) {
                 self.draw_backdrop_blur(pass, format, *at, instance, target, range.end);
+                i += 1;
                 continue;
             }
             let (origin, size) = self.target_frame(target);
+            let draw_cfg = self.effect_backdrop_at(*at);
             // A partial frame: a slot whose reach (bleed included) misses the rectangle it redraws
             // keeps its pixels.
-            if let Some([bx, by, bw, bh]) = pass.bound() {
+            if draw_cfg.and_then(|d| d.rect_px).is_none()
+                && let Some([bx, by, bw, bh]) = pass.bound()
+            {
                 let b = instance.layer_bounds();
                 let (x0, y0, x1, y1) = (b[0] - origin[0], b[1] - origin[1], b[2] - origin[0], b[3] - origin[1]);
-                if x1 <= bx as f32 || x0 >= (bx + bw) as f32 || y1 <= by as f32 || y0 >= (by + bh) as f32 { continue; }
+                if x1 <= bx as f32 || x0 >= (bx + bw) as f32 || y1 <= by as f32 || y0 >= (by + bh) as f32 {
+                    i += 1;
+                    continue;
+                }
             }
-            // Scissor to the slot's clip rectangle, so a compositor that ignores `clip` still
-            // stays inside its scroll view or clipped ancestor. Inside an inline scope, whose
-            // clip is the scissor already set (`draw_layer_range`), both apply: a slot under a
-            // rounded ancestor keeps only that mask in `clip`, its rectangular cut on the scope.
-            let c = instance.clip;
-            let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
-            let (mut x0, mut y0) = (edge(c[0].floor(), origin[0], size[0]), edge(c[1].floor(), origin[1], size[1]));
-            let (mut x1, mut y1) = (edge(c[2].ceil(), origin[0], size[0]), edge(c[3].ceil(), origin[1], size[1]));
+            // Scissor to the slot's clip rectangle (and, for opted-in bounded backdrop slots, its
+            // clipped screen-space copy rect so shaders can never sample stale uncopied texels).
             let outer = pass.scissor();
-            // On a partial frame, also the rectangle it redraws: a slot outside it keeps its pixels.
-            for [ox, oy, ow, oh] in [outer, pass.bound()].into_iter().flatten() {
-                (x0, y0, x1, y1) = (x0.max(ox), y0.max(oy), x1.min(ox + ow), y1.min(oy + oh));
+            let Some((scissor, copy_px)) = effect_backdrop::slot_scissor(
+                instance,
+                draw_cfg,
+                origin,
+                size,
+                outer,
+                pass.bound(),
+            ) else {
+                i += 1;
+                continue;
+            };
+            // Coalesce consecutive disjoint bounded slots sharing a planned batch into ONE
+            // `ActivePass::split`, running all `EffectPhase::Backdrop` hooks before drawing each
+            // member (and any clean intervening draws) in painter order.
+            if instance.params[0] != 0.0
+                && let Some(first_copy) = copy_px
+                && let Some(batch_id) = self.effect_backdrop_batch_at(*at)
+                && i + 1 < end_idx
+                && self.effect_backdrop_batch_at(self.effects[i + 1].0) == Some(batch_id)
+            {
+                let mut members: Vec<(u32, &Instance, [u32; 4])> = Vec::with_capacity(4);
+                let mut copy_rects: Vec<[f32; 4]> = Vec::with_capacity(4);
+                members.push((*at, instance, scissor));
+                copy_rects.push(first_copy);
+                let mut j = i + 1;
+                while j < end_idx {
+                    let (nat, ninst) = &self.effects[j];
+                    if ninst.kind() == Some(Kind::BackdropBlur)
+                        || ninst.params[0] == 0.0
+                        || self.effect_backdrop_batch_at(*nat) != Some(batch_id)
+                    {
+                        break;
+                    }
+                    let ndraw = self.effect_backdrop_at(*nat);
+                    let in_bound = ndraw.and_then(|d| d.rect_px).is_some() || match pass.bound() {
+                        Some([bx, by, bw, bh]) => {
+                            let b = ninst.layer_bounds();
+                            let (x0, y0, x1, y1) = (b[0] - origin[0], b[1] - origin[1], b[2] - origin[0], b[3] - origin[1]);
+                            !(x1 <= bx as f32 || x0 >= (bx + bw) as f32 || y1 <= by as f32 || y0 >= (by + bh) as f32)
+                        }
+                        None => true,
+                    };
+                    if in_bound
+                        && let Some((nscissor, Some(ncopy))) = effect_backdrop::slot_scissor(
+                            ninst,
+                            ndraw,
+                            origin,
+                            size,
+                            outer,
+                            pass.bound(),
+                        )
+                    {
+                        members.push((*nat, ninst, nscissor));
+                        copy_rects.push(ncopy);
+                    }
+                    j += 1;
+                }
+                let backdrop = pass.split_for_backdrop_batch(
+                    self,
+                    &members,
+                    format,
+                    origin,
+                    size,
+                    target.is_some(),
+                    Some(&copy_rects),
+                    hook,
+                );
+                for (m_idx, &(mat, minstance, mscissor)) in members.iter().enumerate() {
+                    if m_idx > 0 {
+                        let unscaled = pass.is_unscaled_viewport();
+                        self.draw_instances_inner(pass, format, cursor..mat + 1, target, range.end, unscaled);
+                        cursor = mat + 1;
+                    }
+                    pass.set_scissor(Some(mscissor), size);
+                    hook(EffectPhase::Draw(pass), &EffectSite {
+                        index: mat,
+                        instance: minstance,
+                        mark: effect_mark(minstance),
+                        data: minstance.uv,
+                        scale: minstance.params[3],
+                        opacity: minstance.fill[3],
+                        slant: minstance.border[2],
+                        format,
+                        origin,
+                        size,
+                        scissor: mscissor,
+                        in_layer: target.is_some(),
+                        srgb_blend: self.srgb_blend,
+                        backdrop,
+                        fade_stops: self.fade_stops,
+                    });
+                    pass.reset_render_state();
+                    pass.mark_translucent();
+                    pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
+                    pass.set_scissor(outer, size);
+                }
+                i = j;
+                continue;
             }
-            if x1 <= x0 || y1 <= y0 { continue; }
-            let scissor = [x0, y0, x1 - x0, y1 - y0];
+            let copy_single = copy_px.map(|r| [r]);
             let backdrop = if instance.params[0] != 0.0 {
-                pass.split_for_backdrop(self, *at, instance, format, origin, size, target.is_some(), scissor, hook)
+                pass.split_for_backdrop(
+                    self,
+                    *at,
+                    instance,
+                    format,
+                    origin,
+                    size,
+                    target.is_some(),
+                    scissor,
+                    copy_single.as_ref().map(|r| &r[..]),
+                    hook,
+                )
             } else {
                 None
             };
@@ -146,6 +255,7 @@ impl Renderer {
             pass.mark_translucent();
             pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
             pass.set_scissor(outer, size);
+            i += 1;
         }
         let unscaled = pass.is_unscaled_viewport();
         self.draw_instances_inner(pass, format, cursor..range.end, target, range.end, unscaled);

@@ -13,8 +13,9 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::rc::Rc;
 
-use parley::fontique::{Collection, CollectionOptions, FallbackKey, FamilyId, Script, SourceCache};
-use parley::{Alignment, FontContext, FontFamilyName, FontStyle, FontWeight, Layout, PositionedLayoutItem};
+use fonts::collection::{FamilyId, FontCollection as Collection};
+use fonts::locale::{FallbackKey, Script};
+use parley::{Alignment, FontContext, FontFamilyName, Layout, PositionedLayoutItem};
 use skrifa::FontRef;
 
 use rune_core::color::Color;
@@ -25,6 +26,8 @@ mod atlas;
 mod block;
 mod direction;
 #[doc(hidden)]
+pub mod engine;
+#[doc(hidden)]
 pub mod fonts;
 #[doc(hidden)]
 pub mod icon;
@@ -34,7 +37,7 @@ mod measurer;
 #[doc(hidden)]
 pub mod outline;
 mod paragraphs;
-mod path_stroke;
+pub(crate) use rune_svg::path_stroke;
 mod positioned;
 #[doc(hidden)]
 pub mod profile;
@@ -446,6 +449,7 @@ pub use raster::support::SmoothingSupport;
 pub use raster::support::note_dual_source;
 #[doc(hidden)]
 pub use raster::support::with_dual_source_for_test;
+pub use rune_core::Affinity;
 pub use rune_motion::AnimLoop;
 pub use rune_motion::AnimPlayback;
 pub use rune_motion::AnimRate;
@@ -483,12 +487,33 @@ use layout::span::{HIDDEN_SIZE, PILL_BARE, PILL_BOX, SPAN_BOX, pill_index};
 use layout::{cursor, hash, line_break, line_metrics, span};
 use raster::{macos, support, windfoil, windows};
 
+/// Lossless conversion from Rune's engine-independent [`Affinity`] to Parley's `Affinity`.
+#[doc(hidden)]
+#[inline]
+pub const fn affinity_to_parley(affinity: Affinity) -> parley::Affinity {
+    match affinity {
+        Affinity::Downstream => parley::Affinity::Downstream,
+        Affinity::Upstream => parley::Affinity::Upstream,
+    }
+}
+
+/// Lossless conversion from Parley's `Affinity` to Rune's engine-independent [`Affinity`].
+#[doc(hidden)]
+#[inline]
+pub const fn affinity_from_parley(affinity: parley::Affinity) -> Affinity {
+    match affinity {
+        parley::Affinity::Downstream => Affinity::Downstream,
+        parley::Affinity::Upstream => Affinity::Upstream,
+    }
+}
+
 /// Lean of a synthetic oblique, in degrees, for faces with no italic.
 const SYNTHETIC_OBLIQUE: u8 = 12;
 
 // ---------------------------------------------------------------------------------------------
 
 pub struct TextSystem {
+    pub(crate) fonts: Collection,
     font_cx: FontContext,
     layout_cx: layout::shaper_gauge::TrackedLayoutCx,
     layout_cx_scratch: layout::cache::LayoutCxScratch,

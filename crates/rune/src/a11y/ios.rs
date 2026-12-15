@@ -1,6 +1,6 @@
 //! iOS accessibility (`UIAccessibility` for VoiceOver, Switch Control, and Voice Control).
 //!
-//! Pure cross-platform conversion from Rune's `accesskit::TreeUpdate` into UIKit-ready
+//! Pure cross-platform conversion from Rune's `rune_a11y::TreeUpdate` into UIKit-ready
 //! [`IosElement`] descriptors, semantic [`IosTraits`], action-request synthesis, live-region
 //! announcements, and 100 ms scroll-throttled sync (`a11y::android::throttle`). Compiles on
 //! every host target so unit tests verify every role, trait, action, announcement, focus move,
@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use accesskit::{Action, ActionRequest, Affine, AriaCurrent, Node, NodeId, Rect, Role, Toggled};
+use rune_a11y::{Action, ActionRequest, Affine, AriaCurrent, Node, NodeId, Rect, Role, Toggled};
 
 use crate::a11y::AccessibilityLink;
 use crate::a11y::android::throttle::{self, Effect, Event, State};

@@ -998,7 +998,7 @@ fn analyze_ascii_fast(
         let is_soft_wrap = if cur_mandatory || prev_mandatory {
             false
         } else if let Some(prev) = prev_ch {
-            let forced = lb_override(LineBreakContext {
+            let forced = crate::break_overrides::chromium_override(LineBreakContext {
                 before_before: prev_prev_ch,
                 before: prev,
                 after: ch,
@@ -1321,9 +1321,10 @@ mod test {
         use crate::break_overrides::LineBreakContext;
         use crate::{Analysis, AnalysisOptions, Analyzer};
 
-        let calls = AtomicUsize::new(0);
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        CALLS.store(0, Ordering::Relaxed);
         let cb = |cx: LineBreakContext| -> Option<bool> {
-            calls.fetch_add(1, Ordering::Relaxed);
+            CALLS.fetch_add(1, Ordering::Relaxed);
             (cx.before == '/').then_some(true)
         };
         let mut analyzer = Analyzer::new();
@@ -1335,7 +1336,7 @@ mod test {
         };
         analyzer.analyze(text, &options, &mut analysis);
         assert_eq!(
-            calls.load(Ordering::Relaxed),
+            CALLS.load(Ordering::Relaxed),
             text.len() - 1,
             "custom override must run exactly once per adjacent pair (never replayed via fallback)"
         );

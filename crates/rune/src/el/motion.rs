@@ -705,4 +705,12 @@ impl El {
         rune_render::layers::register_layer_effects(); self.vis.cold_mut().motion_blur = Some(Box::new(blur));
         self
     }
+
+    /// Move wrapped glyphs between their two line layouts on the frame spring.
+    /// For growing labels without embedded children; see `reflow_motion`.
+    #[doc(hidden)]
+    pub fn glide_wrap(mut self) -> Self {
+        self.vis.cold_mut().glide_wrap = true;
+        self
+    }
 }

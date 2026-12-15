@@ -67,8 +67,8 @@ impl Drop for FakeGuardedEncoder {
 
 #[test]
 fn owned_wrappers_match_raw_wgpu_handle_sizes() {
-    assert_eq!(std::mem::size_of::<OwnedTexture>(), std::mem::size_of::<wgpu::Texture>());
-    assert_eq!(std::mem::size_of::<OwnedBuffer>(), std::mem::size_of::<wgpu::Buffer>());
+    assert_eq!(std::mem::size_of::<OwnedTexture>(), std::mem::size_of::<rune_gpu::Texture>());
+    assert_eq!(std::mem::size_of::<OwnedBuffer>(), std::mem::size_of::<rune_gpu::Buffer>());
 }
 
 #[test]
@@ -283,14 +283,14 @@ fn deferred_retirement_waits_for_unsubmitted_encoder_guard_drops() {
 #[test]
 fn owned_gpu_texture_and_buffer_lifecycle_and_into_inner() {
     let Some((device, queue)) = crate::tests::gpu() else { return };
-    let tex = OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
+    let tex = OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("owned test tex"),
-        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Rgba8Unorm,
+        usage: rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     }));
     assert_eq!(tex.width(), 4);
@@ -300,10 +300,10 @@ fn owned_gpu_texture_and_buffer_lifecycle_and_into_inner() {
     let raw = tex.into_inner();
     assert_eq!(raw, cloned);
 
-    let buf = OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("owned test buf"),
         size: 64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     }));
     assert_eq!(buf.size(), 64);

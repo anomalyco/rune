@@ -1,3 +1,4 @@
+use crate::edit::Affinity as EditAffinity;
 use crate::text::parley::Affinity;
 use crate::{
     Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, TextGeometryLine, TextStyle, col,
@@ -223,11 +224,11 @@ fn hard_wrapped_multiline_navigates_history_only_on_first_and_last_lines() {
     // Caret right after '\n' belongs to the next line for BOTH affinities.
     rt.state.edit.focus = 4;
     rt.state.edit.anchor = 4;
-    rt.state.edit.affinity = Affinity::Upstream;
+    rt.state.edit.affinity = EditAffinity::Upstream;
     rt.invalidate();
     rt.frame(0.0);
     assert_eq!(rt.input_visual_line("prompt"), Some((1, 3)));
-    rt.state.edit.affinity = Affinity::Downstream;
+    rt.state.edit.affinity = EditAffinity::Downstream;
     rt.invalidate();
     rt.frame(0.0);
     assert_eq!(rt.input_visual_line("prompt"), Some((1, 3)));
@@ -241,7 +242,7 @@ fn hard_wrapped_multiline_navigates_history_only_on_first_and_last_lines() {
         assert_eq!(r.input_visual_line("prompt"), Some((0, 2)), "nowrap={nowrap} before \\n");
         assert_eq!(r.input_at_visual_edge("prompt", false), Some(false));
         r.state.edit.set_caret(4); // after '\n'
-        r.state.edit.affinity = Affinity::Upstream;
+        r.state.edit.affinity = EditAffinity::Upstream;
         r.invalidate();
         r.frame(0.0);
         assert_eq!(r.input_visual_line("prompt"), Some((1, 2)), "nowrap={nowrap} after \\n");
@@ -263,7 +264,7 @@ fn soft_wrapped_boundary_distinguishes_upstream_and_downstream_affinity() {
     // - Affinity::Downstream sits at the start of visual line 1 -> top edge = false -> Up moves caret!
     rt.state.edit.anchor = wrap_byte;
     rt.state.edit.focus = wrap_byte;
-    rt.state.edit.affinity = Affinity::Downstream;
+    rt.state.edit.affinity = EditAffinity::Downstream;
     rt.key(key(Key::Up)); // also exercises live access() reading mutated focus/affinity before commit!
     rt.frame(0.0);
     let first = &rt.state.seen[0];
@@ -275,7 +276,7 @@ fn soft_wrapped_boundary_distinguishes_upstream_and_downstream_affinity() {
     // Now set the exact same byte with Affinity::Upstream (no frame() needed before key!).
     rt.state.edit.anchor = wrap_byte;
     rt.state.edit.focus = wrap_byte;
-    rt.state.edit.affinity = Affinity::Upstream;
+    rt.state.edit.affinity = EditAffinity::Upstream;
     rt.key(key(Key::Up));
     rt.frame(0.0);
     let second = &rt.state.seen[1];
@@ -294,13 +295,13 @@ fn soft_wrapped_boundary_distinguishes_upstream_and_downstream_affinity() {
 
     rt.state.edit.anchor = last_start;
     rt.state.edit.focus = last_start;
-    rt.state.edit.affinity = Affinity::Upstream;
+    rt.state.edit.affinity = EditAffinity::Upstream;
     rt.invalidate();
     rt.frame(0.0);
     assert_eq!(rt.input_visual_line("prompt"), Some((total - 2, total)));
     assert_eq!(rt.input_at_visual_edge("prompt", false), Some(false));
 
-    rt.state.edit.affinity = Affinity::Downstream;
+    rt.state.edit.affinity = EditAffinity::Downstream;
     rt.invalidate();
     rt.frame(0.0);
     assert_eq!(rt.input_visual_line("prompt"), Some((total - 1, total)));
@@ -320,7 +321,7 @@ fn soft_wrapped_paragraph_inside_multiline_layout_respects_affinity() {
 
     rt.state.edit.anchor = wrap_p0;
     rt.state.edit.focus = wrap_p0;
-    rt.state.edit.affinity = Affinity::Upstream;
+    rt.state.edit.affinity = EditAffinity::Upstream;
     rt.key(key(Key::Up));
     rt.frame(0.0);
     assert_eq!(rt.state.seen[0].1, Some((0, total)));
@@ -330,7 +331,7 @@ fn soft_wrapped_paragraph_inside_multiline_layout_respects_affinity() {
     let mut rt = make_rt(HistoryApp::new(text));
     rt.state.edit.anchor = wrap_p0;
     rt.state.edit.focus = wrap_p0;
-    rt.state.edit.affinity = Affinity::Downstream;
+    rt.state.edit.affinity = EditAffinity::Downstream;
     rt.key(key(Key::Up));
     rt.frame(0.0);
     assert_eq!(rt.state.seen[0].1, Some((1, total)));
@@ -350,12 +351,12 @@ fn rtl_and_multibyte_utf8_wrapped_lines_respect_affinity() {
 
     rt.state.edit.anchor = wrap;
     rt.state.edit.focus = wrap;
-    rt.state.edit.affinity = Affinity::Upstream;
+    rt.state.edit.affinity = EditAffinity::Upstream;
     rt.invalidate();
     rt.frame(0.0);
     assert_eq!(rt.input_visual_line("prompt"), Some((0, total)));
     assert_eq!(rt.input_at_visual_edge("prompt", true), Some(true));
-    rt.state.edit.affinity = Affinity::Downstream;
+    rt.state.edit.affinity = EditAffinity::Downstream;
     rt.invalidate();
     rt.frame(0.0);
     assert_eq!(rt.input_visual_line("prompt"), Some((1, total)));
@@ -381,7 +382,7 @@ fn rtl_and_multibyte_utf8_wrapped_lines_respect_affinity() {
     let after_nl = nl + 1;
     rt.state.edit.anchor = after_nl;
     rt.state.edit.focus = after_nl;
-    rt.state.edit.affinity = Affinity::Upstream;
+    rt.state.edit.affinity = EditAffinity::Upstream;
     rt.invalidate();
     rt.frame(0.0);
     let (line_after, _) = rt.input_visual_line("prompt").unwrap();
@@ -391,11 +392,11 @@ fn rtl_and_multibyte_utf8_wrapped_lines_respect_affinity() {
     if let Some(rtl_wrap) = rt.text_line("prompt", 0).unwrap().next.filter(|&b| b < nl) {
         rt.state.edit.anchor = rtl_wrap;
         rt.state.edit.focus = rtl_wrap;
-        rt.state.edit.affinity = Affinity::Upstream;
+        rt.state.edit.affinity = EditAffinity::Upstream;
         rt.invalidate();
         rt.frame(0.0);
         assert_eq!(rt.input_visual_line("prompt"), Some((0, total)));
-        rt.state.edit.affinity = Affinity::Downstream;
+        rt.state.edit.affinity = EditAffinity::Downstream;
         rt.invalidate();
         rt.frame(0.0);
         assert_eq!(rt.input_visual_line("prompt"), Some((1, total)));

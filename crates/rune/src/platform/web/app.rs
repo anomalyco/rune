@@ -164,8 +164,12 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| rt.resting_wake(app))
     }
 
-    pub(super) fn app_wake(&mut self) -> Option<bool> {
-        self.driver(|rt, app| rt.app_wake(app))
+    pub(super) fn apply_app_wake(
+        &mut self,
+        input: super::web_math::raf_wake::WebAppWakeInput,
+        poll_scope: impl FnOnce(&mut dyn FnMut() -> Option<bool>) -> Option<bool>,
+    ) -> super::web_math::raf_wake::WebAppWakeOutcome {
+        self.driver(|rt, app| super::web_math::raf_wake::apply_web_app_wake_with(rt, app, input, poll_scope))
     }
 
     pub(super) fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant, compositing: bool) -> (bool, f64) {
@@ -281,21 +285,21 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| crate::input::host_events::mouse_button_core(rt, app, input, control_click))
     }
 
-    pub(super) fn sync_modifiers(&mut self, mods: &mut winit::keyboard::ModifiersState, next: winit::keyboard::ModifiersState) -> bool {
+    pub(super) fn sync_modifiers(&mut self, mods: &mut rune_window::keyboard::ModifiersState, next: rune_window::keyboard::ModifiersState) -> bool {
         self.driver(|rt, app| crate::input::host_events::sync_modifiers(rt, app, mods, next))
     }
 
     pub(super) fn keyboard(
         &mut self,
-        event: &winit::event::KeyEvent,
-        mods: winit::keyboard::ModifiersState,
+        event: &rune_window::event::KeyEvent,
+        mods: rune_window::keyboard::ModifiersState,
     ) -> bool {
         self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, None, false))
     }
 
     pub(super) fn touch_at_with(
         &mut self,
-        touch: &winit::event::Touch,
+        touch: &rune_window::event::Touch,
         time: f64,
         telemetry: Option<crate::el::PointerTelemetry>,
     ) {

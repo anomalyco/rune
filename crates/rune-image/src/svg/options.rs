@@ -30,7 +30,7 @@ const MAX_SVG_TTC_FACES: u32 = 64;
 /// optional fallback selection via [`Self::fallback_family`] requires enabling the opt-in
 /// `svg-text` feature.
 #[derive(Clone, Debug)]
-#[cfg_attr(not(feature = "svg"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "svg", feature = "native-svg")), allow(dead_code))]
 pub struct SvgRasterOptions {
     max_side: u32,
     limits: ImageLimits,
@@ -93,19 +93,29 @@ impl SvgRasterOptions {
         self
     }
 
-    #[cfg(feature = "svg")]
+    #[cfg(any(feature = "svg", feature = "native-svg"))]
     pub(super) fn max_side(&self) -> u32 {
         self.max_side
     }
 
-    #[cfg(feature = "svg")]
+    #[cfg(any(feature = "svg", feature = "native-svg"))]
     pub(super) fn limits_value(&self) -> ImageLimits {
         self.limits
     }
 
-    #[cfg(feature = "svg")]
+    #[cfg(any(feature = "svg", feature = "native-svg"))]
     pub(super) fn has_text_options(&self) -> bool {
         !self.fonts.is_empty() || self.fallback_family.is_some()
+    }
+
+    #[cfg(feature = "native-svg-text")]
+    pub(super) fn fonts(&self) -> &[Arc<[u8]>] {
+        &self.fonts
+    }
+
+    #[cfg(feature = "native-svg-text")]
+    pub(super) fn fallback_family_ref(&self) -> Option<&str> {
+        self.fallback_family.as_deref()
     }
 }
 

@@ -35,7 +35,7 @@ pub(super) fn take_cursor(handle: &JsValue, is_move: bool, zoom: f32) -> Option<
 pub(super) fn take_touch(
     handle: &JsValue,
     id: f64,
-    phase: winit::event::TouchPhase,
+    phase: rune_window::event::TouchPhase,
     zoom: f32,
 ) -> (f64, Option<PointerTelemetry>) {
     let mut buf = [f64::NAN; TELEMETRY_LEN];

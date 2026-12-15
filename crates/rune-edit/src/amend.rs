@@ -76,7 +76,7 @@ impl TextEdit {
             wipe(&mut old);
             self.content_rev.bump();
             self.column = Column::Free;
-            self.affinity = parley::Affinity::Downstream;
+            self.affinity = Affinity::Downstream;
             self.sync_invariants();
             return;
         }
@@ -95,7 +95,7 @@ impl TextEdit {
             c.anchor = map_offset(&old, &self.text, pre, old_mid, new_mid, c.anchor);
             c.focus = map_offset(&old, &self.text, pre, old_mid, new_mid, c.focus);
             c.column = Column::Free;
-            c.affinity = parley::Affinity::Downstream;
+            c.affinity = Affinity::Downstream;
         }
 
         // Remap inline marks; drop any pill whose own bytes were modified.
@@ -182,7 +182,7 @@ impl TextEdit {
         self.shift_display_transforms_for_replace(pre, old_end, new_mid);
         self.record_group_shift(pre, old_mid, new_mid);
         self.column = Column::Free;
-        self.affinity = parley::Affinity::Downstream;
+        self.affinity = Affinity::Downstream;
         self.sync_invariants();
 
         if let Some((before_meta, prior)) = recorded {
@@ -305,7 +305,7 @@ impl TextEdit {
             self.secondary.clear();
             self.typing = Typing::Inherited;
             self.column = Column::Free;
-            self.affinity = parley::Affinity::Downstream;
+            self.affinity = Affinity::Downstream;
             self.cancel_composition();
             return;
         }
@@ -325,7 +325,7 @@ impl TextEdit {
         self.record_group_shift(0, old_len, new_len);
         self.typing = Typing::Inherited;
         self.column = Column::Free;
-        self.affinity = parley::Affinity::Downstream;
+        self.affinity = Affinity::Downstream;
         self.cancel_composition();
         self.sync_invariants();
         self.mark_edited();

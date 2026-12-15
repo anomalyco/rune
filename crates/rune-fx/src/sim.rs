@@ -100,8 +100,8 @@ fn make_uniform(
 }
 
 pub(crate) struct Sims {
-    pipes: [wgpu::ComputePipeline; PIPELINE_COUNT],
-    bgl: wgpu::BindGroupLayout,
+    pipes: [rune_gpu::ComputePipeline; PIPELINE_COUNT],
+    bgl: rune_gpu::BindGroupLayout,
     grids: Vec<Grid>,
     frame: u64,
     /// When true, run all `WARMUP_STEPS` synchronously on frame 1 (for headless snapshots).
@@ -112,8 +112,8 @@ pub(crate) struct Sims {
 
 impl Sims {
     pub fn new(
-        device: &wgpu::Device,
-        cache: Option<&wgpu::PipelineCache>,
+        device: &rune_gpu::Device,
+        cache: Option<&rune_gpu::PipelineCache>,
         sync_warmup: bool,
     ) -> Sims {
         let (pipes, bgl) = create_pipelines(device, cache);
@@ -162,7 +162,7 @@ impl Sims {
     /// Returns the grid index (see `final_view`) and world-space placement covering `domain`.
     pub fn plan(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         layer: &FxLayer,
         p: &FireParams,
         domain: Rect,
@@ -256,7 +256,7 @@ impl Sims {
     }
 
     /// The state view a grid's layer should sample this frame (after its planned steps).
-    pub fn final_view(&self, i: usize) -> &wgpu::TextureView {
+    pub fn final_view(&self, i: usize) -> &rune_gpu::TextureView {
         self.grids[i].final_view()
     }
 
@@ -267,9 +267,9 @@ impl Sims {
     pub fn record(
         &mut self,
         staging: Option<&rune_staging::Staging>,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        timestamps: Option<rune_gpu::ComputePassTimestampWrites<'_>>,
     ) -> bool {
         if !self.pending() {
             return false;
@@ -281,7 +281,7 @@ impl Sims {
             s.flush(encoder);
         }
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            let mut pass = encoder.begin_compute_pass(&rune_gpu::ComputePassDescriptor {
                 label: Some("fx firesim"),
                 timestamp_writes: timestamps,
             });

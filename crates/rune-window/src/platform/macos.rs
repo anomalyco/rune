@@ -70,6 +70,8 @@ impl Default for MacOSWindowAttributes {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MacOSEventLoopConfig {
     pub activation_policy: ActivationPolicy,
+    /// `true` once [`EventLoopBuilderExtMacOS::with_activation_policy`] was explicitly called.
+    pub activation_policy_explicit: bool,
     pub default_menu: bool,
     pub activate_ignoring_other_apps: bool,
     pub init_before_finish_launching: bool,
@@ -79,6 +81,7 @@ impl Default for MacOSEventLoopConfig {
     fn default() -> Self {
         Self {
             activation_policy: ActivationPolicy::Regular,
+            activation_policy_explicit: false,
             default_menu: true,
             activate_ignoring_other_apps: true,
             init_before_finish_launching: false,
@@ -166,8 +169,8 @@ pub trait EventLoopBuilderExtMacOS {
     fn with_init_before_finish_launching(&mut self, early: bool) -> &mut Self;
 }
 
-impl<T: 'static> EventLoopBuilderExtMacOS for EventLoopBuilder<T> {
-    fn with_activation_policy(&mut self, policy: ActivationPolicy) -> &mut Self { self.macos.activation_policy = policy; self }
+impl<T: Send + 'static> EventLoopBuilderExtMacOS for EventLoopBuilder<T> {
+    fn with_activation_policy(&mut self, policy: ActivationPolicy) -> &mut Self { self.macos.activation_policy = policy; self.macos.activation_policy_explicit = true; self }
     fn with_default_menu(&mut self, enable: bool) -> &mut Self { self.macos.default_menu = enable; self }
     fn with_activate_ignoring_other_apps(&mut self, ignore: bool) -> &mut Self { self.macos.activate_ignoring_other_apps = ignore; self }
     fn with_init_before_finish_launching(&mut self, early: bool) -> &mut Self { self.macos.init_before_finish_launching = early; self }

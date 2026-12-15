@@ -1,0 +1,27 @@
+[package]
+name = "web-split"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["split"]
+split = ["rune/split"]
+planted-regression = []
+
+[dependencies]
+rune = { workspace = true, default-features = true, features = ["keys-overlay"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { workspace = true }
+
+[dev-dependencies]
+rune-headless = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

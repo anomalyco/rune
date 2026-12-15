@@ -15,11 +15,11 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 #[cfg(target_arch = "wasm32")]
-use winit::event_loop::ActiveEventLoop;
+use rune_window::event_loop::ActiveEventLoop;
 #[cfg(target_arch = "wasm32")]
-use winit::platform::web::WindowExtWebSys;
+use rune_window::platform::web::WindowExtWebSys;
 #[cfg(target_arch = "wasm32")]
-use winit::window::{CursorIcon, Window};
+use rune_window::window::{CursorIcon, Window};
 
 use crate::cursor::CursorImage;
 use crate::cursor::image::{MAX_ENTRIES, format_css, web_prepare};
@@ -93,7 +93,7 @@ thread_local! {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn set(window: &Arc<Window>, image: CursorImage, _scale: f32) {
     window.set_cursor(CursorIcon::Default);
-    let Some(canvas) = window.canvas() else { return };
+    let Some(canvas) = window.html_canvas() else { return };
     if let Some(css) = made(image) {
         set_cursor(&canvas, &css);
     }
@@ -101,7 +101,7 @@ pub(crate) fn set(window: &Arc<Window>, image: CursorImage, _scale: f32) {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn forget(window: &Arc<Window>) {
-    if let Some(canvas) = window.canvas() {
+    if let Some(canvas) = window.html_canvas() {
         set_cursor(&canvas, "");
     }
 }

@@ -3,7 +3,7 @@
 //! the caret; a selectable text's lines likewise; a text's inline links as link nodes; and its
 //! named inline icons as images.
 
-use accesskit::{Action as Ak, Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection, TextPosition, TextSelection};
+use rune_a11y::{Action as Ak, Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection, TextPosition, TextSelection};
 use std::borrow::Cow;
 
 use super::node;

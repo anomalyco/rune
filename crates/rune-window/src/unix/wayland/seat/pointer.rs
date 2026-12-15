@@ -1,0 +1,433 @@
+//! Wayland `wl_pointer` (v1..=9 with `AxisValue120`), relative pointer, and pointer constraints.
+
+use wayland_client::protocol::wl_pointer::{self, Axis, ButtonState, WlPointer};
+use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::{
+    self, ZwpConfinedPointerV1,
+};
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::{
+    self, ZwpLockedPointerV1,
+};
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{
+    self, ZwpPointerConstraintsV1,
+};
+use wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::{
+    self, WpPointerWarpV1,
+};
+use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::{
+    self, ZwpRelativePointerManagerV1,
+};
+use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::{
+    self, ZwpRelativePointerV1,
+};
+
+use crate::dpi::LogicalPosition;
+use crate::event::{DeviceEvent, DeviceEvents, ElementState, MouseButton, TouchPhase, WindowEvent};
+use crate::window::WindowId;
+
+use super::super::cursor::apply_pointer_cursor;
+use super::super::shm::ShmBuffer;
+use super::super::state::WaylandState;
+use super::super::window::WindowPointerRef;
+use super::super::{WAYLAND_DEVICE_ID, make_window_id};
+use super::axis::{PendingAxisFrame, translate_axis_frame};
+
+/// User data attached to each `WlPointer`.
+#[derive(Debug, Clone)]
+pub(crate) struct PointerData {
+    pub(crate) seat: WlSeat,
+}
+
+/// Per-seat pointer state.
+pub(crate) struct PointerState {
+    pub(crate) pointer: WlPointer,
+    pub(crate) shape_device: Option<WpCursorShapeDeviceV1>,
+    pub(crate) cursor_surface: Option<WlSurface>,
+    pub(crate) cursor_buffer: Option<ShmBuffer>,
+    pub(crate) relative_pointer: Option<ZwpRelativePointerV1>,
+    pub(crate) surface: Option<WindowId>,
+    pub(crate) position: LogicalPosition<f64>,
+    pub(crate) latest_enter_serial: Option<u32>,
+    pub(crate) latest_button_serial: u32,
+    pub(crate) pending_axis: PendingAxisFrame,
+    pub(crate) has_pending_axis: bool,
+    pub(crate) scroll_phase: TouchPhase,
+}
+
+impl PointerState {
+    pub(crate) fn new(
+        pointer: WlPointer,
+        shape_device: Option<WpCursorShapeDeviceV1>,
+        cursor_surface: Option<WlSurface>,
+        relative_pointer: Option<ZwpRelativePointerV1>,
+    ) -> Self {
+        Self {
+            pointer,
+            shape_device,
+            cursor_surface,
+            cursor_buffer: None,
+            relative_pointer,
+            surface: None,
+            position: LogicalPosition::new(0.0, 0.0),
+            latest_enter_serial: None,
+            latest_button_serial: 0,
+            pending_axis: PendingAxisFrame::default(),
+            has_pending_axis: false,
+            scroll_phase: TouchPhase::Ended,
+        }
+    }
+
+    pub(crate) fn destroy(mut self) {
+        if let Some(rel) = self.relative_pointer.take() {
+            rel.destroy();
+        }
+        if let Some(shape) = self.shape_device.take() {
+            shape.destroy();
+        }
+        self.cursor_buffer = None;
+        if let Some(surf) = self.cursor_surface.take() {
+            surf.destroy();
+        }
+        if self.pointer.version() >= 3 {
+            self.pointer.release();
+        }
+    }
+}
+
+fn wayland_button_to_mouse(button: u32) -> MouseButton {
+    match button {
+        0x110 => MouseButton::Left,
+        0x111 => MouseButton::Right,
+        0x112 => MouseButton::Middle,
+        0x115 => MouseButton::Forward,
+        0x116 => MouseButton::Back,
+        other => MouseButton::Other(other as u16),
+    }
+}
+
+fn flush_axis_frame(state: &mut WaylandState, seat_id: &wayland_client::backend::ObjectId) {
+    let Some(seat) = state.seats.get_mut(seat_id) else {
+        return;
+    };
+    let Some(ptr) = seat.pointer.as_mut() else {
+        return;
+    };
+    if !ptr.has_pending_axis {
+        return;
+    }
+    ptr.has_pending_axis = false;
+    let frame = std::mem::take(&mut ptr.pending_axis);
+    let Some(window_id) = ptr.surface else {
+        return;
+    };
+    let Some(win) = state.windows.get(&window_id) else {
+        return;
+    };
+    let scale = win.lock().unwrap().scale_factor;
+    let framed = ptr.pointer.version() >= 5;
+    if let Some((delta, phase)) = translate_axis_frame(frame, scale, framed, &mut ptr.scroll_phase)
+    {
+        state.events_sink.push_window_event(
+            WindowEvent::MouseWheel { device_id: WAYLAND_DEVICE_ID, delta, phase },
+            window_id,
+        );
+    }
+}
+
+impl Dispatch<WlPointer, PointerData> for WaylandState {
+    fn event(
+        state: &mut Self,
+        proxy: &WlPointer,
+        event: wl_pointer::Event,
+        data: &PointerData,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let seat_id = data.seat.id();
+        let framed = proxy.version() >= 5;
+
+        match event {
+            wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => {
+                let window_id = make_window_id(&surface);
+                let Some(win) = state.windows.get(&window_id).cloned() else {
+                    if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut())
+                    {
+                        ptr.surface = None;
+                        ptr.latest_enter_serial = None;
+                        ptr.scroll_phase = TouchPhase::Ended;
+                    }
+                    return;
+                };
+                let (scale, cursor, visible) = {
+                    let mut st = win.lock().unwrap();
+                    let latest_button_serial = state
+                        .seats
+                        .get(&seat_id)
+                        .and_then(|s| s.pointer.as_ref())
+                        .map_or(0, |p| p.latest_button_serial);
+                    st.pointer_entered(WindowPointerRef {
+                        pointer: proxy.clone(),
+                        seat: data.seat.clone(),
+                        latest_enter_serial: Some(serial),
+                        latest_button_serial,
+                    });
+                    st.cursor_dirty = false;
+                    (st.scale_factor, st.cursor.clone(), st.cursor_visible)
+                };
+                if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut()) {
+                    ptr.surface = Some(window_id);
+                    ptr.position = LogicalPosition::new(surface_x, surface_y);
+                    ptr.latest_enter_serial = Some(serial);
+                    ptr.scroll_phase = TouchPhase::Ended;
+                    apply_pointer_cursor(
+                        &ptr.pointer,
+                        ptr.shape_device.as_ref(),
+                        ptr.cursor_surface.as_ref(),
+                        &mut ptr.cursor_buffer,
+                        state.shm.as_ref(),
+                        qh,
+                        serial,
+                        &cursor,
+                        visible,
+                        scale.ceil() as i32,
+                    );
+                }
+                state.events_sink.push_window_event(
+                    WindowEvent::CursorEntered { device_id: WAYLAND_DEVICE_ID },
+                    window_id,
+                );
+                state.events_sink.push_window_event(
+                    WindowEvent::CursorMoved {
+                        device_id: WAYLAND_DEVICE_ID,
+                        position: LogicalPosition::new(surface_x, surface_y).to_physical(scale),
+                    },
+                    window_id,
+                );
+            }
+            wl_pointer::Event::Leave { surface, .. } => {
+                let window_id = make_window_id(&surface);
+                if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut()) {
+                    ptr.surface = None;
+                    ptr.latest_enter_serial = None;
+                    ptr.scroll_phase = TouchPhase::Ended;
+                    ptr.pending_axis = PendingAxisFrame::default();
+                    ptr.has_pending_axis = false;
+                }
+                if let Some(win) = state.windows.get(&window_id) {
+                    win.lock().unwrap().pointer_left(proxy);
+                    state.events_sink.push_window_event(
+                        WindowEvent::CursorLeft { device_id: WAYLAND_DEVICE_ID },
+                        window_id,
+                    );
+                }
+            }
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+                let window_id = state
+                    .seats
+                    .get_mut(&seat_id)
+                    .and_then(|s| s.pointer.as_mut())
+                    .and_then(|p| {
+                        p.position = LogicalPosition::new(surface_x, surface_y);
+                        p.surface
+                    });
+                let Some(window_id) = window_id else {
+                    return;
+                };
+                let Some(win) = state.windows.get(&window_id) else {
+                    return;
+                };
+                let scale = win.lock().unwrap().scale_factor;
+                state.events_sink.push_window_event(
+                    WindowEvent::CursorMoved {
+                        device_id: WAYLAND_DEVICE_ID,
+                        position: LogicalPosition::new(surface_x, surface_y).to_physical(scale),
+                    },
+                    window_id,
+                );
+            }
+            wl_pointer::Event::Button { serial, button, state: WEnum::Value(btn_state), .. } => {
+                let window_id = state
+                    .seats
+                    .get_mut(&seat_id)
+                    .and_then(|s| s.pointer.as_mut())
+                    .and_then(|p| {
+                        p.latest_button_serial = serial;
+                        p.surface
+                    });
+                let Some(window_id) = window_id else {
+                    return;
+                };
+                if let Some(win) = state.windows.get(&window_id) {
+                    win.lock().unwrap().update_pointer_button_serial(proxy, serial);
+                } else {
+                    return;
+                }
+                let el_state = match btn_state {
+                    ButtonState::Pressed => ElementState::Pressed,
+                    ButtonState::Released => ElementState::Released,
+                    _ => return,
+                };
+                state.events_sink.push_window_event(
+                    WindowEvent::MouseInput {
+                        device_id: WAYLAND_DEVICE_ID,
+                        state: el_state,
+                        button: wayland_button_to_mouse(button),
+                    },
+                    window_id,
+                );
+            }
+            wl_pointer::Event::Axis { axis: WEnum::Value(axis), value, .. } => {
+                if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut()) {
+                    match axis {
+                        Axis::HorizontalScroll => ptr.pending_axis.horizontal.absolute += value,
+                        Axis::VerticalScroll => ptr.pending_axis.vertical.absolute += value,
+                        _ => {}
+                    }
+                    ptr.has_pending_axis = true;
+                }
+                if !framed {
+                    flush_axis_frame(state, &seat_id);
+                }
+            }
+            wl_pointer::Event::AxisSource { axis_source: WEnum::Value(source) } => {
+                if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut()) {
+                    ptr.pending_axis.source = Some(source);
+                    ptr.has_pending_axis = true;
+                }
+            }
+            wl_pointer::Event::AxisStop { axis: WEnum::Value(axis), .. } => {
+                if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut()) {
+                    match axis {
+                        Axis::HorizontalScroll => ptr.pending_axis.horizontal.stop = true,
+                        Axis::VerticalScroll => ptr.pending_axis.vertical.stop = true,
+                        _ => {}
+                    }
+                    ptr.has_pending_axis = true;
+                }
+            }
+            wl_pointer::Event::AxisDiscrete { axis: WEnum::Value(axis), discrete } => {
+                if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut()) {
+                    match axis {
+                        Axis::HorizontalScroll => ptr.pending_axis.horizontal.discrete += discrete,
+                        Axis::VerticalScroll => ptr.pending_axis.vertical.discrete += discrete,
+                        _ => {}
+                    }
+                    ptr.has_pending_axis = true;
+                }
+            }
+            wl_pointer::Event::AxisValue120 { axis: WEnum::Value(axis), value120 } => {
+                if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut()) {
+                    match axis {
+                        Axis::HorizontalScroll => ptr.pending_axis.horizontal.value120 += value120,
+                        Axis::VerticalScroll => ptr.pending_axis.vertical.value120 += value120,
+                        _ => {}
+                    }
+                    ptr.has_pending_axis = true;
+                }
+            }
+            wl_pointer::Event::Frame => flush_axis_frame(state, &seat_id),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpRelativePointerManagerV1, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpRelativePointerManagerV1,
+        _event: zwp_relative_pointer_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpRelativePointerV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpRelativePointerV1,
+        event: zwp_relative_pointer_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx_unaccel, dy_unaccel, .. } = event
+        {
+            let allow = match state.device_events {
+                DeviceEvents::Always => true,
+                DeviceEvents::WhenFocused => state.any_window_focused(),
+                DeviceEvents::Never => false,
+            };
+            if allow {
+                state.events_sink.push_device_event(
+                    DeviceEvent::MouseMotion { delta: (dx_unaccel, dy_unaccel) },
+                    WAYLAND_DEVICE_ID,
+                );
+                if dx_unaccel != 0.0 {
+                    state.events_sink.push_device_event(
+                        DeviceEvent::Motion { axis: 0, value: dx_unaccel },
+                        WAYLAND_DEVICE_ID,
+                    );
+                }
+                if dy_unaccel != 0.0 {
+                    state.events_sink.push_device_event(
+                        DeviceEvent::Motion { axis: 1, value: dy_unaccel },
+                        WAYLAND_DEVICE_ID,
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<ZwpPointerConstraintsV1, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpPointerConstraintsV1,
+        _event: zwp_pointer_constraints_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpLockedPointerV1, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpLockedPointerV1,
+        _event: zwp_locked_pointer_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpConfinedPointerV1, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpConfinedPointerV1,
+        _event: zwp_confined_pointer_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpPointerWarpV1, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpPointerWarpV1,
+        _event: wp_pointer_warp_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}

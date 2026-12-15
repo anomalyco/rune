@@ -1,0 +1,1 @@
+- **Playground:** Reduce Motion now stops flights even when a story sets its own window animation preference.

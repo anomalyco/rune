@@ -4,7 +4,7 @@
 //! `wgpu` / `wgpu-types` completely while `api_parity_tests` verifies bit-for-bit parity
 //! against `wgpu` 30.0.1 on every platform.
 
-#![cfg_attr(all(test, wgpu_backend), allow(dead_code, unused_imports))]
+#![cfg_attr(any(all(test, wgpu_backend), direct_dx12), allow(dead_code, unused_imports))]
 
 mod accel;
 mod caps;

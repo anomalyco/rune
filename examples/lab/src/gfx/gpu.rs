@@ -7,20 +7,20 @@ use rune::compose::DeviceKey;
 use rune_fx::{FxOptions, FxRenderer, MaskPyramid};
 use rune_light::LightRenderer;
 
-pub(super) const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub(super) const HDR: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba16Float;
 
 pub(super) struct Tex {
-    pub(super) tex: wgpu::Texture,
-    pub(super) view: wgpu::TextureView,
+    pub(super) tex: rune_gpu::Texture,
+    pub(super) view: rune_gpu::TextureView,
 }
 
-fn tex(device: &wgpu::Device, label: &str, size: (u32, u32), usage: wgpu::TextureUsages) -> Tex {
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
+fn tex(device: &rune_gpu::Device, label: &str, size: (u32, u32), usage: rune_gpu::TextureUsages) -> Tex {
+    let tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: HDR,
         usage,
         view_formats: &[],
@@ -108,69 +108,69 @@ fn fs_unpremul(in: V) -> @location(0) vec4f {
 }
 "#;
 
-const DST_OUT: wgpu::BlendState = wgpu::BlendState {
-    color: wgpu::BlendComponent {
-        src_factor: wgpu::BlendFactor::Zero,
-        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-        operation: wgpu::BlendOperation::Add,
+const DST_OUT: rune_gpu::BlendState = rune_gpu::BlendState {
+    color: rune_gpu::BlendComponent {
+        src_factor: rune_gpu::BlendFactor::Zero,
+        dst_factor: rune_gpu::BlendFactor::OneMinusSrcAlpha,
+        operation: rune_gpu::BlendOperation::Add,
     },
-    alpha: wgpu::BlendComponent {
-        src_factor: wgpu::BlendFactor::Zero,
-        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-        operation: wgpu::BlendOperation::Add,
+    alpha: rune_gpu::BlendComponent {
+        src_factor: rune_gpu::BlendFactor::Zero,
+        dst_factor: rune_gpu::BlendFactor::OneMinusSrcAlpha,
+        operation: rune_gpu::BlendOperation::Add,
     },
 };
 
 pub(super) struct Fullscreen {
-    pub(super) pipeline: wgpu::RenderPipeline,
-    bgl: wgpu::BindGroupLayout,
+    pub(super) pipeline: rune_gpu::RenderPipeline,
+    bgl: rune_gpu::BindGroupLayout,
 }
 
-fn fullscreen(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>) -> Fullscreen {
+fn fullscreen(device: &rune_gpu::Device, module: &rune_gpu::ShaderModule, entry: &str, format: rune_gpu::TextureFormat, blend: Option<rune_gpu::BlendState>) -> Fullscreen {
     fullscreen_targets(
         device,
         module,
         entry,
-        &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+        &[Some(rune_gpu::ColorTargetState { format, blend, write_mask: rune_gpu::ColorWrites::ALL })],
     )
 }
 
 fn fullscreen_targets(
-    device: &wgpu::Device,
-    module: &wgpu::ShaderModule,
+    device: &rune_gpu::Device,
+    module: &rune_gpu::ShaderModule,
     entry: &str,
-    targets: &[Option<wgpu::ColorTargetState>],
+    targets: &[Option<rune_gpu::ColorTargetState>],
 ) -> Fullscreen {
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
         label: Some(entry),
         entries: &[
-            wgpu::BindGroupLayoutEntry {
+            rune_gpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Texture {
+                    sample_type: rune_gpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: rune_gpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
                 count: None,
             },
-            wgpu::BindGroupLayoutEntry {
+            rune_gpu::BindGroupLayoutEntry {
                 binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Buffer { ty: rune_gpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                 count: None,
             },
         ],
     });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(entry), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: Some(entry), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+    let pipeline = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
         label: Some(entry),
         layout: Some(&layout),
-        vertex: wgpu::VertexState { module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+        vertex: rune_gpu::VertexState { module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
         primitive: Default::default(),
         depth_stencil: None,
         multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
+        fragment: Some(rune_gpu::FragmentState {
             module,
             entry_point: Some(entry),
             compilation_options: Default::default(),
@@ -185,9 +185,9 @@ fn fullscreen_targets(
 /// Whole-frame GPU time from timestamps on the compositor's own passes, read back a couple of
 /// frames later without stalling.
 pub(super) struct Timer {
-    qs: wgpu::QuerySet,
-    resolve: wgpu::Buffer,
-    read: wgpu::Buffer,
+    qs: rune_gpu::QuerySet,
+    resolve: rune_gpu::Buffer,
+    read: rune_gpu::Buffer,
     /// 0 idle, 4 written, 1 copy recorded, 2 mapping, 3 mapped.
     state: Arc<AtomicU8>,
     period: f32,
@@ -195,21 +195,21 @@ pub(super) struct Timer {
 }
 
 impl Timer {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Timer> {
-        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+    fn new(device: &rune_gpu::Device, queue: &rune_gpu::Queue) -> Option<Timer> {
+        if !device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
-        let qs = device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("lab ts"), ty: wgpu::QueryType::Timestamp, count: 2 });
-        let buf = |label, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: 16, usage, mapped_at_creation: false });
-        let resolve = buf("lab ts resolve", wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
-        let read = buf("lab ts read", wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+        let qs = device.create_query_set(&rune_gpu::QuerySetDescriptor { label: Some("lab ts"), ty: rune_gpu::QueryType::Timestamp, count: 2 });
+        let buf = |label, usage| device.create_buffer(&rune_gpu::BufferDescriptor { label: Some(label), size: 16, usage, mapped_at_creation: false });
+        let resolve = buf("lab ts resolve", rune_gpu::BufferUsages::QUERY_RESOLVE | rune_gpu::BufferUsages::COPY_SRC);
+        let read = buf("lab ts read", rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ);
         Some(Timer { qs, resolve, read, state: Arc::new(AtomicU8::new(0)), period: queue.get_timestamp_period(), recording: false })
     }
 
     /// Collects a finished reading (ms) and decides whether this frame records one. Last frame's queries are
     /// resolved here, a command buffer later: Metal orders work by resource, so a resolve in the same encoder
     /// can run before the final pass's end-of-pass sample lands.
-    pub(super) fn begin(&mut self, enc: &mut wgpu::CommandEncoder) -> Option<f32> {
+    pub(super) fn begin(&mut self, enc: &mut rune_gpu::CommandEncoder) -> Option<f32> {
         let mut out = None;
         match self.state.load(Ordering::Acquire) {
             4 => {
@@ -220,7 +220,7 @@ impl Timer {
             1 => {
                 self.state.store(2, Ordering::Release);
                 let st = self.state.clone();
-                self.read.slice(..).map_async(wgpu::MapMode::Read, move |r| st.store(if r.is_ok() { 3 } else { 0 }, Ordering::Release));
+                self.read.slice(..).map_async(rune_gpu::MapMode::Read, move |r| st.store(if r.is_ok() { 3 } else { 0 }, Ordering::Release));
             }
             3 => {
                 if let Ok(data) = self.read.slice(..).get_mapped_range() {
@@ -238,7 +238,7 @@ impl Timer {
 
     /// The query set when this frame records. The writes go on the compositor's own render passes: Metal may
     /// overlap a resource-free marker pass with the work around it, so empty marker passes read near zero.
-    pub(super) fn query(&self) -> Option<wgpu::QuerySet> {
+    pub(super) fn query(&self) -> Option<rune_gpu::QuerySet> {
         self.recording.then(|| self.qs.clone())
     }
 
@@ -252,7 +252,7 @@ impl Timer {
 pub(super) struct Res {
     pub(super) device_key: DeviceKey,
     pub(super) size: (u32, u32),
-    pub(super) format: wgpu::TextureFormat,
+    pub(super) format: rune_gpu::TextureFormat,
     pub(super) scene: Tex,
     pub(super) backdrop: Tex,
     pub(super) node: Tex,
@@ -268,17 +268,17 @@ pub(super) struct Res {
     pub(super) blit: Fullscreen,
     pub(super) merge: Fullscreen,
     pub(super) unpremul: Fullscreen,
-    pub(super) resolve_bg: wgpu::BindGroup,
-    pub(super) blit_bg: wgpu::BindGroup,
-    pub(super) merge_bg: wgpu::BindGroup,
-    pub(super) unpremul_bg: wgpu::BindGroup,
-    pub(super) blit_alpha: wgpu::Buffer,
+    pub(super) resolve_bg: rune_gpu::BindGroup,
+    pub(super) blit_bg: rune_gpu::BindGroup,
+    pub(super) merge_bg: rune_gpu::BindGroup,
+    pub(super) unpremul_bg: rune_gpu::BindGroup,
+    pub(super) blit_alpha: rune_gpu::Buffer,
     pub(super) timer: Option<Timer>,
 }
 
 impl Res {
-    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, device_key: DeviceKey, size: (u32, u32), format: wgpu::TextureFormat, ui: &mut rune::render::Renderer, prev_fx: Option<FxRenderer>) -> Res {
-        use wgpu::TextureUsages as U;
+    pub(super) fn new(device: &rune_gpu::Device, queue: &rune_gpu::Queue, device_key: DeviceKey, size: (u32, u32), format: rune_gpu::TextureFormat, ui: &mut rune::render::Renderer, prev_fx: Option<FxRenderer>) -> Res {
+        use rune_gpu::TextureUsages as U;
         ui.add_format(device, HDR);
         let rt = U::RENDER_ATTACHMENT | U::TEXTURE_BINDING;
         let scene = tex(device, "lab scene", size, rt | U::COPY_SRC);
@@ -289,40 +289,40 @@ impl Res {
         let text = tex(device, "lab text", size, rt);
         let run = tex(device, "lab lit run", size, rt);
         let lit = tex(device, "lab lit", size, rt);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("lab"), source: wgpu::ShaderSource::Wgsl(SHADERS.into()) });
+        let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("lab"), source: rune_gpu::ShaderSource::Wgsl(SHADERS.into()) });
         let resolve = fullscreen(device, &module, if format.is_srgb() { "fs_resolve_srgb" } else { "fs_resolve_unorm" }, format, None);
-        let blit = fullscreen(device, &module, "fs_blit", HDR, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+        let blit = fullscreen(device, &module, "fs_blit", HDR, Some(rune_gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
         let merge = fullscreen_targets(
             device,
             &module,
             "fs_merge",
             &[
-                Some(wgpu::ColorTargetState {
+                Some(rune_gpu::ColorTargetState {
                     format: HDR,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
+                    blend: Some(rune_gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: rune_gpu::ColorWrites::ALL,
                 }),
-                Some(wgpu::ColorTargetState {
+                Some(rune_gpu::ColorTargetState {
                     format: HDR,
                     blend: Some(DST_OUT),
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: rune_gpu::ColorWrites::ALL,
                 }),
             ],
         );
         let unpremul = fullscreen(device, &module, "fs_unpremul", HDR, None);
-        let blit_alpha = device.create_buffer(&wgpu::BufferDescriptor {
+        let blit_alpha = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("lab blit alpha"),
             size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind = |f: &Fullscreen, v: &wgpu::TextureView| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind = |f: &Fullscreen, v: &rune_gpu::TextureView| {
+            device.create_bind_group(&rune_gpu::BindGroupDescriptor {
                 label: None,
                 layout: &f.bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(v) },
-                    wgpu::BindGroupEntry { binding: 1, resource: blit_alpha.as_entire_binding() },
+                    rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(v) },
+                    rune_gpu::BindGroupEntry { binding: 1, resource: blit_alpha.as_entire_binding() },
                 ],
             })
         };
@@ -364,24 +364,24 @@ impl Res {
     }
 }
 
-pub(super) fn pass<'e>(enc: &'e mut wgpu::CommandEncoder, view: &'e wgpu::TextureView, clear: Option<[f32; 4]>) -> wgpu::RenderPass<'e> {
+pub(super) fn pass<'e>(enc: &'e mut rune_gpu::CommandEncoder, view: &'e rune_gpu::TextureView, clear: Option<[f32; 4]>) -> rune_gpu::RenderPass<'e> {
     pass_ts(enc, view, clear, None)
 }
 
 pub(super) fn pass_merge<'e>(
-    enc: &'e mut wgpu::CommandEncoder,
-    add: &'e wgpu::TextureView,
-    erase: &'e wgpu::TextureView,
-) -> wgpu::RenderPass<'e> {
-    let attachment = |view: &'e wgpu::TextureView| {
-        Some(wgpu::RenderPassColorAttachment {
+    enc: &'e mut rune_gpu::CommandEncoder,
+    add: &'e rune_gpu::TextureView,
+    erase: &'e rune_gpu::TextureView,
+) -> rune_gpu::RenderPass<'e> {
+    let attachment = |view: &'e rune_gpu::TextureView| {
+        Some(rune_gpu::RenderPassColorAttachment {
             view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Load, store: rune_gpu::StoreOp::Store },
         })
     };
-    enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+    enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
         label: Some("lab lit merge"),
         color_attachments: &[attachment(add), attachment(erase)],
         depth_stencil_attachment: None,
@@ -392,19 +392,19 @@ pub(super) fn pass_merge<'e>(
 }
 
 pub(super) fn pass_ts<'e>(
-    enc: &'e mut wgpu::CommandEncoder,
-    view: &'e wgpu::TextureView,
+    enc: &'e mut rune_gpu::CommandEncoder,
+    view: &'e rune_gpu::TextureView,
     clear: Option<[f32; 4]>,
-    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'e>>,
-) -> wgpu::RenderPass<'e> {
-    let load = clear.map_or(wgpu::LoadOp::Load, |c| wgpu::LoadOp::Clear(wgpu::Color { r: c[0] as f64, g: c[1] as f64, b: c[2] as f64, a: c[3] as f64 }));
-    enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+    timestamp_writes: Option<rune_gpu::RenderPassTimestampWrites<'e>>,
+) -> rune_gpu::RenderPass<'e> {
+    let load = clear.map_or(rune_gpu::LoadOp::Load, |c| rune_gpu::LoadOp::Clear(rune_gpu::Color { r: c[0] as f64, g: c[1] as f64, b: c[2] as f64, a: c[3] as f64 }));
+    enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
         label: Some("lab"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
             view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+            ops: rune_gpu::Operations { load, store: rune_gpu::StoreOp::Store },
         })],
         depth_stencil_attachment: None,
         timestamp_writes,

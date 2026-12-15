@@ -337,6 +337,19 @@ fn dispatch_headless_input_inner(
                     .map_err(|e| inspect_event_err(idx, "file dialog", &e))?;
                 pool.windows[i].inspect.redraw = true;
             }
+            Kind::FileDialogChoice(choice) => {
+                let i = pool
+                    .probe_order()
+                    .into_iter()
+                    .find(|&i| pool.windows[i].app.rt().file_dialog().is_some())
+                    .unwrap_or(cur_idx);
+                pool.windows[i]
+                    .app
+                    .rt_mut()
+                    .resolve_file_dialog_choice(Some(choice.clone()))
+                    .map_err(|e| inspect_event_err(idx, "file dialog", &e))?;
+                pool.windows[i].inspect.redraw = true;
+            }
             Kind::UserPresence(res) => {
                 let i = pool
                     .probe_order()

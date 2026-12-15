@@ -808,7 +808,7 @@ fn on_link_and_on_link_secondary_distinguish_touch_tap_mouse_keyboard_and_a11y()
 
     // 5. AccessKit Click (both role query and direct queue_a11y_link) and web a11y_link -> (false, None, 0).
     assert_eq!(
-        rt.accessibility_action_by_role("link", "guide", accesskit::Action::Click, None),
+        rt.accessibility_action_by_role("link", "guide", rune_a11y::Action::Click, None),
         Ok(true)
     );
     rt.frame(0.0);
@@ -874,7 +874,7 @@ fn on_link_and_on_link_secondary_distinguish_touch_tap_mouse_keyboard_and_a11y()
 
     // 9. AccessKit ShowContextMenu on link -> synthesized PointerPress, touch_tap == false, press_point == None, clicks == 0.
     assert_eq!(
-        rt.accessibility_action_by_role("link", "guide", accesskit::Action::ShowContextMenu, None),
+        rt.accessibility_action_by_role("link", "guide", rune_a11y::Action::ShowContextMenu, None),
         Ok(true)
     );
     rt.frame(0.0);

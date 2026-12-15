@@ -454,6 +454,7 @@ pub(super) fn sync_scroll_viewports(
         });
         e.x.flow = n.flow();
         if n.hidden() {
+            e.fold_range = None;
             e.halt();
             e.spring = None;
             e.x.motion = XMotion::Rest;
@@ -467,6 +468,7 @@ pub(super) fn sync_scroll_viewports(
             e.halt();
             e.max = 0.0;
             e.held = false;
+            e.fold_range = None;
             e.clear_fling_axis(0);
             e.clear_fling_axis(1);
             e.still();
@@ -479,6 +481,7 @@ pub(super) fn sync_scroll_viewports(
             e.paint_scroll_idx = None;
         }
         if !sp.stick_bottom {
+            e.fold_range = None;
             e.unpin();
             e.let_down = false;
         } else if tx.commit.pins_bottom() {
@@ -653,37 +656,6 @@ pub(super) fn detect_concealing(
     }
     mark_ancestors(nodes, concealed);
     concealed.iter().any(|&hidden| hidden)
-}
-
-/// A new row has no old frame to spring from. If it shares a moving edge with
-/// the preceding row, start both its vertical edges at that same displacement
-/// and speed. Otherwise it mounts inside text still wrapping at the old width.
-pub(super) fn join_reflow_edge(nodes: &[Node], i: usize, scene: &mut Scene) {
-    let row = &nodes[i];
-    let Some(parent) = row.parent() else { return };
-    if i == parent + 1 { return; }
-    // Preorder: the previous node is the preceding sibling's last descendant.
-    let mut j = i - 1;
-    while let Some(p) = nodes[j].parent().filter(|&p| p > parent) {
-        j = p;
-    }
-    let prev = &nodes[j];
-    if !prev.in_flow() || !prev.vis.reflow_motion || prev.frame_motion != row.frame_motion
-        || (prev.local.bottom() - row.local.y).abs() > 1e-3
-        || !scene.store().is_animating(prev.id, prop::FRAME)
-    {
-        return;
-    }
-    let Some(&anim) = row.frame_motion.as_deref() else { return };
-    // A separator may itself have joined this edge earlier in this commit,
-    // before the first tick publishes its inherited velocity.
-    let Some(frame) = scene.store().sample(prev.id, prop::FRAME) else { return };
-    let dy = frame.bottom() - prev.local.bottom();
-    let vy = scene.store().sample_velocity(prev.id, prop::FRAME).map_or(0.0, |v| v.bottom());
-    if dy == 0.0 && vy == 0.0 { return; }
-    scene.set(row.id, prop::FRAME, MRect { y: row.local.y + dy, ..row.local });
-    scene.animate_with_velocity(row.id, prop::FRAME, row.local, MRect { y: vy, ..MRect::ZERO }, anim);
-    scene.store_mut().mark_reflow(row.id, prop::FRAME);
 }
 
 /// Marks children that ride their parent's anchored vertical edge in a bottom/centre-anchored

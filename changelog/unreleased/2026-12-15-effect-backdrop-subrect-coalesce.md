@@ -1,0 +1,1 @@
+- Add opt-in `El::effect_backdrop_bounded`, `El::effect_backdrop_rect`, and `El::effect_backdrop_coalesce` for sub-rectangle backdrop copies and disjoint-slot render-pass split coalescing on `El::effect_backdrop(true)` slots while keeping full-target unbatched copies as the default.

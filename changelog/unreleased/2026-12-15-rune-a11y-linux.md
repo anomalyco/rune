@@ -1,0 +1,1 @@
+- Replaced vendored `accesskit_atspi_common` and `accesskit_unix` with an owned single-layer Linux AT-SPI2 D-Bus bridge in `rune-a11y::linux` over `zbus 5`, `async-io`, and `futures-lite`, sharing `rune_a11y::long_text` and removing `accesskit`, `accesskit_consumer`, `atspi*`, `phf*`, and `zbus-lockstep*` from Linux builds.
