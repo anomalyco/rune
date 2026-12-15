@@ -921,7 +921,7 @@ mod tests {
                 let list = col()
                     .key("rows")
                     .w_full()
-                    .growth(GrowthSpec::default())
+                    .growth(GrowthSpec::default()).pixel_snap(false)
                     .virtual_fill(VirtualFill::Budgeted)
                     .virtual_rows(
                         keys.len(),

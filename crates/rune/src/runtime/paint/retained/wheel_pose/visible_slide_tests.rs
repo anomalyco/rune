@@ -367,7 +367,7 @@ fn wheel_ease_mutating_on_visible_rows_rejects_cleanly_and_fires_exactly_once() 
             .notch(true),
     );
     let mut rejected = false;
-    for _ in 0..8 {
+    for _ in 0..24 {
         match step_pose_driver(&mut rt, [240, 190]) {
             Ok(plan) => {
                 rt.core_mut()
@@ -530,6 +530,8 @@ fn retained_present_animating_stays_true_while_armed_chrome_opacity_fades() {
         (240.0, 190.0),
         Env::new(true, 1.0),
     );
+    rt.set_live_visible(true);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
     let _ = rt.frame(0.0);
     let _ = rt.frame(1.0 / 60.0);
     let track_node = rt

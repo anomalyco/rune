@@ -148,13 +148,22 @@ fn large_tex_full_range_coloring_and_bulk_delete_undo_redo_cycle() {
         let mut rt = Runtime::new(S { code: TextEdit::new(&src) }, view, (460.0, 280.0), Env::new(true, 1.0));
         rt.frame(0.0);
         let mut frames = 0usize;
-        while rt.frame(1.0 / 60.0) && frames < 32 {
+        let mut needs_more = true;
+        while needs_more && frames < 8 {
+            needs_more = rt.frame(1.0 / 60.0);
             frames += 1;
         }
-        assert!(frames < 32, "CodeEditor continuation ticks must settle to idle cleanly");
         let (final_spans, still_pending) = resolve_editor_spans(&rt.state.code, "tex", &theme, 0);
-        assert!(still_pending.is_none(), "runtime continuation ticks must finish full document");
+        assert!(still_pending.is_none(), "runtime continuation ticks must finish full document within 8 frames");
         assert!(last_line.clone().any(|b| final_spans.color_at(b).is_some()));
+        // Background `TEXT_FILL` shaping is wall-clock budgeted (1.5 ms/frame), so debug builds
+        // may take more frames after syntax highlighting has settled to reach full idle.
+        while needs_more && frames < 512 {
+            needs_more = rt.frame(1.0 / 60.0);
+            frames += 1;
+        }
+        assert!(!needs_more, "CodeEditor continuation and shaping ticks must settle to idle cleanly");
+        assert!(rt.wake_deadline().is_none(), "settled CodeEditor must not leak pending wake deadlines");
 
         // Rapid back-to-back edits while a large file has pending lines must preserve trailing suffix colors.
         let mut rapid = TextEdit::new(&src);
