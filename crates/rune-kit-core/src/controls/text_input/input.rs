@@ -34,6 +34,7 @@ pub struct TextInput {
     clear_label: Option<String>,
     invalid: bool,
     read_only: bool,
+    required: Option<bool>,
     auto_complete: Option<rune::AutoComplete>,
     active: Option<String>,
     state: State,
@@ -63,6 +64,7 @@ impl TextInput {
             clear_label: None,
             invalid: false,
             read_only: false,
+            required: None,
             auto_complete: None,
             active: None,
             state: State::Rest,
@@ -182,24 +184,6 @@ impl TextInput {
         /// # ;
         /// ```
         [some_into] clear_button_label(label: impl Into<String>) => clear_label;
-        /// How typing in this field suggests or completes values
-        /// ([`El::auto_complete`](rune::El::auto_complete), ARIA `aria-autocomplete`). Leave unset
-        /// for ARIA's implicit `none` default.
-        ///
-        /// ```
-        /// # use rune::{AutoComplete, TextEdit};
-        /// # use rune_kit_core::{Kit, TextInput};
-        /// # let edit = TextEdit::default();
-        /// # let k = Kit::neutral(true);
-        /// let _ = TextInput::new(&edit)
-        ///     .placeholder("Filter…")
-        ///     .auto_complete(AutoComplete::List)
-        ///     .build(&k);
-        /// ```
-        [some] auto_complete(mode: rune::AutoComplete) => auto_complete;
-        /// The suggestion this field's arrow keys highlight, by its key (`aria-activedescendant`):
-        /// focus stays in the field and a screen reader reads the highlighted row.
-        [val] active_descendant(key: Option<impl Into<String>>) => active = key.map(Into::into);
         [crate_edit] on_edit_lens(lens: rune::EditLens) => edit_lens;
         [crate_edit] on_change_handler(handler: rune::TxHandler) => change_handler;
         [crate_edit] on_submit_handler(handler: rune::TxHandler) => submit_handler;
@@ -234,6 +218,7 @@ impl TextInput {
             .disabled(disabled)
             .invalid(self.invalid)
             .read_only(self.read_only)
+            .required_opt(self.required)
             .secure(self.secure)
             .auto_complete_opt(self.auto_complete)
             .active_descendant(self.active)

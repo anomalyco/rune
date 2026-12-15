@@ -1,8 +1,8 @@
 //! Piece geometry and mapping between content bytes and shaped spans.
 
 use super::{
-    Color, Cow, Flow, Hash, Hasher, ISOLATE, Ink, Layout, Paragraph, Piece, PillChip, Span,
-    SpanBoxRun, SpanStyle, TextDecoration,
+    Color, Cow, Flow, Hash, Hasher, ISOLATE, Ink, Layout, Paragraph, Piece, Pieces, PillChip,
+    Span, SpanBoxRun, SpanProof, SpanStyle, TextDecoration, TextFlow, cursor, cursor_geometry,
 };
 
 impl<'a> Piece<'a> {
@@ -281,4 +281,94 @@ pub(in crate::paragraphs) fn span_boxes_in<'s>(span_boxes: &'s [SpanBoxRun], a: 
         }
         SpanBoxRun { start, end, style }
     })
+}
+
+impl<'a> Iterator for Pieces<'a> {
+    type Item = Piece<'a>;
+    fn next(&mut self) -> Option<Piece<'a>> {
+        if let Some(w) = self.whole.take() { return Some(w); }
+        if let Some((cl, ref mut cols)) = self.columns {
+            for (k, col) in cols.by_ref() {
+                if col.height >= self.top && 0.0 <= self.bottom {
+                    return Some(Piece::of_column(k, cl, col));
+                }
+            }
+            return None;
+        }
+        let (k, p) = self.paragraphs.next()?;
+        (p.y <= self.bottom).then(|| Piece::of_paragraph(k, p, self.disjoint_spans, self.nowrap_width))
+    }
+}
+
+pub(in crate::paragraphs) fn move_line_columns(
+    cl: &crate::ColumnLayout,
+    at: usize,
+    side: parley::layout::Affinity,
+    down: bool,
+    goal: Option<f32>,
+    strict: bool,
+) -> Option<(usize, parley::layout::Affinity, f32)> {
+    let total = cl.columns.last().map_or(0, |c| c.lines.end);
+    if total == 0 {
+        return None;
+    }
+    let (idx, _) = cursor::line_for_cursor(&cl.layout, at, side)?;
+    let idx = idx.min(total - 1);
+    let src_col = cl.column_for_line(idx)?;
+    let cur = parley::editing::Cursor::from_byte_index(&cl.layout, at, side);
+    let bb = cursor_geometry(&cur, &cl.layout, 0.0);
+    let local_x = goal.map_or(bb.x0 as f32, |gx| gx - src_col.x);
+    let next_idx = if down {
+        if idx + 1 >= total {
+            return None;
+        }
+        idx + 1
+    } else if idx == 0 {
+        return (!strict).then_some((0, parley::layout::Affinity::Downstream, src_col.x + local_x));
+    } else {
+        idx - 1
+    };
+    let dst_col = cl.column_for_line(next_idx)?;
+    let m = *cl.layout.get(next_idx)?.metrics();
+    let hit = cursor::cursor_from_point_in_lines(
+        &cl.layout,
+        dst_col.lines.clone(),
+        local_x,
+        (m.block_min_coord + m.block_max_coord) * 0.5,
+    );
+    Some((hit.index(), hit.affinity(), dst_col.x + local_x))
+}
+
+impl TextFlow<'_> {
+    /// Proven span classification when backed by a [`ParagraphLayout`].
+    pub fn span_proof(self) -> Option<SpanProof> {
+        match self {
+            TextFlow::Paragraphs(p) => Some(p.span_proof),
+            TextFlow::Single(_) | TextFlow::Columns(_) | TextFlow::Custom(_) => None,
+        }
+    }
+
+    /// First visual line's alphabetic baseline offset from the layout's top edge in device px
+    /// (`parley::LineMetrics::baseline`), or `None` when the flow has no finite line metrics.
+    #[doc(hidden)]
+    pub fn first_baseline(self) -> Option<f32> {
+        let b = match self {
+            TextFlow::Custom(c) => c.first_baseline(),
+            TextFlow::Single(l) => l.get(0).map(|line| line.metrics().baseline),
+            TextFlow::Columns(c) => match c.columns.first() {
+                Some(col) => c.layout.get(col.lines.start).map(|line| line.metrics().baseline + col.y_offset),
+                None => c.layout.get(0).map(|line| line.metrics().baseline),
+            },
+            TextFlow::Paragraphs(p) => {
+                let first = p.paragraphs.first()?;
+                let base = if !first.is_shaped() || first.start == first.end {
+                    p.blank_box[0]
+                } else {
+                    first.layout.get(0).map_or(p.blank_box[0], |line| line.metrics().baseline)
+                };
+                Some(first.y + base)
+            }
+        }?;
+        b.is_finite().then_some(b)
+    }
 }

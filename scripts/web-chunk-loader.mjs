@@ -4,6 +4,8 @@
 // `wasm-bindgen` JS snippet imports inside `app.js`.
 
 export const SPLIT_LOAD_GLOBAL = '__runeSplitLoad';
+export const SPLIT_PREFETCH_GLOBAL = '__runeSplitPrefetch';
+export const SPLIT_CHUNKS_GLOBAL = '__runeSplitChunks';
 export const BUILD_ID_GLOBAL = '__runeBuildId';
 export const MAIN_IMPORT_MODULE = '__rune_main';
 export const SHARED_IMPORT_MODULE = '__rune_shared';
@@ -535,7 +537,7 @@ export function createSplitLoader(options = {}) {
         const deadline = loadOptions._deadline ?? createDeadline(timeoutMs, `loading split chunk ${String(chunkName)}`);
 
         try {
-            const manifest = await getManifest(deadline);
+            const manifest = manifestValue || await getManifest(deadline);
             const entry = findChunkEntry(manifest, chunkName);
             if (!entry) {
                 throw new SplitLoadError('UNKNOWN_CHUNK', `Unknown split chunk: ${String(chunkName)}`);
@@ -636,7 +638,48 @@ export function createSplitLoader(options = {}) {
         }
     }
 
+    function chunks() {
+        const list = Array.isArray(manifestValue?.chunks) ? manifestValue.chunks : [];
+        const names = [];
+        const seen = new Set();
+        for (const entry of list) {
+            const name = typeof entry?.name === 'string' ? entry.name : '';
+            if (name && !seen.has(name)) {
+                seen.add(name);
+                names.push(name);
+            }
+        }
+        return names;
+    }
+
+    function resolveChunkName(chunkName) {
+        if (typeof chunkName !== 'string' || !chunkName || !manifestValue) {
+            return null;
+        }
+        const entry = findChunkEntry(manifestValue, chunkName);
+        if (!entry) {
+            return null;
+        }
+        return entry.name || chunkName;
+    }
+
     function prefetch(chunkName, loadOptions = {}) {
+        if (typeof chunkName !== 'string' || !chunkName) {
+            return Promise.resolve(null);
+        }
+        if (manifestValue) {
+            const canonicalName = resolveChunkName(chunkName);
+            if (!canonicalName) {
+                return Promise.resolve(null);
+            }
+            if (loaded.has(canonicalName)) {
+                return Promise.resolve(loaded.get(canonicalName));
+            }
+            if (inflight.has(canonicalName)) {
+                return inflight.get(canonicalName).catch(() => null);
+            }
+            return load(canonicalName, loadOptions).catch(() => null);
+        }
         return load(chunkName, loadOptions).catch(() => null);
     }
 
@@ -647,9 +690,13 @@ export function createSplitLoader(options = {}) {
     }
 
     const fn = (chunkName, loadOptions) => load(chunkName, loadOptions);
+    const prefetchFn = (chunkName, loadOptions) => prefetch(chunkName, loadOptions);
+    const chunksFn = () => chunks();
     if (target) {
         try {
             target[SPLIT_LOAD_GLOBAL] = fn;
+            target[SPLIT_PREFETCH_GLOBAL] = prefetchFn;
+            target[SPLIT_CHUNKS_GLOBAL] = chunksFn;
         } catch {
             // Ignore non-writable global objects.
         }
@@ -662,6 +709,12 @@ export function createSplitLoader(options = {}) {
                 if (target[SPLIT_LOAD_GLOBAL] === fn) {
                     delete target[SPLIT_LOAD_GLOBAL];
                 }
+                if (target[SPLIT_PREFETCH_GLOBAL] === prefetchFn) {
+                    delete target[SPLIT_PREFETCH_GLOBAL];
+                }
+                if (target[SPLIT_CHUNKS_GLOBAL] === chunksFn) {
+                    delete target[SPLIT_CHUNKS_GLOBAL];
+                }
                 if (publishedBuildId !== null && target[BUILD_ID_GLOBAL] === publishedBuildId) {
                     delete target[BUILD_ID_GLOBAL];
                 }
@@ -672,7 +725,17 @@ export function createSplitLoader(options = {}) {
         publishedBuildId = null;
     }
 
-    return { load, prefetch, bindMain, compileMain, getManifest, reset, destroy };
+    return {
+        load,
+        prefetch,
+        chunks,
+        resolveChunkName,
+        bindMain,
+        compileMain,
+        getManifest,
+        reset,
+        destroy,
+    };
 }
 
 /**

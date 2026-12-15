@@ -206,7 +206,7 @@ pub(super) fn is_file_dialog_only_batch(events: &[Ev]) -> bool {
     !events.is_empty()
         && events
             .iter()
-            .all(|ev| matches!(ev.kind, Kind::FileDialog(_) | Kind::FileDialogFiles(_)))
+            .all(|ev| matches!(ev.kind, Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::FileDialogChoice(_)))
 }
 
 /// Dispatches an `--inspect-socket` input batch targeting a live overlay host.
