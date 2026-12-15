@@ -1,77 +1,81 @@
-//! XKB keymap wrapper (`libc::mmap` on Wayland, `libxkbcommon-x11` on X11) and keysym mapping.
+//! XKB keymap wrapper (`read_exact_at(0)` on Wayland, `libxkbcommon-x11` on X11) and keysym mapping.
 
 #![allow(unsafe_code)]
 
+use std::ffi::{CStr, CString};
 use std::ops::Deref;
 #[cfg(feature = "wayland")]
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::ptr::{self, NonNull};
 
-#[cfg(feature = "wayland")]
-use xkbcommon_dl as xkb;
 use xkbcommon_dl::{
-    keysyms, xkb_keycode_t, xkb_keymap, xkb_keymap_compile_flags, xkb_keysym_t, xkb_layout_index_t,
+    keysyms, xkb_keycode_t, xkb_keymap, xkb_keymap_compile_flags, xkb_keymap_format,
+    xkb_keysym_t, xkb_layout_index_t,
 };
 
 use crate::keyboard::{Key, KeyLocation, NamedKey, NativeKey};
 
 #[cfg(feature = "x11")]
 use super::xkbxh;
-use super::{XkbContext, xkbh};
+use super::{Keycode, Keysym, LED_INVALID, MOD_INVALID, XkbContext, extra_symbols, xkbh};
 
+#[cfg(feature = "wayland")]
+const MAX_KEYMAP_BYTES: usize = 16 * 1024 * 1024;
+
+/// Owned `xkb_keymap` handle (`!Send + !Sync`: libxkbcommon refcounts are non-atomic).
 #[derive(Debug)]
-pub(crate) struct XkbKeymap {
+pub struct XkbKeymap {
     keymap: NonNull<xkb_keymap>,
     #[cfg(feature = "x11")]
     pub(crate) core_keyboard_id: i32,
 }
 
 impl XkbKeymap {
-    #[cfg(feature = "wayland")]
-    pub(crate) fn from_fd(context: &XkbContext, fd: OwnedFd, size: usize) -> Option<Self> {
-        if size == 0 || size > isize::MAX as usize {
-            return None;
-        }
-        // Validate backing file length with fstat(2) so a short fd never causes SIGBUS during read.
-        let mut st: libc::stat = {
-            // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize.
-            unsafe { std::mem::zeroed() }
-        };
-        // SAFETY: `fd` is a valid open file descriptor and `st` is writable.
-        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
-            return None;
-        }
-        if st.st_size < 0 || (st.st_size as u64) < (size as u64) {
-            return None;
-        }
-        // SAFETY: `fd` has at least `size` backing bytes; mapped read-only with `MAP_PRIVATE`
-        // and unmapped immediately after `xkb_keymap_new_from_buffer` parses it.
-        let map_ptr = unsafe {
-            libc::mmap(ptr::null_mut(), size, libc::PROT_READ, libc::MAP_PRIVATE, fd.as_raw_fd(), 0)
-        };
-        if map_ptr == libc::MAP_FAILED {
-            return None;
-        }
-        // Strip trailing NUL if present so `xkb_keymap_new_from_buffer` accepts both NUL-terminated
-        // and exact-length Wayland keymaps safely.
-        // SAFETY: `map_ptr` points to `size` readable mapped bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(map_ptr.cast::<u8>(), size) };
-        let len = bytes.iter().position(|&b| b == 0).unwrap_or(size);
-        // SAFETY: `context` is valid and `(map_ptr, len)` is readable for the duration of this call.
+    /// Compiles an XKB keymap from UTF-8 text (`XKB_KEYMAP_FORMAT_TEXT_V1`).
+    pub fn new_from_str(context: &XkbContext, text: &str) -> Option<Self> {
+        let bytes = text.as_bytes();
+        let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        // SAFETY: `context` is live and `(bytes, len)` is valid for reading.
         let raw = unsafe {
             (xkbh().xkb_keymap_new_from_buffer)(
                 context.as_ptr(),
-                map_ptr.cast(),
+                bytes.as_ptr().cast(),
                 len,
-                xkb::xkb_keymap_format::XKB_KEYMAP_FORMAT_TEXT_V1,
+                xkb_keymap_format::XKB_KEYMAP_FORMAT_TEXT_V1,
                 xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS,
             )
         };
-        // SAFETY: `map_ptr` was returned by `libc::mmap` with length `size`.
-        unsafe { libc::munmap(map_ptr, size) };
-        let keymap = NonNull::new(raw)?;
         Some(Self {
-            keymap,
+            keymap: NonNull::new(raw)?,
+            #[cfg(feature = "x11")]
+            core_keyboard_id: 0,
+        })
+    }
+
+    /// Reads a Wayland `wl_keyboard.keymap` fd from offset `0` via `FileExt::read_exact_at`
+    /// without advancing the shared open file description offset (required for Hyprland/niri).
+    #[cfg(feature = "wayland")]
+    pub fn from_fd(context: &XkbContext, fd: OwnedFd, size: usize) -> Option<Self> {
+        use std::os::unix::fs::FileExt;
+        if size == 0 || size > MAX_KEYMAP_BYTES {
+            return None;
+        }
+        let file = std::fs::File::from(fd);
+        let mut buf = vec![0u8; size];
+        file.read_exact_at(&mut buf, 0).ok()?;
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(size);
+        // SAFETY: `context` is valid and `(buf, len)` is readable for the duration of this call.
+        let raw = unsafe {
+            (xkbh().xkb_keymap_new_from_buffer)(
+                context.as_ptr(),
+                buf.as_ptr().cast(),
+                len,
+                xkb_keymap_format::XKB_KEYMAP_FORMAT_TEXT_V1,
+                xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS,
+            )
+        };
+        Some(Self {
+            keymap: NonNull::new(raw)?,
             #[cfg(feature = "x11")]
             core_keyboard_id: 0,
         })
@@ -95,34 +99,78 @@ impl XkbKeymap {
         Some(Self { keymap: NonNull::new(raw)?, core_keyboard_id })
     }
 
+    /// Returns the modifier index for `name`, or [`MOD_INVALID`] when absent or invalid.
+    pub fn mod_get_index(&self, name: &str) -> u32 {
+        let Ok(cname) = CString::new(name) else {
+            return MOD_INVALID;
+        };
+        // SAFETY: `self.keymap` is live and `cname` is NUL-terminated.
+        unsafe { (xkbh().xkb_keymap_mod_get_index)(self.keymap.as_ptr(), cname.as_ptr()) }
+    }
+
+    /// Returns the LED index for `name`, or [`LED_INVALID`] when absent or unavailable.
+    pub fn led_get_index(&self, name: &CStr) -> u32 {
+        let Some(led_fn) = extra_symbols().and_then(|e| e.keymap_led_get_index) else {
+            return LED_INVALID;
+        };
+        // SAFETY: `self.keymap` is live and `name` is NUL-terminated.
+        unsafe { led_fn(self.keymap.as_ptr(), name.as_ptr()) }
+    }
+
+    /// Returns the keysyms bound to `(key, layout, level)`.
+    pub fn key_get_syms_by_level(&self, key: Keycode, layout: u32, level: u32) -> &[Keysym] {
+        let mut syms_out: *const xkb_keysym_t = ptr::null();
+        // SAFETY: `self.keymap` is live; libxkbcommon writes a pointer to a keymap-owned array.
+        let len = unsafe {
+            (xkbh().xkb_keymap_key_get_syms_by_level)(
+                self.keymap.as_ptr(),
+                key.raw(),
+                layout,
+                level,
+                &mut syms_out,
+            )
+        };
+        if syms_out.is_null() || len <= 0 {
+            return &[];
+        }
+        // SAFETY: `syms_out` points to `len` initialized `u32` keysyms valid for `&self`, and
+        // `Keysym` is `#[repr(transparent)]` over `u32`.
+        unsafe { std::slice::from_raw_parts(syms_out.cast::<Keysym>(), len as usize) }
+    }
+
+    /// Returns whether `key` should repeat when held.
+    pub fn key_repeats(&self, key: Keycode) -> bool {
+        // SAFETY: `self.keymap` is a valid live `xkb_keymap`.
+        unsafe { (xkbh().xkb_keymap_key_repeats)(self.keymap.as_ptr(), key.raw()) != 0 }
+    }
+
+    /// Returns the underlying `*mut xkb_keymap` pointer.
+    #[inline]
+    pub fn as_raw_ptr(&self) -> *mut xkb_keymap {
+        self.keymap.as_ptr()
+    }
+
     pub(crate) fn first_keysym_by_level(
         &mut self,
         layout: xkb_layout_index_t,
         keycode: xkb_keycode_t,
     ) -> xkb_keysym_t {
-        let mut syms = ptr::null();
-        // SAFETY: `self.keymap` is live and `syms` receives a borrowed libxkbcommon pointer.
-        let count = unsafe {
-            (xkbh().xkb_keymap_key_get_syms_by_level)(
-                self.keymap.as_ptr(),
-                keycode,
-                layout,
-                0,
-                &mut syms,
-            )
-        };
-        if count > 0 && !syms.is_null() {
-            // SAFETY: `count > 0` guarantees at least one `xkb_keysym_t` at `syms`.
-            unsafe { *syms }
-        } else {
-            0
-        }
+        self.key_get_syms_by_level(Keycode::new(keycode), layout, 0)
+            .first()
+            .map_or(0, |s| s.raw())
     }
+}
 
-    #[cfg(feature = "wayland")]
-    pub(crate) fn key_repeats(&mut self, keycode: xkb_keycode_t) -> bool {
-        // SAFETY: `self.keymap` is a valid live `xkb_keymap`.
-        unsafe { (xkbh().xkb_keymap_key_repeats)(self.keymap.as_ptr(), keycode) == 1 }
+impl Clone for XkbKeymap {
+    fn clone(&self) -> Self {
+        // SAFETY: `self.keymap` is a live `xkb_keymap`; `xkb_keymap_ref` increments its refcount
+        // and returns the same non-null pointer.
+        let keymap = unsafe { NonNull::new_unchecked((xkbh().xkb_keymap_ref)(self.keymap.as_ptr())) };
+        Self {
+            keymap,
+            #[cfg(feature = "x11")]
+            core_keyboard_id: self.core_keyboard_id,
+        }
     }
 }
 

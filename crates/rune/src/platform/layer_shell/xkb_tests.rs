@@ -1,40 +1,8 @@
-#![allow(unsafe_code)]
-use std::ffi::{OsStr, c_char, c_int};
+#![forbid(unsafe_code)]
 
-use super::*;
+use std::ffi::OsStr;
 
-fn simulate_snprintf(src: &[u8]) -> impl FnMut(*mut c_char, usize) -> c_int + '_ {
-    move |dst, cap| {
-        if cap > 0 && !dst.is_null() {
-            let copy = src.len().min(cap - 1);
-            // SAFETY: `dst` points to `cap` writable bytes provided by `read_utf8_snprintf`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), dst.cast::<u8>(), copy);
-                *dst.cast::<u8>().add(copy) = 0;
-            }
-        }
-        src.len() as c_int
-    }
-}
-
-#[test]
-fn read_utf8_snprintf_handles_empty_error_stack_boundary_heap_and_invalid_utf8() {
-    assert_eq!(read_utf8_snprintf(|_, _| 0), None);
-    assert_eq!(read_utf8_snprintf(|_, _| -1), None);
-    assert_eq!(read_utf8_snprintf(simulate_snprintf("á".as_bytes())), Some("á".into()));
-
-    let exact_63 = "a".repeat(63);
-    assert_eq!(read_utf8_snprintf(simulate_snprintf(exact_63.as_bytes())), Some(exact_63));
-
-    let boundary_64 = "b".repeat(64);
-    assert_eq!(read_utf8_snprintf(simulate_snprintf(boundary_64.as_bytes())), Some(boundary_64));
-
-    let long_128 = "é".repeat(64);
-    assert_eq!(long_128.len(), 128);
-    assert_eq!(read_utf8_snprintf(simulate_snprintf(long_128.as_bytes())), Some(long_128));
-
-    assert_eq!(read_utf8_snprintf(simulate_snprintf(&[0xff, 0xfe])), None);
-}
+use super::xkb::*;
 
 #[test]
 fn dlopen_xkb_handles_absent_led_interior_nul_keysyms_and_long_compose() {

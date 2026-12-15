@@ -31,7 +31,7 @@ use super::xim::{ImeEvent, ImeRequest, XimDrainedEvent, XimManager};
 /// Stateful X11 event translator owning XKB, XDND, XI2 valuators, and XIM generation gating.
 pub(crate) struct X11EventProcessor {
     pub(crate) xconn: Arc<XConnection>,
-    pub(crate) xkb: xkb::Context,
+    pub(crate) xkb: xkb::KeyboardContext,
     pub(crate) dnd: Dnd,
     pub(crate) valuators: DeviceValuators,
     pub(crate) xim: Option<XimManager>,
@@ -49,7 +49,7 @@ pub(crate) struct X11EventProcessor {
 impl X11EventProcessor {
     pub(crate) fn new(
         xconn: Arc<XConnection>,
-        xkb: xkb::Context,
+        xkb: xkb::KeyboardContext,
         xim: Option<XimManager>,
         ime_rx: Receiver<ImeRequest>,
     ) -> Self {
