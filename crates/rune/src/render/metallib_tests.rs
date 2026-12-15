@@ -326,18 +326,10 @@ fn native_backend_loads_its_metallib_and_falls_back_cleanly() {
     assert!(try_uber_metallib(&gpu.device, UBER_METALLIB, UBER_WGSL_BLAKE3, |_| ()).is_none(),
         "wgpu-hal's vertex-pulling library must not load on Rune's backend");
     let module = |bytes: &'static [u8], names: &'static [&'static str]| {
-        let entry_points: Vec<_> = names.iter()
-            .map(|n| rune_gpu::PassthroughShaderEntryPoint { name: std::borrow::Cow::Borrowed(*n), workgroup_size: (0, 0, 0) })
-            .collect();
-        // SAFETY: the backend only hands the bytes to Metal, which checks them.
-        let module = unsafe {
-            gpu.device.create_shader_module_passthrough(rune_gpu::ShaderModuleDescriptorPassthrough {
-                entry_points: entry_points.into(),
-                metallib: Some(std::borrow::Cow::Borrowed(bytes)),
-                ..Default::default()
-            })
-        };
-        crate::gpu::metal::module_ready(&module)
+        let entry_points: Vec<_> = names.iter().map(|&n| (n, [0u32; 3])).collect();
+        gpu.device
+            .create_shader_metallib(None, bytes, &entry_points)
+            .is_ok_and(|module| crate::gpu::metal::module_ready(&module))
     };
     assert!(module(UBER_NATIVE_METALLIB, &["vs", "fs"]));
     assert!(!module(UBER_NATIVE_METALLIB, &["vs", "missing"]), "a missing function must fall back");

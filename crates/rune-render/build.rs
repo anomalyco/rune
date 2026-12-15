@@ -430,17 +430,17 @@ fn main() {
         .unwrap_or_default();
     let has_metal_backend = std::env::var_os("CARGO_FEATURE_METAL_BACKEND").is_some();
     let has_wgpu_metal_fallback = std::env::var_os("CARGO_FEATURE_WGPU_METAL_FALLBACK").is_some();
-    let has_direct_metal = std::env::var_os("CARGO_FEATURE_DIRECT_METAL").is_some();
-    let has_direct_dx12 = std::env::var_os("CARGO_FEATURE_DIRECT_DX12").is_some();
-    let has_direct_vulkan = std::env::var_os("CARGO_FEATURE_DIRECT_VULKAN").is_some();
+    let _has_direct_metal = std::env::var_os("CARGO_FEATURE_DIRECT_METAL").is_some();
+    let _has_direct_dx12 = std::env::var_os("CARGO_FEATURE_DIRECT_DX12").is_some();
+    let _has_direct_vulkan = std::env::var_os("CARGO_FEATURE_DIRECT_VULKAN").is_some();
 
-    if target_vendor == "apple" && (has_direct_metal || (has_metal_backend && !has_wgpu_metal_fallback)) {
+    if target_vendor == "apple" && has_metal_backend {
         println!("cargo::rustc-cfg=direct_metal");
     }
-    if target_os == "windows" && has_direct_dx12 {
+    if target_os == "windows" {
         println!("cargo::rustc-cfg=direct_dx12");
     }
-    if (target_os == "linux" || target_os == "android") && has_direct_vulkan {
+    if target_os == "linux" || target_os == "android" {
         println!("cargo::rustc-cfg=direct_vulkan");
     }
 

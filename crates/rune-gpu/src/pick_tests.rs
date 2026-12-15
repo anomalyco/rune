@@ -1,8 +1,8 @@
 use super::{by_display, by_name, by_pci, dev_numbers, driver_name, pci_address, pci_ids, power_rank, shows};
 use std::path::Path;
 
-fn adapter(name: &str, backend: wgpu::Backend, pci: &str) -> wgpu::AdapterInfo {
-    wgpu::AdapterInfo { name: name.into(), backend, device_pci_bus_id: pci.into(), ..wgpu::AdapterInfo::new(wgpu::DeviceType::Other, backend) }
+fn adapter(name: &str, backend: crate::Backend, pci: &str) -> crate::AdapterInfo {
+    crate::AdapterInfo { name: name.into(), backend, device_pci_bus_id: pci.into(), ..crate::AdapterInfo::new(crate::DeviceType::Other, backend) }
 }
 
 /// glibc's `makedev`.
@@ -87,10 +87,10 @@ fn compositor_device_from_links_handles_pci_soc_and_missing_targets() {
 #[test]
 fn the_compositor_device_picks_the_adapter_on_it() {
     let adapters = [
-        (adapter("AMD Radeon Graphics (RADV RAPHAEL_MENDOCINO)", wgpu::Backend::Vulkan, "0000:0f:00.0"), true),
-        (adapter("NVIDIA GeForce RTX 5070", wgpu::Backend::Gl, "0000:01:00.0"), true),
-        (adapter("NVIDIA GeForce RTX 5070", wgpu::Backend::Vulkan, "0000:01:00.0"), true),
-        (adapter("llvmpipe", wgpu::Backend::Vulkan, ""), true),
+        (adapter("AMD Radeon Graphics (RADV RAPHAEL_MENDOCINO)", crate::Backend::Vulkan, "0000:0f:00.0"), true),
+        (adapter("NVIDIA GeForce RTX 5070", crate::Backend::Gl, "0000:01:00.0"), true),
+        (adapter("NVIDIA GeForce RTX 5070", crate::Backend::Vulkan, "0000:01:00.0"), true),
+        (adapter("llvmpipe", crate::Backend::Vulkan, ""), true),
     ];
     assert_eq!(by_pci("0000:01:00.0", &adapters), Some(2), "Vulkan before GL");
     assert_eq!(by_pci("0000:0F:00.0", &adapters), Some(0));
@@ -101,8 +101,8 @@ fn the_compositor_device_picks_the_adapter_on_it() {
 #[test]
 fn an_adapter_that_cant_present_is_skipped() {
     let adapters = [
-        (adapter("NVIDIA GeForce RTX 5070", wgpu::Backend::Vulkan, "0000:01:00.0"), false),
-        (adapter("AMD Radeon Graphics", wgpu::Backend::Vulkan, "0000:0f:00.0"), true),
+        (adapter("NVIDIA GeForce RTX 5070", crate::Backend::Vulkan, "0000:01:00.0"), false),
+        (adapter("AMD Radeon Graphics", crate::Backend::Vulkan, "0000:0f:00.0"), true),
     ];
     assert_eq!(by_pci("0000:01:00.0", &adapters), None);
     assert_eq!(by_name("nvidia", &adapters), None);
@@ -122,7 +122,7 @@ fn only_the_compositors_gpu_shows_once_it_named_one() {
 
 #[test]
 fn low_power_order_puts_integrated_first_and_software_last() {
-    use wgpu::DeviceType::*;
+    use crate::DeviceType::*;
     let mut devices = [Cpu, DiscreteGpu, Other, IntegratedGpu, VirtualGpu];
     devices.sort_by_key(|d| power_rank(*d));
     assert_eq!(devices, [IntegratedGpu, DiscreteGpu, VirtualGpu, Other, Cpu]);
@@ -137,8 +137,8 @@ fn a_pci_hardware_id_gives_its_vendor_and_device() {
     assert_eq!(pci_ids(""), None);
 }
 
-fn gpu(name: &str, device_type: wgpu::DeviceType, vendor: u32, device: u32) -> wgpu::AdapterInfo {
-    wgpu::AdapterInfo { name: name.into(), vendor, device, ..wgpu::AdapterInfo::new(device_type, wgpu::Backend::Dx12) }
+fn gpu(name: &str, device_type: crate::DeviceType, vendor: u32, device: u32) -> crate::AdapterInfo {
+    crate::AdapterInfo { name: name.into(), vendor, device, ..crate::AdapterInfo::new(device_type, crate::Backend::Dx12) }
 }
 
 /// A desktop or laptop whose primary monitor is on its discrete card draws there, not on the
@@ -146,7 +146,7 @@ fn gpu(name: &str, device_type: wgpu::DeviceType, vendor: u32, device: u32) -> w
 /// keeps it.
 #[test]
 fn the_gpu_driving_the_primary_display_is_picked() {
-    use wgpu::DeviceType::*;
+    use crate::DeviceType::*;
     let adapters = [
         (gpu("NVIDIA GeForce RTX 5070 Ti", DiscreteGpu, 0x10de, 0x2c05), true),
         (gpu("AMD Radeon(TM) Graphics", IntegratedGpu, 0x1002, 0x13c0), true),
@@ -254,14 +254,14 @@ fn skip_test_without_gpu_skips_only_missing_adapter_when_opted_in() {
 #[test]
 fn pick_with_enumerates_at_most_once_across_compositor_miss_and_display_probe() {
     use super::{Reason, pick_with};
-    use wgpu::DeviceType::*;
+    use crate::DeviceType::*;
 
     let make_list = || {
         let mut dgpu = gpu("NVIDIA RTX", DiscreteGpu, 0x10de, 0x2c05);
-        dgpu.backend = wgpu::Backend::Vulkan;
+        dgpu.backend = crate::Backend::Vulkan;
         dgpu.device_pci_bus_id = "0000:01:00.0".into();
         let mut igpu = gpu("AMD iGPU", IntegratedGpu, 0x1002, 0x13c0);
-        igpu.backend = wgpu::Backend::Vulkan;
+        igpu.backend = crate::Backend::Vulkan;
         igpu.device_pci_bus_id = "0000:0f:00.0".into();
         let cpu = gpu("llvmpipe", Cpu, 0, 0);
         (vec!["dgpu", "igpu", "cpu"], vec![(dgpu, true), (igpu, true), (cpu, true)])
@@ -316,7 +316,7 @@ fn pick_with_enumerates_at_most_once_across_compositor_miss_and_display_probe() 
     let mut enum_calls = 0usize;
     let (picked, reason, count) = pick_with(
         None,
-        Some(wgpu::PowerPreference::HighPerformance),
+        Some(crate::PowerPreference::HighPerformance),
         None,
         Some("0000:01:00.0"),
         || unreachable!("env_power returns early"),
@@ -327,7 +327,7 @@ fn pick_with_enumerates_at_most_once_across_compositor_miss_and_display_probe() 
             make_list()
         },
         |p| {
-            assert_eq!(p, wgpu::PowerPreference::HighPerformance);
+            assert_eq!(p, crate::PowerPreference::HighPerformance);
             Ok("perf")
         },
     )
@@ -338,8 +338,8 @@ fn pick_with_enumerates_at_most_once_across_compositor_miss_and_display_probe() 
 #[test]
 fn app_power_preference_sits_between_env_and_compositor_or_display() {
     use super::{Reason, explicit_power, pick_with};
-    use wgpu::DeviceType::*;
-    use wgpu::PowerPreference::{HighPerformance, LowPower, None as NoPref};
+    use crate::DeviceType::*;
+    use crate::PowerPreference::{HighPerformance, LowPower, None as NoPref};
 
     assert_eq!(explicit_power(None, None), None);
     assert_eq!(explicit_power(None, Some(NoPref)), None);
@@ -362,10 +362,10 @@ fn app_power_preference_sits_between_env_and_compositor_or_display() {
 
     let make_list = || {
         let mut dgpu = gpu("NVIDIA RTX", DiscreteGpu, 0x10de, 0x2c05);
-        dgpu.backend = wgpu::Backend::Vulkan;
+        dgpu.backend = crate::Backend::Vulkan;
         dgpu.device_pci_bus_id = "0000:01:00.0".into();
         let mut igpu = gpu("AMD iGPU", IntegratedGpu, 0x1002, 0x13c0);
-        igpu.backend = wgpu::Backend::Vulkan;
+        igpu.backend = crate::Backend::Vulkan;
         igpu.device_pci_bus_id = "0000:0f:00.0".into();
         (vec!["dgpu", "igpu"], vec![(dgpu, true), (igpu, true)])
     };
@@ -469,7 +469,7 @@ fn app_power_preference_sits_between_env_and_compositor_or_display() {
 fn app_power_reason_is_not_from_env_keeps_automatic_policy_and_describes_preference() {
     use super::Reason;
     use crate::fallback::Policy;
-    use wgpu::PowerPreference::{HighPerformance, LowPower, None as NoPref};
+    use crate::PowerPreference::{HighPerformance, LowPower, None as NoPref};
 
     assert!(Reason::EnvName.is_from_env());
     assert_eq!(Reason::EnvName.policy(), Policy::Pinned);
@@ -521,9 +521,9 @@ fn pick_and_pick_software_emit_gpu_no_adapter_on_ordinary_request_adapter_failur
     use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
     use std::sync::{Arc, Mutex};
 
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::empty();
-    let instance = wgpu::Instance::new(desc);
+    let mut desc = crate::InstanceDescriptor::new_without_display_handle();
+    desc.backends = crate::Backends::empty();
+    let instance = crate::Instance::new(desc);
 
     let tid = std::thread::current().id();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -556,9 +556,9 @@ fn pick_quiet_defers_diagnostic_and_pick_with_propagates_ordinary_request_errors
     use rune_core::diagnostic::tap_diagnostics;
     use std::sync::{Arc, Mutex};
 
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::empty();
-    let instance = wgpu::Instance::new(desc);
+    let mut desc = crate::InstanceDescriptor::new_without_display_handle();
+    desc.backends = crate::Backends::empty();
+    let instance = crate::Instance::new(desc);
 
     let tid = std::thread::current().id();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -588,7 +588,7 @@ fn pick_quiet_defers_diagnostic_and_pick_with_propagates_ordinary_request_errors
     assert!(
         super::pick_with::<&str, _, _, _>(
             None,
-            Some(wgpu::PowerPreference::HighPerformance),
+            Some(crate::PowerPreference::HighPerformance),
             None,
             None,
             Vec::new,
@@ -613,27 +613,25 @@ fn pick_quiet_defers_diagnostic_and_pick_with_propagates_ordinary_request_errors
         )
         .is_err()
     );
-    assert!(super::check_software_device_type(wgpu::DeviceType::DiscreteGpu).is_err());
-    assert!(super::check_software_device_type(wgpu::DeviceType::Cpu).is_ok());
+    assert!(super::check_software_device_type(crate::DeviceType::DiscreteGpu).is_err());
+    assert!(super::check_software_device_type(crate::DeviceType::Cpu).is_ok());
 
     assert!(seen.lock().unwrap().is_empty(), "quiet helpers must not invoke diagnostic hooks");
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", direct_dx12))]
 #[test]
 #[allow(unsafe_code)]
 fn dxgi_pick_uses_instance_factory_snapshot_and_rejects_unknown_luid() {
     use windows::Win32::Foundation::LUID;
     use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_NOT_FOUND, IDXGIAdapter};
 
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::DX12;
-    let instance = wgpu::Instance::new(desc);
-    // SAFETY: borrows the fresh DX12 HAL instance for the duration of this test.
-    let hal = unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }
-        .expect("Windows DX12 instance exposes DX12 HAL");
-    // SAFETY: borrows the instance's live IDXGIFactory4.
-    let factory = unsafe { hal.raw_factory4() };
+    let mut desc = crate::InstanceDescriptor::new_without_display_handle();
+    desc.backends = crate::Backends::DX12;
+    let instance = crate::Instance::new(desc);
+    let factory = instance
+        .raw_factory()
+        .expect("Windows DX12 instance exposes IDXGIFactory4");
 
     let bogus = LUID { LowPart: 0xFFFF_FFFE, HighPart: 0x7FFF_FFFF };
     // SAFETY: plain read-only LUID lookup on a live IDXGIFactory4.
@@ -641,44 +639,31 @@ fn dxgi_pick_uses_instance_factory_snapshot_and_rejects_unknown_luid() {
         .expect_err("synthetic LUID must not exist in DXGI factory");
     assert_eq!(err.code(), DXGI_ERROR_NOT_FOUND);
     assert!(
-        matches!(
-            wgpu::hal::dx12::ensure_factory_has_adapter_luid(factory, bogus),
-            Err(wgpu::hal::SurfaceError::Other(_))
-        ),
+        crate::dx12::ensure_factory_has_adapter_luid(factory, bogus).is_err(),
         "ensure_factory_has_adapter_luid must refuse unknown LUIDs before CreateSwapChain"
     );
 
     let picked = super::pick(&instance, None, false).expect("DX12 pick succeeds on Windows");
-    // SAFETY: borrows the DX12 HAL adapter returned by pick.
-    let adapter_hal = unsafe { picked.adapter.as_hal::<wgpu::hal::api::Dx12>() }
-        .expect("picked adapter is DX12");
-    // SAFETY: reads the live adapter's descriptor.
-    let adapter_desc = unsafe { adapter_hal.as_raw().GetDesc1() }.expect("GetDesc1");
     // SAFETY: verifies the picked adapter's LUID exists in the exact instance factory.
-    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(adapter_desc.AdapterLuid) }
+    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(picked.adapter.luid()) }
         .expect("picked adapter LUID must exist in the instance's own IDXGIFactory4");
 
     let sw = super::pick_software(&instance, None).expect("WARP software pick succeeds on Windows");
-    // SAFETY: borrows the DX12 HAL WARP adapter returned by pick_software.
-    let sw_hal = unsafe { sw.adapter.as_hal::<wgpu::hal::api::Dx12>() }
-        .expect("software adapter is DX12");
-    // SAFETY: reads the live software adapter's descriptor.
-    let sw_desc = unsafe { sw_hal.as_raw().GetDesc1() }.expect("GetDesc1");
     // SAFETY: verifies the picked WARP adapter's LUID exists in the exact instance factory.
-    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(sw_desc.AdapterLuid) }
+    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(sw.adapter.luid()) }
         .expect("software adapter LUID must exist in the instance's own IDXGIFactory4");
 }
 
-fn info(name: &str, backend: wgpu::Backend, device_type: wgpu::DeviceType) -> wgpu::AdapterInfo {
-    wgpu::AdapterInfo { name: name.into(), ..wgpu::AdapterInfo::new(device_type, backend) }
+fn info(name: &str, backend: crate::Backend, device_type: crate::DeviceType) -> crate::AdapterInfo {
+    crate::AdapterInfo { name: name.into(), ..crate::AdapterInfo::new(device_type, backend) }
 }
 
 #[test]
 fn linux_adapter_ranking_prefers_hardware_vulkan_then_hardware_gl_then_software() {
     use crate::fallback::pick_best_adapter;
-    use wgpu::Backend::{Gl, Vulkan};
-    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
-    use wgpu::PowerPreference::{HighPerformance, LowPower, None as NoPref};
+    use crate::Backend::{Gl, Vulkan};
+    use crate::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
+    use crate::PowerPreference::{HighPerformance, LowPower, None as NoPref};
 
     // 1. Hardware Vulkan strictly beats hardware GL even when GL reports IntegratedGpu/Other
     //    and appears first in enumeration.
@@ -749,8 +734,8 @@ fn linux_adapter_ranking_prefers_hardware_vulkan_then_hardware_gl_then_software(
 #[test]
 fn by_name_prefers_vulkan_over_gl_for_matching_adapter() {
     let adapters = [
-        (adapter("NVIDIA GeForce RTX 5070", wgpu::Backend::Gl, ""), true),
-        (adapter("NVIDIA GeForce RTX 5070", wgpu::Backend::Vulkan, "0000:01:00.0"), true),
+        (adapter("NVIDIA GeForce RTX 5070", crate::Backend::Gl, ""), true),
+        (adapter("NVIDIA GeForce RTX 5070", crate::Backend::Vulkan, "0000:01:00.0"), true),
     ];
     assert_eq!(by_name("nvidia", &adapters), Some(1));
 }
@@ -758,20 +743,20 @@ fn by_name_prefers_vulkan_over_gl_for_matching_adapter() {
 #[test]
 fn hardware_only_pick_rejects_software_and_preserves_hardware_and_pinned_overrides() {
     use super::{PickError, Reason, WARP_DEVICE_ID, WARP_VENDOR_ID, is_software_info, pick_with_requirement};
-    use wgpu::Backend::{Dx12, Gl, Vulkan};
-    use wgpu::DeviceType::{Cpu, DiscreteGpu, Other, VirtualGpu};
+    use crate::Backend::{Dx12, Gl, Vulkan};
+    use crate::DeviceType::{Cpu, DiscreteGpu, Other, VirtualGpu};
 
     // Known software adapters classify as software; accelerated virtual GPUs stay hardware.
     let lavapipe = info("llvmpipe (LLVM 19.1.0, 256 bits)", Vulkan, Cpu);
-    let misclassified_lava = wgpu::AdapterInfo { driver: "lavapipe".into(), ..info("Mesa CPU", Vulkan, Other) };
-    let warp_id = wgpu::AdapterInfo { vendor: WARP_VENDOR_ID, device: WARP_DEVICE_ID, ..info("Basic", Dx12, Other) };
+    let misclassified_lava = crate::AdapterInfo { driver: "lavapipe".into(), ..info("Mesa CPU", Vulkan, Other) };
+    let warp_id = crate::AdapterInfo { vendor: WARP_VENDOR_ID, device: WARP_DEVICE_ID, ..info("Basic", Dx12, Other) };
     let venus = info("Virtio-GPU Venus", Vulkan, VirtualGpu);
     let svga = info("SVGA3D; build: RELEASE; LLVM;", Gl, Other);
     let radeon = info("AMD Radeon RX 7900", Vulkan, DiscreteGpu);
     assert!(is_software_info(&lavapipe) && is_software_info(&misclassified_lava) && is_software_info(&warp_id));
     assert!(!is_software_info(&venus) && !is_software_info(&svga) && !is_software_info(&radeon));
 
-    let sw_label = |a: &wgpu::AdapterInfo| is_software_info(a).then(|| a.name.clone());
+    let sw_label = |a: &crate::AdapterInfo| is_software_info(a).then(|| a.name.clone());
 
     // hardware_only == true rejects software-only adapters with distinct NoHardwareAdapter.
     let err = pick_with_requirement(
@@ -783,7 +768,7 @@ fn hardware_only_pick_rejects_software_and_preserves_hardware_and_pinned_overrid
     assert!(matches!(err, PickError::NoHardwareAdapter(_)), "got {err:?}");
 
     // Distinct from missing/unavailable driver errors.
-    let err = pick_with_requirement::<wgpu::AdapterInfo, _, _, _, _>(
+    let err = pick_with_requirement::<crate::AdapterInfo, _, _, _, _>(
         None, None, None, None, Vec::new, false, true, true,
         || (Vec::new(), Vec::new()),
         |_| Err("no GPU adapter: none".into()),
@@ -825,20 +810,20 @@ fn app_adapter_selector_priority_policy_and_automatic_fallback() {
     use super::{AppSelector, PickError, Reason, is_software_info, pick_with_selector_and_requirement as pick_sel};
     use crate::fallback::Policy;
     use crate::selector::AdapterSelector;
-    use wgpu::Backend::Vulkan;
-    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu};
-    use wgpu::PowerPreference::{HighPerformance, LowPower};
+    use crate::Backend::Vulkan;
+    use crate::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu};
+    use crate::PowerPreference::{HighPerformance, LowPower};
 
-    let igpu = wgpu::AdapterInfo {
+    let igpu = crate::AdapterInfo {
         device_pci_bus_id: "0000:00:02.0".into(), vendor: 0x8086, device: 0x9a49,
         ..info("Intel Iris Xe", Vulkan, IntegratedGpu)
     };
-    let dgpu = wgpu::AdapterInfo {
+    let dgpu = crate::AdapterInfo {
         device_pci_bus_id: "0000:01:00.0".into(), vendor: 0x10de, device: 0x2c05,
         ..info("NVIDIA GeForce RTX 5070", Vulkan, DiscreteGpu)
     };
     let sw = info("llvmpipe", Vulkan, Cpu);
-    let sw_label = |a: &wgpu::AdapterInfo| is_software_info(a).then(|| a.name.clone());
+    let sw_label = |a: &crate::AdapterInfo| is_software_info(a).then(|| a.name.clone());
     let mk_enum = |u0: bool, u1: bool| {
         let (a0, a1, a2) = (igpu.clone(), dgpu.clone(), sw.clone());
         move || (vec![a0.clone(), a1.clone(), a2.clone()], vec![(a0.clone(), u0), (a1.clone(), u1), (a2.clone(), true)])

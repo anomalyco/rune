@@ -719,6 +719,15 @@ impl Dx12Surface {
     }
 
     #[must_use]
+    pub fn swap_chain(&self) -> Option<IDXGISwapChain3> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &guard.state {
+            SwapchainState::Configured(sc) => Some(sc.raw.clone()),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn last_present_count(&self) -> Option<u32> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match &guard.state {

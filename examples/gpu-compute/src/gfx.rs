@@ -81,6 +81,7 @@ pub struct Engine {
 impl Engine {
     fn new(device: &rune_gpu::Device, key: DeviceKey, cache: Option<&rune_gpu::PipelineCache>) -> Engine {
         use rune_gpu::{BufferUsages as B, TextureUsages as T};
+        rune_gpu::register_wgsl_compiler();
         let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("pattern"), source: rune_gpu::ShaderSource::Wgsl(COMPUTE.into()) });
         let cs = rune_gpu::ShaderStages::COMPUTE;
         let uniform_entry = rune_gpu::BindGroupLayoutEntry {

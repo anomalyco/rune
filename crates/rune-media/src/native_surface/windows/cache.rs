@@ -17,7 +17,6 @@ use std::os::windows::io::{AsRawHandle, OwnedHandle};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
-use rune_gpu::hal::api::Dx12;
 
 /// How many opened textures and fences an importer keeps across active surfaces (matches 5-slot
 /// producer rings plus 1 spare slot without pinning 16 full-resolution WDDM shared commits).
@@ -295,10 +294,10 @@ impl Importer {
     }
 
     fn open<T: Interface>(&self, name: &str) -> Result<T, String> {
-        // SAFETY: only the raw device is borrowed, for the calls below.
-        let hal = unsafe { self.device.as_hal::<Dx12>() }
-            .ok_or("shared textures need wgpu's D3D12 backend")?;
-        let device: &ID3D12Device = hal.raw_device();
+        let device: &ID3D12Device = self
+            .device
+            .try_raw_d3d12_device()
+            .ok_or("shared textures need Rune's D3D12 backend")?;
         // SAFETY: opens a named shared object; the handle is closed once the object holds its
         // own reference.
         let handle: HANDLE =
@@ -314,10 +313,10 @@ impl Importer {
     }
 
     fn open_handle<T: Interface>(&self, handle: &OwnedHandle) -> Result<T, String> {
-        // SAFETY: only the raw device is borrowed, for `OpenSharedHandle`.
-        let hal = unsafe { self.device.as_hal::<Dx12>() }
-            .ok_or("shared textures need wgpu's D3D12 backend")?;
-        let device: &ID3D12Device = hal.raw_device();
+        let device: &ID3D12Device = self
+            .device
+            .try_raw_d3d12_device()
+            .ok_or("shared textures need Rune's D3D12 backend")?;
         let mut object: Option<T> = None;
         // SAFETY: `handle` is a live kernel handle owned by `OwnedHandle`; `OpenSharedHandle`
         // takes its own internal reference on success and does not close `handle`.

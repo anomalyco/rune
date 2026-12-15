@@ -72,7 +72,7 @@ pub struct VertexState<'a> {
     pub module: &'a NoopShaderModule,
     pub entry_point: Option<&'a str>,
     pub compilation_options: PipelineCompilationOptions<'a>,
-    pub buffers: &'a [VertexBufferLayout<'a>],
+    pub buffers: &'a [Option<VertexBufferLayout<'a>>],
 }
 
 #[derive(Clone, Debug)]
@@ -192,6 +192,7 @@ pub struct NoopCommandEncoder {
     device: Arc<NoopDeviceInner>,
     active_pass: Arc<AtomicBool>,
     ops: Vec<RecordedOp>,
+    work_done: std::sync::Mutex<Vec<RecordedOp>>,
 }
 
 impl fmt::Debug for NoopCommandEncoder {
@@ -222,6 +223,7 @@ impl NoopCommandEncoder {
             device: Arc::clone(device),
             active_pass: Arc::new(AtomicBool::new(false)),
             ops: Vec::new(),
+            work_done: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -330,8 +332,11 @@ impl NoopCommandEncoder {
         });
     }
 
-    pub fn on_submitted_work_done(&mut self, callback: impl FnOnce() + crate::types::WasmNotSend + 'static) {
-        self.ops.push(RecordedOp::WorkDone(Box::new(callback)));
+    pub fn on_submitted_work_done(&self, callback: impl FnOnce() + crate::types::WasmNotSend + 'static) {
+        self.work_done
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(RecordedOp::WorkDone(Box::new(callback)));
     }
 
     pub fn transition_resources<'a>(
@@ -345,7 +350,6 @@ impl NoopCommandEncoder {
     pub fn pop_debug_group(&mut self) {}
     pub fn insert_debug_marker(&mut self, _label: &str) {}
 
-    #[must_use]
     pub fn begin_render_pass<'a>(&'a mut self, _desc: &RenderPassDescriptor<'_>) -> NoopRenderPass<'a> {
         let acquired = self
             .active_pass

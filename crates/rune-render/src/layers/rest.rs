@@ -502,12 +502,9 @@ impl Renderer {
     /// HLSL source strings and `ID3DBlob`/`IDxcBlob` COM buffers do not stay pinned at rest.
     /// Already-compiled `ID3D12PipelineState` objects remain valid.
     #[cfg(target_os = "windows")]
-    #[allow(unsafe_code)]
-    pub fn clear_dx12_shader_cache(device: &rune_gpu::Device) -> usize {
-        // SAFETY: borrows the live DX12 HAL device for the duration of this call only;
-        // `clear_shader_cache` swaps out its mutex-guarded map and drops COM blobs outside the lock
-        // without invalidating `wgpu`'s device state, pipelines, or ownership invariants.
-        unsafe { device.as_hal::<rune_gpu::hal::api::Dx12>() }.map_or(0, |hal| hal.clear_shader_cache())
+    pub fn clear_dx12_shader_cache(_device: &rune_gpu::Device) -> usize {
+        // Direct `Dx12RenderPipeline` and `Dx12ShaderModule` retain zero HLSL/blob caches.
+        0
     }
 
     /// Drops retained `wgpu::ShaderModule` handles on this renderer, its lazy layer effect

@@ -8,19 +8,19 @@ use super::{
 };
 
 fn adapter(
-    backend: wgpu::Backend,
-    device_type: wgpu::DeviceType,
+    backend: crate::Backend,
+    device_type: crate::DeviceType,
     vendor: u32,
     device: u32,
     name: &str,
     driver: &str,
-) -> wgpu::AdapterInfo {
-    wgpu::AdapterInfo {
+) -> crate::AdapterInfo {
+    crate::AdapterInfo {
         name: name.into(),
         vendor,
         device,
         driver: driver.into(),
-        ..wgpu::AdapterInfo::new(device_type, backend)
+        ..crate::AdapterInfo::new(device_type, backend)
     }
 }
 
@@ -112,7 +112,7 @@ fn haswell_device_id_table_matches_gen7_5_and_excludes_newer_generations() {
 
 #[test]
 fn whole_frames_policy_catches_haswell_and_warp_while_leaving_modern_hardware_untouched() {
-    use wgpu::{Backend, DeviceType};
+    use crate::{Backend, DeviceType};
 
     // Issue #2651: Intel HD Graphics 4600 on Windows 10 driver 20.19.15.5126.
     let hd4600 = adapter(
@@ -197,7 +197,7 @@ fn whole_frames_policy_catches_haswell_and_warp_while_leaving_modern_hardware_un
 
 #[test]
 fn warp_handover_prefers_hwnd_unless_visual_is_explicitly_requested() {
-    use wgpu::{Backend, DeviceType, Dx12SwapchainKind};
+    use crate::{Backend, DeviceType, Dx12SwapchainKind};
 
     assert!(warp_handover_prefers_hwnd(None));
     assert!(warp_handover_prefers_hwnd(Some(Dx12SwapchainKind::DxgiFromHwnd)));
@@ -224,7 +224,7 @@ fn warp_handover_prefers_hwnd_unless_visual_is_explicitly_requested() {
 
 #[test]
 fn outline_gliding_disables_legacy_intel_igpus_and_software_adapters_while_preserving_fast_gpus() {
-    use wgpu::{Backend, DeviceType};
+    use crate::{Backend, DeviceType};
 
     let low_fill_rate = [
         // Win10 Intel HD 630 (Kaby Lake Gen9.5) — with PCI ID and with unspecified device 0.
@@ -346,7 +346,7 @@ fn parse_outline_glide_override_handles_explicit_values_and_ignores_unknown() {
 
 #[test]
 fn outline_gliding_disables_mobile_gpus_by_default_and_honors_override() {
-    use wgpu::{Backend, DeviceType};
+    use crate::{Backend, DeviceType};
 
     let mobile_gpus = [
         adapter(Backend::Vulkan, DeviceType::IntegratedGpu, QUALCOMM_VENDOR_ID, 0x0701_0000, "Adreno (TM) 710", "512.744.0"),

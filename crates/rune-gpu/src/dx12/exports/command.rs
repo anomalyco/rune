@@ -256,8 +256,11 @@ impl CommandEncoder {
         self.with_enc(|enc| enc.map_buffer_on_submit(buf, mode, range, callback));
     }
 
-    pub fn on_submitted_work_done(&mut self, callback: impl FnOnce() + Send + 'static) {
-        self.with_enc(|enc| enc.on_submitted_work_done(callback));
+    pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + 'static) {
+        let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(enc) = guard.as_mut() {
+            enc.on_submitted_work_done(callback);
+        }
     }
 
     /// Queues explicit D3D12 resource state transitions for the given buffers and textures (P1-2).
@@ -297,7 +300,6 @@ impl CommandEncoder {
     pub fn pop_debug_group(&mut self) {}
     pub fn insert_debug_marker(&mut self, _label: &str) {}
 
-    #[must_use]
     pub fn begin_render_pass<'a>(&'a mut self, desc: &RenderPassDescriptor<'_>) -> RenderPass<'a> {
         let hub = Arc::clone(&self.hub);
         if self
@@ -533,7 +535,7 @@ impl RenderPass<'_> {
     }
 
     pub fn set_pipeline(&mut self, pipeline: &RenderPipeline) {
-        let Some(pl) = &pipeline.raw else { return };
+        let Some(pl) = pipeline.raw() else { return };
         self.with_raw_pass(|p| p.set_pipeline(pl));
     }
 

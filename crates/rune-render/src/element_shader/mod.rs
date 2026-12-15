@@ -620,7 +620,7 @@ impl super::Renderer {
     /// already cached, broken, in-flight, or lost.
     pub fn prewarm_shader(&mut self, device: &rune_gpu::Device, spec: &ShaderSpec) {
         hooks::register_element_shader_render();
-        rune_gpu::register_metal_wgsl_compiler();
+        rune_gpu::register_wgsl_compiler();
         if self.is_element_shader_host_lost() {
             return;
         }
@@ -768,13 +768,8 @@ fn report_compile_error(why: &str) {
     web_sys::console::error_1(&["rune: ", &msg].concat().into());
     #[cfg(not(target_arch = "wasm32"))]
     eprintln!("rune: {msg}");
-    rune_core::diagnostic::emit(
-        rune_core::diagnostic::DiagnosticSubsystem::Shader,
-        rune_core::diagnostic::DiagnosticSeverity::Error,
-        rune_core::diagnostic::DiagnosticCode::ShaderElementFailed,
-        None,
-        &msg,
-    );
+    use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, emit};
+    emit(DiagnosticSubsystem::Shader, DiagnosticSeverity::Error, DiagnosticCode::ShaderElementFailed, None, &msg);
 }
 
 #[cfg(test)]
@@ -797,11 +792,7 @@ mod diagnostic_tests {
         report_compile_error("invalid wgsl syntax");
 
         let list = rune_core::sync::lock_unpoisoned(&seen);
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].subsystem(), DiagnosticSubsystem::Shader);
-        assert_eq!(list[0].severity(), DiagnosticSeverity::Error);
-        assert_eq!(list[0].code(), DiagnosticCode::ShaderElementFailed);
-        assert_eq!(list[0].window(), None);
+        assert_eq!((list.len(), list[0].subsystem(), list[0].severity(), list[0].code(), list[0].window()), (1, DiagnosticSubsystem::Shader, DiagnosticSeverity::Error, DiagnosticCode::ShaderElementFailed, None));
         assert!(list[0].message().contains("invalid wgsl syntax"));
     }
 }

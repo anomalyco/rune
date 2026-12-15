@@ -44,6 +44,8 @@ pub struct WebGpuSurfaceTexture {
     pub suboptimal: bool,
 }
 
+impl PartialEq for WebGpuSurfaceTexture { fn eq(&self, o: &Self) -> bool { self.texture == o.texture && self.suboptimal == o.suboptimal } }
+impl Eq for WebGpuSurfaceTexture {}
 impl WebGpuSurfaceTexture {
     /// Browser WebGPU automatically presents the swapchain texture at the end of the animation task.
     #[inline]
@@ -262,7 +264,7 @@ impl<'window> WebGpuSurface<'window> {
 
     /// Browser WebGPU does not expose synchronous display HDR metadata on `GPUCanvasContext`.
     #[must_use]
-    pub fn display_hdr_info(&self) -> DisplayHdrInfo {
+    pub fn display_hdr_info(&self, _adapter: &WebGpuAdapter) -> DisplayHdrInfo {
         DisplayHdrInfo::default()
     }
 

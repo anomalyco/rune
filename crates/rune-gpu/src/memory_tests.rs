@@ -16,9 +16,9 @@ impl Drop for ResetGuard {
     }
 }
 
-fn assert_manual_range(hints: wgpu::MemoryHints, expected: Range<u64>) {
+fn assert_manual_range(hints: crate::MemoryHints, expected: Range<u64>) {
     match hints {
-        wgpu::MemoryHints::Manual { suballocated_device_memory_block_size } => {
+        crate::MemoryHints::Manual { suballocated_device_memory_block_size } => {
             assert_eq!(suballocated_device_memory_block_size, expected);
         }
         other => panic!("expected MemoryHints::Manual({expected:?}), got {other:?}"),
@@ -44,7 +44,7 @@ fn default_policy_is_memory_usage() {
 #[test]
 fn converts_performance_memory_usage_and_manual_ranges() {
     assert_manual_range(to_wgpu_hints(&GpuMemoryPolicy::MemoryUsage), MEMORY_USAGE_BLOCK_SIZE);
-    assert!(matches!(to_wgpu_hints(&GpuMemoryPolicy::Performance), wgpu::MemoryHints::Performance));
+    assert!(matches!(to_wgpu_hints(&GpuMemoryPolicy::Performance), crate::MemoryHints::Performance));
     assert_manual_range(
         to_wgpu_hints(&GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(16 * MIB) }),
         (4 * MIB)..(16 * MIB),
@@ -96,7 +96,7 @@ fn choose_updates_current_and_reports_effective_changes() {
 
     assert!(choose(GpuMemoryPolicy::Performance));
     assert_eq!(current(), GpuMemoryPolicy::Performance);
-    assert!(matches!(wgpu_hints(), wgpu::MemoryHints::Performance));
+    assert!(matches!(wgpu_hints(), crate::MemoryHints::Performance));
     assert!(!choose(GpuMemoryPolicy::Performance));
 
     let manual = GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(16 * MIB) };

@@ -68,36 +68,10 @@ pub use passes::*;
 /// Callback returned by patched `wgpu-hal` Vulkan to release captured `NagaShader` IR.
 pub(crate) type IrReleaser = Box<dyn FnOnce() -> usize + Send + Sync>;
 
-#[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))]
 mod vulkan_ir {
     use super::IrReleaser;
 
-    // Unused when the vendored `wgpu-hal` inherent method takes the call.
-    #[allow(unused_imports)]
-    use without_patch::CaptureShaderIr as _;
-
-    mod without_patch {
-        use super::IrReleaser;
-
-        #[allow(dead_code)]
-        pub(super) trait CaptureShaderIr {
-            fn capture_shader_ir<R>(f: impl FnOnce() -> R) -> (R, Option<IrReleaser>) {
-                (f(), None)
-            }
-        }
-
-        impl CaptureShaderIr for rune_gpu::hal::vulkan::Device {}
-    }
-
-    pub(crate) fn capture<R>(f: impl FnOnce() -> R) -> (R, Option<IrReleaser>) {
-        rune_gpu::hal::vulkan::Device::capture_shader_ir(f)
-    }
-}
-
-#[cfg(not(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows"))))]
-mod vulkan_ir {
-    use super::IrReleaser;
-
+    /// Direct `VulkanRenderPipeline` destroys `VkShaderModule` immediately and retains zero shader IR.
     pub(crate) fn capture<R>(f: impl FnOnce() -> R) -> (R, Option<IrReleaser>) {
         (f(), None)
     }
@@ -527,7 +501,6 @@ pub(super) fn load<T>(
 /// `make_pipelines`, when this is a DX12 device that takes bytecode and `fresh` says it's this
 /// build's; `None` (so the caller does `otherwise`, which a refusal names) when not, or when the driver refuses it.
 #[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
 pub(super) fn load_modules<T>(
     device: &rune_gpu::Device,
     blobs: &[(&'static [u8], &'static str)],
@@ -537,7 +510,6 @@ pub(super) fn load_modules<T>(
     make_pipelines: impl FnOnce(&[rune_gpu::ShaderModule]) -> T,
 ) -> Option<T> {
     if device.adapter_info().backend != rune_gpu::Backend::Dx12
-        || !device.features().contains(rune_gpu::Features::PASSTHROUGH_SHADERS)
         || !enabled()
         || blobs.iter().any(|&(blob, _)| blob.is_empty())
     {
@@ -546,22 +518,10 @@ pub(super) fn load_modules<T>(
     if !fresh() {
         return None;
     }
-    let module = |blob: &'static [u8], entry: &'static str| {
-        // SAFETY: the bytecode is FXC's compile of the HLSL wgpu generates for this pass's WGSL with
-        // its layout (regen_dxbc; `fresh` checked it's that WGSL), so it binds what the layout declares.
-        unsafe {
-            device.create_shader_module_passthrough(rune_gpu::ShaderModuleDescriptorPassthrough {
-                label: Some(what),
-                entry_points: std::borrow::Cow::Owned(vec![rune_gpu::PassthroughShaderEntryPoint {
-                    name: entry.into(),
-                    workgroup_size: (0, 0, 0),
-                }]),
-                dxil: Some(std::borrow::Cow::Borrowed(blob)),
-                ..Default::default()
-            })
-        }
-    };
-    let modules: Vec<rune_gpu::ShaderModule> = blobs.iter().map(|&(blob, entry)| module(blob, entry)).collect();
+    let modules: Vec<rune_gpu::ShaderModule> = blobs
+        .iter()
+        .map(|&(blob, _entry)| device.create_shader_dxbc(Some(what), blob))
+        .collect();
     checked(device, what, otherwise, || make_pipelines(&modules))
 }
 

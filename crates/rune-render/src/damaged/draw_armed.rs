@@ -515,46 +515,20 @@ impl Renderer {
 /// (`wgpu_hal::dx12::Texture::set_next_copy_subrects`), using the `without_patch` trait fallback
 /// so downstream workspaces without `[patch.crates-io]` still compile and fail closed to `Whole`.
 #[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
 mod dx12_subrect_copy {
-    // Unused when the vendored wgpu-hal's inherent `set_next_copy_subrects` takes the call.
-    #[allow(unused_imports)]
-    use without_patch::CopySubrects as _;
-
-    mod without_patch {
-        #[allow(dead_code)]
-        pub(super) trait CopySubrects {
-            fn set_next_copy_subrects(&self, _rects: &[[u32; 4]]) -> bool {
-                false
-            }
-        }
-
-        impl CopySubrects for rune_gpu::hal::dx12::Texture {}
-    }
-
     pub(super) enum Stage {
-        /// Patched DX12 HAL staged the sub-rectangles; issue a full-extent copy so `wgpu-core`
-        /// marks the swap-chain back buffer `ImplicitlyInitialized` without zero-clearing it.
+        /// Direct DX12 staged the sub-rectangles; issue a full-extent copy so the back buffer
+        /// records dirty-rect copies cleanly without zero-clearing it.
         Staged,
-        /// Texture is DX12 but `wgpu-hal` is unpatched or refused the slice; fail closed to whole.
-        FailClosedWhole,
-        /// Texture is not backed by DX12; issue direct sub-rectangle copies.
+        /// Texture is not backed by DX12 (e.g. headless noop); issue direct sub-rectangle copies.
         NotDx12,
     }
 
     pub(super) fn stage(dst: &rune_gpu::Texture, rects: &[[u32; 4]]) -> Stage {
-        // SAFETY: borrows the DX12 HAL texture handle for the duration of this call only to stage
-        // one-shot copy sub-rectangles consumed by the immediately following full-extent copy.
-        match unsafe { dst.as_hal::<rune_gpu::hal::api::Dx12>() } {
-            Some(hal) => {
-                let hal: &rune_gpu::hal::dx12::Texture = &hal;
-                if hal.set_next_copy_subrects(rects) {
-                    Stage::Staged
-                } else {
-                    Stage::FailClosedWhole
-                }
-            }
-            None => Stage::NotDx12,
+        if dst.set_next_copy_subrects(rects) {
+            Stage::Staged
+        } else {
+            Stage::NotDx12
         }
     }
 }
@@ -567,7 +541,7 @@ fn encode_subrect_copy(
 ) {
     #[cfg(target_os = "windows")]
     match dx12_subrect_copy::stage(dst, rects) {
-        dx12_subrect_copy::Stage::Staged | dx12_subrect_copy::Stage::FailClosedWhole => {
+        dx12_subrect_copy::Stage::Staged => {
             let whole = rune_gpu::Extent3d {
                 width: dst.width(),
                 height: dst.height(),

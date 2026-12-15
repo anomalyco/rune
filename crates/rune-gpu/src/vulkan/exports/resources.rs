@@ -71,6 +71,16 @@ impl fmt::Debug for Buffer {
             .finish()
     }
 }
+impl PartialEq for Buffer {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.raw, &other.raw) {
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.inner, &b.inner),
+            (None, None) => Arc::ptr_eq(&self.hub, &other.hub) && self.size == other.size,
+            _ => false,
+        }
+    }
+}
+impl Eq for Buffer {}
 
 impl Buffer {
     pub(super) fn valid(raw: VulkanBuffer, hub: Arc<ErrorHub>) -> Self {
@@ -229,6 +239,16 @@ pub struct BufferViewMut {
     lease: MappedLeaseMut,
 }
 
+impl BufferViewMut {
+    #[inline]
+    pub fn slice<I: core::slice::SliceIndex<[u8], Output = [u8]>>(
+        &mut self,
+        bounds: I,
+    ) -> crate::types::WriteOnly<'_, [u8]> {
+        crate::types::WriteOnly::new(&mut self.lease[bounds])
+    }
+}
+
 impl fmt::Debug for BufferViewMut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VulkanBufferViewMut").field("len", &self.lease.len()).finish()
@@ -302,6 +322,16 @@ impl fmt::Debug for Texture {
             .finish()
     }
 }
+impl PartialEq for Texture {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.raw, &other.raw) {
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.inner, &b.inner),
+            (None, None) => Arc::ptr_eq(&self.hub, &other.hub) && self.size == other.size,
+            _ => false,
+        }
+    }
+}
+impl Eq for Texture {}
 
 impl Texture {
     pub(super) fn valid(raw: VulkanTexture, hub: Arc<ErrorHub>) -> Self {
@@ -350,13 +380,13 @@ impl Texture {
     #[must_use]
     pub fn create_view(&self, desc: &TextureViewDescriptor<Label<'_>>) -> TextureView {
         let Some(raw) = &self.raw else {
-            return TextureView { raw: None };
+            return TextureView { raw: None, texture: self.clone() };
         };
         match raw.create_view(desc) {
-            Ok(v) => TextureView { raw: Some(v) },
+            Ok(v) => TextureView { raw: Some(v), texture: self.clone() },
             Err(err) => {
                 report_vk_error(&self.hub, &err);
-                TextureView { raw: None }
+                TextureView { raw: None, texture: self.clone() }
             }
         }
     }
@@ -371,6 +401,14 @@ impl Texture {
 #[derive(Clone)]
 pub struct TextureView {
     pub(crate) raw: Option<VulkanTextureView>,
+    texture: Texture,
+}
+impl TextureView {
+    #[inline]
+    #[must_use]
+    pub fn texture(&self) -> &Texture {
+        &self.texture
+    }
 }
 impl fmt::Debug for TextureView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -411,6 +449,7 @@ impl fmt::Debug for BindGroup {
 #[derive(Clone)]
 pub struct PipelineLayout {
     pub(crate) raw: Option<Arc<VulkanPipelineLayout>>,
+    pub(crate) layouts: Vec<Option<BindGroupLayout>>,
 }
 impl fmt::Debug for PipelineLayout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -423,6 +462,20 @@ pub struct ShaderModule {
     pub(crate) raw: Option<Arc<VulkanShaderModule>>,
     pub(crate) wgsl_source: Option<Arc<str>>,
 }
+impl PartialEq for ShaderModule {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.raw, &other.raw) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => match (&self.wgsl_source, &other.wgsl_source) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+impl Eq for ShaderModule {}
 impl fmt::Debug for ShaderModule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VulkanExportShaderModule").field("valid", &self.raw.is_some()).finish()
@@ -450,19 +503,52 @@ impl PipelineCache {
     }
 }
 
-#[derive(Clone)]
-pub struct RenderPipeline {
+pub(crate) struct RenderPipelineInner {
     pub(crate) raw: Option<VulkanRenderPipeline>,
+    pub(crate) layouts: Vec<Option<BindGroupLayout>>,
+}
+#[derive(Clone)]
+pub struct RenderPipeline(pub(crate) Arc<RenderPipelineInner>);
+impl PartialEq for RenderPipeline {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+}
+impl Eq for RenderPipeline {}
+impl RenderPipeline {
+    pub(crate) fn new(raw: Option<VulkanRenderPipeline>, layouts: Vec<Option<BindGroupLayout>>) -> Self {
+        Self(Arc::new(RenderPipelineInner { raw, layouts }))
+    }
+    #[inline]
+    pub(crate) fn raw(&self) -> Option<&VulkanRenderPipeline> {
+        self.0.raw.as_ref()
+    }
+    #[must_use]
+    pub fn get_bind_group_layout(&self, index: u32) -> BindGroupLayout {
+        self.0
+            .layouts
+            .get(index as usize)
+            .and_then(Clone::clone)
+            .unwrap_or(BindGroupLayout { raw: None })
+    }
 }
 impl fmt::Debug for RenderPipeline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VulkanExportRenderPipeline").field("valid", &self.raw.is_some()).finish()
+        f.debug_struct("VulkanExportRenderPipeline").field("valid", &self.0.raw.is_some()).finish()
     }
 }
 
 #[derive(Clone)]
 pub struct ComputePipeline {
     pub(crate) raw: Option<VulkanComputePipeline>,
+    pub(crate) layouts: Vec<Option<BindGroupLayout>>,
+}
+impl ComputePipeline {
+    #[must_use]
+    pub fn get_bind_group_layout(&self, index: u32) -> BindGroupLayout {
+        self.layouts
+            .get(index as usize)
+            .and_then(Clone::clone)
+            .unwrap_or(BindGroupLayout { raw: None })
+    }
 }
 impl fmt::Debug for ComputePipeline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -490,8 +576,28 @@ impl fmt::Debug for QuerySet {
 pub struct ExternalTexture {
     pub(crate) raw: Option<VulkanExternalTexture>,
 }
+impl ExternalTexture {
+    pub fn destroy(&self) {}
+}
 impl fmt::Debug for ExternalTexture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VulkanExportExternalTexture").field("valid", &self.raw.is_some()).finish()
     }
 }
+fn opt_arc_eq<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) { (Some(x), Some(y)) => Arc::ptr_eq(x, y), (None, None) => true, _ => false }
+}
+impl PartialEq for TextureView { fn eq(&self, o: &Self) -> bool { match (&self.raw, &o.raw) { (Some(x), Some(y)) => Arc::ptr_eq(&x.inner, &y.inner), (None, None) => true, _ => false } } }
+impl Eq for TextureView {}
+impl PartialEq for Sampler { fn eq(&self, o: &Self) -> bool { match (&self.raw, &o.raw) { (Some(x), Some(y)) => Arc::ptr_eq(&x.inner, &y.inner), (None, None) => true, _ => false } } }
+impl Eq for Sampler {}
+impl PartialEq for BindGroupLayout { fn eq(&self, o: &Self) -> bool { opt_arc_eq(&self.raw, &o.raw) } }
+impl Eq for BindGroupLayout {}
+impl PartialEq for BindGroup { fn eq(&self, o: &Self) -> bool { match (&self.raw, &o.raw) { (Some(x), Some(y)) => Arc::ptr_eq(&x.inner, &y.inner), (None, None) => true, _ => false } } }
+impl Eq for BindGroup {}
+impl PartialEq for PipelineLayout { fn eq(&self, o: &Self) -> bool { opt_arc_eq(&self.raw, &o.raw) } }
+impl Eq for PipelineLayout {}
+impl PartialEq for ComputePipeline { fn eq(&self, o: &Self) -> bool { match (&self.raw, &o.raw) { (Some(x), Some(y)) => Arc::ptr_eq(&x.inner, &y.inner), (None, None) => true, _ => false } } }
+impl Eq for ComputePipeline {}
+impl PartialEq for QuerySet { fn eq(&self, o: &Self) -> bool { match (&self.raw, &o.raw) { (Some(x), Some(y)) => Arc::ptr_eq(&x.inner, &y.inner), (None, None) => true, _ => false } } }
+impl Eq for QuerySet {}

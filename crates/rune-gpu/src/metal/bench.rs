@@ -5,7 +5,6 @@
 
 use objc2_metal::{MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction};
 
-use super::resource::{MetalBuffer, MetalTexture};
 use super::*;
 
 // The libc crate declares it for macOS only; iOS's libSystem has it too.
@@ -24,7 +23,7 @@ fn instructions() -> u64 {
 
 /// Native Metal device/queue helper for integration tests.
 #[doc(hidden)]
-pub fn gpu() -> (wgpu::Device, wgpu::Queue) {
+pub fn gpu() -> (crate::Device, crate::Queue) {
     let adapter = rune_core::task::block_on(instance().request_adapter(&Default::default())).unwrap();
     rune_core::task::block_on(adapter.request_device(&Default::default())).unwrap()
 }
@@ -32,8 +31,8 @@ pub fn gpu() -> (wgpu::Device, wgpu::Queue) {
 /// Enables `MTLStorageMode::Shared` sampled textures on any `Apple1`-capable device (including
 /// paravirtual macOS CI GPUs) and returns `true` when enabled.
 #[doc(hidden)]
-pub fn enable_shared_textures(device: &wgpu::Device) -> bool {
-    let shared = device.as_custom::<MetalDevice>().unwrap().shared.clone();
+pub fn enable_shared_textures(device: &crate::Device) -> bool {
+    let shared = super::as_metal_device(device).unwrap().shared.clone();
     if !shared.device.supportsFamily(objc2_metal::MTLGPUFamily::Apple1) {
         return false;
     }
@@ -42,18 +41,18 @@ pub fn enable_shared_textures(device: &wgpu::Device) -> bool {
 }
 
 #[doc(hidden)]
-pub fn set_shared_textures(device: &wgpu::Device, enabled: bool) {
-    device.as_custom::<MetalDevice>().unwrap().shared.set_shared_textures(enabled);
+pub fn set_shared_textures(device: &crate::Device, enabled: bool) {
+    super::as_metal_device(device).unwrap().shared.set_shared_textures(enabled);
 }
 
 #[doc(hidden)]
-pub fn shared_textures_enabled(device: &wgpu::Device) -> bool {
-    device.as_custom::<MetalDevice>().unwrap().shared.shared_textures()
+pub fn shared_textures_enabled(device: &crate::Device) -> bool {
+    super::as_metal_device(device).unwrap().shared.shared_textures()
 }
 
 #[doc(hidden)]
-pub fn default_shared_textures_expected(device: &wgpu::Device) -> bool {
-    let shared = &device.as_custom::<MetalDevice>().unwrap().shared;
+pub fn default_shared_textures_expected(device: &crate::Device) -> bool {
+    let shared = &super::as_metal_device(device).unwrap().shared;
     crate::shared_texture::device_supports_shared_textures(
         shared.device.supportsFamily(objc2_metal::MTLGPUFamily::Apple1),
         &shared.device.name().to_string(),
@@ -61,24 +60,23 @@ pub fn default_shared_textures_expected(device: &wgpu::Device) -> bool {
 }
 
 #[doc(hidden)]
-pub fn blit_encoders(device: &wgpu::Device) -> u64 {
-    device.as_custom::<MetalDevice>().unwrap().shared.blit_encoders()
+pub fn blit_encoders(device: &crate::Device) -> u64 {
+    super::as_metal_device(device).unwrap().shared.blit_encoders()
 }
 
 #[doc(hidden)]
-pub fn shared_texture_zeros(device: &wgpu::Device) -> u64 {
-    device.as_custom::<MetalDevice>().unwrap().shared.shared_texture_zeros()
+pub fn shared_texture_zeros(device: &crate::Device) -> u64 {
+    super::as_metal_device(device).unwrap().shared.shared_texture_zeros()
 }
 
 #[doc(hidden)]
-pub fn last_submission_serial(device: &wgpu::Device) -> u64 {
-    device.as_custom::<MetalDevice>().unwrap().shared.state.lock().last
+pub fn last_submission_serial(device: &crate::Device) -> u64 {
+    super::as_metal_device(device).unwrap().shared.state.lock().last
 }
 
 #[doc(hidden)]
-pub fn buffers_created(device: &wgpu::Device) -> u64 {
-    device
-        .as_custom::<MetalDevice>()
+pub fn buffers_created(device: &crate::Device) -> u64 {
+    super::as_metal_device(device)
         .unwrap()
         .shared
         .buffers
@@ -87,50 +85,50 @@ pub fn buffers_created(device: &wgpu::Device) -> u64 {
 }
 
 #[doc(hidden)]
-pub fn texture_is_shared_storage(tex: &wgpu::Texture) -> bool {
+pub fn texture_is_shared_storage(tex: &crate::Texture) -> bool {
     use objc2_metal::{MTLResource, MTLStorageMode};
-    let raw = &tex.as_custom::<MetalTexture>().unwrap().raw;
+    let raw = &super::as_metal_texture(tex).unwrap().raw;
     raw.is_shared() && raw.raw.as_ref().is_some_and(|t| t.storageMode() == MTLStorageMode::Shared)
 }
 
 #[doc(hidden)]
-pub fn texture_is_private_storage(tex: &wgpu::Texture) -> bool {
+pub fn texture_is_private_storage(tex: &crate::Texture) -> bool {
     use objc2_metal::{MTLResource, MTLStorageMode};
-    let raw = &tex.as_custom::<MetalTexture>().unwrap().raw;
+    let raw = &super::as_metal_texture(tex).unwrap().raw;
     !raw.is_shared() && raw.raw.as_ref().is_some_and(|t| t.storageMode() == MTLStorageMode::Private)
 }
 
 #[doc(hidden)]
-pub fn texture_is_lazy(tex: &wgpu::Texture) -> bool {
-    tex.as_custom::<MetalTexture>().unwrap().raw.is_lazy()
+pub fn texture_is_lazy(tex: &crate::Texture) -> bool {
+    super::as_metal_texture(tex).unwrap().raw.is_lazy()
 }
 
 #[doc(hidden)]
-pub fn texture_has_uninit(tex: &wgpu::Texture) -> bool {
-    tex.as_custom::<MetalTexture>().unwrap().raw.lazy_init.as_ref().is_some_and(|l| l.has_uninit())
+pub fn texture_has_uninit(tex: &crate::Texture) -> bool {
+    super::as_metal_texture(tex).unwrap().raw.lazy_init.as_ref().is_some_and(|l| l.has_uninit())
 }
 
 #[doc(hidden)]
-pub fn texture_zero_count(tex: &wgpu::Texture) -> u64 {
-    tex.as_custom::<MetalTexture>().unwrap().raw.zero_count()
+pub fn texture_zero_count(tex: &crate::Texture) -> u64 {
+    super::as_metal_texture(tex).unwrap().raw.zero_count()
 }
 
 #[doc(hidden)]
-pub fn texture_has_uses_tracker(tex: &wgpu::Texture) -> bool {
-    tex.as_custom::<MetalTexture>().unwrap().raw.uses.is_some()
+pub fn texture_has_uses_tracker(tex: &crate::Texture) -> bool {
+    super::as_metal_texture(tex).unwrap().raw.uses.is_some()
 }
 
 #[doc(hidden)]
-pub fn texture_active_uses(tex: &wgpu::Texture) -> usize {
-    tex.as_custom::<MetalTexture>().unwrap().raw.uses.as_ref().map_or(0, |u| u.active())
+pub fn texture_active_uses(tex: &crate::Texture) -> usize {
+    super::as_metal_texture(tex).unwrap().raw.uses.as_ref().map_or(0, |u| u.active())
 }
 
 /// Writes non-zero sentinel bytes directly into the underlying `MTLTexture` subresource without
 /// touching `lazy_init`, proving that deferred zeroing overwrites dirty memory.
 #[doc(hidden)]
-pub fn pollute_subresource(tex: &wgpu::Texture, mip: u32, layer: u32, byte: u8) {
+pub fn pollute_subresource(tex: &crate::Texture, mip: u32, layer: u32, byte: u8) {
     use objc2_metal::{MTLOrigin, MTLRegion, MTLSize, MTLTexture};
-    let raw = &tex.as_custom::<MetalTexture>().unwrap().raw;
+    let raw = &super::as_metal_texture(tex).unwrap().raw;
     let mtl = raw.raw.as_ref().expect("valid MTLTexture");
     let block = raw.format.block_copy_size(None).expect("uncompressed format") as usize;
     let (w, h) = ((mtl.width() >> mip as usize).max(1), (mtl.height() >> mip as usize).max(1));
@@ -144,19 +142,19 @@ pub fn pollute_subresource(tex: &wgpu::Texture, mip: u32, layer: u32, byte: u8) 
 
 /// Waits until Metal completes every command buffer submitted so far, without retiring any.
 #[doc(hidden)]
-pub fn complete_unretired(device: &wgpu::Device) {
-    let shared = &device.as_custom::<MetalDevice>().unwrap().shared;
+pub fn complete_unretired(device: &crate::Device) {
+    let shared = &super::as_metal_device(device).unwrap().shared;
     for (_, cb) in shared.pending_cbs() {
         cb.waitUntilCompleted();
     }
 }
 
-pub(super) fn clear<'e>(encoder: &'e mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> wgpu::RenderPass<'e> {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+pub(super) fn clear<'e>(encoder: &'e mut crate::CommandEncoder, view: &crate::TextureView) -> crate::RenderPass<'e> {
+    encoder.begin_render_pass(&crate::RenderPassDescriptor {
         label: Some("hud"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        color_attachments: &[Some(crate::RenderPassColorAttachment {
             view, resolve_target: None, depth_slice: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.2, a: 0.4 }), store: wgpu::StoreOp::Store },
+            ops: crate::Operations { load: crate::LoadOp::Clear(crate::Color { r: 0.0, g: 0.0, b: 0.2, a: 0.4 }), store: crate::StoreOp::Store },
         })],
         ..Default::default()
     })
@@ -169,21 +167,21 @@ pub(super) fn clear<'e>(encoder: &'e mut wgpu::CommandEncoder, view: &wgpu::Text
 pub fn dispatch_overhead() {
     const FRAMES: u64 = 3000;
     let (device, queue) = gpu();
-    let target = device.create_texture(&wgpu::TextureDescriptor {
-        label: None, size: wgpu::Extent3d { width: 720, height: 160, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
-        dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Bgra8UnormSrgb, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+    let target = device.create_texture(&crate::TextureDescriptor {
+        label: None, size: crate::Extent3d { width: 720, height: 160, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
+        dimension: crate::TextureDimension::D2, format: crate::TextureFormat::Bgra8UnormSrgb, usage: crate::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
     });
-    let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 256, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let uniforms = device.create_buffer(&crate::BufferDescriptor { label: None, size: 256, usage: crate::BufferUsages::UNIFORM | crate::BufferUsages::COPY_DST, mapped_at_creation: false });
     // Direct submissions commit unretained command buffers with an empty Keep, so drain all GPU
     // work before `uniforms` and `target` drop and mark their Metal storage purgeable-empty.
-    struct DrainBeforeDrop<'a>(&'a wgpu::Device);
+    struct DrainBeforeDrop<'a>(&'a crate::Device);
     impl Drop for DrainBeforeDrop<'_> {
-        fn drop(&mut self) { self.0.poll(wgpu::PollType::wait_indefinitely()).ok(); }
+        fn drop(&mut self) { self.0.poll(crate::PollType::wait_indefinitely()).ok(); }
     }
     let _drain = DrainBeforeDrop(&device);
-    let shared = device.as_custom::<MetalDevice>().unwrap().shared.clone();
-    let raw_target = target.as_custom::<MetalTexture>().unwrap().raw.raw.clone().unwrap();
-    let raw_uniforms = uniforms.as_custom::<MetalBuffer>().unwrap().raw().unwrap();
+    let shared = super::as_metal_device(&device).unwrap().shared.clone();
+    let raw_target = super::as_metal_texture(&target).unwrap().raw.raw.clone().unwrap();
+    let raw_uniforms = super::as_metal_buffer(&uniforms).unwrap().raw().unwrap();
     let data = [0.5f32; 64];
     let bytes: &[u8] = bytemuck::cast_slice(&data);
     let via_wgpu = |writes: usize| {

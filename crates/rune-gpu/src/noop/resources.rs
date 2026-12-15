@@ -426,6 +426,16 @@ pub struct NoopBufferViewMut {
     bytes: Vec<u8>,
 }
 
+impl NoopBufferViewMut {
+    #[inline]
+    pub fn slice<I: core::slice::SliceIndex<[u8], Output = [u8]>>(
+        &mut self,
+        bounds: I,
+    ) -> crate::types::WriteOnly<'_, [u8]> {
+        crate::types::WriteOnly::new(&mut self.bytes[bounds])
+    }
+}
+
 impl fmt::Debug for NoopBufferViewMut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NoopBufferViewMut")
@@ -521,6 +531,13 @@ pub struct NoopTexture {
     inner: Arc<TextureInner>,
 }
 
+impl PartialEq for NoopTexture {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+impl Eq for NoopTexture {}
+
 impl fmt::Debug for NoopTexture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NoopTexture")
@@ -581,6 +598,7 @@ impl NoopTexture {
             TextureDimension::D3 => TextureViewDimension::D3,
         });
         NoopTextureView {
+            texture: self.clone(),
             _inner: Arc::new(TextureViewInner {
                 _format: format,
                 _dimension: dimension,
@@ -600,7 +618,15 @@ struct TextureViewInner {
 
 #[derive(Clone)]
 pub struct NoopTextureView {
+    texture: NoopTexture,
     _inner: Arc<TextureViewInner>,
+}
+impl NoopTextureView {
+    #[inline]
+    #[must_use]
+    pub fn texture(&self) -> &NoopTexture {
+        &self.texture
+    }
 }
 
 impl fmt::Debug for NoopTextureView {
@@ -653,6 +679,12 @@ impl NoopPipelineLayout {
 pub struct NoopShaderModule {
     _live: Arc<LiveCounter>,
 }
+impl PartialEq for NoopShaderModule {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self._live, &other._live)
+    }
+}
+impl Eq for NoopShaderModule {}
 impl NoopShaderModule {
     pub(crate) fn new(device: &Arc<NoopDeviceInner>) -> Self {
         Self { _live: Arc::new(LiveCounter::new(&device.counters.shader_modules)) }
@@ -668,6 +700,9 @@ pub struct NoopRenderPipeline {
     device: Arc<NoopDeviceInner>,
     _live: Arc<LiveCounter>,
 }
+macro_rules! impl_noop_arc_eq { ($($ty:ident . $field:ident),+ $(,)?) => { $(impl PartialEq for $ty { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.$field, &o.$field) } } impl Eq for $ty {})+ }; }
+impl_noop_arc_eq!(NoopTextureView._inner, NoopSampler._live, NoopBindGroupLayout._live, NoopBindGroup._live, NoopPipelineLayout._live, NoopRenderPipeline._live, NoopComputePipeline._live, NoopQuerySet._live);
+
 impl fmt::Debug for NoopRenderPipeline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("NoopRenderPipeline")
@@ -743,6 +778,9 @@ impl NoopQuerySet {
 #[derive(Clone, Debug)]
 pub struct NoopExternalTexture {
     pub(crate) params: crate::types::ExternalTextureParams,
+}
+impl NoopExternalTexture {
+    pub fn destroy(&self) {}
 }
 impl NoopExternalTexture {
     pub(crate) fn new(desc: &crate::types::ExternalTextureDescriptor<crate::types::Label<'_>>) -> Self {

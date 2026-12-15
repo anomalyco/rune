@@ -210,6 +210,7 @@ pub(super) fn create_compute_pipeline_direct(
         Some(pl) if !pl.raw.invalid => Arc::clone(&pl.raw),
         Some(_) => {
             return ComputePipeline {
+                layouts: Vec::new(),
                 raw: Some(Arc::new(RawComputePipeline {
                     shared: Arc::clone(shared),
                     raw: Arc::new(ComputeRaw {
@@ -246,6 +247,7 @@ pub(super) fn create_compute_pipeline_direct(
                         .map(|sz| sz.next_multiple_of(16))
                         .collect();
                     ComputePipeline {
+                        layouts: Vec::new(),
                         raw: Some(Arc::new(RawComputePipeline {
                             shared: Arc::clone(shared),
                             raw: Arc::new(ComputeRaw {
@@ -260,13 +262,13 @@ pub(super) fn create_compute_pipeline_direct(
                 }
                 Err(err) => {
                     shared.report(wgpu::ErrorFilter::Internal, format!("{label}: {err}"));
-                    ComputePipeline { raw: None }
+                    ComputePipeline { raw: None, layouts: Vec::new() }
                 }
             }
         }
         Err(err) => {
             super::super::pipeline::report_pipeline_error(shared, label, err);
-            ComputePipeline { raw: None }
+            ComputePipeline { raw: None, layouts: Vec::new() }
         }
     }
 }
@@ -310,7 +312,7 @@ pub(super) fn create_render_pipeline_direct(
     let label = desc.label.unwrap_or("render pipeline");
     let layout: Arc<LayoutRaw> = match desc.layout.and_then(|l| l.raw.as_ref()) {
         Some(pl) if !pl.raw.invalid => Arc::clone(&pl.raw),
-        Some(_) => return RenderPipeline { raw: None },
+        Some(_) => return RenderPipeline::new(None, Vec::new()),
         None => RawPipelineLayout::empty(),
     };
     let (class, primitive) = match desc.primitive.topology {
@@ -336,7 +338,7 @@ pub(super) fn create_render_pipeline_direct(
         Ok(c) => c,
         Err(err) => {
             super::super::pipeline::report_pipeline_error(shared, label, err);
-            return RenderPipeline { raw: None };
+            return RenderPipeline::new(None, Vec::new());
         }
     };
     let d = MTLRenderPipelineDescriptor::new();
@@ -363,7 +365,7 @@ pub(super) fn create_render_pipeline_direct(
             }
             Err(err) => {
                 super::super::pipeline::report_pipeline_error(shared, label, err);
-                return RenderPipeline { raw: None };
+                return RenderPipeline::new(None, Vec::new());
             }
         }
         color_len = frag.targets.len().min(crate::bundle_check::MAX_COLOR_ATTACHMENTS);
@@ -375,7 +377,7 @@ pub(super) fn create_render_pipeline_direct(
             }
             let Some(mtl_fmt) = try_pixel_format(wf) else {
                 shared.report(wgpu::ErrorFilter::Validation, format!("{label}: unsupported target format {:?}", target.format));
-                return RenderPipeline { raw: None };
+                return RenderPipeline::new(None, Vec::new());
             };
             // SAFETY: `i < frag.targets.len() <= 8`.
             let att = unsafe { d.colorAttachments().objectAtIndexedSubscript(i) };
@@ -399,7 +401,8 @@ pub(super) fn create_render_pipeline_direct(
     }
     if !desc.vertex.buffers.is_empty() {
         let vd = MTLVertexDescriptor::new();
-        for (i, vb) in desc.vertex.buffers.iter().enumerate() {
+        for (i, slot) in desc.vertex.buffers.iter().enumerate() {
+            let Some(vb) = slot.as_ref() else { continue; };
             let slot = vertex_slot(i as u32);
             // SAFETY: valid Metal vertex slot and attribute indices.
             unsafe {
@@ -415,7 +418,7 @@ pub(super) fn create_render_pipeline_direct(
                             wgpu::ErrorFilter::Validation,
                             format!("{label}: unsupported vertex attribute format {:?}", a.format),
                         );
-                        return RenderPipeline { raw: None };
+                        return RenderPipeline::new(None, Vec::new());
                     };
                     let attr = vd.attributes().objectAtIndexedSubscript(a.shader_location as usize);
                     attr.setFormat(fmt);
@@ -436,7 +439,7 @@ pub(super) fn create_render_pipeline_direct(
                 wgpu::ErrorFilter::Validation,
                 format!("{label}: unsupported depth/stencil format {:?}", ds.format),
             );
-            return RenderPipeline { raw: None };
+            return RenderPipeline::new(None, Vec::new());
         };
         if ds.format.has_depth_aspect() {
             d.setDepthAttachmentPixelFormat(mtl_ds_fmt);
@@ -463,7 +466,7 @@ pub(super) fn create_render_pipeline_direct(
                 wgpu::ErrorFilter::OutOfMemory,
                 format!("{label}: Metal could not create depth stencil state"),
             );
-            return RenderPipeline { raw: None };
+            return RenderPipeline::new(None, Vec::new());
         };
         let bias = wgpu::DepthBiasState {
             constant: ds.bias.constant,
@@ -484,7 +487,7 @@ pub(super) fn create_render_pipeline_direct(
         Ok(s) => s,
         Err(err) => {
             shared.report(wgpu::ErrorFilter::Internal, format!("{label}: {err}"));
-            return RenderPipeline { raw: None };
+            return RenderPipeline::new(None, Vec::new());
         }
     };
     let cull = match desc.primitive.cull_mode {
@@ -513,8 +516,7 @@ pub(super) fn create_render_pipeline_direct(
         !writes_depth,
         !writes_stencil,
     );
-    RenderPipeline {
-        raw: Some(Arc::new(RawRenderPipeline {
+    RenderPipeline::new(Some(Arc::new(RawRenderPipeline {
             shared: Arc::clone(shared),
             raw: Arc::new(PipelineRaw {
                 state: Some(state),
@@ -532,8 +534,7 @@ pub(super) fn create_render_pipeline_direct(
                 sized,
                 _live: Some(Live::new(&shared.render_pipelines)),
             }),
-        })),
-    }
+        })), Vec::new())
 }
 
 fn to_wgpu_vertex_format(f: types::VertexFormat) -> Option<wgpu::VertexFormat> {

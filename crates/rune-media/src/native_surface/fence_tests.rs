@@ -631,9 +631,10 @@ mod macos_fence_tests {
     #[test]
     fn macos_metal_shared_event_defer_and_gpu_wait() {
         let Some(gpu) = Gpu::headless_wgpu() else { return };
-        // SAFETY: borrows raw Metal device solely to allocate a test `MTLSharedEvent`.
-        let event = unsafe { gpu.device.as_hal::<rune_gpu::hal::api::Metal>() }
-            .and_then(|d| d.raw_device().newSharedEvent())
+        let event = gpu
+            .device
+            .try_raw_metal_device()
+            .and_then(|d| d.newSharedEvent())
             .expect("MTLSharedEvent");
         let raw = Retained::as_ptr(&event).cast_mut().cast::<std::ffi::c_void>();
 

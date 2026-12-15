@@ -107,7 +107,7 @@ pub(crate) fn register_shader() {
 #[cold]
 #[inline(never)]
 fn register_shader_cold() {
-    crate::gpu::register_metal_wgsl_compiler();
+    crate::gpu::register_wgsl_compiler();
     SHADER_HOOK.register(ShaderHooks {
         emit_layer: paint::content::shader::emit_element_shader_layer,
         flush_statuses: flush_element_shader_statuses_impl,

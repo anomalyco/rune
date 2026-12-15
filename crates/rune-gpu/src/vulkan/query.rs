@@ -370,7 +370,11 @@ impl VulkanCommandEncoder {
                 &[region],
             );
         }
-        self.emit_transfer_write_barrier();
+        if let Some(layout) = dst.post_write_shader_layout() {
+            self.transition_subresources(dst, dst_mip, 1, dst_base_layer, dst_layer_count, state_for_layout(layout));
+        } else {
+            self.emit_transfer_write_barrier();
+        }
         self.uses.textures.push(src.clone());
         self.uses.textures.push(dst.clone());
         self.record_cmd(2);
@@ -464,7 +468,11 @@ impl VulkanCommandEncoder {
                 );
             }
         }
-        self.emit_transfer_write_barrier();
+        if let Some(layout) = texture.post_write_shader_layout() {
+            self.transition_subresources(texture, range.base_mip_level, mip_count, range.base_array_layer, layer_count, state_for_layout(layout));
+        } else {
+            self.emit_transfer_write_barrier();
+        }
         self.uses.textures.push(texture.clone());
         self.record_cmd(2);
         Ok(())

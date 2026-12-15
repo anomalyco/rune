@@ -7,19 +7,19 @@ use super::{
 
 #[test]
 fn default_wgpu_backends_restricts_windows_to_dx12() {
-    assert_eq!(default_wgpu_backends_for(true), wgpu::Backends::DX12);
-    assert!(!default_wgpu_backends_for(true).contains(wgpu::Backends::VULKAN));
-    assert!(!default_wgpu_backends_for(true).contains(wgpu::Backends::GL));
-    assert_eq!(default_wgpu_backends_for(false), wgpu::Backends::all());
+    assert_eq!(default_wgpu_backends_for(true), crate::Backends::DX12);
+    assert!(!default_wgpu_backends_for(true).contains(crate::Backends::VULKAN));
+    assert!(!default_wgpu_backends_for(true).contains(crate::Backends::GL));
+    assert_eq!(default_wgpu_backends_for(false), crate::Backends::all());
     #[cfg(target_os = "windows")]
-    assert_eq!(default_wgpu_backends(), wgpu::Backends::DX12);
+    assert_eq!(default_wgpu_backends(), crate::Backends::DX12);
     #[cfg(not(target_os = "windows"))]
-    assert_eq!(default_wgpu_backends(), wgpu::Backends::all());
+    assert_eq!(default_wgpu_backends(), crate::Backends::all());
 }
 
 #[test]
 fn android_surface_backends_orders_vulkan_before_gl_as_single_backends() {
-    assert_eq!(ANDROID_SURFACE_BACKENDS, [wgpu::Backends::VULKAN, wgpu::Backends::GL]);
+    assert_eq!(ANDROID_SURFACE_BACKENDS, [crate::Backends::VULKAN, crate::Backends::GL]);
     for backend in ANDROID_SURFACE_BACKENDS {
         assert_eq!(backend.bits().count_ones(), 1, "each Android surface probe must enable one backend: {backend:?}");
     }
@@ -27,13 +27,13 @@ fn android_surface_backends_orders_vulkan_before_gl_as_single_backends() {
 
 #[test]
 fn single_backend_matches_accepts_exact_and_rejects_mismatched_or_mixed() {
-    assert!(single_backend_matches(wgpu::Backend::Vulkan, wgpu::Backends::VULKAN));
-    assert!(single_backend_matches(wgpu::Backend::Gl, wgpu::Backends::GL));
-    assert!(!single_backend_matches(wgpu::Backend::Gl, wgpu::Backends::VULKAN));
-    assert!(!single_backend_matches(wgpu::Backend::Vulkan, wgpu::Backends::GL));
-    assert!(!single_backend_matches(wgpu::Backend::Vulkan, wgpu::Backends::VULKAN | wgpu::Backends::GL));
-    assert!(!single_backend_matches(wgpu::Backend::Gl, wgpu::Backends::all()));
-    assert!(!single_backend_matches(wgpu::Backend::Vulkan, wgpu::Backends::empty()));
+    assert!(single_backend_matches(crate::Backend::Vulkan, crate::Backends::VULKAN));
+    assert!(single_backend_matches(crate::Backend::Gl, crate::Backends::GL));
+    assert!(!single_backend_matches(crate::Backend::Gl, crate::Backends::VULKAN));
+    assert!(!single_backend_matches(crate::Backend::Vulkan, crate::Backends::GL));
+    assert!(!single_backend_matches(crate::Backend::Vulkan, crate::Backends::VULKAN | crate::Backends::GL));
+    assert!(!single_backend_matches(crate::Backend::Gl, crate::Backends::all()));
+    assert!(!single_backend_matches(crate::Backend::Vulkan, crate::Backends::empty()));
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn the_native_backend_falls_back_to_wgpu_when_latched_unavailable() {
 fn describe_reason_reports_unavailable_native_metal_even_when_app_or_env_chose_metal() {
     let floor = if cfg!(target_os = "ios") { 16 } else { 13 };
     let why = Some("Metal device does not support MTLSharedEvent");
-    let empty = wgpu::Features::empty();
+    let empty = crate::Features::empty();
     assert_eq!(
         reason_for(false, None, Some(GpuBackend::Metal), GpuBackend::Metal, Some(floor + 1), why, empty),
         "Rune's Metal backend unavailable: Metal device does not support MTLSharedEvent",
@@ -132,7 +132,7 @@ fn backend_fallback_sites_emit_structured_degraded_diagnostics() {
     super::report_metal_feature_missing();
     super::report_metal_unavailable("no MTLSharedEvent");
     super::report_metal_os_unsupported();
-    super::report_metal_feature_fallback(wgpu::Features::POLYGON_MODE_LINE);
+    super::report_metal_feature_fallback(crate::Features::POLYGON_MODE_LINE);
 
     let list = seen.lock().unwrap();
     assert_eq!(list.len(), 4);
@@ -154,14 +154,14 @@ fn backend_fallback_sites_emit_structured_degraded_diagnostics() {
 #[test]
 #[allow(unsafe_code)]
 fn missing_for_native_ignores_experimental_bits_unless_opted_in() {
-    let native = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::IMMEDIATES;
-    let ray = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
-    let line = wgpu::Features::POLYGON_MODE_LINE;
-    let disabled = wgpu::ExperimentalFeatures::disabled();
+    let native = crate::Features::TIMESTAMP_QUERY | crate::Features::IMMEDIATES;
+    let ray = crate::Features::EXPERIMENTAL_RAY_QUERY;
+    let line = crate::Features::POLYGON_MODE_LINE;
+    let disabled = crate::ExperimentalFeatures::disabled();
     // SAFETY: Pure bitmask test; no GPU device or experimental operation is invoked.
-    let enabled = unsafe { wgpu::ExperimentalFeatures::enabled() };
+    let enabled = unsafe { crate::ExperimentalFeatures::enabled() };
 
-    assert_eq!(super::missing_for_native(ray, native, disabled), wgpu::Features::empty());
+    assert_eq!(super::missing_for_native(ray, native, disabled), crate::Features::empty());
     assert_eq!(super::missing_for_native(ray | line, native, disabled), line);
     assert_eq!(super::missing_for_native(ray, native, enabled), ray);
     assert_eq!(super::missing_for_native(ray | line, native, enabled), ray | line);
@@ -170,16 +170,16 @@ fn missing_for_native_ignores_experimental_bits_unless_opted_in() {
 #[test]
 fn rune_gpu_backend_gl_and_gles_select_gl_and_linux_default_is_vulkan_only() {
     for value in ["gl", "gles", "GL", "GLES", " gl ", " Gles "] {
-        assert_eq!(wgpu_backends_override_for(Some(value)), Some(wgpu::Backends::GL), "{value:?}");
+        assert_eq!(wgpu_backends_override_for(Some(value)), Some(crate::Backends::GL), "{value:?}");
         // Linux (linux = true, gles_enabled = true): forces Backends::GL and disables lazy fallback.
-        assert_eq!(active_wgpu_backends_for(false, true, true, Some(value)), wgpu::Backends::GL, "{value:?}");
+        assert_eq!(active_wgpu_backends_for(false, true, true, Some(value)), crate::Backends::GL, "{value:?}");
         assert!(!linux_lazy_gl_enabled_for(true, Some(value)), "{value:?}");
         // Android (linux = false, gles_enabled = true): forces Backends::GL.
-        assert_eq!(active_wgpu_backends_for(false, false, true, Some(value)), wgpu::Backends::GL, "{value:?}");
+        assert_eq!(active_wgpu_backends_for(false, false, true, Some(value)), crate::Backends::GL, "{value:?}");
         // Windows (windows = true, linux = false, gles_enabled = false): stays strictly DX12.
-        assert_eq!(active_wgpu_backends_for(true, false, false, Some(value)), wgpu::Backends::DX12, "{value:?}");
+        assert_eq!(active_wgpu_backends_for(true, false, false, Some(value)), crate::Backends::DX12, "{value:?}");
         // Apple / non-GLES targets: stays Backends::all().
-        assert_eq!(active_wgpu_backends_for(false, false, false, Some(value)), wgpu::Backends::all(), "{value:?}");
+        assert_eq!(active_wgpu_backends_for(false, false, false, Some(value)), crate::Backends::all(), "{value:?}");
         // Never routes to native Metal and does not count as defaulted.
         assert_eq!(resolve(Some(value), Some(GpuBackend::Metal)), GpuBackend::Wgpu, "{value:?}");
         assert!(!defaulted(Some(value), None), "{value:?}");
@@ -188,18 +188,18 @@ fn rune_gpu_backend_gl_and_gles_select_gl_and_linux_default_is_vulkan_only() {
         assert_eq!(wgpu_backends_override_for(value), None, "{value:?}");
         // Default Linux initial backend set is strictly Backends::VULKAN (never includes GL!).
         let linux_default = active_wgpu_backends_for(false, true, true, value);
-        assert_eq!(linux_default, wgpu::Backends::VULKAN, "{value:?}");
-        assert!(!linux_default.contains(wgpu::Backends::GL), "{value:?}");
+        assert_eq!(linux_default, crate::Backends::VULKAN, "{value:?}");
+        assert!(!linux_default.contains(crate::Backends::GL), "{value:?}");
         assert!(linux_lazy_gl_enabled_for(true, value), "{value:?}");
         assert!(!linux_lazy_gl_enabled_for(false, value), "{value:?}");
         // Android without override stays Backends::all(); Windows stays strictly DX12.
-        assert_eq!(active_wgpu_backends_for(false, false, true, value), wgpu::Backends::all(), "{value:?}");
-        assert_eq!(active_wgpu_backends_for(true, false, false, value), wgpu::Backends::DX12, "{value:?}");
+        assert_eq!(active_wgpu_backends_for(false, false, true, value), crate::Backends::all(), "{value:?}");
+        assert_eq!(active_wgpu_backends_for(true, false, false, value), crate::Backends::DX12, "{value:?}");
     }
     #[cfg(target_os = "linux")]
     if wgpu_backends_override_for(super::env().as_deref()).is_none() {
-        assert_eq!(super::active_wgpu_backends(), wgpu::Backends::VULKAN);
-        assert!(!super::active_wgpu_backends().contains(wgpu::Backends::GL));
+        assert_eq!(super::active_wgpu_backends(), crate::Backends::VULKAN);
+        assert!(!super::active_wgpu_backends().contains(crate::Backends::GL));
     }
     assert_eq!(non_apple_reason_for(true, Some("gl")), "RUNE_GPU_BACKEND=gl");
     assert_eq!(non_apple_reason_for(true, Some(" GLES ")), "RUNE_GPU_BACKEND=gles");

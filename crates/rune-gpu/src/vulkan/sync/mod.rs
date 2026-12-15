@@ -631,21 +631,22 @@ impl VulkanQueue {
 
     /// Atomically submits `command_buffers` with cross-device validation (P0-5), mapped-buffer
     /// rejection (P0-2), submission-ordered layout fixups (P1-1), and cycle-free retirement (P1-4).
-    pub fn submit(&self, command_buffers: Vec<VulkanCommandBuffer>) -> Result<u64, VulkanError> {
-        self.submit_inner(command_buffers, None)
-    }
+    pub fn submit(&self, cbs: Vec<VulkanCommandBuffer>) -> Result<u64, VulkanError> { self.submit_inner(cbs, &mut []) }
 
     /// Frame-bound submission pairing `target`'s acquire-wait and present-signal semaphores
     /// strictly to this submission (P0-7, P1-3).
-    pub fn submit_for_surface(
-        &self, command_buffers: Vec<VulkanCommandBuffer>, target: &mut VulkanSurfaceTexture,
-    ) -> Result<u64, VulkanError> {
-        check_same_device(&self.shared, &target.generation.device)?;
-        self.submit_inner(command_buffers, Some(target))
+    pub fn submit_for_surface(&self, cbs: Vec<VulkanCommandBuffer>, target: &mut VulkanSurfaceTexture) -> Result<u64, VulkanError> {
+        self.submit_for_surfaces(cbs, &mut [target])
+    }
+
+    /// Frame-bound submission pairing touched swapchain targets' semaphores to this submission (P0-2).
+    pub fn submit_for_surfaces(&self, cbs: Vec<VulkanCommandBuffer>, targets: &mut [&mut VulkanSurfaceTexture]) -> Result<u64, VulkanError> {
+        for t in targets.iter() { check_same_device(&self.shared, &t.generation.device)?; }
+        self.submit_inner(cbs, targets)
     }
 
     fn submit_inner(
-        &self, mut command_buffers: Vec<VulkanCommandBuffer>, surface_target: Option<&mut VulkanSurfaceTexture>,
+        &self, mut command_buffers: Vec<VulkanCommandBuffer>, surface_targets: &mut [&mut VulkanSurfaceTexture],
     ) -> Result<u64, VulkanError> {
         if self.shared.is_lost() || self.shared.error_hub.is_destroyed_or_lost() { return Err(VulkanError::DeviceLost); }
         for cb in &command_buffers { check_same_device(&self.shared, &cb.shared)?; }
@@ -703,14 +704,9 @@ impl VulkanQueue {
         }
         let mut sig_sems = Vec::with_capacity(2);
         let mut sig_vals = Vec::with_capacity(2);
-        if let Some(ref target) = surface_target {
-            if !target.acquire_consumed {
-                wait_sems.push(target.acquire_semaphore());
-                wait_stages.push(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT);
-                wait_vals.push(0);
-            }
-            sig_sems.push(target.present_semaphore());
-            sig_vals.push(0);
+        for target in surface_targets.iter() {
+            if !target.acquire_consumed { wait_sems.push(target.acquire_semaphore()); wait_stages.push(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT); wait_vals.push(0); }
+            sig_sems.push(target.present_semaphore()); sig_vals.push(0);
         }
 
         let fence = match &signal {
@@ -756,9 +752,7 @@ impl VulkanQueue {
                     }
                     post_maps.append(&mut cb.uses.deferred_maps);
                 }
-                if let Some(target) = surface_target {
-                    target.record_submit_consumption(serial);
-                }
+                for target in surface_targets.iter_mut() { target.record_submit_consumption(serial); }
                 self.shared.sync.commit_submit(signal, retained);
                 drop(submit_guard);
                 for (buf, mode, range, cb) in post_maps {

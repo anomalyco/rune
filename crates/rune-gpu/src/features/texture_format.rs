@@ -9,7 +9,11 @@ use super::{METAL_FEATURES, SAMPLE_AND_COPY_USAGES, SampleCounts};
 /// [`METAL_FEATURES`].
 pub(crate) const fn is_mapped_texture_format(format: wgpu::TextureFormat) -> bool {
     use crate::mipmap::TextureFormatClass as C;
-    match crate::mipmap::classify_texture_format(format) {
+    #[cfg(wgpu_backend)]
+    let class = crate::mipmap::classify_texture_format(format);
+    #[cfg(not(wgpu_backend))]
+    let class = crate::mipmap::classify_wgpu_texture_format(format);
+    match class {
         C::ColorLinearFull
         | C::Rgb10a2Unorm
         | C::ColorSrgb
@@ -133,7 +137,11 @@ pub(crate) fn texture_format_features(
     } else {
         F::empty()
     };
-    let (allowed_usages, flags) = match crate::mipmap::classify_texture_format(format) {
+    #[cfg(wgpu_backend)]
+    let class = crate::mipmap::classify_texture_format(format);
+    #[cfg(not(wgpu_backend))]
+    let class = crate::mipmap::classify_wgpu_texture_format(format);
+    let (allowed_usages, flags) = match class {
         // Compressed formats and Rgb9e5Ufloat: strictly sample, filter, and copy only.
         C::SampleCopyFilter => (SAMPLE_AND_COPY_USAGES, F::FILTERABLE),
         // Depth/stencil and Rgb10a2Uint: attachment + sample/copy + MSAA, never storage or blend.

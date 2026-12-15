@@ -7,7 +7,7 @@ use super::{choose, clear, current, filter, filter_with, is_enabled, resolve, re
 /// Serializes tests that touch the process-wide experimental token static.
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-struct ResetGuard(wgpu::ExperimentalFeatures);
+struct ResetGuard(crate::ExperimentalFeatures);
 
 impl Drop for ResetGuard {
     fn drop(&mut self) {
@@ -16,10 +16,10 @@ impl Drop for ResetGuard {
 }
 
 #[allow(unsafe_code)]
-fn enabled_token() -> wgpu::ExperimentalFeatures {
+fn enabled_token() -> crate::ExperimentalFeatures {
     // SAFETY: Pure unit test verifying token propagation and bitmask filtering; no experimental
     // GPU operations with UB bugs are executed here.
-    unsafe { wgpu::ExperimentalFeatures::enabled() }
+    unsafe { crate::ExperimentalFeatures::enabled() }
 }
 
 #[test]
@@ -31,7 +31,7 @@ fn choose_tracks_effective_changes_and_clear_resets_to_disabled() {
     assert!(!current().is_enabled());
     assert!(!is_enabled());
     assert!(
-        !choose(wgpu::ExperimentalFeatures::disabled()),
+        !choose(crate::ExperimentalFeatures::disabled()),
         "repeating disabled is a no-op",
     );
 
@@ -43,10 +43,10 @@ fn choose_tracks_effective_changes_and_clear_resets_to_disabled() {
         "repeating enabled is a no-op",
     );
 
-    assert!(choose(wgpu::ExperimentalFeatures::disabled()));
+    assert!(choose(crate::ExperimentalFeatures::disabled()));
     assert!(!current().is_enabled());
     assert!(!is_enabled());
-    assert!(!choose(wgpu::ExperimentalFeatures::disabled()));
+    assert!(!choose(crate::ExperimentalFeatures::disabled()));
 
     assert!(choose(enabled_token()));
     clear();
@@ -55,29 +55,29 @@ fn choose_tracks_effective_changes_and_clear_resets_to_disabled() {
 
 #[test]
 fn filter_with_strips_all_experimental_bits_only_when_disabled() {
-    let all_exp = wgpu::Features::all_experimental_mask();
+    let all_exp = crate::Features::all_experimental_mask();
     assert!(
-        all_exp.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
+        all_exp.contains(crate::Features::EXPERIMENTAL_RAY_QUERY),
         "sanity check: EXPERIMENTAL_RAY_QUERY is part of all_experimental_mask",
     );
     assert!(
-        all_exp.contains(wgpu::Features::EXPERIMENTAL_MESH_SHADER),
+        all_exp.contains(crate::Features::EXPERIMENTAL_MESH_SHADER),
         "sanity check: EXPERIMENTAL_MESH_SHADER is part of all_experimental_mask",
     );
 
-    let stable = wgpu::Features::TIMESTAMP_QUERY
-        | wgpu::Features::IMMEDIATES
-        | wgpu::Features::POLYGON_MODE_LINE;
+    let stable = crate::Features::TIMESTAMP_QUERY
+        | crate::Features::IMMEDIATES
+        | crate::Features::POLYGON_MODE_LINE;
     let mixed = stable | all_exp;
 
     assert_eq!(
-        filter_with(mixed, wgpu::ExperimentalFeatures::disabled()),
+        filter_with(mixed, crate::ExperimentalFeatures::disabled()),
         stable,
         "disabled must drop every experimental bit while preserving stable bits",
     );
     assert_eq!(
-        filter_with(all_exp, wgpu::ExperimentalFeatures::disabled()),
-        wgpu::Features::empty(),
+        filter_with(all_exp, crate::ExperimentalFeatures::disabled()),
+        crate::Features::empty(),
     );
     assert_eq!(
         filter_with(mixed, enabled_token()),
@@ -88,16 +88,16 @@ fn filter_with_strips_all_experimental_bits_only_when_disabled() {
 
 #[test]
 fn resolve_with_matrix_covers_opt_out_opt_in_and_least_privilege() {
-    let all_exp = wgpu::Features::all_experimental_mask();
-    let stable = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::DUAL_SOURCE_BLENDING;
-    let ray = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
-    let mesh = wgpu::Features::EXPERIMENTAL_MESH_SHADER;
+    let all_exp = crate::Features::all_experimental_mask();
+    let stable = crate::Features::TIMESTAMP_QUERY | crate::Features::DUAL_SOURCE_BLENDING;
+    let ray = crate::Features::EXPERIMENTAL_RAY_QUERY;
+    let mesh = crate::Features::EXPERIMENTAL_MESH_SHADER;
 
     // 1. Default (disabled): adapter supports ray + mesh, compositor asks for both.
     let (req, tok) = resolve_with(
         stable | ray | mesh,
         stable | ray | mesh,
-        wgpu::ExperimentalFeatures::disabled(),
+        crate::ExperimentalFeatures::disabled(),
     );
     assert_eq!(req, stable);
     assert!(!tok.is_enabled());
@@ -128,10 +128,10 @@ fn resolve_and_filter_follow_process_wide_state_and_gate_limits() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _reset = ResetGuard(current());
 
-    let ray = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
-    let mesh = wgpu::Features::EXPERIMENTAL_MESH_SHADER;
-    let stable = wgpu::Features::TIMESTAMP_QUERY;
-    let mut adapter_limits = wgpu::Limits::default();
+    let ray = crate::Features::EXPERIMENTAL_RAY_QUERY;
+    let mesh = crate::Features::EXPERIMENTAL_MESH_SHADER;
+    let stable = crate::Features::TIMESTAMP_QUERY;
+    let mut adapter_limits = crate::Limits::default();
     adapter_limits.max_blas_primitive_count = 1024;
     adapter_limits.max_blas_geometry_count = 64;
     adapter_limits.max_tlas_instance_count = 256;
@@ -144,7 +144,7 @@ fn resolve_and_filter_follow_process_wide_state_and_gate_limits() {
     assert_eq!(req_off, stable);
     assert!(!tok_off.is_enabled());
     let limits_off = crate::limits::apply_with(
-        wgpu::Limits::default(),
+        crate::Limits::default(),
         &adapter_limits,
         req_off,
         |adapter, limits| *limits = adapter.clone(),
@@ -161,7 +161,7 @@ fn resolve_and_filter_follow_process_wide_state_and_gate_limits() {
     assert_eq!(req_on, stable | ray);
     assert!(tok_on.is_enabled());
     let limits_on = crate::limits::apply_with(
-        wgpu::Limits::default(),
+        crate::Limits::default(),
         &adapter_limits,
         req_on,
         |adapter, limits| *limits = adapter.clone(),

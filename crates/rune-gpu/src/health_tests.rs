@@ -27,9 +27,9 @@ fn different_errors_are_logged_until_the_limit() {
 fn error_scopes_are_pushed_and_popped_in_strict_reverse_order_without_short_circuit() {
     use std::cell::RefCell;
 
-    let stack = RefCell::new(Vec::<(u32, wgpu::ErrorFilter)>::new());
-    let pushed = RefCell::new(Vec::<wgpu::ErrorFilter>::new());
-    let popped = RefCell::new(Vec::<wgpu::ErrorFilter>::new());
+    let stack = RefCell::new(Vec::<(u32, crate::ErrorFilter)>::new());
+    let pushed = RefCell::new(Vec::<crate::ErrorFilter>::new());
+    let popped = RefCell::new(Vec::<crate::ErrorFilter>::new());
     let next_id = RefCell::new(0u32);
 
     let (value, errors) = with_error_scopes_using(
@@ -65,22 +65,22 @@ fn error_scopes_are_pushed_and_popped_in_strict_reverse_order_without_short_circ
     assert_eq!(
         *pushed.borrow(),
         [
-            wgpu::ErrorFilter::Validation,
-            wgpu::ErrorFilter::OutOfMemory,
-            wgpu::ErrorFilter::Internal,
+            crate::ErrorFilter::Validation,
+            crate::ErrorFilter::OutOfMemory,
+            crate::ErrorFilter::Internal,
         ]
     );
     assert_eq!(
         *popped.borrow(),
         [
-            wgpu::ErrorFilter::Internal,
-            wgpu::ErrorFilter::OutOfMemory,
-            wgpu::ErrorFilter::Validation,
+            crate::ErrorFilter::Internal,
+            crate::ErrorFilter::OutOfMemory,
+            crate::ErrorFilter::Validation,
         ]
     );
-    assert_eq!(errors.internal, Some(wgpu::ErrorFilter::Internal));
-    assert_eq!(errors.memory, Some(wgpu::ErrorFilter::OutOfMemory));
-    assert_eq!(errors.validation, Some(wgpu::ErrorFilter::Validation));
+    assert_eq!(errors.internal, Some(crate::ErrorFilter::Internal));
+    assert_eq!(errors.memory, Some(crate::ErrorFilter::OutOfMemory));
+    assert_eq!(errors.validation, Some(crate::ErrorFilter::Validation));
 }
 
 #[test]
@@ -385,9 +385,9 @@ fn cached_instance_unlocked_skips_insert_when_generation_advances_during_create(
 #[cfg(target_os = "windows")]
 #[test]
 fn dxgi_instance_is_current_reports_true_for_fresh_dx12_instance() {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::DX12;
-    let instance = wgpu::Instance::new(desc);
+    let mut desc = crate::InstanceDescriptor::new_without_display_handle();
+    desc.backends = crate::Backends::DX12;
+    let instance = crate::Instance::new(desc);
     assert!(
         instance_is_current(&instance),
         "a freshly created DX12 instance must have a current DXGI factory"

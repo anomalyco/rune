@@ -180,7 +180,7 @@ rune-core = { path = "crates/rune-core", default-features = false }
 rune-edit = { path = "crates/rune-edit", default-features = false }
 rune-embed = { path = "crates/rune-embed" }
 rune-fx = { path = "crates/rune-fx" }
-rune-gpu = { path = "crates/rune-gpu", default-features = false, features = ["wgpu-webgpu"] }
+rune-gpu = { path = "crates/rune-gpu", default-features = false }
 rune-headless = { path = "crates/rune-headless" }
 rune-highlights = { path = "crates/rune-highlights" }
 rune-image = { path = "crates/rune-image", default-features = false }

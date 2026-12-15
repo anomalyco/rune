@@ -51,7 +51,7 @@ fn dx12_compiler_is_dxc_only_by_full_path_beside_the_executable() {
     std::fs::write(app_dir.join("dxil.dll"), b"dxil").unwrap();
 
     assert!(
-        matches!(from_exe(Some(&app_exe)), wgpu::Dx12Compiler::Fxc),
+        matches!(from_exe(Some(&app_exe)), crate::Dx12Compiler::Fxc),
         "absent dxcompiler.dll beside the executable must fall back to FXC",
     );
 
@@ -59,7 +59,7 @@ fn dx12_compiler_is_dxc_only_by_full_path_beside_the_executable() {
     let dir_named_dll = app_dir.join(DXC_DLL);
     std::fs::create_dir(&dir_named_dll).unwrap();
     assert!(
-        matches!(from_exe(Some(&app_exe)), wgpu::Dx12Compiler::Fxc),
+        matches!(from_exe(Some(&app_exe)), crate::Dx12Compiler::Fxc),
         "directory named dxcompiler.dll must fall back to FXC",
     );
     std::fs::remove_dir(&dir_named_dll).unwrap();
@@ -71,7 +71,7 @@ fn dx12_compiler_is_dxc_only_by_full_path_beside_the_executable() {
     let expected = app_dir.join(DXC_DLL);
     std::fs::write(&expected, b"dxc").unwrap();
     match from_exe(Some(&app_exe)) {
-        wgpu::Dx12Compiler::DynamicDxc { dxc_path } => {
+        crate::Dx12Compiler::DynamicDxc { dxc_path } => {
             let resolved = Path::new(&dxc_path);
             assert_eq!(resolved, expected.as_path());
             assert!(resolved.is_absolute(), "dxc_path must be absolute: {dxc_path}");
@@ -85,27 +85,27 @@ fn dx12_compiler_is_dxc_only_by_full_path_beside_the_executable() {
     // Removing dxcompiler.dll restores clean FXC fallback.
     std::fs::remove_file(&expected).unwrap();
     assert!(
-        matches!(from_exe(Some(&app_exe)), wgpu::Dx12Compiler::Fxc),
+        matches!(from_exe(Some(&app_exe)), crate::Dx12Compiler::Fxc),
         "removing dxcompiler.dll beside the executable must fall back to FXC",
     );
 }
 
 #[test]
 fn dx12_compiler_rejects_none_and_relative_paths() {
-    assert!(matches!(from_exe(None), wgpu::Dx12Compiler::Fxc));
-    assert!(matches!(from_exe(Some(Path::new("app.exe"))), wgpu::Dx12Compiler::Fxc));
-    assert!(matches!(from_exe(Some(Path::new("sub/app.exe"))), wgpu::Dx12Compiler::Fxc));
-    assert!(matches!(from_exe_dir(Path::new("")), wgpu::Dx12Compiler::Fxc));
-    assert!(matches!(from_exe_dir(Path::new(".")), wgpu::Dx12Compiler::Fxc));
-    assert!(matches!(from_dll(Path::new(DXC_DLL)), wgpu::Dx12Compiler::Fxc));
+    assert!(matches!(from_exe(None), crate::Dx12Compiler::Fxc));
+    assert!(matches!(from_exe(Some(Path::new("app.exe"))), crate::Dx12Compiler::Fxc));
+    assert!(matches!(from_exe(Some(Path::new("sub/app.exe"))), crate::Dx12Compiler::Fxc));
+    assert!(matches!(from_exe_dir(Path::new("")), crate::Dx12Compiler::Fxc));
+    assert!(matches!(from_exe_dir(Path::new(".")), crate::Dx12Compiler::Fxc));
+    assert!(matches!(from_dll(Path::new(DXC_DLL)), crate::Dx12Compiler::Fxc));
 
     #[cfg(target_os = "windows")]
     {
         // Drive-relative and root-relative paths are not absolute on Windows and must be rejected.
-        assert!(matches!(from_exe(Some(Path::new(r"X:app.exe"))), wgpu::Dx12Compiler::Fxc));
-        assert!(matches!(from_exe(Some(Path::new(r"\dir\app.exe"))), wgpu::Dx12Compiler::Fxc));
-        assert!(matches!(from_exe_dir(Path::new(r"X:relative")), wgpu::Dx12Compiler::Fxc));
-        assert!(matches!(from_exe_dir(Path::new(r"\root-relative")), wgpu::Dx12Compiler::Fxc));
+        assert!(matches!(from_exe(Some(Path::new(r"X:app.exe"))), crate::Dx12Compiler::Fxc));
+        assert!(matches!(from_exe(Some(Path::new(r"\dir\app.exe"))), crate::Dx12Compiler::Fxc));
+        assert!(matches!(from_exe_dir(Path::new(r"X:relative")), crate::Dx12Compiler::Fxc));
+        assert!(matches!(from_exe_dir(Path::new(r"\root-relative")), crate::Dx12Compiler::Fxc));
     }
 }
 
@@ -114,10 +114,10 @@ fn pick_is_cached_and_never_returns_bare_dll_name() {
     let first = pick();
     let second = pick();
     match (&first, &second) {
-        (wgpu::Dx12Compiler::Fxc, wgpu::Dx12Compiler::Fxc) => {}
+        (crate::Dx12Compiler::Fxc, crate::Dx12Compiler::Fxc) => {}
         (
-            wgpu::Dx12Compiler::DynamicDxc { dxc_path: a },
-            wgpu::Dx12Compiler::DynamicDxc { dxc_path: b },
+            crate::Dx12Compiler::DynamicDxc { dxc_path: a },
+            crate::Dx12Compiler::DynamicDxc { dxc_path: b },
         ) => {
             assert_eq!(a, b);
             assert!(Path::new(a).is_absolute(), "picked dxc_path must be absolute: {a}");
@@ -135,7 +135,7 @@ fn pick_is_cached_and_never_returns_bare_dll_name() {
             .unwrap_or(false);
     if !exe_has_dxc {
         assert!(
-            matches!(first, wgpu::Dx12Compiler::Fxc),
+            matches!(first, crate::Dx12Compiler::Fxc),
             "expected FXC when no dxcompiler.dll sits beside the test binary, got {first:?}",
         );
     }
@@ -145,7 +145,7 @@ fn pick_is_cached_and_never_returns_bare_dll_name() {
 fn create_with_fxc_fallback_keeps_dynamic_dxc_when_instance_initializes() {
     let mut attempts = Vec::new();
     let mut fallbacks = Vec::new();
-    let compiler = wgpu::Dx12Compiler::DynamicDxc {
+    let compiler = crate::Dx12Compiler::DynamicDxc {
         dxc_path: r"C:\app\dxcompiler.dll".to_owned(),
     };
 
@@ -153,8 +153,8 @@ fn create_with_fxc_fallback_keeps_dynamic_dxc_when_instance_initializes() {
         compiler,
         |c| {
             let tag = match c {
-                wgpu::Dx12Compiler::DynamicDxc { dxc_path } => format!("dxc:{dxc_path}"),
-                wgpu::Dx12Compiler::Fxc => "fxc".to_owned(),
+                crate::Dx12Compiler::DynamicDxc { dxc_path } => format!("dxc:{dxc_path}"),
+                crate::Dx12Compiler::Fxc => "fxc".to_owned(),
                 other => format!("other:{other:?}"),
             };
             attempts.push(tag.clone());
@@ -173,7 +173,7 @@ fn create_with_fxc_fallback_keeps_dynamic_dxc_when_instance_initializes() {
 fn create_with_fxc_fallback_retries_fxc_when_dynamic_dxc_fails_init() {
     let mut attempts = Vec::new();
     let mut fallbacks = Vec::new();
-    let compiler = wgpu::Dx12Compiler::DynamicDxc {
+    let compiler = crate::Dx12Compiler::DynamicDxc {
         dxc_path: r"C:\app\dxcompiler.dll".to_owned(),
     };
 
@@ -181,8 +181,8 @@ fn create_with_fxc_fallback_retries_fxc_when_dynamic_dxc_fails_init() {
         compiler,
         |c| {
             let (ready, tag) = match c {
-                wgpu::Dx12Compiler::DynamicDxc { dxc_path } => (false, format!("dxc:{dxc_path}")),
-                wgpu::Dx12Compiler::Fxc => (true, "fxc".to_owned()),
+                crate::Dx12Compiler::DynamicDxc { dxc_path } => (false, format!("dxc:{dxc_path}")),
+                crate::Dx12Compiler::Fxc => (true, "fxc".to_owned()),
                 other => (false, format!("other:{other:?}")),
             };
             attempts.push(tag.clone());
@@ -204,7 +204,7 @@ fn create_with_fxc_fallback_does_not_latch_when_fxc_retry_also_fails() {
     let notice = OnceLock::new();
     let reported = AtomicBool::new(false);
     let dxc_path = r"C:\app\dxcompiler.dll".to_owned();
-    let compiler = wgpu::Dx12Compiler::DynamicDxc {
+    let compiler = crate::Dx12Compiler::DynamicDxc {
         dxc_path: dxc_path.clone(),
     };
 
@@ -212,8 +212,8 @@ fn create_with_fxc_fallback_does_not_latch_when_fxc_retry_also_fails() {
         compiler,
         |c| {
             let tag = match c {
-                wgpu::Dx12Compiler::DynamicDxc { dxc_path } => format!("dxc:{dxc_path}"),
-                wgpu::Dx12Compiler::Fxc => "fxc".to_owned(),
+                crate::Dx12Compiler::DynamicDxc { dxc_path } => format!("dxc:{dxc_path}"),
+                crate::Dx12Compiler::Fxc => "fxc".to_owned(),
                 other => format!("other:{other:?}"),
             };
             attempts.push(tag.clone());
@@ -233,10 +233,10 @@ fn create_with_fxc_fallback_does_not_latch_when_fxc_retry_also_fails() {
     );
     assert!(
         matches!(
-            pick_with_latch(&latch, || wgpu::Dx12Compiler::DynamicDxc {
+            pick_with_latch(&latch, || crate::Dx12Compiler::DynamicDxc {
                 dxc_path: dxc_path.clone(),
             }),
-            wgpu::Dx12Compiler::DynamicDxc { .. }
+            crate::Dx12Compiler::DynamicDxc { .. }
         ),
         "effective compiler must remain DynamicDxc when FXC retry also failed",
     );
@@ -254,7 +254,7 @@ fn create_with_fxc_fallback_does_not_retry_when_fxc_already_requested() {
     let mut fallbacks = 0usize;
 
     let chosen = create_with_fxc_fallback(
-        wgpu::Dx12Compiler::Fxc,
+        crate::Dx12Compiler::Fxc,
         |_| {
             attempts += 1;
             false
@@ -391,9 +391,9 @@ fn vendored_dx12_compiler_defers_fallback_to_rune_and_keeps_dll_defense() {
 #[cfg(target_os = "windows")]
 #[test]
 fn corrupt_dynamic_dxc_falls_back_to_fxc_and_initializes_dx12() {
-    use rune_core::diagnostic::{
-        DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics,
-    };
+    #[cfg(not(direct_dx12))]
+    use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem};
+    use rune_core::diagnostic::tap_diagnostics;
 
     let root = TempDir::new("corrupt-dxc");
     let corrupt_dll = root.path().join(DXC_DLL);
@@ -405,7 +405,7 @@ fn corrupt_dynamic_dxc_falls_back_to_fxc_and_initializes_dx12() {
 
     let initial = pick_with_latch(&latch, || from_dll(&corrupt_dll));
     assert!(
-        matches!(initial, wgpu::Dx12Compiler::DynamicDxc { .. }),
+        matches!(initial, crate::Dx12Compiler::DynamicDxc { .. }),
         "expected DynamicDxc for explicit full path to test file, got {initial:?}",
     );
 
@@ -416,10 +416,10 @@ fn corrupt_dynamic_dxc_falls_back_to_fxc_and_initializes_dx12() {
         initial,
         |shader_compiler| {
             unrelated_attempts.push(shader_compiler.clone());
-            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-            desc.backends = wgpu::Backends::empty();
+            let mut desc = crate::InstanceDescriptor::new_without_display_handle();
+            desc.backends = crate::Backends::empty();
             desc.backend_options.dx12.shader_compiler = shader_compiler;
-            wgpu::Instance::new(desc)
+            crate::Instance::new(desc)
         },
         super::instance_has_dx12,
         |path| {
@@ -428,8 +428,8 @@ fn corrupt_dynamic_dxc_falls_back_to_fxc_and_initializes_dx12() {
     );
     assert!(!super::instance_has_dx12(&unrelated));
     assert_eq!(unrelated_attempts.len(), 2);
-    assert!(matches!(unrelated_attempts[0], wgpu::Dx12Compiler::DynamicDxc { .. }));
-    assert!(matches!(unrelated_attempts[1], wgpu::Dx12Compiler::Fxc));
+    assert!(matches!(unrelated_attempts[0], crate::Dx12Compiler::DynamicDxc { .. }));
+    assert!(matches!(unrelated_attempts[1], crate::Dx12Compiler::Fxc));
     assert!(
         !latch.load(Ordering::Acquire),
         "unrelated DX12 init failure must not latch FXC fallback",
@@ -437,7 +437,7 @@ fn corrupt_dynamic_dxc_falls_back_to_fxc_and_initializes_dx12() {
     assert!(
         matches!(
             pick_with_latch(&latch, || from_dll(&corrupt_dll)),
-            wgpu::Dx12Compiler::DynamicDxc { .. }
+            crate::Dx12Compiler::DynamicDxc { .. }
         ),
         "effective compiler must stay DynamicDxc after an unrelated failure",
     );
@@ -467,10 +467,10 @@ fn corrupt_dynamic_dxc_falls_back_to_fxc_and_initializes_dx12() {
         pick_with_latch(&latch, || from_dll(&corrupt_dll)),
         |shader_compiler| {
             attempts.push(shader_compiler.clone());
-            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-            desc.backends = wgpu::Backends::DX12;
+            let mut desc = crate::InstanceDescriptor::new_without_display_handle();
+            desc.backends = crate::Backends::DX12;
             desc.backend_options.dx12.shader_compiler = shader_compiler;
-            wgpu::Instance::new(desc)
+            crate::Instance::new(desc)
         },
         super::instance_has_dx12,
         |path| {
@@ -478,13 +478,26 @@ fn corrupt_dynamic_dxc_falls_back_to_fxc_and_initializes_dx12() {
         },
     );
 
+    #[cfg(direct_dx12)]
+    {
+        // Direct DX12 never loads `dxcompiler.dll` at instance creation, so the first attempt
+        // succeeds directly even when a corrupt `dxcompiler.dll` sits beside the executable.
+        assert_eq!(attempts.len(), 1);
+        assert!(
+            super::instance_has_dx12(&instance),
+            "direct DX12 initializes cleanly without loading dxcompiler.dll",
+        );
+        let _ = (&latch, &notice, &reported, &seen);
+    }
+    #[cfg(not(direct_dx12))]
+    {
     assert_eq!(
         attempts.len(),
         2,
         "DynamicDxc failure must surface to create_with_fxc_fallback and retry with FXC",
     );
-    assert!(matches!(attempts[0], wgpu::Dx12Compiler::DynamicDxc { .. }));
-    assert!(matches!(attempts[1], wgpu::Dx12Compiler::Fxc));
+    assert!(matches!(attempts[0], crate::Dx12Compiler::DynamicDxc { .. }));
+    assert!(matches!(attempts[1], crate::Dx12Compiler::Fxc));
     assert!(
         super::instance_has_dx12(&instance),
         "a corrupt dxcompiler.dll must fall back to FXC and still initialize a DX12 instance",
@@ -494,7 +507,7 @@ fn corrupt_dynamic_dxc_falls_back_to_fxc_and_initializes_dx12() {
         "confirmed FXC recovery must latch FXC fallback",
     );
     assert!(
-        matches!(pick_with_latch(&latch, || from_dll(&corrupt_dll)), wgpu::Dx12Compiler::Fxc),
+        matches!(pick_with_latch(&latch, || from_dll(&corrupt_dll)), crate::Dx12Compiler::Fxc),
         "effective compiler must return FXC after confirmed recovery",
     );
     assert!(
@@ -515,9 +528,10 @@ fn corrupt_dynamic_dxc_falls_back_to_fxc_and_initializes_dx12() {
     assert!(list[0].4.contains(DXC_DLL), "got: {}", list[0].4);
     assert!(list[0].4.contains("d3dcompiler_47.dll"), "got: {}", list[0].4);
 
-    let adapters = rune_core::task::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+    let adapters = rune_core::task::block_on(instance.enumerate_adapters(crate::Backends::DX12));
     assert!(
         !adapters.is_empty(),
         "DX12 instance recovered from corrupt dxcompiler.dll must enumerate adapters (at least WARP)",
     );
+    }
 }

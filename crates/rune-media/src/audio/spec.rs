@@ -333,7 +333,7 @@ pub(crate) struct SinkWaker {
 
 impl SinkWaker {
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn new(
+    pub(super) fn new(
         pending: Arc<AtomicBool>,
         inner: Weak<Mutex<Inner>>,
         condvar: Weak<Condvar>,

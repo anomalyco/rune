@@ -728,20 +728,12 @@ impl super::Gpu {
 
     /// Whether `self.instance` borrows the same DX12 `IDXGIFactory4` instance as `other`.
     #[cfg(target_os = "windows")]
-    #[allow(unsafe_code)]
     pub(crate) fn shares_dx12_instance(&self, other: &rune_gpu::Instance) -> bool {
         use windows::core::Interface;
-        // SAFETY: borrows wgpu's DX12 HAL instance only to read its `IDXGIFactory4` pointer.
-        let a = unsafe { self.instance.as_hal::<rune_gpu::hal::api::Dx12>() }.map(|hal| {
-            // SAFETY: `hal` is a live DX12 instance borrowed for the duration of this closure.
-            unsafe { hal.raw_factory4() }.as_raw()
-        });
-        // SAFETY: borrows `other`'s DX12 HAL instance only to read its `IDXGIFactory4` pointer.
-        let b = unsafe { other.as_hal::<rune_gpu::hal::api::Dx12>() }.map(|hal| {
-            // SAFETY: `hal` is a live DX12 instance borrowed for the duration of this closure.
-            unsafe { hal.raw_factory4() }.as_raw()
-        });
-        matches!((a, b), (Some(pa), Some(pb)) if pa == pb)
+        matches!(
+            (self.instance.raw_factory(), other.raw_factory()),
+            (Some(a), Some(b)) if a.as_raw() == b.as_raw()
+        )
     }
 }
 

@@ -41,6 +41,7 @@ macro_rules! include_wgsl {
 }
 
 #[cfg(test)]
+#[allow(unused_macros)]
 macro_rules! types_vertex_attr_array {
     ($($location:expr => $format:ident),* $(,)?) => {
         crate::types::macros::types_vertex_attr_array_helper!([] ; 0u64; $($location => $format ,)*)
@@ -48,6 +49,7 @@ macro_rules! types_vertex_attr_array {
 }
 
 #[cfg(test)]
+#[allow(unused_macros)]
 macro_rules! types_vertex_attr_array_helper {
     ([$($t:expr,)*] ; $off:expr ;) => { [$($t,)*] };
     ([$($t:expr,)*] ; $off:expr ; $location:expr => $format:ident, $($ll:expr => $ii:ident ,)*) => {

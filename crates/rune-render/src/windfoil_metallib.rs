@@ -70,16 +70,22 @@ pub fn load<T>(device: &rune_gpu::Device, make_pipeline: impl FnOnce(&super::dxb
     let internal = device.push_error_scope(rune_gpu::ErrorFilter::Internal);
     // SAFETY: only the embedded library is loaded, built by the script from Windfoil's WGSL
     // (checked by its hash) with the bindings its layout hash covers, as Classic's `uber.metallib` is.
-    let shader = unsafe {
-        device.create_shader_module_passthrough(rune_gpu::ShaderModuleDescriptorPassthrough {
-            label: Some("uber"),
-            entry_points: std::borrow::Cow::Borrowed(&[
-                rune_gpu::PassthroughShaderEntryPoint { name: std::borrow::Cow::Borrowed("vs"), workgroup_size: (0, 0, 0) },
-                rune_gpu::PassthroughShaderEntryPoint { name: std::borrow::Cow::Borrowed("fs"), workgroup_size: (0, 0, 0) },
-            ]),
-            metallib: Some(std::borrow::Cow::Borrowed(library)),
-            ..Default::default()
-        })
+    let Ok(shader) = device.create_shader_metallib(
+        Some("uber"),
+        library,
+        &[("vs", [0; 3]), ("fs", [0; 3])],
+    ) else {
+        let _ = (rune_core::task::block_on(internal.pop()), rune_core::task::block_on(validation.pop()));
+        let msg = "uber_windfoil_native.metallib didn't load; Windfoil text compiles its shader from WGSL";
+        eprintln!("rune: {msg}");
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Shader,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::ShaderPrecompiledFallback,
+            None,
+            msg,
+        );
+        return None;
     };
     // Rune's backend reports no errors to scopes, so check it loaded and has both functions.
     #[cfg(feature = "metal-backend")]

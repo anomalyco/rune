@@ -12,8 +12,7 @@ use super::*;
 use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFString, CFType};
 use objc2_core_video::*;
 use objc2_metal::MTLPixelFormat;
-#[cfg(feature = "wgpu-metal-fallback")]
-use objc2_metal::MTLTextureType;
+
 use std::ptr::{NonNull, null_mut};
 
 /// A retained, immutable CVPixelBuffer, normally supplied by VideoToolbox's output callback.
@@ -339,8 +338,8 @@ impl PixelBuffer {
             // SAFETY: `kCVImageBufferTransferFunction_sRGB` is an immutable static `CFString` constant.
             Some(v) if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_sRGB) } => Transfer::Srgb,
             // ITU-R BT.2020-2 Table 4 / H.273 transfer code 14 shares the BT.709 10-bit SDR OETF.
-            // SAFETY: these `kCVImageBufferTransferFunction_*` statics are immutable `CFString` constants.
             Some(v)
+                // SAFETY: these `kCVImageBufferTransferFunction_*` statics are immutable `CFString` constants.
                 if unsafe {
                     cf_equal(&v, kCVImageBufferTransferFunction_ITU_R_709_2)
                         || cf_equal(&v, kCVImageBufferTransferFunction_ITU_R_2020)
@@ -351,16 +350,16 @@ impl PixelBuffer {
             // SAFETY: `kCVImageBufferTransferFunction_Linear` is an immutable static `CFString` constant.
             Some(v) if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_Linear) } => Transfer::Linear,
             // SMPTE ST 2084 (PQ) / H.273 transfer code 16.
-            // SAFETY: `kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ` is an immutable static `CFString` constant.
             Some(v)
+                // SAFETY: `kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ` is an immutable static `CFString` constant.
                 if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) }
                     || cf_equal(&v, &CFString::from_str("TransferFunction#16")) =>
             {
                 Transfer::Pq
             }
             // ARIB STD-B67 / ITU-R BT.2100 (HLG) / H.273 transfer code 18.
-            // SAFETY: `kCVImageBufferTransferFunction_ITU_R_2100_HLG` is an immutable static `CFString` constant.
             Some(v)
+                // SAFETY: `kCVImageBufferTransferFunction_ITU_R_2100_HLG` is an immutable static `CFString` constant.
                 if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_ITU_R_2100_HLG) }
                     || cf_equal(&v, &CFString::from_str("TransferFunction#18")) =>
             {
@@ -376,8 +375,8 @@ impl PixelBuffer {
             Some(v) if unsafe { cf_equal(&v, kCVImageBufferColorPrimaries_P3_D65) } => ColorGamut::DisplayP3,
             // SAFETY: `kCVImageBufferColorPrimaries_ITU_R_2020` is an immutable static `CFString` constant.
             Some(v) if unsafe { cf_equal(&v, kCVImageBufferColorPrimaries_ITU_R_2020) } => ColorGamut::Bt2020,
-            // SAFETY: these `kCVImageBufferColorPrimaries_*` statics are immutable `CFString` constants.
             Some(v)
+                // SAFETY: these `kCVImageBufferColorPrimaries_*` statics are immutable `CFString` constants.
                 if unsafe {
                     cf_equal(&v, kCVImageBufferColorPrimaries_ITU_R_709_2)
                         || cf_equal(&v, kCVImageBufferColorPrimaries_SMPTE_C)
@@ -547,48 +546,23 @@ impl Drop for PlaneOwner {
 }
 impl Importer {
     pub fn new(device: &rune_gpu::Device) -> Result<Self, String> {
-        #[cfg(not(any(feature = "metal-backend", feature = "wgpu-metal-fallback")))]
+        #[cfg(not(feature = "metal-backend"))]
         {
             let _ = device;
-            Err("NativeSurface needs Metal (enable `metal-backend` or `wgpu-metal-fallback`)".into())
+            Err("NativeSurface needs Metal (enable `metal-backend`)".into())
         }
-        #[cfg(any(feature = "metal-backend", feature = "wgpu-metal-fallback"))]
+        #[cfg(feature = "metal-backend")]
         {
             let mut raw = null_mut();
-            let mut create = |metal: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>| {
+            let Some(metal) = device.try_raw_metal_device() else {
+                return Err("NativeSurface needs a Metal device".into());
+            };
+            check(
                 // SAFETY: `metal` is a live `MTLDevice` and `raw` is a valid out-pointer.
-                check(unsafe { CVMetalTextureCache::create(None, None, metal, None, NonNull::from(&mut raw)) }, "CVMetalTextureCacheCreate")
-            };
-            let native = {
-                #[cfg(feature = "wgpu-metal-fallback")]
-                // SAFETY: only borrows the underlying `MTLDevice` to create the `CVMetalTextureCache`; no HAL state is mutated.
-                let wgpu_metal = unsafe { device.as_hal::<rune_gpu::hal::api::Metal>() };
-                #[cfg(feature = "wgpu-metal-fallback")]
-                if let Some(metal) = wgpu_metal {
-                    create(metal.raw_device())?;
-                    false
-                } else {
-                    #[cfg(feature = "metal-backend")]
-                    let Some(metal) = rune_gpu::metal::raw_device(device) else {
-                        return Err("NativeSurface needs a Metal device".into());
-                    };
-                    #[cfg(not(feature = "metal-backend"))]
-                    return Err("NativeSurface needs wgpu's Metal backend".into());
-                    #[cfg(feature = "metal-backend")]
-                    {
-                        create(metal)?;
-                        true
-                    }
-                }
-                #[cfg(not(feature = "wgpu-metal-fallback"))]
-                {
-                    let Some(metal) = rune_gpu::metal::raw_device(device) else {
-                        return Err("NativeSurface needs a Metal device".into());
-                    };
-                    create(metal)?;
-                    true
-                }
-            };
+                unsafe { CVMetalTextureCache::create(None, None, metal, None, NonNull::from(&mut raw)) },
+                "CVMetalTextureCacheCreate",
+            )?;
+            let native = true;
             // SAFETY: `CVMetalTextureCache::create` returned 0 and transferred ownership of a retained `CVMetalTextureCache` in `raw`.
             let cache = unsafe { CFRetained::from_raw(NonNull::new(raw).ok_or("null texture cache")?) };
             Ok(Self {
@@ -674,33 +648,13 @@ impl Importer {
             self.live_planes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let desc = pipeline::descriptor(width, height, format);
             #[cfg(feature = "metal-backend")]
-            if self.native {
-                return Ok(rune_gpu::metal::texture_from_raw(texture, &desc, std::sync::Arc::new(owner)));
-            }
-            #[cfg(feature = "wgpu-metal-fallback")]
             {
-                // SAFETY: `texture` comes from this Metal device's `CVMetalTextureCache` with matching format/dimensions,
-                // and `owner` keeps the `CVMetalTexture` and `PixelBuffer` alive until dropped.
-                let hal = unsafe {
-                    rune_gpu::hal::metal::Device::texture_from_raw(
-                        texture,
-                        format,
-                        MTLTextureType::Type2D,
-                        1,
-                        1,
-                        rune_gpu::hal::CopyExtent { width, height, depth: 1 },
-                        Some(Box::new(move || drop(owner))),
-                    )
-                };
-                // SAFETY: the raw texture comes from this device's CV cache and exactly matches `desc`.
-                Ok(unsafe {
-                    self.device.create_texture_from_hal::<rune_gpu::hal::api::Metal>(hal, &desc, rune_gpu::TextureUses::RESOURCE)
-                })
+                Ok(self.device.texture_from_metal(texture, &desc, std::sync::Arc::new(owner)))
             }
-            #[cfg(not(feature = "wgpu-metal-fallback"))]
+            #[cfg(not(feature = "metal-backend"))]
             {
                 let _ = (texture, owner, desc);
-                Err("NativeSurface requires `wgpu-metal-fallback` on non-native wgpu Metal devices".into())
+                Err("NativeSurface requires `metal-backend` on Apple devices".into())
             }
         };
         let textures = match format {

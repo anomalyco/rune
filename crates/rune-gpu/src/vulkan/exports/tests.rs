@@ -493,3 +493,306 @@ fn vulkan_exports_real_pipeline_draw_green_over_red_active_pass_push_constants_a
     }
     readback.unmap();
 }
+
+#[test]
+fn vulkan_exports_write_texture_sampled_draw_and_readback() {
+    use crate::types::{
+        BindGroupLayoutEntry, BindingType, Color, ColorTargetState, ColorWrites, LoadOp,
+        MultisampleState, Operations, PipelineCompilationOptions, PrimitiveState,
+        SamplerBindingType, SamplerDescriptor, ShaderSource, ShaderStages, StoreOp,
+        TextureSampleType, TextureViewDescriptor, TextureViewDimension,
+    };
+
+    crate::wgsl::register_runtime_hooks();
+    let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = rune_core::task::block_on(
+        instance.request_adapter(&RequestAdapterOptions::default()),
+    ) else {
+        return;
+    };
+    let (device, queue) =
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+            .expect("open vulkan device");
+
+    let src_tex = device.create_texture(&exports::TextureDescriptor {
+        label: Some("uploaded_src"),
+        size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let magenta = [255u8, 0, 255, 255].repeat(4 * 4);
+    queue.write_texture(
+        src_tex.as_image_copy(),
+        &magenta,
+        TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) },
+        Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+    );
+
+    let wgsl = r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_smp: sampler;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    return vec4<f32>(pos[vid], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return textureSample(src_tex, src_smp, vec2<f32>(0.5, 0.5));
+}
+"#;
+    let shader = device.create_shader_module(exports::ShaderModuleDescriptor {
+        label: Some("sample_tex_wgsl"),
+        source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(wgsl)),
+    });
+    let bgl = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor {
+        label: Some("sample_bgl"),
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: true },
+                    view_dimension: TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+        label: Some("sample_pl"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&exports::RenderPipelineDescriptor {
+        label: Some("sample_pipe"),
+        layout: Some(&pl),
+        vertex: exports::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: MultisampleState::default(),
+        fragment: Some(exports::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: PipelineCompilationOptions::default(),
+            targets: &[Some(ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let sampler = device.create_sampler(&SamplerDescriptor::default());
+    let src_view = src_tex.create_view(&TextureViewDescriptor::default());
+    let bg_upload = device.create_bind_group(&exports::BindGroupDescriptor {
+        label: Some("bg_upload"),
+        layout: &bgl,
+        entries: &[
+            exports::BindGroupEntry { binding: 0, resource: exports::BindingResource::TextureView(&src_view) },
+            exports::BindGroupEntry { binding: 1, resource: exports::BindingResource::Sampler(&sampler) },
+        ],
+    });
+
+    // Pass 1 renders sampled uploaded texture into `mid` (COLOR_ATTACHMENT -> SHADER_READ_ONLY);
+    // Pass 2 in the SAME encoder samples `mid` into `dst` to exercise both upload->sample AND
+    // render-target->sample automatic layout transitions!
+    let mid = device.create_texture(&exports::TextureDescriptor {
+        label: Some("mid_rt"),
+        size: Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let mid_view = mid.create_view(&TextureViewDescriptor::default());
+    let bg_mid = device.create_bind_group(&exports::BindGroupDescriptor {
+        label: Some("bg_mid"),
+        layout: &bgl,
+        entries: &[
+            exports::BindGroupEntry { binding: 0, resource: exports::BindingResource::TextureView(&mid_view) },
+            exports::BindGroupEntry { binding: 1, resource: exports::BindingResource::Sampler(&sampler) },
+        ],
+    });
+    let dst = device.create_texture(&exports::TextureDescriptor {
+        label: Some("final_rt"),
+        size: Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let dst_view = dst.create_view(&TextureViewDescriptor::default());
+    let readback = device.create_buffer(&BufferDescriptor {
+        label: Some("rb_sampled"),
+        size: 8 * 8 * 4,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut rp = enc.begin_render_pass(&exports::RenderPassDescriptor {
+            label: Some("pass1_sample_upload"),
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &mid_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::BLACK), store: StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        rp.set_pipeline(&pipeline);
+        rp.set_bind_group(0, &bg_upload, &[]);
+        rp.draw(0..3, 0..1);
+    }
+    {
+        let mut rp = enc.begin_render_pass(&exports::RenderPassDescriptor {
+            label: Some("pass2_sample_mid"),
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &dst_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::BLACK), store: StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        rp.set_pipeline(&pipeline);
+        rp.set_bind_group(0, &bg_mid, &[]);
+        rp.draw(0..3, 0..1);
+    }
+    enc.copy_texture_to_buffer(
+        dst.as_image_copy(),
+        TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32), rows_per_image: Some(8) },
+        },
+        Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+    );
+    enc.map_buffer_on_submit(&readback, MapMode::Read, .., |r| assert!(r.is_ok()));
+    queue.submit([enc.finish()]);
+    device.poll(PollType::wait_indefinitely()).expect("poll sampled draw");
+    device.poll(PollType::Poll).expect("poll sampled map");
+    {
+        let bytes = readback.slice(..).get_mapped_range().expect("mapped pixels");
+        for px in bytes.chunks_exact(4) {
+            assert_eq!(px, &[255, 0, 255, 255], "sampled pixel must match uploaded magenta");
+        }
+    }
+    readback.unmap();
+}
+
+#[test]
+fn vulkan_exports_unrelated_submit_does_not_consume_active_surface() {
+    use ash::vk::{self, Handle};
+    use std::sync::Mutex;
+
+    let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = rune_core::task::block_on(
+        instance.request_adapter(&RequestAdapterOptions::default()),
+    ) else {
+        return;
+    };
+    let (device, queue) =
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+            .expect("open vulkan device");
+
+    // Register two synthetic acquired swapchain slots keyed by distinct VkImage handles.
+    let img_a = vk::Image::from_raw(0x1001);
+    let img_b = vk::Image::from_raw(0x2002);
+    let slot_a = Arc::new(Mutex::new(None));
+    let slot_b = Arc::new(Mutex::new(None));
+    {
+        let mut active = device.0.shared.active_surfaces.lock().unwrap();
+        active.insert(img_a, Arc::clone(&slot_a));
+        active.insert(img_b, Arc::clone(&slot_b));
+    }
+
+    // Submit an unrelated offscreen upload/buffer-clear command buffer.
+    let buf = device.create_buffer(&BufferDescriptor {
+        label: Some("unrelated_buf"),
+        size: 16,
+        usage: BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.clear_buffer(&buf, 0, Some(16));
+    queue.submit([enc.finish()]);
+    device.poll(PollType::wait_indefinitely()).expect("poll unrelated");
+
+    // Both acquired swapchain slots MUST remain untouched!
+    {
+        let active = device.0.shared.active_surfaces.lock().unwrap();
+        assert!(active.contains_key(&img_a), "unrelated submit stole swapchain A");
+        assert!(active.contains_key(&img_b), "unrelated submit stole swapchain B");
+    }
+
+    // A command buffer touching `img_a` consumes ONLY `img_a`, leaving `img_b` intact.
+    let mut touch_a = super::super::command::VulkanCommandEncoder::new(&device.0.shared)
+        .expect("raw encoder");
+    touch_a.uses.touched_images.push(img_a);
+    let cb_a = touch_a.finish().expect("finish cb_a");
+    let matched = super::surface::take_matching_active_surfaces(
+        &device.0.shared.active_surfaces,
+        &[cb_a],
+    );
+    assert_eq!(matched.len(), 1);
+    assert!(Arc::ptr_eq(&matched[0], &slot_a));
+    {
+        let mut active = device.0.shared.active_surfaces.lock().unwrap();
+        assert!(!active.contains_key(&img_a));
+        assert!(active.contains_key(&img_b), "consuming A must leave B intact");
+        active.clear();
+    }
+
+    // Also assert reflexive `Eq` on invalid/empty resource handles.
+    let bad_bgl = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[],
+    });
+    assert_eq!(bad_bgl, bad_bgl);
+    let scope_bad = device.push_error_scope(ErrorFilter::Validation);
+    let bad_tex = device.create_texture(&exports::TextureDescriptor {
+        label: None,
+        size: Extent3d { width: 0, height: 0, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let _ = rune_core::task::block_on(scope_bad.pop());
+    let bad_view = bad_tex.create_view(&crate::types::TextureViewDescriptor::default());
+    assert_eq!(bad_view, bad_view, "invalid TextureView Eq must be reflexive");
+    let bad_sampler = super::resources::Sampler { raw: None };
+    assert_eq!(bad_sampler, bad_sampler, "invalid Sampler Eq must be reflexive");
+}

@@ -45,24 +45,11 @@ impl SharedDragTarget {
                 | rune_gpu::TextureUsages::COPY_DST,
             view_formats: &[],
         };
-        // SAFETY: `resource12` is a single-mip, single-sample 2D texture created on `device`'s
-        // raw D3D12 device with matching `size` and `format`, starting in `COMMON` (which wgpu's
-        // DX12 backend models as `TextureUses::PRESENT`).
-        let wgpu_texture = unsafe {
-            let hal = rune_gpu::hal::dx12::Device::texture_from_raw(
-                resource12,
-                desc.format,
-                desc.dimension,
-                desc.size,
-                desc.mip_level_count,
-                desc.sample_count,
-            );
-            device.create_texture_from_hal::<rune_gpu::hal::api::Dx12>(
-                hal,
-                &desc,
-                rune_gpu::TextureUses::PRESENT,
-            )
-        };
+        let wgpu_texture = device.texture_from_d3d12(
+            resource12,
+            &desc,
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+        );
         let view = wgpu_texture.create_view(&rune_gpu::TextureViewDescriptor::default());
         Ok(Self {
             wgpu_texture,

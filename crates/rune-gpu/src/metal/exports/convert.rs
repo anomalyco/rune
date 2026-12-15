@@ -125,21 +125,21 @@ pub(super) unsafe fn new_texture_from_iosurface(
     })
 }
 
-pub(super) fn from_wgpu_features(f: wgpu::Features) -> types::Features {
+pub(crate) fn from_wgpu_features(f: wgpu::Features) -> types::Features {
     types::Features {
         features_wgpu: types::FeaturesWGPU::from_bits_truncate(f.features_wgpu.bits()),
         features_webgpu: types::FeaturesWebGPU::from_bits_truncate(f.features_webgpu.bits()),
     }
 }
 
-pub(super) fn to_wgpu_features(f: types::Features) -> wgpu::Features {
+pub(crate) fn to_wgpu_features(f: types::Features) -> wgpu::Features {
     wgpu::Features {
         features_wgpu: wgpu::FeaturesWGPU::from_bits_truncate(f.features_wgpu.bits()),
         features_webgpu: wgpu::FeaturesWebGPU::from_bits_truncate(f.features_webgpu.bits()),
     }
 }
 
-pub(super) fn from_wgpu_limits(l: &wgpu::Limits) -> types::Limits {
+pub(crate) fn from_wgpu_limits(l: &wgpu::Limits) -> types::Limits {
     types::Limits {
         max_texture_dimension_1d: l.max_texture_dimension_1d,
         max_texture_dimension_2d: l.max_texture_dimension_2d,
@@ -179,7 +179,7 @@ pub(super) fn from_wgpu_limits(l: &wgpu::Limits) -> types::Limits {
     }
 }
 
-pub(super) fn to_wgpu_limits(l: &types::Limits) -> wgpu::Limits {
+pub(crate) fn to_wgpu_limits(l: &types::Limits) -> wgpu::Limits {
     let mut out = wgpu::Limits::defaults();
     out.max_texture_dimension_1d = l.max_texture_dimension_1d;
     out.max_texture_dimension_2d = l.max_texture_dimension_2d;
@@ -198,7 +198,7 @@ pub(super) fn to_wgpu_limits(l: &types::Limits) -> wgpu::Limits {
     out
 }
 
-pub(super) fn from_wgpu_adapter_info(info: wgpu::AdapterInfo) -> types::AdapterInfo {
+pub(crate) fn from_wgpu_adapter_info(info: wgpu::AdapterInfo) -> types::AdapterInfo {
     let device_type = match info.device_type {
         wgpu::DeviceType::IntegratedGpu => types::DeviceType::IntegratedGpu,
         wgpu::DeviceType::DiscreteGpu => types::DeviceType::DiscreteGpu,
@@ -215,7 +215,7 @@ pub(super) fn from_wgpu_adapter_info(info: wgpu::AdapterInfo) -> types::AdapterI
     out
 }
 
-pub(super) fn to_wgpu_power_pref(p: types::PowerPreference) -> wgpu::PowerPreference {
+pub(crate) fn to_wgpu_power_pref(p: types::PowerPreference) -> wgpu::PowerPreference {
     match p {
         types::PowerPreference::None => wgpu::PowerPreference::None,
         types::PowerPreference::LowPower => wgpu::PowerPreference::LowPower,
@@ -223,31 +223,31 @@ pub(super) fn to_wgpu_power_pref(p: types::PowerPreference) -> wgpu::PowerPrefer
     }
 }
 
-pub(super) fn to_wgpu_buffer_usages(u: types::BufferUsages) -> wgpu::BufferUsages {
+pub(crate) fn to_wgpu_buffer_usages(u: types::BufferUsages) -> wgpu::BufferUsages {
     wgpu::BufferUsages::from_bits_truncate(u.bits())
 }
 
-pub(super) fn from_wgpu_buffer_usages(u: wgpu::BufferUsages) -> types::BufferUsages {
+pub(crate) fn from_wgpu_buffer_usages(u: wgpu::BufferUsages) -> types::BufferUsages {
     types::BufferUsages::from_bits_truncate(u.bits())
 }
 
-pub(super) fn to_wgpu_texture_usages(u: types::TextureUsages) -> wgpu::TextureUsages {
+pub(crate) fn to_wgpu_texture_usages(u: types::TextureUsages) -> wgpu::TextureUsages {
     wgpu::TextureUsages::from_bits_truncate(u.bits())
 }
 
-pub(super) fn from_wgpu_texture_usages(u: wgpu::TextureUsages) -> types::TextureUsages {
+pub(crate) fn from_wgpu_texture_usages(u: wgpu::TextureUsages) -> types::TextureUsages {
     types::TextureUsages::from_bits_truncate(u.bits())
 }
 
-pub(super) fn to_wgpu_extent(e: types::Extent3d) -> wgpu::Extent3d {
+pub(crate) fn to_wgpu_extent(e: types::Extent3d) -> wgpu::Extent3d {
     wgpu::Extent3d { width: e.width, height: e.height, depth_or_array_layers: e.depth_or_array_layers }
 }
 
-pub(super) fn from_wgpu_extent(e: wgpu::Extent3d) -> types::Extent3d {
+pub(crate) fn from_wgpu_extent(e: wgpu::Extent3d) -> types::Extent3d {
     types::Extent3d { width: e.width, height: e.height, depth_or_array_layers: e.depth_or_array_layers }
 }
 
-pub(super) fn to_wgpu_texture_dim(d: types::TextureDimension) -> wgpu::TextureDimension {
+pub(crate) fn to_wgpu_texture_dim(d: types::TextureDimension) -> wgpu::TextureDimension {
     match d {
         types::TextureDimension::D1 => wgpu::TextureDimension::D1,
         types::TextureDimension::D2 => wgpu::TextureDimension::D2,
@@ -255,7 +255,7 @@ pub(super) fn to_wgpu_texture_dim(d: types::TextureDimension) -> wgpu::TextureDi
     }
 }
 
-pub(super) fn from_wgpu_texture_dim(d: wgpu::TextureDimension) -> types::TextureDimension {
+pub(crate) fn from_wgpu_texture_dim(d: wgpu::TextureDimension) -> types::TextureDimension {
     match d {
         wgpu::TextureDimension::D1 => types::TextureDimension::D1,
         wgpu::TextureDimension::D2 => types::TextureDimension::D2,
@@ -263,7 +263,7 @@ pub(super) fn from_wgpu_texture_dim(d: wgpu::TextureDimension) -> types::Texture
     }
 }
 
-pub(super) fn to_wgpu_texture_format(f: types::TextureFormat) -> wgpu::TextureFormat {
+pub(crate) fn to_wgpu_texture_format(f: types::TextureFormat) -> wgpu::TextureFormat {
     // SAFETY: `types::TextureFormat` and `wgpu::TextureFormat` share identical variant sets,
     // verified by `api_parity_tests`. Fall back via explicit mapping for common formats.
     match f {
@@ -322,7 +322,7 @@ pub(super) fn to_wgpu_texture_format(f: types::TextureFormat) -> wgpu::TextureFo
     }
 }
 
-pub(super) fn from_wgpu_texture_format(f: wgpu::TextureFormat) -> types::TextureFormat {
+pub(crate) fn from_wgpu_texture_format(f: wgpu::TextureFormat) -> types::TextureFormat {
     match f {
         wgpu::TextureFormat::R8Unorm => types::TextureFormat::R8Unorm,
         wgpu::TextureFormat::R8Snorm => types::TextureFormat::R8Snorm,
@@ -379,14 +379,14 @@ pub(super) fn from_wgpu_texture_format(f: wgpu::TextureFormat) -> types::Texture
     }
 }
 
-pub(super) fn to_wgpu_index_format(f: types::IndexFormat) -> wgpu::IndexFormat {
+pub(crate) fn to_wgpu_index_format(f: types::IndexFormat) -> wgpu::IndexFormat {
     match f {
         types::IndexFormat::Uint16 => wgpu::IndexFormat::Uint16,
         types::IndexFormat::Uint32 => wgpu::IndexFormat::Uint32,
     }
 }
 
-pub(super) fn to_wgpu_poll_type(p: types::PollType) -> wgpu::wgt::PollType<u64> {
+pub(crate) fn to_wgpu_poll_type(p: types::PollType) -> wgpu::wgt::PollType<u64> {
     match p {
         types::PollType::Poll => wgpu::wgt::PollType::Poll,
         types::PollType::Wait { submission_index, timeout } => wgpu::wgt::PollType::Wait {
@@ -396,7 +396,7 @@ pub(super) fn to_wgpu_poll_type(p: types::PollType) -> wgpu::wgt::PollType<u64> 
     }
 }
 
-pub(super) fn from_wgpu_poll_status(s: wgpu::PollStatus) -> types::PollStatus {
+pub(crate) fn from_wgpu_poll_status(s: wgpu::PollStatus) -> types::PollStatus {
     match s {
         wgpu::PollStatus::QueueEmpty => types::PollStatus::QueueEmpty,
         wgpu::PollStatus::WaitSucceeded => types::PollStatus::WaitSucceeded,
@@ -404,14 +404,14 @@ pub(super) fn from_wgpu_poll_status(s: wgpu::PollStatus) -> types::PollStatus {
     }
 }
 
-pub(super) fn from_wgpu_poll_error(e: wgpu::PollError) -> types::PollError {
+pub(crate) fn from_wgpu_poll_error(e: wgpu::PollError) -> types::PollError {
     match e {
         wgpu::PollError::Timeout => types::PollError::Timeout,
         wgpu::PollError::WrongSubmissionIndex(a, b) => types::PollError::WrongSubmissionIndex(a, b),
     }
 }
 
-pub(super) fn to_wgpu_sampler_desc<'a>(
+pub(crate) fn to_wgpu_sampler_desc<'a>(
     d: &types::SamplerDescriptor<types::Label<'a>>,
 ) -> wgpu::SamplerDescriptor<'a> {
     let addr = |m: types::AddressMode| match m {
@@ -460,7 +460,7 @@ pub(super) fn to_wgpu_sampler_desc<'a>(
     }
 }
 
-pub(super) fn from_wgpu_surface_caps(c: wgpu::SurfaceCapabilities) -> types::SurfaceCapabilities {
+pub(crate) fn from_wgpu_surface_caps(c: wgpu::SurfaceCapabilities) -> types::SurfaceCapabilities {
     let present = |m: wgpu::PresentMode| match m {
         wgpu::PresentMode::AutoVsync => types::PresentMode::AutoVsync,
         wgpu::PresentMode::AutoNoVsync => types::PresentMode::AutoNoVsync,
@@ -492,7 +492,7 @@ pub(super) fn from_wgpu_surface_caps(c: wgpu::SurfaceCapabilities) -> types::Sur
     }
 }
 
-pub(super) fn from_wgpu_hdr_info(h: wgpu::DisplayHdrInfo) -> types::DisplayHdrInfo {
+pub(crate) fn from_wgpu_hdr_info(h: wgpu::DisplayHdrInfo) -> types::DisplayHdrInfo {
     types::DisplayHdrInfo {
         luminance: h.luminance.map(|l| types::DisplayLuminance {
             max_nits: l.max_nits,
@@ -523,11 +523,11 @@ pub(super) fn from_wgpu_hdr_info(h: wgpu::DisplayHdrInfo) -> types::DisplayHdrIn
         bits_per_color: h.bits_per_color,
     }
 }
-pub(super) fn to_wgpu_origin(o: types::Origin3d) -> wgpu::Origin3d {
+pub(crate) fn to_wgpu_origin(o: types::Origin3d) -> wgpu::Origin3d {
     wgpu::Origin3d { x: o.x, y: o.y, z: o.z }
 }
 
-pub(super) fn to_wgpu_aspect(a: types::TextureAspect) -> wgpu::TextureAspect {
+pub(crate) fn to_wgpu_aspect(a: types::TextureAspect) -> wgpu::TextureAspect {
     match a {
         types::TextureAspect::All => wgpu::TextureAspect::All,
         types::TextureAspect::StencilOnly => wgpu::TextureAspect::StencilOnly,
@@ -538,7 +538,7 @@ pub(super) fn to_wgpu_aspect(a: types::TextureAspect) -> wgpu::TextureAspect {
     }
 }
 
-pub(super) fn to_wgpu_texel_layout(l: types::TexelCopyBufferLayout) -> wgpu::TexelCopyBufferLayout {
+pub(crate) fn to_wgpu_texel_layout(l: types::TexelCopyBufferLayout) -> wgpu::TexelCopyBufferLayout {
     wgpu::TexelCopyBufferLayout {
         offset: l.offset,
         bytes_per_row: l.bytes_per_row,
@@ -546,18 +546,18 @@ pub(super) fn to_wgpu_texel_layout(l: types::TexelCopyBufferLayout) -> wgpu::Tex
     }
 }
 
-pub(super) fn to_wgpu_color(c: types::Color) -> wgpu::Color {
+pub(crate) fn to_wgpu_color(c: types::Color) -> wgpu::Color {
     wgpu::Color { r: c.r, g: c.g, b: c.b, a: c.a }
 }
 
-pub(super) fn to_wgpu_store_op(s: types::StoreOp) -> wgpu::StoreOp {
+pub(crate) fn to_wgpu_store_op(s: types::StoreOp) -> wgpu::StoreOp {
     match s {
         types::StoreOp::Store => wgpu::StoreOp::Store,
         types::StoreOp::Discard => wgpu::StoreOp::Discard,
     }
 }
 
-pub(super) fn to_wgpu_load_op<T, U>(op: types::LoadOp<T>, f: impl FnOnce(T) -> U) -> wgpu::LoadOp<U> {
+pub(crate) fn to_wgpu_load_op<T, U>(op: types::LoadOp<T>, f: impl FnOnce(T) -> U) -> wgpu::LoadOp<U> {
     match op {
         types::LoadOp::Clear(v) => wgpu::LoadOp::Clear(f(v)),
         types::LoadOp::Load => wgpu::LoadOp::Load,
@@ -568,7 +568,7 @@ pub(super) fn to_wgpu_load_op<T, U>(op: types::LoadOp<T>, f: impl FnOnce(T) -> U
     }
 }
 
-pub(super) fn to_wgpu_subresource_range(r: &types::ImageSubresourceRange) -> wgpu::ImageSubresourceRange {
+pub(crate) fn to_wgpu_subresource_range(r: &types::ImageSubresourceRange) -> wgpu::ImageSubresourceRange {
     wgpu::ImageSubresourceRange {
         aspect: to_wgpu_aspect(r.aspect),
         base_mip_level: r.base_mip_level,
@@ -578,7 +578,7 @@ pub(super) fn to_wgpu_subresource_range(r: &types::ImageSubresourceRange) -> wgp
     }
 }
 
-pub(super) fn to_wgpu_surface_config(c: &types::SurfaceConfiguration) -> wgpu::SurfaceConfiguration {
+pub(crate) fn to_wgpu_surface_config(c: &types::SurfaceConfiguration) -> wgpu::SurfaceConfiguration {
     let present_mode = match c.present_mode {
         types::PresentMode::AutoVsync => wgpu::PresentMode::AutoVsync,
         types::PresentMode::AutoNoVsync => wgpu::PresentMode::AutoNoVsync,
@@ -617,7 +617,7 @@ pub(super) fn to_wgpu_surface_config(c: &types::SurfaceConfiguration) -> wgpu::S
     }
 }
 
-pub(super) fn to_wgpu_bgl_entry(e: &types::BindGroupLayoutEntry) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn to_wgpu_bgl_entry(e: &types::BindGroupLayoutEntry) -> wgpu::BindGroupLayoutEntry {
     let visibility = wgpu::ShaderStages::from_bits_truncate(e.visibility.bits());
     let ty = match e.ty {
         types::BindingType::Buffer { ty, has_dynamic_offset, min_binding_size } => {

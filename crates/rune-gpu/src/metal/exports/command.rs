@@ -84,7 +84,7 @@ pub struct VertexState<'a> {
     pub module: &'a ShaderModule,
     pub entry_point: Option<&'a str>,
     pub compilation_options: PipelineCompilationOptions<'a>,
-    pub buffers: &'a [VertexBufferLayout<'a>],
+    pub buffers: &'a [Option<VertexBufferLayout<'a>>],
 }
 
 #[derive(Clone, Debug)]
@@ -185,7 +185,7 @@ pub struct CommandEncoder {
     pub(crate) active_pass: Arc<AtomicBool>,
     pub(crate) used_buffers: Arc<Mutex<Vec<Buffer>>>,
     pub(crate) deferred_maps: Vec<(Buffer, MapMode, Range<u64>, DeferredMapFn)>,
-    pub(crate) work_done: Vec<DeferredWorkFn>,
+    pub(crate) work_done: Mutex<Vec<DeferredWorkFn>>,
 }
 
 impl fmt::Debug for CommandEncoder {
@@ -216,7 +216,7 @@ impl CommandEncoder {
             active_pass: Arc::new(AtomicBool::new(false)),
             used_buffers: Arc::new(Mutex::new(Vec::new())),
             deferred_maps: Vec::new(),
-            work_done: Vec::new(),
+            work_done: Mutex::new(Vec::new()),
         }
     }
 
@@ -444,9 +444,9 @@ impl CommandEncoder {
         self.deferred_maps.push((buffer.clone(), mode, range, Box::new(callback)));
     }
 
-    pub fn on_submitted_work_done(&mut self, callback: impl FnOnce() + Send + 'static) {
+    pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + 'static) {
         if !self.ensure_unlocked("on_submitted_work_done") { return; }
-        self.work_done.push(Box::new(callback));
+        self.work_done.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(callback));
     }
 
     pub fn transition_resources<'a>(
@@ -461,7 +461,6 @@ impl CommandEncoder {
     pub fn pop_debug_group(&mut self) {}
     pub fn insert_debug_marker(&mut self, _label: &str) {}
 
-    #[must_use]
     pub fn begin_render_pass<'a>(&'a mut self, desc: &RenderPassDescriptor<'_>) -> RenderPass<'a> {
         if self
             .active_pass
@@ -584,7 +583,7 @@ impl CommandEncoder {
             raw,
             used_buffers,
             deferred_maps: self.deferred_maps,
-            work_done: self.work_done,
+            work_done: self.work_done.into_inner().unwrap_or_else(|e| e.into_inner()),
         }
     }
 }
@@ -636,7 +635,7 @@ impl RenderPass<'_> {
     }
 
     pub fn set_pipeline(&mut self, pipeline: &RenderPipeline) {
-        if let (Some(p), Some(pl)) = (&mut self.raw, &pipeline.raw) {
+        if let (Some(p), Some(pl)) = (&mut self.raw, pipeline.raw()) {
             p.set_pipeline_raw(&pl.raw);
         }
     }

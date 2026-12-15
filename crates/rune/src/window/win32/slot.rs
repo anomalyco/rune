@@ -331,13 +331,7 @@ fn elapsed_us(started: Instant, now: Instant) -> u64 {
 
 #[cfg(target_os = "windows")]
 fn surface_waitable(surface: &rune_gpu::Surface) -> Option<HANDLE> {
-    // SAFETY: the object is the live swap chain's; `Slot` waits on its own duplicated copy.
-    unsafe {
-        surface
-            .as_hal::<rune_gpu::hal::api::Dx12>()
-            .and_then(|h| h.waitable_handle())
-            .map(|h| h.0)
-    }
+    surface.waitable_handle().map(|h| h.0)
 }
 
 #[cfg(target_os = "windows")]

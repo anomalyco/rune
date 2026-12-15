@@ -262,6 +262,8 @@ pub enum SurfaceTargetUnsafe {
         raw_display_handle: Option<RawDisplayHandle>,
         raw_window_handle: RawWindowHandle,
     },
+    #[cfg(target_os = "windows")]
+    CompositionVisual(*mut core::ffi::c_void),
     #[cfg(target_vendor = "apple")]
     CoreAnimationLayer(*mut core::ffi::c_void),
 }

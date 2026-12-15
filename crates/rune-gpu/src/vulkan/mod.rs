@@ -21,6 +21,7 @@ pub mod readback;
 pub mod surface;
 pub mod swapchain;
 pub mod sync;
+pub mod texture;
 
 /// Standalone `rune-gpu` API types (bit-for-bit `wgpu-types` compatible, zero `wgpu` dependency).
 pub mod types {

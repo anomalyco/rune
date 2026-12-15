@@ -509,7 +509,7 @@ impl<S: 'static> LayerHost<S> {
     }
 
     pub(crate) fn set_boxed_compositor(&mut self, compositor: Box<dyn Compositor<S>>) {
-        crate::gpu::register_metal_wgsl_compiler();
+        crate::gpu::register_wgsl_compiler();
         self.rt.track_marks = true;
         self.compositor = Some(compositor);
     }

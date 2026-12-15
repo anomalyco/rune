@@ -6,6 +6,7 @@
 
 /// Returns `src` with comments, leading/trailing line whitespace, blank lines, and runs of
 /// interior horizontal whitespace removed.
+#[allow(dead_code)]
 pub(crate) fn minify(src: &str) -> String {
     let stripped = strip_block_comments(src);
     let mut out = String::with_capacity(stripped.len());
@@ -33,6 +34,7 @@ pub(crate) fn minify(src: &str) -> String {
 
 /// Removes WGSL block comments (`/* ... */`, which may nest), inserting a space when a comment
 /// separates two identifier/number characters so adjacent tokens never merge.
+#[allow(dead_code)]
 fn strip_block_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(bytes.len());
@@ -78,6 +80,7 @@ fn strip_block_comments(src: &str) -> String {
     out
 }
 
+#[allow(dead_code)]
 fn is_ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }

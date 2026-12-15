@@ -127,6 +127,8 @@ pub struct SurfaceTexture {
     output: Option<MetalOutput>,
 }
 
+impl PartialEq for SurfaceTexture { fn eq(&self, o: &Self) -> bool { self.texture == o.texture && self.suboptimal == o.suboptimal } }
+impl Eq for SurfaceTexture {}
 impl fmt::Debug for SurfaceTexture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MetalExportSurfaceTexture")
@@ -148,7 +150,7 @@ impl SurfaceTexture {
 /// Concrete Metal presentation surface retaining any owned window target until AFTER
 /// `MetalSurface` (and its KVO-synchronized `CAMetalLayer`) is dropped.
 pub struct Surface<'window> {
-    pub(super) raw: MetalSurface,
+    pub(crate) raw: MetalSurface,
     pub(super) bound: std::sync::Mutex<Option<Arc<MetalQueue>>>,
     pub(super) _target: Option<SurfaceTarget<'window>>,
 }
@@ -156,6 +158,26 @@ pub struct Surface<'window> {
 impl fmt::Debug for Surface<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("MetalExportSurface")
+    }
+}
+
+impl Surface<'static> {
+    /// Creates a concrete Metal surface directly from a non-null `CALayer` / `CAMetalLayer`
+    /// pointer without going through `wgpu::SurfaceTargetUnsafe::CoreAnimationLayer`.
+    ///
+    /// # Safety
+    /// `layer` must be a valid non-null `CALayer` / `CAMetalLayer` pointer outliving the surface.
+    pub(crate) unsafe fn from_ca_layer(layer: *mut core::ffi::c_void) -> Result<Self, String> {
+        let Some(ptr) = core::ptr::NonNull::new(layer) else {
+            return Err("null CAMetalLayer pointer".into());
+        };
+        // SAFETY: caller guarantees `ptr` is a live `CALayer` / `CAMetalLayer`.
+        let mtl_layer = unsafe { super::super::surface::from_ca_layer_direct(ptr) };
+        Ok(Self {
+            raw: super::super::surface::from_layer_direct(mtl_layer),
+            bound: std::sync::Mutex::new(None),
+            _target: None,
+        })
     }
 }
 
@@ -194,7 +216,7 @@ impl Surface<'_> {
     }
 
     #[must_use]
-    pub fn display_hdr_info(&self) -> DisplayHdrInfo {
+    pub fn display_hdr_info(&self, _adapter: &Adapter) -> DisplayHdrInfo {
         convert::from_wgpu_hdr_info(super::super::surface::display_hdr_info_direct(self.raw.layer()))
     }
 

@@ -2,7 +2,6 @@ use super::super::blit_target::{BLIT_FS_ALPHA_SPV, BLIT_FS_OPAQUE_SPV, BLIT_VS_S
 use super::super::vulkan::vk_target_format;
 use super::{BlitKey, YcbcrBlitCache};
 use ash::vk;
-use rune_gpu::hal::api::Vulkan;
 
 impl BlitKey {
     fn component_mapping(&self) -> vk::ComponentMapping {
@@ -47,10 +46,10 @@ impl YcbcrBlitCache {
         if let (Some(vs), Some(fa), Some(fo)) = (self.vs, self.fs_alpha, self.fs_opaque) {
             return Ok((vs, fa, fo));
         }
-        // SAFETY: borrows raw Vulkan device to create SPIR-V shader modules.
-        let hal = unsafe { self.device.as_hal::<Vulkan>() }
-            .ok_or_else(|| "AHardwareBuffer blit needs wgpu's Vulkan backend".to_string())?;
-        let raw = hal.raw_device();
+        let raw = self
+            .device
+            .try_raw_vk_device()
+            .ok_or_else(|| "AHardwareBuffer blit needs Rune's Vulkan backend".to_string())?;
         let make = |code: &[u32], label: &str| -> Result<vk::ShaderModule, String> {
             let info = vk::ShaderModuleCreateInfo::default().code(code);
             // SAFETY: `code` is validated Vulkan 1.0 SPIR-V with 4-byte alignment.
@@ -77,10 +76,10 @@ impl YcbcrBlitCache {
             return Ok(*rp);
         }
         let vk_fmt = vk_target_format(format)?;
-        // SAFETY: borrows raw Vulkan device to create one color-only render pass.
-        let hal = unsafe { self.device.as_hal::<Vulkan>() }
-            .ok_or_else(|| "AHardwareBuffer blit needs wgpu's Vulkan backend".to_string())?;
-        let raw = hal.raw_device();
+        let raw = self
+            .device
+            .try_raw_vk_device()
+            .ok_or_else(|| "AHardwareBuffer blit needs Rune's Vulkan backend".to_string())?;
 
         let attachments = [vk::AttachmentDescription::default()
             .format(vk_fmt)
@@ -141,10 +140,10 @@ impl YcbcrBlitCache {
         }
         let (vs, fs_alpha, fs_opaque) = self.ensure_shaders()?;
         let fs = if key.opaque_alpha { fs_opaque } else { fs_alpha };
-        // SAFETY: borrows raw Vulkan device to create YCbCr conversion, sampler, and pipeline.
-        let hal = unsafe { self.device.as_hal::<Vulkan>() }
-            .ok_or_else(|| "AHardwareBuffer blit needs wgpu's Vulkan backend".to_string())?;
-        let raw = hal.raw_device();
+        let raw = self
+            .device
+            .try_raw_vk_device()
+            .ok_or_else(|| "AHardwareBuffer blit needs Rune's Vulkan backend".to_string())?;
 
         let filter = if key.linear_filter { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
         let conversion = if key.needs_ycbcr {

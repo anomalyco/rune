@@ -12,7 +12,6 @@ use crate::native_surface::dmabuf_format::{
 use crate::native_surface::vk_sync_fd;
 use ash::vk;
 use std::os::fd::{IntoRawFd, OwnedFd};
-use rune_gpu::hal::api::Vulkan;
 
 const MEMORY_PLANE_ASPECTS: [vk::ImageAspectFlags; MAX_DMABUF_PLANES] = [
     vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
@@ -99,16 +98,14 @@ pub(super) fn query_device_modifiers(device: &rune_gpu::Device) -> DeviceModifie
     if !device.features().contains(rune_gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF) {
         return DeviceModifiers::empty();
     }
-    // SAFETY: borrows raw Vulkan handles only for read-only physical-device format queries.
-    let Some(hal) = (unsafe { device.as_hal::<Vulkan>() }) else {
+    let (Some(instance), Some(physical)) =
+        (device.try_raw_vk_instance(), device.try_raw_physical_device())
+    else {
         return DeviceModifiers::empty();
     };
-    let shared = hal.shared_instance();
-    if shared.instance_api_version() < vk::API_VERSION_1_1 {
+    if device.instance_api_version() < vk::API_VERSION_1_1 {
         return DeviceModifiers::empty();
     }
-    let instance = shared.raw_instance();
-    let physical = hal.raw_physical_device();
     // SAFETY: plain Vulkan 1.0 read-only query on live instance and physical device handles.
     let dev_api = unsafe { instance.get_physical_device_properties(physical).api_version };
     if dev_api < vk::API_VERSION_1_1 {
@@ -261,10 +258,8 @@ fn query_importable(
 /// render node when `VK_EXT_physical_device_drm` is available on `device`.
 #[allow(unsafe_code)]
 pub(super) fn render_gpu_info(device: &rune_gpu::Device) -> Option<super::RenderGpuInfo> {
-    // SAFETY: raw handles are only read-only queried.
-    let hal = unsafe { device.as_hal::<Vulkan>() }?;
-    let instance = hal.shared_instance().raw_instance();
-    let physical = hal.raw_physical_device();
+    let instance = device.try_raw_vk_instance()?;
+    let physical = device.try_raw_physical_device()?;
     // SAFETY: plain Vulkan 1.0 read-only query on live instance and physical device handles.
     let vendor_id = unsafe { instance.get_physical_device_properties(physical).vendor_id };
     let render_node = query_render_node(instance, physical);
@@ -294,14 +289,19 @@ fn query_render_node(instance: &ash::Instance, physical: vk::PhysicalDevice) -> 
 /// fallback), returning the wrapped HAL texture and its raw `VkImage` handle.
 #[allow(unsafe_code)]
 pub(super) fn import_vk_image(
-    hal: &rune_gpu::hal::vulkan::Device,
+    device: &rune_gpu::Device,
     buffer: &DmabufBuffer,
     plan: ImportPlan,
-    hal_desc: &rune_gpu::hal::TextureDescriptor<'_>,
-) -> Result<(rune_gpu::hal::vulkan::Texture, vk::Image), String> {
-    let instance = hal.shared_instance().raw_instance();
-    let physical = hal.raw_physical_device();
-    let raw_device = hal.raw_device();
+    desc: &rune_gpu::TextureDescriptor<'_>,
+    initial_layout: vk::ImageLayout,
+) -> Result<(rune_gpu::Texture, vk::Image), String> {
+    let (Some(instance), Some(physical), Some(raw_device)) = (
+        device.try_raw_vk_instance(),
+        device.try_raw_physical_device(),
+        device.try_raw_vk_device(),
+    ) else {
+        return Err("dmabufs need Rune's Vulkan backend".to_string());
+    };
     let ext_fd = ash::khr::external_memory_fd::Device::new(instance, raw_device);
 
     // Per Vulkan spec `VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267`, `size`,
@@ -361,42 +361,45 @@ pub(super) fn import_vk_image(
 
     match plan.binding {
         BindingPlan::SinglePlane | BindingPlan::NonDisjointMultiPlane => bind_single_allocation(
-            hal,
+            device,
             instance,
             physical,
             raw_device,
             &ext_fd,
             image,
             buffer,
-            hal_desc,
+            desc,
             view_components,
+            initial_layout,
         ),
         BindingPlan::DisjointMultiPlane => bind_disjoint_allocations(
-            hal,
+            device,
             instance,
             physical,
             raw_device,
             &ext_fd,
             image,
             buffer,
-            hal_desc,
+            desc,
             view_components,
+            initial_layout,
         ),
     }
 }
 
 #[allow(unsafe_code, clippy::too_many_arguments)]
 fn bind_single_allocation(
-    hal: &rune_gpu::hal::vulkan::Device,
+    device: &rune_gpu::Device,
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
     raw_device: &ash::Device,
     ext_fd: &ash::khr::external_memory_fd::Device,
     image: vk::Image,
     buffer: &DmabufBuffer,
-    hal_desc: &rune_gpu::hal::TextureDescriptor<'_>,
+    desc: &rune_gpu::TextureDescriptor<'_>,
     view_components: vk::ComponentMapping,
-) -> Result<(rune_gpu::hal::vulkan::Texture, vk::Image), String> {
+    initial_layout: vk::ImageLayout,
+) -> Result<(rune_gpu::Texture, vk::Image), String> {
     // SAFETY: `image` is a live non-disjoint `VkImage` created on `raw_device`.
     let req = unsafe { raw_device.get_image_memory_requirements(image) };
     let fd = match buffer.planes[0].fd.try_clone() {
@@ -434,24 +437,23 @@ fn bind_single_allocation(
         return Err(format!("bind dmabuf memory: {e}"));
     }
     let drop_device = raw_device.clone();
-    let drop_cb: rune_gpu::hal::DropCallback = Box::new(move || {
-        // SAFETY: wgpu invokes `drop_cb` inside `destroy_texture` only after all GPU work
-        // referencing `image` finishes and while `drop_device` (`VkDevice`) is still alive.
+    let drop_cb: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+        // SAFETY: invoked after all GPU work referencing `image` completes while
+        // `drop_device` (`VkDevice`) is still alive.
         unsafe {
             drop_device.destroy_image(image, None);
             drop_device.free_memory(memory, None);
         }
     });
-    // SAFETY: `image` and dedicated `memory` were created on `hal`, match `hal_desc` (non-identity
-    // alpha swizzle `ONE` is attached only to `SAMPLED`-only textures), and stay alive until
-    // `drop_cb` runs with `TextureMemory::External`.
+    // SAFETY: `image` and dedicated `memory` belong to `device`, match `desc`, and stay alive
+    // until `drop_cb` runs.
     let tex = unsafe {
-        hal.texture_from_raw_with_components(
+        device.texture_from_vk_image_with_components(
             image,
-            hal_desc,
+            desc,
             Some(drop_cb),
-            rune_gpu::hal::vulkan::TextureMemory::External,
             view_components,
+            initial_layout,
         )
     };
     Ok((tex, image))
@@ -459,16 +461,17 @@ fn bind_single_allocation(
 
 #[allow(unsafe_code, clippy::too_many_arguments)]
 fn bind_disjoint_allocations(
-    hal: &rune_gpu::hal::vulkan::Device,
+    device: &rune_gpu::Device,
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
     raw_device: &ash::Device,
     ext_fd: &ash::khr::external_memory_fd::Device,
     image: vk::Image,
     buffer: &DmabufBuffer,
-    hal_desc: &rune_gpu::hal::TextureDescriptor<'_>,
+    desc: &rune_gpu::TextureDescriptor<'_>,
     view_components: vk::ComponentMapping,
-) -> Result<(rune_gpu::hal::vulkan::Texture, vk::Image), String> {
+    initial_layout: vk::ImageLayout,
+) -> Result<(rune_gpu::Texture, vk::Image), String> {
     let mut memories = Vec::with_capacity(buffer.planes.len());
     let cleanup = |mems: &[vk::DeviceMemory]| {
         // SAFETY: frees only memories and the unbound `image` allocated in this call.
@@ -540,9 +543,9 @@ fn bind_disjoint_allocations(
         return Err(format!("bind disjoint dmabuf memory: {e}"));
     }
     let drop_device = raw_device.clone();
-    let drop_cb: rune_gpu::hal::DropCallback = Box::new(move || {
-        // SAFETY: wgpu invokes `drop_cb` inside `destroy_texture` only after all GPU work
-        // referencing `image` finishes and while `drop_device` (`VkDevice`) is still alive.
+    let drop_cb: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+        // SAFETY: invoked after all GPU work referencing `image` completes while
+        // `drop_device` (`VkDevice`) is still alive.
         unsafe {
             drop_device.destroy_image(image, None);
             for mem in memories {
@@ -550,16 +553,15 @@ fn bind_disjoint_allocations(
             }
         }
     });
-    // SAFETY: `image` and all plane memories are live on `hal`, match `hal_desc` (non-identity
-    // alpha swizzle `ONE` is attached only to `SAMPLED`-only textures), and stay alive until
-    // `drop_cb` runs with `TextureMemory::External`.
+    // SAFETY: `image` and all plane memories belong to `device`, match `desc`, and stay alive
+    // until `drop_cb` runs.
     let tex = unsafe {
-        hal.texture_from_raw_with_components(
+        device.texture_from_vk_image_with_components(
             image,
-            hal_desc,
+            desc,
             Some(drop_cb),
-            rune_gpu::hal::vulkan::TextureMemory::External,
             view_components,
+            initial_layout,
         )
     };
     Ok((tex, image))

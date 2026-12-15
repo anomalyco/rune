@@ -83,8 +83,13 @@ fn discover_navigator_gpu() -> Option<Gpu> {
 /// Direct WebGPU instance wrapping the browser's `navigator.gpu` entrypoint.
 #[derive(Clone, Debug)]
 pub struct WebGpuInstance {
+    id: crate::types::DeviceKey,
     gpu: Option<Gpu>,
 }
+impl PartialEq for WebGpuInstance {
+    fn eq(&self, other: &Self) -> bool { self.id == other.id }
+}
+impl Eq for WebGpuInstance {}
 
 impl Default for WebGpuInstance {
     fn default() -> Self {
@@ -97,7 +102,7 @@ impl WebGpuInstance {
     /// matching `wgpu::Instance::new(InstanceDescriptor)` by value.
     #[must_use]
     pub fn new(_desc: InstanceDescriptor) -> Self {
-        Self { gpu: discover_navigator_gpu() }
+        Self { id: crate::types::DeviceKey::next(), gpu: discover_navigator_gpu() }
     }
 
     #[must_use]
@@ -430,6 +435,7 @@ impl WebGpuDevice {
     #[inline] #[must_use] pub fn error_gen(&self) -> u64 { self.inner.error_gen.get() }
     #[inline] #[must_use] pub fn as_js_value(&self) -> &JsValue { self.inner.raw.as_ref() }
     #[inline] pub(crate) fn raw(&self) -> &GpuDevice { &self.inner.raw }
+    #[inline] #[must_use] pub fn as_webgpu(&self) -> Option<&GpuDevice> { Some(&self.inner.raw) }
     #[must_use] pub fn features(&self) -> Features { self.inner.features }
     #[must_use] pub fn limits(&self) -> Limits { self.inner.limits.clone() }
     #[must_use] pub fn adapter_info(&self) -> AdapterInfo { self.inner.info.clone() }

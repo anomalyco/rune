@@ -17,11 +17,11 @@ use ash::vk;
 
 pub use raw_window_handle as rwh;
 
-pub use crate::error_hub::{DeviceLostCallback, ErrorScopeGuard, UncapturedErrorHandler};
+pub use crate::error_hub::{ErrorScopeGuard, UncapturedErrorHandler};
 use crate::types::{
     AdapterInfo, AllocatorReport, Backends, BufferDescriptor, BufferSize,
-    CommandEncoderDescriptor, CreateSurfaceError, DeviceDescriptor, DeviceKey,
-    DownlevelCapabilities, ErrorFilter, ExternalTextureDescriptor, Features, InstanceDescriptor,
+    CreateSurfaceError, DeviceDescriptor, DeviceKey,
+    DownlevelCapabilities, ErrorFilter, Features, InstanceDescriptor,
     InternalCounters, Label, Limits, PipelineCacheDescriptor, PollError, PollStatus, PollType,
     PresentationTimestamp, QuerySetDescriptor, RequestAdapterError, RequestAdapterOptions,
     RequestDeviceError, SamplerDescriptor, ShaderModuleDescriptor, ShaderSource, SurfaceTarget,
@@ -51,14 +51,27 @@ pub use resources::{
 pub type TextureDescriptor<'a> =
     crate::types::TextureDescriptor<crate::types::Label<'a>, &'a [crate::types::TextureFormat]>;
 
+/// Single-lifetime `ExternalTextureDescriptor<'a>` alias matching `wgpu::ExternalTextureDescriptor<'a>`.
+pub type ExternalTextureDescriptor<'a> =
+    crate::types::ExternalTextureDescriptor<crate::types::Label<'a>>;
+
+/// Single-lifetime `CommandEncoderDescriptor<'a>` alias matching `wgpu::CommandEncoderDescriptor<'a>`.
+pub type CommandEncoderDescriptor<'a> =
+    crate::types::CommandEncoderDescriptor<crate::types::Label<'a>>;
+
 static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Infallible concrete Vulkan instance (stores `None` when `libvulkan` is absent so
 /// `enumerate_adapters` returns `[]` and `request_adapter` returns `NotFound`).
 #[derive(Clone)]
 pub struct Instance {
+    id: DeviceKey,
     raw: Option<VulkanInstance>,
 }
+impl PartialEq for Instance {
+    fn eq(&self, other: &Self) -> bool { self.id == other.id }
+}
+impl Eq for Instance {}
 
 impl fmt::Debug for Instance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -80,7 +93,7 @@ impl Instance {
         } else {
             None
         };
-        Self { raw }
+        Self { id: DeviceKey::next(), raw }
     }
 
     #[must_use]
@@ -272,9 +285,25 @@ impl Device {
     #[must_use] pub fn raw_physical_device(&self) -> vk::PhysicalDevice { self.0.raw_physical_device() }
     #[must_use] pub fn raw_vk_device(&self) -> &ash::Device { self.0.raw_vk_device() }
     #[must_use] pub fn graphics_queue_family(&self) -> u32 { self.0.graphics_queue_family() }
+    #[must_use] pub fn try_raw_vk_instance(&self) -> Option<&ash::Instance> { Some(self.0.raw_vk_instance()) }
+    #[must_use] pub fn try_raw_physical_device(&self) -> Option<vk::PhysicalDevice> { Some(self.0.raw_physical_device()) }
+    #[must_use] pub fn try_raw_vk_device(&self) -> Option<&ash::Device> { Some(self.0.raw_vk_device()) }
+    #[must_use] pub fn try_graphics_queue_family(&self) -> Option<u32> { Some(self.0.graphics_queue_family()) }
+    #[must_use] pub fn instance_api_version(&self) -> u32 { self.0.instance_api_version() }
+    #[must_use] pub fn has_queue_family_foreign(&self) -> bool { self.0.has_queue_family_foreign() }
+    #[must_use] pub fn has_external_semaphore_fd(&self) -> bool { self.0.has_external_semaphore_fd() }
+    #[must_use] pub fn has_external_memory_dma_buf(&self) -> bool { self.0.has_external_memory_dma_buf() }
+    #[must_use] pub fn has_image_drm_format_modifier(&self) -> bool { self.0.has_image_drm_format_modifier() }
+    #[must_use] pub fn has_android_hardware_buffer(&self) -> bool { self.0.has_android_hardware_buffer() }
+    #[must_use] pub fn has_sampler_ycbcr_conversion(&self) -> bool { self.0.has_sampler_ycbcr_conversion() }
     #[must_use] pub fn push_error_scope(&self, filter: ErrorFilter) -> ErrorScopeGuard { self.0.push_error_scope(filter) }
     pub fn on_uncaptured_error(&self, handler: Arc<dyn UncapturedErrorHandler>) { self.0.on_uncaptured_error(handler); }
-    pub fn set_device_lost_callback(&self, cb: DeviceLostCallback) { self.0.set_device_lost_callback(cb); }
+    pub fn set_device_lost_callback(
+        &self,
+        cb: impl FnOnce(crate::types::DeviceLostReason, String) + Send + 'static,
+    ) {
+        self.0.set_device_lost_callback(Box::new(cb));
+    }
     pub fn destroy(&self) { self.0.destroy(); }
     #[must_use] pub fn get_internal_counters(&self) -> InternalCounters { self.0.get_internal_counters() }
     #[must_use] pub fn generate_allocator_report(&self) -> Option<AllocatorReport> { None }
@@ -289,6 +318,32 @@ impl Device {
     ) -> Texture {
         // SAFETY: caller upholds `raw_image` validity and lifetime through `drop_callback`.
         let raw = unsafe { self.0.texture_from_raw(raw_image, desc, drop_callback) };
+        Texture::valid(raw, Arc::clone(&self.0.shared.error_hub))
+    }
+
+    /// Wraps an external `VkImage` with explicit component swizzle and initial `VkImageLayout`.
+    ///
+    /// # Safety
+    /// `raw_image` must be a live `VkImage` belonging to this device matching `desc`,
+    /// `view_components`, and `initial_layout`.
+    pub unsafe fn texture_from_vk_image_with_components(
+        &self,
+        raw_image: vk::Image,
+        desc: &TextureDescriptor<'_>,
+        drop_callback: Option<Box<dyn FnOnce() + Send + Sync>>,
+        view_components: vk::ComponentMapping,
+        initial_layout: vk::ImageLayout,
+    ) -> Texture {
+        // SAFETY: caller upholds `raw_image`, `view_components`, and `initial_layout`.
+        let raw = unsafe {
+            self.0.texture_from_raw_with_layout(
+                raw_image,
+                desc,
+                drop_callback,
+                view_components,
+                initial_layout,
+            )
+        };
         Texture::valid(raw, Arc::clone(&self.0.shared.error_hub))
     }
 
@@ -416,10 +471,15 @@ impl Device {
 
     #[must_use]
     pub fn create_pipeline_layout(&self, desc: &PipelineLayoutDescriptor<'_>) -> PipelineLayout {
+        let saved_layouts: Vec<Option<BindGroupLayout>> = desc
+            .bind_group_layouts
+            .iter()
+            .map(|slot| slot.cloned())
+            .collect();
         let mut layouts = Vec::with_capacity(desc.bind_group_layouts.len());
         for l in desc.bind_group_layouts.iter().flatten() {
             let Some(raw) = &l.raw else {
-                return PipelineLayout { raw: None };
+                return PipelineLayout { raw: None, layouts: saved_layouts };
             };
             layouts.push(raw);
         }
@@ -435,10 +495,10 @@ impl Device {
             Vec::new()
         };
         match self.0.create_pipeline_layout(&layouts, &push) {
-            Ok(pl) => PipelineLayout { raw: Some(pl) },
+            Ok(pl) => PipelineLayout { raw: Some(pl), layouts: saved_layouts },
             Err(err) => {
                 resources::report_vk_error(&self.0.shared.error_hub, &err);
-                PipelineLayout { raw: None }
+                PipelineLayout { raw: None, layouts: saved_layouts }
             }
         }
     }
@@ -508,12 +568,13 @@ impl Device {
 
     #[must_use]
     pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline {
+        let saved_layouts = desc.layout.map(|l| l.layouts.clone()).unwrap_or_default();
         let Some(layout) = desc.layout.and_then(|l| l.raw.as_ref()) else {
             self.0
                 .shared
                 .error_hub
                 .report_validation("RenderPipeline requires an explicit layout");
-            return RenderPipeline { raw: None };
+            return RenderPipeline::new(None, saved_layouts);
         };
         let Some(vs_arc) = self.resolve_specialized_module(
             desc.vertex.module,
@@ -523,7 +584,7 @@ impl Device {
                 .shared
                 .error_hub
                 .report_validation("RenderPipeline requires a valid vertex shader module");
-            return RenderPipeline { raw: None };
+            return RenderPipeline::new(None, saved_layouts);
         };
         let fs_arc = match &desc.fragment {
             Some(f) => match self.resolve_specialized_module(f.module, f.compilation_options.constants) {
@@ -533,7 +594,7 @@ impl Device {
                         .shared
                         .error_hub
                         .report_validation("RenderPipeline requires a valid fragment shader module");
-                    return RenderPipeline { raw: None };
+                    return RenderPipeline::new(None, saved_layouts);
                 }
             },
             None => None,
@@ -544,6 +605,7 @@ impl Device {
             .vertex
             .buffers
             .iter()
+            .flatten()
             .map(|vb| VertexBufferDesc {
                 array_stride: vb.array_stride,
                 step_mode: vb.step_mode,
@@ -577,22 +639,23 @@ impl Device {
             cache: desc.cache.and_then(|c| c.raw.as_deref()),
         };
         match self.0.create_render_pipeline(&raw_desc, vs, fs) {
-            Ok(p) => RenderPipeline { raw: Some(p) },
+            Ok(p) => RenderPipeline::new(Some(p), saved_layouts),
             Err(err) => {
                 resources::report_vk_error(&self.0.shared.error_hub, &err);
-                RenderPipeline { raw: None }
+                RenderPipeline::new(None, saved_layouts)
             }
         }
     }
 
     #[must_use]
     pub fn create_compute_pipeline(&self, desc: &ComputePipelineDescriptor<'_>) -> ComputePipeline {
+        let saved_layouts = desc.layout.map(|l| l.layouts.clone()).unwrap_or_default();
         let Some(layout) = desc.layout.and_then(|l| l.raw.as_ref()) else {
             self.0
                 .shared
                 .error_hub
                 .report_validation("ComputePipeline requires an explicit layout");
-            return ComputePipeline { raw: None };
+            return ComputePipeline { raw: None, layouts: saved_layouts };
         };
         let Some(module_arc) = self.resolve_specialized_module(
             desc.module,
@@ -602,7 +665,7 @@ impl Device {
                 .shared
                 .error_hub
                 .report_validation("ComputePipeline requires a valid compute shader module");
-            return ComputePipeline { raw: None };
+            return ComputePipeline { raw: None, layouts: saved_layouts };
         };
         let module = module_arc.as_ref();
         let raw_desc = ComputePipelineDesc {
@@ -611,10 +674,10 @@ impl Device {
             cache: desc.cache.and_then(|c| c.raw.as_deref()),
         };
         match self.0.create_compute_pipeline(&raw_desc, module) {
-            Ok(p) => ComputePipeline { raw: Some(p) },
+            Ok(p) => ComputePipeline { raw: Some(p), layouts: saved_layouts },
             Err(err) => {
                 resources::report_vk_error(&self.0.shared.error_hub, &err);
-                ComputePipeline { raw: None }
+                ComputePipeline { raw: None, layouts: saved_layouts }
             }
         }
     }
@@ -646,7 +709,7 @@ impl Device {
     #[must_use]
     pub fn create_external_texture(
         &self,
-        desc: &ExternalTextureDescriptor<Label<'_>>,
+        desc: &ExternalTextureDescriptor<'_>,
         planes: &[&TextureView],
     ) -> ExternalTexture {
         let mut raw_planes = Vec::with_capacity(planes.len());
@@ -664,7 +727,7 @@ impl Device {
     }
 
     #[must_use]
-    pub fn create_command_encoder(&self, _desc: &CommandEncoderDescriptor<Label<'_>>) -> CommandEncoder {
+    pub fn create_command_encoder(&self, _desc: &CommandEncoderDescriptor<'_>) -> CommandEncoder {
         let hub = Arc::clone(&self.0.shared.error_hub);
         let id = NEXT_ENCODER_ID.fetch_add(1, Ordering::Relaxed);
         match self.0.create_command_encoder() {

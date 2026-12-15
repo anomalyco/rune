@@ -86,6 +86,9 @@ pub fn active_wgpu_backends_for(
 /// fallback is created lazily only when no usable hardware Vulkan adapter exists), and uses
 /// [`default_wgpu_backends`] elsewhere.
 pub fn active_wgpu_backends() -> crate::Backends {
+    if cfg!(direct_vulkan) {
+        return crate::Backends::VULKAN;
+    }
     active_wgpu_backends_for(
         cfg!(target_os = "windows"),
         cfg!(target_os = "linux"),
@@ -102,6 +105,9 @@ pub fn linux_lazy_gl_enabled_for(linux: bool, env: Option<&str>) -> bool {
 /// Whether Linux lazy GL/GLES fallback should probe a `Backends::GL` instance when the
 /// Vulkan-only pass finds no usable hardware Vulkan adapter.
 pub fn linux_lazy_gl_enabled() -> bool {
+    if cfg!(direct_vulkan) {
+        return false;
+    }
     linux_lazy_gl_enabled_for(cfg!(all(target_os = "linux", feature = "gles")), env().as_deref())
 }
 
@@ -292,7 +298,11 @@ fn missing_for_native(
 pub fn wgpu_for(wanted: crate::Features) -> bool {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback"))]
     {
-        let missing = missing_for_native(wanted, crate::metal::FEATURES, crate::experimental::current());
+        #[cfg(direct_metal)]
+        let native_features = crate::metal::exports::convert::from_wgpu_features(crate::metal::FEATURES);
+        #[cfg(not(direct_metal))]
+        let native_features = crate::metal::FEATURES;
+        let missing = missing_for_native(wanted, native_features, crate::experimental::current());
         if !missing.is_empty() && DEFAULT == GpuBackend::Metal && defaulted(env().as_deref(), chosen()) {
             *MISSING.lock().unwrap_or_else(|e| e.into_inner()) = missing;
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

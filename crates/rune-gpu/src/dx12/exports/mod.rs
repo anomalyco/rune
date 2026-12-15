@@ -16,15 +16,15 @@ use std::sync::Arc;
 use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::{HWND, LUID};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::IDXGIFactory4;
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIFactory4};
 
 pub use raw_window_handle as rwh;
 
-pub use crate::error_hub::{DeviceLostCallback, ErrorScopeGuard, UncapturedErrorHandler};
+pub use crate::error_hub::{ErrorScopeGuard, UncapturedErrorHandler};
 use crate::types::{
     AdapterInfo, AllocatorReport, Backends, BufferDescriptor, BufferSize, BufferUsages,
-    CommandEncoderDescriptor, CreateSurfaceError, DeviceDescriptor, DeviceKey,
-    DownlevelCapabilities, ErrorFilter, ExternalTextureDescriptor, ExternalTextureParams, Features,
+    CreateSurfaceError, DeviceDescriptor, DeviceKey,
+    DownlevelCapabilities, ErrorFilter, ExternalTextureParams, Features,
     InstanceDescriptor, InternalCounters, Label, Limits, PipelineCacheDescriptor, PollError,
     PollStatus, PollType, PresentationTimestamp, QuerySetDescriptor, RequestAdapterError,
     RequestAdapterOptions, RequestDeviceError, SamplerDescriptor, ShaderModuleDescriptor,
@@ -57,14 +57,27 @@ pub use resources::{
 pub type TextureDescriptor<'a> =
     crate::types::TextureDescriptor<crate::types::Label<'a>, &'a [crate::types::TextureFormat]>;
 
+/// Single-lifetime `ExternalTextureDescriptor<'a>` alias matching `wgpu::ExternalTextureDescriptor<'a>`.
+pub type ExternalTextureDescriptor<'a> =
+    crate::types::ExternalTextureDescriptor<crate::types::Label<'a>>;
+
+/// Single-lifetime `CommandEncoderDescriptor<'a>` alias matching `wgpu::CommandEncoderDescriptor<'a>`.
+pub type CommandEncoderDescriptor<'a> =
+    crate::types::CommandEncoderDescriptor<crate::types::Label<'a>>;
+
 static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Infallible concrete DX12 instance (stores `None` when `d3d12.dll`/`dxgi.dll` cannot load so
 /// `enumerate_adapters` returns `[]` and `request_adapter` returns `NotFound`).
 #[derive(Clone)]
 pub struct Instance {
+    id: DeviceKey,
     raw: Option<Dx12Instance>,
 }
+impl PartialEq for Instance {
+    fn eq(&self, other: &Self) -> bool { self.id == other.id }
+}
+impl Eq for Instance {}
 
 impl fmt::Debug for Instance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -86,7 +99,7 @@ impl Instance {
         } else {
             None
         };
-        Self { raw }
+        Self { id: DeviceKey::next(), raw }
     }
 
     #[must_use]
@@ -102,6 +115,11 @@ impl Instance {
     #[must_use]
     pub fn raw_factory(&self) -> Option<&IDXGIFactory4> {
         self.raw.as_ref().map(Dx12Instance::raw_factory)
+    }
+
+    #[must_use]
+    pub fn expose_dxgi_adapter(&self, raw: IDXGIAdapter1) -> Option<Adapter> {
+        self.raw.as_ref()?.wrap_dxgi_adapter(raw).map(Adapter)
     }
 
     pub fn enumerate_adapters(&self, backends: Backends) -> Ready<Vec<Adapter>> {
@@ -165,10 +183,34 @@ impl Instance {
         &self,
         target: SurfaceTargetUnsafe,
     ) -> Result<Surface<'static>, CreateSurfaceError> {
-        let SurfaceTargetUnsafe::RawHandle { raw_window_handle, .. } = target;
-        // SAFETY: caller upholds handle validity and lifetime.
-        let raw = unsafe { self.create_raw_hwnd_surface(raw_window_handle) }?;
-        Ok(Surface::new(raw, None))
+        match target {
+            SurfaceTargetUnsafe::RawHandle { raw_window_handle, .. } => {
+                // SAFETY: caller upholds handle validity and lifetime.
+                let raw = unsafe { self.create_raw_hwnd_surface(raw_window_handle) }?;
+                Ok(Surface::new(raw, None))
+            }
+            SurfaceTargetUnsafe::CompositionVisual(visual_ptr) => {
+                let Some(inst) = &self.raw else {
+                    return Err(CreateSurfaceError::from_message("DX12 loader unavailable"));
+                };
+                if visual_ptr.is_null() {
+                    return Err(CreateSurfaceError::from_message("null IDCompositionVisual pointer"));
+                }
+                // SAFETY: caller guarantees `visual_ptr` is a valid live `IDCompositionVisual` COM pointer.
+                let visual = unsafe {
+                    <windows::Win32::Graphics::DirectComposition::IDCompositionVisual as windows::core::Interface>::from_raw_borrowed(&visual_ptr)
+                }
+                .ok_or_else(|| CreateSurfaceError::from_message("null IDCompositionVisual pointer"))?
+                .clone();
+                let raw = Dx12Surface::for_composition_visual(
+                    inst.raw_factory().clone(),
+                    inst.supports_allow_tearing(),
+                    visual,
+                )
+                .with_waitable_mode(inst.waitable_mode.clone());
+                Ok(Surface::new(raw, None))
+            }
+        }
     }
 
     unsafe fn create_raw_hwnd_surface(
@@ -221,6 +263,8 @@ impl fmt::Debug for Adapter {
 
 impl Adapter {
     #[must_use] pub fn get_info(&self) -> AdapterInfo { self.0.get_info() }
+    #[must_use] pub fn luid(&self) -> LUID { self.0.luid() }
+    #[must_use] pub fn raw_dxgi_adapter(&self) -> &IDXGIAdapter1 { self.0.raw_dxgi_adapter() }
     #[must_use] pub fn features(&self) -> Features { self.0.features() }
     #[must_use] pub fn limits(&self) -> Limits { self.0.limits() }
     #[must_use] pub fn get_downlevel_capabilities(&self) -> DownlevelCapabilities { DownlevelCapabilities::default() }
@@ -273,11 +317,18 @@ impl Device {
     #[must_use] pub fn adapter_info(&self) -> AdapterInfo { self.0.adapter_info().clone() }
     #[must_use] pub fn raw_d3d12_device(&self) -> &ID3D12Device { self.0.raw_d3d12_device() }
     #[must_use] pub fn adapter_luid(&self) -> LUID { self.0.adapter_luid() }
+    #[must_use] pub fn try_raw_d3d12_device(&self) -> Option<&ID3D12Device> { Some(self.0.raw_d3d12_device()) }
+    #[must_use] pub fn try_adapter_luid(&self) -> Option<LUID> { Some(self.0.adapter_luid()) }
     #[must_use] pub fn push_error_scope(&self, filter: ErrorFilter) -> ErrorScopeGuard {
         self.0.push_error_scope_guard(filter)
     }
     pub fn on_uncaptured_error(&self, handler: Arc<dyn UncapturedErrorHandler>) { self.0.on_uncaptured_error(handler); }
-    pub fn set_device_lost_callback(&self, cb: DeviceLostCallback) { self.0.set_device_lost_callback(cb); }
+    pub fn set_device_lost_callback(
+        &self,
+        cb: impl FnOnce(crate::types::DeviceLostReason, String) + Send + 'static,
+    ) {
+        self.0.set_device_lost_callback(Box::new(cb));
+    }
     pub fn destroy(&self) { self.0.destroy(); }
     #[must_use] pub fn get_internal_counters(&self) -> InternalCounters { self.0.get_internal_counters() }
     #[must_use] pub fn generate_allocator_report(&self) -> Option<AllocatorReport> { None }
@@ -289,7 +340,18 @@ impl Device {
         desc: &TextureDescriptor<'_>,
         initial_state: D3D12_RESOURCE_STATES,
     ) -> Texture {
-        let raw = self.0.texture_from_raw(resource, desc, initial_state);
+        self.texture_from_d3d12_plane(resource, desc, initial_state, 0)
+    }
+
+    #[must_use]
+    pub fn texture_from_d3d12_plane(
+        &self,
+        resource: ID3D12Resource,
+        desc: &TextureDescriptor<'_>,
+        initial_state: D3D12_RESOURCE_STATES,
+        plane_slice: u32,
+    ) -> Texture {
+        let raw = self.0.texture_from_raw_plane(resource, desc, initial_state, plane_slice);
         Texture::valid(raw, Arc::clone(&self.0.error_hub), Arc::clone(&self.0.counters), true)
     }
 
@@ -325,10 +387,10 @@ impl Device {
     #[must_use]
     pub fn create_sampler(&self, desc: &SamplerDescriptor<Label<'_>>) -> Sampler {
         match self.0.create_sampler(desc) {
-            Ok(s) => Sampler { raw: Some(s) },
+            Ok(s) => Sampler { id: DeviceKey::next(), raw: Some(s) },
             Err(err) => {
                 resources::report_dx12_error(&self.0.error_hub, &err);
-                Sampler { raw: None }
+                Sampler { id: DeviceKey::next(), raw: None }
             }
         }
     }
@@ -336,6 +398,7 @@ impl Device {
     #[must_use]
     pub fn create_bind_group_layout(&self, desc: &BindGroupLayoutDescriptor<'_>) -> BindGroupLayout {
         BindGroupLayout {
+            id: DeviceKey::next(),
             raw: self.0.create_bind_group_layout(desc.label, desc.entries),
         }
     }
@@ -448,11 +511,16 @@ impl Device {
             bind_group_layouts: &layouts,
             immediate_size: desc.immediate_size,
         };
+        let saved_layouts: Vec<Option<BindGroupLayout>> = desc
+            .bind_group_layouts
+            .iter()
+            .map(|slot| slot.cloned())
+            .collect();
         match self.0.create_pipeline_layout(&raw_desc) {
-            Ok(pl) => PipelineLayout { raw: Some(pl) },
+            Ok(pl) => PipelineLayout { raw: Some(pl), layouts: saved_layouts },
             Err(err) => {
                 resources::report_dx12_error(&self.0.error_hub, &err);
-                PipelineLayout { raw: None }
+                PipelineLayout { raw: None, layouts: saved_layouts }
             }
         }
     }
@@ -461,7 +529,7 @@ impl Device {
     pub fn create_shader_module(&self, desc: ShaderModuleDescriptor<'_>) -> ShaderModule {
         match desc.source {
             ShaderSource::Wgsl(src) => ShaderModule {
-                raw: Some(self.0.create_shader_wgsl(desc.label, &src)),
+                raw: Some(Arc::new(self.0.create_shader_wgsl(desc.label, &src))),
             },
             _ => {
                 self.0
@@ -475,7 +543,7 @@ impl Device {
     #[must_use]
     pub fn create_shader_dxbc(&self, label: Label<'_>, bytecode: &[u8]) -> ShaderModule {
         match self.0.create_shader_dxbc(label, bytecode) {
-            Ok(m) => ShaderModule { raw: Some(m) },
+            Ok(m) => ShaderModule { raw: Some(Arc::new(m)) },
             Err(err) => {
                 self.0.error_hub.report_validation(err.to_string());
                 ShaderModule { raw: None }
@@ -485,26 +553,26 @@ impl Device {
 
     #[must_use]
     pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline {
+        let saved_layouts = desc.layout.map(|l| l.layouts.clone()).unwrap_or_default();
         let (Some(layout), Some(vs)) = (
             desc.layout.and_then(|l| l.raw.as_ref()),
-            desc.vertex.module.raw.as_ref(),
+            desc.vertex.module.raw.as_deref(),
         ) else {
             self.0
                 .error_hub
                 .report_validation("RenderPipeline requires explicit layout and valid vertex module");
-            return RenderPipeline { raw: None, _live: None };
+            return RenderPipeline::new(None, saved_layouts, None);
         };
-        let vbs: Vec<Option<crate::types::VertexBufferLayout<'_>>> =
-            desc.vertex.buffers.iter().cloned().map(Some).collect();
+        let vbs = desc.vertex.buffers;
         let frag = match &desc.fragment {
-            Some(f) => match f.module.raw.as_ref() {
+            Some(f) => match f.module.raw.as_deref() {
                 Some(m) => Some(Dx12FragmentState {
                     module: m,
                     entry_point: f.entry_point.unwrap_or("fs_main"),
                     targets: f.targets,
                     constants: f.compilation_options.constants,
                 }),
-                None => return RenderPipeline { raw: None, _live: None },
+                None => return RenderPipeline::new(None, saved_layouts, None),
             },
             None => None,
         };
@@ -514,7 +582,7 @@ impl Device {
             vertex: Dx12VertexState {
                 module: vs,
                 entry_point: desc.vertex.entry_point.unwrap_or("vs_main"),
-                buffers: &vbs,
+                buffers: vbs,
                 constants: desc.vertex.compilation_options.constants,
             },
             primitive: desc.primitive,
@@ -523,27 +591,25 @@ impl Device {
             fragment: frag,
         };
         match self.0.create_render_pipeline(&raw_desc) {
-            Ok(p) => RenderPipeline {
-                raw: Some(p),
-                _live: Some(Arc::new(Dx12Live::new(&self.0.counters.render_pipelines))),
-            },
+            Ok(p) => RenderPipeline::new(Some(p), saved_layouts, Some(Dx12Live::new(&self.0.counters.render_pipelines))),
             Err(err) => {
                 resources::report_dx12_error(&self.0.error_hub, &err);
-                RenderPipeline { raw: None, _live: None }
+                RenderPipeline::new(None, saved_layouts, None)
             }
         }
     }
 
     #[must_use]
     pub fn create_compute_pipeline(&self, desc: &ComputePipelineDescriptor<'_>) -> ComputePipeline {
+        let saved_layouts = desc.layout.map(|l| l.layouts.clone()).unwrap_or_default();
         let (Some(layout), Some(module)) = (
             desc.layout.and_then(|l| l.raw.as_ref()),
-            desc.module.raw.as_ref(),
+            desc.module.raw.as_deref(),
         ) else {
             self.0
                 .error_hub
                 .report_validation("ComputePipeline requires explicit layout and valid compute module");
-            return ComputePipeline { raw: None };
+            return ComputePipeline { raw: None, layouts: saved_layouts };
         };
         let raw_desc = Dx12ComputePipelineDescriptor {
             label: desc.label,
@@ -553,10 +619,10 @@ impl Device {
             constants: desc.compilation_options.constants,
         };
         match self.0.create_compute_pipeline(&raw_desc) {
-            Ok(p) => ComputePipeline { raw: Some(p) },
+            Ok(p) => ComputePipeline { raw: Some(p), layouts: saved_layouts },
             Err(err) => {
                 resources::report_dx12_error(&self.0.error_hub, &err);
-                ComputePipeline { raw: None }
+                ComputePipeline { raw: None, layouts: saved_layouts }
             }
         }
     }
@@ -582,7 +648,7 @@ impl Device {
     #[must_use]
     pub fn create_external_texture(
         &self,
-        desc: &ExternalTextureDescriptor<Label<'_>>,
+        desc: &ExternalTextureDescriptor<'_>,
         planes: &[&TextureView],
     ) -> ExternalTexture {
         let params = ExternalTextureParams::from_desc(desc);
@@ -625,7 +691,7 @@ impl Device {
     }
 
     #[must_use]
-    pub fn create_command_encoder(&self, desc: &CommandEncoderDescriptor<Label<'_>>) -> CommandEncoder {
+    pub fn create_command_encoder(&self, desc: &CommandEncoderDescriptor<'_>) -> CommandEncoder {
         let hub = Arc::clone(&self.0.error_hub);
         let id = NEXT_ENCODER_ID.fetch_add(1, Ordering::Relaxed);
         match self.0.create_command_encoder(desc) {

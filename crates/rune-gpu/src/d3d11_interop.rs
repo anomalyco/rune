@@ -239,15 +239,12 @@ fn d3d11_entry_points() -> Result<(CreateDeviceFn, CreateFactoryFn), &'static st
     })
 }
 
-/// Returns the raw `ID3D12Device` and its adapter `LUID` when `device` is backed by wgpu's
-/// D3D12 backend.
+/// Returns the raw `ID3D12Device` and its adapter `LUID` when `device` is backed by Rune's
+/// direct D3D12 backend.
 #[cfg(target_os = "windows")]
-pub fn d3d12_device_luid(device: &wgpu::Device) -> Option<(ID3D12Device, LUID)> {
-    // SAFETY: reads only the raw D3D12 device handle and queries its immutable adapter LUID.
-    let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }?;
-    let raw = hal.raw_device().clone();
-    // SAFETY: plain query on a live `ID3D12Device`.
-    let luid = unsafe { raw.GetAdapterLuid() };
+pub fn d3d12_device_luid(device: &crate::Device) -> Option<(ID3D12Device, LUID)> {
+    let raw = device.try_raw_d3d12_device()?.clone();
+    let luid = device.try_adapter_luid()?;
     Some((raw, luid))
 }
 

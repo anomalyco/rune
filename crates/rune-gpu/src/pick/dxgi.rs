@@ -1,47 +1,21 @@
-//! Windows: the pick made from DXGI's adapter list, which makes no device and loads no driver;
-//! wgpu then gets the one adapter chosen (`wgpu_hal::dx12::Instance::expose_adapter`, from the
-//! vendored wgpu-hal). wgpu's own `enumerate_adapters` and `request_adapter` make a device on every
-//! adapter to describe it, the discrete GPU and WARP included: 1,050,000–1,110,000 µs on a
-//! two-GPU laptop, waking a discrete GPU the window never uses.
+//! Windows: adapter selection directly over DXGI's adapter list on Rune's direct DX12 instance,
+//! making zero D3D12 devices and waking zero sleeping discrete GPUs during enumeration.
 
 use super::{Pick, Reason};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-    DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
+    CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter1,
+    IDXGIFactory1, IDXGIFactory6,
 };
 use windows::core::Interface;
-// Unused when the vendored wgpu-hal's inherent `expose_adapter` takes the call.
-#[allow(unused_imports)]
-use without_patch::ExposeAdapter as _;
 
-/// An app whose workspace doesn't patch wgpu-hal with Rune's copy (`[patch.crates-io]`, see
-/// `vendor/wgpu-hal`) gets wgpu-hal as published, which has no `expose_adapter`: the call then
-/// lands here (an inherent method wins over a trait's), and the pick falls back to wgpu's list.
-mod without_patch {
-    use std::cell::Cell;
-
-    thread_local! {
-        pub(super) static UNPATCHED: Cell<bool> = const { Cell::new(false) };
-    }
-
-    #[allow(dead_code)]
-    pub(super) trait ExposeAdapter {
-        unsafe fn expose_adapter(&self, _: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -> Option<wgpu::hal::ExposedAdapter<wgpu::hal::api::Dx12>> {
-            UNPATCHED.with(|unpatched| unpatched.set(true));
-            None
-        }
-    }
-    impl ExposeAdapter for wgpu::hal::dx12::Instance {}
-}
-
-/// The pick and how many hardware adapters DXGI lists; None when the instance isn't DX12's,
-/// `wgpu-hal` is unpatched, an app adapter selector is installed without `WGPU_ADAPTER_NAME`,
-/// or an automatic choice can't run D3D12 or present to `surface` (the caller then asks wgpu).
-/// For `WGPU_ADAPTER_NAME` the answer is final: the adapter it names, or the error saying why
-/// not, without making a device on any other adapter.
+/// The pick and how many hardware adapters DXGI lists; `None` when the instance has no DXGI
+/// factory, an app adapter selector is installed without `WGPU_ADAPTER_NAME`, or an automatic
+/// choice cannot present to `surface`. For `WGPU_ADAPTER_NAME` the answer is final: the adapter
+/// it names, or the error saying why not, without making a device on any other adapter.
 pub(super) fn pick(
-    instance: &wgpu::Instance,
-    surface: Option<&wgpu::Surface<'_>>,
+    instance: &crate::Instance,
+    surface: Option<&crate::Surface<'_>>,
     presented: bool,
     app_choice: Option<Option<usize>>,
 ) -> Option<Result<(Pick, usize), String>> {
@@ -54,18 +28,10 @@ pub(super) fn pick(
     if env_name.is_none() && selector_wants_pick {
         return None;
     }
-    // SAFETY: wgpu's DX12 instance, borrowed for this call.
-    let hal = unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }?;
-    // SAFETY: borrow the instance's own `IDXGIFactory4` (inherits `IDXGIFactory1`) so
-    // every exposed adapter's LUID exists in the exact factory snapshot `Surface::configure`
-    // passes to `CreateSwapChainForComposition` / `CreateSwapChainForHwnd`. A separate
-    // `CreateDXGIFactory1` call races with driver reinstalls and display changes, yielding a
-    // post-reset LUID unknown to the surface's factory (triggering a null `CDXGIAdapter*`
-    // dereference at `[NULL + 0x2B4]` in Windows 11 `dxgi!InternalGetAdapterDesc`).
-    let factory = unsafe { hal.raw_factory4() };
+    let factory = instance.raw_factory()?;
     let all: Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> = (0..)
         .map_while(|i| {
-            // SAFETY: `factory` is a live `IDXGIFactory1`; out-of-range `i` returns `DXGI_ERROR_NOT_FOUND`.
+            // SAFETY: `factory` is a live `IDXGIFactory4`; out-of-range `i` returns `DXGI_ERROR_NOT_FOUND`.
             unsafe { factory.EnumAdapters1(i) }.ok()
         })
         .filter_map(|a| {
@@ -105,20 +71,15 @@ pub(super) fn pick(
         // rejects before the real software WARP adapter, and multi-adapter matches should skip
         // unusable ones just like `by_name`.
         let mut tried = Vec::new();
-        for (adapter, desc) in &all {
+        for (raw_adapter, desc) in &all {
             let label = description(desc);
-            if !super::contains_ignore_case(&label, &wanted) { continue; }
-            without_patch::UNPATCHED.with(|unpatched| unpatched.set(false));
-            // SAFETY: `adapter` comes from a DXGI factory in this process, as `expose_adapter` asks.
-            let Some(exposed) = (unsafe { hal.expose_adapter(adapter) }) else {
-                if without_patch::UNPATCHED.with(|unpatched| unpatched.replace(false)) {
-                    return None;
-                }
-                tried.push(format!("{label:?} (can't make a D3D12 device now)"));
+            if !super::contains_ignore_case(&label, &wanted) {
+                continue;
+            }
+            let Some(adapter) = instance.expose_dxgi_adapter(raw_adapter.clone()) else {
+                tried.push(format!("{label:?} (can't expose DXGI adapter)"));
                 continue;
             };
-            // SAFETY: `exposed` was exposed from this same DX12 `instance`'s HAL.
-            let adapter = unsafe { instance.create_adapter_from_hal(exposed) };
             if surface.is_some_and(|s| !adapter.is_surface_supported(s)) {
                 tried.push(format!("{label:?} (can't present to this window)"));
                 continue;
@@ -132,10 +93,10 @@ pub(super) fn pick(
         };
         return Some(Err(error));
     }
-    let (adapter, reason) = if let Some((power, reason)) =
-        super::explicit_power(wgpu::PowerPreference::from_env(), crate::power::preferred())
+    let (raw_adapter, reason) = if let Some((power, reason)) =
+        super::explicit_power(crate::PowerPreference::from_env(), crate::power::preferred())
     {
-        let preference = if power == wgpu::PowerPreference::HighPerformance {
+        let preference = if power == crate::PowerPreference::HighPerformance {
             DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE
         } else {
             DXGI_GPU_PREFERENCE_MINIMUM_POWER
@@ -145,15 +106,18 @@ pub(super) fn pick(
         .iter()
         .find_map(|ids| hardware.iter().find(|(_, d)| (d.VendorId, d.DeviceId) == *ids))
     {
-        // Every device takes the GPU a window would get; `presented` only names the reason.
-        (found.0.clone(), if surface.is_some() || presented { Reason::Display } else { Reason::WindowGpu })
+        (
+            found.0.clone(),
+            if surface.is_some() || presented { Reason::Display } else { Reason::WindowGpu },
+        )
     } else {
-        (by_preference(DXGI_GPU_PREFERENCE_MINIMUM_POWER).or_else(|| hardware.first().map(|h| h.0.clone()))?, Reason::LowPower)
+        (
+            by_preference(DXGI_GPU_PREFERENCE_MINIMUM_POWER)
+                .or_else(|| hardware.first().map(|h| h.0.clone()))?,
+            Reason::LowPower,
+        )
     };
-    // SAFETY: `adapter` comes from a DXGI factory in this process, as `expose_adapter` asks.
-    let exposed = unsafe { hal.expose_adapter(&adapter) }?;
-    // SAFETY: `exposed` was exposed from this same DX12 `instance`'s HAL.
-    let adapter = unsafe { instance.create_adapter_from_hal(exposed) };
+    let adapter = instance.expose_dxgi_adapter(raw_adapter)?;
     if surface.is_some_and(|s| !adapter.is_surface_supported(s)) {
         return None;
     }
@@ -181,17 +145,15 @@ pub(super) fn has_hardware_adapter() -> Option<bool> {
 }
 
 /// Picks a DXGI software adapter (`DXGI_ADAPTER_FLAG_SOFTWARE`, i.e. WARP) without creating a
-/// device on any hardware adapter. Returns `None` when the instance is not DX12 or `wgpu-hal`
-/// is unpatched so the caller falls through to wgpu's `force_fallback_adapter`.
-pub(super) fn pick_software(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Option<Result<Pick, String>> {
-    // SAFETY: wgpu's DX12 instance, borrowed for this call.
-    let hal = unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }?;
-    // SAFETY: borrow the instance's own `IDXGIFactory4` so the WARP adapter's LUID comes
-    // from the same DXGI factory snapshot used by `Surface::configure`.
-    let factory = unsafe { hal.raw_factory4() };
+/// device on any hardware adapter.
+pub(super) fn pick_software(
+    instance: &crate::Instance,
+    surface: Option<&crate::Surface<'_>>,
+) -> Option<Result<Pick, String>> {
+    let factory = instance.raw_factory()?;
     let software: Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> = (0..)
         .map_while(|i| {
-            // SAFETY: `factory` is a live `IDXGIFactory1`; out-of-range `i` returns `DXGI_ERROR_NOT_FOUND`.
+            // SAFETY: `factory` is a live `IDXGIFactory4`; out-of-range `i` returns `DXGI_ERROR_NOT_FOUND`.
             unsafe { factory.EnumAdapters1(i) }.ok()
         })
         .filter_map(|a| {
@@ -200,21 +162,18 @@ pub(super) fn pick_software(instance: &wgpu::Instance, surface: Option<&wgpu::Su
         })
         .filter(|(_, d)| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
         .collect();
-    for (adapter, _) in &software {
-        without_patch::UNPATCHED.with(|unpatched| unpatched.set(false));
-        // SAFETY: `adapter` comes from a DXGI factory in this process, as `expose_adapter` asks.
-        let Some(exposed) = (unsafe { hal.expose_adapter(adapter) }) else {
-            if without_patch::UNPATCHED.with(|unpatched| unpatched.replace(false)) {
-                return None;
-            }
+    for (raw_adapter, _) in &software {
+        let Some(adapter) = instance.expose_dxgi_adapter(raw_adapter.clone()) else {
             continue;
         };
-        // SAFETY: `exposed` was exposed from this same DX12 `instance`'s HAL.
-        let adapter = unsafe { instance.create_adapter_from_hal(exposed) };
         if surface.is_some_and(|s| !adapter.is_surface_supported(s)) {
             continue;
         }
-        return Some(Ok(Pick { adapter, reason: Reason::SoftwareFallback, compositor: None }));
+        return Some(Ok(Pick {
+            adapter,
+            reason: Reason::SoftwareFallback,
+            compositor: None,
+        }));
     }
     Some(Err("no usable DXGI software adapter (WARP) is available".to_owned()))
 }
