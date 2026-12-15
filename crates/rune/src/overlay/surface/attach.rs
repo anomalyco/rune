@@ -15,14 +15,18 @@ impl OverlayCore {
         if self.poll_terminal_gpu_loss(app) { return None; }
         app.rt_mut().a11y_deactivate();
         // First, before the surface binds the view (macOS may observe it).
-        let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
-        let a11y = wake.and_then(|wake| match &backing {
-            Backing::Window(window) => crate::a11y::Adapter::new(window, wake),
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            Backing::Layer(_) => crate::a11y::Adapter::windowless(wake),
-            #[cfg(x11)]
-            Backing::Xwayland(_) => crate::a11y::Adapter::windowless(wake),
-        });
+        let a11y = if crate::a11y::env_a11y_disabled() {
+            None
+        } else {
+            let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
+            wake.and_then(|wake| match &backing {
+                Backing::Window(window) => crate::a11y::Adapter::new(window, wake),
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                Backing::Layer(_) => crate::a11y::Adapter::windowless(wake),
+                #[cfg(x11)]
+                Backing::Xwayland(_) => crate::a11y::Adapter::windowless(wake),
+            })
+        };
         #[cfg(target_os = "macos")]
         let moved = self.panel.as_ref().map(|p| p.raw_handles());
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]

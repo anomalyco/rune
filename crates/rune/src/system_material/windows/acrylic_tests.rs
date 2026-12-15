@@ -67,6 +67,10 @@ fn acrylic_recipes_and_graph_descriptions_match_winui_spec() {
     assert_eq!(glass_light.tint_opacity, 0.00);
     assert_eq!(glass_light.luminosity_opacity, 0.78);
 
+    // Backdrop maps to the same clearer chromatic Acrylic recipe as Glass on Windows 11.
+    assert_eq!(AcrylicRecipe::for_material(SystemMaterial::Backdrop, true), glass_dark);
+    assert_eq!(AcrylicRecipe::for_material(SystemMaterial::Backdrop, false), glass_light);
+
     // Verify the 4-node graph keeps WinUI's D2D input-order blend mode mapping on all 6 recipes.
     for material in [SystemMaterial::Glass, SystemMaterial::Popover, SystemMaterial::Sidebar] {
         for dark in [false, true] {

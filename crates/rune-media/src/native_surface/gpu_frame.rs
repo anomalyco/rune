@@ -20,12 +20,12 @@ use super::*;
 ///
 /// | Target | Backing handle | Copies | `on_release` callback | GPU release fence | Producer acquire fence | Formats |
 /// |---|---|---|---|---|---|---|
-/// | macOS | `macos::PixelBuffer` (`IOSurface` / `CVPixelBuffer`) | None (sampled in place) | Fires once after GPU release, drop, error, `clear`, or skip | None | `MTLSharedEvent` + value (`ProducerFence::from_metal_shared_event`, `PixelBuffer::ready_after`) | BGRA, RGBA16F, NV12, P010 |
+/// | macOS / iOS | `macos::PixelBuffer` (`IOSurface` / `CVPixelBuffer`) | None (sampled in place) | Fires once after GPU release, drop, error, `clear`, or skip | None | `MTLSharedEvent` + value (`ProducerFence::from_metal_shared_event`, `PixelBuffer::ready_after`) | BGRA, RGBA16F, NV12, P010 |
 /// | Linux | `linux::Dmabuf` (Vulkan explicit DRM modifier) | 1 GPU copy into 3-slot pool | Fires once after copy completes, error, drop, `clear`, or skip | None | `sync_file` fd (`ProducerFence::from_sync_file`, `Dmabuf::acquire_fence`; GPU wait with `VK_KHR_external_semaphore_fd`, off-thread `poll` fallback) | ARGB8888, ABGR8888, XRGB8888, XBGR8888, ARGB2101010, XRGB2101010, ABGR2101010, XBGR2101010, ABGR16161616F, XBGR16161616F, NV12, P010 |
 /// | Windows | `windows::SharedTexture` (named, unnamed NT `OwnedHandle`, `ID3D11Texture2D`, `ID3D12Resource`, or `D3d11FrameBridge`) | 1 GPU copy into 3-slot pool | Fires once after copy completes, error, drop, `clear`, or skip | Named `ID3D12Fence` via `windows::SharedTexture::release_fence` (drawn frames only) | Named or NT-handle `ID3D12Fence` + value (`ProducerFence::from_d3d12_*`, `SharedTexture::acquire_fence`) | BGRA8, RGBA16F, NV12, P010 (including array slices) |
 /// | Android | `android::HardwareBuffer` (`AHardwareBuffer` via `VK_ANDROID_external_memory_android_hardware_buffer`) | None (direct-sampled in place, cached by AHB identity) for linear-filterable `SAMPLED_IMAGE` RGB formats including `RGBX8`; 1 GPU copy or cached-source `VkSamplerYcbcrConversion` blit into 3-slot pool for `TRANSFER_SRC`-only / YCbCr / vendor external formats | Fires once after sampling or copy/blit completes and `AHardwareBuffer_release`, error, drop, `clear`, or skip | None | `sync_file` fd (`ProducerFence::from_sync_file`, `HardwareBuffer::acquire_fence`; GPU wait with `VK_KHR_external_semaphore_fd`, off-thread `poll` fallback) | RGBA8, RGBX8, RGBA16F, R10G10B10A2, Y8Cb8Cr8_420, P010, and vendor external MediaCodec YUV |
 /// | Web (`wasm32-unknown-unknown` + `web-video`) | `web::WebExternalImage` (`VideoFrame`, `ImageBitmap`, `HTMLCanvasElement`, `OffscreenCanvas`, `HTMLVideoElement`) | 1 GPU copy via `Queue::copy_external_image_to_texture` (zero WASM linear-memory copy; WebGL2 stages `VideoFrame`/`OffscreenCanvas` and flipped/premultiplied `ImageBitmap` through a reusable 2D canvas) | Fires once after `VideoFrame::close()` / JS handle drop, error, `clear`, or skip | None | None | RGBA8 (browser-managed color conversion) |
-/// | Other (`ios`, WASI, `wasm32` without `web-video`, …) | Unsupported (`GpuFrameHandle` is uninhabited) | — | — | — | — | Use [`ByteFrame`] |
+/// | Other (WASI, `wasm32` without `web-video`, …) | Unsupported (`GpuFrameHandle` is uninhabited) | — | — | — | — | Use [`ByteFrame`] |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct GpuFrameContract {
@@ -54,6 +54,9 @@ impl GpuFrameContract {
         oriented: true,
         producer_acquire_fence: true,
     };
+
+    /// Contract for iOS (`IOSurface` / `CVPixelBuffer` zero-copy import via Metal).
+    pub const IOS: Self = Self::MACOS;
 
     /// Contract for Linux (Vulkan `dmabuf` import with explicit DRM format modifiers).
     pub const LINUX: Self = Self {
@@ -97,7 +100,7 @@ impl GpuFrameContract {
         producer_acquire_fence: false,
     };
 
-    /// Contract for targets without external GPU frame import (`ios`, WASI, `wasm32` without `web-video`, …).
+    /// Contract for targets without external GPU frame import (WASI, `wasm32` without `web-video`, …).
     pub const UNSUPPORTED: Self = Self {
         supported: false,
         zero_copy: false,
@@ -112,6 +115,10 @@ impl GpuFrameContract {
         #[cfg(target_os = "macos")]
         {
             Self::MACOS
+        }
+        #[cfg(target_os = "ios")]
+        {
+            Self::IOS
         }
         #[cfg(target_os = "linux")]
         {
@@ -131,6 +138,7 @@ impl GpuFrameContract {
         }
         #[cfg(not(any(
             target_os = "macos",
+            target_os = "ios",
             target_os = "linux",
             target_os = "windows",
             target_os = "android",
@@ -151,7 +159,7 @@ impl GpuFrameContract {
 #[non_exhaustive]
 pub enum GpuFrameHandle {
     /// Retained CoreVideo `CVPixelBuffer` (including zero-copy `IOSurface` wrappers) on macOS.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     PixelBuffer(macos::PixelBuffer),
     /// Finished frame in a Vulkan-imported Linux dmabuf with explicit DRM format modifier.
     #[cfg(target_os = "linux")]
@@ -219,24 +227,24 @@ impl GpuFrame {
         Self { handle, fence: None, orient: Orient::UP, color: None, hdr_peak_nits: None, release: None }
     }
 
-    /// Wraps a retained macOS `CVPixelBuffer` (or `IOSurface`-backed `macos::PixelBuffer`).
-    #[cfg(target_os = "macos")]
+    /// Wraps a retained macOS or iOS `CVPixelBuffer` (or `IOSurface`-backed `macos::PixelBuffer`).
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn from_pixel_buffer(buffer: macos::PixelBuffer) -> Self {
         Self::new(GpuFrameHandle::PixelBuffer(buffer))
     }
 
-    /// Safe zero-copy constructor from an IOSurface-backed `CFRetained<CVPixelBuffer>` on macOS.
+    /// Safe zero-copy constructor from an IOSurface-backed `CFRetained<CVPixelBuffer>` on macOS or iOS.
     /// See [`macos::PixelBuffer::new`].
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn from_cv_pixel_buffer(
         buffer: macos::CFRetained<macos::CVPixelBuffer>,
     ) -> Result<Self, String> {
         macos::PixelBuffer::new(buffer).map(Self::from_pixel_buffer)
     }
 
-    /// Safe zero-copy constructor from a typed macOS [`macos::IOSurfaceRef`] tagged with `color`.
+    /// Safe zero-copy constructor from a typed macOS or iOS [`macos::IOSurfaceRef`] tagged with `color`.
     /// See [`macos::PixelBuffer::from_io_surface`].
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn from_io_surface(
         surface: &macos::IOSurfaceRef,
         color: ColorInfo,
@@ -250,7 +258,7 @@ impl GpuFrame {
     /// `raw` must be a live `IOSurfaceRef` containing complete BGRA, `64RGBAHalf`, `420v`,
     /// `420f`, `x420`, or `xf20` pixels. It must remain immutable through all GPU uses (until
     /// [`Self::on_release`] fires), including through aliases in other processes.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[allow(unsafe_code)]
     pub unsafe fn from_iosurface(
         raw: *mut std::ffi::c_void,
@@ -450,7 +458,7 @@ impl GpuFrame {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "android", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "windows", target_os = "android", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
 pub(super) fn resolve_hdr_peak_nits(
     transfer: Transfer,
     override_nits: Option<f32>,

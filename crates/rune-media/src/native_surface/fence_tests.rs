@@ -13,6 +13,7 @@ fn producer_fence_and_wait_mode_are_send_sync_and_default() {
 
 #[cfg(not(any(
     target_os = "macos",
+    target_os = "ios",
     target_os = "linux",
     target_os = "android",
     target_os = "windows"
@@ -427,7 +428,7 @@ mod linux_fence_tests {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod macos_fence_tests {
     #![allow(unsafe_code)]
 

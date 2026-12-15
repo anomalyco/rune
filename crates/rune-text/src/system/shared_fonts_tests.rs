@@ -515,7 +515,7 @@ fn custom_font_cache_invalidates_when_face_weights_change_after_prewarm() {
 }
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    any(test, feature = "embedded-fonts"),
+    any(test, feature = "embedded-sans"),
 ))]
 #[test]
 fn shared_default_fonts_registers_regular_only_on_boot_and_lazily_loads_medium_and_semibold() {
@@ -601,7 +601,7 @@ fn shared_default_fonts_registers_regular_only_on_boot_and_lazily_loads_medium_a
 
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    any(test, feature = "embedded-fonts"),
+    any(test, feature = "embedded-sans"),
 ))]
 #[test]
 fn warm_remaining_bundled_inter_populates_all_weights_after_regular_publishes() {
@@ -629,7 +629,7 @@ fn warm_remaining_bundled_inter_populates_all_weights_after_regular_publishes() 
 
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    any(test, feature = "embedded-fonts"),
+    any(test, feature = "embedded-sans"),
 ))]
 #[test]
 fn lazy_bundled_inter_matches_fully_warmed_css_weight_selection_across_all_weights() {

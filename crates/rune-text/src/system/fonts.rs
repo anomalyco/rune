@@ -177,8 +177,11 @@ impl TextSystem {
     ) -> Self {
         // No system font loads here: each comes the first time a text needs it (`load_fallbacks`).
         #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-        let families = if is_default {
-            fonts::web_fallback::web_default_families(cfg!(feature = "embedded-fonts"))
+        let families = if is_default && families == ("Inter", "ui-monospace") {
+            fonts::web_fallback::web_default_families(
+                cfg!(feature = "embedded-sans"),
+                cfg!(feature = "embedded-mono"),
+            )
         } else {
             families
         };
@@ -338,7 +341,7 @@ impl TextSystem {
     fn ensure_bundled_inter_for_weight(&mut self, weight: f32) {
         #[cfg(all(
             not(all(target_arch = "wasm32", target_os = "unknown")),
-            any(test, feature = "embedded-fonts"),
+            any(test, feature = "embedded-sans"),
         ))]
         {
             if !weight.is_finite() || weight <= 400.0 {
@@ -357,7 +360,7 @@ impl TextSystem {
         }
         #[cfg(not(all(
             not(all(target_arch = "wasm32", target_os = "unknown")),
-            any(test, feature = "embedded-fonts"),
+            any(test, feature = "embedded-sans"),
         )))]
         let _ = weight;
     }
