@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Stage, package, verify, and (optionally) publish Rune's 30-crate development build
-# (`rune-ui`, eighteen `rune-ui-*` internal crates, five `rune-ui-*` vendored forks, and six
+# Stage, package, verify, and (optionally) publish Rune's 29-crate development build
+# (`rune-ui`, eighteen `rune-ui-*` internal crates, four `rune-ui-*` vendored forks, and six
 # public `rune-ui-*` companion crates) to crates.io without modifying any committed manifest in the repository.
 #
 # Usage:
@@ -18,9 +18,9 @@ usage() {
 Usage: scripts/publish-crates.sh --version <semver> [options]
 
 Stages a clean git archive of <rev> outside the repository, rewrites only the
-staged manifests for the 30-crate publish closure (rune-ui, eighteen rune-ui-*
-internal crates, five rune-ui-* vendored forks, and six public rune-ui-*
-companion crates), scans for public-repo hygiene and secrets, packages all 30
+staged manifests for the 29-crate publish closure (rune-ui, eighteen rune-ui-*
+internal crates, four rune-ui-* vendored forks, and six public rune-ui-*
+companion crates), scans for public-repo hygiene and secrets, packages all 29
 .crate archives in dependency order, verifies an isolated unpacked consumer
 build, and publishes only when --publish is explicitly passed.
 
@@ -158,7 +158,7 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 30-crate publish closure (core + public companion crates) in topological publish order:
+# 29-crate publish closure (core + public companion crates) in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-motion|rune-motion|rune-ui-motion|rune_ui_motion|MIT"
@@ -166,7 +166,6 @@ CRATES=(
   "crates/rune-staging|rune-staging|rune-ui-staging|rune_ui_staging|MIT"
   "crates/procwatch|procwatch|rune-ui-procwatch|rune_ui_procwatch|MIT"
   "crates/rune-taffy|rune-taffy|rune-ui-taffy|rune_ui_taffy|MIT"
-  "vendor/tiny-skia-path|rune-tiny-skia-path|rune-ui-tiny-skia-path|rune_ui_tiny_skia_path|BSD-3-Clause"
   "vendor/accesskit_atspi_common|rune-accesskit-atspi-common|rune-ui-accesskit-atspi-common|accesskit_atspi_common|MIT OR Apache-2.0"
   "vendor/accesskit_macos|rune-accesskit-macos|rune-ui-accesskit-macos|accesskit_macos|MIT OR Apache-2.0"
   "vendor/accesskit_windows|rune-accesskit-windows|rune-ui-accesskit-windows|accesskit_windows|MIT OR Apache-2.0"
@@ -428,10 +427,10 @@ CRATES_SPEC="$CRATES_SPEC" awk -v ver="$VERSION" '
       next
     }
     if ($0 ~ /^exclude[ \t]*=[ \t]*\[/) {
-      # Remove only the five path-dep vendor forks that become staged workspace members;
+      # Remove only the four path-dep vendor forks that become staged workspace members;
       # the [patch.crates-io] vendor forks stay excluded.
-      gsub(/"vendor\/(tiny-skia-path|accesskit_(atspi_common|macos|windows|unix))",[ \t]*/, "")
-      gsub(/,[ \t]*"vendor\/(tiny-skia-path|accesskit_(atspi_common|macos|windows|unix))"/, "")
+      gsub(/"vendor\/accesskit_(atspi_common|macos|windows|unix)",[ \t]*/, "")
+      gsub(/,[ \t]*"vendor\/accesskit_(atspi_common|macos|windows|unix)"/, "")
       print
       next
     }
@@ -459,46 +458,6 @@ CRATES_SPEC="$CRATES_SPEC" awk -v ver="$VERSION" '
   }
 ' "$SRC/Cargo.toml" > "$SRC/Cargo.toml.tmp"
 mv "$SRC/Cargo.toml.tmp" "$SRC/Cargo.toml"
-
-# Rewrite vendor/tiny-skia-path manifest and strip upstream crates.io packaging artifacts.
-rm -f "$SRC/vendor/tiny-skia-path/.cargo_vcs_info.json" "$SRC/vendor/tiny-skia-path/Cargo.toml.orig"
-awk -v ver="$VERSION" '
-  BEGIN { section = ""; added_homepage = 0 }
-  function finish_pkg() {
-    if (!added_homepage) {
-      print "homepage = \"https://anoma.ly/team/rune\""
-      added_homepage = 1
-    }
-  }
-  {
-    sub(/\r$/, "")
-    if ($0 ~ /^\[/) {
-      if (section == "[package]") { finish_pkg() }
-      section = $0
-      print
-      next
-    }
-    if (section == "[package]") {
-      if ($0 ~ /^name[ \t]*=/) { print "name = \"rune-ui-tiny-skia-path\""; next }
-      if ($0 ~ /^version[ \t]*=/) { print "version = \"" ver "\""; next }
-      if ($0 ~ /^description[ \t]*=/) { print "description = \"Internal crate of rune-ui: tiny-skia-path fork with Skia conic splitting and stroker patches.\""; next }
-      if ($0 ~ /^documentation[ \t]*=/) { next }
-      if ($0 ~ /^readme[ \t]*=/) { print "readme = false"; next }
-      if ($0 ~ /^license[ \t]*=/) { print "license = \"BSD-3-Clause\""; next }
-      if ($0 ~ /^repository[ \t]*=/) { print "repository = \"https://github.com/anomalyco/rune\""; next }
-      if ($0 ~ /^homepage[ \t]*=/) { print "homepage = \"https://anoma.ly/team/rune\""; added_homepage = 1; next }
-    }
-    if (section == "[lib]" && $0 ~ /^name[ \t]*=/) {
-      print "name = \"rune_ui_tiny_skia_path\""
-      next
-    }
-    print
-  }
-  END {
-    if (section == "[package]") { finish_pkg() }
-  }
-' "$SRC/vendor/tiny-skia-path/Cargo.toml" > "$SRC/vendor/tiny-skia-path/Cargo.toml.tmp"
-mv "$SRC/vendor/tiny-skia-path/Cargo.toml.tmp" "$SRC/vendor/tiny-skia-path/Cargo.toml"
 
 # Stage the four AccessKit forks as crates.io's `rune-ui-accesskit-*`: their `[lib] name` stays
 # `accesskit_*` (Rune imports them by those names), their manifests lose the crates.io packaging
@@ -653,12 +612,8 @@ rewrite_crate_manifest() {
           next
         }
       }
-      if (pub_name == "rune-ui-text" && $0 ~ /^tiny-skia-path[ \t]*=/) {
-        print "tiny-skia-path = { package = \"rune-ui-tiny-skia-path\", version = \"=" ver "\", path = \"../../vendor/tiny-skia-path\" }"
-        next
-      }
       # The AccessKit adapters are path dependencies of crates/rune in the repo; publish them as the
-      # staged rune-ui-accesskit-* crates (their forks, as rune-ui-tiny-skia-path is).
+      # staged rune-ui-accesskit-* crates.
       if (pub_name == "rune-ui" && $0 ~ /^accesskit_(macos|windows|unix)[ \t]*=/) {
         line = $0
         gsub(/package = "rune-accesskit-/, "package = \"rune-ui-accesskit-", line)

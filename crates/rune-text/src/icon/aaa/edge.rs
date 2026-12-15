@@ -1,8 +1,10 @@
 //! Skia's analytic edges (`SkAnalyticEdge.cpp`, `SkAnalyticEdge.h`) and its edge builder for an
 //! unclipped path (`SkEdgeBuilder.cpp`), with the 16.16 fixed point they step in.
 
-use tiny_skia_path::path_geometry::{chop_cubic_at2, chop_quad_at, find_unit_quad_roots, new_t_values, valid_unit_divide};
-use tiny_skia_path::{NormalizedF32Exclusive, Path, PathVerb, Point};
+use zeno::Point;
+
+use crate::path_stroke::geom::{AutoConicToQuads, NormalizedF32Exclusive, chop_cubic_at2, chop_quad_at, find_unit_quad_roots, new_t_values, valid_unit_divide};
+use crate::path_stroke::{PathBuf as Path, Verb};
 
 pub(super) type Fixed = i32;
 pub(super) type FDot6 = i32;
@@ -474,7 +476,7 @@ pub(super) fn build_edges(path: &Path) -> Vec<Edge> {
         }
     };
     let add_quad = |list: &mut Vec<Edge>, p: [Point; 3]| {
-        let mut mono = [Point::zero(); 5];
+        let mut mono = [Point::ZERO; 5];
         let n = chop_quad_at_y_extrema(&p, &mut mono);
         for i in 0..=n {
             let mut e = Edge::new();
@@ -484,7 +486,7 @@ pub(super) fn build_edges(path: &Path) -> Vec<Edge> {
         }
     };
     let add_cubic = |list: &mut Vec<Edge>, p: [Point; 4]| {
-        let mut mono = [Point::zero(); 10];
+        let mut mono = [Point::ZERO; 10];
         let n = chop_cubic_at_y_extrema(&p, &mut mono);
         for i in 0..=n {
             let mut e = Edge::new();
@@ -494,11 +496,11 @@ pub(super) fn build_edges(path: &Path) -> Vec<Edge> {
         }
     };
     let pts = path.points();
-    let (mut i, mut start, mut last, mut open) = (0usize, Point::zero(), Point::zero(), false);
+    let (mut i, mut start, mut last, mut open) = (0usize, Point::ZERO, Point::ZERO, false);
     let mut weight = 0usize;
     for verb in path.verbs() {
         match verb {
-            PathVerb::Move => {
+            Verb::Move => {
                 if open {
                     add_line(&mut list, last, start);
                 }
@@ -507,29 +509,29 @@ pub(super) fn build_edges(path: &Path) -> Vec<Edge> {
                 i += 1;
                 open = false;
             }
-            PathVerb::Line => {
+            Verb::Line => {
                 add_line(&mut list, last, pts[i]);
                 last = pts[i];
                 i += 1;
                 open = true;
             }
-            PathVerb::Quad => {
+            Verb::Quad => {
                 add_quad(&mut list, [last, pts[i], pts[i + 1]]);
                 last = pts[i + 1];
                 i += 2;
                 open = true;
             }
-            PathVerb::Cubic => {
+            Verb::Cubic => {
                 add_cubic(&mut list, [last, pts[i], pts[i + 1], pts[i + 2]]);
                 last = pts[i + 2];
                 i += 3;
                 open = true;
             }
             // As `SkEdgeBuilder`: quads a quarter pixel from the conic, each cut at its y extrema.
-            PathVerb::Conic => {
+            Verb::Conic => {
                 let w = path.weights()[weight];
                 weight += 1;
-                if let Some(q) = tiny_skia_path::path_geometry::AutoConicToQuads::compute(last, pts[i], pts[i + 1], w, 0.25) {
+                if let Some(q) = AutoConicToQuads::compute(last, pts[i], pts[i + 1], w, 0.25) {
                     for k in 0..q.len as usize {
                         add_quad(&mut list, [q.points[2 * k], q.points[2 * k + 1], q.points[2 * k + 2]]);
                     }
@@ -538,7 +540,7 @@ pub(super) fn build_edges(path: &Path) -> Vec<Edge> {
                 i += 2;
                 open = true;
             }
-            PathVerb::Close => {
+            Verb::Close => {
                 if open {
                     add_line(&mut list, last, start);
                 }
@@ -621,9 +623,9 @@ pub(super) fn chop_quad_at_y_extrema(src: &[Point; 3], dst: &mut [Point; 5]) -> 
         }
         b = if (a - b).abs() < (b - c).abs() { a } else { c };
     }
-    dst[0] = Point::from_xy(src[0].x, a);
-    dst[1] = Point::from_xy(src[1].x, b);
-    dst[2] = Point::from_xy(src[2].x, c);
+    dst[0] = Point::new(src[0].x, a);
+    dst[1] = Point::new(src[1].x, b);
+    dst[2] = Point::new(src[2].x, c);
     0
 }
 

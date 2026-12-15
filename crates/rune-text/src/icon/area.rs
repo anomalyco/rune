@@ -24,8 +24,43 @@
 //! One remaining difference: Chromium sends a `<circle>` whose float box isn't exactly square
 //! to the path renderers rather than the circle op. SVG path arcs keep their conic weights.
 
+use std::cell::RefCell;
+
 use super::convex::{El, V};
+use super::dash::DashResult;
+use crate::path_stroke::dash::DashScratch;
+use crate::path_stroke::geom::transform_map_points;
+use crate::path_stroke::{
+    PathBuf, PathBuilder, PathStroker, Rect, Segment, Stroke, compute_resolution_scale,
+};
 use zeno::{Cap, Fill, Join, Point, Transform};
+
+const SCRATCH_SHRINK_THRESHOLD: usize = 4096;
+
+#[derive(Default)]
+struct IconStrokeScratch {
+    builder: PathBuilder,
+    user: PathBuf,
+    dashed: PathBuf,
+    stroked: PathBuf,
+    stroker: PathStroker,
+    dash: DashScratch,
+}
+
+impl IconStrokeScratch {
+    fn shrink_if_large(&mut self) {
+        self.builder.shrink_scratch(SCRATCH_SHRINK_THRESHOLD);
+        self.user.shrink_scratch(SCRATCH_SHRINK_THRESHOLD);
+        self.dashed.shrink_scratch(SCRATCH_SHRINK_THRESHOLD);
+        self.stroked.shrink_scratch(SCRATCH_SHRINK_THRESHOLD);
+        self.stroker.shrink_scratch(SCRATCH_SHRINK_THRESHOLD);
+        self.dash.shrink_scratch(SCRATCH_SHRINK_THRESHOLD);
+    }
+}
+
+thread_local! {
+    static ICON_SCRATCH: RefCell<IconStrokeScratch> = RefCell::new(IconStrokeScratch::default());
+}
 
 /// An icon element as Chromium hands it to Skia: a path, or a shape Blink draws as itself.
 pub(super) enum Shape<'a> {
@@ -292,53 +327,77 @@ pub(super) fn render_aaa(shape: &Shape<'_>, pen: Option<&Pen>, fill: Fill, ctm: 
     if !super::ctm_is_safe(ctm) {
         return;
     }
+    ICON_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            render_aaa_with_scratch(shape, pen, fill, ctm, origin, px, out, &mut scratch);
+            scratch.shrink_if_large();
+        } else {
+            let mut scratch = IconStrokeScratch::default();
+            render_aaa_with_scratch(shape, pen, fill, ctm, origin, px, out, &mut scratch);
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_aaa_with_scratch(
+    shape: &Shape<'_>,
+    pen: Option<&Pen>,
+    fill: Fill,
+    ctm: Transform,
+    origin: Point,
+    px: u32,
+    out: &mut [u8],
+    scratch: &mut IconStrokeScratch,
+) {
     let shape_in = shape;
-    let ts = tiny_skia_path::Transform::from_row(ctm.xx, ctm.xy, ctm.yx, ctm.yy, ctm.x, ctm.y);
-    let res = tiny_skia_path::PathStroker::compute_resolution_scale(&ts);
+    let res = compute_resolution_scale(&ctm);
     if !res.is_finite() || res <= 0.0 || res > 256.0 {
         return;
     }
     // Keep conics for undashed strokes (Skia strokes conics directly), but flatten conics into
-    // accurate quads when dashing because `tiny_skia_path::Path::dash` ignores conic weights.
+    // accurate quads when dashing because contour dashing measures conics as hull quads.
     let keep_conics = pen.is_none_or(|p| p.dash.is_none());
-    let Some(user) = skia_path(shape, 0.25 / res, keep_conics) else { return };
-    if pen.is_some_and(|p| !stroke_bounds_in_range(user.bounds(), ts, p, res, px)) {
+    if !build_skia_path(shape, 0.25 / res, keep_conics, &mut scratch.builder, &mut scratch.user) {
         return;
     }
-    let shape = match pen {
+    if pen.is_some_and(|p| !stroke_bounds_in_range(scratch.user.bounds(), ctm, p, res, px)) {
+        return;
+    }
+    let outline: &mut PathBuf = match pen {
         Some(p) => {
-            let stroke = tiny_skia_path::Stroke {
+            let stroke = Stroke {
                 width: p.width,
                 miter_limit: p.miter_limit,
-                line_cap: match p.cap {
-                    Cap::Butt => tiny_skia_path::LineCap::Butt,
-                    Cap::Round => tiny_skia_path::LineCap::Round,
-                    Cap::Square => tiny_skia_path::LineCap::Square,
-                },
-                line_join: match p.join {
-                    Join::Miter => tiny_skia_path::LineJoin::Miter,
-                    Join::Round => tiny_skia_path::LineJoin::Round,
-                    Join::Bevel => tiny_skia_path::LineJoin::Bevel,
-                },
-                dash: None,
+                cap: p.cap,
+                join: p.join,
             };
-            match &p.dash {
-                Some(spec) => match super::dash::apply_dash(&user, spec, p.cap, res) {
-                    super::dash::DashOutcome::Empty => return,
-                    super::dash::DashOutcome::Solid => user.stroke(&stroke, res),
-                    super::dash::DashOutcome::Dashed(dashed) => dashed.stroke(&stroke, res),
+            let src = match &p.dash {
+                Some(spec) => match super::dash::apply_dash_into(
+                    &scratch.user,
+                    spec,
+                    p.cap,
+                    res,
+                    &mut scratch.dash,
+                    &mut scratch.dashed,
+                ) {
+                    DashResult::Empty => return,
+                    DashResult::Solid => &scratch.user,
+                    DashResult::Dashed => &scratch.dashed,
                 },
-                None => user.stroke(&stroke, res),
+                None => &scratch.user,
+            };
+            if !scratch.stroker.stroke_into(src, &stroke, res, &mut scratch.stroked) {
+                return;
             }
+            &mut scratch.stroked
         }
-        None => Some(user),
+        None => &mut scratch.user,
     };
-    let Some(outline) = shape else { return };
     // Filled (a stroke's outline, once it's applied), a convex path whose winding Skia knows
     // takes Ganesh's convex fill; one with no area, nothing.
     let els = match (pen, shape_in) {
         (None, Shape::Oval { .. }) => elements(shape_in),
-        _ => elements_of(&outline),
+        _ => elements_of(outline),
     };
     if let Some(dir) = super::convex::direction(&els).filter(|&d| d != 0) {
         let placed = Transform { x: ctm.x + origin.x, y: ctm.y + origin.y, ..ctm };
@@ -355,7 +414,7 @@ pub(super) fn render_aaa(shape: &Shape<'_>, pen: Option<&Pen>, fill: Fill, ctm: 
     // pixels taken out and the path's bounds a pixel in from the mask's corner. Where the path
     // ends up on the device doesn't change how its floats round.
     let (fx, fy) = (ctm.x - ctm.x.floor(), ctm.y - ctm.y.floor());
-    let frac = tiny_skia_path::Transform::from_row(ctm.xx, ctm.xy, ctm.yx, ctm.yy, fx, fy);
+    let frac = Transform::new(ctm.xx, ctm.xy, ctm.yx, ctm.yy, fx, fy);
     let Some((l, t, r, btm)) = map_rect_bounds(outline.bounds(), frac) else { return };
     let (cx0, cy0) = (ctm.x.floor(), ctm.y.floor());
     let limit = px as f32 + 2.0;
@@ -373,9 +432,11 @@ pub(super) fn render_aaa(shape: &Shape<'_>, pen: Option<&Pen>, fill: Fill, ctm: 
         return;
     }
     let pad = 1.0;
-    let Some(device) = outline.transform(frac.post_translate(pad - dx, pad - dy)) else { return };
+    if !outline.transform_in_place(frac.then_translate(pad - dx, pad - dy)) {
+        return;
+    }
     let mut mask = vec![0u8; w * h];
-    super::aaa::fill(&device, rule, w, h, &mut mask);
+    super::aaa::fill(outline, rule, w, h, &mut mask);
     let (ox, oy) = ((ctm.x.floor() + dx - pad) as i64, (ctm.y.floor() + dy - pad) as i64);
     let n = px as i64;
     for y in 0..h as i64 {
@@ -389,14 +450,14 @@ pub(super) fn render_aaa(shape: &Shape<'_>, pen: Option<&Pen>, fill: Fill, ctm: 
 }
 
 /// Maps `b`'s four corners through `ts`, returning `None` if any transformed coordinate is non-finite.
-fn map_rect_bounds(b: tiny_skia_path::Rect, ts: tiny_skia_path::Transform) -> Option<(f32, f32, f32, f32)> {
+fn map_rect_bounds(b: Rect, ts: Transform) -> Option<(f32, f32, f32, f32)> {
     let mut corners = [
-        tiny_skia_path::Point::from_xy(b.left(), b.top()),
-        tiny_skia_path::Point::from_xy(b.right(), b.top()),
-        tiny_skia_path::Point::from_xy(b.left(), b.bottom()),
-        tiny_skia_path::Point::from_xy(b.right(), b.bottom()),
+        Point::new(b.left(), b.top()),
+        Point::new(b.right(), b.top()),
+        Point::new(b.left(), b.bottom()),
+        Point::new(b.right(), b.bottom()),
     ];
-    ts.map_points(&mut corners);
+    transform_map_points(ts, &mut corners);
     if corners.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
         return None;
     }
@@ -407,15 +468,10 @@ fn map_rect_bounds(b: tiny_skia_path::Rect, ts: tiny_skia_path::Transform) -> Op
 
 /// Rejects stroked paths whose device-space control-point box is non-finite, vastly larger than
 /// any icon raster mask (`MAX_STROKE_DEV_SPAN`), or outside the `px × px` canvas even after
-/// outsetting for stroke width, caps, and miter joins. Runs before `dash::apply_dash` and
-/// `Path::stroke` so hostile off-canvas or extreme-coordinate curves cannot stall rasterization.
-fn stroke_bounds_in_range(
-    b: tiny_skia_path::Rect,
-    ts: tiny_skia_path::Transform,
-    pen: &Pen,
-    res: f32,
-    px: u32,
-) -> bool {
+/// outsetting for stroke width, caps, and miter joins. Runs before `dash::apply_dash_into` and
+/// `PathStroker::stroke_into` so hostile off-canvas or extreme-coordinate curves cannot stall
+/// rasterization.
+fn stroke_bounds_in_range(b: Rect, ts: Transform, pen: &Pen, res: f32, px: u32) -> bool {
     const MAX_STROKE_DEV_SPAN: f32 = 65_536.0;
     let Some((l, t, r, btm)) = map_rect_bounds(b, ts) else {
         return false;
@@ -439,16 +495,16 @@ fn stroke_bounds_in_range(
 }
 
 /// `path`'s elements.
-fn elements_of(path: &tiny_skia_path::Path) -> Vec<El> {
-    let p = |q: tiny_skia_path::Point| V::new(q.x, q.y);
+fn elements_of(path: &PathBuf) -> Vec<El> {
+    let p = |q: Point| V::new(q.x, q.y);
     path.segments()
         .map(|s| match s {
-            tiny_skia_path::PathSegment::MoveTo(a) => El::Move(p(a)),
-            tiny_skia_path::PathSegment::LineTo(a) => El::Line(p(a)),
-            tiny_skia_path::PathSegment::QuadTo(a, b) => El::Quad(p(a), p(b)),
-            tiny_skia_path::PathSegment::CubicTo(a, b, c) => El::Cubic(p(a), p(b), p(c)),
-            tiny_skia_path::PathSegment::ConicTo(a, b, w) => El::Conic(p(a), p(b), w),
-            tiny_skia_path::PathSegment::Close => El::Close,
+            Segment::MoveTo(a) => El::Move(p(a)),
+            Segment::LineTo(a) => El::Line(p(a)),
+            Segment::QuadTo(a, b) => El::Quad(p(a), p(b)),
+            Segment::CubicTo(a, b, c) => El::Cubic(p(a), p(b), p(c)),
+            Segment::ConicTo(a, b, w) => El::Conic(p(a), p(b), w),
+            Segment::Close => El::Close,
         })
         .collect()
 }
@@ -457,11 +513,19 @@ fn at(ctm: Transform, p: V) -> Point {
     ctm.transform_point(Point::new(p.x, p.y))
 }
 
-/// `shape` as Skia's path type, its conics cut into quads `tolerance` user units from them at
-/// most: an oval as `SkPath::addOval` builds it (four conics), a round rect as `addRRect` does.
-fn skia_path(shape: &Shape<'_>, tolerance: f32, keep_conics: bool) -> Option<tiny_skia_path::Path> {
-    let mut b = tiny_skia_path::PathBuilder::new();
+/// Builds `shape` into `out` using reusable `b`, cutting conics into quads `tolerance` user
+/// units from them at most: an oval as `SkPath::addOval` builds it (four conics), a round rect
+/// as `addRRect` does.
+fn build_skia_path(
+    shape: &Shape<'_>,
+    tolerance: f32,
+    keep_conics: bool,
+    b: &mut PathBuilder,
+    out: &mut PathBuf,
+) -> bool {
+    b.clear();
     b.set_conic_tolerance(tolerance);
+    b.set_keep_conics(false);
     match shape {
         Shape::Path(path) => {
             // Conics stay conics for Skia's stroker unless dashing needs quad-flattened arcs.
@@ -477,35 +541,21 @@ fn skia_path(shape: &Shape<'_>, tolerance: f32, keep_conics: bool) -> Option<tin
                 }
             }
         }
-        Shape::Oval { center, radii } => b.push_oval(tiny_skia_path::Rect::from_ltrb(center.x - radii.x, center.y - radii.y, center.x + radii.x, center.y + radii.y)?),
-        Shape::Rounded { lo, hi, r } => push_round_rect(&mut b, *lo, *hi, *r),
+        Shape::Oval { center, radii } => {
+            let Some(rect) = Rect::from_ltrb(
+                center.x - radii.x,
+                center.y - radii.y,
+                center.x + radii.x,
+                center.y + radii.y,
+            ) else {
+                out.clear();
+                return false;
+            };
+            b.push_oval(rect);
+        }
+        Shape::Rounded { lo, hi, r } => b.push_round_rect(*lo, *hi, *r),
     }
-    b.finish()
-}
-
-/// A round rect as `SkPath::addRRect` builds it: clockwise from the top edge's left end, each
-/// corner a quarter conic.
-fn push_round_rect(b: &mut tiny_skia_path::PathBuilder, lo: Point, hi: Point, r: f32) {
-    let r = r.min((hi.x - lo.x) * 0.5).min((hi.y - lo.y) * 0.5);
-    if r <= 0.0 {
-        b.move_to(lo.x, lo.y);
-        b.line_to(hi.x, lo.y);
-        b.line_to(hi.x, hi.y);
-        b.line_to(lo.x, hi.y);
-        b.close();
-        return;
-    }
-    let w = std::f32::consts::FRAC_1_SQRT_2;
-    b.move_to(lo.x + r, lo.y);
-    b.line_to(hi.x - r, lo.y);
-    b.conic_to(hi.x, lo.y, hi.x, lo.y + r, w);
-    b.line_to(hi.x, hi.y - r);
-    b.conic_to(hi.x, hi.y, hi.x - r, hi.y, w);
-    b.line_to(lo.x + r, hi.y);
-    b.conic_to(lo.x, hi.y, lo.x, hi.y - r, w);
-    b.line_to(lo.x, lo.y + r);
-    b.conic_to(lo.x, lo.y, lo.x + r, lo.y, w);
-    b.close();
+    b.finish_into(out)
 }
 
 /// The rectangle `path` is under `ctm`, in device pixels `[min, max]`, if Chromium draws it as one:

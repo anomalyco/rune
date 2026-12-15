@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 //! Finite-checked SVG shape path synthesis, affine path transformation (conic-flattened via
-//! `tiny-skia-path`), and `<clipPath>` / silhouette `<mask>` resolution for
+//! [`crate::path_stroke`]), and `<clipPath>` / silhouette `<mask>` resolution for
 //! [`super::compile_color_icon`].
 
 use std::fmt::Write as _;
 
-use tiny_skia_path::{PathBuilder, PathSegment};
 use zeno::Transform;
+
+use crate::path_stroke::{PathBuilder, Segment};
 
 use super::css_color::parse_url_ref;
 use super::defs::Defs;
@@ -142,7 +143,7 @@ pub(super) fn shape_path(el: &str) -> Option<String> {
 }
 
 /// Transforms an SVG `d` path string by `ctm`, flattening conics/arcs into exact quadratics via
-/// `tiny_skia_path::PathBuilder` and re-emitting an SVG `d` string with finite coordinates.
+/// [`PathBuilder`] and re-emitting an SVG `d` string with finite coordinates.
 pub(super) fn transform_path_d(path_d: &str, ctm: Transform) -> Option<String> {
     let els = convex::parse(path_d);
     if els.is_empty() {
@@ -210,20 +211,20 @@ pub(super) fn transform_path_d(path_d: &str, ctm: Transform) -> Option<String> {
     let mut out = String::with_capacity(path_d.len().min(4096) + 32);
     for seg in path.segments() {
         match seg {
-            PathSegment::MoveTo(p) => {
+            Segment::MoveTo(p) => {
                 write!(out, "M{} {}", p.x, p.y).ok();
             }
-            PathSegment::LineTo(p) => {
+            Segment::LineTo(p) => {
                 write!(out, "L{} {}", p.x, p.y).ok();
             }
-            PathSegment::QuadTo(c, p) => {
+            Segment::QuadTo(c, p) => {
                 write!(out, "Q{} {} {} {}", c.x, c.y, p.x, p.y).ok();
             }
-            PathSegment::CubicTo(c1, c2, p) => {
+            Segment::CubicTo(c1, c2, p) => {
                 write!(out, "C{} {} {} {} {} {}", c1.x, c1.y, c2.x, c2.y, p.x, p.y).ok();
             }
-            PathSegment::ConicTo(..) => {}
-            PathSegment::Close => out.push('Z'),
+            Segment::ConicTo(..) => {}
+            Segment::Close => out.push('Z'),
         }
         if out.len() > MAX_PATH_BYTES {
             return None;
