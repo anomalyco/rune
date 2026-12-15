@@ -16,7 +16,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let tracks_press = n.vis.tracks_press();
         let (press_scale, press_offset) =
-            n.handlers.get().map_or((None, None), |h| (h.press_scale, h.press_offset));
+            n.handlers.get().map_or((None, None), |h| (h.press_scale_opt(), h.press_offset));
         if (!tracks_press && press_scale.is_none() && press_offset.is_none())
             || self.subtree_exiting(i)
         {
@@ -62,16 +62,24 @@ impl RuntimeCore {
         }
         if let Some([sx, sy]) = press_scale {
             let active = down && !self.reduced_motion;
-            let y_active = sx != sy
+            let non_uniform = sx != sy;
+            let want_x = if active { sx } else { 1.0 };
+            let want_y = if active && non_uniform { sy } else { 1.0 };
+            let anim = pick_anim(press_motion, active, crate::tok::motion::POP);
+            // Switching a held node from non-uniform to uniform clears `P_PRESS_SCALE_Y`
+            // immediately so it returns cleanly to the zero-layer crisp uniform fast path.
+            if active && !non_uniform && self.scene.store().has(id, P_PRESS_SCALE_Y) {
+                self.scene.set(id, P_PRESS_SCALE_Y, 1.0);
+                self.scene.store_mut().remove(id, P_PRESS_SCALE_Y);
+                changed = true;
+            }
+            let y_active = non_uniform
                 || self.scene.store().is_animating(id, P_PRESS_SCALE_Y)
                 || self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0
                 || self.scene.get(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0;
-            let want_x = if active { sx } else { 1.0 };
-            let want_y = if active { sy } else { 1.0 };
             if want_x != 1.0 || (y_active && want_y != 1.0) {
                 track_active_id(active_tracks, id);
             }
-            let anim = pick_anim(press_motion, active, crate::tok::motion::POP);
             if self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want_x {
                 changed = true;
                 if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE, 1.0, want_x) {
@@ -181,7 +189,7 @@ impl RuntimeCore {
             let i = idx as usize;
             let n = &self.tree.nodes[i];
             let (press_scale, press_offset) =
-                n.handlers.get().map_or((None, None), |h| (h.press_scale, h.press_offset));
+                n.handlers.get().map_or((None, None), |h| (h.press_scale_opt(), h.press_offset));
             if self.tree.has_group_motion
                 && n.vis.cold.get().is_some_and(|c| c.group_motion.is_some())
                 && self.member_flip(i, top, hover_cap, alone, shared).is_some_and(|f| f.changed)
@@ -219,16 +227,20 @@ impl RuntimeCore {
             }
             if let Some([sx, sy]) = press_scale {
                 let active = down && !self.reduced_motion;
+                let non_uniform = sx != sy;
                 let want_x = if active { sx } else { 1.0 };
                 if self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want_x {
                     return true;
                 }
-                let y_active = sx != sy
+                if active && !non_uniform && self.scene.store().has(id, P_PRESS_SCALE_Y) {
+                    return true;
+                }
+                let y_active = non_uniform
                     || self.scene.store().is_animating(id, P_PRESS_SCALE_Y)
                     || self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0
                     || self.scene.get(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0;
                 if y_active {
-                    let want_y = if active { sy } else { 1.0 };
+                    let want_y = if active && non_uniform { sy } else { 1.0 };
                     if self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != want_y {
                         return true;
                     }
@@ -284,7 +296,7 @@ impl RuntimeCore {
                 let i = idx as usize;
                 let n = &self.tree.nodes[i];
                 let has_press_visual = n.vis.tracks_press()
-                    || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some());
+                    || n.handlers.get().is_some_and(|h| h.has_press_scale() || h.press_offset.is_some());
                 if !has_press_visual || self.subtree_exiting(i) {
                     continue;
                 }

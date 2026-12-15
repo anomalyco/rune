@@ -239,7 +239,10 @@ fn scroll_carries(s: &ScrollState, now: f64) -> bool {
 }
 
 pub(super) fn retain_active_track(scene: &mut Scene, n: &Node, exiting: bool, id: NodeId, changed: &mut bool) -> bool {
-    let (ps, po) = n.handlers.get().map_or((false, false), |h| (h.press_scale.is_some(), h.press_offset.is_some()));
+    let (ps, ps_y, po) = n.handlers.get().map_or((false, false, false), |h| {
+        let p = h.press_scale_opt();
+        (p.is_some(), p.is_some_and(|[x, y]| x != y), h.press_offset.is_some())
+    });
     let (gm, hs, gs) = n.vis.cold.get().map_or((false, false, false), |c| {
         (c.group_motion.is_some(), c.hover_scale.is_some(), c.group_scale.is_some())
     });
@@ -249,7 +252,7 @@ pub(super) fn retain_active_track(scene: &mut Scene, n: &Node, exiting: bool, id
         (P_GROUP_LIT, 0.0, gm),
         (P_HOVER_SCALE, 1.0, hs),
         (P_GROUP_SCALE, 1.0, gs),
-        (P_PRESS, 0.0, n.vis.tracks_press()), (P_PRESS_SCALE, 1.0, ps), (P_PRESS_SCALE_Y, 1.0, ps), (P_PRESS_OX, 0.0, po), (P_PRESS_OY, 0.0, po),
+        (P_PRESS, 0.0, n.vis.tracks_press()), (P_PRESS_SCALE, 1.0, ps), (P_PRESS_SCALE_Y, 1.0, ps_y), (P_PRESS_OX, 0.0, po), (P_PRESS_OY, 0.0, po),
     ] {
         if scene.store().target(id, prop).unwrap_or(rest) != rest {
             if cap || exiting { keep = true; } else { scene.set(id, prop, rest); *changed = true; }

@@ -178,15 +178,18 @@ impl El {
     /// # drop(button);
     /// ```
     pub fn press_scale_xy(mut self, sx: f32, sy: f32) -> Self {
-        let s = (sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0 && (sx != 1.0 || sy != 1.0))
-            .then_some([sx, sy]);
-        if let Some([x, y]) = s {
+        let s = if sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0 && (sx != 1.0 || sy != 1.0) {
+            [sx, sy]
+        } else {
+            [1.0, 1.0]
+        };
+        if s != [1.0, 1.0] {
             rune_render::layers::register_layer_effects();
-            if x != y {
+            if s[0] != s[1] {
                 rune_render::effect_warm::register_effect_warm();
             }
         }
-        if s.is_some() || !self.handlers.is_empty() {
+        if s != [1.0, 1.0] || !self.handlers.is_empty() {
             self.handlers.press_scale = s;
         }
         self

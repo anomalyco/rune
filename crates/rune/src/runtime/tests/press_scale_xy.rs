@@ -211,12 +211,13 @@ fn press_scale_xy_rejects_invalid_or_identity_factors_and_accepts_single_axis() 
     }
 
     let cleared = el().press_scale_xy(1.06, 0.94).press_scale_xy(1.0, 1.0);
-    assert!(cleared.handlers.press_scale.is_none());
+    assert!(!cleared.handlers.has_press_scale());
+    assert_eq!(cleared.handlers.press_scale_opt(), None);
 
     let y_only = el().press_scale_xy(1.0, 0.94);
-    assert_eq!(y_only.handlers.press_scale, Some([1.0, 0.94]));
+    assert_eq!(y_only.handlers.press_scale_opt(), Some([1.0, 0.94]));
     let x_only = el().press_scale_xy(1.06, 1.0);
-    assert_eq!(x_only.handlers.press_scale, Some([1.06, 1.0]));
+    assert_eq!(x_only.handlers.press_scale_opt(), Some([1.06, 1.0]));
 }
 
 #[test]
@@ -380,6 +381,120 @@ fn press_scale_xy_preserves_size_budgets_and_hot_handlers_storage() {
 
     let btn = el().on_press(|_: &mut ()| {}).press_scale_xy(1.06, 0.94);
     let h = btn.handlers.get().expect("press_scale_xy allocates hot Handlers");
-    assert_eq!(h.press_scale, Some([1.06, 0.94]));
+    assert_eq!(h.press_scale, [1.06, 0.94]);
+    assert_eq!(h.press_scale_opt(), Some([1.06, 0.94]));
     assert!(h.rare.is_empty(), "press_scale_xy must stay in hot Handlers without allocating HandlersRare");
+}
+
+#[test]
+fn switching_held_press_scale_xy_to_uniform_restores_zero_layer_fast_path() {
+    #[derive(Default)]
+    struct S {
+        uniform: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut btn = el()
+            .key("btn")
+            .absolute(50.0, 40.0)
+            .size(100.0, 40.0)
+            .fill(Color::WHITE)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press(|_: &mut S| {});
+        btn = if s.uniform {
+            btn.press_scale(0.96)
+        } else {
+            btn.press_scale_xy(1.06, 0.94)
+        };
+        el().size(240.0, 140.0).child(btn)
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (240.0, 140.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let id = id_of(&rt, "btn");
+
+    // Hold in non-uniform mode: affine layer active, both tracks populated.
+    rt.pointer_move(100.0, 60.0);
+    rt.pointer_down(100.0, 60.0);
+    rt.frame(DT);
+    assert!(rt.instances.iter().any(|q| q.is_affine_layer()));
+    assert!(approx(rt.scene.get(id, P_PRESS_SCALE).unwrap(), 1.06, 1e-4));
+    assert!(approx(rt.scene.get(id, P_PRESS_SCALE_Y).unwrap(), 0.94, 1e-4));
+
+    // Switch to uniform while still held: P_PRESS_SCALE_Y clears and zero-layer fast path returns.
+    rt.update(|s, _| s.uniform = true);
+    rt.frame(DT);
+    assert!(
+        !rt.scene.store().has(id, P_PRESS_SCALE_Y),
+        "switching held node to uniform must clear P_PRESS_SCALE_Y"
+    );
+    assert!(approx(rt.scene.get(id, P_PRESS_SCALE).unwrap(), 0.96, 1e-4));
+    assert!(
+        rt.instances.iter().all(|q| q.params[1] != KIND_LAYER),
+        "held node switched to uniform must return to zero-layer crisp scale path"
+    );
+    let held_uniform = info(&rt, "btn");
+    assert!(
+        approx(held_uniform.rect[2], 96.0, 0.05) && approx(held_uniform.rect[3], 38.4, 0.05),
+        "expected uniform 96x38.4, got {:?}",
+        held_uniform.rect
+    );
+}
+
+#[test]
+fn press_scale_xy_with_press_offset_keeps_resting_hit_bounds_and_node_contains() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        el().size(320.0, 200.0).child(
+            el().key("btn")
+                .absolute(100.0, 60.0)
+                .size(100.0, 40.0)
+                .fill(Color::WHITE)
+                .press_scale_xy(1.06, 0.94)
+                .press_offset(0.0, 4.0)
+                .press_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(|_: &mut ()| {}),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let btn_idx = idx_of(&rt, "btn");
+
+    rt.pointer_move(150.0, 80.0);
+    rt.pointer_down(150.0, 80.0);
+    rt.frame(DT);
+
+    // Visually shifted down by +4pt and squashed/stretched -> [97.0, 65.2, 106.0, 37.6] (y in 65.2..102.8).
+    let pressed = info(&rt, "btn");
+    assert!(
+        approx(pressed.rect[0], 97.0, 0.05)
+            && approx(pressed.rect[1], 65.2, 0.05)
+            && approx(pressed.rect[2], 106.0, 0.05)
+            && approx(pressed.rect[3], 37.6, 0.05),
+        "unexpected squashed+offset rect: {:?}",
+        pressed.rect
+    );
+
+    // Resting bounds [100..200, 60..100] must match across top_hit, node_contains, and conservative rect.
+    assert_eq!(rt.core().top_hit(150.0, 60.5), Some(btn_idx));
+    assert!(rt.core().node_contains(btn_idx, 150.0, 60.5));
+    assert_eq!(rt.core().top_hit(150.0, 59.5), None);
+    assert!(!rt.core().node_contains(btn_idx, 150.0, 59.5));
+    assert_eq!(rt.core().top_hit(150.0, 99.5), Some(btn_idx));
+    assert!(rt.core().node_contains(btn_idx, 150.0, 99.5));
+    assert_eq!(rt.core().top_hit(150.0, 101.5), None);
+    assert!(!rt.core().node_contains(btn_idx, 150.0, 101.5));
+    assert_eq!(rt.core().top_hit(199.5, 80.0), Some(btn_idx));
+    assert!(rt.core().node_contains(btn_idx, 199.5, 80.0));
+    assert_eq!(rt.core().top_hit(202.0, 80.0), None);
+    assert!(!rt.core().node_contains(btn_idx, 202.0, 80.0));
+
+    let (cons, _) = rt
+        .core()
+        .node_conservative_screen_rect(btn_idx)
+        .expect("conservative rect present while pressed");
+    assert!(
+        cons[0] <= 100.0 && cons[1] <= 60.0 && cons[2] >= 200.0 && cons[3] >= 100.0,
+        "conservative rect must enclose resting [100, 60, 200, 100], got {cons:?}"
+    );
 }

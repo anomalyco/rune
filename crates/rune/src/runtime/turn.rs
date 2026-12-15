@@ -40,7 +40,7 @@ pub(in crate::runtime) fn has_presented_3d(scene: &Scene, n: &Node) -> bool {
 /// is still settling back to `1.0`).
 #[inline]
 pub(in crate::runtime) fn press_scale_is_non_uniform(scene: &Scene, n: &Node) -> bool {
-    let Some([sx, sy]) = n.handlers.get().and_then(|h| h.press_scale) else {
+    let Some([sx, sy]) = n.handlers.get().and_then(crate::el::Handlers::press_scale_opt) else {
         return false;
     };
     if sx != sy {
@@ -56,7 +56,8 @@ pub(in crate::runtime) fn press_scale_is_non_uniform(scene: &Scene, n: &Node) ->
 /// `interaction_scale` fast path (not non-uniform `El::press_scale_xy`).
 #[inline]
 pub(in crate::runtime) fn has_uniform_press_scale(scene: &Scene, n: &Node) -> bool {
-    n.handlers.get().is_some_and(|h| h.press_scale.is_some()) && !press_scale_is_non_uniform(scene, n)
+    n.handlers.get().is_some_and(crate::el::Handlers::has_press_scale)
+        && !press_scale_is_non_uniform(scene, n)
 }
 
 /// Active non-uniform `[px, py]` from `El::press_scale_xy` when away from `[1.0, 1.0]`.

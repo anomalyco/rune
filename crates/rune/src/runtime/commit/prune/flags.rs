@@ -330,7 +330,7 @@ pub(super) fn classify_node_flags(
         if h.on_hover_change.is_some() {
             bits |= F_HOVER_CHANGE;
         }
-        press_hand = h.press_scale.is_some() || h.press_offset.is_some();
+        press_hand = h.has_press_scale() || h.press_offset.is_some();
         if h.cursor.is_some() && RuntimeCore::is_handlerless_explicit_cursor(n) {
             bits |= F_EXPLICIT_CURSOR;
         }

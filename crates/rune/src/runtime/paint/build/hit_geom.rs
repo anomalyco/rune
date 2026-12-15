@@ -286,7 +286,7 @@ fn node_tracks_interaction(node: &Node) -> bool {
                 || c.group_scale.is_some()
                 || c.group_motion.is_some()
         })
-        || node.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some())
+        || node.handlers.get().is_some_and(|h| h.has_press_scale() || h.press_offset.is_some())
 }
 
 /// Order-independent content/geometry fingerprint of `PaintState::text_rows` (0 when empty).

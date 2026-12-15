@@ -383,8 +383,8 @@ pub(super) fn diff_handlers(a: &Handlers, b: &Handlers, path: &str) -> Option<Me
         ));
     }
     let hot_options = a.no_disabled_cursor == *no_disabled_cursor
-        && a.press_scale.map(|[x, y]| [x.to_bits(), y.to_bits()])
-            == press_scale.map(|[x, y]| [x.to_bits(), y.to_bits()])
+        && [a.press_scale[0].to_bits(), a.press_scale[1].to_bits()]
+            == [press_scale[0].to_bits(), press_scale[1].to_bits()]
         && a.press_offset == *press_offset
         && a.press_on_down == *press_on_down;
     if !hot_options {
