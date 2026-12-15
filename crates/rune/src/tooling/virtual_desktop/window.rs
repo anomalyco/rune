@@ -104,6 +104,7 @@ pub(crate) trait Member {
     fn file_dialog_open(&self) -> bool;
     fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), crate::FileDialogError>;
     fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError>;
+    fn resolve_file_dialog_choice(&mut self, choice: Option<crate::FileDialogChoice>) -> Result<(), crate::FileDialogError>;
     fn user_presence_open(&self) -> bool;
     fn resolve_user_presence(&mut self, result: crate::UserPresenceResult) -> Result<(), crate::UserPresenceError>;
     /// Draws its frame into `slot`, `px` device pixels.

@@ -2,7 +2,7 @@ use rune::{Color, El, Icon, RichStyle, Span, TextEdit, Tx, col, row};
 
 use crate::{Kit, ScrollBarStyle, State, TextAreaMetrics, headless};
 
-use super::{EditActs, editor_input_owned, field_shell};
+use super::{EditActs, editor_input_spec, field_shell};
 
 // `Copy` per-view builder value; boxing would heap-allocate on every view build.
 #[allow(clippy::large_enum_variant)]
@@ -38,7 +38,7 @@ enum AreaScrollBar {
 /// # ;
 /// ```
 pub struct TextArea {
-    edit: TextEdit,
+    pub(super) spec: Box<rune::el::InputSpec>,
     label: Option<String>,
     description: Option<String>,
     placeholder: String,
@@ -52,6 +52,9 @@ pub struct TextArea {
     stick_bottom: bool,
     invalid: bool,
     read_only: bool,
+    required: Option<bool>,
+    auto_complete: Option<rune::AutoComplete>,
+    active: Option<String>,
     state: State,
     edits: EditActs,
     key_preview: Option<Box<dyn FnOnce(El) -> El>>,
@@ -60,7 +63,7 @@ pub struct TextArea {
 impl TextArea {
     pub fn new(edit: &TextEdit) -> TextArea {
         TextArea {
-            edit: edit.view_snapshot(),
+            spec: rune::el::InputSpec::acquire_snapshot(edit),
             label: None,
             description: None,
             placeholder: String::new(),
@@ -74,6 +77,9 @@ impl TextArea {
             stick_bottom: false,
             invalid: false,
             read_only: false,
+            required: None,
+            auto_complete: None,
+            active: None,
             state: State::Rest,
             edits: EditActs::default(),
             key_preview: None,
@@ -302,8 +308,8 @@ impl TextArea {
         let red = self.invalid && !disabled && (k.invalid_text || self.plain);
         let ink = if red { c.danger.fg } else { c.text_base };
         let hint = if red { c.danger.fg } else { k.field_placeholder_color() };
-        let edit_focused = self.edit.focused;
-        let raw = editor_input_owned(k, self.edit, style, ink, self.placeholder.clone(), hint)
+        let edit_focused = self.spec.edit.focused;
+        let raw = editor_input_spec(k, self.spec, style, ink, self.placeholder.clone(), hint)
             .w_full()
             .wrap_anywhere();
         let field = headless::TextField::wrap(raw)
@@ -313,6 +319,9 @@ impl TextArea {
             .disabled(disabled)
             .invalid(self.invalid)
             .read_only(self.read_only)
+            .required_opt(self.required)
+            .auto_complete_opt(self.auto_complete)
+            .active_descendant(self.active)
             .with_edits(self.edits)
             .build();
         let line = style.line_px();

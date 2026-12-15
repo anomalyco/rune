@@ -30,7 +30,7 @@ impl Default for Env {
 
 /// What a view declares for the elements that don't style themselves (`Cx::foreground`,
 /// `Cx::focus_ring`, `Cx::help_look`, `Cx::press_cursor`, `Cx::disabled_cursor`, `Cx::web_focus`,
-/// `Cx::press_on_return`, `Cx::tab_into_view`, `Cx::focus_into_popovers`, `Cx::option_tab`,
+/// `Cx::press_on_return`, `Cx::press_on_space_release`, `Cx::tab_into_view`, `Cx::focus_into_popovers`, `Cx::option_tab`,
 /// `Cx::no_focus_rescue`, `Cx::keyboard_focus_only`, `Cx::force_focus_rings`, `Cx::mark_texts`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ViewDefaults {
@@ -41,6 +41,7 @@ pub(crate) struct ViewDefaults {
     pub(crate) disabled_cursor: Option<crate::el::Cursor>,
     pub(crate) web_focus: bool,
     pub(crate) press_on_return: bool,
+    pub(crate) press_on_space_release: bool,
     pub(crate) tab_into_view: bool,
     pub(crate) focus_into_popovers: bool,
     pub(crate) option_tab: bool,
@@ -129,6 +130,7 @@ pub(crate) struct CxCore {
     pub(super) system_reduced_motion: bool,
     pub(super) double_click_interval: f64,
     pub(super) pointer_locked: bool,
+    pub(super) window_focused: bool, pub(super) window_focused_read: std::cell::Cell<bool>,
     pub(super) pointer_mode: crate::PointerMode,
     pub(super) reduced_motion: bool,
     pub(crate) time_scale: f32,
@@ -156,8 +158,7 @@ pub(crate) struct CxCore {
     pub(super) edr_headroom_read: std::cell::Cell<bool>,
     pub(super) shader_statuses: shader_status::ShaderStatusCell,
     pub(super) shader_status_reads: std::cell::RefCell<Vec<u64>>,
-    pub(super) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
-    pub(super) network_status_read: std::cell::Cell<bool>,
+    pub(super) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>, pub(super) network_status_read: std::cell::Cell<bool>,
     pub(super) clock_generation: Rc<std::cell::Cell<u64>>, pub(super) clock_generation_read: std::cell::Cell<bool>,
     pub(super) shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>, pub(super) shortcuts_inhibit_status_read: std::cell::Cell<bool>,
     pub(super) wall_now_ns: Rc<std::cell::Cell<i128>>,
@@ -237,7 +238,7 @@ impl CxCore {
         for (dst, src) in [
             (&self.a11y_read, &other.a11y_read),
             (&self.caret_read, &other.caret_read),
-            (&self.wm_state_read, &other.wm_state_read),
+            (&self.wm_state_read, &other.wm_state_read), (&self.window_focused_read, &other.window_focused_read),
             (&self.primary_pointer_read, &other.primary_pointer_read),
             (&self.edr_headroom_read, &other.edr_headroom_read),
             (&self.network_status_read, &other.network_status_read), (&self.clock_generation_read, &other.clock_generation_read), (&self.shortcuts_inhibit_status_read, &other.shortcuts_inhibit_status_read),
@@ -320,7 +321,7 @@ impl CxCore {
         set_titlebar(crate::Titlebar) => titlebar.titlebar;
     }
     cx_core_methods! { @flag
-        force_focus_rings, web_focus, press_on_return, tab_into_view,
+        force_focus_rings, web_focus, press_on_return, press_on_space_release, tab_into_view,
         focus_into_popovers, option_tab, no_focus_rescue, keyboard_focus_only,
     }
     cx_core_methods! { @wm
@@ -352,6 +353,11 @@ impl CxCore {
     pub(crate) fn reduced_motion(&mut self, on: bool) { self.reduced_motion = on; }
     pub(crate) fn time_scale(&mut self, scale: f32) { self.time_scale = if scale.is_nan() { 1.0 } else { scale.clamp(0.0, 8.0) }; }
     pub(crate) fn zoom(&mut self, k: f32) { self.zoom = super::zoom::clamp(k); }
+    pub(crate) fn window_focused(&self) -> bool {
+        self.window_focused_read.set(true);
+        crate::memo::read_window_focused(self.window_focused);
+        self.window_focused
+    }
     pub(crate) fn caret(&self, key: &str) -> Option<[f32; 4]> {
         self.caret_read.set(true);
         let rect = caret_of(&self.caret, key);
@@ -521,6 +527,12 @@ impl<S> Cx<S> {
         /// assert_eq!(rt.state.count, 1);
         /// ```
         pub fn press_on_return();
+        /// Hold press state on Space key-down and activate on Space key-up window-wide (matching
+        /// [`El::press_on_space_release`](crate::El::press_on_space_release)). Individual controls
+        /// can override back to Space-down activation with
+        /// [`El::space_activates_on_release`](crate::El::space_activates_on_release). Set it on
+        /// every run of the view.
+        pub fn press_on_space_release();
         /// Tab into a scrolled view from outside it starts at its first stop in view (Shift+Tab: its
         /// last), not its first stop above the visible rows, which Tab would scroll back up to. Off,
         /// Tab follows the order alone. Set it on every run of the view.
@@ -716,6 +728,14 @@ impl<S> Cx<S> {
         /// assert!(rt.pointer_locked());
         /// ```
         pub fn pointer_locked() -> bool;
+        /// Whether this window currently has OS focus (matching
+        /// [`Runtime::window_focused`](crate::Runtime::window_focused)).
+        ///
+        /// Lazy read-tracked: views, `memo`, `region`, and
+        /// [`RetainedRegion`](crate::RetainedRegion) builders that read this rebuild
+        /// automatically when focus changes, while non-reading views and sibling memos
+        /// incur zero extra commits.
+        pub fn window_focused() -> bool;
         /// The programmatic pointer mode currently applied by this window
         /// ([`PointerMode`](crate::PointerMode), requested via
         /// [`Tx::set_pointer_mode`](crate::Tx::set_pointer_mode)).

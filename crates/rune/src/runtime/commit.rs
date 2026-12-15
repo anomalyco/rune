@@ -13,6 +13,7 @@ macro_rules! measurement {
             system_reduced_motion: $core.host.system_reduced_motion,
             double_click_interval: $core.double_click_interval,
             pointer_locked: $core.pointer_locked(),
+            window_focused: $core.host.window_focused == Some(true),
             pointer_mode: $core.pointer_mode(),
             // The window's controls are in its points; the view's are over the zoom.
             titlebar_inset: $core.host.titlebar_inset / $core.host.zoom.k,
@@ -79,6 +80,7 @@ mod eager_scroll_cull_edge_tests;
 #[cfg(test)]
 mod eager_scroll_cull_tests;
 mod fired;
+pub(in crate::runtime) use fired::ArmedUnmount;
 mod measurement;
 pub(super) mod flatten;
 pub(in crate::runtime) mod inline;
@@ -210,7 +212,11 @@ pub(crate) struct CommitState {
     /// Live (non-exiting, non-unmounted) elements whose `El::on_mount` has already fired.
     mounted_seen: HashSet<NodeId>,
     mounted_seen_spare: HashSet<NodeId>,
-    /// Commit generation at which `mounted_seen` was last completely synchronized.
+    /// Live (non-exiting, non-unmounted) elements armed with an `El::on_unmount` handler.
+    unmount_armed: Fired<ArmedUnmount>,
+    /// FIFO queue of triggered `El::on_unmount` callbacks awaiting delivery in `deliver_mounts`.
+    pending_unmounts: Vec<ArmedUnmount>,
+    /// Commit generation at which `mounted_seen` and `unmount_armed` were last synchronized.
     mounted_gen: u64,
     /// Whether layout feedback may still cause a commit (see `layout_read`).
     feedback: layout_read::Feedback,
@@ -270,6 +276,8 @@ impl CommitState {
             ring_owners: std::cell::RefCell::default(),
             mounted_seen: HashSet::default(),
             mounted_seen_spare: HashSet::default(),
+            unmount_armed: Fired::default(),
+            pending_unmounts: Vec::new(),
             mounted_gen: 0,
             feedback: Default::default(),
             panic: Default::default(),
@@ -440,7 +448,7 @@ impl CommitState {
     pub(in crate::runtime) fn scene_gauge_bytes(&self) -> usize { self.gauges.scene_bytes() }
 
     fn shrink_tables(&mut self) {
-        use crate::runtime::rest::{shrink_map, shrink_set};
+        use crate::runtime::rest::{shrink_map, shrink_set, shrink_vec};
         self.apply_scratch.rest();
         self.eager_scroll_cull.shrink();
         self.layout_seen.shrink_tables();
@@ -451,6 +459,8 @@ impl CommitState {
         *self.ring_owners.get_mut() = RingOwners::default();
         shrink_set(&mut self.mounted_seen, 64);
         shrink_set(&mut self.mounted_seen_spare, 64);
+        self.unmount_armed.rest();
+        shrink_vec(&mut self.pending_unmounts, 16);
         shrink_map(&mut self.virtuals, 16);
         self.virtual_items.rest();
         self.resize_proportions.rest();

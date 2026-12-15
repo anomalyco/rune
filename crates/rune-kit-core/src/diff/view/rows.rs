@@ -369,7 +369,10 @@ impl View {
 impl<S: 'static> DiffView<S> {
     /// Exact annotation gutter width in points (`BAR + 2 * number_w` unified, `BAR + number_w` split).
     pub fn annotation_gutter_w(&self, st: &DiffState, file: usize) -> f32 {
-        let adv = self.look.code_font.map_or_else(|| st.resolved_mono_advance(), crate::diff::state::mono_advance);
+        let adv = self
+            .look
+            .resolved_code_font()
+            .map_or_else(|| st.resolved_mono_advance(), crate::diff::state::mono_advance);
         let n = (st.digits(file) as f32 * adv + 16.0).ceil();
         BAR + if st.mode() == DiffMode::Unified { 2.0 * n } else { n }
     }

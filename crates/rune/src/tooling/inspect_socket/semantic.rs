@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 
-use accesskit::{Action as Ak, ActionData, ActionRequest, TreeId};
+use rune_a11y::{Action as Ak, ActionData, ActionRequest, TreeId};
 use rune_motion::NodeId;
 use serde_json::{Value, json};
 

@@ -210,7 +210,7 @@ fn reads_heap_bytes(r: &super::Reads) -> u64 {
             | Read::AnchorPlacement(k, _) | Read::FieldSelection(k, _) => k.capacity(),
             Read::Selection(_) | Read::WindowSize(_) | Read::WindowWidth(_)
             | Read::WindowHeight(_) | Read::VisibleViewport(_) | Read::UnoccludedViewportSize(_)
-            | Read::KeyboardResizesViewport(_) | Read::PopupOpen(..) | Read::EdrHeadroom(..)
+            | Read::KeyboardResizesViewport(_) | Read::WindowFocused(_) | Read::PopupOpen(..) | Read::EdrHeadroom(..)
             | Read::ShaderStatus(..) | Read::NetworkStatus(..) | Read::ClockGeneration(..)
             | Read::WallWake(..) | Read::SystemChrome(..) | Read::ShortcutsInhibitStatus(..) => 0,
         };

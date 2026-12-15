@@ -47,6 +47,7 @@ const ROOTS = [
     'crates/rune/src/platform/win32',
     'crates/rune/src/window/win32',
     'crates/rune/src/platform/ime',
+    'crates/rune-window/src/win32',
 ];
 
 const NAME = String.raw`\b(?:lparam|l_param|lParam)\b`;

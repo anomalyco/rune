@@ -310,3 +310,46 @@ fn platform_hooks_macos_windows_web_and_startup_notify() {
     assert!(ENV_RESET.load(Ordering::Acquire));
     assert_eq!(startup_notify::read_activation_token_env(true), None);
 }
+
+#[test]
+fn web_global_window_and_raw_handle_ids_are_monotonic_and_checked() {
+    let w1 = web::next_web_window_id();
+    let w2 = web::next_web_window_id();
+    assert_ne!(w1, WindowId(0));
+    assert!(w2.0 > w1.0);
+
+    let r1 = web::next_web_raw_handle_id().expect("first raw handle id");
+    let r2 = web::next_web_raw_handle_id().expect("second raw handle id");
+    assert_ne!(r1, 0);
+    assert!(r2 > r1);
+
+    // Exhaustion at u32::MAX returns u32::MAX once and then errors cleanly without wrapping.
+    let counter = AtomicU32::new(u32::MAX);
+    assert_eq!(web::next_checked_u32_id(&counter).expect("max id"), u32::MAX);
+    assert!(web::next_checked_u32_id(&counter).is_err());
+    assert!(web::next_checked_u32_id(&counter).is_err());
+}
+
+#[test]
+fn refcell_pop_before_dispatch_allows_reentrant_enqueue_and_restore() {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    let app_slot: RefCell<Option<Vec<u32>>> = RefCell::new(Some(Vec::new()));
+    let queue: RefCell<VecDeque<u32>> = RefCell::new(VecDeque::from([1, 2]));
+
+    // Binding the temporary outside `if let` releases the RefMut before restoring `app_slot`.
+    let taken = app_slot.borrow_mut().take();
+    if let Some(mut seen) = taken {
+        loop {
+            let next = queue.borrow_mut().pop_front();
+            let Some(item) = next else { break };
+            seen.push(item);
+            if item == 1 {
+                queue.borrow_mut().push_back(3);
+            }
+        }
+        *app_slot.borrow_mut() = Some(seen);
+    }
+    assert_eq!(app_slot.borrow().as_deref(), Some(&[1, 2, 3][..]));
+}

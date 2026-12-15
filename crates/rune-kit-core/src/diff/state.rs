@@ -224,6 +224,7 @@ pub struct DiffState {
     reported: Option<usize>,
     nav: Option<u32>,
     edit: Option<Editing>,
+    edit_settled_rev: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -295,6 +296,7 @@ impl DiffState {
             reported: None,
             nav: None,
             edit: None,
+            edit_settled_rev: None,
         }
     }
 
@@ -311,6 +313,7 @@ impl DiffState {
 
     /// Installs already-shared `files` without cloning hunks or file buffers.
     pub fn set_shared_files(&mut self, files: SharedFileDiffs) {
+        let had_edit = self.edit.is_some();
         let edit = self.edit.take().and_then(|e| {
             let i = files.iter().position(|f| e.matches(f))?;
             e.carry(i, &files[i])
@@ -324,6 +327,9 @@ impl DiffState {
         self.edit = edit;
         self.reset_transient(0);
         self.rebuild();
+        if had_edit && self.edit.is_none() {
+            self.edit_settled_rev = Some(self.rev);
+        }
     }
 
     fn apply_metrics(&mut self, m: FileMetrics) {
@@ -339,6 +345,7 @@ impl DiffState {
         self.set_selection(None);
         (self.cursor, self.cursor_before_drag, self.cursor_side) = (None, None, Side::New);
         (self.visible, self.reported, self.visible_rows, self.nav) = (visible, None, 0..0, None);
+        self.edit_settled_rev = None;
         self.index_annotations();
     }
 

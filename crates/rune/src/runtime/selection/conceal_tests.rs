@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use accesskit::{Action as Ak, ActionData, ActionRequest, Role, TextPosition, TextSelection, TreeId};
+use rune_a11y::{Action as Ak, ActionData, ActionRequest, Role, TextPosition, TextSelection, TreeId};
 
 use crate::{Color, Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, Span, TextEdit, TextStyle, col, text_input};
 

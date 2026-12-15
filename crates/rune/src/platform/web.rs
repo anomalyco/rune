@@ -2,7 +2,7 @@
 //! demand-driven rAF and its device-pixel-content-box ResizeObserver (with DPR fallback).
 use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::Ordering}, time::Duration};
 use wasm_bindgen::JsCast;
-use winit::{event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+use rune_window::{event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     platform::web::{EventLoopExtWebSys, WindowExtWebSys}, window::{Window, WindowId}};
 use crate::{App, app::SharedCore, time::Instant};
 use super::web_math;
@@ -600,7 +600,7 @@ impl Browser {
         }
         self.panic_target = None;
         self.occluded = false;
-        if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.canvas() {
+        if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.html_canvas() {
             canvas.remove();
         }
         std::mem::take(&mut self.borrowed).give_back();

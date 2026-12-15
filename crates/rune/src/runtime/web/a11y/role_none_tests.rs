@@ -390,7 +390,7 @@ fn role_none_conflict_resolution_keeps_inputs_focusable_custom_actions_and_live_
     assert_eq!((inp["k"].as_str(), inp["o"].as_str(), inp["t"].as_str(), inp["v"].as_str()), (Some("textbox"), Some("textbox"), Some("Search"), Some("query")));
     assert_eq!(
         tree.nodes.iter().find(|(_, n)| n.author_id() == Some("none-inp")).map(|(_, n)| n.role()),
-        Some(accesskit::Role::TextInput),
+        Some(rune_a11y::Role::TextInput),
     );
 
     // 2. Focusable role("none") kept as group + child button exposed under it + focus proxy reports group.
@@ -400,7 +400,7 @@ fn role_none_conflict_resolution_keeps_inputs_focusable_custom_actions_and_live_
     assert_eq!(focus_child["a"], json!(focus_idx));
     assert_eq!(
         tree.nodes.iter().find(|(_, n)| n.author_id() == Some("focus-none")).map(|(_, n)| n.role()),
-        Some(accesskit::Role::Group),
+        Some(rune_a11y::Role::Group),
     );
 
     let mut mirror = A11yMirror::default();

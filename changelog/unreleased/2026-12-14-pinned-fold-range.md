@@ -1,0 +1,1 @@
+- When closing a fold makes a bottom-pinned list fit, the rows above and below move together instead of one side stopping abruptly as the other starts.

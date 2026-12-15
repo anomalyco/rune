@@ -11,7 +11,7 @@ pub(super) use vk_sync_fd::{destroy_semaphores, make_wait_step, stage_wait_semap
 
 /// Imports a dup'd `sync_file` fd into a temporary binary `VkSemaphore`.
 pub(super) fn import_sync_file_semaphore(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     fd: OwnedFd,
 ) -> Result<vk::Semaphore, String> {
     vk_sync_fd::import_sync_file_semaphore(device, fd, "dmabufs need wgpu's Vulkan backend")
@@ -20,10 +20,10 @@ pub(super) fn import_sync_file_semaphore(
 /// Wraps producer `on_read` callbacks together with GPU-side `VkSemaphore` cleanup once
 /// `submission` completes, or falls back to a bounded wait if the read thread stopped.
 pub(super) fn finish_wait_semaphores(
-    reads: &ReadWorker<(wgpu::SubmissionIndex, OnRead)>,
-    device: &wgpu::Device,
+    reads: &ReadWorker<(rune_gpu::SubmissionIndex, OnRead)>,
+    device: &rune_gpu::Device,
     timeout: Duration,
-    submission: wgpu::SubmissionIndex,
+    submission: rune_gpu::SubmissionIndex,
     wait_sems: Vec<vk::Semaphore>,
     callbacks: Vec<OnRead>,
 ) {
@@ -67,7 +67,7 @@ pub(super) fn finish_wait_semaphores(
     if let Err((submission, f)) = reads.send((submission, on_read)) {
         let res = if has_sems
             && device
-                .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(timeout) })
+                .poll(rune_gpu::PollType::Wait { submission_index: Some(submission), timeout: Some(timeout) })
                 .is_ok()
         {
             Ok(())

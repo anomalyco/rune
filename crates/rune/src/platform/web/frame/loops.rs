@@ -1,7 +1,7 @@
 //! Web loop-only step helper (`loop_step`), visible `Rest` trims (`10 s` idle / `30 s` sustained),
 //! `FrameCap` redraw gating, pre-rAF `resting_wake` timer polling, and host frame request commits.
 
-use winit::{platform::web::WindowExtWebSys, window::Window};
+use rune_window::{platform::web::WindowExtWebSys, window::Window};
 
 use crate::frame::clock::FrameClock;
 use crate::runtime::RuntimeCore;
@@ -782,7 +782,7 @@ impl Running {
             rt.host.window_frame = None;
         } else if let Some(req) = rt.host.window_frame.take()
             && let Some((_, h)) = req.size
-            && let Some(canvas) = window.canvas()
+            && let Some(canvas) = window.html_canvas()
         {
             canvas
                 .style()

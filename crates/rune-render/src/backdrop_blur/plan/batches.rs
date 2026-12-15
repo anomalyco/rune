@@ -53,7 +53,7 @@ fn instance_write_bounds(inst: &Instance) -> WriteBounds {
     WriteBounds::Rect([ix0, iy0, ix1, iy1])
 }
 
-fn summarize_gap(
+pub(crate) fn summarize_gap(
     start: u32,
     end: u32,
     instances: &[Instance],
@@ -95,7 +95,7 @@ fn summarize_gap(
     GapSummary { start, end, barrier: false, bounds }
 }
 
-fn gap_touches_region(
+pub(crate) fn gap_touches_region(
     gap: GapSummary,
     region_px: [f32; 4],
     instances: &[Instance],

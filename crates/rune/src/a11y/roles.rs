@@ -4,7 +4,7 @@
 
 mod catalog;
 
-use accesskit::Role;
+use rune_a11y::Role;
 
 use crate::LiveRegion;
 pub(crate) use catalog::{AkRole, ROLES, RoleSpec};

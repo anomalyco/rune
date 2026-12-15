@@ -17,8 +17,9 @@ impl DiffState {
     }
 
     /// Edit file `file`'s new side in place, putting the caret at the start of its 1-based line
-    /// `line` (clamped): that line becomes a single-line text field, other new-side lines place
-    /// the caret where they're clicked, and the diff follows each keystroke.
+    /// `line` (clamped): that line becomes an inline text field (wrapping when
+    /// [`DiffState::wrap`] is enabled), other new-side lines place the caret where they're
+    /// clicked, and the diff follows each keystroke.
     ///
     /// Every unchanged range of `file` opens so each line can be reached, and the active line
     /// selection and keyboard line cursor are cleared. The text is re-diffed against the old side
@@ -27,10 +28,11 @@ impl DiffState {
     /// Returns `false` (leaving any active edit unchanged) when `file` cannot be edited: out of
     /// bounds, binary, deleted, old-side-only, or parsed from a patch without both whole texts.
     pub fn start_edit(&mut self, file: usize, line: u32, options: DiffOptions) -> bool {
-        let Some(e) = self.files.get(file).and_then(|f| Editing::new(file, f, line, options)) else {
+        let Some(e) = self.files.get(file).and_then(|f| Editing::new(file, f, line, options, self.wrap)) else {
             return false;
         };
         let prev = self.edit.replace(e).map(|old| old.file);
+        self.edit_settled_rev = None;
         if let Some(old_f) = prev
             && old_f != file
         {
@@ -48,6 +50,7 @@ impl DiffState {
         if let Some(e) = self.edit.take() {
             self.refresh_file_width(e.file, false);
             self.rebuild();
+            self.edit_settled_rev = Some(self.rev);
         }
     }
 
@@ -65,7 +68,14 @@ impl DiffState {
             self.replace_file_diff(f, file, false);
         }
         self.rebuild();
+        self.edit_settled_rev = Some(self.rev);
         true
+    }
+
+    /// Whether virtual-list row changes should land immediately without fading ghost rows:
+    /// active throughout an edit session and on the commit that settles editing.
+    pub(crate) fn instant_edit_rows(&self) -> bool {
+        self.edit.is_some() || self.edit_settled_rev == Some(self.rev)
     }
 
     /// The index in [`DiffState::files`] of the file being edited in place, if any.
@@ -154,8 +164,22 @@ impl DiffState {
         true
     }
 
+    /// A press on file `f`'s new line `line`, at raw UTF-8 byte offset `byte`: moves the caret
+    /// there, switching the active edit session to `f` if it wasn't the one edited.
+    pub(crate) fn edit_place_byte(&mut self, f: usize, line: u32, byte: usize) {
+        let Some(options) = self.edit.as_ref().map(|e| e.options) else { return };
+        if self.editing() != Some(f) && !self.start_edit(f, line, options) {
+            return;
+        }
+        if let Some(e) = self.edit.as_mut() {
+            e.place_byte(line, byte);
+        }
+        self.rebuild();
+    }
+
     /// A press on file `f`'s new line `line`, `column` drawn columns into its code: moves the
     /// caret there, switching the active edit session to `f` if it wasn't the one edited.
+    #[cfg(test)]
     pub(crate) fn edit_place(&mut self, f: usize, line: u32, column: f32) {
         let Some(options) = self.edit.as_ref().map(|e| e.options) else { return };
         if self.editing() != Some(f) && !self.start_edit(f, line, options) {

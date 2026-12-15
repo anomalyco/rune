@@ -8,7 +8,7 @@ struct Entry {
     anchor: usize,
     focus: usize,
     column: Column,
-    affinity: parley::Affinity,
+    affinity: Affinity,
 }
 
 impl Entry {

@@ -52,11 +52,11 @@ pub(super) struct LitPlan<'a> {
 }
 
 pub(super) fn record_lit_inputs(
-    enc: &mut wgpu::CommandEncoder,
+    enc: &mut rune_gpu::CommandEncoder,
     ui: &rune::render::Renderer,
     res: &Res,
     plan: LitPlan<'_>,
-    first_ts: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    first_ts: Option<rune_gpu::RenderPassTimestampWrites<'_>>,
 ) {
     let Some((first_text, last_base)) = interleaved_lit_bounds(plan.runs) else {
         {

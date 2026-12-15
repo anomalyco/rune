@@ -1,0 +1,787 @@
+#![allow(unsafe_code, dead_code, unused_imports, clippy::undocumented_unsafe_blocks)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use objc2::MainThreadMarker;
+use objc2::rc::Weak;
+use objc2::runtime::AnyObject;
+use objc2_app_kit::*;
+use objc2_foundation::{NSDictionary, NSMutableDictionary, NSNumber, NSString};
+
+use crate::{
+    A11yTree, ActionHandler, ActionRequest, Node, NodeId, Role, TextPosition, TextSelection,
+    TreeId, TreeInfo, TreeUpdate, UpdateKind,
+};
+
+use super::super::context::{ActionHandlerWrapper, Context};
+use super::super::text_change::{
+    AX_TEXT_CHANGE_ELEMENT_KEY, AX_TEXT_EDIT_TYPE_KEY, AX_TEXT_SELECTION_CHANGED_FOCUS_KEY,
+    AX_TEXT_SELECTION_DIRECTION_KEY, AX_TEXT_SELECTION_GRANULARITY_KEY,
+    AX_TEXT_STATE_CHANGE_TYPE_KEY, AX_TEXT_STATE_SYNC_KEY, TextEditType, TextSelectionChange,
+    TextSelectionDirection, TextSelectionGranularity, TextStateChangeType,
+    build_text_selection_user_info,
+};
+use super::{EventGenerator, QueuedEvent};
+
+
+
+
+use objc2::runtime::Bool;
+use objc2::{ClassType, msg_send};
+
+struct NoopActions;
+impl ActionHandler for NoopActions {
+    fn do_action(&mut self, _request: ActionRequest) {}
+}
+
+fn make_context(update: TreeUpdate) -> Rc<Context> {
+    let tree = A11yTree::new(update, true);
+    Context::new(
+        Weak::default(),
+        tree,
+        Rc::new(ActionHandlerWrapper::new(NoopActions)),
+        // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
+    unsafe { MainThreadMarker::new_unchecked() },
+    )
+}
+
+fn collect_events(ctx: &Rc<Context>, update: TreeUpdate) -> Vec<QueuedEvent> {
+    let mut events_gen = EventGenerator::new(Rc::clone(ctx));
+    ctx.tree
+        .borrow_mut()
+        .apply_update(update, &mut events_gen);
+    events_gen.into_result().events
+}
+
+fn notifications(ctx: &Rc<Context>, update: TreeUpdate) -> Vec<(NodeId, String)> {
+    let events = collect_events(ctx, update);
+    let tree = ctx.tree.borrow();
+        events
+        .into_iter()
+        .filter_map(|ev| match ev {
+            QueuedEvent::Generic {
+                node_id,
+                notification,
+            } => {
+                let (local, _) = tree.locate_node(node_id)?;
+                Some((local, notification.to_string()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn text_selection_changes(
+    ctx: &Rc<Context>,
+    update: TreeUpdate,
+) -> Vec<(NodeId, TextSelectionChange)> {
+    let events = collect_events(ctx, update);
+    let tree = ctx.tree.borrow();
+        events
+        .into_iter()
+        .filter_map(|ev| match ev {
+            QueuedEvent::TextSelectionChanged { node_id, change } => {
+                let (local, _) = tree.locate_node(node_id)?;
+                Some((local, change))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn make_run(text: &str, word_starts: &[u8]) -> Node {
+    let mut run = Node::new(Role::TextRun);
+    run.set_value(text);
+    let lengths: Vec<u8> = text.chars().map(|c| c.len_utf8() as u8).collect();
+    run.set_character_lengths(lengths);
+    if !word_starts.is_empty() {
+        run.set_word_starts(word_starts.to_vec());
+    }
+    run
+}
+
+fn make_sel(anchor_node: NodeId, anchor_idx: usize, focus_node: NodeId, focus_idx: usize) -> TextSelection {
+    TextSelection {
+        anchor: TextPosition {
+            node: anchor_node,
+            character_index: anchor_idx,
+        },
+        focus: TextPosition {
+            node: focus_node,
+            character_index: focus_idx,
+        },
+    }
+}
+
+fn make_single_line_input(
+    text: &str,
+    word_starts: &[u8],
+    anchor: usize,
+    focus: usize,
+    focused_node: NodeId,
+) -> Rc<Context> {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+    let mut input = Node::new(Role::TextInput);
+    input.set_children(vec![NodeId(2)]);
+    input.set_text_selection(make_sel(NodeId(2), anchor, NodeId(2), focus));
+    let run = make_run(text, word_starts);
+    make_context(TreeUpdate {
+        nodes: vec![(NodeId(0), root), (NodeId(1), input), (NodeId(2), run)],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: focused_node,
+        kind: UpdateKind::Full,
+    })
+}
+
+fn update_single_line_selection(
+    ctx: &Rc<Context>,
+    anchor: usize,
+    focus: usize,
+    focused_node: NodeId,
+) -> Vec<(NodeId, TextSelectionChange)> {
+    let mut input = Node::new(Role::TextInput);
+    input.set_children(vec![NodeId(2)]);
+    input.set_text_selection(make_sel(NodeId(2), anchor, NodeId(2), focus));
+    text_selection_changes(
+        ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(1), input)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: focused_node,
+            kind: UpdateKind::Incremental,
+        },
+    )
+}
+
+fn user_info_usize(
+    dict: &NSMutableDictionary<NSAccessibilityNotificationUserInfoKey, AnyObject>,
+    key: &str,
+) -> Option<usize> {
+    let ns_key = NSString::from_str(key);
+    let obj = dict.objectForKey(&ns_key)?;
+    let is_number: Bool = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
+    unsafe { msg_send![&*obj, isKindOfClass: NSNumber::class()] };
+    assert!(is_number.as_bool(), "expected NSNumber for key {key}");
+    let number = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
+    unsafe { &*(&*obj as *const AnyObject).cast::<NSNumber>() };
+    Some(number.as_usize())
+}
+
+fn user_info_bool(
+    dict: &NSMutableDictionary<NSAccessibilityNotificationUserInfoKey, AnyObject>,
+    key: &str,
+) -> Option<bool> {
+    let ns_key = NSString::from_str(key);
+    let obj = dict.objectForKey(&ns_key)?;
+    let is_number: Bool = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
+    unsafe { msg_send![&*obj, isKindOfClass: NSNumber::class()] };
+    assert!(is_number.as_bool(), "expected NSNumber for key {key}");
+    let number = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
+    unsafe { &*(&*obj as *const AnyObject).cast::<NSNumber>() };
+    Some(number.as_bool())
+}
+
+#[test]
+fn row_expand_and_collapse_post_ax_notifications() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(4)]);
+    let mut tree = Node::new(Role::Tree);
+    tree.set_children(vec![NodeId(2), NodeId(3)]);
+    let mut branch = Node::new(Role::TreeItem);
+    branch.set_level(0);
+    branch.set_expanded(false);
+    let mut leaf = Node::new(Role::TreeItem);
+    leaf.set_level(1);
+    let mut btn = Node::new(Role::Button);
+    btn.set_expanded(false);
+
+    let ctx = make_context(TreeUpdate {
+        nodes: vec![
+            (NodeId(0), root),
+            (NodeId(1), tree),
+            (NodeId(2), branch),
+            (NodeId(3), leaf),
+            (NodeId(4), btn),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(2),
+        kind: UpdateKind::Full,
+    });
+
+    // Expand branch row -> AXRowExpanded; expand button -> no AXRowExpanded.
+    let mut branch_open = Node::new(Role::TreeItem);
+    branch_open.set_level(0);
+    branch_open.set_expanded(true);
+    let mut btn_open = Node::new(Role::Button);
+    btn_open.set_expanded(true);
+    let notes = notifications(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(2), branch_open), (NodeId(4), btn_open)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(2),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    assert_eq!(notes, vec![(NodeId(2), "AXRowExpanded".to_string())]);
+
+    // Collapse branch row -> AXRowCollapsed.
+    let mut branch_closed = Node::new(Role::TreeItem);
+    branch_closed.set_level(0);
+    branch_closed.set_expanded(false);
+    let notes = notifications(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(2), branch_closed)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(2),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    assert_eq!(notes, vec![(NodeId(2), "AXRowCollapsed".to_string())]);
+}
+
+#[test]
+fn caret_character_and_word_navigation_metadata() {
+    let ctx = make_single_line_input("hello world foo", &[6, 12], 0, 0, NodeId(1));
+
+    // Right arrow: 1 character forward.
+    let changes = update_single_line_selection(&ctx, 1, 1, NodeId(1));
+    assert_eq!(
+        changes,
+        vec![(
+            NodeId(1),
+            TextSelectionChange {
+                change_type: TextStateChangeType::SelectionMove,
+                direction: TextSelectionDirection::Next,
+                granularity: TextSelectionGranularity::Character,
+                edit_type: None,
+                state_sync: false,
+                changed_focus: false,
+            }
+        )]
+    );
+
+    // Left arrow: 1 character backward.
+    let changes = update_single_line_selection(&ctx, 0, 0, NodeId(1));
+    assert_eq!(
+        changes,
+        vec![(
+            NodeId(1),
+            TextSelectionChange {
+                change_type: TextStateChangeType::SelectionMove,
+                direction: TextSelectionDirection::Previous,
+                granularity: TextSelectionGranularity::Character,
+                edit_type: None,
+                state_sync: false,
+                changed_focus: false,
+            }
+        )]
+    );
+
+    // Option+Right (macOS word-end): 0 -> 5 ("hello| world foo").
+    let changes = update_single_line_selection(&ctx, 5, 5, NodeId(1));
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Word);
+
+    // Second Option+Right across space: 5 -> 11 ("hello world| foo").
+    let changes = update_single_line_selection(&ctx, 11, 11, NodeId(1));
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Word);
+
+    // Option+Left backward word jump: 11 -> 6 ("hello |world foo").
+    let changes = update_single_line_selection(&ctx, 6, 6, NodeId(1));
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Word);
+
+    // Word-start forward jump: 6 -> 12 ("hello world |foo").
+    let changes = update_single_line_selection(&ctx, 12, 12, NodeId(1));
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Word);
+
+    // Cmd+Left to line start: 12 -> 0.
+    let changes = update_single_line_selection(&ctx, 0, 0, NodeId(1));
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Line);
+
+    // Cmd+Right to line end: 0 -> 15.
+    let changes = update_single_line_selection(&ctx, 15, 15, NodeId(1));
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Line);
+}
+
+#[test]
+fn multiline_line_and_document_navigation_metadata() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+    let mut input = Node::new(Role::MultilineTextInput);
+    input.set_children(vec![NodeId(2), NodeId(3), NodeId(4)]);
+    input.set_text_selection(make_sel(NodeId(2), 2, NodeId(2), 2));
+    let run0 = make_run("alpha beta\n", &[6]);
+    let run1 = make_run("gamma delta\n", &[6]);
+    let run2 = make_run("omega", &[]);
+
+    let ctx = make_context(TreeUpdate {
+        nodes: vec![
+            (NodeId(0), root),
+            (NodeId(1), input),
+            (NodeId(2), run0),
+            (NodeId(3), run1),
+            (NodeId(4), run2),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+        kind: UpdateKind::Full,
+    });
+
+    let move_to = |node: NodeId, idx: usize| {
+        let mut input = Node::new(Role::MultilineTextInput);
+        input.set_children(vec![NodeId(2), NodeId(3), NodeId(4)]);
+        input.set_text_selection(make_sel(node, idx, node, idx));
+        text_selection_changes(
+            &ctx,
+            TreeUpdate {
+                nodes: vec![(NodeId(1), input)],
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus: NodeId(1),
+                kind: UpdateKind::Incremental,
+            },
+        )
+    };
+
+    // Down arrow from line 0 col 2 to line 1 col 2.
+    let changes = move_to(NodeId(3), 2);
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Line);
+
+    // Up arrow from line 1 col 2 back to line 0 col 2.
+    let changes = move_to(NodeId(2), 2);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Line);
+
+    // Cmd+Right on line 0 lands before '\n' (index 10).
+    let changes = move_to(NodeId(2), 10);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Line);
+
+    // Cmd+Down across multiple lines to end of document.
+    let changes = move_to(NodeId(4), 5);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Document);
+
+    // Cmd+Up across multiple lines to start of document.
+    let changes = move_to(NodeId(2), 0);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Document);
+}
+
+#[test]
+fn selection_extension_shrink_and_collapse_metadata() {
+    let ctx = make_single_line_input("hello world", &[6], 0, 0, NodeId(1));
+
+    // Shift+Right: extend forward by 1 character (0..1).
+    let changes = update_single_line_selection(&ctx, 0, 1, NodeId(1));
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+
+    // Shift+Option+Right: extend forward to end of word (0..5).
+    let changes = update_single_line_selection(&ctx, 0, 5, NodeId(1));
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Word);
+
+    // Shift+Left: shrink non-empty selection by 1 character (0..4).
+    let changes = update_single_line_selection(&ctx, 0, 4, NodeId(1));
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+
+    // Right arrow collapses forward selection 0..4 to its right edge 4..4 -> Next.
+    let changes = update_single_line_selection(&ctx, 4, 4, NodeId(1));
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Unknown);
+
+    // Shift+Left from caret 4..4 -> backward selection 4..3.
+    let changes = update_single_line_selection(&ctx, 4, 3, NodeId(1));
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+
+    // Shift+Right shrinks 1-char backward selection 4..3 back to caret 4..4 -> Next + Character.
+    let changes = update_single_line_selection(&ctx, 4, 4, NodeId(1));
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+
+    // Cmd+A: select all (0..11) -> SelectionExtend + Document.
+    let changes = update_single_line_selection(&ctx, 0, 11, NodeId(1));
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Document);
+
+    // Left arrow collapses 0..11 to left edge 0..0 -> Previous.
+    let changes = update_single_line_selection(&ctx, 0, 0, NodeId(1));
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Unknown);
+}
+
+#[test]
+fn text_edits_emit_edit_state_change_and_edit_type() {
+    let ctx = make_single_line_input("hell", &[], 4, 4, NodeId(1));
+
+    let update_text = |text: &str, word_starts: &[u8], anchor: usize, focus: usize| {
+        let mut input = Node::new(Role::TextInput);
+        input.set_children(vec![NodeId(2)]);
+        input.set_text_selection(make_sel(NodeId(2), anchor, NodeId(2), focus));
+        let run = make_run(text, word_starts);
+        text_selection_changes(
+            &ctx,
+            TreeUpdate {
+                nodes: vec![(NodeId(1), input), (NodeId(2), run)],
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus: NodeId(1),
+                kind: UpdateKind::Incremental,
+            },
+        )
+    };
+
+    // Typing a single character 'o' -> Edit + Typing + Next + Character.
+    let changes = update_text("hello", &[], 5, 5);
+    assert_eq!(
+        changes,
+        vec![(
+            NodeId(1),
+            TextSelectionChange {
+                change_type: TextStateChangeType::Edit,
+                direction: TextSelectionDirection::Next,
+                granularity: TextSelectionGranularity::Character,
+                edit_type: Some(TextEditType::Typing),
+                state_sync: false,
+                changed_focus: false,
+            }
+        )]
+    );
+
+    // Pasting " world" -> Edit + Insert + Next + Unknown.
+    let changes = update_text("hello world", &[6], 11, 11);
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::Edit);
+    assert_eq!(changes[0].1.edit_type, Some(TextEditType::Insert));
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Unknown);
+
+    // Single-character backspace -> Edit + Delete + Previous + Character.
+    let changes = update_text("hello worl", &[6], 10, 10);
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::Edit);
+    assert_eq!(changes[0].1.edit_type, Some(TextEditType::Delete));
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+
+    // Select "worl" (6..10), then type '!' -> replaces selection with 1 char -> Edit + Typing.
+    assert_eq!(update_single_line_selection(&ctx, 6, 10, NodeId(1)).len(), 1);
+    let changes = update_text("hello !", &[6], 7, 7);
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::Edit);
+    assert_eq!(changes[0].1.edit_type, Some(TextEditType::Typing));
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+}
+
+#[test]
+fn multiline_line_deletion_and_emoji_character_steps() {
+    // Removing a TextRun child while moving selection back to line 0 must still classify as Edit.
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+    let mut input = Node::new(Role::MultilineTextInput);
+    input.set_children(vec![NodeId(2), NodeId(3)]);
+    input.set_text_selection(make_sel(NodeId(3), 0, NodeId(3), 0));
+    let run0 = make_run("a😀b
+", &[]);
+    let run1 = make_run("tail", &[]);
+    let ctx = make_context(TreeUpdate {
+        nodes: vec![
+            (NodeId(0), root),
+            (NodeId(1), input),
+            (NodeId(2), run0),
+            (NodeId(3), run1),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+        kind: UpdateKind::Full,
+    });
+
+    // Delete line 1 (NodeId(3) removed) and move caret to end of line 0.
+    let mut input_after = Node::new(Role::MultilineTextInput);
+    input_after.set_children(vec![NodeId(2)]);
+    input_after.set_text_selection(make_sel(NodeId(2), 3, NodeId(2), 3));
+    let run0_after = make_run("a😀b", &[]);
+    let changes = text_selection_changes(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(1), input_after), (NodeId(2), run0_after)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::Edit);
+    assert_eq!(changes[0].1.edit_type, Some(TextEditType::Delete));
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
+
+    // Move backward across 'b' (3 -> 2), then across surrogate-pair emoji '😀' (2 -> 1).
+    let mut step1 = Node::new(Role::MultilineTextInput);
+    step1.set_children(vec![NodeId(2)]);
+    step1.set_text_selection(make_sel(NodeId(2), 2, NodeId(2), 2));
+    let changes = text_selection_changes(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(1), step1)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+
+    let mut step2 = Node::new(Role::MultilineTextInput);
+    step2.set_children(vec![NodeId(2)]);
+    step2.set_text_selection(make_sel(NodeId(2), 1, NodeId(2), 1));
+    let changes = text_selection_changes(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(1), step2)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+}
+
+#[test]
+fn double_click_word_selection_reports_word_granularity() {
+    let ctx = make_single_line_input("hello world", &[6], 2, 2, NodeId(1));
+    let changes = update_single_line_selection(&ctx, 0, 5, NodeId(1));
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Word);
+}
+
+#[test]
+fn focus_change_and_readonly_set_sync_flags() {
+    // Focus starts on window (NodeId(0)), then moves to input (NodeId(1)) alongside selection.
+    let ctx = make_single_line_input("hello", &[], 0, 0, NodeId(0));
+    let changes = update_single_line_selection(&ctx, 5, 5, NodeId(1));
+    assert!(changes[0].1.changed_focus);
+    assert!(changes[0].1.state_sync);
+
+    // Subsequent move while already focused clears both flags.
+    let changes = update_single_line_selection(&ctx, 4, 4, NodeId(1));
+    assert!(!changes[0].1.changed_focus);
+    assert!(!changes[0].1.state_sync);
+
+    // Read-only text input sets state_sync = true even when focused.
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+    let mut ro = Node::new(Role::TextInput);
+    ro.set_read_only();
+    ro.set_children(vec![NodeId(2)]);
+    ro.set_text_selection(make_sel(NodeId(2), 0, NodeId(2), 0));
+    let run = make_run("hello", &[]);
+    let ro_ctx = make_context(TreeUpdate {
+        nodes: vec![(NodeId(0), root), (NodeId(1), ro), (NodeId(2), run)],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+        kind: UpdateKind::Full,
+    });
+    let mut ro_next = Node::new(Role::TextInput);
+    ro_next.set_read_only();
+    ro_next.set_children(vec![NodeId(2)]);
+    ro_next.set_text_selection(make_sel(NodeId(2), 1, NodeId(2), 1));
+    let changes = text_selection_changes(
+        &ro_ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(1), ro_next)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    assert!(!changes[0].1.changed_focus);
+    assert!(changes[0].1.state_sync);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+}
+
+#[test]
+fn long_text_selection_and_edit_metadata() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+    let mut field = Node::new(Role::MultilineTextInput);
+    field.set_value("hello world\nsecond line");
+    field.set_text_selection(make_sel(NodeId(1), 0, NodeId(1), 0));
+    let ctx = make_context(TreeUpdate {
+        nodes: vec![(NodeId(0), root), (NodeId(1), field)],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+        kind: UpdateKind::Full,
+    });
+
+    let update_long = |text: &str, anchor: usize, focus: usize| {
+        let mut field = Node::new(Role::MultilineTextInput);
+        field.set_value(text);
+        field.set_text_selection(make_sel(NodeId(1), anchor, NodeId(1), focus));
+        text_selection_changes(
+            &ctx,
+            TreeUpdate {
+                nodes: vec![(NodeId(1), field)],
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus: NodeId(1),
+                kind: UpdateKind::Incremental,
+            },
+        )
+    };
+
+    // Character forward.
+    let changes = update_long("hello world\nsecond line", 1, 1);
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+
+    // Word forward (1 -> 5, "hello| world").
+    let changes = update_long("hello world\nsecond line", 5, 5);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Word);
+
+    // Line down (line 0 -> line 1).
+    let changes = update_long("hello world\nsecond line", 17, 17);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Line);
+
+    // Extend forward by 1 char.
+    let changes = update_long("hello world\nsecond line", 17, 18);
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+
+    // Type '!' at end.
+    assert_eq!(update_long("hello world\nsecond line", 23, 23).len(), 1);
+    let changes = update_long("hello world\nsecond line!", 24, 24);
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::Edit);
+    assert_eq!(changes[0].1.edit_type, Some(TextEditType::Typing));
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+
+    // Backspace '!'.
+    let changes = update_long("hello world\nsecond line", 23, 23);
+    assert_eq!(changes[0].1.change_type, TextStateChangeType::Edit);
+    assert_eq!(changes[0].1.edit_type, Some(TextEditType::Delete));
+    assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
+    assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+}
+
+#[test]
+fn user_info_dictionary_populates_expected_ax_keys() {
+    let ctx = make_single_line_input("hello world", &[6], 0, 0, NodeId(1));
+    let full_id = ctx.tree.borrow().focus().unwrap().id();
+    let platform_node = ctx.get_or_create_platform_node(full_id);
+
+    // Selection move dictionary: no AXTextEditType key.
+    let move_change = TextSelectionChange {
+        change_type: TextStateChangeType::SelectionMove,
+        direction: TextSelectionDirection::Next,
+        granularity: TextSelectionGranularity::Word,
+        edit_type: None,
+        state_sync: false,
+        changed_focus: false,
+    };
+    let dict = build_text_selection_user_info(&platform_node, move_change);
+    assert_eq!(
+        user_info_usize(&dict, AX_TEXT_STATE_CHANGE_TYPE_KEY),
+        Some(TextStateChangeType::SelectionMove as usize)
+    );
+    assert_eq!(
+        user_info_usize(&dict, AX_TEXT_SELECTION_DIRECTION_KEY),
+        Some(TextSelectionDirection::Next as usize)
+    );
+    assert_eq!(
+        user_info_usize(&dict, AX_TEXT_SELECTION_GRANULARITY_KEY),
+        Some(TextSelectionGranularity::Word as usize)
+    );
+    assert_eq!(user_info_bool(&dict, AX_TEXT_STATE_SYNC_KEY), Some(false));
+    assert_eq!(
+        user_info_bool(&dict, AX_TEXT_SELECTION_CHANGED_FOCUS_KEY),
+        Some(false)
+    );
+    assert_eq!(user_info_usize(&dict, AX_TEXT_EDIT_TYPE_KEY), None);
+    let elem_key = NSString::from_str(AX_TEXT_CHANGE_ELEMENT_KEY);
+    let elem = dict
+        .objectForKey(&elem_key)
+        .expect("AXTextChangeElement must be populated");
+    let platform_obj: &AnyObject = &platform_node;
+    assert!(std::ptr::eq(
+        &*elem as *const AnyObject,
+        platform_obj as *const AnyObject
+    ));
+
+    // Edit dictionary: includes AXTextEditType and changed focus/sync flags.
+    let edit_change = TextSelectionChange {
+        change_type: TextStateChangeType::Edit,
+        direction: TextSelectionDirection::Previous,
+        granularity: TextSelectionGranularity::Character,
+        edit_type: Some(TextEditType::Delete),
+        state_sync: true,
+        changed_focus: true,
+    };
+    let edit_dict = build_text_selection_user_info(&platform_node, edit_change);
+    assert_eq!(
+        user_info_usize(&edit_dict, AX_TEXT_STATE_CHANGE_TYPE_KEY),
+        Some(TextStateChangeType::Edit as usize)
+    );
+    assert_eq!(
+        user_info_usize(&edit_dict, AX_TEXT_SELECTION_DIRECTION_KEY),
+        Some(TextSelectionDirection::Previous as usize)
+    );
+    assert_eq!(
+        user_info_usize(&edit_dict, AX_TEXT_SELECTION_GRANULARITY_KEY),
+        Some(TextSelectionGranularity::Character as usize)
+    );
+    assert_eq!(
+        user_info_usize(&edit_dict, AX_TEXT_EDIT_TYPE_KEY),
+        Some(TextEditType::Delete as usize)
+    );
+    assert_eq!(
+        user_info_bool(&edit_dict, AX_TEXT_STATE_SYNC_KEY),
+        Some(true)
+    );
+    assert_eq!(
+        user_info_bool(&edit_dict, AX_TEXT_SELECTION_CHANGED_FOCUS_KEY),
+        Some(true)
+    );
+}

@@ -134,6 +134,7 @@ impl RuntimeCore {
             window_size_read: cx::WindowSizeRead::NONE,
             wm_state: self.host.wm_state,
             wm_state_read: false,
+            window_focused_read: false,
             primary_pointer: self.host.primary_pointer,
             primary_pointer_read: false,
             edr_headroom_read: false,

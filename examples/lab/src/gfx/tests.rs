@@ -25,7 +25,7 @@ fn draw_on(gfx: &mut LabGfx, rt: &mut Runtime<Lab>, gpu: &Gpu, ui_ren: &mut Rend
     };
     gfx.render(&mut frame);
     ui_ren.submit(&gpu.queue, encoder);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
 }
 
 static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -167,11 +167,11 @@ fn amd_removed_device_recreation_needs_release_gpu() {
     let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let instance = Gpu::instance();
     let find_amd = || {
-        rune_core::task::block_on(instance.enumerate_adapters(wgpu::Backends::DX12))
+        rune_core::task::block_on(instance.enumerate_adapters(rune_gpu::Backends::DX12))
             .into_iter()
             .find(|a| {
                 let info = a.get_info();
-                info.vendor == 0x1002 && info.device_type != wgpu::DeviceType::Cpu
+                info.vendor == 0x1002 && info.device_type != rune_gpu::DeviceType::Cpu
             })
     };
     let Some(amd1) = find_amd() else {
@@ -179,31 +179,31 @@ fn amd_removed_device_recreation_needs_release_gpu() {
         return;
     };
 
-    let request_amd = |adapter: &wgpu::Adapter| -> Result<(wgpu::Device, wgpu::Queue), String> {
-        let optional = wgpu::Features::TIMESTAMP_QUERY
-            | wgpu::Features::DUAL_SOURCE_BLENDING
-            | wgpu::Features::PASSTHROUGH_SHADERS;
+    let request_amd = |adapter: &rune_gpu::Adapter| -> Result<(rune_gpu::Device, rune_gpu::Queue), String> {
+        let optional = rune_gpu::Features::TIMESTAMP_QUERY
+            | rune_gpu::Features::DUAL_SOURCE_BLENDING
+            | rune_gpu::Features::PASSTHROUGH_SHADERS;
         let required_features = adapter.features() & optional;
         let limits = adapter.limits();
-        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor {
             label: Some("lab-amd-release-test"),
             required_features,
-            required_limits: wgpu::Limits::default()
+            required_limits: rune_gpu::Limits::default()
                 .using_resolution(limits.clone())
                 .using_alignment(limits),
             experimental_features: Default::default(),
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            memory_hints: rune_gpu::MemoryHints::MemoryUsage,
             trace: Default::default(),
         }))
         .map_err(|e| e.to_string())
     };
 
-    let device_removed_reason = |device: &wgpu::Device| -> Option<String> {
+    let device_removed_reason = |device: &rune_gpu::Device| -> Option<String> {
         // SAFETY: inspecting the live DX12 HAL device's removal reason.
-        unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }
+        unsafe { device.as_hal::<rune_gpu::hal::api::Dx12>() }
             .and_then(|hal| unsafe { hal.raw_device().GetDeviceRemovedReason() }.err().map(|e| format!("{e:?}")))
     };
-    let device_is_removed = |device: &wgpu::Device| -> bool {
+    let device_is_removed = |device: &rune_gpu::Device| -> bool {
         device_removed_reason(device).is_some()
     };
 
@@ -240,14 +240,14 @@ fn amd_removed_device_recreation_needs_release_gpu() {
         gfx.render(&mut frame);
         ui1.submit(&queue1, encoder);
     }
-    dev1.poll(wgpu::PollType::wait_indefinitely()).ok();
+    dev1.poll(rune_gpu::PollType::wait_indefinitely()).ok();
     assert!(gfx.res.is_some());
 
     // 2. Remove the AMD D3D12 device on purpose, then drop Rune's own surface/renderer/device
     // while LabGfx still owns LabGfx::res (the exact pre-fix Host::reattach state).
     // SAFETY: triggering intentional device removal on the test's own DX12 device.
     unsafe {
-        let hal = dev1.as_hal::<wgpu::hal::api::Dx12>().expect("DX12 device");
+        let hal = dev1.as_hal::<rune_gpu::hal::api::Dx12>().expect("DX12 device");
         let dev5: ID3D12Device5 = hal.raw_device().cast().expect("ID3D12Device5");
         dev5.RemoveDevice();
     }
@@ -283,7 +283,7 @@ fn amd_removed_device_recreation_needs_release_gpu() {
     assert!(!device_is_removed(&dev2), "new AMD device must be live, not removed");
     let info2 = amd2.get_info();
     assert_eq!(info2.vendor, 0x1002);
-    assert_ne!(info2.device_type, wgpu::DeviceType::Cpu, "recovered device must stay on hardware AMD, not WARP");
+    assert_ne!(info2.device_type, rune_gpu::DeviceType::Cpu, "recovered device must stay on hardware AMD, not WARP");
 
     let mut ui2 = Renderer::new(&dev2, OFFSCREEN_FORMAT);
     rt.text.atlas.invalidate();
@@ -309,7 +309,7 @@ fn amd_removed_device_recreation_needs_release_gpu() {
         gfx.render(&mut frame);
         ui2.submit(&queue2, encoder);
     }
-    dev2.poll(wgpu::PollType::wait_indefinitely()).ok();
+    dev2.poll(rune_gpu::PollType::wait_indefinitely()).ok();
     let reason = device_removed_reason(&dev2);
     assert!(reason.is_none(), "recovered AMD device failed to render lens-frost: {reason:?}");
     assert_eq!(gfx.res.as_ref().unwrap().device_key, ui2.device_key());
@@ -332,11 +332,11 @@ fn amd_repeated_removals_fall_back_to_warp_then_give_up() {
     let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let instance = Gpu::instance();
     let find_amd = || {
-        rune_core::task::block_on(instance.enumerate_adapters(wgpu::Backends::DX12))
+        rune_core::task::block_on(instance.enumerate_adapters(rune_gpu::Backends::DX12))
             .into_iter()
             .find(|a| {
                 let info = a.get_info();
-                info.vendor == 0x1002 && info.device_type != wgpu::DeviceType::Cpu
+                info.vendor == 0x1002 && info.device_type != rune_gpu::DeviceType::Cpu
             })
     };
     let Some(initial_amd) = find_amd() else {
@@ -344,37 +344,37 @@ fn amd_repeated_removals_fall_back_to_warp_then_give_up() {
         return;
     };
 
-    let open_device = |adapter: &wgpu::Adapter| -> (wgpu::Device, wgpu::Queue) {
-        let optional = wgpu::Features::TIMESTAMP_QUERY
-            | wgpu::Features::DUAL_SOURCE_BLENDING
-            | wgpu::Features::PASSTHROUGH_SHADERS;
+    let open_device = |adapter: &rune_gpu::Adapter| -> (rune_gpu::Device, rune_gpu::Queue) {
+        let optional = rune_gpu::Features::TIMESTAMP_QUERY
+            | rune_gpu::Features::DUAL_SOURCE_BLENDING
+            | rune_gpu::Features::PASSTHROUGH_SHADERS;
         let required_features = adapter.features() & optional;
         let limits = adapter.limits();
-        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor {
             label: Some("lab-amd-fallback-test"),
             required_features,
-            required_limits: wgpu::Limits::default()
+            required_limits: rune_gpu::Limits::default()
                 .using_resolution(limits.clone())
                 .using_alignment(limits),
             experimental_features: Default::default(),
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            memory_hints: rune_gpu::MemoryHints::MemoryUsage,
             trace: Default::default(),
         }))
         .expect("device creation must succeed")
     };
 
-    let remove_d3d12 = |device: &wgpu::Device| {
+    let remove_d3d12 = |device: &rune_gpu::Device| {
         // SAFETY: triggering intentional device removal on the test's own DX12 device.
         unsafe {
-            let hal = device.as_hal::<wgpu::hal::api::Dx12>().expect("DX12 device");
+            let hal = device.as_hal::<rune_gpu::hal::api::Dx12>().expect("DX12 device");
             let dev5: ID3D12Device5 = hal.raw_device().cast().expect("ID3D12Device5");
             dev5.RemoveDevice();
         }
     };
 
-    let is_removed = |device: &wgpu::Device| -> bool {
+    let is_removed = |device: &rune_gpu::Device| -> bool {
         // SAFETY: inspecting the test's own DX12 device removal status.
-        unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }
+        unsafe { device.as_hal::<rune_gpu::hal::api::Dx12>() }
             .is_some_and(|hal| unsafe { hal.raw_device().GetDeviceRemovedReason() }.is_err())
     };
 
@@ -387,7 +387,7 @@ fn amd_repeated_removals_fall_back_to_warp_then_give_up() {
     rt.track_marks = true;
     let mut gfx = LabGfx::default();
 
-    let render_frame = |gfx: &mut LabGfx, rt: &mut Runtime<Lab>, dev: &wgpu::Device, queue: &wgpu::Queue, ui_ren: &mut Renderer, off: &Offscreen, dt: f64| {
+    let render_frame = |gfx: &mut LabGfx, rt: &mut Runtime<Lab>, dev: &rune_gpu::Device, queue: &rune_gpu::Queue, ui_ren: &mut Renderer, off: &Offscreen, dt: f64| {
         rt.frame(dt);
         let mut encoder = dev.create_command_encoder(&Default::default());
         let mut frame = Frame {
@@ -404,7 +404,7 @@ fn amd_repeated_removals_fall_back_to_warp_then_give_up() {
         };
         gfx.render(&mut frame);
         ui_ren.submit(queue, encoder);
-        dev.poll(wgpu::PollType::wait_indefinitely()).ok();
+        dev.poll(rune_gpu::PollType::wait_indefinitely()).ok();
         assert!(!is_removed(dev), "healthy frame must complete without device removal");
     };
 
@@ -442,13 +442,13 @@ fn amd_repeated_removals_fall_back_to_warp_then_give_up() {
             adapter = find_amd().expect("AMD adapter must recover after release_gpu");
             let info = adapter.get_info();
             assert_eq!(info.vendor, 0x1002);
-            assert_ne!(info.device_type, wgpu::DeviceType::Cpu, "attempt {attempt} must stay on AMD hardware");
+            assert_ne!(info.device_type, rune_gpu::DeviceType::Cpu, "attempt {attempt} must stay on AMD hardware");
         } else {
             assert_eq!(effect, LossEffect::Replace { mode: GpuMode::Software, switched_to_software: true });
             let pick = rune_gpu::pick::pick_software(&instance, None)
                 .expect("Windows DX12 must pick WARP on software fallback");
             adapter = pick.adapter;
-            assert_eq!(adapter.get_info().device_type, wgpu::DeviceType::Cpu, "attempt 3 must switch to WARP");
+            assert_eq!(adapter.get_info().device_type, rune_gpu::DeviceType::Cpu, "attempt 3 must switch to WARP");
         }
 
         let (next_dev, next_queue) = open_device(&adapter);
@@ -482,7 +482,7 @@ fn amd_repeated_removals_fall_back_to_warp_then_give_up() {
             let pick = rune_gpu::pick::pick_software(&instance, None)
                 .expect("WARP must remain available for retries");
             adapter = pick.adapter;
-            assert_eq!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+            assert_eq!(adapter.get_info().device_type, rune_gpu::DeviceType::Cpu);
             let (next_dev, next_queue) = open_device(&adapter);
             dev = next_dev;
             queue = next_queue;

@@ -51,7 +51,7 @@ impl RuntimeCore {
                     self.queue_a11y(path.to_owned(), crate::a11y::actions::A11yAct::Focus(None));
                     true
                 } else {
-                    self.queue_a11y_delegate(i, accesskit::Action::Click)
+                    self.queue_a11y_delegate(i, rune_a11y::Action::Click)
                 }
             }
             Some("a11y_link") => {

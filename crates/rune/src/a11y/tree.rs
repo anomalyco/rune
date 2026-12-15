@@ -9,7 +9,7 @@
 //! pixels. A scroll viewport carries its offset as its own transform, so scrolling changes one
 //! node, not every row under it.
 
-use accesskit::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeInfo, TreeUpdate};
+use rune_a11y::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeInfo, TreeUpdate, UpdateKind};
 use rune_motion::NodeId;
 
 use super::key_index::{Relations, ResolvedRels};
@@ -80,7 +80,7 @@ pub(super) const fn is_top_sent_id(id: u64) -> bool {
 #[derive(Default)]
 pub(crate) struct A11yTree {
     /// Compact metadata per sent node: its fingerprint, pass, children, bounds, rare scroll/live
-    /// fields, and lazy 128-bit content hash (without retaining cloned `accesskit::Node` payloads).
+    /// fields, and lazy 128-bit content hash (without retaining cloned `rune_a11y::Node` payloads).
     sent: HashMap<u64, Sent>,
     /// Incrementally maintained sum of `Sent::heap_bytes()` across `sent` for O(1) `sync_gauge`.
     sent_heap_bytes: usize,
@@ -722,7 +722,7 @@ pub(crate) fn accessibility_tree(view: SemanticView<'_>) -> TreeUpdate {
     for &(i, w, _) in &found.long_fields {
         nodes.extend(text::build_lines_box(view, i, &w));
     }
-    TreeUpdate { nodes, tree: Some(tree_info()), tree_id: TreeId::ROOT, focus: found.focus }
+    TreeUpdate { nodes, tree: Some(tree_info()), tree_id: TreeId::ROOT, focus: found.focus, kind: UpdateKind::Full }
 }
 
 /// [`accessibility_tree`] as nested JSON, as `--tree` writes it under `"accessibility"`.

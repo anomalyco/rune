@@ -10,6 +10,14 @@ compile_error!(
     "web does not support Rune's hot or native-file-dialog features; disable them for wasm32"
 );
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_arch = "wasm32",
+    all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))),
+))]
+extern crate rune_window as winit;
+
 mod app;
 #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 #[path = "tooling/devtools.rs"]
@@ -304,7 +312,7 @@ pub(crate) use window::titlebar;
 
 /// AccessKit's types, for [`El::on_a11y_action`], [`Runtime::accessibility_tree`] and [`Runtime::accessibility_action`].
 pub use a11y::AccessibilityLink;
-pub use accesskit;
+pub use rune_a11y as accesskit;
 pub use app::{
     App, AppHandle, CloseResponse, FocusExit, GpuFallback, GpuFallbackStage, IslandHandle,
     IslandMemory, IslandMemorySharing, MAX_SAVED_STATE_BYTES, QuitResponse,
@@ -380,7 +388,8 @@ pub use el::{
 #[cfg(feature = "test-support")]
 pub use el::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use file_dialog::{
-    FileDialogError, FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogResult,
+    FileDialogCheckbox, FileDialogChoice, FileDialogChoiceResult, FileDialogError,
+    FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogRequest, FileDialogResult,
     FileDialogs, FileHandle, FileHandleProvider, FileHandleResult, FileHandlesResult, PhotoFilter,
     PhotoPickerError, PhotoPickerOptions, PhotoPickerResult, PhotoRepresentation, SaveFileChoice,
     SaveFileDialogResult, ScriptedFileDialog,

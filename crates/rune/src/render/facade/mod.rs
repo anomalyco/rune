@@ -240,6 +240,11 @@ impl Renderer {
     }
 
     #[inline]
+    pub(crate) fn set_effect_backdrops(&mut self, draws: &[EffectBackdropDraw]) {
+        self.core.set_effect_backdrops(draws);
+    }
+
+    #[inline]
     pub(crate) fn set_presence_blur_cohort(&mut self, cohort: &[crate::render::BlurCohortSlot]) {
         self.core.set_presence_blur_cohort(cohort);
     }

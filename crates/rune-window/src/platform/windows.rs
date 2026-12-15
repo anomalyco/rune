@@ -30,7 +30,10 @@ pub fn warm_keyboard_layout(thread_id: u32) {
     let hook = *KEYBOARD_LAYOUT_WARMER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(f) = hook {
         f(thread_id);
+        return;
     }
+    #[cfg(all(target_os = "windows", feature = "windows"))]
+    crate::win32::keyboard::warm_keyboard_layout(thread_id);
 }
 
 /// Windows 11 DWM system backdrop material (`DWM_SYSTEMBACKDROP_TYPE`).
@@ -225,7 +228,7 @@ pub trait EventLoopBuilderExtWindows {
     fn with_dpi_aware(&mut self, dpi_aware: bool) -> &mut Self;
 }
 
-impl<T: 'static> EventLoopBuilderExtWindows for EventLoopBuilder<T> {
+impl<T: Send + 'static> EventLoopBuilderExtWindows for EventLoopBuilder<T> {
     fn with_any_thread(&mut self, any_thread: bool) -> &mut Self { self.windows.any_thread = any_thread; self }
     fn with_dpi_aware(&mut self, dpi_aware: bool) -> &mut Self { self.windows.dpi_aware = dpi_aware; self }
 }
