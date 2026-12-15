@@ -236,7 +236,7 @@ pub(crate) fn action_fenced(
     let link = sub_link(sub);
     let handlers = n.handlers.get();
     let enabled = !view.node_disabled(i);
-    let pressable = enabled && handlers.is_some_and(|h| h.on_press.is_some());
+    let pressable = !view.node_press_disabled(i) && handlers.is_some_and(|h| h.on_press.is_some());
     let secondary = enabled && (handlers.is_some_and(|h| h.on_secondary_press.is_some()) || view.has_image_menu(i));
     let read_only = view.is_node_read_only(i);
     let (input, has_access) = (
@@ -268,7 +268,7 @@ pub(crate) fn action_fenced(
         (Ak::Click, None) if pressable => host.queue_a11y_press(path.to_string(), queued_fence),
         (Ak::Click, None) if input => host.queue_a11y(path.to_string(), A11yAct::Focus(None), queued_fence),
         (Ak::Focus, None) if focusable => host.queue_a11y(path.to_string(), A11yAct::Focus(None), queued_fence),
-        (Ak::Expand | Ak::Collapse, None) if pressable && expanded.is_some() => {
+        (Ak::Expand | Ak::Collapse, None) if enabled && pressable && expanded.is_some() => {
             if expanded == Some(request.action == Ak::Collapse) {
                 host.queue_a11y_press(path.to_string(), queued_fence);
             } else {
