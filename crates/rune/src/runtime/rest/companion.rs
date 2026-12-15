@@ -300,10 +300,11 @@ fn wrap_slot_callback<T: 'static>(cb: Option<fn(&mut T, u64)>) -> Option<SlotCal
 /// Returns the active runtime's per-runtime slot of type `T`, creating it with `init` on first
 /// access and registering an optional per-runtime `rest(slot, runtime_commit_gen)` callback.
 ///
-/// Each live `Runtime` owns an isolated companion store keyed by [`std::any::TypeId`] and drops
-/// every slot when that `Runtime` drops. Outside an active `Runtime` view build, this falls back
-/// to a detached thread-local store so standalone builders and unit tests never touch any live
-/// `Runtime`.
+/// Each live `Runtime` owns an isolated companion store keyed by [`std::any::TypeId`]. Dropping
+/// the `Runtime` releases the runtime's own `Rc` handle to every slot; any caller retaining a
+/// cloned `Rc` keeps that slot's value alive until all handles drop. Outside an active `Runtime`
+/// view build, this falls back to a detached thread-local store so standalone builders and unit
+/// tests never touch any live `Runtime`.
 ///
 /// Equivalent to `runtime_slot_with_trim(init, rest, None)`. See [`runtime_slot_with_trim`] for
 /// one-time callback binding and re-entrancy details.
@@ -321,10 +322,12 @@ pub fn runtime_slot<T: 'static>(
 /// # Per-runtime isolation and detached fallback
 ///
 /// Each live `Runtime` owns its own isolated companion store keyed by [`std::any::TypeId`], so
-/// sibling runtimes on the same thread never collide and every slot is released automatically when
-/// its `Runtime` drops. Outside an active `Runtime` view build, lookups fall back to a detached
-/// thread-local store so standalone builders and unit tests never observe or mutate any live
-/// `Runtime`'s slots (and live `Runtime` trim/rest passes never invoke detached slot callbacks).
+/// sibling runtimes on the same thread never collide. Dropping a `Runtime` releases the runtime's
+/// own `Rc` handle to each slot, whereas any caller retaining a cloned `Rc` keeps the slot value
+/// alive until all handles drop. Outside an active `Runtime` view build, lookups fall back to a
+/// detached thread-local store so standalone builders and unit tests never observe or mutate any
+/// live `Runtime`'s slots (and live `Runtime` trim/rest passes never invoke detached slot
+/// callbacks).
 ///
 /// # One-time callback binding
 ///
@@ -381,6 +384,9 @@ pub fn runtime_commit_generation() -> u64 {
 
 /// Whether global `commit` matches the most recent commit of any live `Runtime` on this thread
 /// (falling back to `commit == commit_generation()` when no committed runtime is live).
+///
+/// Always returns `false` for `commit == 0`—even when [`runtime_commit_generation`] (and
+/// [`commit_generation`]) is `0`—so uncommitted sentinel stamps are never treated as live.
 ///
 /// Thread-shared caches registered with [`register_thread_trim_hook`] can use this predicate to
 /// retain entries still needed by active sibling runtimes while evicting stale entries.
