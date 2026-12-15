@@ -102,6 +102,9 @@ impl RuntimeCore {
                         let (ca, cb) = (da.max(shown_a), db.min(shown_b));
                         if ca < cb { emit_range(flow, highlight, ca, cb); }
                     }
+                    if selected_ink.is_none() && let Some(c) = ink {
+                        selected_ink = Some((0, 0, c));
+                    }
                 } else if input_caret.is_some() {
                     let byte = e.display_index(sf).min(spec.display_str(Some(inp)).len());
                     extra_carets.push(Self::caret_rect_for_flow(flow, spec, byte, crate::text::affinity_to_parley(aff), inp.caret_style, origin, r0, tk, s, gliding));
@@ -109,6 +112,26 @@ impl RuntimeCore {
             }
         }
         selected_ink
+    }
+
+    /// Whether display byte `cbyte` falls inside primary selection `(a, b)` or any non-empty
+    /// secondary (multi-caret) selection of `n`. Zero heap allocations.
+    #[inline]
+    pub(in crate::runtime::paint) fn byte_in_selected_ink(n: &Node, (a, b): (usize, usize), cbyte: usize) -> bool {
+        if (a..b).contains(&cbyte) {
+            return true;
+        }
+        let Some(inp) = n.input.as_deref() else { return false };
+        let e = &inp.edit;
+        e.has_extra_carets()
+            && e.preedit().is_none()
+            && e.secondary_carets().any(|(sa, sf, _)| {
+                if sa == sf {
+                    return false;
+                }
+                let (da, db) = e.display_selection_range(sa.min(sf), sa.max(sf));
+                (da..db).contains(&cbyte)
+            })
     }
 
     pub(in crate::runtime::paint) fn field_misspelled_ranges(

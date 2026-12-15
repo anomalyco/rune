@@ -581,7 +581,7 @@ impl RuntimeCore {
                 }
                 let reveal_a = if bytes {
                     let cbyte = piece.content(q.byte as usize);
-                    if let Some((a, b, c)) = selected_ink && (a..b).contains(&cbyte) {
+                    if let Some((a, b, c)) = selected_ink && Self::byte_in_selected_ink(n, (a, b), cbyte) {
                         override_color = Some(c);
                     }
                     if has_hl_fg

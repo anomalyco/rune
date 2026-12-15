@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 
+#[cfg(feature = "cpu-boot")]
 use crate::render::cpu_boot::{CpuPainter, Scene as CpuScene, Target};
 use crate::runtime::paint::blend::premul;
 use crate::{
@@ -17,6 +18,7 @@ const ACTIVE_INK: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
 const INACTIVE_BG: Color = Color { r: 0.55, g: 0.55, b: 0.55, a: 1.0 };
 const INACTIVE_INK: Color = Color { r: 0.15, g: 0.15, b: 0.15, a: 1.0 };
 const PLAIN_SEL: Color = Color { r: 0.25, g: 0.55, b: 0.90, a: 0.8 };
+#[cfg(feature = "cpu-boot")]
 const CARD_BG: Color = Color { r: 0.12, g: 0.14, b: 0.18, a: 1.0 };
 
 fn approx(a: f32, b: f32, eps: f32) -> bool { (a - b).abs() <= eps }
@@ -35,6 +37,15 @@ fn snap_selections(frame: &SnapshotFrame, key: &str) -> Vec<([f32; 4], Color)> {
 
 fn snap_carets(frame: &SnapshotFrame) -> usize {
     frame.snapshot.commands.iter().filter(|c| matches!(c, PaintCommand::Caret { .. })).count()
+}
+
+fn snap_text_runs(frame: &SnapshotFrame, key: &str) -> Vec<(String, Color)> {
+    frame.snapshot.commands.iter().filter_map(|cmd| match cmd {
+        PaintCommand::Text(run) if run.key.as_deref() == Some(key) => {
+            Some((run.display[run.bytes.clone()].to_owned(), run.color))
+        }
+        _ => None,
+    }).collect()
 }
 
 fn live_selections<S: 'static>(rt: &Runtime<S>) -> Vec<([f32; 4], [f32; 4])> {
@@ -61,6 +72,7 @@ fn elem<S: 'static>(rt: &Runtime<S>, key: &str) -> crate::ElementInfo {
         .unwrap_or_else(|| panic!("missing element {key:?}"))
 }
 
+#[cfg(feature = "cpu-boot")]
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
     let scene = CpuScene::new(&rt.core().instances, &rt.core().text.atlas, &rt.core().images, (w, h), [0.0, 0.0, 0.0, 1.0])
@@ -69,6 +81,7 @@ fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     px
 }
 
+#[cfg(feature = "cpu-boot")]
 fn assert_pixels_eq(got: &[u8], want: &[u8], w: u32, label: &str) {
     assert_eq!(got.len(), want.len(), "{label}: buffer length mismatch");
     for (i, (g, r)) in got.chunks_exact(4).zip(want.chunks_exact(4)).enumerate() {
@@ -329,6 +342,122 @@ fn dialog_listbox_front_dialog_and_pane_scoped_modals_isolate_held_selection() {
     assert!(snap_selections(&rt.frame_snapshot(0.0), "bg-field").is_empty() && elem(&rt, "bg-field").edit_range.is_none());
 }
 
+#[test]
+fn secondary_multi_selections_apply_inactive_foreground_ink_under_field_menu() {
+    struct State { edit: TextEdit, menu_open: bool }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().size(320.0, 160.0).child(
+            text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                .key("field")
+                .selection_style(SelectionStyle::new(ACTIVE_BG).ink(ACTIVE_INK).inactive(INACTIVE_BG, Some(INACTIVE_INK)))
+                .on_edit(|s: &mut State| &mut s.edit)
+                .size(240.0, 32.0),
+        );
+        if s.menu_open {
+            root = root.child(col().key("menu").role("menu").focus_group().absolute(10.0, 50.0)
+                .modal(true, |s: &mut State| s.menu_open = false)
+                .child(el().key("mi").role("menuitem").size(100.0, 24.0).focusable(true)));
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(State { edit: TextEdit::new("hello world"), menu_open: false }, view, (320.0, 160.0), Env::new(true, 1.0));
+    rt.window_focus(true);
+    rt.frame(0.0);
+
+    // 1. Primary (0..5) + secondary (6..11) both receive active ink when focused, inactive ink under menu.
+    focus_key(&mut rt, "field");
+    rt.update(|s, _| { s.edit.set_selection(0, 5); s.edit.add_selection(6, 11); });
+    rt.frame(0.0);
+    let active = rt.frame_snapshot(0.0);
+    assert_eq!(snap_selections(&active, "field").len(), 2);
+    let runs_active = snap_text_runs(&active, "field");
+    assert!(runs_active.iter().any(|(t, c)| t == "hello" && approx_color(*c, ACTIVE_INK)), "primary active ink: {runs_active:?}");
+    assert!(runs_active.iter().any(|(t, c)| t == "world" && approx_color(*c, ACTIVE_INK)), "secondary active ink: {runs_active:?}");
+
+    rt.update(|s, _| s.menu_open = true);
+    rt.frame(0.0);
+    let open = rt.frame_snapshot(0.0);
+    let sels = snap_selections(&open, "field");
+    assert_eq!((sels.len(), snap_carets(&open)), (2, 0));
+    assert!(sels.iter().all(|(_, c)| approx_color(*c, INACTIVE_BG)));
+    let runs_open = snap_text_runs(&open, "field");
+    assert!(runs_open.iter().any(|(t, c)| t == "hello" && approx_color(*c, INACTIVE_INK)), "primary inactive ink: {runs_open:?}");
+    assert!(runs_open.iter().any(|(t, c)| t == "world" && approx_color(*c, INACTIVE_INK)), "secondary inactive ink: {runs_open:?}");
+
+    // 2. Collapsed primary caret + secondary selection (6..11) still applies inactive ink under menu.
+    rt.update(|s, _| s.menu_open = false);
+    rt.frame(0.0);
+    focus_key(&mut rt, "field");
+    rt.update(|s, _| { s.edit.set_caret(0); s.edit.add_selection(6, 11); });
+    rt.frame(0.0);
+    rt.update(|s, _| s.menu_open = true);
+    rt.frame(0.0);
+    let sec_only = rt.frame_snapshot(0.0);
+    assert_eq!((snap_selections(&sec_only, "field").len(), snap_carets(&sec_only)), (1, 0));
+    let runs_sec = snap_text_runs(&sec_only, "field");
+    assert!(runs_sec.iter().any(|(t, c)| t == "world" && approx_color(*c, INACTIVE_INK)), "secondary-only inactive ink: {runs_sec:?}");
+}
+
+#[test]
+fn simultaneous_independent_pane_menus_keep_only_focused_pane_selection() {
+    struct State { a: TextEdit, b: TextEdit, menu_a: bool, menu_b: bool }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut pane_a = col().key("pane-a").size(200.0, 200.0).child(
+            text_input(&s.a, TextStyle::new(14.0, 400.0)).key("field-a").on_edit(|s: &mut State| &mut s.a).size(180.0, 32.0),
+        );
+        if s.menu_a {
+            pane_a = pane_a.child(col().key("menu-a").role("menu").focus_group().absolute(10.0, 40.0)
+                .modal(true, |s: &mut State| s.menu_a = false).modal_scope("pane-a")
+                .child(el().key("mi-a").role("menuitem").size(100.0, 24.0).focusable(true)));
+        }
+        let mut pane_b = col().key("pane-b").size(200.0, 200.0).child(
+            text_input(&s.b, TextStyle::new(14.0, 400.0)).key("field-b").on_edit(|s: &mut State| &mut s.b).size(180.0, 32.0),
+        );
+        if s.menu_b {
+            pane_b = pane_b.child(col().key("menu-b").role("menu").focus_group().absolute(10.0, 40.0)
+                .modal(true, |s: &mut State| s.menu_b = false).modal_scope("pane-b")
+                .child(el().key("mi-b").role("menuitem").size(100.0, 24.0).focusable(true)));
+        }
+        row().size(420.0, 220.0).child(pane_a).child(pane_b)
+    }
+
+    let mut rt = Runtime::new(
+        State { a: TextEdit::new("alpha beta"), b: TextEdit::new("gamma delta"), menu_a: false, menu_b: false },
+        view, (420.0, 220.0), Env::new(true, 1.0),
+    );
+    rt.window_focus(true);
+    rt.frame(0.0);
+
+    // Open menu-a over field-a in pane A.
+    focus_key(&mut rt, "field-a");
+    rt.update(|s, _| s.a.set_selection(0, 5));
+    rt.frame(0.0);
+    rt.update(|s, _| s.menu_a = true);
+    rt.frame(0.0);
+    let s1 = rt.frame_snapshot(0.0);
+    assert_eq!((snap_selections(&s1, "field-a").len(), snap_selections(&s1, "field-b").len()), (1, 0));
+
+    // Focus field-b in pane B and open independent menu-b while menu-a stays open.
+    focus_key(&mut rt, "field-b");
+    rt.update(|s, _| s.b.set_selection(0, 5));
+    rt.frame(0.0);
+    rt.update(|s, _| s.menu_b = true);
+    rt.frame(0.0);
+    let s2 = rt.frame_snapshot(0.0);
+    assert_eq!((snap_selections(&s2, "field-a").len(), snap_selections(&s2, "field-b").len()), (0, 1));
+    assert_eq!((elem(&rt, "field-a").edit_range, elem(&rt, "field-b").edit_range), (None, Some([0, 5])));
+
+    // Moving focus back into menu-a switches held selection cleanly to field-a only.
+    focus_key(&mut rt, "mi-a");
+    let s3 = rt.frame_snapshot(0.0);
+    assert_eq!((snap_selections(&s3, "field-a").len(), snap_selections(&s3, "field-b").len()), (1, 0));
+    assert_eq!((elem(&rt, "field-a").edit_range, elem(&rt, "field-b").edit_range), (Some([0, 5]), None));
+}
+
+#[cfg(feature = "cpu-boot")]
 #[test]
 fn cached_subtree_matches_uncached_pixels_while_field_menu_holds_selection() {
     struct State { edit: TextEdit, menu_open: bool, cached: bool }

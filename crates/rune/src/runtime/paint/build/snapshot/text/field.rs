@@ -554,6 +554,9 @@ impl RuntimeCore {
                                 emit_snapshot_selection_boxes(rec, flow, ca, cb, origin, tk, s, inv_s, clip, Some(i), key, hl_color, secure_sel_bytes.clone());
                             }
                         }
+                        if selected_ink.is_none() && let Some(c) = ink {
+                            *selected_ink = Some((0, 0, c));
+                        }
                     } else if e.focused && input_caret.is_some() {
                         let drawn_byte = e.display_index(sf).min(content.len());
                         let aff = crate::text::affinity_to_parley(aff);

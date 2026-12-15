@@ -78,12 +78,32 @@ impl ModalFocus {
         matches!(self, Self::Open(layers) if layers.iter().any(|l| &*l.path == path))
     }
 
-    /// Restore target of the outermost layer in the contiguous top run of menu modals, or `None`
-    /// when closed or when a non-menu modal (such as a dialog or listbox) sits on top.
-    pub(crate) fn menu_restore(&self, mut is_menu: impl FnMut(&str) -> bool) -> Option<&str> {
+    /// Restore target of the root menu modal for the submenu chain ending at `start_path` (or
+    /// the top layer when `start_path` is `None`). Walks down `k -> k - 1` only while
+    /// `layers[k - 1]` is also a menu modal and owns `layers[k]`'s restore target, so
+    /// simultaneous independent pane menus never jump across panes.
+    pub(crate) fn menu_restore<'a>(
+        &'a self,
+        start_path: Option<&str>,
+        mut is_menu: impl FnMut(&str) -> bool,
+        mut owns_restore: impl FnMut(&str, &str) -> bool,
+    ) -> Option<&'a str> {
         let Self::Open(layers) = self else { return None };
-        let count = layers.iter().rev().take_while(|l| is_menu(&l.path)).count();
-        (count > 0).then(|| layers[layers.len() - count].restore.as_deref()).flatten()
+        let mut k = match start_path {
+            Some(start) => layers.iter().rposition(|l| &*l.path == start)?,
+            None => layers.len().checked_sub(1)?,
+        };
+        if !is_menu(&layers[k].path) {
+            return None;
+        }
+        while k > 0 && is_menu(&layers[k - 1].path) {
+            let Some(restore) = layers[k].restore.as_deref() else { break };
+            if !owns_restore(&layers[k - 1].path, restore) {
+                break;
+            }
+            k -= 1;
+        }
+        layers[k].restore.as_deref()
     }
 
     /// How many top layers satisfy `gone`, together with the outermost of those layers.
@@ -171,8 +191,13 @@ impl focus_machine::KeyboardState {
     }
 
     #[inline]
-    pub(super) fn modal_menu_restore(&self, is_menu: impl FnMut(&str) -> bool) -> Option<&str> {
-        self.modal_focus.menu_restore(is_menu)
+    pub(super) fn modal_menu_restore<'a>(
+        &'a self,
+        start_path: Option<&str>,
+        is_menu: impl FnMut(&str) -> bool,
+        owns_restore: impl FnMut(&str, &str) -> bool,
+    ) -> Option<&'a str> {
+        self.modal_focus.menu_restore(start_path, is_menu, owns_restore)
     }
 
     #[inline]

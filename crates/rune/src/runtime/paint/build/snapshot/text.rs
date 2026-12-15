@@ -20,8 +20,7 @@ use super::super::*;
 /// `rune-text` for monospace cell-centering shift (bits 21..=30) and synthetic bold (bit 31).
 const INK_INDEX_MASK: u32 = 0x001F_FFFF;
 
-pub(super) use atoms::RunDeco;
-use atoms::resolve_byte_deco;
+use atoms::{RunDeco, resolve_byte_deco};
 
 pub(super) struct SnapshotTextArgs {
     pub(super) i: usize,
@@ -602,7 +601,7 @@ impl RuntimeCore {
                             c = sc;
                         }
                     }
-                    if let Some((a, b, sel_c)) = selected_ink && (a..b).contains(&cbyte) {
+                    if let Some((a, b, sel_c)) = selected_ink && Self::byte_in_selected_ink(n, (a, b), cbyte) {
                         c = sel_c;
                     }
                     if has_hl_fg

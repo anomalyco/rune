@@ -505,18 +505,29 @@ impl RuntimeCore {
     /// `role == "menu"` surface.
     pub(in crate::runtime) fn menu_held_input(&self) -> Option<usize> {
         let focused = self.focused_index();
-        let modal_path = match focused {
-            Some(f)
-                if self.tree.nodes[f].input.is_none()
-                    && self.modal_containing(f).is_some_and(|m| self.is_menu_modal(m)) =>
-            {
-                self.kbd.modal_menu_restore(|p| self.node_index(p).is_some_and(|m| self.is_menu_modal(m)))
+        let modal_start = match focused {
+            Some(f) if self.tree.nodes[f].input.is_none() => {
+                self.modal_containing(f).filter(|&m| self.is_menu_modal(m))
             }
-            None if self.active_modal().is_some_and(|m| self.is_menu_modal(m)) => {
-                self.kbd.modal_menu_restore(|p| self.node_index(p).is_some_and(|m| self.is_menu_modal(m)))
-            }
+            None => self.active_modal().filter(|&m| self.is_menu_modal(m)),
             _ => None,
         };
+        let modal_path = modal_start.and_then(|m| {
+            let start = self.tree.nodes[m].path.as_str();
+            self.kbd.modal_menu_restore(
+                Some(start),
+                |p| self.node_index(p).is_some_and(|idx| self.is_menu_modal(idx)),
+                |modal_path, restore_path| {
+                    restore_path
+                        .strip_prefix(modal_path)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                        || self
+                            .node_index(modal_path)
+                            .zip(self.node_index(restore_path))
+                            .is_some_and(|(mi, ri)| self.modal_own_member(mi, ri))
+                },
+            )
+        });
         let path = modal_path.or_else(|| {
             let fallback_path = match &self.host.popup_fallback {
                 popup_fallback::PopupFallbackState::Open { field_path: Some(p), .. } => Some(p.as_str()),

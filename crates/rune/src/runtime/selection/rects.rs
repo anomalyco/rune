@@ -87,13 +87,13 @@ impl<S> Cx<S> {
         self.core.selection_rects()
     }
 
-    /// The focused text field's selection line boxes, `[x, y, w, h]` each in window points after
-    /// scrolling (including a single-line field's horizontal scroll), in reading order, when that
-    /// field is keyed `key`, sits inside an element keyed `key`, or matches key path `key`.
+    /// The focused (or in-window field-menu-held) text field's selection line boxes, `[x, y, w, h]`
+    /// each in window points after scrolling (including single-line horizontal scroll), in reading
+    /// order, when that field is keyed `key`, sits inside `key`, or matches key path `key`.
     ///
-    /// Empty (and allocating nothing) when the field is unfocused, has only a caret, is composing
-    /// an IME preedit, or is secure. Like [`Cx::selection_rects`] and [`Cx::caret`], boxes are
-    /// unclipped layout points (an ancestor's [`El::scale`](crate::El::scale) isn't applied).
+    /// Empty (and allocating nothing) when the field is unfocused outside an open in-window field
+    /// menu, has only a caret, is composing an IME preedit, or is secure. Like [`Cx::selection_rects`]
+    /// and [`Cx::caret`], boxes are unclipped layout points (an ancestor's [`El::scale`](crate::El::scale) isn't applied).
     ///
     /// A view that reads it re-runs when a box appears, goes, or moves by more than half a point:
     /// in the same commit when layout or an edit moved it, and the next frame when scrolling

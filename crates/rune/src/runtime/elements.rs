@@ -141,14 +141,14 @@ pub struct ElementInfo {
     pub live_intent: u32,
     /// On the focused text field: its caret line in window points (see [`Cx::caret`]).
     pub caret: Option<[f32; 4]>,
-    /// On the focused text field, unless secure: its selection's anchor and focus, UTF-8 bytes
-    /// of its text (equal for a caret).
+    /// On the focused text field (or a menu-held non-empty selection), unless secure: its
+    /// selection's anchor and focus, UTF-8 bytes of its text (equal for a caret).
     pub edit_range: Option<[usize; 2]>,
     /// On the focused text field, unless secure: active IME composition byte range `[start, end]`
     /// inside the field's display text (`None` when not composing).
     pub preedit_range: Option<[usize; 2]>,
-    /// Horizontal scroll offset in logical points of a focused single-line text field (`0.0`
-    /// when un-scrolled, blurred, secure, or not a single-line field).
+    /// Horizontal scroll offset in logical points of a focused or menu-held single-line text field
+    /// (`0.0` when un-scrolled, blurred outside a field menu, secure, or not single-line).
     pub single_line_scroll: f32,
     /// Dragging it starts an OS drag ([`El::drag_out`]).
     pub drag_out: bool,
