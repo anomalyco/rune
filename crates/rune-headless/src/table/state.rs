@@ -322,6 +322,10 @@ impl TableState {
         self.row_cursor.as_deref()
     }
 
+    pub(super) fn row_anchor(&self) -> Option<&str> {
+        self.row_anchor.as_deref()
+    }
+
     /// Currently focused 0-based row index, if tracked.
     pub fn focused_row(&self) -> Option<usize> {
         self.focused_row
@@ -345,10 +349,28 @@ impl TableState {
         if index >= row_count {
             return None;
         }
-        let anchor_index = self
-            .row_anchor
-            .as_deref()
-            .and_then(|a| (0..row_count).find(|&i| id_at(i) == a));
+        let anchor_index = (multi && mods.shift)
+            .then(|| {
+                self.row_anchor
+                    .as_deref()
+                    .and_then(|a| (0..row_count).find(|&i| id_at(i) == a))
+            })
+            .flatten();
+        self.click_row_with_anchor(row_count, index, anchor_index, multi, mods, id_at)
+    }
+
+    pub(super) fn click_row_with_anchor(
+        &mut self,
+        row_count: usize,
+        index: usize,
+        anchor_index: Option<usize>,
+        multi: bool,
+        mods: Mods,
+        id_at: impl Fn(usize) -> String,
+    ) -> Option<(usize, usize)> {
+        if index >= row_count {
+            return None;
+        }
         let res = apply_row_click(
             &mut self.selected_rows,
             &mut self.row_cursor,

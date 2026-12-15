@@ -507,7 +507,7 @@ impl CompileEngine {
                     continue;
                 }
                 budget.charge_resource_ref(1)?;
-                if let Some((mtf, clip)) = marker_transform(
+                if let Some((mtf, clip, marker_vp)) = marker_transform(
                     &self.docs[doc_idx].doc,
                     mnode,
                     pl,
@@ -515,16 +515,17 @@ impl CompileEngine {
                     vp,
                     style.font_size,
                 ) {
-                    scheduled.push((mnode, concat_tf(ctm, mtf), clip));
+                    let clip = clip.map(|(rect, vp_tf)| (rect, concat_tf(ctm, vp_tf)));
+                    scheduled.push((mnode, concat_tf(ctm, mtf), clip, marker_vp));
                 }
             }
-            for (mnode, full_tf, clip) in scheduled.into_iter().rev() {
+            for (mnode, full_tf, clip, marker_vp) in scheduled.into_iter().rev() {
                 self.tasks.push(WalkTask::StartMarker {
                     doc_idx,
                     marker_node: mnode,
                     ctm: full_tf,
                     clip,
-                    vp,
+                    vp: marker_vp,
                     color: style.color,
                     sub_depth,
                 });

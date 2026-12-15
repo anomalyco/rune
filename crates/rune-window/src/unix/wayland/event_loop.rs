@@ -181,6 +181,7 @@ impl PlatformActiveLoop for WaylandActiveLoop {
             ime_purpose: Default::default(),
             ime_cursor_area: None,
             ime_config_dirty: false,
+            ime_reset_pending: false,
             ime_cursor_dirty: false,
         };
 

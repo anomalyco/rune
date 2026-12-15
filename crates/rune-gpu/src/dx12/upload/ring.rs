@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, D
 use super::resource::{Dx12Buffer, Dx12Texture};
 use crate::dx12::command::RetainedResources;
 use crate::dx12::readback::BufferMapState;
-use crate::dx12::sync::DrainTracker;
+use crate::dx12::sync::{DrainTracker, ensure_buffer_submittable};
 use crate::dx12::{Dx12CommandBuffer, Dx12Error, borrow_interface_temporarily, map_texture_format};
 use crate::types;
 
@@ -67,6 +67,10 @@ unsafe impl Send for UploadSlice {}
 // SAFETY: `&UploadSlice` exposes only shared `&[u8]` reads over its disjoint byte subrange.
 unsafe impl Sync for UploadSlice {}
 
+/// Keeps an [`UploadSlabInner`] alive and mapped through GPU execution after its owning
+/// [`UploadSlice`]'s CPU writer lease has been released at queue submission time.
+pub(crate) struct UploadSlabPin(#[allow(dead_code)] Arc<UploadSlabInner>);
+
 impl UploadSlice {
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
@@ -78,6 +82,20 @@ impl UploadSlice {
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: `self.slab` keeps the persistent mapping alive and `&mut self` grants exclusivity.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+
+    #[inline]
+    pub(crate) fn as_non_null(&self) -> NonNull<u8> {
+        self.ptr
+    }
+
+    /// Releases this slice's active CPU lease while returning an [`UploadSlabPin`] that keeps
+    /// the backing upload slab alive until the owning submission completes on the GPU.
+    #[inline]
+    pub(crate) fn into_slab_pin(self) -> UploadSlabPin {
+        let pin = UploadSlabPin(Arc::clone(&self.slab));
+        drop(self);
+        pin
     }
 }
 
@@ -184,15 +202,13 @@ impl UploadSlab {
 
 enum StagedCopy {
     Buffer {
-        src: ID3D12Resource,
-        src_offset: u64,
+        slice: UploadSlice,
         dst: Dx12Buffer,
         dst_offset: u64,
         size: u64,
     },
     Texture {
-        src: ID3D12Resource,
-        src_offset: u64,
+        slice: UploadSlice,
         dst: Dx12Texture,
         mip_level: u32,
         origin: types::Origin3d,
@@ -262,9 +278,9 @@ impl UploadRing {
             return Ok(slice);
         }
 
-        if let Some(last) = guard.active.last_mut() {
-            if !last.transient {
-                if let Some(slice) = last.try_alloc(size, align) {
+        for slab in guard.active.iter_mut().rev() {
+            if !slab.transient {
+                if let Some(slice) = slab.try_alloc(size, align) {
                     return Ok(slice);
                 }
             }
@@ -284,6 +300,35 @@ impl UploadRing {
         Ok(slice)
     }
 
+    pub(crate) fn staged_buffer_destinations(&self) -> Vec<Dx12Buffer> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .staged
+            .iter()
+            .filter_map(|copy| match copy {
+                StagedCopy::Buffer { dst, .. } => Some(dst.clone()),
+                StagedCopy::Texture { .. } => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn enqueue_staged_buffer_slice(
+        &self,
+        slice: UploadSlice,
+        dst: Dx12Buffer,
+        dst_offset: u64,
+        size: u64,
+    ) {
+        if size == 0 {
+            return;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .staged
+            .push(StagedCopy::Buffer { slice, dst, dst_offset, size });
+    }
+
     pub(crate) fn stage_buffer_write(
         &self,
         device: &ID3D12Device,
@@ -298,48 +343,66 @@ impl UploadRing {
             return Err(Dx12Error::InvalidArgument("write_buffer out of bounds".into()));
         }
         if dst.heap_type == D3D12_HEAP_TYPE_UPLOAD {
-            // Serialize direct host writes against other `write_buffer` calls and reject writes
-            // while any CPU mapping or view lease is active.
+            // Serialize direct host writes against other `write_buffer` calls and queue submits;
+            // never hold `submit_lock` across a blocking GPU fence wait.
             let _write_guard = dst.host_write_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let map_state = dst.map_state.lock().unwrap_or_else(|e| e.into_inner());
-            if *map_state != BufferMapState::Unmapped {
-                return Err(Dx12Error::InvalidArgument(
-                    "cannot write_buffer into an UPLOAD buffer while mapped".into(),
-                ));
-            }
-            if !dst.map_leases.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-                return Err(Dx12Error::InvalidArgument(
-                    "cannot write_buffer while mapped range views are active".into(),
-                ));
-            }
-            if let Some(ptr) = dst.mapped_ptr {
-                // SAFETY: bounds checked with `checked_add`, serialized by `host_write_lock`, and
-                // verified unmapped with zero active view leases.
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        data.as_ptr(),
-                        ptr.as_ptr().add(offset as usize),
-                        data.len(),
-                    );
+            loop {
+                let submit_guard = dst.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let map_state = dst.map_state.lock().unwrap_or_else(|e| e.into_inner());
+                if *map_state != BufferMapState::Unmapped {
+                    return Err(Dx12Error::InvalidArgument(
+                        "cannot write_buffer into an UPLOAD buffer while mapped".into(),
+                    ));
                 }
-                return Ok(());
+                let leases = dst.map_leases.lock().unwrap_or_else(|e| e.into_inner());
+                if !leases.is_empty() {
+                    return Err(Dx12Error::InvalidArgument(
+                        "cannot write_buffer while mapped range views are active".into(),
+                    ));
+                }
+                let used = dst.last_used_serial.load(Ordering::Acquire);
+                if used > 0 {
+                    let Some(done) = dst.sync.fence.reached(device) else {
+                        return Err(Dx12Error::DeviceLost(
+                            "device removed during write_buffer".into(),
+                        ));
+                    };
+                    if done < used {
+                        drop(leases);
+                        drop(map_state);
+                        drop(submit_guard);
+                        let _ = dst.sync.fence.wait(device, used, None)?;
+                        continue;
+                    }
+                }
+                if let Some(ptr) = dst.mapped_ptr {
+                    // SAFETY: bounds checked with `checked_add`, serialized by `host_write_lock`
+                    // and `submit_lock`, verified unmapped with zero active view leases, and GPU
+                    // has reached `last_used_serial`.
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            data.as_ptr(),
+                            ptr.as_ptr().add(offset as usize),
+                            data.len(),
+                        );
+                    }
+                    return Ok(());
+                }
+                break;
             }
+        }
+        {
+            let upcoming = dst.sync.fence.last_submitted().saturating_add(1);
+            ensure_buffer_submittable(dst, upcoming)?;
         }
         let mut slice = self.alloc_upload_slice(device, data.len() as u64, 4)?;
         slice.copy_from_slice(data);
-        let upload_ref = slice.upload_ref.clone();
-        drop(slice);
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .staged
-            .push(StagedCopy::Buffer {
-                src: upload_ref.resource,
-                src_offset: upload_ref.offset,
-                dst: dst.clone(),
-                dst_offset: offset,
-                size: data.len() as u64,
-            });
+        {
+            let _submit_guard = dst.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let upcoming = dst.sync.fence.last_submitted().saturating_add(1);
+            ensure_buffer_submittable(dst, upcoming)?;
+            self.enqueue_staged_buffer_slice(slice, dst.clone(), offset, data.len() as u64);
+        }
         Ok(())
     }
 
@@ -411,7 +474,6 @@ impl UploadRing {
             total_bytes,
             u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT),
         )?;
-        let upload_ref = slice.upload_ref.clone();
         let src_base = usize::try_from(layout.offset)
             .map_err(|_| Dx12Error::InvalidArgument("layout offset overflows usize".into()))?;
         let copy_len = dense_row as usize;
@@ -431,14 +493,12 @@ impl UploadRing {
                 slice[d_off..d_off + copy_len].copy_from_slice(&data[s_off..s_end]);
             }
         }
-        drop(slice);
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .staged
             .push(StagedCopy::Texture {
-                src: upload_ref.resource,
-                src_offset: upload_ref.offset,
+                slice,
                 dst: dst.clone(),
                 mip_level,
                 origin,
@@ -476,21 +536,21 @@ impl UploadRing {
         for copy in copies {
             match copy {
                 StagedCopy::Buffer {
-                    src,
-                    src_offset,
+                    slice,
                     dst,
                     dst_offset,
                     size,
                 } => {
                     dst.transition_on(&list, D3D12_RESOURCE_STATE_COPY_DEST);
+                    let src = &slice.upload_ref.resource;
+                    let src_offset = slice.upload_ref.offset;
                     // SAFETY: valid buffer copy region inside live `src` and `dst`.
-                    unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, &src, src_offset, size) };
-                    retained.raw_resources.push(src);
+                    unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, src, src_offset, size) };
+                    retained.upload_slices.push(slice);
                     retained.buffers.push(dst);
                 }
                 StagedCopy::Texture {
-                    src,
-                    src_offset,
+                    slice,
                     dst,
                     mip_level,
                     origin,
@@ -499,12 +559,14 @@ impl UploadRing {
                     rows_per_slice,
                     format,
                 } => {
+                    let src = &slice.upload_ref.resource;
+                    let src_offset = slice.upload_ref.offset;
                     if dst.dimension == types::TextureDimension::D3 {
                         let sub = dst.calc_subresource(mip_level, 0);
                         dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
                         let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-                            // SAFETY: `src` is kept in `retained.raw_resources`.
-                            pResource: unsafe { borrow_interface_temporarily(&src) },
+                            // SAFETY: `src` is pinned by `slice` in `retained.upload_slices`.
+                            pResource: unsafe { borrow_interface_temporarily(src) },
                             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                                 PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -535,8 +597,8 @@ impl UploadRing {
                             let sub = dst.calc_subresource(mip_level, origin.z + layer_idx);
                             dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
                             let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-                                // SAFETY: `src` is kept in `retained.raw_resources`.
-                                pResource: unsafe { borrow_interface_temporarily(&src) },
+                                // SAFETY: `src` is pinned by `slice` in `retained.upload_slices`.
+                                pResource: unsafe { borrow_interface_temporarily(src) },
                                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -563,7 +625,7 @@ impl UploadRing {
                             }
                         }
                     }
-                    retained.raw_resources.push(src);
+                    retained.upload_slices.push(slice);
                     retained.textures.push(dst);
                 }
             }
@@ -585,13 +647,39 @@ impl UploadRing {
         }))
     }
 
+    /// Atomically converts all retained [`UploadSlice`]s in `submitted` into [`UploadSlabPin`]s
+    /// and seals active slabs with `active_leases == 0` to `in_flight` under one lock.
+    pub(crate) fn seal_submitted_and_active(
+        &self,
+        submitted: &mut [Dx12CommandBuffer],
+        serial: u64,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for cb in submitted {
+            for slice in cb.retained.upload_slices.drain(..) {
+                cb.retained.upload_slab_pins.push(slice.into_slab_pin());
+            }
+        }
+        Self::seal_active_locked(&mut guard, serial);
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn seal_active_serial(&self, serial: u64) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let inner = &mut *guard;
+        Self::seal_active_locked(&mut guard, serial);
+    }
+
+    fn seal_active_locked(inner: &mut UploadRingInner, serial: u64) {
+        let mut still_active = Vec::new();
         for mut slab in inner.active.drain(..) {
             slab.serial = serial;
-            inner.in_flight.push_back(slab);
+            if slab.inner.active_leases.load(Ordering::Acquire) > 0 {
+                still_active.push(slab);
+            } else {
+                inner.in_flight.push_back(slab);
+            }
         }
+        inner.active = still_active;
     }
 
     pub(crate) fn retire_up_to(&self, completed: u64) {
@@ -612,6 +700,21 @@ impl UploadRing {
                 }
             }
             guard.in_flight = keep_pinned;
+
+            let mut still_active = Vec::new();
+            for slab in std::mem::take(&mut guard.active) {
+                let leases = slab.inner.active_leases.load(Ordering::Acquire);
+                if slab.serial > 0 && slab.serial <= completed && leases == 0 {
+                    if slab.transient || guard.recycled.len() >= 4 {
+                        dropped_transients.push(slab);
+                    } else {
+                        guard.recycled.push(slab);
+                    }
+                } else {
+                    still_active.push(slab);
+                }
+            }
+            guard.active = still_active;
         }
         drop(dropped_transients);
     }

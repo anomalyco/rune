@@ -5,7 +5,9 @@
 
 use rune_core::fx::FxHashMap;
 
+use crate::filter::{FilterResult, is_clipped_by_scroll_parent};
 use crate::model::NodeId;
+use crate::roles::Role;
 use crate::tree::NodeRef;
 
 /// Android `AccessibilityNodeProvider.HOST_VIEW_ID` (`-1`).
@@ -212,4 +214,72 @@ impl NodeIdMap {
     pub(crate) fn set_next_id_for_test(&mut self, next: i32) {
         self.next_java_id = next;
     }
+}
+
+fn android_filter_without_parent_checks(node: &NodeRef<'_>) -> FilterResult {
+    if node.is_hidden() {
+        return FilterResult::ExcludeSubtree;
+    }
+    if node.is_focused() {
+        return FilterResult::Include;
+    }
+    if node.is_graft() || matches!(node.role(), Role::GenericContainer | Role::TextRun) {
+        return FilterResult::ExcludeNode;
+    }
+    FilterResult::Include
+}
+
+fn has_excluded_subtree_ancestor(node: &NodeRef<'_>) -> bool {
+    let mut cur = node.parent();
+    while let Some(anc) = cur {
+        if anc.is_root() {
+            break;
+        }
+        if anc.is_hidden() {
+            return true;
+        }
+        if android_filter_without_parent_checks(&anc) == FilterResult::Include
+            && is_clipped_by_scroll_parent(&anc, &android_filter_without_parent_checks)
+        {
+            return true;
+        }
+        cur = anc.parent();
+    }
+    false
+}
+
+/// Android TalkBack node filter: excludes hidden and scroll-clipped nodes even when they still
+/// retain input focus, and propagates `ExcludeSubtree` through transparent wrappers along the
+/// full ancestor chain.
+pub(crate) fn android_filter(node: &NodeRef<'_>) -> FilterResult {
+    if node.is_hidden() {
+        return FilterResult::ExcludeSubtree;
+    }
+    if node.is_focused() {
+        if is_clipped_by_scroll_parent(node, &android_filter_without_parent_checks)
+            || has_excluded_subtree_ancestor(node)
+        {
+            return FilterResult::ExcludeSubtree;
+        }
+        return FilterResult::Include;
+    }
+    if node.is_graft() || matches!(node.role(), Role::GenericContainer | Role::TextRun) {
+        return if has_excluded_subtree_ancestor(node) {
+            FilterResult::ExcludeSubtree
+        } else {
+            FilterResult::ExcludeNode
+        };
+    }
+    if is_clipped_by_scroll_parent(node, &android_filter_without_parent_checks)
+        || has_excluded_subtree_ancestor(node)
+    {
+        return FilterResult::ExcludeSubtree;
+    }
+    FilterResult::Include
+}
+
+/// Returns `true` if `node` is exposed in Android's virtual view hierarchy.
+#[inline]
+pub(crate) fn is_android_exposed(node: &NodeRef<'_>) -> bool {
+    node.is_root() || android_filter(node) == FilterResult::Include
 }

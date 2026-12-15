@@ -20,12 +20,33 @@ use crate::dx12::command::{
     RetainedResources, SubmissionStats,
 };
 use crate::dx12::device::Dx12Device;
+use crate::dx12::readback::BufferMapState;
 use crate::dx12::upload::{Dx12Buffer, Dx12Texture, UploadRing, UploadSlice};
 use crate::dx12::{Dx12Error, borrow_interface_temporarily};
 use crate::types;
 
 const TEMP_LISTS_RETAIN_CAPACITY: usize = 64;
 const ALLOCATOR_POOL_CAP: usize = 8;
+
+pub(crate) fn ensure_buffer_submittable(
+    buf: &Dx12Buffer,
+    upcoming_serial: u64,
+) -> Result<(), Dx12Error> {
+    match *buf.map_state.lock().unwrap_or_else(|e| e.into_inner()) {
+        BufferMapState::Mapped { .. } => Err(Dx12Error::InvalidArgument(
+            "cannot submit command buffer referencing a mapped buffer".into(),
+        )),
+        BufferMapState::PendingMap { submission, .. } if submission < upcoming_serial => {
+            Err(Dx12Error::InvalidArgument(
+                "cannot submit command buffer referencing a buffer with an in-flight map_async"
+                    .into(),
+            ))
+        }
+        BufferMapState::PendingMap { .. }
+        | BufferMapState::Unmapped
+        | BufferMapState::Destroyed => Ok(()),
+    }
+}
 
 pub(crate) struct PendingWorkCallback {
     pub submission: u64,
@@ -51,7 +72,7 @@ pub struct Dx12SyncState {
     pub drain: DrainTracker,
     pub upload_ring: Arc<UploadRing>,
     pub removed: Arc<AtomicBool>,
-    submit_lock: Mutex<()>,
+    pub(crate) submit_lock: Mutex<()>,
     allocator_pool: Mutex<Vec<(ID3D12CommandAllocator, AllocatorTrimState)>>,
     temp_lists: Mutex<Vec<Option<ID3D12CommandList>>>,
     in_flight: Mutex<VecDeque<InFlightSubmission>>,
@@ -453,6 +474,20 @@ impl Dx12Queue {
             if self.sync.removal_fence.is_removed(&self.sync.device) {
                 return Err(Dx12Error::DeviceLost("submit on removed device".into()));
             }
+            let upcoming_serial = self.sync.fence.last_submitted().saturating_add(1);
+            for cb in &user_buffers {
+                for buf in &cb.retained.buffers {
+                    ensure_buffer_submittable(buf, upcoming_serial)?;
+                }
+                for bg in &cb.retained.bind_groups {
+                    for (buf, _) in bg.buffers_to_bind.iter() {
+                        ensure_buffer_submittable(buf, upcoming_serial)?;
+                    }
+                }
+            }
+            for buf in self.sync.upload_ring.staged_buffer_destinations() {
+                ensure_buffer_submittable(&buf, upcoming_serial)?;
+            }
             let mut submitted_buffers = Vec::with_capacity(user_buffers.len() + 2);
             if let Some(up) = self
                 .sync
@@ -504,7 +539,19 @@ impl Dx12Queue {
             }
 
             let serial = self.sync.fence.next_serial();
-            self.sync.upload_ring.seal_active_serial(serial);
+            for cb in &submitted_buffers {
+                for buf in &cb.retained.buffers {
+                    buf.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+                }
+                for bg in &cb.retained.bind_groups {
+                    for (buf, _) in bg.buffers_to_bind.iter() {
+                        buf.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+                    }
+                }
+            }
+            self.sync
+                .upload_ring
+                .seal_submitted_and_active(&mut submitted_buffers, serial);
             // SAFETY: signals `self.sync.fence` after all executed command lists complete on the GPU.
             if let Err(err) = unsafe { self.sync.queue.Signal(&self.sync.fence.raw, serial) } {
                 let e = Dx12Error::from_win("ID3D12CommandQueue::Signal", &err);

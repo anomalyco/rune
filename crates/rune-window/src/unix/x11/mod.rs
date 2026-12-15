@@ -55,3 +55,6 @@ impl PlatformDisplayHandle for X11OwnedDisplay {
         Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
 }
+
+#[cfg(test)]
+mod tests;

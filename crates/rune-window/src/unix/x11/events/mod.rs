@@ -4,20 +4,22 @@ pub(crate) mod input;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::Event as XrbEvent;
 use x11rb::protocol::sync;
 use x11rb::protocol::xproto::{self, ConnectionExt as _, EventMask};
 
-use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::event::{
     DeviceEvent, DeviceEvents, DeviceId, ElementState, Ime, Modifiers, RawKeyEvent, TouchPhase,
     WindowEvent,
 };
-use crate::window::WindowId;
 use crate::keyboard::scancode;
+use crate::platform::x11::{
+    X11ConfigureOutcome, X11MapOrVisibleAction, evaluate_x11_configure_notify,
+};
+use crate::window::WindowId;
 use crate::unix::EventSink;
 use crate::unix::xkb;
 
@@ -25,7 +27,7 @@ use super::connection::XConnection;
 use super::dnd::{Dnd, DndState};
 use super::input::DeviceValuators;
 use super::make_window_id;
-use super::window::X11WindowInner;
+use super::window::{X11WindowInner, X11WindowState};
 use super::xim::{ImeEvent, ImeRequest, XimDrainedEvent, XimManager};
 
 /// Stateful X11 event translator owning XKB, XDND, XI2 valuators, and XIM generation gating.
@@ -256,7 +258,10 @@ impl X11EventProcessor {
             XrbEvent::ReparentNotify(ev) => self.on_reparent_notify(&ev, windows),
             XrbEvent::MapNotify(ev) => {
                 if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) {
-                    win.redraw_requested.store(true, std::sync::atomic::Ordering::Release);
+                    if let Some(action) = apply_map_notify_state(&win.state, &ev) {
+                        win.redraw_requested.store(true, std::sync::atomic::Ordering::Release);
+                        win.finish_mapped_or_visible(action);
+                    }
                 }
             }
             XrbEvent::DestroyNotify(ev) => {
@@ -273,7 +278,7 @@ impl X11EventProcessor {
             XrbEvent::PropertyNotify(ev) => self.on_property_notify(&ev, windows),
             XrbEvent::VisibilityNotify(ev) => {
                 if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) {
-                    win.on_visibility_notify();
+                    win.on_mapped_or_visible();
                 }
             }
             XrbEvent::Expose(ev) => {
@@ -509,25 +514,24 @@ impl X11EventProcessor {
         let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) else {
             return;
         };
-        let new_size = PhysicalSize::new(u32::from(ev.width).max(1), u32::from(ev.height).max(1));
-        let new_pos = PhysicalPosition::new(i32::from(ev.x), i32::from(ev.y));
-        let (resized, moved) = {
-            let mut st = win.state.lock().unwrap();
-            let resized = st.inner_size != new_size;
-            let moved = st.inner_position != new_pos;
-            st.inner_size = new_size;
-            st.inner_position = new_pos;
-            (resized, moved)
-        };
+        let root = self.xconn.default_root().root;
+        let outcome = apply_configure_notify_state(&win.state, root, ev, || {
+            self.xconn
+                .xcb()
+                .translate_coordinates(ev.window, root, 0, 0)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .map(|rep| (i32::from(rep.dst_x), i32::from(rep.dst_y)))
+        });
         // Pair any pending `_NET_WM_SYNC_REQUEST` before emitting `Resized`.
         win.note_sync_configure();
         let wid = make_window_id(ev.window);
-        if resized {
-            self.events_sink.push_window_event(WindowEvent::Resized(new_size), wid);
+        if outcome.resized {
+            self.events_sink.push_window_event(WindowEvent::Resized(outcome.new_size), wid);
             win.redraw_requested.store(true, std::sync::atomic::Ordering::Release);
         }
-        if moved {
-            self.events_sink.push_window_event(WindowEvent::Moved(new_pos), wid);
+        if outcome.moved {
+            self.events_sink.push_window_event(WindowEvent::Moved(outcome.new_pos), wid);
         }
     }
 
@@ -537,13 +541,7 @@ impl X11EventProcessor {
         windows: &HashMap<u32, Weak<X11WindowInner>>,
     ) {
         if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) {
-            let (has_focus, pending_focus) = {
-                let mut st = win.state.lock().unwrap();
-                (st.has_focus, std::mem::take(&mut st.pending_focus))
-            };
-            if pending_focus {
-                win.request_x11_focus();
-            }
+            let has_focus = apply_reparent_notify_state(&win.state, ev);
             self.events_sink
                 .push_window_event(WindowEvent::Focused(has_focus), make_window_id(ev.window));
         }
@@ -586,5 +584,59 @@ impl X11EventProcessor {
             }
         }
     }
+}
 
+/// Applies `ConfigureNotify` to `state`, invoking `translate_root_origin` outside the mutex
+/// whenever ICCCM §4.1.5 / §4.2.3 requires root-coordinate translation.
+pub(crate) fn apply_configure_notify_state(
+    state: &Mutex<X11WindowState>,
+    root: xproto::Window,
+    ev: &xproto::ConfigureNotifyEvent,
+    translate_root_origin: impl FnOnce() -> Option<(i32, i32)>,
+) -> X11ConfigureOutcome {
+    let (current_size, current_pos, is_root_parent) = {
+        let st = state.lock().unwrap();
+        (st.inner_size, st.inner_position, st.parent == root)
+    };
+    let outcome = evaluate_x11_configure_notify(
+        ev.response_type,
+        ev.override_redirect,
+        is_root_parent,
+        ev.x,
+        ev.y,
+        ev.width,
+        ev.height,
+        current_size,
+        current_pos,
+        translate_root_origin,
+    );
+    {
+        let mut st = state.lock().unwrap();
+        st.inner_size = outcome.new_size;
+        st.inner_position = outcome.new_pos;
+    }
+    outcome
+}
+
+/// Applies `ReparentNotify` to `state`, updating the tracked parent window and returning
+/// `has_focus` while leaving `pending_focus` intact for `MapNotify` / `VisibilityNotify`.
+pub(crate) fn apply_reparent_notify_state(
+    state: &Mutex<X11WindowState>,
+    ev: &xproto::ReparentNotifyEvent,
+) -> bool {
+    let mut st = state.lock().unwrap();
+    st.parent = ev.parent;
+    st.has_focus
+}
+
+/// Filters `MapNotify` to the window itself (`ev.event == ev.window`) and advances visibility
+/// state via [`X11WindowInner::apply_mapped_or_visible_state`].
+pub(crate) fn apply_map_notify_state(
+    state: &Mutex<X11WindowState>,
+    ev: &xproto::MapNotifyEvent,
+) -> Option<X11MapOrVisibleAction> {
+    if ev.event != ev.window {
+        return None;
+    }
+    Some(X11WindowInner::apply_mapped_or_visible_state(state))
 }

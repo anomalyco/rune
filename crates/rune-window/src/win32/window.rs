@@ -159,7 +159,7 @@ impl Win32Window {
     pub(crate) fn hwnd(&self) -> HWND { self.window.raw() }
 
     #[inline]
-    fn window_state_lock(&self) -> MutexGuard<'_, WindowState> { self.window_state.lock().unwrap_or_else(|e| e.into_inner()) }
+    pub(crate) fn window_state_lock(&self) -> MutexGuard<'_, WindowState> { self.window_state.lock().unwrap_or_else(|e| e.into_inner()) }
 
     fn update_flags(&self, mut f: impl FnMut(&mut WindowFlags) + Send + 'static) {
         let window = self.window;

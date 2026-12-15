@@ -1,0 +1,1 @@
+- Add `El::always_bounce`, `El::always_bounce_y`, and `El::always_bounce_x` (plus `set_*` mutators) so touch drags can rubber-band non-overflowing scroll viewports while keeping `max == 0.0` and leaving mouse-wheel bubbling unchanged (#7462).

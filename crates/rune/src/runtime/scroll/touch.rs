@@ -377,14 +377,34 @@ impl RuntimeCore {
         })
     }
 
+    /// The innermost scroll viewport at `(x, y)` on `horizontal` eligible for a touch drag:
+    /// either its content overflows (`max > 0.0`), or it opted into [`crate::El::always_bounce`]
+    /// on that axis and its [`crate::OverscrollBehavior`] permits local rubber-banding.
+    pub(in crate::runtime) fn touch_scroll_at_axis(
+        &self,
+        x: f32,
+        y: f32,
+        horizontal: bool,
+    ) -> Option<NodeId> {
+        let at = self.chain_start(x, y);
+        self.scroll_in_chain(at, horizontal, |i, st| {
+            let max = if horizontal { st.x.max } else { st.max };
+            if max > 0.0 {
+                return true;
+            }
+            let edges = &self.tree.nodes[i].scroll_edges;
+            edges.always_bounce(horizontal) && edges.overscroll(horizontal).allows_rubber_band()
+        })
+    }
+
     /// A touch went down: it stops the momentum of the viewports under it and holds the
     /// vertical one until the pan picks its axis (`touch_scroll_pan`). A horizontal one still
     /// settling from an earlier touch (momentum or its edge return) holds where the finger
     /// caught it instead. Returns both the vertical viewport and any viewport caught mid-coast
     /// or mid-rebound before its motion is halted.
     pub(in crate::runtime) fn touch_scroll_start(&mut self, x: f32, y: f32) -> TouchScrollStart {
-        let across = self.scroll_at_axis(x, y, true).and_then(|id| self.touch_pan_origin(id, true).map(|o| (id, o)));
-        let vertical = self.scroll_at(x, y);
+        let across = self.touch_scroll_at_axis(x, y, true).and_then(|id| self.touch_pan_origin(id, true).map(|o| (id, o)));
+        let vertical = self.touch_scroll_at_axis(x, y, false);
         if let Some(id) = vertical && let Some(st) = self.scroll.scrolls.get_mut(&id) {
             st.fold_slack();
         }
@@ -409,7 +429,7 @@ impl RuntimeCore {
     /// with the vertical one. Returns the viewport and whether it moves horizontally.
     pub(in crate::runtime) fn touch_scroll_pan(&mut self, x: f32, y: f32, horizontal: bool, vertical: Option<NodeId>) -> (Option<NodeId>, bool) {
         let across = horizontal
-            .then(|| self.scroll_at_axis(x, y, true))
+            .then(|| self.touch_scroll_at_axis(x, y, true))
             .flatten()
             .and_then(|id| self.touch_pan_origin(id, true).map(|o| (id, o)));
         let held = vertical.and_then(|id| self.touch_pan_origin(id, false).map(|o| (id, o)));
@@ -600,7 +620,7 @@ impl RuntimeCore {
                                     StretchCurve::Touch => disp.abs() < 0.1 && v.abs() < 1.0,
                                     StretchCurve::HostTrackpad => {
                                         (prev_disp != 0.0 && prev_disp * disp <= 0.0)
-                                            || (disp.abs() < 1.0
+                                            || (disp.abs() < 0.1
                                                 && disp * f64::from(v) <= 0.0
                                                 && !(host_impact && dt == 0.0))
                                     }

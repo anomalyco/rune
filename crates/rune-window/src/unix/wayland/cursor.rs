@@ -13,8 +13,13 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::{
     self, WpCursorShapeManagerV1,
 };
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
 use crate::cursor::{Cursor, CursorIcon};
+use crate::platform::wayland::{
+    WaylandCursorPlan, pad_argb8888_buffer, plan_wayland_cursor_surface,
+    rgba_to_padded_premultiplied_argb8888,
+};
 
 use super::shm::ShmBuffer;
 use super::state::WaylandState;
@@ -190,18 +195,48 @@ fn load_xcursor_icon(icon: CursorIcon, scale: i32) -> Option<XCursorImage> {
     None
 }
 
+fn commit_cursor_surface(
+    pointer: &WlPointer,
+    surface: &WlSurface,
+    cursor_viewport: Option<&WpViewport>,
+    buffer: &ShmBuffer,
+    enter_serial: u32,
+    plan: WaylandCursorPlan,
+) {
+    if surface.version() >= 3 {
+        surface.set_buffer_scale(plan.buffer_scale);
+    }
+    if let Some(vp) = cursor_viewport {
+        let (w, h) = plan.viewport_destination.unwrap_or((-1, -1));
+        vp.set_destination(w, h);
+    }
+    surface.attach(Some(buffer.wl_buffer()), 0, 0);
+    if surface.version() >= 4 {
+        surface.damage_buffer(0, 0, plan.buffer_width, plan.buffer_height);
+    } else {
+        let (lw, lh) = plan.viewport_destination.unwrap_or((
+            plan.buffer_width / plan.buffer_scale.max(1),
+            plan.buffer_height / plan.buffer_scale.max(1),
+        ));
+        surface.damage(0, 0, lw.max(1), lh.max(1));
+    }
+    surface.commit();
+    pointer.set_cursor(enter_serial, Some(surface), plan.hotspot_x, plan.hotspot_y);
+}
+
 /// Applies the requested cursor and visibility on `pointer` for `enter_serial`.
 pub(crate) fn apply_pointer_cursor(
     pointer: &WlPointer,
     shape_device: Option<&WpCursorShapeDeviceV1>,
     cursor_surface: Option<&WlSurface>,
+    cursor_viewport: Option<&WpViewport>,
     active_buffer: &mut Option<ShmBuffer>,
     shm: Option<&WlShm>,
     qh: &QueueHandle<WaylandState>,
     enter_serial: u32,
     cursor: &Cursor,
     visible: bool,
-    scale: i32,
+    scale_factor: f64,
 ) {
     if !visible {
         pointer.set_cursor(enter_serial, None, 0, 0);
@@ -217,16 +252,50 @@ pub(crate) fn apply_pointer_cursor(
             let (Some(surface), Some(shm)) = (cursor_surface, shm) else {
                 return;
             };
-            if let Some(img) = load_xcursor_icon(*icon, scale) {
-                if let Ok(buf) = ShmBuffer::new_argb8888(shm, qh, img.width, img.height, &img.argb) {
-                    let s = scale.max(1);
-                    if surface.version() >= 3 {
-                        surface.set_buffer_scale(s);
-                    }
-                    surface.attach(Some(buf.wl_buffer()), 0, 0);
-                    surface.damage(0, 0, img.width, img.height);
-                    surface.commit();
-                    pointer.set_cursor(enter_serial, Some(surface), img.xhot / s, img.yhot / s);
+            let xcursor_scale = if surface.version() >= 3
+                && scale_factor.is_finite()
+                && scale_factor > 0.0
+            {
+                (scale_factor.ceil() as i32).max(1)
+            } else {
+                1
+            };
+            if let Some(img) = load_xcursor_icon(*icon, xcursor_scale) {
+                let plan = plan_wayland_cursor_surface(
+                    img.width,
+                    img.height,
+                    img.xhot,
+                    img.yhot,
+                    scale_factor,
+                    surface.version(),
+                    cursor_viewport.is_some(),
+                    false,
+                );
+                let padded;
+                let bytes: &[u8] =
+                    if plan.buffer_width == img.width && plan.buffer_height == img.height {
+                        &img.argb
+                    } else {
+                        padded = pad_argb8888_buffer(
+                            &img.argb,
+                            img.width,
+                            img.height,
+                            plan.buffer_width,
+                            plan.buffer_height,
+                        );
+                        &padded
+                    };
+                if let Ok(buf) =
+                    ShmBuffer::new_argb8888(shm, qh, plan.buffer_width, plan.buffer_height, bytes)
+                {
+                    commit_cursor_surface(
+                        pointer,
+                        surface,
+                        cursor_viewport,
+                        &buf,
+                        enter_serial,
+                        plan,
+                    );
                     *active_buffer = Some(buf);
                 }
             }
@@ -236,20 +305,38 @@ pub(crate) fn apply_pointer_cursor(
                 return;
             };
             let src = custom.source();
-            let w = i32::from(src.width());
-            let h = i32::from(src.height());
-            if let Ok(buf) = ShmBuffer::from_rgba(shm, qh, w, h, src.rgba()) {
-                if surface.version() >= 3 {
-                    surface.set_buffer_scale(1);
-                }
-                surface.attach(Some(buf.wl_buffer()), 0, 0);
-                surface.damage(0, 0, w, h);
-                surface.commit();
-                pointer.set_cursor(
+            let src_w = i32::from(src.width());
+            let src_h = i32::from(src.height());
+            let plan = plan_wayland_cursor_surface(
+                src_w,
+                src_h,
+                i32::from(src.hotspot_x()),
+                i32::from(src.hotspot_y()),
+                scale_factor,
+                surface.version(),
+                cursor_viewport.is_some(),
+                true,
+            );
+            let buf_res = if plan.buffer_width == src_w && plan.buffer_height == src_h {
+                ShmBuffer::from_rgba(shm, qh, src_w, src_h, src.rgba())
+            } else {
+                let argb = rgba_to_padded_premultiplied_argb8888(
+                    src.rgba(),
+                    src_w,
+                    src_h,
+                    plan.buffer_width,
+                    plan.buffer_height,
+                );
+                ShmBuffer::new_argb8888(shm, qh, plan.buffer_width, plan.buffer_height, &argb)
+            };
+            if let Ok(buf) = buf_res {
+                commit_cursor_surface(
+                    pointer,
+                    surface,
+                    cursor_viewport,
+                    &buf,
                     enter_serial,
-                    Some(surface),
-                    i32::from(src.hotspot_x()),
-                    i32::from(src.hotspot_y()),
+                    plan,
                 );
                 *active_buffer = Some(buf);
             }

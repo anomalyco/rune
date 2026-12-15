@@ -249,13 +249,25 @@ fn strip_css_comments(css: &str) -> String {
     while i < bytes.len() {
         let c = bytes[i];
         if quote != 0 {
-            out.push(c as char);
-            i += 1;
-            if c == b'\\' && i < bytes.len() {
-                out.push(bytes[i] as char);
+            if c == b'\\' {
+                out.push('\\');
                 i += 1;
-            } else if c == quote {
-                quote = 0;
+                if i < bytes.len() {
+                    let ch_len = utf8_char_len(bytes[i]);
+                    if let Some(s) = css.get(i..i + ch_len) {
+                        out.push_str(s);
+                    }
+                    i += ch_len;
+                }
+            } else {
+                let ch_len = utf8_char_len(c);
+                if let Some(s) = css.get(i..i + ch_len) {
+                    out.push_str(s);
+                }
+                i += ch_len;
+                if c == quote {
+                    quote = 0;
+                }
             }
             continue;
         }

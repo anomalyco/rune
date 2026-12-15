@@ -182,7 +182,7 @@ impl ExactSizeIterator for VisualRunClusters<'_> {}
 pub struct RunGlyphs<'a> {
     pub(super) shaped: &'a ShapedParagraph,
     pub(super) is_rtl: bool,
-    pub(super) slice_end: usize,
+    pub(super) run_end: usize,
     pub(super) cur_start: usize,
     pub(super) cur_end: usize,
     pub(super) j_amt: f32,
@@ -219,7 +219,7 @@ impl Iterator for RunGlyphs<'_> {
                 continue;
             }
             let mut atom_end = ci + 1;
-            while atom_end < self.slice_end && self.shaped.clusters[atom_end].is_ligature_cont() {
+            while atom_end < self.run_end && self.shaped.clusters[atom_end].is_ligature_cont() {
                 atom_end += 1;
             }
             let j_extra = if self.j_amt != 0.0 && c.is_space_or_nbsp() && (atom_end as u32) <= self.j_end {
@@ -242,12 +242,165 @@ impl Iterator for RunGlyphs<'_> {
     }
 }
 
-/// Zero-allocation iterator over a [`GlyphRunView`]'s positioned glyphs (absolute `x`, `y`).
+/// Zero-allocation iterator over a [`GlyphRunView`]'s positioned glyphs (absolute `x`, `y`),
+/// preserving exact LTR and RTL placement for ligatures split across style slices.
 #[derive(Clone, Copy)]
 pub struct PositionedRunGlyphs<'a> {
-    pub(super) inner: RunGlyphs<'a>,
+    pub(super) shaped: &'a ShapedParagraph,
+    pub(super) is_rtl: bool,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) run_end: usize,
+    pub(super) cursor: usize,
     pub(super) x: f32,
     pub(super) baseline: f32,
+    pub(super) j_amt: f32,
+    pub(super) j_end: u32,
+    pub(super) sub_start: usize,
+    pub(super) sub_end: usize,
+    pub(super) sub_gx: f32,
+    pub(super) sub_j_extra: f32,
+    pub(super) sub_update_x: bool,
+}
+
+impl PositionedRunGlyphs<'_> {
+    /// Advances the iterator, returning `(pen_x, relative_glyph)` with exact LTR/RTL
+    /// split-ligature pen positioning (`pen_x`) and glyph-local `(x, y, advance)`.
+    #[inline]
+    pub fn next_with_pen(&mut self) -> Option<(f32, Glyph)> {
+        loop {
+            if self.sub_start < self.sub_end {
+                let g = self.shaped.glyphs[self.sub_start];
+                self.sub_start += 1;
+                let extra = if self.sub_start == self.sub_end { self.sub_j_extra } else { 0.0 };
+                let adv = g.advance + extra;
+                let gx = self.sub_gx;
+                self.sub_gx += adv;
+                if self.sub_update_x {
+                    self.x = self.sub_gx;
+                }
+                return Some((gx, Glyph { id: g.id, x: g.x, y: g.y, advance: adv }));
+            }
+
+            if !self.is_rtl {
+                if self.cursor >= self.end {
+                    return None;
+                }
+                let ci = self.cursor;
+                let c = self.shaped.clusters[ci];
+                if c.is_ligature_cont() {
+                    self.x += c.advance;
+                    self.cursor += 1;
+                    continue;
+                }
+                let mut full_atom_end = ci + 1;
+                while full_atom_end < self.run_end && self.shaped.clusters[full_atom_end].is_ligature_cont() {
+                    full_atom_end += 1;
+                }
+                let j_extra = if self.j_amt != 0.0
+                    && c.is_space_or_nbsp()
+                    && (full_atom_end as u32) <= self.j_end
+                {
+                    self.j_amt
+                } else {
+                    0.0
+                };
+                let full_adv = self.shaped.atom_raw_advance(ci, full_atom_end) + j_extra;
+                let gx = self.x;
+                let is_complete = full_atom_end <= self.end;
+                if is_complete {
+                    self.cursor = full_atom_end;
+                } else {
+                    let mut slice_share = 0.0_f32;
+                    for cl in &self.shaped.clusters[ci..self.end] {
+                        slice_share += cl.advance;
+                    }
+                    self.x += slice_share + j_extra;
+                    self.cursor = self.end;
+                }
+                if c.is_inline_glyph() {
+                    if is_complete {
+                        self.x += full_adv;
+                    }
+                    return Some((gx, Glyph { id: c.glyph_data, x: 0.0, y: 0.0, advance: full_adv }));
+                }
+                let gs = c.glyph_data as usize;
+                let gl = self.shaped.cluster_glyph_len(ci);
+                if gl > 0 {
+                    self.sub_start = gs;
+                    self.sub_end = gs + gl;
+                    self.sub_gx = gx;
+                    self.sub_j_extra = j_extra;
+                    self.sub_update_x = is_complete;
+                } else if is_complete {
+                    self.x += full_adv;
+                }
+            } else {
+                if self.cursor <= self.start {
+                    return None;
+                }
+                let mut ci = self.cursor - 1;
+                while ci > self.start && self.shaped.clusters[ci].is_ligature_cont() {
+                    ci -= 1;
+                }
+                let c = self.shaped.clusters[ci];
+                if c.is_ligature_cont() {
+                    for cl in &self.shaped.clusters[self.start..self.cursor] {
+                        self.x += cl.advance;
+                    }
+                    self.cursor = self.start;
+                    return None;
+                }
+                let mut full_atom_end = ci + 1;
+                while full_atom_end < self.run_end && self.shaped.clusters[full_atom_end].is_ligature_cont() {
+                    full_atom_end += 1;
+                }
+                let j_extra = if self.j_amt != 0.0
+                    && c.is_space_or_nbsp()
+                    && (full_atom_end as u32) <= self.j_end
+                {
+                    self.j_amt
+                } else {
+                    0.0
+                };
+                let full_adv = self.shaped.atom_raw_advance(ci, full_atom_end) + j_extra;
+                let is_complete = full_atom_end <= self.end;
+                let gx = if is_complete {
+                    self.x
+                } else {
+                    let mut outside_left = 0.0_f32;
+                    for cl in &self.shaped.clusters[self.end..full_atom_end] {
+                        outside_left += cl.advance;
+                    }
+                    let mut inside = 0.0_f32;
+                    for cl in &self.shaped.clusters[ci..self.end] {
+                        inside += cl.advance;
+                    }
+                    let origin = self.x - outside_left;
+                    self.x += inside + j_extra;
+                    origin
+                };
+                self.cursor = ci;
+                if c.is_inline_glyph() {
+                    if is_complete {
+                        self.x += full_adv;
+                    }
+                    return Some((gx, Glyph { id: c.glyph_data, x: 0.0, y: 0.0, advance: full_adv }));
+                }
+                let gs = c.glyph_data as usize;
+                let gl = self.shaped.cluster_glyph_len(ci);
+                if gl > 0 {
+                    self.sub_start = gs;
+                    self.sub_end = gs + gl;
+                    self.sub_gx = gx;
+                    self.sub_j_extra = j_extra;
+                    self.sub_update_x = is_complete;
+                } else if is_complete {
+                    self.x += full_adv;
+                }
+            }
+        }
+    }
 }
 
 impl Iterator for PositionedRunGlyphs<'_> {
@@ -255,10 +408,8 @@ impl Iterator for PositionedRunGlyphs<'_> {
 
     #[inline]
     fn next(&mut self) -> Option<Glyph> {
-        let g = self.inner.next()?;
-        let out = Glyph { id: g.id, x: self.x + g.x, y: self.baseline + g.y, advance: g.advance };
-        self.x += g.advance;
-        Some(out)
+        let (gx, g) = self.next_with_pen()?;
+        Some(Glyph { id: g.id, x: gx + g.x, y: self.baseline + g.y, advance: g.advance })
     }
 }
 
@@ -266,20 +417,26 @@ pub(super) fn justify_shift_before_pos(broken: &BrokenParagraph, line_index: usi
     let Some(extra) = broken.line(line_index).and_then(LineView::extra) else { return 0.0 };
     if extra.justify_per_gap == 0.0 || rel_pos == 0 { return 0.0; }
     let range = broken.line_item_range(line_index);
+    let total_clusters = broken.shaped.clusters.len();
     let mut shift = 0.0_f32;
     for &it in &broken.items[range.start..range.start + rel_pos] {
         if !it.is_inline_box() {
             let sl = broken.glyph_slices[it.index as usize];
+            let sl_end = sl.cluster_end as usize;
             let mut ci = sl.cluster_start as usize;
-            while ci < sl.cluster_end as usize {
+            while ci < sl_end {
+                if broken.shaped.clusters[ci].is_ligature_cont() {
+                    ci += 1;
+                    continue;
+                }
                 let mut atom_end = ci + 1;
-                while atom_end < sl.cluster_end as usize && broken.shaped.clusters[atom_end].is_ligature_cont() {
+                while atom_end < total_clusters && broken.shaped.clusters[atom_end].is_ligature_cont() {
                     atom_end += 1;
                 }
                 if broken.shaped.clusters[ci].is_space_or_nbsp() && (atom_end as u32) <= extra.justify_end_cluster {
                     shift += extra.justify_per_gap;
                 }
-                ci = atom_end;
+                ci = atom_end.min(sl_end);
             }
         }
     }

@@ -161,10 +161,11 @@ web-browser = ["rune-image/web-browser", "rune-text/web-browser"]
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media
 # backend are omitted so size-constrained web builds pay zero bytes. No effect on native targets.
 web-video = ["media", "rune-media?/web-video"]
-# PNG, APNG, and ICNS PNG decoding/encoding (`png`), plus PNG-backed desktop helpers
-# (`TrayIcon::from_png`, `Cursor::Image`, `set_app_icon`, `rune-text` bitmap strikes,
-# and desktop `arboard/image-data` / `ClipboardImage::to_rgba`). Off (for example with
-# `default-features = false`), `ClipboardImage::from_rgba`, `DragImage::from_rgba`, and 8-bit
+# PNG, APNG, and ICNS PNG decoding and straight-alpha RGBA8 PNG encoding (`encode_png_rgba8`,
+# `png`), plus PNG-backed desktop helpers (`TrayIcon::from_png`, `Cursor::Image`, `set_app_icon`,
+# `rune-text` bitmap strikes, and desktop `arboard/image-data` / `ClipboardImage::to_rgba`).
+# Off (for example with `default-features = false`), `encode_png_rgba8` returns an `ImageError`
+# naming `png` on any target, `ClipboardImage::from_rgba`, `DragImage::from_rgba`, and 8-bit
 # `write_png` keep working via the dependency-free stored-block PNG writer, browser `wasm32`
 # decodes PNG/ICNS through `createImageBitmap`, and native PNG decode paths return unsupported.
 png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:png"]
@@ -423,7 +424,6 @@ half = { workspace = true }
 # The HLSL wgpu generates, for the precompiled uber shader (`render/dxbc_tests.rs`).
 log = "0.4"
 # WGSL validation in mask/motion-blur/transform unit tests.
-naga = { version = "~30.0.1", default-features = false, features = ["wgsl-in", "glsl-out"] }
 rune-render = { workspace = true, features = ["test-hooks"] }
 serde_json = { workspace = true }
 # Experimental skrifa/zeno oracle in `examples/text_quality.rs`.
@@ -437,9 +437,6 @@ zeno = { workspace = true }
 image = { workspace = true, features = ["png"] }
 png = { workspace = true }
 
-# `metallib::uber_msl` test helper even under `--no-default-features --tests`.
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-naga = { version = "~30.0.1", default-features = false, features = ["msl-out"] }
 
 # A UI Automation client for `tests/gui_harness/accessibility_windows.rs`.
 [target.'cfg(target_os = "windows")'.dev-dependencies]

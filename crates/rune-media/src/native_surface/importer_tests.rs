@@ -38,9 +38,35 @@ fn fs() -> @location(0) vec4<f32> {
             .into(),
         ),
     });
+    let bgl = gpu.device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+        label: Some("sample-bgra-test"),
+        entries: &[
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Texture {
+                    sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: rune_gpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let layout = gpu.device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+        label: Some("sample-bgra-test"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
     let pipeline = gpu.device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
         label: Some("sample-bgra-test"),
-        layout: None,
+        layout: Some(&layout),
         vertex: rune_gpu::VertexState {
             module: &shader,
             entry_point: Some("vs"),
@@ -373,9 +399,35 @@ fn fs() -> @location(0) vec4<f32> {
             .into(),
         ),
     });
+    let bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+        label: Some("sample-rgba16f-test"),
+        entries: &[
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Texture {
+                    sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: rune_gpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+        label: Some("sample-rgba16f-test"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
     let pipeline = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
         label: Some("sample-rgba16f-test"),
-        layout: None,
+        layout: Some(&layout),
         vertex: rune_gpu::VertexState {
             module: &shader,
             entry_point: Some("vs"),

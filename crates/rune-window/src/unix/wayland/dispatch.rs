@@ -239,7 +239,7 @@ impl Dispatch<XdgSurface, WindowObjectData> for WaylandState {
             state.events_sink.push_window_event(WindowEvent::Occluded(occluded), window_id);
         }
         if outcome.resized {
-            state.events_sink.push_window_event(WindowEvent::Resized(phys), window_id);
+            state.events_sink.push_resized_coalesced(phys, window_id);
         }
         if let Some(flag) = state.redraw_flags.get(&window_id) {
             flag.store(true, Ordering::Release);

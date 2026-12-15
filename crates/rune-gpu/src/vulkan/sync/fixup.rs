@@ -1,0 +1,230 @@
+//! Submission-time layout fixup planning and per-command-buffer preamble materialization (P1-1).
+//!
+//! Keeps a per-submit working subresource state map so:
+//! - Command buffers that assumed `VK_IMAGE_LAYOUT_UNDEFINED` never emit an illegal
+//!   `VkImageMemoryBarrier` with `newLayout = UNDEFINED` (`VUID-VkImageMemoryBarrier-newLayout-01198`),
+//!   instead synchronizing prior accesses with a `VkMemoryBarrier`.
+//! - Multi-command-buffer batches emit interleaved per-CB preambles immediately ahead of each `cb_i`,
+//!   reconciling against `cb_{i-1}`'s final state without mutating global texture state before
+//!   `vkQueueSubmit` succeeds.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use ash::vk;
+
+use crate::types::TextureAspect;
+use crate::vulkan::command::{VulkanCommandBuffer, VulkanCommandEncoder};
+use crate::vulkan::device::{ImageAccessState, VulkanDeviceShared};
+use crate::vulkan::{VulkanError, texture_aspect_flags};
+
+/// Pure, hardware-free description of one subresource transition recorded in a command buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FixupTransition {
+    pub(crate) tex_key: usize,
+    pub(crate) image: vk::Image,
+    pub(crate) aspect_mask: vk::ImageAspectFlags,
+    pub(crate) mip: u32,
+    pub(crate) layer: u32,
+    pub(crate) assumed_initial: ImageAccessState,
+    pub(crate) final_state: ImageAccessState,
+}
+
+/// Planned global `VkMemoryBarrier` emitted ahead of a command buffer when `assumed_initial` is
+/// `UNDEFINED` and prior accesses or layout state must be synchronized without transitioning into
+/// `UNDEFINED`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MemoryFixupBarrier {
+    pub(crate) src_stage: vk::PipelineStageFlags,
+    pub(crate) dst_stage: vk::PipelineStageFlags,
+    pub(crate) barrier: vk::MemoryBarrier<'static>,
+}
+
+/// Planned `VkImageMemoryBarrier` reconciling a subresource's tracked state to `assumed_initial`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ImageFixupBarrier {
+    pub(crate) src_stage: vk::PipelineStageFlags,
+    pub(crate) dst_stage: vk::PipelineStageFlags,
+    pub(crate) barrier: vk::ImageMemoryBarrier<'static>,
+}
+
+/// Barriers to emit in a preamble command buffer immediately before `cb_i`.
+#[derive(Default, Debug)]
+pub(crate) struct CbFixupPlan {
+    pub(crate) memory_barriers: Vec<MemoryFixupBarrier>,
+    pub(crate) image_barriers: Vec<ImageFixupBarrier>,
+}
+
+impl CbFixupPlan {
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.memory_barriers.is_empty() && self.image_barriers.is_empty()
+    }
+}
+
+/// Resolves a valid Vulkan `srcStageMask` for `access`, never pairing `TOP_OF_PIPE` with a
+/// non-empty access mask.
+#[inline]
+fn resolve_src_stage(
+    stage: vk::PipelineStageFlags,
+    access: vk::AccessFlags,
+) -> vk::PipelineStageFlags {
+    if stage.is_empty() {
+        if access.is_empty() {
+            vk::PipelineStageFlags::TOP_OF_PIPE
+        } else {
+            vk::PipelineStageFlags::ALL_COMMANDS
+        }
+    } else if stage == vk::PipelineStageFlags::TOP_OF_PIPE && !access.is_empty() {
+        vk::PipelineStageFlags::ALL_COMMANDS
+    } else {
+        stage
+    }
+}
+
+/// Plans per-command-buffer layout and memory fixup barriers for an entire submission batch without
+/// mutating global texture subresource state.
+///
+/// The working `(tex_key, mip, layer) -> ImageAccessState` map is lazily seeded on first touch via
+/// `snapshot`, then advanced to each `cb_i`'s `final_state` before planning `cb_{i+1}`.
+pub(crate) fn plan_batch_layout_fixups<F>(
+    batches: &[Vec<FixupTransition>],
+    mut snapshot: F,
+) -> Vec<CbFixupPlan>
+where
+    F: FnMut(usize, usize, &FixupTransition) -> ImageAccessState,
+{
+    let mut working: HashMap<(usize, u32, u32), ImageAccessState> = HashMap::new();
+    let mut plans = Vec::with_capacity(batches.len());
+
+    for (cb_idx, transitions) in batches.iter().enumerate() {
+        let mut plan = CbFixupPlan::default();
+
+        for (tr_idx, tr) in transitions.iter().enumerate() {
+            let key = (tr.tex_key, tr.mip, tr.layer);
+            let cur = *working
+                .entry(key)
+                .or_insert_with(|| snapshot(cb_idx, tr_idx, tr));
+
+            if matches!(
+                tr.assumed_initial.layout,
+                vk::ImageLayout::UNDEFINED | vk::ImageLayout::PREINITIALIZED
+            ) {
+                // Never emit a VkImageMemoryBarrier with `newLayout = UNDEFINED` (VUID-01198).
+                // Synchronize any prior layout/access via a global VkMemoryBarrier instead so
+                // `cb_i`'s own `UNDEFINED -> dst` transition is ordered after prior GPU work.
+                if cur.layout != vk::ImageLayout::UNDEFINED
+                    || cur.has_write_access()
+                    || !cur.access.is_empty()
+                {
+                    let src_stage = resolve_src_stage(cur.stage, cur.access);
+                    plan.memory_barriers.push(MemoryFixupBarrier {
+                        src_stage,
+                        dst_stage: vk::PipelineStageFlags::ALL_COMMANDS,
+                        barrier: vk::MemoryBarrier::default()
+                            .src_access_mask(cur.access)
+                            .dst_access_mask(
+                                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                            ),
+                    });
+                }
+            } else if cur.layout != tr.assumed_initial.layout || cur.has_write_access() {
+                let src_stage = resolve_src_stage(cur.stage, cur.access);
+                let dst_stage = if tr.assumed_initial.stage.is_empty() {
+                    vk::PipelineStageFlags::ALL_COMMANDS
+                } else {
+                    tr.assumed_initial.stage
+                };
+                plan.image_barriers.push(ImageFixupBarrier {
+                    src_stage,
+                    dst_stage,
+                    barrier: vk::ImageMemoryBarrier::default()
+                        .src_access_mask(cur.access)
+                        .dst_access_mask(tr.assumed_initial.access)
+                        .old_layout(cur.layout)
+                        .new_layout(tr.assumed_initial.layout)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(tr.image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: tr.aspect_mask,
+                            base_mip_level: tr.mip,
+                            level_count: 1,
+                            base_array_layer: tr.layer,
+                            layer_count: 1,
+                        }),
+                });
+            }
+        }
+
+        // Advance per-submit working state to `cb_i`'s final state before planning `cb_{i+1}`,
+        // leaving global `subresource_states` untouched until `vkQueueSubmit` succeeds.
+        for tr in transitions {
+            working.insert((tr.tex_key, tr.mip, tr.layer), tr.final_state);
+        }
+
+        plans.push(plan);
+    }
+
+    plans
+}
+
+/// Materializes one optional preamble `VulkanCommandBuffer` per input command buffer, intended to
+/// be interleaved immediately ahead of `cbs[i]` in the same `vkQueueSubmit` batch.
+pub(crate) fn build_interleaved_layout_fixups(
+    shared: &Arc<VulkanDeviceShared>,
+    cbs: &[VulkanCommandBuffer],
+) -> Result<Vec<Option<VulkanCommandBuffer>>, VulkanError> {
+    if cbs.iter().all(|cb| cb.uses.image_transitions.is_empty()) {
+        return Ok((0..cbs.len()).map(|_| None).collect());
+    }
+
+    let batches: Vec<Vec<FixupTransition>> = cbs
+        .iter()
+        .map(|cb| {
+            cb.uses
+                .image_transitions
+                .iter()
+                .map(|tr| FixupTransition {
+                    tex_key: Arc::as_ptr(&tr.texture.inner).addr(),
+                    image: tr.texture.raw(),
+                    aspect_mask: texture_aspect_flags(tr.texture.format(), TextureAspect::All),
+                    mip: tr.mip,
+                    layer: tr.layer,
+                    assumed_initial: tr.assumed_initial,
+                    final_state: tr.final_state,
+                })
+                .collect()
+        })
+        .collect();
+
+    let plans = plan_batch_layout_fixups(&batches, |cb_idx, tr_idx, tr| {
+        cbs[cb_idx].uses.image_transitions[tr_idx]
+            .texture
+            .inner
+            .snapshot_subresource(tr.mip, tr.layer)
+    });
+
+    let mut preambles = Vec::with_capacity(plans.len());
+    for plan in plans {
+        if plan.is_empty() {
+            preambles.push(None);
+            continue;
+        }
+        let mut enc = VulkanCommandEncoder::new(shared)?;
+        for mb in plan.memory_barriers {
+            // SAFETY: global memory barrier synchronizing prior GPU accesses before `cb_i`.
+            unsafe {
+                enc.pipeline_barrier_raw(mb.src_stage, mb.dst_stage, &[mb.barrier], &[], &[]);
+            }
+        }
+        for ib in plan.image_barriers {
+            // SAFETY: `ib.barrier.image` belongs to `cb_i` in the same `vkQueueSubmit` batch.
+            unsafe {
+                enc.pipeline_barrier_raw(ib.src_stage, ib.dst_stage, &[], &[], &[ib.barrier]);
+            }
+        }
+        preambles.push(Some(enc.finish()?));
+    }
+    Ok(preambles)
+}

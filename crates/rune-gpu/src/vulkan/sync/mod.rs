@@ -15,7 +15,11 @@ use super::command::{SubresourceTransition, VulkanCommandBuffer, VulkanCommandEn
 use super::device::{TimelineSource, VulkanDeviceShared, VulkanTexture};
 use super::readback::{UploadRef, UploadSlab, UploadSliceGuard, VulkanBuffer};
 use super::swapchain::{SwapchainRetired, VulkanSurfaceTexture};
-use crate::types::{Extent3d, Origin3d, TextureAspect};
+use crate::types::{Extent3d, Origin3d};
+
+mod fixup;
+#[cfg(test)]
+mod tests;
 
 /// Cycle-free raw GPU handle kept alive until its submission serial finishes on the GPU (P1-4).
 ///
@@ -39,12 +43,15 @@ pub enum RetainedObject {
 #[derive(Default)]
 pub struct RetainedResources {
     entries: VecDeque<(u64, Vec<RetainedObject>)>,
+    deferred: Vec<RetainedObject>,
 }
 
 impl RetainedResources {
     pub fn push(&mut self, serial: u64, resources: Vec<RetainedObject>) {
         if !resources.is_empty() { self.entries.push_back((serial, resources)); }
     }
+
+    pub(crate) fn push_deferred(&mut self, obj: RetainedObject) { self.deferred.push(obj); }
 
     pub fn take_completed(&mut self, completed_serial: u64) -> Vec<RetainedObject> {
         let mut out = Vec::new();
@@ -61,7 +68,42 @@ impl RetainedResources {
     pub fn drain_all(&mut self) -> Vec<RetainedObject> {
         let mut out = Vec::new();
         while let Some((_, mut batch)) = self.entries.pop_front() { out.append(&mut batch); }
+        out.append(&mut self.deferred);
         out
+    }
+
+    /// Extracts every queued or deferred `RetainedObject` matching `pred`, preserving FIFO order.
+    pub(crate) fn take_matching(&mut self, mut pred: impl FnMut(&RetainedObject) -> bool) -> Vec<RetainedObject> {
+        let mut extracted = Vec::new();
+        self.entries.retain_mut(|(_, batch)| {
+            let mut keep = Vec::with_capacity(batch.len());
+            for item in batch.drain(..) {
+                if pred(&item) { extracted.push(item); } else { keep.push(item); }
+            }
+            *batch = keep;
+            !batch.is_empty()
+        });
+        let mut keep_deferred = Vec::with_capacity(self.deferred.len());
+        for item in self.deferred.drain(..) {
+            if pred(&item) { extracted.push(item); } else { keep_deferred.push(item); }
+        }
+        self.deferred = keep_deferred;
+        extracted
+    }
+
+    /// Returns the maximum submission serial among queued entries matching `pred`, if any.
+    #[must_use]
+    pub(crate) fn max_serial_matching(
+        &self,
+        mut pred: impl FnMut(&RetainedObject) -> bool,
+    ) -> Option<u64> {
+        let mut max_serial: Option<u64> = None;
+        for (serial, batch) in &self.entries {
+            if batch.iter().any(&mut pred) {
+                max_serial = Some(max_serial.map_or(*serial, |m| m.max(*serial)));
+            }
+        }
+        max_serial
     }
 
     #[must_use] pub fn pending_batches(&self) -> usize { self.entries.len() }
@@ -370,15 +412,52 @@ impl VulkanSync {
         }
     }
 
-    pub(crate) fn shutdown(&self, shared: &VulkanDeviceShared) {
+    /// Keeps `obj` queued without immediate destruction until a confirmed idle drain or device teardown.
+    pub(crate) fn defer_retire(&self, shared: &VulkanDeviceShared, obj: RetainedObject) {
+        if shared.is_hardware_lost() { release_retained(shared, vec![obj]); return; }
+        lock_unpoison(&self.state).retained.push_deferred(obj);
+    }
+
+    /// Waits for pending GPU work (including queued `vkQueuePresentKHR`) and destroys every
+    /// retired `VkSwapchainKHR` associated with `surface`. If waiting fails with a non-device-loss
+    /// error, leaves swapchains safely queued rather than destroying them while present may run.
+    pub(crate) fn drain_surface_swapchains(&self, shared: &VulkanDeviceShared, surface: vk::SurfaceKHR) {
+        if !super::surface::wait_graphics_queue_idle(shared) { return; }
+        let max_serial = {
+            let state = lock_unpoison(&self.state);
+            state.retained.max_serial_matching(|obj| {
+                matches!(obj, RetainedObject::SwapchainGen(r) if r.surface_raw() == surface)
+            })
+        };
+        if !shared.is_hardware_lost() {
+            if let Some(serial) = max_serial.filter(|&s| s > 0) {
+                self.wait_for_serial(shared, serial, Some(Duration::from_secs(5))).ok();
+            }
+        }
+        let matching = {
+            let mut state = lock_unpoison(&self.state);
+            state.retained.take_matching(|obj| {
+                matches!(obj, RetainedObject::SwapchainGen(r) if r.surface_raw() == surface)
+            })
+        };
+        release_retained(shared, matching);
+    }
+
+    /// Drains GPU work and destroys retained objects and sync primitives. Returns `true` when the
+    /// queue/device is confirmed idle or hardware-lost (safe to destroy the parent `VkDevice`), or
+    /// `false` if waiting failed with a non-device-loss error and live GPU objects were leaked.
+    #[must_use]
+    pub(crate) fn shutdown(&self, shared: &VulkanDeviceShared) -> bool {
+        if !super::surface::wait_graphics_queue_idle(shared) {
+            // Non-device-loss idle wait failure: leak pending retained objects (including deferred
+            // swapchains + `Arc<VulkanSurfaceHandle>`), semaphores, and fences so neither child
+            // handles nor `VkDevice` are destroyed while presentation/GPU work may still run.
+            core::mem::forget(lock_unpoison(&self.state).retained.drain_all());
+            return false;
+        }
         if !shared.is_hardware_lost() {
             let target = self.last_submitted.load(Ordering::Acquire);
-            if target > 0 {
-                self.wait_for_serial(shared, target, Some(Duration::from_secs(5))).ok();
-            }
-            let _guard = lock_unpoison(&shared.queue_lock);
-            // SAFETY: serialized via `queue_lock`; waits for queue idle before teardown.
-            unsafe { shared.raw.queue_wait_idle(shared.graphics_queue) }.ok();
+            if target > 0 { self.wait_for_serial(shared, target, Some(Duration::from_secs(5))).ok(); }
         }
         let (drained, sem_to_destroy, fences_to_destroy) = {
             let mut state = lock_unpoison(&self.state);
@@ -407,6 +486,7 @@ impl VulkanSync {
             // SAFETY: queue is idle or device lost.
             unsafe { shared.raw.destroy_fence(fence, None) };
         }
+        true
     }
 
     fn advance_completed(&self, completed: u64) {
@@ -588,19 +668,20 @@ impl VulkanQueue {
             }
         }
 
-        // P1-1: build preamble fixup command buffer if any subresource's global layout diverged
-        // from an encoder's assumed initial state (e.g. reordered submits).
-        let preamble = build_layout_fixup_cb(&self.shared, &command_buffers)?;
+        // P1-1: build per-CB interleaved preamble fixups reconciling both pre-submit global state
+        // and intra-batch transitions across command buffers.
+        let mut preambles = fixup::build_interleaved_layout_fixups(&self.shared, &command_buffers)?;
         let (serial, signal) = self.shared.sync.prepare_submit(&self.shared.raw)?;
 
-        let mut raw_cbs = Vec::with_capacity(command_buffers.len() + usize::from(preamble.is_some()));
+        let preamble_count = preambles.iter().filter(|p| p.is_some()).count();
+        let mut raw_cbs = Vec::with_capacity(command_buffers.len() + preamble_count);
         let mut retained: Vec<RetainedObject> = Vec::new();
         let mut extra_slabs: Vec<Arc<UploadSlab>> = Vec::new();
-        if let Some(mut pre) = preamble {
-            raw_cbs.push(pre.raw);
-            if let Some(pool) = pre.pool.take() { retained.push(RetainedObject::CommandPool(pool)); }
-        }
-        for cb in &mut command_buffers {
+        for (pre_slot, cb) in preambles.iter_mut().zip(command_buffers.iter_mut()) {
+            if let Some(mut pre) = pre_slot.take() {
+                raw_cbs.push(pre.raw);
+                if let Some(pool) = pre.pool.take() { retained.push(RetainedObject::CommandPool(pool)); }
+            }
             raw_cbs.push(cb.raw);
             extra_slabs.extend(cb.uses.upload_slabs.iter().cloned());
             if let Some(pool) = cb.pool.take() { retained.push(RetainedObject::CommandPool(pool)); }
@@ -708,95 +789,11 @@ impl VulkanQueue {
     }
 }
 
-/// Emits a preamble fixup command buffer if any subresource's globally committed layout differs
-/// from the encoder's assumed initial layout (P1-1).
-fn build_layout_fixup_cb(
-    shared: &Arc<VulkanDeviceShared>,
-    cbs: &[VulkanCommandBuffer],
-) -> Result<Option<VulkanCommandBuffer>, VulkanError> {
-    let mut barriers: Vec<(vk::PipelineStageFlags, vk::PipelineStageFlags, vk::ImageMemoryBarrier<'static>)> = Vec::new();
-    for cb in cbs {
-        for tr in &cb.uses.image_transitions {
-            let cur = tr.texture.inner.snapshot_subresource(tr.mip, tr.layer);
-            if cur.layout != tr.assumed_initial.layout {
-                barriers.push((
-                    cur.stage,
-                    tr.assumed_initial.stage,
-                    vk::ImageMemoryBarrier::default()
-                        .src_access_mask(cur.access)
-                        .dst_access_mask(tr.assumed_initial.access)
-                        .old_layout(cur.layout)
-                        .new_layout(tr.assumed_initial.layout)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(tr.texture.raw())
-                        .subresource_range(vk::ImageSubresourceRange {
-                            aspect_mask: super::texture_aspect_flags(tr.texture.format(), TextureAspect::All),
-                            base_mip_level: tr.mip,
-                            level_count: 1,
-                            base_array_layer: tr.layer,
-                            layer_count: 1,
-                        }),
-                ));
-            }
-        }
-    }
-    if barriers.is_empty() { return Ok(None); }
-    let mut enc = VulkanCommandEncoder::new(shared)?;
-    for (src_s, dst_s, b) in barriers {
-        // SAFETY: `b.image` belongs to `cb` in the same `vkQueueSubmit` batch.
-        unsafe { enc.pipeline_barrier_raw(src_s, dst_s, &[], &[], &[b]) };
-    }
-    Ok(Some(enc.finish()?))
-}
-
 fn apply_final_image_states(transitions: &[SubresourceTransition]) {
     for tr in transitions {
         let idx = tr.texture.inner.subresource_index(tr.mip, tr.layer);
         if let Some(slot) = lock_unpoison(&tr.texture.inner.subresource_states).get_mut(idx) {
             *slot = tr.final_state;
         }
-    }
-}
-#[cfg(test)]
-mod fence_ring_tests {
-    use super::*;
-    use crate::types::{DeviceDescriptor, InstanceFlags, PowerPreference};
-    use crate::vulkan::VulkanInstance;
-
-    #[test]
-    fn fence_ring_concurrent_waiters_pin_slots_safely() {
-        let Ok(inst) = VulkanInstance::new(InstanceFlags::empty()) else { return };
-        let Ok(Some(adapter)) = inst.request_adapter(PowerPreference::None, None) else { return };
-        let Ok((device, _queue)) = adapter.open(&DeviceDescriptor::default()) else { return };
-        let sync = Arc::new(VulkanSync::new(device.raw(), TimelineSource::None).expect("fence sync"));
-        assert!(!sync.uses_timeline_semaphore());
-
-        for _ in 0..4 {
-            let (serial, signal) = sync.prepare_submit(&device.shared.raw).expect("prepare");
-            let fence = match &signal {
-                SubmitSignal::Fence { slot, .. } => slot.raw,
-                SubmitSignal::Timeline { .. } => unreachable!(),
-            };
-            {
-                let _q = lock_unpoison(&device.shared.queue_lock);
-                // SAFETY: empty submit signaling `fence` on `graphics_queue`.
-                unsafe { device.shared.raw.queue_submit(device.shared.graphics_queue, &[], fence) }.expect("submit");
-            }
-            sync.commit_submit(signal, Vec::new());
-
-            let mut threads = Vec::new();
-            for _ in 0..4 {
-                let s = Arc::clone(&sync);
-                let sh = Arc::clone(&device.shared);
-                threads.push(std::thread::spawn(move || {
-                    assert!(s.wait_for_serial(&sh, serial, Some(Duration::from_secs(5))).expect("wait"));
-                    let _ = s.poll_completed(&sh).expect("poll");
-                }));
-            }
-            for t in threads { t.join().expect("join"); }
-            assert!(sync.last_completed_serial() >= serial);
-        }
-        sync.shutdown(&device.shared);
     }
 }
