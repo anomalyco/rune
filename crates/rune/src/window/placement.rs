@@ -66,10 +66,10 @@ impl<S> AppPlacement<S> {
     /// Clears any prior `logical_position` or `centered` request when a later `WindowOptions`
     /// sets an explicit physical `position`.
     pub(crate) fn override_from_options(&mut self, options: &WindowOptions) {
-        if options.position.is_some() {
-            self.logical_position = None;
-            self.centered = false;
-        }
+        override_from_options_core(
+            &mut self.logical_position, &mut self.centered,
+            options,
+        );
     }
 }
 
@@ -175,9 +175,9 @@ impl<S: 'static> crate::App<S> {
     ///     .run();
     /// ```
     pub fn logical_position(mut self, position: (f64, f64)) -> Self {
-        self.window_options.position = None;
-        self.placement.logical_position = Some(position);
-        self.placement.centered = false;
+        apply_logical_position_core(
+            &mut self.window_options, &mut self.placement.logical_position, &mut self.placement.centered, position,
+        );
         self
     }
 
@@ -213,9 +213,9 @@ impl<S: 'static> crate::App<S> {
     ///     .run();
     /// ```
     pub fn centered(mut self) -> Self {
-        self.window_options.position = None;
-        self.placement.logical_position = None;
-        self.placement.centered = true;
+        apply_centered_core(
+            &mut self.window_options, &mut self.placement.logical_position, &mut self.placement.centered,
+        );
         self
     }
 
@@ -245,16 +245,14 @@ impl<S: 'static> crate::App<S> {
     ///     .run();
     /// ```
     pub fn window_placement(mut self, placement: WindowPlacement) -> Self {
-        self.window_options.position = None;
-        if placement_has_size(&placement) {
-            self.window_options.physical_size = None;
-        }
-        self.placement.logical_position = None;
-        self.placement.initial_placement = Some(placement);
-        self.placement.centered = false;
-        self.open_as = OpenAs::Normal
-            .maximized(placement.maximized)
-            .full_screen(placement.full_screen);
+        apply_window_placement_core(
+            &mut self.window_options,
+            &mut self.placement.logical_position,
+            &mut self.placement.initial_placement,
+            &mut self.placement.centered,
+            &mut self.open_as,
+            placement,
+        );
         self
     }
 }
@@ -294,10 +292,7 @@ impl<S: 'static> crate::WindowSpec<S> {
     /// Reopens this window at a previously saved [`WindowPlacement`], like
     /// [`App::window_placement`](crate::App::window_placement).
     pub fn window_placement(mut self, placement: WindowPlacement) -> Self {
-        self.options.position = None;
-        if placement_has_size(&placement) {
-            self.options.physical_size = None;
-        }
+        apply_spec_window_placement_core(&mut self.options, &placement);
         self.app = self.app.window_placement(placement);
         self
     }
@@ -311,6 +306,70 @@ impl<S: 'static> crate::AppHandle<S> {
     #[inline]
     pub fn set_logical_position(&self, position: (f64, f64)) {
         self.shared.core.set_logical_position(position);
+    }
+}
+
+#[inline(never)]
+fn override_from_options_core(
+    logical_position: &mut Option<(f64, f64)>,
+    centered: &mut bool,
+    options: &WindowOptions,
+) {
+    if options.position.is_some() {
+        *logical_position = None;
+        *centered = false;
+    }
+}
+
+#[inline(never)]
+fn apply_logical_position_core(
+    window_options: &mut WindowOptions,
+    logical_position: &mut Option<(f64, f64)>,
+    centered: &mut bool,
+    position: (f64, f64),
+) {
+    window_options.position = None;
+    *logical_position = Some(position);
+    *centered = false;
+}
+
+#[inline(never)]
+fn apply_centered_core(
+    window_options: &mut WindowOptions,
+    logical_position: &mut Option<(f64, f64)>,
+    centered: &mut bool,
+) {
+    window_options.position = None;
+    *logical_position = None;
+    *centered = true;
+}
+
+#[inline(never)]
+fn apply_window_placement_core(
+    window_options: &mut WindowOptions,
+    logical_position: &mut Option<(f64, f64)>,
+    initial_placement: &mut Option<WindowPlacement>,
+    centered: &mut bool,
+    open_as: &mut OpenAs,
+    placement: WindowPlacement,
+) {
+    window_options.position = None;
+    if placement_has_size(&placement) {
+        window_options.physical_size = None;
+    }
+    *logical_position = None;
+    *initial_placement = Some(placement);
+    *centered = false;
+    *open_as = OpenAs::Normal
+        .maximized(placement.maximized)
+        .full_screen(placement.full_screen);
+}
+
+#[inline(never)]
+fn apply_spec_window_placement_core(options: &mut WindowOptions, placement: &WindowPlacement) {
+    options.position = None;
+    if placement_has_size(placement) {
+        options.physical_size = None;
     }
 }
 

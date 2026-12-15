@@ -108,7 +108,7 @@ impl AnyWindowSpec {
         match self.0.into_shared_any() {
             Ok(boxed) => match boxed.downcast::<(super::SharedWindowSpec<S>, crate::WindowHandle)>() {
                 Ok(pair) => Ok(*pair),
-                Err(_) => unreachable!("App<S>::windows only holds SharedWindowSpec<S> for its own S"),
+                Err(_) => shared_spec_type_mismatch(),
             },
             Err(erased) => Err(Self(erased)),
         }
@@ -305,6 +305,32 @@ fn wants_mobile_prewarm_core(cpu_first: crate::CpuFirst, has_gpu: bool, env_cpu_
     cpu_first.resolve(env_cpu_first).mobile_auto_prewarm(has_gpu)
 }
 
+#[cold]
+#[inline(never)]
+fn shared_spec_type_mismatch() -> ! {
+    unreachable!("App<S>::windows only holds SharedWindowSpec<S> for its own S")
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn prepare_web_island_control(
+    canvas_id: Option<&str>,
+) -> Result<(String, std::sync::Arc<crate::app::IslandControl>), String> {
+    let Some(canvas_id) = canvas_id else {
+        return Err("web extra windows without canvas_id must open in-canvas".into());
+    };
+    let canvas_id = canvas_id.to_owned();
+    let control = crate::app::IslandControl::new(canvas_id.clone());
+    Ok((canvas_id, control))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[cold]
+#[inline(never)]
+fn shared_web_island_error() -> String {
+    "shared native windows are unsupported on web; use App::web_island or WebIsland".to_owned()
+}
+
 #[cfg(any(target_arch = "wasm32", test))]
 #[cold]
 #[inline(never)]
@@ -408,11 +434,8 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     #[cfg(target_arch = "wasm32")]
     fn into_web_island(self: Box<Self>) -> Result<crate::platform::web::PendingIsland, String> {
         let Erased { mut spec, .. } = *self;
-        let Some(canvas_id) = spec.app.canvas_id.clone() else {
-            return Err("web extra windows without canvas_id must open in-canvas".into());
-        };
+        let (canvas_id, control) = prepare_web_island_control(spec.app.canvas_id.as_deref())?;
         spec.app.window_options = spec.options;
-        let control = crate::app::IslandControl::new(canvas_id.clone());
         crate::platform::web::pending_island_from_app(canvas_id, spec.key, spec.app, control, false)
     }
     #[cfg(any(target_arch = "wasm32", test))]
@@ -497,7 +520,7 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
     }
     #[cfg(target_arch = "wasm32")]
     fn into_web_island(self: Box<Self>) -> Result<crate::platform::web::PendingIsland, String> {
-        Err("shared native windows are unsupported on web; use App::web_island or WebIsland".into())
+        Err(shared_web_island_error())
     }
     #[cfg(any(target_arch = "wasm32", test))]
     fn into_web_in_canvas(self: Box<Self>) -> Result<crate::platform::web_math::in_canvas::PendingInCanvasWindow, String> {
