@@ -893,6 +893,9 @@ fn every_builtin_shader_has_precompiled_spv() {
     for (label, wgsl) in vulkan_extra_core_shaders() {
         check_lookup(label, &wgsl);
     }
+    for (label, wgsl) in extra_archived_shaders() {
+        check_lookup(label, &wgsl);
+    }
 
     let lb = layer_blur_wgsl.expect("layer_blur.wgsl in inventory");
     for (mode, additive) in [(0.0, 0.0), (0.0, 1.0), (2.0, 0.0), (2.0, 1.0), (3.0, 0.0)] {
@@ -912,7 +915,142 @@ fn every_builtin_shader_has_precompiled_spv() {
     );
     assert_eq!(
         all_table_keys.len(),
-        64,
-        "expected 59 built-in shaders + 5 layer_blur override variants = 64 SPIR-V entries"
+        72,
+        "expected 67 built-in shaders + 5 layer_blur override variants = 72 SPIR-V entries (71 unique)"
     );
+}
+
+fn extract_escaped_wgsl(rs_src: &str, marker: &str) -> String {
+    let lf = rs_src.replace("\r\n", "\n");
+    let rest = lf
+        .split_once(marker)
+        .unwrap_or_else(|| panic!("missing escaped WGSL marker: {marker:?}"))
+        .1;
+    let mut out = String::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return out,
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('\n') => {
+                    while let Some(&next) = chars.peek() {
+                        if matches!(next, ' ' | '\t' | '\n' | '\r') {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                other => panic!("unsupported escape \\{other:?}"),
+            },
+            c => out.push(c),
+        }
+    }
+    panic!("unterminated escaped WGSL string")
+}
+
+fn extra_archived_shaders() -> Vec<(&'static str, String)> {
+    let dmabuf = include_str!("../../rune-media/src/native_surface/dmabuf_format.rs");
+    let hdr = include_str!("../../rune/src/tooling/headless/hdr_encode.rs");
+    let vd = include_str!("../../rune/src/tooling/virtual_desktop/composite.rs");
+    vec![
+        ("rune/hdr_encode", extract_raw_wgsl(hdr, "pub(super) const WGSL: &str = r#\"")),
+        ("rune/virtual_desktop_composite", extract_raw_wgsl(vd, "pub(super) const SHADER: &str = r#\"")),
+        ("rune-media/dmabuf_alpha_fill", extract_escaped_wgsl(dmabuf, "pub(crate) const ALPHA_FILL_WGSL: &str = \"")),
+        ("rune-media/dmabuf_swap_rb", extract_escaped_wgsl(dmabuf, "pub(crate) const SWAP_RB_WGSL: &str = \"")),
+        ("rune-media/grade_single.wgsl", include_str!("../../rune-media/src/grade/pass_single.wgsl").to_owned()),
+        ("rune-media/grade_lut.wgsl", include_str!("../../rune-media/src/grade/pass_lut.wgsl").to_owned()),
+        ("rune-media/grade_dual.wgsl", include_str!("../../rune-media/src/grade/pass_dual.wgsl").to_owned()),
+        ("rune-media/grade_external.wgsl", include_str!("../../rune-media/src/grade/pass_external.wgsl").to_owned()),
+    ]
+}
+
+fn parse_dxbc_entries(src: &str, marker: &str) -> Vec<rune_gpu::BuiltinDxbcEntry> {
+    let block = src
+        .split(marker)
+        .nth(1)
+        .and_then(|s| s.split("];").next())
+        .unwrap_or_else(|| panic!("missing {marker:?}"));
+    let mut entries = Vec::new();
+    for line in block.lines() {
+        let Some((_, after_key)) = line.split_once("key: \"") else {
+            continue;
+        };
+        let (key, rest) = after_key.split_once('"').expect("unterminated DXBC key");
+        let byte_offset = rest
+            .split_once("byte_offset: ")
+            .and_then(|(_, s)| s.split(',').next())
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .expect("invalid BuiltinDxbcEntry byte_offset");
+        let byte_len = rest
+            .split_once("byte_len: ")
+            .and_then(|(_, s)| s.split(|c| c == ',' || c == '}').next())
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .expect("invalid BuiltinDxbcEntry byte_len");
+        entries.push(rune_gpu::BuiltinDxbcEntry {
+            key: Box::leak(key.to_owned().into_boxed_str()),
+            byte_offset,
+            byte_len,
+        });
+    }
+    entries
+}
+
+/// Cross-platform, GPU-free DXBC precompilation guard: verifies all 5 `.dxbc` archives,
+/// payload BLAKE3 hashes, sorted stage keys, and lookup resolution across all 67 built-in shaders.
+#[test]
+fn every_builtin_shader_has_precompiled_dxbc() {
+    static CORE_DXBC: &[u8] = include_bytes!("../../rune-gpu/src/shaders/builtin_dx12.dxbc");
+    static EFFECTS_DXBC: &[u8] = include_bytes!("../../rune-gpu/src/shaders/effects_dx12.dxbc");
+    static FX_DXBC: &[u8] = include_bytes!("../../rune-fx/src/shaders/fx_dx12.dxbc");
+    static LIGHT_DXBC: &[u8] = include_bytes!("../src/shaders/light_dx12.dxbc");
+    static MEDIA_DXBC: &[u8] = include_bytes!("../../rune-media/shaders/dxbc/media_dx12.dxbc");
+
+    let gpu_table = include_str!("../../rune-gpu/src/builtin_dxbc/table.rs");
+    let fx_table = include_str!("../../rune-fx/src/dxbc_table.rs");
+    let light_table = include_str!("../src/dxbc_table.rs");
+    let media_table = include_str!("../../rune-media/src/dxbc_table.rs");
+
+    let extract_hash = |src: &str, name: &str| -> String {
+        let needle = format!("const {name}: &str = \"");
+        let (_, rest) = src.split_once(&needle).unwrap_or_else(|| panic!("missing {name}"));
+        let (val, _) = rest.split_once('"').expect("unterminated archive hash");
+        val.to_owned()
+    };
+
+    let archives = [
+        ("builtin_dx12.dxbc", CORE_DXBC, extract_hash(gpu_table, "CORE_ARCHIVE_BLAKE3"), parse_dxbc_entries(gpu_table, "const CORE_ENTRIES:")),
+        ("effects_dx12.dxbc", EFFECTS_DXBC, extract_hash(gpu_table, "EFFECTS_ARCHIVE_BLAKE3"), parse_dxbc_entries(gpu_table, "const EFFECTS_ENTRIES:")),
+        ("fx_dx12.dxbc", FX_DXBC, extract_hash(fx_table, "ARCHIVE_BLAKE3"), parse_dxbc_entries(fx_table, "const ENTRIES:")),
+        ("light_dx12.dxbc", LIGHT_DXBC, extract_hash(light_table, "ARCHIVE_BLAKE3"), parse_dxbc_entries(light_table, "const ENTRIES:")),
+        ("media_dx12.dxbc", MEDIA_DXBC, extract_hash(media_table, "ARCHIVE_BLAKE3"), parse_dxbc_entries(media_table, "const ENTRIES:")),
+    ];
+
+    let mut all_keys = Vec::new();
+    for (name, bytes, expected_hash, entries) in archives {
+        assert_eq!(rune_gpu::builtin_dxbc::archive_blake3_hex(bytes), expected_hash, "{name} BLAKE3 mismatch");
+        assert_eq!(&bytes[..4], rune_gpu::builtin_dxbc::DXBC_MAGIC, "{name} missing DXBC magic");
+        assert!(!entries.is_empty(), "{name} table empty");
+        for pair in entries.windows(2) {
+            assert!(pair[0].key < pair[1].key, "{name} entries must be strictly sorted");
+        }
+        for entry in &entries {
+            let blob = entry.slice_from(bytes).unwrap_or_else(|| panic!("{name}: invalid slice {:?}", entry.key));
+            assert_eq!(&blob[..4], rune_gpu::builtin_dxbc::DXBC_MAGIC);
+            all_keys.push(entry.key);
+        }
+        let leaked: &'static [rune_gpu::BuiltinDxbcEntry] = Box::leak(entries.into_boxed_slice());
+        rune_gpu::register_builtin_dxbc_library(bytes, leaked);
+    }
+
+    let total = all_keys.len();
+    all_keys.sort();
+    all_keys.dedup();
+    assert_eq!(all_keys.len(), total, "split DXBC tables must not overlap");
+    assert_eq!(all_keys.len(), 159, "expected all 159 precompiled DXBC SM 5.1 stage entries across 67 built-in shaders");
 }

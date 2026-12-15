@@ -3,6 +3,9 @@
 
 pub mod audio;
 pub mod clock;
+mod dxbc_archive;
+#[cfg(test)]
+mod dxbc_archive_tests;
 pub mod frame;
 pub mod grade;
 mod lock;

@@ -445,12 +445,11 @@ fn cpu_fallback_scaled_paint_and_subtree_capture() {
 #[test]
 fn motion_blur_layer_wgsl_validates_in_naga() {
     let src = source();
-    let module = naga::front::wgsl::parse_str(&src).expect("parse motion_blur WGSL");
-    let mut validator = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::empty(),
-    );
-    validator.validate(&module).expect("validate motion_blur WGSL");
+    rune_gpu::wgsl::parse_and_validate_with_caps(
+        &src,
+        rune_gpu::wgsl::WgslCapabilities::empty(),
+    )
+    .expect("validate motion_blur WGSL");
 }
 
 #[test]
