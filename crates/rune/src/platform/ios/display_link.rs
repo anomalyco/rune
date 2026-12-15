@@ -17,7 +17,8 @@ use crate::platform::main_queue;
 use super::lifecycle::ViewGate;
 use super::machine::Event;
 use super::pacing::{
-    Effect as PacingEffect, Event as PacingEvent, Pacer, resolve_display_link_target,
+    Effect as PacingEffect, Event as PacingEvent, Pacer, resolve_display_link_period,
+    resolve_display_link_target,
 };
 use super::view::step_view_retained;
 
@@ -135,6 +136,7 @@ unsafe fn apply_pacing_event(
                             &view,
                             Event::DisplayLinkTick {
                                 target_timestamp: None,
+                                refresh_period_secs: None,
                             },
                         )
                     };
@@ -194,8 +196,8 @@ define_class!(
         fn on_display_link(&self, link: *mut AnyObject) {
             record_pacing_event(&self.ivars().pacer, PacingEvent::NativeTick);
             if let Some(view) = self.ivars().slot.upgrade() {
-                let target_timestamp = if link.is_null() {
-                    None
+                let (target_timestamp, refresh_period_secs) = if link.is_null() {
+                    (None, None)
                 } else {
                     // SAFETY: `CADisplayLink` passes a live `CADisplayLink *` on the main thread;
                     // `targetTimestamp`, `timestamp`, and `duration` are standard `CFTimeInterval`
@@ -204,11 +206,22 @@ define_class!(
                         let target: f64 = msg_send![&*link, targetTimestamp];
                         let timestamp: f64 = msg_send![&*link, timestamp];
                         let duration: f64 = msg_send![&*link, duration];
-                        resolve_display_link_target(target, timestamp, duration)
+                        (
+                            resolve_display_link_target(target, timestamp, duration),
+                            resolve_display_link_period(target, timestamp, duration),
+                        )
                     }
                 };
                 // SAFETY: main-thread `CADisplayLink` callback with strongly retained live `RuneView`.
-                unsafe { step_view_retained(&view, Event::DisplayLinkTick { target_timestamp }) };
+                unsafe {
+                    step_view_retained(
+                        &view,
+                        Event::DisplayLinkTick {
+                            target_timestamp,
+                            refresh_period_secs,
+                        },
+                    )
+                };
             }
         }
     }

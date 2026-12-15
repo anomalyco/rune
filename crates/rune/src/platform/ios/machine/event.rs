@@ -83,11 +83,15 @@ pub(crate) enum Event {
     /// User tapped the iOS status bar (`scrollViewShouldScrollToTop:`).
     ScrollToTop,
     /// `CADisplayLink` vsync callback (or fallback timer tick when `None`) fired on the main thread.
-    DisplayLinkTick { target_timestamp: Option<f64> },
+    DisplayLinkTick {
+        target_timestamp: Option<f64>,
+        refresh_period_secs: Option<f64>,
+    },
     /// Outcome of [`Effect::DrawFrame`].
     FrameDone {
         animating: bool,
         wake_after_secs: Option<f64>,
+        wake_from_clock_secs: Option<f64>,
     },
     /// Outcome of [`Effect::BackgroundTick`] (non-drawing background `poll` turn).
     BackgroundTickDone {
@@ -128,6 +132,24 @@ pub(crate) enum Event {
     KeyRepeatTimer(Attempt),
     /// View is being torn down (`dealloc` or `rune_ios_view_destroy`).
     Destroy,
+}
+
+#[cfg(test)]
+impl Event {
+    pub(crate) const fn display_link_tick(target_timestamp: Option<f64>) -> Self {
+        Self::DisplayLinkTick {
+            target_timestamp,
+            refresh_period_secs: None,
+        }
+    }
+
+    pub(crate) const fn frame_done(animating: bool, wake_after_secs: Option<f64>) -> Self {
+        Self::FrameDone {
+            animating,
+            wake_after_secs,
+            wake_from_clock_secs: wake_after_secs,
+        }
+    }
 }
 
 /// Declarative side effects the UIKit host executes in response to [`step`](super::step).

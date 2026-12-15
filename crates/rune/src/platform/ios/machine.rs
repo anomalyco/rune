@@ -14,6 +14,7 @@ use super::hover;
 use super::insets;
 use super::keys::{HeldKeys, RepeatState};
 use super::lifecycle;
+use super::pacing::{DEFAULT_REFRESH_PERIOD_SECS, MIN_REFRESH_PERIOD_SECS};
 use super::touch::{self, TouchTracker};
 
 mod detach;
@@ -26,13 +27,27 @@ use detach::{
 };
 pub(crate) use event::{Effect, Event};
 
-/// Maximum `wake_after_secs` delay for which [`Event::FrameDone`] keeps `CADisplayLink` running
-/// instead of pausing it behind [`Effect::ScheduleWakeAfter`].
+/// Multiplier applied to the display's refresh period to decide whether [`Event::FrameDone`]
+/// keeps `CADisplayLink` running instead of pausing it behind [`Effect::ScheduleWakeAfter`].
 ///
-/// Two 60 Hz refreshes (~33.3 ms): restarting a paused `CADisplayLink` delivers its first tick a
-/// refresh or two late, so stopping it for imminent wakes causes `poll`-driven motion (`Tx::wake_at`
-/// one frame ahead) to draw at most every other refresh.
-pub(crate) const KEEP_LINK_WAKE_THRESHOLD_SECS: f64 = 2.0 / 60.0;
+/// At 120 Hz (~10.42 ms) and 60 Hz (~20.83 ms), this absorbs `f32` rounding, 59.94 Hz timing,
+/// and quarter-interval slack for single-refresh wakes while staying strictly below two refreshes
+/// so 30 Hz and 60 Hz `Tx::wake_at` cadences on 120 Hz ProMotion panels pause `CADisplayLink`.
+pub(crate) const KEEP_LINK_WAKE_FACTOR: f64 = 1.25;
+
+#[inline]
+fn sanitize_refresh_period(period: f64) -> Option<f64> {
+    (period.is_finite() && period > 0.0)
+        .then(|| period.clamp(MIN_REFRESH_PERIOD_SECS, DEFAULT_REFRESH_PERIOD_SECS))
+}
+
+/// Maximum frame-clock wake span for which [`Event::FrameDone`] keeps `CADisplayLink` running
+/// at `refresh_period_secs`.
+#[inline]
+pub(crate) fn keep_link_wake_threshold_secs(refresh_period_secs: f64) -> f64 {
+    sanitize_refresh_period(refresh_period_secs).unwrap_or(DEFAULT_REFRESH_PERIOD_SECS)
+        * KEEP_LINK_WAKE_FACTOR
+}
 
 /// Minimum delay between background `poll` ticks (10 Hz clamp) so a 60/120 Hz `Tx::wake_at`
 /// cadence cannot spin the CPU while backgrounded or when the screen is locked.
@@ -139,6 +154,7 @@ pub(crate) struct State {
     pub(crate) active: bool,
     pub(crate) visible: bool,
     pub(crate) link: LinkState,
+    pub(crate) refresh_period_secs: f64,
     pub(crate) pending_wake: bool,
     pub(crate) wake_timer: Option<Attempt>,
     wake_seq: Seq,
@@ -171,6 +187,7 @@ impl Default for State {
             active: true,
             visible: false,
             link: LinkState::Stopped,
+            refresh_period_secs: DEFAULT_REFRESH_PERIOD_SECS,
             pending_wake: false,
             wake_timer: None,
             wake_seq: Seq::default(),
@@ -470,8 +487,16 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 effects.push(Effect::ScrollToTop);
             }
         }
-        Event::DisplayLinkTick { target_timestamp } => {
+        Event::DisplayLinkTick {
+            target_timestamp,
+            refresh_period_secs,
+        } => {
             if state.can_draw() {
+                if target_timestamp.is_none() {
+                    state.refresh_period_secs = DEFAULT_REFRESH_PERIOD_SECS;
+                } else if let Some(period) = refresh_period_secs.and_then(sanitize_refresh_period) {
+                    state.refresh_period_secs = period;
+                }
                 effects.push(Effect::DrawFrame { target_timestamp });
             } else {
                 ensure_link_stopped(state, &mut effects);
@@ -480,6 +505,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         Event::FrameDone {
             animating,
             wake_after_secs,
+            wake_from_clock_secs,
         } => {
             if !animating {
                 state.keyboard_inset_animating = false;
@@ -493,7 +519,8 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             } else if let Some(secs) = wake_after_secs
                 && secs.is_finite()
             {
-                if secs <= KEEP_LINK_WAKE_THRESHOLD_SECS {
+                let span = wake_from_clock_secs.filter(|s| s.is_finite()).unwrap_or(secs);
+                if span <= keep_link_wake_threshold_secs(state.refresh_period_secs) {
                     ensure_link_running(state, &mut effects);
                 } else {
                     ensure_link_stopped(state, &mut effects);

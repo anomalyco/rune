@@ -120,7 +120,7 @@ fn ios_machine_emits_animated_keyboard_inset_and_snaps_under_reduced_motion_or_z
             safe_area: [59.0, 0.0, 34.0, 0.0],
         },
     );
-    _ = step(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    _ = step(&mut s, Event::frame_done(false, None));
 
     // Normal UIKit notification emits AnimateKeyboardInset and wakes display link.
     let fx: Vec<_> = step(
@@ -146,7 +146,7 @@ fn ios_machine_emits_animated_keyboard_inset_and_snaps_under_reduced_motion_or_z
         ]
     );
     assert_eq!(s.keyboard_inset, 312.0);
-    _ = step(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    _ = step(&mut s, Event::frame_done(false, None));
 
     // Zero-duration hide snaps via SetKeyboardInset.
     let snap: Vec<_> = step(
@@ -161,11 +161,11 @@ fn ios_machine_emits_animated_keyboard_inset_and_snaps_under_reduced_motion_or_z
     .into_iter()
     .collect();
     assert_eq!(snap, vec![Effect::SetKeyboardInset(0.0), Effect::StartDisplayLink]);
-    _ = step(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    _ = step(&mut s, Event::frame_done(false, None));
 
     // Reduce Motion enabled: even positive-duration notification snaps via SetKeyboardInset.
     _ = step(&mut s, Event::ReduceMotionChanged(true));
-    _ = step(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    _ = step(&mut s, Event::frame_done(false, None));
     let rm: Vec<_> = step(
         &mut s,
         Event::KeyboardInsetAnimated {
@@ -192,7 +192,7 @@ fn ios_machine_zero_duration_same_target_snaps_active_keyboard_inset_animation()
             safe_area: [59.0, 0.0, 34.0, 0.0],
         },
     );
-    _ = step(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    _ = step(&mut s, Event::frame_done(false, None));
 
     // Start an animated show toward 312 pt.
     let anim: Vec<_> = step(
@@ -220,7 +220,7 @@ fn ios_machine_zero_duration_same_target_snaps_active_keyboard_inset_animation()
     assert!(s.keyboard_inset_animating);
 
     // Still animating after a mid-flight frame.
-    assert!(step(&mut s, Event::FrameDone { animating: true, wake_after_secs: None }).is_empty());
+    assert!(step(&mut s, Event::frame_done(true, None)).is_empty());
     assert!(s.keyboard_inset_animating);
 
     // A zero-duration event with the SAME target must snap immediately instead of being dropped.
