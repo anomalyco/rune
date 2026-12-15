@@ -329,3 +329,266 @@ fn unmounting_single_line_text_layouts_reclaim_when_sibling_carries_layout() {
         "rest() must evict all unmounted layouts while retaining only live carried + fresh layouts",
     );
 }
+
+#[test]
+fn editor_width_sweep_reversal_and_insert_transfer_owned_paragraphs_in_place() {
+    struct App {
+        edit: crate::TextEdit,
+    }
+
+    let mut lines: Vec<String> = (0..2000).map(|i| format!("row {i:04} plain")).collect();
+    lines[0] = "Primary header line: amber lantern orchard quiet harbor copper meadow signal.".to_owned();
+    lines[1] = "Secondary header line: ember tide under a juniper kestrel nimbus opal prism steady.".to_owned();
+    let edit = crate::TextEdit::new(lines.join("\n"));
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        crate::col().w_full().child(
+            crate::text_input(&s.edit, TextStyle::new(14.0, 400.0).lh(20.0))
+                .key("editor")
+                .w_full()
+                .on_edit(|s: &mut App| &mut s.edit),
+        )
+    }
+
+    let mut rt = Runtime::new(App { edit }, view, (760.0, 300.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    let (row0_ptr, row1_ptr, lines_760) = {
+        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("editor")).unwrap();
+        let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("editor layout") else {
+            panic!("expected ParagraphLayout");
+        };
+        assert!(pl.waiting(), "2000-line editor must start waiting");
+        (
+            std::rc::Rc::as_ptr(&pl.paragraphs[0].layout),
+            std::rc::Rc::as_ptr(&pl.paragraphs[1].layout),
+            pl.paragraphs[0].layout.len(),
+        )
+    };
+
+    for (step, w) in [728.0f32, 640.0, 320.0, 760.0].into_iter().enumerate() {
+        rt.set_viewport((w, 300.0), 1.0);
+        rt.frame((step + 1) as f64 / 60.0);
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("editor")).unwrap();
+        let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("editor layout") else {
+            panic!("expected ParagraphLayout");
+        };
+        assert_eq!(
+            std::rc::Rc::as_ptr(&pl.paragraphs[0].layout),
+            row0_ptr,
+            "width {w} must transfer row 0 Rc<Layout<Ink>> in place"
+        );
+        if w == 320.0 {
+            assert!(pl.paragraphs[0].layout.len() > lines_760, "row 0 must wrap at 320pt");
+        } else if w == 760.0 {
+            assert_eq!(pl.paragraphs[0].layout.len(), lines_760, "reversal to 760pt restores wrap");
+        }
+    }
+
+    rt.update(|s, _| {
+        s.edit.set_caret(0);
+        s.edit.insert("q");
+    });
+    rt.frame(5.0 / 60.0);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("editor")).unwrap();
+    let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("editor layout") else {
+        panic!("expected ParagraphLayout");
+    };
+    assert_eq!(pl.paragraphs[0].end as usize, lines[0].len() + 1, "insert(\"q\") must extend row 0");
+    assert_eq!(
+        std::rc::Rc::as_ptr(&pl.paragraphs[1].layout),
+        row1_ptr,
+        "post-reversal edit must preserve untouched row 1 layout"
+    );
+}
+
+#[test]
+fn editor_inside_grid_and_flex_preserves_intrinsic_probes_and_align_center_upgrades_in_place() {
+    struct App {
+        grid_edit: crate::TextEdit,
+        flex_edit: crate::TextEdit,
+        center_edit: crate::TextEdit,
+        small_center: crate::TextEdit,
+    }
+
+    let make_doc = |tag: &str, count: usize| {
+        let mut lines: Vec<String> = (0..count).map(|i| format!("{tag} line {i:04} plain")).collect();
+        lines[0] = format!(
+            "{tag} wrapping editor paragraph: amber lantern orchard quiet harbor copper meadow signal."
+        );
+        crate::TextEdit::new(lines.join("\n"))
+    };
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let st = TextStyle::new(14.0, 400.0).lh(20.0);
+        crate::col()
+            .w_full()
+            .gap(8.0)
+            .child(
+                el().w_full()
+                    .grid_columns(&[
+                        GridTrack::minmax(GridTrack::min_content(), GridTrack::fr(1.0)),
+                        GridTrack::fixed(40.0),
+                    ])
+                    .child(crate::text_input(&s.grid_edit, st).key("grid_ed").on_edit(|s: &mut App| &mut s.grid_edit))
+                    .child(el().h(20.0)),
+            )
+            .child(
+                crate::row()
+                    .w_full()
+                    .child(
+                        crate::text_input(&s.flex_edit, st)
+                            .key("flex_ed")
+                            .grow(1.0)
+                            .shrink()
+                            .on_edit(|s: &mut App| &mut s.flex_edit),
+                    )
+                    .child(el().w(40.0).h(20.0)),
+            )
+            .child(
+                crate::text_input(&s.center_edit, st)
+                    .key("center_ed")
+                    .w_full()
+                    .align(crate::Align::Center)
+                    .on_edit(|s: &mut App| &mut s.center_edit),
+            )
+            .child(
+                crate::text_input(&s.small_center, st)
+                    .key("small_center")
+                    .w_full()
+                    .align(crate::Align::Center)
+                    .on_edit(|s: &mut App| &mut s.small_center),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            grid_edit: make_doc("grid", 120),
+            flex_edit: make_doc("flex", 120),
+            center_edit: make_doc("center", 2000),
+            small_center: make_doc("small", 6),
+        },
+        view,
+        (640.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    let (center_ptr0, small_id0) = {
+        let cn = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("center_ed")).unwrap();
+        let crate::text::TextLayout::Paragraphs(cpl) = cn.text_layout().expect("center layout") else {
+            panic!("expected ParagraphLayout");
+        };
+        assert!(cpl.waiting());
+        assert!(
+            cpl.paragraphs[1].layout.get(0).unwrap().metrics().offset > 10.0,
+            "Align::Center line must be horizontally centered"
+        );
+        let sn = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("small_center")).unwrap();
+        let crate::text::TextLayout::Paragraphs(spl) = sn.text_layout().expect("small center layout") else {
+            panic!("expected ParagraphLayout");
+        };
+        assert!(!spl.waiting());
+        (std::rc::Rc::as_ptr(&cpl.paragraphs[0].layout), spl.id())
+    };
+
+    rt.set_viewport((440.0, 300.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+
+    for key in ["grid_ed", "flex_ed", "center_ed", "small_center"] {
+        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("editor layout") else {
+            panic!("{key}: expected ParagraphLayout");
+        };
+        assert!(pl.paragraphs[0].layout.len() > 1, "{key} must wrap after narrowing to 440pt");
+    }
+    let center_node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("center_ed")).unwrap();
+    let crate::text::TextLayout::Paragraphs(center_pl) = center_node.text_layout().unwrap() else {
+        panic!("expected ParagraphLayout");
+    };
+    assert_eq!(
+        std::rc::Rc::as_ptr(&center_pl.paragraphs[0].layout),
+        center_ptr0,
+        "Align::Center same-commit Start -> Center upgrade must transfer row 0 in place"
+    );
+    assert!(
+        center_pl.paragraphs[1].layout.get(0).unwrap().metrics().offset > 10.0,
+        "Align::Center must remain centered after resize"
+    );
+
+    // Small settled Align::Center reversal 640 -> 440 -> 640 hits warm cache entry.
+    rt.set_viewport((640.0, 300.0), 1.0);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    let sn = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("small_center")).unwrap();
+    let crate::text::TextLayout::Paragraphs(spl) = sn.text_layout().unwrap() else {
+        panic!("expected ParagraphLayout");
+    };
+    assert_eq!(spl.id(), small_id0, "small settled Align::Center reversal must hit cache");
+}
+
+#[test]
+fn content_height_and_frame_snapshot_leave_editor_paragraph_layout_immutable() {
+    struct App {
+        settled: crate::TextEdit,
+        waiting: crate::TextEdit,
+    }
+
+    let mut settled_lines: Vec<String> = (0..6).map(|i| format!("settled {i} plain")).collect();
+    settled_lines[0] = "Settled guard line: amber lantern orchard quiet harbor copper meadow signal.".to_owned();
+    let mut waiting_lines: Vec<String> = (0..2000).map(|i| format!("waiting {i:04} plain")).collect();
+    waiting_lines[0] = "Waiting guard line: amber lantern orchard quiet harbor copper meadow signal.".to_owned();
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let st = TextStyle::new(14.0, 400.0).lh(20.0);
+        crate::col()
+            .w_full()
+            .child(crate::text_input(&s.settled, st).key("settled_ed").w_full().on_edit(|s: &mut App| &mut s.settled))
+            .child(crate::text_input(&s.waiting, st).key("waiting_ed").w_full().on_edit(|s: &mut App| &mut s.waiting))
+            .child(text("sensitive token").key("sec").font(st).secure())
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            settled: crate::TextEdit::new(settled_lines.join("\n")),
+            waiting: crate::TextEdit::new(waiting_lines.join("\n")),
+        },
+        view,
+        (640.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let capture = |rt: &Runtime<App>, key: &str| {
+        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("editor layout") else {
+            panic!("{key}: expected ParagraphLayout");
+        };
+        (pl.id(), std::rc::Rc::as_ptr(pl), std::rc::Rc::as_ptr(&pl.paragraphs[0].layout), pl.paragraphs[0].layout.len())
+    };
+    let settled_before = capture(&rt, "settled_ed");
+    let waiting_before = capture(&rt, "waiting_ed");
+
+    assert!(rt.content_height() > 0.0, "content_height probe must measure editors");
+    assert_eq!(capture(&rt, "settled_ed"), settled_before, "content_height() must leave settled editor untouched");
+    assert_eq!(capture(&rt, "waiting_ed"), waiting_before, "content_height() must leave waiting editor untouched");
+
+    // frame_snapshot() with an unmasked `.secure()` sibling runs masked layout (`mask_unmasked_secure = true`).
+    let _snap = rt.frame_snapshot(1.0 / 60.0);
+    assert_eq!(
+        capture(&rt, "settled_ed"),
+        settled_before,
+        "frame_snapshot() must leave settled editor layout untouched"
+    );
+
+    rt.set_viewport((320.0, 240.0), 1.0);
+    rt.frame(2.0 / 60.0);
+    let waiting_after = capture(&rt, "waiting_ed");
+    assert_eq!(waiting_after.2, waiting_before.2, "subsequent committing resize still transfers waiting row 0 in place");
+    assert!(waiting_after.3 > waiting_before.3, "narrowing to 320pt must wrap row 0");
+}
