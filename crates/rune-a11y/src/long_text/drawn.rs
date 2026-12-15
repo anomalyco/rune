@@ -32,6 +32,21 @@ pub(super) struct Band {
     pub(super) count: usize,
 }
 
+/// Content fingerprint from Rune's `\x1frune-lines` child container, or `0` when absent.
+pub fn content_key(node: &NodeRef<'_>) -> u64 {
+    let Some(box_node) = node
+        .children()
+        .find(|c| c.role() == Role::GenericContainer && c.data().class_name() == Some(LINES_BOX_CLASS))
+    else {
+        return 0;
+    };
+    box_node
+        .author_id()
+        .and_then(|s| s.split_once(':'))
+        .and_then(|(k, _)| u64::from_str_radix(k, 16).ok())
+        .unwrap_or(0)
+}
+
 /// Extracts sorted, non-overlapping drawn visual lines attached under `\x1frune-lines`.
 pub fn drawn_state<'a>(node: &NodeRef<'a>, text: Text<'a>) -> DrawnState<'a> {
     let caret_byte = node
