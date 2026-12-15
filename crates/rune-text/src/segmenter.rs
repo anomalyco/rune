@@ -61,6 +61,20 @@ pub fn install() {
 #[doc(hidden)]
 pub fn install() {}
 
+/// Appends OS/browser dictionary word boundaries strictly inside `text` (ascending byte offsets)
+/// for a single dictionary language (`th`, `lo`, `km`, `my`, `ja`).
+#[allow(unused_variables)]
+pub(crate) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) {
+    #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
+    win32::dictionary_words(text, language, out);
+    #[cfg(all(target_vendor = "apple", not(feature = "segmenter-dictionaries")))]
+    macos::dictionary_words(text, language, out);
+    #[cfg(all(target_os = "linux", not(feature = "segmenter-dictionaries")))]
+    unix::dictionary_words(text, language, out);
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+    web::dictionary_words(text, language, out);
+}
+
 /// Where each of `text`'s words ends, in order, the last at `text.len()` (empty for empty `text`):
 /// ICU4X's dictionaries on Android and other native targets (or when `segmenter-dictionaries` is
 /// enabled), the browser's (`Intl.Segmenter`) on web, Windows' own (`icu.dll`) on Windows, system

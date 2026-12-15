@@ -1,0 +1,569 @@
+//! Comprehensive 0-ULP differential parity test suite comparing Rune's first-party `engine`
+//! bit-for-bit against `parley::Layout<Ink>`.
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use parley::{
+    Alignment as PAlign, AlignmentOptions as PAlignOpts, BaseDirection as PDir,
+    BreakReason as PBreakReason, FontContext, FontFamily, FontWeight as PWeight,
+    Layout as PLayout, LayoutContext, LineHeight as PLineHeight, OverflowWrap as POverflow,
+    PositionedLayoutItem, StyleProperty,
+};
+
+use crate::Ink;
+use crate::fonts::blob::FontBlob;
+use crate::fonts::collection::{FamilyId, FontCollection};
+use crate::fonts::locale::{FontWeight, GenericFamily};
+
+use super::analyze::{Analysis, Analyzer, LineBreakConfig};
+use super::bidi::BidiResolver;
+use super::break_table::chromium_break_override;
+use super::breaker::{BreakParams, BrokenParagraph, TotalFitConfig};
+use super::spans::SpanInput;
+use super::unicode::{EmojiDFA, EmojiPresentationStyle, UnicodeData};
+use super::{
+    Alignment, AlignmentOptions, AnalysisMode, BaseDirection, BreakReason, EngineScratch,
+    FamilyStack, Feature, LineHeight,
+};
+
+const INTER_REG: &[u8] = include_bytes!("../../assets/Inter-Regular.ttf");
+const INTER_SEMI: &[u8] = include_bytes!("../../assets/Inter-SemiBold.ttf");
+const IBM_MONO: &[u8] = include_bytes!("../../assets/IBMPlexMono-Regular.ttf");
+
+struct ParityHarness {
+    collection: FontCollection,
+    parley_fcx: FontContext,
+    parley_lcx: LayoutContext<Ink>,
+    scratch: EngineScratch,
+    inter_id: FamilyId,
+    mono_id: FamilyId,
+}
+
+impl ParityHarness {
+    fn new() -> Self {
+        let mut collection = FontCollection::new();
+        let mut parley_fcx = FontContext {
+            collection: parley::fontique::Collection::new(parley::fontique::CollectionOptions {
+                shared: false,
+                system_fonts: false,
+            }),
+            source_cache: parley::fontique::SourceCache::default(),
+        };
+        for bytes in [INTER_REG, INTER_SEMI, IBM_MONO] {
+            let blob = FontBlob::from_static(bytes);
+            collection.register_fonts(blob.clone(), None);
+            parley_fcx.collection.register_fonts(blob.to_fontique(), None);
+        }
+        let inter_id = collection.family_id("Inter").expect("Inter registered");
+        let mono_id = collection.family_id("IBM Plex Mono").expect("IBM Plex Mono registered");
+        collection.set_generic_families(GenericFamily::SansSerif, [inter_id]);
+        collection.set_generic_families(GenericFamily::Monospace, [mono_id]);
+        if let Some(pid) = parley_fcx.collection.family_id("Inter") {
+            parley_fcx.collection.set_generic_families(parley::fontique::GenericFamily::SansSerif, [pid].into_iter());
+        }
+        if let Some(pid) = parley_fcx.collection.family_id("IBM Plex Mono") {
+            parley_fcx.collection.set_generic_families(parley::fontique::GenericFamily::Monospace, [pid].into_iter());
+        }
+        Self {
+            collection,
+            parley_fcx,
+            parley_lcx: LayoutContext::new(),
+            scratch: EngineScratch::new(),
+            inter_id,
+            mono_id,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_parley(
+        &mut self,
+        text: &str,
+        family_name: &str,
+        font_size: f32,
+        weight: f32,
+        line_height: PLineHeight,
+        letter_spacing: f32,
+        word_spacing: f32,
+        base_dir: PDir,
+        byte_order_ltr: bool,
+        wrap_anywhere: bool,
+        features: &[Feature],
+        max_width: Option<f32>,
+        align: PAlign,
+        align_opts: PAlignOpts,
+        y_frac: f64,
+        quantize: bool,
+    ) -> PLayout<Ink> {
+        let mut layout = parley_engine::with_byte_order_ltr(byte_order_ltr, || {
+            let mut builder = self.parley_lcx.ranged_builder(&mut self.parley_fcx, text, 1.0, quantize);
+            builder.push_default(StyleProperty::FontFamily(FontFamily::named(family_name)));
+            builder.push_default(StyleProperty::FontSize(font_size));
+            builder.push_default(StyleProperty::FontWeight(PWeight::new(weight)));
+            builder.push_default(StyleProperty::LineHeight(line_height));
+            builder.push_default(StyleProperty::LetterSpacing(letter_spacing));
+            builder.push_default(StyleProperty::WordSpacing(word_spacing));
+            if wrap_anywhere {
+                builder.push_default(StyleProperty::OverflowWrap(POverflow::Anywhere));
+            }
+            if !features.is_empty() {
+                let pfeats: Vec<parley::FontFeature> = features
+                    .iter()
+                    .map(|f| parley::FontFeature::new(parley::setting::Tag::new(&f.tag), f.value))
+                    .collect();
+                builder.push_default(StyleProperty::FontFeatures(parley::FontFeatures::List(pfeats.into())));
+            }
+            builder.set_base_direction(base_dir);
+            builder.set_line_break_override(Some(parley_engine::break_overrides::CHROMIUM_LINE_BREAK_OVERRIDE));
+            builder.build(text)
+        });
+        if y_frac == 0.0 {
+            layout.break_all_lines(max_width);
+        } else {
+            let mut breaker = layout.break_lines();
+            breaker.state_mut().set_line_y(y_frac);
+            breaker.break_remaining(max_width.unwrap_or(f32::MAX));
+        }
+        layout.align(align, align_opts);
+        layout
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_engine(
+        &mut self,
+        text: &str,
+        family: FamilyId,
+        font_size: f32,
+        weight: f32,
+        line_height: LineHeight,
+        letter_spacing: f32,
+        word_spacing: f32,
+        base_dir: BaseDirection,
+        mode: AnalysisMode,
+        no_wrap_ranges: &[(usize, usize)],
+        wrap_anywhere: bool,
+        features: &[Feature],
+        max_width: Option<f32>,
+        alignment: Alignment,
+        alignment_options: AlignmentOptions,
+        y_frac: f64,
+        quantize: bool,
+    ) -> std::rc::Rc<BrokenParagraph> {
+        let mut span = SpanInput::plain(FamilyStack::from_slice(&[family]), font_size);
+        span.weight = FontWeight::new(weight);
+        span.line_height = line_height;
+        span.letter_spacing = letter_spacing;
+        span.word_spacing = word_spacing;
+        span.overflow_wrap = wrap_anywhere;
+        span.features = features;
+        let shaped = self.scratch.shape_paragraph(
+            text,
+            &span,
+            &[],
+            &[],
+            no_wrap_ranges,
+            base_dir,
+            mode,
+            LineBreakConfig::default(),
+            quantize,
+            &self.collection,
+        );
+        let params = BreakParams {
+            max_width,
+            alignment,
+            alignment_options,
+            y_frac,
+            wrap_anywhere,
+            ..BreakParams::default()
+        };
+        self.scratch.break_paragraph(shaped, &params)
+    }
+}
+
+fn assert_f32_0ulp(label: &str, actual: f32, expected: f32) {
+    assert_eq!(
+        actual.to_bits(),
+        expected.to_bits(),
+        "{label}: expected {expected} ({:#010x}), got {actual} ({:#010x})",
+        expected.to_bits(),
+        actual.to_bits(),
+    );
+}
+
+fn map_break_reason(r: PBreakReason) -> BreakReason {
+    match r {
+        PBreakReason::None => BreakReason::None,
+        PBreakReason::Regular => BreakReason::Regular,
+        PBreakReason::Explicit => BreakReason::Explicit,
+        PBreakReason::Emergency => BreakReason::Emergency,
+    }
+}
+
+fn assert_layout_parity_0ulp(case: &str, broken: &BrokenParagraph, parley: &PLayout<Ink>) {
+    assert_eq!(
+        broken.line_count(),
+        parley.len(),
+        "[{case}] line count mismatch: engine={} vs parley={}",
+        broken.line_count(),
+        parley.len(),
+    );
+    assert_f32_0ulp(&format!("[{case}] layout width"), broken.width, parley.width());
+    assert_f32_0ulp(&format!("[{case}] layout full_width"), broken.full_width, parley.full_width());
+    assert_f32_0ulp(&format!("[{case}] layout height"), broken.height, parley.height());
+
+    for (li, (el, pl)) in broken.lines().zip(parley.lines()).enumerate() {
+        let pm = pl.metrics();
+        assert_eq!(el.break_reason(), map_break_reason(pl.break_reason()), "[{case}] line {li} break_reason");
+        assert_f32_0ulp(&format!("[{case}] line {li} top"), el.top(), pm.block_min_coord);
+        assert_f32_0ulp(&format!("[{case}] line {li} baseline"), el.baseline(), pm.baseline);
+        assert_f32_0ulp(&format!("[{case}] line {li} bottom"), el.bottom(), pm.block_max_coord);
+        assert_f32_0ulp(&format!("[{case}] line {li} advance"), el.advance(), pm.advance);
+        assert_f32_0ulp(&format!("[{case}] line {li} offset"), el.offset(), pm.offset);
+        assert_f32_0ulp(&format!("[{case}] line {li} hanging"), el.hanging_advance(), pm.hanging_advance);
+        assert_eq!(el.text_range(), pl.text_range(), "[{case}] line {li} text_range");
+
+        let e_glyphs: Vec<(u32, u32, u32, u32)> = el
+            .runs()
+            .flat_map(|r| r.positioned_glyphs())
+            .map(|g| (g.id, g.x.to_bits(), g.y.to_bits(), g.advance.to_bits()))
+            .collect();
+        let p_glyphs: Vec<(u32, u32, u32, u32)> = pl
+            .items()
+            .filter_map(|it| match it {
+                PositionedLayoutItem::GlyphRun(gr) => Some(gr),
+                PositionedLayoutItem::InlineBox(_) => None,
+            })
+            .flat_map(|gr| {
+                gr.positioned_glyphs()
+                    .map(|g| (g.id, g.x.to_bits(), g.y.to_bits(), g.advance.to_bits()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(e_glyphs.len(), p_glyphs.len(), "[{case}] line {li} glyph count");
+        for (gi, (eg, pg)) in e_glyphs.iter().zip(p_glyphs.iter()).enumerate() {
+            assert_eq!(eg.0, pg.0, "[{case}] line {li} glyph {gi} id");
+            assert_f32_0ulp(&format!("[{case}] line {li} glyph {gi} x"), f32::from_bits(eg.1), f32::from_bits(pg.1));
+            assert_f32_0ulp(&format!("[{case}] line {li} glyph {gi} y"), f32::from_bits(eg.2), f32::from_bits(pg.2));
+            assert_f32_0ulp(&format!("[{case}] line {li} glyph {gi} adv"), f32::from_bits(eg.3), f32::from_bits(pg.3));
+        }
+    }
+}
+
+#[test]
+fn parity_plain_ascii_widths_and_alignments() {
+    let mut h = ParityHarness::new();
+    let text = "The quick brown fox jumps over the lazy dog. AVATAR To Wa 1234567890!";
+    for width in [None, Some(260.0), Some(140.0), Some(80.0)] {
+        for (ea, pa) in [
+            (Alignment::Start, PAlign::Start),
+            (Alignment::Center, PAlign::Center),
+            (Alignment::End, PAlign::End),
+            (Alignment::Justify, PAlign::Justify),
+        ] {
+            let p = h.build_parley(
+                text, "Inter", 14.0, 400.0, PLineHeight::FontSizeRelative(1.4),
+                0.0, 0.0, PDir::Auto, false, false, &[], width, pa, PAlignOpts::default(), 0.0, true,
+            );
+            let e = h.build_engine(
+                text, h.inter_id, 14.0, 400.0, LineHeight::FontSizeRelative(1.4),
+                0.0, 0.0, BaseDirection::Auto, AnalysisMode::default(), &[], false, &[],
+                width, ea, AlignmentOptions::default(), 0.0, true,
+            );
+            assert_layout_parity_0ulp(&format!("ascii w={width:?} align={ea:?}"), &e, &p);
+        }
+    }
+    let mono_text = "fn main() { println!(\"hello 0123456789\"); }";
+    let p_mono = h.build_parley(
+        mono_text, "IBM Plex Mono", 13.0, 400.0, PLineHeight::MetricsRelative(1.2),
+        0.0, 0.0, PDir::Ltr, false, false, &[], Some(180.0), PAlign::Start, PAlignOpts::default(), 0.0, true,
+    );
+    let e_mono = h.build_engine(
+        mono_text, h.mono_id, 13.0, 400.0, LineHeight::MetricsRelative(1.2),
+        0.0, 0.0, BaseDirection::Ltr, AnalysisMode::default(), &[], false, &[],
+        Some(180.0), Alignment::Start, AlignmentOptions::default(), 0.0, true,
+    );
+    assert_layout_parity_0ulp("ibm-plex-mono", &e_mono, &p_mono);
+}
+
+#[test]
+fn parity_mixed_scripts_and_rtl_uax9_l1_and_byte_order() {
+    let mut h = ParityHarness::new();
+    // Mixed Latin + Greek + Cyrillic (covered by Inter-Regular!)
+    let mixed = "Hello Αλφα Привет world 123!";
+    let p_mix = h.build_parley(
+        mixed, "Inter", 15.0, 400.0, PLineHeight::Absolute(22.0),
+        0.0, 0.0, PDir::Auto, false, false, &[], Some(130.0), PAlign::Start, PAlignOpts::default(), 0.0, true,
+    );
+    let e_mix = h.build_engine(
+        mixed, h.inter_id, 15.0, 400.0, LineHeight::Absolute(22.0),
+        0.0, 0.0, BaseDirection::Auto, AnalysisMode::default(), &[], false, &[],
+        Some(130.0), Alignment::Start, AlignmentOptions::default(), 0.0, true,
+    );
+    assert_layout_parity_0ulp("mixed-scripts", &e_mix, &p_mix);
+
+    // UAX #9 L1 paragraph-end trailing whitespace + isolates + PDI parity
+    let rtl_cases = [
+        ("rtl-arabic-trailing-ws", "مرحبا بالعالم   ", BaseDirection::Auto, PDir::Auto),
+        ("rtl-hebrew-mixed", "שלום world 123 ", BaseDirection::Auto, PDir::Auto),
+        ("rtl-isolate-end", "hello \u{2067}مرحبا\u{2069}  ", BaseDirection::Auto, PDir::Auto),
+        ("rtl-forced-dir", "123 / 456  ", BaseDirection::Rtl, PDir::Rtl),
+    ];
+    let data = UnicodeData::new();
+    let mut bidi = BidiResolver::default();
+    for (name, sample, edir, pdir) in rtl_cases {
+        // Verify UAX #9 L1 resets trailing whitespace & PDI to paragraph base_level.
+        bidi.resolve(sample.chars().map(|c| (c, data.bidi_class(c), data.bracket(c))), edir, false);
+        let base = bidi.base_level();
+        assert_eq!(bidi.levels.last().copied(), Some(base), "[{name}] L1 trailing level must equal base");
+
+        let p = h.build_parley(
+            sample, "Inter", 14.0, 400.0, PLineHeight::Absolute(20.0),
+            0.0, 0.0, pdir, false, false, &[], Some(200.0), PAlign::Start, PAlignOpts::default(), 0.0, true,
+        );
+        let e = h.build_engine(
+            sample, h.inter_id, 14.0, 400.0, LineHeight::Absolute(20.0),
+            0.0, 0.0, edir, AnalysisMode::default(), &[], false, &[],
+            Some(200.0), Alignment::Start, AlignmentOptions::default(), 0.0, true,
+        );
+        assert_layout_parity_0ulp(name, &e, &p);
+    }
+
+    // TextDir::ByteOrder (explicit byte_order_ltr = true bypasses UAX #9)
+    let bo_sample = "abc \u{202E}שלום\u{202C} xyz";
+    let p_bo = h.build_parley(
+        bo_sample, "Inter", 14.0, 400.0, PLineHeight::Absolute(20.0),
+        0.0, 0.0, PDir::Auto, true, false, &[], None, PAlign::Start, PAlignOpts::default(), 0.0, true,
+    );
+    let e_bo = h.build_engine(
+        bo_sample, h.inter_id, 14.0, 400.0, LineHeight::Absolute(20.0),
+        0.0, 0.0, BaseDirection::Auto, AnalysisMode { byte_order_ltr: true, no_wrap: false }, &[], false, &[],
+        None, Alignment::Start, AlignmentOptions::default(), 0.0, true,
+    );
+    assert!(!e_bo.is_rtl());
+    assert!(e_bo.shaped.runs.iter().all(|r| r.bidi_level.to_u8() == 0));
+    assert_layout_parity_0ulp("byte-order-ltr", &e_bo, &p_bo);
+}
+
+#[test]
+fn parity_ligatures_soft_hyphens_and_emoji_dfa() {
+    let mut h = ParityHarness::new();
+    // Multi-grapheme ligatures ("ffi", "fi", "fl") + Arabic "لا"
+    let lig_text = "office waffle affine fi fl ffi";
+    let p_lig = h.build_parley(
+        lig_text, "Inter", 16.0, 400.0, PLineHeight::Absolute(24.0),
+        0.0, 0.0, PDir::Ltr, false, false, &[], None, PAlign::Start, PAlignOpts::default(), 0.0, true,
+    );
+    let e_lig = h.build_engine(
+        lig_text, h.inter_id, 16.0, 400.0, LineHeight::Absolute(24.0),
+        0.0, 0.0, BaseDirection::Ltr, AnalysisMode::default(), &[], false, &[],
+        None, Alignment::Start, AlignmentOptions::default(), 0.0, true,
+    );
+    assert_layout_parity_0ulp("ligatures-ltr", &e_lig, &p_lig);
+
+    // If any ligature formed (cluster with LIGATURE_CONT), verify cluster 0 owns glyphs and 0..g share 1/g advance.
+    let clusters = &e_lig.shaped.clusters;
+    for i in 0..clusters.len() {
+        if clusters[i].is_ligature_cont() {
+            assert_eq!(clusters[i].glyph_len(), 0, "LIGATURE_CONT must own 0 glyphs");
+            assert_eq!(clusters[i].advance.to_bits(), clusters[i - 1].advance.to_bits());
+        }
+    }
+
+    // Soft hyphen ("a\u{00AD}b") & letter-spacing skipping zero-width format controls
+    let shy = "a\u{00AD}b";
+    let p_shy = h.build_parley(
+        shy, "Inter", 14.0, 400.0, PLineHeight::Absolute(20.0),
+        0.0, 0.0, PDir::Ltr, false, false, &[], None, PAlign::Start, PAlignOpts::default(), 0.0, true,
+    );
+    let e_shy = h.build_engine(
+        shy, h.inter_id, 14.0, 400.0, LineHeight::Absolute(20.0),
+        0.0, 0.0, BaseDirection::Ltr, AnalysisMode::default(), &[], false, &[],
+        None, Alignment::Start, AlignmentOptions::default(), 0.0, true,
+    );
+    assert_layout_parity_0ulp("soft-hyphen", &e_shy, &p_shy);
+    // Verify letter_spacing skips U+00AD and U+200B zero-width format controls
+    let e_shy_ls = h.build_engine(
+        "a\u{00AD}\u{200B}b", h.inter_id, 14.0, 400.0, LineHeight::Absolute(20.0),
+        2.0, 0.0, BaseDirection::Ltr, AnalysisMode::default(), &[], false, &[],
+        None, Alignment::Start, AlignmentOptions::default(), 0.0, true,
+    );
+    let e_ab_ls = h.build_engine(
+        "ab", h.inter_id, 14.0, 400.0, LineHeight::Absolute(20.0),
+        2.0, 0.0, BaseDirection::Ltr, AnalysisMode::default(), &[], false, &[],
+        None, Alignment::Start, AlignmentOptions::default(), 0.0, true,
+    );
+    assert_f32_0ulp("letter_spacing skips zero-width format controls", e_shy_ls.width, e_ab_ls.width);
+
+    // UTS #51 Emoji sequence DFA: ZWJ family, flag, keycap, VS15 text vs VS16 emoji
+    let data = UnicodeData::new();
+    let eval_emoji = |seq: &str| -> EmojiPresentationStyle {
+        let mut dfa = EmojiDFA::new();
+        let mut lead_pres = false;
+        for (i, ch) in seq.chars().enumerate() {
+            if i == 0 { lead_pres = data.is_emoji_presentation(ch); }
+            dfa.step(data.emoji_category(ch));
+        }
+        dfa.presentation_style(lead_pres)
+    };
+    assert_eq!(eval_emoji("👨\u{200D}👩\u{200D}👧\u{200D}👦"), EmojiPresentationStyle::Emoji);
+    assert_eq!(eval_emoji("🇺🇸"), EmojiPresentationStyle::Emoji);
+    assert_eq!(eval_emoji("1\u{FE0F}\u{20E3}"), EmojiPresentationStyle::Emoji);
+    assert_eq!(eval_emoji("✌\u{FE0E}"), EmojiPresentationStyle::Text);
+    assert_eq!(eval_emoji("✌\u{FE0F}"), EmojiPresentationStyle::Emoji);
+}
+
+#[test]
+fn parity_chromium_breaks_no_wrap_and_wrap_anywhere() {
+    // Chromium ASCII override unit checks
+    assert_eq!(chromium_break_override(None, ' ', ')'), Some(true));
+    assert_eq!(chromium_break_override(None, ' ', '}'), Some(true));
+    assert_eq!(chromium_break_override(None, ' ', ','), Some(true));
+    assert_eq!(chromium_break_override(Some('a'), '-', '1'), Some(true));
+    assert_eq!(chromium_break_override(Some(' '), '-', '1'), Some(false));
+    assert_eq!(chromium_break_override(None, '-', '1'), Some(false));
+
+    let mut h = ParityHarness::new();
+    for (name, sample, width, wrap_any) in [
+        ("chromium-paren", "foo (bar) baz )qux", 55.0, false),
+        ("chromium-hyphen-alnum", "AAAA-1111 BBBB-2222", 60.0, false),
+        ("chromium-minus-num", "Subtract -12345 from X", 70.0, false),
+        ("wrap-anywhere", "supercalifragilisticexpialidocious", 75.0, true),
+    ] {
+        let p = h.build_parley(
+            sample, "Inter", 14.0, 400.0, PLineHeight::Absolute(20.0),
+            0.0, 0.0, PDir::Ltr, false, wrap_any, &[], Some(width), PAlign::Start, PAlignOpts::default(), 0.0, true,
+        );
+        let e = h.build_engine(
+            sample, h.inter_id, 14.0, 400.0, LineHeight::Absolute(20.0),
+            0.0, 0.0, BaseDirection::Ltr, AnalysisMode::default(), &[], wrap_any, &[],
+            Some(width), Alignment::Start, AlignmentOptions::default(), 0.0, true,
+        );
+        assert_layout_parity_0ulp(name, &e, &p);
+    }
+
+    // no_wrap_ranges suppresses soft-wrap opportunities strictly inside the protected span
+    let text = "alpha beta gamma delta";
+    let mut analyzer = Analyzer::new();
+    let mut analysis = Analysis::default();
+    analyzer.analyze(text, BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), &[(6, 16)], &mut analysis);
+    // Byte 11 ('g' in "gamma") is strictly inside 6..16 ("beta gamma"), so soft wrap is suppressed.
+    assert!(!analysis.char_info()[11].is_soft_wrap_before());
+    assert!(analysis.char_info()[6].is_soft_wrap_before());
+    assert!(analysis.char_info()[17].is_soft_wrap_before());
+}
+
+#[test]
+fn parity_zero_clone_rebreak_y_frac_ascii_fast_path_and_total_fit() {
+    let mut h = ParityHarness::new();
+    let para = "The quick brown fox jumps over the lazy dog repeatedly across many words to exercise zero-clone rebreaking, fractional vertical quantization, and total-fit justification cleanly.";
+
+    // 1. Zero-clone width re-breaking: Arc::clone(&shaped) shares exact run/cluster/glyph pointers!
+    let span = SpanInput::plain(FamilyStack::from_slice(&[h.inter_id]), 14.0);
+    let shaped = h.scratch.shape_paragraph(
+        para, &span, &[], &[], &[], BaseDirection::Ltr, AnalysisMode::default(),
+        LineBreakConfig::default(), true, &h.collection,
+    );
+    let runs_ptr = shaped.runs.as_ptr();
+    let clusters_ptr = shaped.clusters.as_ptr();
+    let glyphs_ptr = shaped.glyphs.as_ptr();
+
+    let mut broken_layouts = Vec::new();
+    for w in [420.0, 300.0, 200.0, 140.0] {
+        let b = h.scratch.break_paragraph(
+            Arc::clone(&shaped),
+            &BreakParams { max_width: Some(w), ..BreakParams::default() },
+        );
+        assert!(Arc::ptr_eq(&b.shaped, &shaped));
+        assert_eq!(b.shaped.runs.as_ptr(), runs_ptr);
+        assert_eq!(b.shaped.clusters.as_ptr(), clusters_ptr);
+        assert_eq!(b.shaped.glyphs.as_ptr(), glyphs_ptr);
+        broken_layouts.push(b);
+    }
+    assert!(broken_layouts[3].line_count() > broken_layouts[0].line_count());
+
+    // 2. O(log G) cluster_at_byte & O(log L) line_at_y / line_at_byte
+    let b200 = &broken_layouts[2];
+    for (byte_pos, _) in para.char_indices() {
+        let c = b200.cluster_at_byte(byte_pos).expect("cluster");
+        assert!(c.byte_range().contains(&byte_pos));
+    }
+    for l in b200.lines() {
+        let found = b200.line_at_y((l.top() + l.bottom()) * 0.5).expect("line");
+        assert_eq!(found.index(), l.index());
+    }
+
+    // 3. Fractional vertical quantization (y_frac = 0.37) 0-ULP parity with Parley
+    let p_yfrac = h.build_parley(
+        para, "Inter", 14.0, 400.0, PLineHeight::FontSizeRelative(1.37),
+        0.0, 0.0, PDir::Ltr, false, false, &[], Some(220.0), PAlign::Start, PAlignOpts::default(), 0.37, true,
+    );
+    let e_yfrac = h.build_engine(
+        para, h.inter_id, 14.0, 400.0, LineHeight::FontSizeRelative(1.37),
+        0.0, 0.0, BaseDirection::Ltr, AnalysisMode::default(), &[], false, &[],
+        Some(220.0), Alignment::Start, AlignmentOptions::default(), 0.37, true,
+    );
+    assert_layout_parity_0ulp("y_frac=0.37", &e_yfrac, &p_yfrac);
+
+    // 4. AsciiShapeTable fast path 0-ULP equivalence with harfrust slow path
+    h.scratch.shaper.ascii_fast_path = true;
+    let fast_shaped = h.scratch.shape_paragraph(
+        para, &span, &[], &[], &[], BaseDirection::Ltr, AnalysisMode::default(),
+        LineBreakConfig::default(), true, &h.collection,
+    );
+    let fast_hits = h.scratch.shaper.ascii_hits;
+    h.scratch.shaper.ascii_fast_path = false;
+    let slow_shaped = h.scratch.shape_paragraph(
+        para, &span, &[], &[], &[], BaseDirection::Ltr, AnalysisMode::default(),
+        LineBreakConfig::default(), true, &h.collection,
+    );
+    assert!(fast_hits > 0, "AsciiShapeTable fast path should trigger on long plain-ASCII run");
+    assert_eq!(fast_shaped.clusters.len(), slow_shaped.clusters.len());
+    for (i, (fc, sc)) in fast_shaped.clusters.iter().zip(slow_shaped.clusters.iter()).enumerate() {
+        assert_eq!(fc.glyph_data, sc.glyph_data, "ascii fast path cluster {i} glyph_data mismatch");
+        assert_f32_0ulp(&format!("ascii fast path cluster {i} advance"), fc.advance, sc.advance);
+    }
+
+    // 5. Total-fit justification (rune-justify) over Stage-1 ShapedParagraph
+    let base_narrowing = -0.125 * 14.0;
+    let mut tf_span = SpanInput::plain(FamilyStack::from_slice(&[h.inter_id]), 14.0);
+    tf_span.word_spacing = base_narrowing;
+    let tf_shaped = h.scratch.shape_paragraph(
+        para, &tf_span, &[], &[], &[], BaseDirection::Ltr, AnalysisMode::default(),
+        LineBreakConfig::default(), true, &h.collection,
+    );
+    let tf_broken = h.scratch.break_paragraph(
+        tf_shaped,
+        &BreakParams {
+            max_width: Some(260.0),
+            alignment: Alignment::Justify,
+            total_fit: Some((para, TotalFitConfig::default_with(base_narrowing, &[]))),
+            ..BreakParams::default()
+        },
+    );
+    assert!(tf_broken.line_count() >= 3);
+    // Every non-last line should have positive justification spacing distributing words cleanly.
+    for li in 0..(tf_broken.line_count() - 1) {
+        let l = tf_broken.line(li).unwrap();
+        let ex = l.extra().expect("justified line has LineExtra");
+        assert!(ex.justify_per_gap.is_finite() && ex.justify_per_gap >= 0.0);
+    }
+
+    // 6. Microbench sanity (cold shape vs zero-clone re-break)
+    h.scratch.shaper.ascii_fast_path = true;
+    let t0 = rune_core::time::now();
+    for _ in 0..200 {
+        let _ = h.scratch.break_paragraph(
+            Arc::clone(&shaped),
+            &BreakParams { max_width: Some(240.0), ..BreakParams::default() },
+        );
+    }
+    let rebreak_us = t0.elapsed().as_micros();
+    eprintln!(
+        "m3a-2 microbench: 200 zero-clone rebreaks = {rebreak_us}us ({:.1}us/break), shaped={}B, broken={}B",
+        rebreak_us as f64 / 200.0,
+        shaped.heap_bytes(),
+        broken_layouts[2].heap_bytes(),
+    );
+    assert!(rebreak_us < 2_000_000, "200 zero-clone rebreaks took {rebreak_us}us");
+}

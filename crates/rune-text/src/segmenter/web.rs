@@ -17,7 +17,7 @@ pub(crate) fn install() {
 }
 
 /// The boundaries strictly inside `text` (byte offsets, ascending) for one dictionary language.
-fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) {
+pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) {
     out.extend(bytes(text, &word_bounds(text, language)));
 }
 

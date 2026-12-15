@@ -1,0 +1,280 @@
+//! Horizontal line alignment (`Start`, `End`, `Left`, `Center`, `Right`, `Justify`),
+//! CSS Text 4 hanging trailing whitespace, and `rune-justify` total-fit planning over [`ShapedParagraph`].
+
+#![forbid(unsafe_code)]
+
+use rune_core::fx::FxHashMap;
+
+use super::{LineExtra, LineRecord, PendingItem};
+use super::super::shaped::{LogicalItem, ShapedParagraph};
+use super::super::unicode::Whitespace;
+use super::super::{Alignment, AlignmentOptions, BreakReason};
+
+/// Configuration for `rune-justify` total-fit paragraph justification.
+#[derive(Clone, Copy, Debug)]
+pub struct TotalFitConfig<'a> {
+    pub base_narrowing: f32,
+    pub no_wrap_ranges: &'a [(usize, usize)],
+    pub options: rune_justify::Options,
+}
+
+impl<'a> TotalFitConfig<'a> {
+    pub fn default_with(base_narrowing: f32, no_wrap_ranges: &'a [(usize, usize)]) -> Self {
+        Self {
+            base_narrowing,
+            no_wrap_ranges,
+            options: rune_justify::Options {
+                stretch: 0.6, shrink: 0.25, mode: rune_justify::Mode::Balanced, tracking: 0.0,
+                compression_penalty: 2.0, emergency_stretch: 0.15, hanging: 0.0, opening: 0.0,
+                protrusion: 0.0, adjacent_penalty: 100.0, last_line: 0.33,
+                ending: rune_justify::Ending::Soft, widow_penalty: 300.0, lines: None,
+            },
+        }
+    }
+}
+
+/// Solved total-fit break cap and target width for one `(para_idx, line_in_para)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FitLine {
+    pub cap: f32,
+    pub width: f32,
+}
+
+/// Solves total-fit line breaks directly over [`ShapedParagraph`] using `rune_justify::solve`.
+pub fn plan_total_fit(
+    shaped: &ShapedParagraph,
+    text: &str,
+    cfg: &TotalFitConfig<'_>,
+    room_for: impl Fn(usize, bool) -> Option<f32>,
+) -> FxHashMap<(usize, usize), FitLine> {
+    let mut out = FxHashMap::default();
+    let mut para = FitBuilder::new(cfg.base_narrowing, cfg.options);
+    let mut para_idx = 0_usize;
+
+    for &item in &shaped.logical_items {
+        match item {
+            LogicalItem::InlineBox(bi) => para.ink(shaped.inline_boxes[bi as usize].inline_box.width),
+            LogicalItem::TextRun(ri) => {
+                let run = &shaped.runs[ri as usize];
+                let (mut ci, end) = (run.cluster_start as usize, run.cluster_end as usize);
+                while ci < end {
+                    let mut atom_end = ci + 1;
+                    while atom_end < end && shaped.clusters[atom_end].is_ligature_cont() { atom_end += 1; }
+                    let c = shaped.clusters[ci];
+                    let adv = shaped.atom_raw_advance(ci, atom_end);
+                    if c.is_hard_line_break() {
+                        para.finish(para_idx, &room_for, &mut out);
+                        para = FitBuilder::new(cfg.base_narrowing, cfg.options);
+                        para_idx += 1;
+                    } else if c.is_space_or_nbsp() {
+                        let at = c.byte_start as usize;
+                        let breaks = text.as_bytes().get(at) == Some(&b' ')
+                            && !cfg.no_wrap_ranges.iter().any(|&(s, e)| s <= at && at + 1 < e);
+                        para.space(adv, breaks);
+                    } else {
+                        para.ink(adv);
+                    }
+                    ci = atom_end;
+                }
+            }
+        }
+    }
+    para.finish(para_idx, &room_for, &mut out);
+    out
+}
+
+struct FitBuilder {
+    base: f32,
+    options: rune_justify::Options,
+    p: rune_justify::Paragraph,
+    word: Option<(f64, f64, usize)>,
+    gap: (f64, usize),
+    space: Option<f64>,
+}
+
+impl FitBuilder {
+    fn new(base: f32, options: rune_justify::Options) -> Self {
+        Self { base, options, p: rune_justify::Paragraph::new(1.0), word: None, gap: (0.0, 0), space: None }
+    }
+    fn ink(&mut self, advance: f32) {
+        self.flush_gap();
+        let w = self.word.get_or_insert((0.0, 0.0, 0));
+        w.0 += f64::from(advance);
+        w.1 += 1.0;
+    }
+    fn space(&mut self, advance: f32, breaks: bool) {
+        let natural = f64::from(advance - self.base);
+        if breaks && self.word.is_some() {
+            self.flush_word();
+            self.space.get_or_insert(natural);
+            self.gap.0 += natural;
+            self.gap.1 += 1;
+        } else if !breaks || self.gap.1 == 0 {
+            self.flush_gap();
+            let w = self.word.get_or_insert((0.0, 0.0, 0));
+            w.0 += natural;
+            w.1 += 1.0;
+            w.2 += 1;
+        } else {
+            self.gap.0 += natural;
+            self.gap.1 += 1;
+        }
+    }
+    fn flush_word(&mut self) {
+        if let Some((w, chars, inner)) = self.word.take() { self.p.push_word(w, chars, inner); }
+    }
+    fn flush_gap(&mut self) {
+        if self.gap.1 > 0 { self.p.push_gap(self.gap.0, self.gap.1); self.gap = (0.0, 0); }
+    }
+    fn finish(mut self, para_idx: usize, room_for: &impl Fn(usize, bool) -> Option<f32>, out: &mut FxHashMap<(usize, usize), FitLine>) {
+        if self.gap.1 > 0 {
+            let (w, count) = std::mem::take(&mut self.gap);
+            let word = self.word.get_or_insert((0.0, 0.0, 0));
+            word.0 += w;
+            word.2 += count;
+        }
+        self.flush_word();
+        if self.p.is_empty() { return; }
+        self.p.set_space(self.space.unwrap_or(1.0).max(0.01));
+        let base = f64::from(self.base);
+        let mut push = |k: usize, start: usize, end: usize, spacing: f64| {
+            let (nat, sp) = (self.p.natural(start, end), self.p.opportunities(start, end));
+            out.insert((para_idx, k), FitLine { cap: (nat + sp * base) as f32 + 0.5, width: (nat + sp * spacing) as f32 });
+        };
+        let (Some(first), Some(rest)) = (room_for(para_idx, true), room_for(para_idx, false)) else {
+            push(0, 0, self.p.len(), 0.0);
+            return;
+        };
+        match rune_justify::solve(&self.p, &[f64::from(first.max(1.0)), f64::from(rest.max(1.0))], &self.options) {
+            Ok(sol) => for (k, l) in sol.lines.iter().enumerate() { push(k, l.start, l.end, l.word_spacing); },
+            Err(_) => push(0, 0, self.p.len(), 0.0),
+        }
+    }
+}
+
+/// Computes trailing hanging whitespace advance, justification end cluster, and hanging separator count.
+pub(super) fn compute_hanging_whitespace(
+    shaped: &ShapedParagraph,
+    logical_items: &[PendingItem],
+    overflow: f32,
+) -> (f32, u32, u32) {
+    let (mut hanging, mut justify_end, mut hanging_gaps) = (0.0_f32, u32::MAX, 0_u32);
+    let (mut in_cond_suffix, mut cond_adv) = (true, None::<f32>);
+
+    'outer: for &item in logical_items.iter().rev() {
+        match item {
+            PendingItem::Box { .. } => break,
+            PendingItem::Text { run_idx, cluster_start, cluster_end, bidi_level } => {
+                if bidi_level != shaped.base_level { break; }
+                let run = &shaped.runs[run_idx as usize];
+                let mut ci = cluster_end as usize;
+                while ci > cluster_start as usize {
+                    let atom_end = ci;
+                    ci -= 1;
+                    while ci > cluster_start as usize && shaped.clusters[ci].is_ligature_cont() { ci -= 1; }
+                    let ws = shaped.clusters[ci].whitespace();
+                    let hangs = matches!(
+                        ws,
+                        Whitespace::Space | Whitespace::Tab | Whitespace::IdeographicSpace
+                            | Whitespace::OtherSpaceSeparator | Whitespace::Newline
+                    );
+                    if !hangs { break 'outer; }
+                    let adv = shaped.atom_raw_advance(ci, atom_end);
+                    if in_cond_suffix && ws != Whitespace::Newline {
+                        let span_id = shaped.cluster_span_id(run, ci);
+                        if shaped.span_preserve_ws(span_id) {
+                            *cond_adv.get_or_insert(0.0) += adv;
+                        } else {
+                            in_cond_suffix = false;
+                            if cond_adv.is_some_and(|a| a <= 0.0 || a > overflow) { break 'outer; }
+                        }
+                    }
+                    hanging += adv;
+                    justify_end = ci as u32;
+                    if ws.is_space_or_nbsp() { hanging_gaps += 1; }
+                }
+            }
+        }
+    }
+    if let Some(ca) = cond_adv {
+        hanging -= ca - ca.min(overflow).max(0.0);
+    }
+    (hanging, justify_end, hanging_gaps)
+}
+
+/// Sums exact unsplit atom advances over `start..end`.
+pub(super) fn slice_advance(shaped: &ShapedParagraph, start: usize, end: usize) -> f32 {
+    let (mut sum, mut ci) = (0.0_f32, start);
+    while ci < end {
+        let mut atom_end = ci + 1;
+        while atom_end < end && shaped.clusters[atom_end].is_ligature_cont() { atom_end += 1; }
+        sum += shaped.atom_raw_advance(ci, atom_end);
+        ci = atom_end;
+    }
+    sum
+}
+
+/// Applies horizontal alignment matching `parley::layout::alignment::align` bit-for-bit.
+pub fn align_lines(
+    lines: &mut [LineRecord],
+    line_extras: &mut Vec<LineExtra>,
+    default_line_width: f32,
+    is_rtl: bool,
+    alignment: Alignment,
+    options: AlignmentOptions,
+) {
+    for (line_idx, line) in lines.iter_mut().enumerate() {
+        let extra_pos = line.extra_pos(line_idx as u32, line_extras);
+        let (indent, hanging, line_width, num_gaps) = if let Some(ep) = extra_pos {
+            let ex = &line_extras[ep];
+            (ex.indent, ex.hanging_advance, ex.inline_max_coord - ex.inline_min_coord, ex.num_justify_gaps)
+        } else {
+            (0.0, 0.0, default_line_width, 0)
+        };
+        let mut offset = if is_rtl { -hanging } else { indent };
+        let mut justify_per_gap = 0.0_f32;
+        let free_space = line_width - indent - line.advance + hanging;
+
+        if !options.align_when_overflowing && free_space <= 0.0 {
+            if is_rtl { offset += free_space; }
+        } else {
+            let is_last = matches!(line.break_reason(), BreakReason::None | BreakReason::Explicit);
+            let line_align = if !is_last {
+                alignment
+            } else if let Some(last) = options.last_line_alignment {
+                last
+            } else if alignment == Alignment::Justify {
+                Alignment::Start
+            } else {
+                alignment
+            };
+            match (line_align, is_rtl) {
+                (Alignment::Left, _) | (Alignment::Start, false) | (Alignment::End, true) => {}
+                (Alignment::Right, _) | (Alignment::Start, true) | (Alignment::End, false) => offset += free_space,
+                (Alignment::Center, _) => offset += free_space * 0.5,
+                (Alignment::Justify, _) if free_space > 0.0 => {
+                    if num_gaps == 0 {
+                        if is_rtl { offset += free_space; }
+                    } else {
+                        justify_per_gap = free_space / (num_gaps as f32);
+                    }
+                }
+                (Alignment::Justify, _) => {}
+            }
+        }
+
+        if let Some(ep) = extra_pos {
+            line_extras[ep].offset = offset;
+            line_extras[ep].justify_per_gap = justify_per_gap;
+        } else if offset != 0.0 || justify_per_gap != 0.0 {
+            let idx = line_extras.len();
+            line_extras.push(LineExtra {
+                line_index: line_idx as u32, offset, indent: 0.0, hanging_advance: 0.0,
+                inline_min_coord: 0.0, inline_max_coord: default_line_width,
+                content_top: line.top, content_bottom: line.bottom, line_height: line.bottom - line.top,
+                justify_per_gap, justify_end_cluster: u32::MAX, num_justify_gaps: 0,
+            });
+            line.set_extra_index(idx);
+        }
+    }
+}
