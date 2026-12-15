@@ -22,6 +22,7 @@ pub(crate) mod android;
 pub mod embed;
 #[cfg(any(test, target_vendor = "apple", target_os = "android", desktop_embed))]
 pub(crate) mod embed_frame;
+pub(crate) mod foreground;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod gl_links;
 pub(crate) mod hour_cycle;

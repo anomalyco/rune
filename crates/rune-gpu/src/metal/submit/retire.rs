@@ -7,9 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use objc2_metal::{MTLCommandBuffer, MTLSharedEvent};
 use wgpu::custom::BufferMapCallback;
 
-#[cfg(test)]
-use super::super::Obj;
-use super::super::Shared;
+use super::super::{Obj, Shared};
 use super::{Callback, Keep, Pending, SPARE_KEEPS, State, TextureUses, completed, failed};
 
 static SHARED_TEXTURE_WAITS: AtomicU64 = AtomicU64::new(0);
@@ -365,7 +363,6 @@ impl Shared {
     }
 
     /// Pending command buffers waiting for completion, for tests.
-    #[cfg(test)]
     pub(in super::super) fn pending_cbs(&self) -> Vec<(u64, Obj<dyn MTLCommandBuffer>)> {
         self.lock()
             .retire

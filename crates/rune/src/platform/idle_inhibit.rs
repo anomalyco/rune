@@ -37,10 +37,10 @@ mod x11;
 
 pub use guard::{KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, keep_awake_supported};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use machine::{Effect, Event, State, step};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 #[allow(dead_code)] // Variants hold RAII platform guards for their Drop impls.
 enum PlatformGuard {
@@ -60,7 +60,7 @@ enum PlatformGuard {
 ///
 /// Declared before `Host::win` so dropping `Host` always releases the platform hold (and
 /// destroys any Wayland `zwp_idle_inhibitor_v1`) strictly before the native window drops.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) struct IdleInhibit {
     state: State,
     guard: PlatformGuard,
@@ -68,7 +68,7 @@ pub(crate) struct IdleInhibit {
     reason: String,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl IdleInhibit {
     pub(crate) fn new(requested: bool, reason: impl Into<String>) -> Self {
         Self {
@@ -138,7 +138,7 @@ impl IdleInhibit {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl Drop for IdleInhibit {
     fn drop(&mut self) {
         for effect in step(&mut self.state, Event::Drop) {
@@ -149,7 +149,7 @@ impl Drop for IdleInhibit {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[allow(clippy::needless_return)]
 fn acquire_platform(
     window: Option<&winit::window::Window>,

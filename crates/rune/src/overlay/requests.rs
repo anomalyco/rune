@@ -4,10 +4,10 @@
 use std::time::Duration;
 
 use crate::el::Tx;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::time::Instant;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::OverlayCore;
 
 pub(super) type Update<T> = Box<dyn FnOnce(&mut T, &mut Tx) -> bool + Send>;
@@ -22,7 +22,7 @@ pub(crate) type AfterPresented<T> = Box<dyn FnOnce(&mut T, crate::PresentedOutco
 pub(crate) type AfterCommitted<T> = Box<dyn FnOnce(&mut T, super::CommittedOutcome, &mut Tx) + Send>;
 
 /// Takes the answer to `OverlayHandle::activation_token`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) type TokenReply = Box<dyn FnOnce(Option<String>) + Send>;
 
 /// Pending handle callbacks (`OverlayHandle::update`, `after_hidden`, `activation_token`), plus
@@ -90,7 +90,7 @@ pub(super) type UpdateQueue<T> = Queue<Update<T>>;
 pub(super) type AfterHiddenQueue<T> = Queue<AfterHidden<T>>;
 pub(super) type AfterPresentedQueue<T> = Queue<AfterPresented<T>>;
 pub(crate) type AfterCommittedQueue<T> = Queue<AfterCommitted<T>>;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) type TokenQueue = Queue<TokenReply>;
 
 /// `OverlayHandle::request_keys` or `release_keys`; the latest of the two in a turn wins.
@@ -149,14 +149,14 @@ struct InFlightToken {
 /// Owned subsystem state for in-flight non-blocking `OverlayHandle::activation_token` requests
 /// inside [`OverlayCore`]. Independent of `LayerSurface` so hiding the overlay or releasing
 /// exclusive keyboard focus in the same turn never blocks or cancels committed token replies.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 pub(in crate::overlay) struct ActivationTokens {
     #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     in_flight: Vec<InFlightToken>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl ActivationTokens {
     #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     fn push(&mut self, source: TokenSource, reply: TokenReply, now: Instant) {
@@ -270,7 +270,7 @@ pub(crate) struct Requests {
     pub align: Option<(crate::Align, f32)>,
     pub size: Option<(f32, f32)>,
     /// The content's new size, for an overlay that fits its content and is on screen.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub fit_size: Option<(f32, f32)>,
     pub macos_level: Option<isize>,
     pub window_backdrop: Option<crate::WindowBackdrop>,
@@ -286,14 +286,14 @@ pub(crate) struct Requests {
     pub span_insets: Option<Option<(f32, f32)>>,
     /// `OverlayHandle::activation_token` replies, started before this turn's show, hide, or
     /// `release_keys`, while the surface may still have the keys.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub tokens: TokenQueue,
     /// The `setup` waker fired.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub woken: bool,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
 impl Requests {
     pub(super) fn has_pending(&self) -> bool {
@@ -318,7 +318,7 @@ impl Requests {
     pub fn visible(&self) -> Option<bool> { self.visibility.map(|v| matches!(v, Visibility::Show(_))) }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl OverlayCore {
     /// Starts every activation-token request in `pending` on the live surface while shown
     /// (non-blocking on Wayland layer-shell) or answers it immediately with `None` otherwise.

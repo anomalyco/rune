@@ -51,11 +51,11 @@ wgpu-metal-fallback = ["wgpu/metal", "metal-wgsl-compiler"]
 test-gpu-counters = ["wgpu/counters"]
 
 [dependencies]
+bitflags = "2"
 bytemuck = { workspace = true }
 procwatch = { workspace = true }
+raw-window-handle = { version = "0.6", default-features = false, features = ["alloc"] }
 rune-core = { workspace = true }
-# `health::poll` lives there, below every crate that waits on the GPU.
-rune-staging = { workspace = true }
 wgpu = { workspace = true, features = ["std", "wgsl"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
@@ -98,6 +98,9 @@ wgpu = { workspace = true, features = ["gles"] }
 # wgpu's Vulkan backend everywhere but Windows (D3D12 above) and Apple (Metal above).
 [target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
 wgpu = { workspace = true, features = ["vulkan"] }
+
+[dev-dependencies]
+rune-staging = { workspace = true }
 
 # `CFString`'s `Display`, which a surface test reads a color space's name with.
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]

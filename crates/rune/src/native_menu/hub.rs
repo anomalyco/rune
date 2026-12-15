@@ -38,6 +38,7 @@ pub(super) struct CoreState {
     pub(super) revision: Seq,
     pub(super) presence: Presence,
     pub(super) errors: Vec<MenuError>,
+    dispatch: Option<Dispatch>,
 }
 
 impl CoreState {
@@ -70,6 +71,7 @@ impl Default for HubCore {
                 revision: Seq::default(),
                 presence: Presence::Absent,
                 errors: Vec::new(),
+                dispatch: None,
             }),
         }
     }
@@ -92,12 +94,24 @@ impl<S> Default for Hub<S> {
     }
 }
 
-impl<S> Hub<S> {
-    pub(super) fn push(&self, item: MenuItem<S>) {
+impl<S: 'static> Hub<S> {
+    fn make_dispatch(shared: &Arc<Shared<S>>) -> Dispatch {
+        let weak = Arc::downgrade(shared);
+        Arc::new(move |revision, id| {
+            if let Some(shared) = weak.upgrade() {
+                dispatch_typed(&shared, revision, id);
+            }
+        })
+    }
+
+    pub(super) fn push(&self, shared: &Arc<Shared<S>>, item: MenuItem<S>) {
         let mut new_actions = Vec::new();
         let description = item.split(&mut new_actions);
         let dropped_actions = {
             let mut state = crate::sync::lock_unpoisoned(&self.core.state);
+            if state.dispatch.is_none() {
+                state.dispatch = Some(Self::make_dispatch(shared));
+            }
             let mut actions = crate::sync::lock_unpoisoned(&self.actions);
             let cleared = if actions.0 != state.clear_gen {
                 actions.0 = state.clear_gen;
@@ -115,12 +129,16 @@ impl<S> Hub<S> {
 
     pub(super) fn set(
         &self,
+        shared: &Arc<Shared<S>>,
         descriptions: Vec<Description>,
         new_actions: Vec<MenuAction<S>>,
     ) -> Result<(), MenuError> {
         let (old_descriptions, old_actions) = {
             let mut state = crate::sync::lock_unpoisoned(&self.core.state);
             state.check_set(&descriptions)?;
+            if state.dispatch.is_none() {
+                state.dispatch = Some(Self::make_dispatch(shared));
+            }
             let mut actions = crate::sync::lock_unpoisoned(&self.actions);
             let old_descriptions = std::mem::replace(&mut state.descriptions, descriptions);
             let old_actions = std::mem::replace(&mut *actions, (state.clear_gen, new_actions)).1;
@@ -130,7 +148,9 @@ impl<S> Hub<S> {
         drop((old_descriptions, old_actions));
         Ok(())
     }
+}
 
+impl<S> Hub<S> {
     fn resolve_action(&self, revision: Attempt, id: &str) -> Option<MenuAction<S>> {
         let state = crate::sync::lock_unpoisoned(&self.core.state);
         if !state.presence.running() || state.revision.current() != revision {
@@ -265,11 +285,10 @@ fn lookup(state: &CoreState, selector: &str) -> Result<(usize, String), MenuErro
     Ok((found.index, found.id.to_owned()))
 }
 
-pub(super) type Dispatch = Arc<dyn Fn(Attempt, String) + Send + Sync>;
+type Dispatch = Arc<dyn Fn(Attempt, String) + Send + Sync>;
 
 pub(super) fn enqueue_core(
     core: &HubCore,
-    dispatch: &dyn Fn(Attempt, String),
     selector: &str,
     expected: Option<Attempt>,
 ) -> Result<(), MenuError> {
@@ -279,12 +298,15 @@ pub(super) fn enqueue_core(
         return Ok(());
     }
     let (_, id) = lookup(&state, selector)?;
+    let dispatch = state.dispatch.clone();
     drop(state);
-    dispatch(revision, id);
+    if let Some(dispatch) = dispatch {
+        dispatch(revision, id);
+    }
     Ok(())
 }
 
-pub(super) fn dispatch_typed<S: 'static>(shared: &Arc<Shared<S>>, revision: Attempt, id: String) {
+fn dispatch_typed<S: 'static>(shared: &Arc<Shared<S>>, revision: Attempt, id: String) {
     let weak = Arc::downgrade(shared);
     AppHandle { shared: shared.clone() }.update(move |s, tx| {
         let Some(shared) = weak.upgrade() else { return };
@@ -300,10 +322,5 @@ pub(super) fn dispatch_typed<S: 'static>(shared: &Arc<Shared<S>>, revision: Atte
 
 #[cfg(test)]
 pub(crate) fn fire<S: 'static>(shared: &Arc<Shared<S>>, selector: &str) -> Result<(), MenuError> {
-    enqueue_core(
-        &shared.menus.core,
-        &|revision, id| dispatch_typed(shared, revision, id),
-        selector,
-        None,
-    )
+    enqueue_core(&shared.menus.core, selector, None)
 }

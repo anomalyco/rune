@@ -1,4 +1,3 @@
-use crate::native_surface::Format;
 use crate::{PlayerState, Video};
 #[cfg(all(target_os = "macos", feature = "macos-media"))]
 use crate::Player;
@@ -29,7 +28,7 @@ fn scrolled(v: &Video, _: &mut crate::Cx<Video>) -> crate::El {
 }
 
 #[test]
-fn failures_draw_a_placeholder_and_stop_drawing() {
+fn failures_leave_surface_empty_and_stop_drawing() {
     let v = Video::file("/nonexistent/clip.mp4");
     let mut rt = crate::Runtime::new(v.clone(), view, (32.0, 18.0), crate::Env::new(true, 2.0));
     rt.frame(0.0);
@@ -49,8 +48,7 @@ fn failures_draw_a_placeholder_and_stop_drawing() {
     );
     #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "ios", all(target_os = "windows", feature = "windows-media"), target_os = "linux")))]
     assert_eq!(message, "video playback isn't supported on this platform yet");
-    let frame = v.surface().latest().expect("placeholder frame");
-    assert_eq!((frame.size, frame.format), ([32, 18], Format::Bgra));
+    assert!(v.surface().latest().is_none(), "a failed video leaves its surface empty");
     rt.frame(0.1);
     assert!(!rt.frame(0.1), "a failed video requests no frames");
 }
