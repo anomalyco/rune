@@ -472,22 +472,6 @@ fn keep_swap_no_zerofill_matches_fresh_across_bulk_hidden_shrink_grow_and_lifted
     }
 
     let env = Env::new(true, 1.0);
-    let mut rt = Runtime::new(
-        State {
-            count: 32,
-            active: 0,
-            hide_odd: false,
-            show_lifted: false,
-            fold_opacity: 0.85,
-        },
-        view,
-        (320.0, 240.0),
-        env,
-    );
-    rt.set_paint_keep_strict(true);
-    rt.set_paint_keep_copies(true);
-    rt.frame(0.0);
-
     let steps: &[(&str, fn(&mut State))] = &[
         ("bulk-copy-steady-len", |s| s.active = 12),
         ("hidden-nodes-with-fold", |s| {
@@ -514,22 +498,56 @@ fn keep_swap_no_zerofill_matches_fresh_across_bulk_hidden_shrink_grow_and_lifted
         }),
     ];
 
-    for (idx, &(label, mutate)) in steps.iter().enumerate() {
-        rt.update(|s, tx| {
-            tx.instant();
-            mutate(s);
-        });
-        rt.frame((idx + 1) as f64 / 60.0);
-        assert_eq!(rt.paint_keep_mismatches(), 0, "{label}: strict mismatches");
-        let k = &rt.core().paint.keep;
-        assert_eq!(k.recs.len(), rt.tree.nodes.len(), "{label}: recs len");
-        assert_eq!(k.shift.len(), rt.tree.nodes.len(), "{label}: shift len");
-        assert!(
-            k.recs.iter().all(|r| r.id != NodeId(u64::MAX - 1)),
-            "{label}: poisoned PaintRec remained after paint"
+    for (mode, force_copy) in [("strict-verify", false), ("force-copy", true)] {
+        let mut rt = Runtime::new(
+            State {
+                count: 32,
+                active: 0,
+                hide_odd: false,
+                show_lifted: false,
+                fold_opacity: 0.85,
+            },
+            view,
+            (320.0, 240.0),
+            env,
         );
-        let mut fresh = Runtime::new(rt.state.clone(), view, (320.0, 240.0), env);
-        fresh.frame(0.0);
-        assert_paint_parity(&rt, &fresh, label);
+        rt.set_paint_keep_strict(true);
+        rt.set_paint_keep_copies(force_copy);
+        rt.frame(0.0);
+
+        for (idx, &(label, mutate)) in steps.iter().enumerate() {
+            rt.update(|s, tx| {
+                tx.instant();
+                mutate(s);
+            });
+            rt.frame((idx + 1) as f64 / 60.0);
+            assert_eq!(
+                rt.paint_keep_mismatches(),
+                0,
+                "{mode}/{label}: strict mismatches"
+            );
+            let k = &rt.core().paint.keep;
+            assert_eq!(
+                k.recs.len(),
+                rt.tree.nodes.len(),
+                "{mode}/{label}: recs len"
+            );
+            assert_eq!(
+                k.shift.len(),
+                rt.tree.nodes.len(),
+                "{mode}/{label}: shift len"
+            );
+            assert!(
+                k.recs.iter().all(|r| r.id != NodeId(u64::MAX - 1)),
+                "{mode}/{label}: poisoned PaintRec remained after paint"
+            );
+            assert!(
+                k.shift.iter().all(|sr| sr.inh_base != u64::MAX),
+                "{mode}/{label}: poisoned ShiftRec remained after paint"
+            );
+            let mut fresh = Runtime::new(rt.state.clone(), view, (320.0, 240.0), env);
+            fresh.frame(0.0);
+            assert_paint_parity(&rt, &fresh, &format!("{mode}/{label}"));
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! Fail-closed style eligibility & per-row pinning predicates for eager scroll culling.
 
-use taffy::style::{CoreStyle, Direction, ExpandedDimension, FlexboxContainerStyle};
+use taffy::style::{CoreStyle, Direction, ExpandedDimension, FlexboxContainerStyle, Overflow};
+use taffy::util::MaybeMath;
 
 use super::super::*;
 use crate::el::{Flow, Pin};
@@ -80,8 +81,124 @@ pub(super) fn list_style_eligible(st: &CompactStyle) -> bool {
         && fixed_lp(st.gap().height).is_some_and(|g| g >= 0.0)
 }
 
+/// Mirrors `rune_taffy::flex::cull::derive_nowrap_row_height`: verifies an `Auto`-height `NoWrap`
+/// horizontal `FlexDirection::Row` child has `> 0` fixed-height in-flow children and no
+/// unclamped `Overflow::Visible` overflow against `max_size.height`.
 #[inline]
-pub(super) fn child_row_style_eligible(cs: &CompactStyle, list_align: AlignItems) -> bool {
+fn derived_nowrap_row_eligible(
+    nodes: &[Node],
+    taffy: &LayoutEngine,
+    row_start: usize,
+    row_end: usize,
+    cs: &CompactStyle,
+) -> bool {
+    if cs.display() != Display::Flex
+        || cs.flex_direction() != FlexDirection::Row
+        || cs.flex_wrap() != FlexWrap::NoWrap
+        || cs.flex_basis().expand() != ExpandedDimension::Auto
+        || cs.align_items().keyword == AlignItemsKeyword::Baseline
+    {
+        return false;
+    }
+    let Some(min_h) = fixed_or_auto_lpa(cs.min_size().height) else {
+        return false;
+    };
+    let Some(max_h) = fixed_or_auto_lpa(cs.max_size().height) else {
+        return false;
+    };
+    if min_h.is_some_and(|v| v < 0.0) || max_h.is_some_and(|v| v < 0.0) {
+        return false;
+    }
+    let pad = cs.padding();
+    let bdr = cs.border();
+    let (Some(pt), Some(pb), Some(bt), Some(bb)) = (
+        fixed_lp(pad.top),
+        fixed_lp(pad.bottom),
+        fixed_lp(bdr.top),
+        fixed_lp(bdr.bottom),
+    ) else {
+        return false;
+    };
+    let pb_y = (pt + bt) + (pb + bb);
+    let check_visible_clamp = max_h.is_some() && cs.overflow().y == Overflow::Visible;
+    let mut max_child_outer_h = 0.0f32;
+    let mut in_flow_count = 0usize;
+    for child in &nodes[(row_start + 1)..row_end] {
+        if child.parent() != Some(row_start) {
+            continue;
+        }
+        let gs = taffy.style(child.taffy);
+        if gs.display() == Display::None {
+            continue;
+        }
+        if !matches!(gs.position(), Position::Static | Position::Relative)
+            || (gs.position() == Position::Relative && !inset_all_auto(gs.inset()))
+            || gs.box_sizing() != BoxSizing::BorderBox
+            || gs.aspect_ratio().is_some()
+            || gs
+                .align_self()
+                .is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
+        {
+            return false;
+        }
+        let ExpandedDimension::Length(gh) = gs.size().height.expand() else {
+            return false;
+        };
+        if !gh.is_finite() || gh < 0.0 {
+            return false;
+        }
+        let (Some(gc_min_h), Some(gc_max_h)) = (
+            fixed_or_auto_lpa(gs.min_size().height),
+            fixed_or_auto_lpa(gs.max_size().height),
+        ) else {
+            return false;
+        };
+        let (gp, gb, gm) = (gs.padding(), gs.border(), gs.margin());
+        let (Some(gpt), Some(gpb), Some(gbt), Some(gbb)) = (
+            fixed_lp(gp.top),
+            fixed_lp(gp.bottom),
+            fixed_lp(gb.top),
+            fixed_lp(gb.bottom),
+        ) else {
+            return false;
+        };
+        if !lpa_non_neg_no_auto(gm.top) || !lpa_non_neg_no_auto(gm.bottom) {
+            return false;
+        }
+        if check_visible_clamp {
+            let gc_pb_y = (gpt + gbt) + (gpb + gbb);
+            let gc_h = gh.maybe_clamp(gc_min_h, gc_max_h).max(gc_pb_y);
+            let (rt, rb) = (gm.top.into_raw(), gm.bottom.into_raw());
+            if rt.tag() == CompactLength::PERCENT_TAG || rb.tag() == CompactLength::PERCENT_TAG {
+                return false;
+            }
+            max_child_outer_h = max_child_outer_h.max(gc_h + (rt.value() + rb.value()));
+        }
+        in_flow_count += 1;
+    }
+    if in_flow_count == 0 {
+        return false;
+    }
+    if check_visible_clamp {
+        let line_cross =
+            max_child_outer_h.maybe_clamp(min_h.maybe_sub(pb_y), max_h.maybe_sub(pb_y));
+        let h = (line_cross + pb_y).maybe_clamp(min_h, max_h).max(pb_y);
+        if (max_child_outer_h + pb_y) > h {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+pub(super) fn child_row_style_eligible(
+    nodes: &[Node],
+    taffy: &LayoutEngine,
+    row_start: usize,
+    row_end: usize,
+    list_align: AlignItems,
+) -> bool {
+    let cs = taffy.style(nodes[row_start].taffy);
     if cs.display() == Display::None
         || !matches!(cs.position(), Position::Static | Position::Relative)
         || (cs.position() == Position::Relative && !inset_all_auto(cs.inset()))
@@ -97,30 +214,38 @@ pub(super) fn child_row_style_eligible(cs: &CompactStyle, list_align: AlignItems
     {
         return false;
     }
-    let h = match cs.size().height.expand() {
-        ExpandedDimension::Length(v) if v.is_finite() && v >= 0.0 => v,
-        _ => return false,
-    };
-    match cs.flex_basis().expand() {
-        ExpandedDimension::Auto => {}
-        ExpandedDimension::Length(fb) if fb == h => {}
-        _ => return false,
-    }
-    if fixed_or_auto_lpa(cs.min_size().height).is_none_or(|mn| mn.is_some_and(|v| v > h)) {
-        return false;
-    }
-    if fixed_or_auto_lpa(cs.max_size().height).is_none_or(|mx| mx.is_some_and(|v| v < h)) {
-        return false;
-    }
     let eff_align = match cs.align_self().unwrap_or(list_align).keyword {
         AlignItemsKeyword::Normal => AlignItemsKeyword::Stretch,
         kw => kw,
     };
-    match cs.size().width.expand() {
+    let width_ok = match cs.size().width.expand() {
         ExpandedDimension::Length(v) => v.is_finite(),
         ExpandedDimension::Percent(p) => p.is_finite(),
         ExpandedDimension::Auto => eff_align == AlignItemsKeyword::Stretch,
         ExpandedDimension::Stretch => true,
+        _ => false,
+    };
+    if !width_ok {
+        return false;
+    }
+    match cs.size().height.expand() {
+        ExpandedDimension::Length(h) if h.is_finite() && h >= 0.0 => {
+            match cs.flex_basis().expand() {
+                ExpandedDimension::Auto => {}
+                ExpandedDimension::Length(fb) if fb == h => {}
+                _ => return false,
+            }
+            if fixed_or_auto_lpa(cs.min_size().height).is_none_or(|mn| mn.is_some_and(|v| v > h)) {
+                return false;
+            }
+            if fixed_or_auto_lpa(cs.max_size().height).is_none_or(|mx| mx.is_some_and(|v| v < h)) {
+                return false;
+            }
+            true
+        }
+        ExpandedDimension::Auto => {
+            derived_nowrap_row_eligible(nodes, taffy, row_start, row_end, cs)
+        }
         _ => false,
     }
 }

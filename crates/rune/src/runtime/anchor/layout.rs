@@ -452,9 +452,18 @@ impl Measurement<'_> {
                     }
                     let id = n.id;
                     debug_assert_eq!(self.path_ids.get(n.path.as_str()).copied(), Some(id));
-                    nodes[ni].local = old.local;
-                    nodes[ni].target = old.target;
-                    nodes[ni].copy_inset_from(old);
+                    if deferred_now {
+                        let (px, py) = nodes[ni]
+                            .parent()
+                            .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+                        nodes[ni].local = MRect::new(0.0, 0.0, 0.0, 0.0);
+                        nodes[ni].target = [px, py, px, py];
+                        nodes[ni].clear_inset();
+                    } else {
+                        nodes[ni].local = old.local;
+                        nodes[ni].target = old.target;
+                        nodes[ni].copy_inset_from(old);
+                    }
                     if !reuse_index {
                         self.node_index.insert(id, ni);
                     }

@@ -529,3 +529,117 @@ fn incremental_cull_cache_reuses_row_spans_across_mutation_focus_swap_and_scroll
         );
     }
 }
+
+#[test]
+fn eager_auto_height_nowrap_grid_rows_activate_scroll_cull_and_match_unculled_parity() {
+    #[derive(Clone)]
+    struct State {
+        active: usize,
+    }
+    const ROWS: usize = 90;
+    const COLS: usize = 8;
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let font = TextStyle::new(11.0, 400.0);
+        col().w_full().h_full().fill(BG).child(
+            col()
+                .key("grid-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .key("grid-eager")
+                        .gap(2.0)
+                        .children((0..ROWS).map(|r| {
+                            let base = r * COLS;
+                            // Auto-height NoWrap Row whose height is derived from fixed 28pt cells.
+                            row()
+                                .key(format!("gr-{r}"))
+                                .gap(2.0)
+                                .children((0..COLS).map(|c| {
+                                    let idx = base + c;
+                                    row()
+                                        .key(format!("g-{idx}"))
+                                        .size(64.0, 28.0)
+                                        .px(4.0)
+                                        .center_y()
+                                        .fill(if idx == s.active { ROW_B } else { ROW_A })
+                                        .child(
+                                            text(format!("R{r}C{c}"))
+                                                .font(font)
+                                                .color(Color::WHITE)
+                                                .truncate(),
+                                        )
+                                }))
+                        })),
+                ),
+        )
+    }
+
+    let env = Env::new(true, 1.0);
+    let mut culled = Runtime::new(State { active: 0 }, view, (600.0, 240.0), env);
+    culled.set_paint_keep_strict(true);
+    let mut reference = Runtime::new(State { active: 0 }, view, (600.0, 240.0), env);
+    reference
+        .core_mut()
+        .commit
+        .eager_scroll_cull
+        .disable_for_test = true;
+
+    culled.frame(0.0);
+    reference.frame(0.0);
+    assert!(
+        !culled
+            .core()
+            .commit
+            .eager_scroll_cull
+            .viewports()
+            .is_empty(),
+        "Auto-height NoWrap grid rows must arm ScrollCullTarget"
+    );
+    assert!(
+        culled.tree.nodes.iter().any(|n| n.deferred_offscreen()),
+        "offscreen derived-height grid rows must defer interior layout"
+    );
+    assert_eq!(
+        culled.scroll_max_f64("grid-scroll").unwrap().1.to_bits(),
+        reference.scroll_max_f64("grid-scroll").unwrap().1.to_bits(),
+        "derived-grid-f0 scroll_max"
+    );
+    assert_instances_bit_identical(culled.instances(), reference.instances(), "derived-grid-f0");
+
+    // Scroll down so previously visible rows transition to deferred (`materialize.rs:371-378`),
+    // then trigger a partial-dirty commit (exercising N-child reuse + deferred placement zeroing).
+    for (step, (scroll_y, active)) in [
+        (900.0, 0usize),
+        (900.0, 32 * COLS + 3),
+        (1800.0, 62 * COLS + 5),
+        (0.0, 2 * COLS + 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        culled.update(|s, tx| {
+            tx.instant();
+            s.active = active;
+            tx.scroll_to_y("grid-scroll", scroll_y);
+        });
+        reference.update(|s, tx| {
+            tx.instant();
+            s.active = active;
+            tx.scroll_to_y("grid-scroll", scroll_y);
+        });
+        culled.frame(DT * (step + 1) as f64);
+        reference.frame(DT * (step + 1) as f64);
+        assert_eq!(culled.paint_keep_mismatches(), 0, "step {step} paint keep");
+        assert_instances_bit_identical(
+            culled.instances(),
+            reference.instances(),
+            &format!("derived-grid-step-{step}-y{scroll_y}"),
+        );
+    }
+}

@@ -250,6 +250,11 @@ fn assert_culled_vs_unculled_parity(
         ref_out.size.height.to_bits(),
         "{label}: root height"
     );
+    assert_eq!(
+        cull_out.scrollable_overflow_rect.bottom.to_bits(),
+        ref_out.scrollable_overflow_rect.bottom.to_bits(),
+        "{label}: root scrollable_overflow_rect.bottom"
+    );
 
     let result = cull_store.scroll_cull_targets()[0].result;
     if expect_culled {
@@ -341,16 +346,19 @@ fn derived_nowrap_row_mixed_cell_heights_padding_border_margin_minmax_matches_un
             rst.min_size.height = length(54.0);
         } else if r % 6 == 2 {
             rst.max_size.height = length(30.0);
+            rst.overflow.y = Overflow::Hidden;
         } else if r % 6 == 3 {
             rst.min_size.height = length(20.0);
             rst.max_size.height = length(48.0);
         } else if r % 6 == 4 {
-            // `max_size.height < pb_y` (12.0) tests `pb_y` border-box floor.
+            // `max_size.height < pb_y` (12.0) tests `pb_y` border-box floor (clipped overflow).
             rst.max_size.height = length(6.0);
+            rst.overflow.y = Overflow::Hidden;
         } else if r % 6 == 5 {
             // `min_size.height > max_size.height` tests CSS min-over-max precedence.
             rst.min_size.height = length(44.0);
             rst.max_size.height = length(24.0);
+            rst.overflow.y = Overflow::Hidden;
         }
 
         let mut c0 = fixed_cell(next_key, 40.0, 18.0);
@@ -359,10 +367,14 @@ fn derived_nowrap_row_mixed_cell_heights_padding_border_margin_minmax_matches_un
         let mut c1 = fixed_cell(next_key, 40.0, 26.0 + (r % 3) as f32 * 5.0);
         next_key += 1;
         c1.style.padding = rect_lp(2.0, 2.0, 3.0, 3.0);
-        let mut c2 = fixed_cell(next_key, 40.0, 10.0);
+        let mut c2 = fixed_cell(next_key, 40.0, 24.0);
         next_key += 1;
-        c2.style.min_size.height = length(22.0);
-        rows.push(NodeSpec::container(rk, rst, vec![c0, c1, c2]));
+        // Fractional `0.2` top+bottom margin exercises exact `gc_h + (m_top + m_bot)` 0-ULP grouping.
+        c2.style.margin = rect_lpa(0.0, 0.0, 0.2, 0.2);
+        let mut c3 = fixed_cell(next_key, 40.0, 10.0);
+        next_key += 1;
+        c3.style.min_size.height = length(22.0);
+        rows.push(NodeSpec::container(rk, rst, vec![c0, c1, c2, c3]));
     }
     assert_culled_vs_unculled_parity("mixed-pb-margin-minmax", rows, 600.0, true);
 }
@@ -478,6 +490,17 @@ fn derived_nowrap_row_fails_closed_on_auto_child_wrap_absolute_baseline_aspect_a
         "percent-height-child",
         build_with_bad_row(|row| {
             row.children[1].style.size.height = percent(0.5);
+        }),
+        200.0,
+        false,
+    );
+    assert_culled_vs_unculled_parity(
+        "max-height-overflow-visible",
+        build_with_bad_row(|row| {
+            // Child height (28.0) overflows `max_height` (16.0) with `Overflow::Visible`:
+            // must fail closed so scrollable overflow extent stays bit-exact.
+            row.style.max_size.height = length(16.0);
+            row.style.overflow.y = Overflow::Visible;
         }),
         200.0,
         false,

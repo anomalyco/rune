@@ -312,6 +312,7 @@ fn match_plain_root(el: &El, at: Place, t: &FlattenTarget<'_, '_>) -> Option<Mat
             if old_root.key.as_deref() != Some(k) {
                 return None;
             }
+            #[cfg(debug_assertions)]
             debug_assert!(keyed_path_matches(old_root.path.as_str(), t.path_buf, k));
         }
         None => {

@@ -240,15 +240,15 @@ fn derive_nowrap_row_height(
         let gc_max_h = fixed_or_auto_lpa(gs.max_size().height)?;
         let gc_pad = gs.padding();
         let gc_bdr = gs.border();
-        let gc_pb_y = fixed_lp(gc_pad.top)?
-            + fixed_lp(gc_pad.bottom)?
-            + fixed_lp(gc_bdr.top)?
-            + fixed_lp(gc_bdr.bottom)?;
+        // Match `sizing.rs:733-735, 794` exact addition grouping (`(pad + bdr).cross_axis_sum`
+        // and `child_inner_cross + (margin.top + margin.bottom)`) for 0-ULP parity.
+        let gc_pb_y = (fixed_lp(gc_pad.top)? + fixed_lp(gc_bdr.top)?)
+            + (fixed_lp(gc_pad.bottom)? + fixed_lp(gc_bdr.bottom)?);
         let gc_m = gs.margin();
-        let m_top = resolve_margin_edge(gc_m.top, row_inner_w)?;
-        let m_bot = resolve_margin_edge(gc_m.bottom, row_inner_w)?;
+        let margin_y = resolve_margin_edge(gc_m.top, row_inner_w)?
+            + resolve_margin_edge(gc_m.bottom, row_inner_w)?;
         let gc_h = gh.maybe_clamp(gc_min_h, gc_max_h).max(gc_pb_y);
-        let gc_outer_h = gc_h + m_top + m_bot;
+        let gc_outer_h = gc_h + margin_y;
         if !gc_outer_h.is_finite() {
             return None;
         }
@@ -262,7 +262,15 @@ fn derive_nowrap_row_height(
     // Match `align.rs::calculate_cross_size` + `determine_container_cross_size` for `!is_wrap`.
     let line_cross = max_child_outer_h.maybe_clamp(min_h.maybe_sub(pb_y), max_h.maybe_sub(pb_y));
     let h = (line_cross + pb_y).maybe_clamp(min_h, max_h).max(pb_y);
-    h.is_finite().then_some(h)
+    if !h.is_finite() {
+        return None;
+    }
+    // Fail closed when `max_height` clamps below the unclamped child cross-axis height on an
+    // `Overflow::Visible` row, because overflowing children extend the column's scrollable overflow.
+    if max_h.is_some() && cs.overflow().y == Overflow::Visible && (max_child_outer_h + pb_y) > h {
+        return None;
+    }
+    Some(h)
 }
 
 #[inline(always)]
@@ -290,8 +298,8 @@ fn resolve_definite_child(
     let margin = resolve_non_auto_margin(cs.margin(), inner_w)?;
     let padding = resolve_fixed_rect_lp(cs.padding())?;
     let border = resolve_fixed_rect_lp(cs.border())?;
-    let pb_x = padding.left + padding.right + border.left + border.right;
-    let pb_y = padding.top + padding.bottom + border.top + border.bottom;
+    let pb_x = (padding.left + border.left) + (padding.right + border.right);
+    let pb_y = (padding.top + border.top) + (padding.bottom + border.bottom);
 
     let align_self = resolve_normal_alignment(cs.align_self().unwrap_or(align_items))
         .resolve_self_relative(Direction::Ltr, Direction::Ltr, true);
