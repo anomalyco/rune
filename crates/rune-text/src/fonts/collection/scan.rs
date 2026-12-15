@@ -129,14 +129,13 @@ enum NameLookup {
     Found(String),
 }
 
-/// Picks the best English (`0x0409`), language-0, or record-index-0 string for `id`, preserving
-/// global record indexing before filtering by `name_id` and distinguishing an empty/undecodable
-/// matching record from complete absence (so an empty `NameId(16)` rejects the face without
-/// falling back to `NameId(1)`).
+/// Picks the best English (`0x0409`), language-0, or first matching record string for `id`,
+/// filtering to `id` before indexing so a non-English, nonzero-language `NameId(16)` record that
+/// decodes empty still rejects the face without falling back to `NameId(1)`.
 fn pick_english_or_first(names: &Name<'_>, id: NameId) -> NameLookup {
     let mut best_rank = -1i8;
     let mut best_record = None;
-    for (i, record) in names.name_record().iter().enumerate().filter(|x| x.1.name_id() == id) {
+    for (i, record) in names.name_record().iter().filter(|r| r.name_id() == id).enumerate() {
         let rank = match (i, record.language_id()) {
             (_, 0x0409) => {
                 best_record = Some(record);

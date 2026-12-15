@@ -249,7 +249,7 @@ impl TextSystem {
         #[cfg(all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries")))]
         crate::segmenter::install();
 
-        let mut collection = Collection::new();
+        let mut collection = Collection::new_for_parley_sync();
         let mut family_aliases = FamilyAliases::default();
         let mut registered = Vec::new();
         let include_bundled = config.bundled_fonts.unwrap_or(config.fonts.is_empty());

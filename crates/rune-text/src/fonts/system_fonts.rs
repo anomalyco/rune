@@ -34,7 +34,7 @@ mod family_names;
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 mod fontconfig;
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
-mod fontconfig_ffi;
+pub(crate) mod fontconfig_ffi;
 mod installed;
 mod keyboard;
 #[cfg(test)]

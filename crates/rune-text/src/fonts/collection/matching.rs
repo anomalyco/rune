@@ -1,5 +1,6 @@
-//! Zero-allocation CSS Fonts Level 4 § 5.2 face matching (`width` → `style` → `weight`) and
-//! variation / faux-bold / faux-oblique synthesis.
+//! Zero-allocation CSS Fonts Level 4 § 5.2 face matching (`width` → `style` → `weight`, including
+//! variable `wdth` and `wght` axis range containment) and variation / faux-bold / faux-oblique
+//! synthesis.
 
 use std::cmp::Ordering;
 
@@ -12,10 +13,24 @@ const STACK_CAP: usize = 16;
 #[derive(Clone, Copy)]
 struct Candidate {
     index: usize,
-    width: i32,
+    width_min: i32,
+    width_max: i32,
     style: FontStyle,
-    weight: f32,
+    weight_min: f32,
+    weight_max: f32,
     has_slnt: bool,
+}
+
+impl Candidate {
+    #[inline]
+    fn contains_width(self, width: i32) -> bool {
+        self.width_min <= width && width <= self.width_max
+    }
+
+    #[inline]
+    fn contains_weight(self, weight: f32) -> bool {
+        self.weight_min <= weight && weight <= self.weight_max
+    }
 }
 
 enum CandidateBuf {
@@ -25,19 +40,27 @@ enum CandidateBuf {
 
 impl CandidateBuf {
     fn from_faces(faces: &[FaceInfo]) -> Self {
-        let make = |(i, f): (usize, &FaceInfo)| Candidate {
-            index: i,
-            width: (f.width().ratio() * 100.0) as i32,
-            style: f.style(),
-            weight: f.weight().value(),
-            has_slnt: f.has_slant_axis(),
+        let make = |(i, f): (usize, &FaceInfo)| {
+            let (w_min, w_max) = f.width_range();
+            let (wt_min, wt_max) = f.weight_range();
+            Candidate {
+                index: i,
+                width_min: (w_min * 100.0).round() as i32,
+                width_max: (w_max * 100.0).round() as i32,
+                style: f.style(),
+                weight_min: wt_min,
+                weight_max: wt_max,
+                has_slnt: f.has_slant_axis(),
+            }
         };
         if faces.len() <= STACK_CAP {
             let mut items = [Candidate {
                 index: 0,
-                width: 100,
+                width_min: 100,
+                width_max: 100,
                 style: FontStyle::Normal,
-                weight: 400.0,
+                weight_min: 400.0,
+                weight_max: 400.0,
                 has_slnt: false,
             }; STACK_CAP];
             for (dst, cand) in items.iter_mut().zip(faces.iter().enumerate().map(make)) {
@@ -94,26 +117,37 @@ fn cmp_f32(a: f32, b: f32) -> Ordering {
     a.partial_cmp(&b).unwrap_or(Ordering::Less)
 }
 
-fn select_width(set: &[Candidate], width: i32) -> i32 {
-    if set.iter().any(|f| f.width == width) {
-        return width;
+/// Retains candidates matching the CSS Fonts 4 § 5.2 winning width (range containment = distance
+/// `0`, otherwise nearest endpoint in the spec-mandated search direction).
+fn retain_best_width(set: &mut CandidateBuf, width: i32) {
+    if set.as_slice().iter().any(|f| f.contains_width(width)) {
+        set.retain(|f| f.contains_width(width));
+        return;
     }
-    if width <= 100 {
-        if let Some(found) = set.iter().filter(|f| f.width < width).max_by_key(|f| f.width) {
-            return found.width;
-        }
-        if let Some(found) = set.iter().filter(|f| f.width > width).min_by_key(|f| f.width) {
-            return found.width;
-        }
+    let slice = set.as_slice();
+    let target = if width <= 100 {
+        slice
+            .iter()
+            .filter(|f| f.width_max < width)
+            .map(|f| f.width_max)
+            .max()
+            .or_else(|| slice.iter().filter(|f| f.width_min > width).map(|f| f.width_min).min())
     } else {
-        if let Some(found) = set.iter().filter(|f| f.width > width).min_by_key(|f| f.width) {
-            return found.width;
+        slice
+            .iter()
+            .filter(|f| f.width_min > width)
+            .map(|f| f.width_min)
+            .min()
+            .or_else(|| slice.iter().filter(|f| f.width_max < width).map(|f| f.width_max).max())
+    };
+    let use_width = target.unwrap_or(slice[0].width_min);
+    set.retain(|f| {
+        if use_width < width {
+            f.width_max == use_width
+        } else {
+            f.width_min == use_width
         }
-        if let Some(found) = set.iter().filter(|f| f.width < width).max_by_key(|f| f.width) {
-            return found.width;
-        }
-    }
-    set[0].width
+    });
 }
 
 fn select_oblique_fallback(
@@ -239,7 +273,6 @@ fn select_style(set: &[Candidate], style: FontStyle, synthesize_style: bool) -> 
         }
         return select_oblique_fallback(set, false, synthesize_style);
     }
-    // Requested style is Normal.
     if let Some((s, _)) = obliques
         .clone()
         .filter(|(_, a)| *a >= 0.0)
@@ -260,58 +293,58 @@ fn select_style(set: &[Candidate], style: FontStyle, synthesize_style: bool) -> 
 }
 
 fn select_weight(set: &[Candidate], weight: f32) -> Option<usize> {
-    if let Some(f) = set.iter().find(|f| f.weight == weight) {
+    if let Some(f) = set.iter().find(|f| f.contains_weight(weight)) {
         return Some(f.index);
     }
     if (400.0..=500.0).contains(&weight) {
         if let Some(f) = set
             .iter()
-            .filter(|f| f.weight >= weight && f.weight <= 500.0)
-            .min_by(|x, y| cmp_f32(x.weight, y.weight))
+            .filter(|f| f.weight_min >= weight && f.weight_min <= 500.0)
+            .min_by(|x, y| cmp_f32(x.weight_min, y.weight_min))
         {
             return Some(f.index);
         }
         if let Some(f) = set
             .iter()
-            .filter(|f| f.weight < weight)
-            .max_by(|x, y| cmp_f32(x.weight, y.weight))
+            .filter(|f| f.weight_max < weight)
+            .max_by(|x, y| cmp_f32(x.weight_max, y.weight_max))
         {
             return Some(f.index);
         }
         if let Some(f) = set
             .iter()
-            .filter(|f| f.weight > 500.0)
-            .min_by(|x, y| cmp_f32(x.weight, y.weight))
+            .filter(|f| f.weight_min > 500.0)
+            .min_by(|x, y| cmp_f32(x.weight_min, y.weight_min))
         {
             return Some(f.index);
         }
     } else if weight < 400.0 {
         if let Some(f) = set
             .iter()
-            .filter(|f| f.weight <= weight)
-            .max_by(|x, y| cmp_f32(x.weight, y.weight))
+            .filter(|f| f.weight_max <= weight)
+            .max_by(|x, y| cmp_f32(x.weight_max, y.weight_max))
         {
             return Some(f.index);
         }
         if let Some(f) = set
             .iter()
-            .filter(|f| f.weight > weight)
-            .min_by(|x, y| cmp_f32(x.weight, y.weight))
+            .filter(|f| f.weight_min > weight)
+            .min_by(|x, y| cmp_f32(x.weight_min, y.weight_min))
         {
             return Some(f.index);
         }
     } else {
         if let Some(f) = set
             .iter()
-            .filter(|f| f.weight >= weight)
-            .min_by(|x, y| cmp_f32(x.weight, y.weight))
+            .filter(|f| f.weight_min >= weight)
+            .min_by(|x, y| cmp_f32(x.weight_min, y.weight_min))
         {
             return Some(f.index);
         }
         if let Some(f) = set
             .iter()
-            .filter(|f| f.weight < weight)
-            .max_by(|x, y| cmp_f32(x.weight, y.weight))
+            .filter(|f| f.weight_max < weight)
+            .max_by(|x, y| cmp_f32(x.weight_max, y.weight_max))
         {
             return Some(f.index);
         }
@@ -331,9 +364,8 @@ pub(crate) fn match_face(
         _ => {}
     }
     let mut set = CandidateBuf::from_faces(faces);
-    let width = (attrs.width.ratio() * 100.0) as i32;
-    let use_width = select_width(set.as_slice(), width);
-    set.retain(|f| f.width == use_width);
+    let width = (attrs.width.ratio() * 100.0).round() as i32;
+    retain_best_width(&mut set, width);
     if let Some(use_style) = select_style(set.as_slice(), attrs.style, synthesize_style) {
         set.retain(|f| f.style == use_style);
     }
@@ -341,7 +373,7 @@ pub(crate) fn match_face(
 }
 
 /// Iterates over every face index in `faces` matching the winning `(width, style, weight)`
-/// attributes (preserving multi-subset faces such as split icon fonts).
+/// bucket (preserving multi-subset faces such as split icon fonts).
 pub(crate) fn match_faces(
     faces: &[FaceInfo],
     attrs: Attributes,
@@ -349,11 +381,11 @@ pub(crate) fn match_faces(
 ) -> impl Iterator<Item = usize> + '_ {
     let best = match_face(faces, attrs, synthesize_style).map(|idx| {
         let f = &faces[idx];
-        (f.width(), f.style(), f.weight())
+        (f.width_range(), f.style(), f.weight_range())
     });
     faces.iter().enumerate().filter_map(move |(idx, f)| {
         let (bw, bs, bwt) = best?;
-        (f.width() == bw && f.style() == bs && f.weight() == bwt).then_some(idx)
+        (f.width_range() == bw && f.style() == bs && f.weight_range() == bwt).then_some(idx)
     })
 }
 

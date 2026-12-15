@@ -278,3 +278,155 @@ fn mmap_loader_handles_small_and_large_files() {
     drop((sb, lb));
     std::fs::remove_dir_all(&dir).ok();
 }
+#[test]
+fn non_english_empty_name_id_16_after_record_zero_rejects_without_falling_back_to_name_id_1() {
+    // Record 0 is valid English NameId(1); record 1 is non-English (French 0x040C) empty NameId(16).
+    // Filtering to NameId(16) before indexing ensures the empty NameId(16) rejects the face.
+    let sfnt = FontBlob::from_vec(build_synthetic_sfnt(
+        &[(1, 0x0409, "LegacyName"), (16, 0x040C, "")],
+        None,
+    ));
+    assert!(
+        scan::scan_blob(&sfnt, SourceId::new(10), None).is_empty(),
+        "empty non-English NameId(16) after record 0 must reject without falling back to NameId(1)",
+    );
+}
+
+#[test]
+fn variable_weight_and_width_range_containment_beats_imprecise_static_faces() {
+    use crate::fonts::collection::{AxisInfo, matching};
+    let dummy_blob = FontBlob::from_static(INTER_REG);
+    let cmap = scan::CharmapIndex { subtable_offset: 0, is_symbol: false, is_mac_roman: false };
+
+    let static_400 = FaceInfo::new(
+        dummy_blob.clone(),
+        0,
+        SourceId::new(0),
+        FontWidth::NORMAL,
+        FontStyle::Normal,
+        FontWeight::new(400.0),
+        None,
+        cmap,
+        false,
+    );
+    let var_weight = FaceInfo::new(
+        dummy_blob.clone(),
+        1,
+        SourceId::new(1),
+        FontWidth::NORMAL,
+        FontStyle::Normal,
+        FontWeight::new(400.0),
+        Some(Arc::from([AxisInfo { tag: *b"wght", min: 100.0, default: 400.0, max: 900.0 }])),
+        cmap,
+        false,
+    );
+    let faces = [static_400.clone(), var_weight];
+    // Weight 550 lies inside var_weight's [100, 900] range (distance 0), beating static 400.
+    let picked = matching::match_face(
+        &faces,
+        Attributes::new(FontWidth::NORMAL, FontStyle::Normal, FontWeight::new(550.0)),
+        true,
+    );
+    assert_eq!(picked, Some(1), "variable wght range covering 550 must beat static 400");
+
+    // Width 85% lies inside var_width's [75%, 125%] range (distance 0), beating static 100%.
+    let var_width = FaceInfo::new(
+        dummy_blob,
+        2,
+        SourceId::new(2),
+        FontWidth::NORMAL,
+        FontStyle::Normal,
+        FontWeight::new(400.0),
+        Some(Arc::from([AxisInfo { tag: *b"wdth", min: 75.0, default: 100.0, max: 125.0 }])),
+        cmap,
+        false,
+    );
+    let width_faces = [static_400, var_width];
+    let picked_w = matching::match_face(
+        &width_faces,
+        Attributes::new(FontWidth::from_ratio(0.85), FontStyle::Normal, FontWeight::NORMAL),
+        true,
+    );
+    assert_eq!(picked_w, Some(1), "variable wdth range covering 85% must beat static 100%");
+}
+
+#[test]
+fn matching_faces_appends_default_face_fallback_when_winning_bucket_differs() {
+    let mut col = FontCollection::new();
+    col.register_fonts(FontBlob::from_static(INTER_REG), None);
+    col.register_fonts(FontBlob::from_static(INTER_SEMI), None);
+    let id = col.family_id("Inter").expect("Inter registered");
+
+    // Querying SemiBold (600) selects SemiBold first, then appends default Regular (400) fallback.
+    let matched = col.matching_faces(
+        id,
+        Attributes::new(FontWidth::NORMAL, FontStyle::Normal, FontWeight::new(600.0)),
+    );
+    assert_eq!(matched.len(), 2);
+    assert_eq!(matched[0].weight().value(), 600.0);
+    assert_eq!(matched[1].weight().value(), 400.0);
+}
+
+#[test]
+fn standalone_collection_does_not_accumulate_pending_ops_and_blob_id_is_nonzero() {
+    let mut standalone = FontCollection::new();
+    standalone.register_fonts(FontBlob::from_static(INTER_REG), None);
+    assert!(!standalone.has_pending_ops(), "standalone FontCollection must not buffer Parley ops");
+    assert!(standalone.take_pending_ops().is_empty());
+
+    let mut tracked = FontCollection::new_for_parley_sync();
+    tracked.register_fonts(FontBlob::from_static(INTER_REG), None);
+    assert!(tracked.has_pending_ops());
+    assert_eq!(tracked.take_pending_ops().len(), 1);
+
+    let zero_id = FontBlob::from_raw_parts(Arc::new(vec![1u8, 2, 3]), 0);
+    assert_ne!(zero_id.id(), 0, "FontBlob::from_raw_parts must never produce id == 0");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn mmap_enforces_size_cap_and_rejects_mutable_temp_paths_from_os_mmap() {
+    use crate::fonts::system_fonts::mmap;
+
+    assert_eq!(mmap::checked_font_file_len(0), None);
+    assert_eq!(mmap::checked_font_file_len(mmap::MAX_FONT_FILE_BYTES + 1), None);
+    assert_eq!(
+        mmap::checked_font_file_len(mmap::MAX_FONT_FILE_BYTES),
+        Some(mmap::MAX_FONT_FILE_BYTES as usize),
+    );
+
+    let dir = std::env::temp_dir().join(format!("rune-mmap-cap-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    let mutable_file = dir.join("mutable.ttf");
+    std::fs::write(&mutable_file, vec![0x5Au8; 32 * 1024]).unwrap();
+    assert!(
+        !mmap::is_immutable_system_font_path(&mutable_file),
+        "temp/user paths must never be classified as immutable OS system font directories",
+    );
+    let loaded = mmap::load_file(&mutable_file).expect("mutable file still loads via bounded read");
+    assert_eq!(loaded.len(), 32 * 1024);
+    assert_eq!(loaded.strong_count(), 1);
+    drop(loaded);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+#[test]
+fn fontconfig_ffi_masks_fc_index_low_16_bits_and_has_all_161_sorted_script_samples() {
+    use crate::fonts::system_fonts::fontconfig_ffi::{SCRIPT_SAMPLES, fc_face_index, script_sample};
+
+    assert_eq!(fc_face_index(0), 0);
+    assert_eq!(fc_face_index(-1), 0);
+    assert_eq!(fc_face_index(2), 2);
+    // Bits 16..31 encode FreeType named variation instance index; low 16 bits hold TTC face index.
+    assert_eq!(fc_face_index(0x0003_0002), 2);
+    assert_eq!(fc_face_index(0x0001_0000), 0);
+
+    assert_eq!(SCRIPT_SAMPLES.len(), 161, "must carry all 161 Unicode script samples");
+    for win in SCRIPT_SAMPLES.windows(2) {
+        assert!(win[0].0 < win[1].0, "SCRIPT_SAMPLES must be strictly sorted: {:?} >= {:?}", win[0].0, win[1].0);
+    }
+    assert!(script_sample(Script::from_bytes(*b"Ital")).is_some());
+    assert!(script_sample(Script::from_bytes(*b"Brah")).is_some());
+    assert!(script_sample(Script::from_bytes(*b"Zanb")).is_some());
+}

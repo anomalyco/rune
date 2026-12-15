@@ -92,7 +92,7 @@ impl TextSystem {
     }
 
     fn new_isolated(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
-        let mut collection = Collection::new();
+        let mut collection = Collection::new_for_parley_sync();
         let mut family_aliases = fonts::aliases::FamilyAliases::default();
         let (registered, has_embedded_inter) =
             fonts::default_fonts::register_boot_fonts(&mut collection, &mut family_aliases, fonts);
@@ -237,7 +237,7 @@ impl TextSystem {
         let parley_collection = ParleyCollection::new(CollectionOptions { shared: false, system_fonts: false });
         let layout_tracker = layout::cache::LayoutTracker::empty();
         TextSystem {
-            fonts: Collection::new(),
+            fonts: Collection::new_for_parley_sync(),
             font_cx: FontContext { collection: parley_collection, source_cache: SourceCache::default() },
             layout_cx: layout::shaper_gauge::TrackedLayoutCx::new(),
             layout_cx_scratch: layout::cache::LayoutCxScratch::Normal,
@@ -462,6 +462,7 @@ impl TextSystem {
             let _guard = shared.parley_sync_lock.lock().unwrap_or_else(|e| e.into_inner());
             let ops = self.fonts.take_pending_ops();
             apply_ops_to_parley(&mut self.font_cx.collection, ops);
+            self.fonts.finish_parley_sync();
         } else {
             let ops = self.fonts.take_pending_ops();
             apply_ops_to_parley(&mut self.font_cx.collection, ops);

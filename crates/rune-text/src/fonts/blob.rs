@@ -44,10 +44,14 @@ impl FontBlob {
         Self { data, id: next_blob_id() }
     }
 
-    /// Reconstructs a `FontBlob` from an existing backing `Arc` and identifier.
+    /// Reconstructs a `FontBlob` from an existing backing `Arc` and non-zero identifier.
+    ///
+    /// First-party blobs allocate monotonic IDs in `[1 << 62, u64::MAX]` so they never collide
+    /// with `linebender_resource_handle::Blob` IDs. Passing `id == 0` allocates a fresh monotonic
+    /// ID so `FontBlob::id()` is always non-zero.
     #[inline]
     pub fn from_raw_parts(data: Arc<dyn AsRef<[u8]> + Send + Sync>, id: u64) -> Self {
-        Self { data, id }
+        Self { data, id: if id == 0 { next_blob_id() } else { id } }
     }
 
     /// Splits the handle into its underlying backing `Arc` and identifier.
@@ -116,12 +120,12 @@ impl FontBlob {
         parley::fontique::Blob::from_raw_parts(self.data, self.id)
     }
 
-    /// Wraps a `parley::fontique::Blob<u8>` sharing the exact same backing `Arc` and ID with zero
-    /// byte copies.
+    /// Wraps a `parley::fontique::Blob<u8>` sharing the exact same backing `Arc` and non-zero ID
+    /// with zero byte copies (auto-allocating a fresh ID if the incoming blob carried `id == 0`).
     #[inline]
     pub(crate) fn from_fontique(blob: parley::fontique::Blob<u8>) -> Self {
         let (data, id) = blob.into_raw_parts();
-        Self { data, id }
+        Self::from_raw_parts(data, id)
     }
 }
 

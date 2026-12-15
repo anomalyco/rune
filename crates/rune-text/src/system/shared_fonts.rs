@@ -265,7 +265,7 @@ impl SharedDefaultFonts {
     /// Builds a fresh shared font store containing `fonts` registered consistently against a
     /// single [`FaceWeights`] declaration snapshot `faces`.
     pub(crate) fn with_fonts_and_weights(fonts: &[&'static [u8]], faces: &[FaceWeights]) -> Self {
-        let mut collection = Collection::new();
+        let mut collection = Collection::new_for_parley_sync();
         let mut family_aliases = FamilyAliases::new_shared();
         #[cfg(all(
             not(all(target_arch = "wasm32", target_os = "unknown")),
@@ -352,6 +352,7 @@ impl SharedDefaultFonts {
             let _guard = self.state.parley_sync_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut parley = self.parley_collection.clone();
             crate::system::fonts::apply_ops_to_parley(&mut parley, collection.take_pending_ops());
+            collection.finish_parley_sync();
         }
     }
 

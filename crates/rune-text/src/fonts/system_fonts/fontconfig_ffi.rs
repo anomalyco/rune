@@ -128,7 +128,7 @@ fn fc_lib() -> Option<&'static FcLib> {
             return None;
         }
         // SAFETY: Every symbol signature matches `<fontconfig/fontconfig.h>`.
-        unsafe {
+        let loaded = (|| unsafe {
             Some(FcLib {
                 init_load_config: load_sym(handle, c"FcInitLoadConfig")?,
                 config_build_fonts: load_sym(handle, c"FcConfigBuildFonts")?,
@@ -155,7 +155,13 @@ fn fc_lib() -> Option<&'static FcLib> {
                 char_set_destroy: load_sym(handle, c"FcCharSetDestroy")?,
                 char_set_add_char: load_sym(handle, c"FcCharSetAddChar")?,
             })
+        })();
+        if loaded.is_none() {
+            // SAFETY: `handle` is a live non-null handle returned by `dlopen` and no symbol
+            // pointers were retained.
+            unsafe { libc::dlclose(handle) };
         }
+        loaded
     })
     .as_ref()
 }
@@ -381,9 +387,12 @@ impl FontconfigSystem {
         let Some(config) = NonNull::new(unsafe { (lib.init_load_config)() }) else {
             return Self::empty();
         };
-        // SAFETY: Valid dlopened libfontconfig handle and live non-null Fc* pointers.
-        unsafe {
-            (lib.config_build_fonts)(config.as_ptr());
+        // SAFETY: Valid dlopened libfontconfig handle and live non-null FcConfig pointer.
+        let built = unsafe { (lib.config_build_fonts)(config.as_ptr()) };
+        if built == 0 {
+            // SAFETY: `config` was created by `FcInitLoadConfig` and is owned by this call.
+            unsafe { (lib.config_destroy)(config.as_ptr()) };
+            return Self::empty();
         }
         // SAFETY: Valid dlopened libfontconfig handle and live non-null Fc* pointers.
         let font_set = unsafe { (lib.config_get_fonts)(config.as_ptr(), FC_SET_SYSTEM) };
@@ -416,7 +425,7 @@ impl FontconfigSystem {
                     // SAFETY: Valid dlopened libfontconfig handle and live non-null Fc* pointers.
                     let index = unsafe { pat_get_int(lib, pat, FC_INDEX, 0) }
                         .ok()
-                        .map_or(0, |v| v.max(0) as u32);
+                        .map_or(0, fc_face_index);
                     // SAFETY: Valid dlopened libfontconfig handle and live non-null Fc* pointers.
                     let slant = unsafe { pat_get_int(lib, pat, FC_SLANT, 0) }.unwrap_or(0);
                     // SAFETY: Valid dlopened libfontconfig handle and live non-null Fc* pointers.
@@ -665,7 +674,15 @@ impl FontconfigSystem {
     }
 }
 
-fn script_sample(script: Script) -> Option<&'static str> {
+/// Extracts the TrueType Collection face index from a Fontconfig/FreeType `FC_INDEX` integer.
+/// FreeType packs named variable-font instance indices into bits `16..31`, leaving the TTC face
+/// index strictly in the low 16 bits.
+#[inline]
+pub(crate) fn fc_face_index(raw: i32) -> u32 {
+    if raw <= 0 { 0 } else { (raw as u32) & 0xFFFF }
+}
+
+pub(crate) fn script_sample(script: Script) -> Option<&'static str> {
     let bytes = script.to_bytes();
     SCRIPT_SAMPLES
         .binary_search_by_key(&bytes, |&(tag, _)| tag)
@@ -673,46 +690,47 @@ fn script_sample(script: Script) -> Option<&'static str> {
         .map(|i| SCRIPT_SAMPLES[i].1)
 }
 
-const SCRIPT_SAMPLES: &[([u8; 4], &str)] = &[
-    (*b"Adlm", "𞤀𞤁𞤂𞤃𞤄𞤅𞤆𞤇"), (*b"Arab", "\u{600}\u{601}\u{602}\u{603}\u{604}؆؇؈؉؊؋؍؎؏\u{610}\u{611}"),
-    (*b"Armn", "ԱԲԳԴԵԶԷԸ"), (*b"Bali", "ᬅᬆᬇᬈᬉᬊᬋᬌ"),
-    (*b"Bamu", "ꚠꚡꚢꚣꚤꚥꚦꚧ"), (*b"Batk", "ᯀᯁᯂᯃᯄᯅᯆᯇ"),
-    (*b"Beng", "অআইঈউঊঋঌ"), (*b"Bopo", "ㄅㄆㄇㄈㄉㄊㄋㄌ"),
-    (*b"Brai", "⠀⠁⠂⠃⠄⠅⠆⠇"), (*b"Bugi", "ᨀᨁᨂᨃᨄᨅᨆᨇ"),
-    (*b"Buhd", "ᝀᝁᝂᝃᝄᝅᝆᝇ"), (*b"Cakm", "𑄃𑄄𑄅𑄆𑄇𑄈𑄉𑄊"),
-    (*b"Cans", "ᐁᐂᐃᐄᐅᐆᐇᐈ"), (*b"Cham", "ꨀꨁꨂꨃꨄꨅꨆꨇ"),
-    (*b"Cher", "ᎠᎡᎢᎣᎤᎥᎦᎧ"), (*b"Copt", "ϢϣϤϥϦϧϨϩ"),
-    (*b"Cyrl", "АБВГДЕЖЗ"), (*b"Deva", "अआइईउऊऋऌ"),
-    (*b"Dsrt", "𐐀𐐁𐐂𐐃𐐄𐐅𐐆𐐇"), (*b"Egyp", "𓀀𓀁𓀂𓀃𓀄𓀅𓀆𓀇"),
-    (*b"Ethi", "ሀሁሂሃሄህሆለ"), (*b"Geor", "აბგდევზთ"),
-    (*b"Glag", "ⰀⰁⰂⰃⰄⰅⰆⰇ"), (*b"Goth", "𐌰𐌱𐌲𐌳𐌴𐌵𐌶𐌷"),
-    (*b"Grek", "ΑΒΓΔΕΖΗΘ"), (*b"Gujr", "અઆઇઈઉઊઋઌ"),
-    (*b"Guru", "ਅਆਇਈਉਊਏਐ"), (*b"Hang", "가"),
-    (*b"Hani", "今"), (*b"Hano", "ᜠᜡᜢᜣᜤᜥᜦᜧ"),
-    (*b"Hebr", "אבגדהוזח"), (*b"Hira", "ぁあぃいぅうぇえ"),
-    (*b"Hmng", "𖬀𖬁𖬂𖬃𖬄𖬅𖬆𖬇"), (*b"Java", "ꦄꦅꦆꦇꦈꦉꦊꦋ"),
-    (*b"Kali", "꤀꤁꤂꤃꤄꤅꤆꤇"), (*b"Kana", "ァアィイゥウェエ"),
-    (*b"Khmr", "កខគឃងចឆជ"), (*b"Knda", "ಅಆಇಈಉಊಋಌ"),
-    (*b"Lana", "ᨠᨡᨢᨣᨤᨥᨦᨧ"), (*b"Laoo", "ກຂຄງຈຊຍດ"),
-    (*b"Latn", "abcdefgABCDEFG"), (*b"Lepc", "ᰀᰁᰂᰃᰄᰅᰆᰇ"),
-    (*b"Limb", "ᤀᤁᤂᤃᤄᤅᤆᤇ"), (*b"Lisu", "ꓐꓑꓒꓓꓔꓕꓖꓗ"),
-    (*b"Mand", "ࡀࡁࡂࡃࡄࡅࡆࡇ"), (*b"Mlym", "അആഇഈഉഊഋഌ"),
-    (*b"Mong", "᠐᠑᠒ᠠᠡᠢᠣᠤ"), (*b"Mtei", "ꯀꯁꯂꯃꯄꯅꯆꯇ"),
-    (*b"Mymr", "ကခဂဃငစဆဇ"), (*b"Newa", "𑐀𑐁𑐂𑐃𑐄𑐅𑐆𑐇"),
-    (*b"Nkoo", "߀߁߂߃߄߅߆߇"), (*b"Ogam", "ᚁᚂᚃᚄᚅᚆᚇᚈ"),
-    (*b"Olck", "᱐᱑᱒᱓᱔᱕᱖᱗"), (*b"Orya", "ଅଆଇଈଉଊଋଌ"),
-    (*b"Osge", "𐒰𐒱𐒲𐒳𐒴𐒵𐒶𐒷"), (*b"Osma", "𐒀𐒁𐒂𐒃𐒄𐒅𐒆𐒇"),
-    (*b"Phag", "ꡀꡁꡂꡃꡄꡅꡆꡇ"), (*b"Phnx", "𐤀𐤁𐤂𐤃𐤄𐤅𐤆𐤇"),
-    (*b"Rjng", "ꤰꤱꤲꤳꤴꤵꤶꤷ"), (*b"Rohg", "𐴀𐴁𐴂𐴃𐴄𐴅𐴆𐴇"),
-    (*b"Runr", "ᚠᚡᚢᚣᚤᚥᚦᚧ"), (*b"Samr", "ࠀࠁࠂࠃࠄࠅࠆࠇ"),
-    (*b"Saur", "ꢀꢁꢂꢃꢄꢅꢆꢇ"), (*b"Shaw", "𐑐𐑑𐑒𐑓𐑔𐑕𐑖𐑗"),
-    (*b"Sinh", "අආඇඈඉඊඋඌ"), (*b"Sund", "ᮃᮄᮅᮆᮇᮈᮉᮊ"),
-    (*b"Sylo", "ꠀꠁꠃꠄꠅꠇꠈꠉ"), (*b"Syrc", "ܐܒܓܕܗܘܙܚ"),
-    (*b"Tagb", "ᝠᝡᝢᝣᝤᝥᝦᝧ"), (*b"Tale", "ᥐᥑᥒᥓᥔᥕᥖᥗ"),
-    (*b"Talu", "ᦀᦁᦂᦃᦄᦅᦆᦇ"), (*b"Taml", "அஆஇஈஉஊஎஏ"),
-    (*b"Tavt", "ꪀꪁꪂꪃꪄꪅꪆꪇ"), (*b"Telu", "అఆఇఈఉఊఋఌ"),
-    (*b"Tfng", "ⴰⴱⴲⴳⴴⴵⴶⴷ"), (*b"Tglg", "ᜀᜁᜂᜃᜄᜅᜆᜇ"),
-    (*b"Thaa", "ހށނރބޅކއ"), (*b"Thai", "กขฃคฅฆงจ"),
-    (*b"Tibt", "ཀཁགངཅཆཇཉ"), (*b"Ugar", "𐎀𐎁𐎂𐎃𐎄𐎅𐎆𐎇"),
-    (*b"Vaii", "ꔀꔁꔂꔃꔄꔅꔆꔇ"), (*b"Yiii", "ꀀꀁꀂꀃꀄꀅꀆꀇ"),
+/// Complete 161-script ISO 15924 representative sample table matching `fontique::script::SCRIPT_SAMPLES`.
+pub(crate) const SCRIPT_SAMPLES: &[([u8; 4], &str)] = &[
+    (*b"Adlm", "𞤀𞤁𞤂𞤃"), (*b"Aghb", "𐔰𐔱𐔲𐔳"), (*b"Ahom", "𑜀𑜁𑜂𑜃"), (*b"Arab", "\u{600}\u{601}\u{602}\u{603}\u{604}؆؇؈؉؊؋؍؎؏\u{610}\u{611}"),
+    (*b"Armi", "𐡀𐡁𐡂𐡃"), (*b"Armn", "ԱԲԳԴ"), (*b"Avst", "𐬀𐬁𐬂𐬃"), (*b"Bali", "\u{1b00}\u{1b01}\u{1b02}\u{1b03}ᬄᬅ"),
+    (*b"Bamu", "ꚠꚡꚢꚣ"), (*b"Bass", "𖫐𖫑𖫒𖫓"), (*b"Batk", "ᯀᯁᯂᯃ"), (*b"Beng", "ঀ\u{981}ংঃঅআইঈ"),
+    (*b"Bhks", "𑰀𑰁𑰂𑰃"), (*b"Bopo", "˪˫ㄅㄆㄇㄈ"), (*b"Brah", "𑀀\u{11001}𑀂𑀃𑀄𑀅"), (*b"Brai", "⠀⠁⠂⠃"),
+    (*b"Bugi", "ᨀᨁᨂᨃ"), (*b"Buhd", "ᝀᝁᝂᝃ"), (*b"Cakm", "\u{11100}\u{11101}\u{11102}𑄃𑄄"), (*b"Cans", "᐀ᐁᐂᐃ"),
+    (*b"Cari", "𐊠𐊡𐊢𐊣"), (*b"Cham", "ꨀꨁꨂꨃ"), (*b"Cher", "ᎠᎡᎢᎣ"), (*b"Chrs", "𐾰𐾱𐾲𐾳"),
+    (*b"Copt", "ϢϣϤϥ"), (*b"Cpmn", "𒾐𒾑𒾒𒾓"), (*b"Cprt", "𐠀𐠁𐠂𐠃"), (*b"Cyrl", "ЀЁЂЃЄЅІЇ"),
+    (*b"Deva", "\u{900}\u{901}\u{902}ःऄअआइ"), (*b"Diak", "𑤀𑤁𑤂𑤃"), (*b"Dogr", "𑠀𑠁𑠂𑠃"), (*b"Dsrt", "𐐀𐐁𐐂𐐃"),
+    (*b"Dupl", "𛰀𛰁𛰂𛰃"), (*b"Egyp", "𓀀𓀁𓀂𓀃"), (*b"Elba", "𐔀𐔁𐔂𐔃"), (*b"Elym", "𐿠𐿡𐿢𐿣"),
+    (*b"Ethi", "ሀሁሂሃሄህሆሇ"), (*b"Geor", "ႠႡႢႣႤႥႦႧ"), (*b"Glag", "ⰀⰁⰂⰃ"), (*b"Gong", "𑵠𑵡𑵢𑵣"),
+    (*b"Gonm", "𑴀𑴁𑴂𑴃"), (*b"Goth", "𐌰𐌱𐌲𐌳"), (*b"Gran", "\u{11300}\u{11301}𑌂𑌃𑌅"), (*b"Grek", "ͰͱͲͳ͵Ͷͷͺ"),
+    (*b"Gujr", "\u{a81}\u{a82}ઃઅઆઇ"), (*b"Guru", "\u{a01}\u{a02}ਃਅਆਇ"), (*b"Hang", "가"), (*b"Hani", "今"),
+    (*b"Hano", "ᜠᜡᜢᜣ"), (*b"Hatr", "𐣠𐣡𐣢𐣣"), (*b"Hebr", "\u{591}\u{592}\u{593}\u{594}\u{595}\u{596}\u{597}\u{598}"), (*b"Hira", "ぁあぃいぅうぇえ"),
+    (*b"Hluw", "𔐀𔐁𔐂𔐃"), (*b"Hmng", "𖬀𖬁𖬂𖬃"), (*b"Hmnp", "𞄀𞄁𞄂𞄃"), (*b"Hung", "𐲀𐲁𐲂𐲃"),
+    (*b"Ital", "𐌀𐌁𐌂𐌃"), (*b"Java", "\u{a980}\u{a981}\u{a982}ꦃꦄ"), (*b"Kali", "꤀꤁꤂꤃"), (*b"Kana", "ァアィイゥウェエ"),
+    (*b"Kawi", "\u{11f00}\u{11f01}𑼂𑼃𑼄"), (*b"Khar", "𐨀\u{10a01}\u{10a02}𐨐"), (*b"Khmr", "កខគឃងចឆជ"), (*b"Khoj", "𑈀𑈁𑈂𑈃"),
+    (*b"Kits", "\u{16fe4}𘬀𘬁𘬂"), (*b"Knda", "ಀ\u{c81}ಂಃ಄ಅಆಇ"), (*b"Kthi", "\u{11080}\u{11081}𑂂𑂃"), (*b"Lana", "ᨠᨡᨢᨣ"),
+    (*b"Laoo", "ກຂຄຆງຈຉຊ"), (*b"Latn", "abcdefgABCDEFG"), (*b"Lepc", "ᰀᰁᰂᰃ"), (*b"Limb", "ᤀᤁᤂᤃ"),
+    (*b"Lina", "𐘀𐘁𐘂𐘃"), (*b"Linb", "𐀀𐀁𐀂𐀃"), (*b"Lisu", "ꓐꓑꓒꓓ"), (*b"Lyci", "𐊀𐊁𐊂𐊃"),
+    (*b"Lydi", "𐤠𐤡𐤢𐤣"), (*b"Mahj", "𑅐𑅑𑅒𑅓"), (*b"Maka", "𑻠𑻡𑻢𑻣"), (*b"Mand", "ࡀࡁࡂࡃ"),
+    (*b"Mani", "𐫀𐫁𐫂𐫃"), (*b"Marc", "𑱰𑱱𑱲𑱳"), (*b"Medf", "𖹀𖹁𖹂𖹃"), (*b"Mend", "𞠀𞠁𞠂𞠃"),
+    (*b"Merc", "𐦠𐦡𐦢𐦣"), (*b"Mero", "𐦀𐦁𐦂𐦃"), (*b"Mlym", "\u{d00}\u{d01}ംഃഄഅആഇ"), (*b"Modi", "𑘀𑘁𑘂𑘃"),
+    (*b"Mong", "᠀᠁᠄᠆᠐᠑᠒"), (*b"Mroo", "𖩀𖩁𖩂𖩃"), (*b"Mtei", "ꫠꫡꫢꫣ"), (*b"Mult", "𑊀𑊁𑊂𑊃"),
+    (*b"Mymr", "ကခဂဃငစဆဇ"), (*b"Nagm", "𞓐𞓑𞓒𞓓"), (*b"Nand", "𑦠𑦡𑦢𑦣"), (*b"Narb", "𐪀𐪁𐪂𐪃"),
+    (*b"Nbat", "𐢀𐢁𐢂𐢃"), (*b"Newa", "𑐀𑐁𑐂𑐃"), (*b"Nkoo", "߀߁߂߃"), (*b"Nshu", "𖿡𛅰𛅱𛅲"),
+    (*b"Ogam", "\u{1680}ᚁᚂᚃ"), (*b"Olck", "᱐᱑᱒᱓"), (*b"Orkh", "𐰀𐰁𐰂𐰃"), (*b"Orya", "\u{b01}ଂଃଅଆଇ"),
+    (*b"Osge", "𐒰𐒱𐒲𐒳"), (*b"Osma", "𐒀𐒁𐒂𐒃"), (*b"Ougr", "𐽰𐽱𐽲𐽳"), (*b"Palm", "𐡠𐡡𐡢𐡣"),
+    (*b"Pauc", "𑫀𑫁𑫂𑫃"), (*b"Perm", "𐍐𐍑𐍒𐍓"), (*b"Phag", "ꡀꡁꡂꡃ"), (*b"Phli", "𐭠𐭡𐭢𐭣"),
+    (*b"Phlp", "𐮀𐮁𐮂𐮃"), (*b"Phnx", "𐤀𐤁𐤂𐤃"), (*b"Plrd", "𖼀𖼁𖼂𖼃"), (*b"Prti", "𐭀𐭁𐭂𐭃"),
+    (*b"Rjng", "ꤰꤱꤲꤳ"), (*b"Rohg", "𐴀𐴁𐴂𐴃"), (*b"Runr", "ᚠᚡᚢᚣ"), (*b"Samr", "ࠀࠁࠂࠃ"),
+    (*b"Sarb", "𐩠𐩡𐩢𐩣"), (*b"Saur", "ꢀꢁꢂꢃ"), (*b"Sgnw", "𝠀𝠁𝠂𝠃"), (*b"Shaw", "𐑐𐑑𐑒𐑓"),
+    (*b"Shrd", "\u{11180}\u{11181}𑆂𑆃"), (*b"Sidd", "𑖀𑖁𑖂𑖃"), (*b"Sind", "𑊰𑊱𑊲𑊳"), (*b"Sinh", "\u{d81}ංඃඅආඇ"),
+    (*b"Sogd", "𐼰𐼱𐼲𐼳"), (*b"Sogo", "𐼀𐼁𐼂𐼃"), (*b"Sora", "𑃐𑃑𑃒𑃓"), (*b"Soyo", "𑩐\u{11a51}\u{11a52}𑩗"),
+    (*b"Sund", "\u{1b80}\u{1b81}ᮂᮃ"), (*b"Sylo", "ꠀꠁ\u{a802}ꠃ"), (*b"Syrc", "܀܁܂܃ܐ"), (*b"Tagb", "ᝠᝡᝢᝣ"),
+    (*b"Takr", "𑚀𑚁𑚂𑚃"), (*b"Tale", "ᥐᥑᥒᥓ"), (*b"Talu", "ᦀᦁᦂᦃ"), (*b"Taml", "\u{b82}ஃஅஆஇஈ"),
+    (*b"Tang", "𖿠𗀀𗀁𗀂"), (*b"Tavt", "ꪀꪁꪂꪃ"), (*b"Telu", "\u{c00}ఁంఃఅఆ"), (*b"Tfng", "ⴰⴱⴲⴳ"),
+    (*b"Tglg", "ᜀᜁᜂᜃ"), (*b"Thaa", "ހށނރ"), (*b"Thai", "กขฃคฅฆงจ"), (*b"Tibt", "ༀ༁༂༃༄༅༆༇"),
+    (*b"Tirh", "𑒀𑒁𑒂𑒃"), (*b"Tnsa", "𖩰𖩱𖩲𖩳"), (*b"Toto", "𞊐𞊑𞊒𞊓"), (*b"Ugar", "𐎀𐎁𐎂𐎃"),
+    (*b"Vaii", "ꔀꔁꔂꔃ"), (*b"Vith", "𐕰𐕱𐕲𐕳"), (*b"Wara", "𑢠𑢡𑢢𑢣"), (*b"Wcho", "𞋀𞋁𞋂𞋃"),
+    (*b"Xpeo", "𐎠𐎡𐎢𐎣"), (*b"Xsux", "𒀀𒀁𒀂𒀃"), (*b"Yezi", "𐺀𐺁𐺂𐺃"), (*b"Yiii", "ꀀꀁꀂꀃ"),
+    (*b"Zanb", "𑨀\u{11a01}\u{11a02}𑨋"),
 ];

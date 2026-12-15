@@ -367,6 +367,7 @@ struct CollectionData {
     generics: [Vec<FamilyId>; GenericFamily::COUNT],
     fallbacks: FxHashMap<Script, PerScriptFallbacks>,
     next_source_id: u32,
+    track_parley_ops: bool,
     pending_ops: Vec<PendingOp>,
 }
 
@@ -428,7 +429,9 @@ impl CollectionData {
         for (id, _) in &grouped {
             self.families[id.0 as usize].sync_frozen();
         }
-        self.pending_ops.push(PendingOp::RegisterBlob { blob, info });
+        if self.track_parley_ops {
+            self.pending_ops.push(PendingOp::RegisterBlob { blob, info });
+        }
         grouped
     }
 
@@ -447,13 +450,10 @@ impl CollectionData {
         let removed = entry.faces.len() != before;
         if removed {
             entry.sync_frozen();
-            let family_name = Arc::clone(&entry.name);
-            self.pending_ops.push(PendingOp::UnregisterFont {
-                family_name,
-                width,
-                style,
-                weight,
-            });
+            if self.track_parley_ops {
+                let family_name = Arc::clone(&entry.name);
+                self.pending_ops.push(PendingOp::UnregisterFont { family_name, width, style, weight });
+            }
         }
         removed
     }
@@ -482,37 +482,36 @@ impl CollectionData {
         if !key.is_tracked() {
             return false;
         }
-        let family_names = self.resolve_names(&ids);
+        let family_names = self.track_parley_ops.then(|| self.resolve_names(&ids));
         let entry = self.fallbacks.entry(key.script()).or_default();
         if key.is_default() {
             let list = entry.default.get_or_insert_with(Vec::new);
-            if do_set {
-                list.clear();
-            }
+            if do_set { list.clear(); }
             list.extend(ids);
         } else if let Some(locale) = key.locale() {
             if let Some((_, list)) = entry.others.iter_mut().find(|(l, _)| *l == locale) {
-                if do_set {
-                    list.clear();
-                }
+                if do_set { list.clear(); }
                 list.extend(ids);
             } else {
                 entry.others.push((locale, ids));
             }
         }
-        let op = if do_set {
-            PendingOp::SetFallbacks { key, family_names }
-        } else {
-            PendingOp::AppendFallbacks { key, family_names }
-        };
-        self.pending_ops.push(op);
+        if let Some(family_names) = family_names {
+            self.pending_ops.push(if do_set {
+                PendingOp::SetFallbacks { key, family_names }
+            } else {
+                PendingOp::AppendFallbacks { key, family_names }
+            });
+        }
         true
     }
 
     fn set_generic_families(&mut self, generic: GenericFamily, ids: Vec<FamilyId>) {
-        let family_names = self.resolve_names(&ids);
+        if self.track_parley_ops {
+            let family_names = self.resolve_names(&ids);
+            self.pending_ops.push(PendingOp::SetGenericFamilies { generic, family_names });
+        }
         self.generics[generic.index()] = ids;
-        self.pending_ops.push(PendingOp::SetGenericFamilies { generic, family_names });
     }
 
     fn heap_bytes(&self) -> usize {
@@ -586,6 +585,15 @@ impl FontCollection {
         Self { storage: CollectionStorage::Private(Arc::new(CollectionData::default())) }
     }
 
+    pub(crate) fn new_for_parley_sync() -> Self {
+        Self {
+            storage: CollectionStorage::Private(Arc::new(CollectionData {
+                track_parley_ops: true,
+                ..CollectionData::default()
+            })),
+        }
+    }
+
     /// Promotes a private collection into a live shared collection so all future clones observe
     /// mutations immediately across windows and threads.
     pub fn make_shared(&mut self) {
@@ -622,7 +630,9 @@ impl FontCollection {
             CollectionStorage::Shared(shared) => {
                 let mut guard = shared.data.write().unwrap_or_else(|e| e.into_inner());
                 let res = f(&mut guard);
-                shared.has_pending_ops.store(!guard.pending_ops.is_empty(), Ordering::Release);
+                if !guard.pending_ops.is_empty() {
+                    shared.has_pending_ops.store(true, Ordering::Release);
+                }
                 shared.family_count.store(guard.families.len(), Ordering::Release);
                 res
             }
@@ -728,15 +738,18 @@ impl FontCollection {
         })
     }
 
-    /// Returns every face in family `id` matching the winning `(width, style, weight)` for `attrs`.
+    /// Returns every face in family `id` matching `attrs`, plus the family's default face as
+    /// fallback if not already in the winning bucket (matching Fontique's `Query::matches_with`).
     pub fn matching_faces(&self, id: FamilyId, attrs: Attributes) -> Vec<FaceInfo> {
         self.with_read(|d| {
-            let Some(entry) = d.families.get(id.0 as usize) else {
-                return Vec::new();
-            };
-            matching::match_faces(&entry.faces, attrs, true)
-                .map(|idx| entry.faces[idx].clone())
-                .collect()
+            let Some(entry) = d.families.get(id.0 as usize) else { return Vec::new() };
+            let mut indices: Vec<usize> = matching::match_faces(&entry.faces, attrs, true).collect();
+            if let Some(def) = matching::match_face(&entry.faces, Attributes::default(), true)
+                && !indices.contains(&def)
+            {
+                indices.push(def);
+            }
+            indices.into_iter().map(|idx| entry.faces[idx].clone()).collect()
         })
     }
 
@@ -754,12 +767,23 @@ impl FontCollection {
         }
     }
 
-    /// Drains pending mutations for the `parley::FontContext` shaping bridge.
+    /// Drains pending mutations while keeping `has_pending_ops` set on shared collections until
+    /// `finish_parley_sync` runs after Parley replay finishes under `parley_sync_lock`.
     pub(crate) fn take_pending_ops(&mut self) -> Vec<PendingOp> {
         if !self.has_pending_ops() {
             return Vec::new();
         }
         self.with_write(|d| std::mem::take(&mut d.pending_ops))
+    }
+
+    /// Clears `has_pending_ops` after Parley replay completes under `parley_sync_lock`.
+    pub(crate) fn finish_parley_sync(&self) {
+        if let CollectionStorage::Shared(shared) = &self.storage {
+            let guard = shared.data.read().unwrap_or_else(|e| e.into_inner());
+            if guard.pending_ops.is_empty() {
+                shared.has_pending_ops.store(false, Ordering::Release);
+            }
+        }
     }
 }
 
