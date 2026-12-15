@@ -330,6 +330,8 @@ fn hover_offset_rejects_whitespace_clusters_with_zero_redraws_and_hits_linked_no
         input_ws: Vec<Option<usize>>,
         linked_offsets: Vec<Option<usize>>,
         linked_hovers: Vec<Option<String>>,
+        parent_presses: usize,
+        link_clicks: Vec<String>,
     }
 
     // Leading spaces (0..4), tab (4..5), Unicode NBSP (5..7), then "foo" (7..10), space (10..11), "bar" (11..14).
@@ -362,19 +364,26 @@ fn hover_offset_rejects_whitespace_clusters_with_zero_redraws_and_hits_linked_no
                     }),
             )
             .child(
-                text(LINKED)
-                    .key("linked")
-                    .font(style)
+                col()
+                    .key("linked-parent")
                     .w(300.0)
-                    .link(Link::new(4..8, "https://example.com"))
-                    .on_link_hover(|s: &mut State, id, _, tx| {
-                        tx.live_only();
-                        s.linked_hovers.push(id.map(str::to_owned));
-                    })
-                    .on_hover_offset(|s: &mut State, off, tx| {
-                        tx.live_only();
-                        s.linked_offsets.push(off);
-                    }),
+                    .on_press(|s: &mut State, _| s.parent_presses += 1)
+                    .child(
+                        text(LINKED)
+                            .key("linked")
+                            .font(style)
+                            .w(300.0)
+                            .link(Link::new(4..8, "https://example.com"))
+                            .on_link(|s: &mut State, id, _| s.link_clicks.push(id.to_owned()))
+                            .on_link_hover(|s: &mut State, id, _, tx| {
+                                tx.live_only();
+                                s.linked_hovers.push(id.map(str::to_owned));
+                            })
+                            .on_hover_offset(|s: &mut State, off, tx| {
+                                tx.live_only();
+                                s.linked_offsets.push(off);
+                            }),
+                    ),
             )
     }
 
@@ -438,4 +447,22 @@ fn hover_offset_rejects_whitespace_clusters_with_zero_redraws_and_hits_linked_no
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.linked_offsets, [Some(0), Some(4), Some(9)], "ordinary text after link fires on_hover_offset");
     assert_eq!(rt.state.linked_hovers, [Some("https://example.com".to_owned()), None]);
+
+    // Clicking an ordinary word beside the link falls through to the enclosing on_press parent,
+    // while clicking the link activates on_link without triggering the parent.
+    rt.pointer_down(mid(here_h).0, mid(here_h).1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(mid(here_h).0, mid(here_h).1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.parent_presses, 1, "clicking ordinary word beside link must fire parent on_press");
+    assert!(rt.state.link_clicks.is_empty(), "clicking ordinary word must not activate link");
+
+    rt.pointer_move(mid(link_d).0, mid(link_d).1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(mid(link_d).0, mid(link_d).1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(mid(link_d).0, mid(link_d).1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.parent_presses, 1, "clicking link must not fire parent on_press");
+    assert_eq!(rt.state.link_clicks, ["https://example.com"]);
 }
