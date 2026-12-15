@@ -8,7 +8,7 @@ use std::ops::Range;
 use zeroize::Zeroize as _;
 
 use super::super::ascii_table::segment::{INLINE_DIRTY_SPANS, MAX_DIRTY_SPANS};
-use super::super::ascii_table::{ASCII_START, AsciiShapeTable, SegmentPlan};
+use super::super::ascii_table::{ASCII_START, AsciiShapeTable, SegmentPlan, reserve_ascii_edit_headroom};
 use super::PlanKey;
 
 /// Retained-capacity ceiling for segmented ASCII dirty-glyph scratch once oversized work subsides.
@@ -16,6 +16,7 @@ pub(super) const SEG_SCRATCH_SHRINK_CAP: usize = 4_096;
 
 /// Consecutive `<= SEG_SCRATCH_SHRINK_CAP`-char shaping calls before shrinking oversized scratch.
 pub(super) const SEG_OVERSIZED_QUIET_LIMIT: u8 = 32;
+#[cfg(test)] pub(super) const CACHED_SPAN_BYTES: usize = std::mem::size_of::<CachedDirtySpan>();
 
 const MAX_RETAINED_DIRTY_BYTES: usize = 256 * 1024;
 const MAX_MID_SPLICE_SPANS: usize = 32;
@@ -305,6 +306,7 @@ impl SegmentedAsciiScratch {
     pub(super) const fn harf_calls(&self) -> usize { self.harf_calls }
     pub(super) const fn harf_bytes(&self) -> usize { self.harf_bytes }
     pub(super) const fn reused_spans(&self) -> usize { self.reused_spans }
+    #[cfg(test)] pub(super) fn dirty_caps(&self) -> (usize, usize, usize) { (self.glyph_infos.capacity(), self.glyph_positions.capacity(), self.cached_bytes.capacity()) }
     pub(super) fn set_reuse_enabled(&mut self, enabled: bool) {
         self.reuse_enabled = enabled;
         if !enabled { self.clear_retained(); }
@@ -538,13 +540,16 @@ impl SegmentedAsciiScratch {
         self.glyph_infos.clear();
         self.glyph_positions.clear();
         self.span_glyphs.clear();
-        self.glyph_infos.reserve(plan.dirty_bytes());
-        self.glyph_positions.reserve(plan.dirty_bytes());
-        self.span_glyphs.reserve(m_new);
         if retain_after {
-            self.cached_bytes.reserve(plan.dirty_bytes());
+            reserve_ascii_edit_headroom(&mut self.glyph_infos, plan.dirty_bytes());
+            reserve_ascii_edit_headroom(&mut self.glyph_positions, plan.dirty_bytes());
+            reserve_ascii_edit_headroom(&mut self.cached_bytes, plan.dirty_bytes());
             self.cached_spans.reserve(m_new);
+        } else {
+            self.glyph_infos.reserve(plan.dirty_bytes());
+            self.glyph_positions.reserve(plan.dirty_bytes());
         }
+        self.span_glyphs.reserve(m_new);
         let targets = retain_after.then_some((&mut self.cached_bytes, &mut self.cached_spans, 0, 0));
         if !runner.shape_spans_into(
             dirty_spans,
@@ -741,7 +746,7 @@ fn replace_slice<T: Copy>(vec: &mut Vec<T>, start: usize, end: usize, replacemen
         vec.truncate(new_total);
     } else {
         let (diff, old_total) = (new_len - old_len, vec.len());
-        vec.reserve(diff);
+        reserve_ascii_edit_headroom(vec, diff);
         vec.resize(old_total + diff, replacement[0]);
         if tail_len > 0 { vec.copy_within(end..old_total, start + new_len); }
         vec[start..start + new_len].copy_from_slice(replacement);
@@ -760,7 +765,7 @@ fn replace_slice_zeroize<T: Copy + zeroize::Zeroize>(vec: &mut Vec<T>, start: us
         vec.truncate(new_total);
     } else {
         let (diff, old_total) = (new_len - old_len, vec.len());
-        vec.reserve(diff);
+        reserve_ascii_edit_headroom(vec, diff);
         vec.resize(old_total + diff, replacement[0]);
         if tail_len > 0 { vec.copy_within(end..old_total, start + new_len); }
         vec[start..start + new_len].copy_from_slice(replacement);

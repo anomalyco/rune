@@ -254,6 +254,9 @@ impl<S: 'static> WindowSpec<S> {
         tab_visits_controls(on: bool);
         /// Release this window's GPU device and renderer when it closes, like `App::release_gpu_when_closed`.
         release_gpu_when_closed();
+        /// Release this window's GPU device, renderer, and surface after it stays minimized for
+        /// `after`, like [`App::release_gpu_when_minimized`].
+        release_gpu_when_minimized(after: std::time::Duration);
         /// Sets how this window responds to GPU device loss or uncaptured errors, like
         /// [`App::gpu_loss_policy`].
         ///

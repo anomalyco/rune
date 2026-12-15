@@ -128,6 +128,13 @@ impl Host {
             // runs internal host blur cleanup (modifiers, IME, pointer lock, cursor).
             self.app.keys_lost();
         }
+        if self.release_gpu_minimized.is_some() && !self.life.finished() && self.win.is_some() {
+            if focused && !self.is_minimized_now() {
+                self.note_window_restored();
+            } else if !focused && self.is_minimized_now() {
+                self.note_window_minimized(crate::time::now());
+            }
+        }
         true
     }
 

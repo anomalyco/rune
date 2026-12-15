@@ -286,19 +286,51 @@ impl Toast {
         }
         top = top.child(content);
         if let Some(a) = self.close {
-            let b = k.interactive(k.focus_ring(
-                row()
-                    .key("close")
-                    .role("button")
-                    .label(rune::labels::label(rune::Label::Close))
-                    .size(k.text_size(20.0), k.text_size(20.0))
-                    .center()
-                    .radius(4.0)
-                    .focusable(true)
-                    .child(icon(k.glyph.close, k.text_size(16.0)).color(c.icon_muted)),
-                2.0,
-                0.0,
-            ));
+            let visual_side = k.text_size(20.0);
+            let b = if k.touch_controls() {
+                let hit_side = k.touch_floor(visual_side);
+                let pad = ((hit_side - visual_side) * 0.5).max(0.0);
+                let visual = k.apply_interaction_motion(
+                    row()
+                        .key("close-visual")
+                        .size(visual_side, visual_side)
+                        .center()
+                        .radius(4.0)
+                        .group_fill(c.hover)
+                        .a11y_hidden()
+                        .child(icon(k.glyph.close, k.text_size(16.0)).color(c.icon_muted)),
+                );
+                k.focus_ring(
+                    row()
+                        .key("close")
+                        .role("button")
+                        .label(rune::labels::label(rune::Label::Close))
+                        .size(hit_side, hit_side)
+                        .mx(-pad)
+                        .my(-pad)
+                        .center()
+                        .radius(4.0)
+                        .focusable(true)
+                        .hover_group_pointer()
+                        .child(visual),
+                    2.0,
+                    0.0,
+                )
+            } else {
+                k.interactive(k.focus_ring(
+                    row()
+                        .key("close")
+                        .role("button")
+                        .label(rune::labels::label(rune::Label::Close))
+                        .size(visual_side, visual_side)
+                        .center()
+                        .radius(4.0)
+                        .focusable(true)
+                        .child(icon(k.glyph.close, k.text_size(16.0)).color(c.icon_muted)),
+                    2.0,
+                    0.0,
+                ))
+            };
             top = top.child(a.apply(b, true));
         }
         let mut surface = k

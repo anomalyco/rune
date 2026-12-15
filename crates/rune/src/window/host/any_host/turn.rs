@@ -323,6 +323,7 @@ impl Host {
         self.tick_frame_hold(crate::time::now());
         let now = crate::time::now();
         if self.rest_step_and_flush(event_loop, RestEvent::Woke { now }) { return; }
+        self.tick_minimized_gpu(now);
         self.retire_due(now);
         self.flush_due_frame_cap(now);
         if let Some(w) = &mut self.win && !self.life.shown() && w.hidden_pace.take_due(crate::time::now()) {

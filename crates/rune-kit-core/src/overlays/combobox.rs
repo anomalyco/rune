@@ -482,7 +482,7 @@ impl ComboboxCore {
         let mut field = TextInput::new(self.state.search())
             .plain()
             .leading_icon(k.glyph.search)
-            .height(k.text_size(36.0))
+            .height(k.touch_floor(k.text_size(36.0)))
             .width(None)
             .placeholder(search_placeholder)
             .label(search_label)

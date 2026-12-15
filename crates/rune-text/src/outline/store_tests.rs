@@ -669,3 +669,33 @@ fn outline_gauge_tracks_glyphs_and_hints_tables_and_glyph_with_reuses_scratch() 
     assert_eq!(store.cpu_table_bytes(), 0);
     assert_eq!(store.gauge.bytes(), 0);
 }
+
+#[test]
+fn cached_glyph_and_record_empty_preserve_cache_hits_and_empty_pruning() {
+    let mut store = OutlineStore::default();
+    assert!(store.cached_glyph(&key(1)).is_none());
+    assert!(store.cached_glyph(&key(2)).is_none());
+
+    let texels = [[1, 1, 0, 0], [2, 1, 0, 0], [42, 0, 0, 0], [0, 0, 0, 0]];
+    let Found::Outline(inserted) = store.insert_glyph_texels(key(1), &texels, [1.0, 2.0, 3.0, 4.0], 2048.0) else {
+        panic!("expected inserted Outline");
+    };
+    let Some(Found::Outline(cached)) = store.cached_glyph(&key(1)) else {
+        panic!("cached_glyph must return Outline hit for inserted glyph");
+    };
+    assert_eq!(cached.record, inserted.record);
+    assert_eq!(cached.bbox.map(f32::to_bits), inserted.bbox.map(f32::to_bits));
+    assert_eq!(cached.upem.to_bits(), inserted.upem.to_bits());
+
+    store.record_empty(key(2));
+    assert!(matches!(store.cached_glyph(&key(2)), Some(Found::Empty)));
+    assert_eq!(store.empty_glyphs, 1);
+    assert_eq!(store.gauge.bytes(), store.cpu_heap_bytes());
+
+    for i in 0..=MAX_EMPTY_GLYPHS as u32 {
+        store.record_empty(key(10_000 + i));
+    }
+    assert!(store.empty_glyphs <= MAX_EMPTY_GLYPHS, "record_empty must prune once MAX_EMPTY_GLYPHS is reached");
+    assert!(matches!(store.cached_glyph(&key(1)), Some(Found::Outline(_))), "empty pruning must keep live outlines");
+    assert_eq!(store.gauge.bytes(), store.cpu_heap_bytes());
+}

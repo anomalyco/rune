@@ -5,7 +5,7 @@
 use objc2::encode::{Encoding, RefEncode};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::msg_send;
+use objc2::{DefinedClass, msg_send};
 use objc2_app_kit::*;
 use objc2_foundation::{
     NSAttributedString, NSAttributedStringKey, NSInteger, NSMutableAttributedString,
@@ -49,14 +49,18 @@ pub(crate) fn to_ns_range_for_character(pos: &ResolvedPosition<'_>) -> NSRange {
     to_ns_range(&range)
 }
 
-pub(crate) fn from_ns_point(view: &NSView, node: &NodeRef<'_>, point: NSPoint) -> Point {
+/// Converts a screen-space `NSPoint` into `view`'s physical pixel coordinates via AppKit.
+///
+/// Callers must invoke this BEFORE acquiring any `RefCell` borrow or `SharedA11yTree` read lock
+/// so AppKit queries never execute while Rust locks are held.
+pub(crate) fn view_point_from_ns_point(view: &NSView, point: NSPoint) -> Point {
     let Some(window) = view.window() else {
         return Point::ZERO;
     };
     let point = window.convertPointFromScreen(point);
     let point = view.convertPoint_fromView(point, None);
     let factor = window.backingScaleFactor();
-    let point = Point::new(
+    Point::new(
         point.x * factor,
         if view.isFlipped() {
             point.y * factor
@@ -64,8 +68,7 @@ pub(crate) fn from_ns_point(view: &NSView, node: &NodeRef<'_>, point: NSPoint) -
             let view_bounds = view.bounds();
             (view_bounds.size.height - point.y) * factor
         },
-    );
-    node.transform().inverse() * point
+    )
 }
 
 pub(crate) fn to_ns_rect(view: &NSView, rect: Rect) -> NSRect {
@@ -318,20 +321,27 @@ impl PlatformNode {
     }
 
     pub(super) fn text_range_for_position(&self, point: NSPoint) -> NSRange {
-        self.resolve_with_context(|node, _, context| {
-            let Some(view) = context.view.load() else {
-                return NSRange::new(0, 0);
-            };
+        if !self.on_main_thread() {
+            return NSRange::new(0, 0);
+        }
+        // Convert the screen-space `NSPoint` via AppKit BEFORE acquiring the tree read lock.
+        let Ok(Some(view_point)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let context = self.ivars().context.upgrade()?;
+            let view = context.view.load()?;
+            Some(view_point_from_ns_point(&view, point))
+        })) else {
+            return NSRange::new(0, 0);
+        };
+        self.resolve(|node| {
+            let pt = node.transform().inverse() * view_point;
             if let Some((text, s)) = long_text(node) {
                 let state = drawn_state(node, text);
-                let pt = from_ns_point(&view, node, point);
                 let at = byte_at_point(node, text, pt, true)
                     .unwrap_or_else(|| text.clamp(s.focus.character_index));
                 return long_ns_range(text, at, text.next(at, Unit::Character), state.content_key);
             }
             if node.supports_text_ranges() {
-                let point = from_ns_point(&view, node, point);
-                let pos = node.text_position_at_point(point);
+                let pos = node.text_position_at_point(pt);
                 return to_ns_range_for_character(&pos);
             }
             NSRange::new(0, 0)

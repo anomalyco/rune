@@ -49,7 +49,7 @@ define_class!(
                     let Some(context) = ivars.context.upgrade() else {
                         return false;
                     };
-                    super::super::subclass::note_ax_query(&context.last_ax_query_ms);
+                    super::super::adapter::note_ax_query(&context.last_ax_query_ms);
                     let tree = context.read_tree();
                     let Some(node) = tree.node_by_id(ivars.node_id) else {
                         return false;
