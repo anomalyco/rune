@@ -217,6 +217,7 @@ impl Measurement<'_> {
             maximized: self.maximized,
             full_screen: self.full_screen,
             has_native_menubar: self.has_native_menubar,
+            app_menu_title: self.app_menu_title.clone(),
             keep_awake: self.keep_awake,
             system_chrome: self.system_chrome.clone(),
             window_backdrop: self.window_backdrop,

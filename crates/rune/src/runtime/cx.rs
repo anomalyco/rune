@@ -100,6 +100,7 @@ pub(crate) struct CxCore {
     pub(super) maximized: bool,
     pub(super) full_screen: bool,
     pub(super) has_native_menubar: bool,
+    pub(super) app_menu_title: Option<Rc<str>>,
     pub(super) keep_awake: bool,
     pub(super) system_chrome: Rc<std::cell::Cell<crate::SystemChrome>>,
     pub(super) window_backdrop: crate::WindowBackdrop,
@@ -278,6 +279,7 @@ impl CxCore {
         self.maximized = false;
         self.full_screen = false;
         self.has_native_menubar = false;
+        self.app_menu_title = None;
         self.window_backdrop = crate::WindowBackdrop::None;
         self.window_backdrop_supported = 0;
         self.renderer_kind = crate::RendererKind::Gpu;
@@ -330,6 +332,7 @@ impl CxCore {
 
     pub(crate) fn window_key(&self) -> Option<&str> { self.window_key.as_deref() }
     pub(crate) fn current_url(&self) -> Option<&str> { self.current_url.as_deref() }
+    pub(crate) fn app_menu_title(&self) -> Option<&str> { self.app_menu_title.as_deref() }
     pub(crate) fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool {
         backdrop.is_supported_in(self.window_backdrop_supported)
     }

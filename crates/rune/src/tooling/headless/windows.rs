@@ -180,8 +180,9 @@ impl HostedWindow {
             if let Some(mode) = own.font_smoothing.or(args.font_smoothing) { runtime.font_smoothing = mode; }
             shared.core.connect(wake.waker());
             let shortcuts = crate::shortcuts::Guard::attach(&shared, wake.waker(), true, false);
-            let menus = crate::native_menu::MenuGuard::attach(&shared, true);
-            let rt = runtime_for_configured(&spec, state, size, Env::new(dark, scale), wake.waker(), Some(runtime));
+            let mut menus = crate::native_menu::MenuGuard::attach(&shared, true);
+            let mut rt = runtime_for_configured(&spec, state, size, Env::new(dark, scale), wake.waker(), Some(runtime));
+            menus.sync_app_menu_title(rt.core_mut());
             (spec, rt, shared, shortcuts, menus)
         };
         rt.core_mut().set_window_key(Some(&key));

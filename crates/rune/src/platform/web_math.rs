@@ -655,7 +655,8 @@ pub(crate) fn drain_runtime_updates_checked<S: 'static>(
     for update in updates {
         any_changed |= rt.update_if(update);
     }
-    (had_updates, any_changed)
+    let title_changed = shared.menus.sync_app_menu_title(rt.core_mut());
+    (had_updates || title_changed, any_changed || title_changed)
 }
 
 /// Drains pre-start shortcut jobs and queued `AppHandle::update` / `update_if` closures on

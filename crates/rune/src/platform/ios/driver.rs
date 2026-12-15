@@ -331,9 +331,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.shared.set_visible(true);
         self.apply_env(scale);
         self.announce_created();
-        if let Some(menus) = &mut self.menus {
-            menus.drain();
-        }
+        if let Some(menus) = &mut self.menus { menus.drain(); if let Some(h) = self.host.as_mut() { menus.sync_app_menu_title(h.runtime_mut().core_mut()); } }
         crate::native_menu::ios::request_rebuild();
         Ok(())
     }
@@ -648,9 +646,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
             menus.drain();
         }
         let _ = self.shared.drain_window(host.runtime_mut(), |_| {});
-        if let Some(menus) = &mut self.menus {
-            menus.drain();
-        }
+        if let Some(menus) = &mut self.menus { menus.drain(); menus.sync_app_menu_title(host.runtime_mut().core_mut()); }
         let out = host.frame_at(at);
         if out.drew {
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]

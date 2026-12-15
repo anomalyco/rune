@@ -157,12 +157,16 @@ impl Native {
     pub(in crate::native_menu) fn set(
         &mut self,
         descriptions: &[Description],
+        app_menu_title: Option<&str>,
         sink: MenuSink,
     ) -> Result<(), MenuError> {
         self.poll_bus();
 
-        let plan =
-            plan_linux_menu_bar(descriptions, |name| crate::labels::label(crate::Label::Menu(name)));
+        let plan = plan_linux_menu_bar(
+            descriptions,
+            app_menu_title,
+            |name| crate::labels::label(crate::Label::Menu(name)),
+        );
         self.accelerators = plan.accelerators.clone();
 
         if plan.tops.is_empty() {

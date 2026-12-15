@@ -276,6 +276,7 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
                 menus.drain();
             }
         }
+        menus.sync_app_menu_title(self.rt.core_mut());
         self.rt.sync_shared_revision();
     }
     fn has_updates(&self) -> bool { self.shared.has_updates() || self.rt.is_shared_stale() }
