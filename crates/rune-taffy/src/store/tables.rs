@@ -141,23 +141,45 @@ pub(super) fn detailed_grid_info_bytes(info: &DetailedGridInfo) -> usize {
         + info.items.capacity() * core::mem::size_of::<taffy::DetailedGridItemsInfo>()
 }
 
+/// Usable element capacity `hashbrown` allocates for `shrink_to(cap)` (`HashMap`).
+///
+/// For `1..=14`, `hashbrown` uses up to 16 buckets (`14` usable entries) on 16-byte SIMD groups
+/// (x86_64 SSE2 / aarch64 NEON) for small entries; for `>= 15`,
+/// `buckets = (cap * 8 / 7).next_power_of_two()` with a `7/8` load factor. Gating
+/// `map.shrink_to(keep)` on `map.capacity() > hash_usable_cap(keep)` keeps repeated idle trims
+/// idempotent with zero reallocations across all entry sizes and architectures.
+#[inline]
+const fn hash_usable_cap(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    if cap <= 14 {
+        return 14;
+    }
+    let Some(scaled) = cap.checked_mul(8) else {
+        return usize::MAX;
+    };
+    let Some(buckets) = (scaled / 7).checked_next_power_of_two() else {
+        return usize::MAX;
+    };
+    (buckets / 8) * 7
+}
+
 #[inline]
 pub(super) fn shrink_key_map<V>(map: &mut KeyMap<V>, idle_rest: bool, active_floor: usize) {
     if map.is_empty() {
-        if idle_rest || map.capacity() > active_floor {
+        if map.capacity() > 0 && (idle_rest || map.capacity() > active_floor) {
             *map = KeyMap::default();
         }
         return;
     }
-    if idle_rest {
-        if map.capacity() > map.len() {
-            map.shrink_to(map.len());
-        }
+    let keep = if idle_rest {
+        map.len()
     } else {
-        let cap = map.len().saturating_mul(2).max(active_floor);
-        if map.capacity() > cap {
-            map.shrink_to(cap);
-        }
+        map.len().saturating_mul(2).max(active_floor)
+    };
+    if map.capacity() > hash_usable_cap(keep) {
+        map.shrink_to(keep);
     }
 }
 
