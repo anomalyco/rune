@@ -195,7 +195,7 @@ fn idle_rest_defers_eager_scroll_overscan_text_layouts_and_rematerializes_on_scr
                 el().key(format!("row-{i}"))
                     .h(40.0)
                     .w_full()
-                    .on_press(move |s: &mut ListState, _| s.clicked = Some(i))
+                    .on_press(move |s: &mut ListState, _: &mut Tx| s.clicked = Some(i))
                     .child(text(format!("Eager scroll row {i:02} body text")).key(format!("t-{i}")))
             }))
     }
@@ -241,12 +241,10 @@ fn idle_rest_defers_eager_scroll_overscan_text_layouts_and_rematerializes_on_scr
 
     // Scroll > 100 pt down so deferred row 6 (y = 240..280) enters the 200 pt viewport squarely.
     let vp_id = rt.core().commit.eager_scroll_cull.viewports()[0].vp_id;
-    let mut scroll_y = 0.0f32;
     for _ in 0..32 {
         rt.wheel(160.0, 100.0, -2.0);
         rt.frame(1.0 / 60.0);
-        scroll_y = rt.core().scroll.scrolls.get(&vp_id).map_or(0.0, |st| st.offset as f32);
-        if scroll_y >= 110.0 {
+        if rt.core().scroll.scrolls.get(&vp_id).map_or(0.0, |st| st.offset as f32) >= 110.0 {
             break;
         }
     }
@@ -255,7 +253,7 @@ fn idle_rest_defers_eager_scroll_overscan_text_layouts_and_rematerializes_on_scr
             break;
         }
     }
-    scroll_y = rt.core().scroll.scrolls.get(&vp_id).map_or(0.0, |st| st.offset as f32);
+    let scroll_y = rt.core().scroll.scrolls.get(&vp_id).map_or(0.0, |st| st.offset as f32);
     assert!(
         (100.0..240.0).contains(&scroll_y),
         "expected scroll_y inside 100..240 so row 6 is visible, got {scroll_y}",
