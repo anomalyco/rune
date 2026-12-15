@@ -96,14 +96,15 @@ impl Gpu {
     ) -> Result<crate::gpu::pick::Pick, crate::gpu::pick::PickError> {
         #[cfg(target_os = "linux")]
         {
-            let primary = crate::gpu::pick::pick_quiet_with_requirement_and_choice(
+            let primary_raw = crate::gpu::pick::pick_quiet_with_requirement_and_choice(
                 instance,
                 surface,
                 presented,
                 hardware_only,
                 app_choice,
-            )
-            .map_err(crate::gpu::pick::PickError::into_message);
+            );
+            let primary_no_hw = matches!(primary_raw, Err(crate::gpu::pick::PickError::NoHardwareAdapter(_)));
+            let primary = primary_raw.map_err(crate::gpu::pick::PickError::into_message);
             let allow_gl = surface.is_none() && Self::allow_linux_gl_for_pick(instance, presented);
             let mut gl_inst = None;
             let choice = crate::gpu::fallback::pick_with_lazy_gl(
@@ -128,7 +129,13 @@ impl Gpu {
                     Ok(picked)
                 },
             )
-            .map_err(crate::gpu::pick::PickError::Unavailable)?;
+            .map_err(|msg| {
+                if primary_no_hw {
+                    crate::gpu::pick::PickError::NoHardwareAdapter(msg)
+                } else {
+                    crate::gpu::pick::PickError::Unavailable(msg)
+                }
+            })?;
             let (pick, chosen_gl) = match choice {
                 crate::gpu::fallback::LazyGlChoice::Primary(pick) => (pick, None),
                 crate::gpu::fallback::LazyGlChoice::Gl(pick) => (pick, gl_inst),

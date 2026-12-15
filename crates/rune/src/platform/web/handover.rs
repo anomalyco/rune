@@ -320,7 +320,7 @@ impl Browser {
                         child.set_gpu_adapter_info(adapter_info.clone());
                     }
                 });
-                r.in_canvas.manager.set_all_window_gpu_adapter_info(adapter_info);
+                r.in_canvas.manager.sync_window_gpu_adapter_info(adapter_info.as_ref(), |_| true);
             }
             if let Some(window) = &self.window {
                 let _ = r.sync_surface_scale(window);

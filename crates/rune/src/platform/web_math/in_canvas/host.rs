@@ -738,12 +738,17 @@ impl InCanvasManager {
         ready
     }
 
-    /// Publishes or clears live GPU adapter identity on every live in-canvas window's [`WindowHandle`].
+    /// Syncs live GPU adapter identity on each live in-canvas window's [`WindowHandle`], setting
+    /// `info` only when `has_gpu(idx)` is true and clearing unattached/failed handles to `None`.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    pub(crate) fn set_all_window_gpu_adapter_info(&self, info: Option<std::sync::Arc<wgpu::AdapterInfo>>) {
-        for slot in self.slots.iter().flatten() {
-            if let Slot::Window(w) = slot {
-                w.handle().set_gpu_adapter_info(info.clone());
+    pub(crate) fn sync_window_gpu_adapter_info(
+        &self,
+        info: Option<&std::sync::Arc<wgpu::AdapterInfo>>,
+        has_gpu: impl Fn(usize) -> bool,
+    ) {
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if let Some(Slot::Window(w)) = slot {
+                w.handle().set_gpu_adapter_info(info.filter(|_| has_gpu(idx)).cloned());
             }
         }
     }

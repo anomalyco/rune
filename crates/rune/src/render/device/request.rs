@@ -93,12 +93,18 @@ impl Gpu {
 
     /// Evaluates any installed app-level adapter selector strictly OUTSIDE `GPU_INIT` so a user
     /// callback that calls [`crate::gpu_adapters`] re-entrantly can never deadlock.
+    ///
+    /// Returns `Some(choice)` unconditionally (including `Some(None)` when no selector is
+    /// installed or `WGPU_ADAPTER_NAME` overrides it) so a selector installed concurrently on
+    /// another thread can never execute while `GPU_INIT` is held.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn evaluate_app_selector_unlocked(instance: &wgpu::Instance) -> Option<Option<usize>> {
         if rune_core::env::var("WGPU_ADAPTER_NAME").is_some() {
-            return None;
+            return Some(None);
         }
-        let selector = crate::gpu::selector::current()?;
+        let Some(selector) = crate::gpu::selector::current() else {
+            return Some(None);
+        };
         let infos = {
             let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
             crate::gpu::pick::enumerate_adapter_infos(instance)

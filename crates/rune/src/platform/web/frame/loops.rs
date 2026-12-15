@@ -33,7 +33,7 @@ pub(super) fn restore_cpu_if_flip_deferred(
                 c.set_gpu_adapter_info(None);
             }
         });
-        in_canvas.manager.set_all_window_gpu_adapter_info(None);
+        in_canvas.manager.sync_window_gpu_adapter_info(None, |_| false);
         let _ = in_canvas.step(0.0);
     }
 }

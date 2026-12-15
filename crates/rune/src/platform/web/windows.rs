@@ -292,7 +292,7 @@ impl WebWindows {
             rt.set_gpu_adapter_info(None);
             rt.reset_shader_statuses();
         });
-        self.manager.set_all_window_gpu_adapter_info(None);
+        self.manager.sync_window_gpu_adapter_info(None, |_| false);
     }
 
     /// Drops GPU & CPU resources and marks every live window/overlay permanently closed.
@@ -346,9 +346,7 @@ impl WebWindows {
         let adapter_info = Arc::new(side.gpu.adapter.get_info());
         let (gpu_slots, staged) = (&mut self.gpu, &mut self.staged);
         self.manager.for_each_visible_draw(srgb_blend, |idx, style, rt| {
-            if gpu_slots.len() <= idx {
-                gpu_slots.resize_with(idx + 1, || None);
-            }
+            if gpu_slots.len() <= idx { gpu_slots.resize_with(idx + 1, || None); }
             let needs_new = gpu_slots[idx]
                 .as_ref()
                 .is_none_or(|g| g.format != format || g.srgb_blend != srgb_blend);
@@ -369,6 +367,7 @@ impl WebWindows {
                         gpu_slots[idx] = Some(SlotGpu { renderer, format, srgb_blend });
                     }
                     Err(err) => {
+                        gpu_slots[idx] = None; rt.set_gpu_adapter_info(None);
                         let msg = format!("failed to build renderer for in-canvas window: {err}");
                         web_sys::console::warn_1(&format!("rune: {msg}").into());
                         rune_core::diagnostic::emit(
@@ -410,7 +409,7 @@ impl WebWindows {
             slot_gpu.renderer.prepare_ui(&side.gpu.device, &side.gpu.queue, &mut rt.text.atlas, staged, canvas_px);
             slot_gpu.renderer.draw_over(encoder, target);
         });
-        self.manager.set_all_window_gpu_adapter_info(Some(adapter_info));
+        self.manager.sync_window_gpu_adapter_info(Some(&adapter_info), |idx| self.gpu.get(idx).is_some_and(Option::is_some));
     }
 
     /// Paints every visible in-canvas window and overlay onto `dst` (premultiplied BGRA8) in
@@ -475,7 +474,7 @@ impl WebWindows {
                 any = true;
             }
         });
-        self.manager.set_all_window_gpu_adapter_info(None);
+        self.manager.sync_window_gpu_adapter_info(None, |_| false);
         any
     }
 }
