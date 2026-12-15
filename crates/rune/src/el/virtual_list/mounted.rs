@@ -650,7 +650,7 @@ impl VirtualList {
         self.tail = 0.0;
         self.passed = false;
         self.sticky_headers = None;
-        self.sticky_meta = None;
+        self.sticky_index = None;
         self.pinned_headers.clear();
         self.visible_inset = (0.0, 0.0);
         self.anchor = None;
@@ -696,10 +696,10 @@ impl VirtualList {
             .filter(|h| Rc::strong_count(h) == 1)
             .map_or(0, |h| h.len().saturating_mul(size_of::<(usize, u8)>()))
             .saturating_add(
-                self.sticky_meta
+                self.sticky_index
                     .as_ref()
                     .filter(|m| Rc::strong_count(m) == 1)
-                    .map_or(0, |m| m.len().saturating_mul(size_of::<StickyHeaderMeta>())),
+                    .map_or(0, |m| m.heap_bytes()),
             )
             .saturating_add(self.pinned_headers.heap_bytes());
         let full_rows = self

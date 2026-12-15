@@ -37,7 +37,7 @@ use places::Places;
 pub(crate) use reconcile::{ExactNeed, SyncContext};
 pub(crate) use row_key::{RowKey, RowKeySet};
 pub use sticky::PinnedHeaders;
-pub(crate) use sticky::{PinnedSlot, StickyHeaderMeta, build_sticky_meta};
+pub(crate) use sticky::{PinnedSlot, StickyIndex};
 pub(crate) use undo::VirtualListUndo;
 
 /// How an index-built virtual list ([`El::virtual_rows`](crate::El::virtual_rows),
@@ -203,8 +203,8 @@ pub(crate) struct VirtualList {
     /// Sorted, row-deduplicated `(row_index, depth)` entries of sticky section headers
     /// (`El::virtual_sticky_headers` / `El::virtual_sticky_header_levels`, depth `0` = outermost).
     pub sticky_headers: Option<Rc<[(usize, u8)]>>,
-    /// Precomputed `O(1)` parent and `next_le` indices matching `sticky_headers`.
-    pub(crate) sticky_meta: Option<Rc<[StickyHeaderMeta]>>,
+    /// Precomputed `O(1)` parent/section-end metadata and non-sticky grid breaks.
+    pub(crate) sticky_index: Option<Rc<StickyIndex>>,
     /// Active out-of-window sticky ancestor headers mounted alongside `range` (strictly ascending,
     /// all `< range.start`), stored inline for `0–2` entries with zero heap allocation.
     pub pinned_headers: PinnedHeaders,

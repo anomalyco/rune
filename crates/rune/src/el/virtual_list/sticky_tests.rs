@@ -205,6 +205,27 @@ fn multi_depth_section_bounds_pinned_chain_and_zero_alloc_inline() {
     assert!(g.pinned_headers.is_empty());
     g.place(g.row_of_item(15)..g.row_count());
     assert!(g.pinned_headers.is_empty());
+
+    // Updating grid_full_rows AFTER set_sticky_headers also rebuilds precomputed breaks & parents.
+    let mut g2 = VirtualList::default();
+    g2.set_estimate(64.0);
+    g2.set_keys((0..30).map(|i| format!("h{i}")).collect(), 0, None);
+    assert!(g2.set_sticky_headers(Some(Rc::from([(0, 0), (5, 1), (14, 2), (20, 0)]))));
+    let full_rows_2: Rc<[GridFullRow]> = Rc::from([
+        GridFullRow { item: 0, height: Some(30.0) },
+        GridFullRow { item: 5, height: Some(24.0) },
+        GridFullRow { item: 10, height: Some(24.0) }, // non-sticky break between 5 and 14
+        GridFullRow { item: 14, height: Some(20.0) },
+        GridFullRow { item: 20, height: Some(30.0) },
+    ]);
+    assert!(g2.set_grid_layout(4, Some(full_rows_2)));
+    assert_eq!(g2.section_end(0), Some(g2.row_end(g2.row_of_item(10))));
+    assert_eq!(g2.section_end(5), Some(g2.row_end(g2.row_of_item(10))));
+    assert_eq!(g2.section_end(14), Some(g2.row_end(g2.row_of_item(20))));
+    // Header 14 starts after break 10, so it has no active ancestors across the break.
+    assert!(g2.sticky_ancestors(14).is_empty());
+    g2.place(g2.row_of_item(16)..g2.row_count());
+    assert_eq!(g2.pinned_headers.as_slice(), &[14]);
 }
 
 #[test]
