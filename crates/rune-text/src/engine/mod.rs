@@ -1,0 +1,516 @@
+//! First-party `#![forbid(unsafe_code)]` two-stage text shaping and line-breaking engine.
+//!
+//! - **Stage 1 (`Arc<ShapedParagraph>`):** text analysis (UAX #9 bidi, UAX #29 graphemes,
+//!   UAX #14 + Chromium line breaks, OS dictionary word runs), sweep-line span flattening,
+//!   itemization, grapheme font fallback over [`crate::fonts::collection::FontCollection`],
+//!   and `harfrust` / verified-ASCII shaping into immutable, `Send + Sync` flat arrays.
+//! - **Stage 2 (`Rc<BrokenParagraph>`):** width-dependent greedy or `rune-justify` total-fit
+//!   line breaking with a 48-byte `Copy` stack cursor, UAX #9 L2 visual reordering, alignment,
+//!   and fractional vertical line quantization — sharing `Arc<ShapedParagraph>` with zero
+//!   copies across width changes.
+
+#![forbid(unsafe_code)]
+
+pub mod analyze;
+pub mod ascii_table;
+pub mod bidi;
+pub mod break_table;
+pub mod breaker;
+pub mod shaped;
+pub mod shaper;
+pub mod spans;
+pub mod unicode;
+pub mod views;
+
+#[cfg(test)]
+mod parity_tests;
+
+use std::ops::Deref;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::fonts::collection::{FamilyId, FontCollection};
+
+pub use analyze::{Analysis, Analyzer, LineBreakConfig, LineBreakStrictness, WordBreakMode};
+pub use breaker::{BreakParams, BrokenParagraph, TotalFitConfig};
+pub use shaped::{
+    Glyph, LogicalItem, ShapedCluster, ShapedFace, ShapedInlineBox, ShapedParagraph, ShapedRun,
+};
+pub use shaper::Shaper;
+pub use spans::{SpanInput, SpanStyleMetrics, StyleRun};
+pub use unicode::Whitespace;
+
+/// Caret affinity when a byte offset maps to a line-wrap boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Affinity {
+    Upstream = 0,
+    #[default]
+    Downstream = 1,
+}
+
+/// Horizontal alignment of lines within a paragraph container.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Alignment {
+    #[default]
+    Start = 0,
+    End = 1,
+    Left = 2,
+    Center = 3,
+    Right = 4,
+    Justify = 5,
+}
+
+/// Fine-tuning options for [`Alignment`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AlignmentOptions {
+    pub align_when_overflowing: bool,
+    pub last_line_alignment: Option<Alignment>,
+}
+
+/// Paragraph base writing direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum BaseDirection {
+    #[default]
+    Auto = 0,
+    Ltr = 1,
+    Rtl = 2,
+}
+
+/// UAX #9 bidirectional embedding level (`0..=125`; even = LTR, odd = RTL).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct BidiLevel(u8);
+
+impl BidiLevel {
+    pub const MAX: Self = Self(125);
+
+    #[inline]
+    pub const fn new(level: u8) -> Self {
+        Self(level)
+    }
+
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_ltr(self) -> bool {
+        (self.0 & 1) == 0
+    }
+
+    #[inline]
+    pub const fn is_rtl(self) -> bool {
+        (self.0 & 1) != 0
+    }
+}
+
+/// Axis-aligned rectangle in layout coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BoundingBox {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+/// Reason a broken line terminated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum BreakReason {
+    #[default]
+    None = 0,
+    Regular = 1,
+    Explicit = 2,
+    Emergency = 3,
+}
+
+impl BreakReason {
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 0b11 {
+            1 => Self::Regular,
+            2 => Self::Explicit,
+            3 => Self::Emergency,
+            _ => Self::None,
+        }
+    }
+}
+
+/// OpenType font feature tag + value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Feature {
+    pub tag: [u8; 4],
+    pub value: u16,
+}
+
+impl Feature {
+    #[inline]
+    pub const fn new(tag: [u8; 4], value: u16) -> Self {
+        Self { tag, value }
+    }
+}
+
+/// OpenType variable font axis tag + user-space coordinate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Variation {
+    pub tag: [u8; 4],
+    pub value: f32,
+}
+
+impl Variation {
+    #[inline]
+    pub const fn new(tag: [u8; 4], value: f32) -> Self {
+        Self { tag, value }
+    }
+}
+
+/// CSS `line-height` specification.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LineHeight {
+    FontSizeRelative(f32),
+    Absolute(f32),
+    MetricsRelative(f32),
+}
+
+impl Default for LineHeight {
+    fn default() -> Self {
+        Self::MetricsRelative(1.0)
+    }
+}
+
+impl LineHeight {
+    /// Resolves to layout pixels identically to `parley::LineHeight::resolve`.
+    #[inline]
+    pub fn resolve(self, font_size: f32, metrics: &FontMetrics, quantize: bool) -> f32 {
+        match self {
+            Self::Absolute(px) => px,
+            Self::FontSizeRelative(factor) => factor * font_size,
+            Self::MetricsRelative(factor) if quantize => {
+                (metrics.ascent.round() + metrics.descent.round() + metrics.leading.round()) * factor
+            }
+            Self::MetricsRelative(factor) => {
+                (metrics.ascent + metrics.descent + metrics.leading) * factor
+            }
+        }
+    }
+}
+
+/// CSS `alignment-baseline` component of `vertical-align`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AlignmentBaseline {
+    #[default]
+    Baseline,
+    TextTop,
+    TextBottom,
+    Middle,
+}
+
+/// CSS `baseline-shift` component of `vertical-align`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum BaselineShift {
+    #[default]
+    Zero,
+    Length(f32),
+    Sub,
+    Super,
+    Top,
+    Bottom,
+}
+
+/// CSS `vertical-align` specification for a span or inline box.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VerticalAlign {
+    pub alignment: AlignmentBaseline,
+    pub shift: BaselineShift,
+}
+
+impl VerticalAlign {
+    #[inline]
+    pub const fn is_line_relative(self) -> bool {
+        matches!(self.shift, BaselineShift::Top | BaselineShift::Bottom)
+    }
+}
+
+/// Scaled typographic metrics for one font face at one size and variation location.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FontMetrics {
+    pub ascent: f32,
+    pub descent: f32,
+    pub leading: f32,
+    pub underline_offset: f32,
+    pub underline_size: f32,
+    pub strikethrough_offset: f32,
+    pub strikethrough_size: f32,
+    pub cap_height: Option<f32>,
+    pub x_height: Option<f32>,
+}
+
+impl FontMetrics {
+    /// Default fallback metrics when no font face is available.
+    #[inline]
+    pub const fn fallback(font_size: f32) -> Self {
+        Self {
+            ascent: font_size * 0.8,
+            descent: font_size * 0.2,
+            leading: 0.0,
+            underline_offset: 0.0,
+            underline_size: 0.0,
+            strikethrough_offset: 0.0,
+            strikethrough_size: 0.0,
+            cap_height: None,
+            x_height: None,
+        }
+    }
+
+    /// Extracts scaled metrics from `skrifa::metrics::Metrics` matching HarfBuzz / Parley defaults.
+    pub fn from_skrifa_metrics(metrics: &skrifa::metrics::Metrics, font_size: f32) -> Self {
+        let fallback_size = font_size / 18.0;
+        let (underline_offset, underline_size) = metrics
+            .underline
+            .map_or((-fallback_size, fallback_size), |u| (u.offset, u.thickness));
+        let (strikethrough_offset, strikethrough_size) = metrics
+            .strikeout
+            .map_or((metrics.ascent / 2.0, fallback_size), |s| (s.offset, s.thickness));
+        Self {
+            ascent: metrics.ascent,
+            descent: -metrics.descent,
+            leading: metrics.leading,
+            underline_offset,
+            underline_size,
+            strikethrough_offset,
+            strikethrough_size,
+            cap_height: metrics.cap_height,
+            x_height: metrics.x_height,
+        }
+    }
+}
+
+/// Positioning behavior of an [`InlineBox`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InlineBoxKind {
+    #[default]
+    InFlow,
+    OutOfFlow,
+}
+
+/// Atomic inline box embedded at a UTF-8 byte offset within a paragraph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InlineBox {
+    pub id: u64,
+    pub index: usize,
+    pub width: f32,
+    pub height: f32,
+    pub baseline: Option<f32>,
+    pub kind: InlineBoxKind,
+    pub vertical_align: VerticalAlign,
+}
+
+impl InlineBox {
+    #[inline]
+    pub const fn new(id: u64, index: usize, width: f32, height: f32) -> Self {
+        Self {
+            id,
+            index,
+            width,
+            height,
+            baseline: None,
+            kind: InlineBoxKind::InFlow,
+            vertical_align: VerticalAlign {
+                alignment: AlignmentBaseline::Baseline,
+                shift: BaselineShift::Zero,
+            },
+        }
+    }
+}
+
+/// Stack-inline resolved family stack (up to 8 [`FamilyId`]s inline with zero heap allocation).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FamilyStack {
+    Inline { items: [FamilyId; 8], len: u8 },
+    Heap(Vec<FamilyId>),
+}
+
+impl Default for FamilyStack {
+    fn default() -> Self {
+        Self::Inline { items: [FamilyId::new(0); 8], len: 0 }
+    }
+}
+
+impl FamilyStack {
+    #[inline]
+    pub const fn new() -> Self {
+        Self::Inline { items: [FamilyId::new(0); 8], len: 0 }
+    }
+
+    pub fn from_slice(ids: &[FamilyId]) -> Self {
+        if ids.len() <= 8 {
+            let mut items = [FamilyId::new(0); 8];
+            items[..ids.len()].copy_from_slice(ids);
+            Self::Inline { items, len: ids.len() as u8 }
+        } else {
+            Self::Heap(ids.to_vec())
+        }
+    }
+
+    pub fn push(&mut self, id: FamilyId) {
+        match self {
+            Self::Inline { items, len } if (*len as usize) < 8 => {
+                items[*len as usize] = id;
+                *len += 1;
+            }
+            Self::Inline { items, len } => {
+                let mut vec = Vec::with_capacity(16);
+                vec.extend_from_slice(&items[..*len as usize]);
+                vec.push(id);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(id),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[FamilyId] {
+        match self {
+            Self::Inline { items, len } => &items[..*len as usize],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+impl Deref for FamilyStack {
+    type Target = [FamilyId];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl FromIterator<FamilyId> for FamilyStack {
+    fn from_iter<T: IntoIterator<Item = FamilyId>>(iter: T) -> Self {
+        let mut stack = Self::new();
+        for id in iter {
+            stack.push(id);
+        }
+        stack
+    }
+}
+
+/// Explicit analysis mode flags (no thread-local state).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AnalysisMode {
+    /// Bypass UAX #9 bidi reordering and keep every character at level 0 (strict byte-order LTR).
+    pub byte_order_ltr: bool,
+    /// Skip word/line/dictionary segmentation for non-wrapping single-line displays while
+    /// preserving grapheme boundaries and bidi levels.
+    pub no_wrap: bool,
+}
+
+/// Reusable scratch buffers for Stage-1 shaping and Stage-2 line breaking.
+#[derive(Default)]
+pub struct EngineScratch {
+    pub analyzer: Analyzer,
+    pub analysis: Analysis,
+    pub shaper: Shaper,
+    pub span_scratch: spans::SpanScratch,
+    pub breaker_scratch: breaker::BreakerScratch,
+}
+
+impl EngineScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Runs Stage 1: analyze + flatten spans + shape into an immutable [`Arc<ShapedParagraph>`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn shape_paragraph(
+        &mut self,
+        text: &str,
+        default_span: &SpanInput<'_>,
+        override_spans: &[SpanInput<'_>],
+        inline_boxes: &[InlineBox],
+        no_wrap_ranges: &[(usize, usize)],
+        base_direction: BaseDirection,
+        mode: AnalysisMode,
+        line_break: LineBreakConfig,
+        quantize: bool,
+        collection: &FontCollection,
+    ) -> Arc<ShapedParagraph> {
+        self.analyzer.analyze(
+            text,
+            base_direction,
+            mode,
+            line_break,
+            no_wrap_ranges,
+            &mut self.analysis,
+        );
+        let flattened = spans::flatten_spans(
+            text,
+            default_span,
+            override_spans,
+            &mut self.span_scratch,
+        );
+        let mut builder = shaped::ShapedParagraphBuilder::new(
+            text.len() as u32,
+            self.analysis.paragraph_level(),
+            quantize,
+        );
+        if !self.analysis.para_levels.is_empty() {
+            // Convert per-paragraph char starts to byte offsets for O(log P) lookup in Stage 2.
+            let mut char_to_byte = Vec::with_capacity(self.analysis.para_levels.len());
+            let mut cur_ci = 0_usize;
+            let mut iter = text.char_indices();
+            for &(target_ci, lvl) in &self.analysis.para_levels {
+                let mut byte_pos = text.len();
+                while cur_ci <= target_ci as usize {
+                    if let Some((bi, _)) = iter.next() {
+                        if cur_ci == target_ci as usize {
+                            byte_pos = bi;
+                        }
+                        cur_ci += 1;
+                    } else {
+                        break;
+                    }
+                }
+                char_to_byte.push((byte_pos as u32, lvl));
+            }
+            builder.para_base_levels = char_to_byte;
+        }
+        if !text.is_empty() {
+            self.shaper.shape_into(
+                text,
+                &self.analysis,
+                &flattened,
+                inline_boxes,
+                collection,
+                &mut builder,
+            );
+        }
+        spans::finalize_span_metrics(&flattened, collection, &mut builder, quantize);
+        builder.finish(inline_boxes)
+    }
+
+    /// Runs Stage 2: break `shaped` into lines without cloning run/cluster/glyph arrays.
+    pub fn break_paragraph(
+        &mut self,
+        shaped: Arc<ShapedParagraph>,
+        params: &BreakParams<'_>,
+    ) -> Rc<BrokenParagraph> {
+        breaker::break_paragraph(shaped, params, &mut self.breaker_scratch)
+    }
+
+    /// Re-breaks `shaped` directly into an existing `BrokenParagraph`, reusing all `Vec`
+    /// capacities with zero heap allocations once warm.
+    pub fn rebreak_into(
+        &mut self,
+        target: &mut BrokenParagraph,
+        shaped: Arc<ShapedParagraph>,
+        params: &BreakParams<'_>,
+    ) {
+        target.rebreak_into(shaped, params, &mut self.breaker_scratch);
+    }
+}
