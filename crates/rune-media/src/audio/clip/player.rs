@@ -241,7 +241,10 @@ impl AudioClipPlayer {
     pub fn set_looping(&self, looping: bool) {
         let state = self.output.state();
         let pos = self.output.position();
-        if looping && matches!(state, AudioOutputState::Draining) {
+        let was_draining = matches!(state, AudioOutputState::Draining);
+        let interrupted_draining =
+            matches!(state, AudioOutputState::Interrupted) && self.output.is_resume_draining();
+        if looping && (was_draining || interrupted_draining) {
             let out_rate = self.output.sample_rate();
             {
                 let mut cur = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
@@ -256,7 +259,9 @@ impl AudioClipPlayer {
                 cur.reset_with_looping(target, true, loops, out_rate, true);
             }
             self.output.flush();
-            self.output.play();
+            if was_draining {
+                self.output.play();
+            }
             return;
         }
         let mut cur = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
@@ -355,7 +360,10 @@ impl AudioClipPlayer {
         let clamped = rate.clamp(MIN_RATE, MAX_RATE);
         let state = self.output.state();
         let pos = self.output.position();
-        if matches!(state, AudioOutputState::Draining) {
+        let was_draining = matches!(state, AudioOutputState::Draining);
+        let interrupted_draining =
+            matches!(state, AudioOutputState::Interrupted) && self.output.is_resume_draining();
+        if was_draining || interrupted_draining {
             let out_rate = self.output.sample_rate();
             let restarted = {
                 let mut cur = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
@@ -366,7 +374,9 @@ impl AudioClipPlayer {
             };
             if restarted {
                 self.output.flush();
-                self.output.play();
+                if was_draining {
+                    self.output.play();
+                }
             }
             return;
         }
@@ -499,6 +509,11 @@ impl AudioClipPlayer {
     /// Whether audio is currently playing or draining out to the device.
     pub fn is_playing(&self) -> bool {
         self.output.is_playing()
+    }
+
+    /// Whether playback is currently suspended by an operating-system audio-session interruption.
+    pub fn is_interrupted(&self) -> bool {
+        self.output.is_interrupted()
     }
 
     /// Current heard playback position in decoded PCM frames (`playable_start..=playable_end`).
