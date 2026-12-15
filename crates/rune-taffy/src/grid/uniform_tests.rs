@@ -721,3 +721,276 @@ fn uniform_grid_fails_closed_on_non_uniform_and_exotic_cases() {
         }
     }
 }
+
+#[derive(Clone)]
+struct BaselineChildSpec {
+    overflow_y: taffy::style::Overflow,
+    position: Position,
+    inset_top: Option<f32>,
+    inset_bottom: Option<f32>,
+    baseline: Option<f32>,
+}
+
+impl BaselineChildSpec {
+    const fn new(
+        overflow_y: taffy::style::Overflow,
+        position: Position,
+        inset_top: Option<f32>,
+        inset_bottom: Option<f32>,
+        baseline: Option<f32>,
+    ) -> Self {
+        Self { overflow_y, position, inset_top, inset_bottom, baseline }
+    }
+
+    fn style(&self) -> CompactStyle {
+        CompactStyle::from_style(Style {
+            size: Size { width: length(60.0), height: length(20.0) },
+            overflow: taffy::geometry::Point {
+                x: taffy::style::Overflow::Visible,
+                y: self.overflow_y,
+            },
+            position: self.position,
+            inset: Rect {
+                left: auto(),
+                right: auto(),
+                top: match self.inset_top { Some(v) => length(v), None => auto() },
+                bottom: match self.inset_bottom { Some(v) => length(v), None => auto() },
+            },
+            ..Style::DEFAULT
+        })
+    }
+
+    fn measure_hash(&self) -> u64 {
+        self.baseline.map_or(1, |b| (u64::from(b.to_bits()) << 1) | 2)
+    }
+}
+
+fn baseline_flex_and_leaf_styles() -> (CompactStyle, CompactStyle) {
+    (
+        CompactStyle::from_style(Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::BASELINE,
+            size: Size { width: length(240.0), height: auto() },
+            ..Style::DEFAULT
+        }),
+        CompactStyle::from_style(Style {
+            size: Size { width: length(40.0), height: length(20.0) },
+            ..Style::DEFAULT
+        }),
+    )
+}
+
+fn measure_baseline_leaf(
+    inputs: taffy::tree::LayoutInput,
+    ctx: Option<usize>,
+    style: &CompactStyle,
+    baselines: &[Option<f32>],
+) -> LayoutOutput {
+    let mut out = crate::compute_leaf_layout(inputs, style, |_, _| Size::ZERO);
+    let b = match ctx {
+        Some(1) => Some(12.0),
+        Some(idx) if idx >= 10 => baselines.get(idx - 10).copied().flatten(),
+        _ => None,
+    };
+    out.baselines = taffy::tree::Baselines::from_first(b);
+    out
+}
+
+fn sync_flex_baseline_grid_compact(
+    store: &mut LayoutStore,
+    grid_style: CompactStyle,
+    children: &[BaselineChildSpec],
+    room: Size<AvailableSpace>,
+) -> (SlotId, SlotId, SlotId, Vec<SlotId>) {
+    let (flex_style, leaf_style) = baseline_flex_and_leaf_styles();
+    store.begin_commit();
+    let root_mark = store.begin_children();
+    let leaf_mark = store.begin_children();
+    let (leaf_slot, leaf_dirty) = store.sync_node(2, 1, leaf_style, Some(1), false, leaf_mark, false);
+    let grid_mark = store.begin_children();
+    let mut grid_kids = Vec::with_capacity(children.len());
+    let mut grid_any_dirty = false;
+    for (i, spec) in children.iter().enumerate() {
+        let cm = store.begin_children();
+        let (slot, d) = store.sync_node(10 + i as u64, (10 + i) as u32, spec.style(), Some(spec.measure_hash()), false, cm, false);
+        grid_any_dirty |= d;
+        grid_kids.push(slot);
+    }
+    for &k in &grid_kids {
+        store.push_child(k);
+    }
+    let (grid_slot, grid_dirty) = store.sync_node(3, 2, grid_style, None, false, grid_mark, grid_any_dirty);
+    store.push_child(leaf_slot);
+    store.push_child(grid_slot);
+    let (root_slot, _) = store.sync_node(1, 0, flex_style, None, false, root_mark, leaf_dirty || grid_dirty);
+    store.finish_flatten();
+    let baselines: Vec<Option<f32>> = children.iter().map(|c| c.baseline).collect();
+    store.compute_layout(root_slot, room, |i, ctx, st| measure_baseline_leaf(i, ctx, st, &baselines));
+    (root_slot, leaf_slot, grid_slot, grid_kids)
+}
+
+fn layout_flex_baseline_grid_baseline_store(
+    grid_style: CompactStyle,
+    children: &[BaselineChildSpec],
+    room: Size<AvailableSpace>,
+) -> (BaselineLayoutStore, SlotId, SlotId, SlotId, Vec<SlotId>) {
+    let mut store = BaselineLayoutStore::new();
+    let (flex_style, leaf_style) = baseline_flex_and_leaf_styles();
+    store.begin_commit();
+    let root_mark = store.begin_children();
+    let leaf_mark = store.begin_children();
+    let (leaf_slot, _) = store.sync_node(2, 1, leaf_style, Some(1), false, leaf_mark, false);
+    let grid_mark = store.begin_children();
+    let mut grid_kids = Vec::with_capacity(children.len());
+    for (i, spec) in children.iter().enumerate() {
+        let cm = store.begin_children();
+        let (slot, _) = store.sync_node(10 + i as u64, (10 + i) as u32, spec.style(), Some(spec.measure_hash()), false, cm, false);
+        grid_kids.push(slot);
+    }
+    for &k in &grid_kids {
+        store.push_child(k);
+    }
+    let (grid_slot, _) = store.sync_node(3, 2, grid_style, None, false, grid_mark, false);
+    store.push_child(leaf_slot);
+    store.push_child(grid_slot);
+    let (root_slot, _) = store.sync_node(1, 0, flex_style, None, false, root_mark, false);
+    store.finish_flatten();
+    let baselines: Vec<Option<f32>> = children.iter().map(|c| c.baseline).collect();
+    store.compute_layout(root_slot, room, |i, ctx, st| measure_baseline_leaf(i, ctx, st, &baselines));
+    (store, root_slot, leaf_slot, grid_slot, grid_kids)
+}
+
+fn baseline_store_propagates_grid_baselines() -> bool {
+    let probe_grid = CompactStyle::from_style(Style {
+        display: Display::Grid,
+        grid_template_columns: vec![length(60.0)],
+        grid_template_rows: vec![length(20.0)],
+        ..Style::DEFAULT
+    });
+    let room = Size { width: AvailableSpace::Definite(240.0), height: AvailableSpace::Definite(120.0) };
+    let child = BaselineChildSpec::new(taffy::style::Overflow::Visible, Position::Static, None, None, Some(12.0));
+    let (base, _, leaf, _, _) = layout_flex_baseline_grid_baseline_store(probe_grid, &[child], room);
+    base.box_layout(leaf).y.to_bits() == 0.0f32.to_bits()
+}
+
+#[test]
+fn grid_baselines_match_taffy_0151_across_uniform_place_overflow_relative_and_contain() {
+    use taffy::style::Overflow;
+    crate::register_css_grid_layout();
+    let base_supports_0151 = baseline_store_propagates_grid_baselines();
+    let room = Size { width: AvailableSpace::Definite(240.0), height: AvailableSpace::Definite(160.0) };
+    let make_grid = |uniform: bool, contain: Contain| {
+        CompactStyle::from_style(Style {
+            display: Display::Grid,
+            padding: Rect { left: length(0.0), right: length(0.0), top: length(4.0), bottom: length(0.0) },
+            grid_template_columns: if uniform { vec![length(60.0), length(60.0)] } else { vec![length(60.0), length(80.0)] },
+            grid_template_rows: vec![length(20.0)],
+            contain,
+            ..Style::DEFAULT
+        })
+    };
+    let sibling = BaselineChildSpec::new(Overflow::Visible, Position::Static, None, None, Some(15.0));
+
+    // (label, contain, child0, expected grid baseline, expected child0 y, taffy-0.15.0 agrees)
+    let cases = [
+        ("visible-normal", Contain::NONE, BaselineChildSpec::new(Overflow::Visible, Position::Static, None, None, Some(12.0)), Some(16.0f32), 4.0f32, false),
+        ("visible-above-height", Contain::NONE, BaselineChildSpec::new(Overflow::Visible, Position::Static, None, None, Some(28.0)), Some(32.0), 4.0, false),
+        ("visible-negative", Contain::NONE, BaselineChildSpec::new(Overflow::Visible, Position::Static, None, None, Some(-4.0)), Some(0.0), 4.0, false),
+        ("visible-none", Contain::NONE, BaselineChildSpec::new(Overflow::Visible, Position::Static, None, None, None), Some(24.0), 4.0, true),
+        ("scroll-clamped-high", Contain::NONE, BaselineChildSpec::new(Overflow::Scroll, Position::Static, None, None, Some(28.0)), Some(24.0), 4.0, true),
+        ("scroll-clamped-low", Contain::NONE, BaselineChildSpec::new(Overflow::Scroll, Position::Static, None, None, Some(-4.0)), Some(4.0), 4.0, false),
+        ("relative-inset-top", Contain::NONE, BaselineChildSpec::new(Overflow::Visible, Position::Relative, Some(10.0), None, Some(12.0)), Some(16.0), 14.0, false),
+        ("relative-inset-bottom", Contain::NONE, BaselineChildSpec::new(Overflow::Visible, Position::Relative, None, Some(6.0), Some(12.0)), Some(16.0), -2.0, false),
+        ("contain-layout", Contain::LAYOUT, BaselineChildSpec::new(Overflow::Visible, Position::Static, None, None, Some(12.0)), None, 4.0, true),
+    ];
+
+    for uniform in [true, false] {
+        let mode = if uniform { "uniform" } else { "place" };
+        for (name, contain, c0, expected_b, expected_c0_y, agrees_0150) in &cases {
+            let gs = make_grid(uniform, *contain);
+            let kids = [c0.clone(), sibling.clone()];
+            let mut comp = LayoutStore::new();
+            reset_uniform_grid_hits();
+            let (cr, cl, cg, ck) = sync_flex_baseline_grid_compact(&mut comp, gs.clone(), &kids, room);
+            if uniform {
+                assert!(uniform_grid_hits() >= 1, "{mode}/{name} must hit uniform fast path");
+            } else {
+                assert_eq!(uniform_grid_hits(), 0, "{mode}/{name} must use grid/place.rs");
+            }
+            assert_eq!(comp.first_baseline(cg).map(f32::to_bits), expected_b.map(f32::to_bits), "{mode}/{name} baseline");
+            let eff_grid_b = expected_b.unwrap_or(24.0);
+            let max_b = 12.0f32.max(eff_grid_b);
+            assert_eq!(comp.box_layout(cl).y.to_bits(), (max_b - 12.0).to_bits(), "{mode}/{name} leaf.y");
+            assert_eq!(comp.box_layout(cg).y.to_bits(), (max_b - eff_grid_b).to_bits(), "{mode}/{name} grid.y");
+            assert_eq!(comp.box_layout(ck[0]).y.to_bits(), expected_c0_y.to_bits(), "{mode}/{name} child0.y");
+
+            if base_supports_0151 || *agrees_0150 {
+                let (base, br, bl, bg, bk) = layout_flex_baseline_grid_baseline_store(gs, &kids, room);
+                assert_box_bit_eq(comp.box_layout(cr), base.box_layout(br), &format!("{mode}/{name}-root"));
+                assert_box_bit_eq(comp.box_layout(cl), base.box_layout(bl), &format!("{mode}/{name}-leaf"));
+                assert_box_bit_eq(comp.box_layout(cg), base.box_layout(bg), &format!("{mode}/{name}-grid"));
+                for i in 0..kids.len() {
+                    assert_box_bit_eq(comp.box_layout(ck[i]), base.box_layout(bk[i]), &format!("{mode}/{name}-k{i}"));
+                }
+            }
+        }
+    }
+
+    // O(dirty) incremental mutations on order == 0 (baseline & relative inset) and order == 1.
+    let uniform_gs = make_grid(true, Contain::NONE);
+    let mut comp = LayoutStore::new();
+    let mut kids = [
+        BaselineChildSpec::new(Overflow::Visible, Position::Relative, Some(0.0), None, Some(12.0)),
+        sibling,
+    ];
+    reset_uniform_grid_hits();
+    let (_, cl, cg, ck) = sync_flex_baseline_grid_compact(&mut comp, uniform_gs.clone(), &kids, room);
+    assert!(uniform_grid_hits() >= 1);
+    assert_eq!(comp.first_baseline(cg).map(f32::to_bits), Some(16.0f32.to_bits()));
+
+    // Step 1: mutate order == 0 baseline (12.0 -> 26.0) via O(dirty).
+    kids[0].baseline = Some(26.0);
+    reset_uniform_grid_hits();
+    let (cr, _, _, _) = sync_flex_baseline_grid_compact(&mut comp, uniform_gs.clone(), &kids, room);
+    assert!(uniform_grid_incremental_hits() >= 1, "order 0 baseline mutation must hit O(dirty)");
+    assert_eq!(comp.first_baseline(cg).map(f32::to_bits), Some(30.0f32.to_bits()));
+    assert_eq!(comp.box_layout(cl).y.to_bits(), 18.0f32.to_bits());
+
+    // Step 2: mutate order == 0 Position::Relative vertical inset (0.0 -> 10.0); baseline stays 30.0.
+    kids[0].inset_top = Some(10.0);
+    reset_uniform_grid_hits();
+    let _ = sync_flex_baseline_grid_compact(&mut comp, uniform_gs.clone(), &kids, room);
+    assert!(uniform_grid_incremental_hits() >= 1, "order 0 inset mutation must hit O(dirty)");
+    assert_eq!(comp.first_baseline(cg).map(f32::to_bits), Some(30.0f32.to_bits()));
+    assert_eq!(comp.box_layout(ck[0]).y.to_bits(), 14.0f32.to_bits());
+    assert_eq!(comp.box_layout(cl).y.to_bits(), 18.0f32.to_bits());
+
+    // Step 3: mutate order == 1 baseline & inset; cached first_y/first_h (30.0) stays untouched.
+    kids[1].position = Position::Relative;
+    kids[1].inset_top = Some(8.0);
+    kids[1].baseline = Some(4.0);
+    reset_uniform_grid_hits();
+    let _ = sync_flex_baseline_grid_compact(&mut comp, uniform_gs.clone(), &kids, room);
+    assert!(uniform_grid_incremental_hits() >= 1, "order 1 mutation must hit O(dirty)");
+    assert_eq!(comp.first_baseline(cg).map(f32::to_bits), Some(30.0f32.to_bits()));
+    assert_eq!(comp.box_layout(ck[1]).y.to_bits(), 12.0f32.to_bits());
+
+    let mut cold = LayoutStore::new();
+    let (cold_r, cold_l, cold_g, cold_k) = sync_flex_baseline_grid_compact(&mut cold, uniform_gs.clone(), &kids, room);
+    assert_box_bit_eq(comp.box_layout(cr), cold.box_layout(cold_r), "odirty-cold-root");
+    assert_box_bit_eq(comp.box_layout(cl), cold.box_layout(cold_l), "odirty-cold-leaf");
+    assert_box_bit_eq(comp.box_layout(cg), cold.box_layout(cold_g), "odirty-cold-grid");
+    assert_box_bit_eq(comp.box_layout(ck[0]), cold.box_layout(cold_k[0]), "odirty-cold-k0");
+    assert_box_bit_eq(comp.box_layout(ck[1]), cold.box_layout(cold_k[1]), "odirty-cold-k1");
+    assert_eq!(comp.first_baseline(cg).map(f32::to_bits), cold.first_baseline(cold_g).map(f32::to_bits));
+
+    if base_supports_0151 {
+        let (base, br, bl, bg, bk) = layout_flex_baseline_grid_baseline_store(uniform_gs, &kids, room);
+        assert_box_bit_eq(comp.box_layout(cr), base.box_layout(br), "odirty-base-root");
+        assert_box_bit_eq(comp.box_layout(cl), base.box_layout(bl), "odirty-base-leaf");
+        assert_box_bit_eq(comp.box_layout(cg), base.box_layout(bg), "odirty-base-grid");
+        assert_box_bit_eq(comp.box_layout(ck[0]), base.box_layout(bk[0]), "odirty-base-k0");
+        assert_box_bit_eq(comp.box_layout(ck[1]), base.box_layout(bk[1]), "odirty-base-k1");
+    }
+}

@@ -19,6 +19,8 @@ use crate::scratch::{
 use crate::style::CompactStyle;
 use crate::view::LayoutStoreView;
 
+use super::grid_child_baseline_offset;
+
 pub(super) fn align_and_position_item<F>(
     view: &mut LayoutStoreView<'_, F>,
     item: FastGridItem,
@@ -142,7 +144,7 @@ where
         .unwrap_or(layout_output.size)
         .maybe_clamp(min_size, max_size);
 
-    let (x, x_margin) = align_item_axis(
+    let (x, _, x_margin) = align_item_axis(
         Line {
             start: grid_area.left,
             end: grid_area.right,
@@ -153,7 +155,7 @@ where
         inset_h,
         margin.horizontal_components(),
     );
-    let (y, y_margin) = align_item_axis(
+    let (y, y_without_rel, y_margin) = align_item_axis(
         Line {
             start: grid_area.top,
             end: grid_area.bottom,
@@ -215,7 +217,8 @@ where
         item.contain,
         container_is_scroll_container,
     );
-    (contrib, y, height)
+    let baseline = grid_child_baseline_offset(layout_output.baselines.first, height, item.overflow.y);
+    (contrib, y_without_rel, baseline)
 }
 
 #[inline]
@@ -226,7 +229,7 @@ fn align_item_axis(
     position: Position,
     inset: Line<Option<f32>>,
     margin: Line<Option<f32>>,
-) -> (f32, Line<f32>) {
+) -> (f32, f32, Line<f32>) {
     let non_auto = Line {
         start: margin.start.unwrap_or(0.0),
         end: margin.end.unwrap_or(0.0),
@@ -260,9 +263,11 @@ fn align_item_axis(
         | AlignItemsKeyword::SelfStart
         | AlignItemsKeyword::SelfEnd => unreachable!(),
     };
-    let mut start = area.start + offset;
-    if position == Position::Relative {
-        start += inset.start.or(inset.end.map(|p| -p)).unwrap_or(0.0);
-    }
-    (start, resolved_m)
+    let without_rel = area.start + offset;
+    let with_rel = if position == Position::Relative {
+        without_rel + inset.start.or(inset.end.map(|p| -p)).unwrap_or(0.0)
+    } else {
+        without_rel
+    };
+    (with_rel, without_rel, resolved_m)
 }
