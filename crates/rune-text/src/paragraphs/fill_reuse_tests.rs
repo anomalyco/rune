@@ -42,11 +42,11 @@ fn build_doc(lines: &[String]) -> (String, Vec<(usize, usize)>) {
     (doc, ranges)
 }
 
-fn glyph_bits(l: &Layout<Ink>) -> Vec<u32> {
+fn glyph_bits(l: &BrokenParagraph) -> Vec<u32> {
     let mut out = Vec::new();
     for line in l.lines() {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(run) = item {
+            if let crate::PositionedItem::GlyphRun(run) = item {
                 out.extend(run.positioned_glyphs().flat_map(|g| [g.id, g.x.to_bits(), g.y.to_bits()]));
             }
         }
@@ -81,8 +81,8 @@ fn assert_full_parity(actual: &ParagraphLayout, expected: &ParagraphLayout, samp
                 (ce.x0.to_bits(), ce.y0.to_bits(), ce.x1.to_bits(), ce.y1.to_bits()),
                 "{label}: caret at {at} ({side:?})",
             );
-            let ha = fa.hit(ca.x0 as f32 + 1.0, ((ca.y0 + ca.y1) * 0.5) as f32);
-            let he = fe.hit(ce.x0 as f32 + 1.0, ((ce.y0 + ce.y1) * 0.5) as f32);
+            let ha = fa.hit(ca.x0 + 1.0, (ca.y0 + ca.y1) * 0.5);
+            let he = fe.hit(ce.x0 + 1.0, (ce.y0 + ce.y1) * 0.5);
             assert_eq!((ha.index, ha.side, ha.before), (he.index, he.side, he.before), "{label}: hit at {at}");
         }
     }
@@ -387,7 +387,7 @@ fn layout_tracker_charges_shared_fill_layouts_once_and_zeroes_on_evict_clear() {
     assert!(active_after_fill > 0, "filled ParagraphLayout must report active tracked bytes");
     assert_eq!(ts.paragraphs.detached_bytes(), 0, "active layout must have 0 detached bytes");
 
-    // Verify shared Rc<Layout<Ink>>s are charged ONCE, not 10x per group.
+    // Verify shared Rc<BrokenParagraph>s are charged ONCE, not 10x per group.
     let meta_bytes = std::mem::size_of::<ParagraphLayout>()
         + 2 * std::mem::size_of::<usize>()
         + pl.paragraphs.capacity() * std::mem::size_of::<Paragraph>();
@@ -562,7 +562,7 @@ fn resize_retains_shared_layouts_across_width_sweeps_and_alignment() {
         for i in (4..12).chain(13..21) {
             assert!(Rc::ptr_eq(&consec_rc, &cur.paragraphs[i].layout), "width {width}: consec row {i}");
         }
-        let quad_rcs: [Rc<Layout<Ink>>; 4] = std::array::from_fn(|t| Rc::clone(&cur.paragraphs[22 + t].layout));
+        let quad_rcs: [Rc<BrokenParagraph>; 4] = std::array::from_fn(|t| Rc::clone(&cur.paragraphs[22 + t].layout));
         for t in 0..4 {
             assert!(!Rc::ptr_eq(&quad_rcs[t], &orig_snap.paragraphs[22 + t].layout), "width {width}: quad {t} detached");
             for u in (t + 1)..4 {

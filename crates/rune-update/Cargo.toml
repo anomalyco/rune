@@ -35,7 +35,7 @@ packaging = ["local-tx", "tar-zst", "diff", "manifest-sign"]
 electron-yaml = ["runtime", "dep:base64"]
 native-dialog = ["dep:windows-sys"]
 authenticode = ["runtime", "dep:windows-sys"]
-win-install = ["dep:serde_json", "dep:windows", "dep:windows-registry"]
+win-install = ["dep:serde", "dep:serde_json", "dep:sha2", "dep:miniz_oxide", "dep:windows", "dep:windows-registry"]
 win-resources = ["dep:winresource"]
 test-hooks = ["in-app"]
 

@@ -4,8 +4,8 @@
 
 use super::{ASCII_START, AsciiShapeTable, has_byte};
 
-const INLINE_DIRTY_SPANS: usize = 8;
-const MAX_DIRTY_SPANS: usize = 512;
+pub(crate) const INLINE_DIRTY_SPANS: usize = 8;
+pub(crate) const MAX_DIRTY_SPANS: usize = 512;
 const MAX_RAW_DIRTY_SPANS: usize = 8_192;
 const BYTES_PER_DIRTY_SPAN_BUDGET: usize = 64;
 const MIN_SEGMENT_CLEAN_BYTES: usize = 16;
@@ -78,7 +78,13 @@ impl AsciiShapeTable {
                         continue;
                     }
                 }
-                dirty_bytes += end - start;
+                if len == raw_max_spans {
+                    return None;
+                }
+                let next_dirty_bytes = dirty_bytes + (end - start);
+                if len >= INLINE_DIRTY_SPANS && next_dirty_bytes > n / 2 {
+                    return None;
+                }
                 if len < INLINE_DIRTY_SPANS {
                     inline[len] = (s32, e32);
                 } else {
@@ -86,19 +92,22 @@ impl AsciiShapeTable {
                         overflow.reserve(INLINE_DIRTY_SPANS * 2);
                         overflow.extend_from_slice(&inline);
                     }
-                    if len >= raw_max_spans || dirty_bytes > n / 2 { return None; }
                     overflow.push((s32, e32));
                 }
                 len += 1;
+                dirty_bytes = next_dirty_bytes;
             }
             i += 1;
         }
         if len == 0 { return None; }
-        if overflow.len() > MAX_DIRTY_SPANS {
+        if len > MAX_DIRTY_SPANS {
             dirty_bytes = coalesce_dirty_spans(&mut overflow, n)?;
             len = overflow.len();
+        } else if n.saturating_sub(dirty_bytes) < MIN_SEGMENT_CLEAN_BYTES
+            || (len > INLINE_DIRTY_SPANS && dirty_bytes > n / 2)
+        {
+            return None;
         }
-        if n.saturating_sub(dirty_bytes) < MIN_SEGMENT_CLEAN_BYTES { return None; }
         Some(SegmentPlan { inline, overflow, len, dirty_bytes })
     }
 }

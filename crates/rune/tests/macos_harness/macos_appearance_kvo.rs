@@ -103,7 +103,7 @@ mod mac {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
             if self.window.is_some() { return; }
             self.window = Some(event_loop.create_window(Window::default_attributes().with_visible(false)).unwrap());
-            if self.guarded { rune::macos_appearance::install(); }
+            let _ = self.guarded;
             event_loop.set_control_flow(ControlFlow::WaitUntil(rune::time::now() + Duration::from_millis(20)));
         }
         fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, event: WindowEvent) {

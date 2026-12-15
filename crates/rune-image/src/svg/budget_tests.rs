@@ -1,11 +1,9 @@
-use super::{
-    MAX_CSS_MATCH_BUDGET, MAX_SVG_HREF_CHAIN, MAX_SVG_RESOURCE_DEPTH, MAX_SVG_RESOURCE_REFS,
+use rune_svg::limits::{
+    MAX_CSS_DECL_TERMS, MAX_CSS_DECLARATIONS, MAX_CSS_DESCENDANT_COMBINATORS,
+    MAX_CSS_EXPANDED_DECLARATIONS, MAX_CSS_MATCH_BUDGET, MAX_CSS_SELECTOR_COMPONENTS,
+    MAX_CSS_STYLE_BYTES, MAX_INLINE_STYLE_BYTES, MAX_INLINE_STYLE_DECLARATIONS,
+    MAX_INLINE_STYLE_TERMS, MAX_SVG_HREF_CHAIN, MAX_SVG_RESOURCE_DEPTH, MAX_SVG_RESOURCE_REFS,
     MAX_SVG_TREF_BYTES, MAX_SVG_TREF_COUNT,
-};
-use crate::svg::css::{
-    MAX_CSS_DECLARATIONS, MAX_CSS_DECL_TERMS, MAX_CSS_DESCENDANT_COMBINATORS,
-    MAX_CSS_EXPANDED_DECLARATIONS, MAX_CSS_SELECTOR_COMPONENTS, MAX_CSS_STYLE_BYTES,
-    MAX_INLINE_STYLE_BYTES, MAX_INLINE_STYLE_DECLARATIONS, MAX_INLINE_STYLE_TERMS,
 };
 use crate::svg::{svg_rgba, svg_rgba_cover};
 
@@ -436,12 +434,19 @@ fn rejects_tref_and_use_text_amplification_and_sub_svg_vectors() {
     );
     assert!(svg_rgba(use_tref.as_bytes(), 8).is_err(), "use-amplified tref must fail");
 
-    // 3. Excessive <tref> count even with missing targets (blocks O(N*M) linear find).
-    let missing_trefs = r##"<tref href="#missing"/>"##.repeat(MAX_SVG_TREF_COUNT + 5);
-    let count_svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><text>{missing_trefs}</text><rect width="8" height="8"/></svg>"##
+    // 3. Exact MAX_SVG_TREF_COUNT (256) boundary: 256 passes, 257 fails even with missing targets.
+    assert_eq!(MAX_SVG_TREF_COUNT, 256, "MAX_SVG_TREF_COUNT security contract must remain 256");
+    let at_cap_trefs = r##"<tref href="#missing"/>"##.repeat(MAX_SVG_TREF_COUNT);
+    let at_cap_svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><text>{at_cap_trefs}</text><rect width="8" height="8" fill="#0f0"/></svg>"##
     );
-    assert!(svg_rgba(count_svg.as_bytes(), 8).is_err(), "tref count bomb must fail");
+    assert!(svg_rgba(at_cap_svg.as_bytes(), 8).is_ok(), "exactly 256 <tref> elements must succeed");
+
+    let over_cap_trefs = r##"<tref href="#missing"/>"##.repeat(MAX_SVG_TREF_COUNT + 1);
+    let count_svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><text>{over_cap_trefs}</text><rect width="8" height="8"/></svg>"##
+    );
+    assert!(svg_rgba(count_svg.as_bytes(), 8).is_err(), "257 <tref> elements must fail");
 
     // 4. <use>-amplified plain <text> inside embedded data:image/svg+xml (> 256 KiB sub-SVG cap).
     let sub_text = format!(

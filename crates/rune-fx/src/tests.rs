@@ -332,27 +332,17 @@ fn wgsl_uniform_and_storage_layouts_match_rust() {
     use crate::pack::InstRaw;
     use crate::renderer::Globals;
     use crate::sim::SimUniform;
-    use rune_gpu::naga::{TypeInner, front::wgsl, proc::Layouter, valid::{Capabilities, ValidationFlags, Validator}};
+    use rune_gpu::wgsl::{parse_and_validate, struct_layout};
 
     let check = |label: &str, source: &str, structs: &[StructLayout<'_>]| {
-        let module = wgsl::parse_str(source).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(source)));
-        Validator::new(ValidationFlags::all(), Capabilities::default())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{label}: {e}"));
-        let mut layouter = Layouter::default();
-        layouter.update(module.to_ctx()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let module = parse_and_validate(source).unwrap_or_else(|e| panic!("{label}: {e}"));
         for &(name, size, expected) in structs {
-            let (handle, ty) = module
-                .types
-                .iter()
-                .find(|(_, t)| t.name.as_deref() == Some(name))
+            let layout = struct_layout(&module, name)
                 .unwrap_or_else(|| panic!("{label}: WGSL struct {name} not found"));
-            assert_eq!(layouter[handle].size as usize, size, "{label} {name} size");
-            let TypeInner::Struct { members, span } = &ty.inner else { panic!("{label}: {name} is not a struct") };
-            assert_eq!(*span as usize, size, "{label} {name} span");
-            assert_eq!(members.len(), expected.len(), "{label} {name} member count");
-            for (member, &(field, offset)) in members.iter().zip(expected) {
-                assert_eq!(member.name.as_deref(), Some(field), "{label} {name}.{field} name");
+            assert_eq!(layout.size as usize, size, "{label} {name} size");
+            assert_eq!(layout.fields.len(), expected.len(), "{label} {name} member count");
+            for (member, &(field, offset)) in layout.fields.iter().zip(expected) {
+                assert_eq!(member.name.as_str(), field, "{label} {name}.{field} name");
                 assert_eq!(member.offset as usize, offset, "{label} {name}.{field} offset");
             }
         }

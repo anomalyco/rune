@@ -1,6 +1,8 @@
 //! Per-viewport overscroll behavior ([`OverscrollBehavior`]) and [`El`] builders:
-//! [`El::overscroll_behavior`], [`El::overscroll_behavior_x`], and [`El::overscroll_behavior_y`].
+//! [`El::overscroll_behavior`], [`El::overscroll_behavior_x`], [`El::overscroll_behavior_y`],
+//! [`El::always_bounce`], [`El::always_bounce_x`], and [`El::always_bounce_y`].
 
+use super::ScrollEdges;
 use super::super::El;
 use super::super::layout::el_setter_pairs;
 
@@ -89,6 +91,61 @@ impl El {
         [fn(e)] overscroll_behavior_y / set_overscroll_behavior_y(behavior: OverscrollBehavior) => {
             if e.cold.scroll_edges.overscroll_y != behavior {
                 e.cold_mut().scroll_edges.overscroll_y = behavior;
+            }
+        };
+        /// Allows touch drags to rubber-band past the viewport's ends on both axes even when the
+        /// content fits inside the viewport (`max == 0.0`), mirroring UIKit's
+        /// `alwaysBounceVertical` / `alwaysBounceHorizontal`. Defaults to `false`.
+        ///
+        /// Keeps the scroll range at `0.0` (no scrollbar is shown), emits [`crate::ScrollSource::Direct`]
+        /// to [`El::on_scroll_offset`] while pulled (for pull-to-refresh on short or empty lists),
+        /// honors [`OverscrollBehavior::None`] (which suppresses rubber-banding) and Reduce Motion
+        /// (snapping flush to `0.0` on release), and leaves mouse-wheel bubbling to outer scrollers
+        /// unchanged. Use [`El::always_bounce_y`] or [`El::always_bounce_x`] for a single axis.
+        ///
+        /// ```
+        /// # use rune::{ScrollSpec, col};
+        /// let feed = col().scroll(ScrollSpec::default()).always_bounce(true);
+        /// # drop(feed);
+        /// ```
+        [fn(e)] always_bounce / set_always_bounce(on: bool) => {
+            let next = if on { ScrollEdges::ALWAYS_BOUNCE_BOTH } else { 0 };
+            if e.cold.scroll_edges.always_bounce != next {
+                e.cold_mut().scroll_edges.always_bounce = next;
+            }
+        };
+        /// Allows touch drags to rubber-band vertically on a scroll viewport ([`El::scroll`] or
+        /// [`El::scroll_xy`]) even when its content fits vertically (`max == 0.0`). Defaults to
+        /// `false`.
+        ///
+        /// Honors [`OverscrollBehavior::None`] on the vertical axis and Reduce Motion, and leaves
+        /// mouse-wheel bubbling to outer scrollers unchanged.
+        [fn(e)] always_bounce_y / set_always_bounce_y(on: bool) => {
+            let cur = e.cold.scroll_edges.always_bounce;
+            let next = if on {
+                cur | ScrollEdges::ALWAYS_BOUNCE_Y
+            } else {
+                cur & !ScrollEdges::ALWAYS_BOUNCE_Y
+            };
+            if cur != next {
+                e.cold_mut().scroll_edges.always_bounce = next;
+            }
+        };
+        /// Allows touch drags to rubber-band horizontally on a scroll viewport ([`El::scroll_x`] or
+        /// [`El::scroll_xy`]) even when its content fits horizontally (`max == 0.0`). Defaults to
+        /// `false`.
+        ///
+        /// Honors [`OverscrollBehavior::None`] on the horizontal axis and Reduce Motion, and leaves
+        /// mouse-wheel bubbling to outer scrollers unchanged.
+        [fn(e)] always_bounce_x / set_always_bounce_x(on: bool) => {
+            let cur = e.cold.scroll_edges.always_bounce;
+            let next = if on {
+                cur | ScrollEdges::ALWAYS_BOUNCE_X
+            } else {
+                cur & !ScrollEdges::ALWAYS_BOUNCE_X
+            };
+            if cur != next {
+                e.cold_mut().scroll_edges.always_bounce = next;
             }
         };
     }

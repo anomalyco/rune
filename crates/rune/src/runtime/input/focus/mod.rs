@@ -749,6 +749,9 @@ mod landmark_entry_tests;
 #[cfg(test)]
 mod step_in_tests;
 #[cfg(test)]
+mod group_config_tests;
+
+#[cfg(test)]
 mod group_ring_tests;
 
 #[cfg(test)]

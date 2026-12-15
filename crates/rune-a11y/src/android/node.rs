@@ -10,7 +10,7 @@
 #[cfg(all(target_os = "android", feature = "android"))]
 use jni_sys::{jint, jobject, jvalue};
 
-use crate::filter::common_filter as filter;
+use super::util::android_filter as filter;
 #[cfg(all(target_os = "android", feature = "android"))]
 use crate::roles::Live;
 use crate::roles::{Action, Role, Toggled};

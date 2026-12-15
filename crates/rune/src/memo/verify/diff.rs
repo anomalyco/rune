@@ -612,6 +612,7 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         && ra.on_link_secondary.is_some() == rb.on_link_secondary.is_some()
         && ra.on_link_hover.is_some() == rb.on_link_hover.is_some()
         && ra.on_link_focus.is_some() == rb.on_link_focus.is_some()
+        && ra.on_hover_offset.is_some() == rb.on_hover_offset.is_some()
         && ra.caret == rb.caret
         && ra.caret_style == rb.caret_style
         && ra.selection_style == rb.selection_style

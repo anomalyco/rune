@@ -411,11 +411,11 @@ mod tests {
             .lines()
             .flat_map(|line| line.items())
             .find_map(|item| match item {
-                parley::PositionedLayoutItem::GlyphRun(run) => {
+                crate::PositionedItem::GlyphRun(run) => {
                     let r = run.run();
                     let font = r.font();
                     let g = run.glyphs().next()?;
-                    Some((font.data.clone(), font.index, g.id as u16))
+                    Some((font.blob.to_fontique(), font.index, g.id as u16))
                 }
                 _ => None,
             })

@@ -169,7 +169,7 @@ pub(in crate::metal) fn read_ns_screen_hdr_info(screen: &NSObject) -> Option<wgp
                 let v: CGFloat = unsafe {
                     msg_send![screen, maximumPotentialExtendedDynamicRangeColorComponentValue]
                 };
-                f64::from(v)
+                v
             });
         let reference = screen
             .respondsToSelector(sel!(maximumReferenceExtendedDynamicRangeColorComponentValue))
@@ -178,7 +178,7 @@ pub(in crate::metal) fn read_ns_screen_hdr_info(screen: &NSObject) -> Option<wgp
                 let v: CGFloat = unsafe {
                     msg_send![screen, maximumReferenceExtendedDynamicRangeColorComponentValue]
                 };
-                f64::from(v)
+                v
             });
         (potential, reference)
     } else {
@@ -186,7 +186,7 @@ pub(in crate::metal) fn read_ns_screen_hdr_info(screen: &NSObject) -> Option<wgp
     };
 
     Some(crate::surface_hdr::display_hdr_info_from_headroom(
-        f64::from(current),
+        current,
         potential,
         reference,
     ))

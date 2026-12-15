@@ -501,3 +501,154 @@ fn frame0_prefix_bootstrap_skips_heterogeneous_heights_and_hydrates_lazy_lists_a
         "once hydrated, VirtualFill::Lazy must stop idle overscan fills"
     );
 }
+
+#[test]
+fn frame0_prefix_bootstrap_scroll_into_view_and_center_hydrate_beyond_prefix_only() {
+    const COUNT: usize = 1000;
+    const VIEW_H: f32 = 300.0;
+    const ROW_H: f32 = 30.0;
+    let path = "vp/rows";
+
+    #[derive(Clone, Copy)]
+    enum MountReveal {
+        IntoView(&'static str),
+        Center(&'static str),
+    }
+
+    fn mount_view(mode: &MountReveal, _: &mut Cx<MountReveal>) -> El {
+        let mode = *mode;
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                COUNT,
+                ROW_H,
+                |_: &MountReveal, i| Cow::Owned(format!("r-{i}")),
+                |_: &MountReveal, _| el().w_full().h(ROW_H).fill(Color::WHITE),
+            );
+        col()
+            .key("vp")
+            .size(320.0, VIEW_H)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .on_mount(move |_: &mut MountReveal, tx| {
+                match mode {
+                    MountReveal::IntoView(key) => tx.scroll_into_view(key),
+                    MountReveal::Center(key) => tx.scroll_center(key),
+                }
+                tx.live_only();
+            })
+            .child(list)
+    }
+
+    // 1. Frame-0 `on_mount` `live_only` + `scroll_into_view("r-500")` hydrates and mounts row 500.
+    let mut rt_view = Runtime::new(
+        MountReveal::IntoView("r-500"),
+        mount_view,
+        (320.0, VIEW_H),
+        Env::new(true, 1.0),
+    );
+    rt_view.frame(0.0);
+    let v = &rt_view.core().commit.virtuals[path];
+    assert_eq!(v.keys.len(), COUNT, "scroll_into_view beyond prefix must hydrate all keys");
+    assert!(!v.has_unhydrated_prefix());
+    assert!(v.range.contains(&500), "row 500 must be mounted: {:?}", v.range);
+    let r500 = rt_view
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("r-500"))
+        .expect("r-500 mounted");
+    assert!(r500.rect[1] >= -0.5 && r500.rect[3] <= VIEW_H + 0.5, "r-500 visible: {:?}", r500.rect);
+
+    // 2. Frame-0 `on_mount` `live_only` + `scroll_center("r-500")` hydrates and centers row 500.
+    let mut rt_center = Runtime::new(
+        MountReveal::Center("r-500"),
+        mount_view,
+        (320.0, VIEW_H),
+        Env::new(true, 1.0),
+    );
+    rt_center.frame(0.0);
+    assert_eq!(
+        rt_center.core().commit.virtuals[path].keys.len(),
+        COUNT,
+        "scroll_center beyond prefix must hydrate all keys on Frame 0",
+    );
+    assert!(!rt_center.core().commit.virtuals[path].has_unhydrated_prefix());
+    while rt_center.frame(1.0 / 120.0) {}
+    let v_c = &rt_center.core().commit.virtuals[path];
+    assert!(v_c.range.contains(&500), "row 500 must be mounted: {:?}", v_c.range);
+    let r500_c = rt_center
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("r-500"))
+        .expect("r-500 centered");
+    let expected_top = (VIEW_H - ROW_H) * 0.5;
+    assert!(
+        (r500_c.rect[1] - expected_top).abs() < 1.0,
+        "r-500 must be centered at y={expected_top}, got {:?}",
+        r500_c.rect,
+    );
+
+    // 3. In-prefix reveals (both stationary "r-0" and scrolling "r-10" starting below the 300 pt
+    //    viewport yet mounted inside the Frame-0 prefix guard) keep the prefix unhydrated.
+    for (target, want_offset) in [("r-0", 0.0_f64), ("r-10", 30.0_f64)] {
+        let mut rt_prefix = Runtime::new(
+            MountReveal::IntoView(target),
+            mount_view,
+            (320.0, VIEW_H),
+            Env::new(true, 1.0),
+        );
+        rt_prefix.frame(0.0);
+        let v_p = &rt_prefix.core().commit.virtuals[path];
+        assert!(v_p.has_unhydrated_prefix(), "in-prefix reveal {target} must keep Frame-0 prefix unhydrated");
+        assert!(v_p.keys.len() < 64, "prefix key count for {target} must stay small, got {}", v_p.keys.len());
+        let vp_id = rt_prefix.core().tree.path_ids["vp"];
+        let off = rt_prefix.core().scroll.scrolls[&vp_id].offset;
+        assert!((off - want_offset).abs() < 0.5, "in-prefix reveal {target} expected offset {want_offset}, got {off}");
+        let elem = rt_prefix
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(target))
+            .expect("in-prefix target mounted");
+        assert!(elem.rect[1] >= -0.5 && elem.rect[3] <= VIEW_H + 0.5, "{target} visible: {:?}", elem.rect);
+    }
+
+    // 4. `.virtual_rows_version(1)` + pre-route `update_if(..., false)` hydrates on both reveal and keyed offset.
+    fn versioned_view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                COUNT,
+                ROW_H,
+                |_: &(), i| Cow::Owned(format!("r-{i}")),
+                |_: &(), _| el().w_full().h(ROW_H).fill(Color::WHITE),
+            )
+            .virtual_rows_version(1);
+        col()
+            .key("vp")
+            .size(320.0, VIEW_H)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(list)
+    }
+
+    for use_key_offset in [false, true] {
+        let mut rt_ver = Runtime::new((), versioned_view, (320.0, VIEW_H), Env::new(true, 1.0));
+        rt_ver.frame(0.0);
+        assert!(rt_ver.core().commit.virtuals[path].has_unhydrated_prefix());
+        rt_ver.update_if(|_, tx| {
+            if use_key_offset {
+                tx.scroll_key_to("r-500", 30.0);
+            } else {
+                tx.scroll_into_view("r-500");
+            }
+            false
+        });
+        rt_ver.frame(1.0 / 120.0);
+        let vv = &rt_ver.core().commit.virtuals[path];
+        assert_eq!(vv.keys.len(), COUNT, "versioned list (key_offset={use_key_offset}) must hydrate");
+        assert!(!vv.has_unhydrated_prefix());
+        assert!(vv.range.contains(&500), "versioned row 500 must be mounted: {:?}", vv.range);
+    }
+}

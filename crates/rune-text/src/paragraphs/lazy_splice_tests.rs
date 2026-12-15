@@ -415,7 +415,7 @@ fn lazy_content_piece_bounds_coalescing_crlf_compaction_and_stale_rejection() {
         let needle = format!("blk-{k:02}-");
         let at = many_doc.find(&needle).unwrap() + needle.len();
         let old_len = many_doc.len();
-        many_doc.insert_str(at, "X");
+        many_doc.insert(at, 'X');
         let prev_pieces = many_lc.piece_count();
         many_lc = many_lc
             .splice_checked(old_len, at, at, "X", &many_doc, true)

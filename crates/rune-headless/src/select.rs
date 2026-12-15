@@ -441,14 +441,13 @@ impl Select {
         }
     }
 
-    fn resolve_active_key(&self) -> Option<String> {
+    fn resolve_active_idx(&self) -> Option<usize> {
         let find = |t: Option<&str>| {
             t.and_then(|id| self.options.iter().position(|o| !o.disabled && o.id == id))
         };
-        let idx = find(self.highlighted.as_deref())
+        find(self.highlighted.as_deref())
             .or_else(|| find(self.current.as_deref()))
-            .or_else(|| self.options.iter().position(|o| !o.disabled))?;
-        Some(self.option_row_key(idx, &self.options[idx].id))
+            .or_else(|| self.options.iter().position(|o| !o.disabled))
     }
 
     fn build_trigger_part(&mut self) -> El {
@@ -531,7 +530,8 @@ impl Select {
         if self.disabled || !self.open {
             return None;
         }
-        let reveal_key = self.resolve_active_key();
+        let active_idx = self.resolve_active_idx();
+        let reveal_key = active_idx.map(|idx| self.option_row_key(idx, &self.options[idx].id));
         let active_key = self
             .emit_active_descendant
             .then(|| reveal_key.clone())
@@ -578,12 +578,14 @@ impl Select {
                 }),
                 None => row().child(text(opt.label.clone()).a11y_hidden()),
             };
+            let is_active = active_idx == Some(i);
             let mut h_item = ListboxItem::new(&opt.id, &opt.label)
                 .disabled(opt.disabled)
+                .selected(selected)
                 .visual(visual);
             apply_opt!(h_item; detail => description);
             let mut item = h_item
-                .build_virtual_option(i, count, selected)
+                .build_virtual_option_selected(i, count, is_active)
                 .key(row_key)
                 .focusable(!opt.disabled);
             if !opt.disabled && (self.state_lens.is_some() || self.choose.is_some()) {
@@ -675,3 +677,6 @@ impl Select {
 #[cfg(test)]
 #[path = "select_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "select_focus_tests.rs"]
+mod focus_tests;

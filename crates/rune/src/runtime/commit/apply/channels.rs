@@ -13,6 +13,7 @@ pub(super) struct VisualChannelCtx<'a> {
     pub(super) instant: bool,
     pub(super) riding: bool,
     pub(super) hidden_snap: bool,
+    pub(super) mount_whole_enter: bool,
     pub(super) first: bool,
     pub(super) concealing: bool,
     pub(super) keeps_flights: bool,
@@ -40,6 +41,7 @@ impl RuntimeCore {
             instant,
             riding,
             hidden_snap,
+            mount_whole_enter,
             first,
             concealing,
             keeps_flights,
@@ -161,6 +163,7 @@ impl RuntimeCore {
                 || first
                 || concealing
                 || hidden_snap
+                || mount_whole_enter
                 || self.enters_unseen(nodes, unseen, i);
             self.motion.commit_reveal(
                 id,

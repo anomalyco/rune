@@ -1,0 +1,1 @@
+- Avoid measuring the full gutter twice on initial open of flex-width wrapped `CodeEditor` and `CodeView` panes, isolate per-instance wrap-width caches across sibling editors sharing a call site (with new `.key(...)` and `.cache_key(...)` builders), and adjust cached wrap widths in-place across gutter-width, fold-lane, and padding changes.

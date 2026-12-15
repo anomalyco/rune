@@ -63,6 +63,20 @@ impl SortableState {
         self.dragging_ids().iter().any(|d| d == id)
     }
 
+    /// Returns the source group and ordered carried item ids for any held or active drag/lift
+    /// (including `Pressed` before crossing slop), or `None` while `Idle`.
+    pub(crate) fn held_source_and_ids(&self) -> Option<(Option<String>, Vec<String>)> {
+        match &self.phase {
+            SortablePhase::Pressed { item_id, from_group, .. }
+            | SortablePhase::PointerDragging { item_id, from_group, .. }
+            | SortablePhase::KeyboardLifted { item_id, from_group, .. } => {
+                let ids = if self.dragged_ids.is_empty() { vec![item_id.clone()] } else { self.dragged_ids.clone() };
+                Some((from_group.clone(), ids))
+            }
+            SortablePhase::Idle => None,
+        }
+    }
+
     pub(crate) fn is_target_noop(&self) -> bool {
         match &self.phase {
             SortablePhase::PointerDragging { target: Some(_), .. } | SortablePhase::KeyboardLifted { .. } => {

@@ -1,4 +1,4 @@
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 
 use crate::layout::rich::TextInput;
 use crate::{
@@ -27,9 +27,9 @@ fn plain_pill(start: usize, end: usize) -> PillChip {
     }
 }
 
-fn inline_boxes_on_line(line: &parley::Line<'_, crate::Ink>, mask: u64) -> usize {
+fn inline_boxes_on_line(line: &crate::LineView<'_>, mask: u64) -> usize {
     line.items()
-        .filter(|it| matches!(it, PositionedLayoutItem::InlineBox(b) if b.id & mask != 0))
+        .filter(|it| matches!(it, PositionedItem::InlineBox(b) if b.id & mask != 0))
         .count()
 }
 
@@ -226,7 +226,7 @@ fn pill_starting_a_shifted_line_keeps_its_whole_chip_when_earlier_line_wraps() {
 }
 
 
-fn line_slices<'a>(layout: &parley::Layout<crate::Ink>, text: &'a str) -> Vec<&'a str> {
+fn line_slices<'a>(layout: &crate::BrokenParagraph, text: &'a str) -> Vec<&'a str> {
     layout.lines().map(|l| &text[l.text_range()]).collect()
 }
 

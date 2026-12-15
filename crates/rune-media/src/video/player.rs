@@ -170,6 +170,10 @@ impl Player {
     pub fn preload(&self) {
         if playback_enabled() {
             backend::preload(&self.shared);
+        } else if self.shared.kind == Kind::Video {
+            lock(&self.shared.ctl).preloaded = true;
+            #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
+            super::web::queue_pre_enable_video(&self.shared);
         }
     }
 

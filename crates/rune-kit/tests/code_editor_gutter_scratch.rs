@@ -23,6 +23,8 @@ fn kib(bytes: i64) -> f64 {
 
 struct AppState {
     code: Option<TextEdit>,
+    wrap: bool,
+    width: Option<f32>,
 }
 
 fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -32,8 +34,8 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             CodeEditor::new(edit)
                 .label("Code")
                 .line_numbers(true)
-                .wrap(false)
-                .width(Some(720.0))
+                .wrap(s.wrap)
+                .width(s.width)
                 .height(500.0)
                 .on_edit_opt(|s: &mut AppState| s.code.as_mut())
                 .build(&k)
@@ -57,12 +59,12 @@ fn settle_exits(rt: &mut Runtime<AppState>) {
     }
 }
 
-fn run_open_type_close_check(label: &str, mut doc: String) {
+fn run_open_type_close_check(label: &str, mut doc: String, wrap: bool, width: Option<f32>) {
     // Reserve headroom so 8 single-byte insertions never trigger a whole-document String realloc.
     doc.reserve(64);
     let initial_len = doc.len();
 
-    let mut rt = Runtime::new(AppState { code: None }, view, (900.0, 640.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(AppState { code: None, wrap, width }, view, (900.0, 640.0), Env::new(true, 1.0));
     rt.frame(0.0);
     settle_exits(&mut rt);
     rt.rest();
@@ -72,6 +74,10 @@ fn run_open_type_close_check(label: &str, mut doc: String) {
     edit.set_caret(0);
     rt.update(|s, _| s.code = Some(edit));
     rt.frame(1.0 / 60.0);
+    if wrap && width.is_none() {
+        // Settle the single layout-feedback commit for flex-width wrapped open.
+        rt.frame(1.0 / 60.0);
+    }
 
     // Focus the editor input right after open (before any quiet-commit window elapses).
     let input_rect = rt
@@ -137,7 +143,7 @@ fn code_editor_open_gutter_leaves_no_deferred_scratch_during_typing() {
         multiline.push_str(": usize = compute_streaming_gutter_metric(alpha, beta);\n");
     }
     assert!(multiline.len() >= 2 * 1024 * 1024);
-    run_open_type_close_check("multiline_2mib", multiline);
+    run_open_type_close_check("multiline_2mib", multiline, false, Some(720.0));
 
     // 2. 512 KiB single-line fixture placed in the middle (outside both the initial viewport/head
     // and ParagraphLayout's eager bottom 24-line tail so editor body shaping stays lazy and
@@ -159,5 +165,22 @@ fn code_editor_open_gutter_leaves_no_deferred_scratch_during_typing() {
         single_line.push_str(&i.to_string());
         single_line.push_str(" = 0usize;\n");
     }
-    run_open_type_close_check("single_line_512kib", single_line);
+    run_open_type_close_check("single_line_512kib", single_line, false, Some(720.0));
+}
+
+#[test]
+fn code_editor_flex_wrapped_open_leaves_no_deferred_scratch_during_typing() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Flex-width wrapped (wrap(true), width(None)) multi-line fixture with long wrapping lines.
+    let mut wrapped = String::with_capacity(1_600_000);
+    for i in 0..14_000 {
+        wrapped.push_str("let wrapped_metric_");
+        wrapped.push_str(&i.to_string());
+        wrapped.push_str(
+            ": usize = compute_flex_wrapped_gutter_alignment(alpha_token, beta_token, gamma_token, delta_token);\n",
+        );
+    }
+    assert!(wrapped.len() >= 1024 * 1024);
+    run_open_type_close_check("flex_wrapped_multiline", wrapped, true, None);
 }

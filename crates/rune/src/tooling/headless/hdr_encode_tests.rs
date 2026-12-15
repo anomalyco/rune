@@ -32,41 +32,20 @@ use super::hdr_encode::{
 #[test]
 fn wgsl_parses_validates_and_matches_uniform_layout() {
     use std::mem::{offset_of, size_of};
-    use naga::{
-        TypeInner,
-        front::wgsl,
-        proc::Layouter,
-        valid::{Capabilities, ValidationFlags, Validator},
-    };
+    use rune_gpu::wgsl::{parse_and_validate, struct_layout};
 
-    let module = wgsl::parse_str(WGSL)
-        .unwrap_or_else(|e| panic!("hdr_encode WGSL parse failed: {}", e.emit_to_string(WGSL)));
-    Validator::new(ValidationFlags::all(), Capabilities::default())
-        .validate(&module)
+    let module = parse_and_validate(WGSL)
         .unwrap_or_else(|e| panic!("hdr_encode WGSL validation failed: {e}"));
-
-    let mut layouter = Layouter::default();
-    layouter
-        .update(module.to_ctx())
-        .unwrap_or_else(|e| panic!("hdr_encode WGSL layout failed: {e}"));
-
-    let (handle, ty) = module
-        .types
-        .iter()
-        .find(|(_, t)| t.name.as_deref() == Some("HdrEncodeUniforms"))
+    let layout = struct_layout(&module, "HdrEncodeUniforms")
         .expect("WGSL struct HdrEncodeUniforms not found");
-    assert_eq!(layouter[handle].size as usize, size_of::<HdrEncodeUniforms>());
-    let TypeInner::Struct { members, span } = &ty.inner else {
-        panic!("HdrEncodeUniforms is not a struct");
-    };
-    assert_eq!(*span as usize, size_of::<HdrEncodeUniforms>());
+    assert_eq!(layout.size as usize, size_of::<HdrEncodeUniforms>());
     let expected: &[(&str, usize)] = &[
         ("params", offset_of!(HdrEncodeUniforms, params)),
         ("flags", offset_of!(HdrEncodeUniforms, flags)),
     ];
-    assert_eq!(members.len(), expected.len());
-    for (member, &(name, offset)) in members.iter().zip(expected) {
-        assert_eq!(member.name.as_deref(), Some(name));
+    assert_eq!(layout.fields.len(), expected.len());
+    for (member, &(name, offset)) in layout.fields.iter().zip(expected) {
+        assert_eq!(member.name.as_str(), name);
         assert_eq!(member.offset as usize, offset, "offset mismatch for {name}");
     }
 }

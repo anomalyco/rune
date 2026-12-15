@@ -1,0 +1,522 @@
+//! Concrete zero-vtable `Queue`, `Surface`, `SurfaceTexture`, `CurrentSurfaceTexture`, and `util`
+//! helpers for `vulkan::exports`.
+
+use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
+use core::time::Duration;
+use std::sync::{Arc, Mutex};
+
+use ash::vk;
+
+use crate::error_hub::ErrorHub;
+use crate::types::{
+    BufferAddress, BufferSize, DisplayHdrInfo, Extent3d, SubmissionIndex, SurfaceCapabilities,
+    SurfaceConfiguration, SurfaceStatus, SurfaceTarget, TexelCopyBufferLayout,
+    TexelCopyTextureInfo, TextureDimension, TextureUsages,
+};
+
+use super::super::device::{
+    TextureMemoryKind, VulkanDevice, VulkanTexture, VulkanTextureInner,
+};
+use super::super::surface::VulkanSurface;
+use super::super::swapchain::{AcquireOutcome, VulkanSurfaceTexture};
+use super::super::sync::VulkanQueue;
+use super::command::CommandBuffer;
+use super::resources::{self, Buffer, QueueWriteBufferView, Texture};
+use super::{Adapter, Device};
+
+type SharedFrameSlot = Arc<Mutex<Option<VulkanSurfaceTexture>>>;
+
+#[derive(Clone)]
+pub struct Queue(pub(crate) VulkanQueue);
+
+impl fmt::Debug for Queue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("VulkanExportQueue")
+    }
+}
+
+impl Queue {
+    pub fn add_vk_wait_semaphore(&self, semaphore: vk::Semaphore, value: Option<u64>, stage_mask: vk::PipelineStageFlags) {
+        self.0.add_vk_wait_semaphore(semaphore, value, stage_mask);
+    }
+
+    pub fn write_buffer(&self, buffer: &Buffer, offset: BufferAddress, data: &[u8]) {
+        let Some(raw) = &buffer.raw else { return };
+        if let Err(err) = self.0.write_buffer(raw, offset, data) {
+            resources::report_vk_error(&self.0.shared.error_hub, &err);
+        }
+    }
+
+    #[must_use]
+    pub fn write_buffer_with<'a>(
+        &'a self,
+        buffer: &'a Buffer,
+        offset: BufferAddress,
+        size: BufferSize,
+    ) -> Option<QueueWriteBufferView<'a>> {
+        let len = usize::try_from(size.get()).ok()?;
+        if offset.checked_add(size.get())? > buffer.size() {
+            return None;
+        }
+        Some(QueueWriteBufferView::new(self, buffer, offset, len))
+    }
+
+    pub fn write_texture(
+        &self,
+        texture: TexelCopyTextureInfo<&Texture>,
+        data: &[u8],
+        layout: TexelCopyBufferLayout,
+        size: Extent3d,
+    ) {
+        let Some(tex) = &texture.texture.raw else { return };
+        let start = usize::try_from(layout.offset).unwrap_or(data.len());
+        let slice = data.get(start..).unwrap_or(&[]);
+        if let Err(err) = self.0.write_texture(
+            tex,
+            texture.mip_level,
+            texture.origin,
+            slice,
+            layout.bytes_per_row.unwrap_or(0),
+            layout.rows_per_image.unwrap_or(0),
+            size,
+        ) {
+            resources::report_vk_error(&self.0.shared.error_hub, &err);
+        }
+    }
+
+    pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
+        let mut cbs: Vec<_> = command_buffers.into_iter().filter_map(|cb| cb.raw).collect();
+        // P1-1: use the device-shared `active_surface` slot so the application's Queue waits on
+        // the swapchain acquire semaphore BEFORE rendering and transitions directly from the
+        // rendered layout to `PRESENT_SRC_KHR` (never from `UNDEFINED`).
+        let active_slot = self
+            .0
+            .shared
+            .active_surface
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(slot) = active_slot {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(st) = guard.as_mut() {
+                let raw_img = st.raw_image();
+                let rendered_layout = cbs
+                    .iter()
+                    .rev()
+                    .flat_map(|cb| cb.uses.image_transitions.iter().rev())
+                    .find(|tr| tr.texture.raw() == raw_img)
+                    .map(|tr| tr.final_state.layout);
+                if let Some(layout) = rendered_layout {
+                    st.generation.set_image_layout(st.index, layout);
+                }
+                if let Ok(mut present_enc) = super::super::command::VulkanCommandEncoder::new(&self.0.shared) {
+                    if present_enc.transition_surface_for_present(st).is_ok() {
+                        if let Ok(present_cb) = present_enc.finish() {
+                            cbs.push(present_cb);
+                        }
+                    }
+                }
+                return match self.0.submit_for_surface(cbs, st) {
+                    Ok(serial) => SubmissionIndex::new(serial),
+                    Err(err) => {
+                        resources::report_vk_error(&self.0.shared.error_hub, &err);
+                        SubmissionIndex::new(0)
+                    }
+                };
+            }
+        }
+        match self.0.submit(cbs) {
+            Ok(serial) => SubmissionIndex::new(serial),
+            Err(err) => {
+                resources::report_vk_error(&self.0.shared.error_hub, &err);
+                SubmissionIndex::new(0)
+            }
+        }
+    }
+
+    pub fn present(&self, texture: SurfaceTexture) {
+        texture.present();
+    }
+
+    #[must_use]
+    pub fn get_timestamp_period(&self) -> f32 {
+        self.0.get_timestamp_period()
+    }
+
+    pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + Sync + 'static) {
+        self.0.on_submitted_work_done(callback);
+    }
+}
+
+/// Shared surface state coordinating swapchain generation invalidation and deterministic teardown
+/// before any owned window target drops (P0-1).
+pub(crate) struct SurfaceInner {
+    pub(crate) raw: Mutex<Option<VulkanSurface>>,
+    pub(crate) swapchain_gen: AtomicU64,
+    pub(crate) live_frame: Mutex<Option<SharedFrameSlot>>,
+    pub(crate) bound_device: Mutex<Option<(VulkanDevice, TextureUsages)>>,
+}
+
+impl SurfaceInner {
+    fn invalidate_live_frame(&self) {
+        self.swapchain_gen.fetch_add(1, Ordering::AcqRel);
+        let live = self.live_frame.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let bound_dev = self
+            .bound_device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(d, _)| d.clone());
+        if let Some(dev) = bound_dev {
+            let mut active = dev.shared.active_surface.lock().unwrap_or_else(|e| e.into_inner());
+            if let (Some(cur), Some(slot)) = (active.as_ref(), live.as_ref()) {
+                if Arc::ptr_eq(cur, slot) {
+                    *active = None;
+                }
+            }
+        }
+        if let Some(slot) = live {
+            if let Some(st) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                if let Some(surf) = self.raw.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    surf.discard(st);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum CurrentSurfaceTexture {
+    Success(SurfaceTexture),
+    Suboptimal(SurfaceTexture),
+    Timeout,
+    Occluded,
+    Outdated,
+    Lost,
+    Validation,
+}
+
+pub struct SurfaceTexture {
+    pub texture: Texture,
+    pub suboptimal: bool,
+    inner: Arc<SurfaceInner>,
+    swapchain_gen: u64,
+    device: VulkanDevice,
+    hub: Arc<ErrorHub>,
+    raw: SharedFrameSlot,
+}
+
+impl fmt::Debug for SurfaceTexture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanExportSurfaceTexture")
+            .field("suboptimal", &self.suboptimal)
+            .field("swapchain_gen", &self.swapchain_gen)
+            .finish()
+    }
+}
+
+impl SurfaceTexture {
+    pub fn present(self) {
+        let taken = self.raw.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if self.inner.swapchain_gen.load(Ordering::Acquire) != self.swapchain_gen {
+            if let Some(st) = taken {
+                if let Some(surf) = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    surf.discard(st);
+                }
+            }
+            self.hub
+                .report_validation("SurfaceTexture::present: surface was reconfigured or dropped");
+            return;
+        }
+        let Some(mut st) = taken else { return };
+        let queue = VulkanQueue::new(Arc::clone(&self.device.shared));
+        if !st.present_signaled {
+            let mut cbs = Vec::new();
+            if let Ok(mut enc) = super::super::command::VulkanCommandEncoder::new(&self.device.shared) {
+                if enc.transition_surface_for_present(&st).is_ok() {
+                    if let Ok(cb) = enc.finish() {
+                        cbs.push(cb);
+                    }
+                }
+            }
+            if let Err(err) = queue.submit_for_surface(cbs, &mut st) {
+                resources::report_vk_error(&self.hub, &err);
+                if let Some(surf) = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    surf.discard(st);
+                }
+                return;
+            }
+        }
+        let surf_guard = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(surf) = surf_guard.as_ref() else {
+            return;
+        };
+        if let Err(err) = surf.present(&queue, st) {
+            resources::report_vk_error(&self.hub, &err);
+        }
+    }
+}
+
+impl Drop for SurfaceTexture {
+    fn drop(&mut self) {
+        let taken = self.raw.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(st) = taken {
+            if let Some(surf) = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                surf.discard(st);
+            }
+        }
+    }
+}
+
+/// Concrete Vulkan presentation surface retaining any owned window target until AFTER
+/// `VkSwapchainKHR` and `VkSurfaceKHR` are synchronously destroyed in `Drop` (P0-1).
+pub struct Surface<'window> {
+    pub(crate) inner: Arc<SurfaceInner>,
+    _target: Option<SurfaceTarget<'window>>,
+}
+
+impl Drop for Surface<'_> {
+    fn drop(&mut self) {
+        // P0-1: invalidate any acquired frame, retire swapchain before `VkSurfaceKHR`, and
+        // drop `VulkanSurface` BEFORE Rust drops `_target` (the window owner).
+        self.inner.invalidate_live_frame();
+        if let Some(surf) = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            surf.unconfigure();
+        }
+        let bound = self
+            .inner
+            .bound_device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((dev, _)) = bound {
+            if !dev.shared.is_hardware_lost() {
+                let last = dev.shared.sync.last_submitted_serial();
+                if last > 0 {
+                    dev.shared
+                        .sync
+                        .wait_for_serial(&dev.shared, last, Some(Duration::from_secs(5)))
+                        .ok();
+                }
+            }
+        }
+        let raw = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(raw);
+    }
+}
+
+impl fmt::Debug for Surface<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("VulkanExportSurface")
+    }
+}
+
+impl<'window> Surface<'window> {
+    pub(super) fn new(raw: VulkanSurface, target: Option<SurfaceTarget<'window>>) -> Self {
+        Self {
+            inner: Arc::new(SurfaceInner {
+                raw: Mutex::new(Some(raw)),
+                swapchain_gen: AtomicU64::new(0),
+                live_frame: Mutex::new(None),
+                bound_device: Mutex::new(None),
+            }),
+            _target: target,
+        }
+    }
+
+    pub(crate) fn with_raw<R>(&self, f: impl FnOnce(&VulkanSurface) -> R) -> Option<R> {
+        let guard = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(f)
+    }
+
+    #[must_use]
+    pub fn get_capabilities(&self, adapter: &Adapter) -> SurfaceCapabilities {
+        self.with_raw(|s| s.capabilities(&adapter.0).unwrap_or_default())
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn get_default_config(
+        &self,
+        adapter: &Adapter,
+        width: u32,
+        height: u32,
+    ) -> Option<SurfaceConfiguration> {
+        let caps = self.get_capabilities(adapter);
+        let format = *caps.formats.first()?;
+        let present_mode = *caps.present_modes.first()?;
+        let alpha_mode = *caps.alpha_modes.first()?;
+        Some(SurfaceConfiguration {
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: Default::default(),
+            width,
+            height,
+            present_mode,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: Vec::new(),
+        })
+    }
+
+    #[must_use]
+    pub fn display_hdr_info(&self) -> DisplayHdrInfo {
+        DisplayHdrInfo::default()
+    }
+
+    pub fn configure(&self, device: &Device, config: &SurfaceConfiguration) {
+        if device.0.shared.error_hub.is_destroyed_or_lost() {
+            return;
+        }
+        self.inner.invalidate_live_frame();
+        let res = {
+            let guard = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|s| s.configure(&device.0, config))
+        };
+        match res {
+            Some(Ok(())) => {
+                *self.inner.bound_device.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((device.0.clone(), config.usage));
+            }
+            Some(Err(err)) => resources::report_vk_error(&device.0.shared.error_hub, &err),
+            None => {}
+        }
+    }
+
+    pub fn unconfigure(&self) {
+        self.inner.invalidate_live_frame();
+        if let Some(s) = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            s.unconfigure();
+        }
+        *self.inner.bound_device.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    #[must_use]
+    pub fn presents_rects(&self) -> bool {
+        self.with_raw(VulkanSurface::presents_rects).unwrap_or(false)
+    }
+
+    pub fn set_present_rects(&self, rects: &[[i32; 4]]) {
+        self.with_raw(|s| s.set_present_rects(rects));
+    }
+
+    pub fn set_next_acquire_timeout(&self, timeout: Option<Duration>) -> bool {
+        self.with_raw(|s| s.set_next_acquire_timeout(timeout))
+            .unwrap_or(false)
+    }
+
+    #[must_use]
+    pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
+        let bound = self
+            .inner
+            .bound_device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some((device, usage)) = bound else {
+            return CurrentSurfaceTexture::Validation;
+        };
+        let generation = self.inner.swapchain_gen.load(Ordering::Acquire);
+        let outcome = {
+            let guard = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(s) => s.acquire_next_texture(None),
+                None => return CurrentSurfaceTexture::Lost,
+            }
+        };
+        match outcome {
+            Ok(AcquireOutcome::Acquired(st)) => {
+                let suboptimal = st.is_suboptimal();
+                let init_layout = st.generation.image_layout(st.index);
+                let tex = VulkanTexture {
+                    inner: Arc::new(VulkanTextureInner {
+                        shared: Arc::clone(&device.shared),
+                        raw: st.raw_image(),
+                        memory: TextureMemoryKind::Swapchain,
+                        format: st.format(),
+                        extent: st.extent(),
+                        mip_level_count: 1,
+                        array_layer_count: 1,
+                        sample_count: 1,
+                        dimension: TextureDimension::D2,
+                        usage,
+                        view_components: vk::ComponentMapping::default(),
+                        subresource_states: Mutex::new(vec![super::super::state_for_layout(
+                            init_layout,
+                        )]),
+                        last_used_serial: AtomicU64::new(0),
+                        _live: None,
+                    }),
+                };
+                let shared_st: SharedFrameSlot = Arc::new(Mutex::new(Some(st)));
+                *self.inner.live_frame.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Arc::clone(&shared_st));
+                *device
+                    .shared
+                    .active_surface
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&shared_st));
+                let hub = Arc::clone(&device.shared.error_hub);
+                let wrapped = SurfaceTexture {
+                    texture: Texture::valid(tex, Arc::clone(&hub)),
+                    suboptimal,
+                    inner: Arc::clone(&self.inner),
+                    swapchain_gen: generation,
+                    device,
+                    hub,
+                    raw: shared_st,
+                };
+                if suboptimal {
+                    CurrentSurfaceTexture::Suboptimal(wrapped)
+                } else {
+                    CurrentSurfaceTexture::Success(wrapped)
+                }
+            }
+            Ok(AcquireOutcome::Status(SurfaceStatus::Timeout)) => CurrentSurfaceTexture::Timeout,
+            Ok(AcquireOutcome::Status(SurfaceStatus::Occluded)) => CurrentSurfaceTexture::Occluded,
+            Ok(AcquireOutcome::Status(SurfaceStatus::Outdated)) => CurrentSurfaceTexture::Outdated,
+            Ok(AcquireOutcome::Status(SurfaceStatus::Validation)) => CurrentSurfaceTexture::Validation,
+            Ok(AcquireOutcome::Status(_)) | Err(_) => CurrentSurfaceTexture::Lost,
+        }
+    }
+}
+
+/// Utility compatibility helpers matching `wgpu::util`.
+pub mod util {
+    use crate::types::{BufferDescriptor, BufferUsages, Label};
+
+    use super::{Buffer, Device};
+
+    #[derive(Clone, Debug)]
+    pub struct BufferInitDescriptor<'a> {
+        pub label: Label<'a>,
+        pub contents: &'a [u8],
+        pub usage: BufferUsages,
+    }
+
+    pub trait DeviceExt {
+        fn create_buffer_init(&self, descriptor: &BufferInitDescriptor<'_>) -> Buffer;
+    }
+
+    impl DeviceExt for Device {
+        fn create_buffer_init(&self, descriptor: &BufferInitDescriptor<'_>) -> Buffer {
+            let len = descriptor.contents.len() as u64;
+            let padded = (len + 3) & !3;
+            let buffer = self.create_buffer(&BufferDescriptor {
+                label: descriptor.label,
+                size: padded,
+                usage: descriptor.usage,
+                mapped_at_creation: true,
+            });
+            if padded > 0 {
+                if let Ok(mut view) = buffer.slice(..padded).get_mapped_range_mut() {
+                    view[..descriptor.contents.len()].copy_from_slice(descriptor.contents);
+                    view[descriptor.contents.len()..].fill(0);
+                }
+            }
+            buffer.unmap();
+            buffer
+        }
+    }
+}

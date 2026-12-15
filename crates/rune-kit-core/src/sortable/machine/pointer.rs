@@ -192,7 +192,12 @@ impl SortableState {
         layout: &SortableLayout,
         drop_onto_flags: &[Vec<bool>],
     ) -> Effects<SortableEffect> {
-        self.step_pointer_drag_move(point, dt_secs, repeat, &LayoutDragSource { layout, drop_onto_flags })
+        self.step_pointer_drag_move(
+            point,
+            dt_secs,
+            repeat,
+            &LayoutDragSource { layout, drop_onto_flags, allowed_groups: None },
+        )
     }
 
     pub(crate) fn finish_pointer_up(

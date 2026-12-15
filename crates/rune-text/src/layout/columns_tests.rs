@@ -186,8 +186,8 @@ fn hit_testing_caret_and_vertical_navigation_across_columns() {
     // Caret at soft-wrapped column break respects Upstream (end of col 0) vs Downstream (start of col 1).
     let up = flow.caret(break_byte, parley::layout::Affinity::Upstream, 1.5);
     let down = flow.caret(break_byte, parley::layout::Affinity::Downstream, 1.5);
-    assert!(up.x0 as f32 <= c0.x + c0.col_width + 1.0, "upstream caret stays in col 0: {up:?}");
-    assert!(down.x0 as f32 >= c1.x - 1.0, "downstream caret moves to col 1: {down:?}");
+    assert!(up.x0 <= c0.x + c0.col_width + 1.0, "upstream caret stays in col 0: {up:?}");
+    assert!(down.x0 >= c1.x - 1.0, "downstream caret moves to col 1: {down:?}");
     assert!(up.y0 > down.y0, "col 0 bottom line is below col 1 top line");
 
     // Moving down from the last line of column 0 crosses to the first line of column 1.
@@ -219,11 +219,11 @@ fn range_boxes_highlights_and_glyphs_stay_inside_their_column_never_bridging_gut
     let b = (break_byte + 10).min(PROSE.len());
     let boxes = flow.range_boxes(a, b, false);
     assert!(boxes.len() >= 2, "expected boxes on both sides of column break");
-    let in_c0 = boxes.iter().filter(|(bb, _)| (bb.x1 as f32) <= gutter_lo + 0.5).count();
-    let in_c1 = boxes.iter().filter(|(bb, _)| (bb.x0 as f32) >= gutter_hi - 0.5).count();
+    let in_c0 = boxes.iter().filter(|(bb, _)| (bb.x1) <= gutter_lo + 0.5).count();
+    let in_c1 = boxes.iter().filter(|(bb, _)| (bb.x0) >= gutter_hi - 0.5).count();
     assert!(in_c0 >= 1 && in_c1 >= 1, "expected boxes in both columns: {boxes:?}");
     for (bb, _) in &boxes {
-        let bridges = (bb.x0 as f32) < gutter_lo - 0.5 && (bb.x1 as f32) > gutter_hi + 0.5;
+        let bridges = (bb.x0) < gutter_lo - 0.5 && (bb.x1) > gutter_hi + 0.5;
         assert!(!bridges, "range box bridged column gutter: {bb:?}");
     }
 
@@ -539,11 +539,11 @@ fn layout_columns_orphans_widows_and_hit_testing_across_adjusted_breaks() {
         let boxes = flow.range_boxes(a, b, false);
         let gutter_lo = c0.x + c0.col_width;
         let gutter_hi = c1.x;
-        let in_c0 = boxes.iter().filter(|(bb, _)| (bb.x1 as f32) <= gutter_lo + 0.5).count();
-        let in_c1 = boxes.iter().filter(|(bb, _)| (bb.x0 as f32) >= gutter_hi - 0.5).count();
+        let in_c0 = boxes.iter().filter(|(bb, _)| (bb.x1) <= gutter_lo + 0.5).count();
+        let in_c1 = boxes.iter().filter(|(bb, _)| (bb.x0) >= gutter_hi - 0.5).count();
         assert!(in_c0 >= 1 && in_c1 >= 1, "{label}: expected boxes in both columns: {boxes:?}");
         for (bb, _) in &boxes {
-            let bridges = (bb.x0 as f32) < gutter_lo - 0.5 && (bb.x1 as f32) > gutter_hi + 0.5;
+            let bridges = (bb.x0) < gutter_lo - 0.5 && (bb.x1) > gutter_hi + 0.5;
             assert!(!bridges, "{label}: range box bridged gutter: {bb:?}");
         }
     }

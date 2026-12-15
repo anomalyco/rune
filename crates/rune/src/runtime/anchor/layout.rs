@@ -1,5 +1,7 @@
 //! Places anchored overlays during layout and constrains them to their boundary.
 
+mod deferred;
+
 use super::{
     Align, Anchor, HashMap, LayoutEngine, MIN_ZOOM, MRect, Measurement, Node, NodeId, ScrollState,
     Side, Virtuals, anchor_bounds, anchor_bounds_zoomed, anchor_index, boundary_index, in_subtree,
@@ -370,7 +372,9 @@ impl Measurement<'_> {
                 span_y.push(i);
             }
 
-            while span_idx < reused.len() && reused[span_idx].new_start < i {
+            while span_idx < reused.len()
+                && reused[span_idx].new_start + reused[span_idx].len <= i
+            {
                 span_idx += 1;
             }
             if let Some(span) = reused.get(span_idx)
@@ -484,10 +488,50 @@ impl Measurement<'_> {
                 }
                 if interior_text_clean && k > 1 {
                     let start = if root_text_clean { span_root } else { span_root + 1 };
-                    clean_text_spans.push((start, span_root + k));
+                    deferred::push_clean_text_span(&mut clean_text_spans, start, span_root + k);
                 }
                 i = span_root + k;
-                span_idx += 1;
+                if i >= span.new_start + span.len {
+                    span_idx += 1;
+                }
+                continue;
+            } else if let Some(&span) = reused.get(span_idx)
+                && span.same_path
+                && span.moved
+                && i >= span.new_start
+                && i + 1 < span.new_start + span.len
+                && span.old_start + span.len <= self.nodes.len()
+                && span.new_start + span.len <= nodes.len()
+                && deferred.is_empty()
+                && span_y.is_empty()
+                && nodes[i].above.is_none()
+                && nodes[i].flow() != Flow::Rtl
+                && nodes[i].local.w > 0.0
+                && nodes[i].local.h > 0.0
+                && nodes[i + 1].deferred_offscreen()
+                && !nodes[i]
+                    .text_spec()
+                    .is_some_and(crate::runtime::commit::text_layout::needs_inline_placement)
+                && {
+                    let r_old = &self.nodes[span.old_start + (i - span.new_start)];
+                    nodes[i].id == r_old.id
+                        && nodes[i].taffy == r_old.taffy
+                        && nodes[i].target[0].to_bits() == r_old.target[0].to_bits()
+                        && nodes[i].target[1].to_bits() == r_old.target[1].to_bits()
+                }
+            {
+                let k = self.copy_deferred_span_children(
+                    nodes,
+                    span,
+                    i,
+                    reuse_index,
+                    text_check.is_some(),
+                    &mut clean_text_spans,
+                );
+                i += k;
+                if i >= span.new_start + span.len {
+                    span_idx += 1;
+                }
                 continue;
             }
             i += 1;
@@ -535,87 +579,4 @@ impl Measurement<'_> {
         }
     }
 
-    /// Places anchored overlays whose anchor or boundary appeared later in `nodes` (or inside
-    /// another deferred overlay), then updates their descendants' target rects to match. Cyclic
-    /// overlays that never resolve are suppressed at `[0.0; 4]`.
-    fn place_deferred(&self, nodes: &mut [Node], deferred: &mut Vec<(usize, Option<usize>, Option<usize>)>) {
-        let mut remaining = std::mem::take(deferred);
-        while !remaining.is_empty() {
-            let mut next = Vec::new();
-            let mut progressed = false;
-            for &(i, j, b) in &remaining {
-                if remaining.iter().any(|&(k, _, _)| {
-                    k != i
-                        && (j.is_some_and(|j| in_subtree(nodes, j, k))
-                            || b.is_some_and(|b| in_subtree(nodes, b, k)))
-                }) {
-                    next.push((i, j, b));
-                    continue;
-                }
-                let a = nodes[i].above.as_ref().unwrap().clone();
-                let inset_win = self.anchor_window_bounds(false);
-                let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
-                let Some(target) = (match j {
-                    Some(j) => Some(sticky::anchored_target(nodes, self.tables, self.scrolls, self.virtuals, j, self.viewport, inset_win)),
-                    None => a.explicit_target(),
-                }) else {
-                    nodes[i].local.x = 0.0;
-                    nodes[i].local.y = 0.0;
-                    nodes[i].target = [0.0; 4];
-                    if let Some(rare) = nodes[i].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
-                        && rare.resolved_anchor.is_some()
-                    {
-                        rare.resolved_anchor = None;
-                    }
-                    progressed = true;
-                    continue;
-                };
-                let bounds = if j.is_none() {
-                    anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win)
-                } else {
-                    anchor_bounds(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win)
-                };
-                let (w, h) = (nodes[i].local.w, nodes[i].local.h);
-                let (x, y, mut side, mut align) = anchor_position(&a, target, (w, h), bounds);
-                if let Some(j) = j {
-                    let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
-                    if (k - 1.0).abs() > 1e-5 {
-                        let zt = zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, target, self.viewport, inset_win);
-                        let zb = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
-                        let za = zoomed_gap(&a, k);
-                        (_, _, side, align) = anchor_position(&za, zt, (w * k, h * k), zb);
-                    }
-                }
-                let (px, py) = nodes[i].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-                nodes[i].local.x = x - px;
-                nodes[i].local.y = y - py;
-                nodes[i].target = [x, y, x + w, y + h];
-                nodes[i].cold_mut().rare_mut().resolved_anchor = Some((side, align));
-                for c in i + 1..nodes.len() {
-                    let Some(p) = nodes[c].parent() else { break };
-                    if p < i { break; }
-                    if nodes[c].above.is_some() { continue; }
-                    let (cpx, cpy) = (nodes[p].target[0], nodes[p].target[1]);
-                    let cx = cpx + nodes[c].local.x;
-                    let cy = cpy + nodes[c].local.y;
-                    nodes[c].target = [cx, cy, cx + nodes[c].local.w, cy + nodes[c].local.h];
-                }
-                progressed = true;
-            }
-            if !progressed {
-                for (i, _, _) in next {
-                    nodes[i].local.x = 0.0;
-                    nodes[i].local.y = 0.0;
-                    nodes[i].target = [0.0; 4];
-                    if let Some(rare) = nodes[i].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
-                        && rare.resolved_anchor.is_some()
-                    {
-                        rare.resolved_anchor = None;
-                    }
-                }
-                break;
-            }
-            remaining = next;
-        }
-    }
 }

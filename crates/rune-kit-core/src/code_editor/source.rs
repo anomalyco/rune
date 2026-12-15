@@ -119,12 +119,14 @@ impl<'a> CodeView<'a> {
         let pad_x = self.surface.pad_x;
         let pad_y = self.surface.pad_y;
 
-        let site_key = self.surface.site_key(self.language.as_deref());
+        let call_site_key = self.surface.site_key(self.language.as_deref(), self.highlight_key, None);
         let explicit_wrap_width = self.surface.wrap_width;
 
         let line_starts = self.line_starts.filter(|s| !s.is_empty());
+        let has_plan = self.surface.line_numbers || self.active_line.is_some();
+        let consumed_wrap = has_plan || self.surface.layout_handle.is_some();
         let need_meta = !self.surface.folds.is_empty() || self.surface.layout_handle.is_some();
-        let line_count = if self.surface.line_numbers || self.active_line.is_some() || need_meta {
+        let line_count = if has_plan || need_meta {
             line_starts.map_or_else(|| self.source.bytes().filter(|&b| b == b'\n').count() + 1, <[usize]>::len)
         } else {
             0
@@ -142,18 +144,27 @@ impl<'a> CodeView<'a> {
             .then(|| fold_map.byte_map_with_starts(self.source, resolved_starts.as_deref().unwrap_or(&[])));
 
         let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(gutter_caches_slot);
-        let cached_w = gutter_slot.as_ref().and_then(|s| s.borrow().wrap_width(site_key));
-        let wrap_width = if self.wrap
-            && (self.surface.line_numbers || self.active_line.is_some() || self.surface.layout_handle.is_some())
-        {
-            explicit_wrap_width
-                .or(cached_w)
-                .or_else(|| self.surface.estimate_wrap_width(line_count, style, self.gutter_width, has_folds, pad_x))
+        let site_key = gutter_slot
+            .as_ref()
+            .map_or(call_site_key, |slot| slot.borrow_mut().claim_site_key(call_site_key, call_site_key));
+        let (resolved_wrap_width, wrap_confirmed, expected_gutter_w, pad_x2) = if consumed_wrap {
+            let resolved = self.surface.resolve_wrap_width(
+                self.wrap,
+                gutter_slot.as_ref(),
+                site_key,
+                call_site_key,
+                line_count,
+                style,
+                self.gutter_width,
+                has_folds,
+            );
+            (resolved.wrap_width, resolved.confirmed, resolved.expected_gutter_w, resolved.pad_x2)
         } else {
-            None
+            (None, !self.wrap, 0.0, 2.0 * pad_x)
         };
+        let wrap_pending = self.wrap && resolved_wrap_width.is_none();
 
-        let plan = if self.surface.line_numbers || self.active_line.is_some() {
+        let plan = if has_plan {
             let display_text =
                 byte_map.as_ref().map_or(Cow::Borrowed(self.source), |bm| bm.display_text(self.source));
             GutterPlan::build_with_folds(
@@ -166,7 +177,8 @@ impl<'a> CodeView<'a> {
                     min_digits: self.surface.gutter_digits,
                     explicit_width: self.gutter_width,
                     active_line: self.active_line,
-                    wrap_width,
+                    wrap_width: resolved_wrap_width,
+                    wrap_pending,
                     wrap_anywhere: self.wrap_anywhere,
                     line_starts,
                     format_numbers: self.surface.line_numbers,
@@ -202,7 +214,18 @@ impl<'a> CodeView<'a> {
             let c_el = if self.wrap_anywhere { code.wrap_anywhere().wrap_greedy() } else { code.wrap().wrap_greedy() };
             if self.by_line { c_el.by_line() } else { c_el }
         };
-        code = attach_layout_observer(code, self.wrap, gutter_slot, site_key, self.surface.layout_handle.clone());
+        code = attach_layout_observer(
+            code,
+            self.wrap,
+            gutter_slot,
+            site_key,
+            call_site_key,
+            resolved_wrap_width,
+            expected_gutter_w,
+            pad_x2,
+            consumed_wrap,
+            self.surface.layout_handle.clone(),
+        );
         let line_fills = std::mem::take(&mut self.surface.line_fills);
         if !line_fills.is_empty() {
             code = code.line_fills(line_fills);
@@ -211,16 +234,22 @@ impl<'a> CodeView<'a> {
         if !text_highlights.is_empty() {
             code = code.text_highlights(text_highlights);
         }
+        let text_decorations = std::mem::take(&mut self.surface.text_decorations);
+        if !text_decorations.is_empty() {
+            code = code.text_decorations(text_decorations);
+        }
         if let Some(bm) = &byte_map
             && !bm.is_empty()
         {
             code = code.conceal(bm.concealed_ranges());
         }
+        if let Some(handler) = self.surface.on_hover_offset.take() {
+            code = code.on_hover_offset_handler(handler);
+        }
 
         if let Some(handle) = &self.surface.layout_handle {
             let starts = resolved_starts.unwrap_or_else(|| resolve_line_starts(self.source, line_starts));
-            let wrap_settled = !self.wrap || explicit_wrap_width.is_some() || cached_w.is_some();
-            let snapshot = CodeLayoutSnapshot::build_with_folds(
+            let snapshot = CodeLayoutSnapshot::build_with_folds_inner(
                 self.source,
                 starts,
                 fold_map,
@@ -229,12 +258,16 @@ impl<'a> CodeView<'a> {
                     style,
                     first_line: self.surface.first_line,
                     pad_y,
-                    wrap_width,
+                    wrap_width: resolved_wrap_width,
                     wrap_anywhere: self.wrap_anywhere,
                     line_starts,
                 },
+                !wrap_pending,
             );
-            handle.publish_snapshot(snapshot, wrap_settled);
+            let settled = wrap_confirmed
+                || (explicit_wrap_width.is_some()
+                    && handle.text_rect().is_some_and(|r| r[2].is_finite() && r[2] > 0.0));
+            handle.publish_snapshot(snapshot, settled);
         }
 
         let content = build_surface_content(
@@ -256,6 +289,9 @@ impl<'a> CodeView<'a> {
         );
 
         let mut root = col().role("code").dir(Direction::Ltr).child(content);
+        if let Some(k_id) = self.surface.key {
+            root = root.key(k_id);
+        }
         if let Some(l) = self.surface.label.filter(|s| !s.is_empty()) {
             root = root.label(l);
         }

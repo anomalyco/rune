@@ -223,7 +223,7 @@ impl TextSystem {
                         )
                     };
                     self.shaped = shaped;
-                    let adv = parley::Cluster::from_byte_index(&l, 0)
+                    let adv = l.cluster_at_byte(0)
                         .map_or(0.0, |c| c.advance() / scale);
                     last_probe = Some((probe_key, adv));
                     adv

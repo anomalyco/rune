@@ -1,5 +1,5 @@
 //! Canonical built-in WGSL shader inventory across `rune-render`, `rune-gpu`, `rune-fx`,
-//! `rune-light`, and `rune-media`.
+//! `rune-light`, `rune-media`, and `rune` tooling.
 //!
 //! Mirrors `crates/rune-render/build.rs`, `crates/rune-render/src/variant.rs`, and
 //! `crates/rune-light/tests/builtin_shaders.rs` so every LF-normalized WGSL string hashes to the
@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-/// Target `.spv` archive bucket owning a built-in shader.
+/// Target shader archive bucket owning a built-in shader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Bucket {
     Core,
@@ -35,6 +35,37 @@ impl Bucket {
             Self::Media => "crates/rune-media/shaders/vulkan/video_vulkan.spv",
         }
     }
+
+    pub const fn dxbc_archive_rel_path(self) -> &'static str {
+        match self {
+            Self::Core => "crates/rune-gpu/src/shaders/builtin_dx12.dxbc",
+            Self::Effects => "crates/rune-gpu/src/shaders/effects_dx12.dxbc",
+            Self::Fx => "crates/rune-fx/src/shaders/fx_dx12.dxbc",
+            Self::Light => "crates/rune-light/src/shaders/light_dx12.dxbc",
+            Self::Media => "crates/rune-media/shaders/dxbc/media_dx12.dxbc",
+        }
+    }
+}
+
+/// Complete runtime `PipelineLayout` family used when computing deterministic DX12 SM 5.1
+/// register assignments (`Dx12PipelineLayout` in `crates/rune-gpu/src/dx12/pipeline/mod.rs`).
+///
+/// Shaders sharing a multi-binding pipeline layout (such as `image_fast.wgsl` sharing Windfoil
+/// group 0 with `atlas` at binding 1 and `outlines` at binding 5) MUST allocate registers against
+/// the complete pipeline layout rather than compacting from shader-local declarations alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DxbcLayoutKind {
+    /// Shader's own declared bindings match its runtime `PipelineLayout` 1-to-1.
+    ShaderDeclared,
+    /// Group 0 is `metallib::uber_bind_entries()` (`0:U, 1:T, 2:T, 3:U, 4:S, 6:T`).
+    ClassicUber,
+    /// Group 0 is `variant::windfoil_bind_entries()` (`0:U, 1:T, 2:T, 3:U, 4:S, 5:T, 6:T`),
+    /// combined with any group >= 1 bindings declared in the shader (or extra dynamic UBO).
+    WindfoilGroup0,
+    /// `backdrop_blur.wgsl` group 0: `0:T, 1:T, 2:S, 3:U(dyn)`.
+    BackdropBlur,
+    /// `rune-fx` effect shaders sharing `fx0` (`0:U, 1:SR, 2:SR`) + `fx1` (`0:T, 1:T, 2:S, 3:T, 4:U`).
+    FxEffect,
 }
 
 /// One built-in WGSL shader and any pipeline-override constant combinations it uses.
@@ -42,18 +73,20 @@ pub struct ShaderSpec {
     pub bucket: Bucket,
     pub label: &'static str,
     pub wgsl: String,
+    /// Complete runtime pipeline layout family for DXBC register allocation.
+    pub dxbc_layout: DxbcLayoutKind,
     /// Override constant sets to specialize in addition to the default (empty) compilation.
     pub override_variants: Vec<Vec<(&'static str, f64)>>,
 }
 
-fn read_lf(root: &Path, rel: &str) -> String {
+pub(crate) fn read_lf(root: &Path, rel: &str) -> String {
     let full = root.join(rel);
     std::fs::read_to_string(&full)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", full.display()))
         .replace("\r\n", "\n")
 }
 
-fn extract_raw_wgsl(rs_src: &str, marker: &str) -> String {
+pub(crate) fn extract_raw_wgsl(rs_src: &str, marker: &str) -> String {
     let rest = rs_src
         .split_once(marker)
         .unwrap_or_else(|| panic!("missing inline WGSL marker: {marker:?}"))
@@ -63,6 +96,41 @@ fn extract_raw_wgsl(rs_src: &str, marker: &str) -> String {
         .unwrap_or_else(|| panic!("unterminated raw WGSL string after: {marker:?}"))
         .0;
     body.to_owned()
+}
+
+/// Extracts a standard Rust string literal (supporting `\n`, `\t`, `\\`, `\"`, and `\<newline>`
+/// line continuations) immediately following `marker` (which must end at the opening `"`).
+pub(crate) fn extract_escaped_wgsl(rs_src: &str, marker: &str) -> String {
+    let rest = rs_src
+        .split_once(marker)
+        .unwrap_or_else(|| panic!("missing escaped WGSL marker: {marker:?}"))
+        .1;
+    let mut out = String::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return out,
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('\n') => {
+                    while let Some(&next) = chars.peek() {
+                        if next == ' ' || next == '\t' || next == '\n' || next == '\r' {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                other => panic!("unsupported escape \\{other:?} in WGSL string after {marker:?}"),
+            },
+            c => out.push(c),
+        }
+    }
+    panic!("unterminated escaped WGSL string after: {marker:?}")
 }
 
 fn gi_section(src: &str, name: &str) -> String {
@@ -81,7 +149,7 @@ fn glass_section(src: &str, name: &str) -> String {
     }
 }
 
-fn windfoil_wgsl(clip: &str, shader: &str, outline: &str) -> String {
+pub(crate) fn windfoil_wgsl(clip: &str, shader: &str, outline: &str) -> String {
     const GLYPH_BRANCH: &str = "        if i.uv.z > 0.0 || rotated {";
     const OUTLINE_BRANCH: &str = "        if i.radii.w > 0.0 {\n            cov = outline_glyph(i, screen);\n        } else if i.radii.x > 0.5 && !(i.uv.z > 0.0 || rotated) {\n            cov = lcd_mask(i, screen);\n        } else if i.uv.z > 0.0 || rotated {";
     assert_eq!(
@@ -95,7 +163,7 @@ fn windfoil_wgsl(clip: &str, shader: &str, outline: &str) -> String {
     )
 }
 
-fn pinned_wgsl(base: &str, kind: u32) -> String {
+pub(crate) fn pinned_wgsl(base: &str, kind: u32) -> String {
     const PINNED_OFF: &str = "const PINNED_KIND: f32 = -1.0;";
     assert_eq!(
         base.matches(PINNED_OFF).count(),
@@ -105,7 +173,7 @@ fn pinned_wgsl(base: &str, kind: u32) -> String {
     base.replacen(PINNED_OFF, &format!("const PINNED_KIND: f32 = {kind}.0;"), 1)
 }
 
-fn dual_wgsl(windfoil: &str, variant_rs: &str) -> String {
+pub(crate) fn dual_wgsl(windfoil: &str, variant_rs: &str) -> String {
     const FS_ENTRY: &str = "@fragment\nfn fs(i: Out) -> @location(0) vec4<f32> {";
     const SUBPIXEL_OFF: &str = "const OUTLINE_SUBPIXEL: bool = false;";
     assert_eq!(windfoil.matches(FS_ENTRY).count(), 1, "windfoil FS_ENTRY anchor");
@@ -122,15 +190,26 @@ fn dual_wgsl(windfoil: &str, variant_rs: &str) -> String {
 }
 
 fn plain(bucket: Bucket, label: &'static str, wgsl: String) -> ShaderSpec {
+    with_layout(bucket, label, wgsl, DxbcLayoutKind::ShaderDeclared)
+}
+
+fn with_layout(
+    bucket: Bucket,
+    label: &'static str,
+    wgsl: String,
+    dxbc_layout: DxbcLayoutKind,
+) -> ShaderSpec {
     ShaderSpec {
         bucket,
         label,
         wgsl,
+        dxbc_layout,
         override_variants: Vec::new(),
     }
 }
 
-/// Loads every built-in WGSL shader from `root`.
+/// Loads every built-in WGSL shader from `root` (67 distinct shaders + 5 `layer_blur` override
+/// variants = 72 lookup entries / 71 unique SPIR-V 1.3 modules).
 pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
     let clip = read_lf(root, "crates/rune-render/src/shaders/clip.wgsl");
     let shader = read_lf(root, "crates/rune-render/src/shaders/shader.wgsl");
@@ -155,89 +234,107 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
     let sfb_comp_body =
         extract_raw_wgsl(&scroll_fade_rs, "const COMPOSITE_BODY_WGSL: &str = r#\"");
 
+    let dmabuf_rs = read_lf(root, "crates/rune-media/src/native_surface/dmabuf_format.rs");
+    let hdr_encode_rs = read_lf(root, "crates/rune/src/tooling/headless/hdr_encode.rs");
+    let vd_composite_rs = read_lf(root, "crates/rune/src/tooling/virtual_desktop/composite.rs");
+
     vec![
         // ---- Core (uber + flat-frame + compact glyphs + fast-path + dual LCD + Vulkan pinned) ----
-        plain(Bucket::Core, "rune/uber (classic)", classic.clone()),
-        plain(Bucket::Core, "rune/uber (windfoil)", windfoil.clone()),
-        plain(Bucket::Core, "rune/uber (dual)", dual),
-        plain(
+        with_layout(Bucket::Core, "rune/uber (classic)", classic.clone(), DxbcLayoutKind::ClassicUber),
+        with_layout(Bucket::Core, "rune/uber (windfoil)", windfoil.clone(), DxbcLayoutKind::WindfoilGroup0),
+        with_layout(Bucket::Core, "rune/uber (dual)", dual, DxbcLayoutKind::WindfoilGroup0),
+        with_layout(
             Bucket::Core,
             "rune/glyph_compact.wgsl",
             format!("{clip}\n{}", read_lf(root, "crates/rune-render/src/shaders/glyph_compact.wgsl")),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
-        plain(
+        with_layout(
             Bucket::Core,
             "rune/glyph_compact_unfaded.wgsl",
             read_lf(root, "crates/rune-render/src/shaders/glyph_compact_unfaded.wgsl"),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
-        plain(
+        with_layout(
             Bucket::Core,
             "rune/glyph_compact_lcd.wgsl",
             format!(
                 "enable dual_source_blending;\n{clip}\n{}",
                 read_lf(root, "crates/rune-render/src/shaders/glyph_compact_lcd.wgsl")
             ),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
-        plain(
+        with_layout(
             Bucket::Core,
             "rune/glyph_compact_lcd_unfaded.wgsl",
             format!(
                 "enable dual_source_blending;\n{}",
                 read_lf(root, "crates/rune-render/src/shaders/glyph_compact_lcd_unfaded.wgsl")
             ),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
-        plain(
+        with_layout(
             Bucket::Core,
             "rune/glyph_lcd_atlas.wgsl",
             format!(
                 "enable dual_source_blending;\n{clip}\n{}",
                 read_lf(root, "crates/rune-render/src/shaders/glyph_lcd_atlas.wgsl")
             ),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
-        plain(
+        with_layout(
             Bucket::Core,
             "rune/image_fast.wgsl",
             read_lf(root, "crates/rune-render/src/shaders/image_fast.wgsl"),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
-        plain(
+        with_layout(
             Bucket::Core,
             "rune/rect_opaque.wgsl",
             read_lf(root, "crates/rune-render/src/shaders/rect_opaque.wgsl"),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
-        plain(
+        with_layout(
             Bucket::Core,
             "rune/rect_fast.wgsl",
             read_lf(root, "crates/rune-render/src/shaders/rect_fast.wgsl"),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
-        plain(
+        with_layout(
             Bucket::Core,
             "rune/pinned_classic (k0 rect)",
             pinned_wgsl(&classic, 0),
+            DxbcLayoutKind::ClassicUber,
         ),
-        plain(
+        with_layout(
             Bucket::Core,
             "rune/pinned_classic (k1 shadow)",
             pinned_wgsl(&classic, 1),
+            DxbcLayoutKind::ClassicUber,
         ),
-        plain(
+        with_layout(
             Bucket::Core,
             "rune/pinned_windfoil (k2 glyph)",
             pinned_wgsl(&windfoil, 2),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
-        plain(
+        with_layout(
             Bucket::Core,
             "rune/pinned_classic (k2 glyph_atlas)",
             pinned_wgsl(&classic, 2),
+            DxbcLayoutKind::ClassicUber,
         ),
-        plain(
+        with_layout(
             Bucket::Core,
             "rune/pinned_classic (k7 image)",
             pinned_wgsl(&classic, 7),
+            DxbcLayoutKind::ClassicUber,
         ),
-        plain(
+        with_layout(
             Bucket::Core,
             "rune/pinned_classic (k8 layer)",
             pinned_wgsl(&classic, 8),
+            DxbcLayoutKind::ClassicUber,
         ),
         plain(
             Bucket::Core,
@@ -276,21 +373,23 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
             "rune/surface_alpha.wgsl",
             read_lf(root, "crates/rune-render/src/shaders/surface_alpha.wgsl"),
         ),
-        // ---- Effects (lazily registered offscreen layers, backdrop blur, mipmaps) ----
-        plain(
+        // ---- Effects (lazily registered offscreen layers, backdrop blur, mipmaps, tooling) ----
+        with_layout(
             Bucket::Effects,
             "rune/backdrop_blur.wgsl",
             read_lf(root, "crates/rune-render/src/shaders/backdrop_blur.wgsl"),
+            DxbcLayoutKind::BackdropBlur,
         ),
-        plain(
+        with_layout(
             Bucket::Effects,
             "rune/backdrop_composite.wgsl",
             format!(
                 "{clip}\n{}",
                 read_lf(root, "crates/rune-render/src/shaders/backdrop_composite.wgsl")
             ),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
-        plain(
+        with_layout(
             Bucket::Effects,
             "rune/backdrop_blur_filter",
             format!(
@@ -300,11 +399,13 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
                     "pub const FILTER_COMPOSITE_WGSL: &str = r#\""
                 )
             ),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
         ShaderSpec {
             bucket: Bucket::Effects,
             label: "rune/layer_blur.wgsl",
             wgsl: read_lf(root, "crates/rune-render/src/shaders/layer_blur.wgsl"),
+            dxbc_layout: DxbcLayoutKind::ShaderDeclared,
             override_variants: vec![
                 vec![("MODE", 0.0), ("ADDITIVE", 0.0)],
                 vec![("MODE", 0.0), ("ADDITIVE", 1.0)],
@@ -318,38 +419,41 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
             "rune/blur_atlas.wgsl",
             read_lf(root, "crates/rune-render/src/shaders/blur_atlas.wgsl"),
         ),
-        plain(
+        with_layout(
             Bucket::Effects,
             "rune/blur_atlas_composite.wgsl",
             format!(
                 "{clip}\n{}",
                 read_lf(root, "crates/rune-render/src/shaders/blur_atlas_composite.wgsl")
             ),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
         plain(
             Bucket::Effects,
             "rune/drop_shadow_blur",
             extract_raw_wgsl(&drop_shadow_rs, "pub const ALPHA_BLUR_WGSL: &str = r#\""),
         ),
-        plain(
+        with_layout(
             Bucket::Effects,
             "rune/drop_shadow_composite",
             format!(
                 "{clip}\n{}",
                 extract_raw_wgsl(&drop_shadow_rs, "pub const COMPOSITE_WGSL: &str = r#\"")
             ),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
         plain(
             Bucket::Effects,
             "rune/scroll_fade_blur_pass1",
             format!("{sfb_pass1_body}\n{sfb_gauss}"),
         ),
-        plain(
+        with_layout(
             Bucket::Effects,
             "rune/scroll_fade_blur_composite",
             format!("{clip}\n{sfb_comp_body}\n{sfb_gauss}"),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
-        plain(
+        with_layout(
             Bucket::Effects,
             "rune/mask",
             format!(
@@ -359,8 +463,9 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
                     "pub const WGSL: &str = r#\""
                 )
             ),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
-        plain(
+        with_layout(
             Bucket::Effects,
             "rune/affine",
             format!(
@@ -370,8 +475,9 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
                     "pub const WGSL: &str = r#\""
                 )
             ),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
-        plain(
+        with_layout(
             Bucket::Effects,
             "rune/cutout",
             format!(
@@ -381,8 +487,9 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
                     "pub const WGSL: &str = r#\""
                 )
             ),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
-        plain(
+        with_layout(
             Bucket::Effects,
             "rune/motion_blur",
             format!(
@@ -392,6 +499,7 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
                     "pub const WGSL: &str = r#\""
                 )
             ),
+            DxbcLayoutKind::WindfoilGroup0,
         ),
         plain(
             Bucket::Effects,
@@ -401,52 +509,100 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
                 "const DOWNSAMPLE_WGSL: &str = r#\"",
             ),
         ),
+        plain(
+            Bucket::Effects,
+            "rune/hdr_encode",
+            extract_raw_wgsl(&hdr_encode_rs, "pub(super) const WGSL: &str = r#\""),
+        ),
+        plain(
+            Bucket::Effects,
+            "rune/virtual_desktop_composite",
+            extract_raw_wgsl(&vd_composite_rs, "pub(super) const SHADER: &str = r#\""),
+        ),
         // ---- rune-media ----
         plain(
             Bucket::Media,
             "rune-media/video.wgsl",
             read_lf(root, "crates/rune-media/src/native_surface/video.wgsl"),
         ),
-        // ---- rune-fx ----
         plain(
+            Bucket::Media,
+            "rune-media/dmabuf_alpha_fill",
+            extract_escaped_wgsl(&dmabuf_rs, "pub(crate) const ALPHA_FILL_WGSL: &str = \""),
+        ),
+        plain(
+            Bucket::Media,
+            "rune-media/dmabuf_swap_rb",
+            extract_escaped_wgsl(&dmabuf_rs, "pub(crate) const SWAP_RB_WGSL: &str = \""),
+        ),
+        plain(
+            Bucket::Media,
+            "rune-media/grade_single.wgsl",
+            read_lf(root, "crates/rune-media/src/grade/pass_single.wgsl"),
+        ),
+        plain(
+            Bucket::Media,
+            "rune-media/grade_lut.wgsl",
+            read_lf(root, "crates/rune-media/src/grade/pass_lut.wgsl"),
+        ),
+        plain(
+            Bucket::Media,
+            "rune-media/grade_dual.wgsl",
+            read_lf(root, "crates/rune-media/src/grade/pass_dual.wgsl"),
+        ),
+        plain(
+            Bucket::Media,
+            "rune-media/grade_external.wgsl",
+            read_lf(root, "crates/rune-media/src/grade/pass_external.wgsl"),
+        ),
+        // ---- rune-fx ----
+        with_layout(
             Bucket::Fx,
             "rune-fx/glow.wgsl",
             format!("{clip}\n{fx_common}\n{}", read_lf(root, "crates/rune-fx/src/shaders/glow.wgsl")),
+            DxbcLayoutKind::FxEffect,
         ),
-        plain(
+        with_layout(
             Bucket::Fx,
             "rune-fx/pulse.wgsl",
             format!("{clip}\n{fx_common}\n{}", read_lf(root, "crates/rune-fx/src/shaders/pulse.wgsl")),
+            DxbcLayoutKind::FxEffect,
         ),
-        plain(
+        with_layout(
             Bucket::Fx,
             "rune-fx/electric.wgsl",
             format!("{clip}\n{fx_common}\n{}", read_lf(root, "crates/rune-fx/src/shaders/electric.wgsl")),
+            DxbcLayoutKind::FxEffect,
         ),
-        plain(
+        with_layout(
             Bucket::Fx,
             "rune-fx/fire.wgsl",
             format!("{clip}\n{fx_common}\n{}", read_lf(root, "crates/rune-fx/src/shaders/fire.wgsl")),
+            DxbcLayoutKind::FxEffect,
         ),
-        plain(
+        with_layout(
             Bucket::Fx,
             "rune-fx/distort.wgsl",
             format!("{clip}\n{fx_common}\n{}", read_lf(root, "crates/rune-fx/src/shaders/distort.wgsl")),
+            DxbcLayoutKind::FxEffect,
         ),
-        plain(
+        with_layout(
             Bucket::Fx,
             "rune-fx/motion.wgsl",
             format!("{clip}\n{fx_common}\n{}", read_lf(root, "crates/rune-fx/src/shaders/motion.wgsl")),
+            DxbcLayoutKind::FxEffect,
         ),
-        plain(
+        with_layout(
             Bucket::Fx,
             "rune-fx/extras.wgsl",
             format!("{clip}\n{fx_common}\n{}", read_lf(root, "crates/rune-fx/src/shaders/extras.wgsl")),
+            DxbcLayoutKind::FxEffect,
         ),
-        plain(
+        with_layout(
             Bucket::Fx,
             "rune-fx/fill.wgsl",
             format!("{clip}\n{fx_common}\n{}", read_lf(root, "crates/rune-fx/src/shaders/fill.wgsl")),
+            DxbcLayoutKind::FxEffect,
         ),
         plain(
             Bucket::Fx,

@@ -105,7 +105,11 @@ impl Stylesheet {
 
         // 3. Normal inline `style="..."`.
         let inline_decls: Vec<Declaration> = match doc.attr(node, "style") {
-            Some(s) if !s.trim().is_empty() => parse_inline_style(s)?,
+            Some(s) if !s.trim().is_empty() => {
+                let decls = parse_inline_style(s)?;
+                budget.charge_inline_style(s.len(), decls.len())?;
+                decls
+            }
             _ => Vec::new(),
         };
         for d in &inline_decls {

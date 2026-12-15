@@ -5,6 +5,7 @@ pub(crate) mod axis;
 pub(crate) mod gestures;
 pub(crate) mod keyboard;
 pub(crate) mod pointer;
+pub(crate) mod serial;
 pub(crate) mod text_input;
 pub(crate) mod touch;
 
@@ -97,9 +98,13 @@ impl Dispatch<WlSeat, SeatData> for WaylandState {
         let ti_mgr = state.text_input_manager.clone();
         let cursor_shape_mgr = state.cursor_shape_manager.clone();
         let compositor = state.compositor.clone();
+        let viewporter = state.viewporter.clone();
         let rel_ptr_mgr = state.relative_pointer_manager.clone();
         let gestures_mgr = state.pointer_gestures.clone();
 
+        let Some(seat_global_name) = state.seats.get(&seat_id).map(|s| s.global_name) else {
+            return;
+        };
         let Some(seat) = state.seats.get_mut(&seat_id) else {
             return;
         };
@@ -112,6 +117,7 @@ impl Dispatch<WlSeat, SeatData> for WaylandState {
             let kb_proxy = proxy.get_keyboard(qh, KeyboardData { seat: proxy.clone() });
             seat.keyboard = KeyboardState::new(kb_proxy);
         } else if !has_kb {
+            state.serial_tracker.lock().unwrap().on_keyboard_removed(seat_global_name);
             if let Some(mut kb) = seat.keyboard.take() {
                 kb.stop_repeat(&mut state.timer_queue, &mut state.repeat_timer_seats);
                 if kb.keyboard.version() >= 3 {
@@ -134,12 +140,23 @@ impl Dispatch<WlSeat, SeatData> for WaylandState {
             let ptr_proxy = proxy.get_pointer(qh, PointerData { seat: proxy.clone() });
             let shape_dev = cursor_shape_mgr.as_ref().map(|m| m.get_pointer(&ptr_proxy, qh, ()));
             let cursor_surf = compositor.as_ref().map(|c| c.create_surface(qh, ()));
+            let cursor_viewport = cursor_surf
+                .as_ref()
+                .zip(viewporter.as_ref())
+                .map(|(surf, vp)| vp.get_viewport(surf, qh, ()));
             let rel_ptr = rel_ptr_mgr.as_ref().map(|m| m.get_relative_pointer(&ptr_proxy, qh, ()));
             seat.pinch_gesture = gestures_mgr
                 .as_ref()
                 .map(|m| m.get_pinch_gesture(&ptr_proxy, qh, PinchGestureData::default()));
-            seat.pointer = Some(PointerState::new(ptr_proxy, shape_dev, cursor_surf, rel_ptr));
+            seat.pointer = Some(PointerState::new(
+                ptr_proxy,
+                shape_dev,
+                cursor_surf,
+                cursor_viewport,
+                rel_ptr,
+            ));
         } else if !has_ptr {
+            state.serial_tracker.lock().unwrap().on_pointer_removed(seat_global_name);
             if let Some(pinch) = seat.pinch_gesture.take() {
                 if let Some(pdata) = pinch.data::<PinchGestureData>() {
                     cancel_pinch_gesture(&mut state.events_sink, &state.windows, pdata);
@@ -158,6 +175,7 @@ impl Dispatch<WlSeat, SeatData> for WaylandState {
         if has_touch && seat.touch.is_none() {
             seat.touch = Some(proxy.get_touch(qh, TouchData { seat: proxy.clone() }));
         } else if !has_touch {
+            state.serial_tracker.lock().unwrap().on_touch_removed(seat_global_name);
             if let Some(touch) = seat.touch.take() {
                 if touch.version() >= 3 {
                     touch.release();

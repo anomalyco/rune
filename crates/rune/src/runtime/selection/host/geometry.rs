@@ -35,11 +35,11 @@ impl ResolvedEndpoint {
 }
 
 fn find_line_for_cursor<'a>(
-    layout: &'a parley::Layout<rune_text::Ink>,
+    layout: &'a crate::text::BrokenParagraph,
     at: usize,
     affinity: parley::Affinity,
-) -> Option<parley::Line<'a, rune_text::Ink>> {
-    let mut last: Option<parley::Line<'a, rune_text::Ink>> = None;
+) -> Option<crate::text::LineView<'a>> {
+    let mut last: Option<crate::text::LineView<'a>> = None;
     for (li, line) in layout.lines().enumerate() {
         let range = line.text_range();
         if range.start > range.end {
@@ -50,7 +50,7 @@ fn find_line_for_cursor<'a>(
                 && li > 0
                 && affinity == parley::Affinity::Upstream
                 && let Some(prev) = layout.get(li - 1)
-                && prev.break_reason() != parley::BreakReason::Explicit
+                && prev.break_reason() != crate::text::BreakReason::Explicit
             {
                 return Some(prev);
             }
@@ -62,7 +62,7 @@ fn find_line_for_cursor<'a>(
 }
 
 fn cluster_rtl(
-    layout: &parley::Layout<rune_text::Ink>,
+    layout: &crate::text::BrokenParagraph,
     at: usize,
     affinity: parley::Affinity,
     fallback_rtl: bool,
@@ -72,11 +72,11 @@ fn cluster_rtl(
     } else {
         at
     };
-    if let Some(cl) = parley::Cluster::from_byte_index(layout, probe) {
+    if let Some(cl) = layout.cluster_at_byte(probe) {
         return cl.is_rtl();
     }
     if let Some(prev) = at.checked_sub(1)
-        && let Some(cl) = parley::Cluster::from_byte_index(layout, prev)
+        && let Some(cl) = layout.cluster_at_byte(prev)
     {
         return cl.is_rtl();
     }

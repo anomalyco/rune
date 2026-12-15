@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 
-use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+use raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
 use rune_core::fx::FxHashMap;
 use winit::platform::wayland::WindowExtWayland;
 use winit::window::Window;
@@ -145,13 +145,10 @@ pub(crate) fn window_wayland_ids(window: &Window) -> Option<(usize, u32)> {
 
 /// Validates that `window` is a Wayland window on the owning UI thread with a live `xdg_surface`.
 pub(crate) fn check_wayland_window(window: &Window) -> Result<usize, PopupFallbackReason> {
-    let display = window
-        .display_handle()
-        .map_err(|_| PopupFallbackReason::ParentNotAvailable)?;
-    let RawDisplayHandle::Wayland(wl) = display.as_raw() else {
+    let Some(wl) = window.wayland_display_ptr() else {
         return Err(PopupFallbackReason::UnsupportedBackend);
     };
-    let display_ptr = wl.display.as_ptr() as usize;
+    let display_ptr = wl.as_ptr() as usize;
     verify_display_thread(display_ptr, true)?;
     if window.xdg_surface().is_none() {
         return Err(PopupFallbackReason::ParentNotAvailable);
@@ -298,9 +295,9 @@ pub(crate) fn open_for_window(
     if !surface::has_live_gpu() {
         return Err(PopupFallbackReason::NoSurfaceRenderer);
     }
-    let display = window
-        .display_handle()
-        .map_err(|_| PopupFallbackReason::ParentNotAvailable)?;
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        window.wayland_display_ptr().ok_or(PopupFallbackReason::ParentNotAvailable)?,
+    ));
     let (parent_xdg_surface, parent_geometry) = if parent_popup.is_none() {
         let xdg = window
             .xdg_surface()
@@ -315,7 +312,7 @@ pub(crate) fn open_for_window(
     // and shut down before `wl_display` disconnects.
     unsafe {
         open_raw_inner(
-            display.as_raw(),
+            display,
             RawOpenParams {
                 key,
                 parent_xdg_surface,

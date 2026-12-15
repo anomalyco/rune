@@ -1,5 +1,5 @@
 //! Rune's owned accessibility tree, semantic data model, text and long-text navigation,
-//! and native macOS `NSAccessibility`, Linux AT-SPI2, and Android `AccessibilityNodeProvider` bridges.
+//! and native macOS `NSAccessibility`, Windows UI Automation, Linux AT-SPI2, and Android `AccessibilityNodeProvider` bridges.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -26,6 +26,8 @@ mod model;
 mod roles;
 pub mod text;
 mod tree;
+#[cfg(all(target_os = "windows", feature = "windows"))]
+pub mod windows;
 
 pub use filter::FilterResult;
 pub use filter::common_filter;

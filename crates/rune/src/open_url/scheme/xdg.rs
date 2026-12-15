@@ -405,9 +405,24 @@ pub(super) fn parse_mimeapps_section(contents: &str, section: &str, mime: &str) 
     ids
 }
 
-/// Sets `mime=desktop_id` under `[Default Applications]` in `mimeapps.list`, preserving comments,
-/// blank lines, and unrelated sections/keys. Also unblocks `desktop_id` from `[Removed Associations]`.
-pub(super) fn set_mimeapps_default(contents: &str, mime: &str, desktop_id: &str) -> String {
+/// Formats a `[Default Applications]` entry for `mime`: single ID omits a trailing semicolon
+/// (`mime=id`) while multi-ID fallback lists use Freedesktop `;`-separated form (`mime=id1;id2;`).
+fn format_mimeapps_defaults_entry(mime: &str, desktop_ids: &[&str]) -> String {
+    if desktop_ids.len() == 1 {
+        format!("{mime}={}", desktop_ids[0])
+    } else {
+        format!("{mime}={};", desktop_ids.join(";"))
+    }
+}
+
+/// Sets `mime` under `[Default Applications]` in `mimeapps.list` to `desktop_ids` (removing it if
+/// empty), preserving comments, blank lines, and unrelated sections/keys. Also unblocks every ID
+/// in `desktop_ids` from `[Removed Associations]`.
+pub(super) fn set_mimeapps_defaults(contents: &str, mime: &str, desktop_ids: &[&str]) -> String {
+    if desktop_ids.is_empty() {
+        return remove_mimeapps_default(contents, mime);
+    }
+    let entry = format_mimeapps_defaults_entry(mime, desktop_ids);
     let mut out = Vec::new();
     let mut section: Option<String> = None;
     let (mut saw_defaults, mut replaced) = (false, false);
@@ -427,7 +442,7 @@ pub(super) fn set_mimeapps_default(contents: &str, mime: &str, desktop_id: &str)
             match section.as_deref() {
                 Some("[Default Applications]") => {
                     if !replaced {
-                        out.push(format!("{mime}={desktop_id}"));
+                        out.push(entry.clone());
                         replaced = true;
                     }
                     continue;
@@ -436,7 +451,7 @@ pub(super) fn set_mimeapps_default(contents: &str, mime: &str, desktop_id: &str)
                     let kept: Vec<&str> = val
                         .split(';')
                         .map(str::trim)
-                        .filter(|s| !s.is_empty() && *s != desktop_id)
+                        .filter(|s| !s.is_empty() && !desktop_ids.contains(s))
                         .collect();
                     if !kept.is_empty() {
                         out.push(format!("{mime}={};", kept.join(";")));
@@ -449,7 +464,6 @@ pub(super) fn set_mimeapps_default(contents: &str, mime: &str, desktop_id: &str)
         out.push(line.to_owned());
     }
     if !replaced {
-        let entry = format!("{mime}={desktop_id}");
         if let Some(idx) = insert_idx {
             out.insert(idx, entry);
         } else if saw_defaults {
@@ -465,6 +479,60 @@ pub(super) fn set_mimeapps_default(contents: &str, mime: &str, desktop_id: &str)
     let mut result = out.join("\n");
     result.push('\n');
     result
+}
+
+/// Sets `mime=desktop_id` under `[Default Applications]` in `mimeapps.list`, preserving comments,
+/// blank lines, and unrelated sections/keys. Also unblocks `desktop_id` from `[Removed Associations]`.
+#[cfg(test)]
+pub(super) fn set_mimeapps_default(contents: &str, mime: &str, desktop_id: &str) -> String {
+    set_mimeapps_defaults(contents, mime, &[desktop_id])
+}
+
+/// Removes every ID in `desktop_ids` from `mime` under `[Removed Associations]` in `mimeapps.list`.
+/// Returns `Some(updated)` only when at least one blocked entry was removed.
+pub(super) fn unblock_removed_associations(
+    contents: &str,
+    mime: &str,
+    desktop_ids: &[&str],
+) -> Option<String> {
+    if desktop_ids.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut in_removed = false;
+    let mut changed = false;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_removed = trimmed == "[Removed Associations]";
+            out.push(line.to_owned());
+            continue;
+        }
+        if in_removed
+            && let Some((key, val)) = trimmed.split_once('=')
+            && key.trim().eq_ignore_ascii_case(mime)
+        {
+            let parts: Vec<&str> = val.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
+            if parts.iter().any(|s| desktop_ids.contains(s)) {
+                changed = true;
+                let kept: Vec<&str> =
+                    parts.into_iter().filter(|s| !desktop_ids.contains(s)).collect();
+                if !kept.is_empty() {
+                    out.push(format!("{mime}={};", kept.join(";")));
+                }
+                continue;
+            }
+        }
+        out.push(line.to_owned());
+    }
+    if !changed {
+        return None;
+    }
+    let mut result = out.join("\n");
+    if !result.is_empty() {
+        result.push('\n');
+    }
+    Some(result)
 }
 
 /// Removes `mime=...` from `[Default Applications]` in `mimeapps.list`, preserving everything else.

@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use parley::Alignment;
+use crate::Alignment;
 use rune_core::tok::TextStyle;
 
 use crate::*;
@@ -11,7 +11,7 @@ use crate::*;
 const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
 
-fn glyph_ids_in(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<u32> {
+fn glyph_ids_in(layout: &crate::BrokenParagraph, range: Range<usize>) -> Vec<u32> {
     let mut ids = Vec::new();
     for line in layout.lines() {
         for run in line.runs() {

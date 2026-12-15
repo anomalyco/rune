@@ -920,7 +920,7 @@ fn preserve_unchanged_epochs_handles_same_index_shifted_index_and_ptr_eq_single_
     let layout0 = steady0.text_layout().and_then(TextLayout::single).unwrap().clone();
 
     // Evict the layout's `LayoutIds` stamp (simulating > 8,192 live layouts): same-index rebuild
-    // with pointer-equal `Rc<Layout<Ink>>` still preserves epoch without probing `LayoutIds`.
+    // with pointer-equal `Rc<BrokenParagraph>` still preserves epoch without probing `LayoutIds`.
     rt.core_mut().text.forget_stamp_for_test(&layout0);
     rt.update(|s, _| s.tick = 1);
     rt.frame(1.0 / 60.0);

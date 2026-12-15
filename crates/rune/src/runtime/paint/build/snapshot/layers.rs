@@ -190,7 +190,7 @@ impl RuntimeCore {
         node: NodeLayers<'_>,
     ) -> LayerScope {
         let NodeLayers {
-            i, s, p, pinh, pinh_clips, pcold, r, radii, w, h, sc,
+            i, s, p, pinh, pinh_clips, pcold_buf, r, radii, w, h, sc,
             effective_opacity, paint_own, visible, dissolve, node_turn,
             clip, fade, fade_origin, rounded, isolate,
             ..
@@ -225,7 +225,7 @@ impl RuntimeCore {
         if let Some((rect, _)) = own_round {
             hit_clip = intersect(hit_clip, rect);
         }
-        let (mut hit_fade, mut hit_origin) = (pcold.fade, pcold.fade_origin);
+        let (mut hit_fade, mut hit_origin) = { let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)); (pc.fade, pc.fade_origin) };
         inherit_fade(&mut hit_fade, &mut hit_origin, hit_clip, *fade_origin, *fade);
 
         let pinh_paint_opacity = self.paint.inh_mod_of(pinh).paint_opacity;

@@ -4,9 +4,12 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use rune::{Drag, KeyEvent, Phase, Tx};
-use rune_headless::table::{self as htable, ColumnResizeDrag, SortDir};
+use rune::{KeyEvent, Tx};
+use rune_headless::table::{self as htable, SortDir};
 
+#[cfg(test)]
+pub(super) use super::resize::clamp_pair_resize;
+use super::resize::ResizeDrag;
 use super::{TableColumn, Width, order, window};
 use crate::grip::Grip;
 use crate::list_nav::{NavAction, NavPolicy, page_size};
@@ -19,125 +22,6 @@ pub(super) enum KeyOutcome {
     Handled,
     Moved,
     Open(usize),
-}
-
-/// Active header-divider resize drag payload held inside a [`Grip`].
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct ResizeDrag {
-    left: ColumnResizeDrag,
-    right: Option<ColumnResizeDrag>,
-    moved: bool,
-}
-
-fn pair_resize_delta(
-    left_from: f32,
-    left_min: f32,
-    left_max: f32,
-    right_from: f32,
-    right_min: f32,
-    right_max: f32,
-    dx: f32,
-) -> f32 {
-    let left_from = if left_from.is_finite() { left_from } else { left_min };
-    let right_from = if right_from.is_finite() { right_from } else { right_min };
-    let l_max = left_max.max(left_min);
-    let r_max = right_max.max(right_min);
-    let min_delta = (left_min - left_from).max(right_from - r_max);
-    let max_delta = (l_max - left_from).min(right_from - right_min);
-    let dx = if dx.is_finite() { dx } else { 0.0 };
-    if min_delta <= max_delta { dx.clamp(min_delta, max_delta) } else { 0.0 }
-}
-
-/// Computes the paired `(left, right)` widths for a divider dragged `dx` points horizontally,
-/// clamping the shared delta simultaneously to both columns' `[min, max]` bounds so their combined
-/// width stays invariant whenever feasible.
-pub(super) fn clamp_pair_resize(
-    left_from: f32,
-    left_min: f32,
-    left_max: f32,
-    right_from: f32,
-    right_min: f32,
-    right_max: f32,
-    dx: f32,
-) -> (f32, f32) {
-    let left_from = if left_from.is_finite() { left_from } else { left_min };
-    let right_from = if right_from.is_finite() { right_from } else { right_min };
-    let l_max = left_max.max(left_min);
-    let r_max = right_max.max(right_min);
-    let delta = pair_resize_delta(left_from, left_min, left_max, right_from, right_min, right_max, dx);
-    (
-        htable::clamp_column_width(left_from + delta, left_min, l_max),
-        htable::clamp_column_width(right_from - delta, right_min, r_max),
-    )
-}
-
-fn set_width_in_place(widths: &mut HashMap<String, f32>, id: &str, w: f32) {
-    if let Some(slot) = widths.get_mut(id) {
-        *slot = w;
-    } else {
-        widths.insert(id.to_owned(), w);
-    }
-}
-
-fn restore_width_in_place(widths: &mut HashMap<String, f32>, id: &str, restore: Option<f32>) {
-    match restore {
-        Some(w) => set_width_in_place(widths, id, w),
-        None => {
-            widths.remove(id);
-        }
-    }
-}
-
-fn apply_resize_step(
-    widths: &mut HashMap<String, f32>,
-    drag: &ResizeDrag,
-    left: &TableColumn,
-    right: Option<&TableColumn>,
-    dx: f32,
-) {
-    match (&drag.right, right) {
-        (Some(r_drag), Some(r_col)) => {
-            let delta = pair_resize_delta(
-                drag.left.from,
-                left.min,
-                left.max,
-                r_drag.from,
-                r_col.min,
-                r_col.max,
-                dx,
-            );
-            if delta == 0.0 {
-                restore_width_in_place(widths, &drag.left.id, drag.left.restore);
-                restore_width_in_place(widths, &r_drag.id, r_drag.restore);
-                return;
-            }
-            let (lw, rw) = clamp_pair_resize(
-                drag.left.from,
-                left.min,
-                left.max,
-                r_drag.from,
-                r_col.min,
-                r_col.max,
-                delta,
-            );
-            if lw == drag.left.from && rw == r_drag.from {
-                restore_width_in_place(widths, &drag.left.id, drag.left.restore);
-                restore_width_in_place(widths, &r_drag.id, r_drag.restore);
-                return;
-            }
-            set_width_in_place(widths, &drag.left.id, lw);
-            set_width_in_place(widths, &r_drag.id, rw);
-        }
-        _ => {
-            let dx = if dx.is_finite() { dx } else { 0.0 };
-            let lw = htable::clamp_column_width(drag.left.from + dx, left.min, left.max);
-            if lw == drag.left.from {
-                restore_width_in_place(widths, &drag.left.id, drag.left.restore);
-            } else {
-                set_width_in_place(widths, &drag.left.id, lw);
-            }
-        }
-    }
 }
 
 /// Computes a uniform scale factor for un-overridden `Width::Flex` columns when one or more
@@ -401,6 +285,13 @@ pub struct TableState {
     pub(super) anchor: Option<String>,
     /// Where the anchor's row was last seen, to extend selections without a scan.
     pub(super) anchor_hint: std::cell::Cell<usize>,
+    /// Monotonic counter bumped per [`Table::build`](super::Table::build) so `built_window` resets
+    /// cleanly on each committed view build without requiring `&mut TableState`.
+    built_gen: std::cell::Cell<u64>,
+    /// `(build_gen, first_row, last_row)` built by `virtual_rows` for the active build generation
+    /// (full `min..=max` range, untruncated), used for midpoint sampling and bounded radial anchor
+    /// lookup without attaching per-frame scroll listeners.
+    built_window: std::cell::Cell<(u64, usize, usize)>,
     pub(super) viewport: f32,
     pub(super) row_height: f32,
     pub(super) columns: window::ColumnWindow,
@@ -430,6 +321,8 @@ impl TableState {
             cursor_hint: std::cell::Cell::new(0),
             anchor: None,
             anchor_hint: std::cell::Cell::new(0),
+            built_gen: std::cell::Cell::new(0),
+            built_window: std::cell::Cell::new((0, usize::MAX, 0)),
             viewport: 0.0,
             row_height: 28.0,
             columns: window::ColumnWindow::default(),
@@ -526,7 +419,9 @@ impl TableState {
     pub fn is_selected(&self, id: &str) -> bool { self.selected.contains(id) }
     /// The keyboard cursor's row.
     pub fn cursor(&self) -> Option<&str> { self.cursor.as_deref() }
-    /// Selects `id` alone and puts the cursor on it.
+    /// The multi-select range anchor row, used when extending selection with `Shift`.
+    pub fn anchor(&self) -> Option<&str> { self.anchor.as_deref() }
+    /// Selects `id` alone and puts the cursor and range anchor on it.
     pub fn select(&mut self, id: impl Into<String>) {
         let id = id.into();
         self.selected.clear();
@@ -534,7 +429,39 @@ impl TableState {
         self.cursor = Some(id.clone());
         self.anchor = Some(id);
     }
+    /// Clears the selected rows while retaining [`Self::cursor`] and [`Self::anchor`].
+    ///
+    /// Use [`Self::reset_selection`] to also clear the cursor and range anchor without losing
+    /// column widths, order, visibility, sort, or scroll state, or [`Self::clear_cursor`] /
+    /// [`Self::clear_anchor`] to clear them individually.
     pub fn clear_selection(&mut self) { self.selected.clear(); }
+    /// Clears the keyboard cursor (and its row-index hint) without changing selected rows,
+    /// [`Self::anchor`], or column and scroll state.
+    ///
+    /// See [`Self::reset_selection`] to clear selection, cursor, and range anchor together.
+    pub fn clear_cursor(&mut self) {
+        self.cursor = None;
+        self.cursor_hint.set(0);
+    }
+    /// Clears the multi-select range anchor (and its row-index hint) so the next `Shift`-extended
+    /// click or key move anchors on its target row, without changing selected rows,
+    /// [`Self::cursor`], or column and scroll state.
+    ///
+    /// See [`Self::reset_selection`] to clear selection, cursor, and range anchor together.
+    pub fn clear_anchor(&mut self) {
+        self.anchor = None;
+        self.anchor_hint.set(0);
+    }
+    /// Clears all selected rows, [`Self::cursor`], and [`Self::anchor`] (including their row-index
+    /// hints) while preserving column widths, order, visibility, sort, and scroll/layout state.
+    ///
+    /// Unlike [`Self::clear_selection`], this also removes the keyboard cursor outline, clears
+    /// `aria-activedescendant`, and drops any stale `Shift`-range anchor.
+    pub fn reset_selection(&mut self) {
+        self.selected.clear();
+        self.clear_cursor();
+        self.clear_anchor();
+    }
     /// Selects `id` and scrolls its row into view.
     pub fn reveal(&mut self, id: impl Into<String>, tx: &mut Tx) {
         let id = id.into();
@@ -605,15 +532,13 @@ impl TableState {
 
     /// Applies a key to `len` rows named by `id_at`. Returns `Some(row)` for Return on a row.
     pub(super) fn handle_key(&mut self, ev: &KeyEvent, len: usize, id_at: &IdAt<'_>, tx: &mut Tx) -> KeyOutcome {
-        if len == 0 {
-            return KeyOutcome::Ignored;
-        }
-        let at = self.cursor_row(len, id_at);
         let page = page_size(self.viewport, self.row_height);
         let Some(action) = NavPolicy::list(self.multi).decode(ev, page) else {
             return KeyOutcome::Ignored;
         };
+        let at = self.cursor_row(len, id_at);
         let (target, extend) = match action {
+            NavAction::SelectAll if len == 0 => return KeyOutcome::Ignored,
             NavAction::SelectAll => {
                 self.selected.clear();
                 self.selected.reserve(len);
@@ -629,24 +554,34 @@ impl TableState {
                     None => KeyOutcome::Ignored,
                 };
             }
-            NavAction::Escape if self.multi && self.selected.len() > 1 => {
-                if let Some(r) = at {
-                    self.cursor_hint.set(r);
-                    self.anchor_hint.set(r);
-                    self.select(id_at(r).into_owned());
-                } else {
-                    self.clear_selection();
+            NavAction::Escape => {
+                if at.is_none()
+                    && (self.cursor.is_some()
+                        || (self.anchor.is_some() && self.anchor_row(len, id_at).is_none()))
+                {
+                    self.reset_selection();
+                    return KeyOutcome::Handled;
                 }
-                return KeyOutcome::Handled;
+                if self.multi && self.selected.len() > 1 {
+                    if let Some(r) = at {
+                        self.cursor_hint.set(r);
+                        self.anchor_hint.set(r);
+                        self.select(id_at(r).into_owned());
+                    } else {
+                        self.reset_selection();
+                    }
+                    return KeyOutcome::Handled;
+                }
+                return KeyOutcome::Ignored;
             }
-            NavAction::Escape => return KeyOutcome::Ignored,
             NavAction::Move { step, extend } => match step.target(at, len, false) {
                 Some(target) => (target, extend),
                 None => return KeyOutcome::Ignored,
             },
         };
         let target_id = id_at(target);
-        let moved = self.cursor.as_deref() != Some(target_id.as_ref());
+        let moved = self.cursor.as_deref() != Some(target_id.as_ref())
+            || !self.selected.contains(target_id.as_ref());
         if extend && self.multi {
             self.extend(target, len, id_at);
             tx.scroll_into_view_in(self.key.clone(), target_id.into_owned());
@@ -710,66 +645,31 @@ impl TableState {
         self.columns.set_focused_column(id, within, in_base_window, tx);
     }
 
-    pub(super) fn resizing_columns(&self) -> [Option<&str>; 2] {
-        match self.resize.get() {
-            Some(d) => [Some(d.left.id.as_str()), d.right.as_ref().map(|r| r.id.as_str())],
-            None => [None, None],
+    pub(super) fn next_built_gen(&self) -> u64 {
+        let next = self.built_gen.get().wrapping_add(1);
+        self.built_gen.set(next);
+        next
+    }
+
+    pub(super) fn note_built_row(&self, build_gen: u64, i: usize) {
+        let (cur_gen, first, last) = self.built_window.get();
+        let next = if cur_gen != build_gen || first == usize::MAX {
+            (build_gen, i, i)
+        } else {
+            (build_gen, first.min(i), last.max(i))
+        };
+        self.built_window.set(next);
+    }
+
+    pub(super) fn built_row_window(&self, count: usize) -> Option<(usize, usize)> {
+        if count == 0 {
+            return None;
         }
-    }
-
-    fn resize_start_width(&self, c: &TableColumn) -> f32 {
-        self.column_width(&c.id)
-            .map(|w| c.clamp(w))
-            .or_else(|| self.laid_out.get(&c.id).copied())
-            .or_else(|| c.fixed_width().map(|w| c.clamp(w)))
-            .unwrap_or(c.min)
-    }
-
-    fn restore_column_width(&mut self, id: &str, restore: Option<f32>) {
-        restore_width_in_place(&mut self.widths, id, restore);
-    }
-
-    pub(super) fn reset_divider_widths(&mut self, left: &str, right: Option<&str>) {
-        self.reset_column_width(left);
-        if let Some(right) = right {
-            self.reset_column_width(right);
+        let (_, first, last) = self.built_window.get();
+        if first == usize::MAX || first >= count {
+            return None;
         }
-    }
-
-    pub(super) fn resize_drag(&mut self, left: &TableColumn, right: Option<&TableColumn>, d: &Drag) {
-        match d.phase {
-            Phase::Down => {
-                let left_drag = ColumnResizeDrag {
-                    id: left.id.clone(),
-                    restore: self.column_width(&left.id),
-                    from: self.resize_start_width(left),
-                };
-                let right_drag = right.map(|r| ColumnResizeDrag {
-                    id: r.id.clone(),
-                    restore: self.column_width(&r.id),
-                    from: self.resize_start_width(r),
-                });
-                self.resize.press(
-                    ResizeDrag { left: left_drag, right: right_drag, moved: false },
-                    Some(d.window_point()),
-                );
-            }
-            Phase::Move => {
-                let Some(drag) = self.resize.moved(d.window_point()) else { return };
-                drag.moved = true;
-                apply_resize_step(&mut self.widths, drag, left, right, d.dx);
-            }
-            Phase::Up => {
-                let Some(drag) = self.resize.release() else { return };
-                if d.cancelled() {
-                    self.restore_column_width(&drag.left.id, drag.left.restore);
-                    if let Some(r) = &drag.right {
-                        self.restore_column_width(&r.id, r.restore);
-                    }
-                } else if drag.moved || (d.dx.is_finite() && d.dx != 0.0) {
-                    apply_resize_step(&mut self.widths, &drag, left, right, d.dx);
-                }
-            }
-        }
+        let last = last.min(count - 1);
+        (first <= last).then_some((first, last))
     }
 }

@@ -15,7 +15,7 @@ use super::widths::{
     CacheEpoch, FALLBACK_CONTENT_WIDTH, StripNaturalCache, apply_shrink_ratio, clamp_tab_width, intrinsic_shrink_ratio,
     mean_unpinned_width, scroll_bounds, shrink_intrinsic_bounds,
 };
-use super::band::{band, landing_slot, wrap_vertical_scrims};
+use super::band::{band, landing_slot, resolve_rtl_x, wrap_vertical_scrims};
 use super::{BAND_PAST, TabDensity, TabItemStatus, TabOrientation, TabOverflow, TabSlot, TabWords, auto_scroll, group, tab};
 use crate::{IconButton, Kit, ScrollOverflow, Spinner};
 
@@ -436,10 +436,11 @@ impl<'a> TabStripCore<'a> {
         let (resolved, pitches, dwell_anim) = if let Some(point) = drag.incoming() {
             // Evaluate drop-onto middle bands and drop midpoints against resting (N-tab) pitches
             // so shrinking N tabs to N+1 slots never shifts hit boundaries under the pointer.
+            let rtl_x = resolve_rtl_x(&list_key, &scroll_key, vertical, &auto);
             let resting = compute_widths(false, &drag);
             let resting_pitches = pitches_for(&resting);
             let candidate = if lazy_banded {
-                resolve_incoming_band_index(&resting_pitches, &room, gap, point, &auto, vertical).and_then(|ci| {
+                resolve_incoming_band_index(&resting_pitches, &room, gap, point, &auto, vertical, rtl_x).and_then(|ci| {
                     let item = build(ci);
                     let ok = item.allow_drop_onto.unwrap_or(strip_drop_onto);
                     snap_allow[ci] = ok;
@@ -448,14 +449,14 @@ impl<'a> TabStripCore<'a> {
                 })
             } else {
                 any_drop_onto
-                    .then(|| resolve_incoming_drop_onto(&resting_pitches, &room, gap, &snap_allow, point, &auto, vertical))
+                    .then(|| resolve_incoming_drop_onto(&resting_pitches, &room, gap, &snap_allow, point, &auto, vertical, rtl_x))
                     .flatten()
             };
             let step = step_incoming_dwell(&mut drag, candidate, self.drop_onto_dwell, &auto);
             if step.latched {
                 (resting, resting_pitches, step.dwell_anim)
             } else {
-                let slot = landing_slot(&resting_pitches, &room, pinned, point, &auto, vertical);
+                let slot = landing_slot(&resting_pitches, &room, pinned, point, &auto, vertical, rtl_x);
                 landing = Some(slot);
                 let opened = compute_widths(true, &drag);
                 let opened_pitches = pitches_for(&opened);
@@ -521,7 +522,7 @@ impl<'a> TabStripCore<'a> {
         let shown = (count > BAND_PAST).then(|| {
             let along = if vertical { (row_height + gap) * 6.0 } else { (representative_w + gap) * 4.0 };
             let fallback = if vertical { 1200.0 } else { self.viewport.unwrap_or(2000.0) };
-            let (lo, hi) = band(&st.list_key, &st.scroll_key, vertical, auto_scroll::reported_rtl(&st.auto), along.max(64.0), fallback);
+            let (lo, hi) = band(&st.list_key, &st.scroll_key, vertical, &st.auto, along.max(64.0), fallback);
             let mut start = 0.0;
             let mut built: Vec<bool> = pitches
                 .iter()

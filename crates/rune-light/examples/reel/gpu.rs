@@ -267,9 +267,14 @@ impl Ctx {
         });
         let period = queue.get_timestamp_period();
         let nm = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: None, source: rune_gpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn noop() {}".into()) });
+        let noop_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+            label: Some("noop"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
         let noop = device.create_compute_pipeline(&rune_gpu::ComputePipelineDescriptor {
             label: Some("noop"),
-            layout: None,
+            layout: Some(&noop_layout),
             module: &nm,
             entry_point: Some("noop"),
             compilation_options: Default::default(),

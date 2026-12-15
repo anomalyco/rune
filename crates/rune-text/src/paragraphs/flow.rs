@@ -60,13 +60,13 @@ impl<'a> TextFlow<'a> {
                 let Some(line) = c.layout.get(last_ix) else { return 0.0 };
                 let multi = last_col.lines.len() > 1 || c.columns.len() > 1;
                 let cw = if last_col.col_width > 0.0 { last_col.col_width } else { width };
-                crate::layout::line_metrics::line_height_lag(line.metrics(), cw, scale, multi)
+                crate::layout::line_metrics::line_height_lag(&line.metrics(), cw, scale, multi)
             }
             TextFlow::Paragraphs(p) => {
                 let Some(last) = p.paragraphs.last() else { return 0.0 };
                 let Some(line) = last.layout.lines().next_back() else { return 0.0 };
                 let multi = p.paragraphs.len() > 1 || last.layout.len() > 1;
-                crate::layout::line_metrics::line_height_lag(line.metrics(), width, scale, multi)
+                crate::layout::line_metrics::line_height_lag(&line.metrics(), width, scale, multi)
             }
         }
     }
@@ -186,16 +186,16 @@ impl<'a> TextFlow<'a> {
     }
 
     /// The caret's box at content byte `at`, on `side` of it, `size` px wide.
-    pub fn caret(self, at: usize, side: parley::layout::Affinity, size: f32) -> parley::BoundingBox {
+    pub fn caret(self, at: usize, side: parley::layout::Affinity, size: f32) -> BoundingBox {
         if let TextFlow::Custom(c) = self { return c.caret(at, side, size); }
         if let TextFlow::Columns(cl) = self {
-            let c = parley::editing::Cursor::from_byte_index(&cl.layout, at, side);
+            let c = Cursor::from_byte_index(&cl.layout, at, side);
             let mut bb = cursor_geometry(&c, &cl.layout, size);
             if let Some(col) = cl.column_for_byte(at, side) {
-                bb.x0 += f64::from(col.x);
-                bb.x1 += f64::from(col.x);
-                bb.y0 += f64::from(col.y_offset);
-                bb.y1 += f64::from(col.y_offset);
+                bb.x0 += col.x;
+                bb.x1 += col.x;
+                bb.y0 += col.y_offset;
+                bb.y1 += col.y_offset;
             }
             return bb;
         }
@@ -203,11 +203,11 @@ impl<'a> TextFlow<'a> {
         if p.is_blank() {
             // An empty line's caret stands at its start: the right edge of a right-to-left one.
             let x = self.blank_start(&p, size) as f64;
-            return parley::BoundingBox::new(x, p.y as f64, x + size as f64, (p.y + p.height) as f64);
+            return BoundingBox::new(x as f32, p.y, x as f32 + size, p.y + p.height);
         }
-        let c = parley::editing::Cursor::from_byte_index(p.layout, p.shaped(at), side);
+        let c = Cursor::from_byte_index(p.layout, p.shaped(at), side);
         let mut bb = cursor_geometry(&c, p.layout, size);
-        (bb.x0, bb.x1, bb.y0, bb.y1) = (bb.x0 + p.x as f64, bb.x1 + p.x as f64, bb.y0 + p.y as f64, bb.y1 + p.y as f64);
+        (bb.x0, bb.x1, bb.y0, bb.y1) = (bb.x0 + p.x, bb.x1 + p.x, bb.y0 + p.y, bb.y1 + p.y);
         bb
     }
 
@@ -221,7 +221,7 @@ impl<'a> TextFlow<'a> {
         if let TextFlow::Custom(c) = self { return c.line_bounds(at, side); }
         if let TextFlow::Columns(cl) = self {
             let y_off = cl.column_for_byte(at, side).map_or(0.0, |col| col.y_offset);
-            let c = parley::editing::Cursor::from_byte_index(&cl.layout, at, side);
+            let c = Cursor::from_byte_index(&cl.layout, at, side);
             return match cursor::line_block_bounds(&c, &cl.layout) {
                 Some((y0, y1)) => (y_off + y0, y_off + y1),
                 None => (0.0, cl.height),
@@ -231,7 +231,7 @@ impl<'a> TextFlow<'a> {
         if p.is_blank() {
             return (p.y, p.y + p.height);
         }
-        let c = parley::editing::Cursor::from_byte_index(p.layout, p.shaped(at), side);
+        let c = Cursor::from_byte_index(p.layout, p.shaped(at), side);
         match cursor::line_block_bounds(&c, p.layout) {
             Some((y0, y1)) => (p.y + y0, p.y + y1),
             None => (p.y, p.y + p.height),
@@ -250,7 +250,7 @@ impl<'a> TextFlow<'a> {
             let before = cursor::cluster_start_at_point_in_lines(&cl.layout, col.lines.clone(), lx, ly)
                 .or_else(|| {
                     (cur.affinity() == parley::layout::Affinity::Upstream)
-                        .then(|| cur.index().checked_sub(1).and_then(|b| parley::Cluster::from_byte_index(&cl.layout, b)))
+                        .then(|| cur.index().checked_sub(1).and_then(|b| cl.layout.cluster_at_byte(b)))
                         .flatten()
                         .filter(|cl| !cl.is_hard_line_break())
                         .map(|cl| cl.text_range().start)
@@ -266,7 +266,7 @@ impl<'a> TextFlow<'a> {
             .map(|b| p.content(b))
             .or_else(|| {
                 (cur.affinity() == parley::layout::Affinity::Upstream)
-                    .then(|| cur.index().checked_sub(1).and_then(|b| parley::Cluster::from_byte_index(p.layout, b)))
+                    .then(|| cur.index().checked_sub(1).and_then(|b| p.layout.cluster_at_byte(b)))
                     .flatten()
                     .filter(|cl| !cl.is_hard_line_break())
                     .map(|cl| p.content(cl.text_range().start))
@@ -358,11 +358,11 @@ impl<'a> TextFlow<'a> {
         let (x, line) = if p.is_blank() || p.layout.is_empty() {
             (self.blank_start(&p, 0.0), 0)
         } else {
-            let c = parley::editing::Cursor::from_byte_index(p.layout, p.shaped(at), side);
+            let c = Cursor::from_byte_index(p.layout, p.shaped(at), side);
             let bb = cursor_geometry(&c, p.layout, 0.0);
-            let mid = ((bb.y0 + bb.y1) * 0.5) as f32;
+            let mid = (bb.y0 + bb.y1) * 0.5;
             let li = cursor::line_for_offset(p.layout, mid).map_or(p.layout.len() - 1, |(i, _)| i);
-            (bb.x0 as f32 + p.x, li)
+            (bb.x0 + p.x, li)
         };
         let x = goal.unwrap_or(x);
         let lines = p.layout.len().max(1);
@@ -411,7 +411,7 @@ impl<'a> TextFlow<'a> {
                 let Some(col) = col else { return (0, parley::layout::Affinity::Downstream) };
                 let idx = if first { col.lines.start } else { col.lines.end - 1 };
                 let Some(line) = cl.layout.get(idx) else { return (0, parley::layout::Affinity::Downstream) };
-                let m = *line.metrics();
+                let m = line.metrics();
                 let hit = cursor::cursor_from_point_in_lines(&cl.layout, col.lines.clone(), x - col.x, (m.block_min_coord + m.block_max_coord) * 0.5);
                 (hit.index(), hit.affinity())
             }
@@ -445,7 +445,7 @@ impl<'a> TextFlow<'a> {
 }
 
 fn single_visual_line(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     at: usize,
     side: parley::layout::Affinity,
 ) -> (usize, usize) {
@@ -456,7 +456,7 @@ fn single_visual_line(
     let trailing_explicit = layout
         .get(n - 1)
         .filter(|line| {
-            line.break_reason() == parley::BreakReason::Explicit
+            line.break_reason() == BreakReason::Explicit
                 && !line.text_range().is_empty()
         })
         .map(|line| line.text_range().end);

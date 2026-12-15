@@ -55,8 +55,14 @@ pub(crate) fn parse_stylesheet(
         if i >= bytes.len() {
             break;
         }
-        // Skip @-rules (`@charset`, `@import`, `@media`, `@keyframes`, etc.).
+        // Skip @-rules (`@charset`, `@import`, `@media`, `@keyframes`, etc.) while budgeting them.
         if bytes[i] == b'@' {
+            budget.rules = budget.rules.saturating_add(1);
+            if budget.rules > MAX_CSS_RULES {
+                return Err(SvgError::new(format!(
+                    "SVG CSS exceeds maximum rule count of {MAX_CSS_RULES}"
+                )));
+            }
             i = skip_at_rule(bytes, i);
             continue;
         }
@@ -95,6 +101,14 @@ pub(crate) fn parse_stylesheet(
         }
         let body_end = if depth == 0 { i - 1 } else { i };
         let body = &clean[body_start..body_end];
+        if sel_list.trim().is_empty() {
+            budget.rules = budget.rules.saturating_add(1);
+            if budget.rules > MAX_CSS_RULES {
+                return Err(SvgError::new(format!(
+                    "SVG CSS exceeds maximum rule count of {MAX_CSS_RULES}"
+                )));
+            }
+        }
 
         let decls = parse_declarations(body, false, budget)?;
         let mut sel_count = 0usize;
@@ -160,6 +174,7 @@ fn parse_declarations(
             continue;
         };
         let prop = prop_raw.trim();
+        let prop = prop.strip_prefix('*').unwrap_or(prop);
         let mut val = val_raw.trim();
         if prop.is_empty() || val.is_empty() {
             continue;
@@ -234,13 +249,25 @@ fn strip_css_comments(css: &str) -> String {
     while i < bytes.len() {
         let c = bytes[i];
         if quote != 0 {
-            out.push(c as char);
-            i += 1;
-            if c == b'\\' && i < bytes.len() {
-                out.push(bytes[i] as char);
+            if c == b'\\' {
+                out.push('\\');
                 i += 1;
-            } else if c == quote {
-                quote = 0;
+                if i < bytes.len() {
+                    let ch_len = utf8_char_len(bytes[i]);
+                    if let Some(s) = css.get(i..i + ch_len) {
+                        out.push_str(s);
+                    }
+                    i += ch_len;
+                }
+            } else {
+                let ch_len = utf8_char_len(c);
+                if let Some(s) = css.get(i..i + ch_len) {
+                    out.push_str(s);
+                }
+                i += ch_len;
+                if c == quote {
+                    quote = 0;
+                }
             }
             continue;
         }
@@ -282,10 +309,14 @@ fn utf8_char_len(first: u8) -> usize {
 }
 
 fn skip_at_rule(bytes: &[u8], mut i: usize) -> usize {
+    let start = i;
     let mut quote = 0u8;
     let mut depth = 0usize;
     while i < bytes.len() {
         let c = bytes[i];
+        if quote == 0 && depth == 0 && c == b'@' && i > start {
+            break;
+        }
         i += 1;
         if quote != 0 {
             if c == b'\\' && i < bytes.len() {

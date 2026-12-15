@@ -4,7 +4,7 @@
 //! `CommitState::layout.live_count() == present_len` (zero parked Taffy nodes retained) holds at
 //! every commit boundary. Before `finish_flatten` clears unvisited slots, eligible unmounted spans
 //! are snapshotted into immutable `Arc<ParkedFlatCore>` records (preserving `NodeId`s and warm
-//! `CompactCache` / `box_rect` / `inset` snapshots without pinning `Rc<Layout<Ink>>`) and spliced
+//! `CompactCache` / `box_rect` / `inset` snapshots without pinning `Rc<BrokenParagraph>`) and spliced
 //! linearly back into `nodes`, `tables`, and `taffy` on a warm switch back to the same tab.
 
 #![forbid(unsafe_code)]

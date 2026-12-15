@@ -22,6 +22,8 @@ pub(crate) struct PaintState {
     pub(in crate::runtime) inh_clips: Vec<([f32; 4], [f32; 4])>,
     /// Cold inherited paint fields indexed by `Inh::cold` (1-based; 0 = `InhCold::DEFAULT`).
     pub(in crate::runtime) inh_cold: Vec<InhCold>,
+    /// Per-frame 1-slot cache `(parent_cold, cleared_cold)` for leaf children clearing `snap_parent`.
+    pub(in crate::runtime::paint) cleared_snap_parent_cold: Option<(u32, u32)>,
     /// Non-default inherited modifier tuples indexed by `Inh::mod_id` (1-based; 0 = `InhMod::DEFAULT`).
     pub(in crate::runtime) inh_mods: Vec<inh::InhMod>,
     /// Start index of per-node unshared animation-only modifier slots allocated after `build()`.
@@ -265,6 +267,7 @@ impl PaintState {
             inh_scratch: Vec::new(),
             inh_clips: Vec::new(),
             inh_cold: Vec::new(),
+            cleared_snap_parent_cold: None,
             inh_mods: Vec::new(),
             inh_mods_anim_base: None,
             drawn: Vec::new(),
@@ -490,68 +493,30 @@ impl PaintState {
         }
     }
 
-    pub(in crate::runtime) fn reset_keep_frame_counts(&mut self) {
-        self.keep.frame_hits = 0;
-        self.keep.frame_misses = 0;
-    }
-
-    pub(in crate::runtime) fn keep_frame_counts(&self) -> (u32, u32) {
-        (self.keep.frame_hits, self.keep.frame_misses)
-    }
-
+    pub(in crate::runtime) fn reset_keep_frame_counts(&mut self) { self.keep.frame_hits = 0; self.keep.frame_misses = 0; }
+    pub(in crate::runtime) fn keep_frame_counts(&self) -> (u32, u32) { (self.keep.frame_hits, self.keep.frame_misses) }
     #[cfg(test)]
-    pub(in crate::runtime) fn keep_last_kept(&self) -> usize {
-        self.keep.last_kept
-    }
-
-    /// Debug builds: copy kept subtrees instead of repainting them for the self-check.
-    /// No-op in release builds.
+    pub(in crate::runtime) fn keep_last_kept(&self) -> usize { self.keep.last_kept }
+    /// Debug builds: copy kept subtrees instead of repainting them for the self-check. No-op in release.
     #[inline]
     #[cfg_attr(not(debug_assertions), allow(unused_variables))]
     pub(in crate::runtime) fn set_paint_keep_copies(&mut self, copies: bool) {
-        #[cfg(debug_assertions)]
-        {
-            self.keep.force_copy = copies;
-        }
+        #[cfg(debug_assertions)] { self.keep.force_copy = copies; }
     }
-
-    /// Debug builds: opt into panicking on any `PaintKeep` self-check mismatch for this runtime.
-    /// No-op in release builds.
+    /// Debug builds: opt into panicking on any `PaintKeep` self-check mismatch. No-op in release.
     #[inline]
+    #[cfg_attr(not(debug_assertions), allow(unused_variables))]
     pub(in crate::runtime) fn set_paint_keep_strict(&mut self, strict: bool) {
-        #[cfg(debug_assertions)]
-        {
-            self.keep.strict_check = strict;
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            let _ = strict;
-        }
+        #[cfg(debug_assertions)] { self.keep.strict_check = strict; }
     }
-
-    #[cfg(test)]
-    #[inline]
-    pub(in crate::runtime) fn keep_mut(&mut self) -> &mut super::keep::PaintKeep {
-        &mut self.keep
-    }
-
-    #[cfg(any(test, target_os = "macos"))]
-    #[inline]
-    pub(crate) fn set_native_materials(&mut self, native: bool) {
-        self.native_materials = native;
-    }
-
-    #[cfg(any(test, target_os = "macos"))]
-    #[inline]
-    pub(crate) fn set_native_dot_cycles(&mut self, native: bool) {
-        self.native_dot_cycles = native;
-    }
-
-    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
-    #[inline]
-    pub(crate) fn host_dot_cycles(&self) -> &[paint_keep::cycle::dot_cycle::HostDotCycleDraw] {
-        &self.host_dot_cycles
-    }
+    #[cfg(test)] #[inline]
+    pub(in crate::runtime) fn keep_mut(&mut self) -> &mut super::keep::PaintKeep { &mut self.keep }
+    #[cfg(any(test, target_os = "macos"))] #[inline]
+    pub(crate) fn set_native_materials(&mut self, native: bool) { self.native_materials = native; }
+    #[cfg(any(test, target_os = "macos"))] #[inline]
+    pub(crate) fn set_native_dot_cycles(&mut self, native: bool) { self.native_dot_cycles = native; }
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))] #[inline]
+    pub(crate) fn host_dot_cycles(&self) -> &[paint_keep::cycle::dot_cycle::HostDotCycleDraw] { &self.host_dot_cycles }
 
     #[inline]
     pub(in crate::runtime) fn truncate_selection_rects(&mut self, inst_len: usize) {
@@ -595,22 +560,11 @@ impl PaintState {
         self.dot_cycle_ambient = None;
     }
 
-    #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-    #[inline]
-    pub(crate) fn set_windows_acrylic_materials(&mut self, on: bool) {
-        self.windows_acrylic_materials = on;
-    }
-
-    #[inline]
-    pub(crate) fn suppress_under_punch(&self) -> bool {
-        self.suppress_under_punch
-    }
-
-    #[cfg(any(test, target_os = "windows"))]
-    #[inline]
-    pub(crate) fn set_suppress_under_punch(&mut self, suppress: bool) {
-        self.suppress_under_punch = suppress;
-    }
+    #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))] #[inline]
+    pub(crate) fn set_windows_acrylic_materials(&mut self, on: bool) { self.windows_acrylic_materials = on; }
+    #[inline] pub(crate) fn suppress_under_punch(&self) -> bool { self.suppress_under_punch }
+    #[cfg(any(test, target_os = "windows"))] #[inline]
+    pub(crate) fn set_suppress_under_punch(&mut self, suppress: bool) { self.suppress_under_punch = suppress; }
 
     #[inline]
     pub(crate) fn set_wayland_blur_materials(&mut self, on: bool) -> bool {

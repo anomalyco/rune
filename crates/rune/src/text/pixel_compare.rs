@@ -13,7 +13,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use parley::PositionedLayoutItem;
+use crate::text::PositionedItem;
 
 use crate::color::{hex, srgb_encode};
 use crate::render::{Gpu, NO_CLIP, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
@@ -253,7 +253,7 @@ fn positions(text: &mut TextSystem, case: &Case, scale: f32) -> Vec<(u32, f32, f
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(run) = item else { continue };
+            let PositionedItem::GlyphRun(run) = item else { continue };
             let baseline = (origin[1] + run.baseline()).round();
             let mut rel = run.offset();
             for g in run.glyphs() {

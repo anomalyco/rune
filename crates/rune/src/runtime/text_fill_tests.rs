@@ -372,7 +372,7 @@ fn build_by_line_layout(
     let mut input = crate::text::TextInput::plain(content, &[], style);
     input.by_line = true;
     input.by_paragraph = true;
-    match ts.layout_text(&input, false, scale, max_width, parley::Alignment::Start, None) {
+    match ts.layout_text(&input, false, scale, max_width, crate::text::Alignment::Start, None) {
         TextLayout::Paragraphs(p) => p,
         _ => panic!("expected ParagraphLayout for by_line text"),
     }

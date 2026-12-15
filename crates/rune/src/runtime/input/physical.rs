@@ -129,6 +129,11 @@ impl RuntimeCore {
         if self.cancel_drag_key(&event) { self.kbd.note_key_consumed(true); return; }
         if matches!(event, PhysicalInput::Key { pressed: true, .. }) && self.pointer.autoscroll_key() { self.kbd.note_key_consumed(true); return; }
         self.frame.queue.push(Action::Physical(event, None, None));
+        if self.has_active_pointer_or_touch_contact()
+            && let Some(q) = self.frame.queue.last_queued_mut()
+        {
+            q.space_suppressed = true;
+        }
     }
 
     #[inline]
@@ -270,6 +275,11 @@ impl RuntimeCore {
         self.observe_mods(&event);
         let fallback = (key.is_some() || !commands.is_empty()).then(|| Fallback { key, base, unhandled, commands });
         self.frame.queue.push(Action::Physical(event, fallback, logical_modifier));
+        if self.has_active_pointer_or_touch_contact()
+            && let Some(q) = self.frame.queue.last_queued_mut()
+        {
+            q.space_suppressed = true;
+        }
         true
     }
     /// Modifier/release events have no logical action. When input is already queued,
@@ -383,12 +393,12 @@ impl RuntimeCore {
         let space_disarmed = if space_disarm {
             let mut one = Tx { by_keys: true, ..self.transaction(app) };
             let (ran, node_local) = self.disarm_space_in_tx(app, &mut one);
-            if ran && node_local { one.local_only = true; }
-            fold_live(&mut live, ran, &one);
-            fold_local(&mut local, ran, &one);
+            if !ran || node_local { one.local_only = true; }
+            fold_live(&mut live, true, &one);
+            fold_local(&mut local, true, &one);
             if ran && one.live_only { one.strip_live_only_motion(); }
             merge(tx, one);
-            ran
+            true
         } else {
             false
         };

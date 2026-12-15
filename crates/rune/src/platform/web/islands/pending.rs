@@ -26,6 +26,7 @@ pub(crate) struct PendingIsland {
     pub(super) confirm_leave: bool,
     pub(super) ambient_period: Option<std::time::Duration>,
     pub(super) unfocused_period: Option<std::time::Duration>,
+    pub(super) rest_after: std::time::Duration,
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) gpu: Option<crate::render::Gpu>,
@@ -100,6 +101,7 @@ pub(crate) fn pending_from_app<S: 'static>(
     let confirm_leave = app.confirm_leave;
     let ambient_period = app.ambient_period;
     let unfocused_period = app.unfocused_period;
+    let rest_after = app.window_options.rest_after_override().unwrap_or(app.rest_after);
     let cpu_first = app.cpu_first;
     let gpu_loss_policy = app.gpu_loss_policy;
     let gpu = app.gpu.take();
@@ -141,6 +143,7 @@ pub(crate) fn pending_from_app<S: 'static>(
         confirm_leave,
         ambient_period,
         unfocused_period,
+        rest_after,
         cpu_first,
         gpu_loss_policy,
         gpu,
@@ -230,6 +233,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         confirm_leave: false,
         ambient_period: None,
         unfocused_period: None,
+        rest_after: crate::window::rest::REST_AFTER,
         cpu_first,
         gpu_loss_policy: crate::GpuLossPolicy::Recover,
         gpu: None,

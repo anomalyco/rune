@@ -1,4 +1,4 @@
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 
 use crate::layout::rich::TextInput;
 use crate::{Alignment, Flow, TextDir, TextStyle, TextSystem};
@@ -15,13 +15,13 @@ fn input<'a>(text: &'a str, no_wrap: &'a [(u32, u32)], total_fit: bool) -> TextI
 
 /// Each line's text, where its ink ends (x past its last non-space cluster) and its spaces'
 /// advances, as drawn.
-fn lines(layout: &parley::Layout<crate::Ink>, text: &str) -> Vec<(String, f32, Vec<f32>)> {
+fn lines(layout: &crate::BrokenParagraph, text: &str) -> Vec<(String, f32, Vec<f32>)> {
     layout
         .lines()
         .map(|line| {
             let (mut end, mut spaces, mut read) = (0.0f32, Vec::new(), None);
             for item in line.items() {
-                if let PositionedLayoutItem::GlyphRun(g) = item {
+                if let PositionedItem::GlyphRun(g) = item {
                     // Each piece of a run split by style hands back the whole run.
                     let range = g.run().text_range();
                     if read.replace(range.clone()) == Some(range) {
@@ -74,7 +74,7 @@ fn every_line_but_the_last_ends_flush_and_the_last_keeps_natural_spaces() {
 fn total_fit_spaces_lines_more_evenly_than_greedy_justification() {
     let mut ts = TextSystem::default();
     let space = natural_space(&mut ts);
-    let worst = |layout: &parley::Layout<crate::Ink>| {
+    let worst = |layout: &crate::BrokenParagraph| {
         let set = lines(layout, PROSE);
         set[..set.len() - 1].iter().flat_map(|l| l.2[..l.2.len().saturating_sub(1)].to_vec()).map(|s| s / space).fold(0.0f32, f32::max)
     };
@@ -101,9 +101,9 @@ fn no_wrap_ranges_never_break_and_a_cursor_lands_where_the_glyphs_are() {
         }
         // Parley places the cursor from the same justified advances it draws.
         let byte = text.find("paragraph,").unwrap();
-        let cursor = parley::Cursor::from_byte_index(&layout, byte, parley::Affinity::Downstream);
+        let cursor = crate::Cursor::from_byte_index(&layout, byte, parley::Affinity::Downstream);
         let x = cursor.geometry(&layout, 1.0).x0 as f32;
-        let back = parley::Cursor::from_point(&layout, x + 1.0, cursor.geometry(&layout, 1.0).y0 as f32 + 2.0);
+        let back = crate::Cursor::from_point(&layout, x + 1.0, cursor.geometry(&layout, 1.0).y0 as f32 + 2.0);
         assert_eq!(back.index(), byte, "{width}");
     }
 }

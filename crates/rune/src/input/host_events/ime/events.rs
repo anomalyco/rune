@@ -42,11 +42,8 @@ fn is_x11_window(window: &Window) -> bool {
         not(target_os = "android")
     ))]
     {
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        matches!(
-            window.window_handle().map(|h| h.as_raw()),
-            Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_))
-        )
+        use winit::platform::x11::WindowExtX11;
+        window.x11_window_id().is_some()
     }
     #[cfg(not(all(
         unix,

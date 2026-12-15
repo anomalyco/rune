@@ -137,9 +137,27 @@ impl Ctx {
             label: Some("resolve"),
             source: rune_gpu::ShaderSource::Wgsl(include_str!("resolve.wgsl").into()),
         });
+        let resolve_bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+            label: Some("resolve"),
+            entries: &[rune_gpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Texture {
+                    sample_type: rune_gpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: rune_gpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let resolve_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+            label: Some("resolve"),
+            bind_group_layouts: &[Some(&resolve_bgl)],
+            immediate_size: 0,
+        });
         let resolve = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
             label: Some("resolve"),
-            layout: None,
+            layout: Some(&resolve_layout),
             vertex: rune_gpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
             primitive: Default::default(),
             depth_stencil: None,

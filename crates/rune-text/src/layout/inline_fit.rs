@@ -11,14 +11,13 @@
 //! Glyphs stay on the shared baseline; only the box moves.
 use std::ops::Range;
 
-use parley::Layout;
-
-use crate::{Ink, Span};
+use crate::engine::BrokenParagraph;
+use crate::Span;
 use rune_core::tok::TextStyle;
 
 /// Line heights (points) for the runs of the smaller spaces padding `layout`'s monospace spans
 /// whose box would stand out of the strut of proportional `style` text, by byte range.
-pub(super) fn mono_fits(layout: &Layout<Ink>, text: &str, spans: &[Span], style: TextStyle, scale: f32, strut: (f32, f32)) -> Vec<(Range<usize>, f32)> {
+pub(super) fn mono_fits(layout: &BrokenParagraph, text: &str, spans: &[Span], style: TextStyle, scale: f32, strut: (f32, f32)) -> Vec<(Range<usize>, f32)> {
     if !spans.iter().any(|s| s.mono) || style.size <= 0.0 || scale <= 0.0 {
         return Vec::new();
     }

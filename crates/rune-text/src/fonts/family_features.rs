@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 use super::blob::BlobBytes;
 use super::collection::FontCollection as Collection;
-use parley::{FontFeature, FontFeatures, Layout, RangedBuilder, StyleProperty};
+use parley::{FontFeature, FontFeatures, RangedBuilder, StyleProperty};
 use rune_core::tok::Family;
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
@@ -290,6 +290,7 @@ pub(crate) fn merge_family_and_parley(
     out
 }
 
+#[allow(dead_code)]
 fn prepend_ligatures_on(feats: &[FontFeature]) -> Vec<FontFeature> {
     let mut out = Vec::with_capacity(feats.len() + LIGATURES_ON.len());
     for &lig in &LIGATURES_ON {
@@ -304,6 +305,7 @@ fn prepend_ligatures_on(feats: &[FontFeature]) -> Vec<FontFeature> {
 /// Pushes paragraph-default `StyleProperty::FontFeatures` onto Parley's `RangedBuilder`, layering
 /// explicit style/element features on top of `predicted_family_defaults` when present.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(crate) fn push_default_features(
     b: &mut RangedBuilder<'_, Ink>,
     mono_style: bool,
@@ -361,6 +363,7 @@ pub(crate) fn mono_span_features<'a>(
 }
 
 /// Pushes resolved-run per-family feature overrides onto Parley's `RangedBuilder`.
+#[allow(dead_code)]
 pub(crate) fn push_family_overrides(
     b: &mut RangedBuilder<'_, Ink>,
     overrides: &[FamilyFeatureOverride],
@@ -681,7 +684,7 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn family_feature_overrides(
         &mut self,
-        layout: &Layout<Ink>,
+        layout: &crate::BrokenParagraph,
         text: &str,
         mono_style: bool,
         mono_spans: &SpanMap<()>,
@@ -706,7 +709,7 @@ impl TextSystem {
                     continue;
                 }
                 let font = run.font();
-                let actual_rc = self.face_family_features(&font.data, font.index);
+                let actual_rc = self.face_family_features(&font.blob, font.index);
                 let actual: &[([u8; 4], u16)] = actual_rc.as_deref().unwrap_or(&[]);
                 if simple {
                     if actual == pred {

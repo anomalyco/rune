@@ -324,13 +324,141 @@ fn ime_utf16_of_clamps_mid_char_and_oob_byte_offsets_without_panicking() {
     // Out-of-bounds offset clamps to end.
     assert_eq!(utf16_of(text, 999), text.encode_utf16().count());
 
-    // Round-trip via set_ime_text with intentionally invalid mid-char byte boundaries.
-    crate::platform::macos::set_ime_text(Some((text.to_owned(), 2..7)));
-    let (stored, range) = crate::platform::macos::hooks::read_ime_text().unwrap();
-    let start = utf16_of(&stored, range.start);
-    let end = utf16_of(&stored, range.end);
+    // Round-trip via MacosImeDocument with intentionally invalid mid-char byte boundaries.
+    let doc = crate::platform::macos::MacosImeDocument {
+        text: text.to_owned(),
+        selection: 2..7,
+        start_offset: 10,
+    };
+    let start = utf16_of(&doc.text, doc.selection.start);
+    let end = utf16_of(&doc.text, doc.selection.end);
     assert!(start <= end);
-    crate::platform::macos::set_ime_text(None);
+}
+
+#[test]
+fn direct_commit_rules_distinguish_ime_substitution_from_raw_keys() {
+    use super::hooks::{
+        ActiveDirectKeyDown, NX_DEVICELALTKEYMASK, NX_DEVICERALTKEYMASK, option_as_alt_matches,
+        should_direct_commit,
+    };
+    use crate::platform::macos::OptionAsAlt;
+
+    let comma = ActiveDirectKeyDown {
+        chars: Some(",".into()),
+        chars_ignoring_mods: Some(",".into()),
+        ctrl: false,
+        cmd: false,
+        alt: false,
+        option_as_alt: false,
+        commit: None,
+    };
+    assert!(should_direct_commit(&comma, false, "，"));
+    assert!(!should_direct_commit(&comma, false, ","));
+    assert!(!should_direct_commit(&comma, true, "，"));
+    assert!(!should_direct_commit(&comma, false, "
+"));
+
+    let alt_shortcut = ActiveDirectKeyDown {
+        chars: Some("å".into()),
+        chars_ignoring_mods: Some("a".into()),
+        ctrl: false,
+        cmd: false,
+        alt: true,
+        option_as_alt: true,
+        commit: None,
+    };
+    assert!(!should_direct_commit(&alt_shortcut, false, "å"));
+
+    assert!(!option_as_alt_matches(OptionAsAlt::None, true, NX_DEVICELALTKEYMASK));
+    assert!(option_as_alt_matches(OptionAsAlt::OnlyLeft, true, NX_DEVICELALTKEYMASK));
+    assert!(!option_as_alt_matches(OptionAsAlt::OnlyLeft, true, NX_DEVICERALTKEYMASK));
+    assert!(option_as_alt_matches(OptionAsAlt::OnlyRight, true, NX_DEVICERALTKEYMASK));
+    assert!(option_as_alt_matches(OptionAsAlt::Both, true, 0));
+    assert!(!option_as_alt_matches(OptionAsAlt::Both, false, NX_DEVICELALTKEYMASK));
+}
+
+#[test]
+fn standard_menu_selector_table_matches_eight_edit_and_window_actions() {
+    use objc2::sel;
+    use super::hooks::is_standard_menu_selector;
+
+    for s in [
+        sel!(undo:),
+        sel!(redo:),
+        sel!(cut:),
+        sel!(copy:),
+        sel!(paste:),
+        sel!(selectAll:),
+        sel!(performMiniaturize:),
+        sel!(performClose:),
+    ] {
+        assert!(is_standard_menu_selector(s));
+    }
+    assert!(!is_standard_menu_selector(sel!(performZoom:)));
+    assert!(!is_standard_menu_selector(sel!(keyDown:)));
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn continue_user_activity_selector_uses_typed_objc_block_encoding() {
+    use std::ffi::CStr;
+    use objc2::{ClassType, sel};
+    use super::app::RuneApplicationDelegate;
+
+    let method = RuneApplicationDelegate::class()
+        .instance_method(sel!(application:continueUserActivity:restorationHandler:))
+        .expect("RuneApplicationDelegate must declare continueUserActivity:");
+    // SAFETY: `method` is a live Objective-C `Method` on `RuneApplicationDelegate`;
+    // `method_getTypeEncoding` returns a process-lifetime NUL-terminated C string.
+    let raw = unsafe { objc2::ffi::method_getTypeEncoding(method) };
+    assert!(!raw.is_null(), "method_getTypeEncoding must be non-null");
+    // SAFETY: Verified non-null NUL-terminated static type-encoding string from the Obj-C runtime.
+    let encoding = unsafe { CStr::from_ptr(raw) }.to_str().expect("valid UTF-8 ObjC type encoding");
+    let expected = if cfg!(target_arch = "aarch64") { "B@:@@@?" } else { "c@:@@@?" };
+    assert_eq!(
+        encoding, expected,
+        "restorationHandler parameter must encode as ObjC block (@?), not raw pointer (^v)",
+    );
+}
+
+#[test]
+fn deferred_keyboard_metadata_queue_preserves_fifo_order_without_overwriting() {
+    use super::hooks::{KeyEventMetadata, KeyMetadataQueue};
+
+    let mut q = KeyMetadataQueue::default();
+    q.push_deferred(KeyEventMetadata {
+        key_commands: vec!["moveLeft:".into()],
+        direct_commit: Some("，".into()),
+    });
+    q.push_deferred(KeyEventMetadata {
+        key_commands: vec!["moveRight:".into()],
+        direct_commit: None,
+    });
+
+    let prev1 = q.activate_deferred();
+    assert_eq!(q.take_key_commands(), vec!["moveLeft:".to_owned()]);
+    assert_eq!(q.take_direct_commit().as_deref(), Some("，"));
+    q.restore(prev1);
+
+    let prev2 = q.activate_deferred();
+    assert_eq!(q.take_key_commands(), vec!["moveRight:".to_owned()]);
+    assert_eq!(q.take_direct_commit(), None);
+    q.restore(prev2);
+
+    // Immediate nested dispatch restores outer active metadata cleanly.
+    let outer = q.activate_immediate(KeyEventMetadata {
+        key_commands: vec!["outer:".into()],
+        direct_commit: None,
+    });
+    let inner = q.activate_immediate(KeyEventMetadata {
+        key_commands: vec!["inner:".into()],
+        direct_commit: Some("。".into()),
+    });
+    assert_eq!(q.take_key_commands(), vec!["inner:".to_owned()]);
+    assert_eq!(q.take_direct_commit().as_deref(), Some("。"));
+    q.restore(inner);
+    assert_eq!(q.take_key_commands(), vec!["outer:".to_owned()]);
+    q.restore(outer);
 }
 
 #[test]

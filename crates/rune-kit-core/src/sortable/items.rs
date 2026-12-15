@@ -350,35 +350,6 @@ impl SortableItem {
     }
 }
 
-/// Applies role, label, optional description, selection, outline metadata, and `position_in_set`
-/// to an item slot.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_item_slot_a11y(
-    mut slot: El,
-    tree_mode: bool,
-    label: String,
-    description: Option<String>,
-    selected: bool,
-    level: Option<u32>,
-    expanded: Option<bool>,
-    position_in_set: Option<(usize, usize)>,
-    fallback_pos: (usize, usize),
-) -> El {
-    let role = if tree_mode { "treeitem" } else { "listitem" };
-    let (pos, size) = position_in_set.unwrap_or(fallback_pos);
-    slot = slot.role(role).label(label).focus_selected(selected).position_in_set(pos, size);
-    if let Some(desc) = description {
-        slot = slot.description(desc);
-    }
-    if let Some(level) = level {
-        slot = slot.level(level);
-    }
-    if let Some(open) = expanded {
-        slot = slot.expanded(open);
-    }
-    slot
-}
-
 /// Applies the kit's inset focus ring (matching `ListRow`) using `border_focus`.
 pub(crate) fn apply_slot_focus_ring_color(slot: El, border_focus: Color) -> El {
     slot.focus_ring(SLOT_FOCUS_RING_WIDTH, SLOT_FOCUS_RING_OFFSET, border_focus)
@@ -421,6 +392,7 @@ pub struct SortableGroup {
     pub(crate) description: Option<String>,
     pub(crate) header: Option<El>,
     pub(crate) collapsed: bool,
+    pub(crate) locked: bool,
     pub(crate) empty_placeholder: Option<El>,
     pub(crate) items: Vec<SortableItem>,
 }
@@ -439,6 +411,7 @@ impl SortableGroup {
             description: None,
             header: None,
             collapsed: false,
+            locked: false,
             empty_placeholder: None,
             items: Vec::new(),
         }
@@ -463,6 +436,13 @@ impl SortableGroup {
     /// header as a drop target (appending dropped items to the group).
     pub fn collapsed(mut self, collapsed: bool) -> Self {
         self.collapsed = collapsed;
+        self
+    }
+
+    /// Confines this group so items inside it may still reorder within it, but cannot move out of
+    /// it and items from other groups cannot move into it (default `false`).
+    pub fn locked(mut self, locked: bool) -> Self {
+        self.locked = locked;
         self
     }
 
@@ -502,12 +482,18 @@ pub(crate) struct ItemStyleCtx<'a> {
     /// When `true` in `Lift` mode, the dragged item is rendered by the host-level floating copy
     /// because its source slot has scrolled outside the visible virtual viewport.
     pub hide_inline_lift: bool,
+    /// When `true` (host-owned item roles), marks the `"inner"` layout wrapper `role("none")` so
+    /// AccessKit does not interpose a `Role::Group` around the host row.
+    pub transparent_wrapper: bool,
 }
 
 /// Wraps an item's arbitrary content element with Lift / Ghost / Indicator styling.
 pub(crate) fn style_item_inner(content: El, ctx: ItemStyleCtx<'_>, k: &Kit) -> El {
     let is_secondary_dragged = ctx.is_in_drag_group && !ctx.is_pointer_dragged;
     let mut inner = el().key("inner").w_full().radius(k.radius.sm).child(content);
+    if ctx.transparent_wrapper {
+        inner = inner.role("none");
+    }
     match ctx.presentation {
         SortableDragPresentation::Lift => {
             let shift = if ctx.is_pointer_dragged && ctx.hide_inline_lift {

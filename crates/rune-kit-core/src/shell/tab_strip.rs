@@ -28,6 +28,8 @@ mod layout;
 #[cfg(test)]
 mod overflow_tests;
 #[cfg(test)]
+mod rtl_drag_tests;
+#[cfg(test)]
 mod saved_intrinsic_slop_tests;
 mod tab;
 #[cfg(test)]
