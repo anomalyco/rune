@@ -557,7 +557,7 @@ fn every_builtin_shader_source_matches_precompiled_table() {
 
     let rec_core_macos = parse_string_array(core_table, "const MACOS_SOURCES:");
     let rec_core_ios = parse_string_array(core_table, "const IOS_SOURCES:");
-    let rec_effects = parse_string_array(effects_table, "const SOURCES:");
+    let rec_effects = parse_string_array(effects_table, "static SOURCES:");
     let rec_fx = parse_string_array(fx_table, "const SOURCES:");
     let rec_light = parse_string_array(light_table, "const SOURCES:");
     let rec_media = parse_string_array(media_table, "const SOURCES:");
@@ -654,7 +654,7 @@ fn every_builtin_shader_source_matches_precompiled_table() {
     let mut all_keys = Vec::new();
     for keys in [
         parse_function_keys(core_table, "const IOS_FUNCTIONS:"),
-        parse_function_keys(effects_table, "const FUNCTIONS:"),
+        parse_function_keys(effects_table, "static FUNCTIONS:"),
         parse_function_keys(fx_table, "const FUNCTIONS:"),
         parse_function_keys(light_table, "const FUNCTIONS:"),
         parse_function_keys(media_table, "const FUNCTIONS:"),

@@ -178,6 +178,14 @@ fn core_lookup_excludes_effects_and_register_effects_metallib_resolves_lazily() 
         builtin::effects_library_bytes(),
         builtin::effects_library_bytes(),
     ));
+    assert!(std::ptr::eq(
+        builtin::effects_source_hashes(),
+        builtin::effects_source_hashes(),
+    ));
+    assert!(std::ptr::eq(
+        builtin::effects_functions(),
+        builtin::effects_functions(),
+    ));
     assert_eq!(core_entry.0, core_key);
     assert!(
         builtin::core_lookup_key(effects_key).is_none(),
@@ -198,6 +206,15 @@ fn core_lookup_excludes_effects_and_register_effects_metallib_resolves_lazily() 
         builtin::registered_occurrences_for_sources(builtin::effects_source_hashes()),
         1,
         "register_effects_metallib must register effects_table exactly once"
+    );
+    assert_eq!(
+        builtin::registered_occurrences(
+            builtin::effects_library_bytes(),
+            builtin::effects_source_hashes(),
+            builtin::effects_functions(),
+        ),
+        1,
+        "register_effects_metallib must register canonical static effects slices"
     );
 
     assert!(
