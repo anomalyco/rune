@@ -83,10 +83,10 @@ pub(crate) fn precheck_pose_arm_stream(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_default_ui(
     renderer: &mut Renderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    encoder: &mut wgpu::CommandEncoder,
-    target: &wgpu::TextureView,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+    encoder: &mut rune_gpu::CommandEncoder,
+    target: &rune_gpu::TextureView,
     rt: &mut RuntimeCore,
     size: (u32, u32),
     clear: [f32; 4],
@@ -143,10 +143,10 @@ pub(crate) fn draw_default_ui(
 #[allow(clippy::too_many_arguments)]
 fn try_consume_staged_pose_ui(
     renderer: &mut Renderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    encoder: &mut wgpu::CommandEncoder,
-    target: &wgpu::TextureView,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+    encoder: &mut rune_gpu::CommandEncoder,
+    target: &rune_gpu::TextureView,
     rt: &mut RuntimeCore,
     size: (u32, u32),
     clear: [f32; 4],
@@ -266,6 +266,7 @@ impl<S: 'static> Frame<'_, S> {
         self.rt.core_mut().frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
+        self.ui.set_effect_backdrops(self.rt.effect_backdrops());
         let (clock_before, outlines_before, resets_before) = (
             self.rt.core().text.atlas.clock(),
             self.rt.core().text.atlas.outlines.generation(),
@@ -296,6 +297,7 @@ impl<S: 'static> Frame<'_, S> {
         self.rt.core_mut().frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
+        self.ui.set_effect_backdrops(&[]);
         let (clock_before, outlines_before, resets_before) = (
             self.rt.core().text.atlas.clock(),
             self.rt.core().text.atlas.outlines.generation(),

@@ -11,6 +11,7 @@ pub use companion::{
     is_live_commit, register_thread_rest_hook, register_thread_trim_hook,
     runtime_commit_generation, runtime_slot, runtime_slot_with_trim,
 };
+pub(crate) use overscan::hash_usable_cap;
 
 pub(in crate::runtime) fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
     let cap = (v.len().saturating_mul(2)).max(floor);
@@ -24,12 +25,12 @@ pub(in crate::runtime) fn shrink_clear<T>(v: &mut Vec<T>, floor: usize) {
 
 pub(in crate::runtime) fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
     let cap = (m.len().saturating_mul(2)).max(floor);
-    if m.capacity() > cap { m.shrink_to(cap); }
+    if m.capacity() > hash_usable_cap(cap) { m.shrink_to(cap); }
 }
 
 pub(in crate::runtime) fn shrink_set<K: Eq + std::hash::Hash, S: std::hash::BuildHasher>(s: &mut std::collections::HashSet<K, S>, floor: usize) {
     let cap = (s.len().saturating_mul(2)).max(floor);
-    if s.capacity() > cap { s.shrink_to(cap); }
+    if s.capacity() > hash_usable_cap(cap) { s.shrink_to(cap); }
 }
 
 impl paint_state::PaintState {
@@ -303,23 +304,6 @@ impl RuntimeCore {
         }
     }
 
-    /// Refreshes `GlyphCache` recency for text nodes visible on the latest painted frame so
-    /// `PaintKeep` / `TextQuads`-reused visible layouts are not evicted as cold offscreen entries
-    /// during `trim_unused` or [`Self::rest`].
-    fn touch_visible_glyph_cache(&mut self) {
-        if !self.text.glyph_cache.is_empty() {
-            let seen = self.paint.seen();
-            self.text.touch_glyph_cache_layouts(
-                self.tree
-                    .nodes
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, _)| seen.get(i).copied().unwrap_or(false))
-                    .filter_map(|(_, n)| n.text_layout()),
-            );
-        }
-    }
-
     /// Skips rebuilding `pinned_unmounted_paths` when `path_ids` is already pruned and every
     /// tracked unmounted pin still holds scroll, growth, or reveal state, keeping repeated
     /// `rest()` calls allocation-free while preserving `prune_path_ids` postconditions.
@@ -373,7 +357,6 @@ impl RuntimeCore {
         let now_s = self.now_clock();
         self.commit.trim_unused(now_s);
         self.tree.rest(drop_spare, Some(&self.commit.memo));
-        self.touch_visible_glyph_cache();
         self.text.trim_unused();
         self.images.trim_unused();
         self.motion.rest(&self.tree.node_index);
@@ -398,7 +381,6 @@ impl RuntimeCore {
         self.commit.trim_after_view_close();
         self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
-        self.touch_visible_glyph_cache();
         if self.text.trim_after_view_close() {
             self.paint.keep.cycles.bump_paint();
             self.paint.keep.invalidate();
@@ -476,7 +458,6 @@ impl RuntimeCore {
         self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
         self.defer_idle_eager_scroll_overscan();
-        self.touch_visible_glyph_cache();
         if self.text.rest_held_only() {
             self.paint.keep.cycles.bump_paint();
             self.paint.keep.invalidate();

@@ -1,6 +1,6 @@
 //! `TextInput::auto_complete` and `Combobox` search `AutoComplete::List` accessibility tests.
 
-use rune::accesskit::Action;
+use rune::a11y::Action;
 use rune::{AutoComplete, Cx, El, Env, Runtime, TextEdit, col};
 use rune_kit::*;
 use serde_json::Value;

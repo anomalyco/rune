@@ -1,0 +1,1 @@
+- In streaming Markdown tables, new rows follow widening columns and the viewport opens tall enough to show them on arrival. Text, code pills and inline images move together as each word appears.

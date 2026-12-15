@@ -1,5 +1,7 @@
 //! Text shaping, line breaking, caching, spans, decorations, cursors and runs.
 
+#[cfg(test)]
+mod analysis_ascii_tests;
 pub(crate) mod box_decos;
 pub(crate) mod cache;
 pub(crate) mod case;

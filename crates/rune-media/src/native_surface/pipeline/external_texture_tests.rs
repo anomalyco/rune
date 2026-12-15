@@ -35,7 +35,7 @@ const IDENTITY_AFFINE: [f32; 6] = [
 
 /// Evaluates Naga's exact multi-plane external-texture color conversion formula from
 /// `vendor/naga/src/back/msl/writer.rs`.
-fn eval_naga_color(desc: &wgpu::ExternalTextureDescriptor<'_>, y: f32, u: f32, v: f32) -> [f32; 3] {
+fn eval_naga_color(desc: &rune_gpu::ExternalTextureDescriptor<'_>, y: f32, u: f32, v: f32) -> [f32; 3] {
     let m = desc.yuv_conversion_matrix;
     let src_gamma = [
         m[0] * y + m[4] * u + m[8] * v + m[12],
@@ -108,9 +108,9 @@ fn linear_srgb_descriptor_matches_nv12_and_p010_references_across_all_color_comb
                         Some("nv12"),
                     )
                     .unwrap();
-                    assert_eq!(desc.format, wgpu::ExternalTextureFormat::Nv12);
+                    assert_eq!(desc.format, rune_gpu::ExternalTextureFormat::Nv12);
                     assert_eq!([desc.width, desc.height], [16, 8]);
-                    assert_eq!(desc.dst_transfer_function, wgpu::ExternalTextureTransferFunction::default());
+                    assert_eq!(desc.dst_transfer_function, rune_gpu::ExternalTextureTransferFunction::default());
                     for [y, cb, cr] in nv12_samples {
                         let got = eval_naga_color(
                             &desc,
@@ -152,7 +152,7 @@ fn linear_srgb_descriptor_matches_nv12_and_p010_references_across_all_color_comb
                         Some("p010"),
                     )
                     .unwrap();
-                    assert_eq!(desc.format, wgpu::ExternalTextureFormat::Nv12);
+                    assert_eq!(desc.format, rune_gpu::ExternalTextureFormat::Nv12);
                     for [y, cb, cr] in p010_samples {
                         let got = eval_naga_color(
                             &desc,
@@ -310,8 +310,8 @@ fn hdr_transfers_rejected_for_piecewise_power_spaces_and_allowed_for_source_enco
         )
         .unwrap();
         assert_eq!(raw.gamut_conversion_matrix, IDENTITY_GAMUT);
-        assert_eq!(raw.src_transfer_function, wgpu::ExternalTextureTransferFunction::default());
-        assert_eq!(raw.dst_transfer_function, wgpu::ExternalTextureTransferFunction::default());
+        assert_eq!(raw.src_transfer_function, rune_gpu::ExternalTextureTransferFunction::default());
+        assert_eq!(raw.dst_transfer_function, rune_gpu::ExternalTextureTransferFunction::default());
         // Neutral mid-gray code passes straight through YUV matrix without transfer decode.
         let y_mid = (502u16 << 6) as f32 / 65_535.0;
         let c_mid = (512u16 << 6) as f32 / 65_535.0;
@@ -426,7 +426,7 @@ fn descriptor_validation_and_single_plane_metadata() {
             Some("single"),
         )
         .unwrap();
-        assert_eq!(desc.format, wgpu::ExternalTextureFormat::Rgba);
+        assert_eq!(desc.format, rune_gpu::ExternalTextureFormat::Rgba);
         assert_eq!(desc.yuv_conversion_matrix, IDENTITY_YUV);
         assert_eq!([desc.width, desc.height], [7, 5]);
     }
@@ -488,57 +488,57 @@ struct Out {
 "#;
 
     fn render_external(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         ext: &ExternalSurface,
         entry_point: &str,
-        filter: wgpu::FilterMode,
+        filter: rune_gpu::FilterMode,
         submit_via: Option<&SurfaceImporter>,
     ) -> Vec<u8> {
         let [w, h] = ext.dimensions();
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("ext-surface-test"),
-            source: wgpu::ShaderSource::Wgsl(SAMPLE_EXTERNAL_WGSL.into()),
+            source: rune_gpu::ShaderSource::Wgsl(SAMPLE_EXTERNAL_WGSL.into()),
         });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("ext-surface-bgl"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
+                rune_gpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::ExternalTexture,
+                    visibility: rune_gpu::ShaderStages::FRAGMENT,
+                    ty: rune_gpu::BindingType::ExternalTexture,
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
+                rune_gpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    visibility: rune_gpu::ShaderStages::FRAGMENT,
+                    ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
             label: Some("ext-surface-pl"),
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
             label: Some("ext-surface-pipe"),
             layout: Some(&layout),
-            vertex: wgpu::VertexState {
+            vertex: rune_gpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(rune_gpu::FragmentState {
                 module: &shader,
                 entry_point: Some(entry_point),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
+                targets: &[Some(rune_gpu::ColorTargetState {
                     format: OFFSCREEN_FORMAT,
                     blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: rune_gpu::ColorWrites::ALL,
                 })],
             }),
             primitive: Default::default(),
@@ -547,31 +547,31 @@ struct Out {
             multiview_mask: None,
             cache: None,
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
             mag_filter: filter,
             min_filter: filter,
             ..Default::default()
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some("ext-surface-bg"),
             layout: &bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ext.binding_resource() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+                rune_gpu::BindGroupEntry { binding: 0, resource: ext.binding_resource() },
+                rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(&sampler) },
             ],
         });
         let target = Offscreen::new(device, w, h);
         let mut encoder = device.create_command_encoder(&Default::default());
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("ext-surface-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: None,
@@ -639,14 +639,14 @@ struct Out {
         }
     }
 
-    fn wgpu_device_with_external_texture() -> Option<(wgpu::Device, wgpu::Queue)> {
+    fn wgpu_device_with_external_texture() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
         let base = Gpu::headless_wgpu()?;
-        if !base.adapter.features().contains(wgpu::Features::EXTERNAL_TEXTURE) {
+        if !base.adapter.features().contains(rune_gpu::Features::EXTERNAL_TEXTURE) {
             return None;
         }
-        let wanted = wgpu::Features::EXTERNAL_TEXTURE
-            | (base.adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
-        let (device, queue) = rune_core::task::block_on(base.adapter.request_device(&wgpu::DeviceDescriptor {
+        let wanted = rune_gpu::Features::EXTERNAL_TEXTURE
+            | (base.adapter.features() & rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+        let (device, queue) = rune_core::task::block_on(base.adapter.request_device(&rune_gpu::DeviceDescriptor {
             label: Some("ext-tex-test"),
             required_features: wanted,
             required_limits: base.adapter.limits(),
@@ -668,7 +668,7 @@ struct Out {
         assert!(importer.import_external(&gpu.queue, &surface).unwrap().is_none());
         assert!(renderer.surface_external_texture(&gpu.queue, &surface).unwrap().is_none());
 
-        if !gpu.device.features().contains(wgpu::Features::EXTERNAL_TEXTURE) {
+        if !gpu.device.features().contains(rune_gpu::Features::EXTERNAL_TEXTURE) {
             surface.push_bytes(synthetic(8, 8, 0), 1).unwrap();
             let err = surface.external_texture(&mut importer, &gpu.queue).unwrap_err();
             assert!(err.contains("EXTERNAL_TEXTURE"), "unexpected error: {err}");
@@ -704,7 +704,7 @@ struct Out {
         assert_eq!(ext.upright_size(), [4, 8]);
         assert_eq!(ext.dimensions(), [4, 8]);
         assert_eq!(ext.format(), Format::Nv12Video);
-        assert_eq!(ext.external_format(), wgpu::ExternalTextureFormat::Nv12);
+        assert_eq!(ext.external_format(), rune_gpu::ExternalTextureFormat::Nv12);
         assert_eq!(ext.color(), color);
         assert_eq!(ext.color_space(), ExternalTextureColorSpace::LinearSrgb);
         assert_eq!(ext.orient(), Orient::ROTATE_90_CW);
@@ -713,8 +713,8 @@ struct Out {
         assert!(ext.color_converted_in_shader());
         assert!(ext.matches_target_color_space());
 
-        let got_load = render_external(&device, &queue, &ext, "fs_load", wgpu::FilterMode::Nearest, Some(&importer));
-        let got_sample = render_external(&device, &queue, &ext, "fs_sample", wgpu::FilterMode::Nearest, Some(&importer));
+        let got_load = render_external(&device, &queue, &ext, "fs_load", rune_gpu::FilterMode::Nearest, Some(&importer));
+        let got_sample = render_external(&device, &queue, &ext, "fs_sample", rune_gpu::FilterMode::Nearest, Some(&importer));
 
         // Compare against SurfaceRenderer's own 1:1 draw of the exact same oriented/mirrored surface.
         let draws = [draw(&surface, [0.0, 0.0, 4.0, 8.0])];
@@ -723,15 +723,15 @@ struct Out {
         let target = Offscreen::new(&device, 4, 8);
         let mut enc = device.create_command_encoder(&Default::default());
         {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("ref-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: None,
@@ -755,7 +755,7 @@ struct Out {
             .unwrap()
             .expect("fresh handle");
         assert_eq!(renderer.cached_import_count(), 1, "shares plane cache with prepare()");
-        let got_fresh = render_external(&device, &queue, &fresh, "fs_load", wgpu::FilterMode::Nearest, None);
+        let got_fresh = render_external(&device, &queue, &fresh, "fs_load", rune_gpu::FilterMode::Nearest, None);
         assert_pixels_close(&got_fresh, &want, 1, "fresh handle after destroy()");
     }
 
@@ -767,7 +767,7 @@ struct Out {
 
         let Some(gpu) = Gpu::try_new(rune_gpu::metal::instance()) else { return };
         assert!(
-            gpu.device.features().contains(wgpu::Features::EXTERNAL_TEXTURE),
+            gpu.device.features().contains(rune_gpu::Features::EXTERNAL_TEXTURE),
             "native Metal device must enable EXTERNAL_TEXTURE via free_features"
         );
 
@@ -799,8 +799,8 @@ struct Out {
         assert_eq!(importer.live_planes(), 2);
 
         let want_bars = render(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 16.0, 12.0])], (16, 12));
-        let got_load = render_external(&gpu.device, &gpu.queue, &ext, "fs_load", wgpu::FilterMode::Nearest, Some(&importer));
-        let got_sample = render_external(&gpu.device, &gpu.queue, &ext, "fs_sample", wgpu::FilterMode::Nearest, Some(&importer));
+        let got_load = render_external(&gpu.device, &gpu.queue, &ext, "fs_load", rune_gpu::FilterMode::Nearest, Some(&importer));
+        let got_sample = render_external(&gpu.device, &gpu.queue, &ext, "fs_sample", rune_gpu::FilterMode::Nearest, Some(&importer));
         assert_pixels_close(&got_load, &want_bars, 1, "macos 420v fs_load vs SurfaceRenderer");
         assert_pixels_close(&got_sample, &want_bars, 1, "macos 420v fs_sample vs SurfaceRenderer");
 
@@ -810,7 +810,7 @@ struct Out {
             .unwrap()
             .expect("shared renderer external texture");
         assert_eq!(renderer.cached_import_count(), 1);
-        let got_shared = render_external(&gpu.device, &gpu.queue, &shared, "fs_load", wgpu::FilterMode::Nearest, None);
+        let got_shared = render_external(&gpu.device, &gpu.queue, &shared, "fs_load", rune_gpu::FilterMode::Nearest, None);
         assert_pixels_close(&got_shared, &want_bars, 1, "macos 420v shared renderer external texture");
 
         // Releasing ExternalSurface + clearing surface & caches fires PixelBuffer::on_release promptly.
@@ -825,7 +825,7 @@ struct Out {
         assert!(renderer.surface_external_texture(&gpu.queue, &surface).unwrap().is_none());
         renderer.prepare(&gpu.device, &gpu.queue, &[], (16, 12));
         assert_eq!(renderer.cached_import_count(), 0);
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
         gpu.wait(&rx, std::time::Duration::from_secs(5))
             .expect("PixelBuffer::on_release must fire once ExternalSurface retires");
         assert_eq!(released.load(Ordering::SeqCst), 1);
@@ -840,7 +840,7 @@ struct Out {
         let p3_ext = surface.external_texture(&mut importer, &gpu.queue).unwrap().unwrap();
         assert_eq!(p3_ext.dimensions(), [4, 8]);
         let want_p3 = render(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 4.0, 8.0])], (4, 8));
-        let got_p3 = render_external(&gpu.device, &gpu.queue, &p3_ext, "fs_sample", wgpu::FilterMode::Nearest, Some(&importer));
+        let got_p3 = render_external(&gpu.device, &gpu.queue, &p3_ext, "fs_sample", rune_gpu::FilterMode::Nearest, Some(&importer));
         assert_pixels_close(&got_p3, &want_p3, 1, "macos 420v P3 ROTATE_270_CW mirrored");
 
         // 3. 10-bit x420 (P010Video) with SourceEncoded PQ transfer succeeds cleanly.
@@ -873,8 +873,8 @@ struct Out {
             .unwrap()
             .expect("PQ P010 SourceEncoded external texture");
         assert_eq!(pq_ext.format(), Format::P010Video);
-        assert_eq!(pq_ext.external_format(), wgpu::ExternalTextureFormat::Nv12);
-        let pq_px = render_external(&gpu.device, &gpu.queue, &pq_ext, "fs_load", wgpu::FilterMode::Nearest, Some(&importer));
+        assert_eq!(pq_ext.external_format(), rune_gpu::ExternalTextureFormat::Nv12);
+        let pq_px = render_external(&gpu.device, &gpu.queue, &pq_ext, "fs_load", rune_gpu::FilterMode::Nearest, Some(&importer));
         assert_eq!(pq_px.len(), 8 * 4 * 4);
         assert!(
             pq_px[0] > 150 && pq_px[0].abs_diff(pq_px[1]) <= 1 && pq_px[1].abs_diff(pq_px[2]) <= 1,

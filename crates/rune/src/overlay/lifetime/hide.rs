@@ -119,11 +119,11 @@ impl OverlayCore {
     }
 
     pub(in crate::overlay) fn note_presented_with(&mut self, now: Instant, low: bool) {
-        let _ = crate::window::rest::step(&mut self.rest, crate::window::RestEvent::Drew { now, low });
+        let _ = crate::window::rest::step_with_delay(&mut self.rest, crate::window::RestEvent::Drew { now, low }, self.rest_after);
     }
 
     pub(in crate::overlay) fn rest_step(&mut self, app: &mut dyn OverlayApp, event: crate::window::RestEvent, now: Instant) {
-        for effect in crate::window::rest::step(&mut self.rest, event) {
+        for effect in crate::window::rest::step_with_delay(&mut self.rest, event, self.rest_after) {
             match effect {
                 crate::window::RestEffect::TrimUnused => self.trim_unused(app),
                 crate::window::RestEffect::GiveBackUnused => self.give_back(app, false, now),

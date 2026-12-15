@@ -93,8 +93,11 @@ impl DatePicker {
         fn max(max: DateValue);
         /// Sets both inclusive minimum and maximum selectable dates.
         fn range(range: RangeInclusive<DateValue>);
-        /// Sets the first column weekday (default [`Weekday::Sunday`]).
+        /// Sets the first column weekday (overrides any [`Self::locale`]).
         fn first_day_of_week(day: Weekday);
+        /// Derives the first column weekday from a BCP 47 or POSIX locale tag. Explicit
+        /// [`Self::first_day_of_week`] calls take precedence regardless of call order.
+        fn locale(locale: &str);
         /// Marks dates matching `f` as disabled (non-selectable, dimmed, `aria-disabled="true"`).
         fn is_disabled(f: impl Fn(DateValue) -> bool + 'static);
     }
@@ -288,3 +291,7 @@ impl DatePicker {
 #[cfg(test)]
 #[path = "picker_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "locale_tests.rs"]
+mod locale_tests;

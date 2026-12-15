@@ -1,7 +1,7 @@
 //! RTL and mixed BiDi caret, hit-testing, and line-edge tests for [`CustomTextLayout`] when
 //! providers omit `MeasuredLine::carets` (`carets: Vec::new()`).
 
-use parley::layout::Affinity;
+use crate::Affinity;
 
 use crate::{CustomTextLayout, LineEnd, MeasuredLine, MeasuredText, VisualCluster};
 
@@ -45,14 +45,14 @@ fn custom_empty_carets_reversed_span_rtl_caret_and_hit() {
             scale,
         );
 
-        assert_eq!(layout.caret(0, Affinity::Downstream, 1.0).x0, f64::from(40.0 * scale));
-        assert_eq!(layout.caret(2, Affinity::Downstream, 1.0).x0, f64::from(30.0 * scale));
-        assert_eq!(layout.caret(4, Affinity::Downstream, 1.0).x0, f64::from(20.0 * scale));
-        assert_eq!(layout.caret(6, Affinity::Downstream, 1.0).x0, f64::from(10.0 * scale));
+        assert_eq!(layout.caret(0, Affinity::Downstream, 1.0).x0, (40.0 * scale));
+        assert_eq!(layout.caret(2, Affinity::Downstream, 1.0).x0, (30.0 * scale));
+        assert_eq!(layout.caret(4, Affinity::Downstream, 1.0).x0, (20.0 * scale));
+        assert_eq!(layout.caret(6, Affinity::Downstream, 1.0).x0, (10.0 * scale));
         assert_eq!(layout.caret(8, Affinity::Downstream, 1.0).x0, 0.0);
         // Mid-cluster byte 1 inside 'ש' (0..2): Downstream -> right leading edge, Upstream -> left trailing edge.
-        assert_eq!(layout.caret(1, Affinity::Downstream, 1.0).x0, f64::from(40.0 * scale));
-        assert_eq!(layout.caret(1, Affinity::Upstream, 1.0).x0, f64::from(30.0 * scale));
+        assert_eq!(layout.caret(1, Affinity::Downstream, 1.0).x0, (40.0 * scale));
+        assert_eq!(layout.caret(1, Affinity::Upstream, 1.0).x0, (30.0 * scale));
 
         assert_eq!(layout.hit(-5.0 * scale, 10.0 * scale).index, 8);
         assert_eq!(layout.hit(45.0 * scale, 10.0 * scale).index, 0);
@@ -73,7 +73,7 @@ fn custom_empty_carets_reversed_span_rtl_caret_and_hit() {
             },
             scale,
         );
-        assert_eq!(single.caret(0, Affinity::Downstream, 1.0).x0, f64::from(10.0 * scale));
+        assert_eq!(single.caret(0, Affinity::Downstream, 1.0).x0, (10.0 * scale));
         assert_eq!(single.caret(2, Affinity::Downstream, 1.0).x0, 0.0);
         assert_eq!(single.hit(8.0 * scale, 10.0 * scale).index, 0);
         assert_eq!(single.hit(2.0 * scale, 10.0 * scale).index, 2);

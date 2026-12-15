@@ -2,6 +2,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::fonts::collection::MatchedFace;
+use crate::fonts::locale::{Attributes, FontStyle as RuneFontStyle, FontWeight as RuneFontWeight, FontWidth as RuneFontWidth};
 use crate::*;
 
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -31,8 +33,15 @@ impl TextSystem {
     pub(crate) fn new_local(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
         // Platform word/line dictionaries for complex scripts (Windows `icu.dll`, Apple `libicucore`, Linux `libicuuc`).
-        #[cfg(all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries")))]
+        #[cfg(any(
+            all(
+                any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
+                not(feature = "segmenter-dictionaries"),
+            ),
+            all(target_arch = "wasm32", target_os = "unknown"),
+        ))]
         crate::segmenter::install();
+
         #[cfg(not(test))]
         if fonts.is_empty() {
             return Self::finish_new_shared(super::shared_fonts::SharedDefaultFonts::global(), families, true);
@@ -50,8 +59,7 @@ impl TextSystem {
         families: (&str, &str),
     ) -> Self {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
-        #[cfg(all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries")))]
-        crate::segmenter::install();
+
         Self::finish_new_shared(shared, families, true)
     }
 
@@ -62,8 +70,7 @@ impl TextSystem {
         families: (&str, &str),
     ) -> Self {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
-        #[cfg(all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries")))]
-        crate::segmenter::install();
+
         Self::finish_new_shared(shared, families, false)
     }
 
@@ -75,7 +82,6 @@ impl TextSystem {
         let parts = shared.clone_parts();
         Self::finish_new(
             parts.collection,
-            parts.source_cache,
             parts.registered,
             parts.family_aliases,
             parts.font_files,
@@ -87,7 +93,7 @@ impl TextSystem {
     }
 
     fn new_isolated(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
-        let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+        let mut collection = Collection::new();
         let mut family_aliases = fonts::aliases::FamilyAliases::default();
         let (registered, has_embedded_inter) =
             fonts::default_fonts::register_boot_fonts(&mut collection, &mut family_aliases, fonts);
@@ -96,7 +102,6 @@ impl TextSystem {
         platform_face::register(&mut collection);
         Self::finish_new(
             collection,
-            SourceCache::default(),
             registered,
             family_aliases,
             LoadedFiles::new(),
@@ -110,7 +115,6 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     fn finish_new(
         collection: Collection,
-        source_cache: SourceCache,
         registered: Vec<FamilyId>,
         family_aliases: fonts::aliases::FamilyAliases,
         font_files: LoadedFiles,
@@ -123,7 +127,6 @@ impl TextSystem {
         let (family_features_epoch, family_features) = fonts::family_features::chosen_snapshot();
         let mut text = Self::finish_new_configured(
             collection,
-            source_cache,
             registered,
             family_aliases,
             font_files,
@@ -160,7 +163,6 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finish_new_configured(
         collection: Collection,
-        source_cache: SourceCache,
         registered: Vec<FamilyId>,
         family_aliases: fonts::aliases::FamilyAliases,
         font_files: LoadedFiles,
@@ -171,7 +173,7 @@ impl TextSystem {
         system_fonts: Option<bool>,
         script_fallbacks: fonts::script_fonts::ScriptFallbackMap,
         family_features: fonts::family_features::FamilyFeatureMap,
-        language: Option<parley::fontique::Language>,
+        language: Option<crate::fonts::locale::Language>,
         preferred_emoji: Option<String>,
         measurer: Option<Rc<dyn TextMeasurer>>,
     ) -> Self {
@@ -199,7 +201,7 @@ impl TextSystem {
             isolated,
             system_fonts,
             measurer,
-            font_cx: FontContext { collection, source_cache },
+            fonts: collection,
             layouts: Cache::with_tracker(layout_tracker.clone()),
             grid_layouts: layout::cache::GridLayoutCache::with_tracker(layout_tracker.clone()),
             elisions: Cache::with_tracker(layout_tracker.clone()),
@@ -221,15 +223,13 @@ impl TextSystem {
     /// An unallocated placeholder swapped into a caller's slot while [`measure::lend`] holds the
     /// live [`TextSystem`] in thread-local storage.
     pub(crate) fn empty() -> Self {
-        let collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
         let layout_tracker = layout::cache::LayoutTracker::empty();
         TextSystem {
-            font_cx: FontContext { collection, source_cache: SourceCache::default() },
-            layout_cx: layout::shaper_gauge::TrackedLayoutCx::new(),
-            layout_cx_scratch: layout::cache::LayoutCxScratch::Normal,
+            fonts: Collection::new(),
+            engine_scratch: layout::shaper_gauge::TrackedEngineScratch::new(),
             layouts: Cache::with_tracker(layout_tracker.clone()),
             grid_layouts: layout::cache::GridLayoutCache::with_tracker(layout_tracker.clone()),
-            shapes: Default::default(),
+            shape_index: Default::default(),
             superseded: Default::default(),
             elisions: Cache::with_tracker(layout_tracker.clone()),
             paragraphs: Cache::with_tracker(layout_tracker.clone()),
@@ -313,7 +313,7 @@ impl TextSystem {
             primary_axes: Default::default(),
             apple: Default::default(),
             windows: Default::default(),
-            glyph_cache: Default::default(),
+            frame_counter: 0,
             glide: [0.0; 2],
             emit: outline::Emit::Atlas,
             outline_gliding: true,
@@ -344,25 +344,43 @@ impl TextSystem {
             any(test, feature = "embedded-sans"),
         ))]
         {
-            if !weight.is_finite() || weight <= 400.0 {
-                return;
-            }
-            let Some(shared) = self.shared_fonts.as_ref() else {
-                return;
-            };
-            let has_overrides = !fonts::face_weights::declared_snapshot().is_empty();
-            let needed = fonts::default_fonts::BundledInterMask::for_weight(weight, has_overrides);
-            if shared.ensure_bundled_inter(&mut self.font_cx.collection, needed) {
-                self.primary_traks.clear();
-                self.primary_axes.clear();
-                self.sync_fonts_gauge();
-            }
+            let has_overrides = fonts::face_weights::has_declared();
+            self.ensure_bundled_inter_for_weight_with(
+                weight,
+                has_overrides,
+                fonts::face_weights::declared_snapshot,
+            );
         }
         #[cfg(not(all(
             not(all(target_arch = "wasm32", target_os = "unknown")),
             any(test, feature = "embedded-sans"),
         )))]
         let _ = weight;
+    }
+
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(test, feature = "embedded-sans"),
+    ))]
+    #[inline]
+    pub(crate) fn ensure_bundled_inter_for_weight_with(
+        &mut self,
+        weight: f32,
+        has_overrides: bool,
+        faces: impl FnOnce() -> &'static [fonts::face_weights::FaceWeights],
+    ) {
+        if !has_overrides && (!weight.is_finite() || weight <= 400.0) {
+            return;
+        }
+        let Some(shared) = self.shared_fonts.as_ref() else {
+            return;
+        };
+        let needed = fonts::default_fonts::BundledInterMask::for_weight(weight, has_overrides);
+        if shared.ensure_bundled_inter_with_faces(&mut self.fonts, needed, faces) {
+            self.primary_traks.clear();
+            self.primary_axes.clear();
+            self.sync_fonts_gauge();
+        }
     }
 
     /// The `trak` table of the font text in `family` at `weight` shapes with first.
@@ -373,7 +391,7 @@ impl TextSystem {
             return trak.clone();
         }
         let font = self.primary_font(family, weight, italic);
-        let trak = font.and_then(|f| font_trak(&mut self.traks, &f.blob, f.index));
+        let trak = font.and_then(|f| font_trak(&mut self.traks, f.face.blob(), f.face.index()));
         let at_cap = self.primary_traks.len() >= 256;
         match self.primary_traks.entry(key) {
             std::collections::hash_map::Entry::Occupied(occ) => {
@@ -393,15 +411,15 @@ impl TextSystem {
 
     /// The hidden-axis coordinates (`hidden_axes`) of the font text in `family` at `weight`
     /// shapes with first.
-    pub(crate) fn primary_axes(&mut self, family: Family, weight: f32, italic: bool) -> Rc<[parley::FontVariation]> {
+    pub(crate) fn primary_axes(&mut self, family: Family, weight: f32, italic: bool) -> Rc<[crate::engine::Variation]> {
         self.ensure_bundled_inter_for_weight(weight);
         let key = (family, weight.to_bits(), italic);
         if let Some(axes) = self.primary_axes.get(&key) {
             return axes.clone();
         }
         let font = self.primary_font(family, weight, italic);
-        let axes: Rc<[parley::FontVariation]> = font
-            .and_then(|f| FontRef::from_index(f.blob.as_ref(), f.index).ok().map(|r| hidden_axes(&r, weight)))
+        let axes: Rc<[crate::engine::Variation]> = font
+            .and_then(|f| FontRef::from_index(f.face.blob().as_ref(), f.face.index()).ok().map(|r| hidden_axes(&r, weight)))
             .unwrap_or_default()
             .into();
         let at_cap = self.primary_axes.len() >= 256;
@@ -425,14 +443,15 @@ impl TextSystem {
     pub(crate) fn primary_extents(&mut self, family: Family, weight: f32, italic: bool) -> Option<(f32, f32)> {
         use skrifa::MetadataProvider;
         let font = self.primary_font(family, weight, italic)?;
-        let face = FontRef::from_index(font.blob.as_ref(), font.index).ok()?;
+        let face = FontRef::from_index(font.face.blob().as_ref(), font.face.index()).ok()?;
         let m = face.metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
         let em = f32::from(m.units_per_em.max(1));
         Some((m.ascent / em, -m.descent / em))
     }
 
+
     /// The font text in `family` at `weight` shapes with first.
-    pub(crate) fn primary_font(&mut self, family: Family, weight: f32, italic: bool) -> Option<parley::fontique::QueryFont> {
+    pub(crate) fn primary_font(&mut self, family: Family, weight: f32, italic: bool) -> Option<MatchedFace> {
         self.ensure_bundled_inter_for_weight(weight);
         if self.needs_system_mono(family, false) {
             self.system_mono();
@@ -453,19 +472,20 @@ impl TextSystem {
             Family::Named(list) => named_list(list, system).into_iter().filter_map(|f| match f { FontFamilyName::Named(name) => Some(name.into_owned()), _ => None }).chain(named(&self.sans)).collect(),
             Family::SystemMono => system.iter().cloned().chain(named(&self.mono)).collect(),
         };
-        let resolved: Vec<String> = names
+        let ids: Vec<FamilyId> = names
             .iter()
-            .map(|name| self.family_aliases.resolve_name(&mut self.font_cx.collection, name).into_owned())
+            .filter_map(|name| self.family_aliases.resolve_id(&self.fonts, name))
             .collect();
-        let mut query = self.font_cx.collection.query(&mut self.font_cx.source_cache);
-        query.set_families(resolved.iter().map(|name| parley::fontique::QueryFamily::Named(name)));
-        let style = if italic { FontStyle::Italic } else { FontStyle::Normal };
-        query.set_attributes(parley::fontique::Attributes::new(parley::fontique::FontWidth::NORMAL, style, FontWeight::new(weight)));
-        let first = query.first_available_font();
+        let style = if italic { RuneFontStyle::Italic } else { RuneFontStyle::Normal };
+        let attrs = Attributes::new(RuneFontWidth::NORMAL, style, RuneFontWeight::new(weight));
+        let first = self.fonts.first_matching_face(&ids, attrs);
         #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         if first.is_none() {
-            query.set_families(platform_face::FAMILY.iter().copied().map(parley::fontique::QueryFamily::Named));
-            return query.first_available_font();
+            let fallback_ids: Vec<FamilyId> = platform_face::FAMILY
+                .iter()
+                .filter_map(|name| self.fonts.family_id(name))
+                .collect();
+            return self.fonts.first_matching_face(&fallback_ids, attrs);
         }
         first
     }
@@ -521,7 +541,7 @@ impl TextSystem {
         if self.shared_fonts.is_none() {
             return 0;
         }
-        fonts::collection_heap_bytes(&mut self.font_cx.collection)
+        fonts::collection_heap_bytes(&self.fonts)
             .saturating_add(self.family_aliases.shared_heap_bytes())
             .saturating_add(self.font_files.shared_heap_bytes()) as u64
     }
@@ -538,18 +558,17 @@ impl TextSystem {
             .saturating_add(self.paragraphs.heap_bytes())
             .saturating_add(self.elisions.heap_bytes())
             .saturating_add(self.runs.heap_bytes())
-            .saturating_add(self.shapes.map_bytes())
+            .saturating_add(self.shape_index.map_bytes())
             .saturating_add(self.tabular.bytes())
             .saturating_add(self.family_stacks.heap_bytes())
             .saturating_add(self.feature_cache.heap_bytes())
-            .saturating_add(self.glyph_cache.retained_bytes())
             .saturating_add(self.color_bytes)
             .saturating_add(self.color_icons.estimated_bytes())
             .saturating_add(self.animated_icons.estimated_bytes())
             .saturating_add(self.dynamic_icons.bytes())
             .saturating_add(self.private_font_metadata_bytes());
         if self.shared_fonts.is_none() {
-            bytes = bytes.saturating_add(fonts::collection_heap_bytes(&mut self.font_cx.collection));
+            bytes = bytes.saturating_add(fonts::collection_heap_bytes(&self.fonts));
         }
         bytes as u64
     }
@@ -562,9 +581,9 @@ impl TextSystem {
         }
         let mut bytes = self.private_font_metadata_bytes();
         if let Some(shared) = self.shared_fonts.as_ref() {
-            shared.set_collection_gauge(fonts::collection_heap_bytes(&mut self.font_cx.collection));
+            shared.set_collection_gauge(fonts::collection_heap_bytes(&self.fonts));
         } else {
-            bytes = bytes.saturating_add(fonts::collection_heap_bytes(&mut self.font_cx.collection));
+            bytes = bytes.saturating_add(fonts::collection_heap_bytes(&self.fonts));
         }
         self.fonts_gauge.set(bytes);
     }

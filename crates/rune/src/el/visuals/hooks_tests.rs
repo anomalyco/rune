@@ -1,8 +1,9 @@
-//! Verifies that `El` visual/motion/scroll/backdrop/shader modifiers register their
+//! Verifies that `El` visual/motion/scroll/backdrop/shader/effect/handler modifiers register their
 //! corresponding `rune-render` lazy `OnceLock` hook tables.
 
 use crate::{
-    BackdropBlur, BlendMode, Color, ElementShader, MotionBlur, ScrollFade, ShaderSpec, el,
+    ActionHandler, BackdropBlur, BlendMode, Color, ElementShader, GrowthSpec, KeyHandler,
+    MotionBlur, ScrollFade, ShaderSpec, Tx, col, el,
 };
 
 #[test]
@@ -42,5 +43,51 @@ fn el_effect_modifiers_register_rune_render_lazy_hooks() {
     assert!(
         rune_render::element_shader::element_shader_render_registered(),
         "El::shader / ElementShader::new must register ELEMENT_SHADER_RENDER_HOOK"
+    );
+}
+
+#[test]
+fn el_effect_sibling_setters_and_interactive_entry_points_register_layer_effects() {
+    let effect_setters: [(&str, fn(crate::El) -> crate::El); 9] = [
+        ("effect_bleed", |e| e.effect_bleed(4.0)),
+        ("effect_backdrop", |e| e.effect_backdrop(true)),
+        ("effect_backdrop_bounded", |e| e.effect_backdrop_bounded(true)),
+        ("effect_backdrop_rect", |e| e.effect_backdrop_rect([0.0, 0.0, 32.0, 32.0])),
+        ("effect_backdrop_coalesce", |e| e.effect_backdrop_coalesce(true)),
+        ("effect_applies_opacity", |e| e.effect_applies_opacity(true)),
+        ("effect_data", |e| e.effect_data([1.0, 2.0, 3.0, 4.0])),
+        ("effect_fallback", |e| e.effect_fallback(Color::WHITE)),
+        ("effect_fallback_border", |e| e.effect_fallback_border(1.0, Color::BLACK)),
+    ];
+    for (name, apply) in effect_setters {
+        let _built = apply(el());
+        assert!(
+            rune_render::layers::layer_effects_registered(),
+            "El::{name} must register LAYER_EFFECTS_HOOK"
+        );
+    }
+
+    let _press = el().on_press(|s: &mut bool| *s = !*s);
+    assert!(
+        rune_render::layers::layer_effects_registered(),
+        "El::on_press must register LAYER_EFFECTS_HOOK"
+    );
+
+    let _key = KeyHandler::new(|_: &mut (), _, _: &mut Tx| false);
+    assert!(
+        rune_render::layers::layer_effects_registered(),
+        "KeyHandler::new must register LAYER_EFFECTS_HOOK"
+    );
+
+    let _action = ActionHandler::new(|_: &mut (), _: &mut Tx| false);
+    assert!(
+        rune_render::layers::layer_effects_registered(),
+        "ActionHandler::new must register LAYER_EFFECTS_HOOK"
+    );
+
+    let _growth = col().growth(GrowthSpec::default());
+    assert!(
+        rune_render::layers::layer_effects_registered(),
+        "El::growth must register LAYER_EFFECTS_HOOK"
     );
 }

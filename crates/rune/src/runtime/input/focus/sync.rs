@@ -344,8 +344,10 @@ impl RuntimeCore {
         }
         let input_focused = self.kbd.focus.path().is_some_and(|p| {
             any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |j, n| {
-                n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()).is_some_and(|i| i.edit.focused)
-                    && !n.focus.disabled && !n.focus.opt_out && !n.inert() && !ancestor_disabled(nodes, j)
+                self.locally_focusable(n)
+                    && n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()).is_some_and(|i| i.access.is_none() || i.edit.focused)
+                    && !n.inert()
+                    && !ancestor_disabled(nodes, j)
             }) || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
         });
         let was_focused = |edit: &crate::edit::TextEdit, path: &str| {
@@ -382,7 +384,7 @@ impl RuntimeCore {
             let Some(input) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()) else {
                 continue;
             };
-            if !input.edit.focused || n.focus.disabled || n.focus.opt_out || !shown(j) || ancestor_disabled(nodes, j) {
+            if !input.edit.focused || !self.locally_focusable(n) || !shown(j) || ancestor_disabled(nodes, j) {
                 continue;
             }
             let p = n.path.as_str();
@@ -423,6 +425,7 @@ impl RuntimeCore {
             .or_else(|| keep_focus.then(|| self.kbd.focus.owned().filter(|p| {
                 any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |j, n| {
                     self.locally_focusable(n)
+                        && n.input.as_ref().is_none_or(|inp| inp.access.is_none() || inp.edit.focused)
                         && (node_sized(nodes, j) || n.input.is_some())
                         && node_visible(nodes, j)
                         && !ancestor_disabled(nodes, j)
@@ -479,6 +482,7 @@ impl RuntimeCore {
                 None
             };
         }
+        let old_link = self.edit.link_focus();
         let moved = old_path.as_deref() != next.as_deref();
         let was_built = std::mem::replace(&mut self.tree.built, false);
         // `modal_scope` indexes the prior commit's `self.tree.nodes`; detach it while `nodes`
@@ -500,6 +504,7 @@ impl RuntimeCore {
             self.edit.enter_links(&self.tree.nodes[i], false);
         }
         let cb = if moved { self.notify_focus_change(app, old_path.as_deref(), Some(nodes)) } else { None };
+        let space_cb = if (moved || self.edit.link_focus() != old_link) && self.kbd.armed_space.is_held() { self.disarm_space_collecting(app) } else { None };
         let link_cb = self.notify_link_focus_change(app, Some(nodes));
         std::mem::swap(&mut self.tree.nodes, nodes);
         self.kbd.modal_scope = saved_modal_scope;
@@ -511,12 +516,8 @@ impl RuntimeCore {
         if summary_ready {
             self.commit.advance_summary_gen(after_swap_gen, true);
         }
-        if let Some((dirty, cb_shared, mut cb_tx)) = cb {
-            changed |= dirty;
-            if cb_shared { app.notify_state_changed(); }
-            self.finish_focus_tx(app, &mut cb_tx);
-        }
-        if let Some((dirty, cb_shared, mut cb_tx)) = link_cb {
+        for item in [cb, space_cb, link_cb].into_iter().flatten() {
+            let (dirty, cb_shared, mut cb_tx) = item;
             changed |= dirty;
             if cb_shared { app.notify_state_changed(); }
             self.finish_focus_tx(app, &mut cb_tx);

@@ -95,7 +95,6 @@ enum Cmd {
     Rate(f32),
     Restart(f32),
     Frame(u64),
-    Placeholder,
     Returned(bool),
     /// Checked for the main thread.
     OnMain,
@@ -331,11 +330,8 @@ impl New {
         if self.c.kind == Kind::Audio {
             return active;
         }
-        for effect in step(&mut self.c, Event::Drawn) {
-            if effect == Effect::Placeholder {
-                self.fake.log.push(Cmd::Placeholder);
-            }
-        }
+        let effects = step(&mut self.c, Event::Drawn);
+        assert!(effects.is_empty(), "Event::Drawn must not emit a placeholder frame: {effects:?}");
         active && !self.c.failed()
     }
 

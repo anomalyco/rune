@@ -112,13 +112,13 @@ fn decide_table_covers_every_fallback_condition_and_direct_happy_path() {
 
 #[test]
 fn debug_and_validation_flags_trigger_bypass() {
-    assert!(!has_debug_or_validation(wgpu::InstanceFlags::empty()));
+    assert!(!has_debug_or_validation(rune_gpu::InstanceFlags::empty()));
     assert!(!has_debug_or_validation(
-        wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER
+        rune_gpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER
     ));
-    assert!(has_debug_or_validation(wgpu::InstanceFlags::DEBUG));
-    assert!(has_debug_or_validation(wgpu::InstanceFlags::VALIDATION));
-    assert!(has_debug_or_validation(wgpu::InstanceFlags::GPU_BASED_VALIDATION));
+    assert!(has_debug_or_validation(rune_gpu::InstanceFlags::DEBUG));
+    assert!(has_debug_or_validation(rune_gpu::InstanceFlags::VALIDATION));
+    assert!(has_debug_or_validation(rune_gpu::InstanceFlags::GPU_BASED_VALIDATION));
 }
 
 #[test]
@@ -564,20 +564,20 @@ fn scan_bails_out_on_oversized_malformed_or_too_many_matching_manifests() {
 
 #[test]
 fn direct_adapters_match_checks_pci_and_non_pci_socs() {
-    let mk = |name: &str, kind: wgpu::DeviceType, pci: &str| wgpu::AdapterInfo {
+    let mk = |name: &str, kind: rune_gpu::DeviceType, pci: &str| rune_gpu::AdapterInfo {
         name: name.into(),
         device_pci_bus_id: pci.into(),
-        ..wgpu::AdapterInfo::new(kind, wgpu::Backend::Vulkan)
+        ..rune_gpu::AdapterInfo::new(kind, rune_gpu::Backend::Vulkan)
     };
-    let intel = mk("Intel UHD 630", wgpu::DeviceType::IntegratedGpu, "0000:00:02.0");
-    let nvidia = mk("NVIDIA GTX 1050 Ti", wgpu::DeviceType::DiscreteGpu, "0000:01:00.0");
-    let asahi = mk("Apple M2 (Honeykrisp)", wgpu::DeviceType::IntegratedGpu, "");
-    let llvmpipe = mk("llvmpipe", wgpu::DeviceType::Cpu, "");
+    let intel = mk("Intel UHD 630", rune_gpu::DeviceType::IntegratedGpu, "0000:00:02.0");
+    let nvidia = mk("NVIDIA GTX 1050 Ti", rune_gpu::DeviceType::DiscreteGpu, "0000:01:00.0");
+    let asahi = mk("Apple M2 (Honeykrisp)", rune_gpu::DeviceType::IntegratedGpu, "");
+    let llvmpipe = mk("llvmpipe", rune_gpu::DeviceType::Cpu, "");
 
     assert!(direct_adapters_match(Some("0000:00:02.0"), std::slice::from_ref(&intel)));
     assert!(direct_adapters_match(
         Some("0000:0A:00.0"),
-        &[mk("AMD", wgpu::DeviceType::IntegratedGpu, "0000:0a:00.0")]
+        &[mk("AMD", rune_gpu::DeviceType::IntegratedGpu, "0000:0a:00.0")]
     ));
     assert!(!direct_adapters_match(Some("0000:00:02.0"), &[nvidia]));
     assert!(!direct_adapters_match(Some("0000:00:02.0"), std::slice::from_ref(&llvmpipe)));
@@ -891,10 +891,10 @@ fn x11_v3d_filters_to_broadcom_icd_respects_overrides_and_falls_back_on_dri3_fai
     );
 
     // Non-PCI SoC adapter acceptance (V3D has an empty PCI bus ID).
-    let v3d_adapter = wgpu::AdapterInfo {
+    let v3d_adapter = rune_gpu::AdapterInfo {
         name: "V3D 7.1.7.0".into(),
         device_pci_bus_id: String::new(),
-        ..wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Vulkan)
+        ..rune_gpu::AdapterInfo::new(rune_gpu::DeviceType::IntegratedGpu, rune_gpu::Backend::Vulkan)
     };
     assert!(direct_adapters_match(None, &[v3d_adapter]));
 }

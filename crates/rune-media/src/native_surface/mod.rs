@@ -62,6 +62,14 @@ mod release;
 mod read_worker_tests;
 #[cfg(test)]
 mod release_tests;
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+    test
+))]
+mod spv;
+#[cfg(test)]
+mod spv_tests;
 #[cfg(test)]
 mod surface_tests;
 #[cfg(test)]
@@ -681,7 +689,7 @@ impl NativeSurface {
 /// A device Rune made, `presented` when it draws a window: its GPU is the one shared-texture
 /// producers render on (`windows::adapter_luid`, `linux::import_target`).
 #[doc(hidden)]
-pub fn note_device(device: &wgpu::Device, presented: bool) {
+pub fn note_device(device: &rune_gpu::Device, presented: bool) {
     #[cfg(target_os = "windows")]
     if presented {
         windows::note_adapter(device);

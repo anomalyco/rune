@@ -542,7 +542,7 @@ fn scope_needs_gpu(scene: &Scene<'_>, begin: &Instance, inner: &[Instance]) -> b
                 || inst.is_perspective_layer()
                 || (inst.border[1] != 0.0 && super::bin::quarter(inst).is_none())
         }
-        Some(Kind::Effect) => scene.compositor,
+        Some(Kind::Effect) => scene.compositor || scene.cpu_effects,
         _ => false,
     })
 }

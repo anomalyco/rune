@@ -1,7 +1,7 @@
 //! Keys, IME and paste on a [`TextEdit`].
 
-use parley::Layout;
-use rune_text::{Flow, Ink, TextFlow};
+use rune_text::BrokenParagraph;
+use rune_text::{Flow, TextFlow};
 
 use super::*;
 use crate::display_map::{TransformShift, push_transform_shift};
@@ -107,10 +107,10 @@ impl TextEdit {
         self.snap_to_pills();
         self.snap_to_display_transforms();
         self.typing = Typing::Inherited;
-        self.affinity = parley::Affinity::Downstream;
+        self.affinity = Affinity::Downstream;
     }
 
-    pub(super) fn set_with_affinity(&mut self, (i, side): (usize, parley::Affinity), extend: bool) {
+    pub(super) fn set_with_affinity(&mut self, (i, side): (usize, Affinity), extend: bool) {
         self.set(i, extend);
         if self.focus == i {
             self.affinity = side;
@@ -119,13 +119,13 @@ impl TextEdit {
 
     /// Moves the caret to `i` (on `side` of it, from a visual step), or collapses a selection to
     /// the end the arrow points at (`right`).
-    pub(super) fn move_h(&mut self, (i, side): (usize, parley::Affinity), extend: bool, right: bool, layout: Option<TextFlow<'_>>) {
+    pub(super) fn move_h(&mut self, (i, side): (usize, Affinity), extend: bool, right: bool, layout: Option<TextFlow<'_>>) {
         let (a, b) = self.range();
         if !extend && a != b {
             let to = self.collapse_to(layout, right);
             self.anchor = to;
             self.focus = to;
-            self.affinity = parley::Affinity::Downstream;
+            self.affinity = Affinity::Downstream;
         } else {
             self.set_with_affinity((i, side), extend);
         }
@@ -145,7 +145,7 @@ impl TextEdit {
     }
 
     /// Applies one key. `layout` is the field's layout for the current text (device px).
-    pub fn key(&mut self, ev: &KeyEvent, layout: Option<&Layout<Ink>>) -> EditOutcome {
+    pub fn key(&mut self, ev: &KeyEvent, layout: Option<&BrokenParagraph>) -> EditOutcome {
         self.key_in(ev, layout.map(TextFlow::Single))
     }
 
@@ -203,6 +203,10 @@ impl TextEdit {
                     self.break_history_group();
                     if self.is_hidden_multiline() && self.is_pristine() {
                         self.insert("");
+                        return out;
+                    }
+                    if !self.secondary.is_empty() {
+                        self.multi_delete_to_end(layout, false);
                         return out;
                     }
                     let (a, b) = self.range();
@@ -302,7 +306,7 @@ impl TextEdit {
             Key::Tab => {
                 if !m.cmd && !m.alt && !m.ctrl && !self.secure && !self.is_single_line() {
                     if self.active_block() == Block::Code && !m.shift {
-                        self.replace(self.range(), "\t", EditKind::Text);
+                        self.insert_with("\t", EditKind::Text, EditOrigin::User);
                     } else if m.shift {
                         self.outdent_list();
                     } else {
@@ -399,7 +403,7 @@ impl TextEdit {
                     } else {
                         self.prev_visible_char(self.focus)
                     };
-                    self.move_h((i, parley::Affinity::Downstream), m.shift, right, layout);
+                    self.move_h((i, Affinity::Downstream), m.shift, right, layout);
                 }
             }
             // Home and End go to the text's ends on macOS unless `line_home_end` opts into

@@ -1,4 +1,4 @@
-use wgpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
+use rune_gpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
 
 use super::{EmbedError, LayerHostOptions, select_embed_alpha_mode};
 

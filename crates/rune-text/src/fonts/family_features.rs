@@ -14,17 +14,18 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
-use parley::fontique::{Blob, Collection};
-use parley::{FontFeature, FontFeatures, Layout, RangedBuilder, StyleProperty};
+use super::blob::BlobBytes;
+use super::collection::FontCollection as Collection;
+use crate::engine::Feature as FontFeature;
 use rune_core::tok::Family;
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
 
 use crate::fonts::aliases::{FamilyAliases, to_lowercase_owned};
 use crate::layout::hash::KeyHasher;
-use crate::layout::span::{LIGATURES_OFF, LIGATURES_ON, parse_css_features, push_feature};
+use crate::layout::span::{LIGATURES_OFF, parse_css_features, push_feature};
 use crate::layout::span_map::SpanMap;
-use crate::{Ink, SpanStyle, TextSystem, measure};
+use crate::{SpanStyle, TextSystem, measure};
 
 /// Canonical per-font-family OpenType feature map: lowercase family name -> deduplicated
 /// `(4-byte tag, value)` list.
@@ -220,7 +221,7 @@ pub(crate) fn chosen_epoch() -> u64 {
     CHOSEN_FAMILY_FEATURES.with_borrow(|c| c.epoch)
 }
 
-fn push_parley_feature(out: &mut Vec<FontFeature>, feat: FontFeature) {
+fn push_engine_feature(out: &mut Vec<FontFeature>, feat: FontFeature) {
     if let Some(existing) = out.iter_mut().find(|e| e.tag == feat.tag) {
         existing.value = feat.value;
     } else {
@@ -229,11 +230,10 @@ fn push_parley_feature(out: &mut Vec<FontFeature>, feat: FontFeature) {
 }
 
 fn push_raw_feature(out: &mut Vec<FontFeature>, tag: [u8; 4], value: u16) {
-    let ptag = parley::setting::Tag::new(&tag);
-    if let Some(existing) = out.iter_mut().find(|e| e.tag == ptag) {
+    if let Some(existing) = out.iter_mut().find(|e| e.tag == tag) {
         existing.value = value;
     } else {
-        out.push(FontFeature::new(ptag, value));
+        out.push(FontFeature::new(tag, value));
     }
 }
 
@@ -254,7 +254,7 @@ pub(crate) fn resolve_tracked(
     true
 }
 
-pub(crate) fn merge_family_and_parley(
+pub(crate) fn merge_family_features(
     family_defaults: &[([u8; 4], u16)],
     base: &[FontFeature],
     explicit_trak: Option<bool>,
@@ -270,75 +270,23 @@ pub(crate) fn merge_family_and_parley(
         push_raw_feature(&mut out, tag, value);
     }
     for &feat in base {
-        push_parley_feature(&mut out, feat);
+        push_engine_feature(&mut out, feat);
     }
     if let Some(on) = explicit_trak {
-        let trak_tag = parley::setting::Tag::new(b"trak");
+        let trak_tag = *b"trak";
         if let Some(existing) = out.iter_mut().find(|e| e.tag == trak_tag) {
             existing.value = u16::from(on);
         }
     }
     if let Some(off) = mono_off {
         for &feat in off {
-            push_parley_feature(&mut out, feat);
+            push_engine_feature(&mut out, feat);
         }
     }
     for &(tag, value) in span_extra {
         push_raw_feature(&mut out, tag, value);
     }
     out
-}
-
-fn prepend_ligatures_on(feats: &[FontFeature]) -> Vec<FontFeature> {
-    let mut out = Vec::with_capacity(feats.len() + LIGATURES_ON.len());
-    for &lig in &LIGATURES_ON {
-        if !feats.iter().any(|f| f.tag == lig.tag) {
-            out.push(lig);
-        }
-    }
-    out.extend_from_slice(feats);
-    out
-}
-
-/// Pushes paragraph-default `StyleProperty::FontFeatures` onto Parley's `RangedBuilder`, layering
-/// explicit style/element features on top of `predicted_family_defaults` when present.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn push_default_features(
-    b: &mut RangedBuilder<'_, Ink>,
-    mono_style: bool,
-    reenable_ligatures: bool,
-    has_explicit_or_stripped: bool,
-    features: &[FontFeature],
-    explicit_trak: Option<bool>,
-    ligated_features: Option<&[FontFeature]>,
-    unligated: &[FontFeature],
-    predicted_family_defaults: Option<&[([u8; 4], u16)]>,
-) {
-    let Some(defaults) = predicted_family_defaults.filter(|d| !d.is_empty()) else {
-        if mono_style {
-            b.push_default(StyleProperty::FontFeatures(unligated.into()));
-        } else if reenable_ligatures {
-            let feats: Cow<'_, [FontFeature]> = match ligated_features {
-                Some(slice) => Cow::Borrowed(slice),
-                None => Cow::Owned(LIGATURES_ON.iter().chain(features.iter()).copied().collect()),
-            };
-            b.push_default(StyleProperty::FontFeatures(FontFeatures::List(feats)));
-        } else if has_explicit_or_stripped {
-            b.push_default(StyleProperty::FontFeatures(features.into()));
-        }
-        return;
-    };
-    let merged = if mono_style {
-        merge_family_and_parley(defaults, features, explicit_trak, Some(&LIGATURES_OFF), &[])
-    } else {
-        merge_family_and_parley(defaults, features, explicit_trak, None, &[])
-    };
-    if !mono_style && reenable_ligatures {
-        let with_lig = prepend_ligatures_on(&merged);
-        b.push_default(StyleProperty::FontFeatures(FontFeatures::List(Cow::Owned(with_lig))));
-    } else {
-        b.push_default(StyleProperty::FontFeatures(FontFeatures::List(Cow::Owned(merged))));
-    }
 }
 
 /// Computes the Pass 1 feature slice for `Span::mono`: includes `predicted_family_defaults` only
@@ -354,41 +302,23 @@ pub(crate) fn mono_span_features<'a>(
     if mono_style
         && let Some(defaults) = predicted_family_defaults.filter(|d| !d.is_empty())
     {
-        return Cow::Owned(merge_family_and_parley(defaults, features, explicit_trak, Some(&LIGATURES_OFF), &[]));
+        return Cow::Owned(merge_family_features(defaults, features, explicit_trak, Some(&LIGATURES_OFF), &[]));
     }
     Cow::Borrowed(unligated)
 }
 
-/// Pushes resolved-run per-family feature overrides onto Parley's `RangedBuilder`.
-pub(crate) fn push_family_overrides(
-    b: &mut RangedBuilder<'_, Ink>,
-    overrides: &[FamilyFeatureOverride],
-    reenable_ligatures: bool,
-) {
-    for ov in overrides {
-        if !ov.is_mono && reenable_ligatures {
-            let with_lig = prepend_ligatures_on(&ov.features);
-            b.push(
-                StyleProperty::FontFeatures(FontFeatures::List(Cow::Owned(with_lig))),
-                ov.range.clone(),
-            );
-        } else {
-            b.push(StyleProperty::FontFeatures(ov.features.as_slice().into()), ov.range.clone());
-        }
-    }
-}
 
 fn resolve_face_family_features(
     map: &FamilyFeatureMap,
     aliases: &FamilyAliases,
-    collection: &mut Collection,
-    blob: &Blob<u8>,
+    collection: &Collection,
+    blob: &(impl BlobBytes + ?Sized),
     index: u32,
 ) -> Option<Rc<[([u8; 4], u16)]>> {
     if map.is_empty() {
         return None;
     }
-    let face = FontRef::from_index(blob.as_ref(), index).ok()?;
+    let face = FontRef::from_index(blob.blob_bytes(), index).ok()?;
     let ids = [StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::WWS_FAMILY_NAME, StringId::FAMILY_NAME];
     for id in ids {
         if let Some(name) = face.localized_strings(id).english_or_first() {
@@ -604,20 +534,20 @@ impl TextSystem {
     /// registered.
     pub(crate) fn face_family_features(
         &mut self,
-        blob: &Blob<u8>,
+        blob: &(impl BlobBytes + ?Sized),
         index: u32,
     ) -> Option<Rc<[([u8; 4], u16)]>> {
         if self.family_features.is_empty() {
             return None;
         }
-        let cache_key = (blob.id(), index);
+        let cache_key = (blob.blob_id(), index);
         if let Some(cached) = self.family_feature_blobs.get(&cache_key) {
             return cached.clone();
         }
         let resolved = resolve_face_family_features(
             &self.family_features,
             &self.family_aliases,
-            &mut self.font_cx.collection,
+            &self.fonts,
             blob,
             index,
         );
@@ -655,7 +585,7 @@ impl TextSystem {
             return cached.clone();
         }
         let font = self.primary_font(family, weight, italic);
-        let feats = font.and_then(|f| self.face_family_features(&f.blob, f.index));
+        let feats = font.and_then(|f| self.face_family_features(f.face.blob(), f.face.index()));
         let at_cap = self.primary_family_features.len() >= 256;
         match self.primary_family_features.entry(key) {
             std::collections::hash_map::Entry::Occupied(occ) => {
@@ -680,7 +610,7 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn family_feature_overrides(
         &mut self,
-        layout: &Layout<Ink>,
+        layout: &crate::BrokenParagraph,
         text: &str,
         mono_style: bool,
         mono_spans: &SpanMap<()>,
@@ -705,16 +635,16 @@ impl TextSystem {
                     continue;
                 }
                 let font = run.font();
-                let actual_rc = self.face_family_features(&font.data, font.index);
+                let actual_rc = self.face_family_features(&font.blob, font.index);
                 let actual: &[([u8; 4], u16)] = actual_rc.as_deref().unwrap_or(&[]);
                 if simple {
                     if actual == pred {
                         continue;
                     }
                     let merged = if mono_style {
-                        merge_family_and_parley(actual, base_features, explicit_trak, Some(&LIGATURES_OFF), &[])
+                        merge_family_features(actual, base_features, explicit_trak, Some(&LIGATURES_OFF), &[])
                     } else {
-                        merge_family_and_parley(actual, base_features, explicit_trak, None, &[])
+                        merge_family_features(actual, base_features, explicit_trak, None, &[])
                     };
                     push_override(&mut out, range, merged, mono_style);
                     continue;
@@ -771,9 +701,9 @@ impl TextSystem {
                         } else {
                             (&[][..], None)
                         };
-                        merge_family_and_parley(actual, elem_base, elem_trak, Some(&LIGATURES_OFF), span_feats)
+                        merge_family_features(actual, elem_base, elem_trak, Some(&LIGATURES_OFF), span_feats)
                     } else {
-                        merge_family_and_parley(actual, base_features, explicit_trak, None, span_feats)
+                        merge_family_features(actual, base_features, explicit_trak, None, span_feats)
                     };
                     push_override(&mut out, sub, merged, is_mono);
                 }

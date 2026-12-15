@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use rune::accesskit::{Action as Ak, ActionData};
+use rune::a11y::{Action as Ak, ActionData};
 use rune::{
     Cx, El, Env, Haptic, ImpactStrength, Key, KeyEvent, Mods, Runtime, TouchPhase, col, el, row,
     text,

@@ -18,7 +18,7 @@ const PENDING_GPU_TIMES_CAP: usize = 8;
 const ARMED_OBS_CAP: usize = 8;
 
 /// Deduplication key for `FrameObservation::GpuMeta` on an Android page.
-pub(crate) type GpuMetaKey = (u64, wgpu::TextureFormat, wgpu::PresentMode, u32, bool);
+pub(crate) type GpuMetaKey = (u64, rune_gpu::TextureFormat, rune_gpu::PresentMode, u32, bool);
 
 /// Returns whether Android should arm asynchronous GPU timestamp queries for this frame:
 /// enabled whenever API 35+ ADPF `reportActualWorkDuration2` OR a gated `FrameObservation`
@@ -49,28 +49,28 @@ pub(crate) fn compute_report_started(
 /// Maps `wgpu::Backend` to a stable lowercase static identifier for `meta.gpu.backend`.
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 #[inline]
-pub(crate) const fn backend_str(backend: wgpu::Backend) -> &'static str {
+pub(crate) const fn backend_str(backend: rune_gpu::Backend) -> &'static str {
     match backend {
-        wgpu::Backend::Vulkan => "vulkan",
-        wgpu::Backend::Metal => "metal",
-        wgpu::Backend::Dx12 => "dx12",
-        wgpu::Backend::Gl => "gl",
-        wgpu::Backend::BrowserWebGpu => "webgpu",
-        wgpu::Backend::Noop => "noop",
+        rune_gpu::Backend::Vulkan => "vulkan",
+        rune_gpu::Backend::Metal => "metal",
+        rune_gpu::Backend::Dx12 => "dx12",
+        rune_gpu::Backend::Gl => "gl",
+        rune_gpu::Backend::BrowserWebGpu => "webgpu",
+        rune_gpu::Backend::Noop => "noop",
     }
 }
 
 /// Maps `wgpu::PresentMode` to a stable PascalCase static identifier for `meta.gpu.presentMode`.
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 #[inline]
-pub(crate) const fn present_mode_str(mode: wgpu::PresentMode) -> &'static str {
+pub(crate) const fn present_mode_str(mode: rune_gpu::PresentMode) -> &'static str {
     match mode {
-        wgpu::PresentMode::Fifo => "Fifo",
-        wgpu::PresentMode::FifoRelaxed => "FifoRelaxed",
-        wgpu::PresentMode::Immediate => "Immediate",
-        wgpu::PresentMode::Mailbox => "Mailbox",
-        wgpu::PresentMode::AutoVsync => "AutoVsync",
-        wgpu::PresentMode::AutoNoVsync => "AutoNoVsync",
+        rune_gpu::PresentMode::Fifo => "Fifo",
+        rune_gpu::PresentMode::FifoRelaxed => "FifoRelaxed",
+        rune_gpu::PresentMode::Immediate => "Immediate",
+        rune_gpu::PresentMode::Mailbox => "Mailbox",
+        rune_gpu::PresentMode::AutoVsync => "AutoVsync",
+        rune_gpu::PresentMode::AutoNoVsync => "AutoNoVsync",
     }
 }
 
@@ -78,7 +78,7 @@ pub(crate) const fn present_mode_str(mode: wgpu::PresentMode) -> &'static str {
 #[cfg(target_os = "android")]
 pub(crate) fn build_gpu_meta(
     gpu: &crate::render::Gpu,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
 ) -> crate::GpuMeta {
     let info = gpu.adapter.get_info();
     crate::GpuMeta {
@@ -222,7 +222,7 @@ impl AndroidGpuTelemetry {
         gate_epoch: u64,
         renderer: &crate::render::Renderer,
         gpu: &crate::render::Gpu,
-        config: Option<&wgpu::SurfaceConfiguration>,
+        config: Option<&rune_gpu::SurfaceConfiguration>,
         damage: crate::platform::embed_frame::EmbedDamageReport,
     ) {
         let draw_stats = renderer.take_frame_draw_stats();

@@ -8,9 +8,9 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use winit::event::{ElementState, WindowEvent};
-use winit::event_loop::EventLoopProxy;
-use winit::window::Window;
+use rune_window::event::{ElementState, WindowEvent};
+use rune_window::event_loop::EventLoopProxy;
+use rune_window::window::Window;
 
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::render::{Instance, Renderer};
@@ -55,7 +55,7 @@ pub(crate) fn notify_opened() {
 
 struct SlotGpu {
     renderer: Renderer,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     srgb_blend: bool,
 }
 
@@ -307,7 +307,7 @@ impl WebWindows {
     pub(super) fn has_live_pending(&self) -> bool { self.last_live_pending }
     pub(super) fn earliest_deadline(&self) -> Option<f64> { self.last_deadline }
     pub(super) fn has_live_renderer(&self, idx: usize) -> bool { self.gpu.get(idx).is_some_and(Option::is_some) }
-    pub(super) fn sync_handover_gpu(&mut self, adapter_info: Option<Arc<wgpu::AdapterInfo>>) {
+    pub(super) fn sync_handover_gpu(&mut self, adapter_info: Option<Arc<rune_gpu::AdapterInfo>>) {
         if !self.manager.has_visible() { return; }
         let gpu = &self.gpu;
         self.manager.for_each_slot_rt_mut(|idx, child| {
@@ -337,8 +337,8 @@ impl WebWindows {
     pub(super) fn draw_gpu_over(
         &mut self,
         side: &GpuSide,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
+        encoder: &mut rune_gpu::CommandEncoder,
+        target: &rune_gpu::TextureView,
         canvas_px: (u32, u32),
         proxy: &EventLoopProxy<Wake>,
     ) {
@@ -405,6 +405,7 @@ impl WebWindows {
             slot_gpu.renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
             slot_gpu.renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
             slot_gpu.renderer.set_backdrop_filters(rt.backdrop_filters());
+            slot_gpu.renderer.set_effect_backdrops(rt.effect_backdrops());
             slot_gpu.renderer.prepare_ui(&side.gpu.device, &side.gpu.queue, &mut rt.text.atlas, staged, canvas_px);
             slot_gpu.renderer.draw_over(encoder, target);
         });

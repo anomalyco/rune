@@ -1,4 +1,4 @@
-use parley::layout::Affinity;
+use crate::Affinity;
 use rune_core::tok::Family;
 
 use crate::layout::hash;
@@ -29,12 +29,12 @@ fn spec<'a>(
     }
 }
 
-fn line_start_x(line: &parley::Line<'_, crate::Ink>) -> f32 {
+fn line_start_x(line: &crate::LineView<'_>) -> f32 {
     let m = line.metrics();
     m.inline_min_coord + m.offset
 }
 
-fn line_right_x(line: &parley::Line<'_, crate::Ink>) -> f32 {
+fn line_right_x(line: &crate::LineView<'_>) -> f32 {
     let m = line.metrics();
     m.inline_min_coord + m.offset + m.advance - m.hanging_advance
 }
@@ -122,15 +122,15 @@ fn chars_aligns_continuation_lines_under_prefix_for_mono_and_varying_proportiona
 
     // Exact x of 'G' in "GET" on line 0 of paragraph "web".
     let get_x = cursor_geometry(
-        &parley::editing::Cursor::from_byte_index(&laid, get_byte, Affinity::Downstream),
+        &crate::Cursor::from_byte_index(&laid, get_byte, Affinity::Downstream),
         &laid,
         1.0,
-    ).x0 as f32;
+    ).x0;
     let post_x = cursor_geometry(
-        &parley::editing::Cursor::from_byte_index(&laid, post_byte, Affinity::Downstream),
+        &crate::Cursor::from_byte_index(&laid, post_byte, Affinity::Downstream),
         &laid,
         1.0,
-    ).x0 as f32;
+    ).x0;
     assert!(get_x > 30.0, "9 mono chars must have positive width: {get_x}");
     assert!((get_x - post_x).abs() < 0.5, "mono 9-char prefix widths should match: {get_x} vs {post_x}");
 
@@ -153,15 +153,15 @@ fn chars_aligns_continuation_lines_under_prefix_for_mono_and_varying_proportiona
     let wide_byte = prop.find("Wide").unwrap();
 
     let narrow_x = cursor_geometry(
-        &parley::editing::Cursor::from_byte_index(&prop_laid, narrow_byte, Affinity::Downstream),
+        &crate::Cursor::from_byte_index(&prop_laid, narrow_byte, Affinity::Downstream),
         &prop_laid,
         1.0,
-    ).x0 as f32;
+    ).x0;
     let wide_x = cursor_geometry(
-        &parley::editing::Cursor::from_byte_index(&prop_laid, wide_byte, Affinity::Downstream),
+        &crate::Cursor::from_byte_index(&prop_laid, wide_byte, Affinity::Downstream),
         &prop_laid,
         1.0,
-    ).x0 as f32;
+    ).x0;
     assert!(wide_x > narrow_x + 10.0, "expected WWW prefix ({wide_x}) wider than iii prefix ({narrow_x})");
 
     let p0: Vec<_> = prop_laid.lines().filter(|l| l.text_range().end <= wide_start).collect();
@@ -194,10 +194,10 @@ fn chars_respects_rich_spans_in_prefix() {
 
     let msg_byte = text.find("A rich").unwrap();
     let rich_msg_x = cursor_geometry(
-        &parley::editing::Cursor::from_byte_index(&rich_l, msg_byte, Affinity::Downstream),
+        &crate::Cursor::from_byte_index(&rich_l, msg_byte, Affinity::Downstream),
         &rich_l,
         1.0,
-    ).x0 as f32;
+    ).x0;
     let rich_cont_x = line_start_x(&rich_l.get(1).unwrap());
     let plain_cont_x = line_start_x(&plain_l.get(1).unwrap());
 
@@ -320,14 +320,14 @@ fn hit_testing_caret_and_selection_boxes_on_hanging_continuation_lines_ltr_and_r
 
     let l1 = laid.get(1).unwrap();
     let l1_start = l1.text_range().start;
-    let m1 = *l1.metrics();
+    let m1 = l1.metrics();
     let y1 = (m1.block_min_coord + m1.block_max_coord) * 0.5;
 
     // Caret at start of line 0 is at x=0; caret at start of continuation line 1 is at x=44.
-    let bb0 = cursor_geometry(&parley::editing::Cursor::from_byte_index(&laid, 0, Affinity::Downstream), &laid, 1.5);
-    let bb1 = cursor_geometry(&parley::editing::Cursor::from_byte_index(&laid, l1_start, Affinity::Downstream), &laid, 1.5);
+    let bb0 = cursor_geometry(&crate::Cursor::from_byte_index(&laid, 0, Affinity::Downstream), &laid, 1.5);
+    let bb1 = cursor_geometry(&crate::Cursor::from_byte_index(&laid, l1_start, Affinity::Downstream), &laid, 1.5);
     assert!(bb0.x0.abs() < 1.0, "line 0 caret x0={:?}", bb0);
-    assert!((bb1.x0 as f32 - 44.0).abs() < 1.0, "line 1 caret x0={:?}", bb1);
+    assert!((bb1.x0 - 44.0).abs() < 1.0, "line 1 caret x0={:?}", bb1);
 
     // Clicking in the empty hanging margin on line 1 (x=10 < 44) lands at the start of line 1.
     let hit_margin = cursor_from_point(&laid, 10.0, y1);
@@ -337,13 +337,13 @@ fn hit_testing_caret_and_selection_boxes_on_hanging_continuation_lines_ltr_and_r
     let boxes = range_boxes(&laid, 0, ltr.len(), false);
     assert!(boxes.len() >= 4);
     assert!(boxes[0].0.x0.abs() < 1.0, "para0 line0 box: {:?}", boxes[0].0);
-    assert!((boxes[1].0.x0 as f32 - 44.0).abs() < 1.0, "para0 cont box: {:?}", boxes[1].0);
+    assert!((boxes[1].0.x0 - 44.0).abs() < 1.0, "para0 cont box: {:?}", boxes[1].0);
     let api_byte = ltr.find("api").unwrap();
     let api_line_ix = laid.lines().position(|l| l.text_range().contains(&api_byte)).unwrap();
     let api_box = boxes.iter().find(|&&(_, li)| li == api_line_ix).unwrap();
     assert!(api_box.0.x0.abs() < 1.0, "para1 line0 box must start at 0: {:?}", api_box.0);
     let api_cont_box = boxes.iter().find(|&&(_, li)| li == api_line_ix + 1).unwrap();
-    assert!((api_cont_box.0.x0 as f32 - 44.0).abs() < 1.0, "para1 cont box must start at 44: {:?}", api_cont_box.0);
+    assert!((api_cont_box.0.x0 - 44.0).abs() < 1.0, "para1 cont box must start at 44: {:?}", api_cont_box.0);
 
     // 2. RTL hanging indent caret, hit-test in right margin, and selection boxes.
     let arabic = "مرحبا بالعالم هذه فقرة عربية طويلة نسبيا تلتف عبر عدة أسطر";
@@ -356,16 +356,16 @@ fn hit_testing_caret_and_selection_boxes_on_hanging_continuation_lines_ltr_and_r
     assert!(rtl.len() >= 2);
     let rl1 = rtl.get(1).unwrap();
     let rl1_start = rl1.text_range().start;
-    let rm1 = *rl1.metrics();
+    let rm1 = rl1.metrics();
     let ry1 = (rm1.block_min_coord + rm1.block_max_coord) * 0.5;
-    let r_bb1 = cursor_geometry(&parley::editing::Cursor::from_byte_index(&rtl, rl1_start, Affinity::Downstream), &rtl, 1.5);
-    assert!((r_bb1.x0 as f32 - (180.0 - 32.0)).abs() < 2.0, "RTL cont caret x0={:?}", r_bb1);
+    let r_bb1 = cursor_geometry(&crate::Cursor::from_byte_index(&rtl, rl1_start, Affinity::Downstream), &rtl, 1.5);
+    assert!((r_bb1.x0 - (180.0 - 32.0)).abs() < 2.0, "RTL cont caret x0={:?}", r_bb1);
     let r_hit = cursor_from_point(&rtl, 175.0, ry1);
     assert_eq!(r_hit.index(), rl1_start, "clicking in RTL right hanging margin must land at line 1 start");
     let r_boxes = range_boxes(&rtl, 0, arabic.len(), false);
     assert!(r_boxes.len() >= 2);
-    assert!((r_boxes[0].0.x1 as f32 - 180.0).abs() < 2.0, "RTL line0 selection x1={:?}", r_boxes[0].0);
-    assert!((r_boxes[1].0.x1 as f32 - (180.0 - 32.0)).abs() < 2.0, "RTL cont selection x1={:?}", r_boxes[1].0);
+    assert!((r_boxes[0].0.x1 - 180.0).abs() < 2.0, "RTL line0 selection x1={:?}", r_boxes[0].0);
+    assert!((r_boxes[1].0.x1 - (180.0 - 32.0)).abs() < 2.0, "RTL cont selection x1={:?}", r_boxes[1].0);
 }
 
 #[test]
@@ -500,7 +500,7 @@ fn edge_cases_unwrapped_single_line_empty_invalid_and_oversized_hanging_indent()
 
     for hang in [HangingIndent::None, HangingIndent::Points(32.0), HangingIndent::chars(8)] {
         let empty = ts.layout_for_spec(&spec("", body(), hang, TextDir::Fixed(Flow::Ltr)), 1.0, Some(160.0), Alignment::Start);
-        let bb = cursor_geometry(&parley::editing::Cursor::from_byte_index(&empty, 0, Affinity::Downstream), &empty, 1.5);
+        let bb = cursor_geometry(&crate::Cursor::from_byte_index(&empty, 0, Affinity::Downstream), &empty, 1.5);
         assert!(bb.x0.is_finite() && bb.x0.abs() < 0.5);
     }
 

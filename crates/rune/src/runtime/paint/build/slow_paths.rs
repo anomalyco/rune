@@ -81,7 +81,26 @@ impl RuntimeCore {
         pcold_buf: &mut Option<InhCold>,
     ) -> bool {
         if let Some(a) = self.tree.nodes[i].above.as_ref() {
-            if let Some(j) = anchor_index_live_in(
+            if a.rect.is_some() {
+                if let Some(raw_target) = a.explicit_target() {
+                    let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
+                    let saved = self.anchored_inh_rect(i, a, raw_target, p, pinh, &mut pc);
+                    *pcold_buf = Some(pc);
+                    self.paint.update_inh_mod(pinh, |m| m.scale = saved.1);
+                    self.paint.last_anchor_targets.insert(node_id, saved);
+                } else if self.subtree_exiting(i)
+                    && let Some((target, k, bounds)) =
+                        self.paint.last_anchor_targets.get(&node_id).copied()
+                {
+                    let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
+                    self.anchored_inh_at(i, a, target, k, bounds, ScaleMotion::Still, p, pinh, &mut pc);
+                    *pcold_buf = Some(pc);
+                    self.paint.update_inh_mod(pinh, |m| m.scale = k);
+                } else {
+                    self.suppress_unresolved_anchor_cold(i, parent_cold, *pinh, *pcold_buf);
+                    return false;
+                }
+            } else if let Some(j) = anchor_index_live_in(
                 &self.tree.nodes,
                 self.tree
                     .key_index_for(&self.tree.nodes, self.commit.commit_gen()),
@@ -380,6 +399,7 @@ impl RuntimeCore {
         gliding: bool,
         node_turn: Option<Turn>,
     ) -> Option<([f32; 4], [f32; 4])> {
+        let redacted = self.tree.node_is_secure(i);
         let n = &self.tree.nodes[i];
         let caret = n
             .input
@@ -399,7 +419,9 @@ impl RuntimeCore {
                     sc,
                     s,
                     gliding,
-                    &mut self.edit.input_scroll,
+                    redacted,
+                    &self.text,
+                    &mut self.edit,
                 )
             });
         if let Some((_, area)) = caret {
@@ -432,10 +454,11 @@ impl RuntimeCore {
         i: usize,
         s: f32,
         pinh: &Inh,
-        pcold: &InhCold,
+        pcold_buf: Option<&InhCold>,
         mq_ok: bool,
         clips: [[f32; 4]; 3],
     ) {
+        let pcold = pcold_buf.copied().unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
         let key_ix = self
             .tree
             .has_above
@@ -453,7 +476,7 @@ impl RuntimeCore {
             s,
             self.viewport,
             pinh,
-            pcold,
+            &pcold,
             i,
             mq_ok,
             clips,

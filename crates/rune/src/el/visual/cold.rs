@@ -211,6 +211,7 @@ pub struct VisualRare {
     /// `El::hold_landing_width`: an animated width change lands its contents and slides them.
     pub(crate) hold_landing: bool,
     pub(crate) row_face: Option<&'static str>,
+    pub(crate) adaptive_stream: Option<f32>,
     /// `El::press_color`: its text and icons' colour while a press on it is held.
     pub(crate) press_color: Option<Color>,
     /// `El::hover_border`: replacement border colour while hovered.
@@ -248,6 +249,8 @@ pub struct VisualRare {
     pub(crate) motion_snaps: bool,
     /// Spring both axes inside a growth row and wrap text at the presented width.
     pub(crate) reflow_motion: bool,
+    /// Paint the same clusters between the old and new wraps on this frame spring.
+    pub(crate) glide_wrap: bool,
     pub(crate) reflow_turn: Option<Box<[[crate::Spring; 2]; 2]>>,
     /// `El::hairline`: scales its thin axis by half around its midpoint at paint time, matching
     /// CSS `height: 1px; transform: scaleY(0.5)` across DPI scales.
@@ -467,6 +470,7 @@ impl Empty for VisualRare {
         launch_fill: None,
         hold_landing: false,
         row_face: None,
+        adaptive_stream: None,
         press_color: None,
         hover_border: None,
         press_border: None,
@@ -484,6 +488,7 @@ impl Empty for VisualRare {
         paint_contain: None,
         motion_snaps: false,
         reflow_motion: false,
+        glide_wrap: false,
         reflow_turn: None,
         hairline: false,
         no_offset_snap: false,

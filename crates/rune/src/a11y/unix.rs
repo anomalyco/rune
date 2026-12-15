@@ -1,30 +1,58 @@
-//! AT-SPI for a surface: AccessKit's Unix adapter registers the app on the accessibility bus
-//! once the desktop turns it on, with each surface as one of its windows. It needs no window
+//! AT-SPI2 for a surface: `rune_a11y::linux::Adapter` registers the app on the accessibility
+//! bus once the desktop turns it on, with each surface as one of its windows. It needs no window
 //! handle, so layer-shell overlays have a tree too.
 
-use accesskit::Rect;
+use rune_a11y::Rect;
 
 use super::{Actions, Activation, Deactivation};
 
-pub(super) struct Adapter(accesskit_unix::Adapter);
+pub(super) struct Adapter(rune_a11y::linux::Adapter);
 
 impl Adapter {
     pub(super) fn new(activation: Activation, actions: Actions, deactivation: Deactivation) -> Self {
         #[cfg(feature = "dbus")]
         status::watch(&activation.0);
-        Adapter(accesskit_unix::Adapter::new(activation, actions, deactivation))
+        Adapter(rune_a11y::linux::Adapter::new(
+            activation,
+            actions,
+            deactivation,
+        ))
     }
 
-    pub(super) fn update(&mut self, update: accesskit::TreeUpdate) {
-        self.0.update_if_active(|| update);
+}
+
+impl super::tree::TreeCommitTarget for Adapter {
+    fn commit_full(
+        &mut self,
+        shared: &mut rune_a11y::SharedA11yTree,
+        apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
+        apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+    ) {
+        self.0.commit_shared_full(shared, apply_reset, apply_diff);
     }
+
+    fn commit_delta(
+        &mut self,
+        shared: &mut rune_a11y::SharedA11yTree,
+        apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+    ) {
+        self.0.commit_shared_delta(shared, apply);
+    }
+}
+
+impl Adapter {
 
     pub(super) fn focus(&mut self, focused: bool) {
         self.0.update_window_focus_state(focused);
     }
 
     pub(super) fn bounds(&mut self, outer: [f64; 4], inner: [f64; 4]) {
-        let rect = |r: [f64; 4]| Rect { x0: r[0], y0: r[1], x1: r[0] + r[2], y1: r[1] + r[3] };
+        let rect = |r: [f64; 4]| Rect {
+            x0: r[0],
+            y0: r[1],
+            x1: r[0] + r[2],
+            y1: r[1] + r[3],
+        };
         self.0.set_root_window_bounds(rect(outer), rect(inner));
     }
 }

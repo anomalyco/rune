@@ -41,7 +41,7 @@ pub struct Uploads {
     /// Device cached on first upload so standalone renderers without an attached host `GpuHandle`
     /// (and `wasm32` renderers where `wgpu::Device` is `!Send`) can still recreate an oversized
     /// instance buffer on `trim_unused` / `give_back`.
-    pub device: Option<wgpu::Device>,
+    pub device: Option<rune_gpu::Device>,
     /// A compositor's `Frame::write_buffer`s, recorded into the frame's encoder as they come and
     /// sealed when it's submitted. Apart from `staging`, whose `submit` would seal them early.
     pub frame_writes: Option<Staging>,
@@ -281,7 +281,7 @@ impl Uploads {
         self.atlas_page_epochs[page] = state;
     }
 
-    pub fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
+    pub fn staging(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue) -> Staging {
         if self.device.is_none() {
             self.device = Some(device.clone());
         }
@@ -502,12 +502,11 @@ impl Renderer {
     /// quads or bypass `fill_masks` until handover commits.
     #[inline]
     pub(crate) fn effective_outline_support(&self, retain_cpu: bool) -> rune_text::outline::Support {
-        let support = self.uber.support();
-        if retain_cpu && support.draws_outlines() {
-            rune_text::outline::Support::MasksOnly
-        } else {
-            support
-        }
+        variant::windfoil_warm::effective_outline_support_for(
+            self.uber.support(),
+            cfg!(target_os = "android") && matches!(self.uber, variant::Uber::Classic),
+            retain_cpu,
+        )
     }
 }
 

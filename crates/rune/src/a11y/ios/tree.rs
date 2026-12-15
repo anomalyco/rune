@@ -1,12 +1,14 @@
-//! AccessKit tree mirror, reading-order walk, announcement diffing, and UIKit action synthesis
+//! Shared canonical accessibility tree walk, announcement diffing, and UIKit action synthesis
 //! for [`super::IosAdapter`].
 
 mod walk;
 
-use accesskit::{
-    Action, ActionData, ActionRequest, Affine, Node, NodeId, Role, ScrollUnit, TreeId,
-    TreeUpdate,
+use rune_a11y::{
+    A11yTree, Action, ActionData, ActionRequest, Affine, Node, NodeId, Role, ScrollUnit,
+    SharedA11yTree, TreeId,
 };
+#[cfg(test)]
+use rune_a11y::{NoopChangeHandler, TreeUpdate};
 
 use crate::a11y::roles;
 use crate::a11y::tree::ANNOUNCER;
@@ -36,154 +38,27 @@ struct WalkAcc {
     has_modal: bool,
 }
 
-/// Live mirror of Rune's AccessKit tree converted into iOS [`IosElement`] descriptors.
-#[derive(Default)]
-pub(crate) struct IosTreeState {
-    root: Option<NodeId>,
-    focus: Option<NodeId>,
-    nodes: HashMap<u64, Node>,
-    elements: Vec<IosElement>,
-    default_scroll: Option<(NodeId, (bool, bool))>,
-    had_modal: bool,
-    initialized: bool,
-    last_announcer: Option<String>,
-    last_live: HashMap<u64, String>,
-    last_focus: Option<NodeId>,
-}
+/// Zero-copy read view over the canonical [`A11yTree`] used during the iOS reading-order walk.
+pub(super) struct IosWalker<'a>(pub(super) &'a A11yTree);
 
-impl IosTreeState {
-    /// Clears all mirrored tree state (used on deactivation or teardown).
-    pub(crate) fn clear(&mut self) {
-        self.root = None;
-        self.focus = None;
-        self.nodes.clear();
-        self.elements.clear();
-        self.default_scroll = None;
-        self.had_modal = false;
-        self.initialized = false;
-        self.last_announcer = None;
-        self.last_live.clear();
-        self.last_focus = None;
+impl<'a> IosWalker<'a> {
+    #[inline]
+    pub(super) fn node(&self, id: NodeId) -> Option<&'a Node> {
+        self.0.entry(id).map(|e| &e.node)
     }
 
     #[inline]
-    pub(crate) fn elements(&self) -> &[IosElement] {
-        &self.elements
+    pub(super) fn focus(&self) -> NodeId {
+        self.0.focus_id()
     }
 
-    #[inline]
-    pub(crate) fn element_by_node(&self, id: NodeId) -> Option<&IosElement> {
-        self.elements.iter().find(|e| e.node_id == id)
-    }
-
-    #[inline]
-    pub(crate) fn has_modal(&self) -> bool {
-        self.had_modal
-    }
-
-    /// Applies an incremental or full [`TreeUpdate`] and returns whether the element list changed
-    /// plus any `UIAccessibilityPostNotification` events to post.
-    pub(crate) fn apply_update(&mut self, update: &TreeUpdate) -> IosUpdateOutcome {
-        if let Some(tree) = &update.tree {
-            self.nodes.clear();
-            self.root = Some(tree.root);
-        }
-        self.focus = Some(update.focus);
-        for (id, node) in &update.nodes {
-            self.nodes.insert(id.0, node.clone());
-        }
-
-        let Some(root) = self.root else {
-            return IosUpdateOutcome::default();
-        };
-
-        let mut acc = WalkAcc::default();
-        let ctx = WalkCtx {
-            transform: Affine::IDENTITY,
-            clip: None,
-            scroll: None,
-            in_modal: false,
-            is_root: true,
-        };
-        self.walk(root, ctx, &mut acc);
-
-        // Keep `self.nodes` bounded to the reachable tree so removed subtrees don't accumulate.
-        self.nodes.retain(|id, _| acc.reachable.contains(id));
-
-        let mut notifications = Vec::new();
-        self.collect_announcements(&acc.live_now, &mut notifications);
-
-        let changed = self.elements != acc.elements;
-        self.elements = acc.elements;
-        self.default_scroll = acc.first_scroll;
-
-        let new_focus = self
-            .focus
-            .filter(|&id| id != root && self.elements.iter().any(|e| e.node_id == id));
-        let focus_moved = self.initialized && new_focus != self.last_focus;
-        let modal_toggled = self.initialized && acc.has_modal != self.had_modal;
-
-        if modal_toggled {
-            notifications.push(IosNotification::ScreenChanged { focus: new_focus });
-        } else if self.initialized && (changed || focus_moved) {
-            notifications.push(IosNotification::LayoutChanged {
-                focus: focus_moved.then_some(new_focus).flatten(),
-            });
-        }
-
-        self.had_modal = acc.has_modal;
-        self.last_focus = new_focus;
-        self.initialized = true;
-
-        IosUpdateOutcome {
-            changed,
-            notifications,
-        }
-    }
-
-    fn collect_announcements(
-        &mut self,
-        live_now: &HashMap<u64, String>,
-        out: &mut Vec<IosNotification>,
-    ) {
-        // Dedicated `Tx::announce` live region (`ANNOUNCER`). Compare raw text (including Rune's
-        // alternating `\u{200B}` suffix) so identical repeated announcements still fire.
-        let raw_announcer = self
-            .nodes
-            .get(&ANNOUNCER.0)
-            .and_then(|n| n.label())
-            .filter(|s| !clean_announcement(s).is_empty())
-            .map(str::to_owned);
-        if raw_announcer != self.last_announcer {
-            if let Some(ref raw) = raw_announcer {
-                let spoken = clean_announcement(raw);
-                if !spoken.is_empty() && self.initialized {
-                    out.push(IosNotification::Announcement(spoken));
-                }
-            }
-            self.last_announcer = raw_announcer;
-        }
-
-        // Element-level live regions (`Role::Alert`, `Role::Status`, `El::live_region`).
-        if self.initialized {
-            for (&id, text) in live_now {
-                if !text.is_empty() && self.last_live.get(&id).map(String::as_str) != Some(text) {
-                    out.push(IosNotification::Announcement(text.clone()));
-                }
-            }
-        }
-        self.last_live.clear();
-        self.last_live
-            .extend(live_now.iter().map(|(&k, v)| (k, v.clone())));
-    }
-
-    fn direct_label(&self, node: &Node) -> Option<String> {
+    pub(super) fn direct_label(&self, node: &Node) -> Option<String> {
         if let Some(l) = node.label().filter(|s| non_blank(s)) {
             return Some(l.to_owned());
         }
         let mut out = String::new();
         for &ref_id in node.labelled_by() {
-            let Some(other) = self.nodes.get(&ref_id.0) else {
+            let Some(other) = self.node(ref_id) else {
                 continue;
             };
             let piece = if other.role() == Role::Label {
@@ -201,10 +76,10 @@ impl IosTreeState {
         (!out.is_empty()).then_some(out)
     }
 
-    fn text_runs_text(&self, node: &Node) -> Option<String> {
+    pub(super) fn text_runs_text(&self, node: &Node) -> Option<String> {
         let mut out = String::new();
         for &cid in node.children() {
-            if let Some(child) = self.nodes.get(&cid.0)
+            if let Some(child) = self.node(cid)
                 && child.role() == Role::TextRun
                 && let Some(v) = child.value()
             {
@@ -214,7 +89,7 @@ impl IosTreeState {
         non_blank(&out).then_some(out)
     }
 
-    fn resolve_label(&self, node: &Node) -> Option<String> {
+    pub(super) fn resolve_label(&self, node: &Node) -> Option<String> {
         if node.role() == Role::Label {
             return self
                 .direct_label(node)
@@ -225,7 +100,7 @@ impl IosTreeState {
             return Some(l);
         }
         if roles::named_from_content(node.role())
-            || roles::named_by_accesskit(node.role())
+            || roles::named_by_bridge(node.role())
             || matches!(
                 node.role(),
                 Role::Heading
@@ -268,7 +143,7 @@ impl IosTreeState {
         None
     }
 
-    fn resolve_spoken_text(&self, node: &Node) -> Option<String> {
+    pub(super) fn resolve_spoken_text(&self, node: &Node) -> Option<String> {
         self.resolve_label(node)
             .or_else(|| node.value().filter(|s| non_blank(s)).map(str::to_owned))
             .or_else(|| self.collect_descendant_text(node))
@@ -291,7 +166,7 @@ impl IosTreeState {
             if !seen.insert(cid.0) {
                 continue;
             }
-            let Some(child) = self.nodes.get(&cid.0) else {
+            let Some(child) = self.node(cid) else {
                 continue;
             };
             if child.is_hidden() || child.role() == Role::ListMarker {
@@ -320,10 +195,162 @@ impl IosTreeState {
             }
         }
     }
+}
 
-    /// Builds the AccessKit [`ActionRequest`] for UIKit's `accessibilityActivate`.
+/// Live view of Rune's canonical [`SharedA11yTree`] converted into iOS [`IosElement`] descriptors.
+#[derive(Default)]
+pub(crate) struct IosTreeState {
+    shared: Option<SharedA11yTree>,
+    elements: Vec<IosElement>,
+    default_scroll: Option<(NodeId, (bool, bool))>,
+    had_modal: bool,
+    initialized: bool,
+    last_announcer: Option<String>,
+    last_live: HashMap<u64, String>,
+    last_focus: Option<NodeId>,
+}
+
+impl IosTreeState {
+    /// Clears all retained iOS accessibility state (used on deactivation or teardown).
+    pub(crate) fn clear(&mut self) {
+        self.shared = None;
+        self.elements.clear();
+        self.default_scroll = None;
+        self.had_modal = false;
+        self.initialized = false;
+        self.last_announcer = None;
+        self.last_live.clear();
+        self.last_focus = None;
+    }
+
+    #[inline]
+    pub(crate) fn elements(&self) -> &[IosElement] {
+        &self.elements
+    }
+
+    #[inline]
+    pub(crate) fn element_by_node(&self, id: NodeId) -> Option<&IosElement> {
+        self.elements.iter().find(|e| e.node_id == id)
+    }
+
+    #[inline]
+    pub(crate) fn has_modal(&self) -> bool {
+        self.had_modal
+    }
+
+    /// Rebuilds the iOS element list and UIKit notifications directly from `shared` (zero mirror
+    /// map, zero `TreeUpdate` `Vec`).
+    pub(crate) fn sync_shared(&mut self, shared: SharedA11yTree) -> IosUpdateOutcome {
+        self.shared = Some(shared);
+        self.rebuild_from_shared()
+    }
+
+    /// Applies an incremental or full [`TreeUpdate`] in unit tests and returns the resulting
+    /// [`IosUpdateOutcome`].
+    #[cfg(test)]
+    pub(crate) fn apply_update(&mut self, update: &TreeUpdate) -> IosUpdateOutcome {
+        if update.tree.is_some() {
+            self.shared = Some(SharedA11yTree::new(A11yTree::new(update.clone(), true)));
+        } else if let Some(shared) = &self.shared {
+            shared
+                .write()
+                .apply_update(update.clone(), &mut NoopChangeHandler);
+        } else {
+            return IosUpdateOutcome::default();
+        }
+        self.rebuild_from_shared()
+    }
+
+    fn rebuild_from_shared(&mut self) -> IosUpdateOutcome {
+        let Some(shared) = self.shared.clone() else {
+            return IosUpdateOutcome::default();
+        };
+        let tree = shared.read();
+        if tree.is_empty() {
+            return IosUpdateOutcome::default();
+        }
+        let root = tree.root_id();
+        let focus = tree.focus_id();
+
+        let mut acc = WalkAcc::default();
+        let ctx = WalkCtx {
+            transform: Affine::IDENTITY,
+            clip: None,
+            scroll: None,
+            in_modal: false,
+            is_root: true,
+        };
+        IosWalker(&tree).walk(root, ctx, &mut acc);
+
+        let raw_announcer = tree
+            .entry(ANNOUNCER)
+            .and_then(|e| e.node.label())
+            .filter(|s| !clean_announcement(s).is_empty())
+            .map(str::to_owned);
+        drop(tree);
+
+        let mut notifications = Vec::new();
+        self.collect_announcements(raw_announcer, &acc.live_now, &mut notifications);
+
+        let changed = self.elements != acc.elements;
+        self.elements = acc.elements;
+        self.default_scroll = acc.first_scroll;
+
+        let new_focus = (focus != root && self.elements.iter().any(|e| e.node_id == focus))
+            .then_some(focus);
+        let focus_moved = self.initialized && new_focus != self.last_focus;
+        let modal_toggled = self.initialized && acc.has_modal != self.had_modal;
+
+        if modal_toggled {
+            notifications.push(IosNotification::ScreenChanged { focus: new_focus });
+        } else if self.initialized && (changed || focus_moved) {
+            notifications.push(IosNotification::LayoutChanged {
+                focus: focus_moved.then_some(new_focus).flatten(),
+            });
+        }
+
+        self.had_modal = acc.has_modal;
+        self.last_focus = new_focus;
+        self.initialized = true;
+
+        IosUpdateOutcome {
+            changed,
+            notifications,
+        }
+    }
+
+    fn collect_announcements(
+        &mut self,
+        raw_announcer: Option<String>,
+        live_now: &HashMap<u64, String>,
+        out: &mut Vec<IosNotification>,
+    ) {
+        if raw_announcer != self.last_announcer {
+            if let Some(ref raw) = raw_announcer {
+                let spoken = clean_announcement(raw);
+                if !spoken.is_empty() && self.initialized {
+                    out.push(IosNotification::Announcement(spoken));
+                }
+            }
+            self.last_announcer = raw_announcer;
+        }
+
+        if self.initialized {
+            for (&id, text) in live_now {
+                if !text.is_empty() && self.last_live.get(&id).map(String::as_str) != Some(text) {
+                    out.push(IosNotification::Announcement(text.clone()));
+                }
+            }
+        }
+        self.last_live.clear();
+        self.last_live
+            .extend(live_now.iter().map(|(&k, v)| (k, v.clone())));
+    }
+
+    /// Builds the [`ActionRequest`] for UIKit's `accessibilityActivate`.
     pub(crate) fn activate_request(&self, id: NodeId) -> Option<ActionRequest> {
-        let node = self.nodes.get(&id.0)?;
+        let tree = self.shared.as_ref()?.read();
+        let node = &tree.entry(id)?.node;
         if node.is_disabled() {
             return None;
         }
@@ -346,9 +373,10 @@ impl IosTreeState {
         })
     }
 
-    /// Builds the AccessKit [`ActionRequest`] for UIKit's `accessibilityIncrement`.
+    /// Builds the [`ActionRequest`] for UIKit's `accessibilityIncrement`.
     pub(crate) fn increment_request(&self, id: NodeId) -> Option<ActionRequest> {
-        let node = self.nodes.get(&id.0)?;
+        let tree = self.shared.as_ref()?.read();
+        let node = &tree.entry(id)?.node;
         if node.is_disabled() || !node.supports_action(Action::Increment) {
             return None;
         }
@@ -360,9 +388,10 @@ impl IosTreeState {
         })
     }
 
-    /// Builds the AccessKit [`ActionRequest`] for UIKit's `accessibilityDecrement`.
+    /// Builds the [`ActionRequest`] for UIKit's `accessibilityDecrement`.
     pub(crate) fn decrement_request(&self, id: NodeId) -> Option<ActionRequest> {
-        let node = self.nodes.get(&id.0)?;
+        let tree = self.shared.as_ref()?.read();
+        let node = &tree.entry(id)?.node;
         if node.is_disabled() || !node.supports_action(Action::Decrement) {
             return None;
         }
@@ -374,9 +403,10 @@ impl IosTreeState {
         })
     }
 
-    /// Builds the AccessKit [`ActionRequest`] for one `UIAccessibilityCustomAction`.
+    /// Builds the [`ActionRequest`] for one `UIAccessibilityCustomAction`.
     pub(crate) fn custom_action_request(&self, id: NodeId, action_id: i32) -> Option<ActionRequest> {
-        let node = self.nodes.get(&id.0)?;
+        let tree = self.shared.as_ref()?.read();
+        let node = &tree.entry(id)?.node;
         if node.is_disabled() || !node.supports_action(Action::CustomAction) {
             return None;
         }
@@ -391,9 +421,13 @@ impl IosTreeState {
         })
     }
 
-    /// Builds AccessKit requests for UIKit's `accessibilityElementDidBecomeFocused`.
+    /// Builds requests for UIKit's `accessibilityElementDidBecomeFocused`.
     pub(crate) fn focus_requests(&self, id: NodeId) -> Vec<ActionRequest> {
-        let Some(node) = self.nodes.get(&id.0) else {
+        let Some(shared) = self.shared.as_ref() else {
+            return Vec::new();
+        };
+        let tree = shared.read();
+        let Some(node) = tree.entry(id).map(|e| &e.node) else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -416,24 +450,26 @@ impl IosTreeState {
         out
     }
 
-    /// Builds the AccessKit page-scroll [`ActionRequest`] for UIKit's `accessibilityScroll:`.
+    /// Builds the page-scroll [`ActionRequest`] for UIKit's `accessibilityScroll:`.
     pub(crate) fn scroll_request(
         &self,
         target: Option<NodeId>,
         raw_direction: isize,
     ) -> Option<ActionRequest> {
+        let tree = self.shared.as_ref()?.read();
+        let focus = (!tree.is_empty()).then(|| tree.focus_id());
         let (scroll_id, (can_y, can_x)) = target
             .and_then(|id| self.element_by_node(id))
             .and_then(|el| el.scroll_container.map(|sid| (sid, el.scroll_axes)))
             .or_else(|| {
-                self.focus
+                focus
                     .and_then(|id| self.element_by_node(id))
                     .and_then(|el| el.scroll_container.map(|sid| (sid, el.scroll_axes)))
             })
             .or(self.default_scroll)?;
 
         let action = scroll_direction_to_action(raw_direction, can_y, can_x)?;
-        let scroll_node = self.nodes.get(&scroll_id.0)?;
+        let scroll_node = &tree.entry(scroll_id)?.node;
         if scroll_node.is_disabled() || !scroll_node.supports_action(action) {
             return None;
         }

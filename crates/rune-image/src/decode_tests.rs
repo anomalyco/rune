@@ -619,3 +619,269 @@ fn jpeg_and_webp_decoders_abort_cleanly_when_alive_is_false() {
     );
     assert!(webp_res.is_none(), "WebP decode must return None on cancellation");
 }
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn reentrant_wait_inside_waker_and_pixel_subscriber_does_not_deadlock() {
+    let slot: Arc<Mutex<Option<Image>>> = Arc::new(Mutex::new(None));
+    let waker_res: Arc<Mutex<Option<Result<[u32; 2], String>>>> = Arc::new(Mutex::new(None));
+    let waker_done = Arc::new(AtomicBool::new(false));
+    let (slot_w, res_w, done_w) = (Arc::clone(&slot), Arc::clone(&waker_res), Arc::clone(&waker_done));
+    let cache = ImageCache::new(Arc::new(move || {
+        let img = slot_w.lock().unwrap().clone().expect("image stored before gate release");
+        *res_w.lock().unwrap() = Some(img.wait().map_err(|e| e.to_string()));
+        done_w.store(true, Ordering::Release);
+    }));
+
+    let (release, gate) = mpsc::channel();
+    let img = cache.request(
+        [0xE9; 32],
+        Input::Gated(Box::new(Input::Rgba(2, 2, vec![255; 2 * 2 * 4].into())), gate),
+    );
+    *slot.lock().unwrap() = Some(img.clone());
+
+    let sub_res: Arc<Mutex<Option<Result<[u32; 2], String>>>> = Arc::new(Mutex::new(None));
+    let (img_sub, res_sub) = (img.clone(), Arc::clone(&sub_res));
+    let sub_wake = rune_core::live::Wake::new(Arc::new(move || {
+        *res_sub.lock().unwrap() = Some(img_sub.wait().map_err(|e| e.to_string()));
+    }));
+    let _sub = img.pixels().source.subscribe(&sub_wake);
+
+    // An external thread waiting on the same image must still wait until the cache waker finishes.
+    let (ext_tx, ext_rx) = mpsc::channel();
+    let (img_ext, done_ext) = (img.clone(), Arc::clone(&waker_done));
+    let ext = std::thread::spawn(move || {
+        let got = img_ext.wait().map_err(|e| e.to_string());
+        ext_tx.send((got, done_ext.load(Ordering::Acquire))).ok();
+    });
+
+    release.send(()).unwrap();
+    let (ext_got, saw_waker_done) = ext_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("external Image::wait() must complete without deadlocking");
+    ext.join().unwrap();
+
+    assert_eq!(ext_got, Ok([2, 2]));
+    assert!(saw_waker_done, "external Image::wait() must not unblock before the cache waker finishes");
+    assert_eq!(*waker_res.lock().unwrap(), Some(Ok([2, 2])));
+    assert_eq!(*sub_res.lock().unwrap(), Some(Ok([2, 2])));
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn panicking_pixel_subscriber_still_wakes_external_wait_callers() {
+    let image = Image::new(Arc::new(State::new([0xEA; 32], Pixels::new())));
+    let panic_wake = rune_core::live::Wake::new(Arc::new(|| {
+        panic!("simulated pixel subscriber panic");
+    }));
+    let _sub = image.pixels().source.subscribe(&panic_wake);
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (wait_tx, wait_rx) = mpsc::channel();
+    let img_wait = image.clone();
+    let waiter = std::thread::spawn(move || {
+        started_tx.send(()).ok();
+        wait_tx.send(img_wait.wait().map_err(|e| e.to_string())).ok();
+    });
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        image.finish(mip_chain(2, 1, &[200, 30, 30, 255, 200, 30, 30, 255]));
+    }));
+    assert!(res.is_err(), "panicking pixel subscriber must unwind out of finish");
+
+    let got = wait_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("external Image::wait() must not strand when a pixel subscriber panics");
+    waiter.join().unwrap();
+    assert_eq!(got, Ok([2, 1]));
+    assert_eq!(image.wait(), Ok([2, 1]));
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn canonical_follower_reentrant_wait_and_panicking_subscriber_never_deadlock_or_strand() {
+    let canonical = Image::new(Arc::new(State::new([0xEB; 32], Pixels::new())));
+    canonical.finish(mip_chain(4, 2, &[10, 20, 30, 255].repeat(4 * 2)));
+
+    // 1. Ready follower: pixel subscriber and waker both call follower.wait() re-entrantly while
+    //    an external waiter waits until the waker finishes; pixel subscriber fires once after ready.
+    let follower = Image::new(Arc::new(State::new([0xEC; 32], Pixels::new())));
+    let sub_calls = Arc::new(AtomicUsize::new(0));
+    let sub_seen: Arc<Mutex<Option<(bool, Result<[u32; 2], String>)>>> = Arc::new(Mutex::new(None));
+    let (f_sub, calls_s, seen_s) = (follower.clone(), Arc::clone(&sub_calls), Arc::clone(&sub_seen));
+    let sub_wake = rune_core::live::Wake::new(Arc::new(move || {
+        calls_s.fetch_add(1, Ordering::Relaxed);
+        *seen_s.lock().unwrap() = Some((f_sub.is_ready(), f_sub.wait().map_err(|e| e.to_string())));
+    }));
+    let _sub = follower.pixels().source.subscribe(&sub_wake);
+
+    let waker_res: Arc<Mutex<Option<Result<[u32; 2], String>>>> = Arc::new(Mutex::new(None));
+    let waker_done = Arc::new(AtomicBool::new(false));
+    let (f_w, res_w, done_w) = (follower.clone(), Arc::clone(&waker_res), Arc::clone(&waker_done));
+    let waker: rune_core::Waker = Arc::new(move || {
+        *res_w.lock().unwrap() = Some(f_w.wait().map_err(|e| e.to_string()));
+        done_w.store(true, Ordering::Release);
+    });
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (ext_tx, ext_rx) = mpsc::channel();
+    let (f_ext, done_ext) = (follower.clone(), Arc::clone(&waker_done));
+    let ext = std::thread::spawn(move || {
+        started_tx.send(()).ok();
+        let got = f_ext.wait().map_err(|e| e.to_string());
+        ext_tx.send((got, done_ext.load(Ordering::Acquire))).ok();
+    });
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    follower.finish_from_canonical(canonical.state(), Some(&waker));
+    let (ext_got, saw_waker_done) = ext_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("external follower wait must not deadlock");
+    ext.join().unwrap();
+    assert_eq!(ext_got, Ok([4, 2]));
+    assert!(saw_waker_done, "external follower wait must wait for follower waker");
+    assert_eq!(sub_calls.load(Ordering::Relaxed), 1, "follower pixel subscriber must fire once");
+    assert_eq!(*sub_seen.lock().unwrap(), Some((true, Ok([4, 2]))));
+    assert_eq!(*waker_res.lock().unwrap(), Some(Ok([4, 2])));
+
+    // 2. Ready follower with a panicking pixel subscriber still wakes external waiters.
+    let follower_panic = Image::new(Arc::new(State::new([0xED; 32], Pixels::new())));
+    let panic_wake = rune_core::live::Wake::new(Arc::new(|| panic!("follower subscriber panic")));
+    let _sub_p = follower_panic.pixels().source.subscribe(&panic_wake);
+
+    let (p_start_tx, p_start_rx) = mpsc::channel();
+    let (p_wait_tx, p_wait_rx) = mpsc::channel();
+    let f_p = follower_panic.clone();
+    let waiter_p = std::thread::spawn(move || {
+        p_start_tx.send(()).ok();
+        p_wait_tx.send(f_p.wait().map_err(|e| e.to_string())).ok();
+    });
+    p_start_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        follower_panic.finish_from_canonical(canonical.state(), None);
+    }));
+    assert!(unwind.is_err());
+    assert_eq!(p_wait_rx.recv_timeout(Duration::from_secs(5)), Ok(Ok([4, 2])));
+    waiter_p.join().unwrap();
+    assert_eq!(follower_panic.wait(), Ok([4, 2]));
+
+    // 3. Deferred follower: re-entrant wait + panicking subscriber neither deadlocks nor strands.
+    let follower_def = Image::new(Arc::new(State::new([0xEE; 32], Pixels::new())));
+    let def_reentrant: Arc<Mutex<Option<Result<[u32; 2], String>>>> = Arc::new(Mutex::new(None));
+    let (f_def_sub, def_res) = (follower_def.clone(), Arc::clone(&def_reentrant));
+    let def_wake = rune_core::live::Wake::new(Arc::new(move || {
+        *def_res.lock().unwrap() = Some(f_def_sub.wait().map_err(|e| e.to_string()));
+        panic!("deferred follower subscriber panic");
+    }));
+    let _sub_d = follower_def.pixels().source.subscribe(&def_wake);
+
+    let (d_start_tx, d_start_rx) = mpsc::channel();
+    let (d_wait_tx, d_wait_rx) = mpsc::channel();
+    let f_d = follower_def.clone();
+    let waiter_d = std::thread::spawn(move || {
+        d_start_tx.send(()).ok();
+        d_wait_tx.send(f_d.wait().map_err(|e| e.to_string())).ok();
+    });
+    d_start_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let def_unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = follower_def.populate_decoded_from_canonical(canonical.state(), true);
+    }));
+    assert!(def_unwind.is_err());
+    assert_eq!(*def_reentrant.lock().unwrap(), Some(Ok([4, 2])));
+    assert_eq!(d_wait_rx.recv_timeout(Duration::from_secs(5)), Ok(Ok([4, 2])));
+    waiter_d.join().unwrap();
+    assert!(!follower_def.is_ready());
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn two_followers_isolate_panicking_subscriber_and_wake_sibling_and_primary() {
+    let spawn_waiter = |img: Image| {
+        let (start_tx, start_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            start_tx.send(()).ok();
+            done_tx.send(img.wait().map_err(|e| e.to_string())).ok();
+        });
+        start_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        (handle, done_rx)
+    };
+
+    // 1. Ready drain_followers: follower #1's pixel subscriber panics; follower #2 and primary still complete.
+    let canonical = Image::new(Arc::new(State::new([0xEF; 32], Pixels::new())));
+    let follower_1 = Image::new(Arc::new(State::new([0xF0; 32], Pixels::new())));
+    let follower_2 = Image::new(Arc::new(State::new([0xF1; 32], Pixels::new())));
+
+    let f1_panic = rune_core::live::Wake::new(Arc::new(|| panic!("follower #1 subscriber panic")));
+    let _sub_f1 = follower_1.pixels().source.subscribe(&f1_panic);
+
+    let f2_waker_fired = Arc::new(AtomicBool::new(false));
+    let f2_flag = Arc::clone(&f2_waker_fired);
+    let f2_waker: rune_core::Waker = Arc::new(move || {
+        f2_flag.store(true, Ordering::Release);
+    });
+    if let crate::Followers::Decoding(list) = &mut *canonical.state().followers.lock().unwrap() {
+        list.push((Arc::downgrade(follower_1.state()), Arc::new(|| {})));
+        list.push((Arc::downgrade(follower_2.state()), f2_waker));
+    } else {
+        panic!("expected Followers::Decoding");
+    }
+
+    let (h_can, rx_can) = spawn_waiter(canonical.clone());
+    let (h_f1, rx_f1) = spawn_waiter(follower_1.clone());
+    let (h_f2, rx_f2) = spawn_waiter(follower_2.clone());
+
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        canonical.finish(mip_chain(4, 2, &[10, 20, 30, 255].repeat(4 * 2)));
+    }));
+    assert!(unwind.is_err(), "first follower panic must propagate via resume_unwind");
+
+    assert_eq!(rx_can.recv_timeout(Duration::from_secs(5)), Ok(Ok([4, 2])));
+    assert_eq!(rx_f1.recv_timeout(Duration::from_secs(5)), Ok(Ok([4, 2])));
+    assert_eq!(rx_f2.recv_timeout(Duration::from_secs(5)), Ok(Ok([4, 2])));
+    h_can.join().unwrap();
+    h_f1.join().unwrap();
+    h_f2.join().unwrap();
+    assert!(follower_2.is_ready(), "sibling follower #2 must finish ready despite follower #1 panic");
+    assert!(f2_waker_fired.load(Ordering::Acquire), "sibling follower #2 waker must fire");
+
+    // 2. Deferred notify_followers_decoded: deferred follower #1 panics; deferred follower #2 still wakes.
+    let def_can = Image::new(Arc::new(State::new([0xF2; 32], Pixels::new())));
+    let def_f1 = Image::new(Arc::new(State::new([0xF3; 32], Pixels::new())));
+    let def_f2 = Image::new(Arc::new(State::new([0xF4; 32], Pixels::new())));
+
+    let def_f1_panic = rune_core::live::Wake::new(Arc::new(|| panic!("deferred follower #1 panic")));
+    let _sub_df1 = def_f1.pixels().source.subscribe(&def_f1_panic);
+
+    if let crate::Followers::Decoding(list) = &mut *def_can.state().followers.lock().unwrap() {
+        list.push((Arc::downgrade(def_f1.state()), Arc::new(|| {})));
+        list.push((Arc::downgrade(def_f2.state()), Arc::new(|| {})));
+    } else {
+        panic!("expected Followers::Decoding");
+    }
+    assert!(
+        def_can
+            .state()
+            .decoded
+            .set(Ok(crate::DecodedSlot::Retained(Arc::new(
+                mip_chain(4, 2, &[10, 20, 30, 255].repeat(4 * 2)).unwrap(),
+            ))))
+            .is_ok()
+    );
+
+    let (h_df1, rx_df1) = spawn_waiter(def_f1.clone());
+    let (h_df2, rx_df2) = spawn_waiter(def_f2.clone());
+
+    let def_unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        def_can.notify_followers_decoded();
+    }));
+    assert!(def_unwind.is_err(), "deferred follower #1 panic must propagate after sibling completes");
+    assert_eq!(rx_df1.recv_timeout(Duration::from_secs(5)), Ok(Ok([4, 2])));
+    assert_eq!(rx_df2.recv_timeout(Duration::from_secs(5)), Ok(Ok([4, 2])));
+    h_df1.join().unwrap();
+    h_df2.join().unwrap();
+    assert!(!def_f2.is_ready());
+}

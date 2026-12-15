@@ -955,7 +955,7 @@ fn warm_nine_tab_switching_drops_text_layouts_on_park_and_splices_cleanly() {
     assert_eq!(
         rt_m.commit.memo.parked.retained_text_layout_count(),
         0,
-        "parked subtrees must drop Rc<Layout<Ink>> clones so TextSystem::trim_unused is never pinned"
+        "parked subtrees must drop Rc<BrokenParagraph> clones so TextSystem::trim_unused is never pinned"
     );
     assert!(rt_m.commit.memo.parked.accounted_bytes() <= super::MAX_PARKED_BYTES);
     assert!(rt_m.commit.memo.parked.lease_bytes() <= super::MAX_PARKED_BYTES);

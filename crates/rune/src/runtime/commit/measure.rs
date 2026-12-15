@@ -160,9 +160,9 @@ impl RuntimeCore {
             prev_eager_culls: self.commit.eager_scroll_cull.viewports(),
             eager_scroll_culls: None,
             caret, caret_read: false, window_size_read: cx::WindowSizeRead::NONE,
-            wm_state: self.host.wm_state, wm_state_read: false,
+            wm_state: self.host.wm_state, wm_state_read: false, window_focused_read: false,
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
-            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
+            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, shortcuts_inhibit_status_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
             layout_seen, layout_reads: Vec::new(), a11y_active,
             a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view), view_reads: (full && committing && self.commit.record_view_reads).then_some(&mut self.commit.view_reads),
             nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
@@ -217,6 +217,7 @@ impl Measurement<'_> {
             maximized: self.maximized,
             full_screen: self.full_screen,
             has_native_menubar: self.has_native_menubar,
+            app_menu_title: self.app_menu_title.clone(),
             keep_awake: self.keep_awake,
             system_chrome: self.system_chrome.clone(),
             window_backdrop: self.window_backdrop,
@@ -241,7 +242,7 @@ impl Measurement<'_> {
             system_hour_cycle: self.system_hour_cycle,
             system_reduced_motion: self.system_reduced_motion,
             double_click_interval: self.double_click_interval,
-            pointer_locked: self.pointer_locked,
+            pointer_locked: self.pointer_locked, window_focused: self.window_focused, window_focused_read: std::cell::Cell::new(false),
             pointer_mode: self.pointer_mode,
             reduced_motion: self.system_reduced_motion,
             time_scale: self.time_scale,
@@ -268,7 +269,7 @@ impl Measurement<'_> {
             edr_headroom_read: std::cell::Cell::new(false),
             shader_statuses: self.shader_statuses.clone(),
             shader_status_reads: Default::default(),
-            network_status: self.network_status.clone(), network_status_read: std::cell::Cell::new(false),
+            network_status: self.network_status.clone(), network_status_read: std::cell::Cell::new(false), shortcuts_inhibit_status: self.shortcuts_inhibit_status.clone(), shortcuts_inhibit_status_read: std::cell::Cell::new(false),
             clock_generation: self.clock_generation.clone(), clock_generation_read: std::cell::Cell::new(false),
             wall_now_ns: self.wall_now_ns.clone(),
             wall_wake: std::cell::Cell::new(None),
@@ -359,7 +360,7 @@ impl Measurement<'_> {
             cache, self.env, self.system_accent, self.system_reduced_motion,
             self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen,
             crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size,
-            self.viewport_metrics, cx.caret.clone(), cx.layout.clone(),
+            self.viewport_metrics, self.window_focused, cx.caret.clone(), cx.layout.clone(),
         )
     }
 
@@ -521,11 +522,11 @@ impl Measurement<'_> {
             titlebar: self.titlebar,
             caret_read: self.caret_read,
             window_size_read: Some(self.window_size_read),
-            wm_state_read: Some(self.wm_state_read),
+            wm_state_read: Some(self.wm_state_read), window_focused_read: Some(self.window_focused_read),
             primary_pointer_read: Some(self.primary_pointer_read),
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
-            network_status_read: Some(self.network_status_read),
+            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
             clock_generation_read: Some(self.clock_generation_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: Some(commit::AppDragCommitRead { mask: self.app_drag_read, drag: crate::app_drag::global_id().map(|id| (id, self.app_drag_pointer)) }),
@@ -630,12 +631,13 @@ impl Measurement<'_> {
             self.caret_read = cx.caret_read.get() || replayed.caret;
             self.window_size_read = cx.window_size_read.get().merge(replayed.window_size);
             self.wm_state_read = cx.wm_state_read.get();
+            self.window_focused_read = cx.window_focused_read.get() || replayed.window_focused;
             self.primary_pointer_read = cx.primary_pointer_read.get();
             self.edr_headroom_read = cx.edr_headroom_read.get() || replayed.edr_headroom;
             let mut shader_reads = cx.shader_status_reads.into_inner();
             for hash in replayed.shader_statuses { cx::shader_status::note_shader_read(&mut shader_reads, hash); }
             self.shader_status_reads = shader_reads;
-            self.network_status_read = cx.network_status_read.get() || replayed.network_status;
+            self.network_status_read = cx.network_status_read.get() || replayed.network_status; self.shortcuts_inhibit_status_read = cx.shortcuts_inhibit_status_read.get() || replayed.shortcuts_inhibit_status;
             self.clock_generation_read = cx.clock_generation_read.get() || replayed.clock_generation;
             self.view_wall_wake = match (cx.wall_wake.get(), replayed.wall_wake) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -756,11 +758,11 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) titlebar: crate::titlebar::TitlebarSet,
     pub(in crate::runtime) caret_read: bool,
     pub(in crate::runtime) window_size_read: Option<cx::WindowSizeRead>,
-    pub(in crate::runtime) wm_state_read: Option<bool>,
+    pub(in crate::runtime) wm_state_read: Option<bool>, pub(in crate::runtime) window_focused_read: Option<bool>,
     pub(in crate::runtime) primary_pointer_read: Option<bool>,
     pub(in crate::runtime) edr_headroom_read: Option<bool>,
     pub(in crate::runtime) shader_status_reads: Option<Vec<u64>>,
-    pub(in crate::runtime) network_status_read: Option<bool>,
+    pub(in crate::runtime) network_status_read: Option<bool>, pub(in crate::runtime) shortcuts_inhibit_status_read: Option<bool>,
     pub(in crate::runtime) clock_generation_read: Option<bool>,
     pub(in crate::runtime) view_wall_wake: Option<Option<i128>>,
     pub(in crate::runtime) app_drag_read: Option<AppDragCommitRead>,

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rune::accesskit::NodeId;
+use rune::a11y::NodeId;
 use rune::{Cx, Env, ImageCache, Runtime};
 
 use super::*;

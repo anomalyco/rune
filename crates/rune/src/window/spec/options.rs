@@ -15,6 +15,7 @@ pub(crate) struct WindowOptionsExtra {
     pub(crate) resize_edges: Option<super::ResizeEdges>,
     pub(crate) transient: super::TransientSpec,
     pub(crate) inspect_deny_input: bool,
+    pub(crate) rest_after: Option<std::time::Duration>,
 }
 
 #[non_exhaustive]
@@ -128,6 +129,12 @@ impl WindowOptions {
             min_size: Some((0.0, 0.0)), max_size: None, resizable: true, extra: None,
         }
     }
+    /// How long this window stays idle after presenting a frame before giving back unused
+    /// renderer and runtime caches (default `2 s`), like [`App::rest_after`](crate::App::rest_after).
+    /// Low-memory pressure still clamps to `1 s`, sustained active drawing still trims every
+    /// `30 s`, and hiding or full occlusion still gives back everything immediately.
+    pub fn rest_after(mut self, after: std::time::Duration) -> Self { self.extra_mut().rest_after = Some(after); self }
+    pub(crate) fn rest_after_override(&self) -> Option<std::time::Duration> { self.extra.as_ref().and_then(|e| e.rest_after) }
     /// Refuses synthetic `--inspect-socket` `input` and `action` calls for this window while
     /// keeping read-only inspection (`tree`, `tree.diff`, `find`, `snap`) available.
     pub fn inspect_deny_input(mut self, deny: bool) -> Self { self.extra_mut().inspect_deny_input = deny; self }
@@ -138,24 +145,27 @@ impl WindowOptions {
         mut self, target: &mut WindowOptions, mac: &mut MacWindowOptions,
         win: &mut WindowsWindowOptions, linux: &mut LinuxWindowOptions,
         edges: &mut super::ResizeEdges, tr: &mut super::TransientSpec,
-    ) {
+    ) -> Option<std::time::Duration> {
         *mac = MacWindowOptions::default();
         *win = WindowsWindowOptions::default();
         *linux = LinuxWindowOptions::default();
-        self.apply_pending_extra(mac, win, linux, edges, tr);
+        let rest_after = self.apply_pending_extra(mac, win, linux, edges, tr);
         *target = self;
+        rest_after
     }
     pub(crate) fn apply_pending_extra(
         &mut self, mac: &mut MacWindowOptions, win: &mut WindowsWindowOptions,
         linux: &mut LinuxWindowOptions, edges: &mut super::ResizeEdges, tr: &mut super::TransientSpec,
-    ) {
-        let Some(extra) = self.extra.as_mut() else { return };
+    ) -> Option<std::time::Duration> {
+        let extra = self.extra.as_mut()?;
         if let Some(n) = extra.native.take() { *mac = n; }
         if let Some(w) = extra.windows.take() { *win = w; }
         if let Some(l) = extra.linux.take() { *linux = l; }
         if let Some(e) = extra.resize_edges.take() { *edges = e; }
+        let rest_after = extra.rest_after.take();
         tr.merge_from(std::mem::take(&mut extra.transient));
         if !extra.inspect_deny_input { self.extra = None; }
+        rest_after
     }
 
     /// The window's minimum and maximum content sizes, with `AppSpec::min_size` as the
@@ -216,8 +226,8 @@ impl WindowOptions {
 /// Whether a Windows window should set `WS_EX_NOREDIRECTIONBITMAP`: only when the window is
 /// transparent and DirectComposition (`DxgiFromVisual`) is active.
 #[cfg(any(target_os = "windows", test))]
-pub(crate) const fn needs_no_redirection_bitmap(transparent: bool, swapchain: wgpu::Dx12SwapchainKind) -> bool {
-    transparent && matches!(swapchain, wgpu::Dx12SwapchainKind::DxgiFromVisual)
+pub(crate) const fn needs_no_redirection_bitmap(transparent: bool, swapchain: rune_gpu::Dx12SwapchainKind) -> bool {
+    transparent && matches!(swapchain, rune_gpu::Dx12SwapchainKind::DxgiFromVisual)
 }
 
 /// Colour space for a macOS window's presentation (`NSWindow.colorSpace` and its

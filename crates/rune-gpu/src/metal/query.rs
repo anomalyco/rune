@@ -177,7 +177,7 @@ pub(super) fn probe_counter_caps(device: &ProtocolObject<dyn MTLDevice>) -> Coun
 /// `"timestamp"` counter set.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn supported(device: &Obj<dyn MTLDevice>) -> bool {
-    probe_counter_caps(&**device).timestamp_stage
+    probe_counter_caps(device).timestamp_stage
 }
 
 fn alloc_counter_buffer(
@@ -320,11 +320,22 @@ fn attach_pass_timestamps(
     shared: &Shared,
     keep: &mut Keep,
     query_set: &wgpu::QuerySet,
-    (beginning, end): (Option<u32>, Option<u32>),
+    indices: (Option<u32>, Option<u32>),
     caller: &str,
     attach: impl FnOnce(&ProtocolObject<dyn MTLCounterSampleBuffer>, usize, usize),
 ) -> bool {
     let Some(set) = query_set.as_custom::<QuerySet>() else { return false };
+    attach_pass_timestamps_set(shared, keep, set, indices, caller, attach)
+}
+
+fn attach_pass_timestamps_set(
+    shared: &Shared,
+    keep: &mut Keep,
+    set: &QuerySet,
+    (beginning, end): (Option<u32>, Option<u32>),
+    caller: &str,
+    attach: impl FnOnce(&ProtocolObject<dyn MTLCounterSampleBuffer>, usize, usize),
+) -> bool {
     if !set.raw.is_valid() { return false }
     let Some(kind) = set.kind else { return false };
     match validate_pass_timestamp_writes(kind, set.count, beginning, end, caller) {
@@ -394,6 +405,60 @@ pub(super) fn attach_compute_timestamps(
     })
 }
 
+/// Direct zero-vtable variant of `attach_render_timestamps` for `metal::exports`.
+pub(super) fn attach_render_timestamps_direct(
+    shared: &Shared,
+    d: &MTLRenderPassDescriptor,
+    keep: &mut Keep,
+    ts: Option<(&QuerySet, Option<u32>, Option<u32>)>,
+) -> bool {
+    let Some((set, beginning, end)) = ts else { return true };
+    attach_pass_timestamps_set(
+        shared,
+        keep,
+        set,
+        (beginning, end),
+        "CommandEncoder::begin_render_pass",
+        |sample_buf, start, end| {
+            // SAFETY: attachment 0 exists on every `MTLRenderPassDescriptor`, and indices are validated.
+            unsafe {
+                let attachment = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
+                attachment.setSampleBuffer(Some(sample_buf));
+                attachment.setStartOfVertexSampleIndex(start);
+                attachment.setEndOfVertexSampleIndex(MTLCounterDontSample);
+                attachment.setStartOfFragmentSampleIndex(MTLCounterDontSample);
+                attachment.setEndOfFragmentSampleIndex(end);
+            }
+        },
+    )
+}
+
+/// Direct zero-vtable variant of `attach_compute_timestamps` for `metal::exports`.
+pub(super) fn attach_compute_timestamps_direct(
+    shared: &Shared,
+    d: &MTLComputePassDescriptor,
+    keep: &mut Keep,
+    ts: Option<(&QuerySet, Option<u32>, Option<u32>)>,
+) -> bool {
+    let Some((set, beginning, end)) = ts else { return true };
+    attach_pass_timestamps_set(
+        shared,
+        keep,
+        set,
+        (beginning, end),
+        "CommandEncoder::begin_compute_pass",
+        |sample_buf, start, end| {
+            // SAFETY: attachment 0 exists on every `MTLComputePassDescriptor`, and indices are validated.
+            unsafe {
+                let attachment = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
+                attachment.setSampleBuffer(Some(sample_buf));
+                attachment.setStartOfEncoderSampleIndex(start);
+                attachment.setEndOfEncoderSampleIndex(end);
+            }
+        },
+    )
+}
+
 /// Validates and attaches `occlusion_query_set` as `visibilityResultBuffer` on
 /// `MTLRenderPassDescriptor`. Returns `Err(())` when the pass should be invalidated.
 pub(super) fn attach_render_occlusion(
@@ -404,6 +469,17 @@ pub(super) fn attach_render_occlusion(
 ) -> Result<Option<Box<OcclusionTracker>>, ()> {
     let Some(query_set) = query_set else { return Ok(None) };
     let Some(set) = query_set.as_custom::<QuerySet>() else { return Err(()) };
+    attach_render_occlusion_direct(shared, d, keep, Some(set))
+}
+
+/// Direct zero-vtable variant of `attach_render_occlusion` for `metal::exports`.
+pub(super) fn attach_render_occlusion_direct(
+    shared: &Shared,
+    d: &MTLRenderPassDescriptor,
+    keep: &mut Keep,
+    query_set: Option<&QuerySet>,
+) -> Result<Option<Box<OcclusionTracker>>, ()> {
+    let Some(set) = query_set else { return Ok(None) };
     if !set.raw.is_valid() {
         return Err(());
     }
@@ -511,6 +587,15 @@ fn validate_timestamp_write<'a>(
     get_shared: impl FnOnce() -> Arc<Shared>,
 ) -> Option<(Arc<Shared>, &'a Arc<QueryRaw>)> {
     let set = set.as_custom::<QuerySet>()?;
+    validate_timestamp_write_direct(set, query_index, spec, get_shared)
+}
+
+fn validate_timestamp_write_direct<'a>(
+    set: &'a QuerySet,
+    query_index: u32,
+    spec: &TimestampWriteSpec,
+    get_shared: impl FnOnce() -> Arc<Shared>,
+) -> Option<(Arc<Shared>, &'a Arc<QueryRaw>)> {
     if !set.raw.is_valid() { return None }
     let shared = get_shared();
     if !(spec.supported)(shared.counter_caps) {
@@ -540,7 +625,16 @@ pub(super) fn encode_write_timestamp(
     set: &DispatchQuerySet,
     query_index: u32,
 ) {
-    let Some((shared, raw_arc)) = validate_timestamp_write(set, query_index, &ENCODER_TIMESTAMP, || encoder.shared_arc()) else { return };
+    let Some(set) = set.as_custom::<QuerySet>() else { return };
+    encode_write_timestamp_direct(encoder, set, query_index);
+}
+
+pub(super) fn encode_write_timestamp_direct(
+    encoder: &MetalEncoder,
+    set: &QuerySet,
+    query_index: u32,
+) {
+    let Some((shared, raw_arc)) = validate_timestamp_write_direct(set, query_index, &ENCODER_TIMESTAMP, || encoder.shared_arc()) else { return };
     let raw_arc = raw_arc.clone();
     if shared.counter_caps.blit_boundary {
         encoder.with_rec(|rec| {

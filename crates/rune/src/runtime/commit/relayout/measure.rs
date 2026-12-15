@@ -37,7 +37,7 @@ impl Measurement<'_> {
                 copy.clear_run_layout();
                 copy.clear_tabular_layout();
                 nodes.push(copy);
-            } else if slot.has_table_overflow() {
+            } else if slot.has_table_overflow() || slot.glide_layout().is_some() {
                 let mut n = Node::clone_moved(slot);
                 n.set_virtual_mount(false);
                 nodes.push(n);
@@ -154,10 +154,11 @@ impl Measurement<'_> {
             caret_read: self.caret_read,
             window_size_read: None,
             wm_state_read: None,
+            window_focused_read: None,
             primary_pointer_read: None,
             edr_headroom_read: None,
             shader_status_reads: None,
-            network_status_read: None,
+            network_status_read: None, shortcuts_inhibit_status_read: None,
             clock_generation_read: None,
             view_wall_wake: None,
             app_drag_read: None,

@@ -17,13 +17,15 @@ mod dep_scratch;
 pub(crate) use api::{
     read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
     read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
-    read_network_status, read_popup_open, read_selection, read_shader_status, read_system_chrome,
-    read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_height,
+    read_network_status, read_popup_open, read_selection, read_shader_status,
+    read_shortcuts_inhibit_status, read_system_chrome, read_unoccluded_viewport_size,
+    read_visible_viewport, read_wall_wake, read_window_focused, read_window_height,
     read_window_size, read_window_width,
 };
 pub use api::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
-    window_layout, window_layout_in, window_layout_in_with, window_layout_with,
+    window_height, window_layout, window_layout_in, window_layout_in_with, window_layout_with,
+    window_size, window_width,
 };
 pub(super) use dep_scratch::{DepScratch, trim_dep_scratch_pool};
 
@@ -52,6 +54,8 @@ pub(super) enum Read {
     UnoccludedViewportSize((f32, f32)),
     /// A `Cx::keyboard_resizes_viewport` read, and the flag it returned.
     KeyboardResizesViewport(bool),
+    /// A `Cx::window_focused` read, and the focused state it returned.
+    WindowFocused(bool),
     /// A `Cx::popup_menu_fallback_open` or `PopupMenuRequest::is_open` read: its live shared flag
     /// and the open state it returned.
     PopupOpen(Rc<Cell<bool>>, bool),
@@ -70,6 +74,8 @@ pub(super) enum Read {
     WallWake(Rc<Cell<i128>>, i128),
     /// A `Cx::system_chrome` read: its live shared cell and the preferences it returned.
     SystemChrome(Rc<Cell<crate::SystemChrome>>, crate::SystemChrome),
+    /// A `Cx::shortcuts_inhibit_status` read: its live shared cell and the status it returned.
+    ShortcutsInhibitStatus(Rc<Cell<crate::ShortcutsInhibitStatus>>, crate::ShortcutsInhibitStatus),
 }
 
 impl PartialEq for Read {
@@ -86,6 +92,7 @@ impl PartialEq for Read {
             (Read::VisibleViewport(a), Read::VisibleViewport(b)) => a == b,
             (Read::UnoccludedViewportSize(a), Read::UnoccludedViewportSize(b)) => a == b,
             (Read::KeyboardResizesViewport(a), Read::KeyboardResizesViewport(b)) => a == b,
+            (Read::WindowFocused(a), Read::WindowFocused(b)) => a == b,
             (Read::PopupOpen(a, x), Read::PopupOpen(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::EdrHeadroom(a, x), Read::EdrHeadroom(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::ShaderStatus(a, ha, sa), Read::ShaderStatus(b, hb, sb)) => a.ptr_eq(b) && ha == hb && sa == sb,
@@ -93,6 +100,7 @@ impl PartialEq for Read {
             (Read::ClockGeneration(a, x), Read::ClockGeneration(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::WallWake(a, x), Read::WallWake(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::SystemChrome(a, x), Read::SystemChrome(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::ShortcutsInhibitStatus(a, x), Read::ShortcutsInhibitStatus(b, y)) => Rc::ptr_eq(a, b) && x == y,
             _ => false,
         }
     }
@@ -104,6 +112,7 @@ pub(super) struct Seen {
     pub(super) layout: LayoutRects,
     pub(super) window_size: (f32, f32),
     pub(super) viewport_metrics: crate::runtime::ViewportMetrics,
+    pub(super) window_focused: bool,
 }
 
 impl Seen {
@@ -121,6 +130,7 @@ impl Seen {
             Read::VisibleViewport(rect) => self.viewport_metrics.visible == *rect,
             Read::UnoccludedViewportSize(size) => self.viewport_metrics.unoccluded == *size,
             Read::KeyboardResizesViewport(resizes) => self.viewport_metrics.keyboard_resizes == *resizes,
+            Read::WindowFocused(focused) => self.window_focused == *focused,
             Read::PopupOpen(flag, open) => flag.get() == *open,
             Read::EdrHeadroom(cell, value) => cell.get() == *value,
             Read::ShaderStatus(cell, hash, status) => cell.get(*hash) == *status,
@@ -128,6 +138,7 @@ impl Seen {
             Read::ClockGeneration(cell, generation) => cell.get() == *generation,
             Read::WallWake(cell, deadline_ns) => cell.get() < *deadline_ns,
             Read::SystemChrome(cell, value) => cell.get() == *value,
+            Read::ShortcutsInhibitStatus(cell, value) => cell.get() == *value,
         }
     }
 }
@@ -159,6 +170,7 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
             | Read::KeyboardResizesViewport(_) => {
                 replayed.window_size = crate::runtime::WindowSizeRead::BOTH;
             }
+            Read::WindowFocused(..) => replayed.window_focused = true,
             Read::PopupOpen(..) => {}
             Read::EdrHeadroom(..) => replayed.edr_headroom = true,
             Read::ShaderStatus(_, hash, _) => crate::runtime::note_shader_read(&mut replayed.shader_statuses, *hash),
@@ -171,6 +183,7 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
                 });
             }
             Read::SystemChrome(..) => {}
+            Read::ShortcutsInhibitStatus(..) => replayed.shortcuts_inhibit_status = true,
         }
     }
 }
@@ -218,9 +231,11 @@ pub(super) fn note_reads(
 pub(crate) struct Replayed {
     pub(crate) caret: bool,
     pub(crate) window_size: crate::runtime::WindowSizeRead,
+    pub(crate) window_focused: bool,
     pub(crate) edr_headroom: bool,
     pub(crate) shader_statuses: Vec<u64>,
     pub(crate) network_status: bool,
+    pub(crate) shortcuts_inhibit_status: bool,
     pub(crate) clock_generation: bool,
     pub(crate) wall_wake: Option<i128>,
     pub(crate) retained_seen: bool,
@@ -357,13 +372,15 @@ impl Reads {
                 | Read::VisibleViewport(_)
                 | Read::UnoccludedViewportSize(_)
                 | Read::KeyboardResizesViewport(_)
+                | Read::WindowFocused(_)
                 | Read::PopupOpen(..)
                 | Read::EdrHeadroom(..)
                 | Read::ShaderStatus(..)
                 | Read::NetworkStatus(..)
                 | Read::ClockGeneration(..)
                 | Read::WallWake(..)
-                | Read::SystemChrome(..) => {}
+                | Read::SystemChrome(..)
+                | Read::ShortcutsInhibitStatus(..) => {}
             }
         }
     }
@@ -407,6 +424,7 @@ fn end_recording(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RetainedRegionReads {
     pub(crate) window_size: crate::runtime::WindowSizeRead,
+    pub(crate) window_focused: bool,
     pub(crate) clock_generation: bool,
     pub(crate) wall_wake: Option<i128>,
 }
@@ -414,6 +432,7 @@ pub(crate) struct RetainedRegionReads {
 impl RetainedRegionReads {
     pub(crate) const NONE: Self = Self {
         window_size: crate::runtime::WindowSizeRead::NONE,
+        window_focused: false,
         clock_generation: false,
         wall_wake: None,
     };
@@ -422,6 +441,7 @@ impl RetainedRegionReads {
     pub(crate) fn merge(self, other: Self) -> Self {
         Self {
             window_size: self.window_size.merge(other.window_size),
+            window_focused: self.window_focused || other.window_focused,
             clock_generation: self.clock_generation || other.clock_generation,
             wall_wake: match (self.wall_wake, other.wall_wake) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -433,6 +453,7 @@ impl RetainedRegionReads {
     #[inline]
     pub(crate) fn is_empty(self) -> bool {
         self.window_size == crate::runtime::WindowSizeRead::NONE
+            && !self.window_focused
             && !self.clock_generation
             && self.wall_wake.is_none()
     }
@@ -452,6 +473,7 @@ pub(crate) fn in_retained_region_reads<R>(
                 SCOPES.with_borrow_mut(|scopes| {
                     if let Some(s) = scopes.last_mut() {
                         s.replayed.window_size = prev.window_size;
+                        s.replayed.window_focused = prev.window_focused;
                         s.replayed.clock_generation = prev.clock_generation;
                         s.replayed.wall_wake = prev.wall_wake;
                     }
@@ -465,6 +487,7 @@ pub(crate) fn in_retained_region_reads<R>(
                 &mut s.replayed.window_size,
                 crate::runtime::WindowSizeRead::NONE,
             ),
+            window_focused: std::mem::replace(&mut s.replayed.window_focused, false),
             clock_generation: std::mem::replace(&mut s.replayed.clock_generation, false),
             wall_wake: s.replayed.wall_wake.take(),
         })
@@ -476,6 +499,7 @@ pub(crate) fn in_retained_region_reads<R>(
             let prev = restore.0.take().unwrap_or(RetainedRegionReads::NONE);
             RetainedRegionReads {
                 window_size: std::mem::replace(&mut s.replayed.window_size, prev.window_size),
+                window_focused: std::mem::replace(&mut s.replayed.window_focused, prev.window_focused),
                 clock_generation: std::mem::replace(
                     &mut s.replayed.clock_generation,
                     prev.clock_generation,

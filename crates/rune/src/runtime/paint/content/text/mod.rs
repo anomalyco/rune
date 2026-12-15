@@ -5,11 +5,13 @@ mod effects;
 mod field;
 mod glyphs;
 mod gradient;
+mod opening;
 mod path;
 
 pub(in crate::runtime) use gradient::GradientGlyphCache;
 
 use super::{icon::IconPaint, *};
+use opening::Opening;
 
 /// Shared per-leaf geometry and paint state across text setup, field overlays, decorations and
 /// glyph emission.
@@ -93,10 +95,82 @@ impl RuntimeCore {
         }
         let has_grad = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_gradient);
         let has_path = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_path);
+        let mut opening = None;
+        let mut rtl_opening = false;
+        let (ins, x0, x1, y0, y1, mut origin, mut still_origin) = {
+            let n = &self.tree.nodes[i];
+            let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
+                self.text.set_emit(crate::text::outline::Emit::Atlas);
+                return None;
+            };
+            let flow = laid.view();
+            let raw_ins = self.tree.tables.node_inset(n);
+            let ins = raw_ins.map(|v| v * zk * s);
+            let zr = if cover.is_none() && n.input.is_none() && ((sc - 1.0).abs() <= 1e-5 || moving_to_one) {
+                [zr[0] + exact_off[0], zr[1] + exact_off[1], zr[2] + exact_off[0], zr[3] + exact_off[1]]
+            } else {
+                zr
+            };
+            let (mut x0, x1) = (zr[0] + ins[0], zr[2] - ins[2]);
+            let (y0, y1) = (zr[1] + ins[1], zr[3] - ins[3]);
+            let height = text_height(spec, flow, s);
+            let mut dx = 0.0;
+            if spec.wrap && n.in_flow() && n.input.is_none() && n.has_zero_inset() && cover.is_none()
+                && b.raw_size != [n.local.w, n.local.h]
+                && let Some(p) = n.parent()
+                && self.tree.nodes[p].vis.clip.is_some() && self.scene.store().is_reflowing(node_id, prop::FRAME)
+                && !self.motion.reflow_widths.contains_key(&node_id)
+            {
+                // Parley aligned the lines at the target width. Translate
+                // that origin to follow the moving edge, without rewrapping.
+                use crate::el::Flow;
+                let anchor = match (spec.align, flow.flow()) {
+                    (Align::Center, _) => 0.5,
+                    (Align::End, Flow::Ltr) | (Align::Start, Flow::Rtl) => 1.0,
+                    _ => 0.0,
+                };
+                let [w, h] = b.raw_size;
+                let dw = (n.local.w - w) * s;
+                dx = self.motion.wrap_glides.get(&node_id).and_then(|g| g.line_shift()).unwrap_or(-dw * anchor);
+                if snaps && dw != 0.0 && tk == 1.0 && scale_motion == ScaleMotion::Still {
+                    // Follow the same exact sample as the width. The snapped box
+                    // eases between two rounding corrections during reflow.
+                    x0 = r_exact[0] + (b.rigid_shift[0] - b.rigid[0]);
+                }
+                if dw != 0.0 || h < n.local.h {
+                    // Left, right and bottom clearance gained by landing,
+                    // relative to the translated ink, in layout pixels.
+                    // A rounded mask can carry the rectangular cut on a layer.
+                    let clip = self.paint.inh_clip_of(&self.paint.inh_scratch[p]);
+                    rtl_opening = flow.flow() == Flow::Rtl && dw + dx != 0.0;
+                    opening = Some(Opening { gain: [-dx, dw + dx, (n.local.h - h) * s], clip, words: Vec::new() });
+                }
+            }
+            let line_x = |left: f32, right: f32, k: f32| {
+                // Resolve the measured origin before translating it. Wrapped RTL
+                // Start already follows the right edge in text_x_flow; passing
+                // the moving edge here would apply the width change twice.
+                let right = if opening.is_some() { left + n.local.w * s * k } else { right };
+                text_x_flow(spec, left, right, text_width(flow.full_width() * k), flow, k) + dx * k
+            };
+            let origin = [line_x(x0, x1, tk), text_y(spec, y0, y1, height * tk)];
+            let still_origin = still_r.map(|sr| {
+                let sins = raw_ins.map(|v| v * raster * s);
+                let (sx0, sx1) = (sr[0] + sins[0], sr[2] - sins[2]);
+                let (sy0, sy1) = (sr[1] + sins[1], sr[3] - sins[3]);
+                [line_x(sx0, sx1, raster), text_y(spec, sy0, sy1, height * raster)]
+            });
+            (ins, x0, x1, y0, y1, origin, still_origin)
+        };
         let any_rigid_gliding = rigid_gliding[0] || rigid_gliding[1];
-        let can_subpx_glide = cover.is_none() && scale_motion == ScaleMotion::Still && !rotated && (gliding || any_rigid_gliding);
+        let aligning = opening.as_ref().is_some_and(|o| o.gain[0] != 0.0);
+        let can_subpx_glide = cover.is_none() && scale_motion == ScaleMotion::Still && !rotated && (gliding || any_rigid_gliding || aligning);
         let (glide, off) = if can_subpx_glide {
-            let ox = if gliding || rigid_gliding[0] { r[0] - r[0].round() } else { 0.0 };
+            // Resolve the moving alignment together with the box. Quantizing
+            // its contribution into every resting pen would make the line wobble.
+            // The fractional resting bearing belongs to the font, not the spring.
+            let x = if opening.is_some() { origin[0] - exact_off[0] } else { r[0] };
+            let ox = if gliding || rigid_gliding[0] || aligning { x - x.round() } else { 0.0 };
             let oy = if gliding || rigid_gliding[1] { r[1] - r[1].round() } else { 0.0 };
             let eps = if !has_grad && !has_path && self.text.draws_outline_glides() {
                 1.0 / 256.0
@@ -113,7 +187,7 @@ impl RuntimeCore {
         let moving_outline = cover.is_none()
             && (scale_motion != ScaleMotion::Still
                 || rotated
-                || (self.text.outline_gliding() && subpx_glide));
+                || (self.text.outline_gliding() && (subpx_glide || rtl_opening || self.motion.wrap_glides.contains_key(&node_id))));
         let place_masks = if has_grad || has_path {
             self.text.set_emit(crate::text::outline::Emit::Atlas);
             false
@@ -125,45 +199,20 @@ impl RuntimeCore {
             self.paint.scale_frame = Some(AnotherFrame);
         }
         let direct = self.text.emit() == crate::text::outline::Emit::Outline;
-        let (ins, x0, x1, y0, y1, mut origin, mut still_origin) = {
-            let n = &self.tree.nodes[i];
-            let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
-                self.text.set_emit(crate::text::outline::Emit::Atlas);
-                return None;
-            };
-            let flow = laid.view();
-            let raw_ins = self.tree.tables.node_inset(n);
-            let ins = raw_ins.map(|v| v * zk * s);
-            let zr = if cover.is_none() && n.input.is_none() && ((sc - 1.0).abs() <= 1e-5 || moving_to_one) {
-                [zr[0] + exact_off[0], zr[1] + exact_off[1], zr[2] + exact_off[0], zr[3] + exact_off[1]]
-            } else {
-                zr
-            };
-            let (x0, x1) = (zr[0] + ins[0], zr[2] - ins[2]);
-            let (y0, y1) = (zr[1] + ins[1], zr[3] - ins[3]);
-            let origin = [
-                text_x_flow(spec, x0, x1, text_width(flow.full_width() * tk), flow, tk),
-                text_y(spec, y0, y1, text_height(spec, flow, s) * tk),
-            ];
-            let still_origin = still_r.map(|sr| {
-                let sins = raw_ins.map(|v| v * raster * s);
-                let (sx0, sx1) = (sr[0] + sins[0], sr[2] - sins[2]);
-                let (sy0, sy1) = (sr[1] + sins[1], sr[3] - sins[3]);
-                [
-                    text_x_flow(spec, sx0, sx1, text_width(flow.full_width() * raster), flow, raster),
-                    text_y(spec, sy0, sy1, text_height(spec, flow, s) * raster),
-                ]
-            });
-            (ins, x0, x1, y0, y1, origin, still_origin)
-        };
         let (mut clip, mut shown, mut shown_x, mut text_fades) = (outer_clip, outer_shown, outer_shown_x, false);
         let single_scroll = {
+            let keep_unfocused = self.tree.nodes[i]
+                .input
+                .as_ref()
+                .is_some_and(|inp| inp.single_line && !inp.edit.focused)
+                && self.input_shows_selection(i);
             let n = &self.tree.nodes[i];
             if let (Some(spec), Some(laid), Some(inp)) = (&n.text(), &n.text_layout(), n.input.as_ref().filter(|inp| inp.single_line))
                 && (laid.single().is_some() || laid.custom().is_some())
             {
                 let flow = laid.view();
-                let raw_scroll = crate::runtime::hooks::single_line_scroll(&mut self.edit.input_scroll, &n.path, inp, spec.display_str(Some(inp)), flow, s, (x1 - x0) / tk.max(1e-4));
+                let redacted = spec.redacted || self.tree.node_is_secure(i);
+                let raw_scroll = crate::runtime::hooks::single_line_scroll(&mut self.edit, &self.text, &n.path, inp, spec.display_str(Some(inp)), laid, redacted, keep_unfocused, s, (x1 - x0) / tk.max(1e-4));
                 Some((raw_scroll, flow.full_width() * tk > x1 - x0 || raw_scroll.abs() > 0.0))
             } else {
                 None
@@ -224,9 +273,22 @@ impl RuntimeCore {
                     self.paint.text_rows.insert(n.id, (leaf.rows.start, leaf.rows.end));
                 }
             }
-            self.paint_text_decorations(&mut leaf, &link_fx);
+            let deco = self.prepare_text_decorations(&leaf, &link_fx, opening.is_some());
+            if let Some(base) = deco && opening.is_none() {
+                self.paint_text_decorations(&mut leaf, base, None);
+            }
+            let start = self.instances.len();
             self.paint_selectable_text(&mut leaf, sel_ranges, mark_ranges);
-            self.paint_text_glyphs(&leaf, &link_fx, glyph_count);
+            self.paint_text_glyphs(&leaf, &link_fx, opening.as_mut(), glyph_count);
+            if let (Some(base), Some(open)) = (deco, &opening) {
+                // Only the glyph pass knows each word's ink. Keep the foreground
+                // in the unused quad-cache scratch while painting its underlay.
+                self.paint.quad_inst_scratch.clear();
+                self.paint.quad_inst_scratch.extend(self.instances.drain(start..));
+                self.paint_text_decorations(&mut leaf, base, Some(open));
+                self.paint.shift_selection_rect_indices_from(start, self.instances.len() - start);
+                self.instances.append(&mut self.paint.quad_inst_scratch);
+            }
             self.paint_text_carets(&leaf);
         }
         if self.paint.is_capturing_retained() {

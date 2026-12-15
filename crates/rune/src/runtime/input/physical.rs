@@ -129,6 +129,11 @@ impl RuntimeCore {
         if self.cancel_drag_key(&event) { self.kbd.note_key_consumed(true); return; }
         if matches!(event, PhysicalInput::Key { pressed: true, .. }) && self.pointer.autoscroll_key() { self.kbd.note_key_consumed(true); return; }
         self.frame.queue.push(Action::Physical(event, None, None));
+        if self.has_active_pointer_or_touch_contact()
+            && let Some(q) = self.frame.queue.last_queued_mut()
+        {
+            q.space_suppressed = true;
+        }
     }
 
     #[inline]
@@ -270,6 +275,11 @@ impl RuntimeCore {
         self.observe_mods(&event);
         let fallback = (key.is_some() || !commands.is_empty()).then(|| Fallback { key, base, unhandled, commands });
         self.frame.queue.push(Action::Physical(event, fallback, logical_modifier));
+        if self.has_active_pointer_or_touch_contact()
+            && let Some(q) = self.frame.queue.last_queued_mut()
+        {
+            q.space_suppressed = true;
+        }
         true
     }
     /// Modifier/release events have no logical action. When input is already queued,
@@ -376,6 +386,22 @@ impl RuntimeCore {
         let modifier = self.modifier_dispatch(app, &event, logical_modifier, consumed, tx, &mut live, &mut local);
         let (access_consumed, access_cues) = self.handle_physical_access_keys(app, &event, logical_modifier, consumed || modifier, tx, &mut live, &mut local);
         let earlier = consumed || observed || chord;
+        let space_disarm = (matches!(event, PhysicalInput::FocusLost)
+            || (matches!(event, PhysicalInput::Key { key: Code::Space, pressed: false, .. })
+                && (earlier || fallback.as_ref().and_then(|f| f.key.as_ref()).is_none())))
+            && self.kbd.armed_space.is_held();
+        let space_disarmed = if space_disarm {
+            let mut one = Tx { by_keys: true, ..self.transaction(app) };
+            let (ran, node_local) = self.disarm_space_in_tx(app, &mut one);
+            if !ran || node_local { one.local_only = true; }
+            fold_live(&mut live, true, &one);
+            fold_local(&mut local, true, &one);
+            if ran && one.live_only { one.strip_live_only_motion(); }
+            merge(tx, one);
+            true
+        } else {
+            false
+        };
         let (fallback_consumed, fallback_commits) = if earlier {
             if let PhysicalInput::Key { key, pressed: false, .. } = event
                 && let Some(logical_key) = fallback.as_ref().and_then(|fb| fb.key.as_ref()).map(|k| &k.key)
@@ -443,7 +469,7 @@ impl RuntimeCore {
             }
         };
         let key_consumed = earlier || modifier || access_consumed || fallback_consumed;
-        let key_commits = earlier || modifier || access_consumed || access_cues || fallback_commits;
+        let key_commits = earlier || modifier || access_consumed || access_cues || space_disarmed || fallback_commits;
         if matches!(event, PhysicalInput::Key { pressed: true, .. }) {
             self.kbd.note_key_consumed(key_consumed);
         }

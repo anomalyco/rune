@@ -1,0 +1,617 @@
+//! Browser `navigator.gpu` discovery, async adapter/device negotiation, error scopes,
+//! `uncapturederror` listener, `device.lost` promise watcher, and monotonic device identity.
+
+use core::cell::{Cell, RefCell};
+use core::fmt;
+use core::future::{Future, Ready, ready};
+use core::num::NonZeroU64;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use js_sys::{Array, Object, Promise};
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+
+use crate::types::{
+    AdapterInfo, AllocatorReport, Backend, Backends, CreateSurfaceError, DeviceDescriptor,
+    DeviceKey, DeviceLostReason, DeviceType, DownlevelCapabilities, Error, ErrorFilter, Features,
+    InstanceDescriptor, InternalCounters, Label, Limits, MAXIMUM_SUBGROUP_MAX_SIZE,
+    MINIMUM_SUBGROUP_MIN_SIZE, PollError, PollStatus, PollType, PresentationTimestamp,
+    RequestAdapterError, RequestAdapterOptions, RequestDeviceError, SurfaceTarget, TextureFormat,
+    TextureFormatFeatures, WgslLanguageFeatures,
+};
+
+use super::bindings::{
+    Gpu, GpuAdapter, GpuAdapterInfo, GpuDevice, GpuDeviceLostInfo, GpuUncapturedErrorEvent,
+    get_prop, get_string, get_u32, get_u64, js_error_message, js_obj, set_bool, set_f64,
+    set_label, set_prop, set_str, set_u32,
+};
+use super::resources::{QueueInner, WebGpuQueue};
+use super::surface::WebGpuSurface;
+use super::{
+    classify_adapter_device_type, error_filter_to_webgpu, features_from_webgpu_names,
+    features_to_webgpu_names, next_device_identity, power_preference_to_webgpu,
+    validate_webgpu_device_request,
+};
+
+/// Callback trait matching `wgpu::UncapturedErrorHandler` for browser `uncapturederror` events.
+pub trait UncapturedErrorHandler: Fn(Error) + Send + Sync + 'static {}
+impl<F: Fn(Error) + Send + Sync + 'static> UncapturedErrorHandler for F {}
+
+#[derive(Debug)]
+struct JsErrorMessage(String);
+
+impl fmt::Display for JsErrorMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl core::error::Error for JsErrorMessage {}
+
+/// Classifies a browser `GPUError`, `GPUPipelineError`, or JS rejection into a typed [`Error`].
+pub(crate) fn classify_gpu_error(err: &JsValue) -> Error {
+    let name = get_string(err, "name")
+        .or_else(|| get_prop(err, "constructor").and_then(|ctor| get_string(&ctor, "name")))
+        .unwrap_or_default();
+    let description = get_string(err, "message").unwrap_or_else(|| js_error_message(err));
+    let source = Box::new(JsErrorMessage(description.clone()));
+    if name == "GPUPipelineError" && get_string(err, "reason").as_deref() == Some("internal") {
+        return Error::Internal { source, description };
+    }
+    match name.as_str() {
+        "GPUOutOfMemoryError" => Error::OutOfMemory { source },
+        "GPUInternalError" => Error::Internal { source, description },
+        _ => Error::Validation { source, description },
+    }
+}
+
+/// Discovers `navigator.gpu` in either a browser `Window` or a `WorkerGlobalScope`.
+fn discover_navigator_gpu() -> Option<Gpu> {
+    if let Some(window) = web_sys::window() {
+        if let Some(gpu) = get_prop(window.as_ref(), "navigator").and_then(|n| get_prop(&n, "gpu"))
+        {
+            return Some(gpu.unchecked_into());
+        }
+    }
+    let global = js_sys::global();
+    let gpu = get_prop(global.as_ref(), "navigator").and_then(|n| get_prop(&n, "gpu"))?;
+    Some(gpu.unchecked_into())
+}
+
+/// Direct WebGPU instance wrapping the browser's `navigator.gpu` entrypoint.
+#[derive(Clone, Debug)]
+pub struct WebGpuInstance {
+    gpu: Option<Gpu>,
+}
+
+impl Default for WebGpuInstance {
+    fn default() -> Self {
+        Self::new(InstanceDescriptor::new_without_display_handle())
+    }
+}
+
+impl WebGpuInstance {
+    /// Creates an instance probing `navigator.gpu` on the active `Window` or `WorkerGlobalScope`,
+    /// matching `wgpu::Instance::new(InstanceDescriptor)` by value.
+    #[must_use]
+    pub fn new(_desc: InstanceDescriptor) -> Self {
+        Self { gpu: discover_navigator_gpu() }
+    }
+
+    #[must_use]
+    pub const fn enabled_backend_features() -> Backends {
+        Backends::BROWSER_WEBGPU
+    }
+
+    #[must_use]
+    pub fn raw_gpu(&self) -> Option<&Gpu> {
+        self.gpu.as_ref()
+    }
+
+    /// Requests a browser WebGPU adapter asynchronously **without** touching any `<canvas>`, so a
+    /// failed WebGPU probe never locks the canvas context against WebGL2 or 2D fallback.
+    pub fn request_adapter(
+        &self,
+        options: &RequestAdapterOptions<&WebGpuSurface<'_>>,
+    ) -> impl Future<Output = Result<WebGpuAdapter, RequestAdapterError>> + 'static {
+        let gpu = self.gpu.clone();
+        let power_preference = options.power_preference;
+        let force_fallback = options.force_fallback_adapter;
+
+        async move {
+            let Some(gpu) = gpu else {
+                return Err(not_found_error(Backends::empty(), Backends::BROWSER_WEBGPU));
+            };
+            let js_opts = js_obj();
+            if let Some(pref) = power_preference_to_webgpu(power_preference) {
+                set_str(&js_opts, "powerPreference", pref);
+            }
+            if force_fallback {
+                set_bool(&js_opts, "forceFallbackAdapter", true);
+            }
+            let value = JsFuture::from(gpu.request_adapter_with_options(&js_opts))
+                .await
+                .map_err(|_| not_found_error(Backends::BROWSER_WEBGPU, Backends::BROWSER_WEBGPU))?;
+            if value.is_null() || value.is_undefined() {
+                return Err(not_found_error(Backends::BROWSER_WEBGPU, Backends::BROWSER_WEBGPU));
+            }
+            let raw: GpuAdapter = value.unchecked_into();
+            Ok(WebGpuAdapter {
+                features: read_feature_set(&raw.features()),
+                limits: read_supported_limits(&raw.limits()),
+                info: read_adapter_info(&raw),
+                raw,
+            })
+        }
+    }
+
+    /// Creates a `GPUCanvasContext` surface over an `HtmlCanvasElement` or `OffscreenCanvas`.
+    pub fn create_surface<'window>(
+        &self,
+        target: impl Into<SurfaceTarget<'window>>,
+    ) -> Result<WebGpuSurface<'window>, CreateSurfaceError> {
+        let Some(gpu) = self.gpu.clone() else {
+            return Err(CreateSurfaceError::from_message(
+                "WebGPU is unavailable: navigator.gpu is missing",
+            ));
+        };
+        WebGpuSurface::from_target(gpu, target.into())
+    }
+
+    #[must_use]
+    pub fn wgsl_language_features(&self) -> WgslLanguageFeatures {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return WgslLanguageFeatures::empty();
+        };
+        let raw = gpu.wgsl_language_features();
+        let mut flags = WgslLanguageFeatures::empty();
+        if let Ok(Some(iter)) = js_sys::try_iter(&raw) {
+            for item in iter.flatten() {
+                if let Some(name) = item.as_string() {
+                    match name.as_str() {
+                        "readonly_and_readwrite_storage_textures" => {
+                            flags |= WgslLanguageFeatures::ReadOnlyAndReadWriteStorageTextures;
+                        }
+                        "packed_4x8_integer_dot_product" => {
+                            flags |= WgslLanguageFeatures::Packed4x8IntegerDotProduct;
+                        }
+                        "unrestricted_pointer_parameters" => {
+                            flags |= WgslLanguageFeatures::UnrestrictedPointerParameters;
+                        }
+                        "pointer_composite_access" => {
+                            flags |= WgslLanguageFeatures::PointerCompositeAccess;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        flags
+    }
+
+    /// Returns an empty adapter list: browser WebGPU only exposes async `requestAdapter`.
+    pub fn enumerate_adapters(&self, _backends: Backends) -> Ready<Vec<WebGpuAdapter>> {
+        ready(Vec::new())
+    }
+
+    #[must_use]
+    pub fn poll_all(&self, _force_wait: bool) -> bool {
+        true
+    }
+}
+
+fn not_found_error(active: Backends, no_adapter: Backends) -> RequestAdapterError {
+    RequestAdapterError::NotFound {
+        active_backends: active,
+        requested_backends: Backends::BROWSER_WEBGPU,
+        supported_backends: Backends::BROWSER_WEBGPU,
+        no_fallback_backends: Backends::empty(),
+        no_adapter_backends: no_adapter,
+        incompatible_surface_backends: Backends::empty(),
+    }
+}
+
+/// Concrete browser WebGPU adapter.
+#[derive(Clone, Debug)]
+pub struct WebGpuAdapter {
+    raw: GpuAdapter,
+    features: Features,
+    limits: Limits,
+    info: AdapterInfo,
+}
+
+impl WebGpuAdapter {
+    #[must_use] pub fn features(&self) -> Features { self.features }
+    #[must_use] pub fn limits(&self) -> Limits { self.limits.clone() }
+    #[must_use] pub fn get_info(&self) -> AdapterInfo { self.info.clone() }
+    #[must_use] pub fn get_downlevel_capabilities(&self) -> DownlevelCapabilities { DownlevelCapabilities::default() }
+    #[must_use] pub fn get_texture_format_features(&self, format: TextureFormat) -> TextureFormatFeatures {
+        format.guaranteed_format_features(self.features)
+    }
+    #[must_use] pub fn get_presentation_timestamp(&self) -> PresentationTimestamp {
+        PresentationTimestamp::INVALID_TIMESTAMP
+    }
+    #[must_use] pub fn is_surface_supported(&self, _surface: &WebGpuSurface<'_>) -> bool { true }
+
+    /// Requests a logical [`WebGpuDevice`] and [`WebGpuQueue`], rejecting unsupported required
+    /// features or limits cleanly instead of silently downgrading required capabilities.
+    pub fn request_device(
+        &self,
+        desc: &DeviceDescriptor<Label<'_>>,
+    ) -> impl Future<Output = Result<(WebGpuDevice, WebGpuQueue), RequestDeviceError>> + 'static
+    {
+        let raw_adapter = self.raw.clone();
+        let adapter_info = self.info.clone();
+        let label = desc.label.map(str::to_owned);
+        let validated = validate_webgpu_device_request(
+            desc.required_features,
+            self.features,
+            &desc.required_limits,
+            &self.limits,
+        );
+        let requested_limits = desc.required_limits.clone();
+
+        async move {
+            let requested_features = validated.map_err(RequestDeviceError::from_message)?;
+
+            let js_desc = js_obj();
+            set_label(&js_desc, label.as_deref());
+            let feature_names = features_to_webgpu_names(requested_features);
+            if !feature_names.is_empty() {
+                let arr = Array::new_with_length(feature_names.len() as u32);
+                for (i, name) in feature_names.iter().enumerate() {
+                    arr.set(i as u32, JsValue::from_str(name));
+                }
+                set_prop(&js_desc, "requiredFeatures", arr.as_ref());
+            }
+            let limits_obj = build_required_limits(&requested_limits);
+            if Object::keys(&limits_obj).length() > 0 {
+                set_prop(&js_desc, "requiredLimits", limits_obj.as_ref());
+            }
+
+            let dev_val = JsFuture::from(raw_adapter.request_device_with_descriptor(&js_desc))
+                .await
+                .map_err(|err| {
+                    RequestDeviceError::from_message(format!(
+                        "WebGPU requestDevice failed: {}",
+                        js_error_message(&err)
+                    ))
+                })?;
+
+            let raw_device: GpuDevice = dev_val.unchecked_into();
+            let granted_features = read_feature_set(&raw_device.features());
+            let granted_limits = read_supported_limits(&raw_device.limits());
+            let queue = WebGpuQueue::new(QueueInner::new(raw_device.queue()));
+            let device = WebGpuDevice::new(
+                raw_device,
+                queue.clone(),
+                granted_features,
+                granted_limits,
+                adapter_info,
+            );
+            Ok((device, queue))
+        }
+    }
+}
+
+type LostCallback = Box<dyn FnOnce(DeviceLostReason, String) + 'static>;
+
+pub(crate) struct DeviceInner {
+    pub(crate) identity: NonZeroU64,
+    pub(crate) raw: GpuDevice,
+    pub(crate) queue: WebGpuQueue,
+    pub(crate) features: Features,
+    pub(crate) limits: Limits,
+    pub(crate) info: AdapterInfo,
+    pub(crate) lost: Cell<bool>,
+    pub(crate) error_gen: Cell<u64>,
+    uncaptured_handler: RefCell<Option<Arc<dyn UncapturedErrorHandler>>>,
+    lost_callback: RefCell<Option<LostCallback>>,
+    lost_detail: RefCell<Option<(DeviceLostReason, String)>>,
+    uncaptured_listener: RefCell<Option<Closure<dyn FnMut(GpuUncapturedErrorEvent)>>>,
+}
+
+impl Drop for DeviceInner {
+    fn drop(&mut self) {
+        // Take the listener out of RefCell before calling into JS removeEventListener.
+        let listener = self.uncaptured_listener.borrow_mut().take();
+        if let Some(listener) = listener {
+            let target: &web_sys::EventTarget = self.raw.as_ref();
+            let _ignore = target.remove_event_listener_with_callback(
+                "uncapturederror",
+                listener.as_ref().unchecked_ref(),
+            );
+        }
+    }
+}
+
+/// Concrete browser WebGPU logical device (zero-vtable, single-threaded `Rc` handle).
+#[derive(Clone)]
+pub struct WebGpuDevice {
+    pub(crate) inner: Rc<DeviceInner>,
+}
+
+impl fmt::Debug for WebGpuDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebGpuDevice")
+            .field("identity", &self.inner.identity)
+            .field("lost", &self.inner.lost.get())
+            .field("error_gen", &self.inner.error_gen.get())
+            .finish()
+    }
+}
+
+impl PartialEq for WebGpuDevice {
+    fn eq(&self, other: &Self) -> bool { self.inner.identity == other.inner.identity }
+}
+impl Eq for WebGpuDevice {}
+
+impl core::hash::Hash for WebGpuDevice {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) { self.inner.identity.hash(state); }
+}
+
+impl WebGpuDevice {
+    fn new(
+        raw: GpuDevice,
+        queue: WebGpuQueue,
+        features: Features,
+        limits: Limits,
+        info: AdapterInfo,
+    ) -> Self {
+        let inner = Rc::new(DeviceInner {
+            identity: next_device_identity(),
+            raw: raw.clone(),
+            queue,
+            features,
+            limits,
+            info,
+            lost: Cell::new(false),
+            error_gen: Cell::new(0),
+            uncaptured_handler: RefCell::new(None),
+            lost_callback: RefCell::new(None),
+            lost_detail: RefCell::new(None),
+            uncaptured_listener: RefCell::new(None),
+        });
+
+        let weak_err = Rc::downgrade(&inner);
+        let listener = Closure::<dyn FnMut(GpuUncapturedErrorEvent)>::new(
+            move |event: GpuUncapturedErrorEvent| {
+                let Some(dev) = weak_err.upgrade() else { return };
+                dev.error_gen.set(dev.error_gen.get().wrapping_add(1));
+                let err = classify_gpu_error(&event.error());
+                let handler = dev.uncaptured_handler.borrow().clone();
+                if let Some(handler) = handler {
+                    handler(err);
+                }
+            },
+        );
+        let target: &web_sys::EventTarget = raw.as_ref();
+        let _attached = target.add_event_listener_with_callback(
+            "uncapturederror",
+            listener.as_ref().unchecked_ref(),
+        );
+        *inner.uncaptured_listener.borrow_mut() = Some(listener);
+
+        let weak_lost = Rc::downgrade(&inner);
+        let lost_promise: Promise = raw.lost();
+        spawn_local(async move {
+            let outcome = JsFuture::from(lost_promise).await;
+            let Some(dev) = weak_lost.upgrade() else { return };
+            dev.lost.set(true);
+            let (reason, message) = match outcome {
+                Ok(val) if !val.is_null() && !val.is_undefined() => {
+                    let info: GpuDeviceLostInfo = val.unchecked_into();
+                    let reason = if info.reason() == "destroyed" {
+                        DeviceLostReason::Destroyed
+                    } else {
+                        DeviceLostReason::Unknown
+                    };
+                    (reason, info.message())
+                }
+                Ok(_) => (DeviceLostReason::Unknown, String::new()),
+                Err(err) => (DeviceLostReason::Unknown, js_error_message(&err)),
+            };
+            let cb = dev.lost_callback.borrow_mut().take();
+            if let Some(cb) = cb {
+                cb(reason, message);
+            } else {
+                *dev.lost_detail.borrow_mut() = Some((reason, message));
+            }
+        });
+
+        Self { inner }
+    }
+
+    #[inline] #[must_use] pub fn identity(&self) -> NonZeroU64 { self.inner.identity }
+    #[inline] #[must_use] pub fn key(&self) -> DeviceKey { DeviceKey(self.inner.identity) }
+    #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.inner.lost.get() }
+    #[inline] #[must_use] pub fn error_gen(&self) -> u64 { self.inner.error_gen.get() }
+    #[inline] #[must_use] pub fn as_js_value(&self) -> &JsValue { self.inner.raw.as_ref() }
+    #[inline] pub(crate) fn raw(&self) -> &GpuDevice { &self.inner.raw }
+    #[must_use] pub fn features(&self) -> Features { self.inner.features }
+    #[must_use] pub fn limits(&self) -> Limits { self.inner.limits.clone() }
+    #[must_use] pub fn adapter_info(&self) -> AdapterInfo { self.inner.info.clone() }
+
+    pub fn on_uncaptured_error(&self, handler: Arc<dyn UncapturedErrorHandler>) {
+        *self.inner.uncaptured_handler.borrow_mut() = Some(handler);
+    }
+
+    pub fn set_device_lost_callback(
+        &self,
+        callback: impl FnOnce(DeviceLostReason, String) + 'static,
+    ) {
+        // Release `lost_detail` RefMut before invoking `callback` so re-entrant registration works.
+        let already_lost = self.inner.lost_detail.borrow_mut().take();
+        if let Some((reason, message)) = already_lost {
+            callback(reason, message);
+            return;
+        }
+        *self.inner.lost_callback.borrow_mut() = Some(Box::new(callback));
+    }
+
+    pub fn push_error_scope(&self, filter: ErrorFilter) -> ErrorScopeGuard {
+        self.inner.raw.push_error_scope(error_filter_to_webgpu(filter));
+        ErrorScopeGuard { device: self.inner.raw.clone(), popped: false }
+    }
+
+    pub fn poll(&self, _poll_type: PollType) -> Result<PollStatus, PollError> {
+        if self.inner.queue.in_flight_submissions() == 0 {
+            Ok(PollStatus::QueueEmpty)
+        } else {
+            Ok(PollStatus::Poll)
+        }
+    }
+
+    pub fn destroy(&self) {
+        self.inner.lost.set(true);
+        self.inner.raw.destroy();
+    }
+
+    #[must_use] pub fn get_internal_counters(&self) -> InternalCounters { InternalCounters::default() }
+    #[must_use] pub fn generate_allocator_report(&self) -> Option<AllocatorReport> { None }
+}
+
+/// Borrows the raw browser `GPUDevice` handle as `&JsValue`.
+#[inline]
+#[must_use]
+pub fn raw_js_device(device: &WebGpuDevice) -> &JsValue {
+    device.as_js_value()
+}
+
+/// RAII guard for a WebGPU `pushErrorScope` / `popErrorScope` pair.
+#[must_use = "ErrorScopeGuard should be explicitly popped via `.pop()` to observe captured errors"]
+pub struct ErrorScopeGuard {
+    device: GpuDevice,
+    popped: bool,
+}
+
+impl ErrorScopeGuard {
+    pub fn pop(mut self) -> impl Future<Output = Option<Error>> + 'static {
+        self.popped = true;
+        let promise = self.device.pop_error_scope();
+        async move {
+            match JsFuture::from(promise).await {
+                Ok(val) if val.is_null() || val.is_undefined() => None,
+                Ok(val) => Some(classify_gpu_error(&val)),
+                Err(err) => Some(classify_gpu_error(&err)),
+            }
+        }
+    }
+}
+
+impl Drop for ErrorScopeGuard {
+    fn drop(&mut self) {
+        if !self.popped {
+            let promise = self.device.pop_error_scope();
+            spawn_local(async move {
+                let _settled = JsFuture::from(promise).await;
+            });
+        }
+    }
+}
+
+fn read_feature_set(set: &js_sys::Set) -> Features {
+    let mut names = Vec::new();
+    if let Ok(Some(iter)) = js_sys::try_iter(set.as_ref()) {
+        for item in iter.flatten() {
+            if let Some(s) = item.as_string() {
+                names.push(s);
+            }
+        }
+    }
+    features_from_webgpu_names(names.iter().map(String::as_str))
+}
+
+fn read_adapter_info(adapter: &GpuAdapter) -> AdapterInfo {
+    let mut info = AdapterInfo::new(DeviceType::Other, Backend::BrowserWebGpu);
+    let raw_info = adapter.info();
+    let mut fallback_flag = None;
+    if !raw_info.is_null() && !raw_info.is_undefined() {
+        let gpu_info: GpuAdapterInfo = raw_info.unchecked_into();
+        fallback_flag = gpu_info.is_fallback_adapter().as_bool();
+        let (vendor, arch, device, desc) =
+            (gpu_info.vendor(), gpu_info.architecture(), gpu_info.device(), gpu_info.description());
+        info.name = if !desc.is_empty() {
+            desc
+        } else if !device.is_empty() {
+            device
+        } else if !arch.is_empty() {
+            format!("{vendor} ({arch})")
+        } else {
+            vendor.clone()
+        };
+        info.driver = vendor;
+        info.driver_info = arch;
+        info.subgroup_min_size =
+            get_u32(gpu_info.as_ref(), "subgroupMinSize").unwrap_or(MINIMUM_SUBGROUP_MIN_SIZE);
+        info.subgroup_max_size =
+            get_u32(gpu_info.as_ref(), "subgroupMaxSize").unwrap_or(MAXIMUM_SUBGROUP_MAX_SIZE);
+    }
+    // Fall back to legacy `GPUAdapter.isFallbackAdapter` only if `GPUAdapterInfo` omitted it.
+    let is_fallback = fallback_flag
+        .or_else(|| get_prop(adapter.as_ref(), "isFallbackAdapter").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    info.device_type = classify_adapter_device_type(is_fallback);
+    info
+}
+
+macro_rules! for_each_webgpu_limit {
+    ($m:ident) => {
+        $m!(max_u32, max_texture_dimension_1d, "maxTextureDimension1D");
+        $m!(max_u32, max_texture_dimension_2d, "maxTextureDimension2D");
+        $m!(max_u32, max_texture_dimension_3d, "maxTextureDimension3D");
+        $m!(max_u32, max_texture_array_layers, "maxTextureArrayLayers");
+        $m!(max_u32, max_bind_groups, "maxBindGroups");
+        $m!(max_u32, max_bind_groups_plus_vertex_buffers, "maxBindGroupsPlusVertexBuffers");
+        $m!(max_u32, max_bindings_per_bind_group, "maxBindingsPerBindGroup");
+        $m!(max_u32, max_dynamic_uniform_buffers_per_pipeline_layout, "maxDynamicUniformBuffersPerPipelineLayout");
+        $m!(max_u32, max_dynamic_storage_buffers_per_pipeline_layout, "maxDynamicStorageBuffersPerPipelineLayout");
+        $m!(max_u32, max_sampled_textures_per_shader_stage, "maxSampledTexturesPerShaderStage");
+        $m!(max_u32, max_samplers_per_shader_stage, "maxSamplersPerShaderStage");
+        $m!(max_u32, max_storage_buffers_per_shader_stage, "maxStorageBuffersPerShaderStage");
+        $m!(max_u32, max_storage_textures_per_shader_stage, "maxStorageTexturesPerShaderStage");
+        $m!(max_u32, max_uniform_buffers_per_shader_stage, "maxUniformBuffersPerShaderStage");
+        $m!(max_u64, max_uniform_buffer_binding_size, "maxUniformBufferBindingSize");
+        $m!(max_u64, max_storage_buffer_binding_size, "maxStorageBufferBindingSize");
+        $m!(min_u32, min_uniform_buffer_offset_alignment, "minUniformBufferOffsetAlignment");
+        $m!(min_u32, min_storage_buffer_offset_alignment, "minStorageBufferOffsetAlignment");
+        $m!(max_u32, max_vertex_buffers, "maxVertexBuffers");
+        $m!(max_u64, max_buffer_size, "maxBufferSize");
+        $m!(max_u32, max_vertex_attributes, "maxVertexAttributes");
+        $m!(max_u32, max_vertex_buffer_array_stride, "maxVertexBufferArrayStride");
+        $m!(max_u32, max_inter_stage_shader_variables, "maxInterStageShaderVariables");
+        $m!(max_u32, max_color_attachments, "maxColorAttachments");
+        $m!(max_u32, max_color_attachment_bytes_per_sample, "maxColorAttachmentBytesPerSample");
+        $m!(max_u32, max_compute_workgroup_storage_size, "maxComputeWorkgroupStorageSize");
+        $m!(max_u32, max_compute_invocations_per_workgroup, "maxComputeInvocationsPerWorkgroup");
+        $m!(max_u32, max_compute_workgroup_size_x, "maxComputeWorkgroupSizeX");
+        $m!(max_u32, max_compute_workgroup_size_y, "maxComputeWorkgroupSizeY");
+        $m!(max_u32, max_compute_workgroup_size_z, "maxComputeWorkgroupSizeZ");
+        $m!(max_u32, max_compute_workgroups_per_dimension, "maxComputeWorkgroupsPerDimension");
+    };
+}
+
+fn read_supported_limits(raw: &Object) -> Limits {
+    let v: &JsValue = raw.as_ref();
+    let mut l = Limits::downlevel_webgl2_defaults();
+    macro_rules! read_one {
+        (max_u64, $field:ident, $js:literal) => { if let Some(x) = get_u64(v, $js) { l.$field = x; } };
+        ($kind:ident, $field:ident, $js:literal) => { if let Some(x) = get_u32(v, $js) { l.$field = x; } };
+    }
+    for_each_webgpu_limit!(read_one);
+    l
+}
+
+fn build_required_limits(req: &Limits) -> Object {
+    let base = Limits::default();
+    let obj = js_obj();
+    macro_rules! write_one {
+        (max_u32, $field:ident, $js:literal) => { if req.$field > base.$field { set_u32(&obj, $js, req.$field); } };
+        (max_u64, $field:ident, $js:literal) => { if req.$field > base.$field { set_f64(&obj, $js, req.$field as f64); } };
+        (min_u32, $field:ident, $js:literal) => { if req.$field < base.$field && req.$field > 0 { set_u32(&obj, $js, req.$field); } };
+    }
+    for_each_webgpu_limit!(write_one);
+    obj
+}

@@ -144,7 +144,7 @@ pub(crate) use event_loop::run_windows;
 pub(crate) use file_drop::{DROP_SAMPLE, FileDrop, FileStep};
 pub use handle::{Attention, WindowHandle};
 pub use keyboard_dispatch::KeyboardDispatch;
-#[cfg(target_os = "macos")]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use keyboard_dispatch::should_redraw_after_polled_keys;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use keyboard_dispatch::step_immediate_input_core;

@@ -5,8 +5,8 @@ use super::*;
 /// Canonicalizes `LoadOp::Clear` color channels (`-0.0 -> 0u64`, rejecting non-finite values),
 /// returning `None` for `LoadOp::Load` (`draw_over`).
 #[inline]
-pub(crate) fn clear_color_bits(load: &wgpu::LoadOp<wgpu::Color>) -> Option<[u64; 4]> {
-    let wgpu::LoadOp::Clear(c) = *load else { return None };
+pub(crate) fn clear_color_bits(load: &rune_gpu::LoadOp<rune_gpu::Color>) -> Option<[u64; 4]> {
+    let rune_gpu::LoadOp::Clear(c) = *load else { return None };
     let canon = |v: f64| -> Option<u64> {
         if !v.is_finite() {
             return None;
@@ -450,8 +450,8 @@ impl Renderer {
     #[inline]
     pub(crate) fn root_pass_clear_bits(
         &self,
-        view: &wgpu::TextureView,
-        load: &wgpu::LoadOp<wgpu::Color>,
+        view: &rune_gpu::TextureView,
+        load: &rune_gpu::LoadOp<rune_gpu::Color>,
         raw_range: &std::ops::Range<u32>,
         unscaled_viewport: bool,
     ) -> Option<[u64; 4]> {
@@ -462,7 +462,7 @@ impl Renderer {
         let [vw, vh] = self.target_frame(None).1;
         if vw == 0
             || vh == 0
-            || tex.dimension() != wgpu::TextureDimension::D2
+            || tex.dimension() != rune_gpu::TextureDimension::D2
             || tex.depth_or_array_layers() != 1
             || tex.sample_count() != 1
             || tex.mip_level_count() != 1
@@ -479,9 +479,9 @@ impl Renderer {
     /// pyramid without splitting the render pass or running blur downsample/upsample passes.
     pub(crate) fn whole_pass_cached_blur_epoch(
         &self,
-        view: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
-        load: &wgpu::LoadOp<wgpu::Color>,
+        view: &rune_gpu::TextureView,
+        format: rune_gpu::TextureFormat,
+        load: &rune_gpu::LoadOp<rune_gpu::Color>,
         raw_range: &std::ops::Range<u32>,
         unscaled_viewport: bool,
     ) -> Option<u64> {
@@ -541,7 +541,7 @@ impl Renderer {
     /// frames allocate a fresh pyramid while `encoder` remains unsubmitted, preventing out-of-order
     /// submission overwrites.
     #[inline]
-    pub(crate) fn record_backdrop_blur_read(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub(crate) fn record_backdrop_blur_read(&self, encoder: &mut rune_gpu::CommandEncoder) {
         if let Some(pyr) = self.backdrop_blur.as_ref().and_then(|b| b.pyramid.as_ref()) {
             self.layers
                 .encode_tracker

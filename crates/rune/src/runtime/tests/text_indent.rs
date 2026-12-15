@@ -246,10 +246,10 @@ fn accessibility_tree_html_export_and_dir_by_paragraph_respect_text_indent() {
     // Accessibility tree keeps full text content and reflects the indented first run's x0.
     let tree = rt.accessibility_tree();
     let indented_runs: Vec<_> = tree.nodes.iter()
-        .filter(|(_, n)| n.role() == accesskit::Role::TextRun && n.value().is_some_and(|v| v.starts_with("Indented")))
+        .filter(|(_, n)| n.role() == rune_a11y::Role::TextRun && n.value().is_some_and(|v| v.starts_with("Indented")))
         .collect();
     let plain_runs: Vec<_> = tree.nodes.iter()
-        .filter(|(_, n)| n.role() == accesskit::Role::TextRun && n.value().is_some_and(|v| v.starts_with("Plain")))
+        .filter(|(_, n)| n.role() == rune_a11y::Role::TextRun && n.value().is_some_and(|v| v.starts_with("Plain")))
         .collect();
     assert!(!indented_runs.is_empty() && !plain_runs.is_empty());
     let ind_x0 = indented_runs[0].1.bounds().unwrap().x0;

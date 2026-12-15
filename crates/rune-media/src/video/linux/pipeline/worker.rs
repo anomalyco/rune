@@ -11,8 +11,8 @@ use super::super::lifecycle::{
 };
 use super::super::state::{
     FirstFrameHold, GST_SECOND, ResolvedSource, UNDRAWN_PAUSE, WorkerDrive, WorkerDriveInput,
-    check_first_frame_hold, decide_worker_drive, is_start_seek, normalize_duration_ns,
-    sanitize_time, secs_to_gst_ns, should_wake_on_video_frame,
+    decide_worker_drive, is_start_seek, normalize_duration_ns, sanitize_time, secs_to_gst_ns,
+    should_wake_on_video_frame,
 };
 use super::{GstPipeline, POLL_NS, SeekCmd, WorkerChannel};
 use crate::lock::lock;
@@ -122,10 +122,7 @@ impl WorkerRun {
             self.seeking = true;
             self.paused_since = None;
             if hold_zero {
-                let mut s = lock(&ch.state);
-                s.hold_first_frame = true;
-                s.first_frame_held_since = None;
-                s.held_frame_id = None;
+                lock(&ch.state).first_frame_hold.arm();
             } else {
                 let play_after = seek.restart || want_playing;
                 if play_after != self.applied_playing {
@@ -137,9 +134,7 @@ impl WorkerRun {
         } else {
             let mut s = lock(&ch.state);
             s.seeking = false;
-            s.hold_first_frame = false;
-            s.first_frame_held_since = None;
-            s.held_frame_id = None;
+            s.first_frame_hold.clear();
             self.seeking = false;
         }
     }
@@ -316,8 +311,7 @@ impl WorkerRun {
                 s.latest_frame = Some((frame, pts));
                 s.position = pts;
                 self.parked_position = pts;
-                if self.kind == Kind::Video && s.hold_first_frame {
-                    s.first_frame_held_since = Some(now);
+                if self.kind == Kind::Video && s.first_frame_hold.on_frame_queued(now) {
                     s.position_at = None;
                 } else {
                     s.position_at = Some(now);
@@ -326,7 +320,7 @@ impl WorkerRun {
                 let pos = sanitize_time((ns as f64) / (GST_SECOND as f64));
                 s.position = pos;
                 self.parked_position = pos;
-                if !(s.hold_first_frame && s.first_frame_held_since.is_some()) {
+                if !s.first_frame_hold.is_holding() {
                     s.position_at = Some(now);
                 }
             }
@@ -407,20 +401,11 @@ pub(super) fn run_worker(
             let can_seek = run.ready && !run.prerolling_unpark && !run.awaiting_cpu_replacement;
             let seek = if can_seek { s.pending_seek.take() } else { None };
             let hold = if kind == Kind::Video {
-                check_first_frame_hold(
-                    s.hold_first_frame,
-                    s.first_frame_held_since,
-                    s.latest_frame.is_some() || s.held_frame_id.is_some(),
-                    now,
-                )
+                let has_latest = s.latest_frame.is_some();
+                s.first_frame_hold.poll(has_latest, now)
             } else {
                 FirstFrameHold::Inactive
             };
-            if hold == FirstFrameHold::Expired {
-                s.hold_first_frame = false;
-                s.first_frame_held_since = None;
-                s.held_frame_id = None;
-            }
             (
                 s.stop,
                 s.cmd_gen,
@@ -464,9 +449,7 @@ pub(super) fn run_worker(
             run.applied_gen = cmd_gen;
             let guard = lock(&ch.state);
             if !guard.stop
-                && guard.hold_first_frame
-                && guard.first_frame_held_since.is_some()
-                && (guard.latest_frame.is_some() || guard.held_frame_id.is_some())
+                && guard.first_frame_hold.is_awaiting_present(guard.latest_frame.is_some())
                 && guard.pending_seek.is_none()
                 && guard.cmd_gen == run.applied_gen
             {
@@ -558,9 +541,7 @@ pub(super) fn run_worker(
                     if kind == Kind::Video
                         && run.unpark_seek.as_ref().is_none_or(|sk| is_start_seek(sk.at, sk.restart))
                     {
-                        s.hold_first_frame = true;
-                        s.first_frame_held_since = None;
-                        s.held_frame_id = None;
+                        s.first_frame_hold.arm();
                     }
                 }
                 pipe = Some(fresh);
@@ -729,8 +710,7 @@ pub(super) fn run_worker(
                             s.latest_frame = Some((frame, pos));
                             s.position = pos;
                             s.seeking = false;
-                            if s.hold_first_frame && s.first_frame_held_since.is_none() {
-                                s.first_frame_held_since = Some(sample_now);
+                            if s.first_frame_hold.on_frame_queued(sample_now) {
                                 s.position_at = None;
                             } else {
                                 s.position_at = Some(sample_now);

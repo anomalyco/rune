@@ -111,7 +111,7 @@ fn ext_inputs(requested: WindowBackdrop) -> WaylandBackdropInputs {
         requested,
         is_wayland: true,
         transparent: true,
-        alpha_mode: Some(wgpu::CompositeAlphaMode::PreMultiplied),
+        alpha_mode: Some(rune_gpu::CompositeAlphaMode::PreMultiplied),
         cpu_painter: false,
         protocol: CompositorProtocol::ExtBackgroundEffect { blur_capable: true },
     }

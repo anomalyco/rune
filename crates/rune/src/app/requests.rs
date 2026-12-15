@@ -212,7 +212,7 @@ pub(crate) struct SharedCore {
     /// The owning host permanently finished or was rejected before starting; further work drops.
     closed: AtomicBool,
     pub(crate) window_error: Mutex<Option<String>>,
-    gpu_adapter_info: Mutex<Option<Arc<wgpu::AdapterInfo>>>,
+    gpu_adapter_info: Mutex<Option<Arc<rune_gpu::AdapterInfo>>>,
     /// Shared terminal GPU-loss latch synced from `App::gpu_loss_policy` so any `AppHandle`
     /// cloned before or after `.gpu_loss_policy(...)` sees the app's latch.
     #[cfg(not(target_arch = "wasm32"))]

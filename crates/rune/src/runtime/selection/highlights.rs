@@ -399,7 +399,7 @@ pub(super) fn push_replaced_inline_boxes(
         for li in piece.line_range() {
             let Some(line) = piece.layout.get(li) else { continue };
             for item in line.items() {
-                let parley::PositionedLayoutItem::InlineBox(ib) = item else { continue };
+                let crate::text::PositionedItem::InlineBox(ib) = item else { continue };
                 if ib.id & crate::text::INLINE_BOX == 0 || ib.width <= 0.0 {
                     continue;
                 }

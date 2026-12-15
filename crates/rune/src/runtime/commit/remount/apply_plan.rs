@@ -302,10 +302,11 @@ impl Measurement<'_> {
             caret_read: self.caret_read,
             window_size_read: Some(self.window_size_read),
             wm_state_read: None,
+            window_focused_read: Some(self.window_focused_read),
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
-            network_status_read: Some(self.network_status_read),
+            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
             clock_generation_read: Some(self.clock_generation_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: None,
@@ -385,6 +386,7 @@ impl Measurement<'_> {
             self.memo_chrome_bits(),
             self.window_size,
             self.viewport_metrics,
+            self.window_focused,
             self.caret.clone(),
             self.layout_seen.clone(),
         );
@@ -464,14 +466,16 @@ impl Measurement<'_> {
                                     nested_virtual = true;
                                     break;
                                 }
-                                if plan.pinned_header == Some(row_i) {
-                                    crate::el::virtual_rows::prepare_sticky_row(&mut row, Some((plan.pinned_top, v.pad_left, v.pad_right)));
+                                if let Some(ppos) = plan.pinned_headers.position(row_i) {
+                                    let pinned_top = plan.pinned_tops.as_slice()[ppos];
+                                    let depth = v.sticky_header_depth(row_i).unwrap_or(0);
+                                    crate::el::virtual_rows::prepare_sticky_row(&mut row, depth, Some((pinned_top, v.pad_left, v.pad_right)));
                                 } else {
                                     if v.is_grid_full_row(row_i) {
                                         crate::el::virtual_rows::prepare_grid_full_row(&mut row, v.grid_full_row_width());
                                     }
-                                    if v.is_sticky_header(row_i) {
-                                        crate::el::virtual_rows::prepare_sticky_row(&mut row, None);
+                                    if let Some(depth) = v.sticky_header_depth(row_i) {
+                                        crate::el::virtual_rows::prepare_sticky_row(&mut row, depth, None);
                                     }
                                 }
                                 plan.built_rows.push((pos, row_i, row));
@@ -539,11 +543,13 @@ impl Measurement<'_> {
         }
         self.caret_read |= replayed.caret;
         self.window_size_read = self.window_size_read.merge(replayed.window_size);
+        self.window_focused_read |= replayed.window_focused;
         self.edr_headroom_read |= replayed.edr_headroom;
         for hash in replayed.shader_statuses {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
         }
         self.network_status_read |= replayed.network_status;
+        self.shortcuts_inhibit_status_read |= replayed.shortcuts_inhibit_status;
         self.clock_generation_read |= replayed.clock_generation;
         if let Some(replayed_wake) = replayed.wall_wake {
             self.view_wall_wake = Some(match self.view_wall_wake {
@@ -756,10 +762,11 @@ impl Measurement<'_> {
             caret_read: self.caret_read,
             window_size_read: Some(self.window_size_read),
             wm_state_read: None,
+            window_focused_read: Some(self.window_focused_read),
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
-            network_status_read: Some(self.network_status_read),
+            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
             clock_generation_read: Some(self.clock_generation_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: None,

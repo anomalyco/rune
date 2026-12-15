@@ -1544,7 +1544,7 @@ build_split_wasm() {
     local next_dir=$1 run_wasm_opt=$2 named_copy=$3
     # Scope wasm-split RUSTFLAGS strictly to the wasm32 target build so host invocations
     # like `cargo run -p rune-cli -- split` never inherit wasm-ld flags.
-    RUSTFLAGS="${RUSTFLAGS:-} --cfg rune_wasm_split -C link-arg=--emit-relocs" \
+    RUSTFLAGS="${RUSTFLAGS:-} --cfg rune_wasm_split -C link-arg=--emit-relocs -C link-arg=--no-merge-data-segments" \
         "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} "${args[@]}" || return 1
     if [[ ! -f $artifact ]]; then
         echo "cargo finished but $artifact is missing. If cargo ran on another machine, set CARGO to a local cargo binary." >&2

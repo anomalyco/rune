@@ -200,6 +200,7 @@ impl RuntimeCore {
     /// animated virtual reveals jump straight to the glide launch point and refine against exact
     /// measured geometry once the glide enters the destination overscan window (`GlideRevealState`).
     pub(in crate::runtime) fn reveal_row(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, instant: bool, released: &[NodeId]) {
+        self.hydrate_virtual_prefixes_for_reveal(app, r);
         let (scope, key, highlight) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref());
         self.resolve_stale_virtuals_for_reveal(app, scope, key);
         let glide = r.animated && !instant && !self.reduced_motion && !self.settled;
@@ -227,7 +228,12 @@ impl RuntimeCore {
                 st.spring = None;
                 st.moved();
                 if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
-                if self.virtual_window_changed() {
+                let needs_window = if self.has_unhydrated_virtual_prefix() {
+                    self.virtual_viewport_uncovered()
+                } else {
+                    self.virtual_window_changed()
+                };
+                if needs_window {
                     self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
                 }
             }
@@ -680,7 +686,11 @@ impl RuntimeCore {
                 return (false, was);
             }
         }
-        let window = if first || g.estimated { self.virtual_window_changed() } else { self.virtual_viewport_uncovered() };
+        let window = if g.estimated || (first && !self.has_unhydrated_virtual_prefix()) {
+            self.virtual_window_changed()
+        } else {
+            self.virtual_viewport_uncovered()
+        };
         if window {
             let mut vtx = Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() };
             if full_window { vtx.cold_mut().full_virtual_window = true; }
@@ -704,7 +714,7 @@ impl RuntimeCore {
 impl RuntimeCore {
     /// Resolves a scroll selector `key` (within optional ancestor `scope`) to an unmounted
     /// virtual list and row index in tree order.
-    pub(super) fn resolve_virtual_row(&self, scope: Option<&str>, key: &str) -> Option<(&VirtualList, usize)> {
+    pub(in crate::runtime) fn resolve_virtual_row(&self, scope: Option<&str>, key: &str) -> Option<(&VirtualList, usize)> {
         if key.is_empty() || self.commit.virtuals.is_empty() {
             return None;
         }

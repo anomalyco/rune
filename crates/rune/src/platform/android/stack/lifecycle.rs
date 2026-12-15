@@ -257,6 +257,11 @@ impl PageStack {
                 WakeEvent::ExcludeFromCapture(slot, exclude) => {
                     changed |= self.set_slot_exclude_from_capture(slot, exclude);
                 }
+                WakeEvent::InhibitShortcuts(slot, inhibit) => {
+                    if let Some(Some(page)) = self.slots.get_mut(slot) {
+                        changed |= page.set_inhibit_shortcuts(inhibit);
+                    }
+                }
                 _ => {}
             }
         }

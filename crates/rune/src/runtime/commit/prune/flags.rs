@@ -2,47 +2,49 @@
 
 use super::*;
 
-pub(super) const F_DISSOLVE: u32 = 1 << 0;
-pub(super) const F_CACHE: u32 = 1 << 1;
-pub(super) const F_PIXEL_ASPECT: u32 = 1 << 2;
-pub(super) const F_DRAWN_LAYOUT: u32 = 1 << 3;
-pub(super) const F_MOUNT: u32 = 1 << 4;
-pub(super) const F_KEY_UP: u32 = 1 << 5;
-pub(super) const F_LINK_HOVER: u32 = 1 << 6;
-pub(super) const F_POINTER_LOCK: u32 = 1 << 7;
-pub(super) const F_STICKY: u32 = 1 << 8;
-pub(super) const F_RAISE: u32 = 1 << 9;
-pub(super) const F_LOOP: u32 = 1 << 10;
-pub(super) const F_PAINT_ORDER: u32 = 1 << 11;
-pub(super) const F_ABOVE: u32 = 1 << 12;
-pub(super) const F_LINK_HELP: u32 = 1 << 13;
-pub(super) const F_ICON_HELP: u32 = 1 << 14;
-pub(super) const F_TEXT_HELP: u32 = 1 << 15;
-pub(super) const F_HOVER_ALONE: u32 = 1 << 16;
-pub(super) const F_HOVER_SHARE: u32 = 1 << 17;
-pub(super) const F_HOVER_CHANGE: u32 = 1 << 18;
-pub(super) const F_GROUP_MOTION: u32 = 1 << 19;
-pub(super) const F_HOVER_OR_PRESS: u32 = 1 << 20;
-pub(super) const F_LIVE_PIXELS: u32 = 1 << 21;
-pub(super) const F_DISABLED: u32 = 1 << 22;
-pub(super) const F_EXPLICIT_CURSOR: u32 = 1 << 23;
-pub(super) const F_HOVER_SCALE: u32 = 1 << 24;
-pub(super) const F_GROUP_SCALE: u32 = 1 << 25;
-pub(super) const F_POINTER_MOVE: u32 = 1 << 26;
-pub(super) const F_NON_PREORDER: u32 = 1 << 27;
-pub(super) const F_RETAINED_LAYER: u32 = 1 << 28;
-pub(super) const F_BACKDROP_BOUNDARY: u32 = 1 << 29;
-pub(super) const F_HOVER_GROUP: u32 = 1 << 30;
-pub(super) const F_SECURE: u32 = 1 << 31;
+pub(super) const F_DISSOLVE: u64 = 1 << 0;
+pub(super) const F_CACHE: u64 = 1 << 1;
+pub(super) const F_PIXEL_ASPECT: u64 = 1 << 2;
+pub(super) const F_DRAWN_LAYOUT: u64 = 1 << 3;
+pub(super) const F_MOUNT: u64 = 1 << 4;
+pub(super) const F_KEY_UP: u64 = 1 << 5;
+pub(super) const F_LINK_HOVER: u64 = 1 << 6;
+pub(super) const F_POINTER_LOCK: u64 = 1 << 7;
+pub(super) const F_STICKY: u64 = 1 << 8;
+pub(super) const F_RAISE: u64 = 1 << 9;
+pub(super) const F_LOOP: u64 = 1 << 10;
+pub(super) const F_PAINT_ORDER: u64 = 1 << 11;
+pub(super) const F_ABOVE: u64 = 1 << 12;
+pub(super) const F_LINK_HELP: u64 = 1 << 13;
+pub(super) const F_ICON_HELP: u64 = 1 << 14;
+pub(super) const F_TEXT_HELP: u64 = 1 << 15;
+pub(super) const F_HOVER_ALONE: u64 = 1 << 16;
+pub(super) const F_HOVER_SHARE: u64 = 1 << 17;
+pub(super) const F_HOVER_CHANGE: u64 = 1 << 18;
+pub(super) const F_GROUP_MOTION: u64 = 1 << 19;
+pub(super) const F_HOVER_OR_PRESS: u64 = 1 << 20;
+pub(super) const F_LIVE_PIXELS: u64 = 1 << 21;
+pub(super) const F_DISABLED: u64 = 1 << 22;
+pub(super) const F_EXPLICIT_CURSOR: u64 = 1 << 23;
+pub(super) const F_HOVER_SCALE: u64 = 1 << 24;
+pub(super) const F_GROUP_SCALE: u64 = 1 << 25;
+pub(super) const F_POINTER_MOVE: u64 = 1 << 26;
+pub(super) const F_NON_PREORDER: u64 = 1 << 27;
+pub(super) const F_RETAINED_LAYER: u64 = 1 << 28;
+pub(super) const F_BACKDROP_BOUNDARY: u64 = 1 << 29;
+pub(super) const F_HOVER_GROUP: u64 = 1 << 30;
+pub(super) const F_SECURE: u64 = 1 << 31;
+pub(super) const F_UNMOUNT: u64 = 1 << 32;
+pub(super) const F_TEXT_HOVER_OFFSET: u64 = 1 << 33;
 
 /// Sparse node-flag and input-routing summary for `0..present_len`, carried across `memo_reused`
 /// spans so `apply` populates `TreeState` flags and `InputIndices` without a full-tree scan.
 #[derive(Default)]
 pub(in crate::runtime) struct FlagSummary {
     /// Sorted `(node_idx, bits)` entries for nodes in `0..present_len` with any non-zero flag bit.
-    pub(in crate::runtime::commit) flag_nodes: Vec<(usize, u32)>,
+    pub(in crate::runtime::commit) flag_nodes: Vec<(usize, u64)>,
     /// Bitwise OR of every `bits` entry in `flag_nodes`.
-    pub(in crate::runtime::commit) flag_bits: u32,
+    pub(in crate::runtime::commit) flag_bits: u64,
     /// Sorted `(node_idx, packed_stops)` for nodes specifying explicit `ScrollFade::stops`.
     pub(in crate::runtime::commit) fade_stops: Vec<(usize, [f32; 2])>,
     pub(in crate::runtime::commit) versioned_shape_nodes: Vec<usize>,
@@ -66,6 +68,11 @@ impl FlagSummary {
     #[inline]
     pub(in crate::runtime::commit) fn has_sticky(&self) -> bool {
         (self.flag_bits & F_STICKY) != 0
+    }
+
+    #[inline]
+    pub(in crate::runtime::commit) fn has_non_preorder(&self) -> bool {
+        (self.flag_bits & F_NON_PREORDER) != 0
     }
 
     pub(in crate::runtime::commit) fn clear(&mut self) {
@@ -236,7 +243,7 @@ impl FlagSummary {
     }
 
     pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
-        self.flag_nodes.capacity() * size_of::<(usize, u32)>()
+        self.flag_nodes.capacity() * size_of::<(usize, u64)>()
             + self.fade_stops.capacity() * size_of::<(usize, [f32; 2])>()
             + [
                 &self.versioned_shape_nodes,
@@ -277,8 +284,8 @@ pub(super) fn classify_node_flags(
     versioned_shape_nodes: &mut Vec<usize>,
     mut on_return_to: impl FnMut(usize),
     mut on_fade_stops: impl FnMut([f32; 2]),
-) -> u32 {
-    let mut bits = 0u32;
+) -> u64 {
+    let mut bits = 0u64;
     if n.parent().is_some_and(|p| p >= node_idx) {
         bits |= F_NON_PREORDER;
     }
@@ -304,6 +311,9 @@ pub(super) fn classify_node_flags(
         }
         if h.on_mount.is_some() {
             bits |= F_MOUNT;
+        }
+        if h.on_unmount.is_some() {
+            bits |= F_UNMOUNT;
         }
         if h.key_layer_up.is_some() {
             bits |= F_KEY_UP;
@@ -444,6 +454,9 @@ pub(super) fn classify_node_flags(
     if let Some(tc) = n.text_spec().and_then(|t| t.cold.get()) {
         if tc.on_link_hover.is_some() {
             bits |= F_LINK_HOVER;
+        }
+        if tc.on_hover_offset.is_some() {
+            bits |= F_TEXT_HOVER_OFFSET;
         }
         if tc.links.iter().any(|l| l.help.is_some()) {
             bits |= F_LINK_HELP;

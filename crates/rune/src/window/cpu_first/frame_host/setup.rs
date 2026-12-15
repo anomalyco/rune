@@ -6,7 +6,7 @@ use super::*;
 pub(in crate::window) struct CpuWinInit {
     pub(in crate::window) size: (u32, u32),
     pub(in crate::window) scale: f32,
-    pub(in crate::window) usage: wgpu::TextureUsages,
+    pub(in crate::window) usage: rune_gpu::TextureUsages,
     pub(in crate::window) has_alpha: bool,
     pub(in crate::window) visible: bool,
     pub(in crate::window) settle_reveal: bool,
@@ -60,16 +60,16 @@ pub(in crate::window) fn install_cpu_win(
     );
     nh.concealed.store(false, Ordering::Release);
     let alpha_mode = if init.has_alpha {
-        wgpu::CompositeAlphaMode::PreMultiplied
+        rune_gpu::CompositeAlphaMode::PreMultiplied
     } else {
-        wgpu::CompositeAlphaMode::Opaque
+        rune_gpu::CompositeAlphaMode::Opaque
     };
-    let config = wgpu::SurfaceConfiguration {
+    let config = rune_gpu::SurfaceConfiguration {
         usage: init.usage,
-        format: wgpu::TextureFormat::Bgra8Unorm,
+        format: rune_gpu::TextureFormat::Bgra8Unorm,
         width: init.size.0,
         height: init.size.1,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: FRAME_LATENCY,
         alpha_mode,
         view_formats: vec![],

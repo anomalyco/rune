@@ -3,7 +3,7 @@
 //! mirroring Apple's `libicucore.A.dylib` (`segmenter/macos.rs`) and Windows' `icu.dll`
 //! (`segmenter/win32.rs`) backends. Parley takes `ubrk_open(UBRK_WORD, ...)` boundaries (filtered
 //! for UAX #14 LB9/LB21) for both word navigation inside those runs and line-break opportunities
-//! in Thai, Lao, Khmer and Burmese (`parley_engine::dictionary`), while double-click and word
+//! in Thai, Lao, Khmer and Burmese (`engine::analyze`), while double-click and word
 //! movement take `UBRK_WORD` boundaries from [`words`]. The default Linux build therefore links
 //! none of ICU4X's complex-script word or line dictionaries (~3.8 MB: ~2.0 MB CJK word data plus
 //! ~1.8 MB Thai/Lao/Khmer/Burmese word and line data).
@@ -53,7 +53,6 @@ static EMPTY_U16: [u16; 1] = [0];
 /// with Parley, once per process. Spawns zero threads and loads zero shared libraries; pure
 /// ASCII/Latin launches never touch `libicuuc.so`.
 pub(crate) fn install() {
-    parley_engine::dictionary::set_dictionary_segmenter(dictionary_words);
 }
 
 /// Appends the word boundaries strictly inside `text` (ascending UTF-8 byte offsets) for one

@@ -250,6 +250,8 @@ pub struct StagedBundle {
     /// `.OpenCode-Rune.updates-<uid>`) when the bundle lives on a different volume than `updates`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
     pub exe_dev: u64,
     pub exe_ino: u64,
     #[serde(default)]
@@ -263,6 +265,15 @@ pub struct StagedBundle {
 }
 
 impl StagedBundle {
+    /// Returns `true` when this receipt is compatible with `active_channel` (accepting legacy
+    /// receipts with `channel: None` and refusing any receipt tagged for a different channel).
+    pub fn matches_channel(&self, active_channel: &str) -> bool {
+        match self.channel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => true,
+            Some(ch) => ch == active_channel.trim(),
+        }
+    }
+
     /// Returns full O(1) verification metadata, or `None` for pre-O(1) `v1` receipts where
     /// `app_ino == 0` or `exe_size == 0` (triggering full `verify_bundle`).
     pub fn meta(&self) -> Option<StagedMeta> {
@@ -375,14 +386,31 @@ pub fn write_staged_receipt(
     version: &str,
     sha256: &str,
 ) -> Result<(), String> {
+    write_staged_receipt_with_channel(updates, stage_root, dir_name, meta, version, sha256, None)
+}
+
+pub fn write_staged_receipt_with_channel(
+    updates: &Path,
+    stage_root: &Path,
+    dir_name: &str,
+    meta: StagedMeta,
+    version: &str,
+    sha256: &str,
+    channel: Option<&str>,
+) -> Result<(), String> {
     let root = (!same_dir(stage_root, updates))
         .then(|| stage_root.to_str().map(str::to_owned))
         .flatten();
+    let channel = channel
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let json = serde_json::to_vec(&StagedBundle {
         version: version.to_owned(),
         sha256: sha256.to_owned(),
         dir: dir_name.to_owned(),
         root,
+        channel,
         exe_dev: meta.exe_dev,
         exe_ino: meta.exe_ino,
         exe_size: meta.exe_size,

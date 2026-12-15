@@ -253,13 +253,13 @@ fn canonical_table_is_unique_complete_and_consistent() {
         }
         if let AkRole::Fixed(ak) = row.ak {
             assert!(
-                !(named_from_content(ak) && named_by_accesskit(ak)),
+                !(named_from_content(ak) && named_by_bridge(ak)),
                 "role {ak:?} cannot be named both by Rune and by AccessKit"
             );
         }
     }
-    assert!(!(named_from_content(Role::Button) && named_by_accesskit(Role::Button)));
-    assert!(!(named_from_content(Role::DefaultButton) && named_by_accesskit(Role::DefaultButton)));
+    assert!(!(named_from_content(Role::Button) && named_by_bridge(Role::Button)));
+    assert!(!(named_from_content(Role::DefaultButton) && named_by_bridge(Role::DefaultButton)));
 }
 
 #[test]
@@ -466,7 +466,7 @@ fn separator_role_mapping_keeps_interactive_labelled_or_keyed_and_omits_bare() {
 fn separator_nodes_in_accesskit_tree_cover_static_interactive_and_excluded_cases() {
     use super::super::tests_support::{actions, ak_node, find};
     use crate::{Cx, El, Env, Orientation, Runtime, col, el, text};
-    use accesskit::{Action as Ak, Orientation as AkOrientation};
+    use rune_a11y::{Action as Ak, Orientation as AkOrientation};
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()

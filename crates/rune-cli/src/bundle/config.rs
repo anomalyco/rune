@@ -61,27 +61,27 @@ pub struct BundleEnv {
     pub windows_sign_dlib: Option<PathBuf>,
     pub windows_sign_dmdf: Option<PathBuf>,
     pub windows_sign_timestamp_url: Option<String>,
+    pub windows_sign_tool: Option<String>,
+    pub windows_sign_cmd: Option<String>,
     pub windows_publisher: Option<String>,
 }
 
 impl BundleEnv {
     pub fn from_env() -> Self {
         Self {
-            apple_sign_identity: env_str("APPLE_SIGN_IDENTITY")
-                .or_else(|| env_str("RUNE_BUNDLE_SIGN_IDENTITY")),
+            apple_sign_identity: env_str("APPLE_SIGN_IDENTITY").or_else(|| env_str("RUNE_BUNDLE_SIGN_IDENTITY")),
             apple_notary_profile: env_str("APPLE_NOTARY_PROFILE"),
             apple_notary_key: env_path("APPLE_NOTARY_KEY"),
             apple_notary_key_id: env_str("APPLE_NOTARY_KEY_ID"),
             apple_notary_issuer_id: env_str("APPLE_NOTARY_ISSUER_ID"),
-            windows_sign_sha1: env_str("WINDOWS_SIGN_SHA1")
-                .or_else(|| env_str("RUNE_WINDOWS_SIGN_SHA1")),
-            windows_sign_pfx: env_path("WINDOWS_SIGN_PFX")
-                .or_else(|| env_path("RUNE_WINDOWS_SIGN_PFX")),
-            windows_sign_pfx_pass: env_str("WINDOWS_SIGN_PFX_PASS")
-                .or_else(|| env_str("RUNE_WINDOWS_SIGN_PFX_PASS")),
+            windows_sign_sha1: env_str("WINDOWS_SIGN_SHA1").or_else(|| env_str("RUNE_WINDOWS_SIGN_SHA1")),
+            windows_sign_pfx: env_path("WINDOWS_SIGN_PFX").or_else(|| env_path("RUNE_WINDOWS_SIGN_PFX")),
+            windows_sign_pfx_pass: env_str("WINDOWS_SIGN_PFX_PASS").or_else(|| env_str("RUNE_WINDOWS_SIGN_PFX_PASS")),
             windows_sign_dlib: env_path("WINDOWS_SIGN_DLIB"),
             windows_sign_dmdf: env_path("WINDOWS_SIGN_DMDF"),
             windows_sign_timestamp_url: env_str("WINDOWS_SIGN_TIMESTAMP_URL"),
+            windows_sign_tool: env_str("WINDOWS_SIGN_TOOL").or_else(|| env_str("RUNE_WINDOWS_SIGN_TOOL")),
+            windows_sign_cmd: env_str("WINDOWS_SIGN_CMD").or_else(|| env_str("RUNE_WINDOWS_SIGN_CMD")),
             windows_publisher: env_str("RUNE_WINDOWS_PUBLISHER"),
         }
     }
@@ -117,6 +117,7 @@ pub struct FileBundleConfig {
     pub notarize: Option<bool>,
     pub sign: Option<bool>,
     pub publisher: Option<String>,
+    pub shortcut_basename: Option<String>,
 }
 
 /// Fully resolved and validated configuration for one `rune bundle` execution.
@@ -154,6 +155,7 @@ pub struct ResolvedBundleConfig {
     pub notarize: bool,
     pub sign: bool,
     pub publisher: String,
+    pub shortcut_basename: Option<String>,
     pub env: BundleEnv,
     pub dry_run: bool,
     pub json: bool,
@@ -338,12 +340,9 @@ pub fn resolve_bundle_config_with_env(
         sign_identity: args.sign_identity.clone().or_else(|| env.apple_sign_identity.clone()).or(merged.sign_identity),
         notarize: args.notarize || merged.notarize.unwrap_or(false),
         sign: args.sign || merged.sign.unwrap_or(false),
-        publisher: args
-            .publisher
-            .clone()
-            .or_else(|| env.windows_publisher.clone())
-            .or(merged.publisher)
-            .unwrap_or_else(|| DEFAULT_PUBLISHER.to_string()),
+        publisher: args.publisher.clone().or_else(|| env.windows_publisher.clone())
+            .or(merged.publisher).unwrap_or_else(|| DEFAULT_PUBLISHER.to_string()),
+        shortcut_basename: args.shortcut_basename.clone().or(merged.shortcut_basename),
         env: env.clone(),
         dry_run: args.dry_run,
         json: args.json,
@@ -398,6 +397,12 @@ fn validate_resolved_config(cfg: &ResolvedBundleConfig) -> Result<(), CliError> 
     validate_single_line_text("build-version", &cfg.build_version)?;
     validate_single_line_text("min-macos", &cfg.min_macos)?;
     validate_single_line_text("publisher", &cfg.publisher)?;
+    if let Some(sb) = &cfg.shortcut_basename {
+        validate_single_line_text("shortcut-basename", sb)?;
+        if sb.contains('/') || sb.contains('\\') || sb.contains("..") {
+            return Err(usage_fmt(format_args!("invalid shortcut-basename '{sb}': must not contain path separators or `..`")));
+        }
+    }
     if let Some(cat) = &cfg.category {
         validate_single_line_text("category", cat)?;
     }
@@ -710,6 +715,7 @@ fn parse_bundle_table(table: &dyn TableLike, path: &Path, base_dir: &Path) -> Re
     cfg.notarize = get_bool("notarize")?;
     cfg.sign = get_bool("sign")?;
     cfg.publisher = get_str("publisher")?;
+    cfg.shortcut_basename = get_str("shortcut_basename")?;
     Ok(cfg)
 }
 
@@ -719,7 +725,7 @@ fn apply_overlay(base: &mut FileBundleConfig, o: FileBundleConfig) {
     ov!(out_dir); ov!(name); ov!(id); ov!(version); ov!(build_version); ov!(icon);
     ov!(resources); ov!(schemes); ov!(file_types); ov!(category); ov!(copyright); ov!(min_macos);
     ov!(entitlements); ov!(mic); ov!(camera); ov!(formats); ov!(sign_identity); ov!(notarize);
-    ov!(sign); ov!(publisher);
+    ov!(sign); ov!(publisher); ov!(shortcut_basename);
     for (k, v) in o.usage_descriptions { base.usage_descriptions.insert(k, v); }
 }
 

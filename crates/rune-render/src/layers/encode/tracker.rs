@@ -77,7 +77,7 @@ impl Hasher for ExactHashCapture {
 
 impl EncoderKey {
     #[inline]
-    pub fn from_encoder(encoder: &wgpu::CommandEncoder) -> Self {
+    pub fn from_encoder(encoder: &rune_gpu::CommandEncoder) -> Self {
         if let Some(id) = rune_gpu::metal_encoder_id(encoder) {
             return Self::Metal(id);
         }
@@ -287,7 +287,7 @@ impl EncodeTracker {
     /// completion/drop guard to `encoder.on_submitted_work_done`.
     pub fn record_encoder(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut rune_gpu::CommandEncoder,
         targets: Vec<(Arc<TargetEncodeSync>, u64)>,
     ) {
         if targets.is_empty() {
@@ -317,7 +317,7 @@ impl EncodeTracker {
     /// Registers one encoder holding a read dependency on a confirmed physical target (such as a
     /// reused backdrop-blur pyramid) so later writers allocate a fresh target while this encoder
     /// remains unsubmitted, preventing out-of-order submission overwrites.
-    pub fn record_reader(&self, encoder: &mut wgpu::CommandEncoder, target: Arc<TargetEncodeSync>) {
+    pub fn record_reader(&self, encoder: &mut rune_gpu::CommandEncoder, target: Arc<TargetEncodeSync>) {
         target.on_read();
         let token = Arc::new(EncodeToken {
             encoder_key: EncoderKey::from_encoder(encoder),
@@ -344,7 +344,7 @@ impl EncodeTracker {
     /// confirms every touched physical target iff `encoder` is its newest writer, and invalidates
     /// any target whose texture `encoder` is overwriting out of order.
     /// Steady frames with no pending layer encodes return after one atomic load.
-    pub fn confirm_submit(&self, encoder: &wgpu::CommandEncoder) {
+    pub fn confirm_submit(&self, encoder: &rune_gpu::CommandEncoder) {
         if !self.has_pending.load(Ordering::Acquire) {
             return;
         }

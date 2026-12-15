@@ -32,6 +32,7 @@ fn hot_requests_and_reads_box_nothing() {
     tx.blur();
     tx.trace_event("ignored");
     tx.trace_channel("ignored", "level", 1.0);
+    assert_eq!(tx.frame_id(), 0);
     assert!(!tx.tracing());
     assert!(!tx.text_focused());
     assert!(!tx.frame_work());

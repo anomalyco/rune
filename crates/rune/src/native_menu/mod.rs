@@ -103,6 +103,12 @@ pub(crate) fn normalize_access_key(key: char) -> Option<char> {
     (!key.is_control() && !key.is_whitespace() && key != '&').then_some(key)
 }
 
+/// Normalizes an optional app-menu title (`App::app_menu_title` / `AppHandle::set_app_menu_title`),
+/// trimming surrounding whitespace and treating empty or whitespace-only strings as `None`.
+pub(crate) fn normalize_app_menu_title(title: Option<&str>) -> Option<&str> {
+    title.map(str::trim).filter(|s| !s.is_empty())
+}
+
 #[derive(Clone)]
 struct ItemMeta {
     id: String,
@@ -225,6 +231,7 @@ impl<S> Clone for MenuItem<S> {
 
 impl<S> MenuItem<S> {
     pub fn new(title: impl Into<String>, action: fn(&mut S, &mut Tx)) -> Self {
+        rune_render::layers::register_layer_effects();
         Self { meta: ItemMeta::new(title.into()), kind: ItemKind::Action(MenuAction::Fn(action)) }
     }
     /// A menu item whose action is a closure capturing per-item data, such as an entry from a
@@ -250,6 +257,7 @@ impl<S> MenuItem<S> {
         title: impl Into<String>,
         action: impl Fn(&mut S, &mut Tx) + Send + Sync + 'static,
     ) -> Self {
+        rune_render::layers::register_layer_effects();
         Self {
             meta: ItemMeta::new(title.into()),
             kind: ItemKind::Action(MenuAction::Shared(Arc::new(action))),
@@ -476,7 +484,23 @@ impl<S: 'static> App<S> {
     /// toplevel windows.
     pub fn menu_item(self, item: MenuItem<S>) -> Self {
         register_native_menu();
+        rune_render::layers::register_layer_effects();
         self.shared.menus.push(&self.shared, item);
+        self
+    }
+
+    /// Opt in to showing app-menu items ([`MenuLocation::App`], including [`MenuItem::about`])
+    /// as a leftmost top-level menu (slot 0, ahead of `File` and `Edit`) titled `title` on
+    /// Windows, Linux (`com.canonical.dbusmenu`), and in-window fallback bars
+    /// (`rune_kit::native_menu_bar`).
+    ///
+    /// Defaults to `None`, preserving standard desktop menu bar ordering (`File`, `Edit`, …)
+    /// with `MenuLocation::App` omitted on non-macOS/iOS platforms. Passing an empty or
+    /// whitespace-only string clears the title back to `None`. On macOS and iOS,
+    /// `MenuLocation::App` items continue going into the OS's native application menu with no
+    /// duplication.
+    pub fn app_menu_title(self, title: impl Into<String>) -> Self {
+        self.shared.menus.core.set_app_menu_title(Some(title.into()));
         self
     }
 }
@@ -493,12 +517,28 @@ impl<S: 'static> AppHandle<S> {
     /// (`rune::set_labels`), so an app calls this again after its language changes.
     pub fn set_menu(&self, items: impl IntoIterator<Item = MenuItem<S>>) -> Result<(), MenuError> {
         register_native_menu();
+        rune_render::layers::register_layer_effects();
         let items = items.into_iter();
         let mut actions = Vec::with_capacity(items.size_hint().0);
         let descriptions: Vec<_> = items.map(|i| i.split(&mut actions)).collect();
         self.shared.menus.set(&self.shared, descriptions, actions)?;
         self.shared.core.wake();
         Ok(())
+    }
+
+    /// Updates the opt-in leftmost app-menu title for [`MenuLocation::App`] items on Windows,
+    /// Linux (`com.canonical.dbusmenu`), and in-window fallback bars
+    /// ([`Cx::app_menu_title`](crate::Cx::app_menu_title) / `rune_kit::native_menu_bar`).
+    ///
+    /// Passing `None` or an empty/whitespace-only string clears the title back to `None`,
+    /// restoring default non-macOS menu bar ordering (`File`, `Edit`, …) with
+    /// `MenuLocation::App` omitted. On macOS and iOS this updates
+    /// [`Cx::app_menu_title`](crate::Cx::app_menu_title) while leaving native application menus
+    /// unchanged with no duplication. Safe to call from any thread.
+    pub fn set_app_menu_title(&self, title: Option<String>) {
+        if self.shared.menus.core.set_app_menu_title(title) {
+            self.shared.core.wake();
+        }
     }
 
     #[inline]

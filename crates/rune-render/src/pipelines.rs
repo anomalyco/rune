@@ -34,13 +34,13 @@ fn shader_panic(error: ShaderError) -> ! {
 /// (`Rgba8Unorm` / `OFFSCREEN_FORMAT` and `Bgra8Unorm`), and linear light for `*Srgb` targets
 /// (`OFFSCREEN_FORMAT_LINEAR`, `Bgra8UnormSrgb`) and floating-point HDR targets (`Rgba16Float`).
 #[inline]
-pub fn default_srgb_blend(format: wgpu::TextureFormat) -> bool {
-    matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm)
+pub fn default_srgb_blend(format: rune_gpu::TextureFormat) -> bool {
+    matches!(format, rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm)
 }
 
 impl Renderer {
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-    pub fn new_warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> WarmRenderer {
+    pub fn new_warm(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> WarmRenderer {
         match Self::try_new_warm(device, format) {
             Ok(warm) => warm,
             Err(error) => shader_panic(error),
@@ -48,13 +48,13 @@ impl Renderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn try_new_warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<WarmRenderer, ShaderError> {
-        Self::try_create_warm(device, format, cfg!(target_os = "macos"))
+    pub fn try_new_warm(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Result<WarmRenderer, ShaderError> {
+        Self::try_create_warm(device, format, cfg!(any(target_os = "macos", target_os = "android")))
     }
 
     pub fn try_create(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
         classic: bool,
     ) -> Result<Renderer, ShaderError> {
         Ok(Self::from_warm(Self::try_create_warm(device, format, classic)?))
@@ -68,31 +68,31 @@ impl Renderer {
     }
 
     fn try_create_warm(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
         classic: bool,
     ) -> Result<WarmRenderer, ShaderError> {
         let limits = device.limits();
         let globals_target_offset =
             u64::from(limits.min_uniform_buffer_offset_alignment).max(std::mem::size_of::<Globals>() as u64);
-        let globals = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+        let globals = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
             label: None,
             size: globals_target_offset + 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
-        let stand_in = rune_staging::OwnedTexture::from(Self::texture(device, "image atlas", wgpu::TextureFormat::Rgba8UnormSrgb, 1, 1));
-        let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        let stand_in = rune_staging::OwnedTexture::from(Self::texture(device, "image atlas", rune_gpu::TextureFormat::Rgba8UnormSrgb, 1, 1));
+        let image_sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("image linear"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: rune_gpu::AddressMode::ClampToEdge,
+            address_mode_v: rune_gpu::AddressMode::ClampToEdge,
+            address_mode_w: rune_gpu::AddressMode::ClampToEdge,
+            mag_filter: rune_gpu::FilterMode::Linear,
+            min_filter: rune_gpu::FilterMode::Linear,
             ..Default::default()
         });
         // Subpixel text waits for the subpixel pipeline (`lcd_ready`), not just the feature.
-        if !device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) { rune_text::note_dual_source(false); }
+        if !device.features().contains(rune_gpu::Features::DUAL_SOURCE_BLENDING) { rune_text::note_dual_source(false); }
         let vertex_entry = "vs";
         #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
         let mut uber_check = UberCheck::default();
@@ -149,7 +149,7 @@ impl Renderer {
                         })
                     }
                     (None, _) => {
-                        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        let bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
                             label: None,
                             entries: &metallib::uber_bind_entries(),
                         });
@@ -190,13 +190,17 @@ impl Renderer {
         if !cfg!(target_os = "macos") {
             crate::host::maybe_trim_heap_post_compile();
         }
-        let atlas = rune_staging::OwnedTexture::from(Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_PAGE0_START_ROWS));
+        let atlas = rune_staging::OwnedTexture::from(Self::atlas_texture(
+            device,
+            variant::windfoil_warm::atlas_needs_render_attachment(matches!(uber, variant::Uber::Windfoil { .. })),
+            ATLAS_PAGE0_START_ROWS,
+        ));
         let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, &image_sampler, None);
         let adapter_info = device.adapter_info();
         let instances = rune_staging::GrowBuffer::new(
             device,
             "instances",
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
             std::mem::size_of::<Instance>(),
             256,
             0,
@@ -271,20 +275,20 @@ impl Renderer {
     }
 
     pub fn pipeline(
-        device: &wgpu::Device,
-        layout: &wgpu::PipelineLayout,
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::PipelineLayout,
         shader: &dxbc::Shaders,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         vertex_entry: &str,
         blend: Blend,
-    ) -> wgpu::RenderPipeline {
+    ) -> rune_gpu::RenderPipeline {
         Self::pipeline_with(device, layout, shader, format, vertex_entry, "uber", super::blend_state(blend))
     }
 
     /// Compiles `uber`'s shader module on demand and feeds it to `make_pipeline`, preferring
     /// precompiled bytecode when `uber` specifies `precompiled: true`.
     pub fn compile_uber_for_key<T>(
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         uber: cache::UberKey,
         mut make_pipeline: impl FnMut(&dxbc::Shaders) -> T,
     ) -> (dxbc::Shaders, T) {
@@ -322,19 +326,19 @@ impl Renderer {
     /// `(pipeline, rebuilt)`, leaving `DevicePipelineCache::set_uber_shader` to the caller so
     /// error-scoped builds only publish after validation succeeds.
     pub fn build_uber_pipeline_lazy(
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         uber: cache::UberKey,
-        layout: &wgpu::PipelineLayout,
+        layout: &rune_gpu::PipelineLayout,
         shader: &mut Option<dxbc::Shaders>,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         vertex_entry: &str,
         blend: Blend,
-    ) -> (wgpu::RenderPipeline, bool) {
+    ) -> (rune_gpu::RenderPipeline, bool) {
         let make = |s: &dxbc::Shaders| Self::pipeline(device, layout, s, format, vertex_entry, blend);
         if let Some(s) = shader.as_ref() {
             return (make(s), false);
         }
-        let device_cache = (format != wgpu::TextureFormat::Rgba8Snorm)
+        let device_cache = (format != rune_gpu::TextureFormat::Rgba8Snorm)
             .then(|| cache::for_device(device))
             .flatten();
         if let Some(s) = device_cache.as_ref().and_then(|c| c.get_uber(uber)).and_then(|u| u.shader) {
@@ -349,13 +353,13 @@ impl Renderer {
 
     pub fn cached_uber_pipeline(
         &mut self,
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
         vertex_entry: &'static str,
         blend: Blend,
-    ) -> wgpu::RenderPipeline {
+    ) -> rune_gpu::RenderPipeline {
         let key = cache::UberPipelineKey { uber: self.uber_key, format, vertex_entry, blend };
-        let device_cache = (format != wgpu::TextureFormat::Rgba8Snorm)
+        let device_cache = (format != rune_gpu::TextureFormat::Rgba8Snorm)
             .then(|| cache::for_device(device))
             .flatten();
         if let Some(pipeline) = device_cache.as_ref().and_then(|c| c.get_uber_pipeline(key)) {
@@ -375,7 +379,7 @@ impl Renderer {
 
     /// The pipeline that draws into a `format` target: the layer's additive one inside a
     /// `Blend::PlusLighter` layer, else the frame's or the `add_format` one.
-    pub fn draw_pipeline(&self, format: wgpu::TextureFormat, target: Option<usize>) -> &wgpu::RenderPipeline {
+    pub fn draw_pipeline(&self, format: rune_gpu::TextureFormat, target: Option<usize>) -> &rune_gpu::RenderPipeline {
         if self.layer_blend(target) == Blend::PlusLighter {
             &self.layers.additive.as_ref().expect("prepared dissolve").0
         } else if let (Some(lcd), true, None) = (self.lcd.uber(), self.lcd_frame && format == self.format, target) {
@@ -388,7 +392,7 @@ impl Renderer {
         }
     }
 
-    fn register_dependent_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, seed_backdrop: bool) {
+    fn register_dependent_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat, seed_backdrop: bool) {
         if self.layers.has_targets() { self.add_layer_format(device, format); }
         super::layers::hooks::ensure_cutout_format(self, device, format);
         let [vw, vh] = self.target_frame(None).1;
@@ -426,8 +430,8 @@ impl Renderer {
 
     fn ensure_extra_pipeline(
         &mut self,
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
         for_main_pass: bool,
     ) {
         if format != self.format && !self.extra.iter().any(|(f, _)| *f == format) {
@@ -445,7 +449,7 @@ impl Renderer {
     /// Like `add_format`, without eagerly allocating a backdrop texture or marking the format
     /// as an explicit main-pass target: used by `prepare_layers` immediately before
     /// `prepare_backdrops` decides whether any active backdrop effect renders inside a layer.
-    pub fn add_layer_target_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn add_layer_target_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         self.ensure_extra_pipeline(device, format, false);
         self.register_dependent_format(device, format, false);
     }
@@ -453,7 +457,7 @@ impl Renderer {
     /// Builds the pipeline for another target format (e.g. a secondary offscreen target), once.
     /// Registering a non-8-bit (HDR / 10-bit) format promotes [`Self::layer_format`] to
     /// `Rgba16Float` and invalidates any existing SDR layer targets (call `prepare` before drawing).
-    pub fn add_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn add_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         let old_layer_fmt = self.layer_format();
         self.layers.note_explicit_format(format);
         if !super::layers::is_sdr_8bit(format) {
@@ -471,7 +475,7 @@ impl Renderer {
     /// glyph and image atlases and `extra` pipelines. Offscreen layer targets stay warm when
     /// [`Self::layer_format`] is unchanged; otherwise they are dropped and a new `prepare` is
     /// required before the next draw.
-    pub fn set_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn set_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         if let Err(error) = self.try_set_format(device, format) {
             shader_panic(error);
         }
@@ -479,7 +483,7 @@ impl Renderer {
 
     /// Like [`Self::set_format`], returning an error and leaving the renderer unchanged if the
     /// GPU rejects the pipeline for `format`.
-    pub fn try_set_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<(), ShaderError> {
+    pub fn try_set_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Result<(), ShaderError> {
         if self.format == format { return Ok(()); }
         let from_extra = self.extra.iter().any(|(f, _)| *f == format);
         let next = match self.extra.iter().position(|(f, _)| *f == format) {

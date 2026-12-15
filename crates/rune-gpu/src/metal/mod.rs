@@ -87,6 +87,7 @@ mod device;
 mod encode;
 #[cfg(test)]
 mod encode_tests;
+pub mod exports;
 #[cfg(test)]
 mod errors_tests;
 mod external_texture;

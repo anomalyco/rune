@@ -1,30 +1,6 @@
 //! Paint keep: closing a node's record once it and its subtree painted, and the end of a paint.
 use super::*;
 
-/// Computes `REC_FLAG_LAYOUT_VIS` in `keep_painted` (mirrors `shift::note_painted`'s `shift_vis`
-/// without `!info.gliding`, plus `!no_pixel_snap`, `retired_size_frac == 0`, `!is_node_animating`).
-fn compute_layout_vis(rt: &RuntimeCore, i: usize, info: shift::ShiftNode, unquantized_tri: bool, start: usize) -> bool {
-    let (n, c) = (&rt.tree.nodes[i], rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]));
-    if unquantized_tri || !info.can_snap || !info.unmasked || (info.isolate && !info.visible)
-        || (info.hover_owner && info.effective_opacity <= 0.001) || n.vis_flags.no_pixel_snap()
-        || n.collapsing() || !n.vis.cutouts.is_empty() || n.vis.clip.is_some_and(|f| f != [0.0; 4])
-        || n.vis.grid.is_some() || n.growth.is_some()
-        || n.vis.cold.get().is_some_and(|vc| vc.mask.is_some() || vc.motion_blur.is_some() || (rt.paint.native_dot_cycles && vc.dot_cycle.is_some()))
-        || n.cold.get().is_some_and(|nc| nc.help_open || nc.rare.get().is_some_and(|r| r.retired_size_frac != 0))
-        || (n.virtual_list() && (rt.paint.row_dy_at(i) != 0.0 || rt.virtual_growth_origin(i) != 0.0))
-        || matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting())
-        || !c.scroll_dy_err.is_finite() || !c.scroll_rigid_err.is_finite() || !c.snap_phase_err.is_finite()
-        || (c.growth_bottom.is_some() && n.vis.cold.get().is_some_and(|v| v.growth_card.is_some()))
-        || (n.vis.tracks_press() && rt.scene.get(n.id, P_PRESS).unwrap_or(0.0) != 0.0)
-        || rt.scene.store().is_node_animating(n.id)
-    { return false; }
-    if (n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some())
-        && (!info.visible || (info.r[2] - info.r[0]).fract() != 0.0 || (info.r[3] - info.r[1]).fract() != 0.0
-            || !info.r.iter().all(|&v| pixel_snap::quantize_px(v) == v))
-    { return false; }
-    rt.instances[start..].iter().all(|q| q.params[1] != crate::render::KIND_LAYER || (q.params[2] == 0.0 && q.params[3] == 0.0 && q.border[1] == 0.0 && q.radii == [0.0; 4]))
-}
-
 impl RuntimeCore {
     /// Node `i` painted itself (not yet its children): what it emitted, and what painting it
     /// found, say whether it can be copied.
@@ -33,8 +9,10 @@ impl RuntimeCore {
         let node_unquantized_tri = std::mem::take(&mut self.paint.keep.node_unquantized_tri);
         let node_unshiftable_shape = std::mem::take(&mut self.paint.fast.node_unshiftable_shape);
         if !self.paint.keep.recording || self.paint.keep.in_lifted { return; }
-        if let Some(info) = shift_node {
-            shift::note_painted(
+        debug_assert_eq!(self.paint.keep.open.last().copied(), Some(i));
+        let Some(&open_start) = self.paint.keep.open_starts.last() else { return; };
+        let noted = match shift_node {
+            Some(info) => shift::note_painted(
                 self,
                 i,
                 info,
@@ -42,14 +20,12 @@ impl RuntimeCore {
                     unquantized_tri: node_unquantized_tri,
                     unshiftable: node_unshiftable_shape,
                 },
-            );
-        }
-        let start = self.paint.keep.recs[i].inst_start as usize;
-        let layout_vis = shift_node.is_some_and(|info| compute_layout_vis(self, i, info, node_unquantized_tri, start));
+                open_start.pages as usize,
+            ),
+            None => shift::NotePainted::EMPTY,
+        };
         let missed = self.text.atlas.missed();
         let k = &mut self.paint.keep;
-        debug_assert_eq!(k.open.last().copied(), Some(i));
-        let Some(&open_start) = k.open_starts.last() else { return; };
         if self.hit.hits.len() as u32 > open_start.hits
             || self.hit.wheel_hits.len() as u32 > open_start.wheel
             || self.hit.overlay_hits.len() as u32 > open_start.overlay
@@ -58,27 +34,16 @@ impl RuntimeCore {
         {
             k.recs[i].set_own_hit(true);
         }
-        let from = open_start.pages as usize;
-        let (mut ok, mut img_insts) = (painted_ok && missed == k.node_missed, 0usize);
-        for q in &self.instances[start..] {
-            let kind = q.params[1];
-            if kind == KIND_IMAGE {
-                img_insts += 1;
-            } else if kind == KIND_EFFECT || kind == crate::render::KIND_BACKDROP_BLUR || (kind == KIND_GLYPH && q.radii[3] > 0.0 && q.radii[3] != 1.0) {
-                ok = false;
-            } else if kind == KIND_GLYPH && q.radii[3] == 1.0 {
-                k.has_outlines = true;
-            } else if kind == KIND_GLYPH {
-                let (page, texels) = (q.params[2] as u16, (q.rect[2] * if q.radii[0] == 1.0 { 3.0 } else { 1.0 } * q.rect[3]) as u32);
-                match k.pages[from..].iter_mut().find(|p| p.0 == page) {
-                    Some(p) => p.1 += texels,
-                    None => k.pages.push((page, texels)),
-                }
-            }
+        if noted.has_outlines {
+            k.has_outlines = true;
         }
+        if noted.has_marker {
+            k.recs[i].set_has_marker(true);
+        }
+        let mut ok = painted_ok && missed == k.node_missed && noted.inst_keep_ok;
         match node_image {
-            NodeImage::Held(held) if img_insts == 1 => k.images.push(held),
-            NodeImage::None if img_insts == 0 => {}
+            NodeImage::Held(held) if noted.img_insts == 1 => k.images.push(held),
+            NodeImage::None if noted.img_insts == 0 => {}
             _ => ok = false,
         }
         // Only non-clip unpainted omissions (waiting lazy paragraphs, landing text flights, omitted
@@ -87,7 +52,7 @@ impl RuntimeCore {
         if k.retained.take_node_unpainted() { ok = false; }
         let keep_ok = k.recs[i].keep() && ok;
         k.recs[i].set_keep(keep_ok);
-        k.recs[i].set_layout_vis(layout_vis);
+        k.recs[i].set_layout_vis(noted.layout_vis);
         if self.tree.nodes[i].elided.is_some() {
             k.recs[i].set_text_elided(true);
         }
@@ -141,6 +106,7 @@ impl RuntimeCore {
             if let Some(p) = self.tree.nodes[r].parent() {
                 if !closed.keep() { k.recs[p].set_keep(false); }
                 if !closed.layout_vis() { k.recs[p].set_layout_vis(false); }
+                if closed.has_marker() { k.recs[p].set_has_marker(true); }
                 shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, r, p);
             }
             if self.retained_capture_is_node(r) { self.close_open_retained_capture(); }

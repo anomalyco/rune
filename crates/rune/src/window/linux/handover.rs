@@ -250,7 +250,7 @@ pub(super) const fn check_attached_gpu(gpu_lost: bool, terminal: bool) -> Attach
 /// The GPU's first frame on its way back, with the CPU frame the window showed until then, to
 /// count how many pixels differ (`RUNE_CPU_BOOT_DRIFT=1`).
 pub(in crate::window) struct Readback {
-    buffer: wgpu::Buffer,
+    buffer: rune_gpu::Buffer,
     row: u32,
     size: (u32, u32),
     cpu: Vec<u8>,
@@ -442,10 +442,10 @@ impl Host {
             let Latest { instances, size } = std::mem::take(&mut *drawn.lock().unwrap_or_else(|e| e.into_inner()));
             // The format a window's swap chain has here (`surface_config`); GLES uses RGBA8.
             let format = match (info.backend, srgb) {
-                (wgpu::Backend::Gl, true) => wgpu::TextureFormat::Rgba8Unorm,
-                (wgpu::Backend::Gl, false) => wgpu::TextureFormat::Rgba8UnormSrgb,
-                (_, true) => wgpu::TextureFormat::Bgra8Unorm,
-                (_, false) => wgpu::TextureFormat::Bgra8UnormSrgb,
+                (rune_gpu::Backend::Gl, true) => rune_gpu::TextureFormat::Rgba8Unorm,
+                (rune_gpu::Backend::Gl, false) => rune_gpu::TextureFormat::Rgba8UnormSrgb,
+                (_, true) => rune_gpu::TextureFormat::Bgra8Unorm,
+                (_, false) => rune_gpu::TextureFormat::Bgra8UnormSrgb,
             };
             warm_frame_prepared(gpu, renderer, format, srgb, size, &instances);
             crate::marks::mark("gpu.window.warmed");
@@ -696,10 +696,10 @@ impl Win {
 /// In the frame the GPU draws to take the window over, when the drift is asked for
 /// (`RUNE_CPU_BOOT_DRIFT=1`): a copy of that frame is added to `encoder`, and comes back with
 /// the CPU frame the window shows.
-pub(in crate::window) fn readback(l: &Win, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, frame: &wgpu::SurfaceTexture) -> Option<Readback> {
+pub(in crate::window) fn readback(l: &Win, gpu: &Gpu, encoder: &mut rune_gpu::CommandEncoder, frame: &rune_gpu::SurfaceTexture) -> Option<Readback> {
     let SurfaceMode::Handing { cpu, .. } = &l.native.mode else { return None };
-    let wanted = crate::render::cpu_boot::drift_wanted() && l.config.usage.contains(wgpu::TextureUsages::COPY_SRC)
-        && l.config.format.remove_srgb_suffix() == wgpu::TextureFormat::Bgra8Unorm;
+    let wanted = crate::render::cpu_boot::drift_wanted() && l.config.usage.contains(rune_gpu::TextureUsages::COPY_SRC)
+        && l.config.format.remove_srgb_suffix() == rune_gpu::TextureFormat::Bgra8Unorm;
     if !wanted { return None; }
     let (cpu, size) = cpu.frames.last()?;
     if size != (l.config.width, l.config.height) {
@@ -707,10 +707,10 @@ pub(in crate::window) fn readback(l: &Win, gpu: &Gpu, encoder: &mut wgpu::Comman
         return None;
     }
     let (width, height) = size;
-    let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("rune hand-over readback"), size: u64::from(row) * u64::from(height), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
-    encoder.copy_texture_to_buffer(frame.texture.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) } },
-        wgpu::Extent3d { width, height, depth_or_array_layers: 1 });
+    let row = (width * 4).div_ceil(rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT) * rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buffer = gpu.device.create_buffer(&rune_gpu::BufferDescriptor { label: Some("rune hand-over readback"), size: u64::from(row) * u64::from(height), usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    encoder.copy_texture_to_buffer(frame.texture.as_image_copy(), rune_gpu::TexelCopyBufferInfo { buffer: &buffer, layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) } },
+        rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 });
     Some(Readback { buffer, row, size, cpu })
 }
 
@@ -729,8 +729,8 @@ pub(in crate::window) fn handed(l: &mut Win, gpu: &Arc<Gpu>, readback: Option<Re
 fn count_drift(gpu: Arc<Gpu>, readback: Readback) {
     let spawned = std::thread::Builder::new().name("rune-drift".into()).spawn(move || {
         let slice = readback.buffer.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        if rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).is_err() { return; }
+        slice.map_async(rune_gpu::MapMode::Read, |_| {});
+        if rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).is_err() { return; }
         let (width, height) = readback.size;
         let Ok(gpu_px) = slice.get_mapped_range() else { return };
         crate::render::cpu_boot::drift(crate::render::cpu_boot::Pixels::bgra(&readback.cpu, width, height, width as usize * 4), crate::render::cpu_boot::Pixels::bgra(&gpu_px, width, height, readback.row as usize));

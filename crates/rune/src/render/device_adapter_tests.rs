@@ -12,7 +12,7 @@ use super::Gpu;
 fn apply_gpu_adapter_selector_installs_and_clears_before_invalidating() {
     let log = RefCell::new(Vec::new());
     super::apply_gpu_adapter_selector(
-        |_: &[wgpu::AdapterInfo]| Some(0),
+        |_: &[rune_gpu::AdapterInfo]| Some(0),
         |_| log.borrow_mut().push("install"),
         || log.borrow_mut().push("invalidate"),
     );
@@ -91,9 +91,9 @@ fn cx_gpu_adapter_info_is_none_on_headless_cpu_runtime_and_invalidates_on_transi
     assert_eq!(*rt.state.seen_name.borrow(), None);
 
     // Attaching a live GPU adapter publishes its info and invalidates view + memos once.
-    let info = Arc::new(wgpu::AdapterInfo {
+    let info = Arc::new(rune_gpu::AdapterInfo {
         name: "Test Discrete GPU".into(),
-        ..wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Vulkan)
+        ..rune_gpu::AdapterInfo::new(rune_gpu::DeviceType::DiscreteGpu, rune_gpu::Backend::Vulkan)
     });
     assert!(rt.core_mut().set_gpu_adapter_info(Some(info.clone())));
     assert_eq!(rt.core().gpu_adapter_info(), Some(info.as_ref()));
@@ -132,9 +132,9 @@ fn window_handle_and_app_handle_gpu_adapter_info_track_attach_release_and_close(
     assert!(app_handle.gpu_adapter_info().is_none());
 
     // Publishing an adapter updates WindowHandle and flows through to AppHandle.
-    let info = Arc::new(wgpu::AdapterInfo {
+    let info = Arc::new(rune_gpu::AdapterInfo {
         name: "Test Adapter".into(),
-        ..wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Metal)
+        ..rune_gpu::AdapterInfo::new(rune_gpu::DeviceType::IntegratedGpu, rune_gpu::Backend::Metal)
     });
     window_handle.set_gpu_adapter_info(Some(info.clone()));
     app_handle.shared.core.set_gpu_adapter_info(Some(info.clone()));
@@ -211,7 +211,7 @@ fn gpu_adapter_selector_child() {
             {
                 let _prewarm = crate::render::lock_prewarm_for_test();
                 let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-                let renderer = super::super::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+                let renderer = super::super::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
                 super::super::prewarm::park(gpu, renderer, super::super::prewarm::PARKED);
 
                 // Clearing when no selector is set keeps the parked GPU.
@@ -230,7 +230,7 @@ fn gpu_adapter_selector_child() {
 
                 // Re-parking and clearing the active selector discards the parked GPU.
                 let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-                let renderer = super::super::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+                let renderer = super::super::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
                 super::super::prewarm::park(gpu, renderer, super::super::prewarm::PARKED);
                 crate::clear_gpu_adapter_selector();
                 assert!(

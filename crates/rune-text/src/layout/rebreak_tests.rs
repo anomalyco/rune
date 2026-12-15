@@ -1,32 +1,26 @@
 use std::rc::Rc;
 
-use parley::editing::{Cursor, Selection};
-use parley::layout::Affinity;
 
-use crate::{Ink, Layout, RichLayoutOptions, Span, SpanStyle, TextStyle, TextSystem};
+use crate::{BrokenParagraph, RichLayoutOptions, Span, SpanStyle, TextStyle, TextSystem};
 
 const CELL: &str = "These words wrap at several different widths, including a long_unbroken_label and punctuation.";
 
-fn assert_geometry(a: &Layout<Ink>, b: &Layout<Ink>, text: &str) {
+fn assert_geometry(a: &BrokenParagraph, b: &BrokenParagraph, text: &str) {
     assert_eq!(a.len(), b.len());
     assert_eq!(a.width().to_bits(), b.width().to_bits());
     assert_eq!(a.full_width().to_bits(), b.full_width().to_bits());
     assert_eq!(a.height().to_bits(), b.height().to_bits());
     for (left, right) in a.lines().zip(b.lines()) {
         assert_eq!(left.text_range(), right.text_range());
-        let metrics = |line: parley::Line<'_, Ink>| {
+        let metrics = |line: crate::LineView<'_>| {
             let m = line.metrics();
             [m.baseline, m.advance, m.offset, m.inline_min_coord].map(f32::to_bits)
         };
         assert_eq!(metrics(left), metrics(right));
     }
     for start in [0, 6, 12] {
-        let rects = |layout: &Layout<Ink>| {
-            Selection::new(
-                Cursor::from_byte_index(layout, start, Affinity::Downstream),
-                Cursor::from_byte_index(layout, text.len() - 1, Affinity::Upstream),
-            )
-            .geometry(layout)
+        let rects = |layout: &BrokenParagraph| {
+            crate::range_boxes(layout, start, text.len() - 1, true)
             .into_iter()
             .map(|(r, i)| {
                 (
@@ -56,7 +50,7 @@ fn intrinsic_pairs_match_fresh_breaks_and_lend_only_to_matching_scale() {
         RichLayoutOptions::new(),
         RichLayoutOptions::new()
             .wrap_anywhere()
-            .align(parley::Alignment::Center),
+            .align(crate::Alignment::Center),
     ] {
         let mut ts = TextSystem::default();
         let mut cold = TextSystem::default();
@@ -213,14 +207,14 @@ fn pretty_single_line_hits_fits_single_line_while_multiline_keeps_pretty_wrappin
 
     // MaxContent probe followed by wider Definite widths with `pretty = true` reuses the exact
     // single-line Rc and LayoutId in O(1) without rebreaking.
-    let probe = ts.layout_for_spec(&spec, 1.0, None, parley::Alignment::Start);
+    let probe = ts.layout_for_spec(&spec, 1.0, None, crate::Alignment::Start);
     let probe_id = ts.layout_id(&probe).expect("probe id");
     let adv = probe.full_width();
     assert_eq!(probe.len(), 1);
     let (shaped0, rebroken0) = (ts.shaped, ts.rebroken);
 
     for w in [500.0, 400.0, adv + 1.0, 640.0] {
-        let got = ts.layout_for_spec(&spec, 1.0, Some(w), parley::Alignment::Start);
+        let got = ts.layout_for_spec(&spec, 1.0, Some(w), crate::Alignment::Start);
         assert!(Rc::ptr_eq(&got, &probe), "pretty single-line width {w} must reuse Rc");
         assert_eq!(ts.layout_id(&got), Some(probe_id));
         assert_eq!((ts.shaped, ts.rebroken), (shaped0, rebroken0));
@@ -232,15 +226,15 @@ fn pretty_single_line_hits_fits_single_line_while_multiline_keeps_pretty_wrappin
     let para = "This proportional paragraph wraps onto several lines so pretty wrapping optimizes a short widow.";
     let mut para_spec = crate::TextInput::plain(para, &[], style);
     para_spec.pretty = true;
-    let wrapped1 = ts.layout_for_spec(&para_spec, 1.0, Some(220.0), parley::Alignment::Start);
+    let wrapped1 = ts.layout_for_spec(&para_spec, 1.0, Some(220.0), crate::Alignment::Start);
     assert!(wrapped1.len() >= 2, "must wrap into multiple lines");
     let r_before = ts.rebroken;
-    let wrapped2 = ts.layout_for_spec(&para_spec, 1.0, Some(260.0), parley::Alignment::Start);
+    let wrapped2 = ts.layout_for_spec(&para_spec, 1.0, Some(260.0), crate::Alignment::Start);
     assert!(!Rc::ptr_eq(&wrapped1, &wrapped2), "multi-line pretty layout must rebreak on width change");
     assert_eq!(ts.rebroken, r_before + 1);
 
     let mut cold = TextSystem::default();
-    let reference = cold.layout_for_spec(&para_spec, 1.0, Some(260.0), parley::Alignment::Start);
+    let reference = cold.layout_for_spec(&para_spec, 1.0, Some(260.0), crate::Alignment::Start);
     assert_geometry(&wrapped2, &reference, para);
 }
 
@@ -251,18 +245,18 @@ fn unheld_min_content_probe_at_zero_moves_in_place_for_pretty_wrapping_too() {
     let mut spec = crate::TextInput::plain(CELL, &[], font);
     spec.pretty = true;
 
-    let min = ts.layout_for_spec(&spec, 1.0, Some(0.0), parley::Alignment::Start);
+    let min = ts.layout_for_spec(&spec, 1.0, Some(0.0), crate::Alignment::Start);
     let ptr = Rc::as_ptr(&min);
     let stamp = ts.layout_id(&min);
     drop(min);
 
-    let visible = ts.layout_for_spec(&spec, 1.0, Some(160.0), parley::Alignment::Start);
+    let visible = ts.layout_for_spec(&spec, 1.0, Some(160.0), crate::Alignment::Start);
     assert_eq!(Rc::as_ptr(&visible), ptr, "pretty MinContent -> Definite must rebreak in place");
     assert_ne!(ts.layout_id(&visible), stamp);
     assert_eq!((ts.shaped, ts.cached_layout_count()), (1, 1));
 
     let mut cold = TextSystem::default();
-    let reference = cold.layout_for_spec(&spec, 1.0, Some(160.0), parley::Alignment::Start);
+    let reference = cold.layout_for_spec(&spec, 1.0, Some(160.0), crate::Alignment::Start);
     assert_geometry(&visible, &reference, CELL);
 }
 #[test]

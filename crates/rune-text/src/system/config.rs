@@ -5,7 +5,9 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use parley::fontique::{Blob, Collection, CollectionOptions, Language, SourceCache};
+use crate::fonts::blob::FontBlob as Blob;
+use crate::fonts::collection::FontCollection as Collection;
+use crate::fonts::locale::Language;
 
 use crate::fonts::aliases::FamilyAliases;
 use crate::fonts::default_fonts;
@@ -243,10 +245,9 @@ impl TextSystem {
     /// font collection and zero mutation of process-wide or thread-local font/measurement state.
     pub fn with_config(config: FontConfig) -> Self {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
-        #[cfg(all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries")))]
-        crate::segmenter::install();
 
-        let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+
+        let mut collection = Collection::new();
         let mut family_aliases = FamilyAliases::default();
         let mut registered = Vec::new();
         let include_bundled = config.bundled_fonts.unwrap_or(config.fonts.is_empty());
@@ -255,7 +256,7 @@ impl TextSystem {
             let mut added = match font {
                 FontData::Static(bytes) => face_weights::register(&mut collection, &mut family_aliases, bytes),
                 FontData::Owned(arc) => {
-                    let blob = Blob::new(Arc::new(Arc::clone(arc)));
+                    let blob = Blob::from_arc_slice(Arc::clone(arc));
                     face_weights::register_blob(&mut collection, &mut family_aliases, blob, arc.as_ref())
                 }
             };
@@ -276,7 +277,6 @@ impl TextSystem {
         let is_default_fonts = config.fonts.is_empty() && include_bundled && config.sans == "Inter" && config.mono == "ui-monospace";
         let mut text = Self::finish_new_configured(
             collection,
-            SourceCache::default(),
             registered,
             family_aliases,
             LoadedFiles::new(),
@@ -335,12 +335,12 @@ impl TextSystem {
         else {
             return Vec::new();
         };
-        self.register_local_blob(Blob::new(Arc::new(arc)))
+        self.register_local_blob(Blob::from_arc_slice(arc))
     }
 
-    fn register_local_blob(&mut self, blob: Blob<u8>) -> Vec<String> {
+    fn register_local_blob(&mut self, blob: Blob) -> Vec<String> {
         let ids = face_weights::register_blob_normalized(
-            &mut self.font_cx.collection,
+            &mut self.fonts,
             &mut self.family_aliases,
             blob,
         );
@@ -349,8 +349,8 @@ impl TextSystem {
             if !self.fallbacks.own_families.contains(&id) {
                 self.fallbacks.own_families.push(id);
             }
-            if let Some(name) = self.font_cx.collection.family_name(id) {
-                let owned = name.to_owned();
+            if let Some(name) = self.fonts.family_name(id) {
+                let owned = name.to_string();
                 if !names.contains(&owned) {
                     names.push(owned);
                 }

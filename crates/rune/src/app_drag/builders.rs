@@ -6,12 +6,14 @@ use crate::states::{downcast, downcast_ref};
 impl El {
     #[inline(never)]
     fn set_app_drag_payload_inner(mut self, payload: PayloadBuildFn) -> Self {
+        rune_render::layers::register_layer_effects();
         self.handlers.app_drag.get_or_insert_default().payload = Some(payload);
         self
     }
 
     #[inline(never)]
     fn set_app_drag_fixed_payload_inner(mut self, payload: DragPayload) -> Self {
+        rune_render::layers::register_layer_effects();
         self.handlers.app_drag.get_or_insert_default().payload =
             Some(Rc::new(move |_| Some(payload.clone())));
         self
@@ -19,6 +21,7 @@ impl El {
 
     #[inline(never)]
     fn set_drag_preview_inner(mut self, preview: PreviewBuildFn) -> Self {
+        rune_render::layers::register_layer_effects();
         self.handlers.app_drag.get_or_insert_default().preview_el = Some(preview);
         self
     }
@@ -55,12 +58,14 @@ impl El {
 
     #[inline(never)]
     fn set_payload_drop_inner(mut self, f: PayloadDropFn) -> Self {
+        rune_render::layers::register_layer_effects();
         self.handlers.app_drop.get_or_insert_default().drops.set_untyped(f);
         self
     }
 
     #[inline(never)]
     fn insert_payload_drop_typed_inner(mut self, type_id: TypeId, f: PayloadDropFn) -> Self {
+        rune_render::layers::register_layer_effects();
         self.handlers.app_drop.get_or_insert_default().drops.insert_typed(type_id, f);
         self
     }

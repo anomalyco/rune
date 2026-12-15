@@ -26,6 +26,7 @@ impl crate::runtime::paint::state::PaintState {
             || !self.layer_motion_blurs.is_empty()
             || !self.layer_scroll_fade_blurs.is_empty()
             || !self.backdrop_filters.is_empty()
+            || !self.effect_backdrops.is_empty()
     }
 }
 
@@ -97,6 +98,9 @@ impl RuntimeCore {
             }
             for bf in &mut self.paint.backdrop_filters {
                 bf.instance = bridge.shifts.offset_for(bf.instance);
+            }
+            for eb in &mut self.paint.effect_backdrops {
+                eb.at = bridge.shifts.offset_for(eb.at);
             }
             self.preserve_gesture_rearm_after_splice(&mut bridge, had_lazy_rearm);
             self.record_active_retained_upload_sig(&bridge, &frame);
@@ -373,6 +377,9 @@ impl RuntimeCore {
                 .backdrop_filters
                 .retain(|bf| (bf.instance as usize) < inst_start);
             self.paint
+                .effect_backdrops
+                .retain(|eb| (eb.at as usize) < inst_start);
+            self.paint
                 .materials
                 .truncate(cap.material_start.min(self.paint.materials.len()));
             self.hit
@@ -531,6 +538,11 @@ impl RuntimeCore {
                 for bf in &mut self.paint.backdrop_filters {
                     if bf.instance as usize >= inst_start {
                         bf.instance = bf.instance.saturating_add(1);
+                    }
+                }
+                for eb in &mut self.paint.effect_backdrops {
+                    if eb.at as usize >= inst_start {
+                        eb.at = eb.at.saturating_add(1);
                     }
                 }
             }

@@ -15,7 +15,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
-use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+#[cfg(test)]
+use raw_window_handle::RawDisplayHandle;
 use rune_core::fx::{FxHashMap, FxHashSet};
 use wayland_backend::client::{Backend, WaylandError};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
@@ -162,28 +163,33 @@ fn has_data_control(display_ptr: usize) -> Option<bool> {
     Some(found)
 }
 
-/// Lazily binds the display's shared `wl_data_device` and unwatched `serial::wire` listener for
-/// focused clipboard writes on `window`'s `wl_display`.
+/// Lazily binds the display's shared `wl_data_device` for focused clipboard writes on `window`'s
+/// `wl_display`.
 pub(crate) fn ensure_clipboard_for_window(window: &winit::window::Window) {
-    if let Ok(handle) = window.display_handle() {
-        ensure_clipboard_for_display(handle.as_raw());
+    use winit::platform::wayland::WindowExtWayland;
+    if let Some(ptr) = window.wayland_display_ptr() {
+        ensure_clipboard_for_display_ptr(ptr.as_ptr() as usize);
     }
 }
 
-/// Lazily binds the display's shared `wl_data_device` and unwatched `serial::wire` listener for
-/// focused clipboard writes on `event_loop`'s `wl_display` (covering layer-shell-only apps with
-/// no regular window).
+/// Lazily binds the display's shared `wl_data_device` for focused clipboard writes on
+/// `event_loop`'s `wl_display` (covering layer-shell-only apps with no regular window).
 pub(crate) fn ensure_clipboard_for_event_loop(event_loop: &winit::event_loop::ActiveEventLoop) {
-    if let Ok(handle) = event_loop.display_handle() {
-        ensure_clipboard_for_display(handle.as_raw());
+    use winit::platform::wayland::ActiveEventLoopExtWayland;
+    if let Some(ptr) = event_loop.wayland_display_ptr() {
+        ensure_clipboard_for_display_ptr(ptr.as_ptr() as usize);
     }
 }
 
-/// Lazily binds the display's shared `wl_data_device` and unwatched `serial::wire` listener for
-/// a raw Wayland display handle. Idempotent with zero syscalls after the first call per display.
+/// Lazily binds the display's shared `wl_data_device` for a raw Wayland display handle.
+/// Idempotent with zero syscalls after the first call per display.
+#[cfg(test)]
 pub(crate) fn ensure_clipboard_for_display(display: RawDisplayHandle) {
     let RawDisplayHandle::Wayland(display) = display else { return };
-    let display_ptr = display.display.as_ptr() as usize;
+    ensure_clipboard_for_display_ptr(display.display.as_ptr() as usize);
+}
+
+fn ensure_clipboard_for_display_ptr(display_ptr: usize) {
     if UNAVAILABLE_CLIPBOARD.with(|set| set.borrow().contains(&display_ptr)) {
         return;
     }

@@ -107,8 +107,8 @@ fn new_win11_pace() -> (MockClock, CompositorPaceInner<MockClock>) {
     clock.set_kind(Win32ClockKind::DcompCompositorClock);
     let mut pace = CompositorPaceInner::with_clock(clock.clone(), Some(Arc::new(|| {})));
     pace.configure_for_surface_with_env(
-        wgpu::PresentMode::Mailbox,
-        wgpu::Backend::Dx12,
+        rune_gpu::PresentMode::Mailbox,
+        rune_gpu::Backend::Dx12,
         Some(60.0),
         MonitorKey::PRIMARY,
         Some(true),
@@ -121,8 +121,8 @@ fn new_win10_pace(monitor: MonitorKey, hz: f64) -> (MockClock, CompositorPaceInn
     clock.set_kind(Win32ClockKind::DxgiVblankFallback);
     let mut pace = CompositorPaceInner::with_clock(clock.clone(), Some(Arc::new(|| {})));
     pace.configure_for_surface_with_env(
-        wgpu::PresentMode::Mailbox,
-        wgpu::Backend::Dx12,
+        rune_gpu::PresentMode::Mailbox,
+        rune_gpu::Backend::Dx12,
         Some(hz),
         monitor,
         Some(true),
@@ -148,7 +148,7 @@ fn copy_ring_target_preserving_for_paced_mailbox_and_non_preserving_for_urgent_o
         copy_ring_target_with_count_and_pacing(
             Some(3),
             5,
-            wgpu::PresentMode::Mailbox,
+            rune_gpu::PresentMode::Mailbox,
             true,
             pace.allows_preserving_copy_ring()
         ),
@@ -172,7 +172,7 @@ fn copy_ring_target_preserving_for_paced_mailbox_and_non_preserving_for_urgent_o
         copy_ring_target_with_count_and_pacing(
             Some(3),
             5,
-            wgpu::PresentMode::Mailbox,
+            rune_gpu::PresentMode::Mailbox,
             true,
             pace.allows_preserving_copy_ring()
         ),
@@ -193,8 +193,8 @@ fn copy_ring_target_preserving_for_paced_mailbox_and_non_preserving_for_urgent_o
 
     // Unpaced Mailbox (`RUNE_WIN32_COMPOSITOR_CLOCK=0`) stays NonPreserving.
     pace.configure_for_surface_with_env(
-        wgpu::PresentMode::Mailbox,
-        wgpu::Backend::Dx12,
+        rune_gpu::PresentMode::Mailbox,
+        rune_gpu::Backend::Dx12,
         Some(60.0),
         MonitorKey::PRIMARY,
         Some(false),
@@ -205,7 +205,7 @@ fn copy_ring_target_preserving_for_paced_mailbox_and_non_preserving_for_urgent_o
         copy_ring_target_with_count_and_pacing(
             Some(3),
             5,
-            wgpu::PresentMode::Mailbox,
+            rune_gpu::PresentMode::Mailbox,
             true,
             pace.allows_preserving_copy_ring()
         ),
@@ -236,7 +236,7 @@ fn win10_vblank_clock_forces_non_preserving_copy_ring_and_whole_present() {
         copy_ring_target_with_count_and_pacing(
             Some(3),
             7,
-            wgpu::PresentMode::Mailbox,
+            rune_gpu::PresentMode::Mailbox,
             true,
             pace.allows_preserving_copy_ring()
         ),
@@ -257,7 +257,7 @@ fn win10_vblank_clock_forces_non_preserving_copy_ring_and_whole_present() {
         copy_ring_target_with_count_and_pacing(
             Some(3),
             7,
-            wgpu::PresentMode::Mailbox,
+            rune_gpu::PresentMode::Mailbox,
             true,
             pace.allows_preserving_copy_ring()
         ),
@@ -266,8 +266,8 @@ fn win10_vblank_clock_forces_non_preserving_copy_ring_and_whole_present() {
 
     // Default AutoVsync on Win10 keeps pacer disabled with zero subscriptions.
     pace.configure_for_surface_with_env(
-        wgpu::PresentMode::AutoVsync,
-        wgpu::Backend::Dx12,
+        rune_gpu::PresentMode::AutoVsync,
+        rune_gpu::Backend::Dx12,
         Some(144.0),
         mon,
         None,
@@ -420,7 +420,7 @@ fn slow_frame_crossing_vblank_records_actual_present_tick_and_guards_same_tick_r
         copy_ring_target_with_count_and_pacing(
             Some(3),
             9,
-            wgpu::PresentMode::Mailbox,
+            rune_gpu::PresentMode::Mailbox,
             true,
             pace.allows_preserving_copy_ring()
         ),

@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod decimal;
+mod symbols;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -19,6 +20,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use crate::format::{PluralCategory, join_commas};
 use crate::locale::normalize_tag_sep;
 pub use decimal::Decimal;
+pub(crate) use symbols::{date_field_format, decimal_symbols, hour_cycle};
 use decimal::{
     format_root_decimal, format_root_f64, format_root_integer, reduce_decimal_for_plural,
 };
@@ -45,22 +47,22 @@ impl CachedMethod {
     }
 }
 
-struct SmallCache<K, V> {
+pub(super) struct SmallCache<K, V> {
     entries: VecDeque<(K, V)>,
 }
 
 impl<K, V> SmallCache<K, V> {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             entries: VecDeque::new(),
         }
     }
 
-    fn get_by(&self, mut pred: impl FnMut(&K) -> bool) -> Option<&V> {
+    pub(super) fn get_by(&self, mut pred: impl FnMut(&K) -> bool) -> Option<&V> {
         self.entries.iter().find(|(k, _)| pred(k)).map(|(_, v)| v)
     }
 
-    fn insert(&mut self, key: K, value: V) {
+    pub(super) fn insert(&mut self, key: K, value: V) {
         if self.entries.len() >= MAX_CACHE_ENTRIES {
             self.entries.pop_front();
         }
@@ -143,12 +145,12 @@ fn supports_locale(ctor: &Function, tag: &str) -> bool {
         .is_some_and(|arr| arr.length() > 0)
 }
 
-fn intl_ctor_for(name: &str, tag: &str) -> Option<Function> {
+pub(super) fn intl_ctor_for(name: &str, tag: &str) -> Option<Function> {
     let ctor = intl_constructor(name)?;
     supports_locale(&ctor, tag).then_some(ctor)
 }
 
-fn construct_intl(ctor: &Function, tag: &str, options: &Object) -> Option<JsValue> {
+pub(super) fn construct_intl(ctor: &Function, tag: &str, options: &Object) -> Option<JsValue> {
     let args = Array::of2(&JsValue::from_str(tag), options.as_ref());
     Reflect::construct(ctor, &args).ok()
 }
@@ -161,7 +163,7 @@ fn extract_method(instance: JsValue, name: &str) -> Option<CachedMethod> {
     Some(CachedMethod { instance, method })
 }
 
-fn set_str_opt(options: &Object, key: &str, value: &str) -> Option<()> {
+pub(super) fn set_str_opt(options: &Object, key: &str, value: &str) -> Option<()> {
     Reflect::set(
         options.as_ref(),
         &JsValue::from_str(key),

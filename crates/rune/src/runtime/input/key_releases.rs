@@ -298,6 +298,7 @@ impl RuntimeCore {
     pub(crate) fn wants_key_up(&self) -> bool {
         self.tree.has_key_up
             || self.kbd.has_on_key_up_capture
+            || self.kbd.armed_space.is_held()
             || !self.frame.queue.is_empty()
             || self.commit.dirty
     }
@@ -467,10 +468,15 @@ impl RuntimeCore {
                 .as_ref()
                 .is_some_and(|input| input.edit.is_secure())
         });
+        let is_space_release = ev.key == crate::Key::Text(" ".into())
+            || tx.physical_key == Some(PhysicalKeyCode::Space);
         if app.has_on_key_up_capture()
             && !app.playground_typing()
             && Tx::took(app.on_key_up_capture(ev, tx), tx)
         {
+            if is_space_release {
+                self.disarm_space_after_key_up(app, tx);
+            }
             if secure {
                 log_event!(self, "key-up [redacted]")
             } else {
@@ -484,6 +490,9 @@ impl RuntimeCore {
             && layer_scope.is_none()
             && self.take_key_layer_up(app, l, ev, tx, secure)
         {
+            if is_space_release {
+                self.disarm_space_after_key_up(app, tx);
+            }
             return true;
         }
         let mut chain = Vec::new();
@@ -578,6 +587,9 @@ impl RuntimeCore {
                 if self.is_node_local_only(i) {
                     tx.local_only = true;
                 }
+                if is_space_release {
+                    self.disarm_space_after_key_up(app, tx);
+                }
                 if secure {
                     log_event!(self, "key-up [redacted]")
                 } else {
@@ -586,10 +598,119 @@ impl RuntimeCore {
                 return true;
             }
         }
+        if is_space_release && self.kbd.armed_space.is_held() {
+            return self.release_armed_space(app, tx, secure, ev);
+        }
         layer_scope.is_some_and(|l| self.take_key_layer_up(app, l, ev, tx, secure))
+    }
+
+    fn disarm_space_after_key_up(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
+        if !self.kbd.armed_space.is_held() {
+            return;
+        }
+        let prev = crate::el::take_chain_flags(tx);
+        let (ran, node_local) = self.disarm_space_in_tx(app, tx);
+        if ran {
+            if node_local {
+                tx.local_only = true;
+            }
+            crate::el::merge_chain_flags(tx, prev);
+        } else {
+            tx.live_only = prev.0;
+            tx.local_only = !prev.0 && prev.1;
+        }
+    }
+
+    fn release_armed_space(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        secure: bool,
+        ev: &KeyEvent,
+    ) -> bool {
+        let focus_machine::ArmedSpace::Held {
+            node,
+            link_index,
+            on_pressing_change,
+            delivered,
+        } = std::mem::take(&mut self.kbd.armed_space)
+        else {
+            return false;
+        };
+        self.pointer.hover_dirty = true;
+        tx.by_keys = true;
+        let target = self.focused_index().filter(|&i| {
+            self.tree.nodes[i].id == node
+                && self.focused_link_index_on(i) == link_index
+                && self.tree.nodes[i].input.is_none()
+                && self.allowed(i)
+                && self.can_focus(i)
+                && !self.node_disabled(i)
+                && !self.subtree_exiting(i)
+                && self.space_activates_on_release(i)
+        });
+        let pressing_cb = delivered
+            .then(|| {
+                target
+                    .and_then(|i| {
+                        self.tree.nodes[i]
+                            .handlers
+                            .get()
+                            .and_then(|h| h.on_pressing_change.clone())
+                            .map(|f| (f, self.is_node_local_only(i)))
+                    })
+                    .or(on_pressing_change)
+            })
+            .flatten();
+        let saved = pressing_cb.map(|(f, node_local)| {
+            f(app.states(), false, tx);
+            if node_local {
+                tx.local_only = true;
+            }
+            if tx.live_only {
+                tx.strip_live_only_motion();
+            }
+            crate::el::take_chain_flags(tx)
+        });
+        let mut press_ran = false;
+        if let Some(i) = target {
+            if self.link_key(app, i, tx) {
+                if self.is_node_local_only(i) {
+                    tx.local_only = true;
+                }
+                press_ran = true;
+            } else if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+                f(app.states(), tx);
+                if self.is_node_local_only(i) {
+                    tx.local_only = true;
+                }
+                press_ran = true;
+            }
+        }
+        if let Some(prev) = saved {
+            if press_ran {
+                crate::el::merge_chain_flags(tx, prev);
+            } else {
+                tx.live_only = prev.0;
+                tx.local_only = !prev.0 && prev.1;
+            }
+        }
+        let ran = saved.is_some() || press_ran;
+        if ran {
+            if secure {
+                log_event!(self, "key-up [redacted]");
+            } else {
+                log_event!(self, "key-up {:?}", ev.key);
+            }
+        }
+        ran
     }
 }
 
 #[cfg(test)]
 #[path = "key_releases_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "space_release_tests.rs"]
+mod space_release_tests;

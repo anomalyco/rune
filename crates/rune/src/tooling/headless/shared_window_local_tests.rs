@@ -636,3 +636,151 @@ fn pick_callback_scopes_local_only_independently_from_outer_update() {
     assert!(wakes_b.load(Ordering::Relaxed) >= 1, "panicking pick callback must wake peer window");
     assert!(host_b.is_shared_stale(), "panicking pick callback must mark peer window stale");
 }
+
+#[test]
+fn tab_between_shared_and_local_only_inputs_commits_focus_ui_and_shared_blur() {
+    struct State {
+        shared_input: TextEdit,
+        local_a: TextEdit,
+        local_b: TextEdit,
+        views_a: Rc<Cell<usize>>,
+        views_b: Rc<Cell<usize>>,
+    }
+
+    fn shell(key: &'static str, focused: bool, child: El) -> El {
+        let base = col().key(key).size(220.0, 36.0).child(child);
+        if focused {
+            base.outline(2.0, 0.0, Color::WHITE)
+        } else {
+            base
+        }
+    }
+
+    fn view_a(s: &State, _: &mut Cx<State>) -> El {
+        s.views_a.set(s.views_a.get() + 1);
+        let style = TextStyle::new(14.0, 400.0);
+        col().size(320.0, 240.0).children([
+            shell(
+                "shared-shell",
+                s.shared_input.focused,
+                text_input(&s.shared_input, style)
+                    .key("shared-input")
+                    .size(200.0, 30.0)
+                    .on_edit(|st: &mut State| &mut st.shared_input),
+            ),
+            shell(
+                "local-a-shell",
+                s.local_a.focused,
+                text_input(&s.local_a, style)
+                    .key("local-a")
+                    .size(200.0, 30.0)
+                    .local_only(true)
+                    .on_edit(|st: &mut State| &mut st.local_a),
+            ),
+            shell(
+                "local-b-shell",
+                s.local_b.focused,
+                text_input(&s.local_b, style)
+                    .key("local-b")
+                    .size(200.0, 30.0)
+                    .local_only(true)
+                    .on_edit(|st: &mut State| &mut st.local_b),
+            ),
+        ])
+    }
+
+    fn view_b(s: &State, _: &mut Cx<State>) -> El {
+        s.views_b.set(s.views_b.get() + 1);
+        col().size(320.0, 240.0).child(
+            el().key(if s.shared_input.focused {
+                "peer-shared-focused"
+            } else {
+                "peer-shared-blurred"
+            })
+            .size(80.0, 20.0),
+        )
+    }
+
+    fn has_outline(host: &HostRuntime<State>, key: &str) -> bool {
+        host.core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(key))
+            .is_some_and(|n| n.vis.outline.is_some())
+    }
+
+    let views_a = Rc::new(Cell::new(0));
+    let views_b = Rc::new(Cell::new(0));
+    let (mut host_a, mut host_b, _wakes_a, wakes_b) = make_pair(
+        State {
+            shared_input: TextEdit::new(""),
+            local_a: TextEdit::new(""),
+            local_b: TextEdit::new(""),
+            views_a: Rc::clone(&views_a),
+            views_b: Rc::clone(&views_b),
+        },
+        view_a,
+        view_b,
+        None,
+    );
+
+    host_a.with_driver(&mut |core, app| { core.frame(app, 0.0); });
+    host_b.with_driver(&mut |core, app| { core.frame(app, 0.0); });
+
+    // Start with shared-input focused and both windows synchronized.
+    host_a.update(|s, _| { s.shared_input.focused = true; });
+    host_a.with_driver(&mut |core, app| { core.frame(app, 1.0 / 60.0); });
+    host_b.with_driver(&mut |core, app| { core.frame(app, 1.0 / 60.0); });
+    assert!(has_outline(&host_a, "shared-shell"));
+    assert!(!has_outline(&host_a, "local-a-shell"));
+    assert!(host_b.core().find("peer-shared-focused").is_some());
+    assert!(!host_b.is_shared_stale());
+
+    // 1. Tab from shared-input -> local-a: active window commits focus outlines AND peer wakes
+    //    because blurring the shared input mutated shared state.
+    let wakes_before = wakes_b.load(Ordering::Relaxed);
+    let views_a_before = views_a.get();
+    let views_b_before = views_b.get();
+    host_a.with_driver(&mut |core, app| {
+        core.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+        core.frame(app, 1.0 / 60.0);
+    });
+    assert_eq!(views_a.get(), views_a_before + 1, "Tab into local_only input must commit active window");
+    assert!(!has_outline(&host_a, "shared-shell"), "shared input focus outline must clear on Tab blur");
+    assert!(has_outline(&host_a, "local-a-shell"), "local_only input focus outline must appear on Tab");
+    assert_eq!(
+        wakes_b.load(Ordering::Relaxed),
+        wakes_before + 1,
+        "Tab blurring a shared input into a local_only input must wake peer window"
+    );
+    assert!(host_b.is_shared_stale(), "peer must see shared input blur");
+    host_b.with_driver(&mut |core, app| { core.frame(app, 1.0 / 60.0); });
+    assert_eq!(views_b.get(), views_b_before + 1);
+    assert!(host_b.core().find("peer-shared-blurred").is_some());
+
+    // 2. Tab from local-a -> local-b: active window still commits focus-dependent outlines, while
+    //    peer window stays clean and unwoken because both inputs are local_only(true).
+    let wakes_before_local = wakes_b.load(Ordering::Relaxed);
+    let views_a_before_local = views_a.get();
+    let views_b_before_local = views_b.get();
+    host_a.with_driver(&mut |core, app| {
+        core.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+        core.frame(app, 1.0 / 60.0);
+    });
+    assert_eq!(
+        views_a.get(),
+        views_a_before_local + 1,
+        "Tab between local_only inputs must commit active window for edit.focused UI"
+    );
+    assert!(!has_outline(&host_a, "local-a-shell"), "blurred local_only input outline must clear");
+    assert!(has_outline(&host_a, "local-b-shell"), "focused local_only input outline must appear");
+    assert_eq!(
+        wakes_b.load(Ordering::Relaxed),
+        wakes_before_local,
+        "Tab between local_only inputs must not wake peer window"
+    );
+    assert!(!host_b.is_shared_stale(), "peer must stay clean on local_only Tab");
+    host_b.with_driver(&mut |core, app| { core.frame(app, 1.0 / 60.0); });
+    assert_eq!(views_b.get(), views_b_before_local, "peer must not rebuild on local_only Tab");
+}

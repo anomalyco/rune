@@ -2,7 +2,7 @@
 //! Japanese from Windows' own ICU (`icu.dll`, Windows 10 1903 and later), mirroring macOS's
 //! `libicucore.A.dylib` backend (`segmenter/macos.rs`). Parley takes `ubrk_open(UBRK_WORD, ...)`
 //! boundaries (filtered for UAX #14 LB9/LB21) for both word navigation inside those runs and
-//! line-break opportunities in Thai, Lao, Khmer and Burmese (`parley_engine::dictionary`), while
+//! line-break opportunities in Thai, Lao, Khmer and Burmese (`engine::analyze`), while
 //! double-click and word movement take `UBRK_WORD` boundaries from [`words`]. The default Windows
 //! build therefore links none of ICU4X's complex-script word or line dictionaries (~3.8 MB:
 //! ~2.0 MB CJK word data plus ~1.8 MB Thai/Lao/Khmer/Burmese word and line data).
@@ -66,7 +66,6 @@ static EMPTY_U16: [u16; 1] = [0];
 /// per process. Spawns zero threads and loads zero DLLs; pure ASCII/Latin launches never touch
 /// `icu.dll`.
 pub(crate) fn install() {
-    parley_engine::dictionary::set_dictionary_segmenter(dictionary_words);
 }
 
 /// Opens the cold-launch `icu.dll` gate once the first frame is on screen and dispatches

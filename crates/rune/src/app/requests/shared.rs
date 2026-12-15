@@ -408,7 +408,7 @@ impl<S: 'static> Shared<S> {
 }
 
 impl SharedCore {
-    pub(crate) fn gpu_adapter_info(&self) -> Option<wgpu::AdapterInfo> {
+    pub(crate) fn gpu_adapter_info(&self) -> Option<rune_gpu::AdapterInfo> {
         if self.is_closed() {
             return None;
         }
@@ -421,7 +421,7 @@ impl SharedCore {
             .gpu_adapter_info()
     }
 
-    pub(crate) fn set_gpu_adapter_info(&self, info: Option<std::sync::Arc<wgpu::AdapterInfo>>) {
+    pub(crate) fn set_gpu_adapter_info(&self, info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>) {
         *crate::sync::lock_unpoisoned(&self.gpu_adapter_info) = info;
     }
 }

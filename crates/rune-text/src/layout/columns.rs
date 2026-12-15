@@ -1,5 +1,5 @@
 //! Multi-column text flow (CSS `column-count` and `column-gap`) over a single shaped
-//! [`parley::Layout`].
+//! [`BrokenParagraph`].
 //!
 //! All columns share one underlying Parley layout wrapped at the computed column width so shaping,
 //! in-place re-breaking on resize, UTF-8 byte offsets, rich span indices, inline boxes, pills,
@@ -9,9 +9,9 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use parley::Layout;
+use crate::{Alignment, BreakReason, BrokenParagraph};
 
-use crate::{Ink, Keep, RichLayoutOptions, Span, TextInput, TextSystem};
+use crate::{Keep, RichLayoutOptions, Span, TextInput, TextSystem};
 use rune_core::tok::TextStyle;
 
 /// Rounding slack (in device pixels) absorbed when packing [`ColumnPolicy::Sequential`] lines so
@@ -190,7 +190,7 @@ pub struct ColumnSlice {
 
 /// A single shaped [`Layout`] partitioned across side-by-side visual columns (in device pixels).
 pub struct ColumnLayout {
-    pub layout: Rc<Layout<Ink>>,
+    pub layout: Rc<BrokenParagraph>,
     pub columns: Vec<ColumnSlice>,
     pub config: TextColumns,
     /// Column wrap width in device px.
@@ -223,7 +223,7 @@ impl ColumnLayout {
     /// column before overflowing to the next when `config.column_policy()` is
     /// [`ColumnPolicy::Sequential`].
     pub fn build(
-        layout: Rc<Layout<Ink>>,
+        layout: Rc<BrokenParagraph>,
         config: TextColumns,
         scale: f32,
         max_width: Option<f32>,
@@ -234,7 +234,7 @@ impl ColumnLayout {
 
     /// Like [`Self::build`], considering at most `max_lines` leading lines (`0` means all lines).
     pub fn build_clamped(
-        layout: Rc<Layout<Ink>>,
+        layout: Rc<BrokenParagraph>,
         config: TextColumns,
         scale: f32,
         max_width: Option<f32>,
@@ -374,7 +374,7 @@ impl ColumnLayout {
     pub(crate) fn column_index_for_byte(
         &self,
         at: usize,
-        affinity: parley::layout::Affinity,
+        affinity: crate::Affinity,
     ) -> Option<usize> {
         if self.columns.is_empty() {
             return None;
@@ -389,7 +389,7 @@ impl ColumnLayout {
     pub fn column_for_byte(
         &self,
         at: usize,
-        affinity: parley::layout::Affinity,
+        affinity: crate::Affinity,
     ) -> Option<&ColumnSlice> {
         self.columns.get(self.column_index_for_byte(at, affinity)?)
     }
@@ -510,12 +510,12 @@ fn partition_balanced(bounds: &[(f32, f32)], count: usize) -> Vec<Range<usize>> 
 }
 
 /// Maps each visual line in `0..line_count` to its enclosing paragraph range `(p_start, p_end)`
-/// using [`parley::BreakReason::Explicit`] to identify paragraph ends.
-fn paragraph_bounds(layout: &Layout<Ink>, line_count: usize) -> Vec<(usize, usize)> {
+/// using [`BreakReason::Explicit`] to identify paragraph ends.
+fn paragraph_bounds(layout: &BrokenParagraph, line_count: usize) -> Vec<(usize, usize)> {
     let mut explicit = Vec::with_capacity(line_count);
     for li in 0..line_count {
         if let Some(line) = layout.get(li) {
-            explicit.push(line.break_reason() == parley::BreakReason::Explicit);
+            explicit.push(line.break_reason() == BreakReason::Explicit);
         }
     }
     let len = explicit.len();
@@ -756,7 +756,7 @@ impl TextSystem {
         track_width: Option<f32>,
         max_height: Option<f32>,
         max_lines: usize,
-        align: parley::Alignment,
+        align: Alignment,
     ) -> Rc<ColumnLayout> {
         let col_w = ColumnLayout::column_width_for(break_width, columns, scale);
         let layout = self.layout_for_spec(spec, scale, col_w, align);

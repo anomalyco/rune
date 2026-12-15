@@ -743,7 +743,7 @@ impl InCanvasManager {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn sync_window_gpu_adapter_info(
         &self,
-        info: Option<&std::sync::Arc<wgpu::AdapterInfo>>,
+        info: Option<&std::sync::Arc<rune_gpu::AdapterInfo>>,
         has_gpu: impl Fn(usize) -> bool,
     ) {
         for (idx, slot) in self.slots.iter().enumerate() {

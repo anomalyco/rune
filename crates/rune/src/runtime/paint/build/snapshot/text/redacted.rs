@@ -18,7 +18,7 @@ const SECURE_SNAPSHOT_MASK: &str = crate::edit::MULTILINE_SECURE_MASK;
 /// [`Runtime::frame_snapshot`].
 pub(super) struct MaskedSnapshotLayout {
     pub(super) text: Arc<str>,
-    pub(super) layout: std::rc::Rc<parley::Layout<Ink>>,
+    pub(super) layout: std::rc::Rc<crate::text::BrokenParagraph>,
 }
 
 /// Maps a model selection byte range `(a, b)` onto the constant-length masked snapshot string,
@@ -40,17 +40,18 @@ fn masked_single_line_offset(
     inp: &crate::el::InputSpec,
     caret_byte: usize,
     layout: crate::text::TextFlow<'_>,
+    keep_unfocused: bool,
     s: f32,
     visible: f32,
 ) -> f32 {
-    if !inp.edit.focused {
+    if !inp.edit.focused && !keep_unfocused {
         return 0.0;
     }
     let style = inp.caret_style;
     let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
     let caret_w = if style.is_some() { (width_pt * s).round().max(1.0) } else { (1.5 * s).round() };
     let half = crate::runtime::paint::helpers::caret_center_offset_px(style, caret_w);
-    let cx = layout.caret(caret_byte, parley::Affinity::Downstream, width_pt * s).x0 as f32;
+    let cx = layout.caret(caret_byte, crate::text::Affinity::Downstream, width_pt * s).x0 as f32;
     let (cx, sign) = match layout.flow() {
         crate::el::Flow::Ltr => (cx, 1.0),
         crate::el::Flow::Rtl => (layout.full_width() - cx, -1.0),
@@ -129,7 +130,8 @@ impl RuntimeCore {
     ) -> Option<(f32, bool)> {
         let inp = self.tree.nodes[i].input.as_ref().filter(|inp| inp.single_line)?;
         let flow = crate::text::TextFlow::Single(&masked.layout);
-        let raw_scroll = masked_single_line_offset(inp, masked.text.len(), flow, s, (x1 - x0) / tk.max(1e-4));
+        let keep_unfocused = !inp.edit.focused && self.input_shows_selection(i);
+        let raw_scroll = masked_single_line_offset(inp, masked.text.len(), flow, keep_unfocused, s, (x1 - x0) / tk.max(1e-4));
         Some((raw_scroll, flow.full_width() * tk > x1 - x0 || raw_scroll.abs() > 0.0))
     }
 
@@ -159,7 +161,7 @@ impl RuntimeCore {
             tk,
         );
         let anchor_x =
-            (origin_x + flow.caret(mask_len, parley::Affinity::Downstream, 0.0).x0 as f32 * tk)
+            (origin_x + flow.caret(mask_len, crate::text::Affinity::Downstream, 0.0).x0 as f32 * tk)
                 * inv_s;
         Some((Some(0), Some(mask_len), Some(anchor_x)))
     }

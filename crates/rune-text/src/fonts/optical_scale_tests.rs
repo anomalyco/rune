@@ -1,7 +1,6 @@
-use std::sync::Arc;
 
-use parley::PositionedLayoutItem;
-use parley::fontique::Blob;
+use crate::PositionedItem;
+use crate::fonts::blob::FontBlob as Blob;
 use rune_core::tok::TextStyle;
 
 use super::*;
@@ -31,13 +30,13 @@ fn recorded_map_characters_scale_resizes_fallback_runs_only() {
 
     let family = "TestHimalayaOpticalScale";
     let bytes = make_test_font(family, &['\u{0F40}', '\u{0F56}', '\u{0F7C}', '\u{0F51}'], false);
-    let blob = Blob::new(Arc::new(bytes));
+    let blob = Blob::from_vec(bytes);
     record_family_scale(family, 1.5);
     assert_eq!(scale_for_family(family), Some(1.5));
     assert_eq!(scale_for_font(&blob, 0), Some(1.5));
 
     let mut ts = TextSystem::new_local(&[], ("Inter", "Inter"));
-    let ids = register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, blob);
+    let ids = register_blob(&mut ts.fonts, &mut ts.family_aliases, blob);
     ts.register_symbol_family_ids(ids);
 
     let text = "Latin \u{0F40}\u{0F56}\u{0F7C}\u{0F51} end";
@@ -49,7 +48,7 @@ fn recorded_map_characters_scale_resizes_fallback_runs_only() {
     let mut saw_tibetan = false;
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let slice = &text[run.text_range()];
             if slice.contains("Latin") {
@@ -83,7 +82,7 @@ fn recorded_map_characters_scale_resizes_fallback_runs_only() {
     let mut saw_explicit = false;
     for line in explicit_layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             if tibetan[run.text_range()].contains('\u{0F40}') {
                 saw_explicit = true;
@@ -113,7 +112,7 @@ fn recorded_map_characters_scale_resizes_fallback_runs_only() {
     let (mut saw_fb, mut saw_span) = (false, false);
     for line in mixed_layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let slice = &mixed[run.text_range()];
             if slice.contains('\u{0F40}') {
@@ -141,7 +140,7 @@ fn recorded_map_characters_scale_resizes_fallback_runs_only() {
     let mut saw_slot = false;
     for line in slot_layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             if tibetan[run.text_range()].contains('\u{0F40}') {
                 saw_slot = true;
@@ -162,11 +161,11 @@ fn adjacent_fallback_and_explicit_span_sharing_a_run_never_scales_explicit_span(
 
     let family = "TestHimalayaAdjacentSpanScale";
     let bytes = make_test_font(family, &['\u{0F40}', '\u{0F56}', '\u{0F51}'], false);
-    let blob = Blob::new(Arc::new(bytes));
+    let blob = Blob::from_vec(bytes);
     record_family_scale(family, 1.5);
 
     let mut ts = TextSystem::new_local(&[], ("Inter", "Inter"));
-    let ids = register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, blob);
+    let ids = register_blob(&mut ts.fonts, &mut ts.family_aliases, blob);
     ts.register_symbol_family_ids(ids);
 
     // Adjacent Tibetan text with no separating space: initial shaping resolves both halves
@@ -194,7 +193,7 @@ fn adjacent_fallback_and_explicit_span_sharing_a_run_never_scales_explicit_span(
         let mut fallback_bytes = 0usize;
         for line in layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 let run = gr.run();
                 let r = run.text_range();
                 if r.start >= explicit_range.start && r.end <= explicit_range.end {

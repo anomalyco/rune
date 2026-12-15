@@ -1,0 +1,1 @@
+- Keep bounded `28..=64`-break editable pastes that defer interior short ASCII lines (and immediate Undo/edits replacing packed waiting runs) on the O(dirty) incremental paragraph splice path with O(1) cache-cost and waiting-record tracking instead of rebuilding the full paragraph list.

@@ -119,6 +119,7 @@ impl Host {
         if self.terminal_loss.enter() {
             return;
         }
+        self.release_shortcuts_inhibit();
         if let Some((gpu, _)) = self.gpu.as_ref() {
             self.terminal_loss.detach_gpu(gpu);
             if gpu.is_lost() && self.gpu_pool.borrow().upgrade().is_some_and(|p| Arc::ptr_eq(&p, gpu)) {
@@ -289,7 +290,7 @@ impl Host {
             match visual_res {
                 Ok(Some(visual)) => {
                     // SAFETY: `w.native.mode` keeps the visual's `Handover` alive with this surface.
-                    unsafe { gpu.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(visual)) }
+                    unsafe { gpu.instance.create_surface_unsafe(rune_gpu::SurfaceTargetUnsafe::CompositionVisual(visual)) }
                         .map_err(|e| e.to_string())
                 }
                 Ok(None) => gpu.instance.create_surface(window.clone()).map_err(|e| e.to_string()),
@@ -326,7 +327,7 @@ impl Host {
         };
         let transparent = self.options.transparent;
         let client_frame = self.client_frame(&window);
-        let setup = || -> Result<wgpu::SurfaceConfiguration, SurfaceSetupError> {
+        let setup = || -> Result<rune_gpu::SurfaceConfiguration, SurfaceSetupError> {
             let Some((gpu, _)) = self.gpu.as_ref() else {
                 return Err(SurfaceSetupError::unsupported("the GPU device is gone"));
             };
@@ -500,7 +501,7 @@ impl Drop for Host {
         // device still kept alive by another window or overlay so the window's last submission
         // retires without blocking on the GPU or waiting for another window to submit.
         self.release_gpu_for_drop(|gpu| {
-            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+            rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
         });
     }
 }

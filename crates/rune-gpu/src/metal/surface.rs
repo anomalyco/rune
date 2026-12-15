@@ -6,7 +6,7 @@
 
 mod edr;
 mod hosting;
-mod raw_layer;
+pub(super) mod raw_layer;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -148,9 +148,9 @@ enum ResolvedColorSpace {
 /// `target` must hold a valid, non-null, live `CALayer`, AppKit `NSView`, or UIKit `UIView`
 /// handle for the duration of this call; AppKit and UIKit view targets must be created on the
 /// main thread.
-fn from_metal_layer(layer: Retained<CAMetalLayer>) -> DispatchSurface {
+pub(super) fn from_layer_direct(layer: Retained<CAMetalLayer>) -> MetalSurface {
     let id = NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed);
-    DispatchSurface::custom(MetalSurface {
+    MetalSurface {
         id,
         layer,
         layer_lock: Mutex::new(()),
@@ -163,7 +163,36 @@ fn from_metal_layer(layer: Retained<CAMetalLayer>) -> DispatchSurface {
         wake_armed: AtomicBool::new(false),
         compact_wide_color: AtomicBool::new(false),
         needs_reconfigure: AtomicBool::new(false),
-    })
+    }
+}
+
+pub(super) fn capabilities_direct() -> wgpu::SurfaceCapabilities {
+    let support = edr::color_space_support();
+    let formats = SURFACE_FORMATS.to_vec();
+    wgpu::SurfaceCapabilities {
+        format_capabilities: formats
+            .iter()
+            .map(|&format| wgpu::SurfaceFormatCapabilities {
+                format,
+                color_spaces: format_color_spaces(format, support),
+            })
+            .collect(),
+        formats,
+        present_modes: vec![wgpu::PresentMode::Fifo, wgpu::PresentMode::Immediate],
+        alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque, wgpu::CompositeAlphaMode::PostMultiplied],
+        usages: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::TEXTURE_BINDING,
+    }
+}
+
+pub(super) fn display_hdr_info_direct(layer: &CAMetalLayer) -> wgpu::DisplayHdrInfo {
+    hosting::display_hdr_info_for_layer(layer).unwrap_or_default()
+}
+
+fn from_metal_layer(layer: Retained<CAMetalLayer>) -> DispatchSurface {
+    DispatchSurface::custom(from_layer_direct(layer))
 }
 
 pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurface {
@@ -309,31 +338,8 @@ impl MetalSurface {
     }
 }
 
-impl SurfaceInterface for MetalSurface {
-    fn get_capabilities(&self, _: &DispatchAdapter) -> wgpu::SurfaceCapabilities {
-        let support = edr::color_space_support();
-        let formats = SURFACE_FORMATS.to_vec();
-        wgpu::SurfaceCapabilities {
-            format_capabilities: formats
-                .iter()
-                .map(|&format| wgpu::SurfaceFormatCapabilities {
-                    format,
-                    color_spaces: format_color_spaces(format, support),
-                })
-                .collect(),
-            formats,
-            present_modes: vec![wgpu::PresentMode::Fifo, wgpu::PresentMode::Immediate],
-            alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque, wgpu::CompositeAlphaMode::PostMultiplied],
-            usages: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-        }
-    }
-
-    fn display_hdr_info(&self, _: &DispatchAdapter) -> wgpu::DisplayHdrInfo {
-        hosting::display_hdr_info_for_layer(&self.layer).unwrap_or_default()
-    }
-
-    fn configure(&self, device: &DispatchDevice, config: &wgpu::SurfaceConfiguration) {
-        let device = device.as_custom::<MetalDevice>().expect("a Metal device");
+impl MetalSurface {
+    pub(super) fn configure_direct(&self, device: &MetalDevice, config: &wgpu::SurfaceConfiguration) {
         if config.format.is_compressed() {
             device.shared.report(
                 wgpu::ErrorFilter::Validation,
@@ -483,20 +489,20 @@ impl SurfaceInterface for MetalSurface {
         drop(prev_shared);
     }
 
-    fn get_current_texture(&self) -> (Option<DispatchTexture>, wgpu::SurfaceStatus, DispatchSurfaceOutputDetail) {
+    pub(super) fn get_current_texture_direct(&self) -> (Option<MetalTexture>, wgpu::SurfaceStatus, MetalOutput) {
         self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
         let surface_id = self.id;
         let none = |status, shared| {
             (
                 None,
                 status,
-                DispatchSurfaceOutputDetail::custom(MetalOutput {
+                MetalOutput {
                     drawable: None,
                     transaction: false,
                     surface_id,
                     shared,
                     acquired_drawables: None,
-                }),
+                },
             )
         };
         let layer_guard = self.layer_lock.lock();
@@ -571,7 +577,27 @@ impl SurfaceInterface for MetalSurface {
             None => Arc::new(TextureRaw::drawable(raw_texture, format, usage)),
         };
         let texture = MetalTexture { raw, shared };
-        (Some(DispatchTexture::custom(texture)), wgpu::SurfaceStatus::Good, DispatchSurfaceOutputDetail::custom(output))
+        (Some(texture), wgpu::SurfaceStatus::Good, output)
+    }
+}
+
+impl SurfaceInterface for MetalSurface {
+    fn get_capabilities(&self, _: &DispatchAdapter) -> wgpu::SurfaceCapabilities {
+        capabilities_direct()
+    }
+
+    fn display_hdr_info(&self, _: &DispatchAdapter) -> wgpu::DisplayHdrInfo {
+        display_hdr_info_direct(&self.layer)
+    }
+
+    fn configure(&self, device: &DispatchDevice, config: &wgpu::SurfaceConfiguration) {
+        let device = device.as_custom::<MetalDevice>().expect("a Metal device");
+        self.configure_direct(device, config);
+    }
+
+    fn get_current_texture(&self) -> (Option<DispatchTexture>, wgpu::SurfaceStatus, DispatchSurfaceOutputDetail) {
+        let (tex, status, output) = self.get_current_texture_direct();
+        (tex.map(DispatchTexture::custom), status, DispatchSurfaceOutputDetail::custom(output))
     }
 }
 

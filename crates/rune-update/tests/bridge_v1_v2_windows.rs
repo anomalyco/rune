@@ -221,6 +221,7 @@ fn legacy_v1_staged_bundle_promotion_upgrades_to_full_dll_installed_bundle() {
             dll_sha256: None,
         },
         dir: None,
+        channel: None,
     };
     let store = MemoryUpdateStore::new(StoreData {
         staged_bundle: Some(serde_json::to_value(mk_v1_rel("1.0.0", "1")).unwrap()),

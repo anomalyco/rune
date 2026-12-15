@@ -70,12 +70,12 @@ impl Gpu {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn is_cached_vulkan_instance(instance: &wgpu::Instance) -> bool {
+    pub(crate) fn is_cached_vulkan_instance(instance: &rune_gpu::Instance) -> bool {
         is_cached_vulkan_instance(instance)
     }
 
     #[cfg(target_os = "linux")]
-    pub(in crate::render::device) fn allow_linux_gl_for_pick(instance: &wgpu::Instance, presented: bool) -> bool {
+    pub(in crate::render::device) fn allow_linux_gl_for_pick(instance: &rune_gpu::Instance, presented: bool) -> bool {
         crate::gpu::backend::linux_lazy_gl_enabled()
             && is_cached_vulkan_instance(instance)
             && allow_linux_lazy_gl_for_display(presented, linux_display_gen())
@@ -88,8 +88,8 @@ impl Gpu {
     /// software-only results with `PickError::NoHardwareAdapter` before `request_device`.
     /// Caller must hold `GPU_INIT`.
     pub(in crate::render::device) fn pick_quiet_with_linux_gl_locked(
-        instance: &mut wgpu::Instance,
-        surface: Option<&wgpu::Surface<'_>>,
+        instance: &mut rune_gpu::Instance,
+        surface: Option<&rune_gpu::Surface<'_>>,
         presented: bool,
         hardware_only: bool,
         app_choice: Option<Option<usize>>,
@@ -114,7 +114,7 @@ impl Gpu {
                 |p| p.policy() == crate::gpu::fallback::Policy::Pinned,
                 |p| crate::gpu::pick::is_software_info(&p.adapter.get_info()),
                 || {
-                    let gl = Self::wgpu_instance_on(wgpu::Backends::GL, false);
+                    let gl = Self::wgpu_instance_on(rune_gpu::Backends::GL, false);
                     // Pass `Some(None)` so the GL fallback never re-enters a user selector while
                     // `GPU_INIT` is held (and never applies a Vulkan index to GL adapters).
                     let picked = crate::gpu::pick::pick_quiet_with_requirement_and_choice(
@@ -171,7 +171,7 @@ impl Gpu {
     /// Lazily switches `instance` to `Backends::GL` after all Vulkan adapters failed device
     /// creation in `try_picked_once_locked`. Caller must hold `GPU_INIT`.
     pub(in crate::render::device) fn try_linux_gl_fallback_locked(
-        instance: &mut wgpu::Instance,
+        instance: &mut rune_gpu::Instance,
         tried_gl: &mut bool,
         tried: &mut Vec<crate::gpu::fallback::Candidate>,
         allow_fallback: bool,
@@ -184,7 +184,7 @@ impl Gpu {
             }
             *tried_gl = true;
             tried.clear();
-            *instance = Self::wgpu_instance_on(wgpu::Backends::GL, false);
+            *instance = Self::wgpu_instance_on(rune_gpu::Backends::GL, false);
             true
         }
         #[cfg(not(target_os = "linux"))]
@@ -214,7 +214,7 @@ impl Gpu {
                     | Failure::ShaderRejected
             )
         {
-            let gl = Self::wgpu_instance_for(wgpu::Backends::GL);
+            let gl = Self::wgpu_instance_for(rune_gpu::Backends::GL);
             if !allow_software_gl {
                 let has_hw = Self::enumerate_adapters_serialized(&gl)
                     .iter()
@@ -235,15 +235,15 @@ impl Gpu {
     /// Vulkan adapter is found (recreating a window surface on GL only if GL has a better adapter).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::render) fn pick_first_adapter_for_setup<S>(
-        instance: &mut wgpu::Instance,
+        instance: &mut rune_gpu::Instance,
         surface: &mut Option<S>,
         tried_linux_gl: &mut bool,
         policy_override: Option<crate::gpu::fallback::Policy>,
         translucent: bool,
         allow_software_gl: bool,
-        make_surface: &mut impl FnMut(&wgpu::Instance) -> Result<S, String>,
-        surface_ref: impl Fn(&S) -> Option<&wgpu::Surface<'_>>,
-    ) -> Result<(wgpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupError> {
+        make_surface: &mut impl FnMut(&rune_gpu::Instance) -> Result<S, String>,
+        surface_ref: impl Fn(&S) -> Option<&rune_gpu::Surface<'_>>,
+    ) -> Result<(rune_gpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupError> {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (tried_linux_gl, allow_software_gl, make_surface);
@@ -265,7 +265,7 @@ impl Gpu {
             let primary = Self::pick_first_adapter_quiet(instance, surf, policy_override, translucent);
             let pinned_by_env = Self::env_fallback_policy() == Policy::Pinned;
             let vk_had_adapter = primary.is_ok();
-            let mut switched: Option<(wgpu::Instance, Option<S>)> = None;
+            let mut switched: Option<(rune_gpu::Instance, Option<S>)> = None;
             let mut restore_err: Option<SurfaceSetupError> = None;
             let choice = fallback::pick_with_lazy_gl(
                 primary,
@@ -275,7 +275,7 @@ impl Gpu {
                 |(adapter, _, _)| fallback::is_software_adapter(&adapter.get_info()),
                 || {
                     *tried_linux_gl = true;
-                    let gl = Self::wgpu_instance_for(wgpu::Backends::GL);
+                    let gl = Self::wgpu_instance_for(rune_gpu::Backends::GL);
                     let gl_adapters = Self::enumerate_adapters_serialized(&gl);
                     let worth_trying = if vk_had_adapter || !allow_software_gl {
                         gl_adapters.iter().any(|a| !fallback::is_software_adapter(&a.get_info()))

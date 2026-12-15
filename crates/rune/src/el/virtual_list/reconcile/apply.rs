@@ -242,10 +242,11 @@ impl VirtualList {
         if let Some(r) = anchor_row {
             total.merge(self.reconcile_range(r..r + 1, state, 1));
         }
-        if let Some(h) = self.pinned_header.map(|i| self.row_of_item(i))
-            && h < rows
-        {
-            total.merge(self.reconcile_range(h..h + 1, state, 1));
+        let pinned_rows = self.pinned_headers.map(|&i| self.row_of_item(i));
+        for h in pinned_rows.iter() {
+            if h < rows {
+                total.merge(self.reconcile_range(h..h + 1, state, 1));
+            }
         }
         if let Some(r) = self
             .focused_row
@@ -293,8 +294,14 @@ impl VirtualList {
             }
             let lo = lo.min(rows);
             let hi = hi.max(lo).min(rows);
-            if let Some(h) = self.sticky_header_above(lo) {
-                total.merge(self.reconcile_range(h..h + 1, state, 1));
+            if lo < hi {
+                let lo_item = self.row_item_range(lo).start;
+                let above = self.compute_pinned_headers_for(lo_item, true).map(|&i| self.row_of_item(i));
+                for h in above.iter() {
+                    if h < rows {
+                        total.merge(self.reconcile_range(h..h + 1, state, 1));
+                    }
+                }
             }
             if !self.extents.has_stale_in(lo..hi) {
                 break;
@@ -306,19 +313,6 @@ impl VirtualList {
             }
         }
         total
-    }
-
-    fn sticky_header_above(&self, start: usize) -> Option<usize> {
-        let hs = self.sticky_headers.as_deref()?;
-        if hs.is_empty() || start == 0 {
-            return None;
-        }
-        let idx = hs.partition_point(|&h| h < start);
-        if idx == 0 {
-            return None;
-        }
-        let h = hs[idx - 1];
-        (h < self.keys.len() && hs.get(idx) != Some(&start)).then_some(h)
     }
 
     pub(super) fn reconcile_offscreen_step(
@@ -599,7 +593,7 @@ impl VirtualList {
     }
 
     /// Initiates lazy `ClearOlderThan(cutoff)` invalidation of offscreen `measured` rows on large
-    /// lists. When `keep_mounted` is true, mounted measured rows (and `pinned_header`) are tagged at
+    /// lists. When `keep_mounted` is true, mounted measured rows (and `pinned_headers`) are tagged at
     /// `cutoff` in `O(mounted_rows)` so neither this pass nor a subsequent callback resync wipes
     /// their fresh layout measurements; if a callback layer is already `Deferred`, one additional
     /// generation bump keeps mounted rows eligible for callback reconciliation while preserving
@@ -626,11 +620,13 @@ impl VirtualList {
                         self.extents.set_extent(r, f64::from(h));
                     }
                 }
-                if let Some(h) = self.pinned_header.map(|i| self.row_of_item(i))
-                    && h < rows
-                    && let Some(mh) = self.measured[h].to_option()
-                {
-                    self.extents.set_extent(h, f64::from(mh));
+                for i in self.pinned_headers.iter() {
+                    let h = self.row_of_item(i);
+                    if h < rows
+                        && let Some(mh) = self.measured[h].to_option()
+                    {
+                        self.extents.set_extent(h, f64::from(mh));
+                    }
                 }
             } else {
                 if lo < hi {
@@ -645,10 +641,11 @@ impl VirtualList {
                         .collect();
                     self.extents.replace_range_fresh(lo..hi, fresh);
                 }
-                if let Some(h) = self.pinned_header.map(|i| self.row_of_item(i))
-                    && h < rows
-                {
-                    self.sync_row_extent(h);
+                let pinned_rows = self.pinned_headers.map(|&i| self.row_of_item(i));
+                for h in pinned_rows.iter() {
+                    if h < rows {
+                        self.sync_row_extent(h);
+                    }
                 }
             }
         }

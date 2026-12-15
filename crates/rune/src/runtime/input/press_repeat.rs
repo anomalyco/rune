@@ -193,7 +193,7 @@ impl RuntimeCore {
         } else {
             return;
         };
-        self.frame.queue.push_press(Action::DragRepeat(path.to_owned(), Drag { phase: Phase::Move, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity, time, ..d }, button), activation);
+        self.frame.queue.push_press(Action::DragRepeat(path.to_owned(), Drag { phase: Phase::Move, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity, time, frame_id: self.frame.active_frame_id(), ..d }, button), activation);
     }
 }
 

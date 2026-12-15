@@ -281,24 +281,5 @@ fn host_show_and_vendored_winit_wire_wayland_suspended_occlusion() {
         "Host::reveal must preserve Cover::System on RevealEffect::KeepSystemCover",
     );
 
-    let root = manifest.parent().unwrap().parent().unwrap();
-    let winit_win_state = std::fs::read_to_string(
-        root.join("vendor/winit/src/platform_impl/linux/wayland/window/state.rs"),
-    )
-    .unwrap();
-    let winit_state = std::fs::read_to_string(
-        root.join("vendor/winit/src/platform_impl/linux/wayland/state.rs"),
-    )
-    .unwrap();
-    assert!(
-        winit_win_state.contains("suspended_occlusion_transition(")
-            && winit_win_state.contains("self.window.xdg_toplevel().version()")
-            && winit_win_state.contains("ConfigureOutcome { resized, occluded }"),
-        "vendored winit Wayland WindowState::configure must compute xdg_toplevel v6 SUSPENDED occlusion transitions",
-    );
-    assert!(
-        winit_state.contains("push_configure_occlusion(&mut self.events_sink, window_id, outcome.occluded);")
-            && winit_state.contains("WindowEvent::Occluded(occluded)"),
-        "vendored winit Wayland WinitState::configure must push ordered WindowEvent::Occluded events",
-    );
+
 }

@@ -32,7 +32,7 @@ impl CompactWideColorFormat {
 /// drawables on the next `Surface::configure`. Returns `true` when `surface` belongs to Rune's
 /// native Metal backend, and `false` on other backends (including `GpuBackend::Wgpu`).
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
-pub fn set_surface_compact_wide_color(surface: &wgpu::Surface<'_>, compact: bool) -> bool {
+pub fn set_surface_compact_wide_color(surface: &crate::Surface<'_>, compact: bool) -> bool {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     return crate::metal::set_surface_compact_wide_color(surface, compact);
     #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
@@ -45,7 +45,7 @@ pub fn set_surface_compact_wide_color(surface: &wgpu::Surface<'_>, compact: bool
 /// `surface` is using a standard `wgpu::TextureFormat` (including `Rgba16Float`) or a
 /// non-native backend.
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
-pub fn surface_compact_wide_color(surface: &wgpu::Surface<'_>) -> Option<CompactWideColorFormat> {
+pub fn surface_compact_wide_color(surface: &crate::Surface<'_>) -> Option<CompactWideColorFormat> {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     return crate::metal::surface_compact_wide_color(surface);
     #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
@@ -57,7 +57,7 @@ pub fn surface_compact_wide_color(surface: &wgpu::Surface<'_>) -> Option<Compact
 /// Returns the active 4-byte `BGR10_XR*` pixel format backing `texture`, or `None` for standard
 /// textures and non-native backends.
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
-pub fn texture_compact_wide_color(texture: &wgpu::Texture) -> Option<CompactWideColorFormat> {
+pub fn texture_compact_wide_color(texture: &crate::Texture) -> Option<CompactWideColorFormat> {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     return crate::metal::texture_compact_wide_color(texture);
     #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]

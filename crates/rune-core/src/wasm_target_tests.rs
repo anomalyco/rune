@@ -175,14 +175,12 @@ fn phase2_manifests_gate_browser_deps_on_wasm32_unknown_os() {
 
     let text = read_crate_file("rune-text", "Cargo.toml");
     assert!(
-        text.contains(
-            r#"[target.'cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(target_os = "windows"), not(target_vendor = "apple"), not(target_os = "linux")))'.dependencies]"#,
-        ),
-        "crates/rune-text/Cargo.toml must enable parley/complex-scripts on non-browser wasm32 targets",
+        !text.contains("parley"),
+        "crates/rune-text/Cargo.toml must not depend on parley or parley_engine",
     );
     assert!(
-        text.contains(BARE_NON_WASM_TABLE),
-        "crates/rune-text/Cargo.toml must keep fontique/system excluded across all wasm32 targets (including WASI)",
+        !text.contains("fontique"),
+        "crates/rune-text/Cargo.toml must not depend on fontique",
     );
 
     let psycho = read_crate_file("rune-psychoscript", "Cargo.toml");

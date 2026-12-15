@@ -19,6 +19,9 @@ pub(super) fn same_focus_semantic(a: &FocusSpec, b: &FocusSpec) -> bool {
         tab_always,
         order,
         group,
+        group_axis,
+        group_wrap,
+        on_group_move,
         directional,
         selected,
         reveal_selected,
@@ -35,6 +38,7 @@ pub(super) fn same_focus_semantic(a: &FocusSpec, b: &FocusSpec) -> bool {
         ring_except,
         default,
         press_on_return,
+        press_on_space_release,
         highlight,
         fill,
         border,
@@ -63,6 +67,9 @@ pub(super) fn same_focus_semantic(a: &FocusSpec, b: &FocusSpec) -> bool {
         && a.tab_always == *tab_always
         && a.order == *order
         && a.group == *group
+        && a.group_axis == *group_axis
+        && a.group_wrap == *group_wrap
+        && a.on_group_move.is_some() == on_group_move.is_some()
         && a.directional == *directional
         && a.selected == *selected
         && a.reveal_selected == *reveal_selected
@@ -79,6 +86,7 @@ pub(super) fn same_focus_semantic(a: &FocusSpec, b: &FocusSpec) -> bool {
         && a.ring_except == *ring_except
         && a.default == *default
         && a.press_on_return == *press_on_return
+        && a.press_on_space_release == *press_on_space_release
         && a.highlight == *highlight
         && a.fill == *fill
         && a.border == *border
@@ -243,6 +251,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         unmirrored,
         width_leads,
         instant_entrances,
+        mount_whole,
         option_as_alt,
         ime_purpose,
         window_drag_cold,
@@ -315,6 +324,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && a.unmirrored == *unmirrored
         && a.width_leads == *width_leads
         && a.instant_entrances == *instant_entrances
+        && a.mount_whole == *mount_whole
         && a.option_as_alt == *option_as_alt
         && a.ime_purpose == *ime_purpose
         && a.window_drag_cold == *window_drag_cold
@@ -472,6 +482,7 @@ fn diff_handlers_rare(
         on_visible,
         on_intersection,
         on_mount,
+        on_unmount,
         drawn_rect,
         reveal_caret,
         on_scroll_offset,
@@ -602,6 +613,7 @@ fn diff_handlers_rare(
         && a.on_visible.is_some() == on_visible.is_some()
         && a.on_intersection.is_some() == on_intersection.is_some()
         && a.on_mount.is_some() == on_mount.is_some()
+        && a.on_unmount.is_some() == on_unmount.is_some()
         && a.on_scroll_offset.is_some() == on_scroll_offset.is_some()
         && a.selection_copy.is_some() == selection_copy.is_some()
         && a.selection_copy_html.is_some() == selection_copy_html.is_some()

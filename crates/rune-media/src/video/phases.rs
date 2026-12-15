@@ -126,7 +126,6 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
                 && !*drawn
             {
                 *drawn = true;
-                return Effects::one(Effect::Placeholder);
             }
         }
         Event::Preload => {
@@ -141,7 +140,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
             }
         }
         Event::PosterDone { attempt, result } => {
-            // A failed clip keeps its placeholder.
+            // A failed clip never shows a late poster.
             if c.failed() {
                 return Effects::none();
             }

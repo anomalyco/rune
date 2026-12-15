@@ -270,7 +270,7 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
     rt_idx.frame(0.0);
     rt_full.frame(0.0);
     let epoch0 = rt_idx.text.text_epoch();
-    let ja = parley::fontique::Language::parse("ja").ok();
+    let ja = crate::text::Language::parse("ja").ok();
     assert!(rt_idx.core_mut().text.set_language(ja));
     assert!(rt_full.core_mut().text.set_language(ja));
     let epoch1 = rt_idx.text.text_epoch();

@@ -1,4 +1,5 @@
-use parley::{FontFamilyName, GenericFamily};
+use crate::fonts::css::FontFamilyName;
+use crate::fonts::locale::GenericFamily;
 
 use super::{
     DEFAULT_WEB_MONO, DEFAULT_WEB_SANS, PLATFORM_FAMILY_NAME, PlatformFamilyScope,

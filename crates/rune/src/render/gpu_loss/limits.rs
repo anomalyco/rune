@@ -8,7 +8,7 @@ const MIN_BUFFER_BYTES: u64 = 4096;
 const MIN_INTER_STAGE_VARIABLES: u32 = 9;
 
 /// Checks that `limits` satisfies the minimum hardware limits Rune's renderer depends on.
-pub(in crate::render) fn validate_wgpu_limits(limits: &wgpu::Limits) -> Result<(), String> {
+pub(in crate::render) fn validate_wgpu_limits(limits: &rune_gpu::Limits) -> Result<(), String> {
     let min_tex = crate::text::ATLAS_SIZE;
     let min_attrs = crate::render::metallib::UBER_VERTEX_ATTRS.len() as u32;
     let min_stride = std::mem::size_of::<crate::render::Instance>() as u32;
@@ -51,7 +51,7 @@ pub(in crate::render) fn validate_wgpu_limits(limits: &wgpu::Limits) -> Result<(
 
 /// Validates that an externally supplied `adapter` and `device` match and meet Rune's minimum
 /// renderer limits and feature requirements.
-pub(in crate::render) fn validate_wgpu_device(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Result<(), String> {
+pub(in crate::render) fn validate_wgpu_device(adapter: &rune_gpu::Adapter, device: &rune_gpu::Device) -> Result<(), String> {
     let adapter_info = adapter.get_info();
     let device_info = device.adapter_info();
     if adapter_info != device_info {

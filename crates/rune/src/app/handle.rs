@@ -175,7 +175,7 @@ impl<S: 'static> AppHandle<S> {
     /// drawing on `CpuPainter`, in headless runs, before a GPU attaches, or while the GPU is
     /// released or lost. Safe to call from any thread.
     #[inline]
-    pub fn gpu_adapter_info(&self) -> Option<wgpu::AdapterInfo> {
+    pub fn gpu_adapter_info(&self) -> Option<rune_gpu::AdapterInfo> {
         self.shared.core.gpu_adapter_info()
     }
 

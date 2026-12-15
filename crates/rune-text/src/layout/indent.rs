@@ -212,7 +212,7 @@ impl ResolvedHanging {
 /// so Parley's native hanging-indent path applies directly.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_hanging(
-    layout: &mut Layout<Ink>,
+    shaped: &crate::engine::ShapedParagraph,
     text: &str,
     blocks: &[crate::Block],
     code_block: crate::CodeBlockLayout,
@@ -239,20 +239,12 @@ pub(crate) fn resolve_hanging(
         HangingIndent::Chars(0) => ResolvedHanging::None,
         HangingIndent::Chars(n) => {
             let n = n as usize;
-            layout.set_text_indent(0.0, parley::IndentOptions::default());
-            layout.break_all_lines(None);
-            let has_boxes = layout.inline_boxes().next().is_some();
-            let box_map: Option<FxHashMap<u64, (usize, bool)>> = has_boxes.then(|| {
-                layout
-                    .inline_boxes()
-                    .map(|b| (b.id, (b.index, b.id & PILL_BOX != 0 && b.id & 1 == 1)))
-                    .collect()
-            });
-            let line_count = layout.len();
-            let mut widths = Vec::with_capacity(line_count);
+            let has_boxes = !shaped.inline_boxes.is_empty();
+            let para_ranges = crate::paragraph_ranges(text);
+            let mut widths = Vec::with_capacity(para_ranges.len());
             let mut uniform: Option<f32> = None;
             let mut all_uniform = true;
-            for (para_idx, line) in layout.lines().enumerate() {
+            for (para_idx, &(p_start, p_end)) in para_ranges.iter().enumerate() {
                 let blk = blocks.get(para_idx).copied().unwrap_or(crate::Block::Paragraph);
                 let digits = if blk == crate::Block::Code && code_block.line_numbers {
                     if code_block.digits_override > 0 {
@@ -271,13 +263,12 @@ pub(crate) fn resolve_hanging(
                 let [blk_indent, right_pad] = blk.pad_px_with(font_size, scale, code_block, digits);
                 let line0_indent = (if para_idx == 0 { first_indent } else { 0.0 }) + indent_px(ll.first_line_x, scale);
                 let line0_room = (w - blk_indent - right_pad - line0_indent).max(0.0);
-                let m = line.metrics();
-                let might_wrap = has_boxes || (m.advance - m.hanging_advance) > line0_room - 1.0;
+                let (para_adv, prefix_w) = shaped_paragraph_prefix_width(shaped, text, p_start, p_end, n);
+                let might_wrap = has_boxes || para_adv > line0_room - 1.0;
                 if !might_wrap {
                     widths.push(0.0);
                     continue;
                 }
-                let prefix_w = line_prefix_width(&line, text, n, box_map.as_ref());
                 widths.push(prefix_w);
                 match uniform {
                     None => uniform = Some(prefix_w),
@@ -300,19 +291,19 @@ pub(crate) fn resolve_hanging(
     }
 }
 
-/// Shaped advance (device px) of the first `n` non-isolate Unicode scalar values of unwrapped
-/// paragraph `line` (plus any in-flow inline boxes within that prefix).
-fn line_prefix_width(
-    line: &parley::Line<'_, Ink>,
+/// Computes `(trimmed_paragraph_advance, prefix_advance)` directly over [`ShapedParagraph`]
+/// without a dummy Stage-2 break pass.
+fn shaped_paragraph_prefix_width(
+    shaped: &crate::engine::ShapedParagraph,
     text: &str,
+    p_start: usize,
+    p_end: usize,
     n: usize,
-    box_map: Option<&FxHashMap<u64, (usize, bool)>>,
-) -> f32 {
-    let lr = line.text_range();
-    if lr.start >= lr.end || lr.end > text.len() {
-        return 0.0;
+) -> (f32, f32) {
+    if p_start >= p_end || p_end > text.len() {
+        return (0.0, 0.0);
     }
-    let slice = text[lr.start..lr.end].trim_end_matches(['\r', '\n']);
+    let slice = text[p_start..p_end].trim_end_matches(['\r', '\n']);
     let mut count = 0usize;
     let mut rel_end = slice.len();
     for (bi, ch) in slice.char_indices() {
@@ -325,42 +316,66 @@ fn line_prefix_width(
         }
         count += 1;
     }
-    let cutoff = lr.start + rel_end;
-    if cutoff <= lr.start {
-        return 0.0;
-    }
-    let mut sum = 0.0f32;
-    for run in line.runs() {
-        if crate::is_hidden_size(run.font_size()) {
+    let cutoff = p_start + rel_end;
+    let mut total = 0.0f32;
+    let mut trailing_ws = 0.0f32;
+    let mut prefix = 0.0f32;
+
+    for run in shaped.runs.iter() {
+        let rr = run.byte_range();
+        if rr.end <= p_start || rr.start >= p_end {
             continue;
         }
-        for cl in run.clusters() {
+        let hidden = crate::is_hidden_size(run.font_size);
+        for ci in run.cluster_range() {
+            let cl = shaped.clusters[ci];
             if cl.is_hard_line_break() {
                 continue;
             }
-            if cl.text_range().start < cutoff {
-                sum += cl.advance();
+            let bs = cl.byte_start as usize;
+            if bs < p_start || bs >= p_end {
+                continue;
+            }
+            let adv = cl.advance;
+            total += adv;
+            if cl.whitespace().is_whitespace() {
+                trailing_ws += adv;
+            } else {
+                trailing_ws = 0.0;
+            }
+            if !hidden && bs < cutoff {
+                prefix += adv;
             }
         }
     }
-    if let Some(map) = box_map {
-        for item in line.items() {
-            if let PositionedLayoutItem::InlineBox(ib) = item
-                && ib.kind == parley::InlineBoxKind::InFlow
-                && let Some(&(idx, is_trailing_pill)) = map.get(&ib.id)
-            {
-                let inside = if is_trailing_pill {
-                    idx > lr.start && idx <= cutoff
-                } else {
-                    idx < cutoff
-                };
-                if inside {
-                    sum += ib.width;
-                }
-            }
+    for sb in shaped.inline_boxes.iter() {
+        let ib = sb.inline_box;
+        if ib.kind != crate::engine::InlineBoxKind::InFlow {
+            continue;
+        }
+        let is_trailing_pill = ib.id & PILL_BOX != 0 && ib.id & 1 == 1;
+        let in_para = if is_trailing_pill {
+            ib.index > p_start && ib.index <= p_end
+        } else {
+            ib.index >= p_start && ib.index < p_end
+        };
+        if !in_para {
+            continue;
+        }
+        total += ib.width;
+        trailing_ws = 0.0;
+        let inside = if is_trailing_pill {
+            ib.index > p_start && ib.index <= cutoff
+        } else {
+            ib.index < cutoff
+        };
+        if inside {
+            prefix += ib.width;
         }
     }
-    if sum.is_finite() { sum.clamp(0.0, 1e7) } else { 0.0 }
+    let trimmed = (total - trailing_ws).max(0.0);
+    let clamped = if prefix.is_finite() { prefix.clamp(0.0, 1e7) } else { 0.0 };
+    (trimmed, clamped)
 }
 
 #[cfg(test)]

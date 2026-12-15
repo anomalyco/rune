@@ -25,33 +25,33 @@ fn solid_rgba(size: (u32, u32), rgba: [u8; 4]) -> Vec<u8> {
 }
 
 fn seeded_target(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     size: (u32, u32),
     rgba: &[u8],
     label: &str,
-) -> (wgpu::Texture, wgpu::TextureView) {
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
+) -> (rune_gpu::Texture, rune_gpu::TextureView) {
+    let tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     queue.write_texture(
         tex.as_image_copy(),
         rgba,
-        wgpu::TexelCopyBufferLayout {
+        rune_gpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(size.0 * 4),
             rows_per_image: Some(size.1),
         },
-        wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
     );
     let view = tex.create_view(&Default::default());
     (tex, view)
@@ -128,7 +128,7 @@ fn gpu_draw_with_backdrop_load_and_draw_over_with_backdrop_preserve_preexisting_
         if use_over_helper {
             renderer.draw_over_with_backdrop(&mut enc, &view, &mut hook);
         } else {
-            renderer.draw_with_backdrop_load(&mut enc, &view, wgpu::LoadOp::Load, &mut hook);
+            renderer.draw_with_backdrop_load(&mut enc, &view, rune_gpu::LoadOp::Load, &mut hook);
         }
         target_rb.copy_from(&mut enc, &target);
         renderer.submit(queue, enc);
@@ -172,7 +172,7 @@ fn gpu_draw_with_backdrop_load_and_draw_over_with_backdrop_preserve_preexisting_
     // `LoadOp::Clear` parity: `draw_with_backdrop_load(..., LoadOp::Clear(c), ...)` must match
     // `draw_with_backdrop(..., clear, ...)` pixel-for-pixel and clear pre-existing target stripes.
     let clear = [0.2, 0.4, 0.6, 1.0];
-    let clear_color = wgpu::Color {
+    let clear_color = rune_gpu::Color {
         r: clear[0] as f64,
         g: clear[1] as f64,
         b: clear[2] as f64,
@@ -184,7 +184,7 @@ fn gpu_draw_with_backdrop_load_and_draw_over_with_backdrop_preserve_preexisting_
     let rb_b = rune_staging::Readback::new(device, "clear parity rb b", size.0, size.1, 4);
     let mut enc = device.create_command_encoder(&Default::default());
     renderer.draw_with_backdrop(&mut enc, &view_a, clear, &mut |_, _| {});
-    renderer.draw_with_backdrop_load(&mut enc, &view_b, wgpu::LoadOp::Clear(clear_color), &mut |_, _| {});
+    renderer.draw_with_backdrop_load(&mut enc, &view_b, rune_gpu::LoadOp::Clear(clear_color), &mut |_, _| {});
     rb_a.copy_from(&mut enc, &tex_a);
     rb_b.copy_from(&mut enc, &tex_b);
     renderer.submit(queue, enc);
@@ -275,14 +275,14 @@ fn gpu_draw_with_backdrop_load_disarms_retained_damage_instead_of_clobbering_loa
                 renderer.draw_with_backdrop_load(
                     &mut enc,
                     &view,
-                    wgpu::LoadOp::Load,
+                    rune_gpu::LoadOp::Load,
                     &mut |_, _| {},
                 );
             }
             DisarmCase::BackdropDontCare => {
                 #[allow(unsafe_code)]
                 // SAFETY: test exercises `LoadOp::DontCare` on an initialized target texture.
-                let load = wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() });
+                let load = rune_gpu::LoadOp::DontCare(unsafe { rune_gpu::LoadOpDontCare::enabled() });
                 renderer.draw_with_backdrop_load(&mut enc, &view, load, &mut |_, _| {});
             }
             DisarmCase::DrawOverWith => {

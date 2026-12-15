@@ -23,13 +23,13 @@ fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
 
 /// A hook that paints its slot's rectangle solid, counting its calls and keeping the last scissor;
 /// a pipeline for each pass format it meets (an isolated layer's is another).
-struct Paint { device: wgpu::Device, module: wgpu::ShaderModule, pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>, calls: usize, scissor: Option<[u32; 4]> }
+struct Paint { device: rune_gpu::Device, module: rune_gpu::ShaderModule, pipelines: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>, calls: usize, scissor: Option<[u32; 4]> }
 
 impl Paint {
-    fn new(device: &wgpu::Device) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    fn new(device: &rune_gpu::Device) -> Self {
+        let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("slot paint"),
-            source: wgpu::ShaderSource::Wgsl(r#"
+            source: rune_gpu::ShaderSource::Wgsl(r#"
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let p = array(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0))[i];
     return vec4(p, 0.0, 1.0);
@@ -40,20 +40,25 @@ impl Paint {
         Self { device: device.clone(), module, pipelines: Vec::new(), calls: 0, scissor: None }
     }
 
-    fn pipeline(&mut self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
+    fn pipeline(&mut self, format: rune_gpu::TextureFormat) -> &rune_gpu::RenderPipeline {
         if !self.pipelines.iter().any(|(f, _)| *f == format) {
-            let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let layout = self.device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
                 label: Some("slot paint"),
-                layout: None,
-                vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            });
+            let pipeline = self.device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
+                label: Some("slot paint"),
+                layout: Some(&layout),
+                vertex: rune_gpu::VertexState { module: &self.module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
                 primitive: Default::default(),
                 depth_stencil: None,
                 multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
+                fragment: Some(rune_gpu::FragmentState {
                     module: &self.module,
                     entry_point: Some("fs"),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(rune_gpu::ColorTargetState { format, blend: None, write_mask: rune_gpu::ColorWrites::ALL })],
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -70,14 +75,14 @@ struct Arm<'a> { rects: &'a [[u32; 4]], compositor: bool, unchanged: bool }
 
 /// Draws `rt`'s frame with `draw_with` (or `draw` when `hooked` is false), armed as `arm` says.
 fn frame(gpu: &Gpu, renderer: &mut Renderer, rt: &mut Runtime<Scene>, paint: &mut Paint, arm: Option<Arm<'_>>, hooked: bool) -> (Vec<u8>, Drawn) {
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("effect damage target"),
-        size: wgpu::Extent3d { width: SIZE.0, height: SIZE.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: SIZE.0, height: SIZE.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
@@ -247,14 +252,14 @@ fn a_hook_may_use_the_renderer_on_a_partial_frame() {
     renderer.arm_for_compositor(true);
     renderer.arm_damage(&gpu.device, &gpu.queue, &[[0, 0, SIZE.0, SIZE.1]], rt.clear_color(), SIZE, OFFSCREEN_FORMAT, true);
     renderer.effects_unchanged();
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("hook target"),
-        size: wgpu::Extent3d { width: SIZE.0, height: SIZE.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: SIZE.0, height: SIZE.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
@@ -290,14 +295,14 @@ fn arm_damage_culled_includes_intersecting_effect_and_skips_disjoint_effect() {
     rt.core_mut().transparent = true;
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("culled-effect-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let tex_view = texture.create_view(&Default::default());
@@ -370,14 +375,14 @@ fn can_present_whole_as_partial_preserves_present_rects_for_contained_backdrop_e
     rt.frame(0.0);
 
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("backdrop-present-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let tex_view = texture.create_view(&Default::default());

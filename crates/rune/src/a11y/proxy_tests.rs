@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use accesskit::{
+use rune_a11y::{
     Action as Ak, ActionData, ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler,
     Node, NodeId, Point, Rect, TextDirection, Toggled, TreeId, TreeUpdate,
 };
@@ -363,7 +363,7 @@ fn a11y_clip_clips_nodes_text_runs_links_grid_nested_disjoint_and_live_pan() {
     let input = rt.tree.nodes[i].input.clone();
     let Paragraphs(waiting) = rt
         .text
-        .layout_text(&spec.as_text_input_with(input.as_deref(), 1.0), true, 1.0, Some(120.0), parley::Alignment::Start, None)
+        .layout_text(&spec.as_text_input_with(input.as_deref(), 1.0), true, 1.0, Some(120.0), crate::text::Alignment::Start, None)
     else {
         panic!("expected paragraph layout");
     };

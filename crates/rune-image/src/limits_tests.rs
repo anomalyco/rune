@@ -9,6 +9,7 @@ fn image_limits_clamps_above_global_caps_and_computes_rav1d_limit() {
     assert_eq!(def.max_side(), MAX_SIDE);
     assert_eq!(def.max_pixels(), MAX_PIXELS);
     assert_eq!(def.max_alloc(), MAX_ALLOC);
+    assert_eq!(def.max_encoded_bytes(), MAX_ALLOC);
     assert_eq!(def.stream_animations_over(), None);
     assert!(!def.first_frame_only());
     assert!(def.mips());
@@ -52,7 +53,8 @@ fn image_limits_clamps_above_global_caps_and_computes_rav1d_limit() {
     let clamped = ImageLimits::new()
         .with_max_side(u32::MAX)
         .with_max_pixels(u64::MAX)
-        .with_max_alloc(u64::MAX);
+        .with_max_alloc(u64::MAX)
+        .with_max_encoded_bytes(u64::MAX);
     assert_eq!(clamped, def);
 
     // Effective pixel budget takes the minimum of max_pixels, max_side^2, and max_alloc / 4.
@@ -474,4 +476,59 @@ mod first_frame_tests {
         assert_eq!(scaled_still_png.wait(), Ok([8, 4]));
         assert!(!scaled_still_png.is_animated());
     }
+}
+
+#[test]
+fn image_limits_max_encoded_bytes_default_clamp_and_hash_eq() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    fn std_hash(limits: ImageLimits) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        limits.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn key_hash(limits: ImageLimits) -> [u8; 32] {
+        let mut hasher = rune_core::blake3::Hasher::new();
+        crate::decode::hash_limits(&mut hasher, limits);
+        *hasher.finalize().as_bytes()
+    }
+
+    let def = ImageLimits::default();
+    assert_eq!(def.max_encoded_bytes(), MAX_ALLOC);
+    assert!(def.is_default());
+
+    let capped = ImageLimits::new().with_max_encoded_bytes(128);
+    assert_eq!(capped.max_encoded_bytes(), 128);
+    assert!(!capped.is_default());
+    assert_eq!(capped.for_source_decode().max_encoded_bytes(), 128);
+    assert_eq!(capped.for_probe().max_encoded_bytes(), 128);
+    assert_eq!(capped.for_web_scaled_preflight().max_encoded_bytes(), 128);
+    assert_ne!(capped, def);
+    assert_ne!(key_hash(capped), key_hash(def));
+
+    let same_capped = ImageLimits::new().with_max_encoded_bytes(128);
+    assert_eq!(capped, same_capped);
+    assert_eq!(std_hash(capped), std_hash(same_capped));
+    assert_eq!(key_hash(capped), key_hash(same_capped));
+
+    let zero = ImageLimits::new().with_max_encoded_bytes(0);
+    assert_eq!(zero.max_encoded_bytes(), 0);
+    assert!(!zero.is_default());
+    assert_ne!(zero, capped);
+    assert_ne!(key_hash(zero), key_hash(capped));
+
+    // Values at or above MAX_ALLOC clamp to MAX_ALLOC and match default.
+    let at_max = capped.with_max_encoded_bytes(MAX_ALLOC);
+    let over_max = ImageLimits::new().with_max_encoded_bytes(MAX_ALLOC.saturating_add(1));
+    let u64_max = ImageLimits::new().with_max_encoded_bytes(u64::MAX);
+    assert_eq!(at_max, def);
+    assert_eq!(over_max, def);
+    assert_eq!(u64_max, def);
+    assert!(at_max.is_default());
+    assert!(over_max.is_default());
+    assert!(u64_max.is_default());
+    assert_eq!(std_hash(over_max), std_hash(def));
+    assert_eq!(key_hash(over_max), key_hash(def));
 }

@@ -263,6 +263,7 @@ fn make_item(kind: &'static str, path: &str, rect: [f32; 4]) -> A11yItem {
         range: None,
         value_text: String::new(),
         disabled: false,
+        disabled_pressable: false,
         busy: false,
         scroll: None,
         aria: Default::default(),

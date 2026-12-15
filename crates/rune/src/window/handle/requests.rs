@@ -4,7 +4,7 @@
 use super::*;
 
 impl NativeWindow {
-    pub(crate) fn gpu_adapter_info(&self) -> Option<wgpu::AdapterInfo> {
+    pub(crate) fn gpu_adapter_info(&self) -> Option<rune_gpu::AdapterInfo> {
         if self.closed.load(Ordering::Acquire) {
             return None;
         }
@@ -16,11 +16,11 @@ impl WindowHandle {
     /// Identity of the live GPU adapter currently backing this window, or `None` when drawing on
     /// `CpuPainter`, in headless runs, before a GPU attaches, or while the GPU is released or
     /// lost. Safe to call from any thread.
-    pub fn gpu_adapter_info(&self) -> Option<wgpu::AdapterInfo> {
+    pub fn gpu_adapter_info(&self) -> Option<rune_gpu::AdapterInfo> {
         self.native.gpu_adapter_info()
     }
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn set_gpu_adapter_info(&self, info: Option<Arc<wgpu::AdapterInfo>>) {
+    pub(crate) fn set_gpu_adapter_info(&self, info: Option<Arc<rune_gpu::AdapterInfo>>) {
         *crate::sync::lock_unpoisoned(&self.native.gpu_adapter_info) = info;
     }
     #[cfg(test)]
@@ -87,6 +87,29 @@ impl WindowHandle {
     }
     pub(crate) fn set_keep_awake_state(&self, keep_awake: bool) {
         self.native.keep_awake.store(if keep_awake { 2 } else { 1 }, Ordering::Release);
+    }
+    /// Requests (`true`) or releases (`false`) system keyboard shortcut inhibition while this
+    /// window is focused and visible, overriding [`App::inhibit_shortcuts`](crate::App::inhibit_shortcuts).
+    ///
+    /// Safe to call from any thread; read the latest requested toggle immediately with
+    /// [`Self::inhibits_shortcuts`].
+    pub fn set_inhibit_shortcuts(&self, inhibit: bool) {
+        if self.is_closed() { return; }
+        self.set_inhibit_shortcuts_state(inhibit);
+        self.send(move |slot| WakeEvent::InhibitShortcuts(slot, inhibit));
+    }
+    /// Whether system keyboard shortcut inhibition is currently requested for this window
+    /// ([`App::inhibit_shortcuts`](crate::App::inhibit_shortcuts), [`Self::set_inhibit_shortcuts`],
+    /// or [`crate::Tx::set_inhibit_shortcuts`]).
+    pub fn inhibits_shortcuts(&self) -> bool {
+        self.native.inhibit_shortcuts.load(Ordering::Acquire) == 2
+    }
+    pub(crate) fn seed_inhibit_shortcuts(&self, inhibit: bool) {
+        let encoded = if inhibit { 2 } else { 1 };
+        self.native.inhibit_shortcuts.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire).ok();
+    }
+    pub(crate) fn set_inhibit_shortcuts_state(&self, inhibit: bool) {
+        self.native.inhibit_shortcuts.store(if inhibit { 2 } else { 1 }, Ordering::Release);
     }
     /// Physical desktop pixels; retained across recreation. On macOS, resolved against connected
     /// displays' backing scales; for unambiguous mixed-scale moves when physical display rects

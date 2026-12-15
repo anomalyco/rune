@@ -4,19 +4,19 @@
 use rune::render::{Gpu, Offscreen};
 use rune_fx::*;
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba8UnormSrgb;
 const W: u32 = 160;
 const H: u32 = 96;
 
-fn make_card_source(gpu: &Gpu, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+fn make_card_source(gpu: &Gpu, w: u32, h: u32) -> (rune_gpu::Texture, rune_gpu::TextureView) {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("motion-blur source"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: FORMAT,
-        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     let mut pixels = vec![0u8; (w * h * 4) as usize];
@@ -28,25 +28,25 @@ fn make_card_source(gpu: &Gpu, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureV
         }
     }
     gpu.queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
+        rune_gpu::TexelCopyTextureInfo {
             texture: &tex,
             mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
+            origin: rune_gpu::Origin3d::ZERO,
+            aspect: rune_gpu::TextureAspect::All,
         },
         &pixels,
-        wgpu::TexelCopyBufferLayout {
+        rune_gpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(w * 4),
             rows_per_image: Some(h),
         },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
     let view = tex.create_view(&Default::default());
     (tex, view)
 }
 
-fn render_motion(gpu: &Gpu, fx: &mut FxRenderer, src: &wgpu::TextureView, layer: &FxLayer) -> Vec<u8> {
+fn render_motion(gpu: &Gpu, fx: &mut FxRenderer, src: &rune_gpu::TextureView, layer: &FxLayer) -> Vec<u8> {
     let target = Offscreen::with_format(&gpu.device, W, H, FORMAT);
     let stats = fx.prepare(
         &gpu.device,
@@ -62,15 +62,15 @@ fn render_motion(gpu: &Gpu, fx: &mut FxRenderer, src: &wgpu::TextureView, layer:
     assert_eq!(stats.drawn, 1);
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     {
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: None,

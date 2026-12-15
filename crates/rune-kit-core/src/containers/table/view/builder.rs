@@ -26,7 +26,7 @@ impl<S: 'static> Table<S> {
             core: TableCore {
                 columns: Vec::new(), header_els: HashMap::new(), zebra: false, stick_bottom: false,
                 cursor_outline: true, scroll_wide: false, scroll_bar: ViewportScrollBar::None,
-                selectable_cells: false, virtual_columns: false, frozen_columns: 0,
+                scroll_fade: None, selectable_cells: false, virtual_columns: false, frozen_columns: 0,
                 frozen_trailing_columns: 0, virtual_overscan: None, auto_row_height: false,
                 tree_column: None,
                 tree_indent: DEFAULT_TREE_INDENT, style: None, name: None,
@@ -35,7 +35,8 @@ impl<S: 'static> Table<S> {
                 get: Rc::new(get), get_mut: Rc::new(get_mut), len: Rc::new(len), row_id: Rc::new(row_id),
                 cell: None, header_cell: None, row: None, row_heights: None, row_heights_version: None, row_nesting: None,
                 on_sort: None, on_select: None, on_open: None, on_toggle: None,
-                on_header_secondary_press: None, on_column_fit: None, on_reorder: None,
+                on_header_secondary_press: None, on_column_fit: None, on_column_fit_with: None,
+                on_column_resize_end: None, fit_on_double_click: false, on_reorder: None,
             },
         }
     }
@@ -190,6 +191,32 @@ impl<S: 'static> Table<S> {
         ///     .build(&app, &k);
         /// ```
         [set] scroll_wide(on: bool) => core.scroll_wide;
+        /// Fades the table's internal scroll viewport edges where content is hidden under them,
+        /// forwarding `fade` to [`El::scroll_fade`](rune::El::scroll_fade) before any scroll bars
+        /// wrap it (off by default).
+        ///
+        /// Under [`Self::scroll_wide`]`(true)`, non-end-only fades automatically apply
+        /// [`ScrollFade::below_sticky`](rune::ScrollFade::below_sticky) so the top fade starts
+        /// beneath the sticky header row while [`ScrollFade::end_only`](rune::ScrollFade::end_only)
+        /// keeps the top and leading edges hard. Under `scroll_wide(false)`, `fade` is forwarded
+        /// unchanged so top-edge [`ScrollFade::blur`](rune::ScrollFade::blur) remains available.
+        ///
+        /// ```
+        /// # extern crate rune_kit_core as rune_kit;
+        /// use std::borrow::Cow;
+        /// use rune::ScrollFade;
+        /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
+        ///
+        /// struct App { rows: Vec<String>, table: TableState }
+        /// let app = App { rows: vec!["r0".into()], table: TableState::new() };
+        /// let k = Kit::neutral(true);
+        /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
+        ///     .column(TableColumn::new("name", "Name"))
+        ///     .cell(|s: &App, i, _| Cell::text(&s.rows[i]))
+        ///     .scroll_fade(ScrollFade::strength(24.0))
+        ///     .build(&app, &k);
+        /// ```
+        [some] scroll_fade(fade: rune::ScrollFade) => core.scroll_fade;
         /// Makes [`Cell::text`] cells selectable inside one [`El::selection_group`] (off by default):
         /// dragging selects part of a cell or across cells and `Cmd/Ctrl+C` copies it, while plain
         /// clicks still select rows.
@@ -366,7 +393,7 @@ impl<S: 'static> Table<S> {
         let state = (self.handlers.get)(s);
         let mut header_els = std::mem::take(&mut self.core.header_els);
         let mut custom = resolve_header_fn(&mut header_els, self.handlers.header_cell.as_ref(), s, k);
-        self.core.header(state, k, &self.handlers, &mut custom)
+        self.core.header(state, k, &self.handlers, self.handlers.row_nesting.is_some(), &mut custom)
     }
 
     /// The table, filling the height its parent gives it.

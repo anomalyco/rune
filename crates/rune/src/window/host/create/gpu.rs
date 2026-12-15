@@ -8,11 +8,11 @@ use crate::platform::win32::dcomp_handover::Handover;
 /// The device, surface and configured swap chain a window draws with.
 pub(in crate::window::host) struct GpuParts {
     pub(in crate::window::host) gpu: Arc<Gpu>,
-    pub(in crate::window::host) surface: wgpu::Surface<'static>,
+    pub(in crate::window::host) surface: rune_gpu::Surface<'static>,
     #[cfg(target_os = "macos")]
-    pub(in crate::window::host) configured: (wgpu::SurfaceConfiguration, LaunchDrawables, Renderer),
+    pub(in crate::window::host) configured: (rune_gpu::SurfaceConfiguration, LaunchDrawables, Renderer),
     #[cfg(not(target_os = "macos"))]
-    pub(in crate::window::host) configured: (wgpu::SurfaceConfiguration, (), Renderer),
+    pub(in crate::window::host) configured: (rune_gpu::SurfaceConfiguration, (), Renderer),
     #[cfg(target_os = "windows")]
     pub(in crate::window::host) dcomp_handover: Option<Handover>,
 }
@@ -40,9 +40,9 @@ pub(in crate::window) const fn dcomp_handover_plan(
     resize_sync_enabled: bool,
     composition_topmost: bool,
     windows_system_material_feature: bool,
-    swapchain_kind: wgpu::Dx12SwapchainKind,
+    swapchain_kind: rune_gpu::Dx12SwapchainKind,
 ) -> DcompHandoverPlan {
-    if !matches!(swapchain_kind, wgpu::Dx12SwapchainKind::DxgiFromVisual) {
+    if !matches!(swapchain_kind, rune_gpu::Dx12SwapchainKind::DxgiFromVisual) {
         return DcompHandoverPlan::None;
     }
     if transparent && composition_topmost {
@@ -68,8 +68,8 @@ pub(in crate::window) fn should_fallback_create_to_warp_hwnd(
     terminal_policy: bool,
     has_handover: bool,
     policy: crate::gpu::fallback::Policy,
-    env_swapchain: Option<wgpu::Dx12SwapchainKind>,
-    info: &wgpu::AdapterInfo,
+    env_swapchain: Option<rune_gpu::Dx12SwapchainKind>,
+    info: &rune_gpu::AdapterInfo,
 ) -> bool {
     !transparent
         && !terminal_policy
@@ -132,7 +132,7 @@ impl Host {
         let dcomp_eligible = self.initial_gpu.as_ref()
             .or(self.gpu.as_ref().map(|(g, _)| g))
             .or(self.parked_gpu.as_ref().map(|(g, _)| g))
-            .is_none_or(|g| g.backend() == wgpu::Backend::Dx12);
+            .is_none_or(|g| g.backend() == rune_gpu::Backend::Dx12);
         #[cfg(target_os = "windows")]
         let mut dcomp_handover = match if dcomp_eligible {
             dcomp_handover_plan(
@@ -159,19 +159,19 @@ impl Host {
         #[cfg(target_os = "windows")]
         let dcomp_visual = dcomp_handover.as_ref().map(|h| h.visual());
         #[allow(unsafe_code)]
-        let make_surface = |instance: &wgpu::Instance| {
+        let make_surface = |instance: &rune_gpu::Instance| {
             #[cfg(target_os = "windows")]
             if let Some(visual) = dcomp_visual {
                 // SAFETY: `dcomp_handover` lives in `Win::native.mode` as long as this surface.
                 return unsafe {
-                    instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(visual))
+                    instance.create_surface_unsafe(rune_gpu::SurfaceTargetUnsafe::CompositionVisual(visual))
                 }
                 .map_err(|e| e.to_string());
             }
             instance.create_surface(window.clone()).map_err(|e| e.to_string())
         };
         let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, wide_color_depth, vsync, present_mode, frame_latency, prewarm_effects, prewarm_shaders: &prewarm_shaders };
-        let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| -> Result<_, SurfaceSetupError> {
+        let setup_surface = |gpu: &Gpu, surface: &rune_gpu::Surface<'_>, prewarmed: Option<Renderer>| -> Result<_, SurfaceSetupError> {
             let initial = drawable_size(None, (phys.width, phys.height), max_surface_dim(Some(gpu)));
             let (config, launch_drawables) = configure_surface(
                 gpu, surface, initial, &params, "the GPU adapter can't present to this window",
@@ -375,7 +375,7 @@ impl Host {
                     #[cfg(target_os = "windows")]
                     let (gpu, surface, configured) = {
                         let policy = Gpu::env_fallback_policy();
-                        let env_swapchain = wgpu::Dx12SwapchainKind::from_env();
+                        let env_swapchain = rune_gpu::Dx12SwapchainKind::from_env();
                         let allow_warp_hwnd = !transparent
                             && !self.is_terminal_gpu_policy()
                             && dcomp_handover.is_some()

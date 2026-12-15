@@ -68,7 +68,7 @@ pub(crate) fn list_delegated_a11y(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
                     true
                 })
                 .on_a11y_action(|s: &mut G, key, action, _| {
-                    if action == rune::accesskit::Action::Click
+                    if action == rune::a11y::Action::Click
                         && ITEMS.iter().any(|&(id, _, disabled)| id == key && !disabled)
                     {
                         s.pick.insert("delegated-a11y".into(), key.to_owned());
@@ -95,7 +95,7 @@ pub(crate) fn a11y_aria_properties(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
     const TABS: [(&str, &str, &str); 3] = [
         ("tab-overview", "Overview", "aria_disabled keeps a pending button in the Tab order while reading as disabled."),
         ("tab-relations", "Relations", "controls and owns resolve nearest scope first, falling back to root overlays."),
-        ("tab-lists", "Lists", "multiselectable, required, has_popup and orientation reach AccessKit and web."),
+        ("tab-lists", "Lists", "multiselectable, required, has_popup and orientation reach native accessibility and web."),
     ];
     const FRUITS: [(&str, &str); 3] = [
         ("fruit-apple", "Apple"),

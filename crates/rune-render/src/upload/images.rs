@@ -12,22 +12,22 @@ impl Renderer {
     /// Uploads changed rectangles and adopts off-thread GPU textures for the runtime's image atlas
     /// in O(changed) time (independent of the total number of tracked images, #6505), then
     /// releases any retained CPU `ImagePage::data` shadow buffers.
-    pub fn upload_images(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &mut ImageAtlas) {
+    pub fn upload_images(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, images: &mut ImageAtlas) {
         self.upload_images_inner(device, queue, images, false);
     }
 
     /// Like [`Self::upload_images`], but keeps CPU `ImagePage::data` buffers while a CPU painter
     /// still shares the atlas (e.g. during Windows CPU-to-GPU handover before commit).
     #[cfg(target_os = "windows")]
-    pub fn upload_images_retaining_cpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &mut ImageAtlas) {
+    pub fn upload_images_retaining_cpu(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, images: &mut ImageAtlas) {
         self.upload_images_inner(device, queue, images, true);
     }
 
-    fn upload_images_inner(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &mut ImageAtlas, retain_cpu: bool) {
+    fn upload_images_inner(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, images: &mut ImageAtlas, retain_cpu: bool) {
         super::hooks::upload_images_dispatch(self, device, queue, images, retain_cpu);
     }
 
-    pub(super) fn upload_images_inner_impl(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &mut ImageAtlas, retain_cpu: bool) {
+    pub(super) fn upload_images_inner_impl(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, images: &mut ImageAtlas, retain_cpu: bool) {
         crate::upload::drain_pending_head_drops();
         let retain_cpu = retain_cpu || self.uploads.retain_cpu_for_handover;
         self.uploads.pinned_budget_atlases.pin(images.atlas_id());
@@ -234,7 +234,7 @@ impl Renderer {
                 dropped_or_replaced |= self.unbind_image_page(index);
             }
             let recreated = self.images[index].as_ref().is_none_or(|(t, _)| {
-                t.width() != width || t.height() != height || t.format() != wgpu::TextureFormat::Rgba8UnormSrgb
+                t.width() != width || t.height() != height || t.format() != rune_gpu::TextureFormat::Rgba8UnormSrgb
             });
             let mut force_full = recreated
                 || foreign_shared_tail
@@ -246,7 +246,7 @@ impl Renderer {
                 let is_append_only_grow = prev.as_ref().is_some_and(|(old, _)| {
                     old.width() == width
                         && height > old.height()
-                        && old.format() == wgpu::TextureFormat::Rgba8UnormSrgb
+                        && old.format() == rune_gpu::TextureFormat::Rgba8UnormSrgb
                 }) && images.can_copy_rows_on_grow(index);
                 let texture = Self::image_texture(device, width, height);
                 if let Some((old, _)) = &prev
@@ -341,7 +341,7 @@ impl Renderer {
 
     /// Returns a live `wgpu::Device` handle safe to use during `trim_unused` / `give_back`
     /// (returning `None` when attached host hooks report device loss or terminal failure).
-    pub(crate) fn live_device_for_trim(&self) -> Option<wgpu::Device> {
+    pub(crate) fn live_device_for_trim(&self) -> Option<rune_gpu::Device> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             if self.is_host_lost_or_terminal_failed() {
@@ -591,26 +591,26 @@ mod tests {
         }
     }
 
-    fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+        let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
         if let Ok(adapter) =
-            rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
             && let Ok(pair) =
-                rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
         {
             return Some(pair);
         }
         #[cfg(feature = "test-gpu-noop")]
         {
-            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-            descriptor.backends = wgpu::Backends::NOOP;
+            let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+            descriptor.backends = rune_gpu::Backends::NOOP;
             descriptor.backend_options.noop.enable = true;
-            let instance = wgpu::Instance::new(descriptor);
+            let instance = rune_gpu::Instance::new(descriptor);
             let adapter = rune_core::task::block_on(
-                instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+                instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
             )
             .ok()?;
-            rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+            rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
         }
         #[cfg(not(feature = "test-gpu-noop"))]
         {

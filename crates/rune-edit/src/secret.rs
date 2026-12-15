@@ -31,8 +31,8 @@ mod string;
 
 use std::fmt;
 
-use parley::Layout;
-use rune_text::{Ink, TextFlow};
+use rune_text::BrokenParagraph;
+use rune_text::{TextFlow};
 
 use crate::budget::EditOrigin;
 use crate::history::EditKind;
@@ -380,7 +380,7 @@ impl SecretInput {
     }
 
     /// Routes a keyboard event through secure editing (no undo, copy, cut, or formatting).
-    pub fn key(&mut self, ev: &KeyEvent, layout: Option<&Layout<Ink>>) -> EditOutcome {
+    pub fn key(&mut self, ev: &KeyEvent, layout: Option<&BrokenParagraph>) -> EditOutcome {
         self.inner.key(ev, layout)
     }
 

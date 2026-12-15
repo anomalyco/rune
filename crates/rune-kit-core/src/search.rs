@@ -1,19 +1,33 @@
 //! Search that matches as a person expects in every language:
-//! case by Unicode's full case folding (`ß` and `ẞ` as `ss`, final `ς` as `σ`, `İ` as `i`, and
-//! in Turkish and Azerbaijani `I` as `ı`), full-width ASCII and half-width katakana as their
-//! usual forms (`ＡＰＩ` as `API`, `ﾃｽﾄ` as `テスト`), and accents asymmetrically: a query with
-//! no accents matches with or without them (`viet` finds `Việt`, `lodz` finds `Łódź`), a query
-//! with one matches only that (`tiếng` skips `tieng`), as Safari's and VS Code's find do.
-//! Hiragana and katakana stay apart, as Chrome's find keeps them. Matches are byte ranges of the
-//! text as given, whatever folding changed in length.
+//! case by Unicode's full case folding (`ß` and `ẞ` as `ss`, compatibility ligatures `ﬁ` as `fi`
+//! and `ﬀ` as `ff`, long `ſ` as `s`, final `ς` and Greek symbol variants as their letters, `İ` and
+//! decomposed `I\u{0307}` as `i`, and in Turkish and Azerbaijani `I` as `ı`), full-width ASCII and
+//! half-width katakana as their usual forms (`ＡＰＩ` as `API`, `ﾃｽﾄ` as `テスト`, `ｶﾞ` as `ガ`),
+//! canonical NFC/NFD equivalence across grapheme clusters (`café` and `cafe\u{0301}`, reordered
+//! combining marks, Hangul Jamo, kana dakuten), and accents asymmetrically: a query with no accents
+//! matches with or without them (`viet` finds `Việt`, `lodz` finds `Łódź`, `kocka` finds
+//! `koc\u{030C}ka`), a query with one matches only that (`tiếng` skips `tieng`), as Safari's and VS
+//! Code's find do. Hiragana and katakana stay apart, as Chrome's find keeps them. Matches are byte
+//! ranges of the text as given, whatever folding changed in length.
 //!
-//! The decomposition is `icu_normalizer`'s NFD, which Parley already links; the rest is the few
-//! tables below. No other data. `Case::Folded` finds
-//! the same way in rendered Markdown.
+//! The decomposition is `icu_normalizer`'s NFD (already linked by Parley) over UAX #29 extended
+//! grapheme clusters (`rune::text::segmenter::grapheme_indices`); the rest is the few tables below.
+//! No other data. `Case::Folded` finds the same way in rendered Markdown.
 
 use std::ops::Range;
 
 use icu_normalizer::DecomposingNormalizerBorrowed;
+use rune::text::segmenter::grapheme_indices;
+
+/// Map sentinel for bytes inside a single grapheme (combining marks, Hangul Jamo tails, multi-byte
+/// UTF-8 continuations): strictly rejected as match boundaries so queries never half-match a
+/// grapheme.
+const MID_GRAPHEME: usize = usize::MAX;
+
+/// Map sentinel for internal letter boundaries inside a multi-letter expansion (`ﬁ` -> `f|i`,
+/// `ß` -> `s|s`, `æ` -> `a|e`): matches starting or ending here widen to the enclosing source
+/// character rather than failing.
+const MID_LIGATURE: usize = usize::MAX - 1;
 
 /// How a search folds: Unicode's case folding, widths and accents (see the module), with
 /// Turkish and Azerbaijani's dotted and dotless i where the interface is in one of them.
@@ -57,12 +71,24 @@ impl Fold {
             return Vec::new();
         }
         let (hay, map) = folder.fold(text, strip);
-        hay.match_indices(&needle)
-            .filter_map(|(f0, _)| {
-                let (s0, s1) = (*map.get(f0)?, *map.get(f0 + needle.len())?);
-                (s0 != usize::MAX && s1 != usize::MAX && s0 < s1).then_some(s0..s1)
-            })
-            .collect()
+        let mut matches = Vec::new();
+        let mut pos = 0usize;
+        let mut last_end = 0usize;
+        while let Some(rel) = hay[pos..].find(&needle) {
+            let f0 = pos + rel;
+            let f1 = f0 + needle.len();
+            if let Some((s0, s1, w1)) = resolve_match(&map, f0, f1) {
+                if s0 >= last_end {
+                    matches.push(s0..s1);
+                    last_end = s1;
+                }
+                pos = w1;
+            } else {
+                find_kmp(&hay, &needle, &map, f0 + 1, last_end, &mut matches);
+                break;
+            }
+        }
+        matches
     }
 
     /// Whether `text` holds `query` (trimmed); an empty query matches everything.
@@ -79,6 +105,81 @@ impl Fold {
     }
 }
 
+/// Maps a match over folded bytes `[f0..f1)` back to source bytes `(s0, s1)` plus the widened
+/// folded end `w1`. Rejects `MID_GRAPHEME` boundaries; widens `MID_LIGATURE` boundaries to the
+/// enclosing source character.
+fn resolve_match(map: &[usize], f0: usize, f1: usize) -> Option<(usize, usize, usize)> {
+    let (&m0, &m1) = (map.get(f0)?, map.get(f1)?);
+    if m0 == MID_GRAPHEME || m1 == MID_GRAPHEME {
+        return None;
+    }
+    let mut w0 = f0;
+    if m0 == MID_LIGATURE {
+        while w0 > 0 && map[w0] >= MID_LIGATURE {
+            w0 -= 1;
+        }
+    }
+    let mut w1 = f1;
+    if m1 == MID_LIGATURE {
+        while w1 + 1 < map.len() && map[w1] >= MID_LIGATURE {
+            w1 += 1;
+        }
+    }
+    let (s0, s1) = (map[w0], map[w1]);
+    (s0 < MID_LIGATURE && s1 < MID_LIGATURE && s0 < s1).then_some((s0, s1, w1))
+}
+
+/// Linear-time KMP fallback once a candidate match is rejected at a `MID_GRAPHEME` boundary, so
+/// overlapping valid matches after a rejected prefix are never skipped and repeated rejections stay
+/// `O(hay.len() + needle.len())`.
+fn find_kmp(
+    hay: &str,
+    needle: &str,
+    map: &[usize],
+    start: usize,
+    mut last_end: usize,
+    matches: &mut Vec<Range<usize>>,
+) {
+    let bytes = hay.as_bytes();
+    let pat = needle.as_bytes();
+    let m = pat.len();
+    let mut pi = vec![0usize; m];
+    let mut k = 0usize;
+    for i in 1..m {
+        while k > 0 && pat[k] != pat[i] {
+            k = pi[k - 1];
+        }
+        if pat[k] == pat[i] {
+            k += 1;
+        }
+        pi[i] = k;
+    }
+    let mut matched = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        while matched > 0 && pat[matched] != bytes[i] {
+            matched = pi[matched - 1];
+        }
+        if pat[matched] == bytes[i] {
+            matched += 1;
+        }
+        if matched == m {
+            let (f0, f1) = (i + 1 - m, i + 1);
+            if let Some((s0, s1, w1)) = resolve_match(map, f0, f1) {
+                if s0 >= last_end {
+                    matches.push(s0..s1);
+                    last_end = s1;
+                }
+                matched = 0;
+                i = w1;
+                continue;
+            }
+            matched = pi[matched - 1];
+        }
+        i += 1;
+    }
+}
+
 struct Folder {
     turkic: bool,
     nfd: DecomposingNormalizerBorrowed<'static>,
@@ -86,96 +187,241 @@ struct Folder {
 
 impl Folder {
     /// Whether `query` names an accent or a letter that folds to plain Latin (`ł`, `ø`, `æ`):
-    /// then the text must have it too.
+    /// then the text must have it too. `"İ"` and its NFD form `"I\u{0307}"` stay unaccented so
+    /// `"İ"` still folds to plain `'i'`.
     fn accented(&self, query: &str) -> bool {
-        query.chars().filter(|c| !c.is_ascii()).flat_map(char::to_lowercase).any(|c| {
-            plain_letter(c).is_some() || self.nfd.normalize(c.encode_utf8(&mut [0; 4])).chars().skip(1).any(is_mark)
-        })
+        if query.is_ascii() {
+            return false;
+        }
+        let mut scratch = String::new();
+        for (_, g) in grapheme_indices(query) {
+            if g.is_ascii() {
+                continue;
+            }
+            normalize_width_kana(g, &mut scratch);
+            let norm = self.nfd.normalize(&scratch);
+            let rest = norm.strip_prefix("I\u{0307}").unwrap_or(&norm);
+            if rest.chars().any(|c| is_mark(c) || c.to_lowercase().any(|lc| plain_letter(lc).is_some())) {
+                return true;
+            }
+        }
+        false
     }
 
-    /// `s` folded, and for each byte of the result where a source character's folding starts
-    /// (and one past the end) the source byte it came from; `usize::MAX` inside one character's
-    /// folding, so no match starts or ends there.
+    /// `s` folded, and for each byte of the result (plus one past the end) the source byte where
+    /// its grapheme starts, `MID_LIGATURE` at an internal letter boundary of a multi-letter
+    /// expansion, or `MID_GRAPHEME` inside a grapheme.
     fn fold(&self, s: &str, strip: bool) -> (String, Vec<usize>) {
         let mut out = String::with_capacity(s.len());
         let mut map = Vec::with_capacity(s.len() + 1);
-        for (at, c) in s.char_indices() {
-            let before = out.len();
-            self.push(&mut out, c, strip);
-            // A half-width voiced mark joined the kana before it: that kana's folding now ends
-            // where the next character starts.
-            if out.len() == before { continue; }
-            map.resize(before, usize::MAX);
-            map.push(at);
+        let mut scratch = String::new();
+        for (at, g) in grapheme_indices(s) {
+            if g.len() == 1 {
+                let b = g.as_bytes()[0];
+                map.push(at);
+                if b == b'I' && self.turkic {
+                    out.push('ı');
+                    map.resize(out.len(), MID_GRAPHEME);
+                } else {
+                    out.push(b.to_ascii_lowercase() as char);
+                }
+                continue;
+            }
+            if g == "\r\n" {
+                out.push('\r');
+                map.push(at);
+                out.push('\n');
+                map.push(at + 1);
+                continue;
+            }
+            self.fold_grapheme(at, g, strip, &mut scratch, &mut out, &mut map);
         }
-        map.resize(out.len(), usize::MAX);
         map.push(s.len());
         (out, map)
     }
 
-    fn push(&self, out: &mut String, c: char, strip: bool) {
-        let c = match c as u32 {
-            // Full-width ASCII and the ideographic space.
-            0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-            0x3000 => ' ',
-            // Half-width katakana, and their voiced marks joined to the kana before them.
-            0xFF61..=0xFF9F => {
-                if let Some(voiced) = voice(out.chars().next_back(), c) {
-                    out.pop();
-                    out.push(voiced);
-                    return;
-                }
-                halfwidth_kana(c)
-            }
-            _ => c,
+    fn fold_grapheme(
+        &self,
+        at: usize,
+        g: &str,
+        strip: bool,
+        scratch: &mut String,
+        out: &mut String,
+        map: &mut Vec<usize>,
+    ) {
+        normalize_width_kana(g, scratch);
+        let norm = self.nfd.normalize(scratch);
+        let mut first = true;
+        let mut has_alpha = false;
+
+        if self.turkic && norm.as_ref() == "I" {
+            push_char(out, map, 'ı', at, &mut first);
+            return;
+        }
+
+        let rest = if let Some(after) = norm.strip_prefix("I\u{0307}") {
+            push_char(out, map, 'i', at, &mut first);
+            has_alpha = true;
+            after
+        } else {
+            norm.as_ref()
         };
-        let lowered = match c {
-            'ß' | 'ẞ' => return out.push_str("ss"),
-            'ς' => return out.push('σ'),
-            'İ' => return out.push('i'),
-            'I' if self.turkic => return out.push('ı'),
-            _ if c.is_ascii() => return out.push(c.to_ascii_lowercase()),
-            _ => c.to_lowercase(),
-        };
-        for c in lowered {
-            if !strip {
-                out.push(c);
+
+        for c in rest.chars() {
+            if c == '\u{0345}' {
+                let marker = if first {
+                    first = false;
+                    at
+                } else {
+                    MID_LIGATURE
+                };
+                map.push(marker);
+                out.push('ι');
+                map.resize(out.len(), MID_GRAPHEME);
+                has_alpha = true;
                 continue;
             }
-            if let Some(plain) = plain_letter(c) {
-                out.push_str(plain);
+            if strip && has_alpha && is_mark(c) {
                 continue;
             }
-            // Only Latin, Greek and Cyrillic letters carry the marks that go; the rest (CJK,
-            // Hangul, kana) stay as they are without a lookup.
-            if !matches!(c as u32, 0xC0..=0x24F | 0x370..=0x52F | 0x1E00..=0x1FFF) {
-                out.push(c);
+            if c.is_alphabetic() {
+                has_alpha = true;
+            }
+            if let Some(exp) = full_fold(c) {
+                push_expansion(out, map, exp, at, &mut first);
                 continue;
             }
-            let mut buf = [0; 4];
-            let decomposed = self.nfd.normalize(c.encode_utf8(&mut buf));
-            let mut chars = decomposed.chars();
-            if let Some(base) = chars.next() {
-                let mut has_mark = false;
-                let mut all_marks = true;
-                for m in chars {
-                    if !is_mark(m) {
-                        all_marks = false;
-                        break;
+            let folded = fold_single(c);
+            if folded.is_ascii() {
+                push_char(out, map, folded.to_ascii_lowercase(), at, &mut first);
+                continue;
+            }
+            for lc in folded.to_lowercase() {
+                if strip {
+                    if let Some(plain) = plain_letter(lc) {
+                        push_expansion(out, map, plain, at, &mut first);
+                        continue;
                     }
-                    has_mark = true;
                 }
-                out.push(if has_mark && all_marks { base } else { c });
-            } else {
-                out.push(c);
+                push_char(out, map, lc, at, &mut first);
             }
         }
     }
 }
 
-/// Combining marks folded away from a query with none: Latin, Greek and Cyrillic diacritics.
+fn push_char(out: &mut String, map: &mut Vec<usize>, c: char, at: usize, first: &mut bool) {
+    map.push(if *first {
+        *first = false;
+        at
+    } else {
+        MID_GRAPHEME
+    });
+    out.push(c);
+    map.resize(out.len(), MID_GRAPHEME);
+}
+
+fn push_expansion(out: &mut String, map: &mut Vec<usize>, exp: &str, at: usize, first: &mut bool) {
+    for (i, c) in exp.char_indices() {
+        let marker = if *first {
+            *first = false;
+            at
+        } else if i > 0 {
+            MID_LIGATURE
+        } else {
+            MID_GRAPHEME
+        };
+        map.push(marker);
+        out.push(c);
+        map.resize(out.len(), MID_GRAPHEME);
+    }
+}
+
+/// Normalizes full-width ASCII, ideographic space, and half-width katakana (joining voiced marks
+/// onto the preceding kana) within a single grapheme cluster into `scratch`.
+fn normalize_width_kana(g: &str, scratch: &mut String) {
+    scratch.clear();
+    for c in g.chars() {
+        match c as u32 {
+            0xFF01..=0xFF5E => scratch.push(char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)),
+            0x3000 => scratch.push(' '),
+            0xFF61..=0xFF9F => {
+                if let Some(voiced) = voice(scratch.chars().next_back(), c) {
+                    scratch.pop();
+                    scratch.push(voiced);
+                } else if !scratch.is_empty() && matches!(c, '\u{FF9E}' | '\u{FF9F}') {
+                    scratch.push(if c == '\u{FF9E}' { '\u{3099}' } else { '\u{309A}' });
+                } else {
+                    scratch.push(halfwidth_kana(c));
+                }
+            }
+            _ => scratch.push(c),
+        }
+    }
+}
+
+/// Multi-character Unicode full case foldings (`CaseFolding.txt` status `F`), including sharp s
+/// and Latin/Armenian compatibility ligatures.
+fn full_fold(c: char) -> Option<&'static str> {
+    Some(match c {
+        'ß' | 'ẞ' => "ss",
+        '\u{0149}' => "\u{02BC}n",
+        '\u{0587}' => "\u{0565}\u{0582}",
+        '\u{1E9A}' => "a\u{02BE}",
+        '\u{FB00}' => "ff",
+        '\u{FB01}' => "fi",
+        '\u{FB02}' => "fl",
+        '\u{FB03}' => "ffi",
+        '\u{FB04}' => "ffl",
+        '\u{FB05}' | '\u{FB06}' => "st",
+        '\u{FB13}' => "\u{0574}\u{0576}",
+        '\u{FB14}' => "\u{0574}\u{0565}",
+        '\u{FB15}' => "\u{0574}\u{056B}",
+        '\u{FB16}' => "\u{057E}\u{0576}",
+        '\u{FB17}' => "\u{0574}\u{056D}",
+        _ => return None,
+    })
+}
+
+/// Single-character Unicode `CaseFolding.txt` status `C` foldings missed by `char::to_lowercase`.
+fn fold_single(c: char) -> char {
+    match c {
+        '\u{00B5}' => 'μ',
+        '\u{017F}' => 's',
+        'ς' => 'σ',
+        '\u{03D0}' => 'β',
+        '\u{03D1}' => 'θ',
+        '\u{03D5}' => 'φ',
+        '\u{03D6}' => 'π',
+        '\u{03F0}' => 'κ',
+        '\u{03F1}' => 'ρ',
+        '\u{03F5}' => 'ε',
+        '\u{1C80}' => 'в',
+        '\u{1C81}' => 'д',
+        '\u{1C82}' => 'о',
+        '\u{1C83}' => 'с',
+        '\u{1C84}' | '\u{1C85}' => 'т',
+        '\u{1C86}' => 'ъ',
+        '\u{1C87}' => 'ѣ',
+        '\u{1C88}' => 'ꙋ',
+        '\u{1FBE}' => 'ι',
+        _ => c,
+    }
+}
+
+/// Combining marks folded away from a query with none: Latin, Greek and Cyrillic diacritics
+/// (excluding `U+0345` ypogegrammeni, which case-folds to `'ι'`).
 fn is_mark(c: char) -> bool {
-    matches!(c as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
+    matches!(
+        c as u32,
+        0x0300..=0x0344
+            | 0x0346..=0x036F
+            | 0x0483..=0x0489
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0x2DE0..=0x2DFF
+            | 0xFE20..=0xFE2F
+    )
 }
 
 /// Letters with no decomposition that a reader treats as a plain one (lowercase forms).
@@ -212,8 +458,13 @@ fn voice(before: Option<char>, mark: char) -> Option<char> {
         (0xFF9E, 0x30AB..=0x30C1) if before % 2 == 1 => before + 1, // カ..チ: ガ..ヂ
         (0xFF9E, 0x30C4 | 0x30C6 | 0x30C8) => before + 1, // ツテト: ヅデド
         (0xFF9E, 0x30CF..=0x30DB) if (before - 0x30CF).is_multiple_of(3) => before + 1, // ハ..ホ: バ..ボ
+        (0xFF9E, 0x30EF..=0x30F2) => before + 8, // ワヰヱヲﾞ = ヷヸヹヺ
         (0xFF9F, 0x30CF..=0x30DB) if (before - 0x30CF).is_multiple_of(3) => before + 2, // ハ..ホ: パ..ポ
         _ => return None,
     };
     char::from_u32(voiced)
 }
+
+#[cfg(test)]
+#[path = "search_tests.rs"]
+mod tests;

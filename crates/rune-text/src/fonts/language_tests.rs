@@ -123,10 +123,9 @@ fn mixed_script_paragraphs_isolate_han_language() {
 /// paragraph with the Traditional Chinese family.
 #[test]
 fn multi_paragraph_shaping_isolates_japanese_and_traditional_chinese_han() {
-    use std::sync::Arc;
 
-    use parley::PositionedLayoutItem;
-    use parley::fontique::Blob;
+    use crate::PositionedItem;
+    use crate::fonts::blob::FontBlob as Blob;
     use rune_core::tok::TextStyle;
     use skrifa::MetadataProvider;
     use skrifa::string::StringId;
@@ -142,11 +141,11 @@ fn multi_paragraph_shaping_isolates_japanese_and_traditional_chinese_han() {
             .system_fonts(false)
             .language("zh-Hant"),
     );
-    let jp_blob = Blob::new(Arc::new(jp_bytes));
-    let tc_blob = Blob::new(Arc::new(tc_bytes));
-    let mut ids = crate::fonts::system_fonts::register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, jp_blob);
-    ids.extend(crate::fonts::system_fonts::register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, tc_blob));
-    register(&mut ts.font_cx.collection, &ids);
+    let jp_blob = Blob::from_vec(jp_bytes);
+    let tc_blob = Blob::from_vec(tc_bytes);
+    let mut ids = crate::fonts::system_fonts::register_blob(&mut ts.fonts, &mut ts.family_aliases, jp_blob);
+    ids.extend(crate::fonts::system_fonts::register_blob(&mut ts.fonts, &mut ts.family_aliases, tc_blob));
+    register(&mut ts.fonts, &ids);
 
     let text = "日本語の\n直骨角";
     let layout = ts.layout_rich(text, &[], TextStyle::new(14.0, 400.0), 2.0, None);
@@ -155,11 +154,11 @@ fn multi_paragraph_shaping_isolates_japanese_and_traditional_chinese_han() {
     let mut para2_fam = None;
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let slice = &text[run.text_range()];
             let font = run.font();
-            let fam = skrifa::FontRef::from_index(font.data.as_ref(), font.index)
+            let fam = skrifa::FontRef::from_index(font.blob.as_ref(), font.index)
                 .ok()
                 .and_then(|f| f.localized_strings(StringId::FAMILY_NAME).english_or_first())
                 .map(|s| s.to_string())

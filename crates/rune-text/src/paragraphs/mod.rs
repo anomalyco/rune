@@ -22,6 +22,8 @@ use crate::{Direction, Flow, TextInput};
 mod blank_tests;
 #[cfg(test)]
 mod certified_tests;
+#[cfg(test)]
+mod classified_splice_tests;
 mod fallback_retain;
 #[cfg(test)]
 mod fallback_retain_tests;
@@ -46,6 +48,8 @@ mod rebreak_waiting_tests;
 #[cfg(test)]
 mod reflow_keys_tests;
 #[cfg(test)]
+mod settled_cost_tests;
+#[cfg(test)]
 mod settled_ime_tests;
 mod splice;
 #[cfg(test)]
@@ -58,8 +62,6 @@ use keying::{EditHint, Found, Keyed, ReuseBounds, Runs, count_newlines, flow_of,
 #[cfg(test)]
 use keying::reuse_bounds;
 pub(crate) use keying::LineScan;
-pub(crate) use layout::clear_paragraph_scratch;
-pub(crate) use types::clear_paragraph_vec_pool;
 pub use keying::{common_end, common_start};
 pub use lazy::AsciiLine;
 pub(crate) use lazy::Lazy;

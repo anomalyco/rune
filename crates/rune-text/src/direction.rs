@@ -43,15 +43,15 @@ pub enum Flow {
 
 impl Flow {
     /// A laid-out paragraph's flow: its bidi base level.
-    pub fn of_layout<B: parley::Brush>(layout: &parley::Layout<B>) -> Flow {
+    pub fn of_layout(layout: &crate::BrokenParagraph) -> Flow {
         if layout.is_rtl() { Flow::Rtl } else { Flow::Ltr }
     }
 
     /// The paragraph direction text in this flow lays out in.
-    pub fn base(self) -> parley::BaseDirection {
+    pub fn base(self) -> crate::BaseDirection {
         match self {
-            Flow::Ltr => parley::BaseDirection::Ltr,
-            Flow::Rtl => parley::BaseDirection::Rtl,
+            Flow::Ltr => crate::BaseDirection::Ltr,
+            Flow::Rtl => crate::BaseDirection::Rtl,
         }
     }
 }

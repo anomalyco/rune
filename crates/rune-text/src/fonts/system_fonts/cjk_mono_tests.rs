@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 use rune_core::tok::{Family, TextStyle};
 use skrifa::{FontRef, MetadataProvider, string::StringId};
 
@@ -13,8 +13,8 @@ use super::*;
 const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
 
-fn font_name_of(font: &parley::FontData) -> String {
-    FontRef::from_index(font.data.as_ref(), font.index)
+fn font_name_of(font: &crate::engine::ShapedFace) -> String {
+    FontRef::from_index(font.blob.as_ref(), font.index)
         .ok()
         .and_then(|f| {
             f.localized_strings(StringId::FAMILY_NAME)
@@ -25,11 +25,11 @@ fn font_name_of(font: &parley::FontData) -> String {
 }
 
 /// Returns `(family_name, glyph_id)` for every shaped glyph whose cluster overlaps `range`.
-fn glyphs_in_range(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<(String, u32)> {
+fn glyphs_in_range(layout: &crate::BrokenParagraph, range: Range<usize>) -> Vec<(String, u32)> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let r = run.text_range();
             if r.start < range.end && range.start < r.end {
@@ -208,7 +208,7 @@ fn system_cjk_matching_sans_slot_stays_registered_for_mono_and_across_switches()
     //    must keep `sys_id` in `cjk_families` and on every CJK FallbackKey script.
     let mut all = Vec::new();
     register_system_cjk_ids(
-        &mut ts.font_cx.collection,
+        &mut ts.fonts,
         &ts.family_aliases,
         vec![sys_id],
         ("System CJK", "IBM Plex Mono"),
@@ -217,17 +217,15 @@ fn system_cjk_matching_sans_slot_stays_registered_for_mono_and_across_switches()
     assert_eq!(all, vec![sys_id], "sans-only system CJK family must remain in cjk_families");
     for script in [b"Hani", b"Hira", b"Kana", b"Hang", b"Bopo"] {
         let registered: Vec<FamilyId> = ts
-            .font_cx
-            .collection
-            .fallback_families(FallbackKey::new(Script::from_bytes(*script), None))
-            .collect();
+            .fonts
+            .fallback_families(FallbackKey::new(Script::from_bytes(*script), None));
         assert_eq!(registered, vec![sys_id]);
     }
 
     // 2. Only when a family is in *both* `sans` and `mono` is it excluded from `cjk_families`.
     let mut both = Vec::new();
     register_system_cjk_ids(
-        &mut ts.font_cx.collection,
+        &mut ts.fonts,
         &ts.family_aliases,
         vec![sys_id],
         ("System CJK", "System CJK"),

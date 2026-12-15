@@ -252,7 +252,7 @@ pub type Drawn = Result<KeptDraw, &'static str>;
 pub struct DamageTarget {
     pub clear: [f32; 4],
     pub size: (u32, u32),
-    pub format: wgpu::TextureFormat,
+    pub format: rune_gpu::TextureFormat,
     pub copy_dst: bool,
 }
 

@@ -38,7 +38,7 @@ pub trait PlatformSendSync {}
 impl<T: ?Sized> PlatformSendSync for T {}
 
 /// Backend-owned display connection handle exposed via [`OwnedDisplayHandle`].
-pub trait PlatformDisplayHandle: PlatformSendSync + Any {
+pub trait PlatformDisplayHandle: Send + Sync + Any {
     /// Borrows a raw display handle for graphics surface creation.
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError>;
 }
@@ -53,13 +53,13 @@ pub trait PlatformWindowHandle {
 }
 
 /// Thread-safe backend wake channel backing [`EventLoopProxy<T>`].
-pub trait PlatformEventLoopProxy<T: 'static>: Send + Sync {
+pub trait PlatformEventLoopProxy<T: Send + 'static>: Send + Sync {
     /// Enqueues a user event and wakes the platform event loop.
     fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>>;
 }
 
 /// Top-level OS event loop implemented by each platform backend and wrapped by [`EventLoop<T>`](crate::event_loop::EventLoop).
-pub trait PlatformEventLoop<T: 'static>: Any {
+pub trait PlatformEventLoop<T: Send + 'static>: Any {
     /// Creates a thread-safe proxy for sending `T` events into this loop.
     fn create_proxy(&self) -> EventLoopProxy<T>;
 
@@ -149,7 +149,7 @@ pub trait PlatformActiveLoop: Any {
 }
 
 /// Live OS window contract implemented by each platform backend.
-pub trait PlatformWindow: PlatformWindowHandle + PlatformSendSync + Any {
+pub trait PlatformWindow: PlatformWindowHandle + Send + Sync + Any {
     fn id(&self) -> WindowId;
     fn scale_factor(&self) -> f64;
     fn request_redraw(&self);

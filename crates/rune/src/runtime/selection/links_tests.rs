@@ -387,14 +387,14 @@ fn link_fx_decos_scans_each_lines_end_once_and_matches_underline_edges() {
                 src.push(' ');
             }
         }
-        let layout = ts.layout_blocks(&src, &[], &[], &pills, TextStyle::new(14.0, 400.0), scale, None, parley::Alignment::Start);
+        let layout = ts.layout_blocks(&src, &[], &[], &pills, TextStyle::new(14.0, 400.0), scale, None, crate::text::Alignment::Start);
         (src, layout)
     };
 
-    let measure = |ts: &mut crate::text::TextSystem, n: usize| -> (usize, usize, usize, Vec<PaintedDeco>, String, std::rc::Rc<parley::Layout<crate::text::Ink>>) {
+    let measure = |ts: &mut crate::text::TextSystem, n: usize| -> (usize, usize, usize, Vec<PaintedDeco>, String, std::rc::Rc<crate::text::BrokenParagraph>) {
         let (src, layout) = build(ts, n);
         let line = layout.get(0).expect("single unwrapped line");
-        let run_count = line.items().filter(|it| matches!(it, parley::PositionedLayoutItem::GlyphRun(_))).count();
+        let run_count = line.items().filter(|it| matches!(it, crate::text::PositionedItem::GlyphRun(_))).count();
         let link_boxes = boxes(&layout, src.len(), 0, src.len() as u32);
         let fx = LinkFx(vec![
             (0, src.len() as u32, crate::text::LinkPaint::new().underline(Color::WHITE), 2.0, false),
@@ -431,7 +431,7 @@ fn link_fx_decos_scans_each_lines_end_once_and_matches_underline_edges() {
 
 fn reference_link_decos(
     fx: &LinkFx,
-    layout: &parley::Layout<crate::text::Ink>,
+    layout: &crate::text::BrokenParagraph,
     len: usize,
     s: f32,
     origin: [f32; 2],
@@ -501,7 +501,7 @@ fn reference_link_decos(
                         ring_sides: None,
                         corners: None,
                         pattern: None,
-                        byte, line_index: line as u32, kind: crate::text::PaintedDecoKind::SpanBackground,
+                        byte, start_byte: a, end_byte: b, line_index: line as u32, kind: crate::text::PaintedDecoKind::SpanBackground,
                     });
                 }
             }
@@ -523,7 +523,7 @@ fn reference_link_decos(
                         ring_sides: None,
                         corners: None,
                         pattern: None,
-                        byte, line_index: line as u32, kind: crate::text::PaintedDecoKind::Line,
+                        byte, start_byte: a, end_byte: b, line_index: line as u32, kind: crate::text::PaintedDecoKind::Line,
                     });
                 }
             }
@@ -537,7 +537,7 @@ fn deco_snapshot(out: &[PaintedDeco]) -> Vec<([f32; 4], Color, f32, Option<(Colo
 }
 
 fn clone_decos(out: &[PaintedDeco]) -> Vec<PaintedDeco> {
-    out.iter().map(|d| PaintedDeco { deco: d.deco, ring: d.ring, ring_sides: d.ring_sides, corners: d.corners, pattern: d.pattern, byte: d.byte, line_index: d.line_index, kind: d.kind }).collect()
+    out.iter().map(|d| PaintedDeco { deco: d.deco, ring: d.ring, ring_sides: d.ring_sides, corners: d.corners, pattern: d.pattern, byte: d.byte, start_byte: d.start_byte, end_byte: d.end_byte, line_index: d.line_index, kind: d.kind }).collect()
 }
 
 #[test]
@@ -573,7 +573,7 @@ fn link_fx_decos_bg_and_underline_scans_scale_linearly_with_boxes() {
                 src.push(' ');
             }
         }
-        let layout = ts.layout_blocks(&src, &spans, &[], &pills, TextStyle::new(14.0, 400.0), scale, None, parley::Alignment::Start);
+        let layout = ts.layout_blocks(&src, &spans, &[], &pills, TextStyle::new(14.0, 400.0), scale, None, crate::text::Alignment::Start);
         let mut base_out = Vec::new();
         let mut icons = Vec::new();
         crate::text::pill_chips(&layout, &pills, 14.0, scale, origin, bg_rest, &mut base_out, &mut icons);

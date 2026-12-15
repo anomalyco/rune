@@ -6273,6 +6273,197 @@ test('syncMods forwards CapsLock, NumLock, ScrollLock, AltGraph, and Hyper from 
     }
 });
 
+test('syncInhibitShortcuts locks in fullscreen when focused, unlocks on blur/exit/disable/destroy, and reports unsupported', async () => {
+    const { win, doc, h, events } = setup();
+    doc.visibilityState = 'visible';
+    doc.hasFocus = () => true;
+    const root = doc.documentElement;
+    let lockCalls = 0;
+    let unlockCalls = 0;
+    const prevKeyboard = globalThis.navigator.keyboard;
+    try {
+        // Missing navigator.keyboard reports unsupported.
+        delete globalThis.navigator.keyboard;
+        bridge.syncInhibitShortcuts(h, true);
+        assert.deepEqual(events.filter(e => e.kind === 'shortcuts_inhibit'), [{ kind: 'shortcuts_inhibit', status: 'unsupported' }]);
+        bridge.syncInhibitShortcuts(h, false);
+        assert.deepEqual(events.filter(e => e.kind === 'shortcuts_inhibit').at(-1), { kind: 'shortcuts_inhibit', status: 'inactive' });
+
+        // With navigator.keyboard: stays inactive outside fullscreen, locks on fullscreen enter.
+        globalThis.navigator.keyboard = {
+            lock() { lockCalls++; return Promise.resolve(); },
+            unlock() { unlockCalls++; },
+        };
+        bridge.syncInhibitShortcuts(h, true);
+        await Promise.resolve();
+        assert.equal(lockCalls, 0, 'must not call keyboard.lock() outside fullscreen');
+
+        doc.fullscreenElement = root;
+        doc.dispatchEvent({ type: 'fullscreenchange' });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(lockCalls, 1);
+        assert.deepEqual(events.filter(e => e.kind === 'shortcuts_inhibit').at(-1), { kind: 'shortcuts_inhibit', status: 'active' });
+
+        // Blur unlocks immediately and reports inactive.
+        win.dispatchEvent({ type: 'blur' });
+        assert.equal(unlockCalls, 1);
+        assert.deepEqual(events.filter(e => e.kind === 'shortcuts_inhibit').at(-1), { kind: 'shortcuts_inhibit', status: 'inactive' });
+
+        // Refocus re-locks while still in fullscreen.
+        win.dispatchEvent({ type: 'focus' });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(lockCalls, 2);
+        assert.deepEqual(events.filter(e => e.kind === 'shortcuts_inhibit').at(-1), { kind: 'shortcuts_inhibit', status: 'active' });
+
+        // Fullscreen exit unlocks immediately.
+        doc.fullscreenElement = null;
+        doc.dispatchEvent({ type: 'fullscreenchange' });
+        assert.equal(unlockCalls, 2);
+        assert.deepEqual(events.filter(e => e.kind === 'shortcuts_inhibit').at(-1), { kind: 'shortcuts_inhibit', status: 'inactive' });
+
+        // Re-enter fullscreen and destroy unlocks cleanly.
+        doc.fullscreenElement = root;
+        doc.dispatchEvent({ type: 'fullscreenchange' });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(lockCalls, 3);
+    } finally {
+        bridge.destroy(h);
+        if (prevKeyboard === undefined) delete globalThis.navigator.keyboard;
+        else globalThis.navigator.keyboard = prevKeyboard;
+    }
+    assert.equal(unlockCalls, 3);
+});
+
+test('syncInhibitShortcuts guards stale lock promises across owners and checks embedded canvas focus', async () => {
+    const { doc, body, canvas: initCanvas, h: initH } = setup();
+    bridge.destroy(initH);
+    initCanvas.remove();
+
+    const containerA = doc.createElement('div');
+    const containerB = doc.createElement('div');
+    const canvasA = doc.createElement('canvas');
+    const canvasB = doc.createElement('canvas');
+    containerA.append(canvasA);
+    containerB.append(canvasB);
+    body.append(containerA, containerB);
+
+    const eventsA = [];
+    const eventsB = [];
+    doc.visibilityState = 'visible';
+    doc.hasFocus = () => true;
+    const prevKeyboard = globalThis.navigator.keyboard;
+    let resolveFirst;
+    let resolveSecond;
+    let lockCalls = 0;
+    let unlockCalls = 0;
+    const hA = bridge.mount(canvasA, msg => eventsA.push(JSON.parse(msg)), true, false, false);
+    const hB = bridge.mount(canvasB, msg => eventsB.push(JSON.parse(msg)), true, false, false);
+    try {
+        globalThis.navigator.keyboard = {
+            lock() {
+                lockCalls++;
+                return new Promise(r => {
+                    if (lockCalls === 1) resolveFirst = r;
+                    else resolveSecond = r;
+                });
+            },
+            unlock() { unlockCalls++; },
+        };
+
+        // Embedded handle with focus elsewhere on the page stays inactive even in fullscreen.
+        doc.fullscreenElement = containerA;
+        doc.activeElement = body;
+        bridge.syncInhibitShortcuts(hA, true);
+        assert.equal(lockCalls, 0, 'unfocused embedded canvas must not call keyboard.lock()');
+
+        // Focusing first canvas acquires pending lock #1.
+        doc.activeElement = canvasA;
+        doc.dispatchEvent({ type: 'focusin', target: canvasA });
+        assert.equal(lockCalls, 1);
+
+        // Before lock #1 resolves, second embedded canvas enters fullscreen, takes focus, and starts lock #2.
+        doc.fullscreenElement = containerB;
+        doc.activeElement = canvasB;
+        bridge.syncInhibitShortcuts(hB, true);
+        assert.equal(lockCalls, 2);
+
+        // Resolve lock #2 (becomes active owner), then resolve stale lock #1 -> must NOT call unlock()!
+        resolveSecond();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.deepEqual(eventsB.filter(e => e.kind === 'shortcuts_inhibit').at(-1), { kind: 'shortcuts_inhibit', status: 'active' });
+
+        resolveFirst();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(unlockCalls, 0, 'stale promise from first handle must not unlock newer owner');
+        assert.deepEqual(eventsA.filter(e => e.kind === 'shortcuts_inhibit'), []);
+    } finally {
+        bridge.destroy(hA);
+        bridge.destroy(hB);
+        if (prevKeyboard === undefined) delete globalThis.navigator.keyboard;
+        else globalThis.navigator.keyboard = prevKeyboard;
+    }
+    assert.equal(unlockCalls, 1, 'destroying active owner unlocks exactly once');
+});
+
+test('syncInhibitShortcuts unlocks a pending lock that resolves after disable or destroy and ignores stale focus flags', async () => {
+    const { doc, body, canvas: initCanvas, h: initH } = setup();
+    bridge.destroy(initH);
+    initCanvas.remove();
+
+    const container = doc.createElement('div');
+    const canvas = doc.createElement('canvas');
+    container.append(canvas);
+    body.append(container);
+    doc.visibilityState = 'visible';
+    doc.hasFocus = () => true;
+    doc.fullscreenElement = container;
+
+    const events = [];
+    const prevKeyboard = globalThis.navigator.keyboard;
+    let resolvePending;
+    let lockCalls = 0;
+    let unlockCalls = 0;
+    const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), true, false, false);
+    try {
+        globalThis.navigator.keyboard = {
+            lock() {
+                lockCalls++;
+                return new Promise(r => { resolvePending = r; });
+            },
+            unlock() { unlockCalls++; },
+        };
+
+        // Even if cached h.focused is stale true, live DOM activeElement on body prevents lock.
+        h.focused = true;
+        doc.activeElement = body;
+        bridge.syncInhibitShortcuts(h, true);
+        assert.equal(lockCalls, 0, 'stale h.focused must not bypass live DOM focus check');
+
+        // Focus canvas -> pending lock starts.
+        doc.activeElement = canvas;
+        bridge.syncPage(h, 200, true);
+        assert.equal(lockCalls, 1);
+
+        // Disable while lock() is still pending -> when promise resolves with no newer owner, unlock() must run!
+        bridge.syncInhibitShortcuts(h, false);
+        assert.equal(unlockCalls, 0);
+        resolvePending();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(unlockCalls, 1, 'stale pending lock must unlock once resolved when no newer owner exists');
+        assert.deepEqual(events.filter(e => e.kind === 'shortcuts_inhibit'), []);
+    } finally {
+        bridge.destroy(h);
+        if (prevKeyboard === undefined) delete globalThis.navigator.keyboard;
+        else globalThis.navigator.keyboard = prevKeyboard;
+    }
+});
+
 test('syncKeepAwake acquires, stays idempotent, releases on disable, and releases on destroy', async () => {
     const { doc, h } = setup();
     doc.visibilityState = 'visible';
@@ -12459,6 +12650,46 @@ test('focusA11y updates geometry-only moves in place without flipping focusTurn 
         bridge.focusA11y(h, JSON.stringify({ id: '42', o: 'button', t: 'Delete', r: [10, 180, 80, 32] }));
         assert.equal(adWrites, writesBeforeClear + 1, 're-focusing after blur must re-activate aria-activedescendant');
         assert.equal(canvas.getAttribute('aria-activedescendant'), h.focusProxies[h.focusTurn].id);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('syncA11y allows click on aria-disabled mirror button only when dp is true and never on custom actions', () => {
+    const { events, h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'button', p: '#0/upgrade', r: [0, 0, 120, 32], t: 'Upgrade', dis: true, dp: true },
+            { k: 'button', p: '#0/locked', r: [0, 36, 120, 32], t: 'Locked', dis: true },
+            { k: 'button', p: '#0/custom', r: [0, 72, 120, 32], t: 'Extra', ca: 'extra', dis: true, dp: true },
+        ]));
+
+        const upgrade = h.a11yNodes.get('button:#0/upgrade');
+        const locked = h.a11yNodes.get('button:#0/locked');
+        const custom = h.a11yNodes.get('button:#0/custom\x1fextra');
+
+        assert.equal(upgrade.getAttribute('aria-disabled'), 'true');
+        assert.equal(locked.getAttribute('aria-disabled'), 'true');
+        assert.equal(custom.getAttribute('aria-disabled'), 'true');
+
+        events.length = 0;
+        upgrade.dispatchEvent({ type: 'click', preventDefault() {} });
+        assert.deepEqual(events, [{ kind: 'a11y_press', path: '#0/upgrade' }]);
+
+        events.length = 0;
+        locked.dispatchEvent({ type: 'click', preventDefault() {} });
+        custom.dispatchEvent({ type: 'click', preventDefault() {} });
+        assert.deepEqual(events, [], 'non-pressable aria-disabled and custom-action buttons must not fire');
+
+        // Clearing dp in-place immediately blocks clicks again while keeping aria-disabled="true".
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'button', p: '#0/upgrade', r: [0, 0, 120, 32], t: 'Upgrade', dis: true },
+        ]));
+        assert.equal(h.a11yNodes.get('button:#0/upgrade'), upgrade);
+        assert.equal(upgrade.getAttribute('aria-disabled'), 'true');
+        events.length = 0;
+        upgrade.dispatchEvent({ type: 'click', preventDefault() {} });
+        assert.deepEqual(events, [], 'clearing dp must stop firing a11y_press');
     } finally {
         bridge.destroy(h);
     }

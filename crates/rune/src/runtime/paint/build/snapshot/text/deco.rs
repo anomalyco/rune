@@ -216,7 +216,7 @@ impl RuntimeCore {
                                 shape: rounded_box_pt(r_px, [6.0 * s * tk; 4], inv_s),
                                 color: c,
                                 text_line_index: None,
-                                decoration_style: None,
+                                text_bytes: None, decoration_style: None, composition_target: false,
                             });
                         }
                         if code_style.has_line_numbers() {
@@ -239,7 +239,7 @@ impl RuntimeCore {
                                 shape: rounded_box_pt(r_px, [bar_w * 0.5; 4], inv_s),
                                 color: c,
                                 text_line_index: None,
-                                decoration_style: None,
+                                text_bytes: None, decoration_style: None, composition_target: false,
                             });
                         }
                     }
@@ -258,7 +258,7 @@ impl RuntimeCore {
                             shape: rounded_box_pt(r_px, [rule_h * 0.5; 4], inv_s),
                             color: c,
                             text_line_index: None,
-                            decoration_style: None,
+                            text_bytes: None, decoration_style: None, composition_target: false,
                         });
                     }
                 };
@@ -399,7 +399,7 @@ impl RuntimeCore {
                                 shape: rounded_box_pt([dx + glide[0], bg_top + glide[1], div_w, bg_h], [0.0; 4], inv_s),
                                 color: dc,
                                 text_line_index: None,
-                                decoration_style: None,
+                                text_bytes: None, decoration_style: None, composition_target: false,
                             });
                         }
                         for (baseline_y, line_idx, num) in nums {
@@ -541,7 +541,7 @@ impl RuntimeCore {
                             shape: rounded_box_pt(r_px, [fill.radius * s * tk; 4], inv_s),
                             color: c,
                             text_line_index: None,
-                            decoration_style: None,
+                            text_bytes: None, decoration_style: None, composition_target: false,
                         });
                     }
                 }
@@ -582,6 +582,7 @@ impl RuntimeCore {
             order.sort_by_key(|&idx| Self::deco_sort_key(&decos[idx]));
         }
         let pill_fg_default = spec.cold.pill_colors.and_then(|(_, fg)| fg).unwrap_or(color);
+        let unelided_display = n.elided.is_none().then(|| spec.display_str(n.input.as_deref()));
 
         if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
             for idx in order {
@@ -605,6 +606,8 @@ impl RuntimeCore {
                     .copied()
                     .unwrap_or(("span_background", None));
                 if fc.a > 0.0005 {
+                    let (raw_s, raw_e) = (d.start_byte as usize, (d.end_byte as usize).max(d.start_byte as usize));
+                    let text_bytes = unelided_display.map_or(raw_s..raw_e, |s| super::clamp_utf8_range(s, raw_s, raw_e));
                     rec.push(PaintCommand::Fill {
                         element_index: Some(i),
                         key: key.clone(),
@@ -612,7 +615,9 @@ impl RuntimeCore {
                         shape,
                         color: fc,
                         text_line_index: Some(d.line_index as usize),
+                        text_bytes: Some(text_bytes),
                         decoration_style,
+                        composition_target: false,
                     });
                 }
                 if let Some((rc, rw)) = d.ring {
@@ -720,7 +725,7 @@ impl RuntimeCore {
         let rect_k = |r: [f32; 4]| { let [x, y] = at_k([r[0], r[1]]); [x, y, r[2] * k, r[3] * k] };
         let words_fb: Arc<str> = Arc::from(self.text.resolved_family(look.font.family).as_deref().unwrap_or(self.text.families().0));
         let key_fb: Arc<str> = Arc::from(self.text.resolved_family(key.font.family).as_deref().unwrap_or(self.text.families().0));
-        let emit_text = |rec: &mut SnapshotRecorder, layout: &std::rc::Rc<parley::Layout<Ink>>, text: &Arc<str>, line_base: usize, origin: [f32; 2], style: crate::TextStyle, fb: &Arc<str>, ink: Color| {
+        let emit_text = |rec: &mut SnapshotRecorder, layout: &std::rc::Rc<crate::text::BrokenParagraph>, text: &Arc<str>, line_base: usize, origin: [f32; 2], style: crate::TextStyle, fb: &Arc<str>, ink: Color| {
             let fam = crate::text::resolved_family_of(&TextLayout::Single(layout.clone())).map(Arc::<str>::from).unwrap_or_else(|| fb.clone());
             let start = rec.commands.len();
             emit_layout_runs(
@@ -756,7 +761,7 @@ impl RuntimeCore {
                     rec.push(PaintCommand::Fill {
                         element_index: None, key: None, role: "tooltip_keycap",
                         shape: rounded_box_pt(cap_r, [key.radius * s * k; 4], inv_s),
-                        color: cap_fill, text_line_index: None, decoration_style: None,
+                        color: cap_fill, text_line_index: None, text_bytes: None, decoration_style: None, composition_target: false,
                     });
                 }
                 match cap_item {

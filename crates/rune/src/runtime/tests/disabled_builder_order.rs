@@ -1,7 +1,7 @@
 //! Order-independence tests for `El::disabled` / `El::aria_disabled` / `El::focusable(false)`
 //! combined with builders that enable focus (`El::link`, `El::on_step`, `El::focusable(true)`,
 //! `El::dir_by_paragraph`).
-use accesskit::Action as Ak;
+use rune_a11y::Action as Ak;
 use serde_json::{Value, json};
 
 use super::*;
@@ -13,7 +13,7 @@ fn press_key<S: 'static>(rt: &mut Runtime<S>, key: Key) {
     rt.frame(0.0);
 }
 
-fn ak_node<'a>(tree: &'a accesskit::TreeUpdate, id: &str) -> &'a accesskit::Node {
+fn ak_node<'a>(tree: &'a rune_a11y::TreeUpdate, id: &str) -> &'a rune_a11y::Node {
     tree.nodes
         .iter()
         .find(|(_, n)| n.author_id() == Some(id))

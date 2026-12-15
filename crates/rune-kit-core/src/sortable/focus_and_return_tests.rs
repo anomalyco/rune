@@ -229,7 +229,7 @@ fn alt_arrows_only_enter_and_space_activate_on_press_and_preserve_alt_arrow_reor
         let tree = rt.accessibility_tree();
         assert!(
             tree.nodes.iter().any(|(_, n)| {
-                n.role() == rune::accesskit::Role::ListItem && n.label() == Some("a")
+                n.role() == rune::a11y::Role::ListItem && n.label() == Some("a")
             }),
             "slot must retain ListItem role (virtual={use_virtual})"
         );

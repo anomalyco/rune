@@ -508,21 +508,35 @@ pub(crate) fn try_parse_script_bounded(
                 out.push(Ev { t, kind: Kind::PopupMenu(Some(id.into())), pos: Pos::Rel(0.0, 0.0) });
             }
             "menu-cancel" => out.push(Ev { t, kind: Kind::PopupMenu(None), pos: Pos::Rel(0.0, 0.0) }),
-            "file-dialog" => match (e.get("path"), e.get("paths")) {
-                (Some(_), Some(_)) => return Err("file-dialog takes either \"path\" or \"paths\", not both".into()),
-                (Some(p), None) => {
-                    let path = p.as_str().ok_or_else(|| "file-dialog \"path\" must be a string".to_owned())?;
-                    out.push(Ev { t, kind: Kind::FileDialog(Some(path.into())), pos: Pos::Rel(0.0, 0.0) });
-                }
-                (None, Some(ps)) => {
-                    let paths: Vec<std::path::PathBuf> = ps.as_array()
-                        .ok_or_else(|| "file-dialog \"paths\" must be an array of strings".to_owned())?
+            "file-dialog" => {
+                let checked = match e.get("checked") {
+                    None => None,
+                    Some(cs) => Some(cs.as_array()
+                        .ok_or_else(|| "file-dialog \"checked\" must be an array of strings".to_owned())?
                         .iter()
-                        .map(|p| p.as_str().map(std::path::PathBuf::from).ok_or_else(|| "file-dialog \"paths\" entries must be strings".to_owned()))
-                        .collect::<Result<_, _>>()?;
-                    out.push(Ev { t, kind: Kind::FileDialogFiles(paths), pos: Pos::Rel(0.0, 0.0) });
-                }
-                (None, None) => return Err("file-dialog needs a \"path\" or \"paths\" (file-dialog-cancel cancels)".into()),
+                        .map(|c| c.as_str().map(str::to_owned).ok_or_else(|| "file-dialog \"checked\" entries must be strings".to_owned()))
+                        .collect::<Result<Vec<_>, _>>()?),
+                };
+                let kind = match (e.get("path"), e.get("paths"), checked) {
+                    (Some(_), Some(_), _) => return Err("file-dialog takes either \"path\" or \"paths\", not both".into()),
+                    (Some(p), None, None) => Kind::FileDialog(Some(p.as_str().ok_or_else(|| "file-dialog \"path\" must be a string".to_owned())?.into())),
+                    (Some(p), None, Some(checked)) => Kind::FileDialogChoice(crate::FileDialogChoice::new(
+                        vec![p.as_str().ok_or_else(|| "file-dialog \"path\" must be a string".to_owned())?.into()], None, checked,
+                    )),
+                    (None, Some(ps), checked) => {
+                        let paths: Vec<std::path::PathBuf> = ps.as_array()
+                            .ok_or_else(|| "file-dialog \"paths\" must be an array of strings".to_owned())?
+                            .iter()
+                            .map(|p| p.as_str().map(std::path::PathBuf::from).ok_or_else(|| "file-dialog \"paths\" entries must be strings".to_owned()))
+                            .collect::<Result<_, _>>()?;
+                        match checked {
+                            None => Kind::FileDialogFiles(paths),
+                            Some(checked) => Kind::FileDialogChoice(crate::FileDialogChoice::new(paths, None, checked)),
+                        }
+                    }
+                    (None, None, _) => return Err("file-dialog needs a \"path\" or \"paths\" (file-dialog-cancel cancels)".into()),
+                };
+                out.push(Ev { t, kind, pos: Pos::Rel(0.0, 0.0) });
             }
             "file-dialog-cancel" => out.push(Ev { t, kind: Kind::FileDialog(None), pos: Pos::Rel(0.0, 0.0) }),
             "user-presence" => {

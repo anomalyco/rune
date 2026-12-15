@@ -124,6 +124,7 @@ pub(crate) fn register_overlay() {
 #[cold]
 #[inline(never)]
 fn register_overlay_cold() {
+    rune_render::layers::register_layer_effects();
     OVERLAY_HOOK.register(OverlayHooks {
         has_pending_overlays: has_pending_overlays_impl,
         take_pending_overlays: take_pending_overlays_impl,

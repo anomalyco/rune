@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use rune::accesskit::{Action, ActionData};
+use rune::a11y::{Action, ActionData};
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextStyle, el, row, text_input};
 
 use super::{

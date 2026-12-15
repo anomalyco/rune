@@ -147,14 +147,14 @@ pub(crate) struct BackdropInputs {
     /// Whether the window was created transparent (always `true` for overlays).
     pub transparent: bool,
     /// Active DX12 swap-chain presentation path (`Gpu::dx12_swapchain_kind()`).
-    pub swapchain: wgpu::Dx12SwapchainKind,
+    pub swapchain: rune_gpu::Dx12SwapchainKind,
     /// Active surface composite alpha mode, or `None` when no GPU surface is configured.
-    pub alpha_mode: Option<wgpu::CompositeAlphaMode>,
+    pub alpha_mode: Option<rune_gpu::CompositeAlphaMode>,
     /// `true` while drawing through the CPU painter (`SurfaceMode::Cpu` / `HandingOver` /
     /// `GpuJob::SoftwareDeferred` / `CpuFirst::Only`).
     pub cpu_painter: bool,
     /// Active GPU adapter type, or `None` when no GPU device is attached.
-    pub device_type: Option<wgpu::DeviceType>,
+    pub device_type: Option<rune_gpu::DeviceType>,
 }
 
 /// Pure eligibility rule for Windows 11 `DWMWA_SYSTEMBACKDROP_TYPE`.
@@ -183,17 +183,17 @@ pub(crate) const fn host_supports_dwm(inputs: BackdropInputs) -> bool {
     if build < MIN_BACKDROP_BUILD {
         return false;
     }
-    if !matches!(inputs.swapchain, wgpu::Dx12SwapchainKind::DxgiFromVisual) {
+    if !matches!(inputs.swapchain, rune_gpu::Dx12SwapchainKind::DxgiFromVisual) {
         return false;
     }
     if inputs.cpu_painter {
         return false;
     }
-    if matches!(inputs.device_type, Some(wgpu::DeviceType::Cpu) | None) {
+    if matches!(inputs.device_type, Some(rune_gpu::DeviceType::Cpu) | None) {
         return false;
     }
     if inputs.transparent {
-        matches!(inputs.alpha_mode, Some(wgpu::CompositeAlphaMode::PreMultiplied))
+        matches!(inputs.alpha_mode, Some(rune_gpu::CompositeAlphaMode::PreMultiplied))
     } else {
         inputs.alpha_mode.is_some()
     }

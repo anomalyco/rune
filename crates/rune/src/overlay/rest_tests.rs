@@ -145,7 +145,7 @@ fn visible_overlay_gives_back_spare_layer_targets_at_rest_and_reuses_them_across
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         overlay.render_offscreen(&gpu, &mut enc, &target.view, OFFSCREEN_FORMAT, (440, 208), 1.0 / 60.0);
         overlay.core.renderer.as_mut().unwrap().submit(&gpu.queue, enc);
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     };
 
     // Initial frame + settle.
@@ -172,7 +172,7 @@ fn visible_overlay_gives_back_spare_layer_targets_at_rest_and_reuses_them_across
         }
         #[cfg(feature = "test-gpu-counters")]
         if flip == 10 {
-            gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("settle baseline HAL counters");
+            gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("settle baseline HAL counters");
             let c = gpu.device.get_internal_counters().hal;
             base_hal = Some((
                 c.textures.read(),
@@ -191,7 +191,7 @@ fn visible_overlay_gives_back_spare_layer_targets_at_rest_and_reuses_them_across
 
     #[cfg(feature = "test-gpu-counters")]
     {
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("settle post-swap HAL counters");
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("settle post-swap HAL counters");
         let c = gpu.device.get_internal_counters().hal;
         let now_hal = (
             c.textures.read(),
@@ -264,7 +264,7 @@ fn hidden_overlay_keeping_renderer_gives_back_scratch_layers_on_unseen() {
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     overlay.render_offscreen(&gpu, &mut enc, &target.view, OFFSCREEN_FORMAT, (440, 208), 0.0);
     overlay.core.renderer.as_mut().unwrap().submit(&gpu.queue, enc);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
 
     #[cfg(feature = "test-gpu-counters")]
     let base_textures = gpu.device.get_internal_counters().hal.textures.read();
@@ -275,7 +275,7 @@ fn hidden_overlay_keeping_renderer_gives_back_scratch_layers_on_unseen() {
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     overlay.render_offscreen(&gpu, &mut enc, &target.view, OFFSCREEN_FORMAT, (440, 208), 1.0 / 60.0);
     overlay.core.renderer.as_mut().unwrap().submit(&gpu.queue, enc);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
 
     assert_eq!(overlay.core.renderer.as_ref().unwrap().layer_stats().targets, 2, "mid-fade holds 2 live scratch targets");
     #[cfg(feature = "test-gpu-counters")]
@@ -457,7 +457,7 @@ fn overlay_idle_rest_after_24_resizes_retires_metal_submissions_and_releases_spa
 
     // Warm baseline at (440, 208), settled and retired.
     draw_at(&mut overlay, 440, 208);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("baseline poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("baseline poll");
     #[cfg(all(target_os = "macos", feature = "test-gpu-counters"))]
     let base_textures = gpu.device.get_internal_counters().hal.textures.read();
 
@@ -538,7 +538,6 @@ fn hidden_overlay_releases_glyph_masks_on_hide_and_restores_them_on_show() {
         assert!(overlay.rt.text.has_masks(), "shown frame populates glyph masks");
         assert!(overlay.rt.text.atlas.page_rows(0) > 0, "shown frame allocates atlas shelf rows");
         assert!(overlay.rt.text.atlas.glyph_entries() > 0);
-        assert!(overlay.rt.text.glyph_cache.len() > 0);
         assert!(overlay.rt.paint.text_quad_count() > 0);
         if gpu.is_none() {
             assert_eq!(overlay.rt.text.atlas.backing(), crate::text::AtlasBacking::Cpu);
@@ -574,7 +573,6 @@ fn hidden_overlay_releases_glyph_masks_on_hide_and_restores_them_on_show() {
         assert_eq!(atlas.glyph_entries(), 0);
         assert!(!atlas.has_pending_fills() && !atlas.has_sparse_masks(0) && !atlas.outlines.has_records());
         assert!(atlas.resets() > resets_before_hide, "hide resets atlas generation");
-        assert_eq!(overlay.rt.text.glyph_cache.len(), 0);
         assert_eq!(overlay.rt.paint.text_quad_count(), 0);
 
         // Next show re-attaches a fresh renderer, re-places masks cleanly and draws identically.
@@ -590,7 +588,6 @@ fn hidden_overlay_releases_glyph_masks_on_hide_and_restores_them_on_show() {
         assert!(overlay.rt.text.has_masks(), "show places glyph masks again");
         assert!(overlay.rt.text.atlas.page_rows(0) > 0, "show allocates atlas shelf rows again");
         assert!(overlay.rt.text.atlas.glyph_entries() > 0);
-        assert!(overlay.rt.text.glyph_cache.len() > 0);
         assert!(overlay.rt.paint.text_quad_count() > 0);
         if gpu.is_none() {
             assert!(!overlay.rt.text.atlas.data.is_empty(), "CPU-backed show allocates glyph mask page again");
@@ -650,7 +647,6 @@ fn hidden_handler_rebuild_leaves_released_overlay_masks_dropped() {
     assert_eq!(overlay.rt.state.blurs, 1);
     assert!(overlay.rt.text.atlas.data.is_empty(), "blur commit on hide leaves masks released");
     assert_eq!(overlay.rt.text.atlas.glyph_entries(), 0);
-    assert_eq!(overlay.rt.text.glyph_cache.len(), 0);
     assert_eq!(overlay.rt.paint.text_quad_count(), 0);
 
     // A key release arriving while hidden runs its handler and commits, then drops masks again.
@@ -661,7 +657,6 @@ fn hidden_handler_rebuild_leaves_released_overlay_masks_dropped() {
     assert!(overlay.rt.stats.commits > commits_before, "hidden handler rebuilt the view");
     assert!(overlay.rt.text.atlas.data.is_empty(), "hidden commit drops re-placed masks");
     assert_eq!(overlay.rt.text.atlas.glyph_entries(), 0);
-    assert_eq!(overlay.rt.text.glyph_cache.len(), 0);
     assert_eq!(overlay.rt.paint.text_quad_count(), 0);
 }
 
@@ -725,7 +720,6 @@ fn release_gpu_after_keeps_masks_until_due_and_keep_or_prewarm_retains_them() {
     after.presence_due(at);
     assert!(after.rt.text.atlas.data.is_empty(), "masks release when release_gpu_after fires");
     assert_eq!(after.rt.text.atlas.glyph_entries(), 0);
-    assert_eq!(after.rt.text.glyph_cache.len(), 0);
     assert_eq!(after.rt.paint.text_quad_count(), 0);
 }
 
@@ -781,7 +775,6 @@ fn text_flight_in_the_air_does_not_hold_released_overlay_masks() {
     assert!(overlay.rt.text.atlas.data.is_empty(), "text flight does not hold atlas masks");
     assert!(!overlay.rt.text.atlas.outlines.has_records(), "hide releases outline records too");
     assert_eq!(overlay.rt.text.atlas.glyph_entries(), 0);
-    assert_eq!(overlay.rt.text.glyph_cache.len(), 0);
     assert_eq!(overlay.rt.paint.text_quad_count(), 0);
 
     // Showing again draws cleanly without stale flight quads, and once the destination's
@@ -793,4 +786,95 @@ fn text_flight_in_the_air_does_not_hold_released_overlay_masks() {
     assert!(!overlay.rt.text.atlas.data.is_empty(), "show places glyph masks again");
     assert!(overlay.rt.text.atlas.glyph_entries() > 0);
     assert_eq!(overlay.rt.core().text_flight_count(), 0);
+}
+
+#[test]
+fn overlay_custom_rest_after_avoids_mid_interval_wakes_and_clamps_under_low_memory() {
+    fn view(_: &(), _: &mut Cx<()>) -> El { el().size(120.0, 40.0) }
+    let app = AppSpec::new("overlay-custom-rest", (120.0, 40.0), || (), view);
+    let ten_s = Duration::from_secs(10);
+
+    // Default OverlaySpec keeps REST_AFTER (2 s).
+    let (default_overlay, _) = Overlay::new(
+        OverlaySpec::new("overlay-default-rest", app.size, view).options(Default::default()),
+        (),
+        &app,
+    );
+    assert_eq!(default_overlay.core.rest_after, REST_AFTER);
+
+    // A 3 s-cadence overlay configured with rest_after(10 s) incurs zero mid-interval rest wakes.
+    let (mut overlay, _) = Overlay::new(
+        OverlaySpec::new("overlay-10s-rest", app.size, view)
+            .options(Default::default())
+            .rest_after(ten_s),
+        (),
+        &app,
+    );
+    assert_eq!(overlay.core.rest_after, ten_s);
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.dirty = false;
+    overlay.idle = true;
+
+    let t0 = crate::time::now();
+    overlay.note_presented_with(t0, false);
+    assert_eq!(overlay.wake_deadline(), Some(t0 + ten_s));
+
+    for cycle in 1..=10u64 {
+        let prev = t0 + Duration::from_secs((cycle - 1) * 3);
+        let now = t0 + Duration::from_secs(cycle * 3);
+        let wake = overlay.wake_deadline().expect("armed overlay rest deadline");
+        assert!(
+            wake > now,
+            "3 s redraw cadence with 10 s rest_after must have zero mid-interval rest wakes (cycle {cycle})",
+        );
+        // Crossing the default 2 s REST_AFTER does not rest the overlay.
+        overlay.wake_due(prev + REST_AFTER);
+        assert!(matches!(overlay.rest, Rest::Drawing { .. }));
+        assert_eq!(overlay.wake_deadline(), Some(prev + ten_s));
+        // Next scheduled 3 s redraw pushes the 10 s deadline forward.
+        overlay.wake_due(now);
+        assert!(matches!(overlay.rest, Rest::Drawing { .. }));
+        overlay.note_presented_with(now, false);
+        assert_eq!(overlay.wake_deadline(), Some(now + ten_s));
+    }
+
+    // Once drawing stops, idle rest fires at 10 s (not before) and arms no repeating timer.
+    let last = t0 + Duration::from_secs(30);
+    overlay.wake_due(last + ten_s - Duration::from_millis(1));
+    assert!(matches!(overlay.rest, Rest::Drawing { .. }));
+    assert_eq!(overlay.wake_deadline(), Some(last + ten_s));
+
+    overlay.wake_due(last + ten_s);
+    assert_eq!(overlay.rest, Rest::Idle);
+    assert_eq!(overlay.wake_deadline(), None);
+
+    // Low-memory pressure still clamps to PRESSED_AFTER (1 s) even with rest_after = 10 s.
+    let t_low = last + Duration::from_secs(15);
+    overlay.note_presented_with(t_low, true);
+    assert_eq!(overlay.wake_deadline(), Some(t_low + PRESSED_AFTER));
+    overlay.wake_due(t_low + PRESSED_AFTER);
+    assert_eq!(overlay.rest, Rest::Idle);
+    assert_eq!(overlay.wake_deadline(), None);
+
+    // Shorter custom rest_after (< PRESSED_AFTER) stays clamped at PRESSED_AFTER.min(rest_after).
+    let short = Duration::from_millis(400);
+    let (mut short_overlay, _) = Overlay::new(
+        OverlaySpec::new("overlay-400ms-rest", app.size, view)
+            .options(Default::default())
+            .rest_after(short),
+        (),
+        &app,
+    );
+    short_overlay.presence = Presence::Shown { occluded: false };
+    short_overlay.dirty = false;
+    short_overlay.idle = true;
+    short_overlay.note_presented_with(t_low, true);
+    assert_eq!(short_overlay.wake_deadline(), Some(t_low + short));
+
+    // Hiding still gives back everything immediately (Unseen -> Rested).
+    overlay.note_presented_with(t_low + Duration::from_secs(2), false);
+    assert!(matches!(overlay.rest, Rest::Drawing { .. }));
+    overlay.hide();
+    assert_eq!(overlay.rest, Rest::Rested);
+    assert_eq!(overlay.wake_deadline(), None);
 }

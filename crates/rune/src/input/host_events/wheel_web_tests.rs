@@ -398,6 +398,7 @@ fn web_ctrl_wheel_pinch_stays_pinch_and_ctrl_alt_wheel_scrolls_as_notch() {
     assert_eq!(web_wheel(rt.core_mut(), ctrl_wheel, false, false), (true, Some(true)));
     rt.frame(0.0);
     assert_eq!(rt.state.pinches.len(), 1);
+    assert!(rt.state.pinches[0].wheel && rt.state.pinches[0].ticks.is_none());
     assert_eq!(scroll_offset(&rt, "board"), (0.0, 0.0));
 
     // Ctrl+Alt+wheel is NOT pinch: classifies as a discrete notch and glides smoothly.
@@ -409,6 +410,16 @@ fn web_ctrl_wheel_pinch_stays_pinch_and_ctrl_alt_wheel_scrolls_as_notch() {
     assert!(settle_frames(&mut rt, 60));
     assert_eq!(rt.state.pinches.len(), 1);
     assert!((scroll_offset(&rt, "board").0 - 100.0).abs() < 1e-2);
+
+    // Web DOM_DELTA_LINE and DOM_DELTA_PAGE Ctrl+wheel preserve ticks on MagnifyEvent.
+    let ctrl_line = web_mouse_wheel_input(MouseScrollDelta::LineDelta(0.0, 1.0), GesturePhase::Moved, 1.0, ctrl, false, 40.0);
+    let ctrl_page = wheel_page_input(rt.core(), 0.0, 1.0, ctrl, false);
+    assert_eq!(web_wheel(rt.core_mut(), ctrl_line, false, false), (true, Some(true)));
+    assert_eq!(web_wheel(rt.core_mut(), ctrl_page, false, false), (true, Some(true)));
+    rt.frame(0.0);
+    assert_eq!(rt.state.pinches.len(), 3);
+    assert!(rt.state.pinches[1].wheel && rt.state.pinches[1].ticks == Some(1.0) && (rt.state.pinches[1].delta - 0.2).abs() < 1e-5);
+    assert!(rt.state.pinches[2].wheel && rt.state.pinches[2].ticks == Some(1.0) && (rt.state.pinches[2].delta - 0.2).abs() < 1e-5);
 }
 
 #[test]

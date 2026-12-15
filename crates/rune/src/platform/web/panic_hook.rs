@@ -185,7 +185,7 @@ pub(super) fn enter_no_island() -> IslandScopeGuard {
 /// to this island's fallback UI while sibling islands keep running.
 pub(super) fn run_with_island_recovery<R>(
     r: &mut Running,
-    window: &winit::window::Window,
+    window: &rune_window::window::Window,
     phase: crate::PanicPhase,
     body: impl FnOnce(&mut Running) -> R,
 ) -> Option<R> {
@@ -294,7 +294,7 @@ pub(super) fn register_cleanup(dispose: impl FnOnce() + 'static) -> CleanupGuard
 
 /// Registers panic/shutdown-time destruction of a `wgpu::Device` (skipped when the returned guard
 /// is dropped cleanly on normal exit).
-pub(super) fn register_gpu_device(device: wgpu::Device) -> CleanupGuard {
+pub(super) fn register_gpu_device(device: rune_gpu::Device) -> CleanupGuard {
     register_cleanup(move || {
         device.destroy();
     })
@@ -336,7 +336,7 @@ fn disconnect_all_observers_and_listeners() {
     health::dispose_all_gpu_watches();
     unconfigure_registered_webgpu_canvases();
     run_registered_cleanups();
-    winit::platform::web::detach_all_web_listeners();
+    rune_window::platform::web::detach_all_web_listeners();
     super::page::clear_for_shutdown();
 }
 

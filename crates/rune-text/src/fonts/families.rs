@@ -3,12 +3,13 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use parley::{FontFamilyName, Layout, PositionedLayoutItem};
+use crate::fonts::css::FontFamilyName;
+use crate::BrokenParagraph;
 use rune_core::tok::Family;
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
 
-use crate::{Ink, TextLayout, TextSystem, family_list, is_hidden_size, measure, named_list, named_list_uses_system_mono, names_system_mono};
+use crate::{TextLayout, TextSystem, family_list, is_hidden_size, measure, named_list, named_list_uses_system_mono, names_system_mono};
 
 /// Cache-line-isolated counter packing the monotonic global font epoch (low 48 bits, starting at
 /// `1`) and active scoped thread-local override count (high 16 bits).
@@ -41,7 +42,7 @@ pub(crate) fn global_font_epoch_relaxed() -> u64 {
 pub(crate) fn bump_global_font_epoch() {
     GLOBAL_FONT_EPOCH
         .0
-        .fetch_update(Ordering::Release, Ordering::Relaxed, |cur| {
+        .try_update(Ordering::Release, Ordering::Relaxed, |cur| {
             Some((cur & !EPOCH_MASK) | next_epoch_low(cur))
         })
         .ok();
@@ -51,7 +52,7 @@ pub(crate) fn bump_global_font_epoch() {
 pub(crate) fn enter_tls_font_override() {
     GLOBAL_FONT_EPOCH
         .0
-        .fetch_update(Ordering::Release, Ordering::Relaxed, |cur| {
+        .try_update(Ordering::Release, Ordering::Relaxed, |cur| {
             let count = ((cur >> TLS_OVERRIDE_SHIFT) as u16).saturating_add(1);
             Some((u64::from(count) << TLS_OVERRIDE_SHIFT) | (cur & EPOCH_MASK))
         })
@@ -64,7 +65,7 @@ pub(crate) fn exit_tls_font_override() {
     // it can never wrap or falsely clear to `0`) and advance the low 48-bit epoch atomically.
     GLOBAL_FONT_EPOCH
         .0
-        .fetch_update(Ordering::Release, Ordering::Relaxed, |cur| {
+        .try_update(Ordering::Release, Ordering::Relaxed, |cur| {
             let count = (cur >> TLS_OVERRIDE_SHIFT) as u16;
             let next_count = if count == u16::MAX {
                 u16::MAX
@@ -349,7 +350,7 @@ impl TextSystem {
         self.has_unresolved_fallback = false;
         self.layouts.clear();
         self.grid_layouts.clear();
-        self.shapes.clear();
+        self.shape_index.clear();
         self.superseded.clear();
         self.elisions.clear();
         self.runs.clear();
@@ -360,7 +361,6 @@ impl TextSystem {
         self.primary_axes.clear();
         self.primary_family_features.clear();
         self.family_feature_blobs.clear();
-        self.glyph_cache.clear();
     }
 
     /// Drops every layout, run and measurement shaped so far, for new families or a new
@@ -457,13 +457,12 @@ impl TextSystem {
     /// shaped glyph runs (empty text) or is secure.
     pub fn resolved_family(&self, family: Family) -> Option<String> {
         let system = self.system_mono.as_deref().unwrap_or_default();
-        let mut collection = self.font_cx.collection.clone();
         let mut find = |f: FontFamilyName<'_>| -> Option<String> {
             let id = match f {
-                FontFamilyName::Named(name) => self.family_aliases.resolve_id(&mut collection, &name),
-                FontFamilyName::Generic(generic) => collection.generic_families(generic).next(),
+                FontFamilyName::Named(name) => self.family_aliases.resolve_id(&self.fonts, &name),
+                FontFamilyName::Generic(generic) => self.fonts.generic_families(generic).into_iter().next(),
             }?;
-            collection.family_name(id).map(str::to_owned)
+            self.fonts.family_name(id).map(|s| s.to_string())
         };
         let resolved = match family {
             Family::Sans => family_list(&self.sans, system, &self.sans).into_iter().find_map(&mut find),
@@ -505,15 +504,15 @@ pub fn resolved_family_of(layout: &TextLayout) -> Option<String> {
     }
 }
 
-fn layout_resolved_family(layout: &Layout<Ink>) -> Option<String> {
+fn layout_resolved_family(layout: &BrokenParagraph) -> Option<String> {
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let crate::PositionedItem::GlyphRun(gr) = item else { continue };
             if is_hidden_size(gr.run().font_size()) {
                 continue;
             }
             let font = gr.run().font();
-            if let Some(name) = FontRef::from_index(font.data.as_ref(), font.index).ok().and_then(|f| font_family_name(&f)) {
+            if let Some(name) = FontRef::from_index(font.blob.as_ref(), font.index).ok().and_then(|f| font_family_name(&f)) {
                 return Some(name);
             }
         }
