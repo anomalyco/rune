@@ -64,7 +64,7 @@ fn progress_default_is_bit_identical_to_explicit_kit_defaults() {
     }
 
     fn view_explicit(kit: &Kit, _: &mut Cx<Kit>) -> El {
-        let m = ProgressMetrics::kit(kit);
+        let m = kit.progress_metrics();
         col()
             .w(200.0)
             .gap(8.0)
@@ -86,16 +86,31 @@ fn progress_default_is_bit_identical_to_explicit_kit_defaults() {
             )
     }
 
-    for (name, kit) in [
-        ("neutral-light", Kit::neutral(false)),
-        ("neutral-dark", Kit::neutral(true)),
-        ("opencode-light", rune_theme_opencode::kit(false).clone()),
-        ("opencode-dark", rune_theme_opencode::kit(true).clone()),
+    let mut custom_light = Kit::neutral(false);
+    custom_light.metrics.progress = Some(ProgressMetrics {
+        height: 6.0,
+        border_width: 0.0,
+        track_radius: 999.0,
+        fill_radius: 2.0,
+    });
+    let mut custom_dark = Kit::neutral(true);
+    custom_dark.metrics.progress = Some(ProgressMetrics {
+        height: 12.0,
+        border_width: 1.0,
+        track_radius: 999.0,
+        fill_radius: 0.0,
+    });
+
+    for (name, kit, want_h) in [
+        ("neutral-light", Kit::neutral(false), 8.0),
+        ("neutral-dark", Kit::neutral(true), 8.0),
+        ("custom-metrics-light", custom_light, 6.0),
+        ("custom-metrics-dark", custom_dark, 12.0),
     ] {
-        let mut rt_def = Runtime::new(kit.clone(), view_default, (240.0, 120.0), Env::new(kit.dark, 1.0));
+        let mut rt_def = Runtime::new(kit.clone(), view_default, (200.0, 120.0), Env::new(kit.dark, 1.0));
         rt_def.frame(0.5);
 
-        let mut rt_exp = Runtime::new(kit.clone(), view_explicit, (240.0, 120.0), Env::new(kit.dark, 1.0));
+        let mut rt_exp = Runtime::new(kit.clone(), view_explicit, (200.0, 120.0), Env::new(kit.dark, 1.0));
         rt_exp.frame(0.5);
 
         assert_eq!(rt_def.instances.len(), rt_exp.instances.len(), "{name}: instance count");
@@ -111,7 +126,8 @@ fn progress_default_is_bit_identical_to_explicit_kit_defaults() {
         let els = rt_def.elements();
         let track = find_el(&els, "/det/track");
         let fill = find_el(&els, "/det/track/fill");
-        assert_eq!(track.rect[3], 8.0, "{name}: default height");
+        assert_near(track.rect[2], 200.0, 0.5, &format!("{name}: default track width"));
+        assert_eq!(track.rect[3], want_h, "{name}: default height");
         assert_eq!(track.fill, kit.c.surface_base, "{name}: default track colour");
         assert_eq!(fill.fill, kit.c.border_active, "{name}: default indicator colour");
     }
@@ -163,7 +179,7 @@ fn progress_sibling_bars_accept_independent_height_and_color_overrides_on_shared
     let mut rt = Runtime::new(
         Palette { warn, warn_track, danger, danger_track },
         view,
-        (240.0, 200.0),
+        (200.0, 200.0),
         Env::new(true, 1.0),
     );
     assert!(!rt.frame(0.0));
@@ -183,6 +199,7 @@ fn progress_sibling_bars_accept_independent_height_and_color_overrides_on_shared
         let track = find_el(&els, &format!("/{key}/track"));
         let fill = find_el(&els, &format!("/{key}/track/fill"));
 
+        assert_near(track.rect[2], 200.0, 0.5, &format!("{key} track width"));
         assert_near(track.rect[3], want_h, 1e-3, &format!("{key} track height"));
         assert_near(fill.rect[3], want_h, 1e-3, &format!("{key} fill height"));
         assert_near(fill.rect[2], want_fill_w, 0.5, &format!("{key} fill width"));
@@ -216,7 +233,7 @@ fn progress_indeterminate_applies_height_color_and_track_color_overrides() {
         )
     }
 
-    let mut rt = Runtime::new((accent, track_bg), view, (240.0, 60.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new((accent, track_bg), view, (200.0, 60.0), Env::new(true, 1.0));
     // Advance past t=0 so the sliding quarter-width segment sits inside the track.
     rt.frame(0.5);
 
@@ -224,6 +241,7 @@ fn progress_indeterminate_applies_height_color_and_track_color_overrides() {
     let track = find_el(&els, "/busy/track");
     let fill = find_el(&els, "/busy/track/fill");
 
+    assert_near(track.rect[2], 200.0, 0.5, "indeterminate track width");
     assert_near(track.rect[3], 6.0, 1e-3, "indeterminate track height");
     assert_near(fill.rect[3], 6.0, 1e-3, "indeterminate fill height");
     assert_near(fill.rect[2], 50.0, 0.5, "indeterminate quarter-width segment");
@@ -266,7 +284,7 @@ fn progress_height_override_updates_effective_capsule_clip_radius() {
     let mut rt_base = Runtime::new(
         Case { kit_height: 4.0, fill_radius: 2.0, override_height: None, value: Some(0.5) },
         view,
-        (240.0, 40.0),
+        (200.0, 40.0),
         Env::new(true, 1.0),
     );
     rt_base.frame(0.0);
@@ -278,7 +296,7 @@ fn progress_height_override_updates_effective_capsule_clip_radius() {
     let mut rt_grow = Runtime::new(
         Case { kit_height: 4.0, fill_radius: 2.0, override_height: Some(10.0), value: Some(0.5) },
         view,
-        (240.0, 40.0),
+        (200.0, 40.0),
         Env::new(true, 1.0),
     );
     rt_grow.frame(0.0);
@@ -293,7 +311,7 @@ fn progress_height_override_updates_effective_capsule_clip_radius() {
         let mut rt_shrink = Runtime::new(
             Case { kit_height: 12.0, fill_radius: 2.0, override_height: Some(shrunk), value: Some(0.5) },
             view,
-            (240.0, 40.0),
+            (200.0, 40.0),
             Env::new(true, 1.0),
         );
         rt_shrink.frame(0.0);
@@ -312,7 +330,7 @@ fn progress_height_override_updates_effective_capsule_clip_radius() {
         let mut rt = Runtime::new(
             Case { kit_height: 8.0, fill_radius: 0.0, override_height: Some(h), value },
             view,
-            (240.0, 40.0),
+            (200.0, 40.0),
             Env::new(true, 1.0),
         );
         rt.frame(if value.is_none() { 0.5 } else { 0.0 });
@@ -357,7 +375,7 @@ fn progress_invalid_height_overrides_clamp_to_zero_without_panicking() {
 
     for bad in [0.0, -0.5, -12.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         for value in [Some(0.5), None] {
-            let mut rt = Runtime::new(Case { height: bad, value }, view, (240.0, 40.0), Env::new(true, 1.0));
+            let mut rt = Runtime::new(Case { height: bad, value }, view, (200.0, 40.0), Env::new(true, 1.0));
             rt.frame(if value.is_none() { 0.5 } else { 0.0 });
 
             let els = rt.elements();
@@ -432,7 +450,7 @@ fn progress_overrides_preserve_accessibility_role_label_and_value_text() {
             )
     }
 
-    let mut rt = Runtime::new((), view, (280.0, 200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new((), view, (240.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.5);
 
     let els = rt.elements();
