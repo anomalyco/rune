@@ -19,7 +19,7 @@ use crate::{
     HighlightLayoutQuery, Key, KeyEvent, MagnifyEvent, MagnifyHandler, Mods, PhysicalInput,
     PhysicalInputHandler, PhysicalKeyCode, PointerEvent, PointerHandler, PointerPress, PopupItem,
     PopupMenu, PopupMenuError, PresentedOutcome, Runtime, ScrollSpec, StateAccess, TextEdit,
-    TextHighlight, TextStyle, Tx, TxHandler, WheelEvent, WheelHandler, accesskit, col, el, text,
+    TextHighlight, TextStyle, Tx, TxHandler, WheelEvent, WheelHandler, col, el, text,
     text_input,
 };
 
@@ -140,14 +140,14 @@ fn constructors_call_and_physical_input_checked_cast_decline() {
 
     let a11y_h = A11yActionHandler::from_erased(|s, key, action, _| {
         assert_eq!(key, "row-1");
-        assert_eq!(action, accesskit::Action::Click);
+        assert_eq!(action, rune_a11y::Action::Click);
         s.downcast::<Good>().log.push("a11y");
         true
     });
     assert!(a11y_h.call(
         StateAccess::new(States::one(&mut good)),
         "row-1",
-        accesskit::Action::Click,
+        rune_a11y::Action::Click,
         &mut tx,
     ));
 
@@ -235,7 +235,7 @@ struct SurfaceLog {
     outer_wheels: usize,
     magnifies: Vec<(f32, bool)>,
     outer_magnifies: usize,
-    a11y: Vec<(String, accesskit::Action, bool)>,
+    a11y: Vec<(String, rune_a11y::Action, bool)>,
     outer_a11y: usize,
 }
 
@@ -399,17 +399,17 @@ fn exercise_surface<S: 'static>(
     assert_eq!(read(&rt.state).magnifies.len(), 2);
 
     // 6. on_a11y_action_handler consume vs decline bubbling to outer container.
-    assert!(rt.accessibility_action("item-1", accesskit::Action::Click, None));
+    assert!(rt.accessibility_action("item-1", rune_a11y::Action::Click, None));
     rt.frame(0.0);
     assert_eq!(read(&rt.state).outer_a11y, 0);
-    assert!(rt.accessibility_action("item-2", accesskit::Action::Click, None));
+    assert!(rt.accessibility_action("item-2", rune_a11y::Action::Click, None));
     rt.frame(0.0);
     assert_eq!(read(&rt.state).outer_a11y, 1);
     assert_eq!(
         read(&rt.state).a11y,
         [
-            ("item-1".to_owned(), accesskit::Action::Click, true),
-            ("item-2".to_owned(), accesskit::Action::Click, false),
+            ("item-1".to_owned(), rune_a11y::Action::Click, true),
+            ("item-2".to_owned(), rune_a11y::Action::Click, false),
         ]
     );
 }

@@ -19,6 +19,8 @@ pub mod configure;
 #[doc(hidden)]
 pub mod d3d11_interop;
 pub mod direct;
+#[cfg(direct_dx12)]
+pub mod dx12;
 pub mod dx12_compiler;
 pub mod experimental;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
@@ -57,7 +59,9 @@ mod shared_texture;
 mod surface_hdr;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod texture_clear;
-#[cfg(any(test, direct_metal, apple_stub))]
+#[cfg(direct_dx12)]
+pub mod types;
+#[cfg(all(not(direct_dx12), any(test, direct_metal, apple_stub)))]
 pub(crate) mod types;
 #[cfg(wgpu_backend)]
 mod wgpu_backend;

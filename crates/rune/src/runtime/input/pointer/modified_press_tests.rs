@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use accesskit::{Action as Ak, ActionRequest, Role, TreeId};
+use rune_a11y::{Action as Ak, ActionRequest, Role, TreeId};
 
 use super::{P_PRESS, P_PRESS_SCALE};
 use crate::color::Color;

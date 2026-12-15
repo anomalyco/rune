@@ -164,8 +164,12 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| rt.resting_wake(app))
     }
 
-    pub(super) fn app_wake(&mut self) -> Option<bool> {
-        self.driver(|rt, app| rt.app_wake(app))
+    pub(super) fn apply_app_wake(
+        &mut self,
+        input: super::web_math::raf_wake::WebAppWakeInput,
+        poll_scope: impl FnOnce(&mut dyn FnMut() -> Option<bool>) -> Option<bool>,
+    ) -> super::web_math::raf_wake::WebAppWakeOutcome {
+        self.driver(|rt, app| super::web_math::raf_wake::apply_web_app_wake_with(rt, app, input, poll_scope))
     }
 
     pub(super) fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant, compositing: bool) -> (bool, f64) {

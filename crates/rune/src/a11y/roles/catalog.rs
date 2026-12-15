@@ -1,4 +1,4 @@
-use accesskit::Role;
+use rune_a11y::Role;
 
 use crate::LiveRegion;
 

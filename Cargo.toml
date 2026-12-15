@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/rune",
+    "crates/rune-a11y",
     "crates/rune-cli",
     "crates/rune-core",
     "crates/rune-edit",
@@ -51,6 +52,7 @@ members = [
     "examples/launch-floor",
     "examples/web-hello",
     "examples/web-showcase",
+    "examples/web-split",
     "examples/fetch",
     "examples/react-port",
     "www/app",
@@ -95,6 +97,7 @@ members = [
 # `--workspace` to check everything.
 default-members = [
     "crates/rune",
+    "crates/rune-a11y",
     "crates/rune-cli",
     "crates/rune-core",
     "crates/rune-edit",
@@ -128,7 +131,7 @@ default-members = [
     "crates/rune-window",
     "themes/opencode",
 ]
-exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/resvg", "vendor/usvg", "vendor/wgpu", "vendor/wgpu-hal", "vendor/winit"]
+exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_unix", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/resvg", "vendor/usvg", "vendor/wgpu", "vendor/wgpu-hal", "vendor/winit"]
 
 # wgpu-hal as published plus `vendor/wgpu-hal.patch`: `dx12::Instance::expose_adapter` (validated via `EnumAdapterByLuid`, a `wgpu::Adapter` for the
 # one adapter Rune picks through DXGI, with no device made on the others, `crates/rune-gpu/src/pick.rs`), pre-`CreateSwapChainFor*` `EnumAdapterByLuid` guard in `dx12::Surface::configure` (preventing Windows 11 `dxgi!InternalGetAdapterDesc` null-deref), FXC loaded on
@@ -189,6 +192,7 @@ license = "MIT"
 # Internal workspace crates.
 procwatch = { path = "crates/procwatch" }
 rune = { path = "crates/rune", default-features = false }
+rune-a11y = { path = "crates/rune-a11y" }
 rune-core = { path = "crates/rune-core", default-features = false }
 rune-edit = { path = "crates/rune-edit", default-features = false }
 rune-embed = { path = "crates/rune-embed" }

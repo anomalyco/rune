@@ -475,56 +475,42 @@ impl ApplicationHandler<Wake> for Browser {
                         !self.shared.is_visible(),
                         r.suspended,
                     );
-                    let plan = web_math::raf_wake::plan_web_app_wake(web_math::raf_wake::WebAppWakeInput {
-                        is_app_wake,
-                        covered,
-                        host_changed,
-                        had_updates,
-                        updates_changed,
-                        explicit_wake: requests.woken,
-                        compositor_animating: r.app.compositor_animating(),
-                    });
-                    match plan {
-                        web_math::raf_wake::WebAppWakePlan::QuietNoOp => {
-                            r.commit_requests(window);
-                            should_end |= r.take_quit_or_consent();
-                            r.app.rt_mut().schedule_pending_wakes();
-                        }
-                        web_math::raf_wake::WebAppWakePlan::TryQuietAppPoll => {
-                            let _island = r.panic_target.enter();
+                    let compositor_animating = r.app.compositor_animating();
+                    let panic_target = &r.panic_target;
+                    let outcome = r.app.apply_app_wake(
+                        web_math::raf_wake::WebAppWakeInput {
+                            is_app_wake,
+                            covered,
+                            host_changed,
+                            had_updates,
+                            updates_changed,
+                            explicit_wake: requests.woken,
+                            compositor_animating,
+                        },
+                        |poll| {
+                            let _island = panic_target.enter();
                             let _phase = panic_hook::enter_phase(crate::PanicPhase::Poll);
-                            r.app.rt_mut().cancel_timer_frame();
-                            match r.app.app_wake() {
-                                Some(false) => {
-                                    r.commit_requests(window);
-                                    should_end |= r.take_quit_or_consent();
-                                }
-                                Some(true) | None => {
-                                    if r.app.rt_mut().take_urgent_frame() {
-                                        r.frame_cap.arm_urgent();
-                                        urgent_redraw = true;
-                                    }
-                                    r.frame_touch.mark_full();
-                                    needs_redraw = true;
-                                }
+                            poll()
+                        },
+                    );
+                    if outcome.urgent_frame {
+                        r.frame_cap.arm_urgent();
+                        urgent_redraw = true;
+                    }
+                    if outcome.mark_frame_full {
+                        r.frame_touch.mark_full();
+                    }
+                    if outcome.needs_redraw {
+                        needs_redraw = true;
+                    } else {
+                        if matches!(outcome.plan, web_math::raf_wake::WebAppWakePlan::Redraw { .. }) && covered {
+                            if outcome.covered_dirty || in_canvas_changed {
+                                r.note_covered_dirty();
                             }
+                            let _ = r.note_covered_trim_wake(Instant::now());
                         }
-                        web_math::raf_wake::WebAppWakePlan::Redraw { invalidate } => {
-                            r.frame_touch.mark_full();
-                            if invalidate {
-                                r.app.rt_mut().invalidate();
-                            }
-                            if covered {
-                                if r.app.covered_wake() || in_canvas_changed || r.app.rt().needs_commit() {
-                                    r.note_covered_dirty();
-                                }
-                                let _ = r.note_covered_trim_wake(Instant::now());
-                                r.commit_requests(window);
-                                should_end |= r.take_quit_or_consent();
-                            } else {
-                                needs_redraw = true;
-                            }
-                        }
+                        r.commit_requests(window);
+                        should_end |= r.take_quit_or_consent();
                     }
                 }
             }

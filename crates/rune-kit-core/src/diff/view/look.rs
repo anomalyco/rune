@@ -37,7 +37,7 @@ macro_rules! look_setters {
     };
 }
 
-/// Colours for [`DiffView`].
+/// Colours and typography for [`DiffView`].
 ///
 /// [`DiffLook::from_kit`] fills every slot with the exact colours [`DiffView`] uses by default,
 /// derived from a [`Kit`]'s palette and semantic text roles
@@ -84,6 +84,7 @@ pub struct DiffLook {
     selection: Color,
     accent: Color,
     on_accent: Color,
+    code_font: Option<TextStyle>,
 }
 
 impl DiffLook {
@@ -127,6 +128,7 @@ impl DiffLook {
             selection: k.selection(),
             accent: info,
             on_accent: c.white,
+            code_font: None,
         }
     }
 
@@ -189,6 +191,11 @@ impl DiffLook {
         [set] selection(c: Color) => selection;
         /// Background (`bg`) and glyph (`icon`) colours of the hovered-line `+` comment button.
         [pair] accent(bg: Color, icon: Color) => (accent, on_accent);
+        /// Face code and line numbers draw in (by default the kit's mono at 13 pt on 20 pt lines).
+        /// Each code line is the font's line height tall (1.25 × size when it is 0), and horizontal
+        /// scroll extents and line-number gutters follow the font's measured glyph widths.
+        /// Overridden by [`DiffView::code_font`] when both are set.
+        [some] code_font(font: TextStyle) => code_font;
     }
 }
 
@@ -237,6 +244,12 @@ pub(super) struct LookSpec {
     look: Option<DiffLook>,
     syntax_theme: Option<SyntaxTheme>,
     pub(super) code_font: Option<TextStyle>,
+}
+
+impl LookSpec {
+    pub(super) fn resolved_code_font(&self) -> Option<TextStyle> {
+        self.code_font.or_else(|| self.look.and_then(|l| l.code_font))
+    }
 }
 
 /// A line height of 0 means 1.25 × size in [`TextStyle`]; rows need the number.
@@ -321,7 +334,7 @@ pub(super) struct Tints {
 impl Look {
     pub(super) fn new(k: &Kit, spec: LookSpec) -> Look {
         let colors = spec.look.unwrap_or_else(|| DiffLook::from_kit(k));
-        let font = spec.code_font.map_or(
+        let font = spec.code_font.or(colors.code_font).map_or(
             TextStyle { size: k.text_size(13.0), line_height: k.text_size(LINE_H), ..k.ty.mono },
             resolve_line_height,
         );

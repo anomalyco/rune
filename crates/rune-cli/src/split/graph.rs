@@ -47,14 +47,8 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
 
     let existing_slots = collect_active_table_slots(module);
     let main_roots = collect_main_roots(module, &split_func_set);
-    // Include table targets reachable via indirect calls and `TableIndex*` relocations.
-    let main_reach = traverse_reachable(
-        module,
-        &main_roots,
-        &split_func_set,
-        &BTreeSet::new(),
-        Some(&existing_slots),
-    );
+    // Follow explicit `TableIndex*` relocations (avoid sweeping all type-matching table slots).
+    let main_reach = traverse_reachable(module, &main_roots, &split_func_set, &BTreeSet::new());
 
     let mut chunk_reach = BTreeMap::new();
     for (logical, entries) in &logical_entries {
@@ -64,7 +58,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         }
         chunk_reach.insert(
             logical.clone(),
-            traverse_reachable(module, entries, &stop, &main_reach.funcs, Some(&existing_slots)),
+            traverse_reachable(module, entries, &stop, &main_reach.funcs),
         );
     }
 
@@ -253,13 +247,7 @@ fn assign_ownership(
         .filter(|f| !func_owner.contains_key(f) && module.defined_func_offset(*f).is_some())
         .collect();
     if !orphan_table.is_empty() {
-        let extra = traverse_reachable(
-            module,
-            &orphan_table,
-            split_func_set,
-            &BTreeSet::new(),
-            Some(existing_slots),
-        );
+        let extra = traverse_reachable(module, &orphan_table, split_func_set, &BTreeSet::new());
         for f in extra.funcs {
             if module.defined_func_offset(f).is_some() {
                 func_owner.insert(f, Owner::Main);
@@ -369,11 +357,9 @@ fn traverse_reachable(
     roots: &BTreeSet<u32>,
     stop: &BTreeSet<u32>,
     exclude: &BTreeSet<u32>,
-    table_slots: Option<&BTreeMap<u32, u32>>,
 ) -> Reachable {
     let mut reach = Reachable::default();
     let (mut f_q, mut d_q) = (VecDeque::new(), VecDeque::new());
-    let mut seen_indirect_types = BTreeSet::new();
 
     for &r in roots {
         if !stop.contains(&r) && !exclude.contains(&r) && reach.funcs.insert(r) {
@@ -397,21 +383,6 @@ fn traverse_reachable(
             for &d in &body.used_data {
                 if (d as usize) < module.data_segments.len() && reach.data.insert(d) {
                     d_q.push_back(d);
-                }
-            }
-            if let Some(slots) = table_slots {
-                for &ty_idx in &body.indirect_call_types {
-                    if seen_indirect_types.insert(ty_idx) {
-                        for &target_fn in slots.values() {
-                            if !stop.contains(&target_fn)
-                                && !exclude.contains(&target_fn)
-                                && module.func_type_index(target_fn).ok() == Some(ty_idx)
-                                && reach.funcs.insert(target_fn)
-                            {
-                                f_q.push_back(target_fn);
-                            }
-                        }
-                    }
                 }
             }
             for reloc in &body.relocs {

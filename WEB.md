@@ -114,7 +114,9 @@ markdown editors) can live behind `#[rune::split]` boundaries so the browser dow
 initial `app_bg.wasm` at startup and fetches feature chunks on demand:
 
 ```sh
-scripts/web-build.sh my-app --split --features split --out target/web-split
+scripts/web-build.sh web-split --split --out target/web-split
+# Verify determinism, stripped ceilings, symbol ownership, and planted-leak rejection:
+node scripts/check-web-split.mjs
 ```
 
 `--split` is a release-only build that runs `rune split`, optimizes `app_bg.wasm` and each chunk

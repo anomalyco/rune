@@ -11,7 +11,7 @@
 use std::ptr;
 use std::sync::OnceLock;
 
-use accesskit::NodeId;
+use rune_a11y::NodeId;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, Sel};
 use objc2::{msg_send, sel};

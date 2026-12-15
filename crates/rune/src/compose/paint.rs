@@ -266,6 +266,7 @@ impl<S: 'static> Frame<'_, S> {
         self.rt.core_mut().frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
+        self.ui.set_effect_backdrops(self.rt.effect_backdrops());
         let (clock_before, outlines_before, resets_before) = (
             self.rt.core().text.atlas.clock(),
             self.rt.core().text.atlas.outlines.generation(),
@@ -296,6 +297,7 @@ impl<S: 'static> Frame<'_, S> {
         self.rt.core_mut().frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
+        self.ui.set_effect_backdrops(&[]);
         let (clock_before, outlines_before, resets_before) = (
             self.rt.core().text.atlas.clock(),
             self.rt.core().text.atlas.outlines.generation(),

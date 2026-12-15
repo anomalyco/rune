@@ -3,141 +3,14 @@
 
 use super::*;
 
-const MAX_DIRTY_SCRATCH_CAP: usize = 256;
-
-thread_local! {
-    static DIRTY_FOUND_SCRATCH: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
-    static DIRTY_PARAGRAPHS_SCRATCH: std::cell::RefCell<Vec<Paragraph>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-fn take_dirty_found() -> Vec<Found> {
-    DIRTY_FOUND_SCRATCH
-        .try_with(|cell| cell.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default())
-        .unwrap_or_default()
-}
-
-fn return_dirty_found(mut v: Vec<Found>) {
-    v.clear();
-    if v.capacity() > MAX_DIRTY_SCRATCH_CAP {
-        return;
-    }
-    DIRTY_FOUND_SCRATCH
-        .try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                *slot = v;
-            }
-        })
-        .ok();
-}
-
-fn take_dirty_paragraphs(min_cap: usize) -> Vec<Paragraph> {
-    let mut v = DIRTY_PARAGRAPHS_SCRATCH
-        .try_with(|cell| cell.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default())
-        .unwrap_or_default();
-    v.clear();
-    if v.capacity() < min_cap {
-        v.reserve(min_cap);
-    }
-    v
-}
-
-fn return_dirty_paragraphs(mut v: Vec<Paragraph>) {
-    v.clear();
-    if v.capacity() > MAX_DIRTY_SCRATCH_CAP {
-        return;
-    }
-    DIRTY_PARAGRAPHS_SCRATCH
-        .try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                *slot = v;
-            }
-        })
-        .ok();
-}
-
-pub(super) fn clear_dirty_scratch() {
-    DIRTY_FOUND_SCRATCH
-        .try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                *slot = Vec::new();
-            }
-        })
-        .ok();
-    DIRTY_PARAGRAPHS_SCRATCH
-        .try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                *slot = Vec::new();
-            }
-        })
-        .ok();
-}
-
-const OUTSIDE_NEAR_PROBE: usize = 64;
-const OUTSIDE_EXACT_SCAN_MAX: usize = 512;
-
-/// Bounded O(1) check for whether any waiting (`!is_shaped()`) paragraph remains outside
-/// `head_len..tail_start`. Returns `Some(true)` immediately when a near or dyadic probe hits a
-/// waiting record, `Some(false)` when the outside slice fits within `OUTSIDE_EXACT_SCAN_MAX`
-/// with none waiting, or `None` when proving all-shaped would require a linear scan.
-fn has_waiting_outside(ps: &[Paragraph], head_len: usize, tail_start: usize) -> Option<bool> {
-    let head_lo = head_len.saturating_sub(OUTSIDE_NEAR_PROBE);
-    if ps[head_lo..head_len].iter().rev().any(|p| !p.is_shaped()) {
-        return Some(true);
-    }
-    let tail_hi = (tail_start + OUTSIDE_NEAR_PROBE).min(ps.len());
-    if ps[tail_start..tail_hi].iter().any(|p| !p.is_shaped()) {
-        return Some(true);
-    }
-    let tail_len = ps.len().saturating_sub(tail_start);
-    if head_len + tail_len <= OUTSIDE_EXACT_SCAN_MAX {
-        return Some(
-            ps[..head_lo].iter().any(|p| !p.is_shaped())
-                || ps[tail_hi..].iter().any(|p| !p.is_shaped()),
-        );
-    }
-    if head_lo > 0 {
-        let hi = head_lo - 1;
-        for idx in [0, hi / 4, hi / 2, hi - hi / 4] {
-            if !ps[idx].is_shaped() {
-                return Some(true);
-            }
-        }
-    }
-    let rem_tail = ps.len().saturating_sub(tail_hi);
-    if rem_tail > 0 {
-        let span = rem_tail - 1;
-        for idx in [tail_hi + span / 4, tail_hi + span / 2, tail_hi + span - span / 4, ps.len() - 1] {
-            if !ps[idx].is_shaped() {
-                return Some(true);
-            }
-        }
-    }
-    None
-}
-
-/// Maximum number of dirty-region newlines that [`TextSystem::try_splice_paragraphs`] may shape
-/// eagerly before falling back to `lay_out_paragraphs` for deferred run construction.
-///
-/// For editable, non-`by_line` fields at a definite positive width (`max_width > 0.0`) outside
-/// narrow min-content mode, `key_paragraphs` shapes up to `EAGER_START + EAGER_END` (28) lines
-/// (`0..=27` newlines) eagerly with zero deferred runs, so falling back at `LAZY_MIN` (8) only
-/// rebuilds the paragraph list without deferring any lines.
-pub(super) fn eager_edit_newline_cap(
-    spec: &TextInput<'_>,
-    input: bool,
-    max_width: Option<f32>,
-    ascii: Option<&AsciiLine>,
-) -> usize {
-    if input
-        && !spec.by_line
-        && max_width.is_some_and(|w| w > 0.0)
-        && (spec.wrap_anywhere || ascii.is_none_or(|a| !a.narrow(max_width)))
-    {
-        EAGER_START + EAGER_END
-    } else {
-        LAZY_MIN
-    }
-}
+mod classify;
+#[cfg(test)]
+pub(super) use classify::{CLASSIFIED_SPLICE_MAX_BYTES, CLASSIFIED_SPLICE_MAX_NEWLINES};
+pub(super) use classify::{clear_dirty_scratch, eager_edit_newline_cap};
+use classify::{
+    can_classify_eager_splice, has_waiting_outside, return_dirty_found, return_dirty_paragraphs,
+    take_dirty_found, take_dirty_paragraphs,
+};
 
 /// Result of [`TextSystem::try_splice_paragraphs`]: either an incremental splice succeeded,
 /// the edit fell outside the fast splice preconditions (`Fallback`, keeping `ReuseBounds`), or
@@ -234,7 +107,10 @@ impl TextSystem {
             max_width,
             prev_ref.lazy.as_deref().map(|l| l.ascii.as_ref()),
         );
-        if can_defer && dirty_newlines >= newline_cap {
+        let classify_defer = can_defer && dirty_newlines >= newline_cap;
+        if classify_defer
+            && !can_classify_eager_splice(spec, max_width, dirty_newlines, dirty_end - at)
+        {
             return SpliceOutcome::Fallback;
         }
         let Some(prev_keyed_ref) = prev_ref.keyed.as_ref() else {
@@ -254,11 +130,32 @@ impl TextSystem {
             }
             None => None,
         };
+        let epoch_start = self.shaped_epoch;
+        let probe_ascii = if classify_defer {
+            prev_ref
+                .lazy
+                .as_deref()
+                .map(|lz| lz.ascii.clone())
+                .or_else(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features))
+        } else {
+            None
+        };
+        let probe_runs = probe_ascii.as_deref().map(|m| Runs {
+            ascii: m,
+            max_width,
+            edit: true,
+            eager: (EAGER_START, EAGER_END),
+        });
         let mut dirty_found = take_dirty_found();
         dirty_found.clear();
-        key_paragraphs(spec, layout_spans, style_key, layout_disjoint, at, dirty_end, head_flow, forced, None, &mut self.line_scan, &mut dirty_found);
-        // For newly eligible `LAZY_MIN..newline_cap` pastes, immediately fall back on any tail
-        // direction flip so `lay_out_paragraphs` defers a neutral waiting tail via `tail_runs`.
+        key_paragraphs(spec, layout_spans, style_key, layout_disjoint, at, dirty_end, head_flow, forced, probe_runs, &mut self.line_scan, &mut dirty_found);
+        if classify_defer && dirty_found.iter().any(|f| f.5.is_some()) {
+            return_dirty_found(dirty_found);
+            return SpliceOutcome::Fallback;
+        }
+        // For newly eligible `LAZY_MIN..=CLASSIFIED_SPLICE_MAX_NEWLINES` pastes, immediately fall
+        // back on any tail direction flip so `lay_out_paragraphs` defers a neutral waiting tail
+        // via `tail_runs`.
         if dirty_newlines >= LAZY_MIN
             && tail_start < ps.len()
             && dirty_found.last().map_or(head_flow, |f| f.2) != entering
@@ -346,7 +243,6 @@ impl TextSystem {
             .take_while(|(f, o)| o.is_shaped() && f.3 == o.key)
             .count();
 
-        let epoch_start = self.shaped_epoch;
         let prev_id = prev_ref.id;
         let prev_para_len = ps.len();
         let prev_cost_units = prev_keyed_ref.cost_units.get();

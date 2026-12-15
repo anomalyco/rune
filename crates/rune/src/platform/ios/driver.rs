@@ -668,7 +668,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     #[cfg(feature = "accessibility")]
-    fn perform_magic_tap(&mut self, target: Option<accesskit::NodeId>) -> bool {
+    fn perform_magic_tap(&mut self, target: Option<rune_a11y::NodeId>) -> bool {
         let Some(host) = &mut self.host else {
             return false;
         };

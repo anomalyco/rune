@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Cx, El, Env, Key, KeyEvent, Link, LinkFocusHandler, Mods, Runtime, TextStyle, Transition,
-    accesskit, col, el, text,
+    col, el, text,
 };
 
 fn approx_rect(got: [f32; 4], want: [f32; 4], label: &str) {
@@ -246,14 +246,14 @@ fn link_focus_programmatic_tx_focus_blur_and_a11y_focus() {
 
     // 5. AccessKit Action::Focus lands on link 1 and switches directly to link 2.
     rt.state.log.clear();
-    assert!(rt.accessibility_action("l1", accesskit::Action::Focus, None));
+    assert!(rt.accessibility_action("l1", rune_a11y::Action::Focus, None));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.log.len(), 1);
     assert_eq!(rt.state.log[0].0.as_deref(), Some("l1"));
     approx_rect(rt.state.log[0].1.expect("a11y l1 rect"), r1, "a11y l1");
 
     rt.state.log.clear();
-    assert!(rt.accessibility_action("l2", accesskit::Action::Focus, None));
+    assert!(rt.accessibility_action("l2", rune_a11y::Action::Focus, None));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.log.len(), 1);
     assert_eq!(rt.state.log[0].0.as_deref(), Some("l2"));

@@ -170,6 +170,8 @@ pub use rune_render::FillDrift;
 pub use rune_render::LayerStats;
 #[doc(hidden)]
 pub use rune_render::BackdropFilterDraw;
+#[doc(hidden)]
+pub use rune_render::EffectBackdropDraw;
 pub use rune_render::MAX_BACKDROP_BLURS;
 #[doc(hidden)]
 pub use rune_render::PINNED_KINDS;

@@ -18,11 +18,14 @@ pub(crate) mod platform_events;
 pub(crate) mod pointer_telemetry;
 pub(crate) mod present;
 pub(crate) mod raf_wake;
+pub(crate) mod runtime_start;
 pub(crate) mod startup;
 pub(crate) mod touch_selection;
 pub(crate) mod viewport_keyboard;
 pub(crate) mod wasm_worker;
 
+#[allow(unused_imports)]
+pub(crate) use runtime_start::*;
 #[allow(unused_imports)]
 pub(crate) use startup::{
     CONFIGURE_MAX_FAILURES, CONFIGURE_RETRY_BASE, GPU_START_QUIET, GPU_START_QUIET_LIMIT,
@@ -525,112 +528,6 @@ pub(crate) fn scroll_x_to_dom(
             RtlScrollModel::Reverse => clamped,
             RtlScrollModel::Default => max - clamped,
         }
-    }
-}
-
-/// Builds the web host's `Runtime` and splits off its shared state, compositor, frame-drawn
-/// hook and fonts. Kept out of `platform/web/app.rs` so web startup configuration runs in
-/// native unit tests.
-pub(crate) type StartedWebRuntime<S> = (
-    crate::Runtime<S>,
-    std::sync::Arc<crate::app::Shared<S>>,
-    Option<Box<dyn crate::compose::Compositor<S>>>,
-    Option<crate::frame::encoded::OnFrameDrawn<S>>,
-    &'static [&'static [u8]],
-);
-
-#[cfg(debug_assertions)]
-pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
-    mut app: crate::App<S>,
-    viewport: (f32, f32),
-    env: crate::Env,
-    wake: crate::Waker,
-    live_wake: crate::Waker,
-    restored_dev_state: Option<Vec<u8>>,
-) -> (StartedWebRuntime<S>, Option<crate::app::DevState<S>>) {
-    let dev_state = app.dev_state.take();
-    let transparent = app.window_options.transparent;
-    let color_scheme = app.color_scheme;
-    let confirm_leave = app.confirm_leave;
-    let preserve_host_focus = focus_policy::resolve_preserve_host_focus(app.preserve_host_focus, app.web_document);
-    let compositor = app.compositor.take();
-    let on_frame_drawn = app.on_frame_drawn.take();
-    let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
-    let spec_fonts = app.spec.fonts;
-    let (spec, mut state, shared, runtime) = app.into_parts(None);
-    if let (Some(ds), Some(bytes)) = (&dev_state, restored_dev_state) {
-        if let Some(scope) = runtime.turn_scope {
-            struct ScopeGuard<'a, S: 'static> {
-                state: &'a mut S,
-                scope: crate::app::TurnScope<S>,
-            }
-            impl<S: 'static> Drop for ScopeGuard<'_, S> {
-                fn drop(&mut self) {
-                    self.scope.leave(self.state, None);
-                }
-            }
-            scope.enter(&mut *state, None);
-            let guard = ScopeGuard { state: &mut *state, scope };
-            ds.restore(guard.state, bytes);
-        } else {
-            ds.restore(&mut state, bytes);
-        }
-    }
-    let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
-    rt.core_mut().transparent = transparent;
-    rt.core_mut().set_preserve_host_focus(preserve_host_focus);
-    rt.core_mut().host.set_color_scheme(color_scheme);
-    rt.core_mut().host.confirm_leave.seed(confirm_leave);
-    // Live values wake on their own lane so a value already drawn in the frame that published
-    // it does not trigger Wake::App's invalidate and redundant redraw.
-    rt.set_live_waker(live_wake);
-    if let Some(attach) = attach_playground {
-        attach(&mut rt, playground, &spec, None, None, true)
-            .unwrap_or_else(|e| crate::tooling::die(&e));
-    }
-    rt.core_mut().set_touch_hold_policy(crate::runtime::TouchHoldPolicy::ConfirmingTimer);
-    rt.track_marks = compositor.is_some();
-    ((*rt, shared, compositor, on_frame_drawn, spec_fonts), dev_state)
-}
-
-pub(crate) fn start_web_runtime<S: 'static>(
-    mut app: crate::App<S>,
-    viewport: (f32, f32),
-    env: crate::Env,
-    wake: crate::Waker,
-    live_wake: crate::Waker,
-) -> StartedWebRuntime<S> {
-    #[cfg(debug_assertions)]
-    {
-        let _ = &mut app;
-        start_web_runtime_with_dev_state(app, viewport, env, wake, live_wake, None).0
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        let transparent = app.window_options.transparent;
-        let color_scheme = app.color_scheme;
-        let confirm_leave = app.confirm_leave;
-        let preserve_host_focus = focus_policy::resolve_preserve_host_focus(app.preserve_host_focus, app.web_document);
-        let compositor = app.compositor.take();
-        let on_frame_drawn = app.on_frame_drawn.take();
-        let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
-        let spec_fonts = app.spec.fonts;
-        let (spec, state, shared, runtime) = app.into_parts(None);
-        let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
-        rt.core_mut().transparent = transparent;
-        rt.core_mut().set_preserve_host_focus(preserve_host_focus);
-        rt.core_mut().host.set_color_scheme(color_scheme);
-        rt.core_mut().host.confirm_leave.seed(confirm_leave);
-        // Live values wake on their own lane so a value already drawn in the frame that published
-        // it does not trigger Wake::App's invalidate and redundant redraw.
-        rt.set_live_waker(live_wake);
-        if let Some(attach) = attach_playground {
-            attach(&mut rt, playground, &spec, None, None, true)
-                .unwrap_or_else(|e| crate::tooling::die(&e));
-        }
-        rt.core_mut().set_touch_hold_policy(crate::runtime::TouchHoldPolicy::ConfirmingTimer);
-        rt.track_marks = compositor.is_some();
-        (*rt, shared, compositor, on_frame_drawn, spec_fonts)
     }
 }
 

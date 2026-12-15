@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use accesskit::Role;
+use rune_a11y::Role;
 
 use super::AccessibilityLink;
 use super::key_index::Relations;

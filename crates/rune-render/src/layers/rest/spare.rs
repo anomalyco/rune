@@ -190,6 +190,7 @@ impl Layers {
             .saturating_add(vec_cap_bytes(&self.pending_scroll_fade_blurs))
             .saturating_add(vec_cap_bytes(&self.pending_drop_shadows))
             .saturating_add(vec_cap_bytes(&self.pending_backdrop_filters))
+            .saturating_add(self.effect_backdrops.heap_bytes())
             .saturating_add(vec_cap_bytes(&self.explicit_formats))
             .saturating_add(vec_cap_bytes(&self.top_scopes))
             .saturating_add(vec_cap_bytes(&self.hazards.entries))
