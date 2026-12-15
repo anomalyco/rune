@@ -584,6 +584,7 @@ impl TextSystem {
         if let Some(k) = pl.keyed.as_mut() {
             k.set_metrics(width_top2, full_width_top2, exact_int_y);
             k.set_fallback_summary(Some(primary), next_unclean);
+            k.cost_units.set(0);
         }
         if let Some(lz) = pl.lazy.as_mut() && lz.cost_stats.0 == old_id {
             Rc::make_mut(lz).cost_stats.0 = new_id;
