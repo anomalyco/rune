@@ -415,15 +415,11 @@ impl TextSystem {
             let shaped = crate::fonts::web_fallback::with_platform_family_scope(
                 text, sans, mono, mono_style, spans, &scratch.resolved_styles.families,
                 || {
-                    engine_scratch.shape_paragraph(
+                    engine_scratch.shape_analyzed_paragraph(
                         text,
                         &default_span,
                         &override_spans,
                         engine_boxes,
-                        &scratch.no_wrap,
-                        base,
-                        analysis_mode,
-                        LINE_BREAK_CONFIG,
                         true,
                         fonts,
                     )
@@ -485,6 +481,13 @@ impl TextSystem {
         };
         let layout = Rc::get_mut(&mut layout_rc).expect("exclusive BrokenParagraph");
         let no_quant = crate::layout::mono_cells::MonoQuant::EMPTY;
+        self.engine_scratch.analyze_paragraph(
+            text,
+            &scratch.no_wrap,
+            base,
+            analysis_mode,
+            LINE_BREAK_CONFIG,
+        );
         build_into(
             layout, &mut self.engine_scratch, &self.fonts, &self.family_aliases,
             &mut arena, &mut engine_boxes,

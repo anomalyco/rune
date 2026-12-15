@@ -85,7 +85,10 @@ pub struct Analysis {
     pub paragraph_level: BidiLevel,
     /// Per-paragraph `(char_start, base_level)` when paragraphs differ in base direction.
     pub para_levels: Vec<(u32, BidiLevel)>,
+    /// Per-paragraph `(byte_start, base_level)` preconverted from [`Self::para_levels`] once during analysis.
+    pub para_byte_levels: Vec<(u32, BidiLevel)>,
     pub is_plain_ascii: bool,
+    analyzed_text_len: Option<usize>,
 }
 
 impl Analysis {
@@ -94,11 +97,14 @@ impl Analysis {
         self.levels.clear();
         self.paragraph_level = BidiLevel::new(0);
         self.para_levels.clear();
+        self.para_byte_levels.clear();
         self.is_plain_ascii = false;
+        self.analyzed_text_len = None;
     }
     #[inline] pub fn char_info(&self) -> &[CharInfo] { &self.info }
     #[inline] pub fn bidi_levels(&self) -> &[BidiLevel] { &self.levels }
     #[inline] pub fn paragraph_level(&self) -> BidiLevel { self.paragraph_level }
+    #[inline] pub(crate) const fn analyzed_text_len(&self) -> Option<usize> { self.analyzed_text_len }
     #[inline] pub fn level_at(&self, i: usize) -> BidiLevel {
         self.levels.get(i).copied().unwrap_or(self.paragraph_level)
     }
@@ -111,10 +117,22 @@ pub struct Analyzer {
     line_bounds: Vec<usize>,
     dict_bounds: Vec<usize>,
     dict_runs: Vec<(usize, usize, bool)>,
+    analyze_calls: usize,
+    analyzed_bytes: usize,
 }
 
 impl Analyzer {
     pub fn new() -> Self { Self::default() }
+
+    /// Total number of [`Analyzer::analyze`] invocations on this analyzer instance.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn analyze_calls(&self) -> usize { self.analyze_calls }
+
+    /// Total UTF-8 bytes analyzed across all [`Analyzer::analyze`] invocations on this instance.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn analyzed_bytes(&self) -> usize { self.analyzed_bytes }
 
     /// Analyzes `text` into `out` in a single pass, choosing the ASCII fast path whenever valid.
     pub fn analyze(
@@ -126,11 +144,14 @@ impl Analyzer {
         no_wrap_ranges: &[(usize, usize)],
         out: &mut Analysis,
     ) {
+        self.analyze_calls = self.analyze_calls.saturating_add(1);
+        self.analyzed_bytes = self.analyzed_bytes.saturating_add(text.len());
         out.clear();
         if text.is_empty() {
             if !mode.byte_order_ltr && base_direction == BaseDirection::Rtl {
                 out.paragraph_level = BidiLevel::new(1);
             }
+            out.analyzed_text_len = Some(0);
             return;
         }
         let is_plain_ascii = text.as_bytes().iter().all(|&b| matches!(b, 0x20..=0x7E | b'\r' | b'\n'));
@@ -138,16 +159,14 @@ impl Analyzer {
 
         if mode.no_wrap {
             self.analyze_no_wrap(text, base_direction, mode.byte_order_ltr, out);
-            return;
-        }
-        if is_plain_ascii
+        } else if !(is_plain_ascii
             && line_break.strictness != LineBreakStrictness::Anywhere
             && line_break.word_break == WordBreakMode::Normal
-            && self.try_analyze_ascii_fast(text, base_direction, mode.byte_order_ltr, no_wrap_ranges, out)
+            && self.try_analyze_ascii_fast(text, base_direction, mode.byte_order_ltr, no_wrap_ranges, out))
         {
-            return;
+            self.analyze_full_icu(text, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out);
         }
-        self.analyze_full_icu(text, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out);
+        out.analyzed_text_len = Some(text.len());
     }
 
     fn analyze_no_wrap(&mut self, text: &str, base_dir: BaseDirection, byte_order_ltr: bool, out: &mut Analysis) {
@@ -320,6 +339,27 @@ impl Analyzer {
             std::mem::swap(&mut out.levels, &mut self.bidi.levels);
             std::mem::swap(&mut out.para_levels, &mut self.bidi.para_base_levels);
             out.paragraph_level = self.bidi.base_level();
+            if !out.para_levels.is_empty() {
+                // Convert per-paragraph char starts to byte offsets once for O(log P) lookup in Stage 2.
+                out.para_byte_levels.clear();
+                out.para_byte_levels.reserve(out.para_levels.len());
+                let mut cur_ci = 0_usize;
+                let mut iter = text.char_indices();
+                for &(target_ci, lvl) in &out.para_levels {
+                    let mut byte_pos = text.len();
+                    while cur_ci <= target_ci as usize {
+                        if let Some((bi, _)) = iter.next() {
+                            if cur_ci == target_ci as usize {
+                                byte_pos = bi;
+                            }
+                            cur_ci += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    out.para_byte_levels.push((byte_pos as u32, lvl));
+                }
+            }
         }
     }
 }
