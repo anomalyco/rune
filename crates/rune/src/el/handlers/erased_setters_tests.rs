@@ -224,20 +224,24 @@ fn drag_out_handler_and_drag_out_any_work_without_naming_state_type() {
         presses: usize,
     }
 
-    let make_offer = || {
-        |state: StateRef<'_>| {
-            let app = state.cast::<DragApp>()?;
-            app.offer.then(|| DragItem::new().text(app.label.as_str()))
-        }
-    };
+    fn offer_from_drag_app(state: StateRef<'_>) -> Option<DragItem> {
+        let app = state.cast::<DragApp>()?;
+        app.offer.then(|| DragItem::new().text(app.label.as_str()))
+    }
 
     fn view_drag(_: &DragApp, _: &mut Cx<DragApp>) -> El {
         col().size(200.0, 120.0)
-            .child(state_drag_tile("from-state", |state: StateRef<'_>| {
-                let app = state.cast::<DragApp>()?;
-                app.offer.then(|| DragItem::new().text(app.label.as_str()))
-            }))
+            .child(state_drag_tile("from-state", offer_from_drag_app))
             .child(static_drag_tile("from-any", "static-payload"))
+    }
+
+    fn view_other(_: &OtherApp, _: &mut Cx<OtherApp>) -> El {
+        col().size(200.0, 120.0)
+            .child(
+                state_drag_tile("mismatch", offer_from_drag_app)
+                    .on_press(|s: &mut OtherApp| s.presses += 1),
+            )
+            .child(static_drag_tile("any-other", "cross-state-payload"))
     }
 
     let mut rt = Runtime::new(
@@ -282,14 +286,7 @@ fn drag_out_handler_and_drag_out_any_work_without_naming_state_type() {
     // while `drag_out_any` still succeeds in the same other runtime.
     let mut rt_other = Runtime::new(
         OtherApp::default(),
-        move |_, _: &mut Cx<OtherApp>| {
-            col().size(200.0, 120.0)
-                .child(
-                    state_drag_tile("mismatch", make_offer())
-                        .on_press(|s: &mut OtherApp| s.presses += 1),
-                )
-                .child(static_drag_tile("any-other", "cross-state-payload"))
-        },
+        view_other,
         (200.0, 120.0),
         Env::new(true, 1.0),
     );
