@@ -525,3 +525,75 @@ fn shift_table_zero_ulp_negative_zero_partition_point_and_2_24_u32_max_fallbacks
         assert_eq!(pl1.paragraph(16).unwrap().end_byte(), doc.len());
     }
 }
+
+#[test]
+fn enter_and_backspace_on_shared_blank_between_nonblank_paragraphs_zero_cost_and_tail_scans() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 1.0;
+    let max_w = Some(300.0);
+    let model = 7991_500u64;
+    // Start with `a\n\nb\n\nc` followed by thousands of tail paragraphs containing additional shared blanks,
+    // so paragraph 1 is an isolated shared blank with nonblank neighbors (`a` and `b`) and no adjacent blank seed.
+    let (mut doc, ranges) = build_doc(4_096, "\n", |i| match i {
+        0 => "a".to_string(),
+        1 | 3 => String::new(),
+        2 => "b".to_string(),
+        4 => "c".to_string(),
+        _ if i % 16 == 0 => String::new(),
+        _ => format!("tail {i:04} steady line"),
+    });
+    let mut ts = local_text_system();
+    let mut hash = keying::fx_hash_bytes(doc.as_bytes());
+    let mut rev = 1u64;
+    ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, rev, hash, None);
+    let pl0_raw = expect_pl(
+        ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None),
+        "shared-blank-init",
+    );
+    let pl0 = finish_fill(&mut ts, pl0_raw);
+    assert!(pl0.paragraphs[1].is_blank() && !pl0.paragraphs[0].is_blank() && !pl0.paragraphs[2].is_blank());
+    assert!(Rc::strong_count(&pl0.paragraphs[1].layout) > 1, "paragraph 1 must share blank Rc with distant blanks");
+    assert!(Rc::ptr_eq(&pl0.paragraphs[1].layout, &pl0.paragraphs[3].layout));
+    let blank_ptr = Rc::as_ptr(&pl0.paragraphs[1].layout);
+
+    // 1. Press Enter on paragraph 1 (`a\n\nb\n\nc` -> `a\n\n\nb\n\nc`): 0 tail visits AND 0 cache-cost scans!
+    let at1 = ranges[1].0;
+    doc.insert(at1, '\n');
+    hash = note_splice(&doc, model, rev, hash, at1, 0, 1);
+    rev += 1;
+    let _ = (splice::take_tail_records_visited(), splice::take_tail_layout_reads(), take_cache_cost_scans());
+    let pl1 = expect_pl(
+        ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))),
+        "shared-blank-enter",
+    );
+    assert_eq!(splice::take_tail_records_visited(), 0, "Enter on shared blank must visit 0 tail paragraphs");
+    assert_eq!(splice::take_tail_layout_reads(), 0, "Enter on shared blank must read 0 tail layouts");
+    assert_eq!(take_cache_cost_scans(), 0, "Enter on shared blank between nonblank rows must not scan paragraphs for cache_cost");
+    assert_eq!(pl1.paragraphs.len(), 4_097);
+    assert_eq!(pl1.shift_span_count(), 1);
+    assert_eq!(Rc::as_ptr(&pl1.paragraphs[1].layout), blank_ptr);
+    assert_eq!(Rc::as_ptr(&pl1.paragraphs[2].layout), blank_ptr);
+    assert_eq!(Rc::as_ptr(&pl1.paragraphs[4].layout), blank_ptr);
+    assert_eq!(pl1.cache_cost_fast(), pl1.cache_cost_parts_uncounted().0);
+    let cold1 = cold_settled(&doc, style, scale, max_w);
+    assert_eq!(pl1.cache_cost_fast(), cold1.cache_cost_parts_uncounted().0);
+    assert_bit_exact_parity(&pl1, &cold1, &[0, at1, at1 + 1, ranges[2].0 + 1, doc.len()], "shared-blank-enter");
+
+    // 2. Backspace that newline (`a\n\n\nb\n\nc` -> `a\n\nb\n\nc`): still 0 tail visits, 0 cache-cost scans, One -> Empty!
+    doc.remove(at1);
+    let _ = note_splice(&doc, model, rev, hash, at1, 1, 0);
+    let _ = (splice::take_tail_records_visited(), splice::take_tail_layout_reads(), take_cache_cost_scans());
+    let pl2 = expect_pl(
+        ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl1))),
+        "shared-blank-backspace",
+    );
+    assert_eq!(splice::take_tail_records_visited(), 0, "Backspace on shared blank must visit 0 tail paragraphs");
+    assert_eq!(splice::take_tail_layout_reads(), 0);
+    assert_eq!(take_cache_cost_scans(), 0, "Backspace on shared blank must not scan paragraphs for cache_cost");
+    assert_eq!(pl2.paragraphs.len(), 4_096);
+    assert_eq!(pl2.shift_span_count(), 0, "Backspace must cancel One -> Empty");
+    assert_eq!(pl2.cache_cost_fast(), pl2.cache_cost_parts_uncounted().0);
+    let cold2 = cold_settled(&doc, style, scale, max_w);
+    assert_eq!(pl2.cache_cost_fast(), cold2.cache_cost_parts_uncounted().0);
+    assert_bit_exact_parity(&pl2, &cold2, &[0, at1, ranges[2].0, doc.len()], "shared-blank-backspace");
+}

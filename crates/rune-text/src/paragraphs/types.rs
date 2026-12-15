@@ -429,7 +429,7 @@ impl ParagraphLayout {
         new_mid_bytes: usize,
         new_mid_count: usize,
     ) -> Option<usize> {
-        if prev_cost == 0 || prev_cost == u32::MAX || new_mid_count == 0 {
+        if prev_cost == 0 || prev_cost == u32::MAX || (new_mid_count == 0 && old_mid_count > 0) {
             return None;
         }
         let para_size = size_of::<Paragraph>() as u64;

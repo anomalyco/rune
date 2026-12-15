@@ -211,6 +211,57 @@ pub(super) struct SplicedLazyCtx<'a, 'b> {
     pub(super) next_waiting: Option<usize>,
 }
 
+/// Computes exact `(old_bytes, old_count, new_bytes, new_count, ambiguous)` for replacing
+/// `old_mid` with `new_mid` when `outside_blank_addr` is a blank `Rc<BrokenParagraph>` pointer
+/// proven to survive immediately outside `old_mid` (`head_len - 1` or `tail_start`).
+///
+/// Any `Rc<BrokenParagraph>` present in both `prev` and `next` (either matching
+/// `outside_blank_addr` or retained verbatim across `old_mid` and `new_mid`) contributes `(0, 0)`
+/// net delta regardless of `Rc::strong_count`, keeping `Enter` / `Backspace` on shared blanks
+/// strictly O(1) without scanning `paragraphs`.
+pub(super) fn mid_shaped_cost_delta(
+    old_mid: &[Paragraph],
+    new_mid: &[Paragraph],
+    outside_blank_addr: Option<usize>,
+) -> (usize, usize, usize, usize, bool) {
+    let (mut old_bytes, mut old_count) = (0usize, 0usize);
+    let (mut new_bytes, mut new_count) = (0usize, 0usize);
+    let mut ambiguous = false;
+    for old_p in old_mid {
+        if !old_p.is_shaped() { continue; }
+        if old_p.extra.is_some() { ambiguous = true; continue; }
+        let addr = Rc::as_ptr(&old_p.layout).addr();
+        let persistent = outside_blank_addr == Some(addr)
+            || new_mid.iter().any(|np| np.is_shaped() && Rc::as_ptr(&np.layout).addr() == addr && np.byte_len() == old_p.byte_len());
+        if persistent { continue; }
+        if Rc::strong_count(&old_p.layout) == 1 {
+            old_bytes += old_p.byte_len();
+            old_count += 1;
+        } else {
+            ambiguous = true;
+        }
+    }
+    for (idx, np) in new_mid.iter().enumerate() {
+        if !np.is_shaped() { continue; }
+        if np.extra.is_some() { ambiguous = true; continue; }
+        let addr = Rc::as_ptr(&np.layout).addr();
+        let persistent = outside_blank_addr == Some(addr)
+            || old_mid.iter().any(|op| op.is_shaped() && Rc::as_ptr(&op.layout).addr() == addr && op.byte_len() == np.byte_len());
+        if persistent { continue; }
+        if new_mid[..idx].iter().any(|p| p.is_shaped() && Rc::as_ptr(&p.layout).addr() == addr) {
+            continue;
+        }
+        let k_in_new = new_mid[idx..].iter().filter(|q| q.is_shaped() && Rc::as_ptr(&q.layout).addr() == addr).count();
+        if Rc::strong_count(&np.layout) == k_in_new {
+            new_bytes += np.byte_len();
+            new_count += 1;
+        } else {
+            ambiguous = true;
+        }
+    }
+    (old_bytes, old_count, new_bytes, new_count, ambiguous)
+}
+
 #[inline]
 fn checked_next_shaped(
     base: Option<(usize, usize)>,

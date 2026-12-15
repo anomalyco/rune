@@ -9,8 +9,8 @@ pub(super) use classify::{CLASSIFIED_SPLICE_MAX_BYTES, CLASSIFIED_SPLICE_MAX_NEW
 pub(super) use classify::eager_edit_newline_cap;
 use classify::{
     SplicedLazyCtx, can_classify_eager_splice, can_splice_waiting_old_mid, finish_spliced_lazy,
-    has_waiting_outside, return_dirty_found, return_dirty_paragraphs, take_dirty_found,
-    take_dirty_paragraphs,
+    has_waiting_outside, mid_shaped_cost_delta, return_dirty_found, return_dirty_paragraphs,
+    take_dirty_found, take_dirty_paragraphs,
 };
 
 #[cfg(test)]
@@ -368,23 +368,11 @@ impl TextSystem {
             .checked_sub(1)
             .and_then(|i| prev_ref.paragraph(i).and_then(|rp| seed_blank(rp.raw, rp.start_byte())))
             .or_else(|| prev_ref.paragraph(tail_start).and_then(|rp| rp.start_byte().checked_add_signed(delta).and_then(|at| seed_blank(rp.raw, at))));
-        let outside_blank = shared_blank.as_ref().map(|(l, _, _)| Rc::clone(l));
-        let mut shared_blank_counted = outside_blank.is_some();
-        let (mut old_mid_shaped_bytes, mut old_mid_shaped_count, mut mid_has_blank) = (0usize, 0usize, false);
+        let outside_blank_addr = shared_blank.as_ref().map(|(l, _, _)| Rc::as_ptr(l).addr());
         let mut old_mid_unclean = 0u32;
         for old_p in old_mid {
             if old_p.is_shaped() {
                 prev_tail_y += f64::from(old_p.height);
-                if old_p.extra.is_some() {
-                    mid_has_blank = true;
-                } else if outside_blank.as_ref().is_some_and(|ob| Rc::ptr_eq(ob, &old_p.layout)) {
-                    debug_assert!(old_p.is_blank());
-                } else if Rc::strong_count(&old_p.layout) > 1 {
-                    mid_has_blank = true;
-                } else {
-                    old_mid_shaped_bytes += old_p.byte_len();
-                    old_mid_shaped_count += 1;
-                }
                 if !old_p.is_base_clean() {
                     old_mid_unclean = old_mid_unclean.saturating_add(1);
                 }
@@ -411,7 +399,6 @@ impl TextSystem {
         let pretty = spec.by_line && spec.pretty && !input;
         let pretty_active = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
         let (mut new_w_top2, mut new_fw_top2) = (types::Top2Width::default(), types::Top2Width::default());
-        let (mut new_mid_shaped_bytes, mut new_mid_shaped_count) = (0usize, 0usize);
         let mut new_mid_unclean = 0u32;
         let mut new_mid = take_dirty_paragraphs(dirty_len);
         for (idx, &(a, b, flow, key, _, run)) in dirty_found.iter().enumerate() {
@@ -439,22 +426,15 @@ impl TextSystem {
             let blank_eligible = can_share_blank && a == b && flow == Flow::Ltr
                 && (layout_spans.is_empty() || spans_in(layout_spans, a, b, &[], layout_disjoint).next().is_none());
             let words = &content[a..b];
-            let mut reused_shared_blank = false;
             let (mut layout, mut height, mut widths) = match (kept, twin) {
                 (Some(o), _) => {
                     if blank_eligible && shared_blank.is_none() && o.y_frac == 0.0 {
                         shared_blank = Some((o.layout.clone(), o.height, o.widths));
-                        shared_blank_counted = true;
-                    } else if shared_blank.as_ref().is_some_and(|(bl, _, _)| Rc::ptr_eq(bl, &o.layout)) {
-                        reused_shared_blank = shared_blank_counted;
-                        shared_blank_counted = true;
                     }
                     (o.layout.clone(), o.height, o.widths)
                 }
                 (None, Some(o)) => {
                     if blank_eligible && let Some((blank_l, blank_h, blank_w)) = &shared_blank {
-                        reused_shared_blank = shared_blank_counted;
-                        shared_blank_counted = true;
                         (blank_l.clone(), *blank_h, *blank_w)
                     } else {
                         let mut l = o.layout.clone();
@@ -462,14 +442,12 @@ impl TextSystem {
                         line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut l, text, &[], crate::CodeBlockLayout::DEFAULT, 0.0, spec.hanging_indent, &[], style.size, scale, max_width, spec.wrap_anywhere, align, 0.0, &[]);
                         crate::layout::id::stamp(&l);
                         let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);
-                        if blank_eligible && l.len() <= 1 { shared_blank = Some((l.clone(), h, w)); shared_blank_counted = true; }
+                        if blank_eligible && l.len() <= 1 { shared_blank = Some((l.clone(), h, w)); }
                         (l, h, w)
                     }
                 }
                 (None, None) => {
                     if blank_eligible && let Some((blank_l, blank_h, blank_w)) = &shared_blank {
-                        reused_shared_blank = shared_blank_counted;
-                        shared_blank_counted = true;
                         (blank_l.clone(), *blank_h, *blank_w)
                     } else {
                         let para_dir = if spec.is_byte_order() { TextDir::ByteOrder } else { TextDir::Fixed(flow) };
@@ -477,7 +455,7 @@ impl TextSystem {
                         let para_in = TextInput { shape_key: Some(key), hanging_indent: spec.hanging_indent, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, ..TextInput::plain(words, &spans_vec, style) };
                         let l = self.layout_input(&para_in, scale, max_width, align, Keep::Owned);
                         let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);
-                        if blank_eligible && l.len() <= 1 { shared_blank = Some((l.clone(), h, w)); shared_blank_counted = true; }
+                        if blank_eligible && l.len() <= 1 { shared_blank = Some((l.clone(), h, w)); }
                         (l, h, w)
                     }
                 }
@@ -493,10 +471,6 @@ impl TextSystem {
             new_w_top2.push(widths[0]);
             new_fw_top2.push(widths[1]);
             exact_int_y &= height.fract() == 0.0;
-            if !reused_shared_blank {
-                new_mid_shaped_bytes += b - a;
-                new_mid_shaped_count += 1;
-            }
             let base_clean = if let Some(o) = kept {
                 can_mark_clean && prev_primary.is_some() && o.is_base_clean()
             } else {
@@ -513,7 +487,8 @@ impl TextSystem {
             y += f64::from(height);
         }
         drop(shared_blank);
-        drop(outside_blank);
+        let (old_mid_shaped_bytes, old_mid_shaped_count, new_mid_shaped_bytes, new_mid_shaped_count, mid_has_blank) =
+            mid_shaped_cost_delta(old_mid, &new_mid, outside_blank_addr);
         return_dirty_found(dirty_found);
 
         // Attempt single-owner ownership transfer of `prev` so `paragraphs` splices in place.
