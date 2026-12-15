@@ -1,7 +1,7 @@
 //! TextInput and Textarea (`@opencode/ui` forms/text-input, forms/textarea), and the older
 //! TextField (`components/text-field`).
 
-use rune::{Color, El, Icon, RichStyle, TextEdit, TextStyle, icon, row};
+use rune::{Color, El, Icon, RichStyle, TextStyle, icon, row};
 
 use crate::{Acts, Kit, State};
 
@@ -64,16 +64,16 @@ pub(crate) fn field_shell(k: &Kit, e: El, plain: bool, state: State, invalid: bo
 }
 
 /// Shared inner `text_input` setup for `TextInput`, `TextArea`, `TextField`, and `CodeEditor`:
-/// moves an already-detached `TextEdit::view_snapshot` into `El` without a second clone or wipe.
-pub(crate) fn editor_input_owned(
+/// wraps a pooled [`rune::el::InputSpec`] snapshot into `El` without discarding or re-cloning it.
+pub(crate) fn editor_input_spec(
     k: &Kit,
-    edit: TextEdit,
+    spec: Box<rune::el::InputSpec>,
     style: TextStyle,
     ink: Color,
     placeholder: String,
     hint: Color,
 ) -> El {
-    El::text_input_owned(edit, style)
+    spec.into_text_input(style)
         .key("input")
         .color(ink)
         .rich_style(kit_rich_style(k))
@@ -490,6 +490,8 @@ mod builder_tests;
 mod fill_and_wrap_tests;
 #[cfg(test)]
 mod no_wrap_tests;
+#[cfg(test)]
+mod pool_reuse_tests;
 #[cfg(test)]
 mod select_all_tests;
 #[cfg(test)]
