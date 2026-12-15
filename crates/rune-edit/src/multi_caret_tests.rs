@@ -448,6 +448,38 @@ fn restore_carets_round_trips_single_and_multi_caret_column_and_affinity() {
 }
 
 #[test]
+fn restore_carets_preserves_non_collapsed_primary_upstream_affinity() {
+    let mut e = TextEdit::new("alpha beta gamma");
+
+    // Single non-collapsed primary selection with Upstream affinity (e.g. wrapped line end).
+    e.set_selection(0, 6);
+    e.column = Column::Kept(48.0);
+    e.affinity = parley::Affinity::Upstream;
+    let single = e.snapshot_carets();
+
+    e.set_caret(0);
+    assert_eq!(e.affinity, parley::Affinity::Downstream);
+    e.restore_carets(&single);
+    assert_eq!(e.carets(), vec![Caret::selection(0, 6)]);
+    assert_eq!(e.column, Column::Kept(48.0));
+    assert_eq!(e.affinity, parley::Affinity::Upstream);
+    assert_eq!(e.snapshot_carets(), single);
+
+    // Multi-caret snapshot with a non-collapsed primary selection and secondary selection.
+    assert!(e.add_selection(11, 16));
+    e.secondary[0].affinity = parley::Affinity::Upstream;
+    let multi = e.snapshot_carets();
+
+    e.set_caret(2);
+    e.restore_carets(&multi);
+    assert_eq!(e.carets(), vec![Caret::selection(0, 6), Caret::selection(11, 16)]);
+    assert_eq!(e.column, Column::Kept(48.0));
+    assert_eq!(e.affinity, parley::Affinity::Upstream);
+    assert_eq!(e.secondary[0].affinity, parley::Affinity::Upstream);
+    assert_eq!(e.snapshot_carets(), multi);
+}
+
+#[test]
 fn restore_carets_on_secure_field_collapses_to_primary_only() {
     let mut plain = TextEdit::new("0123456789abcdef");
     plain.set_selection(1, 5);

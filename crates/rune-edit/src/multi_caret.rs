@@ -336,7 +336,7 @@ impl TextEdit {
         let Some((first, rest)) = saved.split_first() else {
             return;
         };
-        self.install_saved_carets(first.anchor, first.focus, first.column, first.affinity, rest);
+        self.install_saved_carets(*first, true, rest);
     }
 
     /// Removes an existing collapsed caret at `byte` when more than one caret is active.
@@ -388,29 +388,28 @@ impl TextEdit {
         affinity: parley::Affinity,
         base: &[SavedCaret],
     ) {
-        self.install_saved_carets(anchor, focus, Column::Free, affinity, base);
+        let primary = SavedCaret { anchor, focus, column: Column::Free, affinity };
+        self.install_saved_carets(primary, false, base);
     }
 
     fn install_saved_carets(
         &mut self,
-        anchor: usize,
-        focus: usize,
-        column: Column,
-        affinity: parley::Affinity,
+        primary: SavedCaret,
+        preserve_selection_affinity: bool,
         secondary: &[SavedCaret],
     ) {
         if self.secure {
-            self.set_selection(anchor, focus);
+            self.set_selection(primary.anchor, primary.focus);
             return;
         }
         let prev_focus = self.focus;
         self.sync_invariants();
-        self.anchor = Self::clamp_char_boundary(&self.text, anchor);
-        self.focus = Self::clamp_char_boundary(&self.text, focus);
+        self.anchor = Self::clamp_char_boundary(&self.text, primary.anchor);
+        self.focus = Self::clamp_char_boundary(&self.text, primary.focus);
         let forward = self.focus >= prev_focus;
-        self.column = column;
-        self.affinity = if self.anchor == self.focus {
-            affinity
+        self.column = primary.column;
+        self.affinity = if preserve_selection_affinity || self.anchor == self.focus {
+            primary.affinity
         } else {
             parley::Affinity::Downstream
         };
