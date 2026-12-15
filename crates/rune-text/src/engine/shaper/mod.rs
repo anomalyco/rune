@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::fonts::blob::FontBlob;
 use crate::fonts::collection::{FamilyId, FontCollection};
-use crate::fonts::locale::{Script, Synthesis};
+use crate::fonts::locale::{Language, Script, Synthesis};
 
 use super::analyze::Analysis;
 use super::ascii_table::{AsciiShapeTable, scan_plain_ascii};
@@ -19,10 +19,17 @@ use super::spans::{FlattenedSpans, SpanInput};
 use super::unicode::{is_neutral_script, script_to_harfrust, script_to_iso15924};
 use super::{BidiLevel, FontMetrics, InlineBox, Variation};
 
+mod cache;
+#[cfg(test)]
+mod cache_tests;
 pub mod cluster_map;
 mod segmented;
 #[cfg(test)]
 mod segmented_tests;
+
+use cache::{
+    DataKey, InstanceKey, InstanceKeyRef, MetricsKey, MetricsKeyRef, PlanKey, PlanKeyRef, SmallLru,
+};
 
 use cluster_map::{
     GraphemeCluster, SelectedFace, emit_ascii_run, emit_harfrust_run, emit_segmented_ascii_run,
@@ -54,78 +61,7 @@ pub struct AsciiFontHint {
     pub index: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct DataKey { blob_id: u64, index: u32 }
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct InstanceKey {
-    blob_id: u64,
-    index: u32,
-    synth_bits: Vec<([u8; 4], u32)>,
-    var_bits: Vec<([u8; 4], u32)>,
-}
-
-impl InstanceKey {
-    fn heap_bytes(&self) -> usize {
-        (self.synth_bits.capacity() + self.var_bits.capacity()) * std::mem::size_of::<([u8; 4], u32)>()
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct PlanKey {
-    instance: InstanceKey,
-    dir: u8,
-    script: [u8; 4],
-    lang: Option<String>,
-    features: Vec<([u8; 4], u32)>,
-}
-
-impl PlanKey {
-    pub(super) fn heap_bytes(&self) -> usize {
-        self.instance.heap_bytes()
-            + self.lang.as_ref().map_or(0, String::capacity)
-            + self.features.capacity() * std::mem::size_of::<([u8; 4], u32)>()
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct MetricsKey { blob_id: u64, index: u32, size_bits: u32, coords: Vec<i16> }
-
 enum AsciiTableState { Cold(u8), Ready(Box<AsciiShapeTable>), Ineligible }
-
-struct SmallLru<K, V> { entries: Vec<(K, V)>, cap: usize }
-
-impl<K: Eq, V> SmallLru<K, V> {
-    fn new(cap: usize) -> Self { Self { entries: Vec::with_capacity(cap.min(16)), cap } }
-
-    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        let pos = self.entries.iter().position(|(k, _)| k == key)?;
-        if pos > 0 { let item = self.entries.remove(pos); self.entries.insert(0, item); }
-        Some(&mut self.entries[0].1)
-    }
-
-    fn get_or_insert_with(&mut self, key: K, f: impl FnOnce() -> V) -> (&mut V, bool) {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
-            if pos > 0 { let item = self.entries.remove(pos); self.entries.insert(0, item); }
-            return (&mut self.entries[0].1, false);
-        }
-        if self.entries.len() >= self.cap { self.entries.pop(); }
-        self.entries.insert(0, (key, f()));
-        (&mut self.entries[0].1, true)
-    }
-
-    fn insert(&mut self, key: K, val: V) {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
-            self.entries[pos].1 = val;
-            if pos > 0 { let item = self.entries.remove(pos); self.entries.insert(0, item); }
-            return;
-        }
-        if self.entries.len() >= self.cap { self.entries.pop(); }
-        self.entries.insert(0, (key, val));
-    }
-
-    fn clear(&mut self) { self.entries.clear(); }
-}
 
 /// First-party `harfrust` shaper with LRU caches and verified-ASCII fast path.
 pub struct Shaper {
@@ -223,9 +159,7 @@ impl Shaper {
             .sum();
         let inst_key_bytes: usize = self.instance_cache.entries.iter().map(|(k, _)| k.heap_bytes()).sum();
         let plan_key_bytes: usize = self.plan_cache.entries.iter().map(|(k, _)| k.heap_bytes()).sum();
-        let metrics_key_bytes: usize = self.metrics_cache.entries.iter()
-            .map(|(k, _)| k.coords.capacity() * std::mem::size_of::<i16>())
-            .sum();
+        let metrics_key_bytes: usize = self.metrics_cache.entries.iter().map(|(k, _)| k.heap_bytes()).sum();
         let unicode_buffer_bytes = self.peak_buffer_chars
             * (std::mem::size_of::<harfrust::GlyphInfo>() + std::mem::size_of::<harfrust::GlyphPosition>());
         self.data_cache.entries.len() * EST_SHAPER_DATA_BYTES
@@ -401,13 +335,18 @@ impl Shaper {
         build_harfrust_features(style, &mut self.features_scratch);
 
         let (blob, face_index, synthesis, is_emoji) = (selected.face.blob().clone(), selected.face.index(), selected.synthesis, selected.is_emoji);
-        let inst_key = make_instance_key(blob.id(), face_index, &synthesis, style.variations);
-        let plan_key = PlanKey {
-            instance: inst_key.clone(),
+        let inst_key = InstanceKeyRef {
+            blob_id: blob.id(),
+            index: face_index,
+            synth: synthesis.variation_settings(),
+            vars: style.variations,
+        };
+        let plan_key = PlanKeyRef {
+            instance: inst_key,
             dir: u8::from(bidi_level.is_rtl()),
             script: script.to_bytes(),
-            lang: style.locale.map(|l| l.as_str().to_string()),
-            features: self.features_scratch.iter().map(|f| (f.tag.into_bytes(), f.value)).collect(),
+            lang: style.locale.as_ref().map(Language::as_str),
+            features: &self.features_scratch,
         };
 
         let run_text = &text[byte_range.clone()];
@@ -423,7 +362,7 @@ impl Shaper {
         let mut seg_plan = None;
         if let Some(used_mask) = run_ascii_mask {
             let large = run_text.len() >= ASCII_WARMUP_BYTES;
-            match self.ascii_cache.get_mut(&plan_key) {
+            match self.ascii_cache.get_mut(plan_key) {
                 Some(AsciiTableState::Ready(table)) => {
                     if table.can_shape(run_text.as_bytes(), used_mask, analysis.is_plain_ascii, whole_text) {
                         let (metrics, upem) = resolve_metrics_in(
@@ -446,7 +385,7 @@ impl Shaper {
                 }
                 Some(AsciiTableState::Ineligible) => {}
                 None => {
-                    self.ascii_cache.insert(plan_key.clone(), AsciiTableState::Cold(1));
+                    self.ascii_cache.insert(plan_key, AsciiTableState::Cold(1));
                     *grew = true;
                     if large { build_ascii = true; }
                 }
@@ -474,7 +413,7 @@ impl Shaper {
         });
         *grew |= i_new;
         let harf_shaper = shaper_data.shaper(&font_ref).instance(Some(instance)).build();
-        let (plan, p_new) = self.plan_cache.get_or_insert_with(plan_key.clone(), || {
+        let (plan, p_new) = self.plan_cache.get_or_insert_with(plan_key, || {
             harfrust::ShapePlan::new(&harf_shaper, direction, Some(hb_script), hb_lang.as_ref(), &self.features_scratch)
         });
         *grew |= p_new;
@@ -485,10 +424,10 @@ impl Shaper {
                 blob.data(), face_index, &harf_shaper, plan, hb_lang.as_ref(), &self.features_scratch, buffer,
             );
             buffer = returned;
-            self.ascii_cache.insert(plan_key.clone(), built.map_or(AsciiTableState::Ineligible, AsciiTableState::Ready));
+            self.ascii_cache.insert(plan_key, built.map_or(AsciiTableState::Ineligible, AsciiTableState::Ready));
             *grew = true;
             if let Some(used_mask) = run_ascii_mask {
-                if let Some(AsciiTableState::Ready(t)) = self.ascii_cache.get_mut(&plan_key) {
+                if let Some(AsciiTableState::Ready(t)) = self.ascii_cache.get_mut(plan_key) {
                     if t.can_shape(run_text.as_bytes(), used_mask, analysis.is_plain_ascii, whole_text) {
                         let (metrics, upem) = resolve_metrics_in(
                             &mut self.metrics_cache, &blob, face_index, style.font_size, t.normalized_coords(), grew,
@@ -509,7 +448,7 @@ impl Shaper {
         }
 
         if let Some(splan) = seg_plan
-            && let Some(AsciiTableState::Ready(table)) = self.ascii_cache.get_mut(&plan_key)
+            && let Some(AsciiTableState::Ready(table)) = self.ascii_cache.get_mut(plan_key)
         {
             let seg_ctx = segmented::SegmentedShapeCtx {
                 text,
@@ -526,7 +465,7 @@ impl Shaper {
             };
             let (result, returned_buf) = self.seg_scratch.try_shape(
                 &seg_ctx,
-                &plan_key,
+                plan_key,
                 &splan,
                 buffer,
                 &mut self.peak_buffer_chars,
@@ -581,14 +520,14 @@ impl Shaper {
                 .features(&self.features_scratch)
                 .point_size(Some(style.font_size)),
         );
-        let coords = harf_shaper.coords().to_vec();
-        let (metrics, upem) = resolve_metrics_in(&mut self.metrics_cache, &blob, face_index, style.font_size, &coords, grew);
+        let coords = harf_shaper.coords();
+        let (metrics, upem) = resolve_metrics_in(&mut self.metrics_cache, &blob, face_index, style.font_size, coords, grew);
         let metrics_index = builder.intern_metrics(metrics);
         emit_harfrust_run(
             builder, text, byte_range, char_range, analysis.char_info(),
             &flattened.char_style_indices, style, run_style_idx, face_id, metrics_index,
             upem, bidi_level, is_emoji, gbuf.glyph_infos(), gbuf.glyph_positions(),
-            &coords, &mut self.char_bytes_scratch,
+            coords, &mut self.char_bytes_scratch,
         );
         self.buffer = Some(gbuf.clear());
     }
@@ -603,7 +542,7 @@ fn resolve_metrics_in(
     coords: &[harfrust::NormalizedCoord],
     grew: &mut bool,
 ) -> (FontMetrics, f32) {
-    let key = MetricsKey { blob_id: blob.id(), index, size_bits: font_size.to_bits(), coords: coords.iter().map(|c| c.to_bits()).collect() };
+    let key = MetricsKeyRef { blob_id: blob.id(), index, size_bits: font_size.to_bits(), coords };
     let (val, inserted) = cache.get_or_insert_with(key, || {
             let Ok(fr) = skrifa::FontRef::from_index(blob.data(), index) else { return (FontMetrics::fallback(font_size), 1000.0); };
             let sk_coords: Vec<skrifa::instance::NormalizedCoord> = coords.iter().map(|c| skrifa::instance::NormalizedCoord::from_bits(c.to_bits())).collect();
@@ -674,14 +613,6 @@ fn build_harfrust_features(style: &SpanInput<'_>, out: &mut Vec<harfrust::Featur
     }
     for f in style.features {
         out.push(harfrust::Feature::new(harfrust::Tag::new(&f.tag), u32::from(f.value), ..));
-    }
-}
-
-fn make_instance_key(blob_id: u64, index: u32, synth: &Synthesis, vars: &[Variation]) -> InstanceKey {
-    InstanceKey {
-        blob_id, index,
-        synth_bits: synth.variation_settings().iter().map(|&(t, v)| (t, v.to_bits())).collect(),
-        var_bits: vars.iter().map(|v| (v.tag, v.value.to_bits())).collect(),
     }
 }
 
