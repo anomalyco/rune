@@ -228,6 +228,7 @@ impl RuntimeCore {
         app: &mut dyn AppDriver,
         dt: f64,
         instant_scroll: bool,
+        observer_snaps: bool,
     ) -> bool {
         let _motion_stage =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Motion);
@@ -427,9 +428,9 @@ impl RuntimeCore {
             self.commit.sync_scene_gauge(&self.scene);
             return animating;
         }
-        let scroll_moved = scroll_anim || snap_moved || told_scroll || self.scroll.scrolls.values().any(|st| st.frame_scroll_motion);
+        let scroll_moved = scroll_anim || snap_moved || told_scroll || instant_scroll || self.scroll.scrolls.values().any(|st| st.frame_scroll_motion);
         let pre_obs_dirty = scroll_moved
-            && self.sync_scroll_observers_before_build(app, completions_queued, &mut sources, &mut waits, &mut animating);
+            && self.sync_scroll_observers_before_build(app, completions_queued, observer_snaps, &mut sources, &mut waits, &mut animating);
         self.paint.begin_frame();
         self.begin_exit_mask();
         let forced_off = self.paint.keep_off_once();
@@ -714,7 +715,7 @@ impl RuntimeCore {
             self.paint.advance_keep_frame();
         }
         let prev_non_text_fill = self.motion.non_text_fill_animating();
-        let motion_anim = self.step_motion(app, 0.0, aspect_snaps);
+        let motion_anim = self.step_motion(app, 0.0, aspect_snaps, self.commit.commits == 0 || aspect_snaps);
         let retained_anim = self.paint.has_presenter() && self.step_retained_present_after_motion();
         let extra = live_animating || live_size.layout_reads_moved || retained_anim;
         self.motion
