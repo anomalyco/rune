@@ -39,6 +39,10 @@ enum TrimMode {
     /// Idle rest (`TextSystem::rest`): drops every non-last-commit layout across all targets so
     /// idle windows, hidden surfaces, and OS memory warnings reclaim cleanly.
     IdleRest,
+    /// Runtime idle rest (`TextSystem::rest_held_only`): identical to `IdleRest` except layout
+    /// caches retain strictly `Rc::strong_count > 1` so unheld last-commit width probes,
+    /// pre-elision layouts, and idle-deferred overscan layouts evict immediately.
+    IdleRestHeldOnly,
     /// Periodic active soft trim (`TextSystem::trim_unused`): enforces stale byte budgets and
     /// commit-age bounds while keeping normal `layout_cx` / `parley_engine` caches warm on native
     /// desktop; drops unreferenced stale entries aggressively on `wasm32`, `ios`, and `android`.
@@ -225,6 +229,14 @@ impl TextSystem {
         self.trim_caches(TrimMode::IdleRest)
     }
 
+    /// Runtime idle rest: like [`Self::rest`], retaining only layout entries held by live
+    /// external `Rc` refs (`Rc::strong_count > 1`) so unheld last-commit width probes,
+    /// pre-elision layouts, and idle-deferred overscan layouts evict immediately.
+    #[doc(hidden)]
+    pub fn rest_held_only(&mut self) -> bool {
+        self.trim_caches(TrimMode::IdleRestHeldOnly)
+    }
+
     /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): on native
     /// desktop enforces each cache's stale byte budget and commit-age limit while keeping
     /// last-commit, mounted held (`Rc::strong_count > 1`), and recently visited inactive-tab
@@ -271,7 +283,7 @@ impl TextSystem {
                 v.shrink_to(cap);
             }
         }
-        let idle_rest = mode == TrimMode::IdleRest;
+        let idle_rest = matches!(mode, TrimMode::IdleRest | TrimMode::IdleRestHeldOnly);
         let keep_held = !idle_rest;
         let trim_measurer = mode != TrimMode::LocalMeasurer;
         // Probe and recycled layout buffers live outside the display map. Keep `LayoutHints` and
@@ -304,6 +316,16 @@ impl TextSystem {
                         .retain(|_, e| e.used == g || Rc::strong_count(&e.value.layout) > 1);
                     self.runs
                         .retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                }
+                TrimMode::IdleRestHeldOnly => {
+                    self.layouts.retain(|_, e| Rc::strong_count(&e.value) > 1);
+                    if self.layouts.len() < layouts_before {
+                        self.shapes.mark_untracked();
+                    }
+                    self.paragraphs.retain(|_, e| Rc::strong_count(&e.value) > 1);
+                    self.elisions
+                        .retain(|_, e| Rc::strong_count(&e.value.layout) > 1);
+                    self.runs.retain(|_, e| Rc::strong_count(&e.value) > 1);
                 }
                 TrimMode::LocalMeasurer => {
                     self.layouts
@@ -371,7 +393,9 @@ impl TextSystem {
             }
         }
         match mode {
-            TrimMode::IdleRest | TrimMode::LocalMeasurer => self.grid_layouts.trim_idle(),
+            TrimMode::IdleRest | TrimMode::IdleRestHeldOnly | TrimMode::LocalMeasurer => {
+                self.grid_layouts.trim_idle()
+            }
             TrimMode::ColdTrim => self.grid_layouts.trim_cold(),
             TrimMode::ActiveSoft => self.grid_layouts.trim_active_soft(),
         }
@@ -391,7 +415,7 @@ impl TextSystem {
         self.last_paragraphs = None;
         self.last_diff = None;
         self.line_scan = None;
-        if matches!(mode, TrimMode::IdleRest | TrimMode::ColdTrim) {
+        if matches!(mode, TrimMode::IdleRest | TrimMode::IdleRestHeldOnly | TrimMode::ColdTrim) {
             self.layouts.clear_l1();
         }
         shrink_cache(&mut self.layouts, 64);
@@ -443,7 +467,10 @@ impl TextSystem {
         shrink_vec(&mut self.cluster_scratch, 64);
         shrink_vec(&mut self.ink_spans, 64);
         shrink_vec(&mut self.coords_scratch, 32);
-        let reclaimed_atlas_pages = if matches!(mode, TrimMode::IdleRest | TrimMode::ColdTrim) {
+        let reclaimed_atlas_pages = if matches!(
+            mode,
+            TrimMode::IdleRest | TrimMode::IdleRestHeldOnly | TrimMode::ColdTrim
+        ) {
             self.atlas.reclaim_idle_pages()
         } else {
             false

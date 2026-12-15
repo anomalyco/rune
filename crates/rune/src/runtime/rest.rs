@@ -3,6 +3,7 @@
 use super::*;
 
 mod companion;
+mod overscan;
 pub(in crate::runtime) use companion::CompanionStore;
 use companion::{run_thread_rest_hooks, run_thread_trim_hooks};
 pub use companion::{
@@ -12,30 +13,22 @@ pub use companion::{
 
 pub(in crate::runtime) fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
     let cap = (v.len().saturating_mul(2)).max(floor);
-    if v.capacity() > cap {
-        v.shrink_to(cap);
-    }
+    if v.capacity() > cap { v.shrink_to(cap); }
 }
 
 pub(in crate::runtime) fn shrink_clear<T>(v: &mut Vec<T>, floor: usize) {
     v.clear();
-    if v.capacity() > floor {
-        v.shrink_to(floor);
-    }
+    if v.capacity() > floor { v.shrink_to(floor); }
 }
 
 pub(in crate::runtime) fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
     let cap = (m.len().saturating_mul(2)).max(floor);
-    if m.capacity() > cap {
-        m.shrink_to(cap);
-    }
+    if m.capacity() > cap { m.shrink_to(cap); }
 }
 
 pub(in crate::runtime) fn shrink_set<K: Eq + std::hash::Hash, S: std::hash::BuildHasher>(s: &mut std::collections::HashSet<K, S>, floor: usize) {
     let cap = (s.len().saturating_mul(2)).max(floor);
-    if s.capacity() > cap {
-        s.shrink_to(cap);
-    }
+    if s.capacity() > cap { s.shrink_to(cap); }
 }
 
 impl paint_state::PaintState {
@@ -481,8 +474,9 @@ impl RuntimeCore {
         self.commit.rest();
         self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
+        self.defer_idle_eager_scroll_overscan();
         self.touch_visible_glyph_cache();
-        if self.text.rest() {
+        if self.text.rest_held_only() {
             self.paint.keep.cycles.bump_paint();
             self.paint.keep.invalidate();
             self.paint.fast.invalidate_idle();

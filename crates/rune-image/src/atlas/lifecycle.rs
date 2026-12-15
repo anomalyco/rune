@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::{
-    IMAGE_ATLAS_MAX_BYTES, IMAGE_ATLAS_MAX_PAGES, IMAGE_ATLAS_MAX_SLOTS, IMAGE_ATLAS_SIZE,
-    IMAGE_PAGE_START_ROWS, ImageAtlas, ImagePage, RelocatedSlot, UNSHOWN_GRACE_FRAMES,
+    IMAGE_ATLAS_MAX_BYTES, IMAGE_ATLAS_MAX_PAGES, IMAGE_ATLAS_MAX_SLOTS, IMAGE_PAGE_START_ROWS,
+    ImageAtlas, ImagePage, RelocatedSlot, UNSHOWN_GRACE_FRAMES,
 };
 use crate::pixels::{FrameData, Pixels};
 use crate::slots::SlotExposure;
@@ -225,7 +225,7 @@ impl ImageAtlas {
                 && (!self.pages[i].data().is_empty() || self.page_allows_gpu_relocation(i, &pinned))
             {
                 let prev_h = self.pages[i].height;
-                self.pages[i].shrink_to_fit_rows();
+                self.pages[i].shrink_to_tight_rows();
                 if self.pages[i].height != prev_h {
                     self.mark_page_dirty(i);
                     if self.pages[i].data().is_empty() { self.collect_page_gpu_only_reloads(i, true, &mut reloads); }
@@ -315,11 +315,12 @@ impl ImageAtlas {
     ) -> Vec<RelocatedSlot> {
         let mut candidates = Vec::new();
         for (i, page) in self.pages.iter().enumerate() {
+            let tight = ImagePage::tight_rows(page.shelves.used_rows());
             if page.is_shelf() && page.live_slots > 0 && page.height > IMAGE_PAGE_START_ROWS
-                && page.target_rows() > IMAGE_PAGE_START_ROWS
+                && tight > IMAGE_PAGE_START_ROWS
                 && self.page_allows_gpu_relocation(i, pinned)
             {
-                candidates.push((i, page.target_rows()));
+                candidates.push((i, tight));
             }
         }
         let mut moved = Vec::new();
@@ -338,8 +339,8 @@ impl ImageAtlas {
                 let page_w = self.pages[page_idx].width;
                 let (live_area, max_h) = stats[page_idx];
                 if page_w == 0 || max_h == 0 || live_area == 0 { continue; }
-                let band_target = ImagePage::rounded_rows(self.pages[page_idx].shelves.live_rows());
-                let min_target = ImagePage::rounded_rows(max_h.max(live_area.div_ceil(u64::from(page_w)) as u32));
+                let band_target = ImagePage::tight_rows(self.pages[page_idx].shelves.live_rows());
+                let min_target = ImagePage::tight_rows(max_h.max(live_area.div_ceil(u64::from(page_w)) as u32));
                 if min_target < band_target && min_target < cur_target
                     && self.try_repack_shelf_page(page_idx, band_target.min(cur_target), &mut moved, reloads)
                 {
@@ -400,7 +401,7 @@ impl ImageAtlas {
             for &(_, _, dst, _) in &plan {
                 let p = &mut self.pages[dst];
                 if p.shelves.used_rows() > p.height {
-                    p.height = p.shelves.used_rows().next_power_of_two().min(IMAGE_ATLAS_SIZE);
+                    p.height = ImagePage::tight_rows(p.shelves.used_rows());
                     if !p.data().is_empty() {
                         let new_len = p.width as usize * p.height as usize * 4;
                         p.data_mut().resize(new_len, 0);
@@ -519,7 +520,7 @@ impl ImageAtlas {
             let Some((nx, ny)) = fresh.alloc_shelf(w, h) else { return false };
             placed.push((key, old, [nx, ny, w, h]));
         }
-        let new_target = ImagePage::rounded_rows(fresh.used_rows());
+        let new_target = ImagePage::tight_rows(fresh.used_rows());
         if new_target >= beat_target { return false; }
         let placements: Vec<([u32; 4], [u32; 4])> = placed.iter().map(|&(_, o, n)| (o, n)).collect();
         let page = &mut self.pages[page_idx];
@@ -748,15 +749,10 @@ impl ImageAtlas {
             if used_area > 0 && live_area[i].saturating_mul(4) < used_area {
                 let est_rows = (live_area[i].saturating_mul(2) / width)
                     .min(u64::from(half_h)) as u32;
-                let target_packed_rows = est_rows
-                    .next_power_of_two()
-                    .clamp(super::IMAGE_PAGE_START_ROWS, half_h);
-                cutoffs[i] = target_packed_rows;
+                cutoffs[i] = ImagePage::rounded_rows(est_rows).min(half_h);
                 any_flagged = true;
             } else if used_rows > half_h && live_rows > 0 && live_rows <= half_h {
-                cutoffs[i] = live_rows
-                    .next_power_of_two()
-                    .clamp(super::IMAGE_PAGE_START_ROWS, half_h);
+                cutoffs[i] = ImagePage::rounded_rows(live_rows).min(half_h);
                 any_flagged = true;
             }
         }
