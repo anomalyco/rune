@@ -70,17 +70,67 @@ pub fn ensure_factory_has_adapter_luid(
     }
 }
 
-/// Computes DXGI swapchain flags for `present_mode`: enables `ALLOW_TEARING` strictly for
-/// `PresentMode::Immediate`.
-pub fn swapchain_flags(
+/// Computes DXGI swapchain flags for `present_mode` and `waitable_mode`:
+/// omits `FRAME_LATENCY_WAITABLE_OBJECT` under `None` and enables `ALLOW_TEARING`
+/// strictly for `PresentMode::Immediate`.
+pub fn swapchain_flags_with_waitable(
     supports_allow_tearing: bool,
     present_mode: types::PresentMode,
+    waitable_mode: &types::Dx12UseFrameLatencyWaitableObject,
 ) -> DXGI_SWAP_CHAIN_FLAG {
-    let mut flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    let mut flags = match waitable_mode {
+        types::Dx12UseFrameLatencyWaitableObject::None => DXGI_SWAP_CHAIN_FLAG(0),
+        types::Dx12UseFrameLatencyWaitableObject::Wait
+        | types::Dx12UseFrameLatencyWaitableObject::DontWait => {
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+        }
+    };
     if supports_allow_tearing && present_mode == types::PresentMode::Immediate {
         flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     }
     flags
+}
+
+/// Computes DXGI swapchain flags for `present_mode` with a waitable frame-latency object:
+/// enables `ALLOW_TEARING` strictly for `PresentMode::Immediate`.
+pub fn swapchain_flags(
+    supports_allow_tearing: bool,
+    present_mode: types::PresentMode,
+) -> DXGI_SWAP_CHAIN_FLAG {
+    swapchain_flags_with_waitable(
+        supports_allow_tearing,
+        present_mode,
+        &types::Dx12UseFrameLatencyWaitableObject::Wait,
+    )
+}
+
+/// Waits on `waitable` strictly when `waitable_mode` is `Wait`.
+///
+/// Under `DontWait`, the caller (e.g. `win32::Slot`) owns the waitable semaphore through a
+/// Win32 thread-pool wait, so acquire must neither block nor consume a second permit.
+pub(crate) fn wait_for_frame_latency(
+    waitable_mode: &types::Dx12UseFrameLatencyWaitableObject,
+    waitable: Option<HANDLE>,
+    timeout_ms: u32,
+) -> Result<(), SurfaceError> {
+    if !matches!(waitable_mode, types::Dx12UseFrameLatencyWaitableObject::Wait) {
+        return Ok(());
+    }
+    let Some(handle) = waitable else {
+        return Ok(());
+    };
+    if handle.is_invalid() {
+        return Ok(());
+    }
+    // SAFETY: waiting on swapchain's waitable frame-latency handle (bounded by `timeout_ms`).
+    let res = unsafe { WaitForSingleObject(handle, timeout_ms) };
+    if res == WAIT_TIMEOUT {
+        return Err(SurfaceError::Timeout);
+    }
+    if res != WAIT_OBJECT_0 {
+        return Err(SurfaceError::Lost);
+    }
+    Ok(())
 }
 
 /// Maps DX12-supported `SurfaceColorSpace` variants to exact `DXGI_COLOR_SPACE_TYPE` values,
@@ -249,6 +299,7 @@ struct SurfaceInner {
 pub struct Dx12Surface {
     factory: IDXGIFactory4,
     supports_allow_tearing: bool,
+    waitable_mode: types::Dx12UseFrameLatencyWaitableObject,
     target: SurfaceTargetKind,
     inner: Arc<Mutex<SurfaceInner>>,
 }
@@ -262,6 +313,7 @@ impl Dx12Surface {
         Self {
             factory,
             supports_allow_tearing,
+            waitable_mode: types::Dx12UseFrameLatencyWaitableObject::Wait,
             target: SurfaceTargetKind::Hwnd(hwnd),
             inner: Arc::new(Mutex::new(SurfaceInner {
                 state: SwapchainState::Unconfigured,
@@ -279,6 +331,7 @@ impl Dx12Surface {
         Self {
             factory,
             supports_allow_tearing,
+            waitable_mode: types::Dx12UseFrameLatencyWaitableObject::Wait,
             target: SurfaceTargetKind::ExternalVisual(visual),
             inner: Arc::new(Mutex::new(SurfaceInner {
                 state: SwapchainState::Unconfigured,
@@ -286,6 +339,17 @@ impl Dx12Surface {
                 dirty_rects: Vec::new(),
             })),
         }
+    }
+
+    /// Sets the frame-latency waitable-object policy used by [`Self::configure`] and
+    /// [`Self::get_current_texture`].
+    #[must_use]
+    pub fn with_waitable_mode(
+        mut self,
+        mode: types::Dx12UseFrameLatencyWaitableObject,
+    ) -> Self {
+        self.waitable_mode = mode;
+        self
     }
 
     /// Sets dirty rectangles (in swapchain pixels) for the next `Present1` call; cleared on present
@@ -326,7 +390,11 @@ impl Dx12Surface {
             self.supports_allow_tearing && config.present_mode == types::PresentMode::Immediate;
         let is_composition = matches!(self.target, SurfaceTargetKind::ExternalVisual(_))
             || config.alpha_mode == types::CompositeAlphaMode::PreMultiplied;
-        let flags = swapchain_flags(self.supports_allow_tearing, config.present_mode);
+        let flags = swapchain_flags_with_waitable(
+            self.supports_allow_tearing,
+            config.present_mode,
+            &self.waitable_mode,
+        );
         let max_latency = config.desired_maximum_frame_latency.clamp(1, 15);
         let buffer_count = (max_latency + 1).clamp(2, 16);
         let non_srgb = map_texture_format_nosrgb(config.format);
@@ -466,11 +534,20 @@ impl Dx12Surface {
         // SAFETY: `swapchain3` is a live `IDXGISwapChain3` and `color_space` is validated.
         unsafe { swapchain3.SetColorSpace1(color_space) }
             .map_err(|e| SurfaceError::Other(format!("SetColorSpace1: {}", e.message())))?;
-        // SAFETY: `max_latency` is clamped to `1..=15` and `FRAME_LATENCY_WAITABLE_OBJECT` is set.
-        unsafe { swapchain3.SetMaximumFrameLatency(max_latency) }.ok();
-        // SAFETY: returns owned waitable handle for this swapchain.
-        let waitable_raw = unsafe { swapchain3.GetFrameLatencyWaitableObject() };
-        let waitable = if waitable_raw.is_invalid() { None } else { Some(WaitableHandle(waitable_raw)) };
+        let waitable =
+            if matches!(self.waitable_mode, types::Dx12UseFrameLatencyWaitableObject::None) {
+                None
+            } else {
+                // SAFETY: `max_latency` is clamped to `1..=15` and `FRAME_LATENCY_WAITABLE_OBJECT` is set.
+                unsafe { swapchain3.SetMaximumFrameLatency(max_latency) }.ok();
+                // SAFETY: returns owned waitable handle for this swapchain.
+                let waitable_raw = unsafe { swapchain3.GetFrameLatencyWaitableObject() };
+                if waitable_raw.is_invalid() {
+                    None
+                } else {
+                    Some(WaitableHandle(waitable_raw))
+                }
+            };
 
         let mut buffers = Vec::with_capacity(buffer_count as usize);
         let tex_desc = types::TextureDescriptor {
@@ -518,16 +595,11 @@ impl Dx12Surface {
         let SwapchainState::Configured(sc) = &guard.state else {
             return Err(SurfaceError::Lost);
         };
-        if let Some(ref waitable) = sc.waitable {
-            // SAFETY: waiting on swapchain's waitable frame-latency handle (bounded 1000 ms).
-            let res = unsafe { WaitForSingleObject(waitable.0, 1_000) };
-            if res == WAIT_TIMEOUT {
-                return Err(SurfaceError::Timeout);
-            }
-            if res != WAIT_OBJECT_0 {
-                return Err(SurfaceError::Lost);
-            }
-        }
+        wait_for_frame_latency(
+            &self.waitable_mode,
+            sc.waitable.as_ref().map(|w| w.0),
+            1_000,
+        )?;
         // SAFETY: `sc.raw` is a live `IDXGISwapChain3`.
         let idx = unsafe { sc.raw.GetCurrentBackBufferIndex() } as usize;
         let texture = sc.buffers.get(idx).cloned().ok_or(SurfaceError::Outdated)?;
