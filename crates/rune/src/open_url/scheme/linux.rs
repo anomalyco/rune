@@ -649,7 +649,7 @@ pub(super) fn restore_in_xdg(
     let target_file = persisted_file
         .clone()
         .unwrap_or_else(|| primary_mimeapps_filename(xdg, &mime));
-    let _dir_lock = lock_file_in_dir(&xdg.config_home, &target_file, false, "update mimeapps.list")?;
+    let _dir_lock = lock_file_in_dir(&xdg.config_home, &target_file, true, "update mimeapps.list")?;
     let current_id = match status_in_xdg(Some(xdg), Some(identity), scheme, strategy.uses_xdg_mime()).handler {
         Some(h) if h.is_current_app => h.id,
         _ => return Ok(UrlSchemeRestore::NotCurrentDefault),
@@ -678,29 +678,22 @@ pub(super) fn restore_in_xdg(
             .filter(|id| find_desktop_file(xdg, id).is_some())
             .collect();
         if !installed_ids.is_empty() {
-            let _late_lock = if _dir_lock.is_none() {
-                lock_file_in_dir(&xdg.config_home, &target_file, true, "write mimeapps.list")?
-            } else {
-                None
-            };
             apply_default_handlers_locked(xdg, &target_file, &mime, &installed_ids, strategy)?;
             return Ok(UrlSchemeRestore::Restored);
         }
     }
-    if _dir_lock.is_some() {
-        apply_atomic_0600_locked(
-            &xdg.config_home,
-            &target_file,
-            "update mimeapps.list",
-            |existing| {
-                let Some(contents) = existing else { return Ok(FileMutation::Unchanged(())) };
-                if parse_mimeapps_section(&contents, "[Default Applications]", &mime).is_empty() {
-                    return Ok(FileMutation::Unchanged(()));
-                }
-                Ok(FileMutation::Write(remove_mimeapps_default(&contents, &mime), ()))
-            },
-        )?;
-    }
+    apply_atomic_0600_locked(
+        &xdg.config_home,
+        &target_file,
+        "update mimeapps.list",
+        |existing| {
+            let Some(contents) = existing else { return Ok(FileMutation::Unchanged(())) };
+            if parse_mimeapps_section(&contents, "[Default Applications]", &mime).is_empty() {
+                return Ok(FileMutation::Unchanged(()));
+            }
+            Ok(FileMutation::Write(remove_mimeapps_default(&contents, &mime), ()))
+        },
+    )?;
     if let Some(id) = current_id.filter(|id| is_valid_desktop_id(id)) {
         let user_apps = xdg.user_applications_dir();
         update_file_atomic_0600_proc_locked(
