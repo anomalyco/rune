@@ -456,3 +456,444 @@ fn layout_tracker_charges_shared_fill_layouts_once_and_zeroes_on_evict_clear() {
     assert_eq!(ts.paragraphs.detached_bytes(), 0);
     assert_eq!(ts.paragraphs.detached_gauge_bytes(), 0);
 }
+
+fn pick_non_colliding_quad(style: TextStyle, scale: f32) -> [String; 4] {
+    let candidates: Vec<String> = (0..64)
+        .map(|i| format!("WORKER_{i:02} status=healthy pipeline=rebreak batch=steady frame=active ok"))
+        .collect();
+    let (probe_doc, _) = build_doc(&candidates);
+    let mut probe_ts = local_text_system();
+    let probe = expect_paragraphs(probe_ts.layout_text(
+        &TextInput { by_line: true, ..editor_input(&probe_doc, &[], style) },
+        false,
+        scale,
+        Some(760.0 * scale),
+        Alignment::Start,
+        None,
+    ));
+    let mut chosen: [Option<String>; 4] = [None, None, None, None];
+    for (i, p) in probe.paragraphs.iter().enumerate() {
+        let slot = (p.key as usize) & 3;
+        if chosen[slot].is_none() {
+            chosen[slot] = Some(candidates[i].clone());
+            if chosen.iter().all(Option::is_some) {
+                break;
+            }
+        }
+    }
+    chosen.map(|c| c.expect("64 candidates must cover all 4 cache slots"))
+}
+
+fn assert_lines_and_selection_parity(
+    actual: &ParagraphLayout,
+    expected: &ParagraphLayout,
+    sel_ranges: &[(usize, usize)],
+    label: &str,
+) {
+    for (i, (a, b)) in actual.paragraphs.iter().zip(expected.paragraphs.iter()).enumerate() {
+        let la: Vec<_> = a.layout.lines().map(|l| l.text_range()).collect();
+        let lb: Vec<_> = b.layout.lines().map(|l| l.text_range()).collect();
+        assert_eq!(la, lb, "{label}: para {i} line ranges");
+    }
+    let (fa, fe) = (TextFlow::Paragraphs(actual), TextFlow::Paragraphs(expected));
+    for &(s, e) in sel_ranges {
+        let ba: Vec<_> = fa
+            .range_boxes(s, e, false)
+            .into_iter()
+            .map(|(bb, base)| (bb.x0.to_bits(), bb.y0.to_bits(), bb.x1.to_bits(), bb.y1.to_bits(), base.to_bits()))
+            .collect();
+        let be: Vec<_> = fe
+            .range_boxes(s, e, false)
+            .into_iter()
+            .map(|(bb, base)| (bb.x0.to_bits(), bb.y0.to_bits(), bb.x1.to_bits(), bb.y1.to_bits(), base.to_bits()))
+            .collect();
+        assert_eq!(ba, be, "{label}: selection range_boxes {s}..{e}");
+    }
+}
+
+#[test]
+fn resize_retains_shared_layouts_across_width_sweeps_and_alignment() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let quad = pick_non_colliding_quad(style, 1.0);
+    let consec = "CONSECUTIVE status=healthy pipeline=rebreak batch=steady frame=active ok";
+    let mut lines = Vec::with_capacity(112);
+    for i in 0..112usize {
+        let s = match i {
+            0..4 => format!("header row {i}"),
+            4..12 | 13..21 => consec.to_owned(),
+            12 | 21 | 70 => String::new(),
+            22..70 => quad[(i - 22) % 4].clone(),
+            _ => format!("tail row {i:03}"),
+        };
+        lines.push(s);
+    }
+    let (doc, _) = build_doc(&lines);
+    let spec = editor_input(&doc, &[], style);
+
+    let mut ts = local_text_system();
+    let mut cur = expect_paragraphs(ts.layout_text(&spec, true, 1.0, Some(760.0), Alignment::Start, None));
+    assert!(cur.waiting(), "initial wide layout must defer repeated interior lines");
+    let _ = ts.fill_paragraphs_in_place(&mut cur, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+    assert!(!cur.waiting(), "drain must finish");
+
+    let orig_snap = Rc::clone(&cur);
+    let orig_glyphs: Vec<_> = [4usize, 22, 23, 24, 25]
+        .into_iter()
+        .map(|i| (orig_snap.paragraphs[i].layout.len(), glyph_bits(&orig_snap.paragraphs[i].layout)))
+        .collect();
+    assert!(Rc::ptr_eq(&orig_snap.paragraphs[4].layout, &orig_snap.paragraphs[20].layout));
+    for t in 0..4usize {
+        assert!(Rc::ptr_eq(&orig_snap.paragraphs[22 + t].layout, &orig_snap.paragraphs[66 + t].layout));
+    }
+
+    let shaped_after_drain = ts.shaped;
+    for width in [759.0f32, 644.0, 388.0, 392.0, 742.0] {
+        cur = expect_paragraphs(ts.layout_text(
+            &spec,
+            true,
+            1.0,
+            Some(width),
+            Alignment::Start,
+            Some(&TextLayout::Paragraphs(Rc::clone(&cur))),
+        ));
+        assert_eq!(ts.shaped, shaped_after_drain, "width {width}: resize must rebreak without cold shaping");
+        let consec_rc = Rc::clone(&cur.paragraphs[4].layout);
+        assert!(!Rc::ptr_eq(&consec_rc, &orig_snap.paragraphs[4].layout), "width {width}: must detach from orig snapshot");
+        for i in (4..12).chain(13..21) {
+            assert!(Rc::ptr_eq(&consec_rc, &cur.paragraphs[i].layout), "width {width}: consec row {i}");
+        }
+        let quad_rcs: [Rc<Layout<Ink>>; 4] = std::array::from_fn(|t| Rc::clone(&cur.paragraphs[22 + t].layout));
+        for t in 0..4 {
+            assert!(!Rc::ptr_eq(&quad_rcs[t], &orig_snap.paragraphs[22 + t].layout), "width {width}: quad {t} detached");
+            for u in (t + 1)..4 {
+                assert!(!Rc::ptr_eq(&quad_rcs[t], &quad_rcs[u]), "width {width}: distinct quad templates");
+            }
+        }
+        for i in 22..70 {
+            assert!(Rc::ptr_eq(&quad_rcs[(i - 22) % 4], &cur.paragraphs[i].layout), "width {width}: quad row {i}");
+        }
+        assert!(Rc::ptr_eq(&cur.paragraphs[12].layout, &cur.paragraphs[21].layout), "width {width}: blanks share");
+        assert!(Rc::ptr_eq(&cur.paragraphs[12].layout, &cur.paragraphs[70].layout), "width {width}: blanks share");
+        if width <= 392.0 {
+            assert!(cur.paragraphs[4].layout.len() > 1, "width {width}: consec must wrap");
+            assert!(cur.paragraphs[22].layout.len() > 1, "width {width}: quad must wrap");
+        } else {
+            assert_eq!(cur.paragraphs[4].layout.len(), 1, "width {width}: consec single line");
+            assert_eq!(cur.paragraphs[22].layout.len(), 1, "width {width}: quad single line");
+        }
+    }
+
+    // Alignment sweeps (`Start -> Center -> End`) retain sharing and keep prior snapshot untouched.
+    let start_at_644 = expect_paragraphs(ts.layout_text(
+        &spec,
+        true,
+        1.0,
+        Some(644.0),
+        Alignment::Start,
+        Some(&TextLayout::Paragraphs(Rc::clone(&cur))),
+    ));
+    let start_glyphs = glyph_bits(&start_at_644.paragraphs[4].layout);
+    let mut aligned = Rc::clone(&start_at_644);
+    for align in [Alignment::Center, Alignment::End] {
+        aligned = expect_paragraphs(ts.layout_text(
+            &spec,
+            true,
+            1.0,
+            Some(644.0),
+            align,
+            Some(&TextLayout::Paragraphs(Rc::clone(&aligned))),
+        ));
+        assert_eq!(ts.shaped, shaped_after_drain, "align {align:?}: no cold shaping");
+        assert!(!Rc::ptr_eq(&aligned.paragraphs[4].layout, &start_at_644.paragraphs[4].layout));
+        for i in (4..12).chain(13..21) {
+            assert!(Rc::ptr_eq(&aligned.paragraphs[4].layout, &aligned.paragraphs[i].layout), "align {align:?}: row {i}");
+        }
+        for i in 22..70 {
+            assert!(Rc::ptr_eq(&aligned.paragraphs[22 + (i - 22) % 4].layout, &aligned.paragraphs[i].layout), "align {align:?}: quad {i}");
+        }
+        assert!(Rc::ptr_eq(&aligned.paragraphs[12].layout, &aligned.paragraphs[70].layout), "align {align:?}: blanks");
+    }
+    assert_eq!(glyph_bits(&start_at_644.paragraphs[4].layout), start_glyphs, "Start snapshot untouched");
+    for (idx, (want_lines, want_glyphs)) in [4usize, 22, 23, 24, 25].into_iter().zip(orig_glyphs) {
+        assert_eq!(orig_snap.paragraphs[idx].layout.len(), want_lines, "orig snapshot row {idx} lines untouched");
+        assert_eq!(glyph_bits(&orig_snap.paragraphs[idx].layout), want_glyphs, "orig snapshot row {idx} glyphs untouched");
+    }
+}
+
+#[test]
+fn resize_shared_layouts_fractional_scale_and_post_resize_edit_parity() {
+    let style = TextStyle::new(14.0, 400.0).lh(19.0);
+    for scale in [1.0f32, 1.25, 1.3333334] {
+        let quad = pick_non_colliding_quad(style, scale);
+        let mut lines: Vec<String> = (0..64)
+            .map(|i| match i {
+                0..4 => format!("hdr {i}"),
+                4..16 => quad[0].clone(),
+                16..36 => quad[1 + (i % 2)].clone(),
+                _ => format!("tail row {i:03}"),
+            })
+            .collect();
+        let (doc, ranges) = build_doc(&lines);
+        let spec = editor_input(&doc, &[], style);
+        let (wide_w, wrap_w) = (Some(760.0 * scale), Some(380.0 * scale));
+
+        let mut ts = local_text_system();
+        let mut pl = expect_paragraphs(ts.layout_text(&spec, true, scale, wide_w, Alignment::Start, None));
+        assert!(pl.waiting(), "scale {scale}: initial wide layout must defer");
+        let _ = ts.fill_paragraphs_in_place(&mut pl, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+        assert!(Rc::ptr_eq(&pl.paragraphs[4].layout, &pl.paragraphs[15].layout), "scale {scale}: filled group shares");
+
+        let resized = expect_paragraphs(ts.layout_text(
+            &spec,
+            true,
+            scale,
+            wrap_w,
+            Alignment::Center,
+            Some(&TextLayout::Paragraphs(Rc::clone(&pl))),
+        ));
+        assert!(resized.paragraphs[4].layout.len() > 1, "scale {scale}: narrowed rows must wrap");
+        let zero_frac: Vec<usize> = (4..16).filter(|&i| resized.paragraphs[i].y_frac == 0.0).collect();
+        if zero_frac.len() >= 2 {
+            for &i in &zero_frac[1..] {
+                assert!(Rc::ptr_eq(&resized.paragraphs[zero_frac[0]].layout, &resized.paragraphs[i].layout), "scale {scale}: y_frac==0 row {i} must share");
+            }
+        }
+        if scale == 1.0 {
+            assert_eq!(zero_frac.len(), 12, "scale 1.0: all wrapped repeated rows land on integer y and share");
+        }
+
+        let mut cold_ts = local_text_system();
+        let cold = expect_paragraphs(cold_ts.layout_text(
+            &TextInput { by_line: true, ..spec },
+            false,
+            scale,
+            wrap_w,
+            Alignment::Center,
+            None,
+        ));
+        let samples = [0, ranges[4].0, ranges[5].0 + 12, ranges[9].0 + 25, ranges[15].1, ranges[22].0 + 10, ranges[63].1];
+        let sel_ranges = [
+            (ranges[4].0 + 3, ranges[4].1 - 4),
+            (ranges[5].0 + 5, ranges[10].0 + 18),
+            (ranges[16].0, ranges[25].1),
+        ];
+        assert_full_parity(&resized, &cold, &samples, &format!("resize-scale-{scale}"));
+        assert_lines_and_selection_parity(&resized, &cold, &sel_ranges, &format!("resize-scale-{scale}"));
+
+        // Post-resize middle-row edit detaches only the edited row and matches cold layout bit-for-bit.
+        let pre_edit = Rc::clone(&resized);
+        let pre_edit_row9 = glyph_bits(&pre_edit.paragraphs[9].layout);
+        lines[9] = "MODIFIED middle row after resize with enough text to wrap cleanly here".to_owned();
+        let (doc_ed, ranges_ed) = build_doc(&lines);
+        let spec_ed = editor_input(&doc_ed, &[], style);
+        let edited = expect_paragraphs(ts.layout_text(
+            &spec_ed,
+            true,
+            scale,
+            wrap_w,
+            Alignment::Center,
+            Some(&TextLayout::Paragraphs(Rc::clone(&pre_edit))),
+        ));
+        assert!(!Rc::ptr_eq(&edited.paragraphs[9].layout, &pre_edit.paragraphs[9].layout));
+        assert_eq!(glyph_bits(&pre_edit.paragraphs[9].layout), pre_edit_row9, "scale {scale}: pre-edit snapshot untouched");
+        for i in [4usize, 5, 8] {
+            assert!(Rc::ptr_eq(&edited.paragraphs[i].layout, &pre_edit.paragraphs[i].layout), "scale {scale}: prefix sibling {i} kept");
+        }
+        if scale == 1.0 {
+            for i in [10usize, 11, 15] {
+                assert!(Rc::ptr_eq(&edited.paragraphs[i].layout, &pre_edit.paragraphs[i].layout), "scale 1.0: suffix sibling {i} kept");
+            }
+        }
+        let cold_ed = expect_paragraphs(cold_ts.layout_text(
+            &TextInput { by_line: true, ..spec_ed },
+            false,
+            scale,
+            wrap_w,
+            Alignment::Center,
+            None,
+        ));
+        let samples_ed = [0, ranges_ed[4].0, ranges_ed[9].0 + 14, ranges_ed[10].0 + 8, ranges_ed[63].1];
+        let sel_ed = [(ranges_ed[8].0 + 4, ranges_ed[11].0 + 16), (ranges_ed[9].0, ranges_ed[9].1)];
+        assert_full_parity(&edited, &cold_ed, &samples_ed, &format!("post-edit-scale-{scale}"));
+        assert_lines_and_selection_parity(&edited, &cold_ed, &sel_ed, &format!("post-edit-scale-{scale}"));
+    }
+}
+
+#[test]
+fn resize_reuse_slot_protection_exclusions_partial_fill_and_gauge_cleanup() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let mono_style = TextStyle::new(14.0, 400.0).family(Family::Mono).lh(20.0);
+
+    // 1. Interleaved unique (`strong_count == 1`) rows never evict the 4 shared rebreak slots.
+    let quad = pick_non_colliding_quad(style, 1.0);
+    let mut doc_a_lines: Vec<String> = (0..60)
+        .map(|i| match i {
+            0..4 => format!("hdr {i}"),
+            4..24 => quad[(i - 4) % 4].clone(),
+            _ => format!("tail {i:03}"),
+        })
+        .collect();
+    let (doc_a, _) = build_doc(&doc_a_lines);
+    let mut ts_a = local_text_system();
+    let mut pl_a = expect_paragraphs(ts_a.layout_text(&editor_input(&doc_a, &[], style), true, 1.0, Some(760.0), Alignment::Start, None));
+    assert!(pl_a.waiting());
+    let _ = ts_a.fill_paragraphs_in_place(&mut pl_a, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+    let unique_mid: Vec<String> = (0..20)
+        .map(|i| format!("UNIQUE_MID_{i:02} alpha beta gamma delta epsilon zeta eta theta"))
+        .collect();
+    doc_a_lines.splice(12..12, unique_mid);
+    let (doc_b, _) = build_doc(&doc_a_lines);
+    let spec_b = editor_input(&doc_b, &[], style);
+    let mut pl_b = expect_paragraphs(ts_a.layout_text(&spec_b, true, 1.0, Some(760.0), Alignment::Start, Some(&TextLayout::Paragraphs(Rc::clone(&pl_a)))));
+    if pl_b.waiting() {
+        let _ = ts_a.fill_paragraphs_in_place(&mut pl_b, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+    }
+    for i in 12..32 {
+        assert_eq!(Rc::strong_count(&pl_b.paragraphs[i].layout), 1, "unique middle row {i} must have strong_count == 1");
+    }
+    for t in 0..4 {
+        assert!(Rc::ptr_eq(&pl_b.paragraphs[4 + t].layout, &pl_b.paragraphs[32 + t].layout), "shared template {t} preserved before resize");
+    }
+    let resized_b = expect_paragraphs(ts_a.layout_text(&spec_b, true, 1.0, Some(388.0), Alignment::Start, Some(&TextLayout::Paragraphs(pl_b))));
+    for t in 0..4 {
+        assert!(Rc::ptr_eq(&resized_b.paragraphs[4 + t].layout, &resized_b.paragraphs[32 + t].layout), "slot {t} must survive 20 unique rows");
+        assert!(Rc::ptr_eq(&resized_b.paragraphs[4 + t].layout, &resized_b.paragraphs[40 + t].layout), "slot {t} tail reuse");
+    }
+
+    // 2. Exclusions: `text_indent`, `LineLayout`, `hanging_indent`, `Span`, `Block::Code`/`Quote`, pills, `El::line_widget`.
+    let mono_lines: Vec<String> = (0..40).map(|_| "alpha beta gamma delta epsilon zeta eta theta iota".to_owned()).collect();
+    let (mono_doc, mono_ranges) = build_doc(&mono_lines);
+    let mono_spec = TextInput { by_line: true, ..editor_input(&mono_doc, &[], mono_style) };
+    let mut ts_ex = local_text_system();
+    let mut base = expect_paragraphs(ts_ex.layout_text(&mono_spec, false, 1.0, Some(640.0), Alignment::Start, None));
+    assert!(base.waiting() && !base.paragraphs[0].is_shaped());
+    let _ = ts_ex.fill_paragraphs_in_place(&mut base, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+    assert!(Rc::ptr_eq(&base.paragraphs[0].layout, &base.paragraphs[1].layout));
+
+    let r_ind = expect_paragraphs(ts_ex.layout_text(
+        &TextInput { text_indent: 24.0, ..mono_spec },
+        false,
+        1.0,
+        Some(400.0),
+        Alignment::Start,
+        Some(&TextLayout::Paragraphs(Rc::clone(&base))),
+    ));
+    assert!(!Rc::ptr_eq(&r_ind.paragraphs[0].layout, &r_ind.paragraphs[1].layout), "text_indent excludes row 0");
+    assert!(Rc::ptr_eq(&r_ind.paragraphs[1].layout, &r_ind.paragraphs[38].layout), "text_indent keeps rows 1..N sharing");
+
+    let lls = [LineLayout::default(), LineLayout { first_line_x: 18.0, wrap_x: 0.0, nowrap: false }];
+    let r_ll = expect_paragraphs(ts_ex.layout_text(
+        &TextInput { line_layouts: &lls, ..mono_spec },
+        false,
+        1.0,
+        Some(404.0),
+        Alignment::Start,
+        Some(&TextLayout::Paragraphs(Rc::clone(&base))),
+    ));
+    assert!(!Rc::ptr_eq(&r_ll.paragraphs[1].layout, &r_ll.paragraphs[2].layout), "LineLayout excludes row 1");
+    assert!(Rc::ptr_eq(&r_ll.paragraphs[2].layout, &r_ll.paragraphs[38].layout), "plain rows beyond LineLayout share");
+
+    let r_hi = expect_paragraphs(ts_ex.layout_text(
+        &TextInput { hanging_indent: HangingIndent::Points(16.0), ..mono_spec },
+        false,
+        1.0,
+        Some(408.0),
+        Alignment::Start,
+        Some(&TextLayout::Paragraphs(Rc::clone(&base))),
+    ));
+    assert!(!Rc::ptr_eq(&r_hi.paragraphs[2].layout, &r_hi.paragraphs[3].layout), "hanging_indent disables sharing");
+
+    let alias_pair = |pl: &ParagraphLayout, pairs: &[(usize, usize)]| -> Rc<ParagraphLayout> {
+        let mut cloned = pl.clone();
+        let vec = Rc::make_mut(&mut cloned.paragraphs);
+        for &(a, b) in pairs {
+            vec[b].layout = Rc::clone(&vec[a].layout);
+        }
+        Rc::new(cloned)
+    };
+
+    let spans = [
+        Span::new(mono_ranges[6].0, mono_ranges[6].1).size(20.0),
+        Span::new(mono_ranges[7].0, mono_ranges[7].1).size(20.0),
+    ];
+    let sp_spec = TextInput { by_line: true, ..editor_input(&mono_doc, &spans, style) };
+    let sp_prev = alias_pair(&expect_paragraphs(ts_ex.layout_text(&sp_spec, false, 1.0, Some(640.0), Alignment::Start, None)), &[(6, 7), (10, 11)]);
+    let sp_res = expect_paragraphs(ts_ex.layout_text(&sp_spec, false, 1.0, Some(412.0), Alignment::Start, Some(&TextLayout::Paragraphs(sp_prev))));
+    assert!(!Rc::ptr_eq(&sp_res.paragraphs[6].layout, &sp_res.paragraphs[7].layout), "Span excludes spanned rows");
+    assert!(Rc::ptr_eq(&sp_res.paragraphs[10].layout, &sp_res.paragraphs[11].layout), "unspanned rows share");
+
+    let mut blocks = vec![Block::Paragraph; 40];
+    blocks[6] = Block::Code;
+    blocks[7] = Block::Code;
+    blocks[8] = Block::Quote;
+    blocks[9] = Block::Quote;
+    let blk_spec = TextInput { by_line: true, blocks: &blocks, ..editor_input(&mono_doc, &[], style) };
+    let blk_prev = alias_pair(&expect_paragraphs(ts_ex.layout_text(&blk_spec, false, 1.0, Some(640.0), Alignment::Start, None)), &[(6, 7), (8, 9), (10, 11)]);
+    let blk_res = expect_paragraphs(ts_ex.layout_text(&blk_spec, false, 1.0, Some(416.0), Alignment::Start, Some(&TextLayout::Paragraphs(blk_prev))));
+    assert!(!Rc::ptr_eq(&blk_res.paragraphs[6].layout, &blk_res.paragraphs[7].layout), "Block::Code excluded");
+    assert!(!Rc::ptr_eq(&blk_res.paragraphs[8].layout, &blk_res.paragraphs[9].layout), "Block::Quote excluded");
+    assert!(Rc::ptr_eq(&blk_res.paragraphs[10].layout, &blk_res.paragraphs[11].layout), "Block::Paragraph shares");
+
+    let pills = [
+        PillChip { start: mono_ranges[6].0 as u32, end: (mono_ranges[6].0 + 5) as u32, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None },
+        PillChip { start: mono_ranges[7].0 as u32, end: (mono_ranges[7].0 + 5) as u32, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None },
+    ];
+    let pill_spec = TextInput { by_line: true, pills: &pills, ..editor_input(&mono_doc, &[], style) };
+    let pill_prev = alias_pair(&expect_paragraphs(ts_ex.layout_text(&pill_spec, false, 1.0, Some(640.0), Alignment::Start, None)), &[(6, 7), (10, 11)]);
+    let pill_res = expect_paragraphs(ts_ex.layout_text(&pill_spec, false, 1.0, Some(420.0), Alignment::Start, Some(&TextLayout::Paragraphs(pill_prev))));
+    assert!(!Rc::ptr_eq(&pill_res.paragraphs[6].layout, &pill_res.paragraphs[7].layout), "pills exclude pilled rows");
+    assert!(!Rc::ptr_eq(&pill_res.paragraphs[10].layout, &pill_res.paragraphs[11].layout), "pills disable pass sharing");
+
+    let widgets = [
+        LineWidgetRun { at: mono_ranges[6].0 as u32, height: 16.0, child: 0, auto: false },
+        LineWidgetRun { at: mono_ranges[7].0 as u32, height: 16.0, child: 1, auto: false },
+    ];
+    let w_spec = TextInput { by_line: true, line_widgets: &widgets, ..editor_input(&mono_doc, &[], style) };
+    let w_prev = alias_pair(&expect_paragraphs(ts_ex.layout_text(&w_spec, false, 1.0, Some(640.0), Alignment::Start, None)), &[(6, 7), (10, 11)]);
+    let w_res = expect_paragraphs(ts_ex.layout_text(&w_spec, false, 1.0, Some(424.0), Alignment::Start, Some(&TextLayout::Paragraphs(w_prev))));
+    assert!(!Rc::ptr_eq(&w_res.paragraphs[6].layout, &w_res.paragraphs[7].layout), "line_widget excludes widget rows");
+    assert!(Rc::ptr_eq(&w_res.paragraphs[10].layout, &w_res.paragraphs[11].layout), "plain rows without line_widgets share");
+
+    // 3. Partial-fill (`waiting() == true`) resize `cache_cost_fast` parity & clean tracker/gauge release.
+    let part_lines: Vec<String> = (0..120)
+        .map(|i| match i {
+            0..4 => format!("hdr {i}"),
+            4..24 => "PARTIAL_A status=healthy pipeline=rebreak batch=steady frame=active ok".to_owned(),
+            24..96 => "PARTIAL_B status=healthy pipeline=rebreak batch=steady frame=active ok".to_owned(),
+            _ => format!("tail {i:03}"),
+        })
+        .collect();
+    let (part_doc, _) = build_doc(&part_lines);
+    let part_spec = editor_input(&part_doc, &[], style);
+    let mut ts_p = local_text_system();
+    let mut pl_p = expect_paragraphs(ts_p.layout_text(&part_spec, true, 1.0, Some(760.0), Alignment::Start, None));
+    assert!(pl_p.waiting());
+    let lh = pl_p.waiting_ascii().expect("ascii").height;
+    let _ = ts_p.fill_paragraphs_in_place(&mut pl_p, Duration::MAX, (4.0 * lh, 23.5 * lh), 0.0);
+    assert!(pl_p.waiting() && Rc::ptr_eq(&pl_p.paragraphs[4].layout, &pl_p.paragraphs[23].layout));
+    let resized_p = expect_paragraphs(ts_p.layout_text(
+        &part_spec,
+        true,
+        1.0,
+        Some(644.0),
+        Alignment::Start,
+        Some(&TextLayout::Paragraphs(pl_p)),
+    ));
+    assert!(resized_p.waiting(), "partial-fill resize at 644 must keep waiting tail runs");
+    assert!(Rc::ptr_eq(&resized_p.paragraphs[4].layout, &resized_p.paragraphs[23].layout), "partial-fill resize keeps shared rows");
+    assert_eq!(resized_p.cache_cost_fast(), resized_p.cache_cost_parts_uncounted().0, "partial-fill resize cache_cost_fast parity");
+    let active_bytes = ts_p.paragraphs.tracked_active_bytes();
+    assert!(active_bytes > 0);
+    if procwatch::gauges_enabled() {
+        assert!(crate::layout::cache::LAYOUTS_GAUGE.get() >= active_bytes as i64);
+    }
+    drop(resized_p);
+    ts_p.last_paragraphs = None;
+    ts_p.paragraphs.clear();
+    ts_p.layouts.clear();
+    ts_p.paragraphs.prune_detached();
+    assert_eq!(ts_p.paragraphs.tracked_active_bytes(), 0);
+    assert_eq!(ts_p.paragraphs.detached_bytes(), 0);
+    assert_eq!(ts_p.paragraphs.detached_count(), 0);
+    assert_eq!(ts_p.paragraphs.detached_gauge_bytes(), 0);
+}
