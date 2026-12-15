@@ -449,12 +449,39 @@ pub(super) fn prepare_cull_plan(
 }
 
 #[inline(always)]
+fn row_already_deferred_fast(
+    taffy: &LayoutEngine,
+    nodes: &[Node],
+    start: usize,
+    end: usize,
+) -> bool {
+    if nodes[start].repainted() || taffy.has_cached_layout(nodes[start].taffy) {
+        return false;
+    }
+    if start + 1 >= end {
+        return true;
+    }
+    let first = &nodes[start + 1];
+    if !first.deferred_offscreen() || taffy.has_cached_layout(first.taffy) {
+        return false;
+    }
+    #[cfg(debug_assertions)]
+    for n in &nodes[(start + 1)..end] {
+        debug_assert!(
+            n.deferred_offscreen()
+                && !taffy.has_cached_layout(n.taffy)
+                && n.text_layout().is_none(),
+            "non-repainted deferred offscreen row invariant broken"
+        );
+    }
+    true
+}
+
+#[inline(always)]
 fn defer_offscreen_row(taffy: &mut LayoutEngine, nodes: &mut [Node], start: usize, end: usize) {
-    let already_deferred = !nodes[start].rebuilt()
-        && !taffy.has_cached_layout(nodes[start].taffy)
+    let already_deferred = !taffy.has_cached_layout(nodes[start].taffy)
         && nodes[(start + 1)..end].iter().all(|n| {
-            !n.rebuilt()
-                && n.deferred_offscreen()
+            n.deferred_offscreen()
                 && !taffy.has_cached_layout(n.taffy)
                 && n.text_layout().is_none()
         });
@@ -527,7 +554,7 @@ pub(super) fn mark_deferred_rows(
                     for n in &mut nodes[(start + 1)..end] {
                         n.set_deferred_offscreen(false);
                     }
-                } else {
+                } else if !row_already_deferred_fast(taffy, nodes, start, end) {
                     defer_offscreen_row(taffy, nodes, start, end);
                 }
             }
@@ -623,7 +650,9 @@ pub(super) fn mark_deferred_rows(
                 }
             } else {
                 any_deferred = true;
-                defer_offscreen_row(taffy, nodes, start, end);
+                if !row_already_deferred_fast(taffy, nodes, start, end) {
+                    defer_offscreen_row(taffy, nodes, start, end);
+                }
             }
         }
         if any_deferred {
