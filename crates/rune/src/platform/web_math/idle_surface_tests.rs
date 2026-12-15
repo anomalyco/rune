@@ -5,7 +5,7 @@ use crate::time::Instant;
 use super::*;
 
 fn t0() -> Instant {
-    Instant::now()
+    rune_core::time::now()
 }
 
 fn cfg_auto(secs: u64) -> WebIdleSurfaceConfig {
