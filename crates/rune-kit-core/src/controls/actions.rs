@@ -249,6 +249,7 @@ pub struct Button {
     look: Label,
     variant: ButtonVariant,
     icon: Option<&'static Icon>,
+    mirror_icon_in_rtl: bool,
     leading: Option<Slot>,
     trailing: Option<Slot>,
     show_shortcut: bool,
@@ -259,7 +260,7 @@ impl Button {
     pub fn new(label: impl Into<String>) -> Button {
         Button {
             label: label.into(), look: Label::Text, variant: ButtonVariant::Neutral,
-            icon: None, leading: None, trailing: None, show_shortcut: false, common: ActionCommon::default(),
+            icon: None, mirror_icon_in_rtl: false, leading: None, trailing: None, show_shortcut: false, common: ActionCommon::default(),
         }
     }
     action_button_setters!(
@@ -269,6 +270,10 @@ impl Button {
     builder_setters! {
         [set] variant(v: ButtonVariant) => variant;
         [some] icon(i: &'static Icon) => icon;
+        /// Horizontally mirrors the [`Self::icon`] glyph in right-to-left (`Direction::Rtl`)
+        /// layouts via [`El::mirror_in_rtl`](rune::El::mirror_in_rtl) (default `false`), for
+        /// directional glyphs such as back/forward arrows or chevrons.
+        [set] mirror_icon_in_rtl(on: bool) => mirror_icon_in_rtl;
         /// Render the shortcut set with [`Button::shortcut`] inline beside a plain text label,
         /// formatted like [`MenuItem::shortcut`](crate::MenuItem::shortcut) in the label's font at
         /// 60% of the label ink's alpha. Off by default. Applies only to plain text labels (not
@@ -402,6 +407,7 @@ impl Button {
         }
         if let Some(i) = self.icon {
             let mut ic = icon(i, icon_size).key("icon").color(icon_c).a11y_hidden();
+            if self.mirror_icon_in_rtl { ic = ic.mirror_in_rtl(); }
             if rolling { ic = ic.width_leads(); }
             e = e.child(ic);
         }

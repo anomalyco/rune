@@ -77,6 +77,7 @@ pub struct Link {
     label_el: Option<Box<dyn FnOnce(TextStyle, Color) -> El>>,
     a11y_label: Option<String>,
     state: State,
+    aria_disabled: bool,
     acts: Acts,
 }
 
@@ -103,6 +104,7 @@ impl Link {
             label_el: None,
             a11y_label: None,
             state: State::Rest,
+            aria_disabled: false,
             acts: Acts::default(),
         }
     }
@@ -126,6 +128,10 @@ impl Link {
         /// Overrides the accessible name exposed to assistive technology (defaults to the label
         /// passed to [`Self::new`]).
         [some_into] a11y_label(label: impl Into<String>) => a11y_label;
+        /// Marks the link `aria-disabled` while keeping it keyboard-focusable with its focus ring
+        /// and tooltip discovery (WAI-ARIA focusable disabled pattern). Applies disabled dimming
+        /// and suppresses pointer cursor, hover underline, `href`, and press handlers.
+        [set] aria_disabled(disabled: bool) => aria_disabled;
     }
 
     /// Truncates the label with an ellipsis when constrained horizontally.
@@ -212,9 +218,11 @@ impl Link {
             (_, LinkVariant::Danger) => (k.c.danger.fg, k.c.danger.icon, None, None),
         };
 
-        let enabled = self.state != State::Disabled;
-        let live = self.state == State::Rest && enabled;
-        let forced_active = matches!(self.state, State::Hover | State::Pressed | State::Focus);
+        let hard_disabled = self.state == State::Disabled;
+        let focusable = !hard_disabled;
+        let interactive = !hard_disabled && !self.aria_disabled;
+        let live = self.state == State::Rest && interactive;
+        let forced_active = interactive && matches!(self.state, State::Hover | State::Pressed | State::Focus);
         let ink = if forced_active { hover_ink.unwrap_or(rest_ink) } else { rest_ink };
         let icon_ink = if forced_active { hover_icon.unwrap_or(rest_icon) } else { rest_icon };
         let ul_color = hover_ink.unwrap_or(ink);
@@ -232,8 +240,8 @@ impl Link {
             e = e.help(h.clone()).description(h);
         }
         let fr = k.focus_ring_metrics();
-        e = k.focus_ring_state(e.focusable(enabled), fr.width, fr.offset, self.state == State::Focus && enabled);
-        if enabled {
+        e = k.focus_ring_state(e.focusable(focusable), fr.width, fr.offset, self.state == State::Focus && focusable);
+        if interactive {
             e = e.press_on_return().cursor(Cursor::Pointer);
             e = k.apply_interaction_motion(e);
             if live {
@@ -282,7 +290,7 @@ impl Link {
             if self.flow != LabelFlow::SingleLine {
                 label_wrap = label_wrap.shrink().min_w(0.0);
             }
-            if self.underline == LinkUnderline::Hover && !self.label.is_empty() && enabled {
+            if self.underline == LinkUnderline::Hover && !self.label.is_empty() && interactive {
                 let mut ul = if wrapped {
                     let ul = text(self.label.clone())
                         .key("underline")
@@ -318,8 +326,15 @@ impl Link {
             e = e.child(build_slot(trailing, "trailing"));
         }
 
-        e = k.disabled_dim(e, !enabled);
-        self.acts.apply(e.disabled(!enabled), enabled)
+        e = k.disabled_dim(e, !interactive);
+        e = if hard_disabled {
+            e.disabled(true)
+        } else if self.aria_disabled {
+            e.aria_disabled(true)
+        } else {
+            e.disabled(false)
+        };
+        self.acts.apply(e, interactive)
     }
 }
 

@@ -927,3 +927,38 @@ fn headless_text_field_required_and_required_opt_forward_and_toggle() {
     let tree = rt.accessibility_json();
     assert!(!has_state(find_a11y(&tree, "opt-field").unwrap(), "required"));
 }
+
+#[test]
+fn text_field_and_edit_acts_forward_physical_input_and_drop_when_disabled() {
+    use rune::{PhysicalInput, PhysicalInputHandler, PhysicalKeyCode};
+    #[derive(Default)]
+    struct S { a: TextEdit, b: TextEdit, c: TextEdit, dis: TextEdit, hits: Vec<&'static str> }
+    fn hit(ev: &PhysicalInput, tx: &rune::Tx) -> bool {
+        tx.key_fallback().is_none() && matches!(ev, PhysicalInput::Key { key: PhysicalKeyCode::KeyA, pressed: true, .. })
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let st = style();
+        let mut acts = EditActs::new();
+        acts.edit(|s: &mut S| &mut s.c);
+        acts.on_physical_input(|s: &mut S, ev, tx| { if hit(ev, tx) { s.hits.push("acts"); return true; } false });
+        col()
+            .child(TextField::input(&s.a, st).key("a").on_edit(|s: &mut S| &mut s.a)
+                .on_physical_input(|s: &mut S, ev, tx| { if hit(ev, tx) { s.hits.push("fn"); return true; } false })
+                .build().size(120.0, 24.0))
+            .child(TextField::input(&s.b, st).key("b").on_edit(|s: &mut S| &mut s.b)
+                .on_physical_input_handler(PhysicalInputHandler::new(|s: &mut S, ev, tx| { if hit(ev, tx) { s.hits.push("handler"); return true; } false }))
+                .build().size(120.0, 24.0))
+            .child(TextField::input(&s.c, st).key("c").with_edits(acts).build().size(120.0, 24.0))
+            .child(TextField::input(&s.dis, st).key("dis").disabled(true).on_edit(|s: &mut S| &mut s.dis)
+                .on_physical_input(|s: &mut S, _, _| { s.hits.push("dis"); true }).build().size(120.0, 24.0))
+    }
+    let mut rt = Runtime::new(S::default(), view, (200.0, 140.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for key in ["a", "b", "c", "dis"] {
+        rt.update(move |_, tx| tx.focus(key, true));
+        rt.frame(0.0);
+        rt.physical_input(PhysicalInput::Key { key: PhysicalKeyCode::KeyA, mods: Mods::default(), pressed: true, repeat: false, text: None, consumed_mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.hits, vec!["fn", "handler", "acts"]);
+}
