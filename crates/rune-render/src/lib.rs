@@ -196,7 +196,7 @@ pub use residency::{
 pub use scaled::{EffectSlot, ScaledPaint, ScaledPaintParts, SubtreeCapture, effect_slots_in};
 pub use shader_check::{ShaderError, ShaderErrorKind};
 #[cfg(any(target_os = "android", target_os = "linux"))]
-pub use uber_wgsl::vulkan_shader_fingerprint;
+pub use uber_wgsl::{vulkan_shader_fingerprint, vulkan_uber_shader_fingerprint};
 #[doc(hidden)]
 pub use upload::UploadPrefixProof;
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]

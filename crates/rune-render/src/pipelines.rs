@@ -49,7 +49,7 @@ impl Renderer {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn try_new_warm(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Result<WarmRenderer, ShaderError> {
-        Self::try_create_warm(device, format, cfg!(target_os = "macos"))
+        Self::try_create_warm(device, format, cfg!(any(target_os = "macos", target_os = "android")))
     }
 
     pub fn try_create(
@@ -190,7 +190,11 @@ impl Renderer {
         if !cfg!(target_os = "macos") {
             crate::host::maybe_trim_heap_post_compile();
         }
-        let atlas = rune_staging::OwnedTexture::from(Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_PAGE0_START_ROWS));
+        let atlas = rune_staging::OwnedTexture::from(Self::atlas_texture(
+            device,
+            variant::windfoil_warm::atlas_needs_render_attachment(matches!(uber, variant::Uber::Windfoil { .. })),
+            ATLAS_PAGE0_START_ROWS,
+        ));
         let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, &image_sampler, None);
         let adapter_info = device.adapter_info();
         let instances = rune_staging::GrowBuffer::new(

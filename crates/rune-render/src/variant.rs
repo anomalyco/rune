@@ -12,6 +12,7 @@
 pub(crate) mod coord;
 pub(crate) mod lcd;
 pub mod pinned;
+pub(crate) mod windfoil_warm;
 
 pub use lcd::Lcd;
 pub use pinned::PinnedState;
@@ -602,6 +603,10 @@ impl Renderer {
         atlas: &mut Atlas,
     ) -> (bool, bool, bool) {
         if !atlas.outlines.has_records() {
+            #[cfg(target_os = "android")]
+            if self.first_frame_submitted() {
+                return self.try_adopt_warmed_windfoil(device, atlas);
+            }
             return (false, false, false);
         }
         register_windfoil_render();
@@ -616,41 +621,7 @@ impl Renderer {
         device: &rune_gpu::Device,
         atlas: &mut Atlas,
     ) -> (bool, bool, bool) {
-        if !self.select_without_rebind(device, Event::OutlinesWanted) {
-            return (false, false, false);
-        }
-        let mut glyph_dropped_or_replaced = false;
-        let mut atlas_changed = false;
-        if self.atlas_pages.len() > atlas.pages.len() {
-            self.atlas_pages.truncate(atlas.pages.len());
-            self.uploads.atlas_external_rows.truncate(1 + atlas.pages.len());
-            self.layers.truncate_glyph_versions(atlas.pages.len());
-            glyph_dropped_or_replaced = true;
-            atlas_changed = true;
-        }
-        let page_height = |page: usize, cur: u32, ext: u32| {
-            let min_rows = if page == 0 { ATLAS_PAGE0_START_ROWS } else { ATLAS_START_ROWS };
-            let rows = atlas.page_rows(page);
-            if rows == 0 && ext == 0 {
-                min_rows
-            } else {
-                cur.max(rows.next_power_of_two().clamp(min_rows, ATLAS_SIZE))
-            }
-        };
-        let h0 = page_height(0, self.atlas.height(), self.uploads.external_atlas_rows(0));
-        self.atlas = Self::atlas_texture(device, true, h0).into();
-        for (i, page) in self.atlas_pages.iter_mut().enumerate() {
-            let hi = page_height(i + 1, page.0.height(), self.uploads.external_atlas_rows(i + 1));
-            page.0 = Self::atlas_texture(device, true, hi).into();
-        }
-        if !self.atlas_pages.is_empty() {
-            glyph_dropped_or_replaced = true;
-        }
-        self.uploads.atlas_page_epochs.clear();
-        self.layers.bump_all_glyph_versions(self.atlas_pages.len());
-        self.rebind_all(device);
-        atlas.invalidate();
-        (true, glyph_dropped_or_replaced, atlas_changed)
+        windfoil_warm::adopt_windfoil_preserving_atlas(self, device, atlas)
     }
 
     /// Steps this renderer's shader machine on `event`, taking any Windfoil pipeline it builds;
@@ -675,7 +646,7 @@ impl Renderer {
         Self::build_windfoil_with(device, format, vertex_entry, Some(with))
     }
 
-    fn build_windfoil_only(device: &rune_gpu::Device, format: rune_gpu::TextureFormat, vertex_entry: &'static str) -> Result<Built, String> {
+    pub(super) fn build_windfoil_only(device: &rune_gpu::Device, format: rune_gpu::TextureFormat, vertex_entry: &'static str) -> Result<Built, String> {
         Self::build_windfoil_with(device, format, vertex_entry, None)
     }
 

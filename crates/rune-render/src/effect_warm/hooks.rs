@@ -120,6 +120,10 @@ impl Renderer {
         if self.is_host_lost_or_terminal_failed() {
             return;
         }
+        #[cfg(target_os = "android")]
+        if self.defer_effects_for_android_windfoil(device) {
+            return;
+        }
         self.warm_element_shaders(device);
         if self.effect_warm.wanted.is_empty() {
             if matches!(self.effect_warm.state, super::State::Idle) {

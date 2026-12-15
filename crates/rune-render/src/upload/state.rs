@@ -505,6 +505,11 @@ impl Renderer {
         let support = self.uber.support();
         if retain_cpu && support.draws_outlines() {
             rune_text::outline::Support::MasksOnly
+        } else if cfg!(target_os = "android")
+            && matches!(self.uber, variant::Uber::Classic)
+            && !self.has_cached_windfoil_uber()
+        {
+            rune_text::outline::Support::Unavailable
         } else {
             support
         }

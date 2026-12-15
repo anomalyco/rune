@@ -92,6 +92,7 @@ open class RuneView @JvmOverloads constructor(
     private var runeAppliedFlagSecure = false
     private var surfaceSecure = false
     private var surfaceAttached = false
+    private var firstFramePresented = false
     private var backGestureInterceptEnabled = false
     private var currentPointerIconType: Int = POINTER_ICON_ARROW
     private var mousePrimaryPressed = false
@@ -269,6 +270,34 @@ open class RuneView @JvmOverloads constructor(
     /** Whether Rune currently wants Android 13+/14+ to intercept system Back gestures. */
     val isBackGestureInterceptEnabled: Boolean
         get() = backGestureInterceptEnabled
+
+    /** Whether Rune has presented at least one rendered frame to this [RuneView]. */
+    val hasPresentedFirstFrame: Boolean
+        get() = firstFramePresented
+
+    /**
+     * Optional one-shot observer invoked on the UI thread once Rune presents its first rendered
+     * frame to this [RuneView]. Assigning a non-null observer after [hasPresentedFirstFrame] is
+     * already `true` invokes it immediately on the UI thread so late listeners and opt-in splash
+     * screens never hang.
+     */
+    var onFirstFrame: (() -> Unit)? = null
+        set(value) {
+            field = value
+            if (value != null && firstFramePresented && !detached) {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    field = null
+                    value.invoke()
+                } else {
+                    mainHandler.post {
+                        if (!detached && firstFramePresented && field === value) {
+                            field = null
+                            value.invoke()
+                        }
+                    }
+                }
+            }
+        }
 
     init {
         System.loadLibrary(libName)
@@ -2528,6 +2557,21 @@ open class RuneView @JvmOverloads constructor(
         if (detached || backGestureInterceptEnabled == enabled) return
         backGestureInterceptEnabled = enabled
         onBackGestureInterceptChanged?.invoke(enabled)
+    }
+
+    /**
+     * Called by Rust (UI thread) once Rune presents its first rendered frame to this [RuneView].
+     */
+    fun onFirstFramePresented() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { onFirstFramePresented() }
+            return
+        }
+        if (detached || firstFramePresented) return
+        firstFramePresented = true
+        val cb = onFirstFrame
+        onFirstFrame = null
+        cb?.invoke()
     }
 
     /** Returns true if Rune consumed Back (routed via back gesture / Escape); false lets the Activity go back. */
