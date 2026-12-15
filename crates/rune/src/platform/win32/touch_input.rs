@@ -7,14 +7,14 @@
 //!    in touch-control mode, and `WM_SETTINGCHANGE` (`ConvertibleSlateMode` / `UserInteractionMode`)
 //!    refreshes it without polling on ordinary redraws.
 //! 2. **Live Win32 pointer messages** (`WM_TOUCH`, `WM_POINTERDOWN`, `WM_POINTERUPDATE`,
-//!    `WM_POINTERUP`, and `GetMessageExtraInfo()` `MI_WP_SIGNATURE` bit 7): distinguishes finger
+//!    `WM_POINTERUP`, `WM_POINTERCAPTURECHANGED`, and `GetMessageExtraInfo()` `MI_WP_SIGNATURE` bit 7): distinguishes finger
 //!    touch (`WM_TOUCH`, `PT_TOUCH`) from pen/stylus (`PT_PEN`, pen-promoted mouse messages) and
 //!    physical mouse/touchpad input, because winit delivers both `PT_TOUCH` and `PT_PEN` as
 //!    `WindowEvent::Touch`.
 
 #![allow(unsafe_code)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,8 +23,8 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWi
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageExtraInfo, GetSystemMetrics, NID_EXTERNAL_TOUCH, NID_INTEGRATED_TOUCH, NID_READY,
     POINTER_INPUT_TYPE, PT_MOUSE, PT_PEN, PT_TOUCH, PT_TOUCHPAD, SM_CONVERTIBLESLATEMODE,
-    SM_DIGITIZER, SM_MAXIMUMTOUCHES, SM_MOUSEPRESENT, WM_NCDESTROY, WM_POINTERDOWN, WM_POINTERUP,
-    WM_POINTERUPDATE, WM_SETTINGCHANGE, WM_TOUCH,
+    SM_DIGITIZER, SM_MAXIMUMTOUCHES, SM_MOUSEPRESENT, WM_NCDESTROY, WM_POINTERCAPTURECHANGED,
+    WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_SETTINGCHANGE, WM_TOUCH,
 };
 
 use crate::runtime::PrimaryPointer;
@@ -35,9 +35,16 @@ const SUBCLASS: usize = 0x5255_4e54; // "RUNT"
 /// `UserInteractionMode`, so redraws only re-query `GetSystemMetrics` after a real posture change.
 static TABLET_SETTING_GEN: AtomicU64 = AtomicU64::new(0);
 
+const MAX_ACTIVE_POINTERS: usize = 32;
+
 thread_local! {
     /// Pointer source of the Win32 touch/pointer message currently dispatching on this thread.
     static CURRENT_POINTER: Cell<Option<MessagePointerKind>> = const { Cell::new(None) };
+    /// Active `pointer_id -> MessagePointerKind` cache so `WM_POINTERCAPTURECHANGED` and
+    /// `WM_POINTERUP` still resolve pen vs touch even if `GetPointerType` has retired the ID.
+    static ACTIVE_POINTERS: RefCell<Vec<(u32, MessagePointerKind)>> = const { RefCell::new(Vec::new()) };
+    /// Fallback `(pointer_id, kind)` for a terminal pointer message buffered past `DefSubclassProc`.
+    static LAST_ENDED_POINTER: Cell<Option<(u32, MessagePointerKind)>> = const { Cell::new(None) };
 }
 
 /// Snapshot of Win32 system metrics relevant to primary touch posture.
@@ -141,6 +148,28 @@ impl MessagePointerKind {
     }
 }
 
+fn remember_pointer_kind(
+    cache: &mut Vec<(u32, MessagePointerKind)>,
+    pointer_id: u32,
+    kind: MessagePointerKind,
+) {
+    if let Some((_, existing)) = cache.iter_mut().find(|(pid, _)| *pid == pointer_id) {
+        *existing = kind;
+        return;
+    }
+    if cache.len() >= MAX_ACTIVE_POINTERS {
+        cache.remove(0);
+    }
+    cache.push((pointer_id, kind));
+}
+
+fn take_pointer_kind(
+    cache: &mut Vec<(u32, MessagePointerKind)>,
+    pointer_id: u32,
+) -> Option<MessagePointerKind> {
+    cache.iter().position(|(pid, _)| *pid == pointer_id).map(|idx| cache.swap_remove(idx).1)
+}
+
 /// Classifies a Win32 message into its pointer source, calling `query_pointer_type` with the
 /// `WM_POINTER*` pointer ID (`LOWORD(wparam)`) when needed.
 pub(crate) fn classify_win32_message(
@@ -150,7 +179,7 @@ pub(crate) fn classify_win32_message(
 ) -> Option<MessagePointerKind> {
     match message {
         WM_TOUCH => Some(MessagePointerKind::Touch),
-        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
+        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
             let pointer_id = (wparam & 0xFFFF) as u32;
             match query_pointer_type(pointer_id) {
                 Some(PT_TOUCH) => Some(MessagePointerKind::Touch),
@@ -160,6 +189,32 @@ pub(crate) fn classify_win32_message(
             }
         }
         _ => None,
+    }
+}
+
+/// Stateful classifier that caches active `WM_POINTER*` sources by `pointer_id` so
+/// `WM_POINTERCAPTURECHANGED` and `WM_POINTERUP` retain pen vs touch identity even if Windows
+/// has already retired `pointer_id` from `GetPointerType`.
+pub(crate) fn classify_win32_message_with_cache(
+    message: u32,
+    wparam: usize,
+    query_pointer_type: impl FnOnce(u32) -> Option<POINTER_INPUT_TYPE>,
+    cache: &mut Vec<(u32, MessagePointerKind)>,
+) -> Option<MessagePointerKind> {
+    let kind = classify_win32_message(message, wparam, query_pointer_type);
+    let pointer_id = (wparam & 0xFFFF) as u32;
+    match message {
+        WM_POINTERDOWN | WM_POINTERUPDATE => {
+            if let Some(k) = kind {
+                remember_pointer_kind(cache, pointer_id, k);
+            }
+            kind
+        }
+        WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
+            let cached = take_pointer_kind(cache, pointer_id);
+            kind.or(cached)
+        }
+        _ => kind,
     }
 }
 
@@ -362,9 +417,24 @@ pub(crate) fn current_touch_telemetry(
     fallback_pressure: Option<f32>,
     input_scale: f32,
 ) -> (PrimaryPointer, crate::el::PointerTelemetry) {
-    let primary = current_primary_pointer();
     let pid = touch_id as u32;
-    let telemetry = match CURRENT_POINTER.get() {
+    let active_kind = CURRENT_POINTER.get();
+    if active_kind.is_some()
+        && LAST_ENDED_POINTER.get().is_some_and(|(ended_id, _)| ended_id == pid)
+    {
+        LAST_ENDED_POINTER.set(None);
+    }
+    let resolved_kind = active_kind.or_else(|| {
+        LAST_ENDED_POINTER
+            .get()
+            .filter(|(ended_id, _)| *ended_id == pid)
+            .map(|(_, kind)| {
+                LAST_ENDED_POINTER.set(None);
+                kind
+            })
+    });
+    let primary = resolved_kind.map_or(PrimaryPointer::Touch, MessagePointerKind::primary_pointer);
+    let telemetry = match resolved_kind {
         Some(MessagePointerKind::Pen) => {
             #[cfg(test)]
             let info = TEST_PEN_INFO.get().or_else(|| query_pointer_pen_info(pid));
@@ -382,10 +452,10 @@ pub(crate) fn current_touch_telemetry(
         Some(MessagePointerKind::Touch) | None => {
             #[cfg(test)]
             let info = TEST_TOUCH_INFO.get().or_else(|| {
-                CURRENT_POINTER.get().and_then(|_| query_pointer_touch_info(pid))
+                resolved_kind.and_then(|_| query_pointer_touch_info(pid))
             });
             #[cfg(not(test))]
-            let info = CURRENT_POINTER.get().and_then(|_| query_pointer_touch_info(pid));
+            let info = resolved_kind.and_then(|_| query_pointer_touch_info(pid));
             match info {
                 Some(raw) => touch_info_to_telemetry(raw, fallback_pressure, input_scale),
                 None => {
@@ -423,16 +493,6 @@ pub(crate) fn with_current_touch_info_for_test<R>(info: Option<RawTouchInfo>, f:
     out
 }
 
-/// Resolves the [`PrimaryPointer`] for a `WindowEvent::Touch` currently being dispatched on Windows.
-///
-/// Inside `WM_TOUCH` or `WM_POINTER*(PT_TOUCH)` this returns `PrimaryPointer::Touch`; inside
-/// `WM_POINTER*(PT_PEN | PT_MOUSE | PT_TOUCHPAD)` it returns `PrimaryPointer::Hover` so a stylus
-/// or touchpad never activates coarse touch controls. Outside a subclassed Win32 message (for
-/// example in synthetic tests) it defaults to `PrimaryPointer::Touch`.
-pub(crate) fn current_primary_pointer() -> PrimaryPointer {
-    CURRENT_POINTER.get().map_or(PrimaryPointer::Touch, MessagePointerKind::primary_pointer)
-}
-
 #[cfg(test)]
 pub(crate) fn with_current_pointer_for_test<R>(kind: Option<MessagePointerKind>, f: impl FnOnce() -> R) -> R {
     let prev = CURRENT_POINTER.replace(kind);
@@ -462,7 +522,18 @@ unsafe extern "system" fn subclass(
     _: usize,
     _: usize,
 ) -> LRESULT {
-    if let Some(kind) = classify_win32_message(message, wparam, query_pointer_type) {
+    let kind = ACTIVE_POINTERS.with(|cache| {
+        classify_win32_message_with_cache(
+            message,
+            wparam,
+            query_pointer_type,
+            &mut cache.borrow_mut(),
+        )
+    });
+    if let Some(kind) = kind {
+        if matches!(message, WM_POINTERUP | WM_POINTERCAPTURECHANGED) {
+            LAST_ENDED_POINTER.set(Some(((wparam & 0xFFFF) as u32, kind)));
+        }
         let outer = CURRENT_POINTER.replace(Some(kind));
         // SAFETY: forwards to the next procedure in this window's subclass chain.
         let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };

@@ -332,6 +332,25 @@ pub(crate) fn classify_pointer_phase(flags: POINTER_FLAGS) -> Option<TouchPhase>
     }
 }
 
+/// Returns whether the originating `pointer_id`'s current (most recent) record in a
+/// `GetPointerFrameInfoHistory` buffer has a handled touch phase.
+///
+/// `GetPointerFrameInfoHistory` stores frames in reverse chronological order with `pointers`
+/// records per frame, so `infos[..pointers]` is the current frame. Inspecting only the
+/// originating pointer's current entry ensures an unrelated contact in the same frame or a
+/// stale history sample never suppresses `DefWindowProcW` hover promotion.
+pub(crate) fn pointer_frame_handles_originating(
+    infos: &[POINTER_INFO],
+    pointers: usize,
+    originating_pointer_id: u32,
+) -> bool {
+    let current_frame_len = pointers.min(infos.len());
+    infos[..current_frame_len]
+        .iter()
+        .find(|info| info.pointerId == originating_pointer_id)
+        .is_some_and(|info| classify_pointer_phase(info.pointerFlags).is_some())
+}
+
 unsafe fn pointer_info_client_location(
     window: HWND,
     info: &POINTER_INFO,
@@ -388,9 +407,15 @@ unsafe fn handle_wm_pointer(window: HWND, wparam: WPARAM, userdata: &WindowData)
         return false;
     }
 
+    let pointers_per_frame = pointers as usize;
+    if !pointer_frame_handles_originating(&infos, pointers_per_frame, pointer_id) {
+        return false;
+    }
+
+    let current_frame_len = pointers_per_frame.min(infos.len());
     let window_id = hwnd_to_window_id(window);
-    let mut handled = false;
-    for info in infos.iter().rev() {
+    let mut originating_handled = false;
+    for (idx, info) in infos.iter().enumerate().rev() {
         let Some(phase) = classify_pointer_phase(info.pointerFlags) else {
             continue;
         };
@@ -418,7 +443,9 @@ unsafe fn handle_wm_pointer(window: HWND, wparam: WPARAM, userdata: &WindowData)
             }),
             _ => None,
         };
-        handled = true;
+        if idx < current_frame_len && info.pointerId == pointer_id {
+            originating_handled = true;
+        }
         userdata.send_window_event(
             window_id,
             WindowEvent::Touch(Touch {
@@ -430,11 +457,12 @@ unsafe fn handle_wm_pointer(window: HWND, wparam: WPARAM, userdata: &WindowData)
             }),
         );
     }
-    if handled {
-        // SAFETY: marks pointer frame messages handled only after emitting touch events.
+    if originating_handled {
+        // SAFETY: marks pointer frame messages handled only after handling the originating
+        // pointer's current frame entry.
         crate::win32::ignore(unsafe { skip_frame(pointer_id) });
     }
-    handled
+    originating_handled
 }
 
 fn handle_wm_pointer_capture_changed(

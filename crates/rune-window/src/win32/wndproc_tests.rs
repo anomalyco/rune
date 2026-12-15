@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect, SC_SCREENSAVE
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::Pointer::{
     POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_UP,
-    POINTER_FLAG_UPDATE, POINTER_FLAGS,
+    POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, SC_MAXIMIZE,
@@ -32,7 +32,9 @@ use super::event_loop::{
     EventLoopRunner, InternalEvent, Win32ActiveLoop, close_exec_queue, create_event_target_window,
     insert_event_target_window_data, new_exec_queue,
 };
-use super::pointer::{classify_pointer_phase, split_screen_subpixel};
+use super::pointer::{
+    classify_pointer_phase, pointer_frame_handles_originating, split_screen_subpixel,
+};
 use super::state::WindowFlags;
 use super::window::Win32Window;
 
@@ -371,4 +373,45 @@ fn pointer_phase_classification_and_capture_changed_emit_cancelled() {
     assert_eq!(recorded[1].phase, TouchPhase::Cancelled);
     assert_eq!(recorded[1].id, 88);
     assert_eq!(recorded[1].location, PhysicalPosition::new(0.0, 0.0));
+}
+
+#[test]
+fn mixed_pointer_frame_promotes_hovering_originating_pointer_to_def_window_proc() {
+    let mk_info = |id: u32, flags: POINTER_FLAGS| POINTER_INFO {
+        pointerId: id,
+        pointerFlags: flags,
+        ..Default::default()
+    };
+
+    // Mixed current frame (`pointers = 2`): pointer 1 is touching, pointer 2 is hovering.
+    // Pointer 2's message must NOT be treated as handled so `DefWindowProcW` promotes hover.
+    let mixed = [
+        mk_info(1, POINTER_FLAG_UPDATE | POINTER_FLAG_INCONTACT),
+        mk_info(2, POINTER_FLAG_UPDATE),
+    ];
+    assert!(!pointer_frame_handles_originating(&mixed, 2, 2));
+    assert!(pointer_frame_handles_originating(&mixed, 2, 1));
+
+    // Stale history (`entries = 2, pointers = 1`): current frame (index 0) is hovering while
+    // older history entry (index 1) was in contact. Must still promote hover to `DefWindowProcW`.
+    let stale_history = [
+        mk_info(2, POINTER_FLAG_UPDATE),
+        mk_info(2, POINTER_FLAG_UPDATE | POINTER_FLAG_INCONTACT),
+    ];
+    assert!(!pointer_frame_handles_originating(&stale_history, 1, 2));
+
+    // Active multi-history contact (`entries = 2, pointers = 1`): current frame is in contact.
+    let active_history = [
+        mk_info(1, POINTER_FLAG_UPDATE | POINTER_FLAG_INCONTACT),
+        mk_info(1, POINTER_FLAG_DOWN),
+    ];
+    assert!(pointer_frame_handles_originating(&active_history, 1, 1));
+
+    // Cancelled originating pointer in current frame is handled.
+    let cancelled = [mk_info(3, POINTER_FLAG_CANCELED)];
+    assert!(pointer_frame_handles_originating(&cancelled, 1, 3));
+
+    // Missing originating pointer or zero-pointer frame is unhandled.
+    assert!(!pointer_frame_handles_originating(&mixed, 2, 99));
+    assert!(!pointer_frame_handles_originating(&mixed, 0, 1));
 }

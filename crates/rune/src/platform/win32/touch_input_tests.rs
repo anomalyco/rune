@@ -3,15 +3,16 @@ use std::rc::Rc;
 
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     NID_EXTERNAL_PEN, NID_EXTERNAL_TOUCH, NID_INTEGRATED_PEN, NID_INTEGRATED_TOUCH, NID_MULTI_INPUT,
-    NID_READY, PT_MOUSE, PT_PEN, PT_TOUCH, PT_TOUCHPAD, WM_MOUSEMOVE, WM_POINTERDOWN, WM_POINTERUP,
-    WM_POINTERUPDATE, WM_TOUCH,
+    NID_READY, PT_MOUSE, PT_PEN, PT_TOUCH, PT_TOUCHPAD, WM_MOUSEMOVE, WM_POINTERCAPTURECHANGED,
+    WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_TOUCH,
 };
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, Touch, TouchPhase as WinitTouchPhase};
 
 use super::{
     MessagePointerKind, PromotedSource, SystemTouchMetrics, classify_extra_info,
-    classify_win32_message, has_touch_digitizer, is_tablet_posture, is_tablet_setting_change_area,
+    classify_win32_message, classify_win32_message_with_cache, has_touch_digitizer,
+    is_tablet_posture, is_tablet_setting_change_area,
     PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION,
     PEN_MASK_TILT_X, PEN_MASK_TILT_Y, RawPenInfo, RawTouchInfo, TOUCH_MASK_CONTACTAREA,
     TOUCH_MASK_PRESSURE, pen_info_to_telemetry, touch_info_to_telemetry,
@@ -126,7 +127,7 @@ fn win32_message_classifies_wm_touch_and_wm_pointer_sources() {
     assert!(!queried);
 
     // WM_POINTER* extracts LOWORD(wparam) as pointer_id and maps PT_TOUCH / PT_PEN / PT_MOUSE / PT_TOUCHPAD.
-    for msg in [WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP] {
+    for msg in [WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP, WM_POINTERCAPTURECHANGED] {
         let wparam = 0x1234_0042usize;
         let mut seen_id = 0u32;
         assert_eq!(
@@ -429,5 +430,79 @@ fn setting_change_area_reads_null_empty_matching_and_bounded_long_strings() {
     assert_eq!(
         area(&[0xD800, u16::from(b'a'), 0]).as_deref(),
         Some("\u{FFFD}a")
+    );
+}
+
+#[test]
+fn win32_pen_capture_loss_cancels_active_pen_drag_without_touch_controls() {
+    #[derive(Default)]
+    struct S {
+        drags: Vec<(crate::Phase, bool, bool, crate::PointerKind, bool)>,
+        seen_touch_controls: Rc<Cell<bool>>,
+    }
+    let seen_touch_controls = Rc::new(Cell::new(false));
+    let mut rt = Runtime::new(
+        S { drags: Vec::new(), seen_touch_controls: seen_touch_controls.clone() },
+        |s: &S, cx: &mut Cx<S>| {
+            s.seen_touch_controls.set(cx.touch_controls());
+            col().size(200.0, 200.0).child(
+                el().key("pad").size(200.0, 200.0).on_drag(|s: &mut S, d: &mut crate::Drag, _| {
+                    s.drags.push((d.phase, d.cancelled(), d.escaped(), d.pointer_kind(), d.touch()));
+                }),
+            )
+        },
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let mut cache = Vec::new();
+    let wparam = 0x0000_0063usize; // pointer_id = 99
+    assert_eq!(
+        classify_win32_message_with_cache(WM_POINTERDOWN, wparam, |_| Some(PT_PEN), &mut cache),
+        Some(MessagePointerKind::Pen),
+    );
+    // Even if Windows has already retired `pointer_id` when `WM_POINTERCAPTURECHANGED` arrives
+    // (`GetPointerType` -> `None`), the cached pointer kind preserves `MessagePointerKind::Pen`.
+    let capture_kind =
+        classify_win32_message_with_cache(WM_POINTERCAPTURECHANGED, wparam, |_| None, &mut cache);
+    assert_eq!(capture_kind, Some(MessagePointerKind::Pen));
+    assert!(cache.is_empty(), "terminal capture-loss message must evict cached pointer id");
+
+    let mk = |phase: WinitTouchPhase, x: f64, y: f64| Touch {
+        device_id: DeviceId::dummy(),
+        phase,
+        location: PhysicalPosition::new(x, y),
+        force: None,
+        id: 99,
+    };
+
+    with_current_pointer_for_test(Some(MessagePointerKind::Pen), || {
+        let (core, mut app) = rt.split_mut();
+        crate::window::touch_core_at(core, &mut app, &mk(WinitTouchPhase::Started, 40.0, 40.0), 0.0);
+        crate::window::touch_core_at(core, &mut app, &mk(WinitTouchPhase::Moved, 70.0, 55.0), 0.016);
+    });
+    assert!(rt.core().pointer_captured(), "active pen drag holds pointer capture");
+
+    with_current_pointer_for_test(capture_kind, || {
+        let (core, mut app) = rt.split_mut();
+        crate::window::touch_core_at(
+            core,
+            &mut app,
+            &mk(WinitTouchPhase::Cancelled, 70.0, 55.0),
+            0.032,
+        );
+    });
+    rt.frame(0.0);
+
+    assert!(!rt.core().pointer_captured(), "pen capture loss must release active pen capture");
+    assert!(!seen_touch_controls.get(), "pen capture loss must not flip Cx::touch_controls");
+    assert_eq!(
+        rt.state.drags,
+        vec![
+            (crate::Phase::Down, false, false, crate::PointerKind::Pen, false),
+            (crate::Phase::Move, false, false, crate::PointerKind::Pen, false),
+            (crate::Phase::Up, true, false, crate::PointerKind::Pen, false),
+        ],
     );
 }
