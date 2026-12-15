@@ -23,7 +23,7 @@ use super::popover::{PopupSurface, fit_scroll, raised_with, scroll_area_key};
 use crate::{Kit, headless};
 
 type RowKey = Rc<dyn Fn(usize) -> String>;
-type RowBuild = Rc<dyn Fn(usize, Option<Option<f32>>, &dyn PopupBind) -> El>;
+type RowBuild = Rc<dyn Fn(usize, &dyn Fn() -> Option<Option<f32>>, &dyn PopupBind) -> El>;
 
 type ActiveFn<S> = Rc<dyn Fn(&mut S, usize, &mut Tx)>;
 type HoverChangeFn<S> = Rc<dyn Fn(&mut S, Option<usize>, &mut Tx)>;
@@ -184,8 +184,8 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
             row_h,
             move |_: &S, i| Cow::Owned(key(i)),
             move |s: &S, i| {
-                let callback_h = row_heights_build.as_ref().map(|f| f(s, i));
-                build(i, callback_h, &bind)
+                let callback_h = || row_heights_build.as_ref().map(|f| f(s, i));
+                build(i, &callback_h, &bind)
             },
         );
         let has_known = items.has_known_heights();
@@ -268,11 +268,11 @@ impl PopupListCore {
             let (items, k) = (items.clone(), Rc::new(k.clone()));
             Rc::new(move |i, callback_h, bind| {
                 let option = items.item(i);
-                let row_height = resolve_row_height(
-                    option.resolved_height().map(Some).or(callback_h),
-                    auto_row_height,
-                    row_h,
-                );
+                let override_h = match option.resolved_height() {
+                    Some(h) => Some(Some(h)),
+                    None => callback_h(),
+                };
+                let row_height = resolve_row_height(override_h, auto_row_height, row_h);
                 build_row(&k, &option, i, count, active == Some(i), multiselectable, row_height, row_r, bind)
             })
         };
@@ -294,7 +294,8 @@ impl PopupListCore {
         // between them as the search edits it instead of swapping one box for the other.
         let empty = count == 0;
         let has_explicit_heights = bind.has_row_heights() || items.has_known_heights();
-        let variable_heights = auto_row_height || has_explicit_heights;
+        let lazy_items = items.lazy_items();
+        let variable_heights = auto_row_height || has_explicit_heights || lazy_items;
         let scroll = fit_scroll(rows);
         let scroll = if !variable_heights {
             scroll
@@ -304,7 +305,7 @@ impl PopupListCore {
         } else if empty {
             scroll.h(0.0).min_h(0.0)
         } else {
-            let min_floor = if has_explicit_heights { 0.0 } else { row_h.min(self.max_height) };
+            let min_floor = if has_explicit_heights || lazy_items { 0.0 } else { row_h.min(self.max_height) };
             scroll.max_h(self.max_height).min_h(min_floor)
         };
         let mut listbox = headless::Listbox::new("viewport")

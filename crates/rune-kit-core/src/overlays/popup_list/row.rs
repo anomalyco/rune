@@ -118,6 +118,9 @@ pub(crate) trait PopupRows {
     fn has_known_heights(&self) -> bool { false }
     /// Explicit per-item height for row `i`, if any.
     fn known_height(&self, _i: usize) -> Option<f32> { None }
+    /// True when items are constructed lazily on demand (`from_count` / `from_count_keyed`), so
+    /// mounted rows may carry explicit [`PopupItem::height`] without upfront inspection.
+    fn lazy_items(&self) -> bool { false }
 }
 
 impl PopupRows for Vec<PopupItem> {
@@ -146,6 +149,7 @@ impl PopupRows for IndexedRows {
     fn disabled(&self, i: usize) -> bool { (self.build)(i).disabled }
     fn item(&self, i: usize) -> Cow<'_, PopupItem> { Cow::Owned((self.build)(i)) }
     fn index_keyed(&self) -> bool { self.id.is_none() }
+    fn lazy_items(&self) -> bool { true }
 }
 
 /// Resolved vertical sizing applied to a single mounted popup row.

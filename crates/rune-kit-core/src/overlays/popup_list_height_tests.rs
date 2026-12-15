@@ -167,6 +167,8 @@ fn per_item_height_sizes_short_lists_offscreen_scroll_extent_and_precedence() {
         single_tiny: bool,
         auto: bool,
         with_callback: bool,
+        overridden_calls: Cell<usize>,
+        fallback_calls: Cell<usize>,
     }
     fn short_view(s: &ShortApp, _: &mut Cx<ShortApp>) -> El {
         let k = Kit::neutral(true);
@@ -186,13 +188,26 @@ fn per_item_height_sizes_short_lists_offscreen_scroll_extent_and_precedence() {
             .auto_row_height(s.auto)
             .items(items);
         if s.with_callback {
-            popup = popup.virtual_row_heights(|_: &ShortApp, _| Some(32.0));
+            popup = popup.virtual_row_heights(|st: &ShortApp, i| {
+                if i < 2 {
+                    st.overridden_calls.set(st.overridden_calls.get() + 1);
+                } else {
+                    st.fallback_calls.set(st.fallback_calls.get() + 1);
+                }
+                Some(32.0)
+            });
         }
         el().w_full().h_full().child(col().absolute(10.0, 10.0).w(260.0).child(popup.build_list(&k)))
     }
 
     let mut rt = Runtime::new(
-        ShortApp { single_tiny: false, auto: false, with_callback: false },
+        ShortApp {
+            single_tiny: false,
+            auto: false,
+            with_callback: false,
+            overridden_calls: Cell::new(0),
+            fallback_calls: Cell::new(0),
+        },
         short_view,
         (360.0, 360.0),
         Env::new(true, 1.0),
@@ -203,12 +218,21 @@ fn per_item_height_sizes_short_lists_offscreen_scroll_extent_and_precedence() {
     assert!((live_el(&rt, "ih-option-c").unwrap().rect[3] - 28.0).abs() < 0.5);
     assert!((live_el(&rt, "viewport").unwrap().rect[3] - 92.0).abs() < 1.0);
 
-    // Explicit PopupItem::height takes precedence over virtual_row_heights callback; row c uses callback.
+    // Explicit PopupItem::height takes precedence and skips virtual_row_heights on those rows; row c uses callback.
     rt.update(|s, _| s.with_callback = true);
     settle(&mut rt);
     assert!((live_el(&rt, "ih-option-a").unwrap().rect[3] - 44.0).abs() < 0.5);
     assert!((live_el(&rt, "ih-option-b").unwrap().rect[3] - 20.0).abs() < 0.5);
     assert!((live_el(&rt, "ih-option-c").unwrap().rect[3] - 32.0).abs() < 0.5);
+    assert_eq!(
+        rt.state.overridden_calls.get(),
+        0,
+        "rows with explicit PopupItem::height must not invoke virtual_row_heights",
+    );
+    assert!(
+        rt.state.fallback_calls.get() > 0,
+        "rows without PopupItem::height must still fall back to virtual_row_heights",
+    );
 
     // With auto_row_height(true), explicit PopupItem::height acts as a min_h floor.
     rt.update(|s, _| {
@@ -513,4 +537,63 @@ fn tall_row_lower_half_hover_click_preserves_focus_and_active_scrolls_variable_r
     settle(&mut rt);
     let r0_back = live_el(&rt, "hit-option-item-0").expect("row 0 scrolled back into view");
     assert!(r0_back.visible[3] > 0.0, "row 0 visible rect {:?}", r0_back.visible);
+}
+
+#[test]
+fn from_count_single_item_with_explicit_height_expands_viewport_without_auto_row_height() {
+    struct LazySingle {
+        tall: bool,
+        anchored: bool,
+    }
+    fn view(s: &LazySingle, _: &mut Cx<LazySingle>) -> El {
+        let k = Kit::neutral(true);
+        let tall = s.tall;
+        let popup = PopupList::<LazySingle>::new("ls", "anchor")
+            .side(Side::Bottom)
+            .align(Align::Start)
+            .width(280.0)
+            .max_height(240.0)
+            .from_count(1, move |_| {
+                let item = PopupItem::new("only", "Only row");
+                if tall { item.height(64.0) } else { item }
+            });
+        if s.anchored {
+            let mut layer = Vec::new();
+            popup.build(&k, &mut layer);
+            root(
+                el().w_full().h_full().child(el().key("anchor").absolute(16.0, 16.0).size(100.0, 24.0)),
+                layer,
+            )
+        } else {
+            el().w_full().h_full().child(col().absolute(16.0, 16.0).w(280.0).child(popup.build_list(&k)))
+        }
+    }
+
+    for anchored in [false, true] {
+        let mut rt = Runtime::new(
+            LazySingle { tall: true, anchored },
+            view,
+            (360.0, 360.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+        let r0 = live_el(&rt, "ls-option-0").expect("lazy tall row");
+        let vp = live_el(&rt, "viewport").expect("viewport");
+        assert!((r0.rect[3] - 64.0).abs() < 0.5, "anchored={anchored}: row height {}", r0.rect[3]);
+        assert!(
+            vp.rect[3] >= 63.5,
+            "anchored={anchored}: lazy 64 pt item must expand viewport >= 64 pt without auto_row_height, got {}",
+            vp.rect[3],
+        );
+
+        // Switching to a default-height lazy row keeps the viewport at default row_h (28 pt).
+        rt.update(|s, _| s.tall = false);
+        settle(&mut rt);
+        let vp_default = live_el(&rt, "viewport").expect("default viewport");
+        assert!(
+            (vp_default.rect[3] - 28.0).abs() < 0.5,
+            "anchored={anchored}: default lazy row viewport {}",
+            vp_default.rect[3],
+        );
+    }
 }
