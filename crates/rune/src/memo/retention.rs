@@ -212,6 +212,7 @@ fn reads_heap_bytes(r: &super::Reads) -> u64 {
             | Read::WindowHeight(_) | Read::VisibleViewport(_) | Read::UnoccludedViewportSize(_)
             | Read::KeyboardResizesViewport(_) | Read::WindowFocused(_) | Read::PopupOpen(..) | Read::EdrHeadroom(..)
             | Read::ShaderStatus(..) | Read::NetworkStatus(..) | Read::ClockGeneration(..)
+            | Read::ExternalGeneration(..)
             | Read::WallWake(..) | Read::SystemChrome(..) | Read::ShortcutsInhibitStatus(..) => 0,
         };
         bytes = bytes.saturating_add(cap as u64);
