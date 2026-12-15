@@ -431,7 +431,7 @@ impl Browser {
                 crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
                 app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
                 let reason = web_math::draw_mode::CpuReason::for_start(self.start);
-                let cpu = cpu.with_boot_cap(web_math::cpu_canvas::cpu_reason_caps_boot_dpr(reason));
+                let cpu = cpu.with_cap(web_math::cpu_canvas::CpuBackingCap::for_reason(reason));
                 Draw::Cpu { cpu, reason }
             }
         };
