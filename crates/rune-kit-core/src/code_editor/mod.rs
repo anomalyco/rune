@@ -351,7 +351,9 @@ impl CodeEditor {
         self
     }
 
-    /// Called on submit (`Cmd/Ctrl+Enter`). Skipped when disabled.
+    /// Called on submit (`Cmd/Ctrl+Enter`, or plain `Enter` when [`Self::handle_enter`] is `false`
+    /// and the underlying [`TextEdit`]'s [`return_inserts_newline`](TextEdit::return_inserts_newline)
+    /// is `false`). Skipped when disabled.
     pub fn on_submit<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.on_submit = Some(TxHandler::new(f));
         self
