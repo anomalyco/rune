@@ -10,7 +10,7 @@ compile_error!(
     "web does not support Rune's hot or native-file-dialog features; disable them for wasm32"
 );
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_os = "macos", target_arch = "wasm32"))]
 extern crate rune_window as winit;
 
 mod app;

@@ -41,8 +41,17 @@ fn control_flow_and_start_cause_use_rune_core_instant_and_handle_overflow() {
 
 #[test]
 fn event_loop_builder_stub_and_platform_event_loop_contract() {
-    let err = EventLoop::<u32>::with_user_event().build().unwrap_err();
-    assert!(matches!(err, EventLoopError::NotSupported(_)));
+    #[cfg(not(all(target_os = "macos", feature = "macos")))]
+    {
+        let err = EventLoop::<u32>::with_user_event().build().unwrap_err();
+        assert!(matches!(err, EventLoopError::NotSupported(_)));
+    }
+    #[cfg(all(target_os = "macos", feature = "macos"))]
+    {
+        if let Err(err) = EventLoop::<u32>::with_user_event().build() {
+            assert!(matches!(err, EventLoopError::Os(_)));
+        }
+    }
 
     struct DummyDisplay;
     impl PlatformDisplayHandle for DummyDisplay {

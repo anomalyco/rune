@@ -166,7 +166,7 @@ impl fmt::Display for EventLoopError {
             Self::NotSupported(err) => err.fmt(f),
             Self::Os(err) => err.fmt(f),
             Self::RecreationAttempt => f.write_str("event loop cannot be recreated"),
-            Self::ExitFailure(code) => write!(f, "event loop exited with failure status {code}"),
+            Self::ExitFailure(code) => write!(f, "Exit Failure: {code}"),
         }
     }
 }
@@ -554,12 +554,16 @@ impl<T: 'static> EventLoopBuilder<T> {
     ///
     /// Returns [`EventLoopError::NotSupported`] when built without a concrete OS backend module.
     pub fn build(&mut self) -> Result<EventLoop<T>, EventLoopError> {
+        #[cfg(all(target_os = "macos", feature = "macos"))]
+        {
+            return crate::macos::build_event_loop(&self.macos);
+        }
         #[cfg(all(target_arch = "wasm32", feature = "web"))]
         {
-            crate::web::WebEventLoop::new(self.web.clone())
-                .map(|el| EventLoop::from_platform(Box::new(el)))
+            return crate::web::WebEventLoop::new(self.web.clone())
+                .map(|el| EventLoop::from_platform(Box::new(el)));
         }
-        #[cfg(not(all(target_arch = "wasm32", feature = "web")))]
+        #[allow(unreachable_code)]
         Err(EventLoopError::NotSupported(NotSupportedError::with_reason(
             "no platform event-loop backend enabled",
         )))
