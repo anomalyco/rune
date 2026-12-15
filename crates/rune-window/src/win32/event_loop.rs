@@ -211,7 +211,10 @@ impl EventLoopRunner {
 
     pub(crate) fn send_event(&self, event: InternalEvent) {
         if matches!(event, InternalEvent::WindowEvent { event: WindowEvent::RedrawRequested, .. }) {
-            self.call_event_handler(event);
+            if !self.should_buffer() {
+                self.call_event_handler(event);
+                self.dispatch_buffered_events();
+            }
         } else if self.should_buffer() {
             let buffered = match event {
                 InternalEvent::ScaleFactorChanged {
@@ -243,7 +246,7 @@ impl EventLoopRunner {
     }
 
     fn dispatch_buffered_events(&self) {
-        loop {
+        while !self.should_buffer() {
             // Release the `RefMut` borrow BEFORE invoking the application handler so nested
             // events pushed during dispatch never trigger a `RefCell` double-borrow panic.
             let next = self.event_buffer.borrow_mut().pop_front();
@@ -288,13 +291,18 @@ impl EventLoopRunner {
             (Uninitialized, Destroyed) => {
                 self.call_new_events(true);
                 self.finish_main_events();
+                self.dispatch_buffered_events();
                 self.call_event_handler(InternalEvent::LoopExiting);
             }
             (Idle, HandlingMainEvents) => self.call_new_events(false),
-            (Idle, Destroyed) => self.call_event_handler(InternalEvent::LoopExiting),
+            (Idle, Destroyed) => {
+                self.dispatch_buffered_events();
+                self.call_event_handler(InternalEvent::LoopExiting);
+            }
             (HandlingMainEvents, Idle) => self.finish_main_events(),
             (HandlingMainEvents, Destroyed) => {
                 self.finish_main_events();
+                self.dispatch_buffered_events();
                 self.call_event_handler(InternalEvent::LoopExiting);
             }
             (_, Uninitialized) => panic!("cannot move Win32 runner back to Uninitialized"),
@@ -303,7 +311,9 @@ impl EventLoopRunner {
     }
 
     fn finish_main_events(&self) {
+        self.dispatch_buffered_events();
         self.call_event_handler(InternalEvent::AboutToWait);
+        self.dispatch_buffered_events();
         self.last_events_cleared.set(now());
     }
 
@@ -325,8 +335,11 @@ impl EventLoopRunner {
             }
         };
         self.call_event_handler(InternalEvent::NewEvents(cause));
-        if init { self.call_event_handler(InternalEvent::Resumed); }
         self.dispatch_buffered_events();
+        if init {
+            self.call_event_handler(InternalEvent::Resumed);
+            self.dispatch_buffered_events();
+        }
     }
 }
 
@@ -335,11 +348,16 @@ impl EventLoopRunner {
 pub(crate) struct EventLoopThreadExecutor {
     thread_id: u32,
     target_window: SendHwnd,
+    loop_running: Arc<AtomicBool>,
 }
 
 impl EventLoopThreadExecutor {
-    pub(crate) fn new(thread_id: u32, target_window: HWND) -> Self {
-        Self { thread_id, target_window: SendHwnd(target_window) }
+    pub(crate) fn new(
+        thread_id: u32,
+        target_window: HWND,
+        loop_running: Arc<AtomicBool>,
+    ) -> Self {
+        Self { thread_id, target_window: SendHwnd(target_window), loop_running }
     }
 
     #[inline]
@@ -348,26 +366,41 @@ impl EventLoopThreadExecutor {
         self.thread_id == unsafe { GetCurrentThreadId() }
     }
 
-    pub(crate) fn execute_in_thread<F>(&self, mut function: F)
+    /// Runs `function` inline on the UI thread or posts it while the loop is running.
+    /// Returns `false` if rejected after loop exit or `PostMessageW` failure, dropping `function`
+    /// immediately so channel senders never hang callers or leak boxed closures.
+    pub(crate) fn execute_in_thread_checked<F>(&self, mut function: F) -> bool
     where
         F: FnMut() + Send + 'static,
     {
         if self.in_event_loop_thread() {
             function();
-        } else {
-            let boxed: ThreadExecFn = Box::new(Box::new(function));
-            let raw_ptr = Box::into_raw(boxed);
-            let raw = raw_ptr.expose_provenance();
-            // SAFETY: `thread_event_target_callback` reclaims `raw_ptr` on success; on failure we
-            // reclaim and drop `raw_ptr` immediately to avoid leaks and unblock channel waiters.
-            let posted = unsafe {
-                PostMessageW(Some(self.target_window.raw()), EXEC_MSG_ID.get(), WPARAM(raw), LPARAM(0))
-            };
-            if posted.is_err() {
-                // SAFETY: `PostMessageW` failed, so we retain unique ownership of `raw_ptr`.
-                drop(unsafe { Box::from_raw(raw_ptr) });
-            }
+            return true;
         }
+        if !self.loop_running.load(Ordering::Acquire) {
+            return false;
+        }
+        let boxed: ThreadExecFn = Box::new(Box::new(function));
+        let raw_ptr = Box::into_raw(boxed);
+        let raw = raw_ptr.expose_provenance();
+        // SAFETY: `thread_event_target_callback` reclaims `raw_ptr` on success; on failure we
+        // reclaim and drop `raw_ptr` immediately to avoid leaks and unblock channel waiters.
+        let posted = unsafe {
+            PostMessageW(Some(self.target_window.raw()), EXEC_MSG_ID.get(), WPARAM(raw), LPARAM(0))
+        };
+        if posted.is_err() {
+            // SAFETY: `PostMessageW` failed, so we retain unique ownership of `raw_ptr`.
+            drop(unsafe { Box::from_raw(raw_ptr) });
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn execute_in_thread<F>(&self, function: F)
+    where
+        F: FnMut() + Send + 'static,
+    {
+        ignore(self.execute_in_thread_checked(function));
     }
 }
 
@@ -427,11 +460,16 @@ pub(crate) struct Win32ActiveLoop {
     pub(crate) thread_id: u32,
     pub(crate) thread_msg_target: HWND,
     pub(crate) runner_shared: EventLoopRunnerShared,
+    pub(crate) loop_running: Arc<AtomicBool>,
 }
 
 impl Win32ActiveLoop {
     pub(crate) fn create_thread_executor(&self) -> EventLoopThreadExecutor {
-        EventLoopThreadExecutor::new(self.thread_id, self.thread_msg_target)
+        EventLoopThreadExecutor::new(
+            self.thread_id,
+            self.thread_msg_target,
+            Arc::clone(&self.loop_running),
+        )
     }
 }
 
@@ -504,7 +542,12 @@ pub(crate) fn build_event_loop<T: Send + 'static>(
         user_events: Arc::new(Mutex::new(VecDeque::new())),
         next_event_id: Arc::new(AtomicU64::new(1)),
         closed: Arc::new(AtomicBool::new(false)),
-        active: Win32ActiveLoop { thread_id, thread_msg_target, runner_shared },
+        active: Win32ActiveLoop {
+            thread_id,
+            thread_msg_target,
+            runner_shared,
+            loop_running: Arc::new(AtomicBool::new(true)),
+        },
         high_resolution_timer: None,
     })))
 }
@@ -583,8 +626,10 @@ impl<T: Send + 'static> PlatformEventLoop<T> for Win32EventLoop<T> {
         };
 
         self.closed.store(true, Ordering::Release);
+        self.active.loop_running.store(false, Ordering::Release);
         runner.loop_destroyed();
         self.drain_pending_user_events();
+        drain_queued_exec_messages(self.active.thread_msg_target);
         let exit_panic = runner.take_panic_error();
         runner.reset_runner();
         if let Err(payload) = exit_panic { panic::resume_unwind(payload); }
@@ -595,9 +640,22 @@ impl<T: Send + 'static> PlatformEventLoop<T> for Win32EventLoop<T> {
 impl<T: Send + 'static> Drop for Win32EventLoop<T> {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
+        self.active.loop_running.store(false, Ordering::Release);
         self.drain_pending_user_events();
+        drain_queued_exec_messages(self.active.thread_msg_target);
         // SAFETY: destroys the event-loop's private helper HWND on loop teardown.
         ignore(unsafe { DestroyWindow(self.active.thread_msg_target) });
+    }
+}
+
+fn drain_queued_exec_messages(target: HWND) {
+    let mut msg = MSG::default();
+    let exec_msg = EXEC_MSG_ID.get();
+    // SAFETY: removes queued `EXEC_MSG_ID` closures for `target` so none leak on shutdown.
+    while unsafe { PeekMessageW(&mut msg, Some(target), exec_msg, exec_msg, PM_REMOVE) }.as_bool() {
+        let fn_ptr = std::ptr::with_exposed_provenance_mut::<Box<dyn FnMut()>>(msg.wParam.0);
+        // SAFETY: reclaims closure boxed by `EventLoopThreadExecutor` without executing it.
+        drop(unsafe { Box::from_raw(fn_ptr) });
     }
 }
 
@@ -619,7 +677,7 @@ fn dispatch_peeked_messages(runner: &EventLoopRunner) {
 }
 
 /// Creates the hidden, DWM-cloaked thread-event-target helper window (`DWMWA_CLOAK = TRUE`).
-fn create_event_target_window() -> HWND {
+pub(super) fn create_event_target_window() -> HWND {
     let class_name = encode_wide("Rune Thread Event Target");
     let hinstance = get_instance_handle();
     let wc = WNDCLASSEXW {
@@ -651,7 +709,7 @@ fn create_event_target_window() -> HWND {
     hwnd
 }
 
-fn insert_event_target_window_data(hwnd: HWND, runner: EventLoopRunnerShared) {
+pub(super) fn insert_event_target_window_data(hwnd: HWND, runner: EventLoopRunnerShared) {
     let data = Box::into_raw(Box::new(ThreadMsgTargetData {
         event_loop_runner: runner,
         userdata_removed: Cell::new(false),

@@ -51,7 +51,8 @@ thread_local! {
 }
 
 fn ensure_com_initialized() {
-    if COM_GUARD.with(|slot| slot.borrow().is_some()) {
+    let initialized = COM_GUARD.with(|slot| slot.borrow().is_some());
+    if initialized {
         return;
     }
     // SAFETY: initializes single-threaded COM with no TLS `RefCell` borrow held.
@@ -83,7 +84,8 @@ pub(crate) fn restore_exclusive_display_mode() {
 /// Lazily initializes `ITaskbarList` and adds or removes `hwnd` from the Windows taskbar.
 pub(crate) unsafe fn set_skip_taskbar(hwnd: HWND, skip: bool) {
     ensure_com_initialized();
-    let tb = match TASKBAR_LIST.with(|slot| slot.borrow().clone()) {
+    let cached = TASKBAR_LIST.with(|slot| slot.borrow().clone());
+    let tb = match cached {
         Some(tb) => tb,
         None => {
             // SAFETY: standard COM activation of `CLSID_TaskbarList` with no TLS borrow held.
@@ -91,7 +93,8 @@ pub(crate) unsafe fn set_skip_taskbar(hwnd: HWND, skip: bool) {
             else { return };
             // SAFETY: `tb` was freshly created on this STA thread; no TLS borrow is held.
             if unsafe { tb.HrInit() }.is_err() { return; }
-            TASKBAR_LIST.with(|slot| *slot.borrow_mut() = Some(tb.clone()));
+            let retired = TASKBAR_LIST.with(|slot| slot.borrow_mut().replace(tb.clone()));
+            drop(retired);
             tb
         }
     };
@@ -102,7 +105,8 @@ pub(crate) unsafe fn set_skip_taskbar(hwnd: HWND, skip: bool) {
 /// Lazily initializes `ITaskbarList2` and marks/unmarks `hwnd` as fullscreen for shell z-order.
 pub(crate) unsafe fn taskbar_mark_fullscreen(hwnd: HWND, fullscreen: bool) {
     ensure_com_initialized();
-    let tb = match TASKBAR_LIST2.with(|slot| slot.borrow().clone()) {
+    let cached = TASKBAR_LIST2.with(|slot| slot.borrow().clone());
+    let tb = match cached {
         Some(tb) => tb,
         None => {
             // SAFETY: standard COM activation of `ITaskbarList2` with no TLS borrow held.
@@ -110,7 +114,8 @@ pub(crate) unsafe fn taskbar_mark_fullscreen(hwnd: HWND, fullscreen: bool) {
             else { return };
             // SAFETY: `tb` was freshly created on this STA thread; no TLS borrow is held.
             if unsafe { tb.HrInit() }.is_err() { return; }
-            TASKBAR_LIST2.with(|slot| *slot.borrow_mut() = Some(tb.clone()));
+            let retired = TASKBAR_LIST2.with(|slot| slot.borrow_mut().replace(tb.clone()));
+            drop(retired);
             tb
         }
     };
@@ -341,7 +346,8 @@ pub(crate) fn apply_fullscreen_transition(
 
 /// Keeps fullscreen windows snapped to their monitor during `WM_WINDOWPOSCHANGING`.
 pub(crate) unsafe fn handle_windowposchanging(window: HWND, lparam: LPARAM, userdata: &WindowData) {
-    let Some(fullscreen) = userdata.window_state_lock().fullscreen.clone() else { return };
+    let fullscreen = userdata.window_state_lock().fullscreen.clone();
+    let Some(fullscreen) = fullscreen else { return };
     let wp_ptr = std::ptr::with_exposed_provenance_mut::<WINDOWPOS>(lparam.0 as usize);
     // SAFETY: `lparam` points to a valid `WINDOWPOS` during `WM_WINDOWPOSCHANGING`.
     let wp = unsafe { wp_ptr.read() };

@@ -182,11 +182,14 @@ impl Win32Window {
             Some(ic) => ic.set_for_window(self.hwnd(), icon_type),
             None => unset_for_window(self.hwnd(), icon_type),
         }
-        let mut state = self.window_state_lock();
-        match icon_type {
-            IconType::Small => state.window_icon = win_icon,
-            IconType::Big => state.taskbar_icon = win_icon,
-        }
+        let retired = {
+            let mut state = self.window_state_lock();
+            match icon_type {
+                IconType::Small => mem::replace(&mut state.window_icon, win_icon),
+                IconType::Big => mem::replace(&mut state.taskbar_icon, win_icon),
+            }
+        };
+        drop(retired);
     }
 
     fn start_os_drag(&self, wparam: usize) {
@@ -220,7 +223,11 @@ impl Win32Window {
             window: SendHwnd(hwnd),
             window_state: Arc::new(Mutex::new(WindowState::new(&WindowAttributes::default(), 1.0, Theme::Light, None))),
             destroyed,
-            thread_executor: EventLoopThreadExecutor::new(thread_id, HWND::default()),
+            thread_executor: EventLoopThreadExecutor::new(
+                thread_id,
+                HWND::default(),
+                Arc::new(AtomicBool::new(false)),
+            ),
         }
     }
 }
@@ -300,34 +307,38 @@ impl PlatformWindow for Win32Window {
             .map_err(|_| NotSupportedError::with_reason("GetWindowRect failed"))
     }
     fn set_outer_position(&self, position: Position) {
-        let pos = position.to_physical::<i32>(self.scale_factor());
-        self.update_flags(|f| f.set(WindowFlags::MAXIMIZED, false));
-        // SAFETY: moves `hwnd` without resizing or activating.
-        unsafe {
-            crate::win32::ignore(SetWindowPos(
-                self.hwnd(), None, pos.x, pos.y, 0, 0,
-                SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
-            ));
-            crate::win32::ignore(InvalidateRgn(self.hwnd(), None, false));
-        }
+        let (window, state) = (self.window, Arc::clone(&self.window_state));
+        self.thread_executor.execute_in_thread(move || {
+            let hwnd = window.raw();
+            let pos = position.to_physical::<i32>(state.lock().unwrap_or_else(|e| e.into_inner()).scale_factor);
+            WindowState::set_window_flags(state.lock().unwrap_or_else(|e| e.into_inner()), hwnd, |f| {
+                f.set(WindowFlags::MAXIMIZED, false);
+            });
+            // SAFETY: moves `hwnd` on the UI thread outside any lock without resizing or activating.
+            unsafe {
+                crate::win32::ignore(SetWindowPos(
+                    hwnd, None, pos.x, pos.y, 0, 0,
+                    SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
+                ));
+                crate::win32::ignore(InvalidateRgn(hwnd, None, false));
+            }
+        });
     }
-    fn inner_size(&self) -> PhysicalSize<u32> {
-        let mut rect = RECT::default();
-        // SAFETY: queries client dimensions of `hwnd`.
-        if unsafe { GetClientRect(self.hwnd(), &mut rect) }.is_ok() {
-            PhysicalSize::new((rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32)
-        } else {
-            PhysicalSize::new(0, 0)
-        }
-    }
+    fn inner_size(&self) -> PhysicalSize<u32> { client_inner_size(self.hwnd()) }
     fn request_inner_size(&self, size: Size) -> Option<PhysicalSize<u32>> {
-        let physical = size.to_physical::<u32>(self.scale_factor());
-        if physical != self.inner_size() {
-            self.update_flags(|f| f.set(WindowFlags::MAXIMIZED, false));
-            // Copy flags and release mutex BEFORE `set_size` (`SetWindowPos`).
-            let flags = self.window_state_lock().window_flags;
-            flags.set_size(self.hwnd(), physical);
-        }
+        let (window, state) = (self.window, Arc::clone(&self.window_state));
+        self.thread_executor.execute_in_thread(move || {
+            let hwnd = window.raw();
+            let physical = size.to_physical::<u32>(state.lock().unwrap_or_else(|e| e.into_inner()).scale_factor);
+            if physical != client_inner_size(hwnd) {
+                WindowState::set_window_flags(state.lock().unwrap_or_else(|e| e.into_inner()), hwnd, |f| {
+                    f.set(WindowFlags::MAXIMIZED, false);
+                });
+                // Copy post-update flags and release mutex BEFORE `set_size` (`SetWindowPos`).
+                let flags = state.lock().unwrap_or_else(|e| e.into_inner()).window_flags;
+                flags.set_size(hwnd, physical);
+            }
+        });
         None
     }
     fn outer_size(&self) -> PhysicalSize<u32> {
@@ -466,11 +477,13 @@ impl PlatformWindow for Win32Window {
         });
     }
     fn set_theme(&self, theme: Option<Theme>) {
-        // Call `try_theme` OUTSIDE `window_state_lock()` to prevent re-entrant mutex deadlocks.
-        let current = try_theme(self.hwnd(), theme);
-        let mut state = self.window_state_lock();
-        state.preferred_theme = theme;
-        state.current_theme = current;
+        let (window, state) = (self.window, Arc::clone(&self.window_state));
+        self.thread_executor.execute_in_thread(move || {
+            // Store `preferred_theme` BEFORE `try_theme`, outside `window_state_lock()`.
+            state.lock().unwrap_or_else(|e| e.into_inner()).preferred_theme = theme;
+            let current = try_theme(window.raw(), theme);
+            state.lock().unwrap_or_else(|e| e.into_inner()).current_theme = current;
+        });
     }
     fn theme(&self) -> Option<Theme> { Some(self.window_state_lock().current_theme) }
     fn set_content_protected(&self, protected: bool) {
@@ -481,7 +494,11 @@ impl PlatformWindow for Win32Window {
     fn set_cursor(&self, cursor: Cursor) {
         match cursor {
             Cursor::Icon(icon) => {
-                self.window_state_lock().mouse.selected_cursor = SelectedCursor::Named(icon);
+                let retired = {
+                    let mut state = self.window_state_lock();
+                    mem::replace(&mut state.mouse.selected_cursor, SelectedCursor::Named(icon))
+                };
+                drop(retired);
                 self.thread_executor.execute_in_thread(move || {
                     // SAFETY: loads and applies stock cursor on the UI thread.
                     unsafe {
@@ -493,8 +510,11 @@ impl PlatformWindow for Win32Window {
             }
             Cursor::Custom(custom) => match create_custom_cursor(custom.source()) {
                 Ok(raii) => {
-                    self.window_state_lock().mouse.selected_cursor =
-                        SelectedCursor::Custom(Arc::clone(&raii));
+                    let retired = {
+                        let mut state = self.window_state_lock();
+                        mem::replace(&mut state.mouse.selected_cursor, SelectedCursor::Custom(Arc::clone(&raii)))
+                    };
+                    drop(retired);
                     self.thread_executor.execute_in_thread(move || {
                         // SAFETY: applies owned custom cursor handle on the UI thread.
                         let _ = unsafe { SetCursor(Some(raii.as_raw_handle())) };
@@ -516,28 +536,34 @@ impl PlatformWindow for Win32Window {
             .map_err(|err| ExternalError::Os(OsError::new(err.to_string())))
     }
     fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), ExternalError> {
-        let (window, state) = (self.window, Arc::clone(&self.window_state));
+        if self.destroyed.load(Ordering::Acquire) { return Err(ExternalError::Ignored); }
+        if self.thread_executor.in_event_loop_thread() {
+            return apply_cursor_grab(&self.window_state, self.hwnd(), mode);
+        }
+        let (window, state, destroyed) =
+            (self.window, Arc::clone(&self.window_state), Arc::clone(&self.destroyed));
         let (tx, rx) = mpsc::channel();
-        self.thread_executor.execute_in_thread(move || {
-            let res = MouseProperties::set_cursor_flags_unlocked(&state, window.raw(), |f| {
-                f.set(CursorFlags::GRABBED, mode != CursorGrabMode::None);
-                f.set(CursorFlags::LOCKED, mode == CursorGrabMode::Locked);
-            })
-            .map_err(|err| ExternalError::Os(OsError::new(err.to_string())));
+        let queued = self.thread_executor.execute_in_thread_checked(move || {
+            let res = if destroyed.load(Ordering::Acquire) {
+                Err(ExternalError::Ignored)
+            } else {
+                apply_cursor_grab(&state, window.raw(), mode)
+            };
             crate::win32::ignore(tx.send(res));
         });
+        if !queued { return Err(ExternalError::Ignored); }
         rx.recv().unwrap_or(Err(ExternalError::Ignored))
     }
     fn set_cursor_visible(&self, visible: bool) {
-        let (window, state) = (self.window, Arc::clone(&self.window_state));
-        let (tx, rx) = mpsc::channel();
+        if self.destroyed.load(Ordering::Acquire) { return; }
+        let (window, state, destroyed) =
+            (self.window, Arc::clone(&self.window_state), Arc::clone(&self.destroyed));
         self.thread_executor.execute_in_thread(move || {
+            if destroyed.load(Ordering::Acquire) { return; }
             crate::win32::ignore(MouseProperties::set_cursor_flags_unlocked(&state, window.raw(), |f| {
                 f.set(CursorFlags::HIDDEN, !visible);
             }));
-            crate::win32::ignore(tx.send(()));
         });
-        crate::win32::ignore(rx.recv());
     }
     fn drag_window(&self) -> Result<(), ExternalError> {
         self.start_os_drag(HTCAPTION as usize);
@@ -594,9 +620,12 @@ impl PlatformWindow for Win32Window {
     }
     fn windows_set_taskbar_icon(&self, taskbar_icon: Option<Icon>) { self.apply_window_icon(taskbar_icon, IconType::Big); }
     fn windows_set_skip_taskbar(&self, skip: bool) {
-        self.window_state_lock().skip_taskbar = skip;
-        // SAFETY: updates lazy COM `ITaskbarList` for `self.hwnd()`.
-        unsafe { set_skip_taskbar(self.hwnd(), skip) };
+        let (window, state) = (self.window, Arc::clone(&self.window_state));
+        self.thread_executor.execute_in_thread(move || {
+            state.lock().unwrap_or_else(|e| e.into_inner()).skip_taskbar = skip;
+            // SAFETY: updates lazy STA COM `ITaskbarList` on the UI thread outside any lock.
+            unsafe { set_skip_taskbar(window.raw(), skip) };
+        });
     }
     fn windows_set_undecorated_shadow(&self, shadow: bool) {
         self.update_flags(move |f| f.set(WindowFlags::MARKER_UNDECORATED_SHADOW, shadow));
@@ -731,6 +760,24 @@ pub(crate) unsafe fn force_window_active(handle: HWND) {
         // SAFETY: brings `handle` to the foreground.
         crate::win32::ignore(unsafe { SetForegroundWindow(handle) });
     }
+}
+
+fn client_inner_size(hwnd: HWND) -> PhysicalSize<u32> {
+    let mut rect = RECT::default();
+    // SAFETY: queries client dimensions of `hwnd`.
+    if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {
+        PhysicalSize::new((rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32)
+    } else {
+        PhysicalSize::new(0, 0)
+    }
+}
+
+fn apply_cursor_grab(state: &Mutex<WindowState>, hwnd: HWND, mode: CursorGrabMode) -> Result<(), ExternalError> {
+    MouseProperties::set_cursor_flags_unlocked(state, hwnd, |f| {
+        f.set(CursorFlags::GRABBED, mode != CursorGrabMode::None);
+        f.set(CursorFlags::LOCKED, mode == CursorGrabMode::Locked);
+    })
+    .map_err(|err| ExternalError::Os(OsError::new(err.to_string())))
 }
 
 /// Packs signed 16-bit screen `(x, y)` coordinates by value into a Win32 `LPARAM`.
