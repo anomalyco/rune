@@ -68,7 +68,7 @@ pub use waveform::{
     WaveformLevel, WaveformMipmap, WaveformProgress, WaveformState,
 };
 
-pub(crate) use spec::{OpenedSink, ReopenSpec, SinkDevice, SinkError, ValidatedSpec};
+pub(crate) use spec::{OpenedSink, ReopenSpec, SinkDevice, SinkError, SinkWaker, ValidatedSpec};
 
 use buffer::PcmBuffer;
 use machine::{Event, step};
@@ -355,7 +355,9 @@ impl AudioOutput {
             let mut outcome = apply_event(&mut g, rate, Event::Play { now });
             if matches!(
                 g.phase,
-                machine::Phase::Playing { .. } | machine::Phase::Draining { .. }
+                machine::Phase::Playing { .. }
+                    | machine::Phase::Draining { .. }
+                    | machine::Phase::Interrupted { .. }
             ) {
                 g.resume_requested = true;
                 outcome.wake_worker = true;
@@ -429,6 +431,19 @@ impl AudioOutput {
         self.shared.lock_inner().phase.is_playing()
     }
 
+    /// Whether playback is currently suspended by an operating-system audio-session interruption.
+    pub fn is_interrupted(&self) -> bool {
+        self.shared.sync_inline();
+        self.shared.lock_inner().phase.is_interrupted()
+    }
+
+    /// Whether a paused or interrupted stream was draining (`finish()` was called) and will
+    /// resume draining rather than normal playback.
+    pub(super) fn is_resume_draining(&self) -> bool {
+        self.shared.sync_inline();
+        self.shared.lock_inner().phase.is_resume_draining()
+    }
+
     /// Monotonic playback position snapshot (heard frames, accepted frames, heard duration,
     /// queued frames, and device latency).
     pub fn position(&self) -> AudioPosition {
@@ -483,6 +498,8 @@ impl AudioOutput {
 mod buffer_tests;
 #[cfg(test)]
 mod coreaudio_tests;
+#[cfg(test)]
+mod interruption_tests;
 #[cfg(test)]
 mod machine_tests;
 #[cfg(test)]
