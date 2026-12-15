@@ -46,6 +46,13 @@ impl<'a> NodeRef<'a> {
 
     #[inline] pub fn is_root(&self) -> bool { self.id == self.tree.root_id() }
 
+    #[inline]
+    pub fn root(&self) -> NodeRef<'a> {
+        self.tree
+            .node_by_id(self.tree.root_id())
+            .expect("root node must exist")
+    }
+
     #[inline] pub fn is_graft(&self) -> bool { self.node.tree_id().is_some() }
 
     #[inline]
@@ -253,6 +260,25 @@ impl<'a> NodeRef<'a> {
     #[inline] pub fn is_modal(&self) -> bool { self.node.is_modal() }
 
     #[inline] pub fn is_dialog(&self) -> bool { matches!(self.role(), Role::AlertDialog | Role::Dialog) }
+
+    pub fn active_dialog(&self) -> Option<NodeRef<'a>> {
+        let mut cur = self.tree.focus();
+        while let Some(candidate) = cur {
+            if candidate.is_dialog() {
+                return Some(candidate);
+            }
+            cur = candidate.parent();
+        }
+        None
+    }
+
+    #[inline] pub fn is_busy(&self) -> bool { self.node.is_busy() }
+
+    #[inline] pub fn is_multiselectable(&self) -> bool { self.node.is_multiselectable() }
+
+    #[inline] pub fn numeric_value_step(&self) -> Option<f64> { self.node.numeric_value_step() }
+
+    #[inline] pub fn has_role_description(&self) -> bool { self.node.role_description().is_some() }
 
     #[inline] pub fn clips_children(&self) -> bool { self.node.clips_children() }
 

@@ -474,11 +474,19 @@ impl RuntimeCore {
             {
                 r[3] = b;
             }
-            let (hairline_alpha, growth_card_clamped) = if n.vis.cold.get().is_some() {
+            let (hairline_alpha, covers_growth_edge) = if n.vis.cold.get().is_some() {
                 motion_cold::apply_hairline_and_growth_card_cold(n, r_paint_exact, pcold.growth_bottom, sc, s, &mut r, &mut r_exact)
             } else {
                 (1.0, false)
             };
+            // Keep the rim opaque even when only the growth feather reaches it.
+            // A closer viewport fade and the ancestor clip still belong to the caller.
+            if covers_growth_edge && let Some(gb) = pcold.growth_bottom
+                && (fade_origin[3] - gb).abs() < 0.5
+            {
+                fade[3] = 0.0;
+                fade_origin[3] = NO_CLIP[3];
+            }
             let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
             // `El::rotate`: this subtree draws into a layer turned about its origin.
             // The layer takes the clips from above; the node's own clips apply inside, upright.
@@ -513,8 +521,8 @@ impl RuntimeCore {
             let radii = p.radius.0.map(|v| v * sc * s);
 
             let mut growth_bottom = pcold.growth_bottom;
-            let mut mixed_mask_fade = if !p.mask.is_none() || row_mask >= 0.0 || growth_card_clamped {
-                self.apply_node_mask_and_row_fade(i, &p, r, sc * s, row_mask, growth_card_clamped, pcold.growth_bottom, &mut growth_bottom, (&mut clip, &mut fade, &mut fade_origin))
+            let mut mixed_mask_fade = if !p.mask.is_none() || row_mask >= 0.0 {
+                self.apply_node_mask_and_row_fade(i, &p, r, sc * s, row_mask, &mut growth_bottom, (&mut clip, &mut fade, &mut fade_origin))
             } else { None };
             let m = filter_margin + 2.0;
             let n = &self.tree.nodes[i];
