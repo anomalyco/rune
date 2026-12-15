@@ -73,6 +73,7 @@ pub(crate) use codec_stubs::pdf;
 pub mod pixels;
 #[doc(hidden)]
 pub mod place;
+mod png_encode;
 mod probe;
 mod readback;
 mod residency;
@@ -272,6 +273,7 @@ pub use mips::take_sub_mip_builds_on_current_thread;
 pub use pdf::{PageImage, PdfPreview, PdfPreviewError};
 pub use pixels::Pixels;
 pub use place::{Align, ImageFilter, PixelsWrap, SurfaceFit, SurfacePlace};
+pub use png_encode::encode_png_rgba8;
 pub use probe::{RasterFormat, RasterInfo, probe_raster, probe_raster_with_format};
 #[doc(hidden)]
 pub use readback::CopyPixels;
