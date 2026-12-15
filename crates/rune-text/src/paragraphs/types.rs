@@ -341,6 +341,9 @@ impl ParagraphLayout {
     /// Wrap width (device px) this layout was broken at, for single-width ownership transfer.
     #[inline] #[doc(hidden)] pub const fn max_width(&self) -> Option<f32> { self.max_width }
 
+    /// Alignment this layout was broken at, for verifying cached or measured paragraph reuse.
+    #[inline] #[doc(hidden)] pub const fn align(&self) -> Alignment { self.align }
+
     /// Whether some of its paragraphs wait to be shaped.
     pub fn waiting(&self) -> bool {
         self.lazy.is_some()

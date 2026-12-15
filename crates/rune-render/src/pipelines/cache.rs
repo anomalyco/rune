@@ -33,6 +33,7 @@ use std::{
 mod compact;
 pub mod disk;
 mod element_shaders;
+pub(crate) mod fill_coord;
 mod gauge;
 pub mod types;
 pub use types::*;
@@ -370,6 +371,7 @@ pub struct DevicePipelineCache {
     #[cfg(target_os = "windows")]
     shader_builds: std::sync::RwLock<()>,
     pinned_coordinator: Arc<crate::variant::coord::PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>>,
+    fill_coordinator: fill_coord::FillPipelineCoordinator,
     #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
     save_coordinator: std::sync::OnceLock<Arc<super::vulkan_cache::SaveCoordinator>>,
     #[cfg(target_os = "macos")]
@@ -409,8 +411,10 @@ impl DevicePipelineCache {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let pinned_coordinator = Arc::new(crate::variant::coord::PinnedCoordinator::new());
+            let fill_coordinator = fill_coord::FillPipelineCoordinator::new();
             if id.is_none() {
                 pinned_coordinator.mark_shutdown();
+                fill_coordinator.mark_shutdown();
             }
             Self {
                 id,
@@ -420,6 +424,7 @@ impl DevicePipelineCache {
                 #[cfg(target_os = "windows")]
                 shader_builds: std::sync::RwLock::new(()),
                 pinned_coordinator,
+                fill_coordinator,
                 #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
                 save_coordinator: std::sync::OnceLock::new(),
                 #[cfg(target_os = "macos")]
@@ -474,9 +479,11 @@ impl DevicePipelineCache {
         // in between sees `put_pinned_returning_displaced` return `PublishOutcome::Rejected` and
         // aborts without returning evicted pipelines to waiters.
         #[cfg(not(target_arch = "wasm32"))]
-        self.evicted.store(true, Ordering::Release);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.pinned_coordinator.mark_shutdown();
+        {
+            self.evicted.store(true, Ordering::Release);
+            self.pinned_coordinator.mark_shutdown();
+            self.fill_coordinator.mark_shutdown();
+        }
         #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
         if let Some(coord) = self.save_coordinator.get() {
             coord.mark_shutdown();
@@ -743,7 +750,10 @@ impl Drop for DevicePipelineGuard {
             #[cfg(target_arch = "wasm32")]
             crate::upload::on_wasm_device_teardown(with_registry(|r| r.iter().any(|(_, w)| w.upgrade().is_some_and(|c| !c.is_evicted()))));
             #[cfg(not(target_arch = "wasm32"))]
-            self.cache.pinned_coordinator.shutdown_and_join();
+            {
+                self.cache.pinned_coordinator.shutdown_and_join();
+                self.cache.fill_coordinator.shutdown_and_join();
+            }
             #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
             if let Some(coord) = self.cache.save_coordinator.get() {
                 coord.shutdown_and_join();

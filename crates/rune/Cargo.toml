@@ -25,10 +25,16 @@ json = ["dep:serde_json", "rune-core/json", "rune-edit/json", "rune-image/json"]
 # when this feature is off.
 cpu-boot = []
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
-# to when the app registers none. Native Inter faces are DEFLATE-packed at build time (~0.57 MiB
-# compressed vs ~1.19 MiB raw) and inflated lazily on first use. Disable when AppSpec::fonts
-# supplies the app's own fonts to omit the bytes completely.
-embedded-fonts = ["rune-text/embedded-fonts"]
+# to when the app registers none. Enables both `embedded-sans` and `embedded-mono`. Disable when
+# `AppSpec::fonts` supplies the app's own fonts, or opt into only `embedded-sans` / `embedded-mono`
+# with `default-features = false`.
+embedded-fonts = ["embedded-sans", "embedded-mono", "rune-text/embedded-fonts"]
+# Bundle Inter (Regular, Medium, SemiBold) without bundling IBM Plex Mono on web.
+embedded-sans = ["rune-text/embedded-sans"]
+# Alias for `embedded-sans`.
+embedded-inter = ["embedded-sans"]
+# Bundle IBM Plex Mono Regular on browser `wasm32` without bundling Inter.
+embedded-mono = ["rune-text/embedded-mono"]
 # Web (`wasm32`): enable JS Promise Integration (JSPI) task fibers (`rune::task::start_runners`,
 # `rune::task::wait`, `rune::task::sleep`). Automatically compiled out when building with
 # `target_feature = "atomics"`, where `js-sys` omits `jspi_block_on_promise`. Off (for example with
@@ -77,6 +83,12 @@ hot = ["dep:subsecond", "dep:dioxus-devtools", "devtools"]
 # reject an app built with it. Off, the lookup isn't compiled in, and a non-key overlay's
 # cursor shows only while its app is frontmost.
 macos-background-cursor = []
+# macOS: opt-in tunable behind-window blur (`SystemMaterial::Backdrop`) via runtime-probed
+# QuartzCore `CABackdropLayer` and `CAFilter` classes for explicit blur radius, saturation,
+# brightness, lift, and highlight/shadow shaping. Private API: App Store review may reject an app
+# built with it. Off by default: no private QuartzCore class or selector names are compiled in, and
+# `SystemMaterial::Backdrop` falls back cleanly to `SystemMaterial::Popover`.
+macos-backdrop = []
 # Windows 11 Build 22000+: opt-in per-element behind-window blur for `El::system_material` on
 # transparent DirectComposition windows and overlays using documented `DWMWA_USE_HOSTBACKDROPBRUSH`
 # and `Windows.UI.Composition` (`Compositor::CreateHostBackdropBrush`). Off by default while live

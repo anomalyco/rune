@@ -367,7 +367,7 @@ pub(crate) fn register_blob_with(
 /// using an explicit [`FaceWeights`] declaration snapshot `faces`. Resolves any declared override
 /// in O(1) without constructing a probe `Collection` and skips scanning OpenType `name` records on
 /// startup.
-#[cfg(any(test, feature = "embedded-fonts"))]
+#[cfg(any(test, feature = "embedded-sans"))]
 pub(crate) fn register_canonical_blob_with(
     collection: &mut Collection,
     blob: Blob<u8>,
@@ -390,9 +390,9 @@ pub(crate) fn register_canonical_blob_with(
 #[doc(hidden)]
 pub fn warm_default_fonts() {
     let shared = crate::system::shared_fonts::SharedDefaultFonts::global();
-    #[cfg(any(test, feature = "embedded-fonts"))]
+    #[cfg(any(test, feature = "embedded-sans"))]
     shared.warm_remaining_bundled_inter();
-    #[cfg(not(any(test, feature = "embedded-fonts")))]
+    #[cfg(not(any(test, feature = "embedded-sans")))]
     let _ = shared;
 }
 

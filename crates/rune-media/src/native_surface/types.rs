@@ -4,7 +4,7 @@
 use super::android;
 #[cfg(target_os = "linux")]
 use super::linux;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use super::macos;
 use super::release;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
@@ -256,7 +256,7 @@ impl WebVideoFrame {
 
 pub(crate) enum Source {
     Bytes(ByteFrame),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     PixelBuffer(macos::PixelBuffer),
     #[cfg(target_os = "windows")]
     Shared(windows::SharedTexture),

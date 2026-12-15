@@ -5,6 +5,7 @@
 pub(crate) mod rng;
 
 mod handoff_machine_torture;
+mod mac_team_policy_tests;
 mod machine_torture;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 mod plist_version_key_tests;
@@ -82,7 +83,7 @@ mod tar_zst_torture;
 mod delta_torture;
 
 #[cfg(all(
-    feature = "packaging",
+    feature = "manifest-sign",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
 mod packaging_torture;

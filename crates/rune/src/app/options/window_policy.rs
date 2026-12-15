@@ -18,6 +18,16 @@ impl<S: 'static> App<S> {
         ///     .run();
         /// ```
         windows_window(options: crate::WindowsWindowOptions) => windows_window;
+        /// Linux/BSD native window policy, retained across recreation and ignored on other platforms.
+        ///
+        /// ```no_run
+        /// use rune::{App, AppSpec, LinuxWindowOptions, el};
+        ///
+        /// App::new(AppSpec::new("Panel", (320.0, 200.0), || (), |_, _| el()))
+        ///     .linux_window(LinuxWindowOptions::default().skip_taskbar(true))
+        ///     .run();
+        /// ```
+        linux_window(options: crate::LinuxWindowOptions) => linux_window;
         /// Requests that the platform keep the display awake while this window is shown (default
         /// `false`). Toggle at runtime with [`Tx::set_keep_awake`](crate::Tx::set_keep_awake) or
         /// [`WindowHandle::set_keep_awake`](crate::WindowHandle::set_keep_awake).
@@ -203,8 +213,8 @@ impl<S: 'static> App<S> {
     }
 
     /// Portable and platform options for this app's window (transparency, size limits,
-    /// resizability, `.macos(...)`, `.windows(...)`, `WindowOptions::launcher_panel()`, ...).
-    /// Replaces prior `macos_window` / `windows_window` settings while preserving prior
+    /// resizability, `.macos(...)`, `.windows(...)`, `.linux(...)`, `WindowOptions::launcher_panel()`, ...).
+    /// Replaces prior `macos_window` / `windows_window` / `linux_window` settings while preserving prior
     /// `resize_edges` and `transient_for` / `modal` overrides unless `options` sets them
     /// explicitly. `WindowSpec::from_app` starts from them, and `WindowSpec::options` replaces
     /// them. On web
@@ -212,7 +222,7 @@ impl<S: 'static> App<S> {
     /// canvas or `RuneView` surface transparent so content behind it shows through; desktop-only
     /// fields (size limits, resizability, placement) are ignored.
     pub fn window_options(mut self, options: crate::WindowOptions) -> Self {
-        options.apply_to(&mut self.window_options, &mut self.macos_window, &mut self.windows_window, &mut self.resize_edges, &mut self.transient);
+        options.apply_to(&mut self.window_options, &mut self.macos_window, &mut self.windows_window, &mut self.linux_window, &mut self.resize_edges, &mut self.transient);
         self.placement.override_from_options(&self.window_options);
         self
     }

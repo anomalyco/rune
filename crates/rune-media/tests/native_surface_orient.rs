@@ -15,7 +15,7 @@ fn public_push_bytes_oriented_api() {
     assert!(surface.push_bytes_oriented(synthetic(16, 8, 2), 2, Orient([2, 0, 0, 1])).is_err());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[test]
 fn public_push_oriented_macos_api() {
     use rune_media::native_surface::macos::PixelBuffer;

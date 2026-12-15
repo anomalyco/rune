@@ -760,9 +760,9 @@ pub use window::{
     WindowBackdrop, WindowHandle, spec as windows,
 };
 pub use windows::{
-    AnyWindowSpec, Display, MacColorSpace, MacTabbingMode, MacWindowOptions, ResizeAnchor,
-    ResizeEdge, ResizeEdges, RunOptions, SharedWindowSpec, TransientOutcome, TransientParent,
-    WindowOptions, WindowPlacement, WindowSpec, WindowsWindowOptions, open_window,
+    AnyWindowSpec, Display, LinuxWindowOptions, MacColorSpace, MacTabbingMode, MacWindowOptions,
+    ResizeAnchor, ResizeEdge, ResizeEdges, RunOptions, SharedWindowSpec, TransientOutcome,
+    TransientParent, WindowOptions, WindowPlacement, WindowSpec, WindowsWindowOptions, open_window,
 };
 pub use winit::raw_window_handle;
 

@@ -115,6 +115,30 @@ fn has_waiting_outside(ps: &[Paragraph], head_len: usize, tail_start: usize) -> 
     None
 }
 
+/// Maximum number of dirty-region newlines that [`TextSystem::try_splice_paragraphs`] may shape
+/// eagerly before falling back to `lay_out_paragraphs` for deferred run construction.
+///
+/// For editable, non-`by_line` fields at a definite positive width (`max_width > 0.0`) outside
+/// narrow min-content mode, `key_paragraphs` shapes up to `EAGER_START + EAGER_END` (28) lines
+/// (`0..=27` newlines) eagerly with zero deferred runs, so falling back at `LAZY_MIN` (8) only
+/// rebuilds the paragraph list without deferring any lines.
+pub(super) fn eager_edit_newline_cap(
+    spec: &TextInput<'_>,
+    input: bool,
+    max_width: Option<f32>,
+    ascii: Option<&AsciiLine>,
+) -> usize {
+    if input
+        && !spec.by_line
+        && max_width.is_some_and(|w| w > 0.0)
+        && (spec.wrap_anywhere || ascii.is_none_or(|a| !a.narrow(max_width)))
+    {
+        EAGER_START + EAGER_END
+    } else {
+        LAZY_MIN
+    }
+}
+
 /// Result of [`TextSystem::try_splice_paragraphs`]: either an incremental splice succeeded,
 /// the edit fell outside the fast splice preconditions (`Fallback`, keeping `ReuseBounds`), or
 /// `LazyContent::splice_checked` detected mismatched retained bytes (`RejectBounds`, requiring
@@ -196,7 +220,21 @@ impl TextSystem {
         } else {
             content.len()
         };
-        if dirty_end < at || (can_defer && dirty_end - at > LAZY_MIN && count_newlines(&bytes[at..dirty_end]) >= LAZY_MIN) {
+        if dirty_end < at {
+            return SpliceOutcome::Fallback;
+        }
+        let dirty_newlines = if can_defer && dirty_end - at >= LAZY_MIN {
+            count_newlines(&bytes[at..dirty_end])
+        } else {
+            0
+        };
+        let newline_cap = eager_edit_newline_cap(
+            spec,
+            input,
+            max_width,
+            prev_ref.lazy.as_deref().map(|l| l.ascii.as_ref()),
+        );
+        if can_defer && dirty_newlines >= newline_cap {
             return SpliceOutcome::Fallback;
         }
         let Some(prev_keyed_ref) = prev_ref.keyed.as_ref() else {
@@ -219,6 +257,15 @@ impl TextSystem {
         let mut dirty_found = take_dirty_found();
         dirty_found.clear();
         key_paragraphs(spec, layout_spans, style_key, layout_disjoint, at, dirty_end, head_flow, forced, None, &mut self.line_scan, &mut dirty_found);
+        // For newly eligible `LAZY_MIN..newline_cap` pastes, immediately fall back on any tail
+        // direction flip so `lay_out_paragraphs` defers a neutral waiting tail via `tail_runs`.
+        if dirty_newlines >= LAZY_MIN
+            && tail_start < ps.len()
+            && dirty_found.last().map_or(head_flow, |f| f.2) != entering
+        {
+            return_dirty_found(dirty_found);
+            return SpliceOutcome::Fallback;
+        }
         // Bounded shaped-tail direction convergence: when a direction flip reaches `tail_start`,
         // advance across up to `LAZY_MIN` already-shaped tail paragraphs until a strong character
         // restores `entering` flow; if a waiting run or `LAZY_MIN` is reached, fall back so

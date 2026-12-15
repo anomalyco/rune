@@ -84,6 +84,34 @@ pub fn sha256_checksum(bytes: &[u8]) -> Checksum {
     Checksum::Sha256(hasher.finalize().into())
 }
 
+const STREAM_HASH_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Streams `reader` in 64 KiB chunks, returning its exact byte length and [`Checksum::Sha256`]
+/// without allocating a buffer proportional to the full file size.
+pub fn sha256_reader(reader: &mut dyn std::io::Read) -> Result<(u64, Checksum), UpdateError> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_HASH_CHUNK_BYTES];
+    let mut total: u64 = 0;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total = total.checked_add(n as u64).ok_or_else(|| {
+                    UpdateError::format("artifact byte length overflow while computing SHA-256")
+                })?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(UpdateError::io(format!(
+                    "reading artifact while computing SHA-256: {e}"
+                )));
+            }
+        }
+    }
+    Ok((total, Checksum::Sha256(hasher.finalize().into())))
+}
+
 /// Input describing a binary delta patch (`rnpatch-v1` or `ocpatch-v1`) attached to a target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeltaArtifactInput {

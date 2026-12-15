@@ -121,24 +121,32 @@ impl NodesRef<'_> {
     }
 
     #[inline]
-    fn take_matching_input_paragraphs(&mut self, i: usize, avail_w: AvailableSpace, scale: f32) -> Option<TextLayout> {
+    fn take_matching_input_paragraphs(&mut self, i: usize, avail_w: AvailableSpace) -> Option<TextLayout> {
         let Self::Mut(nodes, _, _) = self else { return None };
         if nodes[i].input.is_none() || types::TreeState::node_is_secure_in(nodes, i) { return None; }
         let spec = nodes[i].text()?;
         if spec.positioned().is_some() || spec.text_path().is_some() || spec.cold.advance_in.is_some() || spec.cold.live.is_some() || spec.redacted { return None; }
-        let wrap_px = match (spec.wrap, avail_w) {
-            (true, AvailableSpace::Definite(w)) => Some(w.max(0.0) * scale + FIT_SLACK),
-            (true, AvailableSpace::MinContent) => return None,
-            _ => None,
-        };
-        matches!(nodes[i].text_layout(), Some(TextLayout::Paragraphs(p)) if p.max_width() == wrap_px)
+        match (spec.wrap, avail_w) {
+            (true, AvailableSpace::Definite(w)) if w > 0.0 => {}
+            (false, _) => {}
+            _ => return None,
+        }
+        matches!(nodes[i].text_layout(), Some(TextLayout::Paragraphs(_)))
             .then(|| nodes[i].take_text_layout())
             .flatten()
     }
 
     #[inline]
-    fn restore_input_layout(&mut self, i: usize, layout: TextLayout) {
-        if let Self::Mut(nodes, _, _) = self { nodes[i].set_text_layout(Some(layout)); }
+    fn restore_input_layout(&mut self, i: usize, layout: TextLayout, prev_para_id: Option<std::num::NonZeroU64>) {
+        if let Self::Mut(nodes, released, _) = self {
+            let changed = prev_para_id.is_some_and(|old_id| {
+                !matches!(&layout, TextLayout::Paragraphs(p) if p.id() == old_id)
+            });
+            if changed && let Some(released) = released.as_deref_mut() {
+                released.entry(i).or_insert((None, None));
+            }
+            nodes[i].set_text_layout(Some(layout));
+        }
     }
 
     #[inline]
@@ -224,7 +232,11 @@ fn compute_layout_inner(
                 dropped_in_measure.insert(i);
             }
             let can_store = nodes.can_store_single_line(i) && !dropped_in_measure.contains(&i);
-            let mut taken_input_prev = (!mask_unmasked_secure).then(|| nodes.take_matching_input_paragraphs(i, avail.width, scale)).flatten();
+            let mut taken_input_prev = (!mask_unmasked_secure).then(|| nodes.take_matching_input_paragraphs(i, avail.width)).flatten();
+            let taken_input_id = match taken_input_prev.as_ref() {
+                Some(TextLayout::Paragraphs(p)) => Some(p.id()),
+                _ => None,
+            };
             let took_input_prev = taken_input_prev.is_some();
             let (out_size, store_laid, restore_input_laid) = {
             let nodes = nodes.as_slice();
@@ -552,7 +564,7 @@ fn compute_layout_inner(
             )
             };
             if let Some(laid) = restore_input_laid {
-                nodes.restore_input_layout(i, laid);
+                nodes.restore_input_layout(i, laid, taken_input_id);
             } else if let Some((laid, ep)) = store_laid {
                 nodes.store_single_line_layout(i, laid, ep);
             }
