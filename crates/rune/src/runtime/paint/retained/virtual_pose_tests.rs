@@ -953,7 +953,7 @@ fn scrollport_scoped_virtual_window_cert_survives_sibling_commit_and_catches_chi
     //    ancestor paint stamp: `verify_armed_virtual_window_live` stays `Ok(())`, and after normal
     //    paint (`begin_paint` resets the bridge arm to upload updated sibling pixels), the live
     //    `PresentBridge` cleanly re-arms and admits a subsequent `PoseOnly` scroll!
-    rt.update(|s, _| s.sibling_tick += 1);
+    rt.update(|s, tx| { s.sibling_tick += 1; tx.instant(); });
     let _ = rt.frame(1.0 / 60.0);
     assert!(rt.core().commit.commit_gen() > cert0.commit_gen);
     assert_eq!(rt.core().verify_armed_virtual_window_live(&armed, None), Ok(()));

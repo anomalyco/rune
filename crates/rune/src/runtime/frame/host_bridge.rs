@@ -182,7 +182,6 @@ impl RuntimeCore {
     /// Whether the last frame stayed animating solely because deferred text shaping
     /// (`AnimSource::TEXT_FILL`) still has waiting offscreen paragraphs, with no other flagged or
     /// unflagged animation source active.
-    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
     #[inline]
     pub(crate) fn text_fill_only_animating(&self) -> bool {
         self.animating
