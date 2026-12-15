@@ -278,13 +278,17 @@ impl Kit {
             icon: non_neg(m.icon),
         }
     }
-    pub(crate) fn icon_button_metrics(&self, size: ControlSize) -> IconButtonMetrics {
+    pub(crate) fn raw_icon_button_metrics(&self, size: ControlSize) -> IconButtonMetrics {
         let m = self.metrics.icon_button.unwrap_or_else(|| IconButtonMetrics::kit(self)).get(size);
         IconButtonMetrics {
-            size: self.touch_floor(non_neg(m.size)),
+            size: non_neg(m.size),
             radius: non_neg(m.radius),
             icon: non_neg(m.icon),
         }
+    }
+    pub(crate) fn icon_button_metrics(&self, size: ControlSize) -> IconButtonMetrics {
+        let m = self.raw_icon_button_metrics(size);
+        IconButtonMetrics { size: self.touch_floor(m.size), ..m }
     }
     pub(crate) fn switch_metrics(&self, size: ControlSize) -> SwitchMetrics {
         let m = self.metrics.switch.unwrap_or(SwitchMetrics::NS_SWITCH).get(size);

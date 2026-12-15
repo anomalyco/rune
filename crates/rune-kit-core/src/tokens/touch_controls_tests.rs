@@ -5,10 +5,12 @@ use rune::runtime::ElementInfo;
 use rune::{Cx, Direction, El, Env, Runtime, TextEdit, TouchPhase, col, el};
 
 use crate::tokens::metrics::TOUCH_TARGET_MIN;
+#[allow(deprecated)]
+use crate::ButtonSize;
 use crate::{
-    Button, ButtonMetrics, ButtonSize, BySize, Checkbox, Combobox, ComboboxEvent, ComboboxOption,
+    Button, ButtonMetrics, BySize, Checkbox, Combobox, ComboboxEvent, ComboboxOption,
     ComboboxState, ControlSize, DateField, DateFieldState, DateTimeField, DateTimeFieldState,
-    DateTimeValue, DateValue, Dialog, FieldMetrics, IconButton, IconButtonMetrics,
+    DateTimeValue, DateValue, Dialog, DialogMetrics, FieldMetrics, IconButton, IconButtonMetrics,
     IconButtonVariant, Kit, KitCx, KitEnv, KitTheme, List, ListItem, ListRow, Menu, MenuItem,
     NavigationPage, NavigationStack, NavigationStackState, PopupItem, PopupList, PopupRowMetrics,
     RadioGroup, RadioItem, Select, SelectAppearance, Switch, TextField, TextInput, TimeValue,
@@ -91,12 +93,12 @@ fn kit_env_theme_caching_opt_out_and_live_pointer_switching() {
     let opt_out = neutral.with_touch_controls(false).with_text_scale(1.25).with_ext(Tag(7));
     assert!(!opt_out.kit(&env_touch).touch_controls());
     assert_eq!(opt_out.kit(&env_touch).text_scale(), 1.25);
-    assert_eq!(opt_out.kit(&env_touch).ext::<Tag>(), Some(&Tag(7)));
+    assert_eq!(opt_out.kit(&env_touch).ext_override::<Tag>(), Some(&Tag(7)));
 
     let opt_in = fixed.with_ext(Tag(3)).with_text_scale(1.25).with_touch_controls(true);
     assert!(opt_in.kit(&env_desk).touch_controls());
     assert_eq!(opt_in.kit(&env_desk).text_scale(), 1.25);
-    assert_eq!(opt_in.kit(&env_desk).ext::<Tag>(), Some(&Tag(3)));
+    assert_eq!(opt_in.kit(&env_desk).ext_override::<Tag>(), Some(&Tag(3)));
 
     let pinned_off = KitTheme::new(|env| Kit::neutral(env.dark).with_touch_controls(false));
     assert!(!pinned_off.kit(&env_touch).touch_controls());
@@ -332,7 +334,7 @@ fn desktop_parity_and_row_box_controls_meet_touch_floor() {
                     .build(&k, &mut layer),
             )
             .child(
-                PopupList::new("pl", "btn-reg")
+                PopupList::<App>::new("pl", "btn-reg")
                     .items([PopupItem::new("p0", "Row zero")])
                     .build_list(&k)
                     .key("pl-list"),
@@ -392,6 +394,9 @@ fn desktop_parity_and_row_box_controls_meet_touch_floor() {
     assert!(close(find_el(&desk, "sel-fd-trigger").rect[3], 28.0));
     assert!(close(find_el(&desk, "sel-sz-trigger").rect[3], 16.0));
     assert!(close(find_el(&desk, "cbm-value-trigger").rect[3], 28.0));
+    assert!(close(find_el(&desk, "cbm-chip-remove-a").rect[2], 16.0));
+    assert!(close(find_el(&desk, "cbm-chip-remove-a").rect[3], 16.0));
+    assert!(close(under_el(&desk, "list", "input").rect[3], 20.0));
     assert!(close(find_el(&desk, "mc-item").rect[3], 28.0));
     assert!(close(find_el(&desk, "lr-mini").rect[3], 24.0));
     assert!(close(find_el(&desk, "lr-reg").rect[3], 36.0));
@@ -439,7 +444,12 @@ fn desktop_parity_and_row_box_controls_meet_touch_floor() {
     assert!(under_el(&touch, "tf", "copy").rect[2] >= TOUCH_TARGET_MIN - 0.5);
     assert!(under_el(&touch, "sel-in-content", "option0").rect[3] >= TOUCH_TARGET_MIN - 0.5);
     assert!(under_el(&touch, "cb1-content", "search").rect[3] >= TOUCH_TARGET_MIN - 0.5);
+    let chip_rm = find_el(&touch, "cbm-chip-remove-a").rect;
+    let chip_vis = under_el(&touch, "cbm-chip-remove-a", "remove-visual").rect;
+    assert!(chip_rm[2] >= TOUCH_TARGET_MIN - 0.5 && chip_rm[3] >= TOUCH_TARGET_MIN - 0.5);
+    assert!(close(chip_vis[2], 16.0) && close(chip_vis[3], 16.0));
     assert!(under_el(&touch, "list", "search").rect[3] >= TOUCH_TARGET_MIN - 0.5);
+    assert!(under_el(&touch, "list", "input").rect[3] >= TOUCH_TARGET_MIN - 0.5);
     assert!(under_el(&touch, "list", "item0").rect[3] >= TOUCH_TARGET_MIN - 0.5);
 
     // NavigationStack default bar_h stays >= 44 pt under touch even at 0.5x text scale.
@@ -661,6 +671,62 @@ fn dialog_and_toast_touch_close_halos_preserve_chrome_and_avoid_header_overlap()
         tap_at(&mut rt, 3, cls[0] + cls[2] * 0.5, cls[1] + cls[3] * 0.5, 0.3);
         assert_eq!((rt.state.action_hits, rt.state.close_hits), (1, 1));
     }
+
+    // Custom Dialog icon_button / close_button_size metrics (< 44 pt) keep custom visual size
+    // centered inside a 44x44 outer touch hit target without visually bloating to 44 pt.
+    struct CustomDlgApp {
+        touch: bool,
+        close_hits: usize,
+    }
+    fn custom_dlg_view(s: &CustomDlgApp, _: &mut Cx<CustomDlgApp>) -> El {
+        let mut k = Kit::neutral(true).with_touch_controls(s.touch);
+        let ib = |size| IconButtonMetrics { size, radius: 6.0, icon: 16.0 };
+        k.metrics.icon_button = Some(BySize {
+            mini: ib(20.0),
+            small: ib(24.0),
+            regular: ib(28.0),
+            large: ib(32.0),
+            extra_large: ib(36.0),
+        });
+        k.metrics.dialog = Some(DialogMetrics {
+            close_button_size: Some(ControlSize::Regular),
+            ..DialogMetrics::kit(&k)
+        });
+        let mut layer = Vec::new();
+        Dialog::new("cdlg", "Custom Close")
+            .open(true)
+            .width(340.0)
+            .fit()
+            .on_close(|s: &mut CustomDlgApp| s.close_hits += 1)
+            .child(el().w_full().h(40.0))
+            .build(&k, &mut layer);
+        root(col().w_full().h_full(), layer)
+    }
+    let mut cd_desk = Runtime::new(
+        CustomDlgApp { touch: false, close_hits: 0 },
+        custom_dlg_view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut cd_desk);
+    let cd_desk_close = find_el(&cd_desk, "close").rect;
+    assert!(close(cd_desk_close[2], 28.0) && close(cd_desk_close[3], 28.0));
+
+    let mut cd_touch = Runtime::new(
+        CustomDlgApp { touch: true, close_hits: 0 },
+        custom_dlg_view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut cd_touch);
+    let cd_outer = find_el(&cd_touch, "close");
+    let cd_vis = find_el(&cd_touch, "close-visual");
+    assert_eq!(cd_outer.role, "button");
+    assert!(close(cd_outer.rect[2], TOUCH_TARGET_MIN) && close(cd_outer.rect[3], TOUCH_TARGET_MIN));
+    assert!(close(cd_vis.rect[2], 28.0) && close(cd_vis.rect[3], 28.0));
+    assert!(close(cd_vis.rect[0], cd_desk_close[0]) && close(cd_vis.rect[1], cd_desk_close[1]));
+    tap_at(&mut cd_touch, 7, cd_vis.rect[0] - 6.0, cd_vis.rect[1] + 14.0, 0.35);
+    assert_eq!(cd_touch.state.close_hits, 1, "tap 6 pt outside custom 28 pt close visual must close");
 
     // Toast: 44x44 close halo centering 20x20 visual, keeping card & progress-bar height invariant.
     struct ToastApp {

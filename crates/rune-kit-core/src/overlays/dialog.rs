@@ -318,16 +318,27 @@ impl Dialog {
                             || (ib.regular.icon - expected_icon).abs() > 1e-3
                             || (ib.regular.radius - def.radius).abs() > 1e-3
                     });
-                let dismiss = if k.touch_controls() && !use_icon_button_metrics {
-                    build_touch_close(
+                let raw_ib = k.raw_icon_button_metrics(close_size);
+                let touch_visual = if !k.touch_controls() {
+                    None
+                } else if !use_icon_button_metrics {
+                    Some(k.text_size(20.0))
+                } else if raw_ib.size < crate::tokens::metrics::TOUCH_TARGET_MIN {
+                    Some(raw_ib.size)
+                } else {
+                    None
+                };
+                let dismiss = if let Some(visual_side) = touch_visual {
+                    build_touch_close(TouchClose {
                         k,
-                        close_size,
-                        self.close_variant,
-                        close_label,
-                        self.close_disabled,
+                        metrics: raw_ib,
+                        visual_side,
+                        variant: self.close_variant,
+                        label: close_label,
+                        disabled: self.close_disabled,
                         is_movable,
                         close,
-                    )
+                    })
                 } else {
                     let d = IconButton::new(k.glyph.close).variant(self.close_variant)
                         .control_size(close_size).label(close_label).disabled(self.close_disabled)
@@ -338,22 +349,22 @@ impl Dialog {
                         d.on_press(close.clone())
                     }
                 };
-                (dismiss, use_icon_button_metrics)
+                (dismiss, use_icon_button_metrics, touch_visual)
             });
             if has_header_actions {
                 let actions = self.header_actions.into_iter().map(|action| {
                     if is_movable { action.hit() } else { action }
                 });
                 let mut trailing = row().gap(4.0).items_center().children(actions);
-                if let Some((dismiss, use_icon_button_metrics)) = close_el {
-                    if use_icon_button_metrics {
-                        trailing = trailing.child(dismiss);
-                    } else if k.touch_controls() {
-                        let visual = k.text_size(20.0);
+                if let Some((dismiss, use_icon_button_metrics, touch_visual)) = close_el {
+                    if let Some(visual) = touch_visual {
                         let pad = ((k.touch_floor(visual) - visual) * 0.5).max(0.0);
-                        let edge_mr = (pad + 2.0).min(dm.padding);
+                        let opt_outset = if use_icon_button_metrics { 0.0 } else { 2.0 };
+                        let edge_mr = (pad + opt_outset).min(dm.padding);
                         let edge_my = pad.min(dm.padding);
                         trailing = trailing.child(dismiss.mt(-edge_my).mb(-edge_my).mr(-edge_mr));
+                    } else if use_icon_button_metrics {
+                        trailing = trailing.child(dismiss);
                     } else {
                         trailing = trailing
                             .mt(-2.0)
@@ -362,14 +373,15 @@ impl Dialog {
                     }
                 }
                 header = header.child(trailing);
-            } else if let Some((dismiss, use_icon_button_metrics)) = close_el {
-                let dismiss = if use_icon_button_metrics {
-                    dismiss
-                } else if k.touch_controls() {
-                    let visual = k.text_size(20.0);
+            } else if let Some((dismiss, use_icon_button_metrics, touch_visual)) = close_el {
+                let dismiss = if let Some(visual) = touch_visual {
                     let pad = ((k.touch_floor(visual) - visual) * 0.5).max(0.0);
-                    let edge = (pad + 2.0).min(dm.padding);
-                    dismiss.mt(-edge).mb(-pad).mr(-edge).ml(-pad)
+                    let opt_outset = if use_icon_button_metrics { 0.0 } else { 2.0 };
+                    let edge = (pad + opt_outset).min(dm.padding);
+                    let inner = pad.min(dm.padding);
+                    dismiss.mt(-edge).mb(-inner).mr(-edge).ml(-inner)
+                } else if use_icon_button_metrics {
+                    dismiss
                 } else {
                     dismiss.size(k.text_size(20.0), k.text_size(20.0)).mt(-2.0).mr(-2.0)
                 };
@@ -472,18 +484,20 @@ fn close_button_skin(k: &Kit, variant: IconButtonVariant) -> crate::ButtonSkin {
     }
 }
 
-fn build_touch_close(
-    k: &Kit,
-    close_size: ControlSize,
+struct TouchClose<'a> {
+    k: &'a Kit,
+    metrics: crate::IconButtonMetrics,
+    visual_side: f32,
     variant: IconButtonVariant,
     label: String,
     disabled: bool,
     is_movable: bool,
-    close: &TxHandler,
-) -> El {
-    let visual_side = k.text_size(20.0);
+    close: &'a TxHandler,
+}
+
+fn build_touch_close(spec: TouchClose<'_>) -> El {
+    let TouchClose { k, metrics: m, visual_side, variant, label, disabled, is_movable, close } = spec;
     let hit_side = k.touch_floor(visual_side);
-    let m = k.icon_button_metrics(close_size);
     let s = close_button_skin(k, variant);
     let enabled = !disabled;
     let hover_ink = if enabled {
