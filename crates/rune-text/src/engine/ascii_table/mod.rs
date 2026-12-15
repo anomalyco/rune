@@ -382,6 +382,21 @@ pub(in crate::engine) const ASCII_INITIAL_EDIT_HEADROOM: usize = 256;
 /// Upper bound on proportional (`12.5%`) burst-growth headroom for sustained large-buffer edits.
 const ASCII_MAX_BURST_HEADROOM: usize = 16_384;
 
+/// Computes bounded optional edit headroom for `needed > ASCII_EDIT_HEADROOM_MIN_LEN`, clamped so
+/// `needed + extra` never exceeds Rust's `isize::MAX`-byte allocation cap when `needed` itself fits.
+#[inline]
+pub(in crate::engine) fn ascii_edit_headroom_extra(cap: usize, needed: usize, elem_size: usize) -> usize {
+    let extra = if cap <= ASCII_EDIT_HEADROOM_MIN_LEN
+        || needed > cap.saturating_add(cap / 8).saturating_add(ASCII_INITIAL_EDIT_HEADROOM)
+    {
+        ASCII_INITIAL_EDIT_HEADROOM
+    } else {
+        (needed / 8).clamp(ASCII_INITIAL_EDIT_HEADROOM, ASCII_MAX_BURST_HEADROOM)
+    };
+    let max_elems = (isize::MAX as usize) / elem_size.max(1);
+    extra.min(max_elems.saturating_sub(needed))
+}
+
 /// Reserves capacity in reusable large-ASCII buffers with bounded edit headroom so interactive
 /// single-byte edits avoid `Vec::reserve`'s `2x` doubling cliff while short text pays `0 B` extra.
 #[inline]
@@ -397,14 +412,7 @@ pub(in crate::engine) fn reserve_ascii_edit_headroom<T>(vec: &mut Vec<T>, additi
         vec.reserve(additional);
         return;
     }
-    let cap = vec.capacity();
-    let extra = if cap <= ASCII_EDIT_HEADROOM_MIN_LEN
-        || needed > cap.saturating_add(cap / 8).saturating_add(ASCII_INITIAL_EDIT_HEADROOM)
-    {
-        ASCII_INITIAL_EDIT_HEADROOM
-    } else {
-        (needed / 8).clamp(ASCII_INITIAL_EDIT_HEADROOM, ASCII_MAX_BURST_HEADROOM)
-    };
+    let extra = ascii_edit_headroom_extra(vec.capacity(), needed, core::mem::size_of::<T>());
     vec.reserve_exact(needed.saturating_add(extra).saturating_sub(vec.len()));
 }
 

@@ -17,7 +17,8 @@ use crate::layout::shaper_gauge::{SHAPER_GAUGE, sync_shaper_gauge};
 use crate::{Alignment, Keep, TextInput, TextStyle, TextSystem};
 
 use super::super::ascii_table::{
-    ASCII_EDIT_HEADROOM_MIN_LEN, ASCII_INITIAL_EDIT_HEADROOM, reserve_ascii_edit_headroom,
+    ASCII_EDIT_HEADROOM_MIN_LEN, ASCII_INITIAL_EDIT_HEADROOM, ascii_edit_headroom_extra,
+    reserve_ascii_edit_headroom,
 };
 use super::segmented::{CACHED_SPAN_BYTES, SEG_OVERSIZED_QUIET_LIMIT, SEG_SCRATCH_SHRINK_CAP};
 use super::total_retained_bytes;
@@ -114,7 +115,7 @@ impl DualEngine {
         let mut reference = EngineScratch::new();
         reference.shaper.ascii_fast_path = false;
         let mut no_reuse = EngineScratch::new();
-        no_reuse.shaper.set_ascii_segment_reuse_enabled(false);
+        no_reuse.set_ascii_edit_reuse_enabled(false);
         let warm = EngineScratch::new();
         Self { col, inter, mono, reference, no_reuse, warm }
     }
@@ -498,6 +499,15 @@ fn large_ascii_edit_headroom_avoids_doubling_cliff_and_keeps_small_and_secret_ze
     mid.resize(8_000, 0);
     reserve_ascii_edit_headroom(&mut mid, 1);
     assert_eq!(mid.capacity(), 8_001 + (8_001 / 8));
+    // `isize::MAX`-byte cap clamping: optional headroom never overflows when `needed` itself fits.
+    let elem_size = std::mem::size_of::<harfrust::GlyphInfo>();
+    let max_elems = (isize::MAX as usize) / elem_size;
+    assert_eq!(ascii_edit_headroom_extra(0, max_elems, elem_size), 0);
+    assert_eq!(ascii_edit_headroom_extra(0, max_elems - 10, elem_size), 10);
+    assert_eq!(ascii_edit_headroom_extra(max_elems - 11, max_elems - 10, elem_size), 10);
+    assert_eq!(ascii_edit_headroom_extra(max_elems - 101, max_elems - 100, elem_size), 100);
+    assert_eq!(ascii_edit_headroom_extra(0, max_elems.saturating_add(1), elem_size), 0);
+    assert_eq!(ascii_edit_headroom_extra(0, isize::MAX as usize - 5, 0), 5);
 
     // 2. Small-text (<= 4,096) zero extra headroom across Analyzer (wrap + no_wrap) & Shaper.
     let small_4k = "a ".repeat(ASCII_EDIT_HEADROOM_MIN_LEN / 2);
@@ -540,8 +550,16 @@ fn large_ascii_edit_headroom_avoids_doubling_cliff_and_keeps_small_and_secret_ze
     let cold_dirty_cap = dirty_bytes + ASCII_INITIAL_EDIT_HEADROOM;
     assert_eq!(cold_info_cap, current.len() + ASCII_INITIAL_EDIT_HEADROOM);
     assert_eq!(de.warm.shaper.seg_scratch.dirty_caps(), (cold_dirty_cap, cold_dirty_cap, cold_dirty_cap));
-    // `no_reuse` (`set_ascii_segment_reuse_enabled(false)`, used by `Keep::Secret`) adds 0 headroom.
+    // `no_reuse` (`set_ascii_edit_reuse_enabled(false)`, used by `Keep::Secret`) adds 0 headroom
+    // in both `Analysis::info` (wrap + `no_wrap`) and `SegmentedAsciiScratch`.
+    assert_eq!(de.no_reuse.analysis.info.capacity(), current.len());
     assert_eq!(de.no_reuse.shaper.seg_scratch.dirty_caps(), (dirty_bytes, dirty_bytes, 0));
+    let mut secret_no_wrap = crate::engine::Analysis::default();
+    de.no_reuse.analyzer.analyze(
+        &current, BaseDirection::Ltr, no_wrap,
+        LineBreakConfig::default(), &[], &mut secret_no_wrap,
+    );
+    assert_eq!(secret_no_wrap.info.capacity(), current.len());
     let dirty_elem_bytes = std::mem::size_of::<harfrust::GlyphInfo>()
         + std::mem::size_of::<harfrust::GlyphPosition>()
         + 1;
