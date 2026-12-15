@@ -1,7 +1,7 @@
 //! The incremental accessibility walk over [`WalkCache`]: matches last turn's nodes, propagates
 //! clean subtrees bottom-up, and walks top-down reusing every subtree that didn't change.
 
-use accesskit::Role;
+use rune_a11y::Role;
 
 use super::super::super::key_index::{NodeIx, Relations};
 use super::super::super::node::{self, A11yModalMask};
@@ -627,6 +627,8 @@ pub(in crate::a11y::tree) fn walk_cached(
         }
     }
 
+    let same_commits = can_use_prev && commits == cache.prev_commits;
+    let modal_changed = !can_use_prev || modal_active != cache.prev_modal_active;
     std::mem::swap(&mut cache.prev, &mut cache.next);
     cache.focus = proxy_focus.unwrap_or(focus).0;
     cache.proxy_focus = proxy_focus;
@@ -674,6 +676,10 @@ pub(in crate::a11y::tree) fn walk_cached(
 
     A11yWalkOutcome {
         relations_dirty: full || relations_dirty,
+        same_commits,
+        tree_changed: full || tree_changed,
+        caret_dirty: full || caret_dirty,
+        modal_changed,
         #[cfg(test)]
         stats,
     }

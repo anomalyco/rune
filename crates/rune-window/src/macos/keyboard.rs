@@ -1,0 +1,439 @@
+//! macOS `NSEvent` keyboard, modifier, `UCKeyTranslate`, and `OptionAsAlt` translation.
+
+#![allow(unsafe_code)]
+
+use std::ptr::NonNull;
+
+use objc2::rc::Retained;
+use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventSubtype, NSEventType};
+use objc2_core_foundation::{CFData, CFRetained, CFType};
+use objc2_foundation::{NSCopying, NSPoint};
+
+use super::{ffi, run_on_main};
+use crate::event::{ElementState, KeyEvent, Modifiers};
+use crate::keyboard::{
+    Key, KeyCode, KeyLocation, ModifiersKeys, ModifiersState, NamedKey, NativeKey, NativeKeyCode,
+    PhysicalKey, SmolStr, scancode::from_macos_scancode,
+};
+use crate::platform::macos::OptionAsAlt;
+
+// Device-dependent left/right modifier flags from IOKit `IOLLEvent.h`.
+const NX_DEVICELCTLKEYMASK: NSEventModifierFlags = NSEventModifierFlags(0x0000_0001);
+const NX_DEVICELSHIFTKEYMASK: NSEventModifierFlags = NSEventModifierFlags(0x0000_0002);
+const NX_DEVICERSHIFTKEYMASK: NSEventModifierFlags = NSEventModifierFlags(0x0000_0004);
+const NX_DEVICELCMDKEYMASK: NSEventModifierFlags = NSEventModifierFlags(0x0000_0008);
+const NX_DEVICERCMDKEYMASK: NSEventModifierFlags = NSEventModifierFlags(0x0000_0010);
+const NX_DEVICELALTKEYMASK: NSEventModifierFlags = NSEventModifierFlags(0x0000_0020);
+const NX_DEVICERALTKEYMASK: NSEventModifierFlags = NSEventModifierFlags(0x0000_0040);
+const NX_DEVICERCTLKEYMASK: NSEventModifierFlags = NSEventModifierFlags(0x0000_2000);
+
+bitflags::bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct ModLocationMask: u8 {
+        const LEFT  = 0b0001;
+        const RIGHT = 0b0010;
+    }
+}
+
+impl ModLocationMask {
+    pub(crate) fn from_location(loc: KeyLocation) -> Self {
+        match loc {
+            KeyLocation::Left => Self::LEFT,
+            KeyLocation::Right => Self::RIGHT,
+            _ => Self::empty(),
+        }
+    }
+}
+
+pub(crate) fn lalt_pressed(event: &NSEvent) -> bool {
+    event.modifierFlags().contains(NX_DEVICELALTKEYMASK)
+}
+
+pub(crate) fn ralt_pressed(event: &NSEvent) -> bool {
+    event.modifierFlags().contains(NX_DEVICERALTKEYMASK)
+}
+
+pub(crate) fn modifiers_from_flags(flags: NSEventModifierFlags) -> Modifiers {
+    let mut state = ModifiersState::empty();
+    let mut pressed = ModifiersKeys::empty();
+
+    state.set(ModifiersState::SHIFT, flags.contains(NSEventModifierFlags::Shift));
+    pressed.set(ModifiersKeys::LSHIFT, flags.contains(NX_DEVICELSHIFTKEYMASK));
+    pressed.set(ModifiersKeys::RSHIFT, flags.contains(NX_DEVICERSHIFTKEYMASK));
+
+    state.set(ModifiersState::CONTROL, flags.contains(NSEventModifierFlags::Control));
+    pressed.set(ModifiersKeys::LCONTROL, flags.contains(NX_DEVICELCTLKEYMASK));
+    pressed.set(ModifiersKeys::RCONTROL, flags.contains(NX_DEVICERCTLKEYMASK));
+
+    state.set(ModifiersState::ALT, flags.contains(NSEventModifierFlags::Option));
+    pressed.set(ModifiersKeys::LALT, flags.contains(NX_DEVICELALTKEYMASK));
+    pressed.set(ModifiersKeys::RALT, flags.contains(NX_DEVICERALTKEYMASK));
+
+    state.set(ModifiersState::SUPER, flags.contains(NSEventModifierFlags::Command));
+    pressed.set(ModifiersKeys::LSUPER, flags.contains(NX_DEVICELCMDKEYMASK));
+    pressed.set(ModifiersKeys::RSUPER, flags.contains(NX_DEVICERCMDKEYMASK));
+
+    state.set(ModifiersState::CAPS_LOCK, flags.contains(NSEventModifierFlags::CapsLock));
+
+    Modifiers::new(state, pressed)
+}
+
+pub(crate) fn event_mods(event: &NSEvent) -> Modifiers {
+    modifiers_from_flags(event.modifierFlags())
+}
+
+/// Translates `scancode` with zero modifiers using Carbon's active `UCKeyboardLayout`.
+pub(crate) fn get_modifierless_char(scancode: u16) -> Key {
+    let mut string = [0u16; 16];
+    // SAFETY: `TISCopyCurrentKeyboardLayoutInputSource` returns a +1 CoreFoundation object or NULL.
+    let Some(input_source) = NonNull::new(unsafe { ffi::TISCopyCurrentKeyboardLayoutInputSource() })
+    else {
+        return Key::Unidentified(NativeKey::MacOS(scancode));
+    };
+    // SAFETY: Taking ownership of the +1 CoreFoundation object returned above.
+    let _input_source_guard: CFRetained<CFType> =
+        unsafe { CFRetained::from_raw(input_source.cast()) };
+    // SAFETY: `input_source` is live and kept alive by `_input_source_guard`.
+    let layout_data = unsafe {
+        ffi::TISGetInputSourceProperty(input_source.as_ptr(), ffi::kTISPropertyUnicodeKeyLayoutData)
+    };
+    let Some(layout_data) = NonNull::new(layout_data.cast::<CFData>()) else {
+        return Key::Unidentified(NativeKey::MacOS(scancode));
+    };
+    // SAFETY: `layout_data` is a `CFData` owned by `input_source`, kept alive by `_input_source_guard`.
+    let layout = unsafe { layout_data.as_ref().byte_ptr() }.cast::<ffi::UCKeyboardLayout>();
+    let keyboard_type = run_on_main(|_mtm| {
+        // SAFETY: `LMGetKbdType` is safe on the main thread.
+        unsafe { ffi::LMGetKbdType() }
+    });
+
+    let mut result_len: ffi::UniCharCount = 0;
+    let mut dead_keys: u32 = 0;
+    // SAFETY: `layout` points to valid `UCKeyboardLayout` bytes; output slice has length `string.len()`.
+    let status = unsafe {
+        ffi::UCKeyTranslate(
+            layout,
+            scancode,
+            ffi::K_UC_KEY_ACTION_DISPLAY,
+            0,
+            u32::from(keyboard_type),
+            ffi::K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK,
+            &mut dead_keys,
+            string.len() as ffi::UniCharCount,
+            &mut result_len,
+            string.as_mut_ptr(),
+        )
+    };
+    if status != 0 || result_len == 0 {
+        return Key::Unidentified(NativeKey::MacOS(scancode));
+    }
+    let len = (result_len as usize).min(string.len());
+    Key::Character(SmolStr::new(String::from_utf16_lossy(&string[..len])))
+}
+
+fn get_logical_key_char(ns_event: &NSEvent, modifierless_chars: &str) -> Key {
+    let string = ns_event
+        .charactersIgnoringModifiers()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    if string.is_empty() {
+        return Key::Dead(modifierless_chars.chars().next());
+    }
+    Key::Character(SmolStr::new(string))
+}
+
+/// Converts an AppKit key `NSEvent` into a [`KeyEvent`].
+pub(crate) fn create_key_event(ns_event: &NSEvent, is_press: bool, is_repeat: bool) -> KeyEvent {
+    let state = if is_press { ElementState::Pressed } else { ElementState::Released };
+    let scancode = ns_event.keyCode();
+    let mut physical_key = from_macos_scancode(u32::from(scancode));
+
+    let characters = ns_event.characters().map(|s| s.to_string()).unwrap_or_default();
+    let text_with_all_modifiers = if characters.is_empty() {
+        None
+    } else {
+        if matches!(physical_key, PhysicalKey::Unidentified(_)) {
+            physical_key = extra_function_key_to_code(scancode, &characters);
+        }
+        Some(SmolStr::new(characters))
+    };
+
+    let key_from_code = code_to_key(physical_key, scancode);
+    let (logical_key, key_without_modifiers) = if matches!(key_from_code, Key::Unidentified(_)) {
+        let key_without_modifiers = get_modifierless_char(scancode);
+        let modifiers = ns_event.modifierFlags();
+        let has_ctrl = modifiers.contains(NSEventModifierFlags::Control);
+        let has_cmd = modifiers.contains(NSEventModifierFlags::Command);
+
+        let logical_key = match text_with_all_modifiers.as_ref() {
+            Some(text) if !has_ctrl && !has_cmd => Key::Character(text.clone()),
+            _ => match key_without_modifiers.as_ref() {
+                Key::Character(ch) => get_logical_key_char(ns_event, ch),
+                _ => key_without_modifiers.clone(),
+            },
+        };
+        (logical_key, key_without_modifiers)
+    } else {
+        (key_from_code.clone(), key_from_code)
+    };
+
+    let text = if is_press { logical_key.to_text().map(SmolStr::new) } else { None };
+    let location = code_to_location(physical_key);
+
+    KeyEvent {
+        physical_key,
+        logical_key,
+        text,
+        location,
+        state,
+        repeat: is_repeat,
+        text_with_all_modifiers,
+        key_without_modifiers,
+    }
+}
+
+/// Rewrites `NSEvent` characters when `OptionAsAlt` treats Option as Alt instead of composed text.
+pub(crate) fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Retained<NSEvent> {
+    let ev_mods = event_mods(event).state();
+    let ignore_alt = match option_as_alt {
+        OptionAsAlt::OnlyLeft => lalt_pressed(event),
+        OptionAsAlt::OnlyRight => ralt_pressed(event),
+        OptionAsAlt::Both => ev_mods.alt_key(),
+        OptionAsAlt::None => false,
+    } && !ev_mods.control_key()
+        && !ev_mods.super_key();
+
+    if ignore_alt
+        && let Some(ns_chars) = event.charactersIgnoringModifiers()
+        && let Some(rewritten) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            event.r#type(),
+            event.locationInWindow(),
+            event.modifierFlags(),
+            event.timestamp(),
+            event.windowNumber(),
+            None,
+            &ns_chars,
+            &ns_chars,
+            event.isARepeat(),
+            event.keyCode(),
+        )
+    {
+        rewritten
+    } else {
+        event.copy()
+    }
+}
+
+/// Synthesizes a benign `ApplicationDefined` event used to unblock `-[NSApplication run]` on stop.
+pub(crate) fn dummy_event() -> Option<Retained<NSEvent>> {
+    NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+        NSEventType::ApplicationDefined,
+        NSPoint::new(0.0, 0.0),
+        NSEventModifierFlags(0),
+        0.0,
+        0,
+        None,
+        NSEventSubtype::WindowExposed.0,
+        0,
+        0,
+    )
+}
+
+pub(crate) fn code_to_key(key: PhysicalKey, scancode: u16) -> Key {
+    let code = match key {
+        PhysicalKey::Code(code) => code,
+        PhysicalKey::Unidentified(code) => return Key::Unidentified(code.into()),
+    };
+    Key::Named(match code {
+        KeyCode::Enter | KeyCode::NumpadEnter => NamedKey::Enter,
+        KeyCode::Tab => NamedKey::Tab,
+        KeyCode::Space => NamedKey::Space,
+        KeyCode::Backspace => NamedKey::Backspace,
+        KeyCode::Escape => NamedKey::Escape,
+        KeyCode::SuperLeft | KeyCode::SuperRight => NamedKey::Super,
+        KeyCode::ShiftLeft | KeyCode::ShiftRight => NamedKey::Shift,
+        KeyCode::AltLeft | KeyCode::AltRight => NamedKey::Alt,
+        KeyCode::ControlLeft | KeyCode::ControlRight => NamedKey::Control,
+        KeyCode::NumLock => NamedKey::NumLock,
+        KeyCode::AudioVolumeUp => NamedKey::AudioVolumeUp,
+        KeyCode::AudioVolumeDown => NamedKey::AudioVolumeDown,
+        KeyCode::F1 => NamedKey::F1,
+        KeyCode::F2 => NamedKey::F2,
+        KeyCode::F3 => NamedKey::F3,
+        KeyCode::F4 => NamedKey::F4,
+        KeyCode::F5 => NamedKey::F5,
+        KeyCode::F6 => NamedKey::F6,
+        KeyCode::F7 => NamedKey::F7,
+        KeyCode::F8 => NamedKey::F8,
+        KeyCode::F9 => NamedKey::F9,
+        KeyCode::F10 => NamedKey::F10,
+        KeyCode::F11 => NamedKey::F11,
+        KeyCode::F12 => NamedKey::F12,
+        KeyCode::F13 => NamedKey::F13,
+        KeyCode::F14 => NamedKey::F14,
+        KeyCode::F15 => NamedKey::F15,
+        KeyCode::F16 => NamedKey::F16,
+        KeyCode::F17 => NamedKey::F17,
+        KeyCode::F18 => NamedKey::F18,
+        KeyCode::F19 => NamedKey::F19,
+        KeyCode::F20 => NamedKey::F20,
+        KeyCode::Insert => NamedKey::Insert,
+        KeyCode::Home => NamedKey::Home,
+        KeyCode::PageUp => NamedKey::PageUp,
+        KeyCode::Delete => NamedKey::Delete,
+        KeyCode::End => NamedKey::End,
+        KeyCode::PageDown => NamedKey::PageDown,
+        KeyCode::ArrowLeft => NamedKey::ArrowLeft,
+        KeyCode::ArrowRight => NamedKey::ArrowRight,
+        KeyCode::ArrowDown => NamedKey::ArrowDown,
+        KeyCode::ArrowUp => NamedKey::ArrowUp,
+        _ => return Key::Unidentified(NativeKey::MacOS(scancode)),
+    })
+}
+
+pub(crate) fn code_to_location(key: PhysicalKey) -> KeyLocation {
+    let PhysicalKey::Code(code) = key else {
+        return KeyLocation::Standard;
+    };
+    match code {
+        KeyCode::SuperLeft | KeyCode::ShiftLeft | KeyCode::AltLeft | KeyCode::ControlLeft => {
+            KeyLocation::Left
+        }
+        KeyCode::SuperRight | KeyCode::ShiftRight | KeyCode::AltRight | KeyCode::ControlRight => {
+            KeyLocation::Right
+        }
+        KeyCode::NumLock
+        | KeyCode::NumpadDecimal
+        | KeyCode::NumpadMultiply
+        | KeyCode::NumpadAdd
+        | KeyCode::NumpadDivide
+        | KeyCode::NumpadEnter
+        | KeyCode::NumpadSubtract
+        | KeyCode::NumpadEqual
+        | KeyCode::Numpad0
+        | KeyCode::Numpad1
+        | KeyCode::Numpad2
+        | KeyCode::Numpad3
+        | KeyCode::Numpad4
+        | KeyCode::Numpad5
+        | KeyCode::Numpad6
+        | KeyCode::Numpad7
+        | KeyCode::Numpad8
+        | KeyCode::Numpad9 => KeyLocation::Numpad,
+        _ => KeyLocation::Standard,
+    }
+}
+
+pub(crate) fn extra_function_key_to_code(scancode: u16, string: &str) -> PhysicalKey {
+    match string.encode_utf16().next() {
+        Some(0xf718) => PhysicalKey::Code(KeyCode::F21),
+        Some(0xf719) => PhysicalKey::Code(KeyCode::F22),
+        Some(0xf71a) => PhysicalKey::Code(KeyCode::F23),
+        Some(0xf71b) => PhysicalKey::Code(KeyCode::F24),
+        _ => PhysicalKey::Unidentified(NativeKeyCode::MacOS(scancode)),
+    }
+}
+
+pub(crate) fn key_to_modifier(key: &Key) -> Option<ModifiersState> {
+    match key {
+        Key::Named(NamedKey::Alt) => Some(ModifiersState::ALT),
+        Key::Named(NamedKey::Control) => Some(ModifiersState::CONTROL),
+        Key::Named(NamedKey::Super) => Some(ModifiersState::SUPER),
+        Key::Named(NamedKey::Shift) => Some(ModifiersState::SHIFT),
+        _ => None,
+    }
+}
+
+pub(crate) fn get_left_modifier_code(key: &Key) -> Option<KeyCode> {
+    match key {
+        Key::Named(NamedKey::Alt) => Some(KeyCode::AltLeft),
+        Key::Named(NamedKey::Control) => Some(KeyCode::ControlLeft),
+        Key::Named(NamedKey::Shift) => Some(KeyCode::ShiftLeft),
+        Key::Named(NamedKey::Super) => Some(KeyCode::SuperLeft),
+        _ => None,
+    }
+}
+
+pub(crate) fn get_right_modifier_code(key: &Key) -> Option<KeyCode> {
+    match key {
+        Key::Named(NamedKey::Alt) => Some(KeyCode::AltRight),
+        Key::Named(NamedKey::Control) => Some(KeyCode::ControlRight),
+        Key::Named(NamedKey::Shift) => Some(KeyCode::ShiftRight),
+        Key::Named(NamedKey::Super) => Some(KeyCode::SuperRight),
+        _ => None,
+    }
+}
+/// Computes modifier key events (`KeyboardInput`) for a macOS `flagsChanged:` event.
+pub(crate) fn flags_changed_key_events(
+    ns_event: &NSEvent,
+    current: Modifiers,
+    phys_mod_state: &mut std::collections::HashMap<Key, ModLocationMask>,
+) -> Vec<crate::event::WindowEvent> {
+    if ns_event.keyCode() == 0 {
+        return Vec::new();
+    }
+    let scancode = ns_event.keyCode();
+    let physical_key = from_macos_scancode(u32::from(scancode));
+    let logical_key = code_to_key(physical_key, scancode);
+    let Some(event_modifier) = key_to_modifier(&logical_key) else {
+        return Vec::new();
+    };
+    let location = code_to_location(physical_key);
+    let location_mask = ModLocationMask::from_location(location);
+    let mut base = KeyEvent {
+        physical_key,
+        logical_key: logical_key.clone(),
+        text: None,
+        location,
+        state: ElementState::Pressed,
+        repeat: false,
+        text_with_all_modifiers: None,
+        key_without_modifiers: logical_key.clone(),
+    };
+    let phys_mod = phys_mod_state.entry(logical_key).or_insert(ModLocationMask::empty());
+    let mut events = Vec::with_capacity(2);
+    if !current.state().contains(event_modifier) {
+        base.state = ElementState::Released;
+        if phys_mod.contains(ModLocationMask::LEFT)
+            && let Some(code) = get_left_modifier_code(&base.logical_key)
+        {
+            let mut ev = base.clone();
+            ev.location = KeyLocation::Left;
+            ev.physical_key = code.into();
+            events.push(crate::event::WindowEvent::KeyboardInput {
+                device_id: super::DEVICE_ID,
+                event: ev,
+                is_synthetic: false,
+            });
+        }
+        if phys_mod.contains(ModLocationMask::RIGHT)
+            && let Some(code) = get_right_modifier_code(&base.logical_key)
+        {
+            base.location = KeyLocation::Right;
+            base.physical_key = code.into();
+            events.push(crate::event::WindowEvent::KeyboardInput {
+                device_id: super::DEVICE_ID,
+                event: base,
+                is_synthetic: false,
+            });
+        }
+        *phys_mod = ModLocationMask::empty();
+    } else {
+        if *phys_mod == location_mask {
+            base.state = ElementState::Pressed;
+        } else {
+            phys_mod.toggle(location_mask);
+            base.state = if phys_mod.contains(location_mask) {
+                ElementState::Pressed
+            } else {
+                ElementState::Released
+            };
+        }
+        events.push(crate::event::WindowEvent::KeyboardInput {
+            device_id: super::DEVICE_ID,
+            event: base,
+            is_synthetic: false,
+        });
+    }
+    events
+}

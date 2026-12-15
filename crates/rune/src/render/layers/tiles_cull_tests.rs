@@ -120,7 +120,7 @@ fn gpu_tiled_el_cache_culls_disjoint_instances_with_bit_exact_seam_parity() {
     }
 
     let Some(gpu) = Gpu::test_headless() else { return };
-    let fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let fmt = rune_gpu::TextureFormat::Bgra8Unorm;
     let out_c = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
     let out_u = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
     let (mut culled, mut unculled) = (Renderer::new(&gpu.device, fmt), Renderer::new(&gpu.device, fmt));
@@ -148,7 +148,7 @@ fn gpu_tiled_cull_matches_unculled_for_rotated_glyphs_shadows_and_inline_scissor
     const W: u32 = 1024;
     const H: u32 = 512;
     let Some(gpu) = Gpu::test_headless() else { return };
-    let fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let fmt = rune_gpu::TextureFormat::Bgra8Unorm;
     let out_c = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
     let out_u = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
     let (mut culled, mut unculled) = (Renderer::new(&gpu.device, fmt), Renderer::new(&gpu.device, fmt));

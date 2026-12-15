@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/rune",
+    "crates/rune-a11y",
     "crates/rune-cli",
     "crates/rune-core",
     "crates/rune-edit",
@@ -16,6 +17,7 @@ members = [
     "crates/rune-speech",
     "crates/rune-spell",
     "crates/rune-split-macro",
+    "crates/rune-svg",
     "crates/rune-text",
     "crates/rune-transfer",
     "crates/rune-update",
@@ -50,6 +52,7 @@ members = [
     "examples/launch-floor",
     "examples/web-hello",
     "examples/web-showcase",
+    "examples/web-split",
     "examples/fetch",
     "examples/react-port",
     "www/app",
@@ -94,6 +97,7 @@ members = [
 # `--workspace` to check everything.
 default-members = [
     "crates/rune",
+    "crates/rune-a11y",
     "crates/rune-cli",
     "crates/rune-core",
     "crates/rune-edit",
@@ -105,6 +109,7 @@ default-members = [
     "crates/rune-preview",
     "crates/rune-render",
     "crates/rune-spell",
+    "crates/rune-svg",
     "crates/rune-text",
     "crates/rune-transfer",
     "crates/rune-justify",
@@ -126,7 +131,7 @@ default-members = [
     "crates/rune-window",
     "themes/opencode",
 ]
-exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/resvg", "vendor/usvg", "vendor/wgpu", "vendor/wgpu-hal", "vendor/winit"]
+exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/shader-precompile", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/naga", "vendor/parley_engine", "vendor/resvg", "vendor/usvg", "vendor/wgpu", "vendor/wgpu-hal"]
 
 # wgpu-hal as published plus `vendor/wgpu-hal.patch`: `dx12::Instance::expose_adapter` (validated via `EnumAdapterByLuid`, a `wgpu::Adapter` for the
 # one adapter Rune picks through DXGI, with no device made on the others, `crates/rune-gpu/src/pick.rs`), pre-`CreateSwapChainFor*` `EnumAdapterByLuid` guard in `dx12::Surface::configure` (preventing Windows 11 `dxgi!InternalGetAdapterDesc` null-deref), FXC loaded on
@@ -161,16 +166,6 @@ wgpu-hal = { path = "vendor/wgpu-hal" }
 # (`ExpressionAlreadyInScope`) nor inverts it (`NotInScope`; gfx-rs/wgpu#7793). Re-made by
 # `scripts/vendor-naga.sh <version>` when wgpu/naga is bumped; apps that build Rune patch it too.
 naga = { path = "vendor/naga" }
-# winit as published plus `vendor/winit.patch`: on Windows a new window isn't added again to the
-# taskbar it's already on (that took CoInitializeEx and a TaskbarList COM object, about 7,800 µs
-# and nine shell DLLs, before every window's first frame), a window given a position is made there, so it is
-# born at that display's scale instead of crossing to it and being resized, and Windows system DLLs
-# (`uxtheme.dll`, `user32.dll`, `shcore.dll`, `ntdll.dll`) load via `LoadLibraryExA` with
-# `LOAD_LIBRARY_SEARCH_SYSTEM32`; plus Wayland `xdg-toplevel-icon-v1`, `wayland_wm_state`,
-# `xdg_surface` / `wayland_window_geometry`, pointer gestures/warp, X11 XSync/IME/DND, and macOS
-# IME/swipe/fullscreen fixes. Re-made by `scripts/vendor-winit.sh <version>` when winit is bumped;
-# apps that build Rune patch it too.
-winit = { path = "vendor/winit" }
 # parley_engine as published plus `vendor/parley_engine.patch`: UAX #9 rule L1 for a paragraph's
 # trailing whitespace and isolates (BidiTest.txt 770,241 of 770,241; 644,283 without it), and
 # shaping that stops redoing work from the same inputs: an analyzer keeps the ICU segmenters it
@@ -187,11 +182,12 @@ license = "MIT"
 # Internal workspace crates.
 procwatch = { path = "crates/procwatch" }
 rune = { path = "crates/rune", default-features = false }
+rune-a11y = { path = "crates/rune-a11y" }
 rune-core = { path = "crates/rune-core", default-features = false }
 rune-edit = { path = "crates/rune-edit", default-features = false }
 rune-embed = { path = "crates/rune-embed" }
 rune-fx = { path = "crates/rune-fx" }
-rune-gpu = { path = "crates/rune-gpu", default-features = false }
+rune-gpu = { path = "crates/rune-gpu", default-features = false, features = ["wgpu-webgpu"] }
 rune-headless = { path = "crates/rune-headless" }
 rune-highlights = { path = "crates/rune-highlights" }
 rune-image = { path = "crates/rune-image", default-features = false }
@@ -217,6 +213,7 @@ rune-speech = { path = "crates/rune-speech" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-split-macro = { path = "crates/rune-split-macro" }
 rune-staging = { path = "crates/rune-staging" }
+rune-svg = { path = "crates/rune-svg", default-features = false }
 rune-taffy = { path = "crates/rune-taffy" }
 rune-text = { path = "crates/rune-text", default-features = false }
 rune-transfer = { path = "crates/rune-transfer", default-features = false }
@@ -229,10 +226,12 @@ block2 = "0.6"
 brotli-decompressor = { version = "5", default-features = false, features = ["std"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 half = "2"
+harfrust = { version = "0.12", default-features = false, features = ["std"] }
+icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
 image = { version = "0.25", default-features = false }
 jpeg-decoder = { version = "0.3", default-features = false }
 js-sys = "0.3"
-libc = "0.2.190"
+libc = "0.2.191"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 moxcms = "0.8"
 objc2 = "0.6"
@@ -263,7 +262,6 @@ wgpu-naga-bridge = "~30.0.1"
 windows = "0.62"
 windows-core = "0.62"
 windows-sys = "0.61"
-winit = { version = "0.30.13", default-features = false }
 zeno = "0.3.3"
 zeroize = "1.8"
 
@@ -333,7 +331,7 @@ codegen-units = 8
 [profile.release.package.rune-gpu]
 codegen-units = 8
 
-[profile.release.package.winit]
+[profile.release.package.rune-window]
 codegen-units = 8
 
 [profile.release.package.wgpu]
@@ -381,6 +379,8 @@ opt-level = 3
 [profile.release.package.rune-paint]
 opt-level = 3
 [profile.release.package.rune-taffy]
+opt-level = 3
+[profile.release.package.rune-svg]
 opt-level = 3
 [profile.release.package.zeno]
 opt-level = 3

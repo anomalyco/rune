@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use accesskit_windows::{HWND, LPARAM, LRESULT, WPARAM};
+use rune_a11y::windows::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -167,7 +167,7 @@ enum FocusEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FocusEffect {
-    /// Tell `accesskit_windows::Adapter` the window's new host-focus state and raise any queued
+    /// Tell `rune_a11y::windows::Adapter` the window's new host-focus state and raise any queued
     /// UIA focus-changed events after releasing the adapter borrow.
     UpdateAdapter(bool),
 }
@@ -203,12 +203,12 @@ fn sample_focus(hwnd: isize) -> NativeFocus {
     unsafe { NativeFocus::from_handles(hwnd, GetForegroundWindow() as isize, GetFocus() as isize) }
 }
 
-fn raise_events(events: accesskit_windows::QueuedEvents) {
+fn raise_events(events: rune_a11y::windows::QueuedEvents) {
     events.raise();
 }
 
 struct State {
-    adapter: accesskit_windows::Adapter,
+    adapter: rune_a11y::windows::Adapter,
     activation: Activation,
     focus: HostFocus,
     idle_probe: IdleProbe,
@@ -226,10 +226,19 @@ impl SharedState {
         let focus = HostFocus::from_native(native);
         let scroll_shared = std::sync::Arc::clone(&actions.0);
         let batch_shared = std::sync::Arc::clone(&actions.0);
-        let adapter = accesskit_windows::Adapter::new(HWND(hwnd as *mut _), focus.is_focused(), actions)
+        let adapter = rune_a11y::windows::Adapter::new(
+            HWND(hwnd as *mut _),
+            focus.is_focused(),
+            actions,
+        )
             .with_scroll_offset_handler(move |offset| {
                 scroll_shared.push(|i| {
-                    i.push_partial_scroll_offset(offset.target_tree, offset.target_node, offset.x, offset.y);
+                    i.push_partial_scroll_offset(
+                        offset.target_tree,
+                        offset.target_node,
+                        offset.x,
+                        offset.y,
+                    );
                 });
             })
             .with_action_batch_handler(move |requests| {
@@ -240,13 +249,18 @@ impl SharedState {
                 });
             });
         Self {
-            state: RefCell::new(State { adapter, activation, focus, idle_probe: IdleProbe::Inactive }),
+            state: RefCell::new(State {
+                adapter,
+                activation,
+                focus,
+                idle_probe: IdleProbe::Inactive,
+            }),
             reconcile_pending: Cell::new(false),
         }
     }
 }
 
-fn step_adapter_focus(state: &mut State, event: FocusEvent) -> Option<accesskit_windows::QueuedEvents> {
+fn step_adapter_focus(state: &mut State, event: FocusEvent) -> Option<rune_a11y::windows::QueuedEvents> {
     let mut queued = None;
     for effect in step(&mut state.focus, event) {
         match effect {
@@ -263,7 +277,7 @@ fn apply_focus_event(
     hwnd: isize,
     event: FocusEvent,
     sample: &impl Fn(isize) -> NativeFocus,
-    raise: &mut impl FnMut(accesskit_windows::QueuedEvents),
+    raise: &mut impl FnMut(rune_a11y::windows::QueuedEvents),
 ) {
     let events = match shared.state.try_borrow_mut() {
         Ok(mut s) => step_adapter_focus(&mut s, event),
@@ -280,7 +294,7 @@ fn flush_pending_focus(
     shared: &SharedState,
     hwnd: isize,
     sample: &impl Fn(isize) -> NativeFocus,
-    raise: &mut impl FnMut(accesskit_windows::QueuedEvents),
+    raise: &mut impl FnMut(rune_a11y::windows::QueuedEvents),
 ) {
     while shared.reconcile_pending.replace(false) {
         let native = sample(hwnd);
@@ -301,7 +315,7 @@ fn handle_focus_message(
     message: u32,
     wparam: usize,
     sample: &impl Fn(isize) -> NativeFocus,
-    raise: &mut impl FnMut(accesskit_windows::QueuedEvents),
+    raise: &mut impl FnMut(rune_a11y::windows::QueuedEvents),
 ) {
     let Some(event) = focus_event_for_message(message, wparam, || sample(hwnd)) else { return };
     apply_focus_event(shared, hwnd, event, sample, raise);
@@ -310,9 +324,9 @@ fn handle_focus_message(
 fn update_with(
     shared: &SharedState,
     hwnd: isize,
-    update: accesskit::TreeUpdate,
+    update: rune_a11y::TreeUpdate,
     sample: &impl Fn(isize) -> NativeFocus,
-    raise: &mut impl FnMut(accesskit_windows::QueuedEvents),
+    raise: &mut impl FnMut(rune_a11y::windows::QueuedEvents),
 ) {
     // Reconcile host focus against live Win32 state before delivering the tree update so a
     // missed or nested focus message cannot leave AccessKit's host-focus flag stale.
@@ -337,10 +351,10 @@ fn try_deactivate_idle_with<F, D>(
     now: crate::time::Instant,
     probe: F,
     sample: &impl Fn(isize) -> NativeFocus,
-    mut raise: impl FnMut(accesskit_windows::QueuedEvents),
+    mut raise: impl FnMut(rune_a11y::windows::QueuedEvents),
 ) -> bool
 where
-    F: FnOnce(&mut accesskit_windows::Adapter) -> Option<D>,
+    F: FnOnce(&mut rune_a11y::windows::Adapter) -> Option<D>,
     D: FnOnce(),
 {
     let deactivated = match shared.state.try_borrow_mut() {
@@ -586,7 +600,7 @@ impl Adapter {
         self.win_events.set(RootWinEventState::default());
     }
 
-    pub(super) fn update(&mut self, update: accesskit::TreeUpdate) {
+    pub(super) fn update(&mut self, update: rune_a11y::TreeUpdate) {
         update_with(&self.shared, self.hwnd, update, &sample_focus, &mut raise_events);
     }
 

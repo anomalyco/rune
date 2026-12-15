@@ -34,6 +34,9 @@ impl RuntimeCore {
         if self.kbd.focus.keyboard() && let Some(p) = self.kbd.focus.path() {
             add_chain(self.tree.index_of_path(p));
         }
+        if let Some(id) = self.kbd.armed_space.node() {
+            add_chain(self.tree.node_index.get(&id).copied());
+        }
         for &id in &self.pointer.hover_hold.active_tracks {
             add_chain(self.tree.node_index.get(&id).copied());
         }
@@ -161,7 +164,7 @@ impl RuntimeCore {
             || shared_on
             || (n.vis_flags.hover_group() && !vc.is_some_and(|c| c.hover_pointer_only) && self.keyboard_within(i));
         let held = self.pointer.hovers() && captured == Some(n.path.as_str()) && if self.pointer.pressing() { self.pointer.press_inside() } else { inside };
-        let allowed = self.allowed(i);
+        let allowed = self.allowed(i) && !(self.tree.has_disabled && self.node_disabled(i));
         let shadowed = alone.is_some_and(|a| a != i && holds(&n.path, &self.tree.nodes[a].path));
         let prev = self.scene.store().target(n.id, P_HOVER).unwrap_or(0.0);
         // `shared` is already capture-authorized by `fill_shared_hovered`; keep already-lit
@@ -189,7 +192,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let (enter, exit) = n.vis.cold.get().and_then(|c| c.group_motion.as_deref()).copied()?;
         if self.subtree_exiting(i) { return None; }
-        let allowed = self.allowed(i);
+        let allowed = self.allowed(i) && !(self.tree.has_disabled && self.node_disabled(i));
         let lit = self.group_above(i).and_then(|g| self.hover_flip(g, top, captured, alone, shared)).is_some_and(|f| f.on);
         let on = allowed && (lit || group_focused(self.kbd.focus.keyboard(), self.kbd.focus.path(), n));
         let changed = self.scene.store().target(n.id, P_GROUP_LIT).unwrap_or(0.0) != on as u8 as f32;

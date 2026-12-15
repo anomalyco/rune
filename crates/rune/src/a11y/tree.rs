@@ -9,7 +9,7 @@
 //! pixels. A scroll viewport carries its offset as its own transform, so scrolling changes one
 //! node, not every row under it.
 
-use accesskit::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeInfo, TreeUpdate};
+use rune_a11y::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeInfo, TreeUpdate, UpdateKind};
 use rune_motion::NodeId;
 
 use super::key_index::{Relations, ResolvedRels};
@@ -80,7 +80,7 @@ pub(super) const fn is_top_sent_id(id: u64) -> bool {
 #[derive(Default)]
 pub(crate) struct A11yTree {
     /// Compact metadata per sent node: its fingerprint, pass, children, bounds, rare scroll/live
-    /// fields, and lazy 128-bit content hash (without retaining cloned `accesskit::Node` payloads).
+    /// fields, and lazy 128-bit content hash (without retaining cloned `rune_a11y::Node` payloads).
     sent: HashMap<u64, Sent>,
     /// Incrementally maintained sum of `Sent::heap_bytes()` across `sent` for O(1) `sync_gauge`.
     sent_heap_bytes: usize,
@@ -232,9 +232,9 @@ impl A11yTree {
 
     fn shrink_buffers(&mut self) {
         let cap = cache::target_cap(self.sent.len(), 64);
-        if self.sent.capacity() > cap { self.sent.shrink_to(cap); }
+        if self.sent.capacity() > crate::runtime::hash_usable_cap(cap) { self.sent.shrink_to(cap); }
         let sp = cache::target_cap(self.sub_prints.len(), 16);
-        if self.sub_prints.capacity() > sp { self.sub_prints.shrink_to(sp); }
+        if self.sub_prints.capacity() > crate::runtime::hash_usable_cap(sp) { self.sub_prints.shrink_to(sp); }
         self.line_cache.borrow_mut().clear_and_shrink();
         let sc = cache::target_cap(self.scrollers.len(), 16);
         if self.scrollers.capacity() > sc { self.scrollers.shrink_to(sc); }
@@ -247,7 +247,7 @@ impl A11yTree {
         let lm = cache::target_cap(self.live_modal.len(), 16);
         if self.live_modal.capacity() > lm { self.live_modal.shrink_to(lm); }
         let sr = cache::target_cap(self.scroll_rels.len(), 8);
-        if self.scroll_rels.capacity() > sr { self.scroll_rels.shrink_to(sr); }
+        if self.scroll_rels.capacity() > crate::runtime::hash_usable_cap(sr) { self.scroll_rels.shrink_to(sr); }
         self.cache.rest();
         self.changed_scratch.clear(); if self.changed_scratch.capacity() > 64 { self.changed_scratch.shrink_to(0); }
         self.kept_boxes_scratch.clear(); if self.kept_boxes_scratch.capacity() > 16 { self.kept_boxes_scratch.shrink_to(16); }
@@ -637,6 +637,7 @@ pub(super) fn dirty_state_for_turn(view: SemanticView<'_>, dragging: bool) -> Di
     let vp = view.viewport();
     let vp_bits = (vp.0.to_bits(), vp.1.to_bits(), view.scale().to_bits());
     let geometry_dirty = view.motion_active()
+        || tree.drawn_gen == 0
         || last.commits != view.commits()
         || last.nodes_gen != view.nodes_gen()
         || last.exiting_len != view.exiting_len()
@@ -695,7 +696,7 @@ pub(crate) fn current_revision(view: SemanticView<'_>) -> SemanticRevision {
 /// The AccessKit [`TreeUpdate`] to send the adapter, when active and something it shows changed.
 #[cfg(test)]
 pub(crate) fn update(host: &mut SemanticHost<'_>) -> Option<TreeUpdate> {
-    update_with_revision(host).map(|(upd, _)| upd)
+    update_with_revision(host, false).map(|(upd, _)| upd)
 }
 
 /// The accessibility focus in the sent tree.
@@ -722,7 +723,7 @@ pub(crate) fn accessibility_tree(view: SemanticView<'_>) -> TreeUpdate {
     for &(i, w, _) in &found.long_fields {
         nodes.extend(text::build_lines_box(view, i, &w));
     }
-    TreeUpdate { nodes, tree: Some(tree_info()), tree_id: TreeId::ROOT, focus: found.focus }
+    TreeUpdate { nodes, tree: Some(tree_info()), tree_id: TreeId::ROOT, focus: found.focus, kind: UpdateKind::Full }
 }
 
 /// [`accessibility_tree`] as nested JSON, as `--tree` writes it under `"accessibility"`.

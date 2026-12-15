@@ -1,7 +1,7 @@
 //! Web loop-only step helper (`loop_step`), visible `Rest` trims (`10 s` idle / `30 s` sustained),
 //! `FrameCap` redraw gating, pre-rAF `resting_wake` timer polling, and host frame request commits.
 
-use winit::{platform::web::WindowExtWebSys, window::Window};
+use rune_window::{platform::web::WindowExtWebSys, window::Window};
 
 use crate::frame::clock::FrameClock;
 use crate::runtime::RuntimeCore;
@@ -62,13 +62,12 @@ pub(super) fn paint_handover_cpu(
     app: &mut dyn super::super::app::WebApp,
     in_canvas: &mut super::super::windows::WebWindows,
     size: (u32, u32),
-    has_comp: bool,
     drawn: &mut bool,
     cpu_blocked_on_gpu: &mut bool,
 ) {
     restore_cpu_if_flip_deferred(flip_synced_gpu, app, in_canvas);
     let cap_boot = cpu.boot_cap() && !in_canvas.manager.has_visible();
-    *drawn = cpu.paint(app.rt_mut(), size, cap_boot, has_comp, false).is_ok();
+    *drawn = cpu.paint(app, size, cap_boot, false, 0.0, 0.0).is_ok();
     if *drawn {
         cpu.paint_in_canvas(in_canvas, size);
         *cpu_blocked_on_gpu = false;
@@ -779,7 +778,7 @@ impl Running {
             rt.host.window_frame = None;
         } else if let Some(req) = rt.host.window_frame.take()
             && let Some((_, h)) = req.size
-            && let Some(canvas) = window.canvas()
+            && let Some(canvas) = window.html_canvas()
         {
             canvas
                 .style()

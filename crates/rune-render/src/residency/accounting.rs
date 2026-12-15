@@ -115,7 +115,7 @@ pub const fn mip_chain_bytes(w: u32, h: u32, mips: u32, layers: u32, bpp: u64) -
 
 /// Exact logical texel footprint for `texture`, summing across every mip level and array layer.
 #[inline]
-pub fn texture_logical_bytes(texture: &wgpu::Texture) -> u64 {
+pub fn texture_logical_bytes(texture: &rune_gpu::Texture) -> u64 {
     let format = texture.format();
     let (bw, bh) = format.block_dimensions();
     let bpp = u64::from(format.block_copy_size(None).unwrap_or(4));

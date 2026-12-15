@@ -33,7 +33,7 @@ use memory::{MemSample, run_memory_sample};
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 800;
 const SCALE: f32 = 1.0;
-const GPU_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+const GPU_FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Bgra8Unorm;
 const FRAME_ROUNDS: usize = 11;
 const MEM_ROUNDS: usize = 7;
 const HANDOVER_ROUNDS: usize = 7;
@@ -133,7 +133,7 @@ fn main() {
         adapter_env, GPU_FORMAT, WIDTH, HEIGHT, SCALE, painter_threads()
     );
     println!("NOTE headless off-screen benchmark: leaves out window creation, GDI BitBlt / wl_shm commit, and GPU swap-chain presentation; outliers kept");
-    if info.device_type != wgpu::DeviceType::Cpu && !args.iter().any(|a| a == "--allow-hardware") {
+    if info.device_type != rune_gpu::DeviceType::Cpu && !args.iter().any(|a| a == "--allow-hardware") {
         eprintln!("WARNING: selected adapter {:?} is {:?}, not DeviceType::Cpu; set WGPU_ADAPTER_NAME='Microsoft Basic Render Driver' (Windows) or WGPU_ADAPTER_NAME=llvmpipe (Linux)", info.name, info.device_type);
     }
 

@@ -61,6 +61,8 @@ pub(crate) enum Kind {
     FileDialog(Option<PathBuf>),
     /// Answers the open file dialog with multiple chosen paths (`{"type": "file-dialog", "paths": [...]}`).
     FileDialogFiles(Vec<PathBuf>),
+    /// Answers the open file dialog with chosen path(s) and checked checkbox IDs (`{"type": "file-dialog", ..., "checked": [...]}`).
+    FileDialogChoice(crate::FileDialogChoice),
     /// Answers the open user-presence request (`{"type": "user-presence", "status": …}`).
     UserPresence(crate::UserPresenceResult),
     Physical(crate::PhysicalInput),
@@ -126,7 +128,7 @@ impl Kind {
             | Kind::FocusKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::ClipboardChange
             | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_)
             | Kind::Service { .. } | Kind::Share(_) | Kind::Prefer(_) | Kind::TextScale(_) | Kind::Menu(_)
-            | Kind::PopupMenu(_) | Kind::FileDialog(_) | Kind::FileDialogFiles(_)
+            | Kind::PopupMenu(_) | Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::FileDialogChoice(_)
             | Kind::UserPresence(_) | Kind::Shortcut(_) | Kind::Resize(..) => false,
         }
     }
@@ -201,7 +203,7 @@ pub(crate) fn script_input_at(
         Kind::Prefer(prefs) => prefs.apply_to(core),
         Kind::TextScale(scale) => { core.set_system_text_scale(*scale); }
         Kind::Mark(_) | Kind::SelectWindow(_) | Kind::AwaitKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::ClipboardChange | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_) | Kind::Service { .. } | Kind::Share(_) | Kind::Menu(_) | Kind::PopupMenu(_)
-        | Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::UserPresence(_) | Kind::Shortcut(_) | Kind::Resize(..) => return false,
+        | Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::FileDialogChoice(_) | Kind::UserPresence(_) | Kind::Shortcut(_) | Kind::Resize(..) => return false,
     }
     true
 }
@@ -349,6 +351,7 @@ impl Ev {
             Kind::PopupMenu(picked) => ScriptEvent::PopupMenu(picked.clone()),
             Kind::FileDialog(path) => ScriptEvent::FileDialog(path.clone()),
             Kind::FileDialogFiles(paths) => ScriptEvent::FileDialogFiles(paths.clone()),
+            Kind::FileDialogChoice(choice) => ScriptEvent::FileDialogChoice(choice.clone()),
             Kind::UserPresence(res) => ScriptEvent::UserPresence(res.clone()),
             Kind::Physical(input) => ScriptEvent::Physical(input.clone()),
             Kind::Shortcut(chord) => ScriptEvent::Shortcut(chord.clone()),

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::LocalKey;
 use std::time::Duration;
 
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use rune_core::fx::{FxHashMap, FxHashSet};
 use wayland_backend::client::{Backend, ObjectId, WaylandError};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
@@ -497,29 +497,39 @@ pub(crate) fn attach(
     parent: &TransientParent,
     modal: bool,
 ) -> (Option<TransientGuard>, TransientOutcome) {
-    let (Ok(display), Ok(child_handle)) = (window.display_handle(), window.window_handle()) else {
+    let (Some(display_ptr), Some(surface_ptr)) =
+        (window.wayland_display_ptr(), window.wayland_surface_ptr())
+    else {
         return (None, TransientOutcome::Unsupported);
     };
+    let display = RawDisplayHandle::Wayland(raw_window_handle::WaylandDisplayHandle::new(display_ptr));
+    let child_handle = RawWindowHandle::Wayland(raw_window_handle::WaylandWindowHandle::new(surface_ptr));
     let child_toplevel = window.xdg_toplevel();
     match parent {
         TransientParent::WaylandXdgForeign(handle) => {
-            attach_raw(display.as_raw(), child_handle.as_raw(), child_toplevel, RawParent::Foreign(handle), modal)
+            attach_raw(display, child_handle, child_toplevel, RawParent::Foreign(handle), modal)
         }
         TransientParent::X11Window(_) => (None, TransientOutcome::Unsupported),
         TransientParent::Window(parent_handle) => {
             let Some(parent_window) = parent_handle.native_window() else {
                 return (None, TransientOutcome::ParentGone);
             };
-            let Ok(parent_display) = parent_window.display_handle() else {
+            if parent_window.wayland_display_ptr() != Some(display_ptr) {
                 return (None, TransientOutcome::Unsupported);
-            };
-            if parent_display.as_raw() != display.as_raw() {
-                return (None, TransientOutcome::Unsupported);
+            }
+            // Same-app non-modal parenting executes directly on `rune-window`'s primary
+            // `xdg_toplevel` with zero foreign connections and zero `ObjectId::from_ptr`.
+            if !modal {
+                return if window.set_wayland_parent(Some(&parent_window)) {
+                    (None, TransientOutcome::Applied)
+                } else {
+                    (None, TransientOutcome::ParentGone)
+                };
             }
             let Some(parent_toplevel) = parent_window.xdg_toplevel() else {
                 return (None, TransientOutcome::Unsupported);
             };
-            attach_raw(display.as_raw(), child_handle.as_raw(), child_toplevel, RawParent::Toplevel(parent_toplevel), modal)
+            attach_raw(display, child_handle, child_toplevel, RawParent::Toplevel(parent_toplevel), modal)
         }
     }
 }

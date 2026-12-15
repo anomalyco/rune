@@ -84,7 +84,8 @@ impl El {
         /// `Cx::web_focus`, and an earlier [`El::disabled`] untouched, so a pending or unavailable
         /// control can remain in the Tab order and accept assistive focus while activation actions
         /// stay suppressed (WAI-ARIA Authoring Practices: *Focusability of Disabled Controls*).
-        /// Leave its press handler off as well.
+        /// Leave its press handler off as well, or call [`El::aria_disabled_pressable`] with
+        /// `true` to opt into press delivery while remaining `aria-disabled`.
         ///
         /// ```
         /// # use rune::{el, text};
@@ -97,6 +98,16 @@ impl El {
         /// ```
         [el(e)] aria_disabled(disabled: bool) => if disabled || !e.cold.is_empty() {
             e.cold_mut().a11y.disabled = disabled;
+        };
+        /// Opt an [`El::aria_disabled`] control into delivering [`El::on_press`] events (pointer
+        /// clicks, touch taps, `Space`/`Enter`, and assistive `Click`) while still announcing
+        /// unavailable state (`aria-disabled="true"`), keeping the default cursor, and suppressing
+        /// hover/press visual feedback, drags, and secondary/double/middle presses.
+        ///
+        /// Has no effect when the control (or an ancestor) is hard-disabled via [`El::disabled`]
+        /// or sits inside a non-pressable [`El::aria_disabled`] ancestor.
+        [el(e)] aria_disabled_pressable(pressable: bool) => if pressable || e.cold.a11y.more.is_some() {
+            e.cold_mut().a11y.more().set_disabled_pressable(pressable);
         };
         /// Whether users may select more than one item in a `listbox`, `tree`, `grid`, or
         /// `tablist` (ARIA `aria-multiselectable`).
@@ -218,7 +229,7 @@ impl El {
         ///
         /// On web, the accessibility mirror and static HTML export emit `<ol>` (with `start` when
         /// `start != 1`) instead of `<ul>`. Natively, `"listitem"` children receive
-        /// `accesskit::ListStyle::Numeric` and `"list-marker"` children expose their number.
+        /// `rune_a11y::ListStyle::Numeric` and `"list-marker"` children expose their number.
         ///
         /// ```
         /// # use rune::{col, row, text};

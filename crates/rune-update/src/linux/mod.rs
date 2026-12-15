@@ -20,6 +20,7 @@ use crate::store::UpdateStore;
 use crate::transport::Transport;
 
 pub mod appimage;
+mod channel;
 pub mod clone;
 pub mod delta;
 pub mod detect;
@@ -41,14 +42,15 @@ pub(super) const SYNC_RANGE_STEP: u64 = 4 * 1024 * 1024;
 pub(super) static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
-pub(super) struct Staged {
-    pub(super) kind: StagedKind,
-    pub(super) version: String,
-    pub(super) dir: PathBuf,
-    pub(super) path: PathBuf,
-    pub(super) sha256: String,
-    pub(super) meta: StagedMeta,
-    pub(super) needs_extract_and_run: bool,
+pub(crate) struct Staged {
+    pub(crate) kind: StagedKind,
+    pub(crate) version: String,
+    pub(crate) dir: PathBuf,
+    pub(crate) path: PathBuf,
+    pub(crate) sha256: String,
+    pub(crate) meta: StagedMeta,
+    pub(crate) needs_extract_and_run: bool,
+    pub(crate) channel: Option<String>,
 }
 
 enum ReuseOutcome {
@@ -72,7 +74,7 @@ pub struct Linux {
     legacy_appimage_fallback_key: String,
     launched_extracted: bool,
     last_candidate: Mutex<Option<FeedCandidate>>,
-    staged: Mutex<Option<Staged>>,
+    pub(crate) staged: Mutex<Option<Staged>>,
     last_install_failure: Mutex<Option<crate::platform::LastApplyFailure>>,
     last_stage_allows_fallback: AtomicBool,
     helper_exe_override: Option<PathBuf>,
@@ -180,6 +182,7 @@ impl Linux {
         want_sha: &str,
         uid: u32,
     ) -> ReuseOutcome {
+        let active_ch = self.engine.feed_channel();
         let in_mem = self
             .staged
             .lock()
@@ -201,7 +204,10 @@ impl Linux {
                 .is_ok(),
             };
             if ok {
-                if st.version == want_version && st.sha256.eq_ignore_ascii_case(want_sha) {
+                if st.version == want_version
+                    && st.sha256.eq_ignore_ascii_case(want_sha)
+                    && st.channel.as_deref().is_none_or(|c| c == active_ch)
+                {
                     return ReuseOutcome::AlreadyReady;
                 }
                 in_mem_base = Some((st.sha256.clone(), st.version.clone(), st.path.clone()));
@@ -213,6 +219,7 @@ impl Linux {
             &self.cfg.package_name,
             want_version,
             want_sha,
+            &active_ch,
             in_mem.as_ref().map(|st| st.dir.as_path()),
             uid,
         ) {
@@ -318,39 +325,38 @@ impl Linux {
                     .map(|m| m.mode())
                     .unwrap_or(0o755),
             );
+            let cancel_gen = self.engine.cancellation_generation();
             let try_one = |delta_arg: Option<(&DeltaPatch, &Path)>| {
                 delta::stage_appimage_attempt(
-                    &self.engine,
-                    self.engine.transport().as_ref(),
-                    &self.cfg,
-                    &self.updates,
-                    &stage_root,
-                    target_mode,
-                    uid,
-                    allow_any,
-                    cand,
-                    payload,
-                    delta_arg,
-                    report,
+                    &self.engine, self.engine.transport().as_ref(), &self.cfg, &self.updates,
+                    &stage_root, target_mode, uid, allow_any, cand, payload, delta_arg,
+                    cancel_gen, report,
                 )
+            };
+            let is_cancel = |err: &UpdateError| {
+                matches!(err.kind(), crate::model::UpdateErrorKind::Cancelled(_))
+                    || self.engine.is_cancelled(cancel_gen)
             };
             let mut out: Option<Result<Staged, UpdateError>> = None;
             if let Some((base_sha, base_ver, base_path)) = &preferred_base
                 && let Some(patch) = payload.select_delta(Some(base_sha), base_ver)
-                && let Ok(staged) = try_one(Some((patch, base_path)))
             {
-                out = Some(Ok(staged));
+                match try_one(Some((patch, base_path))) {
+                    Ok(staged) => out = Some(Ok(staged)),
+                    Err(e) if is_cancel(&e) => out = Some(Err(e)),
+                    Err(_) => {}
+                }
             }
             if out.is_none()
                 && let Some(patch) = delta::select_running_appimage_patch(
-                    payload,
-                    dest,
-                    self.engine.store().as_ref(),
-                    &self.cfg.updater.current_version,
+                    payload, dest, self.engine.store().as_ref(), &self.cfg.updater.current_version,
                 )
-                && let Ok(staged) = try_one(Some((&patch, dest)))
             {
-                out = Some(Ok(staged));
+                match try_one(Some((&patch, dest))) {
+                    Ok(staged) => out = Some(Ok(staged)),
+                    Err(e) if is_cancel(&e) => out = Some(Err(e)),
+                    Err(_) => {}
+                }
             }
             out.unwrap_or_else(|| try_one(None)).map_err(|e| {
                 self.last_stage_allows_fallback.store(
@@ -360,66 +366,13 @@ impl Linux {
                 e.to_string()
             })
         };
-        self.finalize_stage_result(res, &stage_root, persisted_ready_dir)
-    }
-
-    fn resolve_external_url(&self, cand: Option<&FeedCandidate>) -> Option<String> {
-        let (slug, prefer_fallback) = match self.kind {
-            InstallKind::UnpackedInPlace { .. } => (self.appimage_fallback_key.as_str(), true),
-            InstallKind::AppImageInPlace { .. }
-            | InstallKind::AppImageExternal
-            | InstallKind::Deb
-            | InstallKind::Rpm => (self.target_key.as_str(), false),
-        };
-        self.engine
-            .external_download_url_for(cand, slug, prefer_fallback)
-    }
-
-    /// Resolves **strictly** the canonical external installer URL (AppImage / `.deb` / `.rpm`)
-    /// without ever falling back to an in-app `.tar.zst` archive URL.
-    fn canonical_installer_url(&self) -> Option<String> {
-        let (primary, legacy) = match self.kind {
-            InstallKind::UnpackedInPlace { .. } | InstallKind::AppImageInPlace { .. } => (
-                self.appimage_fallback_key.as_str(),
-                self.legacy_appimage_fallback_key.as_str(),
-            ),
-            InstallKind::AppImageExternal | InstallKind::Deb | InstallKind::Rpm => {
-                (self.target_key.as_str(), self.legacy_target_key.as_str())
-            }
-        };
-        self.engine
-            .external_installer_url_strict(primary)
-            .or_else(|| self.engine.external_installer_url_strict(legacy))
-    }
-
-    fn finalize_stage_result(
-        &self,
-        res: Result<Staged, String>,
-        stage_root: &Path,
-        persisted_ready_dir: Option<PathBuf>,
-    ) -> Result<(), String> {
-        let staged = res?;
-        let keep_dir = staged.dir.clone();
-        let prev = self
-            .staged
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.replace(staged));
-        if let Some(prev) = prev
-            && prev.dir != keep_dir
-        {
-            fs::remove_dir_all(prev.dir).ok();
-        }
-        if let Some(old_dir) = persisted_ready_dir
-            && old_dir != keep_dir
-        {
-            fs::remove_dir_all(old_dir).ok();
-        }
-        receipt::sweep_old_stages(&self.updates, &self.updates);
-        if stage_root != self.updates.as_path() {
-            receipt::sweep_old_stages(stage_root, &self.updates);
-        }
-        Ok(())
+        channel::finalize_stage_result(
+            &self.updates,
+            &self.staged,
+            res,
+            &stage_root,
+            persisted_ready_dir,
+        )
     }
 
     fn hand_off(&self, relaunch: bool) -> Result<(), String> {
@@ -441,7 +394,12 @@ impl Linux {
             .ok()
             .and_then(|s| s.clone())
             .ok_or_else(|| "No staged update ready to install.".to_owned())?;
-
+        channel::verify_staged_channel(
+            &self.updates,
+            &staged,
+            &self.staged,
+            &self.engine.feed_channel(),
+        )?;
         let uid = dirfd::effective_uid();
         use crate::store::ApplyFailureKind;
         let invalidate = |kind: ApplyFailureKind, reason: String| -> Result<(), String> {
@@ -581,7 +539,7 @@ impl Platform for Linux {
             FeedOutcome::NoTarget => {
                 return Err(format!(
                     "manifest for channel '{}' has no target {}",
-                    self.cfg.updater.feed_channel,
+                    self.engine.feed_channel(),
                     preferred.join(" or ")
                 ));
             }
@@ -781,6 +739,37 @@ impl Platform for Linux {
     }
     fn stage_allows_external_fallback(&self) -> bool {
         self.last_stage_allows_fallback.load(Ordering::Acquire)
+    }
+    fn cancel_in_flight(&self) {
+        self.engine.cancel_in_flight();
+    }
+    fn resolve_feed_channel(
+        &self,
+        channel: &str,
+        switch: crate::feed::ChannelSwitch,
+        feed: Option<&Arc<dyn Feed>>,
+    ) -> Option<Result<Arc<dyn Feed>, String>> {
+        Some(
+            self.engine
+                .resolve_feed_channel(channel, switch, feed)
+                .map_err(|e| e.to_string()),
+        )
+    }
+    fn set_feed_channel(
+        &self,
+        channel: &str,
+        switch: crate::feed::ChannelSwitch,
+        feed: Option<Arc<dyn Feed>>,
+    ) -> Result<(), String> {
+        channel::switch_feed_channel(
+            &self.engine,
+            &self.updates,
+            &self.last_candidate,
+            &self.staged,
+            channel,
+            switch,
+            feed,
+        )
     }
 }
 

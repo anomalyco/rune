@@ -99,7 +99,7 @@ pub(crate) use reads::{
     Reads, Replayed, RetainedRegionReads, in_retained_region_reads, read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
     read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
     read_network_status, read_popup_open, read_selection, read_shader_status, read_system_chrome,
-    read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_height,
+    read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_focused, read_window_height,
     read_window_size, read_window_width,
     recording,
     recording_with,
@@ -132,7 +132,8 @@ pub use cached::{PairHasher, build_scope, build_scope_pass, cached, digest};
 pub use key::IntoMemoKey;
 pub use reads::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
-    window_layout, window_layout_in, window_layout_in_with, window_layout_with,
+    window_height, window_layout, window_layout_in, window_layout_in_with, window_layout_with,
+    window_size, window_width,
 };
 pub use region::{region, region_warnings, region_with};
 pub use retained::{
@@ -426,7 +427,7 @@ pub(crate) fn enter(
     srgb_blend: bool,
     chrome: [u32; 6],
     window_size: (f32, f32),
-    viewport_metrics: crate::runtime::ViewportMetrics,
+    viewport_metrics: crate::runtime::ViewportMetrics, window_focused: bool,
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
@@ -456,7 +457,7 @@ pub(crate) fn enter(
         path: Vec::new(),
         nested: Vec::new(),
         reads: Vec::new(),
-        seen: Seen { caret, layout, window_size, viewport_metrics },
+        seen: Seen { caret, layout, window_size, viewport_metrics, window_focused },
         replayed: Replayed::default(),
     };
     SCOPES.with_borrow_mut(|s| s.push(scope));
@@ -577,13 +578,13 @@ pub(crate) fn enter_partial(
     srgb_blend: bool,
     chrome: [u32; 6],
     window_size: (f32, f32),
-    viewport_metrics: crate::runtime::ViewportMetrics,
+    viewport_metrics: crate::runtime::ViewportMetrics, window_focused: bool,
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
     let next = cache.pass + 1;
     revive_matching(&mut cache, next, |e| e.virtual_row == 0 || kept_rows.contains(&e.virtual_row));
-    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, caret, layout)
+    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, window_focused, caret, layout)
 }
 
 /// [`enter`] for an isolated [`RetainedRegion`] splice that skips running root `view()` and
@@ -602,7 +603,7 @@ pub(crate) fn enter_retained(
     srgb_blend: bool,
     chrome: [u32; 6],
     window_size: (f32, f32),
-    viewport_metrics: crate::runtime::ViewportMetrics,
+    viewport_metrics: crate::runtime::ViewportMetrics, window_focused: bool,
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
@@ -610,7 +611,7 @@ pub(crate) fn enter_retained(
     revive_matching(&mut cache, next, |e| {
         e.retained_region == 0 || !dirty_regions.contains(&e.retained_region)
     });
-    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, caret, layout)
+    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, window_focused, caret, layout)
 }
 
 /// Ends the view build [`enter`] began; dropped without [`Guard::finish`] (a panicking view),

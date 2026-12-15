@@ -1,6 +1,6 @@
 //! Accessibility tree walk, changed-node building, and virtual set/row numbering.
 
-use accesskit::{Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role};
+use rune_a11y::{Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role};
 
 use super::super::key_index::Relations;
 use super::cache::SpokenCache;
@@ -53,6 +53,7 @@ pub(super) struct WalkCtx<'a> {
 /// One node built by [`build`] / [`build_with_reuse`] ready to commit into `A11yTree::sent`.
 pub(super) struct BuiltNode {
     pub(super) id: AkId,
+    pub(super) element: Option<usize>,
     pub(super) node: AkNode,
     pub(super) print: u64,
     pub(super) live_sig: Option<u64>,
@@ -505,6 +506,7 @@ pub(super) fn build_with_reuse(
                 kids.push(TOOLTIP);
                 out.push(BuiltNode {
                     id: TOOLTIP,
+                    element: None,
                     node: tip_node,
                     print: s.print,
                     live_sig: None,
@@ -520,9 +522,9 @@ pub(super) fn build_with_reuse(
                 ann_node.set_label(words);
             }
             ann_node.set_live(if how == crate::LiveRegion::Assertive {
-                accesskit::Live::Assertive
+                rune_a11y::Live::Assertive
             } else {
-                accesskit::Live::Polite
+                rune_a11y::Live::Polite
             });
             ann_node.set_bounds(AkRect {
                 x0: 0.0,
@@ -533,6 +535,7 @@ pub(super) fn build_with_reuse(
             kids.push(ANNOUNCER);
             out.push(BuiltNode {
                 id: ANNOUNCER,
+                element: None,
                 node: ann_node,
                 print: s.print,
                 live_sig: None,
@@ -545,6 +548,7 @@ pub(super) fn build_with_reuse(
             root.set_children(kids);
             out.push(BuiltNode {
                 id: ROOT,
+                element: None,
                 node: root,
                 print: s.print,
                 live_sig: None,
@@ -568,7 +572,7 @@ pub(super) fn build_with_reuse(
                     .is_some_and(|m| m.list_start.is_some())
             })
         {
-            built.set_list_style(accesskit::ListStyle::Numeric);
+            built.set_list_style(rune_a11y::ListStyle::Numeric);
         }
         if let Some(list) = view.virtual_list(&n.path) {
             if let Some(size) = virtual_container_set_size(list, s.role) {
@@ -639,6 +643,7 @@ pub(super) fn build_with_reuse(
             built.set_children(kids);
             out.push(BuiltNode {
                 id: s.id,
+                element: Some(i),
                 node: built,
                 print: slot_print,
                 live_sig: s.live_sig,
@@ -656,6 +661,7 @@ pub(super) fn build_with_reuse(
             built.set_children(kids);
             out.push(BuiltNode {
                 id,
+                element: Some(i),
                 node: built,
                 print: slot_print,
                 live_sig: s.live_sig,
@@ -664,6 +670,7 @@ pub(super) fn build_with_reuse(
             });
             out.extend(text_iter.map(|(id, n)| BuiltNode {
                 id,
+                element: None,
                 node: n,
                 print: slot_print,
                 live_sig: None,

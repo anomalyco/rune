@@ -9,23 +9,23 @@ use rune_fx::*;
 
 fn main() {
     let gpu = Gpu::headless();
-    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let format = rune_gpu::TextureFormat::Bgra8UnormSrgb;
     let target = Offscreen::with_format(&gpu.device, 96, 96, format);
     let layers = [Fx::glow(GlowParams::default()).on(Shape::rounded(24.0, 24.0, 48.0, 48.0, 8.0))];
     let start = rune::time::now();
     let mut fx = FxRenderer::new(&gpu.device, format, FxOptions::default());
     let new = start.elapsed();
-    fx.add_format(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+    fx.add_format(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
     let add_format = start.elapsed() - new;
     fx.prepare(&gpu.device, &gpu.queue, &FxFrame { viewport: [96, 96], scale: 1.0, layers: &layers, backdrop: None, sources: &[] });
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
             })],
             ..Default::default()
         });

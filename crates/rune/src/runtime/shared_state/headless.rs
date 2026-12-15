@@ -446,6 +446,7 @@ impl<S: 'static> Runtime<S> {
         for f in shared.take_updates() {
             self.update_if(f);
         }
+        shared.menus.sync_app_menu_title(self.core_mut());
         if shared.core.take_window().woken {
             self.core_mut().cancel_timer_frame();
         }

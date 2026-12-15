@@ -607,7 +607,7 @@ impl TextSystem {
             let urls = collect_matching_urls(
                 &mut local.state,
                 &self.family_aliases,
-                &mut self.font_cx,
+                &self.fonts,
                 layout,
                 text,
                 style,
@@ -641,7 +641,7 @@ impl TextSystem {
             let urls = collect_matching_urls(
                 &mut guard.state,
                 &self.family_aliases,
-                &mut self.font_cx,
+                &self.fonts,
                 layout,
                 text,
                 style,

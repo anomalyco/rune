@@ -20,6 +20,8 @@
 mod anchor;
 mod brackets;
 mod edit;
+#[cfg(test)]
+mod enter_passthrough_tests;
 mod fold;
 #[cfg(test)]
 mod fold_a11y_tests;
@@ -90,7 +92,7 @@ pub(super) const PAD_X: f32 = 10.0;
 /// - 4-space indentation with `Tab`/`Shift+Tab` indent/outdent and auto-indent on `Enter`.
 /// - Line-based `Home`/`End` on ([`Self::line_home_end`]), spellcheck off, double-click trailing whitespace off on Windows ([`Self::trailing_space_on_double_click`]), and additive multi-caret click on ([`Self::multi_caret_click`], defaulting to [`MultiCaretClick::Primary`]).
 pub struct CodeEditor {
-    pub(super) edit: TextEdit,
+    pub(super) spec: Box<rune::el::InputSpec>,
     pub(super) surface: CodeSurfaceOpts,
     pub(super) language: Option<String>,
     highlighter: Option<HighlightSource>,
@@ -104,6 +106,7 @@ pub struct CodeEditor {
     pub(super) highlight_matching_brackets: bool,
     pub(super) indent: IndentStyle,
     pub(super) indent_with_tab: bool,
+    pub(super) handle_enter: bool,
     pub(super) auto_indent: bool,
     pub(super) auto_close_pairs: bool,
     pub(super) line_home_end: bool,
@@ -138,7 +141,7 @@ impl CodeEditor {
     #[track_caller]
     pub fn new(edit: &TextEdit) -> CodeEditor {
         CodeEditor {
-            edit: edit.view_snapshot(),
+            spec: rune::el::InputSpec::acquire_snapshot(edit),
             surface: CodeSurfaceOpts::new(Location::caller(), Some(8)),
             language: None,
             highlighter: None,
@@ -152,6 +155,7 @@ impl CodeEditor {
             highlight_matching_brackets: true,
             indent: IndentStyle::default(),
             indent_with_tab: true,
+            handle_enter: true,
             auto_indent: true,
             auto_close_pairs: false,
             line_home_end: true,
@@ -228,6 +232,20 @@ impl CodeEditor {
     /// Whether `Tab` / `Shift+Tab` indent and outdent instead of moving focus (`true` by default).
     pub fn indent_with_tab(mut self, on: bool) -> Self {
         self.indent_with_tab = on;
+        self
+    }
+
+    /// Whether plain `Enter` is handled by `CodeEditor` for newline insertion and auto-indent
+    /// (`true` by default).
+    ///
+    /// Set to `false` to pass plain `Enter` through to the underlying text input so the host's
+    /// [`TextEdit`] configuration decides what happens: by default it fires [`Self::on_submit`]
+    /// (or the window's [`El::default_button`](rune::El::default_button) when none is set) while
+    /// `Shift+Enter` still inserts a newline; when the [`TextEdit`] opts into
+    /// [`TextEdit::with_return_inserts_newline`], plain `Enter` inserts a raw newline (including
+    /// across multiple carets) and `Cmd/Ctrl+Enter` submits.
+    pub fn handle_enter(mut self, on: bool) -> Self {
+        self.handle_enter = on;
         self
     }
 
@@ -333,7 +351,9 @@ impl CodeEditor {
         self
     }
 
-    /// Called on submit (`Cmd/Ctrl+Enter`). Skipped when disabled.
+    /// Called on submit (`Cmd/Ctrl+Enter`, or plain `Enter` when [`Self::handle_enter`] is `false`
+    /// and the underlying [`TextEdit`]'s [`return_inserts_newline`](TextEdit::return_inserts_newline)
+    /// is `false`). Skipped when disabled.
     pub fn on_submit<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.on_submit = Some(TxHandler::new(f));
         self

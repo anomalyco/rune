@@ -84,7 +84,7 @@ impl Member for Fake {
     fn on_top(&self) -> bool { false }
     fn radius(&self) -> f32 { 0.0 }
     fn shadow(&self) -> bool { false }
-    fn features(&self) -> wgpu::Features { wgpu::Features::empty() }
+    fn features(&self) -> rune_gpu::Features { rune_gpu::Features::empty() }
     fn start(&mut self, _: &VirtualDesktop) {}
     fn trace_on(&mut self) {}
     fn drain(&mut self, _: &VirtualDesktop, _: f64) -> Changes { Changes::default() }
@@ -107,6 +107,7 @@ impl Member for Fake {
     fn file_dialog_open(&self) -> bool { false }
     fn resolve_file_dialog(&mut self, _: Option<std::path::PathBuf>) -> Result<(), crate::FileDialogError> { Ok(()) }
     fn resolve_file_dialog_files(&mut self, _: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError> { Ok(()) }
+    fn resolve_file_dialog_choice(&mut self, _: Option<crate::FileDialogChoice>) -> Result<(), crate::FileDialogError> { Ok(()) }
     fn user_presence_open(&self) -> bool { false }
     fn resolve_user_presence(&mut self, _: crate::UserPresenceResult) -> Result<(), crate::UserPresenceError> { Ok(()) }
     fn render(&mut self, _: &Gpu, _: &Slot, _: (u32, u32), _: f64, _: f64, _: Instant) -> Result<(), String> { Ok(()) }
@@ -114,7 +115,7 @@ impl Member for Fake {
     fn backdrop_dark(&self) -> Option<bool> { None }
     fn tree(&self, _: f64) -> serde_json::Value { serde_json::Value::Null }
     fn trace(&mut self, _: &mut Trace, _: f64, _: f64) {}
-    fn summary(&mut self, _: &wgpu::Device) -> Option<String> { None }
+    fn summary(&mut self, _: &rune_gpu::Device) -> Option<String> { None }
 }
 
 /// Two 100-point windows side by side, the right one in front.
@@ -256,7 +257,7 @@ fn virtual_desktop_window_scales_input_by_zoom_and_releases_keys_on_hide() {
 #[test]
 fn uniform_layout_matches_wgsl() {
     use std::mem::{offset_of, size_of};
-    use wgpu::naga::{TypeInner, front::wgsl, proc::Layouter, valid::{Capabilities, ValidationFlags, Validator}};
+    use naga::{TypeInner, front::wgsl, proc::Layouter, valid::{Capabilities, ValidationFlags, Validator}};
     use super::composite::{SHADER, Uniform};
 
     let module = wgsl::parse_str(SHADER).unwrap_or_else(|e| panic!("virtual_desktop: {}", e.emit_to_string(SHADER)));

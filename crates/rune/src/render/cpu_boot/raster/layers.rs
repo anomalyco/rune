@@ -13,7 +13,7 @@ impl Painter<'_, '_> {
     pub(super) fn open(&mut self, n: u32) {
         let Some(&plan) = self.bins.scope.get(&n) else { return };
         let l = &self.bins.layers[plan as usize];
-        if l.show != Show::Render || l.turn.is_some() { return; }
+        if l.show != Show::Render || l.turn.is_some() || l.cpu_effect { return; }
         if self.layers.len() == self.depth { self.layers.push(Scratch { px: vec![[0.0; 4]; TILE_PX], additive: false, plan: 0 }); }
         let s = &mut self.layers[self.depth];
         s.px.fill([0.0; 4]);
@@ -211,5 +211,42 @@ impl Painter<'_, '_> {
             }
         }
         self.segs = segs;
+    }
+
+    /// Composites a pre-rendered unturned isolated `Show::Render` layer containing `Kind::Effect`
+    /// (`l.cpu_effect == true`) over pixels `r`, applying its opacity, rounded/faded clip,
+    /// circular cutout hole, and composite `BlendMode`.
+    pub(super) fn cpu_effect_layer(&mut self, plan: usize, r: [u32; 4]) {
+        let Some(Some(layer)) = self.effect_layers.get(plan) else { return };
+        let l = self.bins.layers[plan];
+        let begin = &self.scene.instances[l.begin as usize];
+        let clip = Clip::of_stops(begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
+        let opacity = begin.fill[3].clamp(0.0, 1.0);
+        if opacity <= 0.0 { return; }
+        let mode = l.blend_mode;
+        let skip_zero = mode.preserves_transparent_source();
+        let (w, h) = (layer.bounds[2] - layer.bounds[0], layer.bounds[3] - layer.bounds[1]);
+        if w <= 0 || h <= 0 { return; }
+        for y in r[1]..r[3] {
+            let ly = y as i32 - layer.bounds[1];
+            if ly < 0 || ly >= h { continue; }
+            let row_off = ly as usize * w as usize * 4;
+            let py = y as f32 + 0.5;
+            for x in r[0]..r[2] {
+                let lx = x as i32 - layer.bounds[0];
+                if lx < 0 || lx >= w { continue; }
+                let at = row_off + lx as usize * 4;
+                let p = [layer.px[at], layer.px[at + 1], layer.px[at + 2], layer.px[at + 3]];
+                if skip_zero && u32::from_ne_bytes(p) == 0 { continue; }
+                let color = [p[2] as f32 / 255.0, p[1] as f32 / 255.0, p[0] as f32 / 255.0, p[3] as f32 / 255.0];
+                let pt = [x as f32 + 0.5, py];
+                let a = opacity * clip.alpha(pt) * hole_alpha(pt, l.hole);
+                if a <= 0.0 && skip_zero { continue; }
+                let out = color.map(|v| v * a);
+                if !skip_zero || out != [0.0; 4] {
+                    if mode.is_normal() { self.put(x, y, out); } else { self.put_mode(x, y, out, mode); }
+                }
+            }
+        }
     }
 }

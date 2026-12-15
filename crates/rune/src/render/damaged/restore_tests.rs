@@ -12,7 +12,7 @@ fn render_copy_dst_target(
     renderer: &mut Renderer,
     rt: &mut Runtime<u8>,
     size: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     rects: Option<&[[u32; 4]]>,
     arm_copy_dst: bool,
 ) -> (Vec<u8>, Drawn, Option<RestorePath>) {
@@ -25,25 +25,25 @@ fn render_with_view_format(
     renderer: &mut Renderer,
     rt: &mut Runtime<u8>,
     size: (u32, u32),
-    tex_format: wgpu::TextureFormat,
-    view_format: wgpu::TextureFormat,
+    tex_format: rune_gpu::TextureFormat,
+    view_format: rune_gpu::TextureFormat,
     rects: Option<&[[u32; 4]]>,
     arm_copy_dst: bool,
 ) -> (Vec<u8>, Drawn, Option<RestorePath>) {
     let view_formats = if view_format != tex_format { &[view_format][..] } else { &[] };
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("damaged-restore-test-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: tex_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_DST
+            | rune_gpu::TextureUsages::COPY_SRC,
         view_formats,
     });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+    let view = texture.create_view(&rune_gpu::TextureViewDescriptor {
         format: (view_format != tex_format).then_some(view_format),
         ..Default::default()
     });
@@ -66,7 +66,7 @@ fn render_with_view_format(
 
 #[test]
 fn restore_via_copy_disables_blit_encoder_on_metal_only() {
-    use wgpu::{Backend, TextureUsages as U};
+    use rune_gpu::{Backend, TextureUsages as U};
 
     let full_surface = U::RENDER_ATTACHMENT | U::COPY_SRC | U::COPY_DST | U::TEXTURE_BINDING;
     let copy_only = U::RENDER_ATTACHMENT | U::COPY_DST;
@@ -92,7 +92,7 @@ fn restore_via_copy_disables_blit_encoder_on_metal_only() {
 
 #[test]
 fn supports_scroll_blit_matrix_across_backends_usages_base_vertex_and_formats() {
-    use wgpu::{Backend, TextureFormat as F, TextureUsages as U};
+    use rune_gpu::{Backend, TextureFormat as F, TextureUsages as U};
 
     let usages = [
         U::empty(),
@@ -194,7 +194,7 @@ fn blit_request_is_honored_even_when_target_texture_has_copy_dst() {
     let cases = [
         (OFFSCREEN_FORMAT, true),
         (OFFSCREEN_FORMAT_LINEAR, false),
-        (wgpu::TextureFormat::Rgba16Float, false),
+        (rune_gpu::TextureFormat::Rgba16Float, false),
     ];
 
     for (format, srgb_blend) in cases {
@@ -392,16 +392,16 @@ fn translucent_target_with_copy_dst_blits_without_ghosting_and_handles_backdrop_
     }
 
     let step = |renderer: &mut Renderer, rt: &mut Runtime<State>, arm: bool| -> (Vec<u8>, Drawn, Option<RestorePath>) {
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("damaged-translucent-blit-target"),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                | rune_gpu::TextureUsages::COPY_DST
+                | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
@@ -483,9 +483,9 @@ fn arm_loop_and_give_back_respect_restore_via_copy_on_copy_dst_target() {
     }
 
     let size = (120u32, 48u32);
-    let surface_usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+    let surface_usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC | rune_gpu::TextureUsages::COPY_DST;
     let host_copy_dst = restore_via_copy(surface_usage, gpu.backend());
-    let expected_host_restore = if gpu.backend() == wgpu::Backend::Metal {
+    let expected_host_restore = if gpu.backend() == rune_gpu::Backend::Metal {
         RestorePath::Blit
     } else {
         RestorePath::Copy
@@ -506,12 +506,12 @@ fn arm_loop_and_give_back_respect_restore_via_copy_on_copy_dst_target() {
                 rt.frame(0.0);
                 None
             };
-            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
                 label: Some("damaged-loop-restore-target"),
-                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: rune_gpu::TextureDimension::D2,
                 format: OFFSCREEN_FORMAT,
                 usage: surface_usage,
                 view_formats: &[],
@@ -624,16 +624,16 @@ fn preserving_three_buffer_ring_subrect_copy_matches_fresh_render_byte_for_byte(
     }
 
     let make_bb = |label: &str| {
-        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some(label),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                | rune_gpu::TextureUsages::COPY_DST
+                | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = tex.create_view(&Default::default());

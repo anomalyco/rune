@@ -64,7 +64,7 @@ impl PurgeableState {
 #[cfg_attr(not(all(target_vendor = "apple", any(feature = "metal-backend", feature = "wgpu-metal-fallback"))), allow(unused_variables))]
 #[allow(unsafe_code)]
 pub fn set_texture_purgeable(
-    texture: &wgpu::Texture,
+    texture: &crate::Texture,
     state: PurgeableState,
 ) -> Option<PurgeableState> {
     #[cfg(target_vendor = "apple")]
@@ -78,9 +78,11 @@ pub fn set_texture_purgeable(
         // mutating `wgpu` ownership invariants; its `raw_handle()` is a live `MTLTexture` object
         // conforming to `MTLResource`, and `setPurgeableState:` takes/returns `NSUInteger`.
         if let Some(hal) = unsafe { texture.as_hal::<wgpu::hal::api::Metal>() } {
+            // SAFETY: `hal.raw_handle()` is a live Objective-C `MTLTexture` object.
             let raw_obj: &objc2::runtime::AnyObject = unsafe {
                 &*std::ptr::from_ref(hal.raw_handle()).cast::<objc2::runtime::AnyObject>()
             };
+            // SAFETY: `MTLTexture` conforms to `MTLResource` and implements `setPurgeableState:`.
             let prev: usize =
                 unsafe { objc2::msg_send![raw_obj, setPurgeableState: state.to_mtl_raw()] };
             return Some(PurgeableState::from_mtl_raw(prev));
@@ -92,7 +94,7 @@ pub fn set_texture_purgeable(
 /// Whether `device` supports purgeable GPU textures via [`set_texture_purgeable`].
 #[cfg_attr(not(all(target_vendor = "apple", any(feature = "metal-backend", feature = "wgpu-metal-fallback"))), allow(unused_variables))]
 #[allow(unsafe_code)]
-pub fn supports_purgeable_textures(device: &wgpu::Device) -> bool {
+pub fn supports_purgeable_textures(device: &crate::Device) -> bool {
     #[cfg(target_vendor = "apple")]
     {
         #[cfg(feature = "metal-backend")]

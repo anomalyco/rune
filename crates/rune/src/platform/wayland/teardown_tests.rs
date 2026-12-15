@@ -399,7 +399,7 @@ mod wire_tests {
         use super::super::{mark_display_dead, mark_display_live, shutdown_globals};
         use crate::open_url::Link;
         use crate::platform::activation::{Activator, ActivatorSlot};
-        use crate::platform::wayland::{output::OutputWatch, presentation, primary_selection};
+        use crate::platform::wayland::{presentation, primary_selection};
 
         #[derive(Default)]
         struct HostState;
@@ -449,9 +449,6 @@ mod wire_tests {
         let mut surf_appmenu = crate::platform::wayland::appmenu::SurfaceAppMenu::from_raw_handles(disp, win)
             .expect("appmenu bound");
         assert!(surf_appmenu.set_address(":1.77", "/MenuBar/1"));
-
-        // 3. wayland::output::OutputWatch
-        let output_watch = OutputWatch::new(disp).expect("output watch bound");
 
         // 4a. platform::activation::Activator (with a pending external-link token for FlushAll)
         // SAFETY: `host` owns the live `wl_display` while binding; `mark_display_dead` runs
@@ -533,7 +530,6 @@ mod wire_tests {
             surf_appmenu.clear_address();
             drop(surf_appmenu);
             drop(surf_pres);
-            drop(output_watch);
             drop(activator);
             drop(guest_act_backend);
             drop(pending_slot);
@@ -554,7 +550,6 @@ mod wire_tests {
             surf_appmenu.clear_address();
             drop(surf_appmenu);
             drop(surf_pres);
-            drop(output_watch);
             drop(activator);
             drop(guest_act_backend);
             drop(pending_slot);

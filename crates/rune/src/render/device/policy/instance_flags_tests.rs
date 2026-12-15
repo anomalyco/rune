@@ -5,32 +5,32 @@ use super::resolve_instance_flags;
 
 #[test]
 fn android_debug_defaults_strip_debug_and_indirect_validation_but_keep_validation() {
-    let flags = resolve_instance_flags(wgpu::InstanceFlags::debugging(), true, false, None, None);
+    let flags = resolve_instance_flags(rune_gpu::InstanceFlags::debugging(), true, false, None, None);
     assert!(
-        !flags.contains(wgpu::InstanceFlags::DEBUG),
+        !flags.contains(rune_gpu::InstanceFlags::DEBUG),
         "Android debug APKs must not enable VK_EXT_debug_utils by default",
     );
     assert!(
-        !flags.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL),
+        !flags.contains(rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL),
         "Rune strips VALIDATION_INDIRECT_CALL on every target",
     );
     assert!(
-        flags.contains(wgpu::InstanceFlags::VALIDATION),
+        flags.contains(rune_gpu::InstanceFlags::VALIDATION),
         "stripping DEBUG on Android must leave VALIDATION untouched",
     );
-    assert!(!flags.contains(wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER));
+    assert!(!flags.contains(rune_gpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER));
 }
 
 #[test]
 fn android_release_defaults_keep_flags_empty() {
     let flags = resolve_instance_flags(
-        wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
+        rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
         true,
         false,
         None,
         None,
     );
-    assert_eq!(flags, wgpu::InstanceFlags::empty());
+    assert_eq!(flags, rune_gpu::InstanceFlags::empty());
 }
 
 #[test]
@@ -43,25 +43,25 @@ fn desktop_and_web_defaults_stay_identical_regardless_of_android_debug_env() {
         (Some("0"), Some("VALIDATION")),
     ] {
         let debug_flags = resolve_instance_flags(
-            wgpu::InstanceFlags::debugging(),
+            rune_gpu::InstanceFlags::debugging(),
             false,
             false,
             wgpu_debug,
             wgpu_instance_flags,
         );
-        assert!(debug_flags.contains(wgpu::InstanceFlags::DEBUG));
-        assert!(debug_flags.contains(wgpu::InstanceFlags::VALIDATION));
-        assert!(!debug_flags.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
-        assert!(!debug_flags.contains(wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER));
+        assert!(debug_flags.contains(rune_gpu::InstanceFlags::DEBUG));
+        assert!(debug_flags.contains(rune_gpu::InstanceFlags::VALIDATION));
+        assert!(!debug_flags.contains(rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
+        assert!(!debug_flags.contains(rune_gpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER));
 
         let release_flags = resolve_instance_flags(
-            wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
+            rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
             false,
             false,
             wgpu_debug,
             wgpu_instance_flags,
         );
-        assert_eq!(release_flags, wgpu::InstanceFlags::empty());
+        assert_eq!(release_flags, rune_gpu::InstanceFlags::empty());
     }
 }
 
@@ -69,21 +69,21 @@ fn desktop_and_web_defaults_stay_identical_regardless_of_android_debug_env() {
 fn android_wgpu_debug_env_opt_in_and_falsy_values() {
     for truthy in ["1", "true", "TRUE", "yes", "debug", " 1 "] {
         let debug_build = resolve_instance_flags(
-            wgpu::InstanceFlags::debugging(),
+            rune_gpu::InstanceFlags::debugging(),
             true,
             false,
             Some(truthy),
             None,
         );
         assert!(
-            debug_build.contains(wgpu::InstanceFlags::DEBUG),
+            debug_build.contains(rune_gpu::InstanceFlags::DEBUG),
             "WGPU_DEBUG={truthy:?} must opt Android debug builds into DEBUG",
         );
-        assert!(debug_build.contains(wgpu::InstanceFlags::VALIDATION));
-        assert!(!debug_build.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
+        assert!(debug_build.contains(rune_gpu::InstanceFlags::VALIDATION));
+        assert!(!debug_build.contains(rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
 
         let release_build = resolve_instance_flags(
-            wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
+            rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
             true,
             false,
             Some(truthy),
@@ -91,24 +91,24 @@ fn android_wgpu_debug_env_opt_in_and_falsy_values() {
         );
         assert_eq!(
             release_build,
-            wgpu::InstanceFlags::DEBUG,
+            rune_gpu::InstanceFlags::DEBUG,
             "WGPU_DEBUG={truthy:?} must opt Android release builds into DEBUG",
         );
     }
 
     for falsy in ["", "   ", "0", "false", "FALSE", "off", "no"] {
         let debug_build = resolve_instance_flags(
-            wgpu::InstanceFlags::debugging(),
+            rune_gpu::InstanceFlags::debugging(),
             true,
             false,
             Some(falsy),
             None,
         );
         assert!(
-            !debug_build.contains(wgpu::InstanceFlags::DEBUG),
+            !debug_build.contains(rune_gpu::InstanceFlags::DEBUG),
             "WGPU_DEBUG={falsy:?} must keep Android DEBUG stripped",
         );
-        assert!(debug_build.contains(wgpu::InstanceFlags::VALIDATION));
+        assert!(debug_build.contains(rune_gpu::InstanceFlags::VALIDATION));
     }
 }
 
@@ -124,21 +124,21 @@ fn android_wgpu_instance_flags_env_token_matching() {
         "validation;debug+gpu_based_validation",
     ] {
         let debug_build = resolve_instance_flags(
-            wgpu::InstanceFlags::debugging(),
+            rune_gpu::InstanceFlags::debugging(),
             true,
             false,
             None,
             Some(enabling),
         );
         assert!(
-            debug_build.contains(wgpu::InstanceFlags::DEBUG),
+            debug_build.contains(rune_gpu::InstanceFlags::DEBUG),
             "WGPU_INSTANCE_FLAGS={enabling:?} must opt Android debug builds into DEBUG",
         );
-        assert!(debug_build.contains(wgpu::InstanceFlags::VALIDATION));
-        assert!(!debug_build.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
+        assert!(debug_build.contains(rune_gpu::InstanceFlags::VALIDATION));
+        assert!(!debug_build.contains(rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
 
         let release_build = resolve_instance_flags(
-            wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
+            rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
             true,
             false,
             None,
@@ -146,50 +146,50 @@ fn android_wgpu_instance_flags_env_token_matching() {
         );
         assert_eq!(
             release_build,
-            wgpu::InstanceFlags::DEBUG,
+            rune_gpu::InstanceFlags::DEBUG,
             "WGPU_INSTANCE_FLAGS={enabling:?} must opt Android release builds into DEBUG",
         );
     }
 
     for non_enabling in ["", "   ", "VALIDATION", "GPU_BASED_VALIDATION", "NO_DEBUG", "DEBUG_UTILS"] {
         let debug_build = resolve_instance_flags(
-            wgpu::InstanceFlags::debugging(),
+            rune_gpu::InstanceFlags::debugging(),
             true,
             false,
             None,
             Some(non_enabling),
         );
         assert!(
-            !debug_build.contains(wgpu::InstanceFlags::DEBUG),
+            !debug_build.contains(rune_gpu::InstanceFlags::DEBUG),
             "WGPU_INSTANCE_FLAGS={non_enabling:?} must not match DEBUG",
         );
-        assert!(debug_build.contains(wgpu::InstanceFlags::VALIDATION));
+        assert!(debug_build.contains(rune_gpu::InstanceFlags::VALIDATION));
     }
 }
 
 #[test]
 fn allow_noncompliant_flag_toggles_cleanly() {
     let android_noncompliant = resolve_instance_flags(
-        wgpu::InstanceFlags::debugging(),
+        rune_gpu::InstanceFlags::debugging(),
         true,
         true,
         None,
         None,
     );
-    assert!(android_noncompliant.contains(wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER));
-    assert!(!android_noncompliant.contains(wgpu::InstanceFlags::DEBUG));
-    assert!(android_noncompliant.contains(wgpu::InstanceFlags::VALIDATION));
-    assert!(!android_noncompliant.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
+    assert!(android_noncompliant.contains(rune_gpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER));
+    assert!(!android_noncompliant.contains(rune_gpu::InstanceFlags::DEBUG));
+    assert!(android_noncompliant.contains(rune_gpu::InstanceFlags::VALIDATION));
+    assert!(!android_noncompliant.contains(rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
 
     let desktop_noncompliant = resolve_instance_flags(
-        wgpu::InstanceFlags::debugging(),
+        rune_gpu::InstanceFlags::debugging(),
         false,
         true,
         None,
         None,
     );
-    assert!(desktop_noncompliant.contains(wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER));
-    assert!(desktop_noncompliant.contains(wgpu::InstanceFlags::DEBUG));
-    assert!(desktop_noncompliant.contains(wgpu::InstanceFlags::VALIDATION));
-    assert!(!desktop_noncompliant.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
+    assert!(desktop_noncompliant.contains(rune_gpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER));
+    assert!(desktop_noncompliant.contains(rune_gpu::InstanceFlags::DEBUG));
+    assert!(desktop_noncompliant.contains(rune_gpu::InstanceFlags::VALIDATION));
+    assert!(!desktop_noncompliant.contains(rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
 }

@@ -228,12 +228,12 @@ const PRINTABLE_ASCII_MASK: u128 = ((1_u128 << 95) - 1) << 0x20;
 
 /// Whether `(blob_id, face_index)`'s `charmap` maps every printable ASCII byte (`0x20..=0x7E`)
 /// to a non-zero glyph ID, using the thread-local `ASCII_CMAP_CACHE`.
-pub(crate) fn printable_ascii_fully_covered(
+pub(crate) fn printable_ascii_fully_covered_rune(
     blob_id: u64,
     face_index: u32,
-    charmap: &parley::fontique::Charmap<'_>,
+    charmap: &crate::fonts::collection::Charmap<'_>,
 ) -> bool {
-    cached_ascii_cmap_mask(blob_id, face_index, charmap) & PRINTABLE_ASCII_MASK
+    cached_ascii_cmap_mask_with(blob_id, face_index, |b| charmap.map(b)) & PRINTABLE_ASCII_MASK
         == PRINTABLE_ASCII_MASK
 }
 
@@ -241,6 +241,14 @@ fn cached_ascii_cmap_mask(
     blob_id: u64,
     face_index: u32,
     charmap: &parley::fontique::Charmap<'_>,
+) -> u128 {
+    cached_ascii_cmap_mask_with(blob_id, face_index, |b| charmap.map(b))
+}
+
+fn cached_ascii_cmap_mask_with(
+    blob_id: u64,
+    face_index: u32,
+    mut map_byte: impl FnMut(u8) -> Option<u32>,
 ) -> u128 {
     if let Some(mask) = ASCII_CMAP_CACHE.with(|cache| {
         let (entries, len) = &*cache.borrow();
@@ -253,7 +261,7 @@ fn cached_ascii_cmap_mask(
     }
     let mut mask = 0_u128;
     for b in 0x20_u8..=0x7E_u8 {
-        if charmap.map(b).is_some_and(|g| g != 0) {
+        if map_byte(b).is_some_and(|g| g != 0) {
             mask |= 1_u128 << b;
         }
     }
@@ -288,6 +296,7 @@ impl TextSystem {
         weight: f32,
         italic: bool,
     ) -> Option<(parley_engine::FontInstance, u128)> {
+        self.sync_parley_fonts();
         let mut query = self
             .font_cx
             .collection
@@ -485,11 +494,12 @@ impl TextSystem {
             self.layout_cx_scratch
                 .step(crate::layout::cache::LayoutCxScratchEvent::OversizedShape);
         }
-        let (mut layout_rc, recycled_cap) = if keep == Keep::Secret {
-            (Rc::new(Layout::default()), 0)
+        let (mut layout_rc, recycled_cap, from_ephemeral) = if keep == Keep::Secret {
+            (Rc::new(Layout::default()), 0, false)
         } else {
-            self.layouts.take_recycled(text.len())
+            self.layouts.take_recycled(text.len(), keep == Keep::Owned)
         };
+        self.sync_parley_fonts();
         let layout = Rc::make_mut(&mut layout_rc);
         {
             let mut b = self
@@ -565,14 +575,18 @@ impl TextSystem {
         }
         layout.break_all_lines(max_width);
         if !self.plain_ascii_single_face_clean(
-            layout,
+            &layout_rc,
             plan.predicted_family_feats.as_deref(),
             false,
         ) {
+            if from_ephemeral {
+                self.layouts.put_ephemeral(layout_rc);
+            }
             return None;
         }
         #[cfg(test)]
         PLAIN_ASCII_FAST_HITS.with(|c| c.set(c.get() + 1));
+        let layout = Rc::make_mut(&mut layout_rc);
         layout.align(align, justify::alignment(false));
         let may_have_on_demand = {
             #[cfg(test)]

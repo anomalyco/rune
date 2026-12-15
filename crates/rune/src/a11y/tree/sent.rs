@@ -1,11 +1,11 @@
 //! Compact metadata retained per sent AccessKit node (`A11yTree::sent`).
 //!
-//! AccessKit's platform adapter already owns the full `accesskit::Node` tree (labels, values,
+//! AccessKit's platform adapter already owns the full `rune_a11y::Node` tree (labels, values,
 //! per-character cluster/position/width vectors). Retaining only structural children, bounds,
 //! rare scroll-rebuild/live metadata, and a 128-bit content fingerprint avoids duplicating every
 //! node's heap payloads on the Rune side while preserving exact diffing and scroll updates.
 
-use accesskit::{
+use rune_a11y::{
     Affine, ListStyle, Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextSelection,
 };
 
@@ -305,6 +305,46 @@ impl Sent {
     #[inline]
     pub(super) fn text_selection(&self) -> Option<&TextSelection> {
         self.rare.as_deref().and_then(|r| r.text_selection.as_ref())
+    }
+
+    /// Whether walk-derived non-transform rare metadata matches `node`.
+    #[inline]
+    pub(super) fn same_rare_non_transform(&self, node: &AkNode) -> bool {
+        let (size, pos, rows, row, list_style, sel) = match self.rare.as_deref() {
+            Some(r) => (
+                r.size_of_set,
+                r.position_in_set,
+                r.row_count,
+                r.row_index,
+                r.list_style,
+                r.text_selection,
+            ),
+            None => (None, None, None, None, None, None),
+        };
+        size == node.size_of_set().and_then(NodeIx::from_usize)
+            && pos == node.position_in_set().and_then(NodeIx::from_usize)
+            && rows == node.row_count().and_then(NodeIx::from_usize)
+            && row == node.row_index().and_then(NodeIx::from_usize)
+            && list_style == node.list_style()
+            && sel == node.text_selection().copied()
+    }
+
+    /// Whether `node` matches this retained content hash after substituting `self`'s prior
+    /// bounds and transform (returns `false` when no content hash was retained).
+    pub(super) fn matches_node_ignoring_geometry(&self, node: &AkNode) -> bool {
+        if !self.has_content_hash {
+            return false;
+        }
+        let mut patched = node.clone();
+        match self.bounds() {
+            Some(b) => patched.set_bounds(b),
+            None => patched.clear_bounds(),
+        }
+        match self.transform() {
+            Some(&t) => patched.set_transform(t),
+            None => patched.clear_transform(),
+        }
+        self.matches_hash(hash_node(&patched))
     }
 
     /// Re-attaches walk-derived set/table/selection attributes onto a rebuilt element node.

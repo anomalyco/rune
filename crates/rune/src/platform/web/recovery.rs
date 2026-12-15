@@ -2,7 +2,7 @@
 //! and the bubbling `runegpufallback` DOM `CustomEvent`).
 
 use std::sync::{Arc, atomic::Ordering};
-use winit::{event_loop::ActiveEventLoop, platform::web::WindowExtWebSys, window::Window};
+use rune_window::{event_loop::ActiveEventLoop, platform::web::WindowExtWebSys, window::Window};
 use crate::time::Instant;
 use super::{
     Browser, Running, Start, Wake, after, error_with_options,
@@ -60,7 +60,7 @@ impl Browser {
         warn: Option<&str>,
         mark: Option<&'static str>,
     ) -> CpuCanvasFallback {
-        let canvas = window.and_then(|w| w.canvas());
+        let canvas = window.and_then(|w| w.html_canvas());
         let mut running = self.running.borrow_mut();
         let Some(r) = &mut *running else { return CpuCanvasFallback::Unchanged };
         let mut side = match r.draw.fallback_to_cpu(canvas.as_ref(), self.transparent, make_event) {
@@ -88,7 +88,7 @@ impl Browser {
         if let Some(mark) = mark {
             crate::marks::mark(mark);
         }
-        let matches_shared = side.backend == wgpu::Backend::BrowserWebGpu
+        let matches_shared = side.backend == rune_gpu::Backend::BrowserWebGpu
             && self
                 .shared_webgpu
                 .as_ref()
@@ -127,7 +127,7 @@ impl Browser {
     /// `event.preventDefault()`. Must be called without holding a `RefCell` borrow on
     /// `self.running`.
     pub(super) fn notify_gpu_fallback(&mut self, stage: crate::GpuFallbackStage, reason: &str) -> bool {
-        let prevented = self.window.as_ref().and_then(|w| w.canvas()).is_some_and(|canvas| {
+        let prevented = self.window.as_ref().and_then(|w| w.html_canvas()).is_some_and(|canvas| {
             health::dispatch_gpu_fallback(&canvas, stage.as_str(), reason)
         });
         if let Some(hook) = &mut self.on_gpu_fallback {
@@ -174,7 +174,7 @@ impl Browser {
         message: &str,
         preserve_siblings: bool,
     ) {
-        let canvas = self.window.as_ref().and_then(|w| w.canvas());
+        let canvas = self.window.as_ref().and_then(|w| w.html_canvas());
         self.borrowed.give_back_styles();
         let canvas_hidden_before = canvas.as_ref().is_some_and(health::canvas_hidden_or_detached);
         self.shared.set_window_error(Some(message.to_owned()));
@@ -306,7 +306,7 @@ impl Browser {
             }
         };
         let Some(window) = self.window.clone() else { return };
-        let Some(canvas) = window.canvas() else { return };
+        let Some(canvas) = window.html_canvas() else { return };
         let (features, size, srgb_blend) = {
             let running = self.running.borrow();
             let Some(r) = &*running else { return };
@@ -396,7 +396,7 @@ impl Browser {
                 gpu::gpu_side(
                     ready,
                     gpu::GpuSideConfig {
-                        canvas: self.window.as_ref().and_then(|w| w.canvas()),
+                        canvas: self.window.as_ref().and_then(|w| w.html_canvas()),
                         size: r.size,
                         start_covered: web_math::web_surface_covered(
                             !r.shared.is_visible(),

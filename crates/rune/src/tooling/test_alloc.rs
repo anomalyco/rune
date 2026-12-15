@@ -72,6 +72,15 @@ static COUNTING: Counting = Counting;
 /// Allocations made on this thread so far.
 pub(crate) fn allocs() -> usize { ALLOCS.with(Cell::get) }
 
+/// Peak positive heap-byte excursion on this thread while `f` runs (clamped at 0).
+pub(crate) fn peak_delta<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let base = LIVE.with(Cell::get);
+    PEAK.with(|p| p.set(base));
+    let out = f();
+    let peak = PEAK.with(Cell::get);
+    (out, peak.saturating_sub(base).max(0) as usize)
+}
+
 /// Watches a live heap allocation (`ptr..ptr+len`, all initialized bytes) on this thread while `f`
 /// runs, returning whether those bytes were zero immediately before `dealloc` or `realloc`.
 pub(crate) fn watch_release<T>(ptr: *const u8, len: usize, f: impl FnOnce() -> T) -> (T, ReleaseCheck) {

@@ -1,7 +1,7 @@
 //! Cached pre-order node records (`CachedNode`), contiguous output range spans (`Span`), and
 //! double-buffered walk output storage (`WalkBuf`) for [`super::WalkCache`].
 
-use accesskit::{NodeId as AkId, Role};
+use rune_a11y::{NodeId as AkId, Role};
 use rune_motion::NodeId;
 
 use super::super::super::key_index::NodeIx;
@@ -230,7 +230,7 @@ impl SpokenCache {
     pub(super) fn clear_and_cap(&mut self, max_cap: usize) {
         self.map.clear();
         self.string_bytes = 0;
-        if self.map.capacity() > max_cap {
+        if self.map.capacity() > crate::runtime::hash_usable_cap(max_cap) {
             self.map.shrink_to(max_cap);
         }
     }

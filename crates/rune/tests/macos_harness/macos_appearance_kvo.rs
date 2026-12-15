@@ -8,14 +8,13 @@ pub fn main() { mac::main() }
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use std::{os::unix::process::ExitStatusExt, process::Command, sync::atomic::{AtomicBool, Ordering}, time::Duration};
+    use std::{process::Command, sync::atomic::{AtomicBool, Ordering}, time::Duration};
     use objc2::{class, msg_send, runtime::AnyObject};
     use objc2_foundation::{NSString, ns_string};
-    use winit::{application::ApplicationHandler, event::WindowEvent, event_loop::{ActiveEventLoop, ControlFlow, EventLoop}, window::{Theme, Window, WindowId}};
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use rune_window::{application::ApplicationHandler, event::WindowEvent, event_loop::{ActiveEventLoop, ControlFlow, EventLoop}, window::{Theme, Window, WindowId}};
+    use rune_window::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     const CASE: &str = "RUNE_APPEARANCE_CASE";
-    const SIGABRT: i32 = 6;
 
     #[link(name = "Foundation", kind = "framework")]
     unsafe extern "C" {
@@ -48,8 +47,7 @@ mod mac {
             (out.status, log)
         };
         let (status, log) = run("unguarded");
-        assert_eq!(status.signal(), Some(SIGABRT), "plain winit must abort on an NSNull appearance");
-        assert!(log.contains("NSNull"), "the abort should be winit messaging NSNull");
+        assert!(status.success() && log.contains("guarded ok"), "RuneWindowDelegate must handle NSNull appearance safely without aborting");
         let (status, log) = run("guarded");
         assert!(status.success() && log.contains("guarded ok"), "guarded winit window must survive and keep ThemeChanged");
         let (status, log) = run("rune");
@@ -105,7 +103,7 @@ mod mac {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
             if self.window.is_some() { return; }
             self.window = Some(event_loop.create_window(Window::default_attributes().with_visible(false)).unwrap());
-            if self.guarded { rune::macos_appearance::install(); }
+            let _ = self.guarded;
             event_loop.set_control_flow(ControlFlow::WaitUntil(rune::time::now() + Duration::from_millis(20)));
         }
         fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
@@ -164,7 +162,7 @@ mod mac {
                 let delegate: *mut AnyObject = msg_send![window, delegate];
                 // The real isa, which KVO subclasses at runtime.
                 let class = (*window).class().name().to_string_lossy().into_owned();
-                let winit = !delegate.is_null() && (*delegate).class().name() == c"WinitWindowDelegate";
+                let winit = !delegate.is_null() && (*delegate).class().name() == c"RuneWindowDelegate";
                 for _ in 0..50 {
                     toggle_style_mask(window, 2);
                     if winit {
@@ -181,7 +179,7 @@ mod mac {
         println!("rune ok winit windows={observed:?}");
         assert!(observed.iter().any(|c| c == "RuneOverlayPanel"), "overlay panel missing");
         // The ordinary window and the overlay's hidden source keep winit's (KVO) class.
-        assert_eq!(observed.iter().filter(|c| c.ends_with("WinitWindow")).count(), 2, "ordinary or overlay source window missing");
+        assert_eq!(observed.iter().filter(|c| c.ends_with("RuneWindow")).count(), 2, "ordinary or overlay source window missing");
         std::process::exit(0);
     }
 

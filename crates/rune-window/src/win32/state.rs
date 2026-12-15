@@ -1,0 +1,542 @@
+//! Per-window mutable state, Win32 style bitflags, diff application, and cursor confinement.
+
+use std::io;
+use std::mem;
+use std::sync::{Mutex, MutexGuard};
+
+use bitflags::bitflags;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::InvalidateRgn;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AdjustWindowRectEx, EnableMenuItem, GWL_EXSTYLE, GWL_STYLE, GetMenu, GetSystemMenu,
+    GetWindowLongW, GetWindowPlacement, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed,
+    MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, SC_CLOSE, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREPOSITION, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetWindowLongW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_LAYERED,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_STATICEDGE, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX, WS_SYSMENU, WS_VISIBLE,
+};
+
+use crate::dpi::{PhysicalPosition, PhysicalSize, Size};
+use crate::keyboard::ModifiersState;
+use crate::window::{Fullscreen, Theme, WindowAttributes};
+
+use super::dll;
+use super::event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID;
+use super::fullscreen::apply_fullscreen_diff;
+use super::icon::{SelectedCursor, WinIcon};
+use super::show_plan::{
+    execute_maximize_action, plan_apply_diff_show, show_window_maximized_no_activate,
+};
+use super::{
+    WindowArea, get_cursor_clip, get_cursor_position, get_desktop_rect, is_focused,
+    set_cursor_clip, set_cursor_hidden,
+};
+
+/// Saved pre-fullscreen window geometry for atomic restoration.
+#[derive(Clone)]
+pub(crate) struct SavedWindow {
+    pub(crate) placement: WINDOWPLACEMENT,
+    pub(crate) rect: RECT,
+}
+
+/// Bounds applied atomically alongside a fullscreen style change.
+pub(crate) enum FullscreenBounds {
+    Rect(RECT),
+    Restore(SavedWindow),
+    FrameOnly,
+}
+
+/// IME lifecycle phase for a Win32 window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImeState {
+    Disabled,
+    Enabled,
+    Preedit,
+}
+
+bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub(crate) struct CursorFlags: u8 {
+        const GRABBED   = 1 << 0;
+        const HIDDEN    = 1 << 1;
+        const IN_WINDOW = 1 << 2;
+        const LOCKED    = 1 << 3;
+    }
+}
+
+/// Per-window pointer cursor, grab, and capture-count state.
+#[derive(Clone)]
+pub(crate) struct MouseProperties {
+    pub(crate) selected_cursor: SelectedCursor,
+    pub(crate) capture_count: u32,
+    cursor_flags: CursorFlags,
+    pub(crate) last_position: Option<PhysicalPosition<f64>>,
+}
+
+impl MouseProperties {
+    pub(crate) fn cursor_flags(&self) -> CursorFlags {
+        self.cursor_flags
+    }
+
+    pub(crate) fn set_cursor_flags_unlocked<F>(
+        state: &Mutex<WindowState>,
+        window: HWND,
+        f: F,
+    ) -> io::Result<()>
+    where
+        F: FnOnce(&mut CursorFlags),
+    {
+        let (old, new) = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let old = guard.mouse.cursor_flags;
+            f(&mut guard.mouse.cursor_flags);
+            (old, guard.mouse.cursor_flags)
+        };
+        if let Err(err) = new.refresh_os_cursor(window) {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.mouse.cursor_flags == new {
+                guard.mouse.cursor_flags = old;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+bitflags! {
+    /// Mirrors Win32 window style and lifecycle state for minimal style-diff updates.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub(crate) struct WindowFlags: u32 {
+        const RESIZABLE                    = 1 << 0;
+        const MINIMIZABLE                  = 1 << 1;
+        const MAXIMIZABLE                  = 1 << 2;
+        const CLOSABLE                     = 1 << 3;
+        const VISIBLE                      = 1 << 4;
+        const ON_TASKBAR                   = 1 << 5;
+        const ALWAYS_ON_TOP                = 1 << 6;
+        const ALWAYS_ON_BOTTOM             = 1 << 7;
+        const NO_BACK_BUFFER               = 1 << 8;
+        const TRANSPARENT                  = 1 << 9;
+        const CHILD                        = 1 << 10;
+        const MAXIMIZED                    = 1 << 11;
+        const POPUP                        = 1 << 12;
+        const MARKER_EXCLUSIVE_FULLSCREEN  = 1 << 13;
+        const MARKER_BORDERLESS_FULLSCREEN = 1 << 14;
+        const MARKER_RETAIN_STATE_ON_SIZE  = 1 << 15;
+        const MARKER_IN_SIZE_MOVE          = 1 << 16;
+        const MINIMIZED                    = 1 << 17;
+        const IGNORE_CURSOR_EVENT          = 1 << 18;
+        const MARKER_DECORATIONS           = 1 << 19;
+        const MARKER_UNDECORATED_SHADOW    = 1 << 20;
+        const MARKER_ACTIVATE              = 1 << 21;
+        const CLIP_CHILDREN                = 1 << 22;
+
+        const EXCLUSIVE_FULLSCREEN_OR_MASK = Self::ALWAYS_ON_TOP.bits();
+    }
+}
+
+/// Shared mutable state for a live Win32 window.
+pub(crate) struct WindowState {
+    pub(crate) mouse: MouseProperties,
+    pub(crate) min_size: Option<Size>,
+    pub(crate) max_size: Option<Size>,
+    pub(crate) resize_increments: Option<Size>,
+    pub(crate) window_icon: Option<WinIcon>,
+    pub(crate) taskbar_icon: Option<WinIcon>,
+    pub(crate) saved_window: Option<SavedWindow>,
+    pub(crate) scale_factor: f64,
+    pub(crate) modifiers_state: ModifiersState,
+    pub(crate) fullscreen: Option<Fullscreen>,
+    pub(crate) current_theme: Theme,
+    pub(crate) preferred_theme: Option<Theme>,
+    pub(crate) window_flags: WindowFlags,
+    pub(crate) ime_state: ImeState,
+    pub(crate) ime_allowed: bool,
+    pub(crate) is_active: bool,
+    pub(crate) is_focused: bool,
+    pub(crate) redraw_requested: bool,
+    pub(crate) dragging: bool,
+    pub(crate) skip_taskbar: bool,
+}
+
+impl WindowState {
+    pub(crate) fn new(
+        attributes: &WindowAttributes,
+        scale_factor: f64,
+        current_theme: Theme,
+        preferred_theme: Option<Theme>,
+    ) -> Self {
+        Self {
+            mouse: MouseProperties {
+                selected_cursor: SelectedCursor::default(),
+                capture_count: 0,
+                cursor_flags: CursorFlags::empty(),
+                last_position: None,
+            },
+            min_size: attributes.min_inner_size,
+            max_size: attributes.max_inner_size,
+            resize_increments: attributes.resize_increments,
+            window_icon: None,
+            taskbar_icon: None,
+            saved_window: None,
+            scale_factor,
+            modifiers_state: ModifiersState::default(),
+            fullscreen: None,
+            current_theme,
+            preferred_theme,
+            window_flags: WindowFlags::empty(),
+            ime_state: ImeState::Disabled,
+            ime_allowed: false,
+            is_active: false,
+            is_focused: false,
+            redraw_requested: false,
+            dragging: false,
+            skip_taskbar: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn window_flags(&self) -> WindowFlags {
+        self.window_flags
+    }
+
+    pub(crate) fn set_window_flags<F>(mut this: MutexGuard<'_, Self>, window: HWND, f: F)
+    where
+        F: FnOnce(&mut WindowFlags),
+    {
+        let old_flags = this.window_flags;
+        f(&mut this.window_flags);
+        let new_flags = this.window_flags;
+        drop(this);
+        old_flags.apply_diff(window, new_flags);
+    }
+
+    pub(crate) fn set_fullscreen_flags<F>(
+        mut this: MutexGuard<'_, Self>,
+        window: HWND,
+        bounds: FullscreenBounds,
+        f: F,
+    ) where
+        F: FnOnce(&mut WindowFlags),
+    {
+        let old_flags = this.window_flags;
+        f(&mut this.window_flags);
+        let new_flags = this.window_flags;
+        drop(this);
+        apply_fullscreen_diff(old_flags, window, new_flags, bounds);
+    }
+
+    #[inline]
+    pub(crate) fn set_window_flags_in_place<F>(&mut self, f: F)
+    where
+        F: FnOnce(&mut WindowFlags),
+    {
+        f(&mut self.window_flags);
+    }
+
+    #[inline]
+    pub(crate) fn has_active_focus(&self) -> bool {
+        self.is_active && self.is_focused
+    }
+
+    pub(crate) fn set_active(&mut self, is_active: bool) -> bool {
+        let old = self.has_active_focus();
+        self.is_active = is_active;
+        old != self.has_active_focus()
+    }
+
+    pub(crate) fn set_focused(&mut self, is_focused: bool) -> bool {
+        let old = self.has_active_focus();
+        self.is_focused = is_focused;
+        old != self.has_active_focus()
+    }
+}
+
+impl WindowFlags {
+    pub(crate) fn mask(mut self) -> Self {
+        if self.contains(Self::MARKER_EXCLUSIVE_FULLSCREEN) {
+            self |= Self::EXCLUSIVE_FULLSCREEN_OR_MASK;
+        }
+        self
+    }
+
+    /// Computes the exact Win32 `(WS_*, WS_EX_*)` pair for these flags.
+    pub(crate) fn to_window_styles(self) -> (WINDOW_STYLE, WINDOW_EX_STYLE) {
+        let mut style = WS_CAPTION | WS_BORDER | WS_CLIPSIBLINGS | WS_SYSMENU;
+        let mut style_ex = WS_EX_WINDOWEDGE;
+
+        if self.contains(Self::RESIZABLE) { style |= WS_SIZEBOX; }
+        if self.contains(Self::MAXIMIZABLE) { style |= WS_MAXIMIZEBOX; }
+        if self.contains(Self::MINIMIZABLE) { style |= WS_MINIMIZEBOX; }
+        if self.contains(Self::VISIBLE) { style |= WS_VISIBLE; }
+        if self.contains(Self::ON_TASKBAR) { style_ex |= WS_EX_APPWINDOW; }
+        if self.contains(Self::ALWAYS_ON_TOP) { style_ex |= WS_EX_TOPMOST; }
+        if self.contains(Self::NO_BACK_BUFFER) { style_ex |= WS_EX_NOREDIRECTIONBITMAP; }
+        if self.contains(Self::CHILD) { style |= WS_CHILD; }
+        if self.contains(Self::POPUP) { style |= WS_POPUP; }
+        if self.contains(Self::MAXIMIZED) { style |= WS_MAXIMIZE; }
+        if self.contains(Self::MINIMIZED) { style |= WS_MINIMIZE; }
+        if self.contains(Self::IGNORE_CURSOR_EVENT) { style_ex |= WS_EX_TRANSPARENT | WS_EX_LAYERED; }
+        if self.contains(Self::CLIP_CHILDREN) { style |= WS_CLIPCHILDREN; }
+        if !self.contains(Self::MARKER_DECORATIONS) {
+            style &= !(WS_CAPTION | WS_BORDER);
+            style_ex &= !WS_EX_WINDOWEDGE;
+        }
+        if self.intersects(Self::MARKER_EXCLUSIVE_FULLSCREEN | Self::MARKER_BORDERLESS_FULLSCREEN) {
+            style &= !WS_OVERLAPPEDWINDOW;
+            style_ex &=
+                !(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+        }
+        (style, style_ex)
+    }
+
+    /// Applies the minimal Win32 style, z-order, and visibility delta from `self` to `new`.
+    pub(crate) fn apply_diff(mut self, window: HWND, mut new: Self) {
+        self = self.mask();
+        new = new.mask();
+        let mut diff = self ^ new;
+        if diff == Self::empty() {
+            return;
+        }
+
+        let activate = self.contains(Self::MARKER_ACTIVATE);
+        let plan = plan_apply_diff_show(self, new, diff);
+        if let Some(cmd) = plan.show_before_z_order {
+            // SAFETY: `window` is a valid HWND owned by this UI thread.
+            crate::win32::ignore(unsafe { ShowWindow(window, cmd) });
+        }
+
+        if diff.intersects(Self::ALWAYS_ON_TOP | Self::ALWAYS_ON_BOTTOM) {
+            let insert_after = match (
+                new.contains(Self::ALWAYS_ON_TOP),
+                new.contains(Self::ALWAYS_ON_BOTTOM),
+            ) {
+                (true, false) => HWND_TOPMOST,
+                (false, false) => HWND_NOTOPMOST,
+                (false, true) => HWND_BOTTOM,
+                (true, true) => unreachable!("window cannot be both top and bottom"),
+            };
+            // SAFETY: updates z-order without resizing, moving, or activating.
+            unsafe {
+                crate::win32::ignore(SetWindowPos(
+                    window,
+                    Some(insert_after),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                ));
+                crate::win32::ignore(InvalidateRgn(window, None, false));
+            }
+        }
+
+        // SAFETY: executes planned maximize/restore transitions on the UI thread.
+        unsafe { execute_maximize_action(window, plan.maximize) };
+
+        if diff.contains(Self::MINIMIZED) {
+            if new.contains(Self::VISIBLE) {
+                // SAFETY: executes minimize/restore transitions on the UI thread.
+                unsafe {
+                    if new.contains(Self::MINIMIZED) {
+                        let cmd = if self.contains(Self::VISIBLE) {
+                            SW_MINIMIZE
+                        } else if activate {
+                            SW_SHOWMINIMIZED
+                        } else {
+                            SW_SHOWMINNOACTIVE
+                        };
+                        crate::win32::ignore(ShowWindow(window, cmd));
+                    } else if activate {
+                        crate::win32::ignore(ShowWindow(window, SW_RESTORE));
+                    } else if new.contains(Self::MAXIMIZED) {
+                        show_window_maximized_no_activate(window);
+                    } else {
+                        crate::win32::ignore(ShowWindow(window, SW_SHOWNOACTIVATE));
+                    }
+                }
+            }
+            diff.remove(Self::MINIMIZED);
+        }
+
+        // Skip copying the default system menu (~1.2 ms) when `CLOSABLE` starts true at creation.
+        if diff.contains(Self::CLOSABLE) && !(self.is_empty() && new.contains(Self::CLOSABLE)) {
+            let flags = MF_BYCOMMAND
+                | if new.contains(Self::CLOSABLE) { MF_ENABLED } else { MF_DISABLED };
+            // SAFETY: updates the Close menu item on `window`'s system menu.
+            unsafe {
+                let menu = GetSystemMenu(window, false);
+                if !menu.0.is_null() {
+                    crate::win32::ignore(EnableMenuItem(menu, SC_CLOSE, flags));
+                }
+            }
+        }
+
+        if plan.hide {
+            // SAFETY: hides `window`.
+            crate::win32::ignore(unsafe { ShowWindow(window, SW_HIDE) });
+        }
+
+        // Show/hide alone already updated `WS_VISIBLE`; skip redundant style write + frame rebuild.
+        if diff == Self::VISIBLE || diff == Self::empty() {
+            return;
+        }
+
+        let (mut style, style_ex) = new.to_window_styles();
+        // SAFETY: updates styles and triggers frame recalculation synchronously on `window`.
+        unsafe {
+            crate::win32::ignore(SendMessageW(
+                window,
+                SET_RETAIN_STATE_ON_SIZE_MSG_ID.get(),
+                Some(WPARAM(1)),
+                Some(LPARAM(0)),
+            ));
+            if !new.contains(Self::MINIMIZED) {
+                let is_zoomed = IsZoomed(window).as_bool();
+                let hidden_restore = if !new.contains(Self::VISIBLE)
+                    && new.contains(Self::MAXIMIZED)
+                    && !is_zoomed
+                {
+                    style &= !WS_MAXIMIZE;
+                    None
+                } else if !new.contains(Self::VISIBLE)
+                    && !new.contains(Self::MAXIMIZED)
+                    && is_zoomed
+                {
+                    let mut placement = WINDOWPLACEMENT {
+                        length: mem::size_of::<WINDOWPLACEMENT>() as u32,
+                        ..Default::default()
+                    };
+                    if GetWindowPlacement(window, &mut placement).is_ok()
+                        && placement.rcNormalPosition.right > placement.rcNormalPosition.left
+                        && placement.rcNormalPosition.bottom > placement.rcNormalPosition.top
+                    {
+                        placement.flags &= !WPF_RESTORETOMAXIMIZED;
+                        placement.showCmd = SW_HIDE.0 as u32;
+                        Some(placement)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                SetWindowLongW(window, GWL_STYLE, style.0 as i32);
+                SetWindowLongW(window, GWL_EXSTYLE, style_ex.0 as i32);
+                if let Some(placement) = hidden_restore {
+                    crate::win32::ignore(SetWindowPlacement(window, &placement));
+                }
+            }
+            let mut swp = SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
+            if !new.contains(Self::VISIBLE)
+                || !new.intersects(
+                    Self::MARKER_EXCLUSIVE_FULLSCREEN | Self::MARKER_BORDERLESS_FULLSCREEN,
+                )
+            {
+                swp |= SWP_NOACTIVATE;
+            }
+            crate::win32::ignore(SetWindowPos(window, None, 0, 0, 0, 0, swp));
+            crate::win32::ignore(SendMessageW(
+                window,
+                SET_RETAIN_STATE_ON_SIZE_MSG_ID.get(),
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            ));
+        }
+    }
+
+    pub(crate) fn adjust_rect(self, hwnd: HWND, mut rect: RECT) -> io::Result<RECT> {
+        // SAFETY: reads `hwnd` styles and adjusts `rect` for its non-client frame at current DPI.
+        unsafe {
+            let mut style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
+            let style_ex = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
+            if !self.contains(Self::MARKER_DECORATIONS) {
+                style &= !(WS_CAPTION | WS_SIZEBOX);
+            }
+            let has_menu = !GetMenu(hwnd).0.is_null();
+            if let (Some(get_dpi), Some(adjust_for_dpi)) =
+                (dll::get_dpi_for_window(), dll::adjust_window_rect_ex_for_dpi())
+            {
+                let dpi = get_dpi(hwnd);
+                if adjust_for_dpi(&mut rect, style, has_menu.into(), style_ex, dpi).as_bool() {
+                    Ok(rect)
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            } else {
+                AdjustWindowRectEx(&mut rect, style, has_menu, style_ex)
+                    .map(|()| rect)
+                    .map_err(|_| io::Error::last_os_error())
+            }
+        }
+    }
+
+    pub(crate) fn adjust_size(self, hwnd: HWND, size: PhysicalSize<u32>) -> PhysicalSize<u32> {
+        let rect = RECT { left: 0, top: 0, right: size.width as i32, bottom: size.height as i32 };
+        let rect = self.adjust_rect(hwnd, rect).unwrap_or(rect);
+        PhysicalSize::new(
+            (rect.right - rect.left).unsigned_abs(),
+            (rect.bottom - rect.top).unsigned_abs(),
+        )
+    }
+
+    pub(crate) fn set_size(self, hwnd: HWND, size: PhysicalSize<u32>) {
+        let outer = self.adjust_size(hwnd, size);
+        // SAFETY: resizes `hwnd` asynchronously without moving or activating it.
+        unsafe {
+            crate::win32::ignore(SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                outer.width as i32,
+                outer.height as i32,
+                SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOREPOSITION | SWP_NOMOVE | SWP_NOACTIVATE,
+            ));
+            crate::win32::ignore(InvalidateRgn(hwnd, None, false));
+        }
+    }
+}
+
+impl CursorFlags {
+    fn refresh_os_cursor(self, window: HWND) -> io::Result<()> {
+        let client_rect = WindowArea::Inner.get_rect(window)?;
+        if is_focused(window) {
+            let cursor_clip = if self.contains(Self::GRABBED) {
+                if self.contains(Self::LOCKED) {
+                    if let Ok(pos) = get_cursor_position() {
+                        Some(RECT { left: pos.x, right: pos.x + 1, top: pos.y, bottom: pos.y + 1 })
+                    } else {
+                        let (cx, cy) = (
+                            (client_rect.left + client_rect.right) / 2,
+                            (client_rect.top + client_rect.bottom) / 2,
+                        );
+                        Some(RECT { left: cx, right: cx + 1, top: cy, bottom: cy + 1 })
+                    }
+                } else if self.contains(Self::HIDDEN) {
+                    let (cx, cy) = (
+                        (client_rect.left + client_rect.right) / 2,
+                        (client_rect.top + client_rect.bottom) / 2,
+                    );
+                    Some(RECT { left: cx, right: cx + 1, top: cy, bottom: cy + 1 })
+                } else {
+                    Some(client_rect)
+                }
+            } else {
+                None
+            };
+            let to_tuple = |r: RECT| (r.left, r.top, r.right, r.bottom);
+            let active = to_tuple(get_cursor_clip()?);
+            let desktop = to_tuple(get_desktop_rect());
+            if (active != desktop).then_some(active) != cursor_clip.map(to_tuple) {
+                set_cursor_clip(cursor_clip)?;
+            }
+        }
+        set_cursor_hidden(self.contains(Self::IN_WINDOW) && self.contains(Self::HIDDEN));
+        Ok(())
+    }
+}

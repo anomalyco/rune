@@ -161,10 +161,10 @@ impl TextEdit {
             EditCmd::MoveDown { extend } => return self.cmd_key(Key::Down, shift(extend), layout, read_only),
             EditCmd::MoveWordLeft { extend } => return self.cmd_key(Key::Left, alt_shift(extend), layout, read_only),
             EditCmd::MoveWordRight { extend } => return self.cmd_key(Key::Right, alt_shift(extend), layout, read_only),
-            EditCmd::MoveForward { extend } => self.move_h((self.next_visible_char(self.focus), parley::Affinity::Downstream), extend, true, layout),
-            EditCmd::MoveBackward { extend } => self.move_h((self.prev_visible_char(self.focus), parley::Affinity::Downstream), extend, false, layout),
-            EditCmd::MoveWordForward { extend } => self.move_h((self.next_word(self.focus), parley::Affinity::Downstream), extend, true, layout),
-            EditCmd::MoveWordBackward { extend } => self.move_h((self.prev_word(self.focus), parley::Affinity::Downstream), extend, false, layout),
+            EditCmd::MoveForward { extend } => self.move_h((self.next_visible_char(self.focus), Affinity::Downstream), extend, true, layout),
+            EditCmd::MoveBackward { extend } => self.move_h((self.prev_visible_char(self.focus), Affinity::Downstream), extend, false, layout),
+            EditCmd::MoveWordForward { extend } => self.move_h((self.next_word(self.focus), Affinity::Downstream), extend, true, layout),
+            EditCmd::MoveWordBackward { extend } => self.move_h((self.prev_word(self.focus), Affinity::Downstream), extend, false, layout),
             EditCmd::MoveToBeginningOfLine { extend } | EditCmd::MoveToLeftEndOfLine { extend } => {
                 self.set_with_affinity(self.line_edge_with_affinity(layout, false), extend);
             }

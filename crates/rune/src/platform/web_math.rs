@@ -18,11 +18,14 @@ pub(crate) mod platform_events;
 pub(crate) mod pointer_telemetry;
 pub(crate) mod present;
 pub(crate) mod raf_wake;
+pub(crate) mod runtime_start;
 pub(crate) mod startup;
 pub(crate) mod touch_selection;
 pub(crate) mod viewport_keyboard;
 pub(crate) mod wasm_worker;
 
+#[allow(unused_imports)]
+pub(crate) use runtime_start::*;
 #[allow(unused_imports)]
 pub(crate) use startup::{
     CONFIGURE_MAX_FAILURES, CONFIGURE_RETRY_BASE, GPU_START_QUIET, GPU_START_QUIET_LIMIT,
@@ -73,9 +76,9 @@ pub(crate) fn should_reconfigure_surface(current: (u32, u32), next: (u32, u32), 
 ///   encodes linear shader outputs once on write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SurfaceFormats {
-    pub surface: wgpu::TextureFormat,
-    pub view_format: Option<wgpu::TextureFormat>,
-    pub render: wgpu::TextureFormat,
+    pub surface: rune_gpu::TextureFormat,
+    pub view_format: Option<rune_gpu::TextureFormat>,
+    pub render: rune_gpu::TextureFormat,
 }
 
 impl SurfaceFormats {
@@ -92,9 +95,9 @@ impl SurfaceFormats {
 /// and exposes the wanted twin via `view_format` on backends that support view-format aliasing
 /// (WebGPU canvases configure only non-sRGB formats and accept sRGB view formats).
 pub(crate) fn select_surface_formats(
-    preferred: wgpu::TextureFormat,
-    supported: &[wgpu::TextureFormat],
-    backend: wgpu::Backend,
+    preferred: rune_gpu::TextureFormat,
+    supported: &[rune_gpu::TextureFormat],
+    backend: rune_gpu::Backend,
     srgb_blend: bool,
 ) -> SurfaceFormats {
     let wanted = if srgb_blend {
@@ -108,7 +111,7 @@ pub(crate) fn select_surface_formats(
     if supported.contains(&wanted) {
         return SurfaceFormats { surface: wanted, view_format: None, render: wanted };
     }
-    if backend != wgpu::Backend::Gl {
+    if backend != rune_gpu::Backend::Gl {
         return SurfaceFormats { surface: preferred, view_format: Some(wanted), render: wanted };
     }
     SurfaceFormats { surface: preferred, view_format: None, render: preferred }
@@ -117,7 +120,7 @@ pub(crate) fn select_surface_formats(
 /// The canvas composite alpha mode and resulting runtime transparency for a web surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SurfaceAlpha {
-    pub mode: wgpu::CompositeAlphaMode,
+    pub mode: rune_gpu::CompositeAlphaMode,
     pub transparent: bool,
 }
 
@@ -136,20 +139,20 @@ pub(crate) struct SurfaceAlpha {
 ///   context attributes), and otherwise keep `default_mode` (`Opaque`) while keeping runtime
 ///   transparency enabled so unpatched `wgpu-hal` builds still satisfy `wgpu-core` validation.
 pub(crate) fn select_surface_alpha(
-    default_mode: wgpu::CompositeAlphaMode,
-    supported: &[wgpu::CompositeAlphaMode],
-    backend: wgpu::Backend,
+    default_mode: rune_gpu::CompositeAlphaMode,
+    supported: &[rune_gpu::CompositeAlphaMode],
+    backend: rune_gpu::Backend,
     transparent: bool,
 ) -> SurfaceAlpha {
     if !transparent {
         return SurfaceAlpha { mode: default_mode, transparent: false };
     }
-    if supported.contains(&wgpu::CompositeAlphaMode::PreMultiplied)
-        || backend == wgpu::Backend::BrowserWebGpu
+    if supported.contains(&rune_gpu::CompositeAlphaMode::PreMultiplied)
+        || backend == rune_gpu::Backend::BrowserWebGpu
     {
-        return SurfaceAlpha { mode: wgpu::CompositeAlphaMode::PreMultiplied, transparent: true };
+        return SurfaceAlpha { mode: rune_gpu::CompositeAlphaMode::PreMultiplied, transparent: true };
     }
-    if backend == wgpu::Backend::Gl {
+    if backend == rune_gpu::Backend::Gl {
         return SurfaceAlpha { mode: default_mode, transparent: true };
     }
     SurfaceAlpha { mode: default_mode, transparent: false }
@@ -158,7 +161,7 @@ pub(crate) fn select_surface_alpha(
 /// Negotiated WebGPU canvas swapchain format/usage profile from the detached-canvas probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WebGpuCanvasProfile {
-    pub format_override: Option<wgpu::TextureFormat>,
+    pub format_override: Option<rune_gpu::TextureFormat>,
     pub allow_copy_usage: bool,
 }
 
@@ -171,12 +174,12 @@ impl Default for WebGpuCanvasProfile {
 /// Resolves the base surface format for `backend`, honoring `profile.format_override` on
 /// `BrowserWebGpu` when supported by the surface capabilities.
 pub(crate) fn resolve_preferred_surface_format(
-    default_format: wgpu::TextureFormat,
-    supported: &[wgpu::TextureFormat],
-    backend: wgpu::Backend,
+    default_format: rune_gpu::TextureFormat,
+    supported: &[rune_gpu::TextureFormat],
+    backend: rune_gpu::Backend,
     profile: WebGpuCanvasProfile,
-) -> wgpu::TextureFormat {
-    if backend == wgpu::Backend::BrowserWebGpu
+) -> rune_gpu::TextureFormat {
+    if backend == rune_gpu::Backend::BrowserWebGpu
         && let Some(override_fmt) = profile.format_override
         && supported.contains(&override_fmt)
     {
@@ -193,34 +196,34 @@ pub(crate) fn resolve_preferred_surface_format(
 /// `allow_copy_usage == false` restricts WebGPU to `RENDER_ATTACHMENT`. WebGL2 runs through
 /// `wgpu-core`, which rejects any usage absent from `caps_usages`.
 pub(crate) fn surface_usage_with_profile(
-    caps_usages: wgpu::TextureUsages,
-    backend: wgpu::Backend,
+    caps_usages: rune_gpu::TextureUsages,
+    backend: rune_gpu::Backend,
     profile: WebGpuCanvasProfile,
-) -> wgpu::TextureUsages {
-    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-    if backend == wgpu::Backend::BrowserWebGpu {
+) -> rune_gpu::TextureUsages {
+    let mut usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT;
+    if backend == rune_gpu::Backend::BrowserWebGpu {
         if profile.allow_copy_usage {
-            usage |= wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
+            usage |= rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC;
         }
     } else {
-        usage |= caps_usages & wgpu::TextureUsages::COPY_SRC;
+        usage |= caps_usages & rune_gpu::TextureUsages::COPY_SRC;
     }
     usage
 }
 
 /// Default surface texture usages for a web canvas (full WebGPU copy usages enabled).
 pub(crate) fn surface_usage(
-    caps_usages: wgpu::TextureUsages,
-    backend: wgpu::Backend,
-) -> wgpu::TextureUsages {
+    caps_usages: rune_gpu::TextureUsages,
+    backend: rune_gpu::Backend,
+) -> rune_gpu::TextureUsages {
     surface_usage_with_profile(caps_usages, backend, WebGpuCanvasProfile::default())
 }
 
 /// Whether `backend` requires explicit `Device::poll` calls to deliver `on_submitted_work_done`
 /// and `map_async` callbacks. WebGPU delivers them from browser promises (and `Device::poll` is a
 /// no-op there); `wgpu-core`'s WebGL2 backend only fires them when polled.
-pub(crate) fn needs_device_poll(backend: wgpu::Backend) -> bool {
-    backend != wgpu::Backend::BrowserWebGpu
+pub(crate) fn needs_device_poll(backend: rune_gpu::Backend) -> bool {
+    backend != rune_gpu::Backend::BrowserWebGpu
 }
 
 /// GPU backends the web host can attempt for a canvas.
@@ -241,17 +244,17 @@ pub(crate) enum WebBackend {
 /// avoids Chrome's Windows console warning for explicit `powerPreference`). When an app
 /// explicitly configures `LowPower` or `HighPerformance`, that preference is passed through.
 pub(crate) fn adapter_options<'a, 'b>(
-    compatible_surface: Option<&'a wgpu::Surface<'b>>,
-) -> wgpu::RequestAdapterOptions<'a, 'b> {
+    compatible_surface: Option<&'a rune_gpu::Surface<'b>>,
+) -> rune_gpu::RequestAdapterOptions<'a, 'b> {
     adapter_options_with(compatible_surface, crate::gpu::power::current())
 }
 
 /// Pure form of [`adapter_options`] parameterized by `power_preference` for unit tests.
 pub(crate) fn adapter_options_with<'a, 'b>(
-    compatible_surface: Option<&'a wgpu::Surface<'b>>,
-    power_preference: wgpu::PowerPreference,
-) -> wgpu::RequestAdapterOptions<'a, 'b> {
-    wgpu::RequestAdapterOptions {
+    compatible_surface: Option<&'a rune_gpu::Surface<'b>>,
+    power_preference: rune_gpu::PowerPreference,
+) -> rune_gpu::RequestAdapterOptions<'a, 'b> {
+    rune_gpu::RequestAdapterOptions {
         power_preference,
         compatible_surface,
         force_fallback_adapter: false,
@@ -528,112 +531,6 @@ pub(crate) fn scroll_x_to_dom(
     }
 }
 
-/// Builds the web host's `Runtime` and splits off its shared state, compositor, frame-drawn
-/// hook and fonts. Kept out of `platform/web/app.rs` so web startup configuration runs in
-/// native unit tests.
-pub(crate) type StartedWebRuntime<S> = (
-    crate::Runtime<S>,
-    std::sync::Arc<crate::app::Shared<S>>,
-    Option<Box<dyn crate::compose::Compositor<S>>>,
-    Option<crate::frame::encoded::OnFrameDrawn<S>>,
-    &'static [&'static [u8]],
-);
-
-#[cfg(debug_assertions)]
-pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
-    mut app: crate::App<S>,
-    viewport: (f32, f32),
-    env: crate::Env,
-    wake: crate::Waker,
-    live_wake: crate::Waker,
-    restored_dev_state: Option<Vec<u8>>,
-) -> (StartedWebRuntime<S>, Option<crate::app::DevState<S>>) {
-    let dev_state = app.dev_state.take();
-    let transparent = app.window_options.transparent;
-    let color_scheme = app.color_scheme;
-    let confirm_leave = app.confirm_leave;
-    let preserve_host_focus = focus_policy::resolve_preserve_host_focus(app.preserve_host_focus, app.web_document);
-    let compositor = app.compositor.take();
-    let on_frame_drawn = app.on_frame_drawn.take();
-    let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
-    let spec_fonts = app.spec.fonts;
-    let (spec, mut state, shared, runtime) = app.into_parts(None);
-    if let (Some(ds), Some(bytes)) = (&dev_state, restored_dev_state) {
-        if let Some(scope) = runtime.turn_scope {
-            struct ScopeGuard<'a, S: 'static> {
-                state: &'a mut S,
-                scope: crate::app::TurnScope<S>,
-            }
-            impl<S: 'static> Drop for ScopeGuard<'_, S> {
-                fn drop(&mut self) {
-                    self.scope.leave(self.state, None);
-                }
-            }
-            scope.enter(&mut *state, None);
-            let guard = ScopeGuard { state: &mut *state, scope };
-            ds.restore(guard.state, bytes);
-        } else {
-            ds.restore(&mut state, bytes);
-        }
-    }
-    let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
-    rt.core_mut().transparent = transparent;
-    rt.core_mut().set_preserve_host_focus(preserve_host_focus);
-    rt.core_mut().host.set_color_scheme(color_scheme);
-    rt.core_mut().host.confirm_leave.seed(confirm_leave);
-    // Live values wake on their own lane so a value already drawn in the frame that published
-    // it does not trigger Wake::App's invalidate and redundant redraw.
-    rt.set_live_waker(live_wake);
-    if let Some(attach) = attach_playground {
-        attach(&mut rt, playground, &spec, None, None, true)
-            .unwrap_or_else(|e| crate::tooling::die(&e));
-    }
-    rt.core_mut().set_touch_hold_policy(crate::runtime::TouchHoldPolicy::ConfirmingTimer);
-    rt.track_marks = compositor.is_some();
-    ((*rt, shared, compositor, on_frame_drawn, spec_fonts), dev_state)
-}
-
-pub(crate) fn start_web_runtime<S: 'static>(
-    mut app: crate::App<S>,
-    viewport: (f32, f32),
-    env: crate::Env,
-    wake: crate::Waker,
-    live_wake: crate::Waker,
-) -> StartedWebRuntime<S> {
-    #[cfg(debug_assertions)]
-    {
-        let _ = &mut app;
-        start_web_runtime_with_dev_state(app, viewport, env, wake, live_wake, None).0
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        let transparent = app.window_options.transparent;
-        let color_scheme = app.color_scheme;
-        let confirm_leave = app.confirm_leave;
-        let preserve_host_focus = focus_policy::resolve_preserve_host_focus(app.preserve_host_focus, app.web_document);
-        let compositor = app.compositor.take();
-        let on_frame_drawn = app.on_frame_drawn.take();
-        let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
-        let spec_fonts = app.spec.fonts;
-        let (spec, state, shared, runtime) = app.into_parts(None);
-        let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
-        rt.core_mut().transparent = transparent;
-        rt.core_mut().set_preserve_host_focus(preserve_host_focus);
-        rt.core_mut().host.set_color_scheme(color_scheme);
-        rt.core_mut().host.confirm_leave.seed(confirm_leave);
-        // Live values wake on their own lane so a value already drawn in the frame that published
-        // it does not trigger Wake::App's invalidate and redundant redraw.
-        rt.set_live_waker(live_wake);
-        if let Some(attach) = attach_playground {
-            attach(&mut rt, playground, &spec, None, None, true)
-                .unwrap_or_else(|e| crate::tooling::die(&e));
-        }
-        rt.core_mut().set_touch_hold_policy(crate::runtime::TouchHoldPolicy::ConfirmingTimer);
-        rt.track_marks = compositor.is_some();
-        (*rt, shared, compositor, on_frame_drawn, spec_fonts)
-    }
-}
-
 /// Drains all queued `AppHandle::update` / `update_if` closures from `shared` into `rt`,
 /// returning whether any updates were present.
 pub(crate) fn drain_runtime_updates<S: 'static>(
@@ -655,7 +552,8 @@ pub(crate) fn drain_runtime_updates_checked<S: 'static>(
     for update in updates {
         any_changed |= rt.update_if(update);
     }
-    (had_updates, any_changed)
+    let title_changed = shared.menus.sync_app_menu_title(rt.core_mut());
+    (had_updates || title_changed, any_changed || title_changed)
 }
 
 /// Drains pre-start shortcut jobs and queued `AppHandle::update` / `update_if` closures on

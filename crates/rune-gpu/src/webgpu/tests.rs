@@ -1,0 +1,229 @@
+//! Native-testable unit tests for WebGPU descriptor conversions, feature/limit validation,
+//! monotonic device & encoder identities, unaligned buffer-init padding, `MapRangeError` range
+//! checks, `GPUAdapterInfo::isFallbackAdapter` classification, HDR surface tone mapping, and
+//! UTF-16 -> UTF-8 compilation spans.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+use super::*;
+use crate::types::{
+    AddressMode, AstcBlock, AstcChannel, BlendFactor, BlendOperation, BufferBindingType,
+    CompareFunction, CompositeAlphaMode, DeviceType, ErrorFilter, Face, Features, FilterMode,
+    FrontFace, IndexFormat, Limits, MipmapFilterMode, PowerPreference, PredefinedColorSpace,
+    PrimitiveTopology, QueryType, SamplerBindingType, StencilOperation, StorageTextureAccess,
+    StoreOp, SurfaceColorSpace, TextureAspect, TextureDimension, TextureFormat, TextureSampleType,
+    TextureViewDimension, VertexFormat, VertexStepMode,
+};
+
+#[test]
+fn device_and_encoder_identities_are_strictly_monotonic_and_hash_distinct() {
+    let d1 = next_device_identity();
+    let d2 = next_device_identity();
+    assert!(d1.get() < d2.get());
+
+    let e1 = next_encoder_identity();
+    let e2 = next_encoder_identity();
+    assert!(e1.get() < e2.get());
+
+    let hash_of = |v: core::num::NonZeroU64| {
+        let mut h = DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    };
+    assert_ne!(hash_of(e1), hash_of(e2));
+}
+
+#[test]
+fn create_buffer_init_padding_rounds_unaligned_lengths_to_4_bytes() {
+    assert_eq!(padded_buffer_init_size(0), 0);
+    assert_eq!(padded_buffer_init_size(1), 4);
+    assert_eq!(padded_buffer_init_size(3), 4);
+    assert_eq!(padded_buffer_init_size(4), 4);
+    assert_eq!(padded_buffer_init_size(5), 8);
+    assert_eq!(padded_buffer_init_size(7), 8);
+    assert_eq!(padded_buffer_init_size(8), 8);
+}
+
+#[test]
+fn adapter_info_fallback_flag_classifies_cpu_vs_hardware() {
+    assert_eq!(classify_adapter_device_type(true), DeviceType::Cpu);
+    assert_eq!(classify_adapter_device_type(false), DeviceType::Other);
+}
+
+#[test]
+fn mapped_subrange_validation_enforces_bounds_writability_and_non_overlap() {
+    // Disjoint mutable views inside [0..64] succeed.
+    assert!(validate_mapped_subrange(0, 64, true, 0, 16, true, &[]).is_ok());
+    assert!(validate_mapped_subrange(0, 64, true, 16, 32, true, &[(0, 16, true)]).is_ok());
+
+    // Overlapping mutable views return MapRangeError.
+    assert!(validate_mapped_subrange(0, 64, true, 8, 24, true, &[(0, 16, true)]).is_err());
+    // Overlapping immutable view against an active mutable view returns MapRangeError.
+    assert!(validate_mapped_subrange(0, 64, true, 8, 24, false, &[(0, 16, true)]).is_err());
+    // Multiple overlapping read-only views are permitted.
+    assert!(validate_mapped_subrange(0, 64, false, 8, 24, false, &[(0, 16, false)]).is_ok());
+    // Writing on a read-only mapping fails.
+    assert!(validate_mapped_subrange(0, 64, false, 0, 16, true, &[]).is_err());
+    // Out-of-bounds fails.
+    assert!(validate_mapped_subrange(16, 64, true, 0, 32, true, &[]).is_err());
+    assert!(validate_mapped_subrange(0, 64, true, 32, 80, false, &[]).is_err());
+}
+
+#[test]
+fn utf16_to_utf8_compilation_span_handles_ascii_multibyte_and_surrogate_pairs() {
+    let src = "// 😀 ok\nfn 中文() {}";
+    assert_eq!(utf16_offset_to_utf8_byte(src, 0), 0);
+    assert_eq!(utf16_offset_to_utf8_byte(src, 3), 3);
+    assert_eq!(utf16_offset_to_utf8_byte(src, 5), 7);
+    assert_eq!(utf16_offset_to_utf8_byte(src, 6), 8);
+    assert_eq!(utf16_offset_to_utf8_byte(src, 9), 11);
+    assert_eq!(utf16_offset_to_utf8_byte(src, 9999), src.len() as u32);
+
+    let loc = map_compilation_location(src, 2, 4, 12, 2);
+    assert_eq!(loc.line_number, 2);
+    assert_eq!(loc.line_position, 4);
+    assert_eq!(loc.offset, 14);
+    assert_eq!(loc.length, 6);
+    assert_eq!(
+        &src[loc.offset as usize..(loc.offset + loc.length) as usize],
+        "中文"
+    );
+}
+
+#[test]
+fn device_request_validation_accepts_supported_and_rejects_unsupported() {
+    let supported_features = features_from_webgpu_names([
+        "bgra8unorm-storage",
+        "dual-source-blending",
+        "float32-filterable",
+        "rg11b10ufloat-renderable",
+        "shader-f16",
+        "timestamp-query",
+        "texture-compression-bc",
+        "texture-compression-etc2",
+        "texture-compression-astc",
+        "clip-distances",
+        "unknown-future-feature",
+    ]);
+    let supported_limits = Limits::default();
+
+    let ok_req = Features::SHADER_F16 | Features::DUAL_SOURCE_BLENDING;
+    let granted = validate_webgpu_device_request(
+        ok_req,
+        supported_features,
+        &supported_limits,
+        &supported_limits,
+    )
+    .expect("supported features and limits should validate");
+    assert_eq!(granted, ok_req);
+    assert_eq!(features_to_webgpu_names(granted), vec!["shader-f16", "dual-source-blending"]);
+
+    // Unsupported native-only feature must be rejected rather than silently stripped.
+    let bad_feat = ok_req | Features::POLYGON_MODE_LINE;
+    assert!(
+        validate_webgpu_device_request(bad_feat, supported_features, &supported_limits, &supported_limits)
+            .is_err()
+    );
+
+    // Requested limit exceeding adapter capabilities must be rejected.
+    let mut too_high = supported_limits.clone();
+    too_high.max_texture_dimension_2d = supported_limits.max_texture_dimension_2d + 1;
+    assert!(
+        validate_webgpu_device_request(ok_req, supported_features, &too_high, &supported_limits)
+            .is_err()
+    );
+}
+
+#[test]
+fn texture_format_and_surface_hdr_mappings_match_webgpu_spec() {
+    assert_eq!(texture_format_to_webgpu(TextureFormat::Bgra8Unorm), Some("bgra8unorm"));
+    assert_eq!(texture_format_to_webgpu(TextureFormat::Rgba8UnormSrgb), Some("rgba8unorm-srgb"));
+    assert_eq!(texture_format_to_webgpu(TextureFormat::Rgba16Float), Some("rgba16float"));
+    assert_eq!(texture_format_to_webgpu(TextureFormat::Depth24PlusStencil8), Some("depth24plus-stencil8"));
+    assert_eq!(
+        texture_format_to_webgpu(TextureFormat::Astc {
+            block: AstcBlock::B4x4,
+            channel: AstcChannel::UnormSrgb,
+        }),
+        Some("astc-4x4-unorm-srgb")
+    );
+    assert_eq!(
+        texture_format_to_webgpu(TextureFormat::Astc {
+            block: AstcBlock::B4x4,
+            channel: AstcChannel::Hdr,
+        }),
+        None
+    );
+    assert_eq!(texture_format_to_webgpu(TextureFormat::NV12), None);
+    assert_eq!(webgpu_to_texture_format("bgra8unorm"), Some(TextureFormat::Bgra8Unorm));
+    assert_eq!(webgpu_to_texture_format("rgba16float"), Some(TextureFormat::Rgba16Float));
+    assert_eq!(webgpu_to_texture_format("not-a-format"), None);
+
+    assert_eq!(webgpu_alpha_mode(CompositeAlphaMode::PreMultiplied), "premultiplied");
+    assert_eq!(webgpu_alpha_mode(CompositeAlphaMode::Opaque), "opaque");
+    assert_eq!(webgpu_color_space(SurfaceColorSpace::DisplayP3), "display-p3");
+    assert_eq!(webgpu_color_space(SurfaceColorSpace::Srgb), "srgb");
+    assert_eq!(
+        webgpu_tone_mapping_mode(TextureFormat::Rgba16Float, SurfaceColorSpace::Auto),
+        "extended"
+    );
+    assert_eq!(
+        webgpu_tone_mapping_mode(TextureFormat::Bgra8Unorm, SurfaceColorSpace::ExtendedSrgb),
+        "extended"
+    );
+    assert_eq!(
+        webgpu_tone_mapping_mode(TextureFormat::Bgra8Unorm, SurfaceColorSpace::ExtendedDisplayP3),
+        "extended"
+    );
+    assert_eq!(
+        webgpu_tone_mapping_mode(TextureFormat::Bgra8Unorm, SurfaceColorSpace::ExtendedSrgbLinear),
+        "standard"
+    );
+    assert_eq!(
+        webgpu_tone_mapping_mode(TextureFormat::Bgra8Unorm, SurfaceColorSpace::Srgb),
+        "standard"
+    );
+}
+
+#[test]
+fn enum_to_webgpu_idl_strings_are_spec_exact() {
+    assert_eq!(power_preference_to_webgpu(PowerPreference::None), None);
+    assert_eq!(power_preference_to_webgpu(PowerPreference::LowPower), Some("low-power"));
+    assert_eq!(power_preference_to_webgpu(PowerPreference::HighPerformance), Some("high-performance"));
+    assert_eq!(error_filter_to_webgpu(ErrorFilter::OutOfMemory), "out-of-memory");
+    assert_eq!(predefined_color_space_to_webgpu(PredefinedColorSpace::DisplayP3), "display-p3");
+    assert_eq!(vertex_format_to_webgpu(VertexFormat::Float32x4), Some("float32x4"));
+    assert_eq!(vertex_format_to_webgpu(VertexFormat::Unorm10_10_10_2), Some("unorm10-10-10-2"));
+    assert_eq!(vertex_format_to_webgpu(VertexFormat::Float64), None);
+    assert_eq!(blend_factor_to_webgpu(BlendFactor::OneMinusSrc1Alpha), "one-minus-src1-alpha");
+    assert_eq!(blend_operation_to_webgpu(BlendOperation::ReverseSubtract), "reverse-subtract");
+    assert_eq!(compare_function_to_webgpu(CompareFunction::GreaterEqual), "greater-equal");
+    assert_eq!(stencil_operation_to_webgpu(StencilOperation::IncrementWrap), "increment-wrap");
+    assert_eq!(primitive_topology_to_webgpu(PrimitiveTopology::TriangleStrip), "triangle-strip");
+    assert_eq!(index_format_to_webgpu(IndexFormat::Uint16), "uint16");
+    assert_eq!(front_face_to_webgpu(FrontFace::Ccw), "ccw");
+    assert_eq!(cull_mode_to_webgpu(Some(Face::Back)), "back");
+    assert_eq!(address_mode_to_webgpu(AddressMode::MirrorRepeat), "mirror-repeat");
+    assert_eq!(filter_mode_to_webgpu(FilterMode::Linear), "linear");
+    assert_eq!(mipmap_filter_mode_to_webgpu(MipmapFilterMode::Nearest), "nearest");
+    assert_eq!(texture_dimension_to_webgpu(TextureDimension::D2), "2d");
+    assert_eq!(texture_view_dimension_to_webgpu(TextureViewDimension::CubeArray), "cube-array");
+    assert_eq!(texture_aspect_to_webgpu(TextureAspect::DepthOnly), "depth-only");
+    assert_eq!(store_op_to_webgpu(StoreOp::Discard), "discard");
+    assert_eq!(vertex_step_mode_to_webgpu(VertexStepMode::Instance), "instance");
+    assert_eq!(
+        buffer_binding_type_to_webgpu(BufferBindingType::Storage { read_only: true }),
+        "read-only-storage"
+    );
+    assert_eq!(sampler_binding_type_to_webgpu(SamplerBindingType::Comparison), "comparison");
+    assert_eq!(
+        texture_sample_type_to_webgpu(TextureSampleType::Float { filterable: false }),
+        "unfilterable-float"
+    );
+    assert_eq!(
+        storage_texture_access_to_webgpu(StorageTextureAccess::ReadWrite),
+        "read-write"
+    );
+    assert_eq!(query_type_to_webgpu(QueryType::Timestamp), Some("timestamp"));
+}

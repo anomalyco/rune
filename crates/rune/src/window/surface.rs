@@ -289,12 +289,12 @@ pub(crate) fn drawable_size(current: Option<(u32, u32)>, reported: (u32, u32), m
 /// top of it.
 #[cfg(any(target_os = "android", all(test, target_os = "macos")))]
 pub(crate) fn surface_config(
-    surface: &wgpu::Surface,
-    adapter: &wgpu::Adapter,
+    surface: &rune_gpu::Surface,
+    adapter: &rune_gpu::Adapter,
     size: (u32, u32),
     srgb_blend: bool,
     frame_callback_paced: bool,
-) -> Option<(wgpu::SurfaceConfiguration, Option<wgpu::CompositeAlphaMode>)> {
+) -> Option<(rune_gpu::SurfaceConfiguration, Option<rune_gpu::CompositeAlphaMode>)> {
     surface_config_with(surface, adapter, size, srgb_blend, frame_callback_paced, false, true)
 }
 
@@ -309,14 +309,14 @@ pub(crate) fn surface_config(
 /// platforms and the web keep default vsync pacing.
 #[cfg(any(target_os = "android", all(test, target_os = "macos")))]
 pub(crate) fn surface_config_with(
-    surface: &wgpu::Surface,
-    adapter: &wgpu::Adapter,
+    surface: &rune_gpu::Surface,
+    adapter: &rune_gpu::Adapter,
     size: (u32, u32),
     srgb_blend: bool,
     frame_callback_paced: bool,
     wide_color: bool,
     vsync: bool,
-) -> Option<(wgpu::SurfaceConfiguration, Option<wgpu::CompositeAlphaMode>)> {
+) -> Option<(rune_gpu::SurfaceConfiguration, Option<rune_gpu::CompositeAlphaMode>)> {
     surface_config_with_blend(
         surface,
         adapter,
@@ -335,21 +335,21 @@ pub(crate) fn surface_config_with(
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn surface_config_from_caps_with_compositor_clock(
-    caps: &wgpu::SurfaceCapabilities,
-    backend: wgpu::Backend,
+    caps: &rune_gpu::SurfaceCapabilities,
+    backend: rune_gpu::Backend,
     (width, height): (u32, u32),
     srgb_blend: bool,
     frame_callback_paced: bool,
     wide_color: bool,
     wide_color_blend: WideColorBlend,
     vsync: bool,
-    requested_mode: Option<wgpu::PresentMode>,
-    env_present_mode: Option<wgpu::PresentMode>,
+    requested_mode: Option<rune_gpu::PresentMode>,
+    env_present_mode: Option<rune_gpu::PresentMode>,
     env_vsync: Option<bool>,
     allow_no_vsync: bool,
     frame_latency: u32,
     win32_compositor_clock_mailbox: bool,
-) -> Option<wgpu::SurfaceConfiguration> {
+) -> Option<rune_gpu::SurfaceConfiguration> {
     let (format, view_formats, color_space) =
         select_surface_format_with(caps, srgb_blend, wide_color, wide_color_blend)?;
     // On Metal, omit dead `COPY_DST` (retained damage restores through the fullscreen `Blit`
@@ -357,7 +357,7 @@ pub(crate) fn surface_config_from_caps_with_compositor_clock(
     // `true` (preserving Apple Silicon AFBC compression, #4388). Hosts lazily upgrade `COPY_SRC`
     // only when a frame needs backdrop sampling (`ActivePass::split`) or staged frame capture.
     // Other backends keep eager `COPY_SRC | COPY_DST` as advertised by `caps.usages`.
-    Some(wgpu::SurfaceConfiguration {
+    Some(rune_gpu::SurfaceConfiguration {
         usage: initial_surface_usage(caps.usages, backend),
         format,
         color_space,
@@ -375,7 +375,7 @@ pub(crate) fn surface_config_from_caps_with_compositor_clock(
             frame_latency,
             win32_compositor_clock_mailbox,
         ),
-        alpha_mode: wgpu::CompositeAlphaMode::Auto,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Auto,
         view_formats,
     })
 }
@@ -386,20 +386,20 @@ pub(crate) fn surface_config_from_caps_with_compositor_clock(
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn surface_config_from_caps_with_policy(
-    caps: &wgpu::SurfaceCapabilities,
-    backend: wgpu::Backend,
+    caps: &rune_gpu::SurfaceCapabilities,
+    backend: rune_gpu::Backend,
     size: (u32, u32),
     srgb_blend: bool,
     frame_callback_paced: bool,
     wide_color: bool,
     wide_color_blend: WideColorBlend,
     vsync: bool,
-    requested_mode: Option<wgpu::PresentMode>,
-    env_present_mode: Option<wgpu::PresentMode>,
+    requested_mode: Option<rune_gpu::PresentMode>,
+    env_present_mode: Option<rune_gpu::PresentMode>,
     env_vsync: Option<bool>,
     allow_no_vsync: bool,
     frame_latency: u32,
-) -> Option<wgpu::SurfaceConfiguration> {
+) -> Option<rune_gpu::SurfaceConfiguration> {
     surface_config_from_caps_with_compositor_clock(
         caps,
         backend,
@@ -424,8 +424,8 @@ pub(crate) fn surface_config_from_caps_with_policy(
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn surface_config_from_caps(
-    caps: &wgpu::SurfaceCapabilities,
-    backend: wgpu::Backend,
+    caps: &rune_gpu::SurfaceCapabilities,
+    backend: rune_gpu::Backend,
     size: (u32, u32),
     srgb_blend: bool,
     frame_callback_paced: bool,
@@ -433,7 +433,7 @@ pub(crate) fn surface_config_from_caps(
     wide_color_blend: WideColorBlend,
     vsync: bool,
     frame_latency: u32,
-) -> Option<wgpu::SurfaceConfiguration> {
+) -> Option<rune_gpu::SurfaceConfiguration> {
     surface_config_from_caps_with_policy(
         caps,
         backend,
@@ -456,17 +456,17 @@ pub(crate) fn surface_config_from_caps(
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn surface_config_with_present_mode(
-    surface: &wgpu::Surface,
-    adapter: &wgpu::Adapter,
+    surface: &rune_gpu::Surface,
+    adapter: &rune_gpu::Adapter,
     (width, height): (u32, u32),
     srgb_blend: bool,
     frame_callback_paced: bool,
     wide_color: bool,
     wide_color_blend: WideColorBlend,
     vsync: bool,
-    requested_mode: Option<wgpu::PresentMode>,
+    requested_mode: Option<rune_gpu::PresentMode>,
     frame_latency: u32,
-) -> Option<(wgpu::SurfaceConfiguration, Option<wgpu::CompositeAlphaMode>)> {
+) -> Option<(rune_gpu::SurfaceConfiguration, Option<rune_gpu::CompositeAlphaMode>)> {
     let (width, height) = drawable_size(None, (width, height), adapter.limits().max_texture_dimension_2d);
     // The surface is asked what it can do once. A Vulkan driver answers each part of that with a
     // call of its own, and Mesa's Wayland surfaces answer each call by asking the compositor for
@@ -506,8 +506,8 @@ pub(crate) fn surface_config_with_present_mode(
 #[cfg_attr(not(any(target_vendor = "apple", target_os = "android", desktop_embed, test)), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn surface_config_with_latency(
-    surface: &wgpu::Surface,
-    adapter: &wgpu::Adapter,
+    surface: &rune_gpu::Surface,
+    adapter: &rune_gpu::Adapter,
     size: (u32, u32),
     srgb_blend: bool,
     frame_callback_paced: bool,
@@ -515,7 +515,7 @@ pub(crate) fn surface_config_with_latency(
     wide_color_blend: WideColorBlend,
     vsync: bool,
     frame_latency: u32,
-) -> Option<(wgpu::SurfaceConfiguration, Option<wgpu::CompositeAlphaMode>)> {
+) -> Option<(rune_gpu::SurfaceConfiguration, Option<rune_gpu::CompositeAlphaMode>)> {
     surface_config_with_present_mode(
         surface,
         adapter,
@@ -535,15 +535,15 @@ pub(crate) fn surface_config_with_latency(
 #[cfg(any(target_os = "android", all(test, target_os = "macos")))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn surface_config_with_blend(
-    surface: &wgpu::Surface,
-    adapter: &wgpu::Adapter,
+    surface: &rune_gpu::Surface,
+    adapter: &rune_gpu::Adapter,
     size: (u32, u32),
     srgb_blend: bool,
     frame_callback_paced: bool,
     wide_color: bool,
     wide_color_blend: WideColorBlend,
     vsync: bool,
-) -> Option<(wgpu::SurfaceConfiguration, Option<wgpu::CompositeAlphaMode>)> {
+) -> Option<(rune_gpu::SurfaceConfiguration, Option<rune_gpu::CompositeAlphaMode>)> {
     surface_config_with_latency(
         surface,
         adapter,
@@ -561,7 +561,7 @@ pub(crate) fn surface_config_with_blend(
 /// window blends in sRGB space (`srgb_blend`), so blending happens on gamma-encoded values, else
 /// the surface's own format, which encodes linear results.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn blend_target(format: wgpu::TextureFormat, srgb_blend: bool) -> wgpu::TextureFormat {
+pub(crate) fn blend_target(format: rune_gpu::TextureFormat, srgb_blend: bool) -> rune_gpu::TextureFormat {
     if srgb_blend { format.remove_srgb_suffix() } else { format }
 }
 
@@ -570,8 +570,8 @@ pub(crate) fn blend_target(format: wgpu::TextureFormat, srgb_blend: bool) -> wgp
 /// and `config.usage`. Returns `Some(true)` when the format or view formats changed.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn apply_sdr_reblend_format(
-    config: &mut wgpu::SurfaceConfiguration,
-    caps: &wgpu::SurfaceCapabilities,
+    config: &mut rune_gpu::SurfaceConfiguration,
+    caps: &rune_gpu::SurfaceCapabilities,
     srgb_blend: bool,
 ) -> Option<bool> {
     let (format, view_formats, _) =
@@ -590,7 +590,7 @@ pub(crate) fn apply_sdr_reblend_format(
 /// is one) for the new format. Returns false when the surface can't be configured.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu::SurfaceConfiguration,
+pub(crate) fn reblend_core(surface: &rune_gpu::Surface, gpu: &Gpu, config: &mut rune_gpu::SurfaceConfiguration,
     renderer: &mut Renderer, alpha: &mut Option<crate::render::surface_alpha::AlphaSurface>, rt: &mut RuntimeCore,
     wide_color_depth: &mut WideColorDepth,
     meter: Option<&mut crate::frame::surface_stats::SurfaceMeter>) -> bool {
@@ -656,7 +656,7 @@ pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu
 
 /// Switches `renderer` to `target` when its format changed, keeping its atlases, layer targets
 /// and extra pipelines, and sets its blend mode to `rt`'s.
-pub(crate) fn rebuild_renderer_core(device: &wgpu::Device, renderer: &mut Renderer, target: wgpu::TextureFormat, rt: &mut RuntimeCore) {
+pub(crate) fn rebuild_renderer_core(device: &rune_gpu::Device, renderer: &mut Renderer, target: rune_gpu::TextureFormat, rt: &mut RuntimeCore) {
     let old_layer_fmt = renderer.layer_format();
     renderer.set_format(device, target);
     let mid_layer_fmt = renderer.layer_format();

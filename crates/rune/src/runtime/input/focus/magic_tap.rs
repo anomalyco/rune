@@ -26,12 +26,12 @@ impl RuntimeCore {
     pub(crate) fn perform_magic_tap_node(
         &mut self,
         app: &mut dyn AppDriver,
-        target: accesskit::NodeId,
+        target: rune_a11y::NodeId,
     ) -> bool {
         self.perform_magic_tap_target(app, Some(target))
     }
 
-    fn resolve_magic_tap_start(&self, target: Option<accesskit::NodeId>) -> Option<usize> {
+    fn resolve_magic_tap_start(&self, target: Option<rune_a11y::NodeId>) -> Option<usize> {
         let idx = match target {
             Some(ak_id) => {
                 if ak_id == ROOT || ak_id == TOOLTIP || ak_id == ANNOUNCER {
@@ -49,7 +49,7 @@ impl RuntimeCore {
     fn perform_magic_tap_target(
         &mut self,
         app: &mut dyn AppDriver,
-        target: Option<accesskit::NodeId>,
+        target: Option<rune_a11y::NodeId>,
     ) -> bool {
         if self.kbd.in_magic_tap || self.is_panicked() {
             return false;
@@ -76,7 +76,7 @@ impl RuntimeCore {
     fn dispatch_magic_tap_inner(
         &mut self,
         app: &mut dyn AppDriver,
-        target: Option<accesskit::NodeId>,
+        target: Option<rune_a11y::NodeId>,
     ) -> bool {
         let candidates: Vec<(usize, crate::el::MagicTapFn)> =
             match self.resolve_magic_tap_start(target) {

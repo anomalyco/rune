@@ -232,11 +232,17 @@ impl RuntimeCore {
                         let withheld_floor = spec.edge.floor + (spec.edge.mask_max * 0.5 - spec.edge.floor).max(0.0) * motion_k;
                         let mut want = g.mask.max(withheld.min(withheld_floor)).max(if rewrap { spec.edge.floor } else { 0.0 });
                         if (g.streaming || g.paced()) && g.target >= g.h - 1e-3 {
+                            let lead = g.text_lead();
+                            let bottom = g.h + lead;
+                            if self.tree.nodes[ri].vis.adaptive_stream.is_some() {
+                                want = want.min(g.text_feather(spec.edge.mask_max));
+                            }
+                            want += 1.55 * lead;
                             if let Some(&top) = self.paint.edge_top.get(id) {
-                                want = want.min((g.h - top).max(0.0));
+                                want = want.min((bottom - top).max(0.0));
                             }
                             let top = self.paint.edge_top.entry(*id).or_insert(f32::NEG_INFINITY);
-                            *top = (*top).max(g.h - want);
+                            *top = (*top).max(bottom - want);
                         } else {
                             self.paint.edge_top.remove(id);
                         }

@@ -30,13 +30,13 @@ pub(crate) const PARKED: Duration = Duration::from_secs(5 * 60);
 
 /// The format overlays and windows draw in on Windows and Linux (`surface_config`, after
 /// `srgb_blend` drops the sRGB suffix); a surface in another one rebuilds the pipeline.
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+const FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Bgra8Unorm;
 
 /// Initial offscreen warm-up format for `backend`: GLES 3.0 guarantees `Rgba8Unorm` render
 /// attachments (matching GL surface formats), while DX12 and Vulkan use `Bgra8Unorm`.
-pub(super) const fn warm_format(backend: wgpu::Backend) -> wgpu::TextureFormat {
+pub(super) const fn warm_format(backend: rune_gpu::Backend) -> rune_gpu::TextureFormat {
     match backend {
-        wgpu::Backend::Gl => wgpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::Backend::Gl => rune_gpu::TextureFormat::Rgba8Unorm,
         _ => FORMAT,
     }
 }
@@ -97,14 +97,14 @@ pub(super) fn live() -> Option<Arc<Gpu>> {
     lock(&LIVE).upgrade().filter(|gpu| !gpu.is_lost())
 }
 
-type PrepareFn = Box<dyn FnOnce(&wgpu::Device) + Send>;
+type PrepareFn = Box<dyn FnOnce(&rune_gpu::Device) + Send>;
 type CheckWarmedFn = Box<dyn FnOnce(&Warmed) -> bool + Send>;
 
 /// Starts making a device with `features` (whichever the adapter has) and the renderer,
 /// unless a surface's device lives or one is being made or waits; once built, the warmed one
 /// waits `LINGER` unclaimed (extended while parked by later calls). `prepare` runs on the warming thread with the new device, or the
 /// live one, so an app can make its own pipelines off the UI thread.
-pub(super) fn warm(features: wgpu::Features, prepare: Option<PrepareFn>) {
+pub(super) fn warm(features: rune_gpu::Features, prepare: Option<PrepareFn>) {
     warm_with_owner(features, None, prepare);
 }
 
@@ -120,7 +120,7 @@ pub(super) fn warm(features: wgpu::Features, prepare: Option<PrepareFn>) {
 ///   extending `LINGER` without replacing the initiating owner/callback if a build is already
 ///   running or parked.
 pub(super) fn warm_with_owner(
-    features: wgpu::Features,
+    features: rune_gpu::Features,
     owner: Option<Arc<GpuLossLatch>>,
     prepare: Option<PrepareFn>,
 ) {
@@ -189,7 +189,7 @@ pub(super) fn run_prepare_on_live<H: SlotHandle<Warmed, C>, C: Clock + 'static>(
 pub(super) fn prepare_on_live_inline(
     gpu: &Gpu,
     latch: &Arc<GpuLossLatch>,
-    prepare: impl FnOnce(&wgpu::Device),
+    prepare: impl FnOnce(&rune_gpu::Device),
 ) {
     if latch.is_failed() || gpu.sample_removal() || gpu.is_lost() {
         if !latch.is_failed() {
@@ -199,7 +199,7 @@ pub(super) fn prepare_on_live_inline(
         return;
     }
     prepare(&gpu.device);
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
     if (gpu.sample_removal() || gpu.is_lost()) && !latch.is_failed() {
         let _ = latch.record_device_lost(false, "the GPU device was lost during warm-up preparation");
     }
@@ -237,7 +237,7 @@ pub(super) fn warm_on_slot<H: SlotHandle<Warmed, C>, C: Clock + 'static>(
                     prepare(&warmed.gpu().device);
                 }
                 if let Some(owner) = &warmed.owner {
-                    rune_gpu::health::poll(&warmed.gpu().device, wgpu::PollType::Poll).ok();
+                    rune_gpu::health::poll(&warmed.gpu().device, rune_gpu::PollType::Poll).ok();
                     if warmed.gpu().sample_removal() || warmed.gpu().is_lost() || owner.is_failed() {
                         if !owner.is_failed() {
                             let _ = owner.record_device_lost(
@@ -270,7 +270,7 @@ pub(super) fn warm_on_slot<H: SlotHandle<Warmed, C>, C: Clock + 'static>(
 /// `WarmOutcome::NoHardwareAdapter` to `done` without poisoning other windows' warm slots.
 #[cfg(target_os = "linux")]
 pub(super) fn warm_then(
-    features: wgpu::Features,
+    features: rune_gpu::Features,
     hardware_only: bool,
     frame: impl FnOnce(&Gpu, &mut Renderer) + Send + 'static,
     done: impl FnOnce(super::warm_machine::WarmOutcome) + Send + 'static,
@@ -319,7 +319,7 @@ pub(crate) fn park(gpu: Gpu, mut renderer: Renderer, linger: Duration) {
     if gpu.is_lost() || SLOT.is_stopped() { return; }
     renderer.clear_for_park();
     gpu.queue.submit(std::iter::empty());
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
     let Some(renderer) = renderer.into_warm() else { return };
     SLOT.park(&SLOT, Warmed::new(gpu, renderer, None), linger);
 }
@@ -327,7 +327,7 @@ pub(crate) fn park(gpu: Gpu, mut renderer: Renderer, linger: Duration) {
 /// A device for a future surface on a GPU that drives a display, with the renderer, and one
 /// pass run offscreen, so the device has drawn (`GpuEvent::Drew`).
 fn make_owned(
-    features: wgpu::Features,
+    features: rune_gpu::Features,
     owner: Option<Arc<GpuLossLatch>>,
     hardware_only: bool,
 ) -> BuildOutcome<Warmed> {
@@ -397,11 +397,11 @@ fn make_owned(
     }
     let target = super::Offscreen::with_format(&gpu.device, 8, 8, format);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+    drop(encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
         label: Some("rune warm-up"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
             view: &target.view, depth_slice: None, resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
         })],
         ..Default::default()
     }));
@@ -414,7 +414,7 @@ fn make_owned(
     }
     rune_gpu::health::poll(
         &gpu.device,
-        wgpu::PollType::Wait {
+        rune_gpu::PollType::Wait {
             submission_index: Some(submission),
             timeout: Some(Duration::from_secs(2)),
         },
@@ -444,7 +444,7 @@ pub(super) fn take_from_slot<C: Clock + 'static>(slot: &WarmSlot<Warmed, C>) -> 
     warmed.claimed = true;
     let renderer = warmed.renderer.take()?;
     if let Some(owner) = warmed.owner.take() {
-        rune_gpu::health::poll(&warmed.gpu().device, wgpu::PollType::Poll).ok();
+        rune_gpu::health::poll(&warmed.gpu().device, rune_gpu::PollType::Poll).ok();
         if warmed.gpu().sample_removal() || warmed.gpu().is_lost() || owner.is_failed() {
             if !owner.is_failed() {
                 let _ = owner.record_device_lost(false, "the warmed GPU device was lost while waiting");
@@ -493,7 +493,7 @@ pub(super) fn start_for(mode: crate::CpuFirst) {
         // `running_hardware_only` slot metadata for Linux handover classification.
         let hardware_only = matches!(resolved, crate::CpuFirst::Auto | crate::CpuFirst::Gpu);
         WarmSlot::start_warm_outcome(&SLOT, LINGER, hardware_only, move || {
-            make_owned(wgpu::Features::empty(), None, hardware_only)
+            make_owned(rune_gpu::Features::empty(), None, hardware_only)
         });
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -532,8 +532,8 @@ mod owner_tests;
 mod format_tests {
     #[test]
     fn warm_format_uses_rgba8_for_gl_and_bgra8_for_other_backends() {
-        assert_eq!(super::warm_format(wgpu::Backend::Gl), wgpu::TextureFormat::Rgba8Unorm);
-        assert_eq!(super::warm_format(wgpu::Backend::Vulkan), wgpu::TextureFormat::Bgra8Unorm);
-        assert_eq!(super::warm_format(wgpu::Backend::Dx12), wgpu::TextureFormat::Bgra8Unorm);
+        assert_eq!(super::warm_format(rune_gpu::Backend::Gl), rune_gpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(super::warm_format(rune_gpu::Backend::Vulkan), rune_gpu::TextureFormat::Bgra8Unorm);
+        assert_eq!(super::warm_format(rune_gpu::Backend::Dx12), rune_gpu::TextureFormat::Bgra8Unorm);
     }
 }

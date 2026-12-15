@@ -40,7 +40,7 @@
 //! `<video>` feeds decoded pictures to the GPU. Same-origin or CORS-enabled URLs are supported;
 //! custom headers are not, and audible playback typically needs a user gesture.
 //!
-//! Other platforms report [`PlayerState::Failed`] and draw a neutral placeholder for video.
+//! Other platforms report [`PlayerState::Failed`] and leave the video surface empty (transparent unless given an explicit fill).
 
 #[cfg(any(target_os = "android", test))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -511,7 +511,7 @@ mod playback_gate_tests {
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn concurrent_register_and_enable_runs_hook_strictly_once() {
         use std::sync::{Arc, Barrier};

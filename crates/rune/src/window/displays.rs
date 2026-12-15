@@ -9,8 +9,8 @@ use std::sync::Mutex;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use std::sync::{Arc, Weak};
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+use winit::platform::wayland::{ActiveEventLoopExtWayland, WindowExtWayland};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::event_loop::ActiveEventLoop;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -256,26 +256,44 @@ fn platform_primary_display_scale() -> Option<f32> {
 
 /// What monitors are read from: the event loop at launch, a window afterwards.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-pub(crate) trait Monitors: HasDisplayHandle {
+pub(crate) trait Monitors {
     fn monitors(&self) -> Vec<MonitorHandle>;
     fn primary(&self) -> Option<MonitorHandle>;
-    fn wayland(&self) -> bool {
-        matches!(self.display_handle().map(|h| h.as_raw()), Ok(RawDisplayHandle::Wayland(_)))
-    }
+    fn wayland(&self) -> bool;
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn wayland_display_addr(&self) -> Option<usize>;
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl Monitors for ActiveEventLoop {
     fn monitors(&self) -> Vec<MonitorHandle> { self.available_monitors().collect() }
     fn primary(&self) -> Option<MonitorHandle> { self.primary_monitor() }
-    #[cfg(not(target_arch = "wasm32"))]
-    fn wayland(&self) -> bool { super::is_wayland(self) }
+    fn wayland(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        { super::is_wayland(self) }
+        #[cfg(target_arch = "wasm32")]
+        { false }
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn wayland_display_addr(&self) -> Option<usize> {
+        self.wayland_display_ptr().map(|p| p.as_ptr() as usize)
+    }
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl Monitors for Window {
     fn monitors(&self) -> Vec<MonitorHandle> { self.available_monitors().collect() }
     fn primary(&self) -> Option<MonitorHandle> { self.primary_monitor() }
+    fn wayland(&self) -> bool {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        { self.is_wayland() }
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        { false }
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn wayland_display_addr(&self) -> Option<usize> {
+        self.wayland_display_ptr().map(|p| p.as_ptr() as usize)
+    }
 }
 
 /// Reads the displays from `source` and keeps them as the last read.
@@ -350,9 +368,9 @@ pub(super) fn for_window(window: &Window) -> Option<Display> {
     let id = crate::DisplayId::from_monitor(monitor.clone(), wayland);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let wayland_outputs = wayland
-        .then(|| window.display_handle().ok())
+        .then(|| window.wayland_display_addr())
         .flatten()
-        .map(|display| crate::platform::wayland::output::query(display.as_raw()))
+        .map(crate::platform::wayland::output::query)
         .unwrap_or_default();
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let wayland_raw = match id.native_id() {
@@ -369,25 +387,24 @@ pub(super) fn for_window(window: &Window) -> Option<Display> {
     ))
 }
 
-/// Reads the displays from `source` using `watch`'s live committed Wayland output metadata,
-/// skipping any output that winit knows about before the watch has received its atomic `done`
-/// boundary (or after the watch saw `global_remove`).
+/// Reads the displays from `source` using `watch`'s live Wayland output metadata.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(super) fn read_from_wayland_watch(
     source: &impl Monitors,
     watch: &crate::platform::wayland::output::OutputWatch,
 ) -> Vec<Display> {
+    let wayland_outputs = watch.committed_map();
     let primary = source.primary();
     source
         .monitors()
         .into_iter()
-        .filter_map(|m| {
+        .map(|m| {
             let id = crate::DisplayId::from_monitor(m.clone(), true);
             let raw = match id.native_id() {
-                Some(crate::NativeDisplayId::Wayland(output_id)) => Some(watch.committed(output_id)?),
+                Some(crate::NativeDisplayId::Wayland(output_id)) => wayland_outputs.get(&output_id),
                 _ => None,
             };
-            Some(display_from_monitor_id(m, id, primary.as_ref(), raw))
+            display_from_monitor_id(m, id, primary.as_ref(), raw)
         })
         .collect()
 }
@@ -397,9 +414,9 @@ pub(super) fn read(source: &impl Monitors) -> Vec<Display> {
     let wayland = source.wayland();
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let wayland_outputs = wayland
-        .then(|| source.display_handle().ok())
+        .then(|| source.wayland_display_addr())
         .flatten()
-        .map(|display| crate::platform::wayland::output::query(display.as_raw()))
+        .map(crate::platform::wayland::output::query)
         .unwrap_or_default();
     let primary = source.primary();
     source

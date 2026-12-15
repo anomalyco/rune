@@ -736,3 +736,50 @@ fn system_headerbar_wraps_root_with_title_buttons_edges_and_tracks_live_title_up
     assert!(rt.core().drawn_box(content_idx)[1].abs() < 0.5);
     assert_eq!(rt.state.seen_size.get(), (640.0, 480.0));
 }
+
+#[test]
+fn system_headerbar_chrome_unmounts_immediately_with_motion_enabled() {
+    use crate::titlebar::{BUTTONS_KEY, EDGES_KEY, FRAME_KEY, HEADERBAR_KEY};
+    use crate::{Cx, El, Env, Runtime, el};
+
+    fn view(_: &u32, _: &mut Cx<u32>) -> El {
+        el().key("content").w_full().h_full()
+    }
+
+    let has_key = |rt: &Runtime<u32>, key: &str| {
+        rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some(key))
+    };
+
+    let mut rt = Runtime::new(0u32, view, (640.0, 480.0), Env { scale: 1.0, system_dark: true });
+    rt.set_system_reduced_motion(false);
+    rt.set_caption(Some(Caption::system_headerbar(ButtonLayout::default(), FLOATING)));
+    rt.frame(0.0);
+    assert!(has_key(&rt, FRAME_KEY));
+    assert!(has_key(&rt, HEADERBAR_KEY));
+    assert!(has_key(&rt, BUTTONS_KEY));
+    assert!(has_key(&rt, EDGES_KEY));
+
+    // Fullscreen toggle alongside an animated update unmounts chrome immediately (no exit fade).
+    rt.update(|s, _| *s += 1);
+    rt.set_caption(Some(Caption::system_headerbar(
+        ButtonLayout::default(),
+        WindowState { full_screen: true, ..FLOATING },
+    )));
+    rt.frame(0.0);
+    assert!(has_key(&rt, FRAME_KEY));
+    assert!(!has_key(&rt, HEADERBAR_KEY));
+    assert!(!has_key(&rt, BUTTONS_KEY));
+    assert!(!has_key(&rt, EDGES_KEY));
+
+    // Remounting then removing the caption (Titlebar::System -> Titlebar::None) also unmounts immediately.
+    rt.set_caption(Some(Caption::system_headerbar(ButtonLayout::default(), FLOATING)));
+    rt.frame(0.0);
+    assert!(has_key(&rt, HEADERBAR_KEY) && has_key(&rt, BUTTONS_KEY) && has_key(&rt, EDGES_KEY));
+
+    rt.update(|s, _| *s += 1);
+    rt.set_caption(None);
+    rt.frame(0.0);
+    assert!(!has_key(&rt, HEADERBAR_KEY));
+    assert!(!has_key(&rt, BUTTONS_KEY));
+    assert!(!has_key(&rt, EDGES_KEY));
+}

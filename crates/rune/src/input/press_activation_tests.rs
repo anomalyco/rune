@@ -81,24 +81,3 @@ fn thread_local_scope_nests_and_restores_cleanly() {
     }
     assert_eq!(current(), PlatformActivation::Unknown);
 }
-
-#[test]
-fn vendored_winit_and_patch_preserve_macos_first_mouse_tracking() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let view = std::fs::read_to_string(root.join("vendor/winit/src/platform_impl/macos/view.rs"))
-        .expect("read vendor/winit macos/view.rs");
-    let macos = std::fs::read_to_string(root.join("vendor/winit/src/platform/macos.rs"))
-        .expect("read vendor/winit platform/macos.rs");
-    let patch = std::fs::read_to_string(root.join("vendor/winit.patch"))
-        .expect("read vendor/winit.patch");
-
-    assert!(view.contains("static FIRST_MOUSE"), "WinitView must track accepted first-mouse events");
-    assert!(view.contains("pub(crate) fn current_event_is_first_mouse() -> bool"));
-    assert!(macos.contains("pub fn current_event_is_first_mouse() -> bool"));
-    for needle in ["static FIRST_MOUSE", "pub fn current_event_is_first_mouse() -> bool"] {
-        assert!(
-            patch.contains(needle),
-            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves macOS first-mouse tracking"
-        );
-    }
-}

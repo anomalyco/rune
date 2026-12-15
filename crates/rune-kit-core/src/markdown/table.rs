@@ -29,10 +29,10 @@ use rows::Rows;
 ///
 /// **Tables** size each column to its content. A table that doesn't fit shrinks its columns in
 /// proportion to their content (wrapping cell text), down to each column's longest word capped at
-/// [`MarkdownStyle::table_min_column`]; past that it clips. While a stream is inside a table (the
-/// last row has no newline yet and [`Markdown::streaming`] is on), the row still arriving doesn't
-/// widen columns, so columns move at most once per finished row. Otherwise the text is taken as
-/// whole, and a table ending it sizes to every row. A trailing `| a | b |` line is already drawn
+/// [`MarkdownStyle::table_min_column`]; past that it clips. With [`Markdown::streaming`] on, the
+/// first body row sizes the columns as its text arrives. Later rows count at their newline so
+/// earlier rows stay still between newlines. Otherwise every row counts, including one at the
+/// end of the text without a newline. A trailing `| a | b |` line is already drawn
 /// as the header it is about to become; while streaming, a trailing `| a` line that can't be one
 /// yet draws nothing until it is a table or the next line shows it isn't.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -581,8 +581,10 @@ impl Renderer<'_> {
                 spans.append(&mut d.spans);
                 highlights.extend(d.highlights.drain(..).map(|th| (th, 0u8)));
             }
-            // The column can still be widening after streaming ends. Keep wrapping
-            // at its presented width even when the final width fits a single line.
+            // Only plain start-aligned labels can move independently of line boxes.
+            let glide = live_cols && col_align == Align::Start && align == Align::Start
+                && resolved.spans.is_empty() && resolved.links.is_empty() && images.is_empty()
+                && shortcuts.is_empty() && decor.is_none() && highlights.is_empty();
             let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy();
             if !span_styles.is_empty() {
                 cell_text = cell_text.span_styles(span_styles);
@@ -601,7 +603,9 @@ impl Renderer<'_> {
             );
             let content = self.with_inline_decorations(content, decor);
             let content = self.with_reveal(content).w_full();
-            let content = col_motion(super::bidi::directed(super::bidi::isolated(content, inl), dir), live_cols);
+            let content = super::bidi::directed(super::bidi::isolated(content, inl), dir);
+            let content = col_motion(content, live_cols);
+            let content = if glide { content.glide_wrap() } else { content };
             // Full width: each column's share of the row is its share of the natural width, so
             // a wider row widens columns in proportion and a narrower one shrinks them as
             // without it. A table that scrolls never shrinks a column below its content.

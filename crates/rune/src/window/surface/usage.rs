@@ -30,15 +30,15 @@ pub(crate) const COPY_SRC_IDLE_FRAMES: u32 = 60;
 /// keeps the eager `COPY_SRC | COPY_DST` bits advertised by `caps_usages`.
 #[inline]
 pub(crate) const fn initial_surface_usage(
-    caps_usages: wgpu::TextureUsages,
-    backend: wgpu::Backend,
-) -> wgpu::TextureUsages {
-    if matches!(backend, wgpu::Backend::Metal) {
-        return wgpu::TextureUsages::RENDER_ATTACHMENT;
+    caps_usages: rune_gpu::TextureUsages,
+    backend: rune_gpu::Backend,
+) -> rune_gpu::TextureUsages {
+    if matches!(backend, rune_gpu::Backend::Metal) {
+        return rune_gpu::TextureUsages::RENDER_ATTACHMENT;
     }
-    wgpu::TextureUsages::RENDER_ATTACHMENT
-        .union(caps_usages.intersection(wgpu::TextureUsages::COPY_SRC))
-        .union(caps_usages.intersection(wgpu::TextureUsages::COPY_DST))
+    rune_gpu::TextureUsages::RENDER_ATTACHMENT
+        .union(caps_usages.intersection(rune_gpu::TextureUsages::COPY_SRC))
+        .union(caps_usages.intersection(rune_gpu::TextureUsages::COPY_DST))
 }
 
 /// Whether any instance in `instances` can split the main surface render pass to copy from the
@@ -236,11 +236,11 @@ impl MetalCopySrc {
     /// The Metal [`wgpu::TextureUsages`] corresponding to this state (never includes `COPY_DST`).
     #[cfg(test)]
     #[inline]
-    pub(crate) const fn usage(self) -> wgpu::TextureUsages {
+    pub(crate) const fn usage(self) -> rune_gpu::TextureUsages {
         if self.has_copy_src() {
-            wgpu::TextureUsages::RENDER_ATTACHMENT.union(wgpu::TextureUsages::COPY_SRC)
+            rune_gpu::TextureUsages::RENDER_ATTACHMENT.union(rune_gpu::TextureUsages::COPY_SRC)
         } else {
-            wgpu::TextureUsages::RENDER_ATTACHMENT
+            rune_gpu::TextureUsages::RENDER_ATTACHMENT
         }
     }
 
@@ -269,26 +269,26 @@ impl MetalCopySrc {
 /// `copy_texture_to_texture` fallbacks. Returns `Ok(true)` when `apply` succeeded.
 #[cfg(any(test, target_vendor = "apple"))]
 pub(super) fn apply_metal_copy_src_with(
-    config: &mut wgpu::SurfaceConfiguration,
+    config: &mut rune_gpu::SurfaceConfiguration,
     state: &mut MetalCopySrc,
     effect: MetalCopySrcEffect,
-    supported_usages: impl FnOnce() -> wgpu::TextureUsages,
-    apply: impl FnOnce(&wgpu::SurfaceConfiguration) -> Result<(), String>,
+    supported_usages: impl FnOnce() -> rune_gpu::TextureUsages,
+    apply: impl FnOnce(&rune_gpu::SurfaceConfiguration) -> Result<(), String>,
 ) -> Result<bool, String> {
     let prev = config.usage;
     let next = match effect {
         MetalCopySrcEffect::EnableCopySrc => {
             let usages = supported_usages();
-            if !usages.contains(wgpu::TextureUsages::COPY_SRC) {
+            if !usages.contains(rune_gpu::TextureUsages::COPY_SRC) {
                 let none = state.step(MetalCopySrcEvent::CopySrcUnsupported);
                 debug_assert!(none.is_empty());
                 return Ok(false);
             }
-            wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | (usages & wgpu::TextureUsages::TEXTURE_BINDING)
+            rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                | rune_gpu::TextureUsages::COPY_SRC
+                | (usages & rune_gpu::TextureUsages::TEXTURE_BINDING)
         }
-        MetalCopySrcEffect::DisableCopySrc => wgpu::TextureUsages::RENDER_ATTACHMENT,
+        MetalCopySrcEffect::DisableCopySrc => rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     };
     if prev == next {
         return Ok(false);
@@ -299,7 +299,7 @@ pub(super) fn apply_metal_copy_src_with(
         Err(err) => {
             config.usage = prev;
             let none = state.step(MetalCopySrcEvent::ConfigureFailed {
-                has_copy_src: prev.contains(wgpu::TextureUsages::COPY_SRC),
+                has_copy_src: prev.contains(rune_gpu::TextureUsages::COPY_SRC),
             });
             debug_assert!(none.is_empty());
             Err(err)
@@ -316,14 +316,14 @@ pub(super) fn apply_metal_copy_src_with(
 /// record the configure. No-ops on non-Metal backends without calling `needed`.
 #[cfg(target_vendor = "apple")]
 pub(crate) fn sync_metal_copy_src_before_acquire(
-    surface: &wgpu::Surface<'_>,
+    surface: &rune_gpu::Surface<'_>,
     gpu: &crate::render::Gpu,
-    config: &mut wgpu::SurfaceConfiguration,
+    config: &mut rune_gpu::SurfaceConfiguration,
     state: &mut MetalCopySrc,
     needed: impl FnOnce() -> bool,
     meter: Option<&mut crate::frame::surface_stats::SurfaceMeter>,
 ) -> Result<bool, String> {
-    if gpu.backend() != wgpu::Backend::Metal || !state.needs_pre_acquire_check() {
+    if gpu.backend() != rune_gpu::Backend::Metal || !state.needs_pre_acquire_check() {
         return Ok(false);
     }
     let effects = state.step(MetalCopySrcEvent::PreAcquire { needed: needed() });
@@ -352,13 +352,13 @@ pub(crate) fn sync_metal_copy_src_before_acquire(
 /// `Err` if `Surface::configure` failed (leaving `config.usage` and `state` rolled back).
 #[cfg(target_vendor = "apple")]
 pub(crate) fn upgrade_metal_copy_src(
-    surface: &wgpu::Surface<'_>,
+    surface: &rune_gpu::Surface<'_>,
     gpu: &crate::render::Gpu,
-    config: &mut wgpu::SurfaceConfiguration,
+    config: &mut rune_gpu::SurfaceConfiguration,
     state: &mut MetalCopySrc,
     meter: Option<&mut crate::frame::surface_stats::SurfaceMeter>,
 ) -> Result<bool, String> {
-    if gpu.backend() != wgpu::Backend::Metal || !state.needs_post_step_check() {
+    if gpu.backend() != rune_gpu::Backend::Metal || !state.needs_post_step_check() {
         return Ok(false);
     }
     let effects = state.step(MetalCopySrcEvent::PostStep { needed: true });

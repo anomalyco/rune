@@ -40,7 +40,7 @@ fn a_translucent_overlay_shown_again_binds_nothing_for_its_blur() -> std::io::Re
             let outcome = blur.sync_backdrop(
                 WindowBackdrop::Blur,
                 true,
-                Some(wgpu::CompositeAlphaMode::PreMultiplied),
+                Some(rune_gpu::CompositeAlphaMode::PreMultiplied),
                 false,
                 RegionSpec::from_surface((200, 100), 1.0, 0.0),
                 &[],
@@ -195,7 +195,7 @@ fn a_hidden_translucent_overlay_dispatches_blur_capability_changes_and_rests() -
         blur.sync_backdrop(
             WindowBackdrop::Blur,
             true,
-            Some(wgpu::CompositeAlphaMode::PreMultiplied),
+            Some(rune_gpu::CompositeAlphaMode::PreMultiplied),
             false,
             RegionSpec::from_surface((200, 100), 1.0, 0.0),
             &[],
@@ -323,7 +323,7 @@ fn blur_works_without_layer_shell_and_tears_down_cleanly_without_shutdown() -> s
     let outcome = blur.sync_backdrop(
         WindowBackdrop::Blur,
         true,
-        Some(wgpu::CompositeAlphaMode::PreMultiplied),
+        Some(rune_gpu::CompositeAlphaMode::PreMultiplied),
         false,
         RegionSpec::from_surface((200, 100), 1.0, 0.0),
         &[],

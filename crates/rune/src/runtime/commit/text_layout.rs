@@ -47,28 +47,32 @@ pub(crate) const FIT_SLACK: f32 = 1.0 / 256.0;
 
 /// How far a single-line field's text shifts left (device px) so its caret stays inside
 /// `visible` device px. Unfocused fields rest at their start, like a native text field.
-pub(in crate::runtime) fn single_line_scroll(scrolls: &mut HashMap<String, f32>, path: &str, inp: &crate::el::InputSpec, content: &str, layout: TextFlow<'_>, s: f32, visible: f32) -> f32 {
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn single_line_scroll(edit: &mut selection::caret::TextInputState, text: &TextSystem, path: &str, inp: &crate::el::InputSpec, content: &str, laid: &TextLayout, redacted: bool, s: f32, visible: f32) -> f32 {
     if !inp.edit.focused {
-        scrolls.remove(path);
+        edit.input_scroll.remove(path);
         return 0.0;
     }
-    let scroll = single_line_offset(scrolls.get(path).copied().unwrap_or(0.0), inp, content, layout, s, visible);
-    match scrolls.get_mut(path) {
+    let prev = edit.single_line_scroll(path);
+    let scroll = single_line_offset(prev, inp, content, laid, redacted, text, edit, s, visible);
+    match edit.input_scroll.get_mut(path) {
         Some(v) => *v = scroll / s,
         None => {
-            scrolls.insert(path.to_owned(), scroll / s);
+            edit.input_scroll.insert(path.to_owned(), scroll / s);
         }
     }
     scroll
 }
 
 /// [`single_line_scroll`] for a focused field, from its previous shift `prev` in points.
-pub(in crate::runtime) fn single_line_offset(prev: f32, inp: &crate::el::InputSpec, content: &str, layout: TextFlow<'_>, s: f32, visible: f32) -> f32 {
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn single_line_offset(prev: f32, inp: &crate::el::InputSpec, content: &str, laid: &TextLayout, redacted: bool, text: &TextSystem, edit: &selection::caret::TextInputState, s: f32, visible: f32) -> f32 {
+    let layout = laid.view();
     let style = inp.caret_style;
     let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
     let caret_w = if style.is_some() { (width_pt * s).round().max(1.0) } else { (1.5 * s).round() };
     let half = crate::runtime::paint::helpers::caret_center_offset_px(style, caret_w);
-    let cx = layout.caret(caret_index(&inp.edit, content), Affinity::Downstream, width_pt * s).x0 as f32;
+    let cx = edit.single_line_caret_box(text, laid, inp, redacted, caret_index(&inp.edit, content), Affinity::Downstream, width_pt * s).x0 as f32;
     // A right-to-left field runs from its right edge: measure from there and shift rightward.
     let (cx, sign) = match layout.flow() {
         crate::el::Flow::Ltr => (cx, 1.0),
@@ -252,7 +256,7 @@ pub(in crate::runtime) fn release_kept_layouts(
                 );
             } else {
                 for o in &mut old[oi..end] {
-                    o.set_text_layout(None);
+                    if o.glide_layout().is_none() { o.set_text_layout(None); }
                 }
             }
             oi = end;
@@ -263,7 +267,13 @@ pub(in crate::runtime) fn release_kept_layouts(
         oi += 1;
         if !o.has_text() { continue; }
         let Some(now_idx) = taffy.mounted_node_index(o.id.0) else { continue };
-        let laid = o.take_text_layout();
+        // A wrapped-label transition needs the actual previous break through
+        // apply, even when the cache could otherwise re-break it in place.
+        let laid = if o.glide_layout().is_some() {
+            None
+        } else {
+            o.take_text_layout()
+        };
         let Some(was) = o.text_spec() else { continue };
         match laid {
             Some(TextLayout::Single(ref l)) => {

@@ -166,7 +166,7 @@ impl fmt::Display for EventLoopError {
             Self::NotSupported(err) => err.fmt(f),
             Self::Os(err) => err.fmt(f),
             Self::RecreationAttempt => f.write_str("event loop cannot be recreated"),
-            Self::ExitFailure(code) => write!(f, "event loop exited with failure status {code}"),
+            Self::ExitFailure(code) => write!(f, "Exit Failure: {code}"),
         }
     }
 }
@@ -230,11 +230,11 @@ impl HasDisplayHandle for OwnedDisplayHandle {
 }
 
 /// Thread-safe handle for waking the event loop with custom user events `T`.
-pub struct EventLoopProxy<T: 'static = ()> {
+pub struct EventLoopProxy<T: Send + 'static = ()> {
     inner: Arc<dyn PlatformEventLoopProxy<T>>,
 }
 
-impl<T: 'static> EventLoopProxy<T> {
+impl<T: Send + 'static> EventLoopProxy<T> {
     /// Wraps a backend [`PlatformEventLoopProxy`] implementation.
     #[inline]
     pub fn new(inner: Arc<dyn PlatformEventLoopProxy<T>>) -> Self {
@@ -248,20 +248,20 @@ impl<T: 'static> EventLoopProxy<T> {
     }
 }
 
-impl<T: 'static> Clone for EventLoopProxy<T> {
+impl<T: Send + 'static> Clone for EventLoopProxy<T> {
     fn clone(&self) -> Self {
         Self { inner: Arc::clone(&self.inner) }
     }
 }
 
-impl<T: 'static> fmt::Debug for EventLoopProxy<T> {
+impl<T: Send + 'static> fmt::Debug for EventLoopProxy<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EventLoopProxy").finish_non_exhaustive()
     }
 }
 
 /// Top-level OS event loop owning the display connection and driving an [`ApplicationHandler`].
-pub struct EventLoop<T: 'static = ()> {
+pub struct EventLoop<T: Send + 'static = ()> {
     inner: Box<dyn PlatformEventLoop<T>>,
 }
 
@@ -279,7 +279,7 @@ impl EventLoop<()> {
     }
 }
 
-impl<T: 'static> EventLoop<T> {
+impl<T: Send + 'static> EventLoop<T> {
     /// Starts building an event loop supporting custom user events `T`.
     #[inline]
     pub fn with_user_event() -> EventLoopBuilder<T> {
@@ -335,13 +335,13 @@ impl<T: 'static> EventLoop<T> {
     }
 }
 
-impl<T: 'static> HasDisplayHandle for EventLoop<T> {
+impl<T: Send + 'static> HasDisplayHandle for EventLoop<T> {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         self.inner.display_handle()
     }
 }
 
-impl<T: 'static> fmt::Debug for EventLoop<T> {
+impl<T: Send + 'static> fmt::Debug for EventLoop<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EventLoop").finish_non_exhaustive()
     }
@@ -519,7 +519,7 @@ impl<A: ?Sized + ApplicationHandler<T>, T: 'static> ApplicationHandler<T> for &m
 
 /// Pure-data configuration builder shared by all platform event-loop backends.
 #[derive(Debug, Clone)]
-pub struct EventLoopBuilder<T: 'static = ()> {
+pub struct EventLoopBuilder<T: Send + 'static = ()> {
     pub macos: MacOSEventLoopConfig,
     pub windows: WindowsEventLoopConfig,
     pub unix: UnixEventLoopConfig,
@@ -527,13 +527,13 @@ pub struct EventLoopBuilder<T: 'static = ()> {
     _marker: PhantomData<fn() -> T>,
 }
 
-impl<T: 'static> Default for EventLoopBuilder<T> {
+impl<T: Send + 'static> Default for EventLoopBuilder<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: 'static> EventLoopBuilder<T> {
+impl<T: Send + 'static> EventLoopBuilder<T> {
     /// Creates a new event-loop configuration builder with platform defaults.
     pub fn new() -> Self {
         Self {
@@ -554,6 +554,33 @@ impl<T: 'static> EventLoopBuilder<T> {
     ///
     /// Returns [`EventLoopError::NotSupported`] when built without a concrete OS backend module.
     pub fn build(&mut self) -> Result<EventLoop<T>, EventLoopError> {
+        #[cfg(all(target_os = "macos", feature = "macos"))]
+        {
+            return crate::macos::build_event_loop(&self.macos);
+        }
+        #[cfg(all(target_os = "windows", feature = "windows"))]
+        {
+            return crate::win32::event_loop::build_event_loop(self);
+        }
+        #[cfg(all(target_arch = "wasm32", feature = "web"))]
+        {
+            return crate::web::WebEventLoop::new(self.web.clone())
+                .map(|el| EventLoop::from_platform(Box::new(el)));
+        }
+        #[cfg(all(
+            unix,
+            not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "android",
+                target_os = "redox",
+            )),
+            any(feature = "wayland", feature = "x11"),
+        ))]
+        {
+            return crate::unix::build_event_loop(&self.unix);
+        }
+        #[allow(unreachable_code)]
         Err(EventLoopError::NotSupported(NotSupportedError::with_reason(
             "no platform event-loop backend enabled",
         )))

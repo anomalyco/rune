@@ -552,12 +552,27 @@ impl Tx {
     /// A handler that declines its event (returns `false`) takes back its `local_only`, and an
     /// event or frame with multiple handlers stays local only if every handler that ran asked for
     /// `local_only` (or `live_only`). Works across input handlers, `poll`, `update` / `update_if`,
-    /// `on_mount`, `on_focus`, `on_visibility`, popup callbacks, and pick reads.
+    /// `on_mount`, `on_unmount`, `on_focus`, `on_visibility`, popup callbacks, and pick reads.
     ///
     /// For `Tx`-less handlers such as [`El::on_edit`], [`El::on_press`], and [`El::on_hover`],
     /// mark the element (or its enclosing subtree) with [`El::local_only`]`(true)`.
     pub fn local_only(&mut self) {
         self.local_only = true;
+    }
+
+    /// Runs `f` as a chained handler step and meets its [`Self::live_only`] / [`Self::local_only`]
+    /// flags with this transaction's current flags (matching
+    /// [`El::chain_on_press`](crate::El::chain_on_press)).
+    ///
+    /// When the caller has already mutated view-visible state (so `live_only` is `false`), calling
+    /// [`Self::live_only`] inside `f` cannot suppress the view commit; when both steps stay
+    /// live-only (or local-only), the combined transaction preserves that flag.
+    #[inline]
+    pub fn chain_step<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let flags = crate::el::handlers::take_chain_flags(self);
+        let out = f(self);
+        crate::el::handlers::merge_chain_flags(self, flags);
+        out
     }
 
     /// Whether this transaction's changes stay local to the active window (either `live_only` or

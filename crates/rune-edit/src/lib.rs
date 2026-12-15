@@ -77,6 +77,7 @@ pub use multi_caret::{Caret, SavedCaret};
 pub use multi_caret::CaretStamp;
 #[doc(hidden)]
 pub use replace::{next_char, prev_backspace, prev_char};
+pub use rune_core::Affinity;
 pub use secret::{SecretInput, SecretString, SecretVisibility};
 #[doc(hidden)]
 pub use secure::{LastEdit, MULTILINE_SECURE_MASK, Masking};
@@ -144,7 +145,7 @@ pub struct TextEdit {
     /// a byte there has a place at the end of one run and at the start of the other. Arrows
     /// and presses set it; anything else puts it before the byte that follows.
     #[doc(hidden)]
-    pub affinity: parley::Affinity,
+    pub affinity: Affinity,
     /// The direction Ctrl+Left Shift or Ctrl+Right Shift set (`direction_keys`).
     dir: FieldDir,
     /// Sorted, disjoint byte ranges of `text` concealed from layout, caret stops and a11y.
@@ -303,14 +304,44 @@ pub struct EditOutcome {
     pub blur: bool,
 }
 
+const LARGE_SNAPSHOT_SLACK_MIN_LEN: usize = 64 * 1024;
+const LARGE_SNAPSHOT_SLACK_MIN_BYTES: usize = 16 * 1024;
+const LARGE_SNAPSHOT_SLACK_MAX_BYTES: usize = 256 * 1024;
+const LARGE_SNAPSHOT_CAP_ALIGN: usize = 4096;
+
+/// Target `String` capacity for an edited non-secure view snapshot of `len` bytes.
+///
+/// Below `64 KiB`, returns exact-fit `len`. At or above `64 KiB`, adds `len / 16` clamped to
+/// `[16 KiB, 256 KiB]` and rounded up to a `4 KiB` page boundary so large drafts reserve bounded
+/// editing headroom (`+256 KiB` on a `10 MiB` note) instead of doubling to `20 MiB`.
+#[inline]
+pub(crate) fn non_secure_snapshot_capacity(len: usize) -> usize {
+    if len < LARGE_SNAPSHOT_SLACK_MIN_LEN {
+        return len;
+    }
+    let slack = (len >> 4).clamp(LARGE_SNAPSHOT_SLACK_MIN_BYTES, LARGE_SNAPSHOT_SLACK_MAX_BYTES);
+    let target = len.saturating_add(slack);
+    target.checked_next_multiple_of(LARGE_SNAPSHOT_CAP_ALIGN).unwrap_or(target)
+}
+
 impl TextEdit {
     /// Builds a read-only view snapshot for `InputSpec` / kit builders, cloning display and
     /// selection state while detaching `history` so `Arc::strong_count(&self.history)` stays `1`
     /// and subsequent edits mutate undo history in place with zero allocations.
     #[doc(hidden)]
     pub fn view_snapshot(&self) -> TextEdit {
+        let text = if self.secure
+            || self.last_edit().is_none()
+            || self.text.len() < LARGE_SNAPSHOT_SLACK_MIN_LEN
+        {
+            self.text.clone()
+        } else {
+            let mut buf = String::with_capacity(non_secure_snapshot_capacity(self.text.len()));
+            buf.push_str(&self.text);
+            buf
+        };
         TextEdit {
-            text: self.text.clone(),
+            text,
             anchor: self.anchor,
             focus: self.focus,
             secondary: self.secondary.clone(),
@@ -395,11 +426,27 @@ impl TextEdit {
             text_replacements,
             quote_style,
         } = self;
-        dst.text.clear();
-        if dst.text.capacity() > 65_536 && dst.text.capacity() > text.len().saturating_mul(4) {
-            dst.text.shrink_to(text.len().saturating_mul(2).max(4096));
+        let should_shrink =
+            dst.text.capacity() > 65_536 && dst.text.capacity() > text.len().saturating_mul(4);
+        let should_grow = dst.text.capacity() < text.len();
+        if should_shrink || should_grow {
+            wipe(&mut dst.text);
+            let next_cap = if text.is_empty() {
+                0
+            } else if text.len() >= LARGE_SNAPSHOT_SLACK_MIN_LEN {
+                non_secure_snapshot_capacity(text.len())
+            } else if should_shrink {
+                text.len().saturating_mul(2).max(4096)
+            } else {
+                text.len().saturating_mul(2).max(64)
+            };
+            let mut next = String::with_capacity(next_cap);
+            next.push_str(text);
+            dst.text = next;
+        } else {
+            dst.text.clear();
+            dst.text.push_str(text);
         }
-        dst.text.push_str(text);
         dst.anchor = *anchor;
         dst.focus = *focus;
         dst.secondary.clone_from(secondary);
@@ -503,7 +550,7 @@ impl TextEdit {
         *edited_tag = EditedTag(false);
         content_rev.reset();
         *column = Column::Free;
-        *affinity = parley::Affinity::Downstream;
+        *affinity = Affinity::Downstream;
         *dir = FieldDir::default();
         *concealed = Vec::new();
         *replacements = Vec::new();
@@ -577,7 +624,7 @@ impl TextEdit {
         self.snap_off_rules(forward);
         self.typing = Typing::Inherited;
         self.column = Column::Free;
-        self.affinity = parley::Affinity::Downstream;
+        self.affinity = Affinity::Downstream;
     }
 
     pub fn selected(&self) -> &str {

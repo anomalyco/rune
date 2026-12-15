@@ -4,7 +4,7 @@
 //! `focusable`, `semantics`, and `throttle` compile on every target so host unit tests exercise
 //! the grouping policy, custom action ID mapping/routing, collection derivation, pane-title
 //! tracking, and 100 ms scroll-pacing state machine without an Android emulator. The JNI bridge to
-//! `accesskit_android::Adapter` compiles on `target_os = "android"` with `feature = "accessibility"`.
+//! `rune_a11y::android::Adapter` compiles on `target_os = "android"` with `feature = "accessibility"`.
 
 pub(crate) mod focusable;
 #[cfg(test)]
@@ -17,14 +17,14 @@ pub(crate) mod throttle;
 mod throttle_tests;
 
 #[cfg(all(feature = "accessibility", target_os = "android"))]
+#[allow(unsafe_code)]
 mod bridge {
+    use std::ptr;
     use std::time::Duration;
 
-    use accesskit::{ActionHandler, ActionRequest, NodeId};
-    use accesskit_android::jni::Env;
-    use accesskit_android::jni::objects::JObject;
-    use accesskit_android::jni::sys::{jfloat, jint};
-    use accesskit_android::{PlatformAction, QueuedEvents};
+    use jni_sys::{JNIEnv, jfloat, jint, jobject};
+    use rune_a11y::ActionHandler;
+    use rune_a11y::android::{PlatformAction, QueuedEvents};
 
     use crate::a11y::{AccessibilityLink, Actions, Activation};
     use crate::machine::{Attempt, Seq};
@@ -35,7 +35,6 @@ mod bridge {
     use super::semantics::{FOCUS_ACCESSIBILITY, FOCUS_INPUT, PaneEvent};
     use super::throttle::{self, Effect, Event, State};
 
-    const ACTION_FOCUS: jint = 1 << 0;
     const ACTION_ACCESSIBILITY_FOCUS: jint = 1 << 6;
     const ACTION_CLEAR_ACCESSIBILITY_FOCUS: jint = 1 << 7;
 
@@ -51,13 +50,13 @@ mod bridge {
     }
 
     /// Per-view Android accessibility adapter bridging `AccessibilityLink`,
-    /// `accesskit_android::Adapter`, per-role focusability and semantics indexing, and scroll
+    /// `rune_a11y::android::Adapter`, per-role focusability and semantics indexing, and scroll
     /// pacing.
     pub(crate) struct Adapter {
         link: AccessibilityLink,
         activation: Activation,
         actions: Actions,
-        inner: accesskit_android::Adapter,
+        inner: rune_a11y::android::Adapter,
         index: AndroidTreeIndex,
         throttle: State,
         seq: Seq,
@@ -72,7 +71,7 @@ mod bridge {
                 link,
                 activation,
                 actions,
-                inner: accesskit_android::Adapter::default(),
+                inner: rune_a11y::android::Adapter::default(),
                 index: AndroidTreeIndex::default(),
                 throttle: State::default(),
                 seq: Seq::default(),
@@ -128,105 +127,71 @@ mod bridge {
             outcome
         }
 
-        /// Resolves the exact AccessKit [`NodeId`] mapped by `accesskit_android` for
-        /// `virtual_view_id` via a side-effect-free `ACTION_FOCUS` probe on `self.inner`.
-        fn resolve_exact_node_id(
+        /// Builds an `AccessibilityNodeInfo` for `virtual_view_id`.
+        ///
+        /// # Safety
+        /// `env` must be a valid UI-thread `JNIEnv*` and `host` a live `RuneView` reference.
+        pub(crate) unsafe fn create_accessibility_node_info(
             &mut self,
-            env: &mut Env<'_>,
+            env: *mut JNIEnv,
+            host: jobject,
             virtual_view_id: jint,
-        ) -> Option<NodeId> {
-            struct NodeIdProbe(Option<NodeId>);
-            impl ActionHandler for NodeIdProbe {
-                fn do_action(&mut self, request: ActionRequest) {
-                    self.0 = Some(request.target_node);
-                }
-            }
-            let null = JObject::null();
-            let probe_action = match PlatformAction::from_java(env, ACTION_FOCUS, &null) {
-                Ok(action) => action?,
-                Err(_) => {
-                    if env.exception_check() {
-                        env.exception_clear();
-                    }
-                    return None;
-                }
+        ) -> jobject {
+            // SAFETY: caller guarantees `env` and `host` are valid UI-thread JNI handles.
+            let info = unsafe {
+                self.inner.create_accessibility_node_info(
+                    &mut self.activation,
+                    env,
+                    host,
+                    virtual_view_id,
+                )
             };
-            let mut probe = NodeIdProbe(None);
-            if let Some(events) =
-                self.inner.perform_action(&mut probe, virtual_view_id, &probe_action)
-            {
-                drop(events);
-            }
-            probe.0
-        }
-
-        pub(crate) fn create_accessibility_node_info<'local>(
-            &mut self,
-            env: &mut Env<'local>,
-            host: &JObject,
-            virtual_view_id: jint,
-        ) -> JObject<'local> {
-            let info = match self.inner.create_accessibility_node_info(
-                &mut self.activation,
-                env,
-                host,
-                virtual_view_id,
-            ) {
-                Ok(info) => info,
-                Err(_) => {
-                    if env.exception_check() {
-                        env.exception_clear();
-                    }
-                    return JObject::null();
-                }
-            };
-            if !info.as_raw().is_null()
+            if !info.is_null()
                 && virtual_view_id >= 0
-                && let Some(node_id) = self.resolve_exact_node_id(env, virtual_view_id)
+                && let Some(node_id) = self.inner.node_id_for_virtual_view(virtual_view_id)
             {
                 self.index.bind_virtual_view(virtual_view_id, node_id);
             }
             info
         }
 
-        pub(crate) fn find_focus<'local>(
+        /// Builds an `AccessibilityNodeInfo` for `focus_type`.
+        ///
+        /// # Safety
+        /// `env` must be a valid UI-thread `JNIEnv*` and `host` a live `RuneView` reference.
+        pub(crate) unsafe fn find_focus(
             &mut self,
-            env: &mut Env<'local>,
-            host: &JObject,
+            env: *mut JNIEnv,
+            host: jobject,
             focus_type: jint,
-        ) -> JObject<'local> {
+        ) -> jobject {
             // The host root is passive on Android; do not report it as holding input focus
             // when no child control in Rune is focused.
             if focus_type == FOCUS_INPUT && self.index.focus_is_root() {
-                return JObject::null();
+                return ptr::null_mut();
             }
-            let info = match self.inner.find_focus(&mut self.activation, env, host, focus_type) {
-                Ok(info) => info,
-                Err(_) => {
-                    if env.exception_check() {
-                        env.exception_clear();
-                    }
-                    return JObject::null();
+            // SAFETY: caller guarantees `env` and `host` are valid UI-thread JNI handles.
+            let info = unsafe { self.inner.find_focus(&mut self.activation, env, host, focus_type) };
+            if !info.is_null() {
+                if focus_type == FOCUS_ACCESSIBILITY
+                    && let Some(vvid) = self.index.accessibility_focus()
+                    && vvid >= 0
+                    && let Some(node_id) = self.inner.node_id_for_virtual_view(vvid)
+                {
+                    self.index.bind_virtual_view(vvid, node_id);
+                } else if focus_type == FOCUS_INPUT
+                    && let Some(node_id) = self.inner.focus_node_id()
+                    && let Some(vvid) = self.inner.virtual_view_id_for_node(node_id)
+                    && vvid >= 0
+                {
+                    self.index.bind_virtual_view(vvid, node_id);
                 }
-            };
-            if !info.as_raw().is_null()
-                && focus_type == FOCUS_ACCESSIBILITY
-                && let Some(vvid) = self.index.accessibility_focus()
-                && vvid >= 0
-                && let Some(node_id) = self.resolve_exact_node_id(env, vvid)
-            {
-                self.index.bind_virtual_view(vvid, node_id);
             }
             info
         }
 
-        pub(crate) fn perform_custom_action(
-            &mut self,
-            env: &mut Env<'_>,
-            virtual_view_id: jint,
-            action: jint,
-        ) -> bool {
-            let Some(node_id) = self.resolve_exact_node_id(env, virtual_view_id) else {
+        pub(crate) fn perform_custom_action(&mut self, virtual_view_id: jint, action: jint) -> bool {
+            let Some(node_id) = self.inner.node_id_for_virtual_view(virtual_view_id) else {
                 return false;
             };
             if virtual_view_id >= 0 {
@@ -241,16 +206,17 @@ mod bridge {
 
         pub(crate) fn perform_action(
             &mut self,
-            env: &mut Env<'_>,
             virtual_view_id: jint,
             raw_action: jint,
             action: &PlatformAction,
         ) -> Option<QueuedEvents> {
-            let events = self.inner.perform_action(&mut self.actions, virtual_view_id, action)?;
+            let events = self
+                .inner
+                .perform_action(&mut self.actions, virtual_view_id, action)?;
             if raw_action == ACTION_ACCESSIBILITY_FOCUS {
                 self.index.set_accessibility_focus(Some(virtual_view_id));
                 if virtual_view_id >= 0
-                    && let Some(node_id) = self.resolve_exact_node_id(env, virtual_view_id)
+                    && let Some(node_id) = self.inner.node_id_for_virtual_view(virtual_view_id)
                 {
                     self.index.bind_virtual_view(virtual_view_id, node_id);
                 }
@@ -268,24 +234,38 @@ mod bridge {
             x: jfloat,
             y: jfloat,
         ) -> Option<QueuedEvents> {
-            self.inner.on_hover_event(&mut self.activation, action, x, y)
+            self.inner
+                .on_hover_event(&mut self.activation, action, x, y)
         }
 
         pub(crate) fn node_semantics_json(
             &mut self,
-            env: &mut Env<'_>,
             virtual_view_id: Option<jint>,
             focus_type: jint,
             query: &NodeQuery<'_>,
         ) -> Option<String> {
-            if focus_type != FOCUS_INPUT {
+            if focus_type == FOCUS_INPUT {
+                if let Some(node_id) = self.inner.focus_node_id() {
+                    if self.inner.node_id_for_virtual_view(rune_a11y::android::HOST_VIEW_ID)
+                        == Some(node_id)
+                    {
+                        return None;
+                    }
+                    if let Some(vvid) = self.inner.virtual_view_id_for_node(node_id)
+                        && vvid >= 0
+                    {
+                        self.index.bind_virtual_view(vvid, node_id);
+                    }
+                    return self.index.semantics_for_node(node_id).to_json();
+                }
+            } else {
                 let effective_vvid = if focus_type == FOCUS_ACCESSIBILITY {
                     self.index.accessibility_focus()
                 } else {
                     virtual_view_id
                 };
                 if let Some(vvid) = effective_vvid
-                    && let Some(node_id) = self.resolve_exact_node_id(env, vvid)
+                    && let Some(node_id) = self.inner.node_id_for_virtual_view(vvid)
                 {
                     if vvid >= 0 {
                         self.index.bind_virtual_view(vvid, node_id);

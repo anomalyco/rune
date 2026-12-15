@@ -8,12 +8,7 @@ pub(crate) mod flash;
 pub(crate) mod foreign;
 #[cfg(test)]
 mod axis_value120_tests;
-#[cfg(test)]
-mod keyboard_repeat_tests;
-#[cfg(test)]
-mod pinch_gesture_tests;
-#[cfg(test)]
-mod pointer_warp_tests;
+
 pub(crate) mod output;
 pub(crate) use rune_transfer::pipe;
 #[allow(unused_imports)]

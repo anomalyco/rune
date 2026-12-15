@@ -351,11 +351,8 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
 
         if self.pointer_edge_swipe && let Some(handler) = drag_handler.clone() {
             let strip_w = cfg.edge_width + if rtl { self.safe_area[1] } else { self.safe_area[3] };
-            let strip = if rtl {
-                el().pin(None, Some(0.0), Some(0.0), Some(0.0))
-            } else {
-                el().pin(Some(0.0), Some(0.0), None, Some(0.0))
-            };
+            // Pin to logical start; Rune's RTL layout pass mirrors it to the physical right edge.
+            let strip = el().pin(Some(0.0), Some(0.0), None, Some(0.0));
             layers.push(strip.key([self.key.as_str(), "-edge-strip"].concat()).w(strip_w.max(1.0)).touch_drag_axis(true).on_drag_handler(handler).a11y_hidden());
         }
 

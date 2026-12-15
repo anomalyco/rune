@@ -1,6 +1,6 @@
 //! Layout, painting, and AccessKit accessibility tests for `Block::Heading` and `Block::Rule`.
 
-use accesskit::{Action as Ak, ActionData, ActionRequest, Role, TextPosition, TextSelection, TreeId};
+use rune_a11y::{Action as Ak, ActionData, ActionRequest, Role, TextPosition, TextSelection, TreeId};
 
 use super::*;
 use crate::el::{col, text_input};

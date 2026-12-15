@@ -381,7 +381,7 @@ fn headless_core(
     args.apply_accessibility_preferences(core);
     let srgb_blend = core.srgb_blend();
     let target_format = if srgb_blend { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
-    let (gpu, mut renderer) = Gpu::for_headless_setup(wgpu::Features::empty(), |gpu| {
+    let (gpu, mut renderer) = Gpu::for_headless_setup(rune_gpu::Features::empty(), |gpu| {
         Renderer::try_new_classified(&gpu.device, target_format)
             .map_err(crate::render::SurfaceSetupError::from_shader)
     })
@@ -444,6 +444,7 @@ fn headless_core(
             renderer.set_layer_drop_shadows(core.layer_drop_shadows());
             renderer.set_presence_blur_cohort(core.presence_blur_cohort());
             renderer.set_backdrop_filters(core.backdrop_filters());
+            renderer.set_effect_backdrops(core.effect_backdrops());
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (w, h));
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             renderer.draw(&mut enc, &target.view, core.clear_color_for([w as f32, h as f32]));

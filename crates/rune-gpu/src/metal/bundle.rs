@@ -40,6 +40,7 @@ enum BundleCmd {
 }
 
 #[derive(Debug)]
+#[allow(clippy::box_collection)]
 enum EncoderError {
     /// Already reported in `Device::create_render_bundle_encoder`; do not report again in `finish`.
     Reported(Box<String>),
@@ -99,6 +100,7 @@ super::shader::debug_stub!(MetalRenderBundleEncoder, MetalRenderBundle);
 impl RenderBundleInterface for MetalRenderBundle {}
 
 /// Outcome of validating bound pipeline and index-buffer state before a draw call.
+#[allow(clippy::box_collection)]
 pub(super) enum DrawCheck { Ready, Skip, Error(Box<String>) }
 
 #[cold]

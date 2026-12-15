@@ -188,6 +188,22 @@ impl LayoutPool {
 }
 
 impl Cache<Rc<Layout<Ink>>> {
+    /// Clears a uniquely-owned `Rc<Layout<Ink>>` in place and parks it in the scoped single-slot
+    /// ephemeral scratch buffer for the next streaming chunk. Pair with an RAII guard calling
+    /// [`Self::clear_ephemeral`] so the slot is always `None` outside an active streaming pass.
+    #[inline]
+    pub(crate) fn put_ephemeral(&mut self, mut rc: Rc<Layout<Ink>>) {
+        if let Some(layout) = Rc::get_mut(&mut rc) {
+            layout.clear();
+            self.ephemeral = Some(rc);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_ephemeral(&mut self) {
+        self.ephemeral = None;
+    }
+
     #[inline]
     pub(crate) fn remember_owned_cap(&mut self, rc: &Rc<Layout<Ink>>, text_len: usize, cap: usize) {
         LayoutPool::remember_owned_cap(&mut self.recycle, rc, text_len, cap);

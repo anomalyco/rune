@@ -349,6 +349,11 @@ pub(super) fn run_headless_pool(
                     pool.windows[i].app.rt_mut().resolve_file_dialog_files(Some(paths.clone()))
                         .map_err(|e| script_failed("file dialog", e))?;
                 }
+                Kind::FileDialogChoice(choice) => {
+                    let i = pool.probe_order().into_iter().find(|&i| pool.windows[i].app.rt().file_dialog().is_some()).unwrap_or(target_idx);
+                    pool.windows[i].app.rt_mut().resolve_file_dialog_choice(Some(choice.clone()))
+                        .map_err(|e| script_failed("file dialog", e))?;
+                }
                 Kind::UserPresence(res) => {
                     let i = pool.probe_order().into_iter().find(|&i| pool.windows[i].app.rt().user_presence().is_some()).unwrap_or(target_idx);
                     pool.windows[i].app.rt_mut().resolve_user_presence(res.clone())
@@ -539,7 +544,7 @@ pub(super) fn run_headless_pool(
         return Err(StartError::Headless("--video captured no frames; check --start, --frames and the capture window's lifetime".into()));
     }
     if let Some(g) = state.gpu.as_deref() {
-        rune_gpu::health::poll(&g.gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+        rune_gpu::health::poll(&g.gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
     }
 
     let pixel_size = clip_crop.get().map(|r| (r[2], r[3])).or(sink.video_size).or(sink.strip_size).unwrap_or((state.wp, state.hp));
@@ -613,6 +618,10 @@ fn init_headless_renderers(
         .transpose().map_err(StartError::Headless)?;
     let initial_gpu = pool.take_initial_gpu();
     let has_any_comp = pool.windows.iter().any(|w| w.app.has_compositor());
+    let has_gpu_only_comp = pool
+        .windows
+        .iter()
+        .any(|w| w.app.has_compositor() && !w.app.compositor_supports_cpu());
     let cap_win = pool.capture.map(|i| &pool.windows[i]);
     let transparent = cap_win.is_some_and(|w| w.transparent);
     let rt_srgb_blend = cap_win.is_none_or(|w| w.app.rt().srgb_blend());
@@ -625,7 +634,7 @@ fn init_headless_renderers(
     });
     let cpu_eligible = cfg!(feature = "cpu-boot")
         && frame::headless_cpu_eligible(
-            has_any_comp,
+            has_gpu_only_comp,
             gpu_sink.is_some(),
             initial_gpu.is_some(),
             args.cpu_boot.is_some(),

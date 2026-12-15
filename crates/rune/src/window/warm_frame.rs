@@ -36,7 +36,7 @@ fn ensure_normal_thread_priority() {
 pub(in crate::window) fn warm_frame_prepared(
     gpu: &Gpu,
     renderer: &mut Renderer,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     srgb: bool,
     size: (u32, u32),
     warmed: &WarmInstances,
@@ -51,14 +51,14 @@ pub(in crate::window) fn warm_frame_prepared(
     // `rune-gpu-window` on `PollType::wait_indefinitely()`. Dropping `target` without
     // `.destroy()` lets wgpu reclaim it asynchronously when the warm pass retires.
     let warm_size = (size.0.clamp(1, 8), size.1.clamp(1, 8));
-    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let target = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("rune warm frame"),
-        size: wgpu::Extent3d { width: warm_size.0, height: warm_size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: warm_size.0, height: warm_size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
@@ -68,7 +68,7 @@ pub(in crate::window) fn warm_frame_prepared(
     renderer.draw(&mut enc, &view, [0.0; 4]);
     renderer.submit(&gpu.queue, enc);
     drop((view, target));
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
     if warmed.has_backdrop_blur {
         renderer.core.warm_backdrop_blur_pipelines(&gpu.device, warmed.has_backdrop_filter);
     }
@@ -80,7 +80,7 @@ pub(in crate::window) fn warm_frame_prepared(
 pub(crate) fn warm_frame(
     gpu: &Gpu,
     renderer: &mut Renderer,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     srgb: bool,
     size: (u32, u32),
     instances: &[crate::render::Instance],

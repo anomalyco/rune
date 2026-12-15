@@ -1,7 +1,7 @@
 //! WebGPU and WebGL2 backend setup, canvas surface configuration, and GPU frame submission.
 
 use std::{cell::{Cell, RefCell}, rc::Rc};
-use winit::event_loop::EventLoopProxy;
+use rune_window::event_loop::EventLoopProxy;
 use crate::{render::{Gpu, Renderer}, runtime::RuntimeCore, time::Instant};
 pub(super) use super::draw::{CpuFallbackOutcome, Draw};
 pub(super) use super::readback::{DoneBarrier, FINISH_LIMIT, Readback, drift_wanted, when_done};
@@ -18,7 +18,7 @@ use super::{Wake, app::{CompositorFrame, WebApp}, health, readback::{PageOnly, p
 /// async-warmed WebGPU renderer from `pipelines::warm` or a verified deferred-link WebGL2 one).
 pub(super) struct ReadyGpu {
     pub(super) gpu: Gpu,
-    pub(super) surface: wgpu::Surface<'static>,
+    pub(super) surface: rune_gpu::Surface<'static>,
     pub(super) renderer: Option<Renderer>,
 }
 
@@ -35,11 +35,11 @@ pub(super) struct GpuSideConfig {
 pub(super) struct GpuSide {
     _gpu_watch: health::GpuWatch,
     pub(super) gpu: Gpu,
-    pub(super) surface: wgpu::Surface<'static>,
+    pub(super) surface: rune_gpu::Surface<'static>,
     pub(super) canvas: Option<web_sys::HtmlCanvasElement>,
-    pub(super) config: wgpu::SurfaceConfiguration,
+    pub(super) config: rune_gpu::SurfaceConfiguration,
     pub(super) renderer: Renderer,
-    pub(super) backend: wgpu::Backend,
+    pub(super) backend: rune_gpu::Backend,
     pub(super) damage: crate::window::damage::Damage,
     pub(super) subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
     window_key: Option<String>,
@@ -107,19 +107,19 @@ impl Loss {
 /// the canvas surface is created only after both succeed.
 pub(super) async fn try_webgpu(
     canvas: &web_sys::HtmlCanvasElement,
-    features: wgpu::Features,
+    features: rune_gpu::Features,
     reject_software: bool,
     target: super::surface::ProbeTarget,
-) -> Result<(Gpu, wgpu::Surface<'static>), String> {
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = wgpu::Backends::BROWSER_WEBGPU;
-    let instance = wgpu::Instance::new(descriptor);
+) -> Result<(Gpu, rune_gpu::Surface<'static>), String> {
+    let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = rune_gpu::Backends::BROWSER_WEBGPU;
+    let instance = rune_gpu::Instance::new(descriptor);
     let adapter = instance.request_adapter(&super::web_math::adapter_options(None))
         .await.map_err(|e| e.to_string())?;
     super::web_math::gpu_recovery::check_adapter(&adapter.get_info(), reject_software)?;
-    let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), features | wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+    let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), features | rune_gpu::Features::TEXTURE_COMPRESSION_BC | rune_gpu::Features::TEXTURE_COMPRESSION_ASTC);
     let required_limits = Gpu::webgpu_required_limits_for(&adapter.limits(), required_features);
-    let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
+    let (device, queue) = adapter.request_device(&rune_gpu::DeviceDescriptor {
         label: Some("rune web"), required_features,
         required_limits, experimental_features,
         memory_hints: Default::default(), trace: Default::default(),
@@ -150,7 +150,7 @@ pub(super) async fn try_webgpu(
             ));
         }
     };
-    let surface = match instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())) {
+    let surface = match instance.create_surface(rune_gpu::SurfaceTarget::Canvas(canvas.clone())) {
         Ok(surface) => surface,
         Err(e) => {
             device.destroy();
@@ -169,15 +169,15 @@ pub(super) async fn try_webgpu(
 #[cfg(feature = "webgl")]
 pub(super) async fn try_webgl2(
     canvas: &web_sys::HtmlCanvasElement,
-    features: wgpu::Features,
+    features: rune_gpu::Features,
     quitting: &std::sync::atomic::AtomicBool,
     reject_software: bool,
-) -> Result<(Gpu, wgpu::Surface<'static>), String> {
+) -> Result<(Gpu, rune_gpu::Surface<'static>), String> {
     use std::sync::atomic::Ordering;
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = wgpu::Backends::GL;
-    let instance = wgpu::Instance::new(descriptor);
-    let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())).map_err(|e| e.to_string())?;
+    let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = rune_gpu::Backends::GL;
+    let instance = rune_gpu::Instance::new(descriptor);
+    let surface = instance.create_surface(rune_gpu::SurfaceTarget::Canvas(canvas.clone())).map_err(|e| e.to_string())?;
     super::yield_turn().await;
     if quitting.load(Ordering::Acquire) { return Err("app quit".into()); }
     let adapter = instance.request_adapter(&super::web_math::adapter_options(Some(&surface)))
@@ -185,9 +185,9 @@ pub(super) async fn try_webgl2(
     super::web_math::gpu_recovery::check_adapter(&adapter.get_info(), reject_software)?;
     super::yield_turn().await;
     if quitting.load(Ordering::Acquire) { return Err("app quit".into()); }
-    let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), features | wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+    let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), features | rune_gpu::Features::TEXTURE_COMPRESSION_BC | rune_gpu::Features::TEXTURE_COMPRESSION_ASTC);
     let required_limits = Gpu::webgl2_required_limits_for(&adapter.limits(), required_features);
-    let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
+    let (device, queue) = adapter.request_device(&rune_gpu::DeviceDescriptor {
         label: Some("rune web"), required_features,
         required_limits, experimental_features,
         memory_hints: Default::default(), trace: Default::default(),
@@ -201,11 +201,11 @@ pub(super) async fn try_webgl2(
 
 pub(super) async fn gpu(
     canvas: web_sys::HtmlCanvasElement,
-    features: wgpu::Features,
+    features: rune_gpu::Features,
     quitting: &std::sync::atomic::AtomicBool,
     reject_software: bool,
     target: super::surface::ProbeTarget,
-) -> Result<(Gpu, wgpu::Surface<'static>), String> {
+) -> Result<(Gpu, rune_gpu::Surface<'static>), String> {
     #[cfg(not(feature = "webgl"))]
     let _ = quitting;
     let mut webgpu_err = None;
@@ -269,7 +269,7 @@ pub(super) fn gpu_side(
     }
     rt.transparent = effective_transparent;
     let backend = gpu.adapter.get_info().backend;
-    let is_gl = backend == wgpu::Backend::Gl;
+    let is_gl = backend == rune_gpu::Backend::Gl;
     let watch_lost = lost.clone();
     let watch_proxy = proxy.clone();
     let (restore, _gpu_watch) = health::watch(&gpu.device, gpu.lost_flag(), gpu.error_gen_flag(), policy == crate::GpuLossPolicy::Terminal, move |why, is_device_loss| {
@@ -341,14 +341,14 @@ pub(super) fn gpu_side(
 /// the configured surface composites transparency over the page.
 pub(super) fn canvas_config(
     gpu: &Gpu,
-    surface: &wgpu::Surface<'static>,
+    surface: &rune_gpu::Surface<'static>,
     size: (u32, u32),
     srgb_blend: bool,
     transparent: bool,
-) -> Option<(wgpu::SurfaceConfiguration, wgpu::TextureFormat, bool)> {
+) -> Option<(rune_gpu::SurfaceConfiguration, rune_gpu::TextureFormat, bool)> {
     let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
     let mut config = surface.get_default_config(&gpu.adapter, size.0.clamp(1, max_dim), size.1.clamp(1, max_dim))?;
-    config.present_mode = wgpu::PresentMode::Fifo;
+    config.present_mode = rune_gpu::PresentMode::Fifo;
     let caps = surface.get_capabilities(&gpu.adapter);
     let backend = gpu.adapter.get_info().backend;
     let profile = gpu.web_canvas_profile();
@@ -366,7 +366,7 @@ pub(super) fn canvas_config(
 
 /// GPU frame resources prepared before encoding and submission.
 pub(super) struct PreparedGpu {
-    frame: wgpu::SurfaceTexture,
+    frame: rune_gpu::SurfaceTexture,
     encoder: rune_render::draw::TrackedEncoder,
     size: (u32, u32),
     armed_loop: bool,
@@ -376,14 +376,14 @@ pub(super) struct PreparedGpu {
     whole_why: Option<&'static str>,
     readback: bool,
     copy: Option<Readback>,
-    capture: Option<(crate::frame::capture::GpuCaptureBatch, Option<wgpu::Device>)>,
+    capture: Option<(crate::frame::capture::GpuCaptureBatch, Option<rune_gpu::Device>)>,
 }
 
 /// Prepares a 16-byte GPU pose-only frame without image uploads, damage diffing, or instance
 /// re-upload (`StagedPoseOp::PoseOnly` was already staged on `side.renderer`).
 pub(super) fn prepare_gpu_pose_frame(
     side: &mut GpuSide,
-    frame: wgpu::SurfaceTexture,
+    frame: rune_gpu::SurfaceTexture,
     encoded_present_frame_id: Option<crate::present::FrameId>,
 ) -> PreparedGpu {
     let size = (side.config.width, side.config.height);
@@ -410,7 +410,7 @@ pub(super) fn prepare_gpu_pose_frame(
 pub(super) fn prepare_gpu_frame(
     side: &mut GpuSide,
     rt: &mut RuntimeCore,
-    frame: wgpu::SurfaceTexture,
+    frame: rune_gpu::SurfaceTexture,
     readback: bool,
     looped: Option<Vec<u32>>,
     compositor_draws_own: bool,
@@ -438,7 +438,7 @@ pub(super) fn prepare_gpu_frame(
     let proof = rt.upload_prefix_proof(is_loop);
     rt.note_upload_prefix_submitted(paint, proof, rt.instances.len());
     side.renderer.next_instances_with_prefix(paint, looped.clone(), proof, &rt.instances);
-    let copy_dst = side.config.usage.contains(wgpu::TextureUsages::COPY_DST);
+    let copy_dst = side.config.usage.contains(rune_gpu::TextureUsages::COPY_DST);
     let swap = side.surface_generation();
     let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
     let in_place = !images_changed && !compositor_draws_own;
@@ -546,7 +546,7 @@ pub(super) fn encode_gpu_frame(
     dt: f64,
     update_ms: f64,
 ) -> bool {
-    let target = prepared.frame.texture.create_view(&wgpu::TextureViewDescriptor {
+    let target = prepared.frame.texture.create_view(&rune_gpu::TextureViewDescriptor {
         format: (side.renderer.format() != side.config.format).then_some(side.renderer.format()),
         ..Default::default()
     });
@@ -570,29 +570,29 @@ pub(super) fn encode_gpu_frame(
     };
     in_canvas.draw_gpu_over(side, &mut prepared.encoder, &target, prepared.size, &side.proxy);
     // A copy of the frame for counting how many of its pixels the CPU's differ in (drift).
-    if prepared.readback && side.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
+    if prepared.readback && side.config.usage.contains(rune_gpu::TextureUsages::COPY_SRC) {
         let (width, height) = (side.config.width, side.config.height);
-        let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let buffer = rune_staging::OwnedBuffer::from(side.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        let row = (width * 4).div_ceil(rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT) * rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = rune_staging::OwnedBuffer::from(side.gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("rune hand-over readback"),
             size: u64::from(row) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         }));
         prepared.encoder.copy_texture_to_buffer(
             prepared.frame.texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
+            rune_gpu::TexelCopyBufferInfo {
                 buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) },
+                layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) },
             },
-            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
         let poll_device = super::web_math::needs_device_poll(side.backend).then(|| side.gpu.device.clone());
         prepared.copy = Some(Readback {
             buffer,
             row,
             size: (width, height),
-            rgba: matches!(side.config.format, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb),
+            rgba: matches!(side.config.format, rune_gpu::TextureFormat::Rgba8Unorm | rune_gpu::TextureFormat::Rgba8UnormSrgb),
             poll_device,
         });
     }
@@ -603,7 +603,7 @@ pub(super) fn encode_gpu_frame(
             &side.gpu.device,
             &mut prepared.encoder,
             &prepared.frame.texture,
-            side.config.usage.contains(wgpu::TextureUsages::COPY_SRC),
+            side.config.usage.contains(rune_gpu::TextureUsages::COPY_SRC),
             side.renderer.format(),
             side.renderer.srgb_blend(),
             prepared.size,
@@ -681,13 +681,13 @@ pub(super) fn submit_gpu_frame(
 
 fn finish_capture(
     batch: crate::frame::capture::GpuCaptureBatch,
-    poll_device: Option<wgpu::Device>,
+    poll_device: Option<rune_gpu::Device>,
     sink: crate::frame::capture::ReplySink,
 ) {
     let done = Rc::new(Cell::new(false));
     let batch = Rc::new(batch);
     let state = PageOnly((Rc::clone(&batch), done.clone(), sink));
-    batch.readback.buffer().slice(..).map_async(wgpu::MapMode::Read, move |result| {
+    batch.readback.buffer().slice(..).map_async(rune_gpu::MapMode::Read, move |result| {
         let PageOnly((batch, mark_done, sink)) = &state;
         mark_done.set(true);
         if result.is_err() {

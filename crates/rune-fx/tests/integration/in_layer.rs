@@ -11,7 +11,7 @@ use rune_fx::*;
 
 struct Dusk {
     fx: Option<FxRenderer>,
-    formats: Arc<Mutex<Vec<(wgpu::TextureFormat, bool)>>>,
+    formats: Arc<Mutex<Vec<(rune_gpu::TextureFormat, bool)>>>,
     effect: fn(u32) -> Fx,
 }
 
@@ -65,15 +65,15 @@ impl Compositor<()> for Dusk {
     }
 }
 
-fn snap(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<(wgpu::TextureFormat, bool)>>>) -> (u32, Vec<u8>) {
+fn snap(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<(rune_gpu::TextureFormat, bool)>>>) -> (u32, Vec<u8>) {
     snap_with(name, view, srgb, formats, 1, dusk)
 }
 
-fn snap_at(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<(wgpu::TextureFormat, bool)>>>, scale: u32) -> (u32, Vec<u8>) {
+fn snap_at(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<(rune_gpu::TextureFormat, bool)>>>, scale: u32) -> (u32, Vec<u8>) {
     snap_with(name, view, srgb, formats, scale, dusk)
 }
 
-fn snap_with(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<(wgpu::TextureFormat, bool)>>>, scale: u32, effect: fn() -> Fx) -> (u32, Vec<u8>) {
+fn snap_with(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<(rune_gpu::TextureFormat, bool)>>>, scale: u32, effect: fn() -> Fx) -> (u32, Vec<u8>) {
     let dir = std::env::temp_dir().join(format!("rune-fx-layer-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("snap.png");
@@ -134,7 +134,7 @@ fn fill_in_a_faded_rounded_layer_matches_the_plain_fill_faded() {
         }
         let corner = px(&layered, w, 17, 17);
         assert!(corner.iter().all(|c| c.abs_diff(32) <= 2), "corner is clipped away: {corner:?}");
-        let want_fmt = if srgb { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Rgba8UnormSrgb };
+        let want_fmt = if srgb { rune_gpu::TextureFormat::Rgba8Unorm } else { rune_gpu::TextureFormat::Rgba8UnormSrgb };
         assert_eq!(formats.lock().unwrap().as_slice(), [(want_fmt, true)]);
     }
 }
@@ -271,7 +271,7 @@ fn fill_under_a_rounded_scroll_container_clips_without_a_layer() {
     }
 }
 
-fn snap_by_mark(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<(wgpu::TextureFormat, bool)>>>, effect: fn(u32) -> Fx) -> (u32, Vec<u8>) {
+fn snap_by_mark(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<(rune_gpu::TextureFormat, bool)>>>, effect: fn(u32) -> Fx) -> (u32, Vec<u8>) {
     let dir = std::env::temp_dir().join(format!("rune-fx-layer-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("snap.png");
@@ -403,7 +403,7 @@ fn backdrop_slot_in_an_isolated_layer_reads_and_blurs_that_layers_target() {
     let formats = Arc::default();
     let (w, img) = snap_by_mark("layer-glass", layered_glass_scene, false, Arc::clone(&formats), frosted_glass_fx);
     let seen = formats.lock().unwrap().clone();
-    assert!(seen.contains(&(wgpu::TextureFormat::Rgba8UnormSrgb, true)), "isolated linear layer uses Rgba8UnormSrgb: {seen:?}");
+    assert!(seen.contains(&(rune_gpu::TextureFormat::Rgba8UnormSrgb, true)), "isolated linear layer uses Rgba8UnormSrgb: {seen:?}");
     // Inside the isolated layer, the cyan stripe covers x = 16..48. At (52, 48) (right half of the
     // layer, where nothing was drawn before the slot), the frosted lens blurs the layer's cyan stripe
     // into the right half, and the layer composites at 0.5 opacity over #202020.
@@ -543,9 +543,9 @@ fn fx_blend_modes_over_cream_paper_and_fallback_without_backdrop() {
 
     for srgb in [false, true] {
         let format = if srgb {
-            wgpu::TextureFormat::Rgba8Unorm
+            rune_gpu::TextureFormat::Rgba8Unorm
         } else {
-            wgpu::TextureFormat::Rgba8UnormSrgb
+            rune_gpu::TextureFormat::Rgba8UnormSrgb
         };
         let mut fx = FxRenderer::new(&gpu.device, format, FxOptions::default());
         fx.set_srgb_blend(srgb);
@@ -554,31 +554,31 @@ fn fx_blend_modes_over_cream_paper_and_fallback_without_backdrop() {
         let cream_srgb = [0xfa as f32 / 255.0, 0xf7 as f32 / 255.0, 0xf2 as f32 / 255.0];
         let cream_lin = cream_srgb.map(srgb_decode);
         let clear = if srgb {
-            wgpu::Color { r: cream_srgb[0] as f64, g: cream_srgb[1] as f64, b: cream_srgb[2] as f64, a: 1.0 }
+            rune_gpu::Color { r: cream_srgb[0] as f64, g: cream_srgb[1] as f64, b: cream_srgb[2] as f64, a: 1.0 }
         } else {
-            wgpu::Color { r: cream_lin[0] as f64, g: cream_lin[1] as f64, b: cream_lin[2] as f64, a: 1.0 }
+            rune_gpu::Color { r: cream_lin[0] as f64, g: cream_lin[1] as f64, b: cream_lin[2] as f64, a: 1.0 }
         };
 
-        let backdrop_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let backdrop_tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("cream backdrop"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let backdrop_view = backdrop_tex.create_view(&Default::default());
         {
             let mut enc = gpu.device.create_command_encoder(&Default::default());
-            let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let _ = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &backdrop_view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(clear), store: rune_gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -607,13 +607,13 @@ fn fx_blend_modes_over_cream_paper_and_fallback_without_backdrop() {
             assert_eq!(stats.needs_backdrop, mode.needs_backdrop());
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             {
-                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                     label: None,
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                         view: &target.view,
                         depth_slice: None,
                         resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+                        ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(clear), store: rune_gpu::StoreOp::Store },
                     })],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
@@ -831,7 +831,7 @@ fn self_fading_frosted_glass_samples_real_backdrop_while_fading_ancestor_stays_b
     let anc_formats = Arc::default();
     let (_, anc_faded) = snap_by_mark("anc-fade-glass", ancestor_fading_glass_scene, false, Arc::clone(&anc_formats), frosted_glass_fx);
     assert!(
-        anc_formats.lock().unwrap().contains(&(wgpu::TextureFormat::Rgba8UnormSrgb, true)),
+        anc_formats.lock().unwrap().contains(&(rune_gpu::TextureFormat::Rgba8UnormSrgb, true)),
         "fading ancestor must keep an isolated Backdrop Root layer: {:?}",
         anc_formats.lock().unwrap()
     );

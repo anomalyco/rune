@@ -25,6 +25,9 @@ mod params;
 mod pipes;
 mod renderer;
 mod sim;
+mod spv;
+#[cfg(test)]
+mod spv_tests;
 mod support;
 #[cfg(test)]
 mod tests;
@@ -339,7 +342,7 @@ const _: () = assert!(std::mem::size_of::<FxLayer>() <= 256);
 /// separable formulas in the frame's working colour space: linear light by default, or sRGB
 /// when `FxRenderer::set_srgb_blend(true)` matches `rune::Tx::set_srgb_blend`.
 ///
-/// `Screen` uses fixed-function `wgpu::BlendState` with zero backdrop reads.
+/// `Screen` uses fixed-function `rune_gpu::BlendState` with zero backdrop reads.
 /// `Multiply`, `Overlay` and `SoftLight` sample the backdrop (`FxFrame::backdrop` or `EffectSite::backdrop`
 /// via `set_layer_backdrop` / `blur_backdrop`) and fall back to `Normal` when no backdrop is
 /// available (for example, on a target without `COPY_SRC`).

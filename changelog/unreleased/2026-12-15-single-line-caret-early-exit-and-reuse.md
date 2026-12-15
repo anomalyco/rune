@@ -1,0 +1,1 @@
+- Single-line text inputs now early-exit unidirectional caret cluster scans and reuse stamped layout-local caret geometry across `follow_caret`, `Cx::caret`, `input_caret`, and paint, eliminating redundant full-line walks per arrow keystroke.

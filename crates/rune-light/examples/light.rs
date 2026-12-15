@@ -137,13 +137,13 @@ impl<'a> Ui<'a> {
 // ---------------------------------------------------------------- GPU context
 
 struct Ctx {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    device: rune_gpu::Device,
+    queue: rune_gpu::Queue,
     rune: Renderer,
     ts: TextSystem,
     light: LightRenderer,
-    base: wgpu::TextureView,
-    text: wgpu::TextureView,
+    base: rune_gpu::TextureView,
+    text: rune_gpu::TextureView,
     out: Offscreen,
     timestamps: bool,
 }
@@ -151,27 +151,27 @@ struct Ctx {
 impl Ctx {
     fn new() -> Ctx {
         let Gpu { adapter, device, queue, .. } = Gpu::headless();
-        let timestamps = device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let timestamps = device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY);
         eprintln!("adapter: {:?}, timestamps: {timestamps}", adapter.get_info().name);
         let mk = |label| {
             device
-                .create_texture(&wgpu::TextureDescriptor {
+                .create_texture(&rune_gpu::TextureDescriptor {
                     label: Some(label),
-                    size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+                    size: rune_gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
                     mip_level_count: 1,
                     sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    dimension: rune_gpu::TextureDimension::D2,
+                    format: rune_gpu::TextureFormat::Rgba16Float,
+                    usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 })
                 .create_view(&Default::default())
         };
         let base = mk("ui base");
         let text = mk("ui text");
-        let out = Offscreen::with_format(&device, W, H, wgpu::TextureFormat::Rgba8Unorm);
-        let rune = Renderer::new(&device, wgpu::TextureFormat::Rgba16Float);
-        let light = LightRenderer::new(&device, &queue, W, H, wgpu::TextureFormat::Rgba8Unorm);
+        let out = Offscreen::with_format(&device, W, H, rune_gpu::TextureFormat::Rgba8Unorm);
+        let rune = Renderer::new(&device, rune_gpu::TextureFormat::Rgba16Float);
+        let light = LightRenderer::new(&device, &queue, W, H, rune_gpu::TextureFormat::Rgba8Unorm);
         Ctx { device, queue, rune, ts: TextSystem::default(), light, base, text, out, timestamps }
     }
 
@@ -379,12 +379,12 @@ fn bench(ctx: &mut Ctx, out: &Path) {
             }
             let s = Settings { gi: gi.then(|| Gi { bounce: if *nl > 0 { 0.25 } else { 0.0 }, ..Default::default() }), ..Default::default() };
             ctx.light_frame(&p, &lights, s, false);
-            ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            ctx.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
             let t0 = rune::time::now();
             for _ in 0..120 {
                 ctx.light_frame(&p, &lights, s, false);
             }
-            ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            ctx.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
             t0.elapsed().as_secs_f64() * 1000.0 / 120.0
         };
         let col = |i: usize| median(&mut runs.iter().map(|r| r[i]).collect::<Vec<_>>());
@@ -430,22 +430,22 @@ fn verify(ctx: &mut Ctx) {
     // Read back layer 0 of the visibility texture.
     let (fw, fh) = ctx.light.field_size();
     let row = (fw * 8).div_ceil(256) * 256;
-    let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = ctx.device.create_buffer(&rune_gpu::BufferDescriptor {
         label: None,
         size: (row * fh) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut enc = ctx.device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: ctx.light.visibility_texture(), mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(fh) } },
-        wgpu::Extent3d { width: fw, height: fh, depth_or_array_layers: 1 },
+        rune_gpu::TexelCopyTextureInfo { texture: ctx.light.visibility_texture(), mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
+        rune_gpu::TexelCopyBufferInfo { buffer: &buf, layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(fh) } },
+        rune_gpu::Extent3d { width: fw, height: fh, depth_or_array_layers: 1 },
     );
     ctx.queue.submit([enc.finish()]);
     let slice = buf.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
+    ctx.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     let data = slice.get_mapped_range().unwrap().to_vec();
     let gpu = |x: u32, y: u32| {
         let i = (y * row + x * 8) as usize;

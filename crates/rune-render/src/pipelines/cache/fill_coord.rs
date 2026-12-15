@@ -21,7 +21,7 @@ impl super::DevicePipelineCache {
     pub(crate) fn join_fill_pipeline(
         &self,
         _key: super::types::UberKey,
-    ) -> Option<wgpu::RenderPipeline> {
+    ) -> Option<rune_gpu::RenderPipeline> {
         None
     }
 
@@ -551,7 +551,7 @@ mod native {
     /// Deduplicates concurrent warmup requests per [`UberKey`] onto a single background worker
     /// thread, lets synchronous callers await an in-flight build via [`Self::join_or_take`], and
     /// shuts down and joins any live worker on [`Drop`] ahead of `wgpu::Device` teardown.
-    pub(crate) struct FillPipelineCoordinator<T = wgpu::RenderPipeline> {
+    pub(crate) struct FillPipelineCoordinator<T = rune_gpu::RenderPipeline> {
         inner: Arc<CoordInner<T>>,
     }
 
@@ -666,8 +666,8 @@ mod native {
         pub(crate) fn put_fill_pipeline_returning_displaced(
             &self,
             key: UberKey,
-            value: wgpu::RenderPipeline,
-        ) -> FillPublishOutcome<wgpu::RenderPipeline> {
+            value: rune_gpu::RenderPipeline,
+        ) -> FillPublishOutcome<rune_gpu::RenderPipeline> {
             let mut value = Some(value);
             match self.write(|s| {
                 s.note_compiled();
@@ -688,8 +688,8 @@ mod native {
         pub(crate) fn submit_fill_pipeline_warmup(
             self: &Arc<Self>,
             key: UberKey,
-            device: wgpu::Device,
-            layout: wgpu::PipelineLayout,
+            device: rune_gpu::Device,
+            layout: rune_gpu::PipelineLayout,
             shader: crate::dxbc::Shaders,
         ) {
             let cache_check = Arc::clone(self);
@@ -723,7 +723,7 @@ mod native {
 
         /// Awaits any in-flight background fill-pipeline warmup for `key`, re-checking the cache
         /// if the worker published just before this call. Returns `None` if evicted or shut down.
-        pub(crate) fn join_fill_pipeline(&self, key: UberKey) -> Option<wgpu::RenderPipeline> {
+        pub(crate) fn join_fill_pipeline(&self, key: UberKey) -> Option<rune_gpu::RenderPipeline> {
             if self.is_evicted() {
                 return None;
             }

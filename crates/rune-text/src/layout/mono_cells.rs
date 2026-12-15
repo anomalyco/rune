@@ -77,8 +77,9 @@ pub(crate) fn encode_center_shift(shift_px: f32, font_size_px: f32) -> u32 {
 
 /// Decodes the horizontal centering shift in device pixels for a glyph run with `brush` and
 /// `font_size_px`. Non-quantized runs fast-path to `0.0` in a single mask test.
+#[doc(hidden)]
 #[inline]
-pub(crate) fn center_shift_px(brush: u32, font_size_px: f32) -> f32 {
+pub fn center_shift_px(brush: u32, font_size_px: f32) -> f32 {
     let field = (brush & MONO_SHIFT_MASK) >> SHIFT_BIT_POS;
     if field == 0 {
         return 0.0;
@@ -229,7 +230,7 @@ impl TextSystem {
         italic: bool,
     ) -> Option<f32> {
         let font = self.primary_font(family, weight, italic)?;
-        let face = FontRef::from_index(font.blob.as_ref(), font.index).ok()?;
+        let face = FontRef::from_index(font.face.blob().as_ref(), font.face.index()).ok()?;
         let charmap = face.charmap();
         let gid = ['0', ' ', 'M', 'A'].into_iter().find_map(|c| charmap.map(c))?;
         let vars = font.synthesis.variation_settings();
@@ -238,7 +239,7 @@ impl TextSystem {
         } else {
             let loc = face
                 .axes()
-                .location(vars.iter().map(|&(tag, val)| (Tag::from_be_bytes(tag.to_be_bytes()), val)));
+                .location(vars.iter().map(|&(tag, val)| (Tag::from_be_bytes(tag), val)));
             face.glyph_metrics(Size::new(font_px), LocationRef::new(loc.coords())).advance_width(gid)?
         };
         (adv.is_finite() && adv > 0.0).then_some(adv)

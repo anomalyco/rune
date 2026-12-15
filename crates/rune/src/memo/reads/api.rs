@@ -34,6 +34,11 @@ pub(crate) fn read_keyboard_resizes_viewport(resizes: bool) {
     record(|| Read::KeyboardResizesViewport(resizes));
 }
 
+/// Records a `Cx::window_focused` read for the memo building, if any.
+pub(crate) fn read_window_focused(focused: bool) {
+    record(|| Read::WindowFocused(focused));
+}
+
 /// Records a `Cx::popup_menu_fallback_open` or `PopupMenuRequest::is_open` read for the memo
 /// building, if any.
 pub(crate) fn read_popup_open(flag: &Rc<Cell<bool>>, open: bool) {
@@ -190,6 +195,51 @@ pub fn anchor_placement(key: &str) -> Option<(crate::Side, crate::Align)> {
             note_reads(&mut s.reads, &[Read::AnchorPlacement(key.to_owned(), placement)], &[], &[], &[]);
         }
         placement
+    })
+}
+
+/// [`Cx::window_size`](crate::Cx::window_size) for a component that builds inside a view without
+/// taking [`Cx`](crate::Cx); `None` outside a view build.
+pub fn window_size() -> Option<(f32, f32)> {
+    SCOPES.with_borrow_mut(|scopes| {
+        let s = scopes.last_mut()?;
+        let size = s.seen.window_size;
+        if s.verifying { return Some(size); }
+        s.replayed.window_size = crate::runtime::WindowSizeRead::BOTH;
+        if !s.reads.is_empty() {
+            note_reads(&mut s.reads, &[Read::WindowSize(size)], &[], &[], &[]);
+        }
+        Some(size)
+    })
+}
+
+/// [`Cx::window_width`](crate::Cx::window_width) for a component that builds inside a view
+/// without taking [`Cx`](crate::Cx); `None` outside a view build.
+pub fn window_width() -> Option<f32> {
+    SCOPES.with_borrow_mut(|scopes| {
+        let s = scopes.last_mut()?;
+        let width = s.seen.window_size.0;
+        if s.verifying { return Some(width); }
+        s.replayed.window_size.width = true;
+        if !s.reads.is_empty() {
+            note_reads(&mut s.reads, &[Read::WindowWidth(width)], &[], &[], &[]);
+        }
+        Some(width)
+    })
+}
+
+/// [`Cx::window_height`](crate::Cx::window_height) for a component that builds inside a view
+/// without taking [`Cx`](crate::Cx); `None` outside a view build.
+pub fn window_height() -> Option<f32> {
+    SCOPES.with_borrow_mut(|scopes| {
+        let s = scopes.last_mut()?;
+        let height = s.seen.window_size.1;
+        if s.verifying { return Some(height); }
+        s.replayed.window_size.height = true;
+        if !s.reads.is_empty() {
+            note_reads(&mut s.reads, &[Read::WindowHeight(height)], &[], &[], &[]);
+        }
+        Some(height)
     })
 }
 

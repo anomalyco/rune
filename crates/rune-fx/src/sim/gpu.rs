@@ -46,19 +46,19 @@ pub(super) fn planned_phase(sched: Scheduled, u: SimUniform) -> Phase {
     }
 }
 
-fn tex_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry {
+fn tex_entry(binding: u32, view: &rune_gpu::TextureView) -> rune_gpu::BindGroupEntry<'_> {
+    rune_gpu::BindGroupEntry {
         binding,
-        resource: wgpu::BindingResource::TextureView(view),
+        resource: rune_gpu::BindingResource::TextureView(view),
     }
 }
 
 pub(super) struct Grid {
     pub(super) claim: Claim,
     pub(super) n: [u32; 2],
-    views: [wgpu::TextureView; 2],
-    binds: [[wgpu::BindGroup; 7]; 2],
-    uniforms: wgpu::Buffer,
+    views: [rune_gpu::TextureView; 2],
+    binds: [[rune_gpu::BindGroup; 7]; 2],
+    uniforms: rune_gpu::Buffer,
     /// Which state texture holds the latest step.
     cur: usize,
     pub(super) clock: SimClock,
@@ -72,56 +72,56 @@ pub(super) struct Grid {
 
 impl Grid {
     pub(super) fn new(
-        device: &wgpu::Device,
-        bgl: &wgpu::BindGroupLayout,
+        device: &rune_gpu::Device,
+        bgl: &rune_gpu::BindGroupLayout,
         n: [u32; 2],
         claim: Claim,
     ) -> Grid {
         let tex_view = |label, format| {
             device
-                .create_texture(&wgpu::TextureDescriptor {
+                .create_texture(&rune_gpu::TextureDescriptor {
                     label: Some(label),
-                    size: wgpu::Extent3d {
+                    size: rune_gpu::Extent3d {
                         width: n[0],
                         height: n[1],
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
                     sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
+                    dimension: rune_gpu::TextureDimension::D2,
                     format,
-                    usage: wgpu::TextureUsages::STORAGE_BINDING
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    usage: rune_gpu::TextureUsages::STORAGE_BINDING
+                        | rune_gpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 })
                 .create_view(&Default::default())
         };
         let views = ["fx sim state a", "fx sim state b"]
-            .map(|l| tex_view(l, wgpu::TextureFormat::Rgba16Float));
+            .map(|l| tex_view(l, rune_gpu::TextureFormat::Rgba16Float));
         // Scalars: curl, divergence, pressure ping-pong.
         let [curl, div, p0, p1] = ["fx sim curl", "fx sim div", "fx sim p0", "fx sim p1"]
-            .map(|l| tex_view(l, wgpu::TextureFormat::R32Float));
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            .map(|l| tex_view(l, rune_gpu::TextureFormat::R32Float));
+        let uniforms = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("fx sim params"),
             size: (SLOTS * SLOT) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind = |s_in: &wgpu::TextureView,
-                    s_out: &wgpu::TextureView,
-                    a: &wgpu::TextureView,
-                    b: &wgpu::TextureView,
-                    out: &wgpu::TextureView| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind = |s_in: &rune_gpu::TextureView,
+                    s_out: &rune_gpu::TextureView,
+                    a: &rune_gpu::TextureView,
+                    b: &rune_gpu::TextureView,
+                    out: &rune_gpu::TextureView| {
+            device.create_bind_group(&rune_gpu::BindGroupDescriptor {
                 label: Some("fx firesim"),
                 layout: bgl,
                 entries: &[
-                    wgpu::BindGroupEntry {
+                    rune_gpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
                             buffer: &uniforms,
                             offset: 0,
-                            size: wgpu::BufferSize::new(std::mem::size_of::<SimUniform>() as u64),
+                            size: rune_gpu::BufferSize::new(std::mem::size_of::<SimUniform>() as u64),
                         }),
                     },
                     tex_entry(1, s_in),
@@ -134,7 +134,7 @@ impl Grid {
         };
         // Starting from state X (other one Y), a step ends in Y:
         // curl X->c, forces X->Y, div Y->d, jacobi p0<->p1 (even count: ends in p0), project Y->X, advect X->Y.
-        let set = |x: &wgpu::TextureView, y: &wgpu::TextureView| {
+        let set = |x: &rune_gpu::TextureView, y: &rune_gpu::TextureView| {
             [
                 bind(x, y, &p1, &div, &curl),
                 bind(x, y, &curl, &div, &p1),
@@ -164,7 +164,7 @@ impl Grid {
         }
     }
 
-    fn own_final_view(&self) -> &wgpu::TextureView {
+    fn own_final_view(&self) -> &rune_gpu::TextureView {
         let steps = match self.phase {
             Phase::Planned(p) => p.sched.steps,
             Phase::Idle | Phase::Stepped => 0,
@@ -179,7 +179,7 @@ impl Grid {
         }
     }
 
-    pub(super) fn final_view(&self) -> &wgpu::TextureView {
+    pub(super) fn final_view(&self) -> &rune_gpu::TextureView {
         match self.refine.as_deref() {
             Some(r) if r.warmup_remaining_after_frame() == 0 => r.own_final_view(),
             _ => self.own_final_view(),
@@ -221,59 +221,60 @@ impl Grid {
 }
 
 pub(super) fn create_pipelines(
-    device: &wgpu::Device,
-    cache: Option<&wgpu::PipelineCache>,
+    device: &rune_gpu::Device,
+    cache: Option<&rune_gpu::PipelineCache>,
 ) -> (
-    [wgpu::ComputePipeline; PIPELINE_COUNT],
-    wgpu::BindGroupLayout,
+    [rune_gpu::ComputePipeline; PIPELINE_COUNT],
+    rune_gpu::BindGroupLayout,
 ) {
     crate::metal::register_builtin_library();
-    let cs = wgpu::ShaderStages::COMPUTE;
-    let e = |binding, ty| wgpu::BindGroupLayoutEntry {
+    crate::spv::register_builtin_library();
+    let cs = rune_gpu::ShaderStages::COMPUTE;
+    let e = |binding, ty| rune_gpu::BindGroupLayoutEntry {
         binding,
         visibility: cs,
         ty,
         count: None,
     };
-    let tex = wgpu::BindingType::Texture {
-        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-        view_dimension: wgpu::TextureViewDimension::D2,
+    let tex = rune_gpu::BindingType::Texture {
+        sample_type: rune_gpu::TextureSampleType::Float { filterable: false },
+        view_dimension: rune_gpu::TextureViewDimension::D2,
         multisampled: false,
     };
-    let store = |format| wgpu::BindingType::StorageTexture {
-        access: wgpu::StorageTextureAccess::WriteOnly,
+    let store = |format| rune_gpu::BindingType::StorageTexture {
+        access: rune_gpu::StorageTextureAccess::WriteOnly,
         format,
-        view_dimension: wgpu::TextureViewDimension::D2,
+        view_dimension: rune_gpu::TextureViewDimension::D2,
     };
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
         label: Some("fx firesim"),
         entries: &[
             e(
                 0,
-                wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
+                rune_gpu::BindingType::Buffer {
+                    ty: rune_gpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
                     min_binding_size: None,
                 },
             ),
             e(1, tex),
-            e(3, store(wgpu::TextureFormat::Rgba16Float)),
+            e(3, store(rune_gpu::TextureFormat::Rgba16Float)),
             e(4, tex),
             e(5, tex),
-            e(6, store(wgpu::TextureFormat::R32Float)),
+            e(6, store(rune_gpu::TextureFormat::R32Float)),
         ],
     });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: Some("fx firesim"),
         bind_group_layouts: &[Some(&bgl)],
         immediate_size: 0,
     });
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("fx firesim"),
-        source: wgpu::ShaderSource::Wgsl(FIRESIM_WGSL.into()),
+        source: rune_gpu::ShaderSource::Wgsl(FIRESIM_WGSL.into()),
     });
     let pipe = |entry: &'static str| {
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        device.create_compute_pipeline(&rune_gpu::ComputePipelineDescriptor {
             label: Some(entry),
             layout: Some(&layout),
             module: &module,
@@ -288,7 +289,7 @@ pub(super) fn create_pipelines(
 pub(super) fn upload_grid(
     bytes: &mut Vec<u8>,
     staging: Option<&rune_staging::Staging>,
-    queue: &wgpu::Queue,
+    queue: &rune_gpu::Queue,
     g: &Grid,
 ) {
     let Phase::Planned(plan) = g.phase else {
@@ -315,8 +316,8 @@ pub(super) fn upload_grid(
 }
 
 pub(super) fn encode_grid(
-    pipes: &[wgpu::ComputePipeline; PIPELINE_COUNT],
-    pass: &mut wgpu::ComputePass<'_>,
+    pipes: &[rune_gpu::ComputePipeline; PIPELINE_COUNT],
+    pass: &mut rune_gpu::ComputePass<'_>,
     g: &mut Grid,
 ) {
     let Phase::Planned(plan) = g.phase else {
@@ -327,7 +328,7 @@ pub(super) fn encode_grid(
     for k in 0..s.steps {
         let off = (k * SLOT) as u32;
         let b = &g.binds[g.cur];
-        let mut run = |pipe: usize, bind: &wgpu::BindGroup| {
+        let mut run = |pipe: usize, bind: &rune_gpu::BindGroup| {
             pass.set_pipeline(&pipes[pipe]);
             pass.set_bind_group(0, bind, &[off]);
             pass.dispatch_workgroups(wg[0], wg[1], 1);

@@ -7,6 +7,7 @@
 //! [`crate::text::CustomTextLayout`] lines and clusters.
 
 mod atoms;
+mod carets;
 mod custom;
 mod deco;
 mod field;
@@ -478,9 +479,7 @@ impl RuntimeCore {
                 && (laid.single().is_some() || laid.custom().is_some())
             {
                 let flow = laid.view();
-                let raw_scroll = single_line_scroll(
-                    &mut self.edit.input_scroll, &n.path, inp, spec.display_str(Some(inp)), flow, s, (x1 - x0) / tk.max(1e-4),
-                );
+                let raw_scroll = single_line_scroll(&mut self.edit, &self.text, &n.path, inp, spec.display_str(Some(inp)), laid, redacted || spec.redacted, s, (x1 - x0) / tk.max(1e-4));
                 Some((raw_scroll, flow.full_width() * tk > x1 - x0 || raw_scroll.abs() > 0.0))
             } else {
                 None

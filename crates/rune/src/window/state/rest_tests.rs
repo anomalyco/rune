@@ -522,7 +522,7 @@ fn should_poll_after_resource_drop_polls_on_any_dx12_or_vulkan_vendor_when_resou
     let intel = rune_gpu::present_policy::INTEL_VENDOR_ID;
     let nvidia = 0x10DE_u32;
     let amd = 0x1002_u32;
-    for backend in [wgpu::Backend::Dx12, wgpu::Backend::Vulkan] {
+    for backend in [rune_gpu::Backend::Dx12, rune_gpu::Backend::Vulkan] {
         for vendor in [intel, nvidia, amd, 0x1414, 0] {
             assert!(
                 should_poll_after_resource_drop(backend, vendor, true),
@@ -535,10 +535,10 @@ fn should_poll_after_resource_drop_polls_on_any_dx12_or_vulkan_vendor_when_resou
         }
     }
     for backend in [
-        wgpu::Backend::Metal,
-        wgpu::Backend::Gl,
-        wgpu::Backend::BrowserWebGpu,
-        wgpu::Backend::Noop,
+        rune_gpu::Backend::Metal,
+        rune_gpu::Backend::Gl,
+        rune_gpu::Backend::BrowserWebGpu,
+        rune_gpu::Backend::Noop,
     ] {
         assert!(!should_poll_after_resource_drop(backend, intel, true));
         assert!(!should_poll_after_resource_drop(backend, nvidia, true));

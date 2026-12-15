@@ -340,7 +340,7 @@ fn runtime_image_menu_copy_save_address_linked_and_overrides() {
     let tree = rt.accessibility_tree();
     assert!(
         tree.nodes.iter().any(|(_, n)| {
-            n.live() == Some(accesskit::Live::Assertive)
+            n.live() == Some(rune_a11y::Live::Assertive)
                 && n.label().is_some_and(|v| v.contains("Couldn't copy image"))
         }),
         "copy image failure must be announced rather than silent",
@@ -465,10 +465,10 @@ fn broken_image_disabled_inert_keyboard_touch_accesskit_and_labels() {
     // 4. AccessKit advertises ShowContextMenu and dispatches it.
     let tree = rt.accessibility_tree();
     let node = tree.nodes.iter().find(|(_, n)| n.label() == Some("Photo")).expect("Photo a11y node");
-    assert!(node.1.supports_action(accesskit::Action::ShowContextMenu));
-    let req = accesskit::ActionRequest {
-        action: accesskit::Action::ShowContextMenu,
-        target_tree: accesskit::TreeId::ROOT,
+    assert!(node.1.supports_action(rune_a11y::Action::ShowContextMenu));
+    let req = rune_a11y::ActionRequest {
+        action: rune_a11y::Action::ShowContextMenu,
+        target_tree: rune_a11y::TreeId::ROOT,
         target_node: node.0,
         data: None,
     };

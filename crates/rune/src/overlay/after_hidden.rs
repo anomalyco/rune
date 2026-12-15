@@ -204,11 +204,9 @@ impl OverlayCore {
                 return;
             }
             if self.after_hidden.display.is_none() {
-                use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-                if let Ok(display) = event_loop.display_handle()
-                    && let RawDisplayHandle::Wayland(handle) = display.as_raw()
-                {
-                    self.after_hidden.display = Some(handle);
+                use winit::platform::wayland::ActiveEventLoopExtWayland;
+                if let Some(ptr) = event_loop.wayland_display_ptr() {
+                    self.after_hidden.display = Some(winit::raw_window_handle::WaylandDisplayHandle::new(ptr));
                 }
             }
             if crate::sync::lock_unpoisoned(&self.shared.native).1.outside == OverlaySupport::Unknown {

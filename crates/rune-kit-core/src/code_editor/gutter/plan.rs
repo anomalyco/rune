@@ -1,11 +1,13 @@
+mod numbers;
+
 use std::cell::RefCell;
-use std::fmt::Write as _;
 use std::ops::Range;
 use std::rc::Rc;
 
 use rune::el::TextStr;
 use rune::{Align, Direction, El, MotionIntent, Spring, TextStyle, text};
 
+pub(super) use self::numbers::{DecimalCursor, format_uniform_gutter_numbers, uniform_gutter_num_range};
 use super::wrap_rows::{
     CachedLineMetrics, line_metrics_per_logical_line, line_metrics_per_logical_line_uncached,
 };
@@ -37,26 +39,19 @@ pub(in crate::code_editor) struct GutterOptions<'a> {
 const MAX_PLAN_CACHE_ENTRIES: usize = 4;
 const MAX_PLAN_CACHE_BYTES: usize = 256 * 1024;
 
-fn empty_rows() -> Rc<[usize]> {
-    thread_local! {
-        static EMPTY: Rc<[usize]> = Rc::from([]);
-    }
-    EMPTY.with(Rc::clone)
-}
-
-fn empty_row_ys() -> Rc<[f32]> {
-    thread_local! {
-        static EMPTY: Rc<[f32]> = Rc::from([]);
-    }
-    EMPTY.with(Rc::clone)
-}
-
+fn empty_rows() -> Rc<[usize]> { thread_local! { static E: Rc<[usize]> = Rc::from([]); } E.with(Rc::clone) }
+fn empty_row_ys() -> Rc<[f32]> { thread_local! { static E: Rc<[f32]> = Rc::from([]); } E.with(Rc::clone) }
 fn empty_aligned_lines() -> Rc<[AlignedGutterLine]> {
-    thread_local! {
-        static EMPTY: Rc<[AlignedGutterLine]> = Rc::from([]);
-    }
-    EMPTY.with(Rc::clone)
+    thread_local! { static E: Rc<[AlignedGutterLine]> = Rc::from([]); }
+    E.with(Rc::clone)
 }
+#[inline]
+fn effective_row_h(default_h: f32, line_px: f32) -> f32 {
+    if default_h.is_finite() && default_h > 0.0 { default_h } else { line_px }
+}
+
+#[cfg(test)]
+pub(super) const TEST_MAX_PLAN_CACHE_BYTES: usize = MAX_PLAN_CACHE_BYTES;
 
 #[derive(Clone)]
 struct CachedGutterPlan {
@@ -67,6 +62,7 @@ struct CachedGutterPlan {
     gutter_text: Rc<str>,
     row_to_source_line: Rc<[usize]>,
     row_ys: Rc<[f32]>,
+    uniform_rows: Option<(usize, f32)>,
     total_height: f32,
     aligned_lines: Rc<[AlignedGutterLine]>,
     num_ranges: Rc<[(u32, u32)]>,
@@ -85,12 +81,17 @@ impl CachedGutterPlan {
 }
 
 #[derive(Default)]
-struct GutterPlanCache {
+pub(super) struct GutterPlanCache {
     entries: Vec<CachedGutterPlan>,
     bytes: usize,
 }
 
 impl GutterPlanCache {
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     fn clear(&mut self, _commit_gen: u64) {
         self.entries.clear();
         self.entries.shrink_to_fit();
@@ -134,7 +135,7 @@ impl GutterPlanCache {
     }
 }
 
-fn plan_cache_slot() -> Rc<RefCell<GutterPlanCache>> {
+pub(super) fn plan_cache_slot() -> Rc<RefCell<GutterPlanCache>> {
     rune::runtime_slot_with_trim(
         GutterPlanCache::default,
         Some(GutterPlanCache::clear),
@@ -156,6 +157,7 @@ pub(in crate::code_editor) struct GutterPlan {
     pub(in crate::code_editor) line_px: f32,
     pub(in crate::code_editor) row_to_source_line: Rc<[usize]>,
     pub(in crate::code_editor) row_ys: Rc<[f32]>,
+    pub(in crate::code_editor) uniform_rows: Option<(usize, f32)>,
     pub(in crate::code_editor) total_height: f32,
     pub(in crate::code_editor) aligned_lines: Rc<[AlignedGutterLine]>,
     pub(in crate::code_editor) collapsed_fold_ends: Vec<(usize, usize)>,
@@ -176,6 +178,7 @@ impl Default for GutterPlan {
             line_px: 0.0,
             row_to_source_line: empty_rows(),
             row_ys: empty_row_ys(),
+            uniform_rows: None,
             total_height: 0.0,
             aligned_lines: empty_aligned_lines(),
             collapsed_fold_ends: Vec::new(),
@@ -249,11 +252,11 @@ pub(super) fn build_aligned_gutter_lines(
 
 impl GutterPlan {
     /// Maps a gutter-local `y` coordinate (including top vertical padding `pad_y`) to its 0-based
-    /// logical source line, clamping into `0..row_to_source_line.len()`.
+    /// logical source line, clamping into `0..row_count`.
     ///
     /// Returns `None` when no visual rows were planned or `line_px` is non-positive.
     pub(in crate::code_editor) fn hit_source_line(&self, local_y: f32, pad_y: f32) -> Option<usize> {
-        if self.row_to_source_line.is_empty() || !self.line_px.is_finite() || self.line_px <= 0.0 {
+        if !self.line_px.is_finite() || self.line_px <= 0.0 {
             return None;
         }
         let rel_y = if local_y.is_finite() && pad_y.is_finite() {
@@ -261,6 +264,31 @@ impl GutterPlan {
         } else {
             0.0
         };
+        if let Some((count, row_h)) = self.uniform_rows {
+            if count == 0 || !row_h.is_finite() || row_h <= 0.0 {
+                return None;
+            }
+            let rh = f64::from(row_h);
+            let max_idx = count - 1;
+            let est = (f64::from(rel_y) / rh).floor();
+            let mut idx = if !est.is_finite() || est <= 0.0 {
+                0
+            } else if est >= max_idx as f64 {
+                max_idx
+            } else {
+                est as usize
+            };
+            while idx < max_idx && ((idx + 1) as f64 * rh) as f32 <= rel_y {
+                idx += 1;
+            }
+            while idx > 0 && (idx as f64 * rh) as f32 > rel_y {
+                idx -= 1;
+            }
+            return Some(idx);
+        }
+        if self.row_to_source_line.is_empty() {
+            return None;
+        }
         let idx = if self.row_ys.len() == self.row_to_source_line.len() {
             self.row_ys.partition_point(|&y| y <= rel_y).saturating_sub(1).min(self.row_to_source_line.len() - 1)
         } else {
@@ -414,88 +442,70 @@ impl GutterPlan {
 
         let wrap_width = opts.wrap_width.filter(|&w| w > 0.0 && w.is_finite());
         let line_metrics = if secure {
-            line_metrics_per_logical_line_uncached(
-                display_text,
-                vis_count,
-                style,
-                wrap_width,
-                opts.wrap_anywhere,
-                measure_starts,
-            )
+            line_metrics_per_logical_line_uncached(display_text, vis_count, style, wrap_width, opts.wrap_anywhere, measure_starts)
         } else {
-            line_metrics_per_logical_line(
-                display_text,
-                vis_count,
-                style,
-                wrap_width,
-                opts.wrap_anywhere,
-                measure_starts,
-            )
+            line_metrics_per_logical_line(display_text, vis_count, style, wrap_width, opts.wrap_anywhere, measure_starts)
         };
         let default_h = line_metrics.default_row_height();
         let overrides = line_metrics.height_overrides();
 
         if !opts.format_numbers {
-            let mut cursor_y = 0.0f64;
-            let mut active_y = 0.0f32;
-            let mut active_h = 0.0f32;
-            let mut ov_idx = 0usize;
-            for vis_idx in 0..line_metrics.line_count() {
-                let rows = line_metrics.visual_rows(vis_idx);
-                let (raw_lh, raw_fh) = if let Some(&(oi, lh, fh)) = overrides.get(ov_idx)
-                    && oi as usize == vis_idx
-                {
-                    ov_idx += 1;
-                    (lh, fh)
-                } else {
-                    ((rows as f64 * f64::from(default_h)) as f32, default_h)
+            let (active_y, active_h, total_height) = if line_metrics.is_uniform_one() && overrides.is_empty() {
+                let row_h = effective_row_h(default_h, line_px);
+                let (ay, ah) = match active_vis {
+                    Some(al) => ((al as f64 * f64::from(row_h)) as f32, row_h),
+                    None => (0.0, 0.0),
                 };
-                let (row_y, line_h, _) = push_line_row_ys(rows, raw_lh, raw_fh, line_px, &mut cursor_y, None);
-                if active_vis == Some(vis_idx) {
-                    active_y = row_y;
-                    active_h = line_h;
+                (ay, ah, (line_metrics.line_count() as f64 * f64::from(row_h)) as f32)
+            } else {
+                let mut cursor_y = 0.0f64;
+                let mut active_y = 0.0f32;
+                let mut active_h = 0.0f32;
+                let mut ov_idx = 0usize;
+                for vis_idx in 0..line_metrics.line_count() {
+                    let rows = line_metrics.visual_rows(vis_idx);
+                    let (raw_lh, raw_fh) = if let Some(&(oi, lh, fh)) = overrides.get(ov_idx)
+                        && oi as usize == vis_idx
+                    {
+                        ov_idx += 1;
+                        (lh, fh)
+                    } else {
+                        ((rows as f64 * f64::from(default_h)) as f32, default_h)
+                    };
+                    let (row_y, line_h, _) = push_line_row_ys(rows, raw_lh, raw_fh, line_px, &mut cursor_y, None);
+                    if active_vis == Some(vis_idx) {
+                        active_y = row_y;
+                        active_h = line_h;
+                    }
                 }
-            }
+                (active_y, active_h, cursor_y as f32)
+            };
             return GutterPlan {
-                gutter_width: 0.0,
-                gutter_text: TextStr::default(),
-                active_num_range: 0..0,
-                active_vis,
-                active_y,
-                active_h,
-                has_folds,
-                fold_markers: Vec::new(),
-                first_line,
-                line_px,
-                row_to_source_line: empty_rows(),
-                row_ys: empty_row_ys(),
-                total_height: cursor_y as f32,
-                aligned_lines: empty_aligned_lines(),
-                collapsed_fold_ends: Vec::new(),
+                active_vis, active_y, active_h, has_folds, first_line, line_px, total_height,
+                ..GutterPlan::default()
             };
         }
 
         let digits = resolve_gutter_digits(first_line, line_count, opts.min_digits);
-        let gutter_width = resolve_gutter_width_with_folds(
-            first_line,
-            line_count,
-            style,
-            opts.min_digits,
-            opts.explicit_width,
-            has_folds,
-        );
+        let gutter_width =
+            resolve_gutter_width_with_folds(first_line, line_count, style, opts.min_digits, opts.explicit_width, has_folds);
 
         let plan_cache = (!has_folds && !secure).then(plan_cache_slot);
         if let Some(slot) = &plan_cache
             && let Some(hit) = slot.borrow_mut().get(first_line, vis_count, line_px, &line_metrics)
         {
-            let (active_num_range, active_y, active_h) = match active_vis {
-                Some(al) => {
+            let (active_num_range, active_y, active_h) = match (active_vis, hit.uniform_rows) {
+                (Some(al), Some((_, row_h))) => (
+                    uniform_gutter_num_range(first_line, al),
+                    (al as f64 * f64::from(row_h)) as f32,
+                    row_h,
+                ),
+                (Some(al), None) => {
                     let (s, e) = hit.num_ranges[al];
                     let (y, h) = hit.line_bounds[al];
                     (s as usize..e as usize, y, h)
                 }
-                None => (0..0, 0.0, line_px),
+                (None, _) => (0..0, 0.0, line_px),
             };
             return GutterPlan {
                 gutter_width,
@@ -510,22 +520,91 @@ impl GutterPlan {
                 line_px,
                 row_to_source_line: hit.row_to_source_line,
                 row_ys: hit.row_ys,
+                uniform_rows: hit.uniform_rows,
                 total_height: hit.total_height,
                 aligned_lines: hit.aligned_lines,
                 collapsed_fold_ends: Vec::new(),
             };
         }
 
-        let mut gutter_text = String::with_capacity(vis_count.saturating_mul(digits + 1));
-        let mut fold_markers = Vec::with_capacity(folds.map_or(0, |f| f.ranges().len()));
-        let total_rows = line_metrics.total_rows();
         let has_inflated = line_metrics.has_inflated(line_px);
+        let is_uniform = !has_folds
+            && vis_sources.is_none()
+            && line_metrics.is_uniform_one()
+            && overrides.is_empty()
+            && first_line.checked_add(vis_count).is_some();
+
+        if is_uniform {
+            let row_h = effective_row_h(default_h, line_px);
+            let total_height = (vis_count as f64 * f64::from(row_h)) as f32;
+            let (active_num_range, active_y, active_h) = match active_vis {
+                Some(al) => (uniform_gutter_num_range(first_line, al), (al as f64 * f64::from(row_h)) as f32, row_h),
+                None => (0..0, 0.0, line_px),
+            };
+            let gutter_text = format_uniform_gutter_numbers(first_line, vis_count);
+            let aligned_lines: Rc<[AlignedGutterLine]> = if has_inflated {
+                (0..vis_count)
+                    .map(|vis_idx| AlignedGutterLine {
+                        line_number: first_line + vis_idx,
+                        y: (vis_idx as f64 * f64::from(row_h)) as f32,
+                        height: row_h,
+                    })
+                    .collect()
+            } else {
+                empty_aligned_lines()
+            };
+            let uniform_rows = Some((vis_count, row_h));
+            let bytes = gutter_text
+                .len()
+                .saturating_add(aligned_lines.len().saturating_mul(size_of::<AlignedGutterLine>()))
+                .saturating_add(96);
+            let gutter_text = if let Some(slot) = plan_cache && bytes <= MAX_PLAN_CACHE_BYTES {
+                let shared_text: Rc<str> = Rc::from(gutter_text);
+                slot.borrow_mut().insert(CachedGutterPlan {
+                    first_line,
+                    vis_count,
+                    line_px_bits: line_px.to_bits(),
+                    line_metrics,
+                    gutter_text: Rc::clone(&shared_text),
+                    row_to_source_line: empty_rows(),
+                    row_ys: empty_row_ys(),
+                    uniform_rows,
+                    total_height,
+                    aligned_lines: Rc::clone(&aligned_lines),
+                    num_ranges: Rc::from([]),
+                    line_bounds: Rc::from([]),
+                    bytes,
+                });
+                TextStr::from(shared_text)
+            } else {
+                TextStr::from(gutter_text)
+            };
+            return GutterPlan {
+                gutter_width, gutter_text, active_num_range, active_vis, active_y, active_h, first_line, line_px,
+                uniform_rows, total_height, aligned_lines, ..GutterPlan::default()
+            };
+        }
+
+        let total_rows = line_metrics.total_rows();
+        let mut gutter_bytes = Vec::with_capacity(
+            vis_count.saturating_mul(digits + 1).saturating_add(total_rows.saturating_sub(vis_count)),
+        );
+        let mut num_cursor = DecimalCursor::new(first_line);
+        let mut fold_markers = Vec::with_capacity(folds.map_or(0, |f| f.ranges().len()));
         let mut row_to_source_line = Vec::with_capacity(total_rows);
         let mut row_ys = Vec::with_capacity(total_rows);
         let mut aligned_lines = if has_inflated { Vec::with_capacity(vis_count) } else { Vec::new() };
         let mut collapsed_fold_ends = Vec::new();
-        let mut num_ranges = if plan_cache.is_some() { Vec::with_capacity(vis_count) } else { Vec::new() };
-        let mut line_bounds = if plan_cache.is_some() { Vec::with_capacity(vis_count) } else { Vec::new() };
+        let est_cache_bytes = vis_count
+            .saturating_mul(digits + 1)
+            .saturating_add(total_rows.saturating_sub(vis_count))
+            .saturating_add(total_rows.saturating_mul(size_of::<usize>() + size_of::<f32>()))
+            .saturating_add(if has_inflated { vis_count.saturating_mul(size_of::<AlignedGutterLine>()) } else { 0 })
+            .saturating_add(vis_count.saturating_mul(size_of::<(u32, u32)>() + size_of::<(f32, f32)>()))
+            .saturating_add(96);
+        let cache_plan = plan_cache.is_some() && est_cache_bytes <= MAX_PLAN_CACHE_BYTES;
+        let mut num_ranges = if cache_plan { Vec::with_capacity(vis_count) } else { Vec::new() };
+        let mut line_bounds = if cache_plan { Vec::with_capacity(vis_count) } else { Vec::new() };
         let mut active_num_range = 0..0;
         let mut cursor_y = 0.0f64;
         let mut active_y = 0.0f32;
@@ -554,13 +633,14 @@ impl GutterPlan {
             if has_inflated {
                 aligned_lines.push(AlignedGutterLine { line_number, y: row_y, height: first_subrow_h });
             }
-            let num_start = gutter_text.len();
-            write!(&mut gutter_text, "{line_number}").ok();
-            let num_end = gutter_text.len();
+            let num_start = gutter_bytes.len();
+            num_cursor.advance_to(line_number);
+            gutter_bytes.extend_from_slice(num_cursor.digits());
+            let num_end = gutter_bytes.len();
             if is_active {
                 active_num_range = num_start..num_end;
             }
-            if plan_cache.is_some() {
+            if cache_plan {
                 num_ranges.push((
                     u32::try_from(num_start).unwrap_or(u32::MAX),
                     u32::try_from(num_end).unwrap_or(u32::MAX),
@@ -591,19 +671,20 @@ impl GutterPlan {
                 row_to_source_line.push(src_line);
             }
             for _ in 1..rows {
-                gutter_text.push('\n');
+                gutter_bytes.push(b'\n');
             }
             if vis_idx + 1 < vis_count {
-                gutter_text.push('\n');
+                gutter_bytes.push(b'\n');
             }
         }
 
+        let gutter_text = String::from_utf8(gutter_bytes).expect("decimal gutter digits and newlines are valid ASCII");
         let total_height = cursor_y as f32;
         let row_to_source_line: Rc<[usize]> = row_to_source_line.into();
         let row_ys: Rc<[f32]> = row_ys.into();
         let aligned_lines: Rc<[AlignedGutterLine]> =
             if aligned_lines.is_empty() { empty_aligned_lines() } else { aligned_lines.into() };
-        let gutter_text = if let Some(slot) = plan_cache && u32::try_from(gutter_text.len()).is_ok() {
+        let gutter_text = if let Some(slot) = plan_cache && cache_plan && u32::try_from(gutter_text.len()).is_ok() {
             let shared_text: Rc<str> = Rc::from(gutter_text);
             let bytes = shared_text
                 .len()
@@ -621,6 +702,7 @@ impl GutterPlan {
                 gutter_text: Rc::clone(&shared_text),
                 row_to_source_line: Rc::clone(&row_to_source_line),
                 row_ys: Rc::clone(&row_ys),
+                uniform_rows: None,
                 total_height,
                 aligned_lines: Rc::clone(&aligned_lines),
                 num_ranges: num_ranges.into(),
@@ -645,6 +727,7 @@ impl GutterPlan {
             line_px,
             row_to_source_line,
             row_ys,
+            uniform_rows: None,
             total_height,
             aligned_lines,
             collapsed_fold_ends,

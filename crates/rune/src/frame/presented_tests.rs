@@ -477,15 +477,15 @@ fn metal_layer_hook_attaches_to_offscreen_metal_surface_and_tracks_acquired_draw
     .expect("create off-screen CAMetalLayer surface");
 
     let caps = surface.get_capabilities(&gpu.adapter);
-    let format = caps.formats.first().copied().unwrap_or(wgpu::TextureFormat::Bgra8Unorm);
-    surface.configure(&gpu.device, &wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+    let format = caps.formats.first().copied().unwrap_or(rune_gpu::TextureFormat::Bgra8Unorm);
+    surface.configure(&gpu.device, &rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         format,
         width: 16,
         height: 16,
-        present_mode: wgpu::PresentMode::Fifo,
+        present_mode: rune_gpu::PresentMode::Fifo,
         desired_maximum_frame_latency: 2,
-        alpha_mode: caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Opaque),
+        alpha_mode: caps.alpha_modes.first().copied().unwrap_or(rune_gpu::CompositeAlphaMode::Opaque),
         view_formats: vec![],
         color_space: Default::default(),
     });
@@ -500,7 +500,7 @@ fn metal_layer_hook_attaches_to_offscreen_metal_surface_and_tracks_acquired_draw
 
     // Acquire one drawable through the Metal backend without opening any window.
     let acquired = surface.get_current_texture();
-    if let wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) = acquired {
+    if let rune_gpu::CurrentSurfaceTexture::Success(frame) | rune_gpu::CurrentSurfaceTexture::Suboptimal(frame) = acquired {
         assert_eq!(log.acquired(), Some(1), "nextDrawable hook must record drawable seq 1");
         assert_eq!(log.last_acquired(), 1);
         drop(frame);

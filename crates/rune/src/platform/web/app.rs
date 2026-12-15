@@ -56,7 +56,7 @@ pub(super) struct PendingApp {
     pub(super) same_tab_router: Option<Box<dyn Fn(&str) -> bool>>,
     pub(super) on_gpu_fallback: Option<crate::app::OnGpuFallback>,
     pub(super) gpu: Option<crate::render::Gpu>,
-    pub(super) compositor_features: wgpu::Features,
+    pub(super) compositor_features: rune_gpu::Features,
     pub(super) shared: Arc<SharedCore>,
     pub(super) initial_windows: Vec<super::islands::PendingIsland>,
     pub(super) initial_in_canvas: Vec<crate::AnyWindowSpec>,
@@ -118,10 +118,20 @@ pub(super) trait WebApp {
     }
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool;
     fn has_compositor(&self) -> bool;
-    fn compositor_features(&self) -> wgpu::Features;
+    fn compositor_supports_cpu(&self) -> bool { false }
+    fn compositor_features(&self) -> rune_gpu::Features;
     fn compositor_animating(&self) -> bool;
     fn compositor_draws_own(&self) -> bool;
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool;
+    fn render_cpu_compositor(
+        &mut self,
+        _args: crate::frame::compositor::CpuCompositorArgs<'_>,
+    ) -> crate::frame::compositor::CpuCompositorOutcome {
+        crate::frame::compositor::CpuCompositorOutcome {
+            painted: Err(crate::render::cpu_boot::NeedsGpu::Effect),
+            animating: false,
+        }
+    }
     fn release_compositor_gpu(&mut self);
     fn inspect_frame(&mut self);
     fn paste_event(&mut self, clipboard: &crate::clipboard::Client, content: crate::ClipboardContent, image: Option<&JsValue>);
@@ -164,8 +174,12 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| rt.resting_wake(app))
     }
 
-    pub(super) fn app_wake(&mut self) -> Option<bool> {
-        self.driver(|rt, app| rt.app_wake(app))
+    pub(super) fn apply_app_wake(
+        &mut self,
+        input: super::web_math::raf_wake::WebAppWakeInput,
+        poll_scope: impl FnOnce(&mut dyn FnMut() -> Option<bool>) -> Option<bool>,
+    ) -> super::web_math::raf_wake::WebAppWakeOutcome {
+        self.driver(|rt, app| super::web_math::raf_wake::apply_web_app_wake_with(rt, app, input, poll_scope))
     }
 
     pub(super) fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant, compositing: bool) -> (bool, f64) {
@@ -281,21 +295,21 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| crate::input::host_events::mouse_button_core(rt, app, input, control_click))
     }
 
-    pub(super) fn sync_modifiers(&mut self, mods: &mut winit::keyboard::ModifiersState, next: winit::keyboard::ModifiersState) -> bool {
+    pub(super) fn sync_modifiers(&mut self, mods: &mut rune_window::keyboard::ModifiersState, next: rune_window::keyboard::ModifiersState) -> bool {
         self.driver(|rt, app| crate::input::host_events::sync_modifiers(rt, app, mods, next))
     }
 
     pub(super) fn keyboard(
         &mut self,
-        event: &winit::event::KeyEvent,
-        mods: winit::keyboard::ModifiersState,
+        event: &rune_window::event::KeyEvent,
+        mods: rune_window::keyboard::ModifiersState,
     ) -> bool {
         self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, None, false))
     }
 
     pub(super) fn touch_at_with(
         &mut self,
-        touch: &winit::event::Touch,
+        touch: &rune_window::event::Touch,
         time: f64,
         telemetry: Option<crate::el::PointerTelemetry>,
     ) {
@@ -424,7 +438,8 @@ impl<S: 'static> TypedWebApp<S> {
             rt.core_mut().set_subtree_capture_hosted(true);
             rt.core_mut().host.keep_awake = keep_awake;
             rt.core_mut().host.web_automation = automation;
-            let menus = crate::native_menu::MenuGuard::attach(&shared, false);
+            let mut menus = crate::native_menu::MenuGuard::attach(&shared, false);
+            menus.sync_app_menu_title(rt.core_mut());
             let shortcuts = crate::shortcuts::Guard::attach(&shared, wake, false, false);
             let mut boxed: Box<dyn WebApp> = if use_shared {
                 let shared_core = shared.core.clone();
@@ -534,7 +549,7 @@ impl<S: 'static> TypedWebApp<S> {
         let same_tab_router = app.same_tab_router.take();
         let on_gpu_fallback = app.on_gpu_fallback.take();
         let gpu = app.gpu.take();
-        let compositor_features = app.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features());
+        let compositor_features = app.compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features());
         let shared = app.shared.core.clone();
         #[cfg(debug_assertions)]
         let dev_state_key = app
@@ -619,8 +634,12 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
 
     fn has_compositor(&self) -> bool { self.compositor.is_some() }
 
-    fn compositor_features(&self) -> wgpu::Features {
-        self.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
+    fn compositor_supports_cpu(&self) -> bool {
+        self.compositor.as_ref().is_some_and(|c| c.supports_cpu())
+    }
+
+    fn compositor_features(&self) -> rune_gpu::Features {
+        self.compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features())
     }
 
     fn compositor_animating(&self) -> bool {
@@ -634,6 +653,15 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool {
         let compositor = self.compositor.as_deref_mut();
         self.rt.in_turn_scope(|rt| crate::frame::compositor::render(compositor, rt, args))
+    }
+
+    fn render_cpu_compositor(
+        &mut self,
+        args: crate::frame::compositor::CpuCompositorArgs<'_>,
+    ) -> crate::frame::compositor::CpuCompositorOutcome {
+        let compositor = self.compositor.as_deref_mut();
+        self.rt
+            .in_turn_scope(|rt| crate::frame::compositor::render_cpu(compositor, rt, args))
     }
 
     fn release_compositor_gpu(&mut self) {
@@ -723,7 +751,7 @@ impl<S: 'static> WebApp for SharedWebApp<S> {
     }
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool { self.rt.try_invoke_on_panic(report) }
     fn has_compositor(&self) -> bool { false }
-    fn compositor_features(&self) -> wgpu::Features { wgpu::Features::empty() }
+    fn compositor_features(&self) -> rune_gpu::Features { rune_gpu::Features::empty() }
     fn compositor_animating(&self) -> bool { false }
     fn compositor_draws_own(&self) -> bool { false }
     fn render_compositor(&mut self, _args: CompositorFrame<'_>) -> bool { false }
