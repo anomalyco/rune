@@ -47,7 +47,7 @@ use std::ops::Range;
 
 use rune::{Span, VirtualDocumentCopyRange};
 
-use self::palette::DEFAULT_BOLD_WEIGHT;
+use self::palette::{DEFAULT_BOLD_WEIGHT, clamp_bold_weight};
 use self::parser::StreamParser;
 use crate::search::Fold;
 
@@ -144,13 +144,31 @@ impl AnsiLine {
 
     /// Resolves this line's runs using `palette` and an explicit bold font weight (`100.0..=900.0`).
     pub fn resolve_with_bold(&self, palette: &AnsiPalette, bold_weight: f32) -> AnsiResolved {
+        self.resolve_with_options(palette, bold_weight, None)
+    }
+
+    /// Resolves this line's runs using `palette`, an explicit bold font weight (`100.0..=900.0`),
+    /// and an optional cap `span_budget` on total emitted style and decoration entries
+    /// ([`AnsiResolved::entry_count`]).
+    pub fn resolve_with_options(
+        &self,
+        palette: &AnsiPalette,
+        bold_weight: f32,
+        span_budget: Option<usize>,
+    ) -> AnsiResolved {
         let mut out = AnsiResolved::default();
-        if self.runs.is_empty() {
+        let mut remaining = span_budget;
+        if remaining == Some(0) || self.runs.is_empty() {
             return out;
         }
-        out.spans.reserve(self.runs.len());
+        let bold_weight = clamp_bold_weight(bold_weight);
+        let reserve = remaining.map_or(self.runs.len(), |cap| self.runs.len().min(cap));
+        out.spans.reserve(reserve);
         for run in &self.runs {
-            palette.push_run(run, 0, bold_weight, &mut out);
+            if remaining == Some(0) {
+                break;
+            }
+            palette.push_run_bounded(run, 0, bold_weight, &mut remaining, &mut out);
         }
         out
     }
@@ -493,16 +511,38 @@ impl AnsiLog {
 
     /// Like [`Self::resolve`], using an explicit bold font weight (`100.0..=900.0`).
     pub fn resolve_with_bold(&self, palette: &AnsiPalette, bold_weight: f32) -> (String, AnsiResolved) {
+        self.resolve_with_options(palette, bold_weight, None)
+    }
+
+    /// Like [`Self::resolve`], using an explicit bold font weight (`100.0..=900.0`) and an optional
+    /// cap `span_budget` on total emitted style and decoration entries
+    /// ([`AnsiResolved::entry_count`]).
+    ///
+    /// Always preserves 100% of decoded plain text even when `span_budget` is exhausted; runs past
+    /// the budget fall back to default foreground styling.
+    pub fn resolve_with_options(
+        &self,
+        palette: &AnsiPalette,
+        bold_weight: f32,
+        span_budget: Option<usize>,
+    ) -> (String, AnsiResolved) {
+        let bold_weight = clamp_bold_weight(bold_weight);
         let mut text = String::with_capacity(self.estimated_plain_bytes());
         let mut resolved = AnsiResolved::default();
+        let mut remaining = span_budget;
         for (i, line) in self.buf.lines.iter().enumerate() {
             if i > 0 {
                 text.push('\n');
             }
             let offset = text.len();
             text.push_str(&line.text);
-            for run in &line.runs {
-                palette.push_run(run, offset, bold_weight, &mut resolved);
+            if remaining != Some(0) {
+                for run in &line.runs {
+                    if remaining == Some(0) {
+                        break;
+                    }
+                    palette.push_run_bounded(run, offset, bold_weight, &mut remaining, &mut resolved);
+                }
             }
         }
         if self.buf.trailing_newline && !self.buf.lines.is_empty() {

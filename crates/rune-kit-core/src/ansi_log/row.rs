@@ -9,7 +9,7 @@ use rune::{
     Align, Color, El, ScrollSpec, SelectionStyle, TextHighlight, TextStyle, col, rich, row, text,
 };
 
-use super::palette::{AnsiPalette, AnsiResolved, DEFAULT_BOLD_WEIGHT, f32_hash_bits};
+use super::palette::{AnsiPalette, AnsiResolved, f32_hash_bits};
 use super::{AnsiLine, AnsiLog, find_in_line};
 use crate::search::Fold;
 use crate::syntax::hash_of;
@@ -34,6 +34,7 @@ pub(super) struct RowLook {
     pub(super) style: TextStyle,
     pub(super) line_px: f32,
     pub(super) bold_weight: f32,
+    pub(super) span_budget: Option<usize>,
     pub(super) palette: AnsiPalette,
     pub(super) wrap: bool,
     pub(super) wrap_anywhere: bool,
@@ -59,6 +60,8 @@ impl RowLook {
     pub(super) fn new(
         k: &Kit,
         style: TextStyle,
+        bold_weight: f32,
+        span_budget: Option<usize>,
         palette: AnsiPalette,
         wrap: bool,
         wrap_anywhere: bool,
@@ -75,7 +78,6 @@ impl RowLook {
         highlight_colors: FindHighlightColors,
     ) -> Self {
         let line_px = style.line_px();
-        let bold_weight = DEFAULT_BOLD_WEIGHT.max(style.weight);
         let gutter_bg = k.c.layer_01;
         let gutter_border = k.c.border_muted;
         let gutter_fg = k.c.text_faint;
@@ -84,6 +86,7 @@ impl RowLook {
             (
                 style,
                 f32_hash_bits(bold_weight),
+                span_budget,
                 palette,
                 wrap,
                 wrap_anywhere,
@@ -108,6 +111,7 @@ impl RowLook {
             style,
             line_px,
             bold_weight,
+            span_budget,
             palette,
             wrap,
             wrap_anywhere,
@@ -130,7 +134,21 @@ impl RowLook {
     }
 
     pub(super) fn build_row(&self, line: &AnsiLine, index: usize, extra_highlights: Vec<TextHighlight>) -> El {
-        let resolved = line.resolve_with_bold(&self.palette, self.bold_weight);
+        let mut remaining = self.span_budget;
+        self.build_row_with_budget(line, index, extra_highlights, &mut remaining)
+    }
+
+    pub(super) fn build_row_with_budget(
+        &self,
+        line: &AnsiLine,
+        index: usize,
+        extra_highlights: Vec<TextHighlight>,
+        remaining: &mut Option<usize>,
+    ) -> El {
+        let resolved = line.resolve_with_options(&self.palette, self.bold_weight, *remaining);
+        if let Some(rem) = remaining.as_mut() {
+            *rem = rem.saturating_sub(resolved.entry_count());
+        }
         let highlights = if let Some(query) = self.search_query.as_deref().filter(|q| !q.is_empty()) {
             let fold = Fold::default();
             let ranges = find_in_line(line.text(), query, self.search_case_sensitive, fold);
@@ -306,6 +324,7 @@ pub(super) fn wrap_static_scroll(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn finish_root(
     content: El,
     k: &Kit,
@@ -314,6 +333,7 @@ pub(super) fn finish_root(
     label: Option<String>,
     description: Option<String>,
     flex_grow: bool,
+    clip_rounded: bool,
 ) -> El {
     let mut root = col().role("log").child(content);
     if flex_grow {
@@ -327,7 +347,10 @@ pub(super) fn finish_root(
     }
     if !plain {
         let radius = k.field_metrics().radius;
-        root = root.radius(radius).clip_rounded(radius).fill(k.c.bg_base);
+        root = root.radius(radius).fill(k.c.bg_base);
+        if clip_rounded {
+            root = root.clip_rounded(radius);
+        }
         root = if k.forced.is_some() {
             root.border(1.0, k.c.text_base)
         } else {

@@ -69,10 +69,10 @@ pub(super) fn build_row_el(
     row_tree: Option<RowTreeBind<'_>>,
 ) -> El {
     let style = &spec.style;
-    let selected = st.is_selected(id);
+    let selected = spec.interactive_grid && st.is_selected(id);
     let mut r = rune_headless::table::aria_row(
         row().key(id.to_owned()),
-        Some(selected),
+        spec.interactive_grid.then_some(selected),
         Some(i + 2),
         row_tree.as_ref().map(|rt| rt.nesting),
     )
@@ -103,7 +103,7 @@ pub(super) fn build_row_el(
         }
         Color { a: 1.0, ..spec.bg }
     };
-    if spec.cursor_outline && st.multi && st.cursor.as_deref() == Some(id) {
+    if spec.interactive_grid && spec.cursor_outline && st.multi && st.cursor.as_deref() == Some(id) {
         r = r.outline(1.0, -1.0, spec.focus);
     }
     if let (Some(rt), Some(tv)) = (&row_tree, &spec.tree)
@@ -176,10 +176,23 @@ fn cell_inner(c: &TableColumn, cell: Cell, style: &TableStyle, selectable: bool,
     }
 }
 
-fn cell_el(c: &TableColumn, w: Width, cell: Cell, stretch: bool, spec: &RowSpec, row_tree: Option<&RowTreeBind<'_>>) -> El {
+fn make_cell_box(c: &TableColumn, cell_label: Option<String>, interactive_grid: bool) -> El {
+    if c.row_header {
+        rune_headless::table::aria_row_header(row(), cell_label.unwrap_or_default(), None)
+    } else {
+        let mut b = rune_headless::table::aria_cell(row(), interactive_grid, None, None);
+        if let Some(lbl) = cell_label {
+            b = b.label(lbl);
+        }
+        b
+    }
+}
+
+fn cell_el(c: &TableColumn, w: Width, mut cell: Cell, stretch: bool, spec: &RowSpec, row_tree: Option<&RowTreeBind<'_>>) -> El {
     let style = &spec.style;
+    let cell_label = cell.label.take();
     let inner = cell_inner(c, cell, style, spec.selectable_cells, spec.selection);
-    let mut cell_box = rune_headless::table::aria_cell(row(), true, None, None);
+    let mut cell_box = make_cell_box(c, cell_label, spec.interactive_grid);
     if !stretch {
         cell_box = cell_box.h_full();
     }
@@ -190,10 +203,11 @@ fn cell_el(c: &TableColumn, w: Width, cell: Cell, stretch: bool, spec: &RowSpec,
     }
 }
 
-fn spanned_cell_el(c: &TableColumn, cell: Cell, stretch: bool, spec: &RowSpec, tv: &TreeVisuals, rt: &RowTreeBind<'_>) -> El {
+fn spanned_cell_el(c: &TableColumn, mut cell: Cell, stretch: bool, spec: &RowSpec, tv: &TreeVisuals, rt: &RowTreeBind<'_>) -> El {
     let style = &spec.style;
+    let cell_label = cell.label.take();
     let inner = cell_inner(c, cell, style, spec.selectable_cells, spec.selection);
-    let mut cell_box = rune_headless::table::aria_cell(row(), true, None, None).w_full();
+    let mut cell_box = make_cell_box(c, cell_label, spec.interactive_grid).w_full();
     if !stretch {
         cell_box = cell_box.h_full();
     }
@@ -275,7 +289,7 @@ pub(super) fn header_row(
         if let Some(pin) = frozen {
             cell = window::apply_frozen(cell, pin, header_bg, style.rule);
         }
-        if c.sortable {
+        if c.sortable && bind.can_mutate_state() {
             let hover = if frozen.is_some() { window::opaque_over(header_bg, k.c.hover) } else { k.c.hover };
             cell = bind.bind_header_sort(k.apply_hover_motion(cell.cursor(Cursor::Pointer).hover(hover)), c.id.clone());
         }
@@ -285,7 +299,7 @@ pub(super) fn header_row(
             // The dragged header follows the pointer over its neighbours.
             cell = cell.offset(dx, 0.0).raise().fill(k.c.bg_base).layer_opacity(0.9);
         }
-        if c.resizable {
+        if c.resizable && bind.can_mutate_state() {
             let next = columns.get(j + 1).filter(|n| n.resizable).cloned();
             let fit_target = FitTarget {
                 style: *style,

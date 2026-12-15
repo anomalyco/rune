@@ -3,7 +3,7 @@
 
 use rune::{Color, El, SelectionStyle, TextHighlight, TextStyle, col, row};
 
-use super::palette::{AnsiPalette, DEFAULT_BOLD_WEIGHT};
+use super::palette::{AnsiPalette, resolve_bold_weight};
 use super::row::{
     DEFAULT_PAD_X, DEFAULT_PAD_Y, LogScrollBar, RowLook, build_static_gutter, build_styled_text, compute_gutter_width,
     finish_root, resolve_bar_style, wrap_static_scroll,
@@ -16,6 +16,8 @@ use crate::{FindHighlightColors, Kit, ScrollBar, ScrollBarStyle};
 /// [`LogView`](super::LogView).
 pub(super) struct AnsiViewOpts {
     pub(super) style: Option<TextStyle>,
+    pub(super) bold_weight: Option<f32>,
+    pub(super) span_budget: Option<usize>,
     pub(super) palette: Option<AnsiPalette>,
     pub(super) wrap: bool,
     pub(super) wrap_anywhere: bool,
@@ -46,6 +48,8 @@ impl Default for AnsiViewOpts {
     fn default() -> Self {
         Self {
             style: None,
+            bold_weight: None,
+            span_budget: None,
             palette: None,
             wrap: false,
             wrap_anywhere: false,
@@ -78,6 +82,7 @@ impl Default for AnsiViewOpts {
 pub(super) struct ResolvedAnsiView {
     pub(super) style: TextStyle,
     pub(super) line_px: f32,
+    pub(super) bold_weight: f32,
     pub(super) palette: AnsiPalette,
     pub(super) sel_color: Color,
     pub(super) hl_colors: FindHighlightColors,
@@ -89,6 +94,7 @@ impl AnsiViewOpts {
     pub(super) fn resolve(&self, log: &AnsiLog, k: &Kit) -> ResolvedAnsiView {
         let style = self.style.unwrap_or(k.ty.mono);
         let line_px = style.line_px();
+        let bold_weight = resolve_bold_weight(self.bold_weight, style.weight);
         let palette = self.palette.unwrap_or_else(|| AnsiPalette::from_kit(k));
         let sel_color = self.selection_color.unwrap_or_else(|| k.selection());
         let hl_colors = self.highlight_colors.unwrap_or_else(|| k.find_highlight_colors());
@@ -98,7 +104,7 @@ impl AnsiViewOpts {
         } else {
             0.0
         };
-        ResolvedAnsiView { style, line_px, palette, sel_color, hl_colors, bar_style, gutter_w }
+        ResolvedAnsiView { style, line_px, bold_weight, palette, sel_color, hl_colors, bar_style, gutter_w }
     }
 
     pub(super) fn into_row_look(
@@ -110,6 +116,8 @@ impl AnsiViewOpts {
         RowLook::new(
             k,
             r.style,
+            r.bold_weight,
+            self.span_budget,
             r.palette,
             self.wrap,
             self.wrap_anywhere,
@@ -128,7 +136,11 @@ impl AnsiViewOpts {
     }
 
     pub(super) fn finish_root(self, content: El, k: &Kit, flex_grow: bool) -> El {
-        finish_root(content, k, self.plain, self.width, self.label, self.description, flex_grow)
+        self.finish_root_clipped(content, k, flex_grow, true)
+    }
+
+    pub(super) fn finish_root_clipped(self, content: El, k: &Kit, flex_grow: bool, clip_rounded: bool) -> El {
+        finish_root(content, k, self.plain, self.width, self.label, self.description, flex_grow, clip_rounded)
     }
 }
 
@@ -138,6 +150,23 @@ macro_rules! impl_ansi_view_builders {
         /// Overrides the monospace [`TextStyle`](rune::TextStyle) (defaults to `kit.ty.mono`).
         pub fn style(mut self, style: rune::TextStyle) -> Self {
             self.opts.style = Some(style);
+            self
+        }
+
+        /// Overrides the font weight used for `SGR 1` bold runs (`100.0..=900.0`, honored directly
+        /// even below `600.0`; non-finite values are ignored). Defaults to `600.0.max(style.weight)`.
+        pub fn bold_weight(mut self, weight: f32) -> Self {
+            if weight.is_finite() {
+                self.opts.bold_weight = Some(weight.clamp(100.0, 900.0));
+            }
+            self
+        }
+
+        /// Caps total resolved style and decoration entries (`spans + strikes + overlines +
+        /// double_underlines`), preserving 100% of decoded plain text once the budget is exhausted
+        /// (`None` = unlimited).
+        pub fn span_budget(mut self, budget: usize) -> Self {
+            self.opts.span_budget = Some(budget);
             self
         }
 
@@ -334,6 +363,7 @@ pub struct AnsiLogView<'a> {
     log: &'a AnsiLog,
     opts: AnsiViewOpts,
     by_line: bool,
+    internal_scroll: bool,
     text_highlights: Vec<TextHighlight>,
     active_match: Option<usize>,
 }
@@ -341,7 +371,14 @@ pub struct AnsiLogView<'a> {
 impl<'a> AnsiLogView<'a> {
     /// Creates a selectable ANSI log view borrowing `log`.
     pub fn new(log: &'a AnsiLog) -> Self {
-        Self { log, opts: AnsiViewOpts::default(), by_line: true, text_highlights: Vec::new(), active_match: None }
+        Self {
+            log,
+            opts: AnsiViewOpts::default(),
+            by_line: true,
+            internal_scroll: true,
+            text_highlights: Vec::new(),
+            active_match: None,
+        }
     }
 
     impl_ansi_view_builders!();
@@ -349,6 +386,16 @@ impl<'a> AnsiLogView<'a> {
     /// Enables or disables [`El::by_line`] deferred paragraph shaping (`true` by default).
     pub fn by_line(mut self, on: bool) -> Self {
         self.by_line = on;
+        self
+    }
+
+    /// Controls whether the view wraps content in internal vertical/horizontal scroll containers
+    /// and outer rounded clipping (`true` by default, matching [`crate::CodeView`]).
+    ///
+    /// Pass `false` when embedding inside an outer scroll container or virtual list so scrolling
+    /// is not nested.
+    pub fn internal_scroll(mut self, on: bool) -> Self {
+        self.internal_scroll = on;
         self
     }
 
@@ -367,7 +414,6 @@ impl<'a> AnsiLogView<'a> {
     /// Builds the view [`El`] using semantic tokens from `k`.
     pub fn build(mut self, k: &Kit) -> El {
         let r = self.opts.resolve(self.log, k);
-        let bold_weight = DEFAULT_BOLD_WEIGHT.max(r.style.weight);
 
         let min_inner = match self.opts.height {
             Some(h) => (h - 2.0 * self.opts.pad_y).max(r.line_px),
@@ -392,12 +438,15 @@ impl<'a> AnsiLogView<'a> {
                 .min_h(min_inner + 2.0 * self.opts.pad_y)
                 .py(self.opts.pad_y)
                 .selection_group(self.opts.selectable);
+            let mut remaining = self.opts.span_budget;
             for (i, line) in self.log.lines().enumerate() {
-                stack = stack.child(look.build_row(line, i, Vec::new()).key(format_row_key(line.seq())));
+                stack = stack.child(
+                    look.build_row_with_budget(line, i, Vec::new(), &mut remaining).key(format_row_key(line.seq())),
+                );
             }
             stack
         } else {
-            let (decoded, resolved) = self.log.resolve_with_bold(&r.palette, bold_weight);
+            let (decoded, resolved) = self.log.resolve_with_options(&r.palette, r.bold_weight, self.opts.span_budget);
             let mut highlights = self.text_highlights;
             if let Some(query) = self.opts.search_query.as_deref()
                 && !query.is_empty()
@@ -439,13 +488,15 @@ impl<'a> AnsiLogView<'a> {
             }
 
             let mut pane = col().key("pane").py(self.opts.pad_y).px(self.opts.pad_x);
-            if !self.opts.wrap {
+            if !self.opts.wrap && self.internal_scroll {
                 pane = pane.w_full();
             }
             pane = pane.child(log_el);
 
             let slot = if self.opts.wrap {
                 pane.grow(1.0).shrink().min_w(0.0)
+            } else if !self.internal_scroll {
+                pane.grow(1.0).shrink_by(0.0)
             } else {
                 let x_vp = col().key("scroll-x").grow(1.0).shrink().min_w(0.0).scroll_x().child(pane);
                 match r.bar_style {
@@ -470,17 +521,21 @@ impl<'a> AnsiLogView<'a> {
             }
         };
 
-        let content = wrap_static_scroll(
-            body,
-            self.opts.height,
-            self.opts.max_height,
-            min_inner,
-            r.line_px,
-            self.opts.pad_y,
-            self.opts.stick_bottom,
-            r.bar_style,
-        );
+        let content = if self.internal_scroll {
+            wrap_static_scroll(
+                body,
+                self.opts.height,
+                self.opts.max_height,
+                min_inner,
+                r.line_px,
+                self.opts.pad_y,
+                self.opts.stick_bottom,
+                r.bar_style,
+            )
+        } else {
+            body.min_h(min_inner + 2.0 * self.opts.pad_y)
+        };
 
-        self.opts.finish_root(content, k, false)
+        self.opts.finish_root_clipped(content, k, false, self.internal_scroll)
     }
 }

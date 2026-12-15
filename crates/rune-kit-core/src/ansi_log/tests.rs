@@ -1,7 +1,7 @@
 use std::hash::{BuildHasher, RandomState};
 
 use rune::color::hex;
-use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
+use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, PaintCommand, Runtime, col};
 
 use super::*;
 use crate::Kit;
@@ -485,4 +485,232 @@ fn virtual_log_view_mounts_window_follows_tail_and_copies_clean_text() {
     rt_large.frame(1.0 / 60.0);
     assert_eq!(rt_large.state.log.line_count(), 500);
     assert_eq!(rt_large.state.log.evicted_lines(), 101);
+}
+
+#[test]
+fn resolve_with_options_enforces_span_budget_and_bold_weight() {
+    let pal = AnsiPalette::neutral(true);
+    let log = AnsiLog::parse(concat!(
+        "\x1b[1;31;9;53;21mone\x1b[0m ",
+        "\x1b[32mtwo\x1b[0m\n",
+        "\x1b[33mthree\x1b[0m ",
+        "\x1b[34mfour\x1b[0m\n",
+    ));
+    let expected_plain = log.plain_text();
+    assert_eq!(expected_plain, "one two\nthree four\n");
+
+    // Full resolution counts spans + strikes + overlines + double_underlines (4 + 1 + 1 + 1 = 7).
+    let (full_text, full) = log.resolve_with_options(&pal, 500.0, None);
+    assert_eq!(full_text, expected_plain);
+    assert_eq!(full.entry_count(), 7);
+    assert_eq!(full.spans[0].weight, Some(500.0), "explicit bold_weight < 600.0 must be honored directly");
+
+    // Non-finite falls back to 600.0; out-of-range clamps to 100.0..=900.0.
+    let line0 = log.line(0).expect("line 0");
+    assert_eq!(line0.resolve_with_options(&pal, f32::NAN, None).spans[0].weight, Some(600.0));
+    assert_eq!(line0.resolve_with_options(&pal, 40.0, None).spans[0].weight, Some(100.0));
+    assert_eq!(line0.resolve_with_options(&pal, 999.0, None).spans[0].weight, Some(900.0));
+
+    // Every span_budget cap preserves 100% of decoded plain text and bounds entry_count().
+    for budget in [0usize, 1, 2, 3, 5, 7, 20] {
+        let (txt, res) = log.resolve_with_options(&pal, 520.0, Some(budget));
+        assert_eq!(txt, expected_plain, "plain text must stay intact at budget {budget}");
+        assert_eq!(res.entry_count(), budget.min(7), "entry_count mismatch at budget {budget}");
+        let line_res = line0.resolve_with_options(&pal, 520.0, Some(budget));
+        assert_eq!(line_res.entry_count(), budget.min(5), "line entry_count mismatch at budget {budget}");
+    }
+}
+
+#[test]
+fn ansi_log_view_bold_weight_span_budget_and_internal_scroll() {
+    struct App {
+        log: AnsiLog,
+        wrap: bool,
+        line_numbers: bool,
+        internal_scroll: bool,
+        bold_weight: f32,
+        span_budget: Option<usize>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let pal = AnsiPalette::neutral(true)
+            .with_default_fg(Color::WHITE)
+            .with_color(1, Color::p3(0.95, 0.2, 0.2))
+            .with_color(2, Color::p3(0.2, 0.9, 0.3));
+        let mut v = AnsiLogView::new(&s.log)
+            .palette(pal)
+            .bold_weight(s.bold_weight)
+            .wrap(s.wrap)
+            .line_numbers(s.line_numbers)
+            .internal_scroll(s.internal_scroll)
+            .height(90.0);
+        if let Some(budget) = s.span_budget {
+            v = v.span_budget(budget);
+        }
+        col().key("outer").size(200.0, 110.0).scroll_xy().child(v.build(&k).key("ansi"))
+    }
+
+    let wide = format!("\x1b[1;31mBOLD\x1b[0m \x1b[32m{}\x1b[0m", "0123456789".repeat(8));
+    let mut log = AnsiLog::new();
+    log.push(&format!("{wide}\n"));
+    for i in 1..10 {
+        log.push(&format!("\x1b[31mr{i}\x1b[0m \x1b[32mg{i}\x1b[0m\n"));
+    }
+    log.finish();
+
+    let mut rt = Runtime::new(
+        App {
+            log,
+            wrap: false,
+            line_numbers: false,
+            internal_scroll: false,
+            bold_weight: 500.0,
+            span_budget: Some(2),
+        },
+        view,
+        (240.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    let snap = rt.frame_snapshot(0.0).snapshot;
+    let els = rt.elements();
+
+    // internal_scroll(false): omits inner scroll/scroll-x wrappers and outer rounded clip, expanding to natural size.
+    assert!(els.iter().all(|e| e.key.as_deref() != Some("scroll")));
+    assert!(els.iter().all(|e| e.key.as_deref() != Some("scroll-x")));
+    let ansi_el = els.iter().find(|e| e.key.as_deref() == Some("ansi")).expect("ansi root");
+    let has_root_rounded_clip = snap.commands.iter().any(|cmd| {
+        matches!(cmd, PaintCommand::PushClip(b) if b.radii.iter().any(|&r| r > 0.0) && (b.rect[0] - ansi_el.rect[0]).abs() < 1.0)
+    });
+    assert!(!has_root_rounded_clip, "internal_scroll(false) must omit outer clip_rounded");
+    let content_el = els.iter().find(|e| e.key.as_deref() == Some("content")).expect("content el");
+    assert!(content_el.rect[2] > 200.0, "unwrapped content expands naturally for outer scroll_xy");
+
+    // bold_weight(500.0) is honored directly (< 600.0) and single-block span_budget(2) caps colored runs at 2.
+    let mut bold_weights = Vec::new();
+    let mut colored_runs = 0usize;
+    for cmd in &snap.commands {
+        let PaintCommand::Text(run) = cmd else { continue };
+        if run.key.as_deref() != Some("content") {
+            continue;
+        }
+        if &run.display[run.bytes.clone()] == "BOLD" {
+            bold_weights.push(run.style.weight);
+        }
+        if run.color != Color::WHITE {
+            colored_runs += 1;
+        }
+    }
+    assert_eq!(bold_weights, vec![500.0], "explicit bold_weight(500.0) must not clamp up to 600.0");
+    assert_eq!(colored_runs, 2, "single-block span_budget(2) must cap colored runs at 2");
+
+    // Per-line `line_numbers && wrap` branch enforces span_budget across lines while keeping all text.
+    rt.update(|s, _| {
+        s.log = AnsiLog::parse(concat!(
+            "\x1b[31ma1\x1b[0m \x1b[32mb1\x1b[0m\n",
+            "\x1b[31ma2\x1b[0m \x1b[32mb2\x1b[0m\n",
+            "\x1b[31ma3\x1b[0m \x1b[32mb3\x1b[0m\n",
+        ));
+        s.wrap = true;
+        s.line_numbers = true;
+        s.internal_scroll = true;
+        s.span_budget = Some(3);
+    });
+    let wrapped_snap = rt.frame_snapshot(1.0 / 60.0).snapshot;
+    let wrapped_els = rt.elements();
+    assert!(wrapped_els.iter().any(|e| e.key.as_deref() == Some("scroll")));
+    let ansi_wrapped = wrapped_els.iter().find(|e| e.key.as_deref() == Some("ansi")).expect("ansi root");
+    let has_wrapped_clip = wrapped_snap.commands.iter().any(|cmd| {
+        matches!(cmd, PaintCommand::PushClip(b) if b.radii.iter().any(|&r| r > 0.0) && (b.rect[0] - ansi_wrapped.rect[0]).abs() < 1.0)
+    });
+    assert!(has_wrapped_clip, "internal_scroll(true) keeps outer clip_rounded");
+
+    let mut per_line_colored = 0usize;
+    let mut seen_a3_b3 = false;
+    for cmd in &wrapped_snap.commands {
+        let PaintCommand::Text(run) = cmd else { continue };
+        if run.key.as_deref() != Some("text") {
+            continue;
+        }
+        if run.color != Color::WHITE {
+            per_line_colored += 1;
+        }
+        if run.display.as_ref() == "a3 b3" {
+            seen_a3_b3 = true;
+        }
+    }
+    assert_eq!(per_line_colored, 3, "line_numbers && wrap must enforce view-wide span_budget(3)");
+    assert!(seen_a3_b3, "tail line text must remain intact after span_budget is exhausted");
+}
+
+#[test]
+fn log_view_invalidates_row_memo_when_bold_weight_or_span_budget_changes() {
+    struct App {
+        log: AnsiLog,
+        bold_weight: f32,
+        span_budget: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let pal = AnsiPalette::neutral(true)
+            .with_default_fg(Color::WHITE)
+            .with_color(1, Color::p3(0.95, 0.2, 0.2));
+        col().size(320.0, 120.0).child(
+            LogView::new(|st: &App| &st.log)
+                .palette(pal)
+                .bold_weight(s.bold_weight)
+                .span_budget(s.span_budget)
+                .height(100.0)
+                .build(s, &k)
+                .key("vlog"),
+        )
+    }
+
+    let log = AnsiLog::parse("\x1b[1;31mHEAD\x1b[0m plain\n");
+    let mut rt = Runtime::new(
+        App { log, bold_weight: 500.0, span_budget: 4 },
+        view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    let snap0 = rt.frame_snapshot(0.0).snapshot;
+    let head0 = snap0
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            PaintCommand::Text(r) if r.key.as_deref() == Some("text") && &r.display[r.bytes.clone()] == "HEAD" => Some(r),
+            _ => None,
+        })
+        .expect("HEAD run frame 0");
+    assert_eq!(head0.style.weight, 500.0);
+    assert_ne!(head0.color, Color::WHITE);
+
+    // Changing bold_weight invalidates RowLook.hash and updates the memoized row.
+    rt.update(|s, _| s.bold_weight = 750.0);
+    let snap1 = rt.frame_snapshot(1.0 / 60.0).snapshot;
+    let head1 = snap1
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            PaintCommand::Text(r) if r.key.as_deref() == Some("text") && &r.display[r.bytes.clone()] == "HEAD" => Some(r),
+            _ => None,
+        })
+        .expect("HEAD run frame 1");
+    assert_eq!(head1.style.weight, 750.0);
+
+    // Changing span_budget to 0 invalidates RowLook.hash and drops styled spans while keeping plain text.
+    rt.update(|s, _| s.span_budget = 0);
+    let snap2 = rt.frame_snapshot(2.0 / 60.0).snapshot;
+    let row_runs: Vec<_> = snap2
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            PaintCommand::Text(r) if r.key.as_deref() == Some("text") => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert!(!row_runs.is_empty());
+    assert!(row_runs.iter().all(|r| r.color == Color::WHITE));
+    assert!(row_runs.iter().any(|r| r.display.as_ref() == "HEAD plain"));
 }
