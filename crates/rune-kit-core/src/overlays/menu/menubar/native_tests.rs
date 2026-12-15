@@ -515,11 +515,16 @@ fn native_menu_bar_forwards_cx_app_menu_title_dynamically() {
         .iter()
         .filter_map(|child| child.get("name").and_then(|n| n.as_str()))
         .collect();
-    assert_eq!(titled_names, ["Rune", "File", "Edit", "View", "Window", "Help"]);
-
-    click_key(&mut rt, "app-bar-menu-Rune-trigger");
-    click_key(&mut rt, "app-bar-item-About Demo");
-    assert_eq!(rt.state.actions, ["about"]);
+    if cfg!(target_os = "ios") {
+        assert_eq!(titled_names, ["File", "Edit", "View", "Window", "Help"]);
+        assert!(live_el(&rt, "app-bar-menu-Rune-trigger").is_none());
+    } else {
+        assert_eq!(titled_names, ["Rune", "File", "Edit", "View", "Window", "Help"]);
+        assert!(live_el(&rt, "app-bar-menu-Rune-trigger").is_some());
+        click_key(&mut rt, "app-bar-menu-Rune-trigger");
+        click_key(&mut rt, "app-bar-item-About Demo");
+        assert_eq!(rt.state.actions, ["about"]);
+    }
 
     // Clearing via whitespace restores default ordering without slot 0.
     rt.set_app_menu_title(Some("   "));
