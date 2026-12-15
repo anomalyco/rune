@@ -1,0 +1,1 @@
+- Add `--split`, `--opt-level z|s|3|none`, and `--opt-by brotli` to `scripts/web-build.sh` with shared `chunk-loader.js`, main-only `wasm-bindgen` and `modulepreload`, and per-chunk `--size-report` / `--report-json` output.

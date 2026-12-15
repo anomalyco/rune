@@ -198,10 +198,15 @@ impl WindowHandle {
     pub fn close(&self) { self.send(|slot| WakeEvent::Window(slot, WindowRequest::Close)); }
     /// Borrow a raw native handle while alive. Platform thread restrictions still apply;
     /// do not retain an extracted pointer beyond the callback.
-    pub fn with_raw_handle<R>(&self, f: impl for<'a> FnOnce(winit::raw_window_handle::WindowHandle<'a>) -> R) -> Result<R, String> {
-        let window = self.window()?;
-        let handle = window.window_handle().map_err(|e| e.to_string())?;
-        Ok(f(handle))
+    pub fn with_raw_handle<R>(&self, f: impl for<'a> FnOnce(crate::raw_window_handle::WindowHandle<'a>) -> R) -> Result<R, String> {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        { let _ = f; Err("window is closed".into()) }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            let window = self.window()?;
+            let handle = window.window_handle().map_err(|e| e.to_string())?;
+            Ok(f(handle))
+        }
     }
     /// Borrow the display's raw native handle while the window is alive.
     ///
@@ -231,11 +236,16 @@ impl WindowHandle {
     /// ```
     pub fn with_raw_display_handle<R>(
         &self,
-        f: impl for<'a> FnOnce(winit::raw_window_handle::DisplayHandle<'a>) -> R,
+        f: impl for<'a> FnOnce(crate::raw_window_handle::DisplayHandle<'a>) -> R,
     ) -> Result<R, String> {
-        use winit::raw_window_handle::HasDisplayHandle;
-        let window = self.window()?;
-        let handle = window.display_handle().map_err(|e| e.to_string())?;
-        Ok(f(handle))
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        { let _ = f; Err("window is closed".into()) }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            use crate::raw_window_handle::HasDisplayHandle;
+            let window = self.window()?;
+            let handle = window.display_handle().map_err(|e| e.to_string())?;
+            Ok(f(handle))
+        }
     }
 }

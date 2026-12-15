@@ -1,8 +1,13 @@
 //! Frame-encoding, scanout-presentation, stage-observability, surface-statistics, and present-worker
 //! timing machinery owned by `rune-present`.
 
+pub mod build;
+#[cfg(test)]
+mod build_tests;
 pub mod encoded;
 pub mod fast_paths;
+
+pub use build::{LayerTargetAllocEvent, ObserverSession, PipelineBuildEvent};
 pub mod gpu;
 #[cfg(test)]
 mod gpu_tests;

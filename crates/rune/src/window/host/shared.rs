@@ -116,7 +116,7 @@ impl Host {
         shared.core.connect(prepared.waker.clone());
         let shared_core = shared.core.clone();
         let shortcuts = crate::shortcuts::Guard::attach(&shared, prepared.waker.clone(), false, wayland);
-        let menus = crate::native_menu::MenuGuard::attach(&shared, false);
+        let menus = crate::native_menu::hooks::attach(&shared, false);
 
         let SharedFrameConfig {
             vsync,

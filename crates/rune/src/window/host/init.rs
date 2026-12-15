@@ -52,7 +52,7 @@ impl HostWaker {
         let crate::window::Start { proxy, slot, gpu: gpu_pool, wayland, .. } = cx;
         // Before the menu guard, so custom items in Edit or Window join these menus.
         #[cfg(target_os = "macos")]
-        crate::native_menu::install_standard_menus(standard_menus);
+        crate::native_menu::hooks::install_standard_menus(standard_menus);
         #[cfg(not(target_os = "macos"))]
         let _ = standard_menus;
         native_handle.bind(proxy.clone(), slot, extract_startup_token);
@@ -324,7 +324,7 @@ impl Host {
         if let Some(seed) = layout_seed.clone() { rt.core_mut().offer_layout_seed(seed); }
         shared.core.connect(prepared.waker.clone());
         let shortcuts = crate::shortcuts::Guard::attach(&shared, prepared.waker.clone(), false, wayland);
-        let menus = crate::native_menu::MenuGuard::attach(&shared, false);
+        let menus = crate::native_menu::hooks::attach(&shared, false);
         let shared_core = shared.core.clone();
         let geometry = SpecGeometry { title: spec.title, size: spec.size, min_size: spec.min_size };
         let mut rt = match shared_state {

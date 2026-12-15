@@ -17,7 +17,7 @@ pub(crate) mod linux;
 
 #[cfg(test)]
 pub(crate) use caption::SERVER_EDGES_KEY;
-pub(crate) use caption::{BUTTONS_KEY, EDGES_KEY, FRAME_KEY, frame, resize_edges_frame};
+pub(crate) use caption::{BUTTONS_KEY, EDGES_KEY, FRAME_KEY, HEADERBAR_KEY, frame, resize_edges_frame, system_bar_height};
 
 /// The app draws its own titlebar across the top of the window, `height` points tall
 /// (`App::titlebar`, `WindowSpec::titlebar`). Plain data, the same on every platform:
@@ -299,11 +299,26 @@ pub(crate) struct Caption {
     /// a Linux frame's, on a resizable window that is neither maximized nor full screen, less
     /// the sides the compositor tiled.
     pub edges: linux::Sides,
+    /// Linux/Wayland default system CSD headerbar (no custom `App::titlebar`): reserves a
+    /// compact headerbar strip (`linux::SYSTEM_HEADERBAR_HEIGHT`) above the view with window
+    /// title text, `.window_drag()`, desktop `ButtonLayout` buttons, and resize edges.
+    pub system_bar: bool,
 }
 
 impl Caption {
     pub(crate) fn new(height: f32) -> Self {
-        Self { height, state: CaptionState::Idle, maximized: false, minimizable: true, maximizable: true, hidden: false, mirrored: crate::labels::rtl(), layout: None, edges: linux::Sides::NONE }
+        Self { height, state: CaptionState::Idle, maximized: false, minimizable: true, maximizable: true, hidden: false, mirrored: crate::labels::rtl(), layout: None, edges: linux::Sides::NONE, system_bar: false }
+    }
+
+    /// Applies per-commit `Cx::set_titlebar` / `Cx::titlebar_height` overrides to a custom
+    /// titlebar caption; leaves Rune's default system headerbar untouched.
+    pub(crate) fn with_view_titlebar(self, set: TitlebarSet) -> Self {
+        if self.system_bar {
+            return self;
+        }
+        let height = set.height.or(set.titlebar.map(|t| t.height())).unwrap_or(self.height);
+        let hidden = self.hidden || set.titlebar.is_some_and(|t| !t.has_controls());
+        Self { height, hidden, ..self }
     }
 
     /// The caption of Rune's own frame on Linux (`linux`) for a window in this state:
@@ -328,6 +343,19 @@ impl Caption {
                 left: free(window.tiled.left),
             },
             ..Self::new(height)
+        }
+    }
+
+    /// Rune's compact 36 pt GPU system headerbar on Linux/Wayland compositors without server-side
+    /// decorations (default system chrome without custom `App::titlebar`).
+    #[cfg_attr(
+        not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+        allow(dead_code)
+    )]
+    pub(crate) fn system_headerbar(layout: linux::ButtonLayout, window: linux::WindowState) -> Self {
+        Self {
+            system_bar: true,
+            ..Self::own_frame(linux::SYSTEM_HEADERBAR_HEIGHT, layout, window)
         }
     }
 

@@ -1,0 +1,1 @@
+- Fix core runtime focus retention, identity `nodes_gen` chaining for `PaintKeep` and `prev_summary`, stale-focus row pinning in eager scroll culling, unscrolled virtual viewport resize fallback, remount scratch pre-reservation, exiting-tail `lost_from` lookup in `focus_next_in`, and auto-pose gating for virtual viewports with `HAS_UNBOXED_SHAPE`.
