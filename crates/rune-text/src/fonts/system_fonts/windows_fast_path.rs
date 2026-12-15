@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::sync::OnceLock;
 
-use parley::fontique::{Attributes, Blob, Collection, FamilyId};
+use crate::fonts::blob::FontBlob as Blob;
+use crate::fonts::collection::{FamilyId, FontCollection as Collection};
+use crate::fonts::locale::Attributes;
 
 use crate::TextSystem;
 use crate::fonts::aliases::FamilyAliases;
@@ -113,7 +115,7 @@ pub(super) fn needs_windows_text_symbols(chars: &[char]) -> bool {
 /// `msyh*.ttc` blob) so duplicate TTC faces (`Microsoft YaHei UI`) are not added to CJK fallback
 /// lists.
 pub(super) fn select_msyh_cjk_family(
-    collection: &mut Collection,
+    collection: &Collection,
     aliases: &FamilyAliases,
     added: &[FamilyId],
 ) -> Vec<FamilyId> {
@@ -177,7 +179,7 @@ fn resolve_entries_in<F>(
     mut probe: F,
 ) -> Option<Vec<PreloadedFont>>
 where
-    F: FnMut(&Path) -> Option<Option<Blob<u8>>>,
+    F: FnMut(&Path) -> Option<Option<Blob>>,
 {
     if requested == 0 {
         return Some(Vec::new());
@@ -361,13 +363,13 @@ impl TextSystem {
         let mut cjk_changed = false;
         if !entries.is_empty() {
             let added = load_preloaded(
-                &mut self.font_cx.collection,
+                &mut self.fonts,
                 &mut self.family_aliases,
                 &mut self.font_files,
                 entries,
             );
             let selected =
-                select_msyh_cjk_family(&mut self.font_cx.collection, &self.family_aliases, &added);
+                select_msyh_cjk_family(&self.fonts, &self.family_aliases, &added);
             if !selected.is_empty() {
                 registered_yahei = true;
                 cjk_changed |= self.record_system_cjk_ids(selected);
@@ -388,7 +390,7 @@ impl TextSystem {
     pub(super) fn filter_covered_system_cjk(&mut self, chars: &mut Vec<char>, attributes: Attributes) {
         if !chars.is_empty() && !self.fallbacks.system_cjk.is_empty() {
             let mut cov = FamilyCoverage::from_ids(self.fallbacks.system_cjk.clone(), attributes);
-            chars.retain(|&ch| !cov.covers(&mut self.font_cx, ch));
+            chars.retain(|&ch| !cov.covers(&self.fonts, ch));
         }
     }
 
@@ -417,7 +419,7 @@ impl TextSystem {
             Vec::new()
         } else {
             let ids = load_preloaded(
-                &mut self.font_cx.collection,
+                &mut self.fonts,
                 &mut self.family_aliases,
                 &mut self.font_files,
                 entries,
@@ -454,7 +456,7 @@ impl TextSystem {
         }
         if !missing.is_empty() && !added.is_empty() {
             let mut cov = FamilyCoverage::from_ids(added, attributes);
-            missing.retain(|&ch| !cov.covers(&mut self.font_cx, ch));
+            missing.retain(|&ch| !cov.covers(&self.fonts, ch));
         }
     }
 

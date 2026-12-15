@@ -296,7 +296,7 @@ impl<S: 'static> Runtime<S> {
         /// ```
         driver pub fn back_gesture(&mut self, event: crate::BackGestureEvent) -> bool;
         #[cfg(any(all(target_os = "ios", feature = "accessibility"), test))]
-        driver pub(crate) fn perform_magic_tap_node(&mut self, target: accesskit::NodeId) -> bool;
+        driver pub(crate) fn perform_magic_tap_node(&mut self, target: rune_a11y::NodeId) -> bool;
 
         // ── Keys, IME, physical & modifiers ────────────────────────────────────────────────────────
 

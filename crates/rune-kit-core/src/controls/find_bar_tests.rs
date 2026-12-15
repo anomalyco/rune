@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use rune::{
-    ClipboardContent, Color, Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, TextEdit, col, text,
+    ClipboardContent, Color, Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, TextEdit, Tx, col, text,
 };
 
 use super::{FindBar, FindBarAppearance, format_status};
@@ -767,4 +767,204 @@ fn pairs_with_search_fold() {
     rt.key(shift_key(Key::Enter));
     rt.frame(0.0);
     assert_eq!(find_a11y(&rt.accessibility_json(), "status").unwrap()["name"], "2 of 3");
+}
+
+#[test]
+fn input_trailing_placement_and_clear_button_flow() {
+    struct S {
+        query: TextEdit,
+        active: Option<usize>,
+        total: usize,
+        clears: usize,
+        closes: usize,
+        case_sensitive: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let toggle = IconButton::new(k.glyph.check_small)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Regular)
+            .label("Match case")
+            .pressed(s.case_sensitive)
+            .on_press(|s: &mut S| s.case_sensitive = !s.case_sensitive)
+            .build(&k)
+            .key("match-case");
+        let mut bar = FindBar::new(&s.query)
+            .width(Some(480.0))
+            .input_key("search-query")
+            .matches(s.active, s.total)
+            .option(toggle)
+            .on_edit(|s: &mut S| &mut s.query)
+            .on_change(|s: &mut S, _| {
+                s.total = usize::from(!s.query.text.is_empty());
+                s.active = (s.total > 0).then_some(0);
+            })
+            .on_close(|s: &mut S, _| s.closes += 1);
+        if !s.query.text.is_empty() {
+            bar = bar.input_trailing(
+                IconButton::new(k.glyph.clear)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Regular)
+                    .label("Clear search")
+                    .on_press(|s: &mut S, tx: &mut Tx| {
+                        s.clears += 1;
+                        s.query.replace_text("");
+                        s.active = None;
+                        s.total = 0;
+                        tx.focus("search-query", false);
+                    })
+                    .build(&k)
+                    .key("clear"),
+            );
+        }
+        col().padding(12.0).child(bar.build(&k).key("find"))
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            query: TextEdit::new("rust"),
+            active: Some(1),
+            total: 4,
+            clears: 0,
+            closes: 0,
+            case_sensitive: false,
+        },
+        view,
+        (560.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let input = find_el_path(&rt, "find/search-query/value/input").rect;
+    let trailing = find_el_path(&rt, "find/search-query/trailing").rect;
+    let clear = find_el_path(&rt, "find/search-query/trailing/clear").rect;
+    let options = find_el_path(&rt, "find/options").rect;
+    let status = find_el_path(&rt, "find/status").rect;
+    let divider = find_el_path(&rt, "find/divider").rect;
+    let prev = find_el_path(&rt, "find/prev").rect;
+    let next = find_el_path(&rt, "find/next").rect;
+    let close = find_el_path(&rt, "find/close").rect;
+
+    assert!(clear[2] > 0.0 && clear[3] > 0.0);
+    assert!(clear[0] >= trailing[0] - 0.5 && clear[0] + clear[2] <= trailing[0] + trailing[2] + 0.5);
+    assert!(input[0] + input[2] < trailing[0], "trailing slot sits right of query input");
+    assert!(trailing[0] + trailing[2] < options[0], "trailing slot sits left of options");
+    assert!(options[0] + options[2] < status[0], "options sits left of status");
+    assert!(status[0] + status[2] < divider[0], "status sits left of divider");
+    assert!(divider[0] + divider[2] < prev[0], "divider sits left of prev");
+    assert!(prev[0] + prev[2] < next[0], "prev sits left of next");
+    assert!(next[0] + next[2] < close[0], "next sits left of close");
+    assert_eq!(find_a11y(&rt.accessibility_json(), "status").unwrap()["name"], "2 of 4");
+
+    // Clicking Clear empties the query once, hides match status, keeps bar open, and refocuses input.
+    click_el(&mut rt, "clear");
+    assert_eq!(rt.state.clears, 1);
+    assert!(rt.state.query.text.is_empty());
+    assert_eq!(rt.state.closes, 0);
+    assert!(find_a11y(&rt.accessibility_json(), "status").is_none());
+    assert!(find_el_path(&rt, "find/search-query/value/input").focused);
+
+    // Direct typing immediately enters text into the refocused query input.
+    rt.key(key_ev(Key::Text("a".into())));
+    rt.frame(0.0);
+    assert_eq!(rt.state.query.text, "a");
+    assert_eq!(find_a11y(&rt.accessibility_json(), "status").unwrap()["name"], "1 of 1");
+}
+
+#[test]
+fn input_trailing_keyboard_routing_and_disabled_state() {
+    struct S {
+        query: TextEdit,
+        disabled: bool,
+        clears: usize,
+        steps: usize,
+        closes: usize,
+        pane_up_escapes: usize,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let clear = IconButton::new(k.glyph.clear)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Regular)
+            .label("Clear search")
+            .press_on_return(true)
+            .on_press(|s: &mut S| s.clears += 1)
+            .build(&k)
+            .key("clear");
+        col()
+            .key("pane")
+            .padding(12.0)
+            .on_key_up(|s: &mut S, ev, _| {
+                if ev.key == Key::Escape {
+                    s.pane_up_escapes += 1;
+                    return true;
+                }
+                false
+            })
+            .child(
+                FindBar::new(&s.query)
+                    .width(Some(420.0))
+                    .matches(Some(0), 3)
+                    .disabled(s.disabled)
+                    .input_trailing(clear)
+                    .on_edit(|s: &mut S| &mut s.query)
+                    .on_step(|s: &mut S, _, _| s.steps += 1)
+                    .on_close(|s: &mut S, _| s.closes += 1)
+                    .build(&k)
+                    .key("find"),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            query: TextEdit::new("rust"),
+            disabled: false,
+            clears: 0,
+            steps: 0,
+            closes: 0,
+            pane_up_escapes: 0,
+        },
+        view,
+        (500.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Enter on focused input_trailing activates it instead of invoking on_step.
+    rt.update(|_, tx| tx.focus("clear", true));
+    rt.frame(0.0);
+    assert!(find_el_path(&rt, "find/query/trailing/clear").focused);
+    rt.key(key_ev(Key::Enter));
+    rt.frame(0.0);
+    assert_eq!(rt.state.clears, 1);
+    assert_eq!(rt.state.steps, 0);
+
+    // Bare Escape while input_trailing is focused closes the bar once and swallows key-up.
+    rt.key(key_ev(Key::Escape));
+    rt.repeat_key(key_ev(Key::Escape));
+    rt.frame(0.0);
+    let _queued = rt.key_up(key_ev(Key::Escape));
+    rt.frame(0.0);
+    assert_eq!(rt.state.closes, 1);
+    assert_eq!(rt.state.pane_up_escapes, 0);
+
+    // Disabling FindBar marks input_trailing disabled and blocks focus, pointer, and keyboard.
+    rt.update(|s, _| s.disabled = true);
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    let find = find_a11y(&tree, "find").unwrap();
+    assert!(has_state(find_a11y(find, "clear").unwrap(), "disabled"));
+    assert!(!find_el_path(&rt, "find/query/trailing/clear").focused);
+
+    rt.update(|_, tx| tx.focus("clear", true));
+    rt.frame(0.0);
+    assert!(!find_el_path(&rt, "find/query/trailing/clear").focused);
+
+    click_el(&mut rt, "clear");
+    rt.key(key_ev(Key::Enter));
+    rt.key(key_ev(Key::Text(" ".into())));
+    rt.frame(0.0);
+    assert_eq!(rt.state.clears, 1);
 }

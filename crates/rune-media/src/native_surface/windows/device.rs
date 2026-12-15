@@ -6,7 +6,7 @@
 use ::windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence, ID3D12Resource};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use wgpu::hal::api::Dx12;
+use rune_gpu::hal::api::Dx12;
 
 /// One NV12 picture Rune's video decoder (`video::windows`) wrote into a shared texture it opened
 /// on Rune's D3D12 device. Rune samples its two planes in place (`with_plane_slice`): no copy.
@@ -67,7 +67,7 @@ pub fn adapter_luid() -> Option<(i32, u32)> {
 }
 
 /// Remembers `device`'s adapter for [`adapter_luid`]; nothing off D3D12.
-pub(crate) fn note_adapter(device: &wgpu::Device) {
+pub(crate) fn note_adapter(device: &rune_gpu::Device) {
     // SAFETY: the raw device is only asked for its LUID.
     let Some(hal) = (unsafe { device.as_hal::<Dx12>() }) else { return };
     // SAFETY: a plain query on the live device.
@@ -81,7 +81,7 @@ pub(crate) fn note_adapter(device: &wgpu::Device) {
 }
 
 /// After the submission that drew a decoded picture: the decoder may write its texture again.
-pub(crate) fn release_decoded(queue: &wgpu::Queue, planes: &DecodedPlanes, value: u64) {
+pub(crate) fn release_decoded(queue: &rune_gpu::Queue, planes: &DecodedPlanes, value: u64) {
     // SAFETY: the raw queue only gets a signal, ordered after work wgpu already submitted.
     if let Some(raw) = unsafe { queue.as_hal::<Dx12>() } {
         // SAFETY: as above; the fence is live and belongs to this device.

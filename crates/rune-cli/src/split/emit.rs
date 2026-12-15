@@ -72,6 +72,11 @@ impl IndexMaps {
 
 /// Emits a valid, content-determined WebAssembly binary for one [`ModulePlan`] and validates it.
 pub fn emit_module(module: &ParsedModule, plan: &ModulePlan) -> Result<Vec<u8>, CliError> {
+    emit_module_with_names(module, plan, false)
+}
+
+/// Emits one [`ModulePlan`], optionally including a remapped `name` custom section (subsection `1`).
+pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_names: bool) -> Result<Vec<u8>, CliError> {
     let mut maps = IndexMaps::new();
 
     let mut next_func_idx = 0u32;
@@ -379,6 +384,9 @@ pub fn emit_module(module: &ParsedModule, plan: &ModulePlan) -> Result<Vec<u8>, 
         if custom.name == "target_features" || plan.owner == Owner::Main {
             write_custom_section(&custom.name, &custom.data, &mut out);
         }
+    }
+    if include_names {
+        crate::split::names::emit_name_section(module, plan, &maps.func_map, &mut out);
     }
 
     validate_wasm(&out, &plan.name)?;

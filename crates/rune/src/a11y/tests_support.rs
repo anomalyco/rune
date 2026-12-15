@@ -23,7 +23,7 @@ pub(super) fn actions(v: &Value) -> Vec<&str> {
 }
 
 /// The AccessKit node keyed `key`, with its id.
-pub(super) fn ak_node<'a>(tree: &'a accesskit::TreeUpdate, key: &str) -> (accesskit::NodeId, &'a accesskit::Node) {
+pub(super) fn ak_node<'a>(tree: &'a rune_a11y::TreeUpdate, key: &str) -> (rune_a11y::NodeId, &'a rune_a11y::Node) {
     tree.nodes
         .iter()
         .find(|(_, n)| n.author_id() == Some(key))

@@ -49,7 +49,7 @@ impl Drop for TestSharedFence {
 }
 
 fn make_shared_texture(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     prefix: &str,
     width: u32,
     height: u32,
@@ -103,7 +103,7 @@ fn make_shared_texture(
     }
 }
 
-fn make_shared_fence(device: &wgpu::Device, prefix: &str) -> TestSharedFence {
+fn make_shared_fence(device: &rune_gpu::Device, prefix: &str) -> TestSharedFence {
     // SAFETY: borrows the raw DX12 device to create a shared fence for testing.
     let hal = unsafe { device.as_hal::<Dx12>() }.expect("DX12 backend");
     let raw = hal.raw_device();
@@ -314,14 +314,14 @@ fn shared_fence_zero_and_renderer_drop_retire_safely() {
             .in_flight_fences_counter();
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 ..Default::default()
@@ -350,7 +350,7 @@ fn shared_fence_zero_and_renderer_drop_retire_safely() {
 
     // Once the device polls, the barrier submission completes and drops the retained fence.
     gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(rune_gpu::PollType::wait_indefinitely())
         .unwrap();
     gpu.assert_alive();
     assert_eq!(
@@ -408,7 +408,7 @@ fn shared_importer_batches_multiple_surfaces_and_fence_retirement_into_one_submi
     );
 
     gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(rune_gpu::PollType::wait_indefinitely())
         .unwrap();
     for i in 0..3 {
         // SAFETY: plain read of completed fence value after poll.
@@ -446,7 +446,7 @@ fn shared_importer_batches_multiple_surfaces_and_fence_retirement_into_one_submi
 }
 
 fn try_make_shared_d3d12_array(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     width: u32,
     height: u32,
     array_size: u16,
@@ -507,7 +507,7 @@ fn shared_d3d12_bgra_nv12_and_p010_array_slices_import_with_color_and_peak_nits(
     else {
         return;
     };
-    let mut renderer = SurfaceRenderer::new(&device, wgpu::TextureFormat::Rgba16Float);
+    let mut renderer = SurfaceRenderer::new(&device, rune_gpu::TextureFormat::Rgba16Float);
     let surface = NativeSurface::new();
 
     // BGRA8 2-slice array works on every D3D12 adapter (including WARP).
@@ -526,7 +526,7 @@ fn shared_d3d12_bgra_nv12_and_p010_array_slices_import_with_color_and_peak_nits(
             (16, 16),
         );
         assert_eq!(surface.last_error(), None);
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     }
 
     // NV12 2-slice texture array via safe SharedTexture::from_d3d12_resource(.., slice = 1).
@@ -557,7 +557,7 @@ fn shared_d3d12_bgra_nv12_and_p010_array_slices_import_with_color_and_peak_nits(
             (16, 16),
         );
         assert_eq!(surface.last_error(), None);
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     }
 
     // P010 HDR BT.2020 PQ 2-slice array via GpuFrame::from_d3d12_resource.
@@ -584,7 +584,7 @@ fn shared_d3d12_bgra_nv12_and_p010_array_slices_import_with_color_and_peak_nits(
             (16, 16),
         );
         assert_eq!(surface.last_error(), None);
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     }
 }
 
@@ -672,7 +672,7 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
             (12, 12),
         );
         assert_eq!(surface.last_error(), None);
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     }
     assert!(
         bridge.slot_count() <= 2,
@@ -729,7 +729,7 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
             (16, 16),
         );
         assert_eq!(surface.last_error(), None);
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     }
 }
 
@@ -761,7 +761,7 @@ fn shared_importer_reuses_cached_hal_wrappers_caps_opened_at_6_and_trims_idle_co
     assert_eq!(
         renderer.windows_importer().unwrap().source_wrap_count(),
         2,
-        "CachedTexture must reuse its wgpu::Texture HAL wrapper across frames"
+        "CachedTexture must reuse its rune_gpu::Texture HAL wrapper across frames"
     );
 
     // 2. Opening 8 distinct shared textures caps cached shared handles at OPENED == 6.
@@ -786,7 +786,7 @@ fn shared_importer_reuses_cached_hal_wrappers_caps_opened_at_6_and_trims_idle_co
         }
     }
     gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(rune_gpu::PollType::wait_indefinitely())
         .unwrap();
     let imp = renderer.windows_importer().unwrap();
     assert_eq!(
@@ -805,7 +805,7 @@ fn shared_importer_reuses_cached_hal_wrappers_caps_opened_at_6_and_trims_idle_co
     let drain_enc = gpu.device.create_command_encoder(&Default::default());
     renderer.submit(&gpu.queue, drain_enc);
     gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(rune_gpu::PollType::wait_indefinitely())
         .unwrap();
     renderer.trim_unused();
     assert_eq!(

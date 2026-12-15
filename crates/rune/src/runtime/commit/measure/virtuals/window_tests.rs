@@ -477,7 +477,7 @@ fn frame0_prefix_bootstrap_skips_heterogeneous_heights_and_hydrates_lazy_lists_a
     let listbox_size = a11y_update
         .nodes
         .iter()
-        .find_map(|(_, node)| (node.role() == accesskit::Role::ListBox).then(|| node.size_of_set()))
+        .find_map(|(_, node)| (node.role() == rune_a11y::Role::ListBox).then(|| node.size_of_set()))
         .flatten();
     assert_eq!(
         listbox_size,

@@ -110,6 +110,9 @@ impl DiffState {
     pub fn set_wrap(&mut self, wrap: bool) {
         if self.wrap != wrap {
             self.wrap = wrap;
+            if let Some(e) = self.edit.as_mut() {
+                e.set_wrap(wrap);
+            }
             self.rev += 1;
         }
     }

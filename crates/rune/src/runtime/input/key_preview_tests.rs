@@ -446,7 +446,7 @@ fn on_key_preview_does_not_make_container_focusable_or_tab_stop() {
         assert!(!box_el.focusable, "on_key_preview container must not be focusable");
         let tree = rt.accessibility_tree();
         if let Some((_, ak)) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("preview-box")) {
-            assert!(!ak.supports_action(accesskit::Action::Focus), "on_key_preview container must not advertise Action::Focus");
+            assert!(!ak.supports_action(rune_a11y::Action::Focus), "on_key_preview container must not advertise Action::Focus");
         }
 
         // Clicking an unfocusable child inside the preview container must NOT focus the container.

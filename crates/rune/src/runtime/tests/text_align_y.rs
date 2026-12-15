@@ -441,7 +441,7 @@ fn accessibility_tree_web_mirror_html_export_and_idle_frame_respect_align_y() {
     let tree = rt.accessibility_tree();
     let run_y = |prefix: &str| -> f64 {
         tree.nodes.iter()
-            .find(|(_, n)| n.role() == accesskit::Role::TextRun && n.value().is_some_and(|v| v.starts_with(prefix)))
+            .find(|(_, n)| n.role() == rune_a11y::Role::TextRun && n.value().is_some_and(|v| v.starts_with(prefix)))
             .and_then(|(_, n)| n.bounds())
             .expect("TextRun bounds")
             .y0

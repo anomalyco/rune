@@ -729,6 +729,7 @@ impl RuntimeCore {
         self.paint.layer_scroll_fade_blurs.iter().for_each(|d| note(d.layer_instance));
         self.paint.layer_drop_shadows.iter().for_each(|d| note(d.layer_instance));
         self.paint.backdrop_filters.iter().for_each(|d| note(d.instance));
+        self.paint.effect_backdrops.iter().for_each(|d| note(d.at));
         (limit, floor)
     }
 

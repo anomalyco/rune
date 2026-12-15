@@ -26,7 +26,7 @@ fn draw_on(gfx: &mut Gfx, rt: &mut Runtime<State>, gpu: &Gpu, ui_ren: &mut Rende
     };
     gfx.render(&mut frame);
     ui_ren.submit(&gpu.queue, encoder);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
 }
 
 #[test]
@@ -54,7 +54,7 @@ fn showreel_gfx_rebuilds_fx_renderer_when_device_key_changes() {
     let errors: Arc<Mutex<Vec<String>>> = Arc::default();
     {
         let errors = errors.clone();
-        gpu2.device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+        gpu2.device.on_uncaptured_error(Arc::new(move |e: rune_gpu::Error| {
             errors.lock().unwrap().push(e.to_string());
         }));
     }
@@ -119,7 +119,7 @@ fn showreel_gfx_records_fx_uploads_into_frame_encoder() {
     let errors: Arc<Mutex<Vec<String>>> = Arc::default();
     {
         let errors = errors.clone();
-        gpu.device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+        gpu.device.on_uncaptured_error(Arc::new(move |e: rune_gpu::Error| {
             errors.lock().unwrap().push(e.to_string());
         }));
     }

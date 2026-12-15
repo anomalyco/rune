@@ -2,7 +2,7 @@
 //! `accessibility_json()`, incremental updates, web DOM mirror/patches/focus proxy,
 //! and static HTML export (`--html`).
 
-use accesskit::AriaCurrent as AkAriaCurrent;
+use rune_a11y::AriaCurrent as AkAriaCurrent;
 use serde_json::{Value, json};
 
 use crate::edit::{Key, KeyEvent, Mods};
@@ -14,7 +14,7 @@ fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     v["children"].as_array()?.iter().find_map(|c| find(c, key))
 }
 
-fn ak_node<'a>(tree: &'a accesskit::TreeUpdate, key: &str) -> (accesskit::NodeId, &'a accesskit::Node) {
+fn ak_node<'a>(tree: &'a rune_a11y::TreeUpdate, key: &str) -> (rune_a11y::NodeId, &'a rune_a11y::Node) {
     tree.nodes
         .iter()
         .find(|(_, n)| n.author_id() == Some(key))

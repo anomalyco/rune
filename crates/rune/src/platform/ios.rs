@@ -18,6 +18,8 @@
 
 #[cfg(all(target_os = "ios", feature = "accessibility"))]
 mod accessibility;
+#[cfg(test)]
+mod background_poll_tests;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) mod chrome;
 #[cfg(test)]

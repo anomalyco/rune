@@ -17,8 +17,8 @@ const MOD_INTEL_GEN12_RC_CCS_CC: u64 = 0x0100_0000_0000_0008;
 const MOD_AMD_GFX11_TILED: u64 = 0x0200_0000_1800_0904;
 const MOD_ARM_AFBC: u64 = 0x0800_0000_0000_0011;
 
-fn base_features() -> wgpu::Features {
-    wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
+fn base_features() -> rune_gpu::Features {
+    rune_gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
 }
 
 fn plane(offset: u32, stride: u32, modifier: u64, fd_len: i64, dev_ino: Option<(u64, u64)>) -> PlaneMeta {
@@ -87,18 +87,18 @@ fn drm_fourcc_constants_match_kernel_little_endian_codes() {
 #[test]
 fn supported_format_mappings_match_vulkan_and_wgpu_formats() {
     let cases = [
-        (DRM_FORMAT_ARGB8888, VkFormatTag::B8G8R8A8Unorm, wgpu::TextureFormat::Bgra8Unorm, [wgpu::TextureFormat::Bgra8Unorm; 2], Format::Bgra, Format::Bgra, Transfer::Srgb, 1, false, false, true),
-        (DRM_FORMAT_XRGB8888, VkFormatTag::B8G8R8A8Unorm, wgpu::TextureFormat::Bgra8Unorm, [wgpu::TextureFormat::Bgra8Unorm; 2], Format::Bgra, Format::Bgra, Transfer::Srgb, 1, true, false, true),
-        (DRM_FORMAT_ABGR8888, VkFormatTag::R8G8B8A8Unorm, wgpu::TextureFormat::Rgba8Unorm, [wgpu::TextureFormat::Rgba8Unorm; 2], Format::Bgra, Format::Bgra, Transfer::Srgb, 1, false, false, true),
-        (DRM_FORMAT_XBGR8888, VkFormatTag::R8G8B8A8Unorm, wgpu::TextureFormat::Rgba8Unorm, [wgpu::TextureFormat::Rgba8Unorm; 2], Format::Bgra, Format::Bgra, Transfer::Srgb, 1, true, false, true),
-        (DRM_FORMAT_ABGR2101010, VkFormatTag::A2B10G10R10UnormPack32, wgpu::TextureFormat::Rgb10a2Unorm, [wgpu::TextureFormat::Rgb10a2Unorm; 2], Format::Bgra, Format::Bgra, Transfer::Srgb, 1, false, false, true),
-        (DRM_FORMAT_XBGR2101010, VkFormatTag::A2B10G10R10UnormPack32, wgpu::TextureFormat::Rgb10a2Unorm, [wgpu::TextureFormat::Rgb10a2Unorm; 2], Format::Bgra, Format::Bgra, Transfer::Srgb, 1, true, false, true),
-        (DRM_FORMAT_ARGB2101010, VkFormatTag::A2R10G10B10UnormPack32, wgpu::TextureFormat::Rgb10a2Unorm, [wgpu::TextureFormat::Rgb10a2Unorm; 2], Format::Bgra, Format::Bgra, Transfer::Srgb, 1, false, true, false),
-        (DRM_FORMAT_XRGB2101010, VkFormatTag::A2R10G10B10UnormPack32, wgpu::TextureFormat::Rgb10a2Unorm, [wgpu::TextureFormat::Rgb10a2Unorm; 2], Format::Bgra, Format::Bgra, Transfer::Srgb, 1, true, true, false),
-        (DRM_FORMAT_ABGR16161616F, VkFormatTag::R16G16B16A16Sfloat, wgpu::TextureFormat::Rgba16Float, [wgpu::TextureFormat::Rgba16Float; 2], Format::Rgba16Float, Format::Rgba16Float, Transfer::Linear, 1, false, false, true),
-        (DRM_FORMAT_XBGR16161616F, VkFormatTag::R16G16B16A16Sfloat, wgpu::TextureFormat::Rgba16Float, [wgpu::TextureFormat::Rgba16Float; 2], Format::Rgba16Float, Format::Rgba16Float, Transfer::Linear, 1, true, false, true),
-        (DRM_FORMAT_NV12, VkFormatTag::G8B8R82Plane420Unorm, wgpu::TextureFormat::NV12, [wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm], Format::Nv12Video, Format::Nv12Full, Transfer::Bt709, 2, false, false, false),
-        (DRM_FORMAT_P010, VkFormatTag::G10X6B10X6R10X62Plane420Unorm3Pack16, wgpu::TextureFormat::P010, [wgpu::TextureFormat::R16Unorm, wgpu::TextureFormat::Rg16Unorm], Format::P010Video, Format::P010Full, Transfer::Bt709, 2, false, false, false),
+        (DRM_FORMAT_ARGB8888, VkFormatTag::B8G8R8A8Unorm, rune_gpu::TextureFormat::Bgra8Unorm, [rune_gpu::TextureFormat::Bgra8Unorm; 2], Format::Bgra, Format::Bgra, Transfer::Srgb, 1, false, false, true),
+        (DRM_FORMAT_XRGB8888, VkFormatTag::B8G8R8A8Unorm, rune_gpu::TextureFormat::Bgra8Unorm, [rune_gpu::TextureFormat::Bgra8Unorm; 2], Format::Bgra, Format::Bgra, Transfer::Srgb, 1, true, false, true),
+        (DRM_FORMAT_ABGR8888, VkFormatTag::R8G8B8A8Unorm, rune_gpu::TextureFormat::Rgba8Unorm, [rune_gpu::TextureFormat::Rgba8Unorm; 2], Format::Bgra, Format::Bgra, Transfer::Srgb, 1, false, false, true),
+        (DRM_FORMAT_XBGR8888, VkFormatTag::R8G8B8A8Unorm, rune_gpu::TextureFormat::Rgba8Unorm, [rune_gpu::TextureFormat::Rgba8Unorm; 2], Format::Bgra, Format::Bgra, Transfer::Srgb, 1, true, false, true),
+        (DRM_FORMAT_ABGR2101010, VkFormatTag::A2B10G10R10UnormPack32, rune_gpu::TextureFormat::Rgb10a2Unorm, [rune_gpu::TextureFormat::Rgb10a2Unorm; 2], Format::Bgra, Format::Bgra, Transfer::Srgb, 1, false, false, true),
+        (DRM_FORMAT_XBGR2101010, VkFormatTag::A2B10G10R10UnormPack32, rune_gpu::TextureFormat::Rgb10a2Unorm, [rune_gpu::TextureFormat::Rgb10a2Unorm; 2], Format::Bgra, Format::Bgra, Transfer::Srgb, 1, true, false, true),
+        (DRM_FORMAT_ARGB2101010, VkFormatTag::A2R10G10B10UnormPack32, rune_gpu::TextureFormat::Rgb10a2Unorm, [rune_gpu::TextureFormat::Rgb10a2Unorm; 2], Format::Bgra, Format::Bgra, Transfer::Srgb, 1, false, true, false),
+        (DRM_FORMAT_XRGB2101010, VkFormatTag::A2R10G10B10UnormPack32, rune_gpu::TextureFormat::Rgb10a2Unorm, [rune_gpu::TextureFormat::Rgb10a2Unorm; 2], Format::Bgra, Format::Bgra, Transfer::Srgb, 1, true, true, false),
+        (DRM_FORMAT_ABGR16161616F, VkFormatTag::R16G16B16A16Sfloat, rune_gpu::TextureFormat::Rgba16Float, [rune_gpu::TextureFormat::Rgba16Float; 2], Format::Rgba16Float, Format::Rgba16Float, Transfer::Linear, 1, false, false, true),
+        (DRM_FORMAT_XBGR16161616F, VkFormatTag::R16G16B16A16Sfloat, rune_gpu::TextureFormat::Rgba16Float, [rune_gpu::TextureFormat::Rgba16Float; 2], Format::Rgba16Float, Format::Rgba16Float, Transfer::Linear, 1, true, false, true),
+        (DRM_FORMAT_NV12, VkFormatTag::G8B8R82Plane420Unorm, rune_gpu::TextureFormat::NV12, [rune_gpu::TextureFormat::R8Unorm, rune_gpu::TextureFormat::Rg8Unorm], Format::Nv12Video, Format::Nv12Full, Transfer::Bt709, 2, false, false, false),
+        (DRM_FORMAT_P010, VkFormatTag::G10X6B10X6R10X62Plane420Unorm3Pack16, rune_gpu::TextureFormat::P010, [rune_gpu::TextureFormat::R16Unorm, rune_gpu::TextureFormat::Rg16Unorm], Format::P010Video, Format::P010Full, Transfer::Bt709, 2, false, false, false),
     ];
     assert_eq!(cases.len(), SUPPORTED_FORMATS.len());
     for (fourcc, vk, hal, copy, fmt_vid, fmt_full, transfer, planes, opaque, swap_rb, direct_ok) in cases {
@@ -167,7 +167,7 @@ fn linear_validation_preserves_legacy_argb8888_and_covers_all_new_formats() {
 
     let ab24 = [plane(256, 4352, DRM_FORMAT_MOD_LINEAR, 256 + 4352 * 2424, Some((7, 2)))];
     let v = validate_buffer_planes(&ab24, [1080, 2424], DRM_FORMAT_ABGR8888).unwrap();
-    assert_eq!(v.spec.hal_format, wgpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(v.spec.hal_format, rune_gpu::TextureFormat::Rgba8Unorm);
 
     let f16_short = [plane(0, 64 * 4, DRM_FORMAT_MOD_LINEAR, 64 * 4 * 16, None)];
     assert!(validate_buffer_planes(&f16_short, [64, 16], DRM_FORMAT_ABGR16161616F).is_err());
@@ -327,9 +327,9 @@ fn plan_import_prefers_direct_sample_and_falls_back_to_copy_cleanly() {
     let copy_only_1 = [copy_props(DRM_FORMAT_MOD_LINEAR, 1, true, false)];
     let sampled_only_1 = [sampled_props(MOD_ARM_AFBC, 1, true, false)];
     let all_feats = base_features()
-        | wgpu::Features::TEXTURE_FORMAT_NV12
-        | wgpu::Features::TEXTURE_FORMAT_P010
-        | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        | rune_gpu::Features::TEXTURE_FORMAT_NV12
+        | rune_gpu::Features::TEXTURE_FORMAT_P010
+        | rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM;
 
     // Direct-sampleable alpha formats select DirectSample { opaque_alpha: false }.
     for fourcc in [
@@ -444,8 +444,8 @@ fn feature_gating_controls_import_formats_and_plan_binding() {
         _ => linear_1.as_slice(),
     };
 
-    assert!(build_import_formats(wgpu::Features::empty(), lookup).is_empty());
-    assert!(check_format_features(lookup_format(DRM_FORMAT_ARGB8888).unwrap(), wgpu::Features::empty()).is_err());
+    assert!(build_import_formats(rune_gpu::Features::empty(), lookup).is_empty());
+    assert!(check_format_features(lookup_format(DRM_FORMAT_ARGB8888).unwrap(), rune_gpu::Features::empty()).is_err());
 
     let base_pairs = build_import_formats(base_features(), lookup);
     assert_eq!(base_pairs.len(), 10);
@@ -461,9 +461,9 @@ fn feature_gating_controls_import_formats_and_plan_binding() {
     // SAMPLED-only modifier is advertised ONLY for direct-sampleable formats, never AR30/XR30/NV12/P010.
     let sampled_only = [sampled_props(MOD_ARM_AFBC, 1, true, false)];
     let all_feats = base_features()
-        | wgpu::Features::TEXTURE_FORMAT_NV12
-        | wgpu::Features::TEXTURE_FORMAT_P010
-        | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        | rune_gpu::Features::TEXTURE_FORMAT_NV12
+        | rune_gpu::Features::TEXTURE_FORMAT_P010
+        | rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM;
     let sampled_pairs = build_import_formats(all_feats, |_| sampled_only.as_slice());
     assert_eq!(sampled_pairs.len(), 8);
     assert!(sampled_pairs.contains(&(DRM_FORMAT_ARGB8888, MOD_ARM_AFBC)));
@@ -474,14 +474,14 @@ fn feature_gating_controls_import_formats_and_plan_binding() {
 
     let nv12_spec = lookup_format(DRM_FORMAT_NV12).unwrap();
     assert!(plan_import_binding(nv12_spec, DRM_FORMAT_MOD_LINEAR, 2, true, &linear_2, base_features()).is_err());
-    let with_nv12 = base_features() | wgpu::Features::TEXTURE_FORMAT_NV12;
+    let with_nv12 = base_features() | rune_gpu::Features::TEXTURE_FORMAT_NV12;
     assert!(plan_import_binding(nv12_spec, DRM_FORMAT_MOD_LINEAR, 2, true, &linear_2, with_nv12).is_ok());
     assert!(build_import_formats(with_nv12, lookup).contains(&(DRM_FORMAT_NV12, DRM_FORMAT_MOD_LINEAR)));
 
     let p010_spec = lookup_format(DRM_FORMAT_P010).unwrap();
-    let only_p010 = base_features() | wgpu::Features::TEXTURE_FORMAT_P010;
-    let only_16norm = base_features() | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
-    let both_p010 = only_p010 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+    let only_p010 = base_features() | rune_gpu::Features::TEXTURE_FORMAT_P010;
+    let only_16norm = base_features() | rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+    let both_p010 = only_p010 | rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM;
     assert!(check_format_features(p010_spec, only_p010).is_err());
     assert!(check_format_features(p010_spec, only_16norm).is_err());
     assert!(!build_import_formats(only_p010, lookup).iter().any(|(f, _)| *f == DRM_FORMAT_P010));

@@ -1,4 +1,4 @@
-use accesskit::{Node as AkNode, Role};
+use rune_a11y::{Node as AkNode, Role};
 
 use crate::color::Color;
 use crate::el::{col, el, rich, text};

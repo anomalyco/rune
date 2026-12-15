@@ -1,7 +1,7 @@
 //! Regression tests for Linux AT-SPI `TableCell` column/row header resolution and vendored
 //! `accesskit_atspi_common` / `accesskit_unix` patch parity (`#5071`).
 
-use accesskit::Role;
+use rune_a11y::Role;
 
 use super::tests_support::ak_node;
 use crate::{Cx, El, Env, Runtime, col, row, text};

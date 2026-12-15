@@ -10,6 +10,9 @@ compile_error!(
     "web does not support Rune's hot or native-file-dialog features; disable them for wasm32"
 );
 
+#[cfg(any(target_os = "macos", target_arch = "wasm32"))]
+extern crate rune_window as winit;
+
 mod app;
 #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 #[path = "tooling/devtools.rs"]
@@ -304,7 +307,7 @@ pub(crate) use window::titlebar;
 
 /// AccessKit's types, for [`El::on_a11y_action`], [`Runtime::accessibility_tree`] and [`Runtime::accessibility_action`].
 pub use a11y::AccessibilityLink;
-pub use accesskit;
+pub use rune_a11y as accesskit;
 pub use app::{
     App, AppHandle, CloseResponse, FocusExit, GpuFallback, GpuFallbackStage, IslandHandle,
     IslandMemory, IslandMemorySharing, MAX_SAVED_STATE_BYTES, QuitResponse,

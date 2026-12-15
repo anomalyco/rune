@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use accesskit::{Action as Ak, ActionData, ActionRequest, Node as AkNode, Role, TextPosition, TextSelection as AkSel, TreeId};
+use rune_a11y::{Action as Ak, ActionData, ActionRequest, Node as AkNode, Role, TextPosition, TextSelection as AkSel, TreeId};
 
 use super::runs;
 use super::{has_replaced_labels, spoken_slice, spoken_text};
@@ -56,7 +56,7 @@ fn mount_single<S: 'static>(state: S, view: fn(&S, &mut Cx<S>) -> El) -> Runtime
     rt
 }
 
-fn text_runs_for<'a>(tree: &'a accesskit::TreeUpdate, key: &str) -> (&'a AkNode, Vec<(accesskit::NodeId, &'a AkNode)>) {
+fn text_runs_for<'a>(tree: &'a rune_a11y::TreeUpdate, key: &str) -> (&'a AkNode, Vec<(rune_a11y::NodeId, &'a AkNode)>) {
     let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(key)).expect("node keyed so");
     let runs = node
         .children()
@@ -341,7 +341,7 @@ fn plain_selectable_text_without_uncopied_stays_unmodified_and_toggling_uncopied
     );
     assert_run_invariants(&rt, "plain", "ab");
 }
-fn assert_tree_free_of(tree: &accesskit::TreeUpdate, forbidden: &str) {
+fn assert_tree_free_of(tree: &rune_a11y::TreeUpdate, forbidden: &str) {
     for (id, node) in &tree.nodes {
         for s in [node.label(), node.value(), node.description()].into_iter().flatten() {
             assert!(
@@ -819,7 +819,7 @@ fn grid_rows_300_col_chunks_at_255_without_duplicate_word_starts_and_maps_caret(
     let (node, runs) = text_runs_for(&tree, "term");
     assert_eq!(runs.len(), 3, "300-col row splits into 2 chunks plus 1 chunk for row 1");
     for (idx, (_, run)) in runs.iter().enumerate() {
-        assert_eq!(run.text_direction(), Some(accesskit::TextDirection::LeftToRight));
+        assert_eq!(run.text_direction(), Some(rune_a11y::TextDirection::LeftToRight));
         let lengths = run.character_lengths();
         assert!(lengths.len() <= 255, "run {idx} exceeded 255 chars: {}", lengths.len());
         assert_eq!(run.character_positions().unwrap().len(), lengths.len());

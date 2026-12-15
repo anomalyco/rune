@@ -16,7 +16,7 @@ impl LightRenderer {
 
     /// Blocking read of the last submitted frame's pass times. Call after the encoder from `render` was submitted.
     /// Turns timing on, so with timing off this returns `None` and the next frame is timed.
-    pub fn read_timings(&self, device: &wgpu::Device) -> Option<Timings> {
+    pub fn read_timings(&self, device: &rune_gpu::Device) -> Option<Timings> {
         self.timing.store(true, Ordering::Relaxed);
         if !self.timed {
             return None;
@@ -25,8 +25,8 @@ impl LightRenderer {
         let slice = read.slice(..);
         // A map that failed (a lost device) shows as `get_mapped_range`'s error below; a lost or
         // removed device reads as no timings.
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        rune_staging::health::poll(device, wgpu::PollType::wait_indefinitely()).ok()?;
+        slice.map_async(rune_gpu::MapMode::Read, |_| {});
+        rune_staging::health::poll(device, rune_gpu::PollType::wait_indefinitely()).ok()?;
         let mut ticks = [0u64; QUERIES as usize];
         {
             let data = slice.get_mapped_range().ok()?;
@@ -59,18 +59,18 @@ impl LightRenderer {
         if self.timed_gi { QUERIES - 1 } else { 5 }
     }
 
-    pub(super) fn queries(device: &wgpu::Device) -> (wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer) {
-        let qs = device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("light ts"), ty: wgpu::QueryType::Timestamp, count: QUERIES });
-        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+    pub(super) fn queries(device: &rune_gpu::Device) -> (rune_gpu::QuerySet, rune_gpu::Buffer, rune_gpu::Buffer) {
+        let qs = device.create_query_set(&rune_gpu::QuerySetDescriptor { label: Some("light ts"), ty: rune_gpu::QueryType::Timestamp, count: QUERIES });
+        let resolve = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("light ts resolve"),
             size: QUERIES as u64 * 8,
-            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            usage: rune_gpu::BufferUsages::QUERY_RESOLVE | rune_gpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let read = device.create_buffer(&wgpu::BufferDescriptor {
+        let read = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("light ts read"),
             size: QUERIES as u64 * 8,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         (qs, resolve, read)
