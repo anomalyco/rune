@@ -65,6 +65,9 @@ mod test_support_tests;
 mod wake_tests;
 
 #[cfg(test)]
+mod read_anchors_tests;
+
+#[cfg(test)]
 mod tests;
 
 /// What a handler may say about the commit it causes.

@@ -208,42 +208,119 @@ fn common_filter_keeps_one_offscreen_scroll_buffer_and_root_exception() {
     assert_eq!(common_filter(&tree.node_by_id(NodeId(6)).unwrap()), FilterResult::ExcludeSubtree);
 }
 
-#[cfg(feature = "accesskit-compat")]
 #[test]
-fn ak_compat_round_trips_nodes_and_action_requests() {
-    use crate::ak_compat::{from_ak_action_request, to_ak_tree_update};
-    use crate::{ActionData, CustomAction};
+fn shared_tree_transaction_explicit_remove_and_eq_ignoring_geometry() {
+    use crate::{DetachMode, NodeEntry, SharedA11yTree};
+
+    assert!(core::mem::size_of::<NodeEntry>() <= 152);
+
+    let shared = SharedA11yTree::empty();
+    assert!(shared.read().is_empty());
 
     let mut root = Node::new(Role::Window);
-    root.set_children([NodeId(2)]);
+    root.set_children([NodeId(1), NodeId(2)]);
     let mut btn = Node::new(Role::Button);
-    btn.set_label("Submit");
-    btn.set_author_id("submit");
-    btn.add_action(Action::Click);
-    btn.add_action(Action::CustomAction);
-    btn.set_custom_actions([CustomAction { id: 7, description: "Pin".into() }]);
+    btn.set_label("Save");
+    btn.set_bounds(Rect::new(0.0, 0.0, 80.0, 24.0));
+    let mut lbl = Node::new(Role::Label);
+    lbl.set_value("Ready");
 
-    let ak_update = to_ak_tree_update(full_update(
+    shared.write().reset_full_with_prints(
+        TreeInfo::new(NodeId(0)),
+        TreeId::ROOT,
         NodeId(1),
-        NodeId(2),
-        vec![(NodeId(1), root), (NodeId(2), btn)],
-    ));
-    assert_eq!(ak_update.nodes.len(), 2);
-    assert_eq!(ak_update.nodes[1].1.label(), Some("Submit"));
-    assert_eq!(ak_update.nodes[1].1.custom_actions().len(), 1);
-    assert_eq!(ak_update.nodes[1].1.custom_actions()[0].id, 7);
+        1,
+        vec![
+            (NodeId(0), root.clone(), 10),
+            (NodeId(1), btn.clone(), 11),
+            (NodeId(2), lbl.clone(), 12),
+        ],
+    );
+    shared.write().set_host_focused(true);
 
-    let req = from_ak_action_request(accesskit::ActionRequest {
-        action: accesskit::Action::CustomAction,
-        target_tree: accesskit::TreeId::ROOT,
-        target_node: accesskit::NodeId(2),
-        data: Some(accesskit::ActionData::CustomAction(7)),
-    });
-    assert_eq!(req.action, Action::CustomAction);
-    assert_eq!(req.target_tree, TreeId::ROOT);
-    assert_eq!(req.target_node, NodeId(2));
-    assert_eq!(req.data, Some(ActionData::CustomAction(7)));
+    {
+        let tree = shared.read();
+        assert_eq!(tree.node_count(), 3);
+        assert_eq!(tree.entry(NodeId(1)).unwrap().print, 11);
+        assert_eq!(tree.entry(NodeId(1)).unwrap().pass, 1);
+        assert_eq!(tree.tracked_node_heap_bytes(), tree.exact_node_heap_bytes());
+    }
+
+    // `eq_ignoring_geometry` ignores bounds and transform, even when NodeMore only holds transform.
+    let mut moved_btn = btn.clone();
+    moved_btn.set_bounds(Rect::new(10.0, 20.0, 90.0, 44.0));
+    moved_btn.set_transform(Affine::translate((5.0, 6.0)));
+    assert_ne!(btn, moved_btn);
+    assert!(btn.eq_ignoring_geometry(&moved_btn));
+    assert!(moved_btn.eq_ignoring_geometry(&btn));
+
+    let mut renamed_btn = moved_btn.clone();
+    renamed_btn.set_label("Saved");
+    assert!(!btn.eq_ignoring_geometry(&renamed_btn));
+
+    // ScrolledOnly equal-node upsert is a zero-event fast path.
+    let mut log = Log::default();
+    shared.write().transact(
+        UpdateKind::ScrolledOnly,
+        DetachMode::Explicit,
+        NodeId(1),
+        |tx| {
+            let outcome = tx.upsert(NodeId(1), btn.clone(), 99, 2, true);
+            assert!(!outcome.changed);
+        },
+        &mut log,
+    );
+    assert!(log.updated.is_empty());
+    assert_eq!(shared.read().entry(NodeId(1)).unwrap().print, 99);
+    assert_eq!(shared.read().entry(NodeId(1)).unwrap().pass, 2);
+
+    // Explicit removal + root update delivers node_removed with pre-tx NodeRef intact.
+    let mut root2 = Node::new(Role::Window);
+    root2.set_children([NodeId(1)]);
+    let mut log = Log::default();
+    shared.write().transact(
+        UpdateKind::Incremental,
+        DetachMode::Explicit,
+        NodeId(1),
+        |tx| {
+            let out = tx.upsert(NodeId(0), root2, 20, 3, false);
+            assert!(out.structure_changed);
+            assert!(tx.mark_pass(NodeId(1), 3));
+            assert!(tx.remove_known(NodeId(2)));
+        },
+        &mut log,
+    );
+    assert_eq!(log.removed, vec![NodeId(2)]);
+    assert!(!shared.read().contains_node(NodeId(2)));
+    assert_eq!(
+        shared.read().tracked_node_heap_bytes(),
+        shared.read().exact_node_heap_bytes()
+    );
+
+    // Focus-only O(1) swap.
+    let mut log = Log::default();
+    shared.write().apply_focus_only(NodeId(0), &mut log);
+    assert_eq!(log.focus_moves, vec![(Some(NodeId(1)), Some(NodeId(0)))]);
+
+    // Cyclic children graphs terminate cleanly in link_parents without infinite loops.
+    let mut cyc_root = Node::new(Role::Window);
+    cyc_root.set_children([NodeId(10)]);
+    let mut cyc_a = Node::new(Role::Group);
+    cyc_a.set_children([NodeId(11)]);
+    let mut cyc_b = Node::new(Role::Group);
+    cyc_b.set_children([NodeId(10), NodeId(0)]);
+    let cyc_tree = A11yTree::new(
+        full_update(
+            NodeId(0),
+            NodeId(0),
+            vec![(NodeId(0), cyc_root), (NodeId(10), cyc_a), (NodeId(11), cyc_b)],
+        ),
+        true,
+    );
+    assert_eq!(cyc_tree.node_by_id(NodeId(10)).unwrap().parent_id(), Some(NodeId(0)));
+    assert_eq!(cyc_tree.node_by_id(NodeId(11)).unwrap().parent_id(), Some(NodeId(10)));
 }
+
 #[test]
 fn reparenting_existing_child_into_new_container_keeps_child_and_updates_parent() {
     let mut root = Node::new(Role::Window);
@@ -400,4 +477,84 @@ fn relations_change_flag_fires_independently_and_text_run_skips_node_more() {
     run.set_character_widths([8.0; 5]);
     run.set_word_starts([0]);
     assert!(run.more_ref().is_none(), "plain TextRun must not allocate NodeMore");
+}
+#[test]
+fn incremental_relink_rejects_root_back_edge_and_ancestor_cycles() {
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1)]);
+    let mut parent = Node::new(Role::Group);
+    parent.set_children([NodeId(2)]);
+    let mut child = Node::new(Role::Group);
+    child.set_label("Leaf");
+
+    let mut tree = A11yTree::new(
+        full_update(
+            NodeId(0),
+            NodeId(0),
+            vec![(NodeId(0), root), (NodeId(1), parent), (NodeId(2), child)],
+        ),
+        true,
+    );
+
+    // Attempt to make `child` list both `root` (root back-edge), `parent` (ancestor cycle),
+    // and `child` itself (self-loop) in an incremental update.
+    let mut bad_child = Node::new(Role::Group);
+    bad_child.set_label("Leaf");
+    bad_child.set_children([NodeId(0), NodeId(1), NodeId(2)]);
+    let mut log = Log::default();
+    tree.apply_update(
+        TreeUpdate {
+            nodes: vec![(NodeId(2), bad_child)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+        &mut log,
+    );
+
+    assert_eq!(tree.node_by_id(NodeId(0)).unwrap().parent_id(), None);
+    assert_eq!(tree.node_by_id(NodeId(1)).unwrap().parent_id(), Some(NodeId(0)));
+    assert_eq!(tree.node_by_id(NodeId(2)).unwrap().parent_id(), Some(NodeId(1)));
+    // Ancestor walk (e.g. `transform()`) terminates cleanly with zero cycles.
+    let _ = tree.node_by_id(NodeId(2)).unwrap().transform();
+}
+
+#[test]
+fn panicking_transaction_body_rolls_back_nodes_and_clears_scratch() {
+    use crate::{DetachMode, NoopChangeHandler};
+
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1)]);
+    let mut btn = Node::new(Role::Button);
+    btn.set_label("Original");
+    let mut tree = A11yTree::new(
+        full_update(NodeId(0), NodeId(1), vec![(NodeId(0), root), (NodeId(1), btn)]),
+        true,
+    );
+    let before_bytes = tree.tracked_node_heap_bytes();
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tree.transact(
+            UpdateKind::Incremental,
+            DetachMode::Explicit,
+            NodeId(0),
+            |tx| {
+                let mut mutated = Node::new(Role::Button);
+                mutated.set_label("Mutated before panic");
+                let _ = tx.upsert(NodeId(1), mutated, 42, 2, false);
+                let extra = Node::new(Role::Label);
+                let _ = tx.upsert(NodeId(99), extra, 43, 2, false);
+                panic!("simulated body unwind");
+            },
+            &mut NoopChangeHandler,
+        );
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(tree.node_by_id(NodeId(1)).unwrap().label().as_deref(), Some("Original"));
+    assert_eq!(tree.node_by_id(NodeId(1)).unwrap().parent_id(), Some(NodeId(0)));
+    assert!(!tree.contains_node(NodeId(99)));
+    assert_eq!(tree.focus_id(), NodeId(1));
+    assert_eq!(tree.tracked_node_heap_bytes(), before_bytes);
+    assert_eq!(tree.tracked_node_heap_bytes(), tree.exact_node_heap_bytes());
 }

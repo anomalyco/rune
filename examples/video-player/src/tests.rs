@@ -1,7 +1,7 @@
 use super::*;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-use rune::accesskit::{Action, ActionData};
-use rune::accesskit::Role;
+use rune::a11y::{Action, ActionData};
+use rune::a11y::Role;
 use std::sync::Arc;
 
 fn test_viewer(clip: Player) -> Viewer {

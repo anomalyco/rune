@@ -248,6 +248,18 @@ impl OutlineStore {
         self.dirty_texels = (end > 0).then_some((self.texel_base, end));
         false
     }
+
+    /// Returns the cached entry for `key` if present without invoking extraction or scratch.
+    #[inline]
+    pub(crate) fn cached_glyph(&self, key: &super::Key) -> Option<super::Found> {
+        self.glyphs.get(key).map(|g| g.map_or(super::Found::Empty, super::Found::Outline))
+    }
+
+    /// Records a glyph key that produced no outline (e.g. space) in the bounded empty-glyph cache.
+    #[inline]
+    pub(crate) fn record_empty(&mut self, key: super::Key) {
+        self.record_empty_glyph(key);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

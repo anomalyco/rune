@@ -39,6 +39,27 @@ pub(crate) fn enqueue_focus_event_if_applicable(
     });
 }
 
+pub(crate) fn with_change_handler(
+    events: &mut Vec<QueuedEvent>,
+    node_id_map: &mut NodeIdMap,
+    accessibility_focus: &mut Option<i32>,
+    hover_target: &mut Option<i32>,
+    tree: &mut A11yTree,
+    apply: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
+) {
+    let mut handler = AdapterChangeHandler {
+        events,
+        node_id_map,
+        accessibility_focus,
+        hover_target,
+        enqueued_window_content_changed: false,
+        checked_text_change: FxHashSet::default(),
+    };
+    apply(tree, &mut handler);
+    handler.prune_excluded_virtual_view(tree, *handler.accessibility_focus);
+    handler.prune_excluded_virtual_view(tree, *handler.hover_target);
+}
+
 pub(crate) fn update_tree(
     events: &mut Vec<QueuedEvent>,
     node_id_map: &mut NodeIdMap,

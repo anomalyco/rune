@@ -1,5 +1,6 @@
 # Third-Party Notices (`rune-a11y`)
 
+`crates/rune-a11y` has zero runtime or build dependency on external `accesskit*` crates.
 Portions of `crates/rune-a11y` (including the macOS `NSAccessibility` bridge in `src/macos/`,
 the Windows UI Automation bridge in `src/windows/`, the Linux AT-SPI2 D-Bus bridge in `src/linux/`,
 the Android `AccessibilityNodeProvider` bridge in `src/android/`, the 2D geometry primitives in

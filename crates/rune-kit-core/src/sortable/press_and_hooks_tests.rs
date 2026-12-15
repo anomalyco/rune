@@ -430,7 +430,7 @@ fn sortable_item_builtin_press_and_double_press_work_in_eager_and_virtual_lists(
         // Slot retains role = ListItem when SortableItem::on_press is attached.
         let tree = rt.accessibility_tree();
         let has_listitem = tree.nodes.iter().any(|(_, n)| {
-            n.role() == rune::accesskit::Role::ListItem && n.label() == Some("a")
+            n.role() == rune::a11y::Role::ListItem && n.label() == Some("a")
         });
         assert!(has_listitem, "slot must keep listitem role (virtual={use_virtual})");
 
@@ -852,7 +852,7 @@ fn assert_selection_a11y(rt: &Runtime<SelectionA11yApp>, expected: [bool; 3], ta
         let (_, node) = tree
             .nodes
             .iter()
-            .find(|(_, n)| n.role() == rune::accesskit::Role::ListItem && n.label() == Some(labels[i]))
+            .find(|(_, n)| n.role() == rune::a11y::Role::ListItem && n.label() == Some(labels[i]))
             .unwrap_or_else(|| panic!("missing ListItem a11y node {} ({tag})", labels[i]));
         let want_a11y = expected[i].then_some(true);
         assert_eq!(node.is_selected(), want_a11y, "a11y is_selected mismatch for {} ({tag})", labels[i]);

@@ -37,7 +37,7 @@ fn polite_announcements<S: 'static>(rt: &Runtime<S>) -> Vec<String> {
         .nodes
         .into_iter()
         .filter_map(|(_, n)| {
-            (n.live() == Some(rune::accesskit::Live::Polite))
+            (n.live() == Some(rune::a11y::Live::Polite))
                 .then(|| n.label().map(str::to_owned))
                 .flatten()
         })

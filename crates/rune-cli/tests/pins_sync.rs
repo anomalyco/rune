@@ -155,7 +155,7 @@ rune = {{ git = "https://github.com/anomalyco/rune.git", rev = "{OLD_REV}" }}
 # App-owned comment that must survive.
 [patch.crates-io]
 wgpu-hal = {{ git = "https://github.com/anomalyco/rune", rev = "{OLD_REV}" }}
-accesskit_macos = {{ git = "https://github.com/anomalyco/rune/", rev = "{OLD_REV}" }}
+sctk-adwaita = {{ git = "https://github.com/anomalyco/rune/", rev = "{OLD_REV}" }}
 app-owned-sys = {{ path = "vendor/app-owned-sys" }}
 forked-sys = {{ git = "https://github.com/example/forked-sys", rev = "abc1234" }}
 
@@ -219,7 +219,7 @@ rune = {{ git = "https://github.com/anomalyco/rune", rev = "{OLD_REV}" }}
     assert_eq!(crates_io("naga"), rune_at(NEW_REV));
     assert_eq!(crates_io("winit"), rune_at(NEW_REV));
     assert!(
-        crates_io("accesskit_macos").is_none(),
+        crates_io("sctk-adwaita").is_none(),
         "stale Rune patch must be removed"
     );
     assert!(
@@ -370,7 +370,7 @@ fn sync_reads_required_patches_from_the_rune_checkout_at_the_target_rev() {
     git(&rune_root, &["init", "-q"]);
     write(
         &rune_root.join("Cargo.toml"),
-        &rune_manifest(&["winit", "accesskit_macos"]),
+        &rune_manifest(&["winit", "sctk-adwaita"]),
     );
     git(&rune_root, &["add", "Cargo.toml"]);
     git(&rune_root, &["commit", "-q", "-m", "old"]);
@@ -398,7 +398,7 @@ rune = {{ git = "{RUNE_URL}", rev = "{OLD_REV}" }}
 
     // An older rev reads the manifest as committed there, not the checked-out one.
     let plan = plan_sync(&sync_args(&manifest, &rune_toml, &old), tmp.path()).unwrap();
-    assert_eq!(plan.required_patches, vec!["accesskit_macos", "winit"]);
+    assert_eq!(plan.required_patches, vec!["sctk-adwaita", "winit"]);
 
     // With no --rev, the checkout's HEAD is the target (it has no upstream remote to compare).
     let args = SyncArgs {

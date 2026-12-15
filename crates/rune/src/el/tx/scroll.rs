@@ -415,7 +415,7 @@ impl Tx {
     /// so the viewport starts `anchor.local_offset` points into the row.
     pub fn scroll_to_anchor(&mut self, anchor: crate::ScrollAnchor) {
         let at = anchor.viewport_relative_start();
-        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::anchored(anchor.key, at, crate::runtime::ScrollKeyAnchor::Top));
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::anchored(anchor.key, at, crate::runtime::ScrollKeyAnchor::Anchor));
     }
     /// Move the vertical scroll viewport around the element or [`crate::TextHighlight`] keyed
     /// `key` so its vertical midpoint sits `center_y` points below the viewport's top, snapped to

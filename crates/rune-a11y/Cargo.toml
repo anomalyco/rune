@@ -7,10 +7,6 @@ description = "Rune's owned accessibility tree, text navigation, long-text range
 
 [features]
 default = []
-# Temporary M4-1..M4-3 compatibility bridge converting between `rune-a11y` and `accesskit` 0.25
-# Optional compatibility bridge converting between `rune-a11y` and `accesskit` 0.25.
-# Never enabled by `rune` on any platform (macOS, Windows, Linux, Android, iOS, or wasm32).
-accesskit-compat = ["dep:accesskit"]
 # Native Android TalkBack (`AccessibilityNodeProvider`) bridge (`rune_a11y::android`),
 # compiled only on Android directly over `jni-sys`.
 android = ["dep:jni-sys"]
@@ -31,7 +27,6 @@ windows = ["dep:windows", "dep:windows-core"]
 
 [dependencies]
 rune-core = { workspace = true }
-accesskit = { version = "0.25.2", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni-sys = { version = "0.3", optional = true }

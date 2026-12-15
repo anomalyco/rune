@@ -122,10 +122,10 @@ impl TextSystem {
                 .or_insert_with(|| coords.into());
         }
         let key = outline::Key { font: face_key.0, index: face_key.1, glyph, coords: face.coords_key, skew, hinted: hint.key() };
-        let found = match self.atlas.outlines.glyph(key, || {
-            let _built = rune_core::marks::Timed::start("text.outline_ns", true);
-            outline::extract(&font_ref, face_key.0, face_key.1, coords, glyph as u16, skew, hint)
-        }) {
+        let found = match outline::extract_into_store(
+            &mut self.atlas.outlines, key, &font_ref, face_key.0, face_key.1, coords, glyph as u16, skew, hint,
+            || rune_core::marks::Timed::start("text.outline_ns", true),
+        ) {
             outline::Found::Outline(g) => Found::Draws(g, matches!(hint, outline::Hinting::TrueType(_))),
             outline::Found::Empty => Found::Blank,
             outline::Found::Full => Found::Elsewhere,
@@ -272,9 +272,8 @@ impl TextSystem {
             .get(&(key.font, key.index, key.coords))
             .map_or(&[], |c| c.as_ref());
         let hinting = outline::Hinting::from_key(key.hinted);
-        let built = outline::extract(&font_ref, key.font, key.index, coords, key.glyph as u16, key.skew, hinting)?;
         let mut store = outline::OutlineStore::default();
-        let record = match store.glyph(key, || Some(built)) {
+        let record = match outline::extract_into_store(&mut store, key, &font_ref, key.font, key.index, coords, key.glyph as u16, key.skew, hinting, || ()) {
             outline::Found::Outline(g) => g.record,
             _ => return None,
         };
@@ -753,15 +752,6 @@ fn rebuild_outline_for_face(
     fill: &Fill,
 ) -> Option<(outline::OutlineStore, Fill)> {
     let font_ref = skrifa::FontRef::from_index(face.font.data.as_ref(), face.font.index).ok()?;
-    let built = outline::extract(
-        &font_ref,
-        face.font.data.id(),
-        face.font.index,
-        coords,
-        glyph as u16,
-        face.skew,
-        hinting,
-    )?;
     let key = outline::Key {
         font: face.font.data.id(),
         index: face.font.index,
@@ -771,7 +761,7 @@ fn rebuild_outline_for_face(
         hinted: hinting.key(),
     };
     let mut store = outline::OutlineStore::default();
-    let record = match store.glyph(key, || Some(built)) {
+    let record = match outline::extract_into_store(&mut store, key, &font_ref, key.font, key.index, coords, glyph as u16, face.skew, hinting, || ()) {
         outline::Found::Outline(g) => g.record,
         _ => return None,
     };

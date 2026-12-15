@@ -618,7 +618,7 @@ impl El {
         /// A slider's Home and End (see [`El::on_step`]): `f` gets `false` for Home, which goes to
         /// the minimum, and `true` for End, the maximum. Without it they scroll, as elsewhere.
         [focus_cb1(step_limit)] on_step_limit<S>(f: impl Fn(&mut S, bool, &mut Tx) + 'static);
-        /// Sets a range control's numeric value when assistive technology invokes AccessKit's numeric
+        /// Sets a range control's numeric value when assistive technology invokes the numeric
         /// `SetValue` action, as a browser sets `<input type="range">` directly to the requested
         /// number.
         ///

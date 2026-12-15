@@ -1,7 +1,7 @@
 //! Buttons, toggles and choices: role, name, value, state and actions, by assistive action,
 //! pointer and keyboard.
 
-use rune::accesskit::Action;
+use rune::a11y::Action;
 use rune::{Cx, El, Key, col};
 use rune_kit::*;
 
@@ -370,7 +370,7 @@ fn sliders(s: &App, _: &mut Cx<App>) -> El {
 
 #[test]
 fn sliders_read_range_value_and_step_by_any_input() {
-    use rune::accesskit::ActionData;
+    use rune::a11y::ActionData;
     let mut rt = mount(App::default(), sliders);
     let tree = rt.accessibility_json();
     let vol = node(&tree, "volume");
@@ -403,7 +403,7 @@ fn sliders_read_range_value_and_step_by_any_input() {
 
 #[test]
 fn range_sliders_read_group_and_per_handle_bounds() {
-    use rune::accesskit::ActionData;
+    use rune::a11y::ActionData;
     struct Clip {
         low: f32,
         high: f32,
@@ -505,7 +505,7 @@ fn fields_name_their_editor_and_describe_their_help_and_errors() {
     assert_eq!((said(token), token["description"].as_str()), (("group", "Token"), Some("From your account page. Kept in the keychain")));
     golden("fields", &tree);
 
-    assert!(rt.accessibility_action("input", Action::SetValue, Some(rune::accesskit::ActionData::Value("Ada".into()))));
+    assert!(rt.accessibility_action("input", Action::SetValue, Some(rune::a11y::ActionData::Value("Ada".into()))));
     settle(&mut rt);
     assert_eq!(rt.state.edit.text, "Ada");
     assert_eq!(node(node(&rt.accessibility_json(), "search"), "input")["value"], "Ada");

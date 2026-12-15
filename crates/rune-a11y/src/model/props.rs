@@ -456,7 +456,7 @@ impl Node {
         }
     }
 
-    // Ref-returning rare properties (matching AccessKit signatures)
+    // Ref-returning rare properties
     #[inline]
     pub fn transform(&self) -> Option<&Affine> {
         self.more.as_deref().and_then(|m| m.transform.as_ref())
