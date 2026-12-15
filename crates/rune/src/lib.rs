@@ -796,6 +796,10 @@ macro_rules! android_main {
 }
 
 #[cfg(test)]
+#[cfg(feature = "split")]
+extern crate self as rune;
+
+#[cfg(test)]
 mod color_reexport_tests {
     #[test]
     fn crate_root_hex_matches_color_srgb_constructors() {

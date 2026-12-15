@@ -30,6 +30,7 @@ pub enum ChunkState {
     Loaded,
 }
 
+#[derive(Debug)]
 enum ChunkPhase {
     Loading {
         attempt: Attempt,

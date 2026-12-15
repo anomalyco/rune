@@ -94,6 +94,7 @@ fn loader_default_and_configurable_deadline() {
 
     let custom = SplitLoader::new("rev-42").with_deadline(Duration::from_millis(2500));
     assert_eq!(custom.deadline(), Duration::from_millis(2500));
+    assert!(format!("{custom:?}").contains("rev-42"));
 }
 
 #[test]
@@ -425,4 +426,36 @@ fn hook_dispatch_supports_async_pending_gate() {
     gate.set(Some(Ok(())));
     assert_eq!(poll_once(fut.as_mut()), Poll::Ready(Ok("ready")));
     assert!(body_ran.get());
+}
+
+#[cfg(feature = "split")]
+#[crate::split("test_chunk")]
+async fn sample_split_fn(mut a: u32, (b, c): (u32, u32)) -> u32 {
+    a += b;
+    a + c
+}
+
+#[cfg(feature = "split")]
+#[test]
+fn expanded_split_macro_routes_through_hook_dispatch() {
+    // Zero-hook fast path runs the body directly and wraps T in Ok(T).
+    assert_eq!(block_ready(sample_split_fn(10, (20, 12))), Ok(42));
+
+    // Scoped hook intercepts the logical chunk name and short-circuits on error.
+    let seen = Rc::new(Cell::new(None));
+    let seen_hook = Rc::clone(&seen);
+    {
+        let _guard = hook::install(move |name| {
+            seen_hook.set(Some(name));
+            Err(SplitError::Fetch(503))
+        });
+        assert_eq!(
+            block_ready(sample_split_fn(1, (2, 3))),
+            Err(SplitError::Fetch(503))
+        );
+    }
+    assert_eq!(seen.get(), Some("test_chunk"));
+
+    // After the guard drops, direct execution resumes cleanly.
+    assert_eq!(block_ready(sample_split_fn(3, (4, 5))), Ok(12));
 }

@@ -1,4 +1,9 @@
 //! Browser `wasm32` bridge for lazy split-chunk loading via `window.__runeSplitLoad`.
+//!
+//! The `window.__runeSplitLoad(logical_name)` helper and `window.__runeBuildId` identifier are
+//! emitted into the page bootstrap shell by `scripts/web-build.sh --split` (`#6720`). When absent
+//! (for example on a non-split build), [`ensure_loaded`] and [`load_chunk`] fail closed with
+//! [`SplitError::Compile`].
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -7,10 +12,11 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use rune_core::machine::Attempt;
 use wasm_bindgen::{JsCast, JsValue};
 
 use super::error::SplitError;
-use super::loader::{CallerId, SplitEffect, SplitLoader};
+use super::loader::{CallerId, ChunkState, SplitEffect, SplitLoader};
 
 struct WaiterSlot {
     result: Option<Result<(), SplitError>>,
@@ -54,10 +60,15 @@ pub fn set_deadline(deadline: Duration) {
     with_runtime(|rt| rt.loader.set_deadline(deadline));
 }
 
-/// Directly invokes `window.__runeSplitLoad(logical_name)` and returns the resolved chunk build ID.
+/// Directly invokes `window.__runeSplitLoad(logical_name)` (emitted by
+/// `scripts/web-build.sh --split`, `#6720`) and validates the returned chunk build ID.
+///
+/// Fails closed if `window.__runeSplitLoad` is missing ([`SplitError::Compile`]), if the resolved
+/// payload omits a build ID ([`SplitError::Stale`]), or if the payload is malformed
+/// ([`SplitError::Compile`]).
 pub async fn load_chunk(logical_name: &str) -> Result<Box<str>, SplitError> {
-    let fallback_build = read_main_build_id();
-    invoke_js_load(logical_name, &fallback_build).await
+    let expected_build = read_main_build_id();
+    invoke_js_load(logical_name, &expected_build).await
 }
 
 /// Ensures `logical_name` is loaded in the browser, deduplicating concurrent callers through
@@ -127,8 +138,8 @@ impl Drop for ChunkLoadFuture {
 
 fn dispatch_effects(effects: rune_core::machine::Effects<SplitEffect>) {
     let mut to_wake: Vec<Waker> = Vec::new();
-    let mut to_fetch: Vec<(Box<str>, rune_core::machine::Attempt, Box<str>)> = Vec::new();
-    let mut to_arm: Vec<f64> = Vec::new();
+    let mut to_fetch: Vec<(Box<str>, Attempt, Box<str>)> = Vec::new();
+    let mut to_arm: Vec<(Box<str>, Attempt, f64)> = Vec::new();
 
     with_runtime(|rt| {
         let build_id: Box<str> = Box::from(rt.loader.build_id());
@@ -145,8 +156,12 @@ fn dispatch_effects(effects: rune_core::machine::Effects<SplitEffect>) {
                 SplitEffect::StartFetch { chunk, attempt, .. } => {
                     to_fetch.push((chunk, attempt, build_id.clone()));
                 }
-                SplitEffect::WakeAt { deadline_at, .. } => {
-                    to_arm.push(deadline_at);
+                SplitEffect::WakeAt {
+                    chunk,
+                    attempt,
+                    deadline_at,
+                } => {
+                    to_arm.push((chunk, attempt, deadline_at));
                 }
             }
         }
@@ -159,38 +174,62 @@ fn dispatch_effects(effects: rune_core::machine::Effects<SplitEffect>) {
     for (chunk, attempt, expected_build) in to_fetch {
         wasm_bindgen_futures::spawn_local(async move {
             let outcome = invoke_js_load(&chunk, &expected_build).await;
-            let follow_up = with_runtime(|rt| match outcome {
-                Ok(chunk_build) => rt.loader.complete(chunk, attempt, chunk_build),
-                Err(err) => rt.loader.fail(chunk, attempt, err),
+            let (timeout_effects, follow_up) = with_runtime(|rt| {
+                // Enforce the deadline against elapsed time BEFORE settling a late fetch
+                // completion (even if the browser timer callback has not fired yet).
+                let now = rt.now_secs();
+                let timeout_effects = rt.loader.tick(now);
+                let follow_up = match outcome {
+                    Ok(chunk_build) => rt.loader.complete(chunk, attempt, chunk_build),
+                    Err(err) => rt.loader.fail(chunk, attempt, err),
+                };
+                (timeout_effects, follow_up)
             });
+            dispatch_effects(timeout_effects);
             dispatch_effects(follow_up);
         });
     }
 
-    if !to_arm.is_empty() {
-        let now = with_runtime(|rt| rt.now_secs());
-        for deadline_at in to_arm {
-            arm_deadline_timer((deadline_at - now).max(0.0));
+    for (chunk, attempt, deadline_at) in to_arm {
+        if !arm_deadline_timer(chunk.clone(), attempt, deadline_at) {
+            let fail_effects =
+                with_runtime(|rt| rt.loader.fail(chunk, attempt, SplitError::Timeout));
+            dispatch_effects(fail_effects);
         }
     }
 }
 
-fn arm_deadline_timer(delay_secs: f64) {
+/// Arms a browser `setTimeout` for `deadline_at`, rearming if the callback fires early while
+/// `attempt` is still in flight. Returns `false` if timer registration fails.
+fn arm_deadline_timer(chunk: Box<str>, attempt: Attempt, deadline_at: f64) -> bool {
     let Some(window) = web_sys::window() else {
-        return;
+        return false;
     };
-    let delay_ms = (delay_secs * 1000.0).ceil().clamp(0.0, i32::MAX as f64) as i32;
+    let remaining_secs = with_runtime(|rt| (deadline_at - rt.now_secs()).max(0.0));
+    let delay_ms = (remaining_secs * 1000.0)
+        .ceil()
+        .clamp(0.0, i32::MAX as f64) as i32;
+    let chunk_for_cb = chunk;
     let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
-        let effects = with_runtime(|rt| {
+        let (effects, needs_rearm) = with_runtime(|rt| {
             let now = rt.now_secs();
-            rt.loader.tick(now)
+            let effects = rt.loader.tick(now);
+            let still_active = matches!(
+                rt.loader.state(&chunk_for_cb),
+                ChunkState::Loading { attempt: active, .. } if active == attempt
+            );
+            (effects, still_active && now < deadline_at)
         });
         dispatch_effects(effects);
+        if needs_rearm && !arm_deadline_timer(chunk_for_cb.clone(), attempt, deadline_at) {
+            let fail_effects =
+                with_runtime(|rt| rt.loader.fail(chunk_for_cb, attempt, SplitError::Timeout));
+            dispatch_effects(fail_effects);
+        }
     });
-    if let Ok(_id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-        cb.unchecked_ref(),
-        delay_ms,
-    ) {}
+    window
+        .set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), delay_ms)
+        .is_ok()
 }
 
 fn read_main_build_id() -> Box<str> {
@@ -206,22 +245,24 @@ fn read_main_build_id() -> Box<str> {
 
 async fn invoke_js_load(
     logical_name: &str,
-    fallback_build_id: &str,
+    expected_build_id: &str,
 ) -> Result<Box<str>, SplitError> {
     let promise = start_js_load(logical_name)?;
     match wasm_bindgen_futures::JsFuture::from(promise).await {
-        Ok(val) => Ok(extract_build_id(&val, fallback_build_id)),
+        Ok(val) => extract_build_id(&val, expected_build_id),
         Err(err) => Err(classify_js_error(&err)),
     }
 }
 
+/// Invokes `window.__runeSplitLoad(logical_name)`, emitted by `scripts/web-build.sh --split`
+/// (`#6720`), failing closed with [`SplitError::Compile`] if the browser shell hook is absent.
 fn start_js_load(logical_name: &str) -> Result<js_sys::Promise, SplitError> {
-    let window = web_sys::window().ok_or(SplitError::Fetch(0))?;
+    let window = web_sys::window().ok_or(SplitError::Compile)?;
     let prop = js_sys::Reflect::get(&window, &JsValue::from_str("__runeSplitLoad"))
-        .map_err(|_| SplitError::Fetch(0))?;
+        .map_err(|_| SplitError::Compile)?;
     let func = prop
         .dyn_into::<js_sys::Function>()
-        .map_err(|_| SplitError::Fetch(0))?;
+        .map_err(|_| SplitError::Compile)?;
     let ret = func
         .call1(&window, &JsValue::from_str(logical_name))
         .map_err(|err| classify_js_error(&err))?;
@@ -229,18 +270,35 @@ fn start_js_load(logical_name: &str) -> Result<js_sys::Promise, SplitError> {
         .map_err(|_| SplitError::Compile)
 }
 
-fn extract_build_id(val: &JsValue, fallback_build_id: &str) -> Box<str> {
+/// Extracts a mandatory non-empty chunk build ID from the Promise resolution value.
+///
+/// Fails closed instead of substituting `expected_build_id`:
+/// - Missing, `null`, `undefined`, or empty build ID -> [`SplitError::Stale`] with `found: ""`
+/// - Malformed non-string build ID or unexpected value type -> [`SplitError::Compile`]
+fn extract_build_id(val: &JsValue, expected_build_id: &str) -> Result<Box<str>, SplitError> {
+    if val.is_undefined() || val.is_null() {
+        return Err(SplitError::stale(expected_build_id, ""));
+    }
     if let Some(s) = val.as_string() {
-        return s.into_boxed_str();
+        return if s.is_empty() {
+            Err(SplitError::stale(expected_build_id, ""))
+        } else {
+            Ok(s.into_boxed_str())
+        };
     }
     if val.is_object() {
-        if let Ok(prop) = js_sys::Reflect::get(val, &JsValue::from_str("buildId")) {
-            if let Some(s) = prop.as_string() {
-                return s.into_boxed_str();
-            }
+        let prop = js_sys::Reflect::get(val, &JsValue::from_str("buildId"))
+            .map_err(|_| SplitError::Compile)?;
+        if prop.is_undefined() || prop.is_null() {
+            return Err(SplitError::stale(expected_build_id, ""));
         }
+        return match prop.as_string() {
+            Some(s) if !s.is_empty() => Ok(s.into_boxed_str()),
+            Some(_) => Err(SplitError::stale(expected_build_id, "")),
+            None => Err(SplitError::Compile),
+        };
     }
-    Box::from(fallback_build_id)
+    Err(SplitError::Compile)
 }
 
 fn classify_js_error(err: &JsValue) -> SplitError {

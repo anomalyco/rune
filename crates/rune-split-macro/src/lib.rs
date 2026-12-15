@@ -7,7 +7,7 @@
 //!   zero allocation when no test hook is installed.
 //! - Under split WebAssembly builds (`all(target_arch = "wasm32", rune_wasm_split)`), the macro
 //!   emits a `.rune_split_points` custom-section entry (`<symbol>\t<logical_name>\n`), exports the
-//!   concrete body entrypoint (`__rune_split_impl_<slug>`), awaits
+//!   concrete body entrypoint (`__rune_split_impl_<chunk>_<fn>_<hash8>`), awaits
 //!   `rune::split::loader::ensure_loaded(logical_name)`, and invokes the indirect split import.
 
 #![forbid(unsafe_code)]
@@ -17,6 +17,9 @@ use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::spanned::Spanned;
 use syn::{FnArg, ItemFn, LitByteStr, LitStr, Pat, ReturnType, Type};
+
+const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Marks a concrete-typed `async fn` as a lazy WebAssembly code-splitting boundary.
 ///
@@ -99,8 +102,7 @@ fn expand_split(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
         }
     }
 
-    let slug = split_symbol_slug(&logical_name, &fn_ident.to_string());
-    let symbol_name = format!("__rune_split_impl_{slug}");
+    let symbol_name = split_symbol_name(&logical_name, &fn_ident.to_string(), &arg_tys, &ret_ty);
     let impl_ident = format_ident!("{symbol_name}");
 
     let section_entry = format!("{symbol_name}\t{logical_name}\n");
@@ -334,14 +336,67 @@ fn slugify(input: &str) -> String {
     out
 }
 
-fn split_symbol_slug(logical_name: &str, fn_ident: &str) -> String {
-    let fn_slug = slugify(fn_ident);
-    let logical_slug = slugify(logical_name);
-    if logical_slug == fn_slug {
-        fn_slug
-    } else {
-        format!("{logical_slug}__{fn_slug}")
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A_64_PRIME);
     }
+    hash
+}
+
+fn push_normalized(dst: &mut String, src: &str) {
+    let mut prev_space = false;
+    for ch in src.chars() {
+        if ch.is_whitespace() {
+            if !prev_space && !dst.is_empty() {
+                dst.push(' ');
+                prev_space = true;
+            }
+        } else {
+            dst.push(ch);
+            prev_space = false;
+        }
+    }
+    while dst.ends_with(' ') {
+        dst.pop();
+    }
+}
+
+fn canonical_type_signature(arg_tys: &[Type], ret_ty: &Type) -> String {
+    let mut out = String::new();
+    for (idx, ty) in arg_tys.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_normalized(&mut out, &quote!(#ty).to_string());
+    }
+    out.push_str("->");
+    push_normalized(&mut out, &quote!(#ret_ty).to_string());
+    out
+}
+
+/// Builds a deterministic, span-independent symbol `__rune_split_impl_<chunk>_<fn>_<hash8>`
+/// using a 64-bit FNV-1a hash folded to 32 bits over `logical_name`, `fn_ident`, and normalized
+/// parameter/return type signature tokens.
+fn split_symbol_name(
+    logical_name: &str,
+    fn_ident: &str,
+    arg_tys: &[Type],
+    ret_ty: &Type,
+) -> String {
+    let chunk_slug = slugify(logical_name);
+    let fn_slug = slugify(fn_ident);
+    let sig = canonical_type_signature(arg_tys, ret_ty);
+
+    let mut hash = FNV1A_64_OFFSET;
+    hash = fnv1a_update(hash, logical_name.as_bytes());
+    hash = fnv1a_update(hash, &[0]);
+    hash = fnv1a_update(hash, fn_ident.as_bytes());
+    hash = fnv1a_update(hash, &[0]);
+    hash = fnv1a_update(hash, sig.as_bytes());
+    let folded = ((hash >> 32) ^ hash) as u32;
+
+    format!("__rune_split_impl_{chunk_slug}_{fn_slug}_{folded:08x}")
 }
 
 #[cfg(test)]
@@ -356,7 +411,19 @@ mod tests {
     }
 
     #[test]
-    fn default_logical_name_uses_fn_ident() {
+    fn default_logical_name_uses_fn_ident_and_deterministic_hash() {
+        let sym = split_symbol_name(
+            "open_editor",
+            "open_editor",
+            &[syn::parse_quote!(u32)],
+            &syn::parse_quote!(String),
+        );
+        assert!(sym.starts_with("__rune_split_impl_open_editor_open_editor_"));
+        assert_eq!(
+            sym.len(),
+            "__rune_split_impl_open_editor_open_editor_".len() + 8
+        );
+
         let out = expand_and_parse(
             quote! {},
             quote! {
@@ -369,13 +436,21 @@ mod tests {
         assert!(out.contains("Result < String , :: rune :: split :: SplitError >"));
         assert!(out.contains(":: rune :: split :: hook :: dispatch (\"open_editor\""));
         assert!(out.contains(".rune_split_points"));
-        assert!(out.contains("__rune_split_impl_open_editor"));
-        assert!(out.contains("b\"__rune_split_impl_open_editor\\topen_editor\\n\""));
+        assert!(out.contains(&sym));
+        assert!(out.contains(&format!("b\"{sym}\\topen_editor\\n\"")));
         assert!(out.contains(":: rune :: split :: loader :: ensure_loaded (\"open_editor\")"));
     }
 
     #[test]
     fn explicit_logical_name_and_unit_return() {
+        let sym = split_symbol_name(
+            "feature/charts",
+            "build_chart",
+            &[],
+            &syn::parse_quote!(()),
+        );
+        assert!(sym.starts_with("__rune_split_impl_feature_charts_build_chart_"));
+
         let out = expand_and_parse(
             quote! { "feature/charts" },
             quote! {
@@ -384,11 +459,29 @@ mod tests {
         );
 
         assert!(out.contains("Result < () , :: rune :: split :: SplitError >"));
-        assert!(out.contains("__rune_split_impl_feature_charts__build_chart"));
-        assert!(out.contains(
-            "b\"__rune_split_impl_feature_charts__build_chart\\tfeature/charts\\n\""
-        ));
+        assert!(out.contains(&sym));
+        assert!(out.contains(&format!("b\"{sym}\\tfeature/charts\\n\"")));
         assert!(out.contains(":: rune :: split :: hook :: dispatch (\"feature/charts\""));
+    }
+
+    #[test]
+    fn symbol_hashes_prevent_collisions_and_are_deterministic() {
+        let a1 = split_symbol_name("a/b", "open", &[syn::parse_quote!(u32)], &syn::parse_quote!(()));
+        let a2 = split_symbol_name("a/b", "open", &[syn::parse_quote!(u32)], &syn::parse_quote!(()));
+        let b = split_symbol_name("a_b", "open", &[syn::parse_quote!(u32)], &syn::parse_quote!(()));
+        let diff_sig =
+            split_symbol_name("a/b", "open", &[syn::parse_quote!(i64)], &syn::parse_quote!(()));
+        let diff_ret = split_symbol_name(
+            "a/b",
+            "open",
+            &[syn::parse_quote!(u32)],
+            &syn::parse_quote!(String),
+        );
+
+        assert_eq!(a1, a2, "symbol generation must be deterministic");
+        assert_ne!(a1, b, "raw logical_name differences must hash distinctly");
+        assert_ne!(a1, diff_sig, "parameter type differences must hash distinctly");
+        assert_ne!(a1, diff_ret, "return type differences must hash distinctly");
     }
 
     #[test]
