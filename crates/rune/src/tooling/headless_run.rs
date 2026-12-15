@@ -233,6 +233,9 @@ pub enum ScriptEvent {
     /// # );
     /// ```
     FileDialogFiles(Vec<std::path::PathBuf>),
+    /// `{"type": "file-dialog", "path" | "paths": …, "checked": […]}`: chosen path(s) and checked
+    /// dialog checkbox IDs.
+    FileDialogChoice(crate::FileDialogChoice),
     /// `{"type": "user-presence", "status": …}` (or `"user-presence-cancel"`): answers the open user-presence prompt.
     UserPresence(crate::UserPresenceResult),
     /// `{"drag_files": …}`: a file drag from another app moved over the window.

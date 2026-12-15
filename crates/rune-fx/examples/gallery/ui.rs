@@ -114,94 +114,94 @@ impl TextAtlas {
 }
 
 pub struct UiRenderer {
-    pipeline: wgpu::RenderPipeline,
-    bgl: wgpu::BindGroupLayout,
-    bg: Option<wgpu::BindGroup>,
-    buf: wgpu::Buffer,
+    pipeline: rune_gpu::RenderPipeline,
+    bgl: rune_gpu::BindGroupLayout,
+    bg: Option<rune_gpu::BindGroup>,
+    buf: rune_gpu::Buffer,
     cap: usize,
-    pub atlas_tex: wgpu::Texture,
-    atlas_view: wgpu::TextureView,
-    sampler: wgpu::Sampler,
+    pub atlas_tex: rune_gpu::Texture,
+    atlas_view: rune_gpu::TextureView,
+    sampler: rune_gpu::Sampler,
 }
 
 impl UiRenderer {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> UiRenderer {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    pub fn new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> UiRenderer {
+        let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("ui"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("ui.wgsl").into()),
+            source: rune_gpu::ShaderSource::Wgsl(include_str!("ui.wgsl").into()),
         });
-        let fr = wgpu::ShaderStages::FRAGMENT;
-        let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let fr = rune_gpu::ShaderStages::FRAGMENT;
+        let vf = rune_gpu::ShaderStages::VERTEX_FRAGMENT;
+        let bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("ui"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
+                rune_gpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: vf,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    ty: rune_gpu::BindingType::Buffer {
+                        ty: rune_gpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
+                rune_gpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: fr,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                    ty: rune_gpu::BindingType::Texture {
+                        sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: rune_gpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
+                rune_gpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: fr,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
             label: Some("ui"),
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
             label: Some("ui"),
             layout: Some(&layout),
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            vertex: rune_gpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            primitive: rune_gpu::PrimitiveState { topology: rune_gpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
             depth_stencil: None,
             multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(rune_gpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
+                targets: &[Some(rune_gpu::ColorTargetState {
                     format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
+                    blend: Some(rune_gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: rune_gpu::ColorWrites::ALL,
                 })],
             }),
             multiview_mask: None,
             cache: None,
         });
-        let atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let atlas_tex = device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("atlas"),
-            size: wgpu::Extent3d { width: ATLAS, height: ATLAS, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: ATLAS, height: ATLAS, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            dimension: rune_gpu::TextureDimension::D2,
+            format: rune_gpu::TextureFormat::R8Unorm,
+            usage: rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let atlas_view = atlas_tex.create_view(&Default::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+        let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
+            mag_filter: rune_gpu::FilterMode::Linear,
+            min_filter: rune_gpu::FilterMode::Linear,
             ..Default::default()
         });
         let cap = 1024;
@@ -209,35 +209,35 @@ impl UiRenderer {
         UiRenderer { pipeline, bgl, bg: None, buf, cap, atlas_tex, atlas_view, sampler }
     }
 
-    fn buffer(device: &wgpu::Device, cap: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
+    fn buffer(device: &rune_gpu::Device, cap: usize) -> rune_gpu::Buffer {
+        device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("ui insts"),
             size: (cap * std::mem::size_of::<UiInst>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::STORAGE | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
     }
 
-    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut TextAtlas, insts: &[UiInst]) {
+    pub fn prepare(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, atlas: &mut TextAtlas, insts: &[UiInst]) {
         if atlas.dirty {
             queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: &self.atlas_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                rune_gpu::TexelCopyTextureInfo { texture: &self.atlas_tex, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
                 &atlas.data,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ATLAS), rows_per_image: None },
-                wgpu::Extent3d { width: ATLAS, height: ATLAS, depth_or_array_layers: 1 },
+                rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ATLAS), rows_per_image: None },
+                rune_gpu::Extent3d { width: ATLAS, height: ATLAS, depth_or_array_layers: 1 },
             );
             atlas.dirty = false;
         }
         if insts.len() > self.cap || self.bg.is_none() {
             self.cap = self.cap.max(insts.len().next_power_of_two());
             self.buf = Self::buffer(device, self.cap);
-            self.bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            self.bg = Some(device.create_bind_group(&rune_gpu::BindGroupDescriptor {
                 label: Some("ui"),
                 layout: &self.bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.atlas_view) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    rune_gpu::BindGroupEntry { binding: 0, resource: self.buf.as_entire_binding() },
+                    rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::TextureView(&self.atlas_view) },
+                    rune_gpu::BindGroupEntry { binding: 2, resource: rune_gpu::BindingResource::Sampler(&self.sampler) },
                 ],
             }));
         }
@@ -246,7 +246,7 @@ impl UiRenderer {
         }
     }
 
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, range: std::ops::Range<usize>) {
+    pub fn draw(&self, pass: &mut rune_gpu::RenderPass<'_>, range: std::ops::Range<usize>) {
         if range.is_empty() {
             return;
         }

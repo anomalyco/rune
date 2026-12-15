@@ -7,27 +7,27 @@ use rune_light::{Glass, GlassRenderer, GlassSettings, Light, LightRenderer, Prim
 const W: u32 = 96;
 const H: u32 = 80;
 
-fn read_rgba8(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, w: u32, h: u32) -> Vec<u8> {
+fn read_rgba8(device: &rune_gpu::Device, queue: &rune_gpu::Queue, tex: &rune_gpu::Texture, w: u32, h: u32) -> Vec<u8> {
     let padded = (w * 4).div_ceil(256) * 256;
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("readback"),
         size: u64::from(padded * h),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut enc = device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        wgpu::TexelCopyBufferInfo {
+        rune_gpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
+        rune_gpu::TexelCopyBufferInfo {
             buffer: &buf,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) },
+            layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) },
         },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
     queue.submit([enc.finish()]);
     let slice = buf.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
+    device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     let data = slice.get_mapped_range().expect("mapped");
     let mut out = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h as usize {
@@ -38,28 +38,28 @@ fn read_rgba8(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, w
     out
 }
 
-fn read_rgba16f(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, w: u32, h: u32) -> Vec<[f32; 4]> {
+fn read_rgba16f(device: &rune_gpu::Device, queue: &rune_gpu::Queue, tex: &rune_gpu::Texture, w: u32, h: u32) -> Vec<[f32; 4]> {
     let row_bytes = w * 8;
     let padded = row_bytes.div_ceil(256) * 256;
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("readback f16"),
         size: u64::from(padded * h),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut enc = device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        wgpu::TexelCopyBufferInfo {
+        rune_gpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
+        rune_gpu::TexelCopyBufferInfo {
             buffer: &buf,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) },
+            layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) },
         },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
     queue.submit([enc.finish()]);
     let slice = buf.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
+    device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     let data = slice.get_mapped_range().expect("mapped");
     let mut out = Vec::with_capacity((w * h) as usize);
     for y in 0..h as usize {
@@ -113,26 +113,26 @@ fn render_uber_rect(gpu: &Gpu, rect: [f32; 4], radii: [f32; 4]) -> Vec<u8> {
     target.read(&gpu.device)
 }
 
-fn solid_texture(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, color: wgpu::Color) -> wgpu::Texture {
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
+fn solid_texture(device: &rune_gpu::Device, queue: &rune_gpu::Queue, format: rune_gpu::TextureFormat, color: rune_gpu::Color) -> rune_gpu::Texture {
+    let tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: None,
-        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());
     let mut enc = device.create_command_encoder(&Default::default());
-    let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+    let _pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
         label: None,
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
             view: &view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(color), store: wgpu::StoreOp::Store },
+            ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(color), store: rune_gpu::StoreOp::Store },
         })],
         ..Default::default()
     });
@@ -150,15 +150,15 @@ fn light_gbuffer_field_and_cpu_match_rune_continuous_corners() {
         ("mixed-continuous", [-20.0, 12.0, -10.0, 0.0]),
     ];
 
-    let base_tex = solid_texture(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba16Float, wgpu::Color { r: 0.5, g: 0.5, b: 0.5, a: 1.0 });
-    let text_tex = solid_texture(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba16Float, wgpu::Color::TRANSPARENT);
-    let out_tex = solid_texture(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8Unorm, wgpu::Color::BLACK);
+    let base_tex = solid_texture(&gpu.device, &gpu.queue, rune_gpu::TextureFormat::Rgba16Float, rune_gpu::Color { r: 0.5, g: 0.5, b: 0.5, a: 1.0 });
+    let text_tex = solid_texture(&gpu.device, &gpu.queue, rune_gpu::TextureFormat::Rgba16Float, rune_gpu::Color::TRANSPARENT);
+    let out_tex = solid_texture(&gpu.device, &gpu.queue, rune_gpu::TextureFormat::Rgba8Unorm, rune_gpu::Color::BLACK);
     let (base_view, text_view, out_view) = (
         base_tex.create_view(&Default::default()),
         text_tex.create_view(&Default::default()),
         out_tex.create_view(&Default::default()),
     );
-    let mut light = LightRenderer::new(&gpu.device, &gpu.queue, W, H, wgpu::TextureFormat::Rgba8Unorm);
+    let mut light = LightRenderer::new(&gpu.device, &gpu.queue, W, H, rune_gpu::TextureFormat::Rgba8Unorm);
 
     for (name, radii) in cases {
         let uber = render_uber_rect(&gpu, rect, radii);
@@ -248,15 +248,15 @@ fn glass_continuous_corners_match_rune_uber_shader() {
 
     // Pure red backdrop, opaque-absorbing glass with zero env/shadow/caustic: outside glass stays
     // red (255), inside glass goes black (0), edge coverage blends linearly with `clamp(0.5 - d)`.
-    let backdrop = solid_texture(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba16Float, wgpu::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
-    let black = solid_texture(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba16Float, wgpu::Color::BLACK);
-    let out = solid_texture(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8Unorm, wgpu::Color::BLACK);
+    let backdrop = solid_texture(&gpu.device, &gpu.queue, rune_gpu::TextureFormat::Rgba16Float, rune_gpu::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
+    let black = solid_texture(&gpu.device, &gpu.queue, rune_gpu::TextureFormat::Rgba16Float, rune_gpu::Color::BLACK);
+    let out = solid_texture(&gpu.device, &gpu.queue, rune_gpu::TextureFormat::Rgba8Unorm, rune_gpu::Color::BLACK);
     let (bd_view, bl_view, out_view) = (
         backdrop.create_view(&Default::default()),
         black.create_view(&Default::default()),
         out.create_view(&Default::default()),
     );
-    let mut glass = GlassRenderer::new(&gpu.device, W, H, wgpu::TextureFormat::Rgba8Unorm);
+    let mut glass = GlassRenderer::new(&gpu.device, W, H, rune_gpu::TextureFormat::Rgba8Unorm);
     let slab = Glass::rounded(rect[0], rect[1], rect[2], rect[3], -20.0)
         .thickness(24.0)
         .bevel(1.0)

@@ -163,11 +163,13 @@ impl<T: Send + 'static> WarmSlot<T> {
     }
 }
 
-// Compile-time check that fontique's Collection remains Send so WarmSlot<Collection> is always
-// shareable across threads.
+// Compile-time check that FontCollection (and FontconfigSystem on Linux/BSD) remain Send so
+// WarmSlot is always shareable across threads.
 const _: fn() = || {
     fn assert_send<T: Send>() {}
-    assert_send::<parley::fontique::Collection>();
+    assert_send::<crate::fonts::collection::FontCollection>();
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    assert_send::<super::fontconfig_ffi::FontconfigSystem>();
 };
 
 #[cfg(test)]

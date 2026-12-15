@@ -12,12 +12,12 @@ use super::vulkan::encode_barrier_into;
 use ash::vk;
 use pipeline::CachedBlitPipeline;
 use std::sync::{Arc, Mutex};
-use wgpu::hal::api::Vulkan;
+use rune_gpu::hal::api::Vulkan;
 
 /// Cache key identifying a unique immutable-sampler + YCbCr conversion + target-format pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BlitKey {
-    pub(super) target_format: wgpu::TextureFormat,
+    pub(super) target_format: rune_gpu::TextureFormat,
     pub(super) opaque_alpha: bool,
     pub(super) needs_ycbcr: bool,
     pub(super) vk_format: vk::Format,
@@ -31,7 +31,7 @@ pub(super) struct BlitKey {
 }
 
 struct DescriptorPoolGuard {
-    device: wgpu::Device,
+    device: rune_gpu::Device,
     pool: Mutex<vk::DescriptorPool>,
 }
 
@@ -62,7 +62,7 @@ enum DescOwnership {
 /// after an in-flight blit retires on `ReadWorker`). `Importer` drops `reads` and `blit_sources`
 /// before `ycbcr`, so any referenced `VkSamplerYcbcrConversion` always outlives `view`.
 pub(super) struct CachedBlitSource {
-    device: wgpu::Device,
+    device: rune_gpu::Device,
     pub(super) image: vk::Image,
     memory: vk::DeviceMemory,
     pub(super) view: vk::ImageView,
@@ -96,7 +96,7 @@ pub(super) struct BlitInFlight {
 impl BlitInFlight {
     /// Releases the temporary descriptor set and drops this submission's reference to the cached
     /// (or one-shot) AHB source strictly after GPU completion.
-    pub(super) fn destroy(self, device: &wgpu::Device) {
+    pub(super) fn destroy(self, device: &rune_gpu::Device) {
         // SAFETY: borrows the raw Vulkan device while `device` is kept alive by the caller.
         if let Some(hal) = unsafe { device.as_hal::<Vulkan>() } {
             let raw = hal.raw_device();
@@ -123,11 +123,11 @@ impl BlitInFlight {
 /// Device-scoped cache of YCbCr conversion samplers, render passes, shader modules, and blit
 /// pipelines. Dropped only after `ReadWorker::stop()` joins all in-flight blits.
 pub(super) struct YcbcrBlitCache {
-    device: wgpu::Device,
+    device: rune_gpu::Device,
     vs: Option<vk::ShaderModule>,
     fs_alpha: Option<vk::ShaderModule>,
     fs_opaque: Option<vk::ShaderModule>,
-    render_passes: Vec<(wgpu::TextureFormat, vk::RenderPass)>,
+    render_passes: Vec<(rune_gpu::TextureFormat, vk::RenderPass)>,
     pipelines: Vec<CachedBlitPipeline>,
     shared_pool: Option<Arc<DescriptorPoolGuard>>,
 }
@@ -157,7 +157,7 @@ impl Drop for YcbcrBlitCache {
 }
 
 impl YcbcrBlitCache {
-    pub(super) fn new(device: wgpu::Device) -> Self {
+    pub(super) fn new(device: rune_gpu::Device) -> Self {
         Self {
             device,
             vs: None,
@@ -172,7 +172,7 @@ impl YcbcrBlitCache {
     pub(super) fn create_target(
         &mut self,
         size: [u32; 2],
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
     ) -> Result<BlitTarget, String> {
         let render_pass = self.ensure_render_pass(format)?;
         create_blit_target(&self.device, render_pass, size, format)
@@ -187,7 +187,7 @@ impl YcbcrBlitCache {
         src_memory: vk::DeviceMemory,
         key: BlitKey,
     ) -> Result<Arc<CachedBlitSource>, String> {
-        let destroy_src = |device: &wgpu::Device| {
+        let destroy_src = |device: &rune_gpu::Device| {
             // SAFETY: borrows raw Vulkan device to free unsubmitted source handles on error.
             if let Some(hal) = unsafe { device.as_hal::<Vulkan>() } {
                 let raw = hal.raw_device();
@@ -258,7 +258,7 @@ impl YcbcrBlitCache {
     }
 
     /// Records the acquire barrier, YCbCr/sampled fullscreen blit render pass, and release barrier
-    /// onto a fresh `wgpu::CommandBuffer`, retaining `source` until GPU completion.
+    /// onto a fresh `rune_gpu::CommandBuffer`, retaining `source` until GPU completion.
     pub(super) fn record_blit(
         &mut self,
         source: Arc<CachedBlitSource>,
@@ -266,7 +266,7 @@ impl YcbcrBlitCache {
         target: &BlitTarget,
         external_queue_family: ExternalQueueFamily,
         queue_family_index: u32,
-    ) -> Result<(wgpu::CommandBuffer, BlitInFlight), String> {
+    ) -> Result<(rune_gpu::CommandBuffer, BlitInFlight), String> {
         let render_pass = self.ensure_render_pass(source.key.target_format)?;
         let pipe_idx = self.ensure_pipeline(source.key, render_pass)?;
         let (set_layout, pipeline_layout, pipeline) = {
@@ -291,7 +291,7 @@ impl YcbcrBlitCache {
 
         let src_image = source.image;
         let in_flight = BlitInFlight { src: source, desc: desc_ownership };
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        let mut encoder = self.device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
             label: Some("ahb ycbcr blit"),
         });
         let acquire_spec = AhbBarrierSpec::plan_for(

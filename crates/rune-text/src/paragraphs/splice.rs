@@ -348,6 +348,12 @@ impl TextSystem {
 
         let epoch_start = self.shaped_epoch;
         let prev_id = prev_ref.id;
+        let prev_para_len = ps.len();
+        let prev_cost_units = prev_keyed_ref.cost_units.get();
+        let prev_was_settled = prev_ref.lazy.is_none()
+            && prev_ref.line_widgets.is_empty()
+            && prev_ref.line_layouts.is_empty();
+        let prev_has_shaped = ps.first().is_some_and(Paragraph::is_shaped);
         let prev_height = prev_ref.height;
         let prev_text_indent_px = prev_ref.text_indent_px;
         let prev_newline = prev_ref.newline;
@@ -408,7 +414,7 @@ impl TextSystem {
                 prev_tail_y += f64::from(old_p.height);
                 old_mid_shaped_bytes += old_p.end_byte() - old_p.start_byte();
                 old_mid_shaped_count += 1;
-                mid_has_blank |= old_p.start == old_p.end || Rc::strong_count(&old_p.layout) > 1;
+                mid_has_blank |= old_p.start == old_p.end || Rc::strong_count(&old_p.layout) > 1 || old_p.extra.is_some();
                 if !old_p.is_base_clean() {
                     old_mid_unclean = old_mid_unclean.saturating_add(1);
                 }
@@ -672,31 +678,80 @@ impl TextSystem {
         let mut keyed = Keyed::new(self.last_paragraphs.as_deref(), content, hint, layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y);
         keyed.set_fallback_summary(final_primary, unclean_shaped);
         let new_id = types::ParagraphLayoutId::next();
-        let next_lazy = prev_lazy_rc.take().filter(|_| still_waiting).map(|mut lz| {
-            let next_content = verified_lazy_content
-                .take()
-                .unwrap_or_else(|| lazy::LazyContent::whole(keyed.content.clone().unwrap_or_else(|| Rc::from(content))));
-            let next_spans = keyed.spans.clone().unwrap_or_else(|| {
-                if lz.spans.is_empty() { lz.spans.clone() } else { Rc::from(&[][..]) }
-            });
-            let next_cost_stats = if !mid_has_blank && lz.cost_stats.0 == prev_id {
-                keyed.cost_units.set(1);
-                (
-                    new_id,
-                    lz.cost_stats.1.saturating_sub(old_mid_shaped_bytes) + new_mid_shaped_bytes,
-                    lz.cost_stats.2.saturating_sub(old_mid_shaped_count) + new_mid_shaped_count,
+        let next_lazy = if still_waiting {
+            prev_lazy_rc.take().map(|mut lz| {
+                let next_content = verified_lazy_content
+                    .take()
+                    .unwrap_or_else(|| lazy::LazyContent::whole(keyed.content.clone().unwrap_or_else(|| Rc::from(content))));
+                let next_spans = keyed.spans.clone().unwrap_or_else(|| {
+                    if lz.spans.is_empty() { lz.spans.clone() } else { Rc::from(&[][..]) }
+                });
+                let next_cost_stats = if !mid_has_blank && lz.cost_stats.0 == prev_id {
+                    keyed.cost_units.set(1);
+                    (
+                        new_id,
+                        lz.cost_stats.1.saturating_sub(old_mid_shaped_bytes) + new_mid_shaped_bytes,
+                        lz.cost_stats.2.saturating_sub(old_mid_shaped_count) + new_mid_shaped_count,
+                    )
+                } else {
+                    (types::ParagraphLayoutId::next(), 0, 0)
+                };
+                let lz_mut = Rc::make_mut(&mut lz);
+                lz_mut.content = next_content;
+                lz_mut.spans = next_spans;
+                lz_mut.disjoint_spans = layout_disjoint;
+                lz_mut.cache_key = cache_key;
+                lz_mut.cost_stats = next_cost_stats;
+                lz
+            })
+        } else {
+            if prev_was_settled
+                && old_mid_all_shaped
+                && !mid_has_blank
+                && !any_tail_rebroken
+                && (old_mid_shaped_count > 0 || prev_has_shaped)
+                && old_len <= u32::MAX as usize
+                && content.len() <= u32::MAX as usize
+                && let Some(cost) = ParagraphLayout::try_settled_splice_cache_cost(
+                    prev_cost_units,
+                    prev_para_len,
+                    paragraphs.len(),
+                    old_mid_shaped_bytes,
+                    old_mid_shaped_count,
+                    new_mid_shaped_bytes,
+                    new_mid_shaped_count,
                 )
-            } else {
-                (types::ParagraphLayoutId::next(), 0, 0)
-            };
-            let lz_mut = Rc::make_mut(&mut lz);
-            lz_mut.content = next_content;
-            lz_mut.spans = next_spans;
-            lz_mut.disjoint_spans = layout_disjoint;
-            lz_mut.cache_key = cache_key;
-            lz_mut.cost_stats = next_cost_stats;
-            lz
-        });
+            {
+                keyed.cost_units.set(cost as u32);
+            } else if let Some(lz) = prev_lazy_rc.as_deref()
+                && lz.cost_stats.0 == prev_id
+                && !mid_has_blank
+                && !any_tail_rebroken
+                && content.len() <= u32::MAX as usize
+                && let Some(sb) = lz
+                    .cost_stats
+                    .1
+                    .checked_sub(old_mid_shaped_bytes)
+                    .and_then(|v| v.checked_add(new_mid_shaped_bytes))
+                && let Some(sc) = lz
+                    .cost_stats
+                    .2
+                    .checked_sub(old_mid_shaped_count)
+                    .and_then(|v| v.checked_add(new_mid_shaped_count))
+            {
+                let meta = (paragraphs.len() as u64 * size_of::<Paragraph>() as u64).div_ceil(64);
+                if let Some(cost_u64) = (sb as u64)
+                    .checked_add((sc.saturating_sub(1) as u64).saturating_mul(32))
+                    .and_then(|v| v.checked_add(meta))
+                    && cost_u64 > 0
+                    && cost_u64 < u64::from(u32::MAX)
+                {
+                    let cost = ParagraphLayout::cache_cost_from_stats(paragraphs.len(), sb, sc);
+                    keyed.cost_units.set(cost as u32);
+                }
+            }
+            None
+        };
         SpliceOutcome::Spliced(ParagraphLayout {
             id: new_id,
             paragraphs: Rc::new(paragraphs),

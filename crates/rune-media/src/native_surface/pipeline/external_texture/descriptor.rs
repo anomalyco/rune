@@ -21,21 +21,21 @@ const IDENTITY_AFFINE: [f32; 6] = [
     0.0, 0.0,
 ];
 
-const LINEAR_TF: wgpu::ExternalTextureTransferFunction = wgpu::ExternalTextureTransferFunction {
+const LINEAR_TF: rune_gpu::ExternalTextureTransferFunction = rune_gpu::ExternalTextureTransferFunction {
     a: 1.0,
     b: 1.0,
     g: 1.0,
     k: 1.0,
 };
 
-const SRGB_TF: wgpu::ExternalTextureTransferFunction = wgpu::ExternalTextureTransferFunction {
+const SRGB_TF: rune_gpu::ExternalTextureTransferFunction = rune_gpu::ExternalTextureTransferFunction {
     a: 1.055,
     b: 0.003_130_8,
     g: 2.4,
     k: 12.92,
 };
 
-const BT709_TF: wgpu::ExternalTextureTransferFunction = wgpu::ExternalTextureTransferFunction {
+const BT709_TF: rune_gpu::ExternalTextureTransferFunction = rune_gpu::ExternalTextureTransferFunction {
     a: 1.099,
     b: 0.018,
     g: 1.0 / 0.45,
@@ -52,7 +52,7 @@ pub(super) fn validate_transfer_for_color_space(
     match transfer {
         Transfer::Srgb | Transfer::Bt709 | Transfer::Linear => Ok(()),
         Transfer::Pq | Transfer::Hlg => Err(format!(
-            "Transfer::{transfer:?} cannot be represented by wgpu::ExternalTextureTransferFunction \
+            "Transfer::{transfer:?} cannot be represented by rune_gpu::ExternalTextureTransferFunction \
              for {target:?}; use ExternalTextureColorSpace::SourceEncoded to decode HDR in WGSL \
              or import raw planes via ImportedSurface"
         )),
@@ -62,7 +62,7 @@ pub(super) fn validate_transfer_for_color_space(
 fn source_transfer_function(
     transfer: Transfer,
     target: ExternalTextureColorSpace,
-) -> Result<wgpu::ExternalTextureTransferFunction, String> {
+) -> Result<rune_gpu::ExternalTextureTransferFunction, String> {
     validate_transfer_for_color_space(transfer, target)?;
     if target == ExternalTextureColorSpace::SourceEncoded {
         return Ok(LINEAR_TF);
@@ -77,7 +77,7 @@ fn source_transfer_function(
 
 const fn destination_transfer_function(
     target: ExternalTextureColorSpace,
-) -> wgpu::ExternalTextureTransferFunction {
+) -> rune_gpu::ExternalTextureTransferFunction {
     match target {
         ExternalTextureColorSpace::LinearSrgb
         | ExternalTextureColorSpace::LinearDisplayP3
@@ -86,11 +86,11 @@ const fn destination_transfer_function(
     }
 }
 
-const fn external_format_for(format: Format) -> wgpu::ExternalTextureFormat {
+const fn external_format_for(format: Format) -> rune_gpu::ExternalTextureFormat {
     match format {
-        Format::Bgra | Format::Rgba16Float => wgpu::ExternalTextureFormat::Rgba,
+        Format::Bgra | Format::Rgba16Float => rune_gpu::ExternalTextureFormat::Rgba,
         Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => {
-            wgpu::ExternalTextureFormat::Nv12
+            rune_gpu::ExternalTextureFormat::Nv12
         }
     }
 }
@@ -216,7 +216,7 @@ fn coordinate_transforms(
     )
 }
 
-/// Builds a `wgpu::ExternalTextureDescriptor` matching Rune's [`SurfaceRenderer`] color and
+/// Builds a `rune_gpu::ExternalTextureDescriptor` matching Rune's [`SurfaceRenderer`] color and
 /// coordinate math for a frame with the given `size` (raw buffer dimensions before `orient`),
 /// `format`, `color`, `orient`, `mirrored` flag, and `options`.
 ///
@@ -228,8 +228,8 @@ pub fn external_texture_descriptor<'a>(
     orient: Orient,
     mirrored: bool,
     options: ExternalTextureOptions,
-    label: wgpu::Label<'a>,
-) -> Result<wgpu::ExternalTextureDescriptor<'a>, String> {
+    label: rune_gpu::Label<'a>,
+) -> Result<rune_gpu::ExternalTextureDescriptor<'a>, String> {
     if size[0] == 0 || size[1] == 0 {
         return Err("external texture dimensions must be non-zero".into());
     }
@@ -245,7 +245,7 @@ pub fn external_texture_descriptor<'a>(
     let dst_transfer_function = destination_transfer_function(options.color_space);
     let ([width, height], sample_transform, load_transform) =
         coordinate_transforms(size, orient, mirrored, options.apply_orient);
-    Ok(wgpu::ExternalTextureDescriptor {
+    Ok(rune_gpu::ExternalTextureDescriptor {
         label,
         width,
         height,

@@ -54,8 +54,8 @@ pub struct LabGfx {
 }
 
 impl Compositor<Lab> for LabGfx {
-    fn features(&self) -> wgpu::Features {
-        wgpu::Features::TIMESTAMP_QUERY
+    fn features(&self) -> rune_gpu::Features {
+        rune_gpu::Features::TIMESTAMP_QUERY
     }
 
     fn animating(&self) -> bool {
@@ -66,7 +66,7 @@ impl Compositor<Lab> for LabGfx {
         self.res = None;
     }
 
-    fn summary(&mut self, _device: &wgpu::Device) -> Option<String> {
+    fn summary(&mut self, _device: &rune_gpu::Device) -> Option<String> {
         let (sum, n) = self.total_gpu;
         Some(if n > 0 {
             format!("lab: gpu frame mean {:.3} ms over {n} timed frames (timestamp markers around the whole compositor)", sum / n as f64)
@@ -84,7 +84,7 @@ impl Compositor<Lab> for LabGfx {
             self.res = Some(Res::new(f.device, f.queue, device_key, f.size, f.format, f.ui, prev_fx));
         }
         self.view_pending = false;
-        f.device.poll(wgpu::PollType::Poll).ok();
+        f.device.poll(rune_gpu::PollType::Poll).ok();
         let res = self.res.as_mut().unwrap();
         let gpu_ms = res.timer.as_mut().and_then(|t| t.begin(f.encoder));
         let rt = &mut *f.rt;
@@ -309,7 +309,7 @@ impl Compositor<Lab> for LabGfx {
         let mut began = false;
         let mut stamp = |end: bool| {
             let first = !std::mem::replace(&mut began, true);
-            tq.as_ref().filter(|_| first || end).map(|q| wgpu::RenderPassTimestampWrites {
+            tq.as_ref().filter(|_| first || end).map(|q| rune_gpu::RenderPassTimestampWrites {
                 query_set: q,
                 beginning_of_pass_write_index: first.then_some(0),
                 end_of_pass_write_index: end.then_some(1),
@@ -353,7 +353,7 @@ impl Compositor<Lab> for LabGfx {
         let (sx, sy) = (px(stage_r[0]).min(w), px(stage_r[1]).min(h));
         let (sw, sh) = (px(stage_r[0] + stage_r[2]).min(w) - sx, px(stage_r[1] + stage_r[3]).min(h) - sy);
         if res.fx.simulate_pending() {
-            let ts = stamp(false).map(|w| wgpu::ComputePassTimestampWrites {
+            let ts = stamp(false).map(|w| rune_gpu::ComputePassTimestampWrites {
                 query_set: w.query_set,
                 beginning_of_pass_write_index: w.beginning_of_pass_write_index,
                 end_of_pass_write_index: w.end_of_pass_write_index,
@@ -383,11 +383,11 @@ impl Compositor<Lab> for LabGfx {
                     }
                     if needs_bd[i] {
                         drop(rp);
-                        let o = wgpu::Origin3d { x: sx, y: sy, z: 0 };
+                        let o = rune_gpu::Origin3d { x: sx, y: sy, z: 0 };
                         enc.copy_texture_to_texture(
-                            wgpu::TexelCopyTextureInfo { texture: &res.scene.tex, mip_level: 0, origin: o, aspect: wgpu::TextureAspect::All },
-                            wgpu::TexelCopyTextureInfo { texture: &res.backdrop.tex, mip_level: 0, origin: o, aspect: wgpu::TextureAspect::All },
-                            wgpu::Extent3d { width: sw, height: sh, depth_or_array_layers: 1 },
+                            rune_gpu::TexelCopyTextureInfo { texture: &res.scene.tex, mip_level: 0, origin: o, aspect: rune_gpu::TextureAspect::All },
+                            rune_gpu::TexelCopyTextureInfo { texture: &res.backdrop.tex, mip_level: 0, origin: o, aspect: rune_gpu::TextureAspect::All },
+                            rune_gpu::Extent3d { width: sw, height: sh, depth_or_array_layers: 1 },
                         );
                         res.fx.blur_backdrop(f.device, f.queue, enc, &res.backdrop.view, i);
                         rp = pass(enc, &res.scene.view, None).forget_lifetime();

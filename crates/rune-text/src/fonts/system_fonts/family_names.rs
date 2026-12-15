@@ -70,7 +70,7 @@ pub(crate) fn family_list<'a>(list: &'a str, system_mono: &'a [String], sans: &'
 
 /// The families from `names` present in `collection`, in order.
 pub(crate) fn present_families(
-    collection: &mut Collection,
+    collection: &Collection,
     aliases: &FamilyAliases,
     names: &[&'static str],
 ) -> Vec<&'static str> {
@@ -112,7 +112,7 @@ pub(crate) fn emoji_family_list(list: &str) -> Vec<FontFamilyName<'_>> {
 
 /// Whether the slot `list` names a family the collection has, or `ui-monospace`, whose
 /// families load with the text that asks for them (`family_list` then falls back to sans).
-pub(super) fn slot_resolves(collection: &mut Collection, aliases: &FamilyAliases, list: &str) -> bool {
+pub(super) fn slot_resolves(collection: &Collection, aliases: &FamilyAliases, list: &str) -> bool {
     names_system_mono(list)
         || css_or_named(list).iter().any(|f| matches!(f, FontFamilyName::Named(name) if aliases.resolve_id(collection, name).is_some()))
 }

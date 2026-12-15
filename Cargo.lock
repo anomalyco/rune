@@ -908,11 +908,11 @@ dependencies = [
  "bytemuck",
  "rune",
  "rune-fx",
+ "rune-gpu",
  "rune-kit",
  "rune-light",
  "rune-motion",
  "rune-theme-opencode",
- "wgpu",
 ]
 
 [[package]]
@@ -1427,17 +1427,9 @@ dependencies = [
  "hashbrown",
  "linebender_resource_handle",
  "memmap2",
- "objc2",
- "objc2-core-foundation",
- "objc2-core-text",
- "objc2-foundation",
  "parlance",
  "read-fonts",
- "roxmltree",
  "smallvec",
- "windows",
- "windows-core",
- "yeslogic-fontconfig-sys",
 ]
 
 [[package]]
@@ -1660,7 +1652,7 @@ version = "0.0.1"
 dependencies = [
  "bytemuck",
  "rune",
- "wgpu",
+ "rune-gpu",
 ]
 
 [[package]]
@@ -2393,11 +2385,11 @@ name = "kit-gallery"
 version = "0.0.1"
 dependencies = [
  "rune",
+ "rune-gpu",
  "rune-kit",
  "rune-knobs",
  "rune-theme-opencode",
  "wasm-bindgen",
- "wgpu",
 ]
 
 [[package]]
@@ -2466,7 +2458,6 @@ dependencies = [
  "rune-gpu",
  "rune-light",
  "rune-motion",
- "wgpu",
  "windows",
 ]
 
@@ -4156,6 +4147,7 @@ dependencies = [
  "rune-taffy",
  "rune-text",
  "rune-transfer",
+ "rune-window",
  "rustc-demangle",
  "serde",
  "serde_json",
@@ -4303,7 +4295,6 @@ dependencies = [
  "rune-gpu",
  "rune-motion",
  "rune-staging",
- "wgpu",
 ]
 
 [[package]]
@@ -4396,6 +4387,7 @@ dependencies = [
  "rav1d",
  "rune-core",
  "rune-resvg",
+ "rune-svg",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "windows-sys 0.61.2",
@@ -4461,7 +4453,6 @@ dependencies = [
  "rune-fx",
  "rune-gpu",
  "rune-staging",
- "wgpu",
  "winit",
 ]
 
@@ -4501,7 +4492,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "wgpu",
  "windows",
  "windows-core",
  "windows-sys 0.61.2",
@@ -4622,9 +4612,9 @@ dependencies = [
  "rune",
  "rune-core",
  "rune-fx",
+ "rune-gpu",
  "serde",
  "serde_json",
- "wgpu",
 ]
 
 [[package]]
@@ -4718,7 +4708,16 @@ name = "rune-staging"
 version = "0.0.1"
 dependencies = [
  "rune-gpu",
- "wgpu",
+]
+
+[[package]]
+name = "rune-svg"
+version = "0.0.1"
+dependencies = [
+ "harfrust",
+ "rune-core",
+ "skrifa",
+ "zeno",
 ]
 
 [[package]]
@@ -4736,7 +4735,6 @@ version = "0.0.1"
 dependencies = [
  "brotli-decompressor",
  "bytemuck",
- "fontique",
  "icu_properties",
  "icu_segmenter",
  "js-sys",
@@ -4752,6 +4750,7 @@ dependencies = [
  "rune-image",
  "rune-justify",
  "rune-motion",
+ "rune-svg",
  "serde_json",
  "skrifa",
  "unicode-segmentation",
@@ -4865,9 +4864,18 @@ name = "rune-window"
 version = "0.0.1"
 dependencies = [
  "bitflags 2.13.2",
+ "block2",
+ "js-sys",
  "log",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation",
  "raw-window-handle",
  "rune-core",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
@@ -5204,8 +5212,8 @@ version = "0.0.1"
 dependencies = [
  "rune",
  "rune-fx",
+ "rune-gpu",
  "rune-motion",
- "wgpu",
 ]
 
 [[package]]
@@ -5270,8 +5278,8 @@ version = "0.0.1"
 dependencies = [
  "rune",
  "rune-fx",
+ "rune-gpu",
  "rune-light",
- "wgpu",
 ]
 
 [[package]]
@@ -6105,8 +6113,8 @@ name = "video-tiles"
 version = "0.0.1"
 dependencies = [
  "rune",
+ "rune-gpu",
  "serde_json",
- "wgpu",
 ]
 
 [[package]]
@@ -6966,17 +6974,6 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
-
-[[package]]
-name = "yeslogic-fontconfig-sys"
-version = "6.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d8b8abf912b9a29ff112e1671c97c33636903d13a69712037190e6805af4f76"
-dependencies = [
- "dlib",
- "once_cell",
- "pkg-config",
-]
 
 [[package]]
 name = "yoke"

@@ -52,7 +52,7 @@ static LAST_APPEARANCE: u8 = 0;
 #[doc(hidden)]
 pub fn install() {
     if ORIGINAL.load(Ordering::Relaxed) != 0 { return; }
-    let (Some(delegate), Some(object)) = (AnyClass::get(c"WinitWindowDelegate"), AnyClass::get(c"NSObject")) else { return };
+    let (Some(delegate), Some(object)) = (AnyClass::get(c"RuneWindowDelegate"), AnyClass::get(c"NSObject")) else { return };
     let selector = sel!(observeValueForKeyPath:ofObject:change:context:);
     // SAFETY: called on the main thread after winit registers `WinitWindowDelegate`; `delegate` and `object`
     // are valid classes, `ORIGINAL` is stored before swapping the IMP, and `observe` matches the KVO selector ABI.
