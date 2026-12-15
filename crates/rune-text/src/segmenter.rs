@@ -96,7 +96,6 @@ pub(crate) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>)
 /// ICU4X's dictionaries on Android and other native targets (or when `segmenter-dictionaries` is
 /// enabled), the browser's (`Intl.Segmenter`) on web, Windows' own (`icu.dll`) on Windows, system
 /// ICU (`libicucore.A.dylib`) on macOS and iOS, and system ICU (`libicuuc.so`) on Linux.
-#[doc(hidden)]
 pub fn words(text: &str) -> Vec<usize> {
     #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
     {
@@ -143,7 +142,6 @@ pub fn words(text: &str) -> Vec<usize> {
 /// words of [`words`], with Chromium's tailoring of Unicode's rules. A full stop or a colon between
 /// letters ends a word (`foo.bar` is `foo`, `.`, `bar`; `a:b` is `a`, `:`, `b`), while a full stop
 /// between digits doesn't (`1.5`, `1,000.50`) and an apostrophe still joins (`can't`).
-#[doc(hidden)]
 pub fn word_ends(text: &str) -> Vec<usize> {
     let mut out = Vec::new();
     let mut start = 0;
