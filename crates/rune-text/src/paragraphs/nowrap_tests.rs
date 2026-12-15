@@ -212,15 +212,15 @@ fn nowrap_rtl_multiline_right_aligns_short_lines_to_widest_line() {
     assert!((pc.y0 - sc.y0).abs() <= 1.0, "RTL short-line caret y0: {pc:?} vs {sc:?}");
 
     // Hit-testing on the right side of line 1 lands on line 1, matching Single.
-    let hit = pf.hit(pc.x0 as f32 - 2.0, (pc.y0 + pc.y1) as f32 * 0.5);
+    let hit = pf.hit(pc.x0 - 2.0, (pc.y0 + pc.y1) * 0.5);
     assert!(hit.index >= short_start && hit.index <= short_start + "קצר".len());
 }
 
-fn glyph_ids_of(layout: &Layout<Ink>) -> Vec<u32> {
+fn glyph_ids_of(layout: &BrokenParagraph) -> Vec<u32> {
     let mut ids = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+            if let crate::PositionedItem::GlyphRun(gr) = item {
                 ids.extend(gr.glyphs().map(|g| g.id));
             }
         }
@@ -354,7 +354,7 @@ fn packed_paragraph_flags_extra_isolates_and_pad_parity() {
     assert!(std::mem::size_of::<Paragraph>() <= 64);
 
     // Exhaustive round-trip of all 8 packed `(flow, shaped, run)` bitflag combinations.
-    let empty_layout = Rc::new(Layout::<Ink>::default());
+    let empty_layout = Rc::new(BrokenParagraph::default());
     for flow in [Flow::Ltr, Flow::Rtl] {
         for shaped in [false, true] {
             for run in [false, true] {

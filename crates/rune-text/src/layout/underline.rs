@@ -1,8 +1,7 @@
 //! Underline edges on whole device pixels.
 
-use parley::PositionedLayoutItem;
+use crate::{LineView, PositionedItem};
 
-use crate::Ink;
 
 #[cfg(test)]
 thread_local! {
@@ -16,14 +15,14 @@ pub(crate) fn take_line_end_item_visits() -> usize {
 
 /// Rightmost glyph-run edge on `line` in layout device px.
 #[doc(hidden)]
-pub fn line_end(line: &parley::Line<'_, Ink>) -> f32 {
+pub fn line_end(line: &LineView<'_>) -> f32 {
     let end = line.items().fold(f32::NEG_INFINITY, |e, item| match item {
-        PositionedLayoutItem::GlyphRun(gr) => {
+        PositionedItem::GlyphRun(gr) => {
             #[cfg(test)]
             LINE_END_ITEM_VISITS.with(|c| c.set(c.get() + 1));
             e.max(gr.offset() + gr.advance())
         }
-        PositionedLayoutItem::InlineBox(_) => e,
+        PositionedItem::InlineBox(_) => e,
     });
     if end.is_finite() { end } else { 0.0 }
 }
@@ -41,6 +40,6 @@ pub fn underline_edges_with_end(end: f32, origin_x: f32, a: f32, b: f32) -> (f32
 /// text box is as wide as its text to a 64th of a pixel and starts at its exact place): a link
 /// split into a text element a word meets the next word's line with no gap or overlap at the space.
 #[doc(hidden)]
-pub fn underline_edges(line: &parley::Line<'_, Ink>, origin_x: f32, a: f32, b: f32) -> (f32, f32) {
+pub fn underline_edges(line: &LineView<'_>, origin_x: f32, a: f32, b: f32) -> (f32, f32) {
     underline_edges_with_end(line_end(line), origin_x, a, b)
 }

@@ -12,7 +12,7 @@ fn bits(quads: &[GlyphQuad]) -> Vec<[u32; 9]> {
 
 fn direct_lines(
     ts: &mut TextSystem,
-    l: &Layout<Ink>,
+    l: &BrokenParagraph,
     lines: std::ops::Range<usize>,
     origin: [f32; 2],
     k: f32,
@@ -25,7 +25,7 @@ fn direct_lines(
 
 fn cached_lines(
     ts: &mut TextSystem,
-    l: &Rc<Layout<Ink>>,
+    l: &Rc<BrokenParagraph>,
     lines: std::ops::Range<usize>,
     origin: [f32; 2],
     k: f32,
@@ -36,12 +36,12 @@ fn cached_lines(
     bits(&out)
 }
 
-fn non_hidden_glyph_count(layout: &Layout<Ink>, lines: std::ops::Range<usize>) -> usize {
+fn non_hidden_glyph_count(layout: &BrokenParagraph, lines: std::ops::Range<usize>) -> usize {
     let mut total = 0usize;
     for i in lines {
         let Some(line) = layout.get(i) else { continue };
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             if crate::is_hidden_size(gr.run().font_size()) {
                 continue;
             }
@@ -51,7 +51,7 @@ fn non_hidden_glyph_count(layout: &Layout<Ink>, lines: std::ops::Range<usize>) -
     total
 }
 
-fn owned_layout(ts: &mut TextSystem, text: &str, spans: &[Span], scale: f32) -> Rc<Layout<Ink>> {
+fn owned_layout(ts: &mut TextSystem, text: &str, spans: &[Span], scale: f32) -> Rc<BrokenParagraph> {
     Rc::new((*ts.layout_rich(text, spans, TextStyle::new(14.0, 400.0), scale, None)).clone())
 }
 
@@ -133,7 +133,7 @@ fn hidden_size_runs_do_not_count_toward_admission_limit() {
         .get(0)
         .unwrap()
         .items()
-        .any(|it| matches!(it, PositionedLayoutItem::GlyphRun(gr) if crate::is_hidden_size(gr.run().font_size())));
+        .any(|it| matches!(it, PositionedItem::GlyphRun(gr) if crate::is_hidden_size(gr.run().font_size())));
     assert!(has_hidden_run, "layout must include an is_hidden_size run");
     assert_eq!(non_hidden_glyph_count(&admit, 0..1), MAX_ENTRY_GLYPHS);
 

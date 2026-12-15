@@ -43,7 +43,7 @@ fn strip_trailing_line_break(mut range: Range<usize>, bytes: &[u8]) -> Range<usi
 }
 
 fn collect_layout_line_metrics(
-    layout: &parley::Layout<crate::Ink>,
+    layout: &crate::BrokenParagraph,
     bytes: &[u8],
 ) -> Vec<MeasuredLineMetrics> {
     layout
@@ -176,9 +176,9 @@ fn shape_stream_chunk(
     options: RichLayoutOptions,
     keep: crate::layout::cache::Keep,
     ephemeral_primed: &mut bool,
-) -> std::rc::Rc<crate::Layout<crate::Ink>> {
+) -> std::rc::Rc<crate::BrokenParagraph> {
     if keep == crate::layout::cache::Keep::Owned && !*ephemeral_primed {
-        t.layouts.put_ephemeral(std::rc::Rc::new(crate::Layout::default()));
+        t.layouts.put_ephemeral(std::rc::Rc::new(crate::BrokenParagraph::default()));
         *ephemeral_primed = true;
     }
     let input = make_stream_input(chunk, style, options);
@@ -186,7 +186,7 @@ fn shape_stream_chunk(
 }
 
 fn emit_layout_heights(
-    layout: &parley::Layout<crate::Ink>,
+    layout: &crate::BrokenParagraph,
     chunk_bytes: &[u8],
     base_offset: usize,
     on_line: &mut impl FnMut(Range<usize>, f32),
@@ -537,7 +537,7 @@ fn measure_byte_x_custom(
     let m = measurer.layout(&req)?;
     let layout = crate::CustomTextLayout::new(m, 1.0);
     let bb = layout.caret(at, parley::layout::Affinity::Downstream, 0.0);
-    let x = bb.x0 as f32;
+    let x = bb.x0;
     Some(if x.is_finite() { x.max(0.0) } else { 0.0 })
 }
 
@@ -565,9 +565,9 @@ pub fn measure_byte_x_with(
             return x;
         }
         let l = t.layout_rich_with(line_text, &[], style, 1.0, None, options);
-        let cursor = parley::editing::Cursor::from_byte_index(&l, at, parley::layout::Affinity::Downstream);
+        let cursor = crate::layout::cursor::Cursor::from_byte_index(&l, at, parley::layout::Affinity::Downstream);
         let bb = crate::layout::cursor::cursor_geometry(&cursor, &l, 0.0);
-        let x = bb.x0 as f32;
+        let x = bb.x0;
         if x.is_finite() { x.max(0.0) } else { 0.0 }
     })
 }
@@ -597,9 +597,9 @@ pub fn measure_byte_x_with_measurer(
     }
     with_text(|t| {
         let l = t.layout_rich_with(line_text, &[], style, 1.0, None, options);
-        let cursor = parley::editing::Cursor::from_byte_index(&l, at, parley::layout::Affinity::Downstream);
+        let cursor = crate::layout::cursor::Cursor::from_byte_index(&l, at, parley::layout::Affinity::Downstream);
         let bb = crate::layout::cursor::cursor_geometry(&cursor, &l, 0.0);
-        let x = bb.x0 as f32;
+        let x = bb.x0;
         if x.is_finite() { x.max(0.0) } else { 0.0 }
     })
 }
@@ -759,7 +759,7 @@ pub fn content_widths_styled(text: &str, spans: &[Span], span_styles: &[SpanStyl
 pub fn advance(text: &str, style: TextStyle) -> f32 {
     with_text(|t| {
         super::cache::get_or_measure(t, super::cache::MeasureKind::Advance, text, style, None, RichLayoutOptions::default(), |t| {
-            if let Some(m) = t.try_measure_custom(text, style, crate::TextWidth::MaxContent, crate::PlainWrap::NoWrap, parley::Alignment::Start, crate::LineHeightMode::Relative, true, crate::DEFAULT_MONO_TAB_COLUMNS, 1.0) {
+            if let Some(m) = t.try_measure_custom(text, style, crate::TextWidth::MaxContent, crate::PlainWrap::NoWrap, crate::Alignment::Start, crate::LineHeightMode::Relative, true, crate::DEFAULT_MONO_TAB_COLUMNS, 1.0) {
                 return (m.full_width(), 0.0);
             }
             (t.layout_rich(text, &[], style, 1.0, None).full_width(), 0.0)

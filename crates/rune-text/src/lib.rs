@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use fonts::collection::{FamilyId, FontCollection as Collection};
 use fonts::locale::{FallbackKey, Script};
-use parley::{Alignment, FontContext, FontFamilyName, Layout, PositionedLayoutItem};
+use parley::{FontContext, FontFamilyName};
 use skrifa::FontRef;
 
 use rune_core::color::Color;
@@ -84,6 +84,12 @@ pub use block::code_digits_for_count;
 #[doc(hidden)]
 pub use block::code_run_digits;
 pub use direction::Direction;
+#[doc(hidden)]
+pub use engine::{
+    Alignment, AlignmentOptions, BaseDirection, BoundingBox, BreakReason, BrokenParagraph,
+    ClusterView, GlyphRunView, InlineBoxKind, InlineBoxView, LineHeight, LineMetrics, LineView,
+    PositionedItem, RunView, ShapedParagraph, VerticalAlign, VisualClusterItem,
+};
 #[doc(hidden)]
 pub use direction::Flow;
 #[doc(hidden)]
@@ -210,6 +216,8 @@ pub use layout::columns::ColumnLayout;
 pub use layout::columns::ColumnPolicy;
 pub use layout::columns::ColumnSlice;
 pub use layout::columns::TextColumns;
+#[doc(hidden)]
+pub use layout::cursor::Cursor;
 #[doc(hidden)]
 pub use layout::cursor::cursor_from_point;
 #[doc(hidden)]
@@ -522,16 +530,17 @@ const SYNTHETIC_OBLIQUE: u8 = 12;
 
 pub struct TextSystem {
     pub(crate) fonts: Collection,
+    #[allow(dead_code)]
     font_cx: FontContext,
-    layout_cx: layout::shaper_gauge::TrackedLayoutCx,
+    engine_scratch: layout::shaper_gauge::TrackedEngineScratch,
     layout_cx_scratch: layout::cache::LayoutCxScratch,
-    layouts: Cache<Rc<Layout<Ink>>>,
+    layouts: Cache<Rc<BrokenParagraph>>,
     /// Bounded LRU cache for non-redacted `layout_grid_spec` (`GridRow`) layouts, isolated from
     /// `layouts`, `shapes`, and `layout_ids`.
     grid_layouts: layout::cache::GridLayoutCache,
-    /// The `layouts` key of the latest layout of each shaping (see `layout_blocks_inner`), whose
-    /// glyphs a new width re-breaks instead of shaping the text again. Backed by `CACHES_GAUGE`.
-    shapes: layout::cache::ShapeIndex,
+    /// `shape_key -> layout_key` index for single-line width reuse, deferred kept-touch tracking,
+    /// and O(1) superseded-layout eviction. Backed by `CACHES_GAUGE`.
+    shape_index: layout::cache::ShapeIndex,
     /// Shapings whose text was edited this commit (see [`Self::supersede`]).
     superseded: FxHashSet<u64>,
     elisions: Cache<CachedElision>,

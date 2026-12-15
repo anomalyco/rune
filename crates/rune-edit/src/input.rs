@@ -1,7 +1,7 @@
 //! Keys, IME and paste on a [`TextEdit`].
 
-use rune_text::parley::Layout;
-use rune_text::{Flow, Ink, TextFlow};
+use rune_text::BrokenParagraph;
+use rune_text::{Flow, TextFlow};
 
 use super::*;
 use crate::display_map::{TransformShift, push_transform_shift};
@@ -145,7 +145,7 @@ impl TextEdit {
     }
 
     /// Applies one key. `layout` is the field's layout for the current text (device px).
-    pub fn key(&mut self, ev: &KeyEvent, layout: Option<&Layout<Ink>>) -> EditOutcome {
+    pub fn key(&mut self, ev: &KeyEvent, layout: Option<&BrokenParagraph>) -> EditOutcome {
         self.key_in(ev, layout.map(TextFlow::Single))
     }
 

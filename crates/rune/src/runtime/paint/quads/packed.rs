@@ -528,7 +528,7 @@ fn x_half_dist(origin_x: f32, rel: f32, gx: f32, ppem: f32, quarter_pens: bool) 
 ///   addition rounding even if a pen lands on `.5`.
 #[cfg(test)]
 pub(in crate::runtime::paint) fn band_pen_metrics(
-    layout: &parley::Layout<crate::text::Ink>,
+    layout: &crate::text::BrokenParagraph,
     (lo, hi): (usize, usize),
     origin: [f32; 2],
     tk: f32,
@@ -542,7 +542,7 @@ pub(in crate::runtime::paint) fn band_pen_metrics(
 /// horizontal pen falls outside `x_band` expanded by a conservative apron while still advancing
 /// `rel += g.advance` sequentially.
 pub(in crate::runtime::paint) fn band_pen_metrics_in_x(
-    layout: &parley::Layout<crate::text::Ink>,
+    layout: &crate::text::BrokenParagraph,
     (lo, hi): (usize, usize),
     origin: [f32; 2],
     tk: f32,
@@ -562,14 +562,14 @@ pub(in crate::runtime::paint) fn band_pen_metrics_in_x(
             continue;
         };
         for item in line.items() {
-            let parley::PositionedLayoutItem::GlyphRun(gr) = item else {
+            let crate::text::PositionedItem::GlyphRun(gr) = item else {
                 continue;
             };
             let ppem = gr.run().font_size();
             if crate::text::is_hidden_size(ppem) {
                 continue;
             }
-            let shift_x = crate::text::mono_center_shift_px(gr.style().brush.0, ppem);
+            let shift_x = gr.mono_shift_px();
             let base = gr.baseline();
             min_y = min_y.min(base - 0.5);
             let mut run_has_glyph = false;

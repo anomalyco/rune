@@ -44,11 +44,11 @@ pub struct TextInput<'a> {
     pub dir: TextDir,
 }
 
-pub(crate) fn text_dir_of(base: parley::BaseDirection) -> TextDir {
+pub(crate) fn text_dir_of(base: crate::BaseDirection) -> TextDir {
     match base {
-        parley::BaseDirection::Ltr => TextDir::Fixed(Flow::Ltr),
-        parley::BaseDirection::Rtl => TextDir::Fixed(Flow::Rtl),
-        parley::BaseDirection::Auto => TextDir::Auto,
+        crate::BaseDirection::Ltr => TextDir::Fixed(Flow::Ltr),
+        crate::BaseDirection::Rtl => TextDir::Fixed(Flow::Rtl),
+        crate::BaseDirection::Auto => TextDir::Auto,
     }
 }
 
@@ -137,14 +137,14 @@ impl TextInput<'_> {
     }
 
     /// The paragraph direction it lays out in as one layout.
-    pub(crate) fn base(&self) -> parley::BaseDirection {
+    pub(crate) fn base(&self) -> crate::BaseDirection {
         match self.dir {
             TextDir::Fixed(flow) => flow.base(),
-            TextDir::ByteOrder => parley::BaseDirection::Ltr,
-            TextDir::Auto => parley::BaseDirection::Auto,
+            TextDir::ByteOrder => crate::BaseDirection::Ltr,
+            TextDir::Auto => crate::BaseDirection::Auto,
             TextDir::Plaintext(flow) => match Direction::of(self.content) {
-                Some(Direction::Rtl) => parley::BaseDirection::Rtl,
-                Some(_) => parley::BaseDirection::Ltr,
+                Some(Direction::Rtl) => crate::BaseDirection::Rtl,
+                Some(_) => crate::BaseDirection::Ltr,
                 None => flow.unwrap_or_default().base(),
             },
         }
@@ -200,7 +200,7 @@ impl TextInput<'_> {
 pub struct RichLayoutOptions {
     align: Alignment,
     wrap_anywhere: bool,
-    direction: parley::BaseDirection,
+    direction: crate::BaseDirection,
     byte_order: bool,
     mono_tab_columns: NonZeroU8,
     line_height_mode: LineHeightMode,
@@ -211,7 +211,7 @@ impl Default for RichLayoutOptions {
         RichLayoutOptions {
             align: Alignment::Start,
             wrap_anywhere: false,
-            direction: parley::BaseDirection::Auto,
+            direction: crate::BaseDirection::Auto,
             byte_order: false,
             mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS,
             line_height_mode: LineHeightMode::Relative,
@@ -244,9 +244,9 @@ impl RichLayoutOptions {
     /// character's. Left to right by default.
     pub fn direction(mut self, direction: crate::Direction) -> Self {
         self.direction = match direction {
-            crate::Direction::Ltr => parley::BaseDirection::Ltr,
-            crate::Direction::Rtl => parley::BaseDirection::Rtl,
-            crate::Direction::Auto => parley::BaseDirection::Auto,
+            crate::Direction::Ltr => crate::BaseDirection::Ltr,
+            crate::Direction::Rtl => crate::BaseDirection::Rtl,
+            crate::Direction::Auto => crate::BaseDirection::Auto,
         };
         self
     }
@@ -254,7 +254,7 @@ impl RichLayoutOptions {
     /// [`Self::direction`] of a resolved flow.
     #[doc(hidden)]
     pub fn flow(mut self, flow: Option<crate::Flow>) -> Self {
-        self.direction = flow.map_or(parley::BaseDirection::Auto, crate::Flow::base);
+        self.direction = flow.map_or(crate::BaseDirection::Auto, crate::Flow::base);
         self
     }
 
@@ -323,7 +323,7 @@ impl TextSystem {
         style: TextStyle,
         scale: f32,
         max_width: Option<f32>,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         if spans.is_empty() {
             self.follow_global_epochs();
             let (raw_sk, shape_key, key) = super::hash::plain_layout_keys(
@@ -334,8 +334,8 @@ impl TextSystem {
                 self.family_features_hash,
             );
             if let Some(l) = self.layouts.get_hit_rc(key, self.generation) {
-                if self.shapes.evict_debt() > 0 {
-                    self.shapes.entry(shape_key).or_insert(key);
+                if self.shape_index.evict_debt() > 0 {
+                    self.shape_index.entry(shape_key).or_insert(key);
                 }
                 return l;
             }
@@ -364,7 +364,7 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         align: Alignment,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         self.layout_input(
             &TextInput::plain(text, spans, style),
             scale,
@@ -384,7 +384,7 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         options: RichLayoutOptions,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         self.layout_inline_with(text, spans, &[], style, scale, max_width, options)
     }
 
@@ -400,7 +400,7 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         options: RichLayoutOptions,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         self.layout_input(
             &TextInput {
                 span_styles,
@@ -521,8 +521,14 @@ impl TextSystem {
         );
         let layout = Rc::get_mut(&mut l).expect("owned probe has no other references");
         let min = layout.width();
-        layout.break_all_lines(None);
-        layout.align(options.align, parley::AlignmentOptions::default());
+        let shaped = std::sync::Arc::clone(&layout.shaped);
+        let params = crate::engine::BreakParams {
+            max_width: None,
+            alignment: options.align,
+            alignment_options: crate::AlignmentOptions::default(),
+            ..crate::engine::BreakParams::default()
+        };
+        self.engine_scratch.rebreak_into(layout, shaped, &params);
         let widths = (min, layout.width());
         self.layouts.remember_intrinsic(key, widths, l, text.len());
         widths
@@ -539,7 +545,7 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         options: RichLayoutOptions,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         self.layout_input(
             &TextInput {
                 inline_boxes,
@@ -571,7 +577,7 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         align: Alignment,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         self.layout_input(
             &TextInput {
                 blocks,
@@ -601,7 +607,7 @@ impl TextSystem {
         align: Alignment,
         wrap_anywhere: bool,
         cache: bool,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         self.layout_input(
             &TextInput {
                 blocks,
@@ -626,7 +632,7 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         align: Alignment,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         self.layout_input(spec, scale, max_width, align, keep_cache(!spec.redacted))
     }
 
@@ -639,7 +645,7 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         align: Alignment,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         self.layout_input(
             &TextInput {
                 shape_key: None,
@@ -662,7 +668,7 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         align: Alignment,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         let no_wrap =
             max_width.is_none() && !cfg!(all(target_arch = "wasm32", target_os = "unknown"));
         let unkeyed = TextInput {

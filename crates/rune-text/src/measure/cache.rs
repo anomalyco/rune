@@ -102,12 +102,12 @@ fn scope_of(t: &TextSystem) -> MeasureScope {
 #[inline]
 fn encode_options(options: RichLayoutOptions) -> u32 {
     let align_bits: u32 = match options.alignment() {
-        parley::Alignment::Start => 0,
-        parley::Alignment::End => 1,
-        parley::Alignment::Left => 2,
-        parley::Alignment::Center => 3,
-        parley::Alignment::Right => 4,
-        parley::Alignment::Justify => 5,
+        crate::Alignment::Start => 0,
+        crate::Alignment::End => 1,
+        crate::Alignment::Left => 2,
+        crate::Alignment::Center => 3,
+        crate::Alignment::Right => 4,
+        crate::Alignment::Justify => 5,
     };
     let dir_bits: u32 = match options.text_dir_value() {
         crate::TextDir::Auto => 0,

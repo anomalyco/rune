@@ -75,11 +75,11 @@ fn relayout(
     pl
 }
 
-fn glyph_bits(l: &Layout<Ink>) -> Vec<u32> {
+fn glyph_bits(l: &BrokenParagraph) -> Vec<u32> {
     let mut out = Vec::new();
     for line in l.lines() {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(run) = item {
+            if let crate::PositionedItem::GlyphRun(run) = item {
                 out.extend(run.positioned_glyphs().flat_map(|g| [g.id, g.x.to_bits(), g.y.to_bits()]));
             }
         }
@@ -132,7 +132,7 @@ fn settled_direct_layout_ime_preedit_lifecycle_preserves_shaped_paragraphs_witho
 
     for (mode_idx, use_owned) in [false, true].into_iter().enumerate() {
         let label = if use_owned { "owned" } else { "borrowed" };
-        let model = 7264_001u64 + mode_idx as u64;
+        let model = 7_264_001_u64 + mode_idx as u64;
         let mut ts = local_text_system();
 
         // 0. Build direct-hinted layout and settle all 80 paragraphs (`lazy.is_none()`).
@@ -285,7 +285,7 @@ fn settled_reconversion_multiline_selection_crlf_bidi_and_layout_spans_parity() 
         Span::new(ranges[3].0, ranges[3].0 + 4).bold(),
         Span::new(ranges[45].0, ranges[45].0 + 4).bold(),
     ];
-    let model_a = 7264_101u64;
+    let model_a = 7_264_101_u64;
     let mut ts = local_text_system();
     ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model_a, 1, h0, None);
     let TextLayout::Paragraphs(pl0_raw) = ts.layout_text(&editor_input(&doc0, &spans0, style), true, scale, max_w, Alignment::Start, None) else {
@@ -359,7 +359,7 @@ fn settled_reconversion_multiline_selection_crlf_bidi_and_layout_spans_parity() 
         }
     });
     let h_bidi = keying::fx_hash_bytes(bidi_doc.as_bytes());
-    let model_b = 7264_102u64;
+    let model_b = 7_264_102_u64;
     let mut ts_b = local_text_system();
     ParagraphLayout::note_edit_hint(bidi_doc.as_ptr().addr(), bidi_doc.len(), model_b, 1, h_bidi, None);
     let TextLayout::Paragraphs(pb0_raw) = ts_b.layout_text(&editor_input(&bidi_doc, &[], style), true, scale, max_w, Alignment::Start, None) else {
@@ -402,7 +402,7 @@ fn settled_unhinted_display_and_multi_edit_revision_jump_preserve_shaped_paragra
 
     // Part A: Unhinted display transition (e.g. display transforms or unhinted IME) from a settled
     // hinted layout (`keyed.content.is_none()`, `lazy.is_none()`) uses `settled_paragraph_bounds`.
-    let model_a = 7264_201u64;
+    let model_a = 7_264_201_u64;
     let mut ts_a = local_text_system();
     ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model_a, 1, h0, None);
     let TextLayout::Paragraphs(pa0_raw) = ts_a.layout_text(&editor_input(&doc0, &[], style), true, scale, max_w, Alignment::Start, None) else {
@@ -423,7 +423,7 @@ fn settled_unhinted_display_and_multi_edit_revision_jump_preserve_shaped_paragra
     assert_cold_parity(&pa1, &cold_settled(&doc_unhinted, &[], style, scale, max_w), "unhinted-settled");
 
     // Part B: Multi-edit revision jump (rev 1 -> rev 3 with last_edit 2 -> 3) preserves shaped lines.
-    let model_b = 7264_202u64;
+    let model_b = 7_264_202_u64;
     let mut ts_b = local_text_system();
     ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model_b, 1, h0, None);
     let TextLayout::Paragraphs(pb0_raw) = ts_b.layout_text(&editor_input(&doc0, &[], style), true, scale, max_w, Alignment::Start, None) else {
@@ -464,7 +464,7 @@ fn settled_unhinted_display_and_multi_edit_revision_jump_preserve_shaped_paragra
     assert_cold_parity(&pb_paste_settled, &cold_settled(&pasted, &[], style, scale, max_w), "wholesale-paste");
 
     // Part D: `\n` vs `\r\n` separator parity on settled fallback.
-    let model_d = 7264_203u64;
+    let model_d = 7_264_203_u64;
     let mut ts_d = local_text_system();
     let (lf_doc, lf_ranges) = build_doc_sep(20, "\n", |i| format!("sep line {i:02}"));
     let h_lf = keying::fx_hash_bytes(lf_doc.as_bytes());
@@ -486,7 +486,7 @@ fn forged_or_stale_preedit_hints_fail_closed_with_cold_parity() {
     let max_w = Some(420.0);
     let (doc0, ranges) = build_doc_sep(40, "\n", |i| format!("guard line {i:02} 日本語 payload"));
     let h0 = keying::fx_hash_bytes(doc0.as_bytes());
-    let model = 7264_301u64;
+    let model = 7_264_301_u64;
 
     let build_base = |ts: &mut TextSystem| -> Rc<ParagraphLayout> {
         ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
@@ -582,7 +582,7 @@ fn rejected_hint_is_not_persisted_into_keyed_across_two_transitions() {
     let max_w = Some(420.0);
     let (doc0, ranges) = build_doc_sep(40, "\n", |i| format!("two-step line {i:02} 日本語 body"));
     let h0 = keying::fx_hash_bytes(doc0.as_bytes());
-    let model = 7264_401u64;
+    let model = 7_264_401_u64;
 
     let mut ts = local_text_system();
     ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);

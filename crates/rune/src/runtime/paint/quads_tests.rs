@@ -285,7 +285,7 @@ fn underscore_zero_crossing_at_2x_and_centered_wrap_overflow_match_uncached() {
     let layout = probe.tree.nodes.iter().find(|n| n.key.as_deref() == Some("u")).unwrap()
         .text_layout().unwrap().single().unwrap();
     let baseline = layout.get(0).unwrap().items().find_map(|it| match it {
-        parley::PositionedLayoutItem::GlyphRun(gr) => Some(gr.baseline()),
+        crate::text::PositionedItem::GlyphRun(gr) => Some(gr.baseline()),
         _ => None,
     }).unwrap();
     let y0_pt = (0.5 - baseline) * 0.5;

@@ -1,5 +1,5 @@
 use crate::*;
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
@@ -77,7 +77,7 @@ fn web_fonts_shape_like_the_native_ones() {
                 let layout = ts.layout_rich(text, &[], style, 2.0, None);
                 for line in layout.lines() {
                     for item in line.items() {
-                        if let PositionedLayoutItem::GlyphRun(run) = item {
+                        if let PositionedItem::GlyphRun(run) = item {
                             out.extend(run.glyphs().map(|g| (g.id, g.x.to_bits(), g.advance.to_bits())));
                         }
                     }

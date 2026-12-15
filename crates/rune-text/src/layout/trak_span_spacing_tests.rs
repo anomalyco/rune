@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 use rune_core::tok::{Family, TextStyle};
 use skrifa::FontRef;
 
@@ -111,11 +111,11 @@ fn make_trak_test_font(family: &str, codepoints: &[char]) -> Vec<u8> {
     bytes
 }
 
-fn advance_in(layout: &parley::Layout<crate::Ink>, range: Range<usize>) -> f32 {
+fn advance_in(layout: &crate::BrokenParagraph, range: Range<usize>) -> f32 {
     let mut adv = 0.0f32;
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             for cluster in gr.run().visual_clusters() {
                 let cr = cluster.text_range();
                 if cr.start >= range.start && cr.end <= range.end {

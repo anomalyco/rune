@@ -284,7 +284,7 @@ fn settled_splice_ime_preedit_and_commit_large_doc_zero_scans() {
     let doc_pre2 = splice_str(&doc0, edit_at, edit_at, "に");
     let doc_commit = splice_str(&doc0, edit_at, edit_at, "日");
 
-    let model = 7605_001u64;
+    let model = 7_605_001_u64;
     let h0 = keying::fx_hash_bytes(doc0.as_bytes());
     let h_pre1 = keying::fx_hash_bytes(doc_pre1.as_bytes());
     let h_pre2 = keying::fx_hash_bytes(doc_pre2.as_bytes());

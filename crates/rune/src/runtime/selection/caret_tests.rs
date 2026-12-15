@@ -689,7 +689,7 @@ fn single_line_caret_cache_reuses_across_follow_cx_caret_input_caret_and_paint()
     assert_eq!(snap_bypasses, 0);
 }
 
-fn bb_bits(bb: parley::BoundingBox) -> [u64; 4] {
+fn bb_bits(bb: crate::text::BoundingBox) -> [u32; 4] {
     [bb.x0.to_bits(), bb.y0.to_bits(), bb.x1.to_bits(), bb.y1.to_bits()]
 }
 
