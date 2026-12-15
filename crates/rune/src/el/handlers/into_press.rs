@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use crate::el::{PressFn, Tx};
-use crate::states::downcast;
+use crate::states::{States, downcast};
 
 use super::TxHandler;
 
@@ -22,9 +22,25 @@ mod sealed {
     }
 }
 
-#[inline(never)]
-fn chain_press_core(slot: &mut Option<PressFn>, next: PressFn) -> bool {
-    super::setters::chain_press_fn(slot, next)
+fn chain_press_closure(
+    slot: &mut Option<PressFn>,
+    next: impl Fn(States<'_>, &mut Tx) + 'static,
+) -> bool {
+    match slot.take() {
+        Some(prev) => {
+            *slot = Some(Rc::new(move |mut s, tx| {
+                prev(s.reborrow(), tx);
+                let flags = super::take_chain_flags(tx);
+                next(s, tx);
+                super::merge_chain_flags(tx, flags);
+            }));
+            false
+        }
+        None => {
+            *slot = Some(Rc::new(next));
+            true
+        }
+    }
 }
 
 #[inline]
@@ -76,7 +92,7 @@ impl IntoPressHandler<sealed::Erased> for TxHandler {
 impl<S: 'static, F: Fn(&mut S) + 'static> sealed::Sealed<sealed::StateOnly<S>> for F {
     #[inline]
     fn chain_into(self, slot: sealed::PressSlot<'_>) -> bool {
-        chain_press_core(slot.0, self.into_tx_handler().0)
+        chain_press_closure(slot.0, move |s, _tx| self(downcast::<S>(s)))
     }
 }
 impl<S: 'static, F: Fn(&mut S) + 'static> IntoPressHandler<sealed::StateOnly<S>> for F {
@@ -89,7 +105,7 @@ impl<S: 'static, F: Fn(&mut S) + 'static> IntoPressHandler<sealed::StateOnly<S>>
 impl<S: 'static, F: Fn(&mut S, &mut Tx) + 'static> sealed::Sealed<sealed::StateTx<S>> for F {
     #[inline]
     fn chain_into(self, slot: sealed::PressSlot<'_>) -> bool {
-        chain_press_core(slot.0, self.into_tx_handler().0)
+        chain_press_closure(slot.0, move |s, tx| self(downcast::<S>(s), tx))
     }
 }
 impl<S: 'static, F: Fn(&mut S, &mut Tx) + 'static> IntoPressHandler<sealed::StateTx<S>> for F {

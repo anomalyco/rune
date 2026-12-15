@@ -315,7 +315,7 @@ fn shared_spec_type_mismatch() -> ! {
 #[inline(never)]
 fn prepare_web_island_control(
     canvas_id: Option<&str>,
-) -> Result<(String, crate::app::IslandControl), String> {
+) -> Result<(String, std::sync::Arc<crate::app::IslandControl>), String> {
     let Some(canvas_id) = canvas_id else {
         return Err("web extra windows without canvas_id must open in-canvas".into());
     };

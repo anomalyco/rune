@@ -294,7 +294,8 @@ impl<S: 'static> AppHandle<S> {
         &self,
         on_event: impl FnMut(crate::DesktopPointerEvent) + Send + 'static,
     ) -> Result<crate::DesktopPointerSubscription, crate::DesktopPointerError> {
-        observe_desktop_pointer_core(&self.shared.core, Box::new(on_event))
+        check_running_for_desktop_pointer(&self.shared.core)?;
+        crate::desktop_pointer::observe_desktop_pointer(on_event)
     }
 }
 
@@ -357,12 +358,11 @@ fn mark_parent_closed_core(handle: &crate::WindowHandle) {
 }
 
 #[inline(never)]
-fn observe_desktop_pointer_core(
+fn check_running_for_desktop_pointer(
     core: &super::SharedCore,
-    on_event: Box<dyn FnMut(crate::DesktopPointerEvent) + Send>,
-) -> Result<crate::DesktopPointerSubscription, crate::DesktopPointerError> {
+) -> Result<(), crate::DesktopPointerError> {
     if !core.is_running() {
         return Err(crate::DesktopPointerError::NotRunning);
     }
-    crate::desktop_pointer::observe_desktop_pointer(on_event)
+    Ok(())
 }

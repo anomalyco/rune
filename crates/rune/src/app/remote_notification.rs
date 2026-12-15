@@ -355,11 +355,7 @@ impl RemoteNotificationQueues {
     }
 }
 
-impl Drop for RemoteNotificationQueues {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
+
 
 /// Per-host owner of `App`'s remote-notification hooks, pending FIFO queues, and channel guards.
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
@@ -436,6 +432,12 @@ impl<S: 'static> RemoteNotificationHost<S> {
     /// so queued [`RemoteNotificationCompletion`] tokens complete with `NoData` immediately.
     #[inline]
     pub(crate) fn shutdown(&mut self) {
+        self.queues.shutdown();
+    }
+}
+
+impl<S: 'static> Drop for RemoteNotificationHost<S> {
+    fn drop(&mut self) {
         self.queues.shutdown();
     }
 }

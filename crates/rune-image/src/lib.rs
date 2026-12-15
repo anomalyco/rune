@@ -9,40 +9,13 @@ use std::sync::{Arc, OnceLock};
 pub(crate) mod animated;
 mod app_icon;
 mod atlas;
-#[cfg(any(
-    test,
-    feature = "avif",
-    feature = "heif",
-    all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")
-))]
 mod avif;
-#[cfg(not(any(
-    test,
-    feature = "avif",
-    feature = "heif",
-    all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")
-)))]
-pub(crate) use codec_stubs::avif;
 mod blocks;
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "bmp", feature = "ico")))]
 mod bmp;
 mod cache;
 #[cfg(any(
-    not(any(
-        test,
-        feature = "avif",
-        feature = "heif",
-        all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")
-    )),
-    not(any(test, feature = "exr")),
-    not(any(test, feature = "heif")),
     not(feature = "icc"),
-    not(any(
-        test,
-        feature = "jxl",
-        all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")
-    )),
-    not(feature = "json"),
     not(any(test, all(target_os = "macos", feature = "pdf-preview")))
 ))]
 mod codec_stubs;
@@ -56,10 +29,7 @@ mod decoded;
 mod decode_tests;
 #[cfg(test)]
 mod downsample_tests;
-#[cfg(any(test, feature = "exr"))]
 mod exr;
-#[cfg(not(any(test, feature = "exr")))]
-pub(crate) use codec_stubs::exr;
 mod freedesktop;
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "png"))]
 mod freedesktop_tests;
@@ -74,10 +44,7 @@ mod gpu_upload_tests;
 mod gzip;
 #[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "svg")), allow(dead_code))]
 mod header;
-#[cfg(any(test, feature = "heif"))]
 mod heif;
-#[cfg(not(any(test, feature = "heif")))]
-pub(crate) use codec_stubs::heif;
 #[cfg(feature = "icc")]
 mod icc;
 #[cfg(not(feature = "icc"))]
@@ -90,24 +57,10 @@ mod ico;
 #[cfg(test)]
 mod codec_feature_tests;
 mod image;
-#[cfg(any(
-    test,
-    feature = "jxl",
-    all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")
-))]
 mod jxl;
-#[cfg(not(any(
-    test,
-    feature = "jxl",
-    all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")
-)))]
-pub(crate) use codec_stubs::jxl;
 pub(crate) mod ktx2;
 mod limits;
-#[cfg(feature = "json")]
 mod lottie;
-#[cfg(not(feature = "json"))]
-pub(crate) use codec_stubs::lottie;
 #[cfg(all(test, feature = "png", feature = "jpeg", feature = "gif"))]
 mod mip_tests;
 mod mips;
@@ -209,7 +162,7 @@ mod svg {
         bytes: &[u8],
         limits: ImageLimits,
     ) -> Result<(u32, u32), ImageError> {
-        header::preflight_dimensions(bytes, limits)
+        header::probe_dimensions(bytes, limits)
     }
 
     #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
