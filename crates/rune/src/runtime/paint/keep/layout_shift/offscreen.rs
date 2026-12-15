@@ -225,7 +225,7 @@ impl RuntimeCore {
                 || n.vis.tracks_hover_paint()
                 || n.handlers
                     .get()
-                    .is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some())
+                    .is_some_and(|h| h.has_press_scale() || h.press_offset.is_some())
                 || n.cold
                     .get()
                     .and_then(|c| c.rare.get())

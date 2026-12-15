@@ -141,14 +141,20 @@ impl RuntimeCore {
         let (press_scale, press_offset) = n
             .handlers
             .get()
-            .map_or((None, None), |h| (h.press_scale, h.press_offset));
+            .map_or((None, None), |h| (h.press_scale_opt(), h.press_offset));
         let mut flashed = false;
         if tracks_press {
             self.scene.set(id, P_PRESS, 1.0);
             flashed = true;
         }
-        if let Some(k) = press_scale.filter(|_| !self.reduced_motion) {
-            self.scene.set(id, P_PRESS_SCALE, k);
+        if let Some([sx, sy]) = press_scale.filter(|_| !self.reduced_motion) {
+            self.scene.set(id, P_PRESS_SCALE, sx);
+            if sx != sy {
+                self.scene.set(id, P_PRESS_SCALE_Y, sy);
+            } else if self.scene.store().has(id, P_PRESS_SCALE_Y) {
+                self.scene.set(id, P_PRESS_SCALE_Y, 1.0);
+                self.scene.store_mut().remove(id, P_PRESS_SCALE_Y);
+            }
             flashed = true;
         }
         if let Some(off) = press_offset.filter(|_| !self.reduced_motion) {
@@ -170,6 +176,7 @@ impl RuntimeCore {
         for (prop, rest) in [
             (P_PRESS, 0.0),
             (P_PRESS_SCALE, 1.0),
+            (P_PRESS_SCALE_Y, 1.0),
             (P_PRESS_OX, 0.0),
             (P_PRESS_OY, 0.0),
         ] {
@@ -196,7 +203,7 @@ impl RuntimeCore {
         n.vis.tracks_press()
             || n.handlers
                 .get()
-                .is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some())
+                .is_some_and(|h| h.has_press_scale() || h.press_offset.is_some())
     }
 
     /// Whether node `i` has a strict ancestor scroll viewport that can actually scroll along at
