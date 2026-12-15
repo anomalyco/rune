@@ -2,9 +2,8 @@
 // Copyright 2020 Yevhenii Reizner
 //
 // Derived from Skia (`SkDashPath`, `SkContourMeasure`) and `tiny-skia-path`
-// under the BSD-3-Clause license; see `crates/rune-text/LICENSE-BSD-3-CLAUSE`.
+// under the BSD-3-Clause license; see `crates/rune-svg/LICENSE-BSD-3-CLAUSE`.
 
-#![forbid(unsafe_code)]
 //! Fused single-pass bounded contour measurement and path dashing writing directly into a
 //! caller-supplied [`PathBuf`] scratch buffer.
 
@@ -54,7 +53,7 @@ struct ContourSpan {
 
 /// Result of emitting dashed subpaths from measured contours into `out`.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum EmitDashResult {
+pub enum EmitDashResult {
     /// At least one non-empty dashed subpath was written into `out`.
     Dashed,
     /// Dash pattern produced no visible subpaths (`out` is cleared).
@@ -65,7 +64,7 @@ pub(crate) enum EmitDashResult {
 
 /// Reusable scratch storage for single-pass bounded contour measurement and dashing.
 #[derive(Default, Debug)]
-pub(crate) struct DashScratch {
+pub struct DashScratch {
     segments: Vec<MeasuredSeg>,
     points: Vec<Point>,
     contours: Vec<ContourSpan>,
@@ -73,14 +72,14 @@ pub(crate) struct DashScratch {
 }
 
 impl DashScratch {
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.segments.clear();
         self.points.clear();
         self.contours.clear();
         self.builder.clear();
     }
 
-    pub(crate) fn shrink_scratch(&mut self, max_cap: usize) {
+    pub fn shrink_scratch(&mut self, max_cap: usize) {
         if self.segments.capacity() > max_cap {
             self.segments.clear();
             self.segments.shrink_to(max_cap / 4);
@@ -107,7 +106,7 @@ struct MeasureCtx<'a> {
 /// Measures all contours of `path` in a single bounded pass, populating `scratch` with measured
 /// contour spans and returning the total arc length (accumulated as per-contour `f32` summed in
 /// `f64`, matching Skia / Chromium).
-pub(crate) fn measure_contours(
+pub fn measure_contours(
     path: &PathBuf,
     res_scale: f32,
     budget: &mut usize,
@@ -295,7 +294,7 @@ fn finish_measured_contour(
 
 /// Emits dashed subpaths from the contours previously measured into `scratch` directly into `out`,
 /// enforcing a global `max_segments` cap across all contour restarts.
-pub(crate) fn emit_dashed(
+pub fn emit_dashed(
     scratch: &mut DashScratch,
     intervals: &[f32],
     offset: f32,

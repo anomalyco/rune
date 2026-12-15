@@ -1,0 +1,499 @@
+//! Parsing for SVG `<filter>` graphs and CSS `filter:` shorthand functions (`blur()`, `drop-shadow()`, etc.).
+
+use zeno::Transform;
+
+use crate::blit::pixmap::BlendMode;
+use crate::compile::defs::{DefsTable, Units, ancestor_chain, parse_opacity};
+use crate::compile::image::{ResolvedImage, resolve_image_href};
+use crate::compile::shapes::parse_number_list;
+use crate::compile::{
+    ColorInterp, ColorMatrixOp, CompositeOp, DrawCmd, FilterInput, FilterPlan, FilterPrim,
+    FilterPrimKind, compile_svg_at_depth,
+};
+use crate::css::Stylesheet;
+use crate::css::color::{parse_color, parse_url_ref};
+use crate::limits::{CompileBudget, SvgError, SvgOptions};
+use crate::xml::{Length, NodeId, NsKind, XmlDoc};
+
+/// Resolves a `filter="..."` attribute (either `url(#id)` or CSS filter functions like `blur(2px)`).
+pub(crate) fn parse_filter_attr(
+    raw: &str,
+    doc: &XmlDoc,
+    sheet: &Stylesheet,
+    defs: &DefsTable,
+    owner_ctm: Transform,
+    owner_bbox: Option<[f32; 4]>,
+    vp: [f32; 2],
+    font_size: f32,
+    current_color: [u8; 4],
+    sub_depth: usize,
+    options: &SvgOptions,
+    budget: &mut CompileBudget,
+) -> Result<Option<FilterPlan>, SvgError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    if let Some(id) = parse_url_ref(trimmed) {
+        let Some(fnode) = defs.get(id) else {
+            return Ok(None);
+        };
+        if !matches!(doc.element_tag(fnode), Some((NsKind::Svg, "filter"))) {
+            return Ok(None);
+        }
+        budget.charge_resource_ref(1)?;
+        return parse_filter_element(
+            doc,
+            sheet,
+            defs,
+            fnode,
+            owner_ctm,
+            owner_bbox,
+            vp,
+            font_size,
+            current_color,
+            sub_depth,
+            options,
+            budget,
+        );
+    }
+    // CSS filter function list (`blur(...)`, `drop-shadow(...)`, `opacity(...)`, `grayscale(...)`, etc.).
+    parse_css_filter_functions(trimmed, owner_ctm, owner_bbox, current_color, budget)
+}
+
+fn parse_filter_element(
+    doc: &XmlDoc,
+    sheet: &Stylesheet,
+    defs: &DefsTable,
+    fnode: NodeId,
+    owner_ctm: Transform,
+    owner_bbox: Option<[f32; 4]>,
+    vp: [f32; 2],
+    font_size: f32,
+    current_color: [u8; 4],
+    sub_depth: usize,
+    options: &SvgOptions,
+    budget: &mut CompileBudget,
+) -> Result<Option<FilterPlan>, SvgError> {
+    let chain = defs.resolve_href_chain(doc, fnode, budget)?;
+    let mut filter_units = None;
+    let mut primitive_units = None;
+    let (mut fx, mut fy, mut fw, mut fh) = (None, None, None, None);
+    let mut prim_parent = None;
+    let mut default_interp = ColorInterp::LinearRgb;
+
+    for &nid in &chain {
+        if !matches!(doc.element_tag(nid), Some((NsKind::Svg, "filter"))) {
+            continue;
+        }
+        if filter_units.is_none() {
+            if let Some(u) = doc.attr(nid, "filterUnits") {
+                filter_units = Some(Units::parse(Some(u), Units::ObjectBoundingBox));
+            }
+        }
+        if primitive_units.is_none() {
+            if let Some(u) = doc.attr(nid, "primitiveUnits") {
+                primitive_units = Some(Units::parse(Some(u), Units::UserSpaceOnUse));
+            }
+        }
+        if fx.is_none() {
+            fx = doc.attr(nid, "x").and_then(Length::parse);
+        }
+        if fy.is_none() {
+            fy = doc.attr(nid, "y").and_then(Length::parse);
+        }
+        if fw.is_none() {
+            fw = doc.attr(nid, "width").and_then(Length::parse);
+        }
+        if fh.is_none() {
+            fh = doc.attr(nid, "height").and_then(Length::parse);
+        }
+        if let Some(cif) = doc.attr(nid, "color-interpolation-filters") {
+            default_interp = parse_color_interp(cif);
+        }
+        if prim_parent.is_none() && doc.children(nid).next().is_some() {
+            prim_parent = Some(nid);
+        }
+    }
+
+    let Some(prim_parent) = prim_parent else {
+        return Ok(None);
+    };
+    let f_units = filter_units.unwrap_or(Units::ObjectBoundingBox);
+    let p_units = primitive_units.unwrap_or(Units::UserSpaceOnUse);
+
+    let region_user = match (f_units, owner_bbox) {
+        (Units::ObjectBoundingBox, Some(b)) => {
+            let bw = b[2] - b[0];
+            let bh = b[3] - b[1];
+            let rx = fx.unwrap_or(Length::Percent(-0.1)).resolve(bw, font_size);
+            let ry = fy.unwrap_or(Length::Percent(-0.1)).resolve(bh, font_size);
+            let rw = fw.unwrap_or(Length::Percent(1.2)).resolve(bw, font_size);
+            let rh = fh.unwrap_or(Length::Percent(1.2)).resolve(bh, font_size);
+            if rw > 0.0 && rh > 0.0 {
+                Some([b[0] + rx, b[1] + ry, b[0] + rx + rw, b[1] + ry + rh])
+            } else {
+                None
+            }
+        }
+        (Units::UserSpaceOnUse, _) => {
+            let rx = fx.unwrap_or(Length::Percent(-0.1)).resolve(vp[0], font_size);
+            let ry = fy.unwrap_or(Length::Percent(-0.1)).resolve(vp[1], font_size);
+            let rw = fw.unwrap_or(Length::Percent(1.2)).resolve(vp[0], font_size);
+            let rh = fh.unwrap_or(Length::Percent(1.2)).resolve(vp[1], font_size);
+            if rw > 0.0 && rh > 0.0 {
+                Some([rx, ry, rx + rw, ry + rh])
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    let mut prims = Vec::new();
+    let mut ancestors = ancestor_chain(doc, prim_parent);
+    for child in doc.children(prim_parent) {
+        let Some((NsKind::Svg, tag)) = doc.element_tag(child) else {
+            continue;
+        };
+        ancestors.push(child);
+        let props = sheet.resolve_props(doc, &ancestors, budget)?;
+        ancestors.pop();
+
+        let interp = props
+            .get("color-interpolation-filters")
+            .map_or(default_interp, |v| parse_color_interp(v));
+        let result = doc
+            .attr(child, "result")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Into::into);
+        let in1 = parse_filter_input(doc.attr(child, "in"), prims.is_empty());
+
+        let kind = match tag {
+            "feGaussianBlur" => {
+                let nums = doc
+                    .attr(child, "stdDeviation")
+                    .map(parse_number_list)
+                    .unwrap_or_default();
+                let sx = nums.first().copied().unwrap_or(0.0).max(0.0);
+                let sy = nums.get(1).copied().unwrap_or(sx).max(0.0);
+                FilterPrimKind::GaussianBlur {
+                    input: in1,
+                    std_x: sx,
+                    std_y: sy,
+                }
+            }
+            "feDropShadow" => {
+                let dx = doc
+                    .attr(child, "dx")
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .unwrap_or(2.0);
+                let dy = doc
+                    .attr(child, "dy")
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .unwrap_or(2.0);
+                let nums = doc
+                    .attr(child, "stdDeviation")
+                    .map(parse_number_list)
+                    .unwrap_or_default();
+                let sx = nums.first().copied().unwrap_or(2.0).max(0.0);
+                let sy = nums.get(1).copied().unwrap_or(sx).max(0.0);
+                let mut col = props
+                    .get("flood-color")
+                    .and_then(|v| parse_color(v, current_color))
+                    .unwrap_or([0, 0, 0, 255]);
+                let op = props
+                    .get("flood-opacity")
+                    .map_or(1.0, |v| parse_opacity(v, 1.0));
+                col[3] = ((f32::from(col[3]) * op).round().clamp(0.0, 255.0)) as u8;
+                FilterPrimKind::DropShadow {
+                    input: in1,
+                    dx,
+                    dy,
+                    std_x: sx,
+                    std_y: sy,
+                    color: col,
+                }
+            }
+            "feOffset" => {
+                let dx = doc
+                    .attr(child, "dx")
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .unwrap_or(0.0);
+                let dy = doc
+                    .attr(child, "dy")
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .unwrap_or(0.0);
+                FilterPrimKind::Offset { input: in1, dx, dy }
+            }
+            "feFlood" => {
+                let mut col = props
+                    .get("flood-color")
+                    .and_then(|v| parse_color(v, current_color))
+                    .unwrap_or([0, 0, 0, 255]);
+                let op = props
+                    .get("flood-opacity")
+                    .map_or(1.0, |v| parse_opacity(v, 1.0));
+                col[3] = ((f32::from(col[3]) * op).round().clamp(0.0, 255.0)) as u8;
+                FilterPrimKind::Flood { color: col }
+            }
+            "feColorMatrix" => {
+                let kind_str = doc.attr(child, "type").map(str::trim).unwrap_or("matrix");
+                let vals = doc
+                    .attr(child, "values")
+                    .map(parse_number_list)
+                    .unwrap_or_default();
+                let op = match kind_str {
+                    "saturate" => ColorMatrixOp::Saturate(vals.first().copied().unwrap_or(1.0)),
+                    "hueRotate" => ColorMatrixOp::HueRotate(vals.first().copied().unwrap_or(0.0)),
+                    "luminanceToAlpha" => ColorMatrixOp::LuminanceToAlpha,
+                    _ => {
+                        let mut m = [0.0f32; 20];
+                        if vals.len() >= 20 {
+                            m.copy_from_slice(&vals[..20]);
+                        } else {
+                            m[0] = 1.0;
+                            m[6] = 1.0;
+                            m[12] = 1.0;
+                            m[18] = 1.0;
+                        }
+                        ColorMatrixOp::Matrix(m)
+                    }
+                };
+                FilterPrimKind::ColorMatrix { input: in1, op }
+            }
+            "feBlend" => {
+                let in2 = parse_filter_input(doc.attr(child, "in2"), prims.is_empty());
+                let mode = doc
+                    .attr(child, "mode")
+                    .and_then(BlendMode::parse)
+                    .unwrap_or(BlendMode::Normal);
+                FilterPrimKind::Blend { in1, in2, mode }
+            }
+            "feComposite" => {
+                let in2 = parse_filter_input(doc.attr(child, "in2"), prims.is_empty());
+                let op = match doc.attr(child, "operator").map(str::trim).unwrap_or("over") {
+                    "in" => CompositeOp::In,
+                    "out" => CompositeOp::Out,
+                    "atop" => CompositeOp::Atop,
+                    "xor" => CompositeOp::Xor,
+                    "lighter" => CompositeOp::Lighter,
+                    "arithmetic" => CompositeOp::Arithmetic {
+                        k1: doc.attr(child, "k1").and_then(|s| s.trim().parse().ok()).unwrap_or(0.0),
+                        k2: doc.attr(child, "k2").and_then(|s| s.trim().parse().ok()).unwrap_or(0.0),
+                        k3: doc.attr(child, "k3").and_then(|s| s.trim().parse().ok()).unwrap_or(0.0),
+                        k4: doc.attr(child, "k4").and_then(|s| s.trim().parse().ok()).unwrap_or(0.0),
+                    },
+                    _ => CompositeOp::Over,
+                };
+                FilterPrimKind::Composite { in1, in2, op }
+            }
+            "feMerge" => {
+                let mut inputs = Vec::new();
+                for mn in doc.children(child) {
+                    if matches!(doc.element_tag(mn), Some((NsKind::Svg, "feMergeNode"))) {
+                        inputs.push(parse_filter_input(doc.attr(mn, "in"), prims.is_empty()));
+                    }
+                }
+                FilterPrimKind::Merge { inputs }
+            }
+            "feImage" => {
+                let mut pixmap = None;
+                let mut cmds: Vec<DrawCmd> = Vec::new();
+                if let Some(href) = doc.href(child) {
+                    let h = href.trim();
+                    if let Some(id) = h.strip_prefix('#') {
+                        if let Some(target) = defs.get(id) {
+                            budget.charge_resource_ref(1)?;
+                            cmds = crate::compile::walk::compile_single_element(
+                                doc,
+                                sheet,
+                                defs,
+                                target,
+                                Transform::IDENTITY,
+                                vp,
+                                sub_depth,
+                                options,
+                                budget,
+                            )?;
+                        }
+                    } else if let Some(resolved) =
+                        resolve_image_href(h, sub_depth, options, budget)?
+                    {
+                        match resolved {
+                            ResolvedImage::Raster(pm) => pixmap = Some(pm),
+                            ResolvedImage::SubSvg(sub_bytes) => {
+                                let mut sub_budget = budget.for_sub_svg();
+                                let sub = compile_svg_at_depth(
+                                    &sub_bytes,
+                                    sub_depth + 1,
+                                    options,
+                                    &mut sub_budget,
+                                )?;
+                                budget.nodes_used += sub_budget.nodes_used;
+                                budget.resource_refs_used += sub_budget.resource_refs_used;
+                                budget.sub_svg_count_used = sub_budget.sub_svg_count_used;
+                                cmds = sub.cmds;
+                            }
+                            ResolvedImage::SkippedRaster => {}
+                        }
+                    }
+                }
+                FilterPrimKind::Image { pixmap, cmds }
+            }
+            _ => continue,
+        };
+
+        prims.push(FilterPrim {
+            kind,
+            result,
+            interp,
+        });
+    }
+
+    if prims.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(FilterPlan {
+        region_user,
+        owner_ctm,
+        primitive_units: p_units,
+        owner_bbox,
+        prims,
+    }))
+}
+
+fn parse_css_filter_functions(
+    raw: &str,
+    owner_ctm: Transform,
+    owner_bbox: Option<[f32; 4]>,
+    current_color: [u8; 4],
+    budget: &mut CompileBudget,
+) -> Result<Option<FilterPlan>, SvgError> {
+    let mut prims = Vec::new();
+    let mut rest = raw.trim();
+    while !rest.is_empty() {
+        let Some(open) = rest.find('(') else { break };
+        let name = rest[..open].trim();
+        let after = &rest[open + 1..];
+        let mut depth = 1usize;
+        let mut close_idx = None;
+        for (idx, b) in after.bytes().enumerate() {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    close_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+        let Some(close) = close_idx else { break };
+        let args = after[..close].trim();
+        rest = after[close + 1..].trim_start();
+        budget.charge_resource_ref(1)?;
+
+        let input = if prims.is_empty() {
+            FilterInput::SourceGraphic
+        } else {
+            FilterInput::Previous
+        };
+        if name.eq_ignore_ascii_case("blur") {
+            let r = Length::parse(args).map_or(0.0, |l| l.resolve(0.0, 12.0)).max(0.0);
+            prims.push(FilterPrim {
+                kind: FilterPrimKind::GaussianBlur {
+                    input,
+                    std_x: r,
+                    std_y: r,
+                },
+                result: None,
+                interp: ColorInterp::SRgb,
+            });
+        } else if name.eq_ignore_ascii_case("opacity") {
+            let op = parse_opacity(args, 1.0);
+            let mut m = [0.0f32; 20];
+            m[0] = 1.0;
+            m[6] = 1.0;
+            m[12] = 1.0;
+            m[18] = op;
+            prims.push(FilterPrim {
+                kind: FilterPrimKind::ColorMatrix {
+                    input,
+                    op: ColorMatrixOp::Matrix(m),
+                },
+                result: None,
+                interp: ColorInterp::SRgb,
+            });
+        } else if name.eq_ignore_ascii_case("grayscale") {
+            let amt = parse_opacity(args, 1.0);
+            prims.push(FilterPrim {
+                kind: FilterPrimKind::ColorMatrix {
+                    input,
+                    op: ColorMatrixOp::Saturate(1.0 - amt),
+                },
+                result: None,
+                interp: ColorInterp::SRgb,
+            });
+        } else if name.eq_ignore_ascii_case("drop-shadow") {
+            let mut nums = Vec::new();
+            let mut col = current_color;
+            for tok in args.split_ascii_whitespace() {
+                if let Some(len) = Length::parse(tok) {
+                    nums.push(len.resolve(0.0, 12.0));
+                } else if let Some(c) = parse_color(tok, current_color) {
+                    col = c;
+                }
+            }
+            let dx = nums.first().copied().unwrap_or(0.0);
+            let dy = nums.get(1).copied().unwrap_or(0.0);
+            let blur = nums.get(2).copied().unwrap_or(0.0).max(0.0);
+            prims.push(FilterPrim {
+                kind: FilterPrimKind::DropShadow {
+                    input,
+                    dx,
+                    dy,
+                    std_x: blur,
+                    std_y: blur,
+                    color: col,
+                },
+                result: None,
+                interp: ColorInterp::SRgb,
+            });
+        }
+    }
+    if prims.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(FilterPlan {
+        region_user: None,
+        owner_ctm,
+        primitive_units: Units::UserSpaceOnUse,
+        owner_bbox,
+        prims,
+    }))
+}
+
+fn parse_filter_input(raw: Option<&str>, is_first: bool) -> FilterInput {
+    match raw.map(str::trim) {
+        None | Some("") => {
+            if is_first {
+                FilterInput::SourceGraphic
+            } else {
+                FilterInput::Previous
+            }
+        }
+        Some("SourceGraphic") => FilterInput::SourceGraphic,
+        Some("SourceAlpha") => FilterInput::SourceAlpha,
+        Some(name) => FilterInput::Named(name.into()),
+    }
+}
+
+fn parse_color_interp(raw: &str) -> ColorInterp {
+    if raw.trim().eq_ignore_ascii_case("sRGB") {
+        ColorInterp::SRgb
+    } else {
+        ColorInterp::LinearRgb
+    }
+}

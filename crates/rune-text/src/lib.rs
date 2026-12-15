@@ -34,7 +34,7 @@ mod measurer;
 #[doc(hidden)]
 pub mod outline;
 mod paragraphs;
-mod path_stroke;
+pub(crate) use rune_svg::path_stroke;
 mod positioned;
 #[doc(hidden)]
 pub mod profile;

@@ -2,9 +2,8 @@
 // Copyright 2020 Yevhenii Reizner
 //
 // Derived from Skia and `tiny-skia-path` under the BSD-3-Clause license;
-// see `crates/rune-text/LICENSE-BSD-3-CLAUSE`.
+// see `crates/rune-svg/LICENSE-BSD-3-CLAUSE`.
 
-#![forbid(unsafe_code)]
 //! Skia-matched path stroker (`SkStroke.cpp`) operating directly on `zeno::{Point, Cap, Join}`
 //! and writing into caller-supplied [`PathBuf`] scratch buffers.
 
@@ -23,11 +22,11 @@ use super::{PathBuf, PathBuilder, Segment, SegmentsIter};
 
 /// Stroke style parameters using `zeno::{Cap, Join}` directly.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) struct Stroke {
-    pub(crate) width: f32,
-    pub(crate) miter_limit: f32,
-    pub(crate) cap: Cap,
-    pub(crate) join: Join,
+pub struct Stroke {
+    pub width: f32,
+    pub miter_limit: f32,
+    pub cap: Cap,
+    pub join: Join,
 }
 
 impl Default for Stroke {
@@ -61,7 +60,7 @@ pub(super) enum StrokeType {
 
 /// Reusable Skia-matched path stroker retaining internal `inner`/`outer`/`cusper` builders.
 #[derive(Clone, Debug)]
-pub(crate) struct PathStroker {
+pub struct PathStroker {
     pub(super) radius: f32,
     inv_miter_limit: f32,
     pub(super) res_scale: f32,
@@ -101,7 +100,7 @@ impl Default for PathStroker {
 }
 
 impl PathStroker {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             radius: 0.0,
             inv_miter_limit: 0.0,
@@ -131,14 +130,14 @@ impl PathStroker {
     }
 
     /// Clears internal scratch builders while retaining backing capacities.
-    pub(crate) fn clear_scratch(&mut self) {
+    pub fn clear_scratch(&mut self) {
         self.inner.clear();
         self.outer.clear();
         self.cusper.clear();
     }
 
     /// Shrinks oversized internal scratch builders back to a steady-state cap.
-    pub(crate) fn shrink_scratch(&mut self, max_cap: usize) {
+    pub fn shrink_scratch(&mut self, max_cap: usize) {
         self.inner.shrink_scratch(max_cap);
         self.outer.shrink_scratch(max_cap);
         self.cusper.shrink_scratch(max_cap);
@@ -146,7 +145,7 @@ impl PathStroker {
 
     /// Strokes `path` into a newly allocated [`PathBuf`].
     #[cfg(test)]
-    pub(crate) fn stroke(
+    pub fn stroke(
         &mut self,
         path: &PathBuf,
         stroke: &Stroke,
@@ -159,7 +158,7 @@ impl PathStroker {
 
     /// Strokes `path` directly into `out`, reusing `self` and `out` buffer capacities.
     /// Returns `false` if width is non-positive/non-finite or the stroked outline is empty/invalid.
-    pub(crate) fn stroke_into(
+    pub fn stroke_into(
         &mut self,
         path: &PathBuf,
         stroke: &Stroke,

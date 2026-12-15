@@ -5,30 +5,29 @@
 // Copyright 2020 Yevhenii Reizner
 //
 // Derived from Skia and `tiny-skia-path` under the BSD-3-Clause license.
-// Full license text: `crates/rune-text/LICENSE-BSD-3-CLAUSE`.
+// Full license text: `crates/rune-svg/LICENSE-BSD-3-CLAUSE`.
 
-#![forbid(unsafe_code)]
 //! Purpose-built Skia-matched Bezier path container, builder, curve math, and stroker operating
 //! directly on `zeno::{Point, Transform, Cap, Join}` with reusable scratch buffers.
 
-pub(crate) mod bezier;
-pub(crate) mod conic;
-pub(crate) mod dash;
-pub(crate) mod geom;
-pub(crate) mod stroker;
+pub mod bezier;
+pub mod conic;
+pub mod dash;
+pub mod geom;
+pub mod stroker;
 #[cfg(test)]
 mod tests;
 
 use zeno::{Point, Transform};
 
-pub(crate) use geom::compute_resolution_scale;
-pub(crate) use stroker::{PathStroker, Stroke};
+pub use geom::compute_resolution_scale;
+pub use stroker::{PathStroker, Stroke};
 
 use geom::{AutoConicToQuads, SCALAR_ROOT_2_OVER_2, transform_is_identity, transform_map_points};
 
 /// Finite axis-aligned bounding box (`left <= right`, `top <= bottom`, finite spans).
 #[derive(Copy, Clone, Default, PartialEq, Debug)]
-pub(crate) struct Rect {
+pub struct Rect {
     left: f32,
     top: f32,
     right: f32,
@@ -36,7 +35,7 @@ pub(crate) struct Rect {
 }
 
 impl Rect {
-    pub(crate) fn from_ltrb(left: f32, top: f32, right: f32, bottom: f32) -> Option<Self> {
+    pub fn from_ltrb(left: f32, top: f32, right: f32, bottom: f32) -> Option<Self> {
         if !(left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite()) {
             return None;
         }
@@ -54,11 +53,11 @@ impl Rect {
         })
     }
 
-    pub(crate) fn from_xywh(x: f32, y: f32, w: f32, h: f32) -> Option<Self> {
+    pub fn from_xywh(x: f32, y: f32, w: f32, h: f32) -> Option<Self> {
         Self::from_ltrb(x, y, w + x, h + y)
     }
 
-    pub(crate) fn from_points(points: &[Point]) -> Option<Self> {
+    pub fn from_points(points: &[Point]) -> Option<Self> {
         if points.is_empty() {
             return None;
         }
@@ -87,29 +86,29 @@ impl Rect {
     }
 
     #[inline]
-    pub(crate) fn left(&self) -> f32 {
+    pub fn left(&self) -> f32 {
         self.left
     }
 
     #[inline]
-    pub(crate) fn top(&self) -> f32 {
+    pub fn top(&self) -> f32 {
         self.top
     }
 
     #[inline]
-    pub(crate) fn right(&self) -> f32 {
+    pub fn right(&self) -> f32 {
         self.right
     }
 
     #[inline]
-    pub(crate) fn bottom(&self) -> f32 {
+    pub fn bottom(&self) -> f32 {
         self.bottom
     }
 }
 
 /// A path verb in compact parallel storage.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
-pub(crate) enum Verb {
+pub enum Verb {
     Move,
     Line,
     Quad,
@@ -121,7 +120,7 @@ pub(crate) enum Verb {
 
 /// A decoded path segment yielded by [`PathBuf::segments`].
 #[derive(Copy, Clone, PartialEq, Debug)]
-pub(crate) enum Segment {
+pub enum Segment {
     MoveTo(Point),
     LineTo(Point),
     QuadTo(Point, Point),
@@ -132,20 +131,20 @@ pub(crate) enum Segment {
 
 /// Reusable Bezier path container storing parallel `verbs`, `points`, and conic `weights`.
 #[derive(Clone, Default, PartialEq, Debug)]
-pub(crate) struct PathBuf {
-    pub(crate) verbs: Vec<Verb>,
-    pub(crate) points: Vec<Point>,
-    pub(crate) weights: Vec<f32>,
+pub struct PathBuf {
+    pub verbs: Vec<Verb>,
+    pub points: Vec<Point>,
+    pub weights: Vec<f32>,
     bounds: Rect,
 }
 
 impl PathBuf {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
     /// Clears stored geometry while retaining backing capacities for scratch reuse.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.verbs.clear();
         self.points.clear();
         self.weights.clear();
@@ -153,7 +152,7 @@ impl PathBuf {
     }
 
     /// Shrinks oversized scratch allocations back to a steady-state cap.
-    pub(crate) fn shrink_scratch(&mut self, max_cap: usize) {
+    pub fn shrink_scratch(&mut self, max_cap: usize) {
         if self.verbs.capacity() > max_cap {
             self.verbs.clear();
             self.verbs.shrink_to(max_cap / 4);
@@ -169,28 +168,28 @@ impl PathBuf {
     }
 
     #[inline]
-    pub(crate) fn bounds(&self) -> Rect {
+    pub fn bounds(&self) -> Rect {
         self.bounds
     }
 
     #[inline]
-    pub(crate) fn verbs(&self) -> &[Verb] {
+    pub fn verbs(&self) -> &[Verb] {
         &self.verbs
     }
 
     #[inline]
-    pub(crate) fn points(&self) -> &[Point] {
+    pub fn points(&self) -> &[Point] {
         &self.points
     }
 
     #[inline]
-    pub(crate) fn weights(&self) -> &[f32] {
+    pub fn weights(&self) -> &[f32] {
         &self.weights
     }
 
     /// Transforms all points in place and recomputes finite bounds. Returns `false` if any
     /// transformed point becomes non-finite or bounds overflow.
-    pub(crate) fn transform_in_place(&mut self, ts: Transform) -> bool {
+    pub fn transform_in_place(&mut self, ts: Transform) -> bool {
         if transform_is_identity(&ts) {
             return true;
         }
@@ -205,7 +204,7 @@ impl PathBuf {
     }
 
     /// Returns an iterator over this path's decoded segments.
-    pub(crate) fn segments(&self) -> SegmentsIter<'_> {
+    pub fn segments(&self) -> SegmentsIter<'_> {
         SegmentsIter {
             path: self,
             verb_index: 0,
@@ -219,8 +218,8 @@ impl PathBuf {
 
     /// Test-only helper to construct a `PathBuf` with arbitrary raw points (including `NaN`)
     /// so downstream defense-in-depth checks can be exercised directly.
-    #[cfg(test)]
-    pub(crate) fn from_raw_for_test(verbs: Vec<Verb>, points: Vec<Point>) -> Self {
+    #[doc(hidden)]
+    pub fn from_raw_for_test(verbs: Vec<Verb>, points: Vec<Point>) -> Self {
         Self {
             verbs,
             points,
@@ -232,7 +231,7 @@ impl PathBuf {
 
 /// Iterator over [`Segment`]s of a [`PathBuf`].
 #[derive(Clone)]
-pub(crate) struct SegmentsIter<'a> {
+pub struct SegmentsIter<'a> {
     path: &'a PathBuf,
     verb_index: usize,
     points_index: usize,
@@ -243,7 +242,7 @@ pub(crate) struct SegmentsIter<'a> {
 }
 
 impl<'a> SegmentsIter<'a> {
-    pub(crate) fn set_auto_close(&mut self, flag: bool) {
+    pub fn set_auto_close(&mut self, flag: bool) {
         self.is_auto_close = flag;
     }
 
@@ -256,7 +255,7 @@ impl<'a> SegmentsIter<'a> {
         }
     }
 
-    pub(crate) fn has_valid_tangent(&self) -> bool {
+    pub fn has_valid_tangent(&self) -> bool {
         let mut iter = self.clone();
         while let Some(seg) = iter.next() {
             match seg {
@@ -282,7 +281,7 @@ impl<'a> SegmentsIter<'a> {
     }
 
     #[inline]
-    pub(crate) fn next_verb(&self) -> Option<Verb> {
+    pub fn next_verb(&self) -> Option<Verb> {
         self.path.verbs.get(self.verb_index).copied()
     }
 }
@@ -343,13 +342,13 @@ impl Iterator for SegmentsIter<'_> {
 
 /// Reusable builder for [`PathBuf`].
 #[derive(Clone, Debug)]
-pub(crate) struct PathBuilder {
-    pub(crate) verbs: Vec<Verb>,
-    pub(crate) points: Vec<Point>,
-    pub(crate) weights: Vec<f32>,
+pub struct PathBuilder {
+    pub verbs: Vec<Verb>,
+    pub points: Vec<Point>,
+    pub weights: Vec<f32>,
     last_move_to_index: usize,
     move_to_required: bool,
-    pub(crate) conic_tolerance: f32,
+    pub conic_tolerance: f32,
     keep_conics: bool,
 }
 
@@ -360,7 +359,7 @@ impl Default for PathBuilder {
 }
 
 impl PathBuilder {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             verbs: Vec::new(),
             points: Vec::new(),
@@ -372,25 +371,25 @@ impl PathBuilder {
         }
     }
 
-    pub(crate) fn reserve(&mut self, additional_verbs: usize, additional_points: usize) {
+    pub fn reserve(&mut self, additional_verbs: usize, additional_points: usize) {
         self.verbs.reserve(additional_verbs);
         self.points.reserve(additional_points);
     }
 
-    pub(crate) fn set_keep_conics(&mut self, keep: bool) {
+    pub fn set_keep_conics(&mut self, keep: bool) {
         self.keep_conics = keep;
     }
 
-    pub(crate) fn set_conic_tolerance(&mut self, tolerance: f32) {
+    pub fn set_conic_tolerance(&mut self, tolerance: f32) {
         self.conic_tolerance = tolerance;
     }
 
     #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.verbs.is_empty()
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.verbs.clear();
         self.points.clear();
         self.weights.clear();
@@ -398,7 +397,7 @@ impl PathBuilder {
         self.move_to_required = true;
     }
 
-    pub(crate) fn shrink_scratch(&mut self, max_cap: usize) {
+    pub fn shrink_scratch(&mut self, max_cap: usize) {
         if self.verbs.capacity() > max_cap {
             self.verbs.clear();
             self.verbs.shrink_to(max_cap / 4);
@@ -413,7 +412,7 @@ impl PathBuilder {
         }
     }
 
-    pub(crate) fn move_to(&mut self, x: f32, y: f32) {
+    pub fn move_to(&mut self, x: f32, y: f32) {
         if matches!(self.verbs.last(), Some(Verb::Move)) {
             let last_idx = self.points.len() - 1;
             self.points[last_idx] = Point::new(x, y);
@@ -434,13 +433,13 @@ impl PathBuilder {
         }
     }
 
-    pub(crate) fn line_to(&mut self, x: f32, y: f32) {
+    pub fn line_to(&mut self, x: f32, y: f32) {
         self.inject_move_to_if_needed();
         self.verbs.push(Verb::Line);
         self.points.push(Point::new(x, y));
     }
 
-    pub(crate) fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+    pub fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
         self.inject_move_to_if_needed();
         self.verbs.push(Verb::Quad);
         self.points.push(Point::new(x1, y1));
@@ -448,11 +447,11 @@ impl PathBuilder {
     }
 
     #[inline]
-    pub(crate) fn quad_to_pt(&mut self, p1: Point, p: Point) {
+    pub fn quad_to_pt(&mut self, p1: Point, p: Point) {
         self.quad_to(p1.x, p1.y, p.x, p.y);
     }
 
-    pub(crate) fn conic_to(&mut self, x1: f32, y1: f32, x: f32, y: f32, weight: f32) {
+    pub fn conic_to(&mut self, x1: f32, y1: f32, x: f32, y: f32, weight: f32) {
         if weight <= 0.0 || weight.is_nan() {
             self.line_to(x, y);
         } else if !weight.is_finite() {
@@ -491,11 +490,11 @@ impl PathBuilder {
     }
 
     #[inline]
-    pub(crate) fn conic_points_to(&mut self, pt1: Point, pt2: Point, weight: f32) {
+    pub fn conic_points_to(&mut self, pt1: Point, pt2: Point, weight: f32) {
         self.conic_to(pt1.x, pt1.y, pt2.x, pt2.y, weight);
     }
 
-    pub(crate) fn cubic_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+    pub fn cubic_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
         self.inject_move_to_if_needed();
         self.verbs.push(Verb::Cubic);
         self.points.push(Point::new(x1, y1));
@@ -504,11 +503,11 @@ impl PathBuilder {
     }
 
     #[inline]
-    pub(crate) fn cubic_to_pt(&mut self, p1: Point, p2: Point, p: Point) {
+    pub fn cubic_to_pt(&mut self, p1: Point, p2: Point, p: Point) {
         self.cubic_to(p1.x, p1.y, p2.x, p2.y, p.x, p.y);
     }
 
-    pub(crate) fn close(&mut self) {
+    pub fn close(&mut self) {
         if !self.verbs.is_empty() && self.verbs.last() != Some(&Verb::Close) {
             self.verbs.push(Verb::Close);
         }
@@ -516,18 +515,18 @@ impl PathBuilder {
     }
 
     #[inline]
-    pub(crate) fn last_point(&self) -> Option<Point> {
+    pub fn last_point(&self) -> Option<Point> {
         self.points.last().copied()
     }
 
-    pub(crate) fn set_last_point(&mut self, pt: Point) {
+    pub fn set_last_point(&mut self, pt: Point) {
         match self.points.last_mut() {
             Some(last) => *last = pt,
             None => self.move_to(pt.x, pt.y),
         }
     }
 
-    pub(crate) fn is_zero_length_since_point(&self, start_pt_index: usize) -> bool {
+    pub fn is_zero_length_since_point(&self, start_pt_index: usize) -> bool {
         let count = self.points.len().saturating_sub(start_pt_index);
         if count < 2 {
             return true;
@@ -539,7 +538,7 @@ impl PathBuilder {
     }
 
     /// Adds a clockwise oval contour matching `SkPath::addOval`.
-    pub(crate) fn push_oval(&mut self, oval: Rect) {
+    pub fn push_oval(&mut self, oval: Rect) {
         let cx = oval.left() * 0.5 + oval.right() * 0.5;
         let cy = oval.top() * 0.5 + oval.bottom() * 0.5;
 
@@ -563,14 +562,14 @@ impl PathBuilder {
         self.close();
     }
 
-    pub(crate) fn push_circle(&mut self, x: f32, y: f32, r: f32) {
+    pub fn push_circle(&mut self, x: f32, y: f32, r: f32) {
         if let Some(rect) = Rect::from_xywh(x - r, y - r, r + r, r + r) {
             self.push_oval(rect);
         }
     }
 
     /// Adds a clockwise rounded-rect contour matching `SkPath::addRRect`.
-    pub(crate) fn push_round_rect(&mut self, lo: Point, hi: Point, r: f32) {
+    pub fn push_round_rect(&mut self, lo: Point, hi: Point, r: f32) {
         let r = r.min((hi.x - lo.x) * 0.5).min((hi.y - lo.y) * 0.5);
         if r <= 0.0 {
             self.move_to(lo.x, lo.y);
@@ -593,7 +592,7 @@ impl PathBuilder {
         self.close();
     }
 
-    pub(crate) fn push_path_builder(&mut self, other: &PathBuilder) {
+    pub fn push_path_builder(&mut self, other: &PathBuilder) {
         if other.is_empty() {
             return;
         }
@@ -606,7 +605,7 @@ impl PathBuilder {
     }
 
     /// Appends, in reverse order, the first contour of `other` ignoring `other`'s last point.
-    pub(crate) fn reverse_path_to(&mut self, other: &PathBuilder) {
+    pub fn reverse_path_to(&mut self, other: &PathBuilder) {
         if other.is_empty() {
             return;
         }
@@ -647,7 +646,7 @@ impl PathBuilder {
 
     /// Swaps finished geometry into `out` (reusing both `self` and `out` capacities) and resets
     /// `self`. Returns `false` if empty, single-verb, or non-finite bounds.
-    pub(crate) fn finish_into(&mut self, out: &mut PathBuf) -> bool {
+    pub fn finish_into(&mut self, out: &mut PathBuf) -> bool {
         if self.verbs.len() <= 1 {
             self.clear();
             out.clear();
@@ -667,7 +666,7 @@ impl PathBuilder {
     }
 
     /// Consumes this builder and returns a finished [`PathBuf`].
-    pub(crate) fn finish(mut self) -> Option<PathBuf> {
+    pub fn finish(mut self) -> Option<PathBuf> {
         let mut out = PathBuf::new();
         self.finish_into(&mut out).then_some(out)
     }

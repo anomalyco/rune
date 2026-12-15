@@ -2,9 +2,8 @@
 // Copyright 2020 Yevhenii Reizner
 //
 // Derived from Skia and `tiny-skia-path` under the BSD-3-Clause license;
-// see `crates/rune-text/LICENSE-BSD-3-CLAUSE`.
+// see `crates/rune-svg/LICENSE-BSD-3-CLAUSE`.
 
-#![forbid(unsafe_code)]
 //! Quad, weighted conic, and cubic curve stroking for [`PathStroker`], matching Skia's
 //! `SkPathStroker` (weighted conics, degenerate-line fallback at `RECURSIVE_LIMITS`, and
 //! vector-form `pt_to_tangent_line`).

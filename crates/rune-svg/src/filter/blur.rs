@@ -1,0 +1,200 @@
+//! 3-pass separable `O(W * H)` box-approximation Gaussian blur for `feGaussianBlur` and `feDropShadow`.
+
+use crate::blit::pixmap::{Pixmap, mul255, premul_rgba};
+
+/// Applies a 3-pass separable `O(W * H)` Gaussian blur approximation (W3C SVG 1.1 box-blur kernel)
+/// to a premultiplied RGBA8 `Pixmap`.
+pub(crate) fn gaussian_blur(src: &Pixmap, std_x: f32, std_y: f32) -> Pixmap {
+    let w = src.width() as usize;
+    let h = src.height() as usize;
+    let mut buf = src.data().to_vec();
+    let mut tmp = vec![0u8; buf.len()];
+
+    if std_x > 0.0 && w > 1 {
+        let d = box_diameter(std_x).min(w.max(1) * 2);
+        if d > 1 {
+            box_blur_3pass_h(&mut buf, &mut tmp, w, h, d);
+        }
+    }
+    if std_y > 0.0 && h > 1 {
+        let d = box_diameter(std_y).min(h.max(1) * 2);
+        if d > 1 {
+            box_blur_3pass_v(&mut buf, &mut tmp, w, h, d);
+        }
+    }
+    Pixmap::from_premul_vec(src.width(), src.height(), buf).unwrap_or_else(|| src.clone())
+}
+
+/// Renders `feDropShadow`: offsets & blurs `src`'s alpha channel, tints with `color`, and composites `src` on top.
+pub(crate) fn drop_shadow(
+    src: &Pixmap,
+    dx: f32,
+    dy: f32,
+    std_x: f32,
+    std_y: f32,
+    color: [u8; 4],
+) -> Pixmap {
+    let w = src.width();
+    let h = src.height();
+    let Some(mut shadow) = Pixmap::new(w, h) else {
+        return src.clone();
+    };
+    let ox = dx.round() as i32;
+    let oy = dy.round() as i32;
+    let tint = premul_rgba(color[0], color[1], color[2], color[3]);
+
+    for y in 0..h as i32 {
+        let sy = y - oy;
+        if sy < 0 || sy >= h as i32 {
+            continue;
+        }
+        for x in 0..w as i32 {
+            let sx = x - ox;
+            if sx < 0 || sx >= w as i32 {
+                continue;
+            }
+            let s_idx = ((sy as usize) * (w as usize) + (sx as usize)) * 4;
+            let a = src.data()[s_idx + 3];
+            if a == 0 {
+                continue;
+            }
+            let d_idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            let k = u16::from(a);
+            shadow.data_mut()[d_idx] = mul255(tint[0], k);
+            shadow.data_mut()[d_idx + 1] = mul255(tint[1], k);
+            shadow.data_mut()[d_idx + 2] = mul255(tint[2], k);
+            shadow.data_mut()[d_idx + 3] = mul255(tint[3], k);
+        }
+    }
+
+    let mut out = if std_x > 0.0 || std_y > 0.0 {
+        gaussian_blur(&shadow, std_x, std_y)
+    } else {
+        shadow
+    };
+    out.composite_pixmap(src, 0, 0, 1.0, crate::blit::pixmap::BlendMode::Normal);
+    out
+}
+
+/// W3C SVG 1.1 `feGaussianBlur` 3-box approximation width `d = floor(s * 3 * sqrt(2*pi) / 4 + 0.5)`.
+fn box_diameter(std_dev: f32) -> usize {
+    const FACTOR: f32 = 1.879_971_2; // 3 * sqrt(2*pi) / 4
+    let d = (std_dev * FACTOR + 0.5).floor();
+    if !d.is_finite() || d <= 1.0 {
+        1
+    } else {
+        (d as usize).min(512)
+    }
+}
+
+fn box_blur_3pass_h(buf: &mut [u8], tmp: &mut [u8], w: usize, h: usize, d: usize) {
+    let (l1, r1, l2, r2, l3, r3) = if d % 2 == 1 {
+        let half = d / 2;
+        (half, half, half, half, half, half)
+    } else {
+        let half = d / 2;
+        (half, half - 1, half - 1, half, half, half)
+    };
+    box_pass_h(buf, tmp, w, h, l1, r1);
+    box_pass_h(tmp, buf, w, h, l2, r2);
+    box_pass_h(buf, tmp, w, h, l3, r3);
+    buf.copy_from_slice(tmp);
+}
+
+fn box_blur_3pass_v(buf: &mut [u8], tmp: &mut [u8], w: usize, h: usize, d: usize) {
+    let (l1, r1, l2, r2, l3, r3) = if d % 2 == 1 {
+        let half = d / 2;
+        (half, half, half, half, half, half)
+    } else {
+        let half = d / 2;
+        (half, half - 1, half - 1, half, half, half)
+    };
+    box_pass_v(buf, tmp, w, h, l1, r1);
+    box_pass_v(tmp, buf, w, h, l2, r2);
+    box_pass_v(buf, tmp, w, h, l3, r3);
+    buf.copy_from_slice(tmp);
+}
+
+fn box_pass_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, left: usize, right: usize) {
+    let k = (left + right + 1) as u32;
+    let half_k = k / 2;
+    let wi = w as isize;
+    let li = left as isize;
+    let ri = right as isize;
+
+    for y in 0..h {
+        let row = y * w * 4;
+        let mut sum = [0u32; 4];
+        // Initialize sliding window for x = 0: [-left ..= right] with transparent (0) outside bounds.
+        for dx in -li..=ri {
+            if dx >= 0 && dx < wi {
+                let idx = row + (dx as usize) * 4;
+                for c in 0..4 {
+                    sum[c] += u32::from(src[idx + c]);
+                }
+            }
+        }
+        for x in 0..w {
+            let out_idx = row + x * 4;
+            for c in 0..4 {
+                dst[out_idx + c] = ((sum[c] + half_k) / k).min(255) as u8;
+            }
+            let remove_x = x as isize - li;
+            if remove_x >= 0 && remove_x < wi {
+                let idx = row + (remove_x as usize) * 4;
+                for c in 0..4 {
+                    sum[c] -= u32::from(src[idx + c]);
+                }
+            }
+            let add_x = x as isize + ri + 1;
+            if add_x >= 0 && add_x < wi {
+                let idx = row + (add_x as usize) * 4;
+                for c in 0..4 {
+                    sum[c] += u32::from(src[idx + c]);
+                }
+            }
+        }
+    }
+}
+
+fn box_pass_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, top: usize, bottom: usize) {
+    let k = (top + bottom + 1) as u32;
+    let half_k = k / 2;
+    let hi = h as isize;
+    let ti = top as isize;
+    let bi = bottom as isize;
+    let stride = w * 4;
+
+    for x in 0..w {
+        let col = x * 4;
+        let mut sum = [0u32; 4];
+        for dy in -ti..=bi {
+            if dy >= 0 && dy < hi {
+                let idx = (dy as usize) * stride + col;
+                for c in 0..4 {
+                    sum[c] += u32::from(src[idx + c]);
+                }
+            }
+        }
+        for y in 0..h {
+            let out_idx = y * stride + col;
+            for c in 0..4 {
+                dst[out_idx + c] = ((sum[c] + half_k) / k).min(255) as u8;
+            }
+            let remove_y = y as isize - ti;
+            if remove_y >= 0 && remove_y < hi {
+                let idx = (remove_y as usize) * stride + col;
+                for c in 0..4 {
+                    sum[c] -= u32::from(src[idx + c]);
+                }
+            }
+            let add_y = y as isize + bi + 1;
+            if add_y >= 0 && add_y < hi {
+                let idx = (add_y as usize) * stride + col;
+                for c in 0..4 {
+                    sum[c] += u32::from(src[idx + c]);
+                }
+            }
+        }
+    }
+}

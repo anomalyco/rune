@@ -2,9 +2,8 @@
 // Copyright 2020 Yevhenii Reizner
 //
 // Derived from Skia and `tiny-skia-path` under the BSD-3-Clause license;
-// see `crates/rune-text/LICENSE-BSD-3-CLAUSE`.
+// see `crates/rune-svg/LICENSE-BSD-3-CLAUSE`.
 
-#![forbid(unsafe_code)]
 //! Quadratic and cubic Bezier subdivision, root-finding, curvature, inflection, and cusp math
 //! matching Skia's `SkGeometry.cpp`.
 
@@ -72,11 +71,11 @@ impl CubicCoeff {
 }
 
 #[inline]
-pub(crate) fn new_t_values() -> [NormalizedF32Exclusive; 3] {
+pub fn new_t_values() -> [NormalizedF32Exclusive; 3] {
     [NormalizedF32Exclusive::ANY; 3]
 }
 
-pub(crate) fn valid_unit_divide(mut numer: f32, mut denom: f32) -> Option<NormalizedF32Exclusive> {
+pub fn valid_unit_divide(mut numer: f32, mut denom: f32) -> Option<NormalizedF32Exclusive> {
     if numer < 0.0 {
         numer = -numer;
         denom = -denom;
@@ -87,7 +86,7 @@ pub(crate) fn valid_unit_divide(mut numer: f32, mut denom: f32) -> Option<Normal
     NormalizedF32Exclusive::new(numer / denom)
 }
 
-pub(crate) fn chop_quad_at(src: &[Point], t: NormalizedF32Exclusive, dst: &mut [Point; 5]) {
+pub fn chop_quad_at(src: &[Point], t: NormalizedF32Exclusive, dst: &mut [Point; 5]) {
     let (p0, p1, p2) = (src[0], src[1], src[2]);
     let tt = t.get();
     let p01 = interp_pt(p0, p1, tt);
@@ -99,7 +98,7 @@ pub(crate) fn chop_quad_at(src: &[Point], t: NormalizedF32Exclusive, dst: &mut [
     dst[4] = p2;
 }
 
-pub(crate) fn chop_cubic_at2(src: &[Point; 4], t: NormalizedF32Exclusive, dst: &mut [Point]) {
+pub fn chop_cubic_at2(src: &[Point; 4], t: NormalizedF32Exclusive, dst: &mut [Point]) {
     let (p0, p1, p2, p3) = (src[0], src[1], src[2], src[3]);
     let tt = t.get();
     let ab = interp_pt(p0, p1, tt);
@@ -117,7 +116,7 @@ pub(crate) fn chop_cubic_at2(src: &[Point; 4], t: NormalizedF32Exclusive, dst: &
 }
 
 /// Solves `a*t^2 + b*t + c = 0` for roots strictly in `(0, 1)`, sorted ascending and deduplicated.
-pub(crate) fn find_unit_quad_roots(
+pub fn find_unit_quad_roots(
     a: f32,
     b: f32,
     c: f32,
@@ -167,7 +166,7 @@ pub(crate) fn find_unit_quad_roots(
     count
 }
 
-pub(crate) fn find_quad_max_curvature(src: &[Point; 3]) -> NormalizedF32 {
+pub fn find_quad_max_curvature(src: &[Point; 3]) -> NormalizedF32 {
     let ax = src[1].x - src[0].x;
     let ay = src[1].y - src[0].y;
     let bx = src[0].x - src[1].x - src[1].x + src[2].x;
@@ -188,11 +187,11 @@ pub(crate) fn find_quad_max_curvature(src: &[Point; 3]) -> NormalizedF32 {
     NormalizedF32::new(numer / denom).unwrap_or(NormalizedF32::ZERO)
 }
 
-pub(crate) fn eval_quad_at(src: &[Point; 3], t: NormalizedF32) -> Point {
+pub fn eval_quad_at(src: &[Point; 3], t: NormalizedF32) -> Point {
     QuadCoeff::from_points(src).eval(t.get())
 }
 
-pub(crate) fn eval_quad_tangent_at(src: &[Point; 3], tol: NormalizedF32) -> Point {
+pub fn eval_quad_tangent_at(src: &[Point; 3], tol: NormalizedF32) -> Point {
     if (tol == NormalizedF32::ZERO && src[0] == src[1])
         || (tol == NormalizedF32::ONE && src[1] == src[2])
     {
@@ -203,7 +202,7 @@ pub(crate) fn eval_quad_tangent_at(src: &[Point; 3], tol: NormalizedF32) -> Poin
     times_2(pt_scale(a, tol.get()) + b)
 }
 
-pub(crate) fn find_cubic_max_curvature<'a>(
+pub fn find_cubic_max_curvature<'a>(
     src: &[Point; 4],
     t_values: &'a mut [NormalizedF32; 3],
 ) -> &'a [NormalizedF32] {
@@ -292,11 +291,11 @@ fn collapse_duplicates3(array: &[NormalizedF32; 3]) -> usize {
     len
 }
 
-pub(crate) fn eval_cubic_pos_at(src: &[Point; 4], t: NormalizedF32) -> Point {
+pub fn eval_cubic_pos_at(src: &[Point; 4], t: NormalizedF32) -> Point {
     CubicCoeff::from_points(src).eval(t.get())
 }
 
-pub(crate) fn eval_cubic_tangent_at(src: &[Point; 4], t: NormalizedF32) -> Point {
+pub fn eval_cubic_tangent_at(src: &[Point; 4], t: NormalizedF32) -> Point {
     if (t.get() == 0.0 && src[0] == src[1]) || (t.get() == 1.0 && src[2] == src[3]) {
         let mut tangent = if t.get() == 0.0 {
             src[2] - src[0]
@@ -321,7 +320,7 @@ fn eval_cubic_derivative(src: &[Point; 4], t: NormalizedF32) -> Point {
     coeff.eval(t.get())
 }
 
-pub(crate) fn find_cubic_inflections<'a>(
+pub fn find_cubic_inflections<'a>(
     src: &[Point; 4],
     t_values: &'a mut [NormalizedF32Exclusive; 3],
 ) -> &'a [NormalizedF32Exclusive] {
@@ -340,7 +339,7 @@ pub(crate) fn find_cubic_inflections<'a>(
     &t_values[0..len]
 }
 
-pub(crate) fn find_cubic_cusp(src: &[Point; 4]) -> Option<NormalizedF32Exclusive> {
+pub fn find_cubic_cusp(src: &[Point; 4]) -> Option<NormalizedF32Exclusive> {
     if src[0] == src[1] || src[2] == src[3] {
         return None;
     }

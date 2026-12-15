@@ -28,6 +28,7 @@ EXPECTED_CRATES = [
     ("vendor/accesskit_windows", "rune-accesskit-windows", "rune-ui-accesskit-windows", "accesskit_windows", "MIT OR Apache-2.0"),
     ("vendor/accesskit_unix", "rune-accesskit-unix", "rune-ui-accesskit-unix", "accesskit_unix", "MIT OR Apache-2.0"),
     ("crates/rune-core", "rune-core", "rune-ui-core", "rune_ui_core", "MIT"),
+    ("crates/rune-svg", "rune-svg", "rune-ui-svg", "rune_ui_svg", "MIT AND BSD-3-Clause"),
     ("crates/rune-window", "rune-window", "rune-ui-window", "rune_ui_window", "MIT"),
     ("crates/rune-paint", "rune-paint", "rune-ui-paint", "rune_ui_paint", "MIT"),
     ("crates/rune-present", "rune-present", "rune-ui-present", "rune_ui_present", "MIT"),
