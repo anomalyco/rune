@@ -22,9 +22,127 @@ fn instructions() -> u64 {
     }
 }
 
-pub(super) fn gpu() -> (wgpu::Device, wgpu::Queue) {
+/// Native Metal device/queue helper for integration tests.
+#[doc(hidden)]
+pub fn gpu() -> (wgpu::Device, wgpu::Queue) {
     let adapter = rune_core::task::block_on(instance().request_adapter(&Default::default())).unwrap();
     rune_core::task::block_on(adapter.request_device(&Default::default())).unwrap()
+}
+
+/// Enables `MTLStorageMode::Shared` sampled textures on any `Apple1`-capable device (including
+/// paravirtual macOS CI GPUs) and returns `true` when enabled.
+#[doc(hidden)]
+pub fn enable_shared_textures(device: &wgpu::Device) -> bool {
+    let shared = device.as_custom::<MetalDevice>().unwrap().shared.clone();
+    if !shared.device.supportsFamily(objc2_metal::MTLGPUFamily::Apple1) {
+        return false;
+    }
+    shared.set_shared_textures(true);
+    true
+}
+
+#[doc(hidden)]
+pub fn set_shared_textures(device: &wgpu::Device, enabled: bool) {
+    device.as_custom::<MetalDevice>().unwrap().shared.set_shared_textures(enabled);
+}
+
+#[doc(hidden)]
+pub fn shared_textures_enabled(device: &wgpu::Device) -> bool {
+    device.as_custom::<MetalDevice>().unwrap().shared.shared_textures()
+}
+
+#[doc(hidden)]
+pub fn default_shared_textures_expected(device: &wgpu::Device) -> bool {
+    let shared = &device.as_custom::<MetalDevice>().unwrap().shared;
+    crate::shared_texture::device_supports_shared_textures(
+        shared.device.supportsFamily(objc2_metal::MTLGPUFamily::Apple1),
+        &shared.device.name().to_string(),
+    )
+}
+
+#[doc(hidden)]
+pub fn blit_encoders(device: &wgpu::Device) -> u64 {
+    device.as_custom::<MetalDevice>().unwrap().shared.blit_encoders()
+}
+
+#[doc(hidden)]
+pub fn shared_texture_zeros(device: &wgpu::Device) -> u64 {
+    device.as_custom::<MetalDevice>().unwrap().shared.shared_texture_zeros()
+}
+
+#[doc(hidden)]
+pub fn last_submission_serial(device: &wgpu::Device) -> u64 {
+    device.as_custom::<MetalDevice>().unwrap().shared.state.lock().last
+}
+
+#[doc(hidden)]
+pub fn buffers_created(device: &wgpu::Device) -> u64 {
+    device.as_custom::<MetalDevice>().unwrap().shared.buffers.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[doc(hidden)]
+pub fn texture_is_shared_storage(tex: &wgpu::Texture) -> bool {
+    use objc2_metal::{MTLResource, MTLStorageMode};
+    let raw = &tex.as_custom::<MetalTexture>().unwrap().raw;
+    raw.is_shared() && raw.raw.as_ref().is_some_and(|t| t.storageMode() == MTLStorageMode::Shared)
+}
+
+#[doc(hidden)]
+pub fn texture_is_private_storage(tex: &wgpu::Texture) -> bool {
+    use objc2_metal::{MTLResource, MTLStorageMode};
+    let raw = &tex.as_custom::<MetalTexture>().unwrap().raw;
+    !raw.is_shared() && raw.raw.as_ref().is_some_and(|t| t.storageMode() == MTLStorageMode::Private)
+}
+
+#[doc(hidden)]
+pub fn texture_is_lazy(tex: &wgpu::Texture) -> bool {
+    tex.as_custom::<MetalTexture>().unwrap().raw.is_lazy()
+}
+
+#[doc(hidden)]
+pub fn texture_has_uninit(tex: &wgpu::Texture) -> bool {
+    tex.as_custom::<MetalTexture>().unwrap().raw.lazy_init.as_ref().is_some_and(|l| l.has_uninit())
+}
+
+#[doc(hidden)]
+pub fn texture_zero_count(tex: &wgpu::Texture) -> u64 {
+    tex.as_custom::<MetalTexture>().unwrap().raw.zero_count()
+}
+
+#[doc(hidden)]
+pub fn texture_has_uses_tracker(tex: &wgpu::Texture) -> bool {
+    tex.as_custom::<MetalTexture>().unwrap().raw.uses.is_some()
+}
+
+#[doc(hidden)]
+pub fn texture_active_uses(tex: &wgpu::Texture) -> usize {
+    tex.as_custom::<MetalTexture>().unwrap().raw.uses.as_ref().map_or(0, |u| u.active())
+}
+
+/// Writes non-zero sentinel bytes directly into the underlying `MTLTexture` subresource without
+/// touching `lazy_init`, proving that deferred zeroing overwrites dirty memory.
+#[doc(hidden)]
+pub fn pollute_subresource(tex: &wgpu::Texture, mip: u32, layer: u32, byte: u8) {
+    use objc2_metal::{MTLOrigin, MTLRegion, MTLSize, MTLTexture};
+    let raw = &tex.as_custom::<MetalTexture>().unwrap().raw;
+    let mtl = raw.raw.as_ref().expect("valid MTLTexture");
+    let block = raw.format.block_copy_size(None).expect("uncompressed format") as usize;
+    let (w, h) = ((mtl.width() >> mip as usize).max(1), (mtl.height() >> mip as usize).max(1));
+    let row = w * block;
+    let dirty = vec![byte; row * h];
+    let ptr = std::ptr::NonNull::new(dirty.as_ptr().cast_mut()).expect("non-null slice").cast::<core::ffi::c_void>();
+    let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w, height: h, depth: 1 } };
+    // SAFETY: `dirty` holds `w * h * block` bytes matching `region` at `(mip, layer)`.
+    unsafe { mtl.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(region, mip as usize, layer as usize, ptr, row, 0); }
+}
+
+/// Waits until Metal completes every command buffer submitted so far, without retiring any.
+#[doc(hidden)]
+pub fn complete_unretired(device: &wgpu::Device) {
+    let shared = &device.as_custom::<MetalDevice>().unwrap().shared;
+    for (_, cb) in shared.pending_cbs() {
+        cb.waitUntilCompleted();
+    }
 }
 
 pub(super) fn clear<'e>(encoder: &'e mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> wgpu::RenderPass<'e> {
