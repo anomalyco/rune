@@ -18,6 +18,7 @@ use taffy::tree::{
 
 use key::{CacheKey, cache_mode};
 pub use pool::CacheOverflowPool;
+pub(crate) use pool::ParkedColdFinal;
 use pool::{ColdFinalOutput, CompactMeasureEntry};
 
 const CACHE_SIZE: usize = 9;

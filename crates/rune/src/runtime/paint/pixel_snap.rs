@@ -47,10 +47,10 @@ mod edges;
 mod layer;
 mod rigid;
 use layer::{IDENTITY, Layer, LayerPhase, LayerPose, LayerSnap, NO_LAYER, affine, far, reach, scale_map};
-use edges::{resting, snap_with_shift_cap, start};
+use edges::{snap_with_shift_cap, start};
 #[cfg(test)]
 use edges::snap_with;
-pub(in crate::runtime) use edges::{frames, hairline, line_width, offset_delta_px, offset_snap_rect, snap, snap_with_shift};
+pub(in crate::runtime) use edges::{frames, hairline, line_width, offset_delta_px, offset_snap_rect, resting, snap, snap_with_shift};
 pub(in crate::runtime) use rigid::{RIGID_EPS, rigid_shift_px};
 #[cfg(test)]
 pub(in crate::runtime) use rigid::RIGID_SETTLE;
@@ -260,6 +260,7 @@ pub(in crate::runtime) struct KeptXGlidePreview {
     pub(in crate::runtime) out_x: [f32; 2],
     pub(in crate::runtime) prev_out_x: [f32; 2],
     pub(in crate::runtime) shift_x: f32,
+    pub(in crate::runtime) exact_off_x: f32,
     pub(in crate::runtime) left: [f32; 4],
 }
 
@@ -411,7 +412,7 @@ impl Glides {
             || [1usize, 3].into_iter().any(|k| g.span[k].abs() <= 1.0 / 64.0 && g.from[k].to_bits() != g.to[k].to_bits() && g.follow[k].to_bits() != follow[k].to_bits())
             || ra.to_bits() != q(prev_r_x[0] - prev_by_x[0] - rigid_x).to_bits() || rb.to_bits() != q(prev_r_x[1] - prev_by_x[1] - rigid_x).to_bits()
         { return None; }
-        let (out_x, prev_out_x) = if rb - ra < 0.5 { (r_x, prev_r_x) } else {
+        let (out_x, prev_out_x, exact_off_x) = if rb - ra < 0.5 { (r_x, prev_r_x, 0.0) } else {
             let (lo, hi) = parent.and_then(|p| resting(p.rest, 0, (ra, rb))).unwrap_or_else(|| {
                 let lo = round(ra);
                 (lo, if cap_thin && rb - ra <= 1.5 { lo + 1.0 } else { round(rb).max(lo + 1.0) })
@@ -421,7 +422,7 @@ impl Glides {
                 let (c, eased) = (at - rest, g.at(k, at - rest, by, fol));
                 (if eased == c { at } else { rest + eased }) + eff_shift_x + by
             };
-            ([edge(0, ra, lo, by_x[0], follow[0]), edge(2, rb, hi, by_x[1], follow[2])], [edge(0, ra, lo, prev_by_x[0], g.follow[0]), edge(2, rb, hi, prev_by_x[1], g.follow[2])])
+            ([edge(0, ra, lo, by_x[0], follow[0]), edge(2, rb, hi, by_x[1], follow[2])], [edge(0, ra, lo, prev_by_x[0], g.follow[0]), edge(2, rb, hi, prev_by_x[1], g.follow[2])], ra - lo)
         };
         let shift_x = out_x[0] - prev_out_x[0];
         if !shift_x.is_finite() || (prev_out_x[0] + shift_x).to_bits() != out_x[0].to_bits()
@@ -429,7 +430,7 @@ impl Glides {
             || (out_x[1] - out_x[0]).to_bits() != (prev_out_x[1] - prev_out_x[0]).to_bits()
         { return None; }
         let left = [g.left(0, by_x[0], follow[0]), g.left(1, 0.0, follow[1]), g.left(2, by_x[1], follow[2]), g.left(3, 0.0, follow[3])];
-        Some(KeptXGlidePreview { out_x, prev_out_x, shift_x, left })
+        Some(KeptXGlidePreview { out_x, prev_out_x, shift_x, exact_off_x, left })
     }
 
     /// Refreshes a kept gliding node's `Glide` (`seen`, `follow`, `parent`) from `copy_layout_shifted`.
