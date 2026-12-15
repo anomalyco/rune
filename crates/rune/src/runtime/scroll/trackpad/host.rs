@@ -82,16 +82,20 @@ impl HostOverscroll {
     }
 
     #[inline]
-    pub(super) fn clear_if(&mut self, id: NodeId, horizontal: bool) {
-        let matched = match *self {
-            Self::Panning { id: hid, horizontal: hh, .. }
-            | Self::AwaitingMomentum { id: hid, horizontal: hh, .. }
+    pub(super) fn on_interrupted(&mut self, id: NodeId, horizontal: bool) {
+        match *self {
+            Self::Panning { id: hid, horizontal: hh, .. } if hid == id && hh == horizontal => {
+                *self = Self::Idle;
+            }
+            Self::AwaitingMomentum { id: hid, horizontal: hh, .. }
             | Self::Momentum { id: hid, horizontal: hh, .. }
-            | Self::MomentumAnimated { id: hid, horizontal: hh } => hid == id && hh == horizontal,
-            Self::Idle | Self::Armed { .. } => false,
-        };
-        if matched {
-            *self = Self::Idle;
+                if hid == id && hh == horizontal =>
+            {
+                *self = Self::MomentumAnimated { id, horizontal };
+            }
+            // Preserve MomentumAnimated so trailing AppKit momentum deltas stay suppressed until
+            // the momentum phase ends or the next finger Began arrives.
+            _ => {}
         }
     }
 
@@ -234,23 +238,67 @@ impl RuntimeCore {
             && matches!(t, TouchScroll::Coasting { .. } | TouchScroll::Dragging { curve: StretchCurve::HostTrackpad, .. })
         {
             let (id, horizontal, curve) = (t.id(), t.horizontal(), t.curve());
-            if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-                let (offset, max) = if horizontal {
-                    st.x.motion = XMotion::Rest;
-                    (st.x.offset, st.x.max)
-                } else {
-                    st.fold_slack();
-                    st.halt();
-                    (st.offset, st.max)
-                };
-                *self.pointer.touch_scroll_mut() = (offset < 0.0 || offset > max).then(|| {
-                    TouchScroll::Held { id, origin: curve.inv_stretch(offset, max), horizontal, curve }
-                });
-            } else {
-                *self.pointer.touch_scroll_mut() = None;
+            let pointer_matches = self
+                .pointer()
+                .and_then(|(px, py)| self.scroll_at_axis(px, py, horizontal))
+                == Some(id);
+            if pointer_matches {
+                self.catch_host_overscroll(id, horizontal, curve);
             }
         }
         self.scroll.trackpad_mut().host_mut().on_finger_began(now);
+    }
+
+    fn catch_host_overscroll(&mut self, id: NodeId, horizontal: bool, curve: StretchCurve) {
+        if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+            let (offset, max) = if horizontal {
+                st.x.motion = XMotion::Rest;
+                (st.x.offset, st.x.max)
+            } else {
+                st.fold_slack();
+                st.halt();
+                (st.offset, st.max)
+            };
+            *self.pointer.touch_scroll_mut() = (offset < 0.0 || offset > max).then(|| {
+                TouchScroll::Held { id, origin: curve.inv_stretch(offset, max), horizontal, curve }
+            });
+        } else {
+            *self.pointer.touch_scroll_mut() = None;
+        }
+    }
+
+    fn release_mismatched_host_hold(&mut self, target_id: NodeId, target_h: bool) {
+        if let Some(TouchScroll::Held { id, horizontal, curve: StretchCurve::HostTrackpad, .. }) =
+            self.pointer.touch_scroll()
+            && (id != target_id || horizontal != target_h)
+        {
+            let s0 = self.scroll.scrolls.get(&id).map_or(0.0, |st| {
+                let (off, max) = if horizontal { (st.x.offset, st.x.max) } else { (st.offset, st.max) };
+                off - off.clamp(0.0, max)
+            });
+            if s0 != 0.0 && !self.reduced_motion && !self.settled && self.allows_rubber_band(id, horizontal) {
+                self.launch_host_rebound(id, horizontal, (-HOST_REBOUND_OMEGA * s0) as f32);
+            } else {
+                self.interrupt_scroll_coast(Some((id, horizontal)));
+            }
+        }
+    }
+
+    fn prepare_host_target(&mut self, id: NodeId, horizontal: bool, momentum: bool) {
+        if !momentum {
+            self.release_mismatched_host_hold(id, horizontal);
+            if let Some(t) = self.pointer.touch_scroll()
+                && t.id() == id
+                && t.horizontal() == horizontal
+                && t.coasting()
+            {
+                if t.curve() == StretchCurve::HostTrackpad {
+                    self.catch_host_overscroll(id, horizontal, StretchCurve::HostTrackpad);
+                } else {
+                    self.interrupt_scroll_coast(Some((id, horizontal)));
+                }
+            }
+        }
     }
 
     pub(in crate::runtime) fn host_trackpad_ended(&mut self, now: f64, cancelled: bool, momentum: bool) {
@@ -353,6 +401,11 @@ impl RuntimeCore {
     }
 
     fn launch_host_rebound(&mut self, id: NodeId, horizontal: bool, v0: f32) {
+        if let Some(prev) = self.pointer.touch_scroll()
+            && (prev.id() != id || prev.horizontal() != horizontal)
+        {
+            self.interrupt_scroll_coast(Some((prev.id(), prev.horizontal())));
+        }
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
             if horizontal { st.x.set_coast(v0); } else { st.mode = st.mode.to_momentum(v0); }
             st.moved();
@@ -370,12 +423,6 @@ impl RuntimeCore {
             .trackpad_state()
             .host()
             .active_pan(horizontal)
-            .or_else(|| {
-                self.pointer.touch_scroll().and_then(|t| {
-                    (t.horizontal() == horizontal && t.curve() == StretchCurve::HostTrackpad)
-                        .then_some(t.id())
-                })
-            })
             .filter(|&id| self.tree.node_index.get(&id).is_some_and(|&i| self.is_scroll_viewport(i, horizontal)))
     }
 
@@ -419,11 +466,7 @@ impl RuntimeCore {
         let stick = self.tree.node_index.get(&id).and_then(|&i| self.tree.nodes[i].scroll).is_some_and(|s| s.stick_bottom);
         let allow_rubber = self.allows_rubber_band(id, false);
         let track_hand = self.tracks_hand_scroll_hover();
-        if let Some(prev) = self.pointer.touch_scroll()
-            && (prev.id() != id || prev.horizontal() || prev.curve() != StretchCurve::HostTrackpad)
-        {
-            self.interrupt_scroll_coast(Some((prev.id(), prev.horizontal())));
-        }
+        self.prepare_host_target(id, false, momentum);
         let Some((before_fold, before, max)) = self.scroll.scrolls.get_mut(&id).map(|st| {
             let bf = st.offset;
             st.fold_slack();
@@ -509,11 +552,7 @@ impl RuntimeCore {
         };
         let allow_rubber = self.allows_rubber_band(id, true);
         let track_hand = self.tracks_hand_scroll_hover();
-        if let Some(prev) = self.pointer.touch_scroll()
-            && (prev.id() != id || !prev.horizontal() || prev.curve() != StretchCurve::HostTrackpad)
-        {
-            self.interrupt_scroll_coast(Some((prev.id(), prev.horizontal())));
-        }
+        self.prepare_host_target(id, true, momentum);
         let Some((before, max, offset_delta)) = self
             .scroll
             .scrolls
@@ -605,12 +644,11 @@ impl RuntimeCore {
         edge_excess += excess;
         if edge_excess.abs() >= DEAD_ZONE {
             let v_impact = momentum_impact_velocity(offset_delta, dt, lift_velocity);
-            *self.scroll.trackpad_mut().host_mut() = HostOverscroll::MomentumAnimated { id, horizontal };
             if v_impact != 0.0 {
+                *self.scroll.trackpad_mut().host_mut() = HostOverscroll::MomentumAnimated { id, horizontal };
                 self.launch_host_rebound(id, horizontal, (IMPACT_SCALE * f64::from(v_impact)) as f32);
                 return (edge, true, false, edge);
             }
-            return (edge, false, false, edge);
         }
         *self.scroll.trackpad_mut().host_mut() =
             HostOverscroll::Momentum { id, horizontal, lift_velocity, last_at: Some(input_now), edge_excess };
@@ -636,6 +674,11 @@ impl RuntimeCore {
     ) {
         if !bounced {
             if stretched {
+                if let Some(prev) = self.pointer.touch_scroll()
+                    && (prev.id() != id || prev.horizontal() != horizontal)
+                {
+                    self.interrupt_scroll_coast(Some((prev.id(), prev.horizontal())));
+                }
                 *self.pointer.touch_scroll_mut() = Some(TouchScroll::Dragging {
                     id,
                     origin: raw,

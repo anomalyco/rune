@@ -297,6 +297,8 @@ fn host_trackpad_respects_reduced_motion_and_overscroll_behavior_none() {
     // Reduced motion clamps immediately with zero stretch and zero bounce.
     let mut rt_rm = host_rt(OverscrollBehavior::Auto);
     rt_rm.set_system_reduced_motion(true);
+    let _ = rt_rm.frame(0.0);
+    assert!(rt_rm.reduced_motion());
     rt_rm.wheel_event(wheel(0.0, 120.0, GesturePhase::Began));
     assert_eq!(scroll_offset(&rt_rm, "list").0, 0.0);
     rt_rm.wheel_event(wheel(0.0, 0.0, GesturePhase::Ended));
@@ -418,4 +420,134 @@ fn host_trackpad_horizontal_ltr_and_rtl_overscroll_and_momentum_impact() {
         settle(&mut rt, 120);
         assert_eq!(scroll_offset(&rt, "strip").1, 0.0);
     }
+}
+#[test]
+fn host_trackpad_rebound_on_list_a_does_not_steal_new_gesture_on_list_b() {
+    fn two_lists(_: &(), _: &mut Cx<()>) -> El {
+        row()
+            .size(300.0, 300.0)
+            .child(
+                col()
+                    .key("list_a")
+                    .size(150.0, 300.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(el().w_full().h(1500.0)),
+            )
+            .child(
+                col()
+                    .key("list_b")
+                    .size(150.0, 300.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(el().w_full().h(1500.0)),
+            )
+    }
+
+    for move_pointer in [true, false] {
+        let mut rt = Runtime::new((), two_lists, (300.0, 300.0), Env::new(true, 1.0));
+        rt.set_trackpad_momentum(true);
+        rt.core_mut().set_host_trackpad_momentum(true);
+        rt.frame(0.0);
+        rt.pointer_move(75.0, 150.0);
+
+        // Stretch list_a past top and lift so list_a begins rebounding.
+        rt.wheel_event(WheelEvent::new(0.0, 120.0).at(75.0, 150.0).phase(GesturePhase::Began).precise(true));
+        assert!((scroll_offset(&rt, "list_a").0 - (-6.0)).abs() < 1e-6);
+        rt.wheel_event(WheelEvent::new(0.0, 0.0).at(75.0, 150.0).phase(GesturePhase::Ended).precise(true));
+        for _ in 0..4 {
+            assert!(rt.frame(DT));
+        }
+        let a_mid = scroll_offset(&rt, "list_a").0;
+        assert!(a_mid < -2.0 && a_mid > -6.0, "move_pointer={move_pointer}: list_a must be mid-rebound: {a_mid}");
+
+        // Start a brand-new gesture over list_b: list_b must scroll while list_a finishes rebounding.
+        if move_pointer {
+            rt.pointer_move(225.0, 150.0);
+        }
+        rt.wheel_event(WheelEvent::new(0.0, -40.0).at(225.0, 150.0).phase(GesturePhase::Began).precise(true));
+        assert!(
+            (scroll_offset(&rt, "list_b").0 - 40.0).abs() < 1e-5,
+            "move_pointer={move_pointer}: list_b must receive the new gesture, got {}",
+            scroll_offset(&rt, "list_b").0
+        );
+        assert!(
+            (scroll_offset(&rt, "list_a").0 - a_mid).abs() < 1e-5,
+            "move_pointer={move_pointer}: list_a must not be mutated by list_b's delta"
+        );
+        rt.wheel_event(WheelEvent::new(0.0, 0.0).at(225.0, 150.0).phase(GesturePhase::Ended).precise(true));
+        settle(&mut rt, 120);
+        assert_eq!(scroll_offset(&rt, "list_a").0, 0.0, "list_a must finish rebounding cleanly");
+        assert!((scroll_offset(&rt, "list_b").0 - 40.0).abs() < 1e-5, "list_b must stay at 40 pt");
+    }
+}
+
+#[test]
+fn host_trackpad_programmatic_scroll_keeps_suppressing_trailing_momentum_tail() {
+    // 1. Interrupting an active bounce (MomentumAnimated) with programmatic scroll_to_instant.
+    let mut rt = host_rt(OverscrollBehavior::Auto);
+    rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, 200.0));
+    rt.frame(DT);
+    rt.wheel_event(wheel(0.0, 50.0, GesturePhase::Began));
+    rt.frame(DT);
+    rt.wheel_event(wheel(0.0, 50.0, GesturePhase::Moved));
+    rt.wheel_event(wheel(0.0, 0.0, GesturePhase::Ended));
+    rt.frame(DT);
+    rt.wheel_event(wheel(0.0, 60.0, GesturePhase::Began));
+    rt.frame(DT);
+    rt.wheel_event(wheel(0.0, 60.0, GesturePhase::Moved));
+    assert!(rt.frame(DT), "impact must launch rebound");
+    assert!(scroll_offset(&rt, "list").0 < 0.0);
+
+    rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, 500.0));
+    let _ = rt.frame(0.0);
+    assert!((scroll_offset(&rt, "list").0 - 500.0).abs() < 1e-5);
+
+    // Trailing AppKit momentum deltas must stay ignored until momentum Ended.
+    rt.wheel_event(wheel(0.0, 60.0, GesturePhase::Moved));
+    rt.wheel_event(wheel(0.0, 40.0, GesturePhase::Moved));
+    assert!(
+        (scroll_offset(&rt, "list").0 - 500.0).abs() < 1e-5,
+        "trailing momentum tail must not override programmatic destination, got {}",
+        scroll_offset(&rt, "list").0
+    );
+    assert!(!rt.frame(DT));
+    rt.wheel_event(wheel(0.0, 0.0, GesturePhase::Ended));
+
+    // Next finger gesture works normally.
+    rt.wheel_event(wheel(0.0, -40.0, GesturePhase::Began));
+    assert!((scroll_offset(&rt, "list").0 - 540.0).abs() < 1e-5);
+    rt.wheel_event(wheel(0.0, 0.0, GesturePhase::Ended));
+
+    // 2. Interrupting in-bounds AppKit momentum with programmatic scroll also suppresses its tail.
+    for _ in 0..4 {
+        rt.frame(DT);
+    }
+    rt.wheel_event(wheel(0.0, -30.0, GesturePhase::Began));
+    rt.frame(DT);
+    rt.wheel_event(wheel(0.0, -30.0, GesturePhase::Moved));
+    rt.wheel_event(wheel(0.0, 0.0, GesturePhase::Ended));
+    rt.frame(DT);
+    rt.wheel_event(wheel(0.0, -25.0, GesturePhase::Began));
+    rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, 700.0));
+    let _ = rt.frame(0.0);
+    assert!((scroll_offset(&rt, "list").0 - 700.0).abs() < 1e-5);
+    rt.wheel_event(wheel(0.0, -25.0, GesturePhase::Moved));
+    assert!((scroll_offset(&rt, "list").0 - 700.0).abs() < 1e-5);
+    rt.wheel_event(wheel(0.0, 0.0, GesturePhase::Ended));
+}
+
+#[test]
+fn host_trackpad_zero_velocity_momentum_impact_waits_for_measurable_delta() {
+    let mut rt = host_rt(OverscrollBehavior::Auto);
+    // Synthetic momentum Began at edge with no prior lift velocity and dt == 0.0 clears 10 pt
+    // dead zone with v_impact == 0.0: must NOT latch MomentumAnimated so the next timed delta bounces.
+    rt.wheel_event(wheel(0.0, 20.0, GesturePhase::Began).momentum(true));
+    assert_eq!(scroll_offset(&rt, "list").0, 0.0);
+    assert!(!rt.frame(DT));
+
+    rt.wheel_event(wheel(0.0, 21.0, GesturePhase::Moved).momentum(true));
+    assert!(rt.frame(DT), "subsequent measurable momentum delta must launch rebound");
+    assert!(scroll_offset(&rt, "list").0 < 0.0);
+    rt.wheel_event(wheel(0.0, 0.0, GesturePhase::Ended).momentum(true));
+    settle(&mut rt, 120);
+    assert_eq!(scroll_offset(&rt, "list").0, 0.0);
 }

@@ -561,7 +561,7 @@ impl RuntimeCore {
                 if self.scroll.trackpad_state().panning() == Some((id, horizontal)) {
                     self.scroll.trackpad_mut().pan = PanState::Idle;
                 }
-                self.scroll.trackpad_mut().host_mut().clear_if(id, horizontal);
+                self.scroll.trackpad_mut().host_mut().on_interrupted(id, horizontal);
             }
         }
     }
