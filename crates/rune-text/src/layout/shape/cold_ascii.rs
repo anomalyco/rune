@@ -27,7 +27,7 @@ fn hash_element_features(features: &[([u8; 4], u16)]) -> u64 {
         return 0;
     }
     use std::hash::{Hash, Hasher};
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     features.hash(&mut h);
     h.finish().max(1)
 }

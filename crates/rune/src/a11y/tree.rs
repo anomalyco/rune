@@ -309,7 +309,7 @@ impl A11yTree {
             }
             return;
         }
-        let mut keep = rustc_hash::FxHashSet::default();
+        let mut keep = rune_core::fx::FxHashSet::default();
         for &(id, _) in found.modal_hidden_live {
             match self.live_modal.get(&id).copied() {
                 Some(ModalLive::Hidden(_)) => { keep.insert(id); }
@@ -456,7 +456,7 @@ thread_local! {
 
 pub(super) fn hash_str(s: &str) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     s.hash(&mut h);
     h.finish()
 }

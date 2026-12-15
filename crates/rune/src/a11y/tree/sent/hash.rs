@@ -3,7 +3,7 @@
 use std::hash::Hasher;
 
 use accesskit::{Action, Color, Node as AkNode, NodeId as AkId, TextDecoration};
-use rustc_hash::FxHasher;
+use rune_core::fx::FxHasher;
 
 const ALL_ACTIONS: [Action; 22] = [
     Action::Click,

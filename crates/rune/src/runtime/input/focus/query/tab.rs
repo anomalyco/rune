@@ -44,7 +44,7 @@ impl RuntimeCore {
             first: usize,
         }
         let mut order: Vec<(usize, (i32, usize))> = Vec::with_capacity(all.len());
-        let mut group_slots: Option<rustc_hash::FxHashMap<usize, usize>> = None;
+        let mut group_slots: Option<rune_core::fx::FxHashMap<usize, usize>> = None;
         let mut groups: Vec<(usize, GroupPick)> = Vec::new();
         for &i in &all {
             match self.focus_group(i) {
@@ -52,7 +52,7 @@ impl RuntimeCore {
                 Some(g) => {
                     let is_focused = self.kbd.focus.is(&self.tree.nodes[i].path);
                     let is_selected = self.tree.nodes[i].focus.selected;
-                    let map = group_slots.get_or_insert_with(rustc_hash::FxHashMap::default);
+                    let map = group_slots.get_or_insert_with(rune_core::fx::FxHashMap::default);
                     if let Some(&slot) = map.get(&g) {
                         let pick = &mut groups[slot].1;
                         if pick.focused.is_none() && is_focused {

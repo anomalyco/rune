@@ -18,7 +18,6 @@ use core::{
 };
 use hashbrown::HashMap;
 
-use arrayvec::ArrayVec;
 use smallvec::SmallVec;
 use wgc::{
     error::ContextErrorSource, pipeline::CreateShaderModuleError,
@@ -1296,7 +1295,7 @@ impl dispatch::DeviceInterface for CoreDevice {
         desc: &crate::PipelineLayoutDescriptor<'_>,
     ) -> dispatch::DispatchPipelineLayout {
         // Limit is always less or equal to hal::MAX_BIND_GROUPS, so this is always right
-        // Guards following ArrayVec
+        // Guards following fixed-size stack array
         assert!(
             desc.bind_group_layouts.len() <= wgc::MAX_BIND_GROUPS,
             "Bind group layout count {} exceeds device bind group limit {}",
@@ -1304,14 +1303,17 @@ impl dispatch::DeviceInterface for CoreDevice {
             wgc::MAX_BIND_GROUPS
         );
 
-        let temp_layouts = desc
-            .bind_group_layouts
-            .iter()
-            .map(|bgl| bgl.map(|bgl| bgl.inner.as_core().id))
-            .collect::<ArrayVec<_, { wgc::MAX_BIND_GROUPS }>>();
+        let mut temp_layouts = [None; wgc::MAX_BIND_GROUPS];
+        let layout_count = desc.bind_group_layouts.len();
+        for (slot, bgl) in temp_layouts[..layout_count]
+            .iter_mut()
+            .zip(desc.bind_group_layouts.iter())
+        {
+            *slot = bgl.map(|bgl| bgl.inner.as_core().id);
+        }
         let descriptor = wgc::binding_model::PipelineLayoutDescriptor {
             label: desc.label.map(Borrowed),
-            bind_group_layouts: Borrowed(&temp_layouts),
+            bind_group_layouts: Borrowed(&temp_layouts[..layout_count]),
             immediate_size: desc.immediate_size,
         };
 
@@ -1340,18 +1342,14 @@ impl dispatch::DeviceInterface for CoreDevice {
     ) -> dispatch::DispatchRenderPipeline {
         use wgc::pipeline as pipe;
 
-        let vertex_buffers: ArrayVec<_, { wgc::MAX_VERTEX_BUFFERS }> = desc
-            .vertex
-            .buffers
-            .iter()
-            .map(|vbuf| {
-                vbuf.as_ref().map(|vbuf| pipe::VertexBufferLayout {
-                    array_stride: vbuf.array_stride,
-                    step_mode: vbuf.step_mode,
-                    attributes: Borrowed(vbuf.attributes),
-                })
+        let mut vertex_buffers = Vec::with_capacity(desc.vertex.buffers.len());
+        vertex_buffers.extend(desc.vertex.buffers.iter().map(|vbuf| {
+            vbuf.as_ref().map(|vbuf| pipe::VertexBufferLayout {
+                array_stride: vbuf.array_stride,
+                step_mode: vbuf.step_mode,
+                attributes: Borrowed(vbuf.attributes),
             })
-            .collect();
+        }));
 
         let vert_constants = desc
             .vertex

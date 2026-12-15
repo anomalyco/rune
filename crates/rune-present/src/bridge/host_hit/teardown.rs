@@ -2,7 +2,7 @@
 
 use rune_core::time::now;
 use rune_paint::Instance;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use rune_motion::NodeId;
 

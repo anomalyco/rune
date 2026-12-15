@@ -9,7 +9,7 @@ use crate::render::Gpu;
 use crate::time::Instant;
 use crate::window::DriverBridge;
 use crate::window::host::{CompositorFrame, Host};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 /// Grace period before an awaited frame or `snap` on an apparently uncovered window falls back to
 /// offscreen GPU rendering (for example when the desktop is locked or display-link ticks stall).

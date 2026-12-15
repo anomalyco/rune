@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::{Finding, Recording, Snap, Track, rule, short};
 

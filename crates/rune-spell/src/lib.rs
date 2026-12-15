@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 #[cfg(any(test, target_os = "android"))]
 #[doc(hidden)]

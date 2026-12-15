@@ -280,7 +280,7 @@ impl RuntimeCore {
         let list_node = self.live(list_path)?;
         let row_path = crate::runtime::flatten::node_path(list_path, Some(row_key), 0);
         let row_node = self.tree.direct_child_by_path(list_node, self.tree.nodes.len(), &row_path)?;
-        let mut hasher = rustc_hash::FxHasher::default();
+        let mut hasher = rune_core::fx::FxHasher::default();
         for j in (row_node..self.tree.nodes.len()).take_while(|&j| self.tree.is_descendant(j, row_node)) {
             if self.is_selectable(j)
                 && !self.subtree_exiting(j)

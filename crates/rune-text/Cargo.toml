@@ -59,7 +59,6 @@ rune-core = { workspace = true }
 rune-image = { workspace = true }
 rune-justify = { workspace = true }
 rune-motion = { workspace = true }
-rustc-hash = { workspace = true }
 skrifa = { workspace = true }
 # Skia's paths and stroker, for icons covered as Chromium covers them (icon/area.rs): tiny-skia-path
 # as published plus `vendor/tiny-skia-path.patch` (Skia's conic splitting and stroker steps), re-made

@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::{LinuxBarPlan, LinuxEntry, MAX_SUBMENU_DEPTH};
 use crate::Shortcut;

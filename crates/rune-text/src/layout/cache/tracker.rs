@@ -500,7 +500,7 @@ impl CacheValue for Rc<ParagraphLayout> {
         let meta = paragraph_meta_bytes(self);
         tracker.acquire_ptr(Rc::as_ptr(&self.paragraphs).addr(), meta);
         let (mut total, mut blank_buf, mut blank_len) = (u64::from(meta), [0usize; 4], 0usize);
-        let mut blank_overflow: Option<rustc_hash::FxHashSet<usize>> = None;
+        let mut blank_overflow: Option<rune_core::fx::FxHashSet<usize>> = None;
         for p in self.paragraphs.iter() {
             if p.is_shaped() {
                 let addr = Rc::as_ptr(&p.layout).addr();
@@ -509,7 +509,7 @@ impl CacheValue for Rc<ParagraphLayout> {
                 if Rc::strong_count(&p.layout) > 1 {
                     if blank_buf[..blank_len].contains(&addr) { continue; }
                     if blank_len < blank_buf.len() { blank_buf[blank_len] = addr; blank_len += 1; }
-                    else if !blank_overflow.get_or_insert_with(rustc_hash::FxHashSet::default).insert(addr) { continue; }
+                    else if !blank_overflow.get_or_insert_with(rune_core::fx::FxHashSet::default).insert(addr) { continue; }
                 }
                 total = total.saturating_add(u64::from(cost));
             }
@@ -740,14 +740,14 @@ fn try_release_standalone_paragraph(pl: &ParagraphLayout, tracker: &mut LayoutTr
     let pl_addr = Rc::as_ptr(&pl.paragraphs).addr();
     if !procwatch::gauges_enabled() || tracker.active_refs(pl_addr) != 1 { return false; }
     let (mut blank_buf, mut blank_len) = ([(0usize, 0u32, 0usize); 4], 0usize);
-    let mut blank_overflow: Option<rustc_hash::FxHashMap<usize, (u32, usize)>> = None;
+    let mut blank_overflow: Option<rune_core::fx::FxHashMap<usize, (u32, usize)>> = None;
     for p in pl.paragraphs.iter() {
         if !p.is_shaped() { continue; }
         let (addr, sc) = (Rc::as_ptr(&p.layout).addr(), Rc::strong_count(&p.layout));
         if sc > 1 {
             if let Some((_, c, _)) = blank_buf[..blank_len].iter_mut().find(|(a, _, _)| *a == addr) { *c += 1; }
             else if blank_len < blank_buf.len() { blank_buf[blank_len] = (addr, 1, sc); blank_len += 1; }
-            else { blank_overflow.get_or_insert_with(rustc_hash::FxHashMap::default).entry(addr).or_insert((0, sc)).0 += 1; }
+            else { blank_overflow.get_or_insert_with(rune_core::fx::FxHashMap::default).entry(addr).or_insert((0, sc)).0 += 1; }
         } else if tracker.active_refs(addr) != 1 { return false; }
     }
     if blank_buf[..blank_len].iter().any(|&(a, c, sc)| sc > c as usize || tracker.active_refs(a) != c)
@@ -761,14 +761,14 @@ fn try_release_standalone_paragraph(pl: &ParagraphLayout, tracker: &mut LayoutTr
 
 fn release_paragraph_layouts(pl: &ParagraphLayout, tracker: &mut LayoutTracker, para_pinned: bool) {
     let (mut blank_buf, mut blank_len) = ([(0usize, 0usize); 4], 0usize);
-    let mut blank_overflow: Option<rustc_hash::FxHashMap<usize, usize>> = None;
+    let mut blank_overflow: Option<rune_core::fx::FxHashMap<usize, usize>> = None;
     if !para_pinned && procwatch::gauges_enabled() {
         for p in pl.paragraphs.iter() {
             if p.is_shaped() && Rc::strong_count(&p.layout) > 1 {
                 let addr = Rc::as_ptr(&p.layout).addr();
                 if let Some((_, c)) = blank_buf[..blank_len].iter_mut().find(|(a, _)| *a == addr) { *c += 1; }
                 else if blank_len < blank_buf.len() { blank_buf[blank_len] = (addr, 1); blank_len += 1; }
-                else { *blank_overflow.get_or_insert_with(rustc_hash::FxHashMap::default).entry(addr).or_insert(0) += 1; }
+                else { *blank_overflow.get_or_insert_with(rune_core::fx::FxHashMap::default).entry(addr).or_insert(0) += 1; }
             }
         }
     }

@@ -197,7 +197,7 @@ pub(super) fn propagate_proxy_focus(open: &[usize], nodes: &mut [CachedNode], pf
 /// accounting so `A11yTree::sync_gauge` stays strictly O(1).
 #[derive(Default)]
 pub(in crate::a11y::tree) struct SpokenCache {
-    map: rustc_hash::FxHashMap<usize, Option<String>>,
+    map: rune_core::fx::FxHashMap<usize, Option<String>>,
     string_bytes: usize,
 }
 

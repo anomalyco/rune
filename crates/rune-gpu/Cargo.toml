@@ -25,7 +25,6 @@ metal-backend = [
     "dep:objc2-foundation",
     "dep:objc2-metal",
     "dep:objc2-quartz-core",
-    "dep:raw-window-metal",
 ]
 # macOS and iOS: runtime WGSL->MSL translation and derived pipeline layouts via `naga` for
 # custom shaders (`ElementShader`, custom `Compositor` WGSL, or unprecompiled shaders) on
@@ -69,10 +68,9 @@ naga = { version = "~30.0.1", default-features = false, features = ["msl-out", "
 objc2 = { workspace = true }
 objc2-core-foundation = { workspace = true, optional = true, features = ["std", "CFCGTypes", "CFString", "objc2"] }
 objc2-core-graphics = { workspace = true, optional = true, features = ["std", "CGColorSpace"] }
-objc2-foundation = { workspace = true, optional = true, features = ["std", "NSArray", "NSData", "NSError", "NSObject", "NSProcessInfo", "NSRange", "NSString", "NSURL"] }
+objc2-foundation = { workspace = true, optional = true, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSKeyValueObserving", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSRange", "NSString", "NSThread", "NSURL", "NSValue", "objc2-core-foundation"] }
 objc2-metal = { workspace = true, optional = true, features = ["std", "MTLArgument", "MTLBinaryArchive", "MTLBlitCommandEncoder", "MTLBlitPass", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLComputeCommandEncoder", "MTLComputePass", "MTLComputePipeline", "MTLCounters", "MTLDepthStencil", "MTLDevice", "MTLDrawable", "MTLEvent", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResource", "MTLSampler", "MTLStageInputOutputDescriptor", "MTLTexture", "MTLTypes", "MTLVertexDescriptor"] }
 objc2-quartz-core = { version = "0.3.2", optional = true, default-features = false, features = ["std", "bitflags", "CAEDRMetadata", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal"] }
-raw-window-metal = { version = "1.1", optional = true }
 wgpu-naga-bridge = { workspace = true, optional = true }
 # `custom` backend (`metal-backend` plugs into it), on Apple targets alone.
 # `wgpu/metal` fallback is gated behind the default `wgpu-metal-fallback` feature above.

@@ -7,7 +7,7 @@
 //! `CreateHostBackdropBrush`, and partial Acrylic brush compilation failure) is unit-tested on
 //! every platform with zero handle leaks.
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::MIN_HOST_BACKDROP_BUILD;
 use super::acrylic::{AcrylicBrushKey, AcrylicRecipe};
