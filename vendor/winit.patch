@@ -749,7 +749,7 @@ index 30623b0..c306965 100644
 +    crate::platform_impl::take_quick_look(window_id.0)
 +}
 diff --git a/src/platform/wayland.rs b/src/platform/wayland.rs
-index 9c1a8e4..379e801 100644
+index 9c1a8e4..2eeb04b 100644
 --- a/src/platform/wayland.rs
 +++ b/src/platform/wayland.rs
 @@ -27,6 +27,18 @@ pub use crate::window::Theme;
@@ -788,7 +788,7 @@ index 9c1a8e4..379e801 100644
  }
  
  /// Additional methods on [`EventLoop`] that are specific to Wayland.
-@@ -81,6 +103,39 @@ impl<T> EventLoopBuilderExtWayland for EventLoopBuilder<T> {
+@@ -81,6 +103,45 @@ impl<T> EventLoopBuilderExtWayland for EventLoopBuilder<T> {
  pub trait WindowExtWayland {
      /// Returns `xdg_toplevel` of the window or [`None`] if the window is X11 window.
      fn xdg_toplevel(&self) -> Option<NonNull<c_void>>;
@@ -808,8 +808,14 @@ index 9c1a8e4..379e801 100644
 +    fn wayland_window_geometry(&self) -> Option<(i32, i32, u32, u32)>;
 +
 +    /// Rune: the radius, in logical points, of the arc the window's content takes at its bottom
-+    /// corners when winit itself draws a rounded client-side frame, or `0.0` otherwise.
++    /// corners while floating under a Wayland client-side frame (`0.0` when maximized, tiled,
++    /// full screen, server-decorated, borderless, or on X11).
 +    fn content_corner_radius(&self) -> f32;
++
++    /// Rune: sets the floating bottom corner radius (in logical points) that Rune's own Wayland
++    /// client-side frame clears, updating `wl_surface.set_opaque_region` so the compositor blends
++    /// only the rounded bottom corner squares.
++    fn set_content_corner_radius(&self, radius: f32);
 +
 +    /// Rune: whether a client-side frame draws the window's decorations, true whatever state the
 +    /// frame is in: a maximized, tiled or fullscreen window keeps its frame, which hides parts of
@@ -828,7 +834,7 @@ index 9c1a8e4..379e801 100644
  }
  
  impl WindowExtWayland for Window {
-@@ -94,6 +149,61 @@ impl WindowExtWayland for Window {
+@@ -94,6 +155,74 @@ impl WindowExtWayland for Window {
              crate::platform_impl::Window::Wayland(window) => window.xdg_toplevel(),
          }
      }
@@ -863,6 +869,19 @@ index 9c1a8e4..379e801 100644
 +            crate::platform_impl::Window::X(_) => 0.,
 +            #[cfg(wayland_platform)]
 +            crate::platform_impl::Window::Wayland(window) => window.content_corner_radius(),
++        }
++    }
++
++    #[inline]
++    fn set_content_corner_radius(&self, radius: f32) {
++        #[allow(clippy::single_match)]
++        match &self.window {
++            #[cfg(x11_platform)]
++            crate::platform_impl::Window::X(_) => {
++                let _ = radius;
++            },
++            #[cfg(wayland_platform)]
++            crate::platform_impl::Window::Wayland(window) => window.set_content_corner_radius(radius),
 +        }
 +    }
 +
@@ -4558,7 +4577,7 @@ index 0000000..eaa73dc
 +delegate_dispatch!(WinitState: [XdgToplevelIconManagerV1: GlobalData] => XdgToplevelIconManagerState);
 +delegate_dispatch!(WinitState: [XdgToplevelIconV1: GlobalData] => XdgToplevelIconManagerState);
 diff --git a/src/platform_impl/linux/wayland/window/mod.rs b/src/platform_impl/linux/wayland/window/mod.rs
-index 6d29a5a..907f050 100644
+index 6d29a5a..e04839d 100644
 --- a/src/platform_impl/linux/wayland/window/mod.rs
 +++ b/src/platform_impl/linux/wayland/window/mod.rs
 @@ -12,9 +12,10 @@ use sctk::reexports::client::{Proxy, QueueHandle};
@@ -4594,7 +4613,7 @@ index 6d29a5a..907f050 100644
  }
  
  impl Window {
-@@ -426,11 +434,37 @@ impl Window {
+@@ -426,11 +434,43 @@ impl Window {
          self.window_state.lock().unwrap().is_decorated()
      }
  
@@ -4602,6 +4621,12 @@ index 6d29a5a..907f050 100644
 +    #[inline]
 +    pub fn content_corner_radius(&self) -> f32 {
 +        self.window_state.lock().unwrap().content_corner_radius()
++    }
++
++    /// Rune: see `WindowExtWayland::set_content_corner_radius`.
++    #[inline]
++    pub fn set_content_corner_radius(&self, radius: f32) {
++        self.window_state.lock().unwrap().set_content_corner_radius(radius)
 +    }
 +
 +    /// Rune: see `WindowExtWayland::has_client_side_frame`.
@@ -4633,7 +4658,7 @@ index 6d29a5a..907f050 100644
  
      #[inline]
      pub fn set_minimized(&self, minimized: bool) {
-@@ -568,12 +602,12 @@ impl Window {
+@@ -568,12 +608,12 @@ impl Window {
      pub fn set_cursor_position(&self, position: Position) -> Result<(), ExternalError> {
          let scale_factor = self.scale_factor();
          let position = position.to_logical(scale_factor);
@@ -4652,7 +4677,7 @@ index 6d29a5a..907f050 100644
      }
  
      #[inline]
-@@ -636,7 +670,13 @@ impl Window {
+@@ -636,7 +676,13 @@ impl Window {
      #[inline]
      pub fn current_monitor(&self) -> Option<MonitorHandle> {
          let data = self.window.wl_surface().data::<SurfaceData>()?;
@@ -4668,7 +4693,7 @@ index 6d29a5a..907f050 100644
  
      #[inline]
 diff --git a/src/platform_impl/linux/wayland/window/state.rs b/src/platform_impl/linux/wayland/window/state.rs
-index 1ef7a06..5b5e6bc 100644
+index 1ef7a06..354275d 100644
 --- a/src/platform_impl/linux/wayland/window/state.rs
 +++ b/src/platform_impl/linux/wayland/window/state.rs
 @@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
@@ -4739,7 +4764,17 @@ index 1ef7a06..5b5e6bc 100644
      /// Queue handle.
      pub queue_handle: QueueHandle<WinitState>,
  
-@@ -174,6 +190,7 @@ impl WindowState {
+@@ -124,6 +140,9 @@ pub struct WindowState {
+     /// Whether we should decorate the frame.
+     decorate: bool,
+ 
++    /// Rune: bottom corner radius (in logical points) requested by Rune's own Wayland CSD frame.
++    content_corner_radius: f32,
++
+     /// Min size.
+     min_inner_size: LogicalSize<u32>,
+     max_inner_size: Option<LogicalSize<u32>>,
+@@ -174,6 +193,7 @@ impl WindowState {
      ) -> Self {
          let compositor = winit_state.compositor_state.clone();
          let pointer_constraints = winit_state.pointer_constraints.clone();
@@ -4747,7 +4782,7 @@ index 1ef7a06..5b5e6bc 100644
          let viewport = winit_state
              .viewporter_state
              .as_ref()
-@@ -182,8 +199,12 @@ impl WindowState {
+@@ -182,8 +202,12 @@ impl WindowState {
              .fractional_scaling_manager
              .as_ref()
              .map(|fsm| fsm.fractional_scaling(window.wl_surface(), queue_handle));
@@ -4760,7 +4795,15 @@ index 1ef7a06..5b5e6bc 100644
              blur: None,
              blur_manager: winit_state.kwin_blur_manager.clone(),
              compositor,
-@@ -205,7 +226,9 @@ impl WindowState {
+@@ -193,6 +217,7 @@ impl WindowState {
+             selected_cursor: Default::default(),
+             cursor_visible: true,
+             decorate: true,
++            content_corner_radius: 0.,
+             fractional_scale,
+             frame: None,
+             frame_callback_state: FrameCallbackState::None,
+@@ -205,7 +230,9 @@ impl WindowState {
              min_inner_size: MIN_WINDOW_SIZE,
              resize_increments: None,
              pointer_constraints,
@@ -4770,7 +4813,7 @@ index 1ef7a06..5b5e6bc 100644
              queue_handle: queue_handle.clone(),
              resizable: true,
              scale_factor: 1.,
-@@ -234,6 +257,28 @@ impl WindowState {
+@@ -234,6 +261,28 @@ impl WindowState {
          })
      }
  
@@ -4799,7 +4842,7 @@ index 1ef7a06..5b5e6bc 100644
      /// Get the current state of the frame callback.
      pub fn frame_callback_state(&self) -> FrameCallbackState {
          self.frame_callback_state
-@@ -266,7 +311,7 @@ impl WindowState {
+@@ -266,7 +315,7 @@ impl WindowState {
          configure: WindowConfigure,
          shm: &Shm,
          subcompositor: &Option<Arc<SubcompositorState>>,
@@ -4808,7 +4851,7 @@ index 1ef7a06..5b5e6bc 100644
          // NOTE: when using fractional scaling or wl_compositor@v6 the scaling
          // should be delivered before the first configure, thus apply it to
          // properly scale the physical sizes provided by the users.
-@@ -380,6 +425,9 @@ impl WindowState {
+@@ -380,6 +429,9 @@ impl WindowState {
  
          let new_state = configure.state;
          let old_state = self.last_configure.as_ref().map(|configure| configure.state);
@@ -4818,7 +4861,7 @@ index 1ef7a06..5b5e6bc 100644
  
          let state_change_requires_resize = old_state
              .map(|old_state| {
-@@ -387,19 +435,33 @@ impl WindowState {
+@@ -387,19 +439,33 @@ impl WindowState {
                      .symmetric_difference(new_state)
                      .difference(XdgWindowState::ACTIVATED | XdgWindowState::SUSPENDED)
                      .is_empty()
@@ -4854,7 +4897,7 @@ index 1ef7a06..5b5e6bc 100644
      }
  
      /// Compute the bounds for the inner size of the surface.
-@@ -431,11 +493,7 @@ impl WindowState {
+@@ -431,11 +497,7 @@ impl WindowState {
      /// Start interacting drag resize.
      pub fn drag_resize_window(&self, direction: ResizeDirection) -> Result<(), ExternalError> {
          let xdg_toplevel = self.window.xdg_toplevel();
@@ -4867,7 +4910,7 @@ index 1ef7a06..5b5e6bc 100644
              xdg_toplevel.resize(seat, serial, direction.into());
          });
  
-@@ -445,10 +503,7 @@ impl WindowState {
+@@ -445,10 +507,7 @@ impl WindowState {
      /// Start the window drag.
      pub fn drag_window(&self) -> Result<(), ExternalError> {
          let xdg_toplevel = self.window.xdg_toplevel();
@@ -4879,7 +4922,7 @@ index 1ef7a06..5b5e6bc 100644
              xdg_toplevel._move(seat, serial);
          });
  
-@@ -599,6 +654,48 @@ impl WindowState {
+@@ -599,6 +658,77 @@ impl WindowState {
          }
      }
  
@@ -4918,17 +4961,46 @@ index 1ef7a06..5b5e6bc 100644
 +        Some((server, tiled, capabilities))
 +    }
 +
-+    /// Rune: compatibility stub kept after retiring `sctk-adwaita`; Rune's own Linux/Wayland
-+    /// frame computes its corner radius directly in `window::surface::corners`.
++    /// Rune: floating bottom corner radius (in logical points) for Wayland client-side frames,
++    /// used both by `reload_transparency_hint` to exclude the rounded corner squares from
++    /// `wl_surface.set_opaque_region` and by Rune's Wayland backdrop mask.
 +    #[inline]
 +    pub fn content_corner_radius(&self) -> f32 {
++        let floating = self.last_configure.as_ref().is_none_or(|configure| {
++            !configure.is_maximized() && !configure.is_fullscreen() && !configure.is_tiled()
++        });
++        if !floating {
++            return 0.;
++        }
++        if self.content_corner_radius > 0. {
++            return self.content_corner_radius;
++        }
++        if self.decorate
++            && self
++                .last_configure
++                .as_ref()
++                .is_some_and(|configure| configure.decoration_mode == DecorationMode::Client)
++        {
++            return 10.;
++        }
 +        0.
++    }
++
++    /// Rune: updates the floating bottom corner radius for Rune's own Wayland CSD frame and
++    /// refreshes `wl_surface.set_opaque_region` when it changes.
++    #[inline]
++    pub fn set_content_corner_radius(&mut self, radius: f32) {
++        let radius = if radius.is_finite() && radius > 0. { radius } else { 0. };
++        if self.content_corner_radius != radius {
++            self.content_corner_radius = radius;
++            self.reload_transparency_hint();
++        }
 +    }
 +
      /// Get the outer size of the window.
      #[inline]
      pub fn outer_size(&self) -> LogicalSize<u32> {
-@@ -608,6 +705,18 @@ impl WindowState {
+@@ -608,6 +738,18 @@ impl WindowState {
              .unwrap_or(self.size)
      }
  
@@ -4947,7 +5019,7 @@ index 1ef7a06..5b5e6bc 100644
      /// Register pointer on the top-level.
      pub fn pointer_entered(&mut self, added: Weak<ThemedPointer<WinitPointerData>>) {
          self.pointers.push(added);
-@@ -655,17 +764,31 @@ impl WindowState {
+@@ -655,17 +797,31 @@ impl WindowState {
      }
  
      /// Reissue the transparency hint to the compositor.
@@ -4982,7 +5054,7 @@ index 1ef7a06..5b5e6bc 100644
      }
  
      /// Try to resize the window when the user can do so.
-@@ -746,7 +869,7 @@ impl WindowState {
+@@ -746,7 +902,7 @@ impl WindowState {
              RootCustomCursor { inner: PlatformCustomCursor::Wayland(cursor) } => cursor.0,
              #[cfg(x11_platform)]
              RootCustomCursor { inner: PlatformCustomCursor::X(_) } => {
@@ -4991,7 +5063,7 @@ index 1ef7a06..5b5e6bc 100644
                  return;
              },
          };
-@@ -932,32 +1055,76 @@ impl WindowState {
+@@ -932,32 +1088,76 @@ impl WindowState {
      }
  
      pub fn show_window_menu(&self, position: LogicalPosition<u32>) {
@@ -5084,7 +5156,7 @@ index 1ef7a06..5b5e6bc 100644
      }
  
      /// Set the visibility state of the cursor.
-@@ -1117,6 +1284,41 @@ impl WindowState {
+@@ -1117,6 +1317,41 @@ impl WindowState {
          self.title = title;
      }
  
@@ -5126,7 +5198,7 @@ index 1ef7a06..5b5e6bc 100644
      /// Mark the window as transparent.
      #[inline]
      pub fn set_transparent(&mut self, transparent: bool) {
-@@ -1218,3 +1420,159 @@ fn into_sctk_adwaita_config(theme: Option<Theme>) -> sctk_adwaita::FrameConfig {
+@@ -1218,3 +1453,159 @@ fn into_sctk_adwaita_config(theme: Option<Theme>) -> sctk_adwaita::FrameConfig {
          None => sctk_adwaita::FrameConfig::auto(),
      }
  }

@@ -308,3 +308,14 @@ fn linux_system_caption_respects_wm_actions_tiled_edges_and_full_screen() {
     assert!(full.system_bar && full.hidden && full.buttons().is_empty());
     assert_eq!(full.edges, Sides::NONE);
 }
+
+#[test]
+fn can_maximize_window_requires_both_resizable_and_maximize_button() {
+    use super::can_maximize_window;
+    use winit::window::WindowButtons;
+
+    assert!(can_maximize_window(true, WindowButtons::all()));
+    assert!(!can_maximize_window(false, WindowButtons::all()), "Wayland fixed-size window must not maximize");
+    assert!(!can_maximize_window(true, WindowButtons::all() - WindowButtons::MAXIMIZE));
+    assert!(!can_maximize_window(false, WindowButtons::CLOSE));
+}

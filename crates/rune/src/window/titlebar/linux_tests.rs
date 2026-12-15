@@ -631,42 +631,98 @@ fn system_csd_headerbar_and_corner_radius_follow_window_state() {
 
 #[test]
 fn system_headerbar_wraps_root_with_title_buttons_edges_and_tracks_live_title_updates() {
+    use std::cell::Cell;
+    use crate::runtime::TitlebarAction;
     use crate::titlebar::{BUTTONS_KEY, EDGES_KEY, FRAME_KEY, HEADERBAR_KEY};
     use crate::{Cx, El, Env, Runtime, el};
 
-    fn view(_: &(), _: &mut Cx<()>) -> El {
-        el().key("content").w_full().h_full()
+    struct State {
+        seen_size: Cell<(f32, f32)>,
+        zoom: f32,
     }
 
-    let mut rt = Runtime::new((), view, (640.0, 480.0), Env { scale: 1.0, system_dark: true });
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        cx.zoom(s.zoom);
+        s.seen_size.set(cx.window_size());
+        el().key("content").w_full().h_full().child(el().key("field").focusable(true).size(120.0, 32.0))
+    }
+
+    let focused_key = |rt: &Runtime<State>| {
+        rt.core()
+            .focused_index()
+            .and_then(|i| rt.tree.nodes[i].key.as_deref().map(str::to_owned))
+    };
+
+    let state = State { seen_size: Cell::new((0.0, 0.0)), zoom: 1.0 };
+    let mut rt = Runtime::new(state, view, (640.0, 480.0), Env { scale: 1.0, system_dark: true });
     rt.core_mut().host.window_title.start("Initial Title");
     rt.set_caption(Some(Caption::system_headerbar(ButtonLayout::default(), FLOATING)));
     rt.frame(0.0);
 
-    let has_key = |rt: &Runtime<()>, key: &str| {
+    let has_key = |rt: &Runtime<State>, key: &str| {
         rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some(key))
     };
     assert!(has_key(&rt, FRAME_KEY));
     assert!(has_key(&rt, HEADERBAR_KEY));
     assert!(has_key(&rt, BUTTONS_KEY));
     assert!(has_key(&rt, EDGES_KEY));
-    let has_text = |rt: &Runtime<()>, needle: &str| {
+    let has_text = |rt: &Runtime<State>, needle: &str| {
         rt.tree.nodes.iter().any(|n| n.text_spec().map(|t| t.content.as_str()) == Some(needle))
     };
     assert!(has_text(&rt, "Initial Title"));
 
-    // Content sits below the 36 pt headerbar strip and remains child 0 of FRAME_KEY.
+    // Cx::window_size reports the exact content height below the 36 pt headerbar.
     let content_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("content")).unwrap();
     assert_eq!(content_idx, 1, "view root must remain child 0 of FRAME_KEY");
-    let content_y = rt.core().drawn_box(content_idx)[1];
-    assert!((content_y - SYSTEM_HEADERBAR_HEIGHT).abs() < 0.5, "content_y={content_y}");
+    let content_box = rt.core().drawn_box(content_idx);
+    assert!((content_box[1] - SYSTEM_HEADERBAR_HEIGHT).abs() < 0.5, "content_y={}", content_box[1]);
+    let content_h = content_box[3] - content_box[1];
+    assert_eq!(rt.state.seen_size.get(), (640.0, 480.0 - SYSTEM_HEADERBAR_HEIGHT));
+    assert!((content_h - rt.state.seen_size.get().1).abs() < 0.5, "content_h={content_h}");
+
+    // Pressing and double-clicking the maximizable headerbar preserves focus and maximizes.
+    rt.update(|_, tx| tx.focus("field", false));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("field"));
+    rt.pointer_down(120.0, 18.0);
+    let _ = rt.take_titlebar_action();
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("field"), "pressing headerbar must preserve focus");
+    rt.pointer_up(120.0, 18.0);
+    rt.frame(0.05);
+    rt.pointer_down(120.0, 18.0);
+    assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::DoubleClick));
+    rt.pointer_up(120.0, 18.0);
+    rt.frame(0.6);
+
+    // Non-maximizable windows switch the system headerbar to window_drag_only (never double-click maximizes).
+    rt.set_caption(Some(Caption::system_headerbar(
+        ButtonLayout::default(),
+        WindowState { resizable: false, maximizable: false, ..FLOATING },
+    )));
+    rt.frame(0.0);
+    rt.pointer_down(120.0, 18.0);
+    let _ = rt.take_titlebar_action();
+    rt.pointer_up(120.0, 18.0);
+    rt.frame(0.05);
+    rt.pointer_down(120.0, 18.0);
+    assert_ne!(rt.take_titlebar_action(), Some(TitlebarAction::DoubleClick));
+    rt.pointer_up(120.0, 18.0);
+    rt.frame(0.0);
 
     // Live title updates dirty the system headerbar commit immediately.
     rt.update(|_, tx| tx.set_title("Updated Title"));
     rt.frame(0.0);
     assert!(has_text(&rt, "Updated Title"));
 
-    // Fullscreen hides headerbar, buttons, and resize edges while keeping FRAME_KEY and filling top.
+    // Under zoom, Cx::window_size still matches the available content height below the fixed 36 pt bar.
+    rt.update(|s, _| s.zoom = 1.5);
+    rt.frame(0.0);
+    let expected_zoomed_h = (480.0 - SYSTEM_HEADERBAR_HEIGHT) / 1.5;
+    assert!((rt.state.seen_size.get().1 - expected_zoomed_h).abs() < 1e-3, "zoomed={:?}", rt.state.seen_size.get());
+
+    // Fullscreen hides headerbar, buttons, and resize edges while restoring full window height.
+    rt.update(|s, _| s.zoom = 1.0);
     rt.set_caption(Some(Caption::system_headerbar(
         ButtonLayout::default(),
         WindowState { full_screen: true, ..FLOATING },
@@ -678,4 +734,5 @@ fn system_headerbar_wraps_root_with_title_buttons_edges_and_tracks_live_title_up
     assert!(!has_key(&rt, EDGES_KEY));
     let content_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("content")).unwrap();
     assert!(rt.core().drawn_box(content_idx)[1].abs() < 0.5);
+    assert_eq!(rt.state.seen_size.get(), (640.0, 480.0));
 }

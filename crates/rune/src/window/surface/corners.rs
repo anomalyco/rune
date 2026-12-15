@@ -22,11 +22,16 @@ impl Host {
     pub(in crate::window) fn client_frame(&self, window: &winit::window::Window) -> bool {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
-            return crate::titlebar::linux::wayland_uses_system_csd(
+            let uses_csd = crate::titlebar::linux::wayland_uses_system_csd(
                 window,
                 self.titlebar,
                 self.options.borderless,
             );
+            winit::platform::wayland::WindowExtWayland::set_content_corner_radius(
+                window,
+                if uses_csd { crate::titlebar::linux::SYSTEM_CORNER_RADIUS } else { 0.0 },
+            );
+            return uses_csd;
         }
         false
     }
@@ -67,6 +72,7 @@ impl Host {
                 window.is_full_screen(),
                 tiled,
             );
+            winit::platform::wayland::WindowExtWayland::set_content_corner_radius(&*window.window, radius);
             return radius_in_device_pixels(radius, self.app.rt());
         }
         0.

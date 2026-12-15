@@ -56,6 +56,12 @@ const SYSTEM_BAR_TITLE_SIZE: f32 = 13.0;
 const SYSTEM_BAR_TITLE_WEIGHT: f32 = 600.0;
 const SYSTEM_BAR_TITLE_PAD: f32 = 12.0;
 
+/// Snapped height, in view points, of Rune's compact GPU system headerbar at backing
+/// `window_scale` and `zoom`, shared between `FRAME_KEY` padding and `Cx::window_size`.
+pub(crate) fn system_bar_height(height: f32, window_scale: f32, zoom: f32) -> f32 {
+    (height * window_scale).round().max(1.0) / window_scale / zoom
+}
+
 /// A button's width and height in points at `scale`, each a whole number of pixels.
 pub(super) fn size(height: f32, scale: f32) -> (f32, f32) {
     let snap = |pt: f32| (pt * scale).round().max(1.0) / scale;
@@ -91,7 +97,7 @@ pub(crate) fn frame(
     let shown = !caption.buttons().is_empty();
     let show_bar = caption.system_bar && !caption.hidden;
     let window = scale / zoom;
-    let bar_h = (caption.height * window).round().max(1.0) / window / zoom;
+    let bar_h = system_bar_height(caption.height, window, zoom);
     let outer = el().key(FRAME_KEY);
     let outer = if show_bar { outer.pt(bar_h) } else { outer };
     outer
@@ -185,16 +191,21 @@ fn system_headerbar(
         .h(1.0 / scale)
         .fill(border)
         .a11y_hidden();
-    row()
+    let bar = row()
         .key(HEADERBAR_KEY)
         .pin(Some(0.0), Some(0.0), Some(0.0), None)
         .h(bar_h)
         .px(inset_x)
         .center()
         .fill(bg)
-        .window_drag()
+        .preserve_focus_on_press(true)
         .children(title_el)
-        .child(hairline)
+        .child(hairline);
+    if caption.maximized || caption.maximizable {
+        bar.window_drag()
+    } else {
+        bar.window_drag_only()
+    }
 }
 
 /// The buttons pinned to the frame's top-right corner (top-left mirrored), over everything the

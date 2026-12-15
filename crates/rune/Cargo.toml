@@ -305,7 +305,7 @@ rune-transfer = { workspace = true }
 # Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
 wgpu = { workspace = true, features = ["std", "wgsl"] }
 # Rune draws its own GPU Linux/Wayland client-side frame when `zxdg_decoration_manager_v1` is
-# absent, so `winit` never enables `wayland-csd-adwaita*`.
+# absent, so `winit` never enables its built-in Adwaita CSD features.
 winit = { workspace = true, features = ["rwh_06", "wayland", "wayland-dlopen"] }
 taffy = { workspace = true, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
 parley = { workspace = true, features = ["std"] }

@@ -76,7 +76,7 @@ fn gpu_system_headerbar_renders_title_buttons_and_edges_without_sctk_adwaita() {
         "Linux GPU CSD fallback must expose Rune's own floating corner radius"
     );
     assert!(
-        !corners_rs.contains("content_corner_radius"),
-        "window/surface/corners.rs must read Rune's own Linux frame corner radius instead of winit/sctk-adwaita"
+        !corners_rs.contains("WindowExtWayland::content_corner_radius"),
+        "window/surface/corners.rs must compute Rune's own Linux frame corner radius instead of querying winit/sctk-adwaita"
     );
 }

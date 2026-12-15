@@ -264,6 +264,10 @@ fn caption(
         let (layout, generation) = crate::titlebar::linux::desktop_layout_with_generation();
         w.native.desktop_layout_gen.set(generation);
         let (maximized, full_screen, resizable) = (w.is_maximized(), w.is_full_screen(), w.window.is_resizable());
+        let mut wm = wm;
+        if !can_maximize_window(resizable, w.window.enabled_buttons()) {
+            wm.actions.maximize = Some(false);
+        }
         Some(match titlebar {
             Some(t) => linux_caption(t, layout, maximized, full_screen, resizable, wm),
             None => linux_system_caption(layout, maximized, full_screen, resizable, wm),
@@ -333,6 +337,18 @@ pub(in crate::window) fn titlebar_double_click(window: &Window) {
     toggle_maximized(window);
 }
 
+/// Whether a non-maximized window may be maximized: requires both `resizable` and
+/// `WindowButtons::MAXIMIZE` (on Wayland, winit's `enabled_buttons()` always returns
+/// `WindowButtons::all()`, so checking `is_resizable()` prevents fixed-size windows from
+/// maximizing on double-click or programmatic toggle).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(in crate::window) const fn can_maximize_window(
+    resizable: bool,
+    enabled_buttons: winit::window::WindowButtons,
+) -> bool {
+    resizable && enabled_buttons.contains(winit::window::WindowButtons::MAXIMIZE)
+}
+
 /// Maximizes the window, or restores it when it is maximized. A window without a maximize
 /// button (one that isn't resizable) only restores. Adopted macOS panels ignore it.
 pub(in crate::window) fn toggle_maximized(window: &Window) {
@@ -341,7 +357,7 @@ pub(in crate::window) fn toggle_maximized(window: &Window) {
     #[cfg(not(target_os = "macos"))]
     {
         let maximized = window.is_maximized();
-        if maximized || window.enabled_buttons().contains(winit::window::WindowButtons::MAXIMIZE) {
+        if maximized || can_maximize_window(window.is_resizable(), window.enabled_buttons()) {
             window.set_maximized(!maximized);
         }
     }
