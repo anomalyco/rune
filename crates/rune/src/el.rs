@@ -74,7 +74,7 @@ mod visual;
 mod visuals;
 
 pub use a11y::{AutoComplete, Current, HasPopup, LargeContentSpec, LiveRegion, Orientation};
-pub(crate) use a11y::{A11y, Checked};
+pub(crate) use a11y::{A11y, A11yMore, Checked};
 pub use anchor::{Anchor, Side, anchor_rect, anchor_rect_in};
 pub(crate) use crate::clipboard::tx::{
     CopyImageCallback, CopyImageFn, FormatReadFn, FormatsFn, PendingClipboardRead, PrimaryReadFn,
@@ -131,7 +131,7 @@ pub(crate) use selection_scope::{apply_selection_off, freeze_selected, selection
 pub use selection_style::{CaretStyle, SelectionStyle};
 pub use shader::{ElementShader, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus, ShaderUniforms};
 pub(crate) use sticky::{Sticky, StickyEdge};
-pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, TextCold, TextDir, TextDirEvent, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, spans_already_flat, step_text_dir, wipe_links, wipe_string};
+pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, RichCopySpec, TextCold, TextDir, TextDirEvent, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, spans_already_flat, step_text_dir, wipe_links, wipe_string};
 pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpanProof, SharedSpans, TextAnchor, TextPath, TextShadow, TextSpec, TextStr, TextStroke};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use tx::PreparedRequest;

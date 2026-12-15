@@ -145,6 +145,9 @@ impl RuntimeCore {
             v.selection.scope.freeze_while_selected,
             v.selection.scope.in_secure,
         );
+        if in_secure {
+            return (0, false);
+        }
         let state = app.states_ref();
         let before = texts.len();
         match v.selection.pins.source() {

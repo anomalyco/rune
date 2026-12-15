@@ -100,7 +100,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         Box::new(InputSpec::new(edit.view_snapshot(), model_flags))
     } else if let Some(mut pooled) = InputSpec::take_pooled(edit.model_id()) {
         edit.refresh_view_snapshot_into(&mut pooled.edit);
-        pooled.model_flags = model_flags;
+        pooled.model_flags = model_flags; pooled.selectable = false;
         pooled
     } else {
         Box::new(InputSpec::new(edit.view_snapshot(), model_flags))
@@ -612,7 +612,7 @@ impl El {
             Box::new(InputSpec::new(edit, model_flags))
         } else if let Some(mut pooled) = InputSpec::take_pooled(edit.model_id()) {
             pooled.edit = edit;
-            pooled.model_flags = model_flags;
+            pooled.model_flags = model_flags; pooled.selectable = false;
             pooled
         } else {
             Box::new(InputSpec::new(edit, model_flags))
@@ -639,7 +639,7 @@ impl InputSpec {
             Box::new(Self::new(edit.view_snapshot(), model_flags))
         } else if let Some(mut pooled) = Self::take_pooled(edit.model_id()) {
             edit.refresh_view_snapshot_into(&mut pooled.edit);
-            pooled.model_flags = model_flags;
+            pooled.model_flags = model_flags; pooled.selectable = false;
             pooled
         } else {
             Box::new(Self::new(edit.view_snapshot(), model_flags))

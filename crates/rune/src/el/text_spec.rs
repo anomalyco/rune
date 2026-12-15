@@ -22,7 +22,7 @@ pub(crate) use flags::{TextDir, TextDirEvent, TextFlags, step_text_dir};
 pub(crate) use ranges::{Extract, LinkIds, sort_dedup_a11y_replacements, wipe_links, wipe_string};
 pub use shared_spans::{SealedSpanProof, SharedSpans};
 pub(crate) use shared_spans::spans_already_flat;
-pub(crate) use storage::{InlineAnchor, TextCold, TextRare, TrailingLastLine};
+pub(crate) use storage::{InlineAnchor, RichCopySpec, TextCold, TextRare, TrailingLastLine};
 pub use style_ref::StyleBox;
 pub(crate) use style_ref::StyleRef;
 pub use text_str::{InlineTextStr, IntoTextStr, TextStr};

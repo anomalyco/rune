@@ -125,6 +125,7 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
                 rare.advance_in = None;
                 rare.live = None;
                 rare.live_reflow = false;
+                rare.copy_edit = None;
             }
         }
     }

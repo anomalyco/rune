@@ -593,7 +593,7 @@ impl focus_machine::KeyboardState {
         let mut check = |old: &Node| {
             if let Some(input) = old.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref())
                 && input.edit.focused
-                && !any_node_at_path(path_ids, node_index, new_nodes, old.path.as_str(), |_, _| true)
+                && !any_node_at_path(path_ids, node_index, new_nodes, old.path.as_str(), |_, n| n.input.is_some())
                 && !new_inputs.iter().any(|&j| {
                     new_nodes[j].cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()).is_some_and(|i| i.edit.same_model(&input.edit))
                 })
