@@ -136,12 +136,12 @@ impl OverflowEdges {
 
     #[inline]
     pub(crate) fn push_full(&mut self, order: u32, contrib: Rect<f32>) {
-        self.rect = self.rect.union(contrib);
         if !contrib.left.is_finite()
             || !contrib.top.is_finite()
             || !contrib.right.is_finite()
             || !contrib.bottom.is_finite()
         {
+            self.rect = self.rect.union(contrib);
             self.finite = false;
             return;
         }
@@ -666,5 +666,45 @@ impl super::LayoutStore {
                 ug.dirty.step(UniformDirtyEvent::Overflow);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_root_scrollable_overflow(
+        &mut self,
+        root: super::SlotId,
+        available_space: Size<taffy::style::AvailableSpace>,
+    ) -> Option<Rect<f32>> {
+        use taffy::tree::{LayoutInput, RequestedAxis, RunMode, SizingMode};
+        let parent_size = Size {
+            width: available_space.width.into_option(),
+            height: available_space.height.into_option(),
+        };
+        let input = LayoutInput {
+            known_dimensions: Size::NONE,
+            known_dimensions_are_definite: Size {
+                width: false,
+                height: false,
+            },
+            parent_size,
+            available_space,
+            sizing_mode: SizingMode::InherentSize,
+            axis: RequestedAxis::Both,
+            run_mode: RunMode::PerformLayout,
+            vertical_margins_are_collapsible: Line::FALSE,
+        };
+        let idx = root.0 as usize;
+        let slot = &mut self.slots[idx];
+        let allow_mask = slot.child_len() != 0;
+        let ignore_w = allow_mask && slot.style.ignores_parent_width();
+        let ignore_h = allow_mask && slot.style.ignores_parent_height();
+        slot.cache
+            .get_masked(
+                slot.cache_overflow,
+                &self.cache_overflows,
+                &input,
+                ignore_w,
+                ignore_h,
+            )
+            .map(|o| o.scrollable_overflow_rect)
     }
 }

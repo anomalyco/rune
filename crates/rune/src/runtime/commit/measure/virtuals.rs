@@ -22,7 +22,7 @@ thread_local! {
 fn fixed_uniform_cell_height(row: &El) -> Option<f32> {
     use taffy::style::{BoxSizing, CompactLength, CoreStyle, Display};
     let len = |r: CompactLength| (r.tag() == CompactLength::LENGTH_TAG).then(|| r.value()).filter(|&v| v >= 0.0 && !v.is_sign_negative() && v.is_finite());
-    if !row.cold.is_empty() || row.text.is_some() { return None; }
+    if !row.cold.is_empty() || row.text.is_some() || row.vis.cold.get().is_some_and(|v| v.border_layout || v.pixels.is_some()) { return None; }
     let s = &row.style;
     if s.display() == Display::None || s.position().is_out_of_flow() || s.box_sizing() != BoxSizing::BorderBox
         || s.aspect_ratio().is_some() || s.is_replaced() || s.is_compressible_replaced()
