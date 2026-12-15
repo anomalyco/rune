@@ -83,10 +83,7 @@ impl SurfaceRenderer {
             let index = self
                 .importer
                 .submit_in_flight(queue, encoder, direct, Some(&self.completion));
-            if self.draws.is_empty()
-                && !self.importer.has_pending_submit()
-                && self.resolves.is_empty()
-            {
+            if self.draws.is_empty() && !self.importer.has_pending_submit() {
                 self.completion.retire_when_idle();
             }
             return index;

@@ -374,9 +374,9 @@ impl CompletionWorker {
         }
     }
 
-    /// Drops the `JoinHandle` without joining (`pthread_detach` on Unix so glibc reclaims the
-    /// thread stack immediately on exit). `Self::stop` still fences on `Signal::Stopped` via
-    /// `Self::worker_tid` before device teardown.
+    /// Drops the `JoinHandle` without joining (`pthread_detach` on Unix so the OS/glibc can reap
+    /// the thread and its stack once the thread exits). `Self::stop` still fences on
+    /// `Signal::Stopped` via `Self::worker_tid` before device teardown.
     pub(crate) fn detach_handle(&mut self) {
         drop(self.thread.take());
     }
@@ -509,8 +509,8 @@ impl CompletionSlot {
     }
 
     /// Stops and joins the completion thread when idle (or prunes an already-stopped slot), or
-    /// marks an in-flight poll to exit on `QueueEmpty` and detaches its `JoinHandle` so the OS
-    /// reclaims the thread stack immediately on exit.
+    /// marks an in-flight poll to exit on `QueueEmpty` and detaches its `JoinHandle` so the
+    /// OS/glibc can reap the thread and its stack once it exits.
     pub(crate) fn retire_when_idle(&self) {
         let to_stop = {
             let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());

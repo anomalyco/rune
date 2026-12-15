@@ -40,12 +40,12 @@ impl SurfaceImporter {
         #[cfg(not(target_os = "windows"))]
         let _ = (is_shown, completion, evicted_out);
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows", test))]
-        if self.deferred.is_idle() {
-            self.deferred.stop();
+        {
+            self.deferred.retire_when_idle();
         }
         #[cfg(target_os = "linux")]
-        if self.linux.as_ref().is_some_and(linux::Importer::is_idle)
-            && !self.cache.values().any(|e| matches!(e.imported.frame.source, Source::Dmabuf(_)))
+        if !self.cache.values().any(|e| matches!(e.imported.frame.source, Source::Dmabuf(_)))
+            && self.linux.as_mut().is_some_and(linux::Importer::retire_when_idle)
         {
             self.linux = None;
         }

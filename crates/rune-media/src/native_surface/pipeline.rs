@@ -384,7 +384,7 @@ pub struct SurfaceRenderer {
     pub(super) completion: completion::CompletionSlot,
     /// Timestamp resolves a completion callback couldn't submit yet (`completion::Parked`).
     #[cfg(not(target_arch = "wasm32"))]
-    resolves: Arc<completion::Parked<completion::Resolve>>,
+    pub(super) resolves: Arc<completion::Parked<completion::Resolve>>,
     #[cfg(not(target_arch = "wasm32"))]
     device: rune_gpu::Device,
     #[cfg(not(target_arch = "wasm32"))]
@@ -520,10 +520,7 @@ impl SurfaceRenderer {
             self.draws.shrink_to_fit();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if self.draws.is_empty()
-            && !self.importer.has_pending_submit()
-            && self.resolves.is_empty()
-        {
+        if self.draws.is_empty() && !self.importer.has_pending_submit() {
             self.completion.retire_when_idle();
         }
     }

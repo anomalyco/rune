@@ -428,10 +428,7 @@ impl SurfaceRenderer {
             tracked.retain(|t| t.key != key);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if self.draws.is_empty()
-            && !self.importer.has_pending_submit()
-            && self.resolves.is_empty()
-        {
+        if self.draws.is_empty() && !self.importer.has_pending_submit() {
             self.completion.retire_when_idle();
         }
         let should_trim = {

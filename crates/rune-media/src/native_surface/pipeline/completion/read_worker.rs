@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, ThreadId};
 use std::time::Duration;
 
 /// Callback invoked once a queued GPU wait finishes (or fails).
@@ -16,6 +16,8 @@ enum QueueState<T> {
     Running {
         queue: VecDeque<T>,
         in_flight: bool,
+        /// When true, the worker exits cleanly once `queue` drains instead of parking.
+        exit_when_idle: bool,
     },
     /// Shutdown requested; no more items are accepted and the worker is finishing up.
     Stopping,
@@ -91,6 +93,7 @@ impl<T> ReadStopProbe<T> {
 pub(crate) struct ReadWorker<T: Send + 'static> {
     shared: Arc<ReadShared<T>>,
     thread: Option<JoinHandle<()>>,
+    worker_tid: Option<ThreadId>,
 }
 
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
@@ -103,6 +106,7 @@ impl<T: Send + 'static> ReadWorker<T> {
             state: Mutex::new(QueueState::Running {
                 queue: VecDeque::new(),
                 in_flight: false,
+                exit_when_idle: false,
             }),
             condvar: Condvar::new(),
         });
@@ -118,16 +122,23 @@ impl<T: Send + 'static> ReadWorker<T> {
                 run_queue(&worker_shared, &mut run);
                 drop(run);
             })?;
+        let worker_tid = Some(thread.thread().id());
         Ok(Self {
             shared,
             thread: Some(thread),
+            worker_tid,
         })
     }
 
     pub(crate) fn send(&self, item: T) -> Result<(), T> {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         match &mut *state {
-            QueueState::Running { queue, .. } => {
+            QueueState::Running {
+                queue,
+                exit_when_idle,
+                ..
+            } => {
+                *exit_when_idle = false;
                 queue.push_back(item);
                 self.shared.condvar.notify_one();
                 Ok(())
@@ -137,13 +148,63 @@ impl<T: Send + 'static> ReadWorker<T> {
     }
 
     /// True when no items are queued or currently running on the worker thread.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_idle(&self) -> bool {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         match &*state {
-            QueueState::Running { queue, in_flight } => queue.is_empty() && !*in_flight,
+            QueueState::Running {
+                queue, in_flight, ..
+            } => queue.is_empty() && !*in_flight,
             QueueState::Stopping => false,
             QueueState::Stopped => true,
+        }
+    }
+
+    /// True once `ReadExitGuard::drop` has released the worker's closure and device.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn is_stopped(&self) -> bool {
+        matches!(
+            *self.shared.state.lock().unwrap_or_else(|e| e.into_inner()),
+            QueueState::Stopped
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_join_handle(&self) -> bool {
+        self.thread.is_some()
+    }
+
+    /// Stops and joins the worker immediately if idle or already stopped (returning `true`), or
+    /// marks an active worker to exit once its queue drains and detaches its `JoinHandle` so the
+    /// OS/glibc can reap the thread and stack once it exits (returning `false`).
+    /// `Self::stop` still fences on `QueueState::Stopped` via `worker_tid` before device teardown.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn retire_when_idle(&mut self) -> bool {
+        let stop_now = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            match &mut *state {
+                QueueState::Running {
+                    queue,
+                    in_flight,
+                    exit_when_idle,
+                } => {
+                    if queue.is_empty() && !*in_flight {
+                        true
+                    } else {
+                        *exit_when_idle = true;
+                        false
+                    }
+                }
+                QueueState::Stopping => false,
+                QueueState::Stopped => true,
+            }
+        };
+        if stop_now {
+            self.stop();
+            true
+        } else {
+            drop(self.thread.take());
+            false
         }
     }
 
@@ -176,10 +237,20 @@ impl<T: Send + 'static> ReadWorker<T> {
             self.shared.condvar.notify_all();
             prev
         };
-        if let Some(handle) = self.thread.take()
-            && handle.thread().id() != std::thread::current().id()
-        {
-            handle.join().ok();
+        let current = std::thread::current().id();
+        if let Some(handle) = self.thread.take() {
+            if handle.thread().id() != current {
+                handle.join().ok();
+            }
+        } else if self.worker_tid.is_some_and(|id| id != current) {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !matches!(*state, QueueState::Stopped) {
+                state = self
+                    .shared
+                    .condvar
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
         }
         // Drop any unpolled items outside the lock and after joining; catch panics so caller
         // unwinding cannot double-panic.
@@ -237,10 +308,19 @@ fn run_queue<T>(shared: &ReadShared<T>, run: &mut impl FnMut(T) -> ControlFlow<(
             loop {
                 match &mut *state {
                     QueueState::Stopping | QueueState::Stopped => return,
-                    QueueState::Running { queue, in_flight } => {
+                    QueueState::Running {
+                        queue,
+                        in_flight,
+                        exit_when_idle,
+                    } => {
                         if let Some(item) = queue.pop_front() {
                             *in_flight = true;
                             break item;
+                        }
+                        if *exit_when_idle {
+                            *state = QueueState::Stopping;
+                            shared.condvar.notify_all();
+                            return;
                         }
                         state = shared
                             .condvar

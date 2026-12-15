@@ -127,11 +127,23 @@ impl Importer {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_idle(&self) -> bool {
         self.reads.is_idle()
             && self.pending_copy.is_none()
             && self.pending_batch.is_empty()
             && self.pending_wait_sems.is_empty()
+    }
+
+    pub(crate) fn retire_when_idle(&mut self) -> bool {
+        if self.pending_copy.is_none()
+            && self.pending_batch.is_empty()
+            && self.pending_wait_sems.is_empty()
+        {
+            self.reads.retire_when_idle()
+        } else {
+            false
+        }
     }
 
     pub(crate) fn stop(&mut self) {
@@ -176,6 +188,12 @@ impl Importer {
             if let Some(f) = item.state.tell() {
                 callbacks.push(f);
             }
+        }
+        if self.reads.is_stopped()
+            && let Ok(fresh) =
+                ReadWorker::spawn_device("rune-dmabuf-read", self.device.clone(), READ_TIMEOUT)
+        {
+            self.reads = fresh;
         }
         acquire::finish_wait_semaphores(
             &self.reads,

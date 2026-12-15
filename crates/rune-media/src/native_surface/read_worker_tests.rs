@@ -416,3 +416,72 @@ fn read_worker_is_idle_tracks_queued_and_in_flight_work() {
     }
     assert!(worker.is_idle(), "ReadWorker must return to idle after item finishes");
 }
+
+#[test]
+fn read_worker_retire_when_idle_drains_in_flight_exits_and_fences_stop() {
+    // 1. In-flight retire_when_idle detaches the handle and exits automatically once queue drains.
+    let released = Arc::new(AtomicBool::new(false));
+    let witness = DeviceWitness(released.clone());
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let mut worker = ReadWorker::<()>::spawn("test-dmabuf-read", move |()| {
+        let _ = &witness;
+        entered_tx.send(()).ok();
+        release_rx.recv().ok();
+        done_tx.send(()).ok();
+        ControlFlow::Continue(())
+    })
+    .expect("spawn ReadWorker");
+
+    assert!(worker.send(()).is_ok());
+    entered_rx.recv_timeout(WAIT_TIMEOUT).expect("entered");
+    assert!(!worker.retire_when_idle(), "busy ReadWorker must defer retirement");
+    assert!(!worker.has_join_handle(), "busy retire_when_idle must detach handle");
+    release_tx.send(()).ok();
+    done_rx.recv_timeout(WAIT_TIMEOUT).expect("in-flight item finished");
+    worker.wait_stopped();
+    assert!(worker.is_stopped());
+    assert!(released.load(Ordering::SeqCst), "detached ReadWorker must drop device on exit");
+    assert!(worker.retire_when_idle(), "stopped ReadWorker retires immediately");
+
+    // 2. Dropping a detached in-flight ReadWorker still fences until its item and Device drop.
+    let released2 = Arc::new(AtomicBool::new(false));
+    let witness2 = DeviceWitness(released2.clone());
+    let (entered2_tx, entered2_rx) = mpsc::channel();
+    let (release2_tx, release2_rx) = mpsc::channel();
+    let mut worker2 = ReadWorker::<()>::spawn("test-dmabuf-read", move |()| {
+        let _ = &witness2;
+        entered2_tx.send(()).ok();
+        release2_rx.recv().ok();
+        ControlFlow::Continue(())
+    })
+    .expect("spawn ReadWorker 2");
+
+    let probe = worker2.stop_probe();
+    assert!(worker2.send(()).is_ok());
+    entered2_rx.recv_timeout(WAIT_TIMEOUT).expect("entered 2");
+    assert!(!worker2.retire_when_idle());
+    assert!(!worker2.has_join_handle());
+
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    let dropper = std::thread::spawn(move || {
+        drop(worker2);
+        dropped_tx.send(()).ok();
+    });
+    probe.wait_stopping();
+    assert!(
+        dropped_rx.recv_timeout(Duration::from_millis(20)).is_err(),
+        "stop() on a detached ReadWorker must wait for the in-flight item"
+    );
+    assert!(!released2.load(Ordering::SeqCst));
+    release2_tx.send(()).ok();
+    dropped_rx
+        .recv_timeout(WAIT_TIMEOUT)
+        .expect("detached ReadWorker::drop finishes after item returns");
+    dropper.join().expect("dropper thread");
+    assert!(
+        released2.load(Ordering::SeqCst),
+        "DeviceWitness must drop before detached ReadWorker::drop returns"
+    );
+}

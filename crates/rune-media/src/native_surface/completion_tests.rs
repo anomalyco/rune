@@ -953,3 +953,37 @@ fn empty_frame_submit_retires_completion_without_trim_or_second_frame() {
         "empty frame submit must retire completion without trim_unused() or a second frame"
     );
 }
+
+#[test]
+fn empty_frame_with_parked_resolve_drains_resolve_and_retires_completion() {
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let queue_arc = Arc::new(gpu.queue.clone());
+    let (resolved_tx, resolved_rx) = mpsc::channel();
+    let mut resolve_enc = gpu.device.create_command_encoder(&Default::default());
+    resolve_enc.on_submitted_work_done(move || {
+        resolved_tx.send(()).ok();
+    });
+    let resolve_cb = resolve_enc.finish();
+
+    let waker = rune_gpu::configure::configuring(|| {
+        renderer.resolves.park((Arc::downgrade(&queue_arc), resolve_cb));
+        renderer.completion.wake();
+        renderer.completion.wait_polling();
+        let waker = renderer.completion.waker();
+        renderer.prepare(&gpu.device, &gpu.queue, &[], (16, 16));
+        let empty_enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.submit(&gpu.queue, empty_enc);
+        assert!(!renderer.resolves.is_empty(), "resolve stays parked during configure");
+        assert!(renderer.completion.is_spawned(), "worker stays live until resolve drains");
+        waker
+    });
+
+    assert_eq!(gpu.wait(&resolved_rx, Duration::from_secs(10)), Some(()));
+    waker.wait_stopped();
+    assert!(renderer.resolves.is_empty());
+    assert!(!renderer.completion.is_spawned());
+    drop(queue_arc);
+}
