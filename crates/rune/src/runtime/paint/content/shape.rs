@@ -172,31 +172,34 @@ impl RuntimeCore {
         }
         let mode = self.paint.passive_shape_mode;
         let record_window = !self.paint.is_snapshot();
-        // Pass 1: record per-window `painted_revs` from non-consuming per-frame snapshots across
-        // every mounted node before any shared `Rc<ShapeBuilder>` snapshot is cleared.
-        if record_window {
-            for &i in &self.tree.versioned_shape_nodes {
-                let Some(n) = self.tree.nodes.get(i) else { continue };
-                let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) else { continue };
-                if !sb.is_versioned() {
-                    continue;
-                }
-                let rev = if sb.is_active() {
-                    if matches!(mode, crate::el::PassiveShapeMode::Live | crate::el::PassiveShapeMode::Hold) {
-                        sb.frame_rev().or_else(|| sb.resolved_rev())
-                    } else {
-                        None
-                    }
-                } else if mode == crate::el::PassiveShapeMode::Live {
-                    sb.resolved_rev().or_else(|| sb.frame_rev())
+        // Pass 1: record per-window `painted_revs` (or isolated `headless_shape_revs` during
+        // `step_headless` / `frame_snapshot`) from non-consuming per-frame snapshots across every
+        // mounted node before any shared `Rc<ShapeBuilder>` snapshot is cleared.
+        for &i in &self.tree.versioned_shape_nodes {
+            let Some(n) = self.tree.nodes.get(i) else { continue };
+            let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) else { continue };
+            if !sb.is_versioned() {
+                continue;
+            }
+            let rev = if sb.is_active() {
+                if matches!(mode, crate::el::PassiveShapeMode::Live | crate::el::PassiveShapeMode::Hold) {
+                    sb.frame_rev().or_else(|| sb.resolved_rev())
                 } else {
-                    // Never populate a missing or stale local passive entry during `Hold`/`Peek`
-                    // from shared `ShapeBuilder::last_painted_rev`; keep any existing same-epoch
-                    // entry or leave absent so this window stays dirty until it paints in `Live`.
                     None
-                };
-                if let Some(rev) = rev {
+                }
+            } else if mode == crate::el::PassiveShapeMode::Live {
+                sb.resolved_rev().or_else(|| sb.frame_rev())
+            } else {
+                // Never populate a missing or stale local passive entry during `Hold`/`Peek`
+                // from shared `ShapeBuilder::last_painted_rev`; keep any existing same-epoch
+                // entry or leave absent so this window stays dirty until it paints in `Live`.
+                None
+            };
+            if let Some(rev) = rev {
+                if record_window {
                     self.paint.fast.record_painted_rev(n.id, n.epoch, rev);
+                } else {
+                    self.paint.fast.headless_shape_revs.push((n.id, n.epoch, rev));
                 }
             }
         }

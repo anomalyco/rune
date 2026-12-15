@@ -4,6 +4,7 @@
 //! buffers or rasterizing into the glyph / image atlases. Normal [`Runtime::frame`] calls leave
 //! `PaintFastState::snapshot` as `None` and pay zero snapshot allocation or dispatch cost.
 
+mod headless_step;
 mod layers;
 mod masked_layout;
 mod node;
@@ -17,6 +18,8 @@ mod custom_text_tests;
 mod dot_cycle_tests;
 #[cfg(test)]
 mod fill_text_bytes_tests;
+#[cfg(test)]
+mod headless_step_tests;
 #[cfg(test)]
 mod metadata_tests;
 #[cfg(test)]
@@ -490,10 +493,11 @@ pub(super) fn pixels_to_rgba_arc(pixels: &crate::pixels::Pixels) -> Option<([u32
 }
 
 impl paint_state::PaintState {
-    /// Whether this runtime is currently executing inside [`Runtime::frame_snapshot`].
+    /// Whether this runtime is currently executing inside [`Runtime::frame_snapshot`] or
+    /// [`Runtime::step_headless`].
     #[inline(always)]
     pub(in crate::runtime) fn is_snapshot(&self) -> bool {
-        self.fast.snapshot.is_some()
+        self.fast.snapshot.is_some() || self.fast.headless_step
     }
 
     /// Whether `build()` is currently running the scratch masked-layout snapshot rebuild.
@@ -580,21 +584,28 @@ impl RuntimeCore {
     pub(crate) fn frame_snapshot(&mut self, app: &mut dyn AppDriver, dt: f64) -> SnapshotFrame {
         struct Guard<'a> {
             core: &'a mut RuntimeCore,
+            completed: bool,
         }
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
                 self.core.paint.fast.snapshot = None;
                 self.core.paint.keep.off_once = true;
                 self.core.paint.keep.cycles.begin(0);
-                self.core.paint.fast.invalidate_idle();
+                self.core.paint.fast.headless_geom_only = true;
+                if self.completed {
+                    self.core.paint.fast.invalidate_upload_prefix();
+                } else {
+                    self.core.paint.fast.invalidate_idle();
+                }
             }
         }
         self.paint.fast.snapshot = Some(Box::default());
-        let guard = Guard { core: self };
+        let mut guard = Guard { core: self, completed: false };
         let animating = guard.core.frame(app, dt);
         if guard.core.has_unmasked_secure_text() {
             guard.core.rebuild_masked_snapshot();
         }
+        guard.completed = true;
         let mut rec = guard.core.paint.fast.snapshot.take().unwrap_or_default();
         while let Some(scope) = rec.scopes.pop() {
             rec.pop_scope(scope);
@@ -652,7 +663,9 @@ impl RuntimeCore {
         &mut self,
         node: primitives::NodePaint<'_>,
     ) -> (Option<usize>, Option<usize>, [f32; 4]) {
-        if self.paint.is_snapshot() {
+        if self.paint.fast.headless_step {
+            (None, None, self.headless_step_node_box(node))
+        } else if self.paint.is_snapshot() {
             (None, None, self.snapshot_node_box(node))
         } else {
             self.paint_node_box(node)
