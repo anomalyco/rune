@@ -7,7 +7,10 @@ use taffy::tree::{Baselines, LayoutInput, LayoutOutput};
 use crate::LayoutStore;
 use crate::prelude::*;
 
-use super::{reset_uniform_grid_hits, uniform_grid_hits, uniform_grid_incremental_hits};
+use super::{
+    reset_uniform_grid_hits, uniform_grid_hits, uniform_grid_incremental_hits,
+    uniform_grid_validated_children,
+};
 
 #[derive(Clone)]
 struct BaselineChildSpec {
@@ -203,14 +206,38 @@ fn grid_baselines_match_css_across_uniform_and_place_paths() {
         ("contain-layout", Contain::LAYOUT, BaselineChildSpec::new(Overflow::Visible, Position::Static, None, None, Some(12.0)), None, 4.0),
     ];
 
+    let seed_c0 = BaselineChildSpec::new(Overflow::Visible, Position::Static, None, None, Some(10.0));
+
     for (name, contain, c0, expected_b, expected_c0_y) in &cases {
         let kids = [c0.clone(), sibling.clone()];
+        let uniform_style = make_baseline_grid_style(true, *contain);
 
         let mut uniform = LayoutStore::new();
         reset_uniform_grid_hits();
-        let u = sync_flex_baseline_grid(&mut uniform, make_baseline_grid_style(true, *contain), &kids, room);
+        let u = sync_flex_baseline_grid(&mut uniform, uniform_style.clone(), &kids, room);
         assert!(uniform_grid_hits() >= 1, "uniform/{name} must hit uniform fast path");
         assert_expected_row_geometry(&uniform, &u, *expected_b, [*expected_c0_y, 4.0], &format!("uniform/{name}"));
+
+        // Warm uniform solve followed by an O(dirty) child-0 mutation into this exact case.
+        let mut inc = LayoutStore::new();
+        let seed_kids = [seed_c0.clone(), sibling.clone()];
+        reset_uniform_grid_hits();
+        let _ = sync_flex_baseline_grid(&mut inc, uniform_style.clone(), &seed_kids, room);
+        assert!(uniform_grid_hits() >= 1, "odirty-seed/{name} must warm uniform cache");
+        reset_uniform_grid_hits();
+        let i = sync_flex_baseline_grid(&mut inc, uniform_style, &kids, room);
+        assert!(uniform_grid_incremental_hits() >= 1, "odirty/{name} must hit O(dirty) path");
+        assert_eq!(
+            uniform_grid_validated_children(),
+            uniform_grid_incremental_hits(),
+            "odirty/{name} must validate only the 1 dirty child without falling back to full solve"
+        );
+        assert_expected_row_geometry(&inc, &i, *expected_b, [*expected_c0_y, 4.0], &format!("odirty/{name}"));
+        assert_box_bit_eq(inc.box_layout(i.root), uniform.box_layout(u.root), &format!("odirty-vs-full/{name}-root"));
+        assert_box_bit_eq(inc.box_layout(i.leaf), uniform.box_layout(u.leaf), &format!("odirty-vs-full/{name}-leaf"));
+        assert_box_bit_eq(inc.box_layout(i.grid), uniform.box_layout(u.grid), &format!("odirty-vs-full/{name}-grid"));
+        assert_box_bit_eq(inc.box_layout(i.kids[0]), uniform.box_layout(u.kids[0]), &format!("odirty-vs-full/{name}-k0"));
+        assert_box_bit_eq(inc.box_layout(i.kids[1]), uniform.box_layout(u.kids[1]), &format!("odirty-vs-full/{name}-k1"));
 
         let mut place = LayoutStore::new();
         reset_uniform_grid_hits();
