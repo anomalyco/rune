@@ -543,6 +543,44 @@ impl Running {
         (true, touch_was_untouched)
     }
 
+    /// Whether a `rAF` frame that just performed an idle WebGPU surface reclaim has zero pending
+    /// app work (no input, due timers, animation, dirty/stale state, captures, pending fonts, or
+    /// compositor / in-canvas work) so `WebFrameHost::step_runtime` can hold the clock and repaint
+    /// the retained frame directly without invoking `AppSpec::poll`.
+    pub(in crate::platform::web) fn can_skip_poll_on_pure_reclaim(
+        &self,
+        now: crate::time::Instant,
+        had_input: bool,
+    ) -> bool {
+        let rt = self.app.rt();
+        let timer_due = rt.wall_start.is_some_and(|start| {
+            let elapsed = now.saturating_duration_since(start).as_secs_f64();
+            self.merged_wake_deadline()
+                .is_some_and(|d| d <= elapsed + 1e-4)
+        });
+        !had_input
+            && !timer_due
+            && rt.stats.commits > 0
+            && !rt.animating
+            && !rt.stale()
+            && !rt.needs_commit()
+            && !rt.patch_pending()
+            && !rt.live_pending()
+            && !rt.host.urgent_frame
+            && !rt.keys_queued()
+            && !rt.drag_ends_pending()
+            && !rt.has_pending_frame_captures()
+            && !rt.has_pending_subtree_captures()
+            && !rt.has_pending_after_presented()
+            && !rt.text.families_behind()
+            && !rt.text.full_faces_behind()
+            && !rt.text.async_fallbacks_ready()
+            && !rt.has_busy_retained_layers()
+            && !self.app.compositor_animating()
+            && !self.in_canvas.wants_redraw()
+            && !self.native_views.has_pending_focus_events()
+    }
+
     /// Reconfigures an unconfigured WebGPU surface once the canvas is visible and non-zero.
     pub(in crate::platform::web) fn ensure_webgpu_surface_configured(&mut self) {
         let covered = web_math::web_surface_covered(

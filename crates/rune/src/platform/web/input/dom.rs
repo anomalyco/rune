@@ -580,12 +580,24 @@ impl Running {
                     self.observability.report_focus(event["focused"].as_bool().unwrap_or(false));
                 }
                 self.finish_focus(focus, window);
+                let covered = web_math::web_surface_covered(
+                    !self.shared.is_visible(),
+                    self.suspended,
+                    self.raf_wake.is_occluded(),
+                );
                 let blur_reclaim = !focus.focused && self.on_window_blurred();
                 if blur_reclaim {
                     self.frame_cap.clear_deferred();
                     self.note_redraw_requested();
                 }
-                if !focus.changed { return blur_reclaim || cap_wake; }
+                if !focus.changed {
+                    return !covered && (blur_reclaim || cap_wake);
+                }
+                if !focus.focused && covered {
+                    self.commit_dom_frame(window, false);
+                    self.note_covered_dirty();
+                    return false;
+                }
             }
             Some("visibility") => match self.app.apply_visibility(&self.shared, event) {
                 VisibilityAction::NoOp => return false,

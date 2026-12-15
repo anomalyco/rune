@@ -33,7 +33,7 @@ pub(crate) struct SharedIslandDefaults {
     pub(crate) web_automation: bool,
     pub(crate) keep_awake: bool,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] pub(crate) cpu_first: crate::CpuFirst,
-    #[cfg(target_arch = "wasm32")]
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) web_idle_surface_reconfigure: Option<std::time::Duration>,
 }
 

@@ -130,6 +130,7 @@ fn build_harness() -> MultiHarness {
         web_automation: false,
         keep_awake: false,
         cpu_first: crate::CpuFirst::Auto,
+        web_idle_surface_reconfigure: None,
     };
     let primary = SharedIslandRuntime::from_primary(
         rt,
@@ -488,6 +489,7 @@ fn pre_mount_fifo_queue_drains_in_order_on_mount() {
         web_automation: false,
         keep_awake: false,
         cpu_first: crate::CpuFirst::Auto,
+        web_idle_surface_reconfigure: None,
     };
     let mut primary = SharedIslandRuntime::from_primary(
         rt,
@@ -554,6 +556,7 @@ fn multiple_sibling_islands_isolate_targeted_queues() {
         web_automation: false,
         keep_awake: false,
         cpu_first: crate::CpuFirst::Auto,
+        web_idle_surface_reconfigure: None,
     };
     let primary = SharedIslandRuntime::from_primary(
         rt,

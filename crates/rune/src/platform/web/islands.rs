@@ -316,7 +316,7 @@ impl IslandManager {
                 }
                 r.note_redraw_delivered();
             }
-            self.redraw_slot(idx, proxy);
+            self.redraw_slot(idx, proxy, true);
             return true;
         }
         let slot = &mut self.slots[idx];
@@ -364,11 +364,11 @@ impl IslandManager {
     pub(super) fn resize_redraw(&mut self, window_id: WindowId, proxy: &EventLoopProxy<Wake>) {
         let Some(idx) = self.slots.iter().position(|s| s.window_id == window_id) else { return };
         if self.slots[idx].resize_redraw.fired() {
-            self.redraw_slot(idx, proxy);
+            self.redraw_slot(idx, proxy, false);
         }
     }
 
-    fn redraw_slot(&mut self, idx: usize, proxy: &EventLoopProxy<Wake>) {
+    fn redraw_slot(&mut self, idx: usize, proxy: &EventLoopProxy<Wake>, in_raf: bool) {
         let slot = &self.slots[idx];
         slot.resize_redraw.step(web_math::ResizeRedrawEvent::Drawing);
         let (fatal, should_unmount) = {
@@ -377,7 +377,7 @@ impl IslandManager {
             if let Some(why) = r.draw.gpu_mut().and_then(|side| side.renderer.poll_uber_check()) {
                 (Some(format!("The GPU rejected Rune's shader ({why}).")), false)
             } else {
-                frame::redraw_island(r, &slot.window, proxy)
+                frame::redraw_island(r, &slot.window, proxy, in_raf)
             }
         };
         if let Some(msg) = fatal {

@@ -277,6 +277,7 @@ fn start_web_runtime_and_shared_island_wire_preserve_host_focus_and_on_focus_exi
         web_automation: false,
         keep_awake: false,
         cpu_first: crate::CpuFirst::Auto,
+        web_idle_surface_reconfigure: None,
     };
     let primary = SharedIslandRuntime::from_primary(
         rt,

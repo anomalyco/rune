@@ -401,7 +401,7 @@ impl ApplicationHandler<Wake> for Browser {
                 return;
             }
             Wake::ResizeRedraw => {
-                if self.resize_redraw.fired() { self.redraw(event_loop); }
+                if self.resize_redraw.fired() { self.redraw(event_loop, false); }
                 return;
             }
             Wake::Islands | Wake::SyncGroup(_) | Wake::SyncUrl | Wake::IslandResizeRedraw(_) | Wake::SyncTimer => return,
@@ -568,7 +568,7 @@ impl ApplicationHandler<Wake> for Browser {
         }
         if self.lost_device(event_loop) || self.failed_shader(event_loop) { return; }
         if self.terminal.failed() { return; }
-        if matches!(event, WindowEvent::RedrawRequested) { return self.redraw(event_loop); }
+        if matches!(event, WindowEvent::RedrawRequested) { return self.redraw(event_loop, true); }
         let mut running = self.running.borrow_mut();
         let (Some(window), Some(r)) = (&self.window, &mut *running) else { return };
         let _input = crate::input::time::arrived(&event);
