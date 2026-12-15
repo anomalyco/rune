@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
 fn concurrent_producers_never_tear_color_lanes() {
@@ -49,28 +49,70 @@ fn subscriptions_coalesce_and_respect_visibility_and_lifetime() {
 }
 
 #[test]
+#[cfg(not(target_arch = "wasm32"))]
 fn concurrent_velocity_and_pulse_updates_remain_coherent() {
-    let live = Live::new(0.0_f32);
-    let mut bound = Bound::new(&live, Property::Offset);
+    use std::sync::atomic::AtomicBool;
+
+    let live = Live::new([0.0_f32; 4]);
+    let done_moving = AtomicBool::new(false);
+    let done_pulse = AtomicBool::new(false);
     let clock = Arc::new(());
-    assert!(matches!(bound.read(&clock, 0.0), (Some(LatchOp::Snap(_)), false)));
-    assert!(live.set_with_velocity(12.0, 48.0));
-    match bound.read(&clock, 0.0) {
-        (Some(LatchOp::Moving { to, velocity }), false) => {
-            assert_eq!(f32::decode(to), 12.0);
-            assert_eq!(f32::decode(velocity), 48.0);
+    let check_op = |op: LatchOp| match op {
+        LatchOp::Moving { to, velocity } => {
+            let to = <[f32; 4]>::decode(to);
+            let vel = <[f32; 4]>::decode(velocity);
+            assert_eq!([to[0]; 3], [to[1], to[2], to[3]], "torn moving target");
+            assert_eq!([vel[0]; 3], [vel[1], vel[2], vel[3]], "torn moving velocity");
+            assert_eq!(vel[0], to[0] + 0.5, "mismatched moving (to, velocity)");
         }
-        _ => panic!("expected LatchOp::Moving"),
-    }
-    assert!(live.pulse(1.0, 0.25, std::time::Duration::from_millis(50)));
-    match bound.read(&clock, 0.0) {
-        (Some(LatchOp::Pulse { active, rest, hold }), false) => {
-            assert_eq!(f32::decode(active), 1.0);
-            assert_eq!(f32::decode(rest), 0.25);
-            assert!((hold - 0.05).abs() < 1e-6);
+        LatchOp::Pulse { active, rest, hold } => {
+            let active = <[f32; 4]>::decode(active);
+            let rest = <[f32; 4]>::decode(rest);
+            assert_eq!([active[0]; 3], [active[1], active[2], active[3]], "torn pulse active");
+            assert_eq!([rest[0]; 3], [rest[1], rest[2], rest[3]], "torn pulse rest");
+            assert_eq!(active[0], rest[0] + 0.25, "mismatched pulse (active, rest)");
+            let idx = ((rest[0] as u64) - 1) / 2;
+            let expected_hold = ((idx % 1000) + 1) as f64 * 1e-3;
+            assert!((hold - expected_hold).abs() < 1e-9, "mismatched pulse hold");
         }
-        _ => panic!("expected LatchOp::Pulse"),
-    }
+        LatchOp::Snap(_) | LatchOp::Set(_) => {}
+    };
+    std::thread::scope(|scope| {
+        let live_ref = &live;
+        let dm = &done_moving;
+        let dp = &done_pulse;
+        scope.spawn(move || {
+            for i in 1..=20_000_u32 {
+                let base = (i * 2) as f32;
+                let vel = base + 0.5;
+                live_ref.set_with_velocity([base; 4], [vel; 4]);
+            }
+            dm.store(true, Ordering::Release);
+        });
+        scope.spawn(move || {
+            for i in 1..=20_000_u32 {
+                let rest = (i * 2 + 1) as f32;
+                let active = rest + 0.25;
+                let hold = std::time::Duration::from_millis(u64::from(i % 1000) + 1);
+                live_ref.pulse([active; 4], [rest; 4], hold);
+            }
+            dp.store(true, Ordering::Release);
+        });
+        let mut bound = Bound::new(&live, Property::Rect);
+        let _ = bound.read(&clock, 0.0);
+        let mut observed = 0_usize;
+        while !(done_moving.load(Ordering::Acquire) && done_pulse.load(Ordering::Acquire)) {
+            if let (Some(op), false) = bound.read(&clock, 0.0) {
+                observed += 1;
+                check_op(op);
+            }
+        }
+        if let (Some(op), false) = bound.read(&clock, 0.0) {
+            observed += 1;
+            check_op(op);
+        }
+        assert!(observed > 0);
+    });
 }
 
 #[test]

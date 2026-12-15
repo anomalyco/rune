@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use super::Linear;
+use super::seqlock::{KIND_SET, LiveSlot, Snapshot};
 use crate::Waker;
-use crate::sync::Mutex;
 
 #[doc(hidden)]
 pub struct Wake {
@@ -109,73 +109,68 @@ struct Listener {
 pub struct Source {
     pub(super) linear: Option<Linear>,
     id: u64,
-    /// Coherent 128-bit `(value, active)` pair guarded by a non-poisoning mutex so multi-lane
-    /// updates never tear on any target (native or `wasm32`) without requiring `portable-atomic`.
-    state: Mutex<(u128, u128)>,
-    pub(super) hold_ns: AtomicU64,
-    pub(super) seq: AtomicU64,
+    slot: LiveSlot,
     listeners: AtomicPtr<Listener>,
 }
 
 impl Source {
     pub fn new(value: u128) -> Arc<Self> {
+        Self::new_with_kind(value, KIND_SET)
+    }
+
+    pub(super) fn new_with_kind(value: u128, initial_kind: u64) -> Arc<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Arc::new(Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
-            state: Mutex::new((value, 0)),
-            hold_ns: AtomicU64::new(0),
-            seq: AtomicU64::new(0),
+            slot: LiveSlot::new(value, initial_kind),
             listeners: AtomicPtr::new(std::ptr::null_mut()),
             linear: None,
         })
     }
 
     #[inline]
+    pub(super) fn snapshot(&self) -> Snapshot {
+        self.slot.snapshot()
+    }
+
+    #[inline]
     pub(super) fn load_value(&self) -> u128 {
-        self.state.lock().0
+        self.slot.load_value()
     }
 
     #[inline]
-    pub(super) fn load_active(&self) -> u128 {
-        self.state.lock().1
+    pub(super) fn load_kind(&self) -> u64 {
+        self.slot.load_kind()
     }
 
     #[inline]
-    pub(super) fn store_value(&self, bits: u128) {
-        self.state.lock().0 = bits;
+    pub(super) fn publish_set(&self, bits: u128) -> bool {
+        self.slot.publish_set(bits)
     }
 
     #[inline]
-    pub(super) fn swap_value(&self, bits: u128) -> u128 {
-        let mut guard = self.state.lock();
-        std::mem::replace(&mut guard.0, bits)
+    pub(super) fn publish_snap(&self, bits: u128) -> bool {
+        self.slot.publish_snap(bits)
     }
 
     #[inline]
-    pub(super) fn fetch_add_value(&self, delta: u128) -> u128 {
-        let mut guard = self.state.lock();
-        let prev = guard.0;
-        guard.0 = prev.wrapping_add(delta);
-        prev
+    pub(super) fn publish_moving(&self, bits: u128, velocity: u128) {
+        self.slot.publish_moving(bits, velocity);
     }
 
     #[inline]
-    pub(super) fn store_value_and_active(&self, value: u128, active: u128) {
-        *self.state.lock() = (value, active);
+    pub(super) fn publish_pulse(&self, active_bits: u128, rest_bits: u128, hold_ns: u64) {
+        self.slot.publish_pulse(active_bits, rest_bits, hold_ns);
     }
 
-    pub(super) fn bump_seq(&self, kind: u64) {
-        let mut cur = self.seq.load(Ordering::Relaxed);
-        loop {
-            let next = (((cur >> 2) + 1) << 2) | kind;
-            match self
-                .seq
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
-            {
-                Ok(_) => return,
-                Err(actual) => cur = actual,
-            }
-        }
+    #[inline]
+    pub(super) fn store_quiet(&self, bits: u128) {
+        self.slot.store_quiet(bits);
+    }
+
+    #[inline]
+    pub(super) fn bump_text_rev(&self, kind: u64) {
+        self.slot.bump_text_rev(kind);
     }
 
     // Append-only immutable list: no reclamation can race a publisher. One cell per
