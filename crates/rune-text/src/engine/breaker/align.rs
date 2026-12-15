@@ -160,6 +160,57 @@ impl FitBuilder {
     }
 }
 
+/// Monotonic forward cursor over [`ShapedParagraph::isolate_events`] scoped to one Stage-2
+/// line-breaking pass, avoiding repeated prefix rescans on wrapped lines.
+#[derive(Default)]
+pub(super) struct IsolateCursor {
+    next_event: usize,
+    depth: usize,
+    #[cfg(test)]
+    pub(super) visits: usize,
+}
+
+impl IsolateCursor {
+    /// Returns whether any bidi isolate (`LRI`, `RLI`, `FSI`) opened before the end of
+    /// `logical_items` remains unclosed. Consumes each isolate event at most once during a
+    /// monotonic line-breaking pass and rewinds safely on non-monotonic queries.
+    pub(super) fn has_unclosed(&mut self, events: &[(u32, i8)], logical_items: &[PendingItem]) -> bool {
+        if events.is_empty() {
+            return false;
+        }
+        let Some(last_c) = logical_items
+            .iter()
+            .filter_map(|&it| match it {
+                PendingItem::Text { cluster_end, .. } => Some(cluster_end),
+                PendingItem::Box { .. } => None,
+            })
+            .max()
+        else {
+            return false;
+        };
+        if self.next_event > 0 && events[self.next_event - 1].0 >= last_c {
+            self.next_event = 0;
+            self.depth = 0;
+        }
+        while let Some(&(ci, delta)) = events.get(self.next_event) {
+            if ci >= last_c {
+                break;
+            }
+            #[cfg(test)]
+            {
+                self.visits += 1;
+            }
+            if delta > 0 {
+                self.depth += 1;
+            } else {
+                self.depth = self.depth.saturating_sub(1);
+            }
+            self.next_event += 1;
+        }
+        self.depth > 0
+    }
+}
+
 /// Applies line-local UAX #9 Rule L1 on `logical_items` BEFORE L2 visual reordering: resets
 /// trailing whitespace, isolate initiators, and PDIs at the end of a wrapped line to `para_level`.
 /// Returns `true` if any item's bidi level changed or is non-zero.
@@ -168,8 +219,9 @@ pub(super) fn apply_line_l1(
     logical_items: &mut Vec<PendingItem>,
     para_level: BidiLevel,
     is_wrapped: bool,
+    isolate_cursor: &mut IsolateCursor,
 ) -> bool {
-    if is_wrapped && has_unclosed_isolate(shaped, logical_items) {
+    if is_wrapped && isolate_cursor.has_unclosed(&shaped.isolate_events, logical_items) {
         return logical_items.iter().any(|it| match *it {
             PendingItem::Text { bidi_level, .. } | PendingItem::Box { bidi_level, .. } => bidi_level.to_u8() != 0,
         });
@@ -234,28 +286,6 @@ pub(super) fn apply_line_l1(
     logical_items.iter().any(|it| match *it {
         PendingItem::Text { bidi_level, .. } | PendingItem::Box { bidi_level, .. } => bidi_level.to_u8() != 0,
     })
-}
-
-fn has_unclosed_isolate(shaped: &ShapedParagraph, logical_items: &[PendingItem]) -> bool {
-    if shaped.isolate_events.is_empty() {
-        return false;
-    }
-    let Some(last_c) = logical_items.iter().filter_map(|&it| match it {
-        PendingItem::Text { cluster_end, .. } => Some(cluster_end),
-        PendingItem::Box { .. } => None,
-    }).max() else {
-        return false;
-    };
-    let end = shaped.isolate_events.partition_point(|&(ci, _)| ci < last_c);
-    let mut depth: usize = 0;
-    for &(_, delta) in &shaped.isolate_events[..end] {
-        if delta > 0 {
-            depth += 1;
-        } else {
-            depth = depth.saturating_sub(1);
-        }
-    }
-    depth > 0
 }
 
 /// Computes trailing hanging whitespace advance, justification end cluster, and hanging separator count.
@@ -415,3 +445,22 @@ pub fn align_lines(
         }
     }
 }
+
+#[cfg(test)]
+thread_local! {
+    static LAST_ISOLATE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn record_last_isolate_visits(visits: usize) {
+    LAST_ISOLATE_VISITS.with(|c| c.set(visits));
+}
+
+#[cfg(test)]
+pub(super) fn last_isolate_visits() -> usize {
+    LAST_ISOLATE_VISITS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+#[path = "isolate_tests.rs"]
+mod isolate_tests;
