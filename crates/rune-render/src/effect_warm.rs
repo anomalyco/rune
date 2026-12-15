@@ -85,7 +85,7 @@ impl WarmedEffects {
     }
 
     /// Takes in what the worker handed over for one more effect or secondary pass.
-    fn merge(&mut self, part: WarmedEffects) {
+    pub(crate) fn merge(&mut self, part: WarmedEffects) {
         self.reported |= part.reported;
         if part.isolation.is_some() { self.isolation = part.isolation; }
         if part.plus_lighter.is_some() { self.plus_lighter = part.plus_lighter; }

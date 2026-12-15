@@ -1,6 +1,7 @@
 //! Deterministic tests for `WindfoilWarmCoordinator` state transitions, in-flight deduplication,
-//! device eviction / `Drop` join guarantees, and Android `RENDER_ATTACHMENT` atlas preservation
-//! across Classic -> Windfoil adoption.
+//! device eviction / `Drop` join guarantees, chained `WarmedEffects` retention + harvest +
+//! duplicate-launch suppression, Android Frame-1 outline-support gating, and `RENDER_ATTACHMENT`
+//! atlas preservation across Classic -> Windfoil adoption.
 
 use std::sync::{
     Arc, Barrier,
@@ -8,10 +9,17 @@ use std::sync::{
 };
 
 use super::{
-    WindfoilWarmAction, WindfoilWarmCoordinator, WindfoilWarmEvent, WindfoilWarmPhase,
-    adopt_windfoil_preserving_atlas, atlas_needs_replacement, step_windfoil_warm,
+    RetainedWarmedEffects, WarmWorkResult, WindfoilWarmAction, WindfoilWarmCoordinator,
+    WindfoilWarmEvent, WindfoilWarmPhase, adopt_windfoil_preserving_atlas,
+    atlas_needs_replacement, effective_outline_support_for, install_retained_warmed_effects,
+    is_windfoil_cache_ready, should_adopt_windfoil_on_android,
+    should_defer_effect_warm_for_android, step_windfoil_warm,
 };
-use crate::{ATLAS_PAGE0_START_ROWS, OFFSCREEN_FORMAT, Renderer, variant::Uber};
+use crate::{
+    ATLAS_PAGE0_START_ROWS, OFFSCREEN_FORMAT, Renderer,
+    effect_warm::{self, EffectWarm, PrewarmEffects, WarmedEffects},
+    variant::Uber,
+};
 
 #[test]
 fn pure_state_machine_transitions_dedup_publish_fail_and_shutdown() {
@@ -102,7 +110,11 @@ fn coordinator_deduplicates_in_flight_work_and_publishes_once() {
         c.fetch_add(1, Ordering::SeqCst);
         s.wait();
         r.wait();
-        !cancel.load(Ordering::Acquire)
+        if cancel.load(Ordering::Acquire) {
+            WarmWorkResult::Failed
+        } else {
+            WarmWorkResult::Published { warmed_effects: None }
+        }
     }));
 
     started.wait();
@@ -119,11 +131,11 @@ fn coordinator_deduplicates_in_flight_work_and_publishes_once() {
     }
     assert_eq!(coord.phase(), WindfoilWarmPhase::Ready);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
-    assert!(!coord.submit_work(false, |_| true));
+    assert!(!coord.submit_work(false, |_| WarmWorkResult::Published { warmed_effects: None }));
 }
 
 #[test]
-fn coordinator_eviction_cancels_worker_and_drop_joins_before_return() {
+fn coordinator_eviction_cancels_worker_drops_retained_effects_and_drop_joins() {
     let started = Arc::new(Barrier::new(2));
     let saw_cancel = Arc::new(AtomicBool::new(false));
     let exited = Arc::new(AtomicBool::new(false));
@@ -141,7 +153,7 @@ fn coordinator_eviction_cancels_worker_and_drop_joins_before_return() {
             sc.store(true, Ordering::Release);
             std::thread::sleep(std::time::Duration::from_millis(10));
             ex.store(true, Ordering::Release);
-            true
+            WarmWorkResult::Published { warmed_effects: None }
         }));
         started.wait();
         // Dropping `coord` calls `shutdown_and_join()`: must signal cancel AND block until the
@@ -151,12 +163,160 @@ fn coordinator_eviction_cancels_worker_and_drop_joins_before_return() {
     assert!(saw_cancel.load(Ordering::Acquire), "Drop must signal worker cancellation");
     assert!(exited.load(Ordering::Acquire), "Drop must join the worker before returning");
 
-    // Explicit `mark_shutdown` rejects later submissions immediately.
+    // Explicit `mark_shutdown` rejects later submissions immediately and drops retained effects.
     let evicted = WindfoilWarmCoordinator::new();
+    let wanted = PrewarmEffects::ISOLATION;
+    assert!(evicted.submit_work(false, move |_| WarmWorkResult::Published {
+        warmed_effects: Some(RetainedWarmedEffects {
+            format: OFFSCREEN_FORMAT,
+            layer_format: OFFSCREEN_FORMAT,
+            wanted,
+            effects: WarmedEffects {
+                reported: wanted,
+                isolation: Some(Err("placeholder".into())),
+                ..WarmedEffects::default()
+            },
+        }),
+    }));
+    let deadline = rune_core::time::now() + std::time::Duration::from_secs(2);
+    while evicted.phase() == WindfoilWarmPhase::Warming && rune_core::time::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(evicted.has_retained_effects());
     evicted.mark_shutdown();
     assert_eq!(evicted.phase(), WindfoilWarmPhase::Shutdown);
-    assert!(!evicted.submit_work(false, |_| true));
+    assert!(!evicted.has_retained_effects(), "eviction must drop retained WarmedEffects");
+    assert!(!evicted.submit_work(false, |_| WarmWorkResult::Published { warmed_effects: None }));
     assert_eq!(evicted.phase(), WindfoilWarmPhase::Shutdown);
+}
+
+#[test]
+fn android_frame1_outline_support_and_adoption_gate_match_cleanly() {
+    use rune_text::outline::Support;
+
+    // On Android while still on Classic (before adoption — even if DevicePipelineCache is already
+    // warm), `effective_outline_support_for` ALWAYS returns `Support::Unavailable`.
+    assert_eq!(effective_outline_support_for(Support::Untried, true, false), Support::Unavailable);
+    assert_eq!(effective_outline_support_for(Support::Untried, true, true), Support::Unavailable);
+    // Once Windfoil is adopted (`is_android_classic == false`), Drawn support activates cleanly.
+    assert_eq!(effective_outline_support_for(Support::Drawn, false, false), Support::Drawn);
+    assert_eq!(effective_outline_support_for(Support::Drawn, false, true), Support::MasksOnly);
+    // Non-Android Classic keeps `Support::Untried`.
+    assert_eq!(effective_outline_support_for(Support::Untried, false, false), Support::Untried);
+
+    // Cache readiness requires ALL THREE: UberKey::Windfoil, frame pipeline, and R8Unorm FillPass.
+    assert!(!is_windfoil_cache_ready(false, false, false));
+    assert!(!is_windfoil_cache_ready(true, false, false));
+    assert!(!is_windfoil_cache_ready(true, true, false));
+    assert!(!is_windfoil_cache_ready(true, false, true));
+    assert!(!is_windfoil_cache_ready(false, true, true));
+    assert!(is_windfoil_cache_ready(true, true, true));
+
+    // Frame 1 (`first_frame_submitted == false`) never adopts even when cache is warm.
+    assert!(!should_adopt_windfoil_on_android(true, false, true));
+    assert!(!should_adopt_windfoil_on_android(true, true, false));
+    assert!(!should_adopt_windfoil_on_android(false, true, true));
+    assert!(should_adopt_windfoil_on_android(true, true, true));
+
+    // Deferral matrix: Classic defers during Idle/Warming/Ready; adopted Windfoil defers ONLY
+    // while chained EffectWarm is still Warming (never spawning a duplicate worker).
+    assert!(should_defer_effect_warm_for_android(true, WindfoilWarmPhase::Idle));
+    assert!(should_defer_effect_warm_for_android(true, WindfoilWarmPhase::Warming));
+    assert!(should_defer_effect_warm_for_android(true, WindfoilWarmPhase::Ready));
+    assert!(!should_defer_effect_warm_for_android(true, WindfoilWarmPhase::Failed));
+    assert!(!should_defer_effect_warm_for_android(true, WindfoilWarmPhase::Shutdown));
+    assert!(!should_defer_effect_warm_for_android(false, WindfoilWarmPhase::Idle));
+    assert!(should_defer_effect_warm_for_android(false, WindfoilWarmPhase::Warming));
+    assert!(!should_defer_effect_warm_for_android(false, WindfoilWarmPhase::Ready));
+    assert!(!should_defer_effect_warm_for_android(false, WindfoilWarmPhase::Failed));
+}
+
+#[test]
+fn chained_warmed_effects_are_retained_harvested_and_suppress_duplicate_effect_warm_spawn() {
+    let coord = WindfoilWarmCoordinator::new();
+    let wanted = PrewarmEffects::ISOLATION | PrewarmEffects::BACKDROP_BLUR;
+    let format = OFFSCREEN_FORMAT;
+    let layer_format = rune_gpu::TextureFormat::Rgba16Float;
+
+    // 1. Background Windfoil -> FillPass -> chained EffectWarm job publishes retained WarmedEffects.
+    assert!(coord.submit_work(false, move |cancel| {
+        assert!(!cancel.load(Ordering::Acquire));
+        let mut merged = WarmedEffects::default();
+        merged.merge(WarmedEffects {
+            reported: PrewarmEffects::ISOLATION,
+            isolation: Some(Err("chained isolation sentinel".into())),
+            ..WarmedEffects::default()
+        });
+        merged.merge(WarmedEffects {
+            reported: PrewarmEffects::BACKDROP_BLUR,
+            ..WarmedEffects::default()
+        });
+        WarmWorkResult::Published {
+            warmed_effects: Some(RetainedWarmedEffects {
+                format,
+                layer_format,
+                wanted,
+                effects: merged,
+            }),
+        }
+    }));
+
+    let deadline = rune_core::time::now() + std::time::Duration::from_secs(2);
+    while coord.phase() == WindfoilWarmPhase::Warming && rune_core::time::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(coord.phase(), WindfoilWarmPhase::Ready);
+    assert!(coord.has_retained_effects(), "chained WarmedEffects must be retained on coordinator");
+
+    // 2. Non-matching target format or wanted mask must not steal or drop the retained bundle.
+    assert!(
+        coord
+            .take_warmed_effects_for(rune_gpu::TextureFormat::Bgra8Unorm, layer_format, wanted)
+            .is_none()
+    );
+    assert!(
+        coord
+            .take_warmed_effects_for(format, layer_format, PrewarmEffects::LAYER_BLUR)
+            .is_none()
+    );
+    assert!(coord.has_retained_effects(), "mismatched probe must leave retained bundle intact");
+
+    // 3. Matching harvest consumes the retained WarmedEffects once and installs it into EffectWarm.
+    let harvested = coord
+        .take_warmed_effects_for(format, layer_format, wanted)
+        .expect("matching harvest must return chained WarmedEffects");
+    assert!(!coord.has_retained_effects(), "harvest must consume retained slot once");
+    assert_eq!(harvested.reported, wanted);
+    assert!(harvested.isolation.is_some());
+
+    let mut ew = EffectWarm::default();
+    ew.wanted = wanted;
+    assert!(matches!(ew.state, effect_warm::State::Idle));
+    install_retained_warmed_effects(&mut ew, harvested);
+    assert!(
+        matches!(&ew.state, effect_warm::State::Ready(w) if w.reported == wanted && w.isolation.is_some()),
+        "harvested WarmedEffects must move EffectWarm directly to State::Ready",
+    );
+
+    // 4. Subsequent `FirstFrameFinished` on EffectWarm MUST NOT spawn a duplicate worker.
+    let effects = effect_warm::step(
+        &mut ew.state,
+        effect_warm::Event::FirstFrameFinished { has_work: true },
+    );
+    assert!(
+        effects.into_iter().next().is_none(),
+        "EffectWarm must not spawn a second worker after harvesting chained WarmedEffects",
+    );
+
+    // 5. Empty retained WarmedEffects transitions directly to State::Consumed and also suppresses spawn.
+    let mut empty_ew = EffectWarm::default();
+    install_retained_warmed_effects(&mut empty_ew, WarmedEffects::default());
+    assert!(matches!(empty_ew.state, effect_warm::State::Consumed));
+    let empty_effects = effect_warm::step(
+        &mut empty_ew.state,
+        effect_warm::Event::FirstFrameFinished { has_work: true },
+    );
+    assert!(empty_effects.into_iter().next().is_none());
 }
 
 #[test]
@@ -248,44 +408,4 @@ fn adopt_windfoil_preserves_render_attachment_atlas_without_invalidation() {
         (0, 0),
         "recreated atlas must clear prior page epochs",
     );
-}
-
-#[test]
-fn android_adoption_requires_frame_1_and_both_windfoil_and_fill_pass_cached() {
-    // Cache readiness requires ALL THREE: UberKey::Windfoil, frame pipeline, and R8Unorm FillPass.
-    assert!(!super::is_windfoil_cache_ready(false, false, false));
-    assert!(!super::is_windfoil_cache_ready(true, false, false));
-    assert!(!super::is_windfoil_cache_ready(true, true, false));
-    assert!(!super::is_windfoil_cache_ready(true, false, true));
-    assert!(!super::is_windfoil_cache_ready(false, true, true));
-    assert!(super::is_windfoil_cache_ready(true, true, true));
-
-    // Even if cache were pre-populated, Frame 1 (`first_frame_submitted == false`) never adopts;
-    // once Frame 1 has submitted, adoption requires both Classic state and full cache readiness.
-    assert!(!super::should_adopt_windfoil_on_android(true, false, true));
-    assert!(!super::should_adopt_windfoil_on_android(true, true, false));
-    assert!(!super::should_adopt_windfoil_on_android(false, true, true));
-    assert!(super::should_adopt_windfoil_on_android(true, true, true));
-}
-
-#[test]
-fn idle_renderer_chains_effect_warm_after_windfoil_and_fill_without_extra_frame() {
-    let coord = WindfoilWarmCoordinator::new();
-    let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
-    let o = Arc::clone(&order);
-    assert!(coord.submit_work(false, move |cancel| {
-        if cancel.load(Ordering::Acquire) {
-            return false;
-        }
-        o.lock().unwrap().push("windfoil");
-        o.lock().unwrap().push("fill_pass");
-        o.lock().unwrap().push("effect_warm");
-        true
-    }));
-    let deadline = rune_core::time::now() + std::time::Duration::from_secs(2);
-    while coord.phase() == WindfoilWarmPhase::Warming && rune_core::time::now() < deadline {
-        std::thread::yield_now();
-    }
-    assert_eq!(coord.phase(), WindfoilWarmPhase::Ready);
-    assert_eq!(*order.lock().unwrap(), ["windfoil", "fill_pass", "effect_warm"]);
 }

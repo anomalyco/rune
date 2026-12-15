@@ -1,5 +1,6 @@
-//! Off-thread Windfoil uber + `FillPass` warming coordinator for Android cold launch and
-//! zero-invalidation atlas adoption when glyph atlas pages already carry `RENDER_ATTACHMENT`.
+//! Off-thread Windfoil uber + `FillPass` + chained `EffectWarm` coordinator for Android cold
+//! launch and zero-invalidation atlas adoption when glyph atlas pages already carry
+//! `RENDER_ATTACHMENT`.
 
 use super::{Atlas, Event, Renderer};
 #[cfg(any(target_os = "android", test))]
@@ -88,7 +89,7 @@ pub(crate) fn adopt_windfoil_preserving_atlas(
     (true, glyph_dropped_or_replaced, atlas_changed)
 }
 
-/// Lifecycle phase of per-device background Windfoil uber + `FillPass` warming.
+/// Lifecycle phase of per-device background Windfoil uber + `FillPass` + chained `EffectWarm`.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -151,6 +152,30 @@ pub(crate) fn step_windfoil_warm(
     }
 }
 
+/// Chained `WarmedEffects` retained on [`WindfoilWarmCoordinator`] until a renderer adopts
+/// Windfoil and installs them directly into its [`crate::effect_warm::EffectWarm`] state,
+/// preventing a duplicate `rune-effect-warm` worker from rebuilding secondary pipelines.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) struct RetainedWarmedEffects {
+    pub(crate) format: rune_gpu::TextureFormat,
+    pub(crate) layer_format: rune_gpu::TextureFormat,
+    pub(crate) wanted: crate::effect_warm::PrewarmEffects,
+    pub(crate) effects: crate::effect_warm::WarmedEffects,
+}
+
+/// Outcome returned by a [`WindfoilWarmCoordinator`] background job.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) enum WarmWorkResult {
+    /// Build failed, was cancelled, or device was evicted.
+    Failed,
+    /// Windfoil + `FillPass` published; optionally carries chained `WarmedEffects` for harvest.
+    Published {
+        warmed_effects: Option<RetainedWarmedEffects>,
+    },
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct CoordState {
@@ -158,6 +183,7 @@ struct CoordState {
     cancel: Option<Arc<AtomicBool>>,
     worker: Option<JoinHandle<()>>,
     spawning: bool,
+    warmed_effects: Option<RetainedWarmedEffects>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -185,8 +211,9 @@ impl Drop for WorkerFinishGuard {
     }
 }
 
-/// Per-device single-flight coordinator that compiles `UberKey::Windfoil` and chains
-/// `FillPass` warmup off the UI thread after Frame 1 submits on Android hardware Vulkan.
+/// Per-device single-flight coordinator that compiles `UberKey::Windfoil`, chains `FillPass`
+/// warmup, and runs chained `EffectWarm` off the UI thread after Frame 1 submits on Android
+/// hardware Vulkan, retaining the resulting `WarmedEffects` until harvested.
 ///
 /// Owned by [`DevicePipelineCache`] and joined on `Drop` ahead of `wgpu::Device`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -210,16 +237,46 @@ impl WindfoilWarmCoordinator {
         self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).phase
     }
 
-    pub(crate) fn mark_shutdown(&self) {
+    #[cfg(test)]
+    pub(crate) fn has_retained_effects(&self) -> bool {
+        self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).warmed_effects.is_some()
+    }
+
+    /// Harvests retained chained `WarmedEffects` matching `(format, layer_format, wanted)`.
+    /// Non-matching targets leave the retained bundle intact for a matching renderer.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) fn take_warmed_effects_for(
+        &self,
+        format: rune_gpu::TextureFormat,
+        layer_format: rune_gpu::TextureFormat,
+        wanted: crate::effect_warm::PrewarmEffects,
+    ) -> Option<crate::effect_warm::WarmedEffects> {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        step_windfoil_warm(&mut st.phase, WindfoilWarmEvent::Shutdown);
-        if let Some(cancel) = &st.cancel {
-            cancel.store(true, Ordering::Release);
+        let matches = st.warmed_effects.as_ref().is_some_and(|r| {
+            r.format == format && r.layer_format == layer_format && r.wanted == wanted
+        });
+        if matches {
+            st.warmed_effects.take().map(|r| r.effects)
+        } else {
+            None
         }
-        if let Some(worker) = &st.worker {
-            worker.thread().unpark();
-        }
-        self.inner.cv.notify_all();
+    }
+
+    pub(crate) fn mark_shutdown(&self) {
+        let dropped_effects = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            step_windfoil_warm(&mut st.phase, WindfoilWarmEvent::Shutdown);
+            if let Some(cancel) = &st.cancel {
+                cancel.store(true, Ordering::Release);
+            }
+            if let Some(worker) = &st.worker {
+                worker.thread().unpark();
+            }
+            let dropped = st.warmed_effects.take();
+            self.inner.cv.notify_all();
+            dropped
+        };
+        drop(dropped_effects);
     }
 
     pub(crate) fn shutdown_and_join(&self) {
@@ -256,7 +313,7 @@ impl WindfoilWarmCoordinator {
     pub(crate) fn submit_work(
         &self,
         already_cached: bool,
-        work: impl FnOnce(&Arc<AtomicBool>) -> bool + Send + 'static,
+        work: impl FnOnce(&Arc<AtomicBool>) -> WarmWorkResult + Send + 'static,
     ) -> bool {
         let cancel = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -278,12 +335,32 @@ impl WindfoilWarmCoordinator {
             .name("rune-windfoil-warm".into())
             .spawn(move || {
                 let mut guard = WorkerFinishGuard { inner: Arc::clone(&inner), armed: true };
-                let published = !thread_cancel.load(Ordering::Acquire) && work(&thread_cancel);
+                let result = if thread_cancel.load(Ordering::Acquire) {
+                    WarmWorkResult::Failed
+                } else {
+                    work(&thread_cancel)
+                };
                 guard.armed = false;
-                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.cancel = None;
-                step_windfoil_warm(&mut st.phase, WindfoilWarmEvent::WorkerFinished { published });
-                inner.cv.notify_all();
+                let (published, mut warmed_effects) = match result {
+                    WarmWorkResult::Published { warmed_effects } => (true, warmed_effects),
+                    WarmWorkResult::Failed => (false, None),
+                };
+                let discarded = {
+                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.cancel = None;
+                    let discarded = if published && st.phase != WindfoilWarmPhase::Shutdown {
+                        st.warmed_effects.take().or_else(|| {
+                            st.warmed_effects = warmed_effects.take();
+                            None
+                        })
+                    } else {
+                        warmed_effects.take()
+                    };
+                    step_windfoil_warm(&mut st.phase, WindfoilWarmEvent::WorkerFinished { published });
+                    inner.cv.notify_all();
+                    discarded
+                };
+                drop((discarded, warmed_effects));
             });
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.spawning = false;
@@ -291,6 +368,7 @@ impl WindfoilWarmCoordinator {
             Ok(handle) => {
                 if st.phase == WindfoilWarmPhase::Shutdown {
                     cancel.store(true, Ordering::Release);
+                    handle.thread().unpark();
                 }
                 st.worker = Some(handle);
                 true
@@ -310,6 +388,24 @@ impl WindfoilWarmCoordinator {
 impl Drop for WindfoilWarmCoordinator {
     fn drop(&mut self) {
         self.shutdown_and_join();
+    }
+}
+
+/// Pure outline-support gate shared with [`Renderer::effective_outline_support`]: on Android,
+/// any renderer still on `Classic` reports `Support::Unavailable` (even if `DevicePipelineCache`
+/// is already warm) until Windfoil is actually adopted at the start-of-frame boundary.
+#[inline]
+pub(crate) const fn effective_outline_support_for(
+    base: rune_text::outline::Support,
+    is_android_classic: bool,
+    retain_cpu: bool,
+) -> rune_text::outline::Support {
+    if is_android_classic {
+        rune_text::outline::Support::Unavailable
+    } else if retain_cpu && base.draws_outlines() {
+        rune_text::outline::Support::MasksOnly
+    } else {
+        base
     }
 }
 
@@ -336,6 +432,45 @@ pub(crate) const fn should_adopt_windfoil_on_android(
     is_classic && first_frame_submitted && cache_ready
 }
 
+/// Returns `true` when normal `EffectWarm` should defer: either the renderer is still `Classic`
+/// while Windfoil warming is active/ready, or Windfoil was just adopted while the chained
+/// `EffectWarm` stage on `"rune-windfoil-warm"` is still running (`Warming`).
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[inline]
+pub(crate) const fn should_defer_effect_warm_for_android(
+    is_classic: bool,
+    phase: WindfoilWarmPhase,
+) -> bool {
+    if is_classic {
+        matches!(
+            phase,
+            WindfoilWarmPhase::Idle | WindfoilWarmPhase::Warming | WindfoilWarmPhase::Ready
+        )
+    } else {
+        matches!(phase, WindfoilWarmPhase::Warming)
+    }
+}
+
+/// Installs harvested chained `WarmedEffects` directly into `effect_warm` so subsequent
+/// `warm_effects()` calls see `State::Ready` (or `State::Consumed` if empty) and never spawn a
+/// duplicate `rune-effect-warm` worker.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) fn install_retained_warmed_effects(
+    effect_warm: &mut crate::effect_warm::EffectWarm,
+    warmed: crate::effect_warm::WarmedEffects,
+) {
+    if !matches!(effect_warm.state, crate::effect_warm::State::Idle) {
+        return;
+    }
+    effect_warm.state = if warmed.is_empty() {
+        crate::effect_warm::State::Consumed
+    } else {
+        crate::effect_warm::State::Ready(warmed)
+    };
+}
+
 /// Copyable snapshot of `EffectWarm` configuration passed to the background Windfoil worker so
 /// effect pipelines warm directly against Windfoil's 7-binding layout on an idle renderer without
 /// requiring a subsequent user frame or interaction.
@@ -357,13 +492,11 @@ fn run_chained_effect_warm(
     uber_key: cache::UberKey,
     plan: DeferredEffectPlan,
     cancel: &Arc<AtomicBool>,
-) {
+) -> Option<RetainedWarmedEffects> {
     if plan.wanted.is_empty() || cancel.load(Ordering::Acquire) {
-        return;
+        return None;
     }
-    let Some(hooks) = crate::effect_warm::hooks::get() else {
-        return;
-    };
+    let hooks = crate::effect_warm::hooks::get()?;
     let (sender, receiver) = std::sync::mpsc::channel();
     let job = crate::effect_warm::WarmJob {
         device: device.clone(),
@@ -388,12 +521,19 @@ fn run_chained_effect_warm(
         #[cfg(any(test, feature = "test-hooks"))]
         on_build: None,
     };
-    // Keep `receiver` alive across `run_worker` so each `sender.send(part)` succeeds and every
-    // built effect populates `DevicePipelineCache` + `vk-*.bin` even while the renderer is idle.
     (hooks.run_worker_for_cache)(job, plan.prefer_backdrop_blit);
-    while receiver.try_recv().is_ok() {}
+    let mut merged = crate::effect_warm::WarmedEffects::default();
+    while let Ok(part) = receiver.try_recv() {
+        merged.merge(part);
+    }
     drop(receiver);
     cache::flush_pipeline_cache_async(&device);
+    (!cancel.load(Ordering::Acquire)).then_some(RetainedWarmedEffects {
+        format: plan.format,
+        layer_format: plan.layer_format,
+        wanted: plan.wanted,
+        effects: merged,
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -427,10 +567,10 @@ impl DevicePipelineCache {
         let weak_cache = Arc::downgrade(self);
         self.windfoil_coordinator.submit_work(already_cached, move |cancel| {
             if cancel.load(Ordering::Acquire) {
-                return false;
+                return WarmWorkResult::Failed;
             }
             let Some(c) = weak_cache.upgrade().filter(|c| !c.is_evicted()) else {
-                return false;
+                return WarmWorkResult::Failed;
             };
             let built = if let (Some(u), Some(p)) = (c.get_uber(uber_key), c.get_uber_pipeline(pipe_key)) {
                 super::Built {
@@ -443,15 +583,15 @@ impl DevicePipelineCache {
             } else {
                 drop(c);
                 let Ok(built) = Renderer::build_windfoil_only(&device, format, "vs") else {
-                    return false;
+                    return WarmWorkResult::Failed;
                 };
                 if cancel.load(Ordering::Acquire) {
                     drop(built);
-                    return false;
+                    return WarmWorkResult::Failed;
                 }
                 let Some(c) = weak_cache.upgrade().filter(|c| !c.is_evicted()) else {
                     drop(built);
-                    return false;
+                    return WarmWorkResult::Failed;
                 };
                 c.put_uber(
                     uber_key,
@@ -467,14 +607,12 @@ impl DevicePipelineCache {
             };
             if cancel.load(Ordering::Acquire) {
                 drop(built);
-                return false;
+                return WarmWorkResult::Failed;
             }
             let Some(c) = weak_cache.upgrade().filter(|c| !c.is_evicted()) else {
                 drop(built);
-                return false;
+                return WarmWorkResult::Failed;
             };
-            // Compile/publish `FillPass` (`R8Unorm`) before finishing so cache-gated adoption never
-            // triggers synchronous `FillPass` compilation on the UI thread.
             #[cfg(any(target_os = "linux", target_os = "android"))]
             if c.get_fill_pipeline(uber_key).is_none() {
                 let shader = built.shader.clone().unwrap_or_else(|| {
@@ -488,17 +626,15 @@ impl DevicePipelineCache {
                 );
                 if c.join_fill_pipeline(uber_key).is_none() || cancel.load(Ordering::Acquire) {
                     drop(built);
-                    return false;
+                    return WarmWorkResult::Failed;
                 }
             }
             drop(c);
             cache::flush_pipeline_cache_async(&device);
-            // Chain `EffectWarm` directly from this worker against Windfoil's 7-binding layout so
-            // an idle renderer still warms effect pipelines into `DevicePipelineCache` + `vk-*.bin`.
-            if let Some(plan) = effect_plan {
-                run_chained_effect_warm(device, &built, uber_key, plan, cancel);
-            }
-            true
+            let warmed_effects = effect_plan.and_then(|plan| {
+                run_chained_effect_warm(device, &built, uber_key, plan, cancel)
+            });
+            WarmWorkResult::Published { warmed_effects }
         })
     }
 }
@@ -507,6 +643,7 @@ impl Renderer {
     /// Returns `true` when `UberKey::Windfoil`, its frame `RenderPipeline`, and its `R8Unorm`
     /// `FillPass` pipeline are all already published in `DevicePipelineCache`, guaranteeing O(1)
     /// adoption with zero synchronous uber or fill shader compilation.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
     #[inline]
     pub(crate) fn has_cached_windfoil_ready(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -533,7 +670,31 @@ impl Renderer {
         }
     }
 
-    /// Opportunistically adopts already-warmed Windfoil on a `Classic` renderer without blocking.
+    /// Harvests any retained chained `WarmedEffects` from `DevicePipelineCache`'s coordinator and
+    /// installs them directly into `self.effect_warm` so normal `EffectWarm` never spawns twice.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) fn harvest_chained_warmed_effects(&mut self, device: &rune_gpu::Device) -> bool {
+        if !matches!(self.effect_warm.state, crate::effect_warm::State::Idle) {
+            return false;
+        }
+        let Some(c) = cache::for_device(device) else {
+            return false;
+        };
+        let wanted = self.effect_warm.wanted.without(self.built_effects());
+        let Some(warmed) = c.windfoil_coordinator.take_warmed_effects_for(
+            self.format,
+            self.layer_format(),
+            wanted,
+        ) else {
+            return false;
+        };
+        install_retained_warmed_effects(&mut self.effect_warm, warmed);
+        true
+    }
+
+    /// Opportunistically adopts already-warmed Windfoil on a `Classic` renderer without blocking,
+    /// and harvests any chained `WarmedEffects` directly into `self.effect_warm`.
     ///
     /// Must be called ONLY at the start-of-frame boundary (`upload.rs` before `prepare_ui` /
     /// layer preparation), never mid-frame from `warm_effects`.
@@ -553,18 +714,21 @@ impl Renderer {
             return (false, false, false);
         }
         register_windfoil_render();
-        adopt_windfoil_preserving_atlas(self, device, atlas)
+        let outcome = adopt_windfoil_preserving_atlas(self, device, atlas);
+        #[cfg(not(target_arch = "wasm32"))]
+        if outcome.0 {
+            self.harvest_chained_warmed_effects(device);
+        }
+        outcome
     }
 
     /// Coordinates Android post-Frame-1 Windfoil warming with `EffectWarm`: kicks off off-thread
-    /// Windfoil + `FillPass` + chained `EffectWarm` compilation on hardware Vulkan, and defers
-    /// Classic-layout `EffectWarm` without mutating `self.uber` mid-frame.
+    /// Windfoil + `FillPass` + chained `EffectWarm` compilation on hardware Vulkan, defers
+    /// Classic-layout or duplicate `EffectWarm` without mutating `self.uber` mid-frame, and
+    /// harvests retained chained `WarmedEffects` once Windfoil is adopted.
     #[cfg(target_os = "android")]
     pub(crate) fn defer_effects_for_android_windfoil(&mut self, device: &rune_gpu::Device) -> bool {
-        if !matches!(self.uber, Uber::Classic)
-            || self.is_software_adapter
-            || self.vertex_entry != "vs"
-        {
+        if self.is_software_adapter || self.vertex_entry != "vs" {
             return false;
         }
         let info = device.adapter_info();
@@ -574,28 +738,25 @@ impl Renderer {
         let Some(c) = cache::for_device(device) else {
             return false;
         };
-        let effect_plan = (!self.effect_warm.wanted.is_empty()).then(|| DeferredEffectPlan {
-            wanted: self.effect_warm.wanted.without(self.built_effects()),
-            format: self.format,
-            layer_format: self.layer_format(),
-            prefer_backdrop_blit: self.prefer_backdrop_blit,
-            observer_id: crate::build_obs::current_observer_id(),
-        });
+        let is_classic = matches!(self.uber, Uber::Classic);
         let phase = match c.windfoil_warm_phase() {
-            WindfoilWarmPhase::Idle => {
+            WindfoilWarmPhase::Idle if is_classic => {
+                let effect_plan = (!self.effect_warm.wanted.is_empty()).then(|| DeferredEffectPlan {
+                    wanted: self.effect_warm.wanted.without(self.built_effects()),
+                    format: self.format,
+                    layer_format: self.layer_format(),
+                    prefer_backdrop_blit: self.prefer_backdrop_blit,
+                    observer_id: crate::build_obs::current_observer_id(),
+                });
                 c.submit_windfoil_warmup(device.clone(), self.format, effect_plan);
                 c.windfoil_warm_phase()
             }
             p => p,
         };
-        // Never adopt Windfoil here (`warm_effects` runs after layer prep in `upload.rs`):
-        // adoption runs strictly at the start-of-frame boundary in `adopt_windfoil_for_atlas`.
-        // Defer Classic-layout `EffectWarm` while warming or already warmed (chained worker
-        // warms effects against Windfoil's 7-binding layout even while the renderer stays idle).
-        matches!(
-            phase,
-            WindfoilWarmPhase::Idle | WindfoilWarmPhase::Warming | WindfoilWarmPhase::Ready
-        )
+        if !is_classic && phase == WindfoilWarmPhase::Ready {
+            self.harvest_chained_warmed_effects(device);
+        }
+        should_defer_effect_warm_for_android(is_classic, phase)
     }
 }
 
