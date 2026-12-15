@@ -361,6 +361,9 @@ pub(super) trait FieldBackend: 'static {
     fn clear_segment(&self, state: &mut Self::State, seg: Self::Seg) -> Change<Self::Value>;
     fn apply_digit(&self, state: &mut Self::State, seg: Self::Seg, v: u32) -> Change<Self::Value>;
     fn is_separator(&self, seg: Self::Seg, text: &str) -> bool;
+    fn is_auto_advanced_separator(&self, seg: Self::Seg, text: &str) -> bool {
+        self.is_separator(seg, text)
+    }
     fn digit_bounds(&self, state: &Self::State, seg: Self::Seg) -> Option<(u8, u32, u32, bool)>;
     fn alt_down(&self, _: StateAccess<'_>, _: &Lens<Self::State>, _: bool, _: &mut Tx) -> bool {
         false
@@ -607,18 +610,22 @@ impl<B: FieldBackend> SegmentOps for FieldOps<'_, '_, B> {
     fn is_separator(&self, seg: B::Seg, text: &str) -> bool {
         self.w.backend.is_separator(seg, text)
     }
+    fn is_auto_advanced_separator(&self, seg: B::Seg, text: &str) -> bool {
+        self.w.backend.is_auto_advanced_separator(seg, text)
+    }
     fn digit_bounds(&mut self, seg: B::Seg) -> Option<(u8, u32, u32, bool)> {
         let state = (self.w.lens)(self.s.reborrow());
         self.w.backend.digit_bounds(state, seg)
     }
     fn apply_digit(&mut self, seg: B::Seg, value: u32, advance: bool, tx: &mut Tx) {
+        let next = advance.then(|| neighbor(&self.segments(), seg, 1)).flatten();
         let state = (self.w.lens)(self.s.reborrow());
         let changed = self.w.backend.apply_digit(state, seg, value);
+        if let Some(next) = next {
+            apply_no_effect(B::phase(state), SegmentEditEvent::AutoAdvanced(next));
+        }
         notify_change(self.s.reborrow(), tx, changed, &self.w.on_change);
-        if advance
-            && let Some(next) = neighbor(&self.segments(), seg, 1)
-        {
-            apply_no_effect(self.phase(), SegmentEditEvent::AutoAdvanced(next));
+        if let Some(next) = next {
             tx.focus(seg_key(self.prefix(), next.key_suffix()), true);
         }
     }

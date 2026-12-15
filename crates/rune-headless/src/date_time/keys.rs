@@ -63,6 +63,11 @@ pub(crate) trait SegmentOps {
     /// Whether `text` is this field's segment separator for `seg`.
     fn is_separator(&self, seg: Self::Seg, text: &str) -> bool;
 
+    /// Whether `text` may be swallowed once immediately after auto-advancing into `seg`.
+    fn is_auto_advanced_separator(&self, seg: Self::Seg, text: &str) -> bool {
+        self.is_separator(seg, text)
+    }
+
     /// Digit bounds: `(max_digits, min, max, zero_to_max)`.
     fn digit_bounds(&mut self, seg: Self::Seg) -> Option<(u8, u32, u32, bool)>;
 
@@ -155,6 +160,12 @@ pub(crate) fn handle_segment_key<O: SegmentOps>(
                         ops.focus_neighbor(seg, 1, tx);
                     }
                 }
+                return true;
+            }
+            if ops.is_auto_advanced_separator(seg, txt)
+                && matches!(*ops.phase(), SegmentEditPhase::AutoAdvanced { segment } if segment == seg)
+            {
+                let _ = step_segment_phase(ops.phase(), SegmentEditEvent::Separator(seg));
                 return true;
             }
             if ops.read_only() {

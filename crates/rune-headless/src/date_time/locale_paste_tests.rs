@@ -557,6 +557,103 @@ fn date_and_time_fields_swallow_single_separator_after_auto_advance() {
 }
 
 #[test]
+fn date_time_field_consumes_space_after_date_auto_advance_and_keeps_ordinary_hour_space() {
+    struct App {
+        dt: DateTimeFieldState,
+        bubbled: Vec<Key>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let dtf = DateTimeField::new(&s.dt)
+            .key("dtf")
+            .locale("de-DE")
+            .render_segment(|seg| row().size(28.0, 20.0).child(text(seg.display.to_owned())))
+            .on_edit(|s: &mut App| &mut s.dt)
+            .build();
+        col()
+            .padding(8.0)
+            .on_key(|s: &mut App, ev: &KeyEvent, _| {
+                s.bubbled.push(ev.key.clone());
+                false
+            })
+            .child(dtf)
+    }
+
+    let mut rt = Runtime::new(
+        App { dt: DateTimeFieldState::empty(), bubbled: Vec::new() },
+        view,
+        (460.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Typing "24.03.2026 14:30" swallows "." after Day/Month, consumes " " after Year into Hour
+    // (without bubbling to parent on_key), and swallows ":" after Hour into Minute.
+    click_key(&mut rt, "dtf-day");
+    for ch in "24.03.2026 14:30".chars() {
+        send_key(&mut rt, Key::Text(ch.to_string()), Mods::default());
+    }
+    assert_eq!(
+        rt.state.dt.value(),
+        Some(DateTimeValue::new(
+            DateValue::new(2026, 3, 24).unwrap(),
+            TimeValue::hm(14, 30).unwrap(),
+        ))
+    );
+    assert!(rt.state.bubbled.is_empty(), "expected space separator to be consumed, got {:?}", rt.state.bubbled);
+
+    // Ordinary space when Hour is Focused (not AutoAdvanced) must not advance out of Hour.
+    click_key(&mut rt, "dtf-hour");
+    send_key(&mut rt, Key::Text(" ".into()), Mods::default());
+    assert_eq!(
+        rt.state.dt.phase(),
+        SegmentEditPhase::Focused { segment: DateTimeSegment::Time(TimeSegment::Hour) }
+    );
+    assert_eq!(rt.state.bubbled, vec![Key::Text(" ".into())]);
+}
+
+#[test]
+fn auto_advance_records_phase_before_on_change_replaces_field() {
+    struct App {
+        date: DateFieldState,
+        mounted: bool,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let content = if s.mounted {
+            DateField::new(&s.date)
+                .key("df")
+                .locale("de-DE")
+                .render_segment(|seg| row().size(28.0, 20.0).child(text(seg.display.to_owned())))
+                .on_edit(|s: &mut App| &mut s.date)
+                .on_change(|s: &mut App, _| {
+                    s.date = DateFieldState::empty();
+                    s.mounted = false;
+                })
+                .build(&mut layer)
+        } else {
+            row().key("empty")
+        };
+        root(col().padding(8.0).child(content), layer)
+    }
+
+    let mut rt = Runtime::new(
+        App { date: DateFieldState::new(DateValue::new(2026, 1, 1)), mounted: true },
+        view,
+        (360.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Typing '4' into Day completes Day and triggers on_change (which replaces & unmounts the
+    // field). The replacement state's phase must stay Idle rather than being overwritten with
+    // AutoAdvanced(Month).
+    click_key(&mut rt, "df-day");
+    send_key(&mut rt, Key::Text("4".into()), Mods::default());
+    assert!(!rt.state.mounted);
+    assert_eq!(rt.state.date.phase(), SegmentEditPhase::Idle);
+}
+
+#[test]
 fn on_paste_rejected_fires_only_for_live_rejected_pastes() {
     struct App {
         date: DateFieldState,
