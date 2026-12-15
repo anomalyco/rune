@@ -41,14 +41,15 @@ pub(super) const SYNC_RANGE_STEP: u64 = 4 * 1024 * 1024;
 pub(super) static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
-pub(super) struct Staged {
-    pub(super) kind: StagedKind,
-    pub(super) version: String,
-    pub(super) dir: PathBuf,
-    pub(super) path: PathBuf,
-    pub(super) sha256: String,
-    pub(super) meta: StagedMeta,
-    pub(super) needs_extract_and_run: bool,
+pub(crate) struct Staged {
+    pub(crate) kind: StagedKind,
+    pub(crate) version: String,
+    pub(crate) dir: PathBuf,
+    pub(crate) path: PathBuf,
+    pub(crate) sha256: String,
+    pub(crate) meta: StagedMeta,
+    pub(crate) needs_extract_and_run: bool,
+    pub(crate) channel: Option<String>,
 }
 
 enum ReuseOutcome {
@@ -72,7 +73,7 @@ pub struct Linux {
     legacy_appimage_fallback_key: String,
     launched_extracted: bool,
     last_candidate: Mutex<Option<FeedCandidate>>,
-    staged: Mutex<Option<Staged>>,
+    pub(crate) staged: Mutex<Option<Staged>>,
     last_install_failure: Mutex<Option<crate::platform::LastApplyFailure>>,
     last_stage_allows_fallback: AtomicBool,
     helper_exe_override: Option<PathBuf>,
@@ -180,6 +181,7 @@ impl Linux {
         want_sha: &str,
         uid: u32,
     ) -> ReuseOutcome {
+        let active_ch = self.engine.feed_channel();
         let in_mem = self
             .staged
             .lock()
@@ -201,7 +203,10 @@ impl Linux {
                 .is_ok(),
             };
             if ok {
-                if st.version == want_version && st.sha256.eq_ignore_ascii_case(want_sha) {
+                if st.version == want_version
+                    && st.sha256.eq_ignore_ascii_case(want_sha)
+                    && st.channel.as_deref().is_none_or(|c| c == active_ch)
+                {
                     return ReuseOutcome::AlreadyReady;
                 }
                 in_mem_base = Some((st.sha256.clone(), st.version.clone(), st.path.clone()));
@@ -213,6 +218,7 @@ impl Linux {
             &self.cfg.package_name,
             want_version,
             want_sha,
+            &active_ch,
             in_mem.as_ref().map(|st| st.dir.as_path()),
             uid,
         ) {
@@ -360,7 +366,13 @@ impl Linux {
                 e.to_string()
             })
         };
-        self.finalize_stage_result(res, &stage_root, persisted_ready_dir)
+        delta::finalize_stage_result(
+            &self.updates,
+            &self.staged,
+            res,
+            &stage_root,
+            persisted_ready_dir,
+        )
     }
 
     fn resolve_external_url(&self, cand: Option<&FeedCandidate>) -> Option<String> {
@@ -392,36 +404,6 @@ impl Linux {
             .or_else(|| self.engine.external_installer_url_strict(legacy))
     }
 
-    fn finalize_stage_result(
-        &self,
-        res: Result<Staged, String>,
-        stage_root: &Path,
-        persisted_ready_dir: Option<PathBuf>,
-    ) -> Result<(), String> {
-        let staged = res?;
-        let keep_dir = staged.dir.clone();
-        let prev = self
-            .staged
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.replace(staged));
-        if let Some(prev) = prev
-            && prev.dir != keep_dir
-        {
-            fs::remove_dir_all(prev.dir).ok();
-        }
-        if let Some(old_dir) = persisted_ready_dir
-            && old_dir != keep_dir
-        {
-            fs::remove_dir_all(old_dir).ok();
-        }
-        receipt::sweep_old_stages(&self.updates, &self.updates);
-        if stage_root != self.updates.as_path() {
-            receipt::sweep_old_stages(stage_root, &self.updates);
-        }
-        Ok(())
-    }
-
     fn hand_off(&self, relaunch: bool) -> Result<(), String> {
         rune_core::marks::mark("update.handoff.start");
         let (dest, expected_parent, unpacked_bin_name) = match &self.kind {
@@ -441,7 +423,12 @@ impl Linux {
             .ok()
             .and_then(|s| s.clone())
             .ok_or_else(|| "No staged update ready to install.".to_owned())?;
-
+        delta::verify_staged_channel(
+            &self.updates,
+            &staged,
+            &self.staged,
+            &self.engine.feed_channel(),
+        )?;
         let uid = dirfd::effective_uid();
         use crate::store::ApplyFailureKind;
         let invalidate = |kind: ApplyFailureKind, reason: String| -> Result<(), String> {
@@ -581,7 +568,7 @@ impl Platform for Linux {
             FeedOutcome::NoTarget => {
                 return Err(format!(
                     "manifest for channel '{}' has no target {}",
-                    self.cfg.updater.feed_channel,
+                    self.engine.feed_channel(),
                     preferred.join(" or ")
                 ));
             }
@@ -781,6 +768,22 @@ impl Platform for Linux {
     }
     fn stage_allows_external_fallback(&self) -> bool {
         self.last_stage_allows_fallback.load(Ordering::Acquire)
+    }
+    fn set_feed_channel(
+        &self,
+        channel: &str,
+        switch: crate::feed::ChannelSwitch,
+        feed: Option<Arc<dyn Feed>>,
+    ) -> Result<(), String> {
+        delta::switch_feed_channel(
+            &self.engine,
+            &self.updates,
+            &self.last_candidate,
+            &self.staged,
+            channel,
+            switch,
+            feed,
+        )
     }
 }
 

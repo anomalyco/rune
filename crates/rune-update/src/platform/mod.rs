@@ -141,6 +141,22 @@ pub trait Platform: Send + Sync + 'static {
     fn stage_allows_external_fallback(&self) -> bool {
         true
     }
+
+    /// Switches this platform backend's active feed channel at runtime, discarding any cached
+    /// candidate or staged bundle belonging to a different channel.
+    ///
+    /// Uses `feed` when provided; otherwise derives a replacement feed via
+    /// [`crate::feed::Feed::with_channel`] using `switch.version_policy()`. Fails closed without
+    /// mutating the active feed or channel when unsupported or when neither `feed` nor
+    /// `Feed::with_channel` produces a replacement feed.
+    fn set_feed_channel(
+        &self,
+        _channel: &str,
+        _switch: crate::feed::ChannelSwitch,
+        _feed: Option<Arc<dyn crate::feed::Feed>>,
+    ) -> Result<(), String> {
+        Err("Runtime feed channel switching is not supported by this platform backend".to_owned())
+    }
 }
 
 /// Returns `false` for verification, signature, rollback, downgrade, equivocation, or

@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -144,6 +144,8 @@ pub struct StoreData {
     pub installed_release: Option<InstalledRelease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sequence: Option<SequenceState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sequences_by_channel: BTreeMap<String, SequenceState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_bundle: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,6 +162,56 @@ impl StoreData {
             .as_ref()
             .filter(|r| r.version == current_version && !r.sha256.is_empty())
             .map(|r| r.sha256.as_str())
+    }
+
+    /// Returns the monotonic sequence high-water mark for `channel`, falling back to legacy
+    /// [`Self::last_sequence`] only when `sequences_by_channel` is still empty and `channel`
+    /// matches `startup_channel`.
+    pub fn sequence_for_channel(
+        &self,
+        channel: &str,
+        startup_channel: &str,
+    ) -> Option<&SequenceState> {
+        if let Some(seq) = self.sequences_by_channel.get(channel) {
+            return Some(seq);
+        }
+        if self.sequences_by_channel.is_empty() && channel == startup_channel {
+            return self.last_sequence.as_ref();
+        }
+        None
+    }
+
+    /// Records a verified monotonic sequence high-water mark for `channel`.
+    ///
+    /// When upgrading from a legacy store (`sequences_by_channel` empty and `last_sequence` set),
+    /// seeds `startup_channel` from `last_sequence` first so anti-rollback protection is retained
+    /// on the original channel even after switching to another channel. Returns `true` if any
+    /// persisted field changed.
+    pub fn record_channel_sequence(
+        &mut self,
+        channel: &str,
+        startup_channel: &str,
+        seq: SequenceState,
+    ) -> bool {
+        let mut dirty = false;
+        if self.sequences_by_channel.is_empty()
+            && !startup_channel.is_empty()
+            && let Some(legacy) = self.last_sequence.clone()
+        {
+            self.sequences_by_channel
+                .insert(startup_channel.to_owned(), legacy);
+            dirty = true;
+        }
+        if self.sequences_by_channel.get(channel) != Some(&seq) {
+            self.sequences_by_channel
+                .insert(channel.to_owned(), seq.clone());
+            dirty = true;
+        }
+        if channel == startup_channel && self.last_sequence.as_ref() != Some(&seq) {
+            self.last_sequence = Some(seq);
+            dirty = true;
+        }
+        dirty
     }
 
     /// Records or increments `failed_apply` for `(version, digest, kind)`, resetting `count` to

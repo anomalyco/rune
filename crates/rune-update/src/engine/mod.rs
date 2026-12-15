@@ -5,11 +5,11 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::config::{DEFAULT_DOWNLOAD_TIMEOUT, DEFAULT_MANIFEST_TIMEOUT, UpdaterConfig};
-use crate::feed::{CheckCtx, Feed, FeedCandidate, FeedOutcome, ManifestCache};
+use crate::feed::{ChannelSwitch, CheckCtx, Feed, FeedCandidate, FeedOutcome, ManifestCache};
 use crate::model::{
     DeltaPatch, InstallKind, LinuxPkgKind, Payload, StagePhase, TargetArch, TargetOs,
     TargetPlatform, UpdateError,
@@ -54,11 +54,16 @@ impl Transport for ConfiguredTransport<'_> {
     }
 }
 
+struct ActiveFeed {
+    channel: String,
+    feed: Arc<dyn Feed>,
+}
+
 /// Coordinates feed checks, Ed25519 + monotonic-sequence validation, and streaming verified
 /// payload downloads/staging without owning any UI or OS-specific bundle layout logic.
 pub struct UpdateEngine {
     config: UpdaterConfig,
-    feed: Arc<dyn Feed>,
+    active: RwLock<ActiveFeed>,
     transport: Arc<dyn Transport>,
     store: Arc<dyn UpdateStore>,
     cache: ManifestCache,
@@ -71,9 +76,13 @@ impl UpdateEngine {
         transport: Arc<dyn Transport>,
         store: Arc<dyn UpdateStore>,
     ) -> Self {
+        let active = RwLock::new(ActiveFeed {
+            channel: config.feed_channel.clone(),
+            feed,
+        });
         Self {
             config,
-            feed,
+            active,
             transport,
             store,
             cache: ManifestCache::new(),
@@ -98,8 +107,65 @@ impl UpdateEngine {
         &self.transport
     }
 
-    pub fn feed(&self) -> &Arc<dyn Feed> {
-        &self.feed
+    /// Returns the currently active feed handle.
+    pub fn feed(&self) -> Arc<dyn Feed> {
+        self.active
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .feed
+            .clone()
+    }
+
+    /// Returns the currently active feed channel name.
+    pub fn feed_channel(&self) -> String {
+        self.active
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .channel
+            .clone()
+    }
+
+    fn active_snapshot(&self) -> (String, Arc<dyn Feed>) {
+        let guard = self.active.read().unwrap_or_else(|e| e.into_inner());
+        (guard.channel.clone(), guard.feed.clone())
+    }
+
+    /// Atomically switches this engine's active feed channel and underlying [`Feed`].
+    ///
+    /// Uses `replacement` when supplied; otherwise derives a replacement feed via
+    /// [`Feed::with_channel`] using `switch.version_policy()`. Clears the ETag manifest cache on
+    /// success and fails closed without mutating state if `channel` is invalid or neither
+    /// `replacement` nor [`Feed::with_channel`] produces a feed.
+    pub fn set_feed_channel(
+        &self,
+        channel: impl AsRef<str>,
+        switch: ChannelSwitch,
+        replacement: Option<Arc<dyn Feed>>,
+    ) -> Result<(), UpdateError> {
+        let next_channel = channel.as_ref().trim();
+        if !crate::feed::is_valid_channel_segment(next_channel) {
+            return Err(UpdateError::format(format!(
+                "invalid feed channel: {next_channel:?}"
+            )));
+        }
+        let mut guard = self.active.write().unwrap_or_else(|e| e.into_inner());
+        let new_feed = match replacement {
+            Some(feed) => feed,
+            None => guard
+                .feed
+                .with_channel(next_channel, switch.version_policy())
+                .ok_or_else(|| {
+                    UpdateError::unsupported(format!(
+                        "feed '{}' does not support runtime channel switching to '{next_channel}'",
+                        guard.feed.id()
+                    ))
+                })?,
+        };
+        guard.channel = next_channel.to_owned();
+        guard.feed = new_feed;
+        drop(guard);
+        self.cache.clear();
+        Ok(())
     }
 
     pub(crate) fn download_request(&self, url: &str) -> HttpRequest {
@@ -148,21 +214,29 @@ impl UpdateEngine {
             default_timeout: self.config.effective_manifest_timeout(),
         };
 
+        let (active_channel, active_feed) = self.active_snapshot();
         let ctx = CheckCtx {
             transport: &configured_transport,
             platform,
             current_version: &self.config.current_version,
             installed_sha256,
             build_channel: self.config.build_channel,
-            feed_channel: &self.config.feed_channel,
+            feed_channel: &active_channel,
             rollout_bucket,
             preferred_targets,
             cache: Some(&self.cache),
         };
 
-        let outcome = self.feed.check(&ctx)?;
+        let outcome = active_feed.check(&ctx)?;
         if let FeedOutcome::Available(ref cand) = outcome {
-            self.verify_candidate(cand, store_data.last_sequence.as_ref())?;
+            let seq_channel = if cand.channel.trim().is_empty() {
+                active_channel.as_str()
+            } else {
+                cand.channel.as_str()
+            };
+            let prev_seq =
+                store_data.sequence_for_channel(seq_channel, &self.config.feed_channel);
+            self.verify_candidate(cand, prev_seq)?;
         }
         Ok(outcome)
     }
@@ -178,7 +252,7 @@ impl UpdateEngine {
         if matches!(outcome, FeedOutcome::NoTarget) {
             return Err(UpdateError::format(format!(
                 "manifest for channel '{}' has no target for {}",
-                self.config.feed_channel,
+                self.feed_channel(),
                 platform.target_key()
             )));
         }
@@ -187,6 +261,7 @@ impl UpdateEngine {
 
     /// Resolves an external manual-download URL for `target_slug` from the configured [`Feed`].
     pub fn external_download_url(&self, target_slug: &str) -> Option<String> {
+        let (active_channel, active_feed) = self.active_snapshot();
         let os = TargetOs::current().unwrap_or(TargetOs::Linux);
         let arch = TargetArch::current().unwrap_or(TargetArch::X86_64);
         let install = match os {
@@ -200,12 +275,12 @@ impl UpdateEngine {
             current_version: &self.config.current_version,
             installed_sha256: None,
             build_channel: self.config.build_channel,
-            feed_channel: &self.config.feed_channel,
+            feed_channel: &active_channel,
             rollout_bucket: 0,
             preferred_targets: &[],
             cache: Some(&self.cache),
         };
-        self.feed.external_artifact_url(&ctx, target_slug)
+        active_feed.external_artifact_url(&ctx, target_slug)
     }
 
     /// Resolves **strictly** the canonical manual installer download URL for `installer_slug`
@@ -272,12 +347,17 @@ impl UpdateEngine {
         if let Some(seq_state) = next_seq
             && prev_seq != Some(&seq_state)
         {
+            let seq_channel = if cand.channel.trim().is_empty() {
+                self.feed_channel()
+            } else {
+                cand.channel.clone()
+            };
             self.store.modify(&mut |data| {
-                if data.last_sequence.as_ref() == Some(&seq_state) {
-                    return false;
-                }
-                data.last_sequence = Some(seq_state.clone());
-                true
+                data.record_channel_sequence(
+                    &seq_channel,
+                    &self.config.feed_channel,
+                    seq_state.clone(),
+                )
             })?;
         }
         Ok(())

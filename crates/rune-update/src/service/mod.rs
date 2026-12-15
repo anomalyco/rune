@@ -23,12 +23,17 @@ use crate::schedule::{
 };
 use crate::store::{FailedApply, MemoryUpdateStore, UpdateStore};
 
+mod channel;
+mod quit;
 mod worker;
 
 pub use self::worker::{
     Answer, MakePlatform, Progress, QuitDecision, QuitRequester, Snapshot, Ticket,
 };
-use self::worker::{Job, Message, Published, Worker, wake_all};
+use self::worker::{
+    ChannelSwitchPayload, Job, Message, PendingChannelSwitch, Published, Worker, wake_all,
+};
+pub use crate::feed::ChannelSwitch;
 
 fn is_ready_view(view: &View) -> bool {
     matches!(view, View::Ready(_) | View::DownloadRequired(_))
@@ -36,39 +41,41 @@ fn is_ready_view(view: &View) -> bool {
 
 /// Host service driving the updater state machine and off-UI task queue.
 pub struct UpdaterService {
-    state: State,
-    snapshot: Snapshot,
-    revision: u64,
+    pub(super) state: State,
+    pub(super) snapshot: Snapshot,
+    pub(super) revision: u64,
     progress_revision: u64,
     apply_error: Option<String>,
-    platform: OnceCell<Arc<dyn Platform>>,
-    hooks: Arc<dyn UpdateHooks>,
+    pub(super) platform: OnceCell<Arc<dyn Platform>>,
+    pub(super) hooks: Arc<dyn UpdateHooks>,
     quit_requester: Option<QuitRequester>,
-    pending_quit_attempt: Option<Attempt>,
+    pub(super) pending_quit_attempt: Option<Attempt>,
     jobs: rune_core::task::Queue<Job>,
     msg_tx: Sender<Message>,
     messages: Receiver<Message>,
     progress: Arc<Mutex<Published>>,
     observed: Arc<AtomicBool>,
     wakers: Arc<Mutex<Vec<Waker>>>,
-    stopped: Arc<AtomicBool>,
+    pub(super) stopped: Arc<AtomicBool>,
     next: Ticket,
-    own: HashSet<Ticket>,
-    answers: HashMap<Ticket, Answer>,
+    pub(super) own: HashSet<Ticket>,
+    pub(super) answers: HashMap<Ticket, Answer>,
     build_channel: BuildChannel,
     auto_check_enabled: bool,
     auto_install_on_ready: bool,
-    auto_install_attempted: Option<(String, Option<String>)>,
+    pub(super) auto_install_attempted: Option<(String, Option<String>)>,
     install_on_quit_opt_in: bool,
     auto_check: AutoCheckState,
-    stage_backoff: StageBackoff,
+    pub(super) stage_backoff: StageBackoff,
     failed_apply: Option<FailedApply>,
-    checked_digest: Option<(String, Option<String>)>,
-    staged_digest: Option<(String, Option<String>)>,
-    pending_staged_digest: Option<Option<String>>,
+    pub(super) checked_digest: Option<(String, Option<String>)>,
+    pub(super) staged_digest: Option<(String, Option<String>)>,
+    pub(super) pending_staged_digest: Option<Option<String>>,
+    pub(super) pending_channel_switch: Option<PendingChannelSwitch>,
+    pub(super) pending_channel_job: Option<ChannelSwitchPayload>,
     handoff_quit: bool,
-    install_on_quit_active: bool,
-    quit_handle: Option<std::thread::JoinHandle<()>>,
+    pub(super) install_on_quit_active: bool,
+    pub(super) quit_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for UpdaterService {
@@ -110,9 +117,10 @@ impl UpdaterService {
             check_interval: config.check_interval,
         };
         let mut platform_slot: Option<Arc<dyn Platform>> = None;
+        let mut active_channel = config.feed_channel.clone();
         let queue_name = format!("{}-updater", config.app_slug);
         let jobs = rune_core::task::queue(queue_name, move |job: Job| {
-            worker.handle(job, &mut platform_slot)
+            worker.handle(job, &mut platform_slot, &mut active_channel)
         });
         let init_ok = jobs.send(Job::Init(make)).is_ok();
         let snapshot = Snapshot {
@@ -153,6 +161,8 @@ impl UpdaterService {
             checked_digest: None,
             staged_digest: None,
             pending_staged_digest: None,
+            pending_channel_switch: None,
+            pending_channel_job: None,
             handoff_quit: false,
             install_on_quit_active: false,
             quit_handle: None,
@@ -307,36 +317,14 @@ impl UpdaterService {
 
     pub fn forget(&mut self, t: Ticket) {
         self.answers.remove(&t);
+        if self
+            .pending_channel_switch
+            .as_ref()
+            .is_some_and(|p| p.ticket == t)
+        {
+            self.own.insert(t);
+        }
         self.dispatch(Event::WaiterCancelled(t));
-    }
-
-    /// Pending quit-consent attempt awaiting host decision when no [`QuitRequester`] was injected.
-    pub fn pending_quit_consent(&self) -> Option<Attempt> {
-        self.pending_quit_attempt
-    }
-
-    /// Delivers [`Event::QuitApproved`] for an awaiting quit-consent attempt.
-    pub fn approve_quit(&mut self, attempt: Attempt) {
-        if self.pending_quit_attempt == Some(attempt) {
-            self.pending_quit_attempt = None;
-        }
-        self.dispatch(Event::QuitApproved(attempt));
-    }
-
-    /// Delivers [`Event::QuitCancelled`] for an awaiting quit-consent attempt.
-    pub fn cancel_quit(&mut self, attempt: Attempt) {
-        if self.pending_quit_attempt == Some(attempt) {
-            self.pending_quit_attempt = None;
-        }
-        self.dispatch(Event::QuitCancelled(attempt));
-    }
-
-    /// Delivers [`Event::QuitDeferred`] for an awaiting quit-consent attempt.
-    pub fn defer_quit(&mut self, attempt: Attempt) {
-        if self.pending_quit_attempt == Some(attempt) {
-            self.pending_quit_attempt = None;
-        }
-        self.dispatch(Event::QuitDeferred(attempt));
     }
 
     /// True once an active relaunch handoff handed off and the app must quit into the replacement
@@ -427,12 +415,20 @@ impl UpdaterService {
                     self.platform.set(platform).ok();
                     self.revision += 1;
                     self.dispatch(event);
+                    self.flush_pending_channel_switch();
                 }
-                Ok(Message::CandidateDigest(ver, digest)) => {
-                    self.checked_digest = Some((ver, digest));
+                Ok(Message::CandidateDigest(attempt, ver, digest)) => {
+                    if machine::active_attempt(&self.state) == Some(attempt) {
+                        self.checked_digest = Some((ver, digest));
+                    }
                 }
-                Ok(Message::StagedDigest(digest)) => {
-                    self.pending_staged_digest = Some(digest);
+                Ok(Message::StagedDigest(attempt, digest)) => {
+                    if machine::active_attempt(&self.state) == Some(attempt) {
+                        self.pending_staged_digest = Some(digest);
+                    }
+                }
+                Ok(Message::ChannelSwitchFailed(attempt, active_channel, err)) => {
+                    self.handle_channel_switch_failed(attempt, active_channel, err);
                 }
                 Ok(Message::FailedApply(failed_apply)) => {
                     self.failed_apply = failed_apply;
@@ -449,7 +445,12 @@ impl UpdaterService {
                         }
                     }
                 }
-                Ok(Message::Event(event)) => self.dispatch(event),
+                Ok(Message::Event(event)) => {
+                    if event == Event::Unavailable {
+                        self.cancel_pending_channel_switch(View::Disabled);
+                    }
+                    self.dispatch(event);
+                }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
@@ -480,55 +481,6 @@ impl UpdaterService {
             || (!had_pending_quit && self.pending_quit_attempt.is_some())
     }
 
-    /// Called when the host application is quitting. Only launches passive install-on-quit when
-    /// no relaunch handoff is active and a verified staged bundle sits idle in `Ready`.
-    ///
-    /// Latches `installs_on_quit()` to `true` across subsequent teardown calls, invokes
-    /// [`UpdateHooks::on_before_handoff`] synchronously on the caller thread, and runs
-    /// `platform.install_on_quit()` on a dedicated background thread (`"rune-update-ioq"`) joined
-    /// via [`Self::finish_quit`] or [`Self::take_quit_handle`].
-    pub fn quitting(&mut self) -> bool {
-        self.stopped.store(true, Ordering::Release);
-        let mut started_ioq = false;
-        if !self.install_on_quit_active
-            && self.installs_on_quit()
-            && self.hooks.holds_profile() != ProfileLease::NotHeld
-            && let Some(platform) = self.platform.get().cloned()
-        {
-            self.install_on_quit_active = true;
-            started_ioq = true;
-            self.hooks.on_before_handoff(HandoffKind::InstallOnQuit);
-            let platform_bg = platform.clone();
-            match std::thread::Builder::new()
-                .name("rune-update-ioq".to_owned())
-                .spawn(move || platform_bg.install_on_quit())
-            {
-                Ok(handle) => self.quit_handle = Some(handle),
-                Err(err) => {
-                    self.hooks.on_log(
-                        true,
-                        &format!("failed to spawn install-on-quit thread ({err}); running inline"),
-                    );
-                    platform.install_on_quit();
-                }
-            }
-        }
-        self.dispatch(Event::Disposed);
-        started_ioq
-    }
-
-    /// Joins the background `"rune-update-ioq"` install-on-quit worker thread, if running.
-    pub fn finish_quit(&mut self) {
-        if let Some(handle) = self.quit_handle.take() {
-            handle.join().ok();
-        }
-    }
-
-    /// Detaches and returns the background `"rune-update-ioq"` thread handle, if running.
-    pub fn take_quit_handle(&mut self) -> Option<std::thread::JoinHandle<()>> {
-        self.quit_handle.take()
-    }
-
     fn observe(&mut self) {
         let observed = self.is_manual_check_active();
         if self.observed.swap(observed, Ordering::Relaxed) != observed {
@@ -536,7 +488,7 @@ impl UpdaterService {
         }
     }
 
-    fn ticket(&mut self) -> Ticket {
+    pub(super) fn ticket(&mut self) -> Ticket {
         self.next += 1;
         self.next
     }
@@ -585,7 +537,7 @@ impl UpdaterService {
         !waiters.is_empty() && waiters.iter().all(|w| self.own.contains(w))
     }
 
-    fn dispatch(&mut self, mut event: Event) {
+    pub(super) fn dispatch(&mut self, mut event: Event) {
         let was_ready = is_ready_view(&self.snapshot.state);
         let stage_succeeded = matches!(&event, Event::StageSucceeded(_));
         let check_settled = matches!(
@@ -599,7 +551,10 @@ impl UpdaterService {
                     self.pending_quit_attempt = None;
                 }
             }
-            Event::Disposed => self.pending_quit_attempt = None,
+            Event::Disposed => {
+                self.pending_quit_attempt = None;
+                self.cancel_pending_channel_switch(self.snapshot.state.clone());
+            }
             Event::StageSucceeded(_) => self.stage_backoff.reset(),
             Event::StageFailed(attempt, err) | Event::StageFallback(attempt, _, err) => {
                 if let Some(version) = self.staging_version(*attempt).map(str::to_owned) {
@@ -672,7 +627,19 @@ impl UpdaterService {
 
     fn run(&mut self, effect: Effect) {
         match effect {
-            Effect::Check(a) => self.send(Job::Check(a)),
+            Effect::Check(a) => {
+                if let Some(payload) = self.pending_channel_job.take() {
+                    self.send(Job::SwitchChannel {
+                        attempt: a,
+                        channel: payload.channel,
+                        previous_channel: payload.previous_channel,
+                        switch: payload.switch,
+                        feed: payload.feed,
+                    });
+                } else {
+                    self.send(Job::Check(a));
+                }
+            }
             Effect::Stage(a) => {
                 if let Ok(mut p) = self.progress.lock() {
                     *p = Published::default();
@@ -756,6 +723,17 @@ impl UpdaterService {
             let event = match err.0 {
                 Job::Init(_) => Event::Unavailable,
                 Job::Check(a) => Event::CheckFailed(a, reason),
+                Job::SwitchChannel {
+                    attempt,
+                    previous_channel,
+                    ..
+                } => {
+                    if self.snapshot.channel != previous_channel {
+                        self.snapshot.channel = previous_channel;
+                        self.revision += 1;
+                    }
+                    Event::CheckFailed(attempt, reason)
+                }
                 Job::Stage(a) => Event::StageFailed(a, reason),
                 Job::Install(a, _) => Event::RestartFailed(a, reason),
                 Job::External(a, _) => Event::ExternalFailed(a, reason),

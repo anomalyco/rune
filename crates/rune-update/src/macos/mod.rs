@@ -101,12 +101,13 @@ impl Default for MacUpdateConfig {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Staged {
-    pub(super) version: String,
-    pub(super) dir: PathBuf,
-    pub(super) app: PathBuf,
-    pub(super) sha256: String,
-    pub(super) meta: Option<receipt::StagedMeta>,
+pub(crate) struct Staged {
+    pub(crate) version: String,
+    pub(crate) dir: PathBuf,
+    pub(crate) app: PathBuf,
+    pub(crate) sha256: String,
+    pub(crate) meta: Option<receipt::StagedMeta>,
+    pub(crate) channel: Option<String>,
 }
 
 fn current_mac_platform() -> TargetPlatform {
@@ -149,7 +150,7 @@ pub struct MacPlatform {
     hooks: Arc<dyn UpdateHooks>,
     install_on_quit_flag: AtomicBool,
     found: Mutex<Option<FeedCandidate>>,
-    pub(super) staged: Mutex<Option<Staged>>,
+    pub(crate) staged: Mutex<Option<Staged>>,
     last_install_failure: Mutex<Option<crate::platform::LastApplyFailure>>,
     pub(super) last_stage_allows_fallback: AtomicBool,
 }
@@ -242,6 +243,36 @@ impl MacPlatform {
         self.install_on_quit_flag.store(enabled, Ordering::Release);
     }
 
+    pub(super) fn active_feed_channel(&self) -> String {
+        self.engine
+            .as_ref()
+            .map(|e| e.feed_channel())
+            .unwrap_or_else(|| self.config.feed_channel.clone())
+    }
+
+    fn verify_staged_channel(&self, staged: &Staged) -> Result<(), String> {
+        let active = self.active_feed_channel();
+        let in_mem_mismatch = staged
+            .channel
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|ch| ch != active.trim());
+        let disk_mismatch = receipt::read_staged_receipt(&self.updates_dir)
+            .is_some_and(|r| !r.matches_channel(&active));
+        if in_mem_mismatch || disk_mismatch {
+            if let Ok(mut slot) = self.staged.lock() {
+                *slot = None;
+            }
+            receipt::clear_staged_receipt(&self.updates_dir);
+            std::fs::remove_dir_all(&staged.dir).ok();
+            return Err(format!(
+                "refusing to apply staged update from a different channel (active channel: '{active}')"
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn check_gatekeeper(&self) -> bool {
         if let Some(require) = self.mac_config.require_gatekeeper {
             return require;
@@ -322,6 +353,7 @@ impl MacPlatform {
             .ok()
             .and_then(|s| s.clone())
             .ok_or_else(|| "No staged update ready to install.".to_owned())?;
+        self.verify_staged_channel(&staged)?;
         if let Err(e) = self.verify_staged(&staged, self.check_gatekeeper()) {
             if let Ok(mut slot) = self.staged.lock() {
                 *slot = None;
@@ -391,6 +423,7 @@ impl MacPlatform {
             .ok()
             .and_then(|s| s.clone())
             .ok_or_else(|| "No staged update ready to install.".to_owned())?;
+        self.verify_staged_channel(&staged)?;
         if let Err(e) = self.verify_staged(&staged, relaunch && self.check_gatekeeper()) {
             let msg = e.to_string();
             if let Ok(mut slot) = self.last_install_failure.lock() {
@@ -605,6 +638,28 @@ impl Platform for MacPlatform {
     }
     fn stage_allows_external_fallback(&self) -> bool {
         self.last_stage_allows_fallback.load(Ordering::Acquire)
+    }
+
+    fn set_feed_channel(
+        &self,
+        channel: &str,
+        switch: crate::feed::ChannelSwitch,
+        feed: Option<Arc<dyn crate::feed::Feed>>,
+    ) -> Result<(), String> {
+        let engine = self
+            .engine
+            .as_ref()
+            .ok_or_else(|| "No update feed engine configured".to_owned())?;
+        let previous = engine.feed_channel();
+        engine
+            .set_feed_channel(channel, switch, feed)
+            .map_err(|e| e.to_string())?;
+        let next = engine.feed_channel();
+        if let Ok(mut slot) = self.found.lock() {
+            *slot = None;
+        }
+        self.discard_mismatched_stage(&previous, &next);
+        Ok(())
     }
 }
 

@@ -11,6 +11,7 @@ use std::time::Duration;
 use rune_core::Waker;
 use rune_core::time::{Instant, now};
 
+use crate::feed::{ChannelSwitch, Feed};
 use crate::hooks::UpdateHooks;
 use crate::machine::{Attempt, Event, Target, View};
 use crate::platform::{Platform, StageStep};
@@ -69,9 +70,29 @@ pub enum Answer {
     Installed(Result<(), String>),
 }
 
+pub(super) struct ChannelSwitchPayload {
+    pub(super) channel: String,
+    pub(super) previous_channel: String,
+    pub(super) switch: ChannelSwitch,
+    pub(super) feed: Option<Arc<dyn Feed>>,
+}
+
+pub(super) struct PendingChannelSwitch {
+    pub(super) ticket: Ticket,
+    pub(super) previous_channel: String,
+    pub(super) payload: ChannelSwitchPayload,
+}
+
 pub(super) enum Job {
     Init(MakePlatform),
     Check(Attempt),
+    SwitchChannel {
+        attempt: Attempt,
+        channel: String,
+        previous_channel: String,
+        switch: ChannelSwitch,
+        feed: Option<Arc<dyn Feed>>,
+    },
     Stage(Attempt),
     Install(Attempt, Option<String>),
     External(Attempt, String),
@@ -86,8 +107,9 @@ pub(super) enum Message {
         Option<FailedApply>,
         Option<String>,
     ),
-    CandidateDigest(String, Option<String>),
-    StagedDigest(Option<String>),
+    CandidateDigest(Attempt, String, Option<String>),
+    StagedDigest(Attempt, Option<String>),
+    ChannelSwitchFailed(Attempt, String, String),
     FailedApply(Option<FailedApply>),
     Tick,
     Event(Event),
@@ -225,7 +247,12 @@ impl Worker {
         }
     }
 
-    pub(super) fn handle(&self, job: Job, slot: &mut Option<Arc<dyn Platform>>) -> ControlFlow<()> {
+    pub(super) fn handle(
+        &self,
+        job: Job,
+        slot: &mut Option<Arc<dyn Platform>>,
+        active_channel: &mut String,
+    ) -> ControlFlow<()> {
         // Always drain already-queued persistence jobs even during shutdown so pending store
         // writes are never dropped; skip network/staging/check work once stopped.
         match job {
@@ -305,7 +332,7 @@ impl Worker {
                             && let Some((pv, digest)) = platform.pending_version_digest()
                             && pv == *ver
                         {
-                            let _ = self.send(Message::CandidateDigest(pv, digest));
+                            let _ = self.send(Message::CandidateDigest(a, pv, digest));
                         }
                         Event::CheckSucceeded(a, target)
                     }
@@ -326,7 +353,7 @@ impl Worker {
                 let event =
                     match platform.stage(&|step, done, total| self.staged(step, done, total)) {
                         Ok(()) => {
-                            let _ = self.send(Message::StagedDigest(platform.staged_digest()));
+                            let _ = self.send(Message::StagedDigest(a, platform.staged_digest()));
                             Event::StageSucceeded(a)
                         }
                         Err(e) => match platform
@@ -425,6 +452,57 @@ impl Worker {
                     Err(e) => Event::ExternalFailed(a, e),
                 };
                 if self.send(Message::Event(event)) {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                }
+            }
+            Job::SwitchChannel {
+                attempt,
+                channel,
+                switch,
+                feed,
+                ..
+            } => {
+                let Some(platform) = slot.as_ref() else {
+                    return ControlFlow::Break(());
+                };
+                if let Err(err) = platform.set_feed_channel(&channel, switch, feed) {
+                    let ok = self.send(Message::ChannelSwitchFailed(
+                        attempt,
+                        active_channel.clone(),
+                        err,
+                    ));
+                    rune_core::task::idle();
+                    return if ok {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(())
+                    };
+                }
+                if *active_channel != channel {
+                    if let Err(err) = self.store.clear_ready() {
+                        eprintln!(
+                            "updater: failed to clear persisted ready version on channel switch: {err}"
+                        );
+                    }
+                    *active_channel = channel;
+                }
+                let event = match platform.check() {
+                    Ok(target) => {
+                        if let Some(Target::Restart(ref ver)) = target
+                            && let Some((pv, digest)) = platform.pending_version_digest()
+                            && pv == *ver
+                        {
+                            let _ = self.send(Message::CandidateDigest(attempt, pv, digest));
+                        }
+                        Event::CheckSucceeded(attempt, target)
+                    }
+                    Err(e) => Event::CheckFailed(attempt, e),
+                };
+                let ok = self.send(Message::Event(event));
+                rune_core::task::idle();
+                if ok {
                     ControlFlow::Continue(())
                 } else {
                     ControlFlow::Break(())
