@@ -135,6 +135,7 @@ impl RuntimeCore {
             press_mods,
             velocity,
             time,
+            frame_id: self.frame.frame_seq,
             telemetry: self.pointer.current_telemetry_with_touch(true),
         }
     }
@@ -231,6 +232,7 @@ impl RuntimeCore {
                             screen: self.screen_at(pos.0, pos.1),
                             velocity: [0.0; 2],
                             time,
+                            frame_id: self.frame.frame_seq,
                             ..active.last_drag
                         }
                     }
@@ -282,6 +284,7 @@ impl RuntimeCore {
                     screen: self.screen_at(pos.0, pos.1),
                     velocity: [0.0; 2],
                     time,
+                    frame_id: self.frame.frame_seq,
                     ..active.last_drag
                 }
             }
