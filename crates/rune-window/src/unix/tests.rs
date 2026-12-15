@@ -536,3 +536,172 @@ fn wayland_set_parent_rejects_cross_display_and_self_parent() {
     assert!(!can_set_wayland_parent(0x1000, child, 0x1000, child), "self-parent must be rejected");
     assert!(!can_set_wayland_parent(0, child, 0, parent), "null display must be rejected");
 }
+
+#[test]
+fn event_sink_coalesces_92_configure_burst_preserving_interleaved_events_and_slot() {
+    use crate::dpi::{PhysicalPosition, PhysicalSize};
+    use crate::event::{DeviceId, WindowEvent};
+    use crate::unix::{EventSink, QueuedEvent};
+    use crate::window::WindowId;
+
+    let mut sink = EventSink::new();
+    let win = WindowId(1);
+    for i in 1u32..=92 {
+        sink.push_window_event(
+            WindowEvent::CursorMoved {
+                device_id: DeviceId::dummy(),
+                position: PhysicalPosition::new(f64::from(i), f64::from(i) * 2.0),
+            },
+            win,
+        );
+        if i == 1 {
+            sink.push_window_event(WindowEvent::Occluded(false), win);
+        }
+        sink.push_resized_coalesced(PhysicalSize::new(800 + i, 600 + i), win);
+    }
+    sink.push_window_event(
+        WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(999.0, 999.0),
+        },
+        win,
+    );
+
+    let drained: Vec<QueuedEvent> = sink.drain().collect();
+    assert_eq!(drained.len(), 95);
+    assert!(matches!(
+        &drained[1],
+        QueuedEvent::Window { window_id, event: WindowEvent::Occluded(false) } if *window_id == win
+    ));
+
+    let resize_positions: Vec<(usize, PhysicalSize<u32>)> = drained
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, ev)| match ev {
+            QueuedEvent::Window { window_id, event: WindowEvent::Resized(sz) }
+                if *window_id == win =>
+            {
+                Some((idx, *sz))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resize_positions, vec![(93, PhysicalSize::new(892, 692))]);
+
+    let cursor_xs: Vec<f64> = drained
+        .iter()
+        .filter_map(|ev| match ev {
+            QueuedEvent::Window {
+                window_id,
+                event: WindowEvent::CursorMoved { position, .. },
+            } if *window_id == win => Some(position.x),
+            _ => None,
+        })
+        .collect();
+    let mut expected_xs: Vec<f64> = (1u32..=92).map(f64::from).collect();
+    expected_xs.push(999.0);
+    assert_eq!(cursor_xs, expected_xs);
+}
+
+#[test]
+fn event_sink_resize_coalescing_isolates_windows_and_respects_barriers_and_round_trips() {
+    use crate::dpi::PhysicalSize;
+    use crate::event::WindowEvent;
+    use crate::unix::{EventSink, QueuedEvent};
+    use crate::window::WindowId;
+
+    let w1 = WindowId(1);
+    let w2 = WindowId(2);
+    let a = PhysicalSize::new(640, 480);
+    let b = PhysicalSize::new(800, 600);
+    let c = PhysicalSize::new(1024, 768);
+    let d = PhysicalSize::new(1280, 720);
+
+    // Multi-window isolation (including cross-window barriers).
+    let mut sink = EventSink::new();
+    sink.push_resized_coalesced(a, w1);
+    sink.push_resized_coalesced(b, w2);
+    sink.push_scale_factor_changed(w2, 2.0, c);
+    sink.push_resized_coalesced(c, w1);
+    sink.push_resized_coalesced(d, w2);
+    let drained: Vec<QueuedEvent> = sink.drain().collect();
+    assert_eq!(drained.len(), 4);
+    assert!(matches!(
+        &drained[0],
+        QueuedEvent::Window { window_id, event: WindowEvent::Resized(s) }
+            if *window_id == w2 && *s == b
+    ));
+    assert!(matches!(
+        &drained[1],
+        QueuedEvent::ScaleFactorChanged { window_id, .. } if *window_id == w2
+    ));
+    assert!(matches!(
+        &drained[2],
+        QueuedEvent::Window { window_id, event: WindowEvent::Resized(s) }
+            if *window_id == w1 && *s == c
+    ));
+    assert!(matches!(
+        &drained[3],
+        QueuedEvent::Window { window_id, event: WindowEvent::Resized(s) }
+            if *window_id == w2 && *s == d
+    ));
+
+    // ScaleFactorChanged barrier: [A, B, ScaleFactorChanged, C, D] -> [B, ScaleFactorChanged, D].
+    sink.push_resized_coalesced(a, w1);
+    sink.push_resized_coalesced(b, w1);
+    sink.push_scale_factor_changed(w1, 1.5, b);
+    sink.push_resized_coalesced(c, w1);
+    sink.push_resized_coalesced(d, w1);
+    let drained: Vec<QueuedEvent> = sink.drain().collect();
+    assert_eq!(drained.len(), 3);
+    assert!(matches!(
+        &drained[0],
+        QueuedEvent::Window { window_id, event: WindowEvent::Resized(s) }
+            if *window_id == w1 && *s == b
+    ));
+    assert!(matches!(
+        &drained[1],
+        QueuedEvent::ScaleFactorChanged { window_id, .. } if *window_id == w1
+    ));
+    assert!(matches!(
+        &drained[2],
+        QueuedEvent::Window { window_id, event: WindowEvent::Resized(s) }
+            if *window_id == w1 && *s == d
+    ));
+
+    // CloseRequested and Destroyed barriers stop coalescing for the same window.
+    for barrier in [WindowEvent::CloseRequested, WindowEvent::Destroyed] {
+        sink.push_resized_coalesced(a, w1);
+        sink.push_resized_coalesced(b, w1);
+        sink.push_window_event(barrier.clone(), w1);
+        sink.push_resized_coalesced(c, w1);
+        sink.push_resized_coalesced(d, w1);
+        let drained: Vec<QueuedEvent> = sink.drain().collect();
+        assert_eq!(drained.len(), 3);
+        assert!(matches!(
+            &drained[0],
+            QueuedEvent::Window { window_id, event: WindowEvent::Resized(s) }
+                if *window_id == w1 && *s == b
+        ));
+        assert!(matches!(
+            &drained[1],
+            QueuedEvent::Window { window_id, event } if *window_id == w1 && *event == barrier
+        ));
+        assert!(matches!(
+            &drained[2],
+            QueuedEvent::Window { window_id, event: WindowEvent::Resized(s) }
+                if *window_id == w1 && *s == d
+        ));
+    }
+
+    // Round-trip [Resized(B), Resized(A)] coalesces to [Resized(A)].
+    sink.push_resized_coalesced(b, w1);
+    sink.push_resized_coalesced(a, w1);
+    let drained: Vec<QueuedEvent> = sink.drain().collect();
+    assert_eq!(drained.len(), 1);
+    assert!(matches!(
+        &drained[0],
+        QueuedEvent::Window { window_id, event: WindowEvent::Resized(s) }
+            if *window_id == w1 && *s == a
+    ));
+}
