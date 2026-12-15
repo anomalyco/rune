@@ -357,3 +357,136 @@ fn popup_row_metrics_selected_fill_paints_selected_option_without_clobbering_hig
     assert_eq!(legacy.fill, SEL_FILL);
     assert!((legacy.layer_opacity - 0.5).abs() < 0.01);
 }
+
+#[test]
+fn select_focus_highlight_and_behavior_forwards_across_inline_and_field() {
+    use rune::{PhysicalInput, PhysicalKeyCode};
+
+    const HL: Color = Color { r: 0.18, g: 0.48, b: 0.92, a: 0.35 };
+
+    struct App {
+        state: crate::SelectState,
+        current: String,
+        appearance: SelectAppearance,
+        use_hl: bool,
+        custom_hl: Option<Color>,
+        force_focus: bool,
+        autofocus: bool,
+        web_focus: bool,
+    }
+
+    fn view(s: &App, cx: &mut Cx<App>) -> El {
+        if s.web_focus {
+            cx.web_focus();
+        }
+        let k = Kit::neutral(true);
+        let opts = [
+            SelectOption::new("alpha", "Alpha"),
+            SelectOption::new("beta", "Beta"),
+            SelectOption::new("gamma", "Gamma"),
+        ];
+        let mut layer = Vec::new();
+        let mut sel = Select::options("pick", &opts)
+            .appearance(s.appearance)
+            .current(Some(&s.current))
+            .open_state(&s.state, |a: &mut App| &mut a.state)
+            .step_closed(true)
+            .key_repeat(false)
+            .press_on_return(true)
+            .autofocus(s.autofocus)
+            .popup_autofocus(true)
+            .emit_position_in_set(false)
+            .on_choose(|a: &mut App, id, _| a.current = id.to_owned());
+        if s.force_focus {
+            sel = sel.state(crate::State::Focus);
+        }
+        if s.use_hl {
+            sel = sel.focus_highlight(true);
+        }
+        if let Some(col) = s.custom_hl {
+            sel = sel.focus_highlight_color(col);
+        }
+        let trigger = sel.build(&k, &mut layer);
+        root(col().w_full().h_full().padding(16.0).child(trigger), layer)
+    }
+
+    let k = Kit::neutral(true);
+    for appearance in [SelectAppearance::Inline, SelectAppearance::Field] {
+        // Static State::Focus with focus_highlight_color paints custom highlight fill (no border_focus outline).
+        let rt_static = settled(
+            App {
+                state: crate::SelectState::new(),
+                current: "beta".into(),
+                appearance,
+                use_hl: false,
+                custom_hl: Some(HL),
+                force_focus: true,
+                autofocus: false,
+                web_focus: false,
+            },
+            view,
+            (400.0, 300.0),
+        );
+        let trig = find_el(&rt_static, "pick-trigger");
+        let expected_fill = match appearance {
+            SelectAppearance::Inline => HL,
+            SelectAppearance::Field => crate::over(HL, k.c.bg_base),
+        };
+        assert!(
+            color_close(trig.effective_fill, expected_fill),
+            "appearance={appearance:?}: expected focus highlight fill {expected_fill:?}, got {:?}",
+            trig.effective_fill,
+        );
+
+        // Keyboard focus + Enter opens popup; popup_autofocus focuses "beta" under web_focus;
+        // emit_position_in_set(false) omits position/setSize; option uses custom HL color.
+        let mut rt = settled(
+            App {
+                state: crate::SelectState::new(),
+                current: "beta".into(),
+                appearance,
+                use_hl: true,
+                custom_hl: Some(HL),
+                force_focus: false,
+                autofocus: true,
+                web_focus: true,
+            },
+            view,
+            (400.0, 300.0),
+        );
+        rt.update(|_, tx| tx.focus("pick-trigger", true));
+        rt.frame(0.0);
+
+        // Held Down repeat while closed is blocked by key_repeat(false).
+        let mods = Mods::default();
+        rt.physical_key_input(
+            PhysicalInput::Key {
+                key: PhysicalKeyCode::ArrowDown,
+                mods,
+                pressed: true,
+                repeat: true,
+                text: None,
+                consumed_mods: Mods::default(),
+            },
+            KeyEvent { key: Key::Down, mods },
+            None,
+        );
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.current, "beta");
+
+        // Non-repeat Enter opens via press_on_return(true).
+        press_key(&mut rt, Key::Enter);
+        assert!(rt.state.state.is_open(), "appearance={appearance:?}: Enter must open select");
+        let opt_beta = find_el(&rt, "pick-option-beta");
+        assert!(opt_beta.focused, "appearance={appearance:?}: popup_autofocus must focus active option");
+        assert!(
+            color_close(opt_beta.effective_fill, HL),
+            "appearance={appearance:?}: focused option must use custom focus_highlight_color, got {:?}",
+            opt_beta.effective_fill,
+        );
+        let tree = rt.accessibility_json();
+        let a11y_beta = find_a11y(&tree, "pick-option-beta").expect("pick-option-beta");
+        assert!(a11y_beta["position"].is_null());
+        assert!(a11y_beta["setSize"].is_null());
+    }
+}

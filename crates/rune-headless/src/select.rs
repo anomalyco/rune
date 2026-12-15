@@ -239,6 +239,11 @@ pub struct Select {
     state_lens: Option<Lens<SelectState>>,
     disabled: bool,
     step_closed: bool,
+    key_repeat: bool,
+    press_on_return: bool,
+    autofocus: bool,
+    popup_autofocus: bool,
+    emit_position_in_set: bool,
     has_popup: bool,
     key_options_by_index: bool,
     emit_active_descendant: bool,
@@ -282,6 +287,11 @@ impl Select {
             state_lens: None,
             disabled: false,
             step_closed: false,
+            key_repeat: true,
+            press_on_return: false,
+            autofocus: false,
+            popup_autofocus: false,
+            emit_position_in_set: true,
             has_popup: true,
             key_options_by_index: false,
             emit_active_descendant: true,
@@ -381,7 +391,7 @@ impl Select {
     floating_builder_setters!(trigger_floating:);
     builder_setters!(
         (opt_str: current, highlighted)
-        (set(bool): match_current_by_id, disabled, step_closed, has_popup, key_options_by_index, emit_active_descendant, modal_wheel_outside)
+        (set(bool): match_current_by_id, disabled, step_closed, key_repeat, press_on_return, autofocus, popup_autofocus, emit_position_in_set, has_popup, key_options_by_index, emit_active_descendant, modal_wheel_outside)
         (some_into(String): label)
         (into(String): placeholder)
         (some(El): surface, rows_container)
@@ -472,7 +482,28 @@ impl Select {
                 .controls(content_key(&self.key));
         }
         if !self.disabled {
-            apply_opt!(trigger; compose_state_tx(self.state_lens.clone(), self.toggle.take(), SelectEvent::Toggle) => on_press);
+            if self.press_on_return {
+                trigger = trigger.press_on_return();
+            }
+            if self.autofocus {
+                trigger = trigger.autofocus();
+            }
+            if let Some(toggle) =
+                compose_state_tx(self.state_lens.clone(), self.toggle.take(), SelectEvent::Toggle)
+            {
+                let handler = if self.key_repeat {
+                    toggle
+                } else {
+                    TxHandler::from_erased(move |s, tx| {
+                        if tx.key_repeat() {
+                            tx.live_only();
+                            return;
+                        }
+                        toggle.call(s, tx);
+                    })
+                };
+                trigger = trigger.on_press(handler);
+            }
             if self.step_closed
                 && !open
                 && let Some(step) = self.choose.clone()
@@ -483,9 +514,14 @@ impl Select {
                     .map(|opt| (opt.id.clone(), opt.disabled))
                     .collect();
                 let current = self.current.clone();
+                let allow_repeat = self.key_repeat;
                 trigger = trigger.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
                     if ev.mods != Mods::default() || !matches!(ev.key, Key::Up | Key::Down) {
                         return false;
+                    }
+                    if !allow_repeat && tx.key_repeat() {
+                        tx.live_only();
+                        return true;
                     }
                     let Some(next) =
                         step_select_option(&options, current.as_deref(), ev.key == Key::Down)
@@ -585,14 +621,22 @@ impl Select {
                 .visual(visual);
             apply_opt!(h_item; detail => description);
             let mut item = h_item
-                .build_virtual_option_selected(i, count, is_active)
+                .build_option_selected(self.emit_position_in_set.then_some((i, count)), is_active)
                 .key(row_key)
                 .focusable(!opt.disabled);
+            if self.popup_autofocus && is_active && !opt.disabled {
+                item = item.autofocus();
+            }
             if !opt.disabled && (self.state_lens.is_some() || self.choose.is_some()) {
                 let lens = self.state_lens.clone();
                 let cb = self.choose.clone();
                 let id = opt.id.clone();
+                let allow_repeat = self.key_repeat;
                 item = item.chain_on_press(TxHandler::from_erased(move |mut s, tx| {
+                    if !allow_repeat && tx.key_repeat() {
+                        tx.live_only();
+                        return;
+                    }
                     if let Some(lens) = &lens {
                         lens(s.reborrow()).close();
                     }

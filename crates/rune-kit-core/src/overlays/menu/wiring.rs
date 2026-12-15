@@ -6,8 +6,10 @@ use std::time::Duration;
 
 use rune::{BoolHandler, Color, El, Key, KeyEvent, StateAccess, Tx, TxHandler, el};
 
+use super::super::overlay::Placement;
+use super::super::popover::anchored;
 use super::{MenuEntry, aim};
-use crate::MenuCheckPlacement;
+use crate::{Kit, MenuCheckPlacement, headless};
 
 /// How long the pointer rests on a row before its submenu opens.
 pub(super) const SUBMENU_HOVER_DELAY: Duration = Duration::from_millis(200);
@@ -23,6 +25,50 @@ pub(super) type Closers = Rc<[SetOpen]>;
 /// instead of letting them fall through to a non-modal dismiss scrim beneath.
 pub(super) fn shield_surface(e: El) -> El {
     e.hit().on_press(TxHandler::any(|tx| tx.live_only())).preserve_focus_on_press(true)
+}
+
+/// Pushes a non-modal anchored menu surface (and optional dismiss scrim + Escape handler) into
+/// `layer`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_non_modal_overlay(
+    k: &Kit,
+    layer: &mut Vec<El>,
+    scrim: String,
+    dismiss: Option<TxHandler>,
+    explicit_focus_return: Option<String>,
+    surface: El,
+    anchor_key: &str,
+    placement: Placement,
+    gutter: f32,
+    wheel_outside: bool,
+    secondary_repost: Option<bool>,
+) {
+    let surface = match dismiss {
+        Some(close) => {
+            let middle = close.clone();
+            let mut scrim_el = headless::scrim_handler(scrim, close.clone())
+                .hover_passes_below()
+                .anchored_backdrop(anchor_key)
+                .on_middle_press(middle);
+            if wheel_outside {
+                scrim_el = scrim_el.wheel_dismiss_below(true);
+            }
+            if let Some(repost) = secondary_repost {
+                scrim_el = scrim_el.modal_secondary_repost(repost);
+            }
+            layer.push(scrim_el);
+            let escape_close = match explicit_focus_return {
+                Some(target) => TxHandler::from_erased(move |s, tx| {
+                    close.call(s, tx);
+                    tx.return_focus(target.clone(), true);
+                }),
+                None => close,
+            };
+            shield_surface(surface).on_escape_handler(escape_close)
+        }
+        None => surface,
+    };
+    layer.push(anchored(k, surface, anchor_key, placement, gutter));
 }
 
 #[derive(Default)]
@@ -59,10 +105,48 @@ pub(super) fn trigger_built_this_commit(key: &str) -> bool {
     store.entries.iter().any(|(k, g)| k == key && *g == commit)
 }
 
+/// Resolves a menu's anchor key, placement, and gutter, pushing any virtual rect/point anchor
+/// into `layer`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_anchor(
+    layer: &mut Vec<El>,
+    menu_key: &str,
+    anchor_key: &str,
+    scope_key: Option<&str>,
+    anchor_rect: Option<[f32; 4]>,
+    at: Option<(f32, f32)>,
+    placement: Placement,
+    gutter: f32,
+) -> (Placement, f32, String) {
+    match (anchor_rect, at) {
+        (Some([x, y, w, h]), _) => {
+            let rect_key = [menu_key, "-anchor"].concat();
+            push_virtual_anchor(
+                layer,
+                menu_key,
+                scope_key,
+                el().key(rect_key.clone()).absolute(x, y).size(w, h).unmirrored().a11y_hidden(),
+            );
+            (placement, gutter, rect_key)
+        }
+        (None, Some((x, y))) => {
+            let point = [menu_key, "-point"].concat();
+            push_virtual_anchor(
+                layer,
+                menu_key,
+                scope_key,
+                el().key(point.clone()).absolute(x, y).size(0.0, 0.0).unmirrored().a11y_hidden(),
+            );
+            (Placement::BottomStart, 0.0, point)
+        }
+        (None, None) => (placement, gutter, anchor_key.to_owned()),
+    }
+}
+
 /// Pushes a synthetic point or rect anchor into `layer`, wrapping it in an
 /// [`El::anchored_backdrop`] container tied to `scope_key` when a mounted trigger exists so the
 /// anchor (and overlays chained from it) join any enclosing modal scope and lift above it.
-pub(super) fn push_virtual_anchor(
+fn push_virtual_anchor(
     layer: &mut Vec<El>,
     menu_key: &str,
     scope_key: Option<&str>,
@@ -161,6 +245,7 @@ pub(super) struct Look {
     pub(super) check_placement: Option<MenuCheckPlacement>,
     pub(super) check_color: Option<Color>,
     pub(super) selected_fill: Option<Color>,
+    pub(super) keybind_shortcuts: Option<bool>,
 }
 
 #[derive(Clone, Copy)]

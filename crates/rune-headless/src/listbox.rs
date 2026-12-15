@@ -25,6 +25,58 @@ fn item_key(list_key: &str, item_id: &str) -> String {
     [list_key, "-item-", item_id].concat()
 }
 
+/// Decorates `el` as a WAI-ARIA `listbox` container (`role="listbox"`) with focus-group routing,
+/// optional accessible name, orientation, `aria-multiselectable`, and `aria-activedescendant`.
+pub fn aria_listbox(
+    el: El,
+    label: Option<&str>,
+    orientation: Option<Orientation>,
+    multiselectable: bool,
+    active_descendant: Option<&str>,
+) -> El {
+    let mut e = el.role("listbox").focus_group();
+    if let Some(lbl) = label.and_then(nonblank) {
+        e = e.label(lbl);
+    }
+    if let Some(o) = orientation {
+        e = e.orientation(o);
+    }
+    if multiselectable {
+        e = e.multiselectable(true);
+    }
+    if let Some(active) = active_descendant.and_then(nonblank) {
+        e = e.active_descendant(active);
+    }
+    e
+}
+
+/// Decorates `el` as a WAI-ARIA `option` (`role="option"`), optionally omitting
+/// `aria-posinset`/`aria-setsize` when `pos_in_set` is `None` (for virtualized or filtered lists).
+///
+/// `pos_in_set`, when `Some((pos, size))`, carries 1-based `(position, set_size)` values forwarded
+/// to [`El::position_in_set`].
+pub fn aria_option(
+    el: El,
+    label: Option<&str>,
+    selected: bool,
+    active: bool,
+    disabled: bool,
+    pos_in_set: Option<(usize, usize)>,
+) -> El {
+    let mut e = el
+        .role("option")
+        .checked(selected)
+        .focus_selected(active)
+        .disabled(disabled);
+    if let Some(lbl) = label.and_then(nonblank) {
+        e = e.label(lbl);
+    }
+    if let Some((pos, size)) = pos_in_set {
+        e = e.position_in_set(pos, size);
+    }
+    e
+}
+
 /// State passed to a [`Listbox::render_item`] or [`Menu::render_item`] render callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListboxItemState<'a> {
@@ -67,6 +119,7 @@ pub struct ListboxItem {
     controls: Option<String>,
     selected: bool,
     disabled: bool,
+    aria_disabled: bool,
     visual: Option<El>,
 }
 
@@ -97,13 +150,14 @@ impl ListboxItem {
             controls: None,
             selected: false,
             disabled: false,
+            aria_disabled: false,
             visual: None,
         }
     }
 
     builder_setters!(
         (nonblank: description, shortcut, help, controls)
-        (set(bool): selected, disabled)
+        (set(bool): selected, disabled, aria_disabled)
         (some: expanded => expanded: bool, has_popup => has_popup: HasPopup, visual => visual: El)
         (get_str: id => id, label => label)
     );
@@ -139,7 +193,14 @@ impl ListboxItem {
         if wire.focusable {
             row_el = row_el.focusable(!self.disabled);
         }
-        row_el = row_el.disabled(self.disabled).focus_selected(wire.active);
+        row_el = if self.disabled {
+            row_el.disabled(true)
+        } else if self.aria_disabled {
+            row_el.aria_disabled(true)
+        } else {
+            row_el.disabled(false)
+        };
+        row_el = row_el.focus_selected(wire.active);
         if let Some(checked) = self.checked {
             row_el = row_el.checked(checked);
         } else if wire.emit_aria_selected && (role == "option" || self.selected) {
@@ -161,28 +222,40 @@ impl ListboxItem {
         self.apply_to(v, wire)
     }
 
-    /// Wires a single non-focusable `option` row for virtualized listboxes whose keys are stamped
-    /// by `El::virtual_rows` and whose focus remains in an external field.
-    pub fn build_virtual_option(self, index: usize, count: usize, active: bool) -> El {
+    /// Wires a single non-focusable `option` row with optional 0-based `(index, count)` set
+    /// metadata (`None` omits `aria-posinset`/`aria-setsize` for virtualized or filtered lists).
+    pub fn build_option(self, position: Option<(usize, usize)>, active: bool) -> El {
         self.build_with_wire(ItemWire {
             default_role: "option",
-            position: Some((index, count)),
+            position,
             active,
             ..ItemWire::default()
         })
+    }
+
+    /// Like [`Self::build_option`], also emitting explicit `aria-selected` (`checked`) from
+    /// [`Self::selected`] so option rows expose selected state independently of active focus.
+    pub fn build_option_selected(self, position: Option<(usize, usize)>, active: bool) -> El {
+        self.build_with_wire(ItemWire {
+            default_role: "option",
+            position,
+            active,
+            emit_aria_selected: true,
+            ..ItemWire::default()
+        })
+    }
+
+    /// Wires a single non-focusable `option` row for virtualized listboxes whose keys are stamped
+    /// by `El::virtual_rows` and whose focus remains in an external field.
+    pub fn build_virtual_option(self, index: usize, count: usize, active: bool) -> El {
+        self.build_option(Some((index, count)), active)
     }
 
     /// Like [`Self::build_virtual_option`], also emitting explicit `aria-selected` (`checked`)
     /// from [`Self::selected`] so multi-select option rows expose checked/selected state
     /// independently of the active keyboard highlight.
     pub fn build_virtual_option_selected(self, index: usize, count: usize, active: bool) -> El {
-        self.build_with_wire(ItemWire {
-            default_role: "option",
-            position: Some((index, count)),
-            active,
-            emit_aria_selected: true,
-            ..ItemWire::default()
-        })
+        self.build_option_selected(Some((index, count)), active)
     }
 
     /// Wires a single focusable `menuitem` (or checkable/radio override) keyed `key`.
@@ -222,6 +295,7 @@ pub struct Listbox {
     space_activates: bool,
     focus_group: bool,
     emit_orientation: bool,
+    emit_position_in_set: bool,
     active: Option<ActiveTarget>,
     items: Vec<ListboxItem>,
     container: Option<El>,
@@ -254,6 +328,7 @@ impl Listbox {
             space_activates: true,
             focus_group: true,
             emit_orientation: true,
+            emit_position_in_set: true,
             active: None,
             items: Vec::new(),
             container: None,
@@ -290,7 +365,7 @@ impl Listbox {
     }
 
     builder_setters!(
-        (set(bool): focus_group, emit_orientation, multiselectable, wrap, space_activates)
+        (set(bool): focus_group, emit_orientation, emit_position_in_set, multiselectable, wrap, space_activates)
         (set(Orientation): orientation)
         (nonblank: label)
         (some(El): container)
@@ -349,6 +424,7 @@ impl Listbox {
                     .iter()
                     .position(|it| (it.selected || it.checked == Some(true)) && !it.disabled)
             })
+            .or_else(|| self.items.iter().position(|it| !it.disabled && !it.aria_disabled))
             .or_else(|| self.items.iter().position(|it| !it.disabled));
 
         let mut root = self.container.unwrap_or_else(|| match self.orientation {
@@ -380,6 +456,12 @@ impl Listbox {
                 disabled: it.disabled,
                 pinned: false,
             })
+            .collect();
+
+        let blocked: Rc<[bool]> = self
+            .items
+            .iter()
+            .map(|it| it.disabled || it.aria_disabled)
             .collect();
 
         let has_callbacks = self.on_active.is_some()
@@ -420,7 +502,9 @@ impl Listbox {
                         true
                     }
                     RovingOutcome::Activate(idx) => {
-                        if let Some(cb) = &on_choose {
+                        if blocked[idx] {
+                            true
+                        } else if let Some(cb) = &on_choose {
                             cb(s, idx, &nav_meta[idx].id, tx);
                             true
                         } else {
@@ -450,27 +534,27 @@ impl Listbox {
                     label: &item.label,
                     active: is_active,
                     selected: item.selected,
-                    disabled: item.disabled,
+                    disabled: item.disabled || item.aria_disabled,
                 })
             } else {
                 item.visual.take().unwrap_or_else(el)
             };
 
             let id = item.id.clone();
-            let disabled = item.disabled;
+            let inactive = item.disabled || item.aria_disabled;
             let mut row_el = item.apply_to(
                 visual,
                 ItemWire {
                     default_role: self.item_role,
                     key: Some(item_key(&self.key, &id)),
-                    position: Some((i, count)),
+                    position: self.emit_position_in_set.then_some((i, count)),
                     focusable: true,
                     active: is_active,
                     emit_aria_selected: true,
                     preserve_blank_label: false,
                 },
             );
-            if !disabled && let Some(on_choose) = &self.on_choose {
+            if !inactive && let Some(on_choose) = &self.on_choose {
                 let cb = on_choose.clone();
                 row_el = row_el.chain_on_press(TxHandler::from_erased(move |s, tx| {
                     cb(s, i, &id, tx);
@@ -517,7 +601,7 @@ impl Menu {
 
     delegate_builder_methods!(
         listbox => "Listbox";
-        ((bool): wrap, emit_orientation)
+        ((bool): wrap, emit_orientation, emit_position_in_set)
         (label(label: impl Into<String>))
         (active(index: Option<usize>))
         (active_id(id: Option<&str>))
