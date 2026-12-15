@@ -170,6 +170,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     shared: Arc<SharedCore>,
 ) -> PendingIsland {
     let (state, defaults) = parent.sibling_blueprint();
+    let shared_typed = parent.shared_handle();
     let canvas_id = island.canvas_id.clone();
     let size = island.size;
     let fit_height = island.fit_content_height;
@@ -196,6 +197,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
             live_wake,
             redraw_key,
         );
+        let sibling = sibling.with_shared(shared_typed);
         let dummy_shared = Arc::new(crate::app::Shared::<()>::default());
         let menus = crate::native_menu::MenuGuard::attach(&dummy_shared, false);
         let shortcuts = crate::shortcuts::Guard::attach(&dummy_shared, wake, false, false);
@@ -265,6 +267,7 @@ pub fn mount_island<S: 'static>(
     IslandRegistry::validate_canvas_id(&canvas_id)?;
     let app_handle = app.handle();
     let island_handle = IslandHandle::new(canvas_id.clone());
+    app_handle.shared.bind_web_island(&island_handle);
     app.canvas_id = Some(canvas_id.clone());
     app.full_viewport = false;
     app.web_document = false;

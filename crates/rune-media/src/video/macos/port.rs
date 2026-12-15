@@ -19,6 +19,7 @@ use objc2::runtime::Bool;
 use objc2::{MainThreadMarker, msg_send};
 use objc2_av_foundation::AVPlayerItemStatus;
 use objc2_core_video::{CVGetCurrentHostTime, CVGetHostClockFrequency};
+#[cfg(target_os = "macos")]
 use objc2_foundation::NSString;
 use player::{can_step, create_player};
 pub(super) use player::{issue_seek, release_objects, start_native_playback};
@@ -181,9 +182,14 @@ impl Port for Av<'_> {
     }
 
     fn set_output_device(&mut self, uid: Option<&str>) {
-        let uid = uid.map(NSString::from_str);
-        // SAFETY: `player` is a live `AVPlayer` accessed on the main thread, and `uid` (when `Some`) is a live `NSString` copied by `AVPlayer`.
-        unsafe { self.objects().player.setAudioOutputDeviceUniqueID(uid.as_deref()) };
+        #[cfg(target_os = "macos")]
+        {
+            let uid = uid.map(NSString::from_str);
+            // SAFETY: `player` is a live `AVPlayer` accessed on the main thread, and `uid` (when `Some`) is a live `NSString` copied by `AVPlayer`.
+            unsafe { self.objects().player.setAudioOutputDeviceUniqueID(uid.as_deref()) };
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = uid;
     }
 
     fn seek_to(&mut self, at: f64, exact: bool) {

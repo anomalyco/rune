@@ -45,6 +45,7 @@ pub(super) struct Inner {
     /// Monotonic counter incremented on every `flush()` so an in-flight `device.write` started
     /// before the flush does not commit stale samples into the cleared buffer or render cursor.
     pub(super) flush_seq: u64,
+    pub(super) resume_requested: bool,
     pub(super) events: VecDeque<AudioEvent>,
     pub(super) event_generation: u64,
     #[cfg(not(target_arch = "wasm32"))]
@@ -169,6 +170,7 @@ impl Shared {
             volume: spec.volume,
             muted: spec.muted,
             flush_seq: 0,
+            resume_requested: false,
             events: VecDeque::new(),
             event_generation: 0,
             #[cfg(not(target_arch = "wasm32"))]
@@ -449,7 +451,11 @@ impl Shared {
         for _ in 0..64 {
             match driver.step_once(self) {
                 Work::Again => {}
-                Work::Device(_) | Work::Write { .. } | Work::Pull { .. } | Work::Poll { .. } => {}
+                Work::Device(_)
+                | Work::Resume
+                | Work::Write { .. }
+                | Work::Pull { .. }
+                | Work::Poll { .. } => {}
                 Work::Wait | Work::Park | Work::Exit => break,
             }
         }

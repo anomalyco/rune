@@ -18,6 +18,7 @@ impl GpuFrame {
     ) -> Result<Frame, crate::frame::FrameError> {
         #[cfg(not(any(
             target_os = "macos",
+            target_os = "ios",
             target_os = "linux",
             target_os = "windows",
             target_os = "android",
@@ -29,6 +30,7 @@ impl GpuFrame {
         }
         #[cfg(any(
             target_os = "macos",
+            target_os = "ios",
             target_os = "linux",
             target_os = "windows",
             target_os = "android",
@@ -41,7 +43,7 @@ impl GpuFrame {
             return Err(crate::frame::FrameError::InvalidOrient(orient));
         }
         match handle {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             GpuFrameHandle::PixelBuffer(buffer) => {
                 let (size, format, detected_color) =
                     buffer.info().map_err(crate::frame::FrameError::HandleInspectionFailed)?;
@@ -120,6 +122,7 @@ fn attach_sync(
 ) -> GpuFrameHandle {
     #[cfg(not(any(
         target_os = "macos",
+        target_os = "ios",
         target_os = "linux",
         target_os = "windows",
         target_os = "android",
@@ -132,6 +135,7 @@ fn attach_sync(
     }
     #[cfg(any(
         target_os = "macos",
+        target_os = "ios",
         target_os = "linux",
         target_os = "windows",
         target_os = "android",
@@ -141,7 +145,7 @@ fn attach_sync(
         let handle = match fence {
             None => handle,
             Some(fence) => match handle {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
                 GpuFrameHandle::PixelBuffer(b) => {
                     GpuFrameHandle::PixelBuffer(b.with_producer_fence(fence))
                 }
@@ -166,7 +170,7 @@ fn attach_sync(
             return handle;
         };
         match handle {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             GpuFrameHandle::PixelBuffer(buffer) => {
                 GpuFrameHandle::PixelBuffer(buffer.on_release(move || drop(guard)))
             }

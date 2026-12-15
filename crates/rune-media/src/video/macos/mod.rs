@@ -3,7 +3,47 @@
 
 mod asset;
 mod park;
+#[cfg(target_os = "macos")]
 mod pip;
+#[cfg(target_os = "ios")]
+mod pip {
+    pub(super) use super::pip_state::PipSlot;
+    use super::Objects;
+    use crate::video::Shared;
+    use objc2::MainThreadMarker;
+    use std::sync::Arc;
+
+    /// No-op Picture-in-Picture controller stub on iOS (AppKit/AVKit host view is macOS-only).
+    pub(super) struct PipController;
+
+    impl PipController {
+        pub(super) fn update_bounds(&self, _: Option<(u32, u32)>) {}
+        pub(super) fn teardown(self) {}
+    }
+
+    pub(super) fn attach_to_objects(
+        _: &Arc<Shared>,
+        _: &Arc<PipSlot>,
+        _: &mut Objects,
+        _: Option<(u32, u32)>,
+        _: MainThreadMarker,
+    ) -> bool {
+        false
+    }
+
+    pub(in crate::video) fn can_enter_picture_in_picture(_: &Arc<Shared>) -> bool {
+        false
+    }
+
+    pub(in crate::video) fn request_picture_in_picture(_: &Arc<Shared>) {}
+
+    pub(in crate::video) fn exit_picture_in_picture(_: &Arc<Shared>) {}
+
+    pub(in crate::video) fn is_picture_in_picture(_: &Shared) -> bool {
+        false
+    }
+}
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 mod pip_state;
 mod playback;
 mod port;
