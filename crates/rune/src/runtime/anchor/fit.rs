@@ -165,15 +165,27 @@ impl Measurement<'_> {
             );
             (t, Some(j))
         };
-        let bounds = anchor_bounds(
-            nodes,
-            self.tables,
-            self.scrolls,
-            self.virtuals,
-            b,
-            self.viewport,
-            win,
-        );
+        let bounds = if key_j.is_none() {
+            anchor_bounds_zoomed(
+                nodes,
+                self.tables,
+                self.scrolls,
+                self.virtuals,
+                b,
+                self.viewport,
+                win,
+            )
+        } else {
+            anchor_bounds(
+                nodes,
+                self.tables,
+                self.scrolls,
+                self.virtuals,
+                b,
+                self.viewport,
+                win,
+            )
+        };
         let (w, h) = (n.local.w, n.local.h);
         let (ax, ay, mut side, mut align) = anchor_position(a, target, (w, h), bounds);
         let k = if key_j.is_some() {

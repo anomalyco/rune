@@ -368,6 +368,7 @@ impl PopupListCore {
             content = content.instant_changes();
         }
         if let Some(s) = dismiss {
+            let s = if !anchor.is_empty() { s.anchored_backdrop(anchor.clone()) } else { s };
             layer.push(s);
         }
         let surface = raised_with(k, content, k.radius.md, surface_cfg);

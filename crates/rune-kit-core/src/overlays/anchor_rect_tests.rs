@@ -26,14 +26,13 @@ fn click<S: 'static>(rt: &mut Runtime<S>, x: f32, y: f32) {
 fn popover_anchored_rect_places_and_flips() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let k = Kit::neutral(true);
-        let mut layer = Vec::new();
-        layer.push(popover::anchored_rect(
+        let layer = vec![popover::anchored_rect(
             &k,
             col().key("card").size(100.0, 60.0),
             [120.0, 220.0, 10.0, 20.0],
             Placement::BottomStart,
             4.0,
-        ));
+        )];
         root(col().size(400.0, 260.0), layer)
     }
 
@@ -46,17 +45,21 @@ fn popover_anchored_rect_places_and_flips() {
 #[test]
 fn popup_list_anchored_rect_works_inside_modal_dialog_and_clears_on_anchor() {
     struct S {
+        dialog_open: bool,
         open: bool,
         use_rect: bool,
+        closes: usize,
         chosen: Option<String>,
     }
     fn view(s: &S, _: &mut Cx<S>) -> El {
         let k = Kit::neutral(true);
         let mut layer = Vec::new();
         Dialog::new("dlg", "Composer")
-            .open(true)
+            .open(s.dialog_open)
             .width(340.0)
             .height(240.0)
+            .click_outside(true)
+            .on_close(|s: &mut S| s.dialog_open = false)
             .child(el().key("composer").size(220.0, 32.0))
             .build(&k, &mut layer);
 
@@ -67,6 +70,10 @@ fn popup_list_anchored_rect_works_inside_modal_dialog_and_clears_on_anchor() {
             .on_choose(|s: &mut S, id, _| {
                 s.chosen = Some(id.to_owned());
                 s.open = false;
+            })
+            .on_close(|s: &mut S| {
+                s.open = false;
+                s.closes += 1;
             });
         if s.use_rect {
             list = list.anchored_rect([180.0, 140.0, 2.0, 16.0], Side::Bottom, Align::Start, 4.0);
@@ -81,7 +88,7 @@ fn popup_list_anchored_rect_works_inside_modal_dialog_and_clears_on_anchor() {
     }
 
     let mut rt = Runtime::new(
-        S { open: true, use_rect: true, chosen: None },
+        S { dialog_open: true, open: true, use_rect: true, closes: 0, chosen: None },
         view,
         (500.0, 400.0),
         Env::new(true, 1.0),
@@ -95,6 +102,18 @@ fn popup_list_anchored_rect_works_inside_modal_dialog_and_clears_on_anchor() {
     assert!(!row.inert, "PopupList anchored_rect must stay interactive inside modal Dialog");
     click(&mut rt, row.target[0] + row.target[2] * 0.5, row.target[1] + row.target[3] * 0.5);
     assert_eq!(rt.state.chosen.as_deref(), Some("alice"));
+    assert!(rt.state.dialog_open);
+
+    // Re-open inside modal Dialog and click outside the popup: blocking scrim must dismiss popup
+    // without dismissing the enclosing Dialog.
+    rt.update(|s, _| s.open = true);
+    settle(&mut rt);
+    let scrim_el = find_el(&rt, "mentions-scrim").expect("blocking scrim mounted");
+    assert!(!scrim_el.inert, "PopupList blocking scrim must join modal live surface");
+    click(&mut rt, 100.0, 120.0);
+    assert!(!rt.state.open, "outside press inside modal Dialog must dismiss rect-anchored PopupList");
+    assert_eq!(rt.state.closes, 1);
+    assert!(rt.state.dialog_open, "dismissing PopupList must leave enclosing Dialog open");
 
     // Calling .anchored(...) after .anchor_rect(...) switches back to element-keyed anchoring.
     rt.update(|s, _| {

@@ -204,7 +204,11 @@ pub(in crate::runtime) fn resolved_placement(
         1.0
     };
     let Some(j) = j.filter(|_| (k - 1.0).abs() > 1e-5) else {
-        let bounds = anchor_bounds(nodes, tables, scrolls, virtuals, b, vp, win);
+        let bounds = if a.rect.is_some() {
+            anchor_bounds_zoomed(nodes, tables, scrolls, virtuals, b, vp, win)
+        } else {
+            anchor_bounds(nodes, tables, scrolls, virtuals, b, vp, win)
+        };
         let (_, _, side, align) = anchor_position(a, target, size, bounds);
         return Some((side, align));
     };
@@ -305,7 +309,7 @@ impl Measurement<'_> {
                         if b.is_none_or(|b| b < i) && deferred.is_empty() {
                             let inset_win = self.anchor_window_bounds(false);
                             let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
-                            let bounds = anchor_bounds(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
+                            let bounds = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
                             let (ax, ay, side, align) = anchor_position(a, target, (l.w, l.h), bounds);
                             (x, y) = (ax, ay);
                             nodes[i].local.x = x - px;
@@ -566,7 +570,11 @@ impl Measurement<'_> {
                     progressed = true;
                     continue;
                 };
-                let bounds = anchor_bounds(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
+                let bounds = if j.is_none() {
+                    anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win)
+                } else {
+                    anchor_bounds(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win)
+                };
                 let (w, h) = (nodes[i].local.w, nodes[i].local.h);
                 let (x, y, mut side, mut align) = anchor_position(&a, target, (w, h), bounds);
                 if let Some(j) = j {

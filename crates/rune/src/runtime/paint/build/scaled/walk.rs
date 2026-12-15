@@ -250,15 +250,23 @@ impl RuntimeCore {
                 if a.rect.is_some() {
                     if let Some(raw_target) = a.explicit_target() {
                         let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                        let new_scale = if let Some(ratio) = mode.ratio() {
+                        let resolved_scale = if let Some(ratio) = mode.ratio() {
                             self.anchored_inh_rect_scaled(i, a, raw_target, &p, ratio, &mut pinh, &mut pc)
                         } else {
                             let saved = self.anchored_inh_rect(i, a, raw_target, &p, &mut pinh, &mut pc);
                             self.paint.last_anchor_targets.insert(node_id, saved);
-                            saved.1
+                            Some(saved.1)
                         };
-                        self.paint.update_inh_mod(&mut pinh, |m| m.scale = new_scale);
-                        pcold_buf = Some(pc);
+                        if let Some(new_scale) = resolved_scale {
+                            self.paint.update_inh_mod(&mut pinh, |m| m.scale = new_scale);
+                            pcold_buf = Some(pc);
+                        } else {
+                            pinh.set_anchor_hidden(true);
+                            pinh.opacity = 0.0;
+                            self.paint.update_inh_mod(&mut pinh, |m| { m.paint_opacity = 0.0; m.hit_opacity = 0.0; });
+                            self.paint.inh_scratch[i] = pinh;
+                            continue;
+                        }
                     } else if self.subtree_exiting(i)
                         && let Some((mut target, mut k, mut bounds)) = self.paint.last_anchor_targets.get(&node_id).copied()
                     {

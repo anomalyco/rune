@@ -466,15 +466,29 @@ impl RuntimeCore {
     }
 
     /// Variant of [`Self::anchored_inh_scaled`] for an explicit-rect anchor (`El::anchored_rect`).
+    /// Scales `margin` alongside target, bounds, and gap, and returns `None` if scaling overflows
+    /// finite bounds so callers suppress the overlay cleanly.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn anchored_inh_rect_scaled(&self, i: usize, a: &Anchor, raw_target: [f32; 4], p: &rune_motion::Presented, scale_ratio: f32, pinh: &mut Inh, pcold: &mut InhCold) -> f32 {
+    pub(super) fn anchored_inh_rect_scaled(&self, i: usize, a: &Anchor, raw_target: [f32; 4], p: &rune_motion::Presented, scale_ratio: f32, pinh: &mut Inh, pcold: &mut InhCold) -> Option<f32> {
         let inset_win = self.anchor_window_bounds(false);
         let dy = self.root_y_offset();
         let target = [raw_target[0], raw_target[1] + dy, raw_target[2], raw_target[3] + dy].map(|v| v * scale_ratio);
+        if !target.iter().all(|v| v.is_finite()) {
+            return None;
+        }
         let bounds = self.anchored_bounds_drawn_scaled(i, a.backdrop, inset_win, scale_ratio);
+        if !bounds.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let scaled_margin = a.effective_margin() * scale_ratio;
+        let scaled_a = Anchor {
+            key: String::new(),
+            margin: if scaled_margin.is_finite() { scaled_margin } else { Anchor::DEFAULT_MARGIN },
+            ..*a
+        };
         let k = scale_ratio.max(MIN_ZOOM);
-        self.anchored_inh_at(i, a, target, k, bounds, ScaleMotion::Still, p, pinh, pcold);
-        k
+        self.anchored_inh_at(i, &scaled_a, target, k, bounds, ScaleMotion::Still, p, pinh, pcold);
+        Some(k)
     }
 
     /// Places anchored overlay `i` against a resolved `(target, k, bounds)` rect, zoom and bounds.

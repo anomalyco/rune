@@ -261,7 +261,7 @@ fn anchored_rect_adversarial_inputs_suppress_and_preserve_selection_visibility()
                 .key("pop")
                 .size(80.0, 30.0)
                 .anchored_rect_fit(s.rect, Side::Bottom, Align::Start, 4.0)
-                .child(text("copy me").key("pop-text").selectable()),
+                .child(text("copy me").key("pop-text").selectable(true)),
         )
     }
 
