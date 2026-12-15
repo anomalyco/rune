@@ -86,6 +86,9 @@ pub(crate) struct FocusSpec {
     pub default: bool,
     /// [`crate::El::press_on_return`]: Return presses this element while it has focus.
     pub press_on_return: bool,
+    /// [`crate::El::press_on_space_release`] / [`crate::El::space_activates_on_release`]:
+    /// `Some(true)` activates on Space key-up; `Some(false)` forces Space-down; `None` inherits.
+    pub press_on_space_release: Option<bool>,
     pub highlight: Option<Color>,
     /// `focus_fill`: painted over the element while it shows keyboard focus.
     pub fill: Option<Color>,
@@ -153,6 +156,7 @@ impl crate::cold::Empty for FocusSpec {
         ring_except: Vec::new(),
         default: false,
         press_on_return: false,
+        press_on_space_release: None,
         highlight: None,
         fill: None,
         border: None,
@@ -586,6 +590,18 @@ impl El {
         ///     .on_press(|s: &mut App| s.count += 1);
         /// ```
         [focus(press_on_return)] press_on_return() => true;
+        /// Hold press state on unmodified Space key-down and activate on Space key-up instead of
+        /// Rune's default Space-down activation.
+        ///
+        /// While Space is held, press visuals (`press`, `press_scale`, `press_offset`) and
+        /// [`El::on_pressing_change`] stay engaged; releasing Space while this control still holds
+        /// focus activates it once. Key repeats are ignored, and Escape, focus change, disabling,
+        /// unmounting, or losing window focus cancels without firing `on_press`.
+        [focus(press_on_space_release)] press_on_space_release() => Some(true);
+        /// Per-element override for [`El::press_on_space_release`] and
+        /// [`Cx::press_on_space_release`](crate::Cx::press_on_space_release): `true` activates on
+        /// Space key-up, `false` keeps Space-down activation even when enabled window-wide.
+        [focus(press_on_space_release)] space_activates_on_release(on: bool) => Some(on);
         /// A slider's Home and End (see [`El::on_step`]): `f` gets `false` for Home, which goes to
         /// the minimum, and `true` for End, the maximum. Without it they scroll, as elsewhere.
         [focus_cb1(step_limit)] on_step_limit<S>(f: impl Fn(&mut S, bool, &mut Tx) + 'static);
