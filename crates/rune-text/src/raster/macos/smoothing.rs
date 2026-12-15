@@ -402,44 +402,47 @@ fn split(p: [Point; 4], t: f64) -> ([Point; 4], [Point; 4]) {
     ([p[0], a, d, f], [f, e, c, p[3]])
 }
 
-/// Derivative roots of a cubic along `axis` inside 1e-10..=0.9999999999.
-fn roots(p: [Point; 4], axis: usize) -> Vec<f64> {
+/// Derivative roots of a cubic along `axis` inside 1e-10..=0.9999999999, sorted ascending and
+/// deduplicated without heap allocation.
+fn roots(p: [Point; 4], axis: usize) -> (Option<f64>, Option<f64>) {
+    let valid = |t: f64| (t.is_finite() && t >= 1e-10 && t <= 0.9999999999).then_some(t);
     let [p0, p1, p2, p3] = p.map(|v| v[axis]);
     let a = (p1 - p2).mul_add(3.0, p3 - p0);
     let b = p1.mul_add(-2.0, p0 + p2);
     let disc = (p0 - p1).mul_add(p3, p2.mul_add(p2 - p0, (p1 - p2) * p1));
     if disc < 0.0 {
-        return vec![];
+        return (None, None);
     }
-    let mut ts = if a == 0.0 {
-        if b == 0.0 { vec![] } else { vec![(p0 - p1) * 0.5 / b] }
-    } else if b == 0.0 && disc == 0.0 {
-        vec![]
-    } else {
-        let q = -(if b < 0.0 { -1.0f64 } else { 1.0f64 }).mul_add(disc.sqrt(), b);
-        // CoreGraphics' second root divides the y delta p1.y - p0.y for both axes; the
-        // x-split stage inherits that quirk, which the reference reproduces.
-        vec![q / a, (p[1][1] - p[0][1]) / q]
-    };
-    ts.retain(|t| t.is_finite() && *t >= 1e-10 && *t <= 0.9999999999);
-    ts.sort_unstable_by(f64::total_cmp);
-    ts.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
-    ts
+    if a == 0.0 {
+        return if b == 0.0 { (None, None) } else { (valid((p0 - p1) * 0.5 / b), None) };
+    }
+    if b == 0.0 && disc == 0.0 {
+        return (None, None);
+    }
+    let q = -(if b < 0.0 { -1.0f64 } else { 1.0f64 }).mul_add(disc.sqrt(), b);
+    // CoreGraphics' second root divides the y delta p1.y - p0.y for both axes; the
+    // x-split stage inherits that quirk, which the reference reproduces.
+    match (valid(q / a), valid((p[1][1] - p[0][1]) / q)) {
+        (None, None) => (None, None),
+        (Some(t), None) | (None, Some(t)) => (Some(t), None),
+        (Some(t0), Some(t1)) => {
+            let (lo, hi) = if t0.total_cmp(&t1).is_gt() { (t1, t0) } else { (t0, t1) };
+            if (hi - lo).abs() < 1e-12 { (Some(lo), None) } else { (Some(lo), Some(hi)) }
+        }
+    }
 }
 
-fn monotonic_parts(p: [Point; 4], axis: usize) -> Vec<[Point; 4]> {
+fn for_each_monotonic_part(p: [Point; 4], axis: usize, mut emit: impl FnMut([Point; 4])) {
     let mut prev = 0.0;
     let mut rem = p;
-    let roots = roots(p, axis);
-    let mut out = Vec::with_capacity(roots.len() + 1);
-    for t in roots {
+    let (r0, r1) = roots(p, axis);
+    for t in r0.into_iter().chain(r1) {
         let (a, b) = split(rem, (t - prev) / (1.0 - prev));
-        out.push(a);
+        emit(a);
         rem = b;
         prev = t;
     }
-    out.push(rem);
-    out
+    emit(rem);
 }
 
 /// The whole glyph turned to positive signed area: all contours reverse together, so holes
@@ -567,11 +570,11 @@ impl Dilator {
     }
 
     fn cubic(&mut self, p: [Point; 4]) {
-        for xpart in monotonic_parts(p, 0) {
-            for part in monotonic_parts(xpart, 1) {
+        for_each_monotonic_part(p, 0, |xpart| {
+            for_each_monotonic_part(xpart, 1, |part| {
                 self.emit(part[3], Some((part[1], part[2])));
-            }
-        }
+            });
+        });
     }
 }
 
