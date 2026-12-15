@@ -7,6 +7,7 @@
 //! [`crate::text::CustomTextLayout`] lines and clusters.
 
 mod atoms;
+mod carets;
 mod custom;
 mod deco;
 mod field;

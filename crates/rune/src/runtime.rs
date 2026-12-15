@@ -116,6 +116,7 @@ mod pick;
 mod playground;
 mod rect;
 mod rest;
+pub(crate) use rest::hash_usable_cap;
 pub use rest::{
     is_live_commit, register_thread_rest_hook, register_thread_trim_hook,
     runtime_commit_generation, runtime_slot, runtime_slot_with_trim,

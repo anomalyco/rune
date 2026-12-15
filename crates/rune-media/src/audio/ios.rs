@@ -352,6 +352,28 @@ fn activate_and_query_session(
     Ok((info, IosSessionLease { _private: () }))
 }
 
+/// Attempts to reactivate the shared iOS `AVAudioSession` after an interruption without tearing
+/// down the live `AudioQueue` first. Returns `true` if iOS granted activation and `false` if
+/// another higher-priority session still holds audio (so the caller can remain `Interrupted`).
+pub(super) fn try_reactivate_session() -> bool {
+    let _active = ACTIVE_PLAYBACK_SESSIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    autoreleasepool(|_| {
+        let Some(cls) = AnyClass::get(c"AVAudioSession") else {
+            return false;
+        };
+        // SAFETY: `AVAudioSession.sharedInstance` is a process-lifetime singleton and
+        // `setActive:error:` matches AVFAudio's Objective-C signature.
+        unsafe {
+            let session: Retained<AnyObject> = msg_send![cls, sharedInstance];
+            let res: Result<(), Retained<NSError>> =
+                msg_send![&*session, setActive: Bool::YES, error: _];
+            res.is_ok()
+        }
+    })
+}
+
 /// Opens a Core Audio / AudioToolbox output queue backed by the shared iOS `AVAudioSession`.
 pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
     let (session, lease) = activate_and_query_session(spec)?;
