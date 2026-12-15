@@ -21,7 +21,6 @@ struct MockClockState {
     active_subs: AtomicUsize,
     total_subscribes: AtomicUsize,
     subscribed_monitors: Mutex<Vec<MonitorKey>>,
-    display_change_notifies: AtomicUsize,
 }
 
 impl Default for MockClockState {
@@ -35,7 +34,6 @@ impl Default for MockClockState {
             active_subs: AtomicUsize::new(0),
             total_subscribes: AtomicUsize::new(0),
             subscribed_monitors: Mutex::new(Vec::new()),
-            display_change_notifies: AtomicUsize::new(0),
         }
     }
 }
@@ -102,11 +100,6 @@ impl ClockSource for MockClock {
         Some(MockSubscription(Arc::clone(&self.0)))
     }
 
-    fn notify_display_change(&self) {
-        self.0
-            .display_change_notifies
-            .fetch_add(1, Ordering::AcqRel);
-    }
 }
 
 fn new_win11_pace() -> (MockClock, CompositorPaceInner<MockClock>) {
@@ -310,7 +303,6 @@ fn win10_monitor_change_rebinds_subscription_to_new_hmonitor_and_resets_tick_spa
         *clock.0.subscribed_monitors.lock().unwrap(),
         vec![mon_primary_60, mon_secondary_144]
     );
-    assert_eq!(clock.0.display_change_notifies.load(Ordering::Acquire), 1);
 
     // Next tick from secondary 144 Hz hub (tick_seq=1 < old 500) is admitted immediately without
     // stalling behind primary monitor's counter space, and still forces NonPreserving.
@@ -445,4 +437,37 @@ fn slow_frame_crossing_vblank_records_actual_present_tick_and_guards_same_tick_r
     );
     assert!(pace.allows_preserving_copy_ring());
     assert!(!pace.forces_whole_present());
+}
+
+#[test]
+fn win11_monitor_change_preserves_flip_sequential_guard_and_subscription() {
+    let mon_a = MonitorKey::from_raw(0x1001);
+    let mon_b = MonitorKey::from_raw(0x2002);
+    let (clock, mut pace) = new_win11_pace();
+    let t0 = crate::time::now();
+
+    clock.0.tick_seq.store(10, Ordering::Release);
+    assert_eq!(
+        pace.claim_frame(false, t0, Some(60.0)),
+        CompositorAdmission::RestedNow
+    );
+    pace.note_presented(t0 + Duration::from_millis(1));
+    assert!(pace.schedule_non_idle(false, true));
+    assert_eq!(clock.0.total_subscribes.load(Ordering::Acquire), 1);
+
+    // Move across monitors mid-vblank on Win11: must keep existing global DComp subscription
+    // and MUST NOT reset FlipSequentialGuard present history!
+    pace.on_display_changed(Some(144.0), mon_a);
+    pace.on_display_changed(Some(144.0), mon_b);
+    assert_eq!(clock.0.total_subscribes.load(Ordering::Acquire), 1);
+    assert_eq!(clock.0.active_subs.load(Ordering::Acquire), 1);
+
+    // Urgent mid-vblank present on the same Win11 tick 10 must STILL fail closed to NonPreserving!
+    pace.admit_once();
+    assert_eq!(
+        pace.claim_frame(false, t0 + Duration::from_millis(2), Some(144.0)),
+        CompositorAdmission::UrgentNow
+    );
+    assert!(!pace.allows_preserving_copy_ring());
+    assert!(pace.forces_whole_present());
 }

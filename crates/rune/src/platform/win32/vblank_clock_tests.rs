@@ -243,3 +243,142 @@ fn per_hmonitor_output_selection_and_rebind_state_machine() {
         BindAction::Rebind(RebindReason::Initial)
     );
 }
+
+#[test]
+fn immediate_dxgi_timeout_applies_interruptible_period_floor_backoff() {
+    let freq = 10_000_000i64; // 10 ticks per us
+
+    // 0 us and 100 us immediate DXGI_ERROR_WAIT_TIMEOUT returns must apply a period-floor backoff.
+    assert_eq!(
+        evaluate_timeout_backoff_ms(1_000_000, 1_000_000, freq, 16_667),
+        Some(17)
+    );
+    assert_eq!(
+        evaluate_timeout_backoff_ms(1_000_000, 1_001_000, freq, 6_944),
+        Some(7)
+    );
+    // Invalid QPC freq or bogus period fails closed to a bounded fallback floor (never 0 us spin).
+    assert_eq!(
+        evaluate_timeout_backoff_ms(1_000_000, 1_000_000, 0, 16_667),
+        Some(17)
+    );
+    assert_eq!(
+        evaluate_timeout_backoff_ms(1_000_000, 1_000_000, freq, 0),
+        Some(17)
+    );
+    // Genuine long timeout (>= 75% of refresh period) needs no redundant extra sleep.
+    assert_eq!(
+        evaluate_timeout_backoff_ms(1_000_000, 1_165_000, freq, 16_667),
+        None
+    );
+}
+
+#[test]
+fn stalled_vblank_helper_times_out_within_budget_and_recovers_after_unblock() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct NoopDone;
+    impl DoneSignal for NoopDone {
+        fn signal_done(&self) {}
+    }
+
+    let core = ProbeCore::new(NoopDone);
+    let stall_gate = Arc::new((Mutex::new(true), Condvar::new()));
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let helper_entered = Arc::new(AtomicBool::new(false));
+
+    let helper_core = Arc::clone(&core);
+    let helper_gate = Arc::clone(&stall_gate);
+    let helper_calls = Arc::clone(&probe_calls);
+    let helper_releases = Arc::clone(&releases);
+    let helper_entered_flag = Arc::clone(&helper_entered);
+
+    let handle = std::thread::Builder::new()
+        .name("test-vblank-probe".into())
+        .spawn(move || {
+            run_probe_helper(
+                helper_core,
+                (),
+                move |(), epoch| {
+                    helper_calls.fetch_add(1, Ordering::AcqRel);
+                    helper_entered_flag.store(true, Ordering::Release);
+                    let mut stalled = helper_gate.0.lock().unwrap();
+                    while *stalled {
+                        stalled = helper_gate.1.wait(stalled).unwrap();
+                    }
+                    if epoch == 2 {
+                        return ProbeResult::BindFailed;
+                    }
+                    ProbeResult::Completed {
+                        hr: 0,
+                        call_start_qpc: 1_000_000,
+                        call_end_qpc: 1_166_670,
+                        output_hz: Some(60),
+                    }
+                },
+                move |()| {
+                    helper_releases.fetch_add(1, Ordering::AcqRel);
+                },
+            );
+        })
+        .expect("spawn test probe helper");
+
+    // 1. Stalled WaitForVBlank returns TimedOut within budget instead of hanging uninterruptibly.
+    core.start_or_reuse_request(0, || {});
+    assert_eq!(core.wait_bounded_condvar(25), BoundedProbeWait::TimedOut);
+
+    // 2. Subsequent wait while still stalled reuses the in-flight probe (no duplicate WaitForVBlank).
+    core.start_or_reuse_request(0, || {});
+    assert_eq!(core.wait_bounded_condvar(25), BoundedProbeWait::TimedOut);
+    assert!(helper_entered.load(Ordering::Acquire));
+    assert_eq!(probe_calls.load(Ordering::Acquire), 1);
+
+    // 3. Control event interrupts immediately even while helper is still stalled.
+    core.signal_control_flag();
+    assert_eq!(
+        core.wait_bounded_condvar(5_000),
+        BoundedProbeWait::ControlSignaled
+    );
+
+    // 4. Parking requests release; when the stalled driver finally unblocks, stale result is
+    //    discarded and cached DXGI interfaces are released cleanly.
+    core.request_release();
+    {
+        let mut stalled = stall_gate.0.lock().unwrap();
+        *stalled = false;
+        stall_gate.1.notify_all();
+    }
+    let deadline = crate::time::now() + std::time::Duration::from_secs(3);
+    while releases.load(Ordering::Acquire) == 0 && crate::time::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(
+        releases.load(Ordering::Acquire) >= 1,
+        "unblocked helper must release cached DXGI output when parked while stalled"
+    );
+
+    // 5. After recovery, fresh requests complete normally.
+    core.reset_control_flag();
+    core.start_or_reuse_request(1, || {});
+    assert_eq!(
+        core.wait_bounded_condvar(3_000),
+        BoundedProbeWait::Ready(ProbeResult::Completed {
+            hr: 0,
+            call_start_qpc: 1_000_000,
+            call_end_qpc: 1_166_670,
+            output_hz: Some(60),
+        })
+    );
+    assert_eq!(probe_calls.load(Ordering::Acquire), 2);
+
+    // 6. Bind failures propagate cleanly as Ready(ProbeResult::BindFailed).
+    core.start_or_reuse_request(2, || {});
+    assert_eq!(
+        core.wait_bounded_condvar(3_000),
+        BoundedProbeWait::Ready(ProbeResult::BindFailed)
+    );
+
+    core.shutdown();
+    handle.join().expect("join test probe helper");
+}

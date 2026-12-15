@@ -43,7 +43,6 @@ pub(crate) trait ClockSource: Default {
         monitor: MonitorKey,
         wake: Waker,
     ) -> Option<Self::Subscription>;
-    fn notify_display_change(&self) {}
 }
 
 /// Production zero-sized clock source backed by `platform::win32::{compositor_clock, vblank_clock}`.
@@ -71,11 +70,6 @@ impl ClockSource for GlobalClock {
         wake: Waker,
     ) -> Option<Self::Subscription> {
         compositor_clock::subscribe_for_kind(kind, monitor, wake)
-    }
-
-    #[inline]
-    fn notify_display_change(&self) {
-        compositor_clock::notify_display_change();
     }
 }
 
@@ -239,13 +233,13 @@ impl<C: ClockSource> CompositorPaceInner<C> {
     }
 
     pub(crate) fn on_display_changed(&mut self, display_hz: Option<f64>, monitor: MonitorKey) {
-        if self.active_clock == Win32ClockKind::DxgiVblankFallback {
-            self.clock.notify_display_change();
-        }
         let monitor_changed = self.monitor != monitor;
         self.monitor = monitor;
         self.pacer.set_display_hz(display_hz);
-        if monitor_changed {
+        if monitor_changed && self.active_clock == Win32ClockKind::DxgiVblankFallback {
+            // Win10 vblank hubs are keyed per-HMONITOR with independent `tick_seq` counter spaces
+            // (and always force `NonPreserving` + whole `Present(0, 0)`), so rebind only this
+            // surface's subscription without invalidating other monitors' DXGI factories.
             let was_subscribed = self.subscription.take().is_some();
             self.pacer.reset();
             let c = self.clock.counters(self.active_clock, self.monitor);
@@ -259,6 +253,8 @@ impl<C: ClockSource> CompositorPaceInner<C> {
                 let _ = self.ensure_subscribed();
             }
         } else {
+            // Win11 shares one global DComp clock across all monitors: never reset
+            // `FlipSequentialGuard` on monitor moves so mid-vblank moves stay fail-closed.
             self.pacer.recover();
         }
     }
@@ -271,7 +267,7 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         let monitor_changed = self.monitor != monitor;
         self.monitor = monitor;
         self.pacer.set_display_hz(display_hz);
-        if monitor_changed {
+        if monitor_changed && self.active_clock == Win32ClockKind::DxgiVblankFallback {
             let was_subscribed = self.subscription.take().is_some();
             self.pacer.reset();
             let c = self.clock.counters(self.active_clock, self.monitor);

@@ -1,16 +1,20 @@
 //! Windows 10 (`windows_build() < 22_000`) per-`HMONITOR` DXGI `IDXGIOutput::WaitForVBlank`
 //! fallback clock for opt-in `RUNE_WIN32_COMPOSITOR_CLOCK=1` / DX12 `PresentMode::Mailbox`.
 //!
-//! - Lazily spawns one zero-idle-wake `"rune-dxgi-vblank"` worker per actively subscribed
-//!   `HMONITOR`; default Windows 10 presentation stays on `AutoVsync` (`Fifo + Slot`) with zero
-//!   threads, events, or DXGI factories allocated.
+//! - Lazily spawns one zero-idle-wake worker per actively subscribed `HMONITOR`; default Windows
+//!   10 presentation stays on `AutoVsync` (`Fifo + Slot`) with zero threads, events, or DXGI
+//!   factories allocated.
 //! - Enumerates `IDXGIFactory1` adapters/outputs per window `HMONITOR` (re-binding on monitor
 //!   change, `WM_DISPLAYCHANGE`, stale factory, or DXGI device-removed/mode errors) so
 //!   high-refresh secondary monitors are never throttled by a 60 Hz primary.
-//! - Guards `IDXGIOutput::WaitForVBlank()` with a QPC + `DwmGetCompositionTimingInfo` (and
-//!   per-output `EnumDisplaySettingsW`) period floor using `WaitForSingleObject(ctrl_event, ms)`
-//!   so DPMS sleep, workstation lock, occluded outputs, and RDP never 0 µs hot-spin or hang.
-//! - While `active_subscribers == 0`, drops cached DXGI interfaces and parks at 0 CPU.
+//! - Runs `IDXGIOutput::WaitForVBlank()` on a reusable helper thread guarded by a bounded
+//!   `WaitForMultipleObjects([ctrl_event, done_event], timeout_ms)` watchdog so stalled drivers,
+//!   sleep, or RDP never hang uninterruptibly, and enforces a QPC + `DwmGetCompositionTimingInfo`
+//!   (and per-output `EnumDisplaySettingsW`) period floor on both fast `S_OK` and immediate
+//!   `DXGI_ERROR_WAIT_TIMEOUT` returns so DPMS/lock/occluded/RDP loops never 0 µs hot-spin.
+//! - While `active_subscribers == 0`, releases cached DXGI interfaces and parks at 0 CPU.
+
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::window::Win32ClockKind;
 
@@ -150,6 +154,23 @@ pub(crate) fn qpc_elapsed_us(start_qpc: i64, end_qpc: i64, qpc_freq: i64) -> Opt
     Some(u64::try_from(us).unwrap_or(u64::MAX))
 }
 
+#[inline]
+fn clamp_period_us(period_us: u64) -> u64 {
+    if (MIN_VALID_PERIOD_US..=MAX_VALID_PERIOD_US).contains(&period_us) {
+        period_us
+    } else {
+        FALLBACK_PERIOD_US
+    }
+}
+
+#[inline]
+fn remaining_floor_ms(period_us: u64, elapsed_us: u64) -> u32 {
+    let remaining_us = period_us.saturating_sub(elapsed_us);
+    remaining_us
+        .div_ceil(1_000)
+        .clamp(1, u64::from(MAX_FLOOR_SLEEP_MS)) as u32
+}
+
 /// Action taken immediately after `IDXGIOutput::WaitForVBlank()` returns `S_OK`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PeriodFloorAction {
@@ -159,8 +180,8 @@ pub(crate) enum PeriodFloorAction {
     SleepFloor { remaining_ms: u32 },
 }
 
-/// Evaluates whether a `WaitForVBlank()` return observed genuine vsync spacing or must sleep the
-/// remaining refresh period in `WaitForSingleObject(ctrl_event, remaining_ms)`.
+/// Evaluates whether a `WaitForVBlank()` `S_OK` return observed genuine vsync spacing or must
+/// sleep the remaining refresh period in `WaitForSingleObject(ctrl_event, remaining_ms)`.
 pub(crate) fn evaluate_period_floor(
     last_tick_qpc: Option<i64>,
     call_start_qpc: i64,
@@ -168,29 +189,38 @@ pub(crate) fn evaluate_period_floor(
     qpc_freq: i64,
     period_us: u64,
 ) -> PeriodFloorAction {
-    let clamped_period = if (MIN_VALID_PERIOD_US..=MAX_VALID_PERIOD_US).contains(&period_us) {
-        period_us
-    } else {
-        FALLBACK_PERIOD_US
-    };
+    let clamped = clamp_period_us(period_us);
     let (elapsed_us, floor_us) = match last_tick_qpc {
         Some(prev) => (
             qpc_elapsed_us(prev, call_end_qpc, qpc_freq).unwrap_or(0),
-            (clamped_period * 3) / 4,
+            (clamped * 3) / 4,
         ),
         None => (
             qpc_elapsed_us(call_start_qpc, call_end_qpc, qpc_freq).unwrap_or(0),
-            FIRST_TICK_FAST_RETURN_US.min(clamped_period / 4),
+            FIRST_TICK_FAST_RETURN_US.min(clamped / 4),
         ),
     };
     if elapsed_us >= floor_us {
         PeriodFloorAction::TickNow
     } else {
-        let remaining_us = clamped_period.saturating_sub(elapsed_us);
-        let remaining_ms =
-            remaining_us.div_ceil(1_000).clamp(1, u64::from(MAX_FLOOR_SLEEP_MS)) as u32;
-        PeriodFloorAction::SleepFloor { remaining_ms }
+        PeriodFloorAction::SleepFloor {
+            remaining_ms: remaining_floor_ms(clamped, elapsed_us),
+        }
     }
+}
+
+/// Computes an interruptible minimum backoff (ms) when `WaitForVBlank()` returns
+/// `DXGI_ERROR_WAIT_TIMEOUT` faster than the period floor, preventing 0 µs timeout hot-spins.
+pub(crate) fn evaluate_timeout_backoff_ms(
+    call_start_qpc: i64,
+    call_end_qpc: i64,
+    qpc_freq: i64,
+    period_us: u64,
+) -> Option<u32> {
+    let clamped = clamp_period_us(period_us);
+    let elapsed_us = qpc_elapsed_us(call_start_qpc, call_end_qpc, qpc_freq).unwrap_or(0);
+    let floor_us = (clamped * 3) / 4;
+    (elapsed_us < floor_us).then(|| remaining_floor_ms(clamped, elapsed_us))
 }
 
 /// Selects the best enumerated DXGI output index from `(monitor, attached_to_desktop)` pairs for
@@ -339,391 +369,208 @@ impl OutputBindingState {
     }
 }
 
-#[cfg(target_os = "windows")]
-mod imp {
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
-
-    use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_OUTPUT_DESC, IDXGIFactory1, IDXGIOutput,
-    };
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
-    use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
-    use windows_sys::Win32::Graphics::Gdi::{
-        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, MONITOR_DEFAULTTONEAREST,
-        MonitorFromWindow,
-    };
-    use windows_sys::Win32::System::Performance::{
-        QueryPerformanceCounter, QueryPerformanceFrequency,
-    };
-    use windows_sys::Win32::System::Threading::{
-        CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForSingleObject,
-    };
-
-    use super::super::compositor_clock::{
-        COMPOSITOR_WAIT_TIMEOUT_MS, ClockBackend, ClockCounters, ClockWaitResult, HubInner,
-        run_clock_loop,
-    };
-    use super::{
-        BindAction, DxgiWaitOutcome, MAX_VALID_HZ, MIN_QPC_FREQ, MIN_VALID_HZ, MonitorKey,
-        OutputBindingState, PeriodFloorAction, RebindReason, dwm_period_us_from_raw,
-        evaluate_period_floor, resolve_period_floor_us, select_output_index,
-    };
-    use crate::runtime::Waker;
-
-    const MAX_CACHED_HUBS: usize = 8;
-    static DISPLAY_EPOCH: AtomicU64 = AtomicU64::new(0);
-
-    #[allow(unsafe_code)]
-    pub(crate) fn monitor_key_for_hwnd(hwnd: HWND) -> MonitorKey {
-        if hwnd.is_null() {
-            return MonitorKey::PRIMARY;
-        }
-        // SAFETY: `MonitorFromWindow` is a read-only Win32 query returning the nearest monitor.
-        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        MonitorKey::from_raw(hmon as usize)
-    }
-
-    pub(crate) fn monitor_key_for_window(window: &winit::window::Window) -> MonitorKey {
-        super::super::hwnd(window).map_or(MonitorKey::PRIMARY, monitor_key_for_hwnd)
-    }
-
-    #[allow(unsafe_code)]
-    fn query_qpc() -> Option<i64> {
-        let mut qpc = 0i64;
-        // SAFETY: plain out-parameter for `QueryPerformanceCounter`.
-        (unsafe { QueryPerformanceCounter(&mut qpc) } != 0).then_some(qpc)
-    }
-
-    #[allow(unsafe_code)]
-    fn query_qpc_freq() -> Option<i64> {
-        let mut freq = 0i64;
-        // SAFETY: plain out-parameter for `QueryPerformanceFrequency`.
-        (unsafe { QueryPerformanceFrequency(&mut freq) } != 0
-            && (MIN_QPC_FREQ..=super::MAX_QPC_FREQ).contains(&freq))
-        .then_some(freq)
-    }
-
-    #[allow(unsafe_code)]
-    fn query_dwm_period_us(qpc_freq: Option<i64>) -> Option<u64> {
-        // SAFETY: plain out-parameter with `cbSize` set; `hwnd` must be NULL on Windows 8.1+.
-        unsafe {
-            let mut t: DWM_TIMING_INFO = std::mem::zeroed();
-            t.cbSize = size_of::<DWM_TIMING_INFO>() as u32;
-            (DwmGetCompositionTimingInfo(std::ptr::null_mut(), &mut t) >= 0)
-                .then(|| {
-                    dwm_period_us_from_raw(
-                        qpc_freq.unwrap_or(0),
-                        t.qpcRefreshPeriod,
-                        t.rateRefresh.uiNumerator,
-                        t.rateRefresh.uiDenominator,
-                    )
-                })
-                .flatten()
-        }
-    }
-
-    #[allow(unsafe_code)]
-    fn query_output_hz(device_name: &[u16; 32]) -> Option<u32> {
-        if !device_name.contains(&0) {
-            return None;
-        }
-        // SAFETY: `device_name` is NUL-terminated UTF-16 from `DXGI_OUTPUT_DESC::DeviceName`;
-        // `devmode` is zeroed with `dmSize` initialized.
-        unsafe {
-            let mut devmode: DEVMODEW = std::mem::zeroed();
-            devmode.dmSize = size_of::<DEVMODEW>() as u16;
-            if EnumDisplaySettingsW(device_name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut devmode) != 0
-            {
-                let hz = devmode.dmDisplayFrequency;
-                (MIN_VALID_HZ..=MAX_VALID_HZ).contains(&hz).then_some(hz)
-            } else {
-                None
-            }
-        }
-    }
-
-    struct BoundDxgiOutput {
-        factory: IDXGIFactory1,
-        output: IDXGIOutput,
+/// Result produced by one `IDXGIOutput::WaitForVBlank()` probe helper call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeResult {
+    Completed {
+        hr: i32,
+        call_start_qpc: i64,
+        call_end_qpc: i64,
         output_hz: Option<u32>,
+    },
+    BindFailed,
+}
+
+/// Outcome of one bounded wait in cross-platform probe tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoundedProbeWait {
+    ControlSignaled,
+    Ready(ProbeResult),
+    TimedOut,
+}
+
+/// Notification hook invoked by the probe helper thread when one `WaitForVBlank` call completes.
+pub(crate) trait DoneSignal: Send + Sync + 'static {
+    fn signal_done(&self);
+}
+
+struct ProbeState {
+    requested_gen: u64,
+    requested_epoch: u64,
+    result: Option<ProbeResult>,
+    in_flight: bool,
+    release_requested: bool,
+    #[cfg(test)]
+    ctrl_signaled: bool,
+    shutdown: bool,
+}
+
+/// Shared coordinator between a clock worker and its single reusable `WaitForVBlank` probe helper.
+///
+/// Enforces at most one in-flight probe (never spawning extra threads when `WaitForVBlank` stalls)
+/// and discards late results + releases cached DXGI objects if the clock parks while stalled.
+pub(crate) struct ProbeCore<S: DoneSignal> {
+    state: Mutex<ProbeState>,
+    helper_cv: Condvar,
+    #[cfg(test)]
+    waiter_cv: Condvar,
+    done: S,
+}
+
+impl<S: DoneSignal> ProbeCore<S> {
+    pub(crate) fn new(done: S) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ProbeState {
+                requested_gen: 0,
+                requested_epoch: 0,
+                result: None,
+                in_flight: false,
+                release_requested: false,
+                #[cfg(test)]
+                ctrl_signaled: false,
+                shutdown: false,
+            }),
+            helper_cv: Condvar::new(),
+            #[cfg(test)]
+            waiter_cv: Condvar::new(),
+            done,
+        })
     }
 
-    #[allow(unsafe_code)]
-    fn bind_dxgi_output(target: MonitorKey) -> Option<BoundDxgiOutput> {
-        // SAFETY: creates a DXGI 1.1 factory for adapter/output enumeration.
-        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
-        let mut outputs: Vec<(IDXGIOutput, DXGI_OUTPUT_DESC)> = Vec::new();
-        let mut candidates: Vec<(MonitorKey, bool)> = Vec::new();
-        for adapter_idx in 0u32.. {
-            // SAFETY: `factory` is a live `IDXGIFactory1`; out-of-range returns `DXGI_ERROR_NOT_FOUND`.
-            let Ok(adapter) = (unsafe { factory.EnumAdapters1(adapter_idx) }) else {
-                break;
-            };
-            for output_idx in 0u32.. {
-                // SAFETY: `adapter` is a live `IDXGIAdapter1`; out-of-range returns `DXGI_ERROR_NOT_FOUND`.
-                let Ok(output) = (unsafe { adapter.EnumOutputs(output_idx) }) else {
-                    break;
-                };
-                // SAFETY: `output` is a live `IDXGIOutput`.
-                if let Ok(desc) = unsafe { output.GetDesc() } {
-                    candidates.push((
-                        MonitorKey::from_raw(desc.Monitor.0 as usize),
-                        desc.AttachedToDesktop.as_bool(),
-                    ));
-                    outputs.push((output, desc));
-                }
-            }
+    /// Starts a new probe if idle, or keeps waiting on an already in-flight stalled probe without
+    /// queueing a duplicate `WaitForVBlank` call.
+    pub(crate) fn start_or_reuse_request(&self, epoch: u64, reset_done: impl FnOnce()) {
+        let mut s = crate::sync::lock_unpoisoned(&self.state);
+        if s.result.is_some() {
+            s.result = None;
+            s.in_flight = false;
         }
-        let idx = select_output_index(&candidates, target)?;
-        let (output, desc) = outputs.swap_remove(idx);
-        let output_hz = query_output_hz(&desc.DeviceName);
-        Some(BoundDxgiOutput { factory, output, output_hz })
-    }
-
-    struct WorkerState {
-        binding: OutputBindingState,
-        bound: Option<BoundDxgiOutput>,
-        last_tick_qpc: Option<i64>,
-    }
-
-    struct Win10VblankBackend {
-        ctrl_event: HANDLE,
-        target_monitor: MonitorKey,
-        worker: Mutex<WorkerState>,
-    }
-
-    // SAFETY: `ctrl_event` is an owned Win32 manual-reset event kernel handle safe to signal,
-    // reset, and wait on concurrently; `worker` is guarded by a `Mutex` holding `Send + Sync` COM types.
-    #[allow(unsafe_code)]
-    unsafe impl Send for Win10VblankBackend {}
-    #[allow(unsafe_code)]
-    unsafe impl Sync for Win10VblankBackend {}
-
-    impl Win10VblankBackend {
-        #[allow(unsafe_code)]
-        fn new(target_monitor: MonitorKey) -> Option<Self> {
-            // SAFETY: creates an unnamed manual-reset Win32 event initially unsignaled.
-            let ctrl_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-            if ctrl_event.is_null() {
-                return None;
-            }
-            Some(Self {
-                ctrl_event,
-                target_monitor,
-                worker: Mutex::new(WorkerState {
-                    binding: OutputBindingState::new(),
-                    bound: None,
-                    last_tick_qpc: None,
-                }),
-            })
-        }
-
-        #[allow(unsafe_code)]
-        fn is_control_signaled(&self) -> bool {
-            // SAFETY: `ctrl_event` is a valid live Win32 event handle owned by `self`.
-            unsafe { WaitForSingleObject(self.ctrl_event, 0) == WAIT_OBJECT_0 }
-        }
-    }
-
-    impl Drop for Win10VblankBackend {
-        #[allow(unsafe_code)]
-        fn drop(&mut self) {
-            if !self.ctrl_event.is_null() {
-                // SAFETY: `ctrl_event` is uniquely owned by `self` and closed once on drop.
-                unsafe { CloseHandle(self.ctrl_event) };
-            }
+        s.release_requested = false;
+        if !s.in_flight {
+            reset_done();
+            s.requested_gen = s.requested_gen.wrapping_add(1).max(1);
+            s.requested_epoch = epoch;
+            s.in_flight = true;
+            self.helper_cv.notify_one();
         }
     }
 
-    impl ClockBackend for Win10VblankBackend {
-        #[allow(unsafe_code)]
-        fn reset_control(&self) {
-            // SAFETY: `ctrl_event` is a valid live Win32 event handle owned by `self`.
-            unsafe { ResetEvent(self.ctrl_event) };
-        }
-
-        #[allow(unsafe_code)]
-        fn signal_control(&self) {
-            // SAFETY: `ctrl_event` is a valid live Win32 event handle owned by `self`.
-            unsafe { SetEvent(self.ctrl_event) };
-        }
-
-        #[allow(unsafe_code)]
-        fn wait_control_infinite(&self) {
-            {
-                let mut ws = crate::sync::lock_unpoisoned(&self.worker);
-                ws.bound = None;
-                ws.last_tick_qpc = None;
-                ws.binding.on_park();
-            }
-            // SAFETY: `ctrl_event` is a valid live Win32 event handle owned by `self`.
-            unsafe { WaitForSingleObject(self.ctrl_event, INFINITE) };
-        }
-
-        #[allow(unsafe_code)]
-        fn wait_compositor_clock(&self, _timeout_ms: u32) -> ClockWaitResult {
-            let mut ws = crate::sync::lock_unpoisoned(&self.worker);
-            let epoch = DISPLAY_EPOCH.load(Ordering::Acquire);
-            let factory_current = ws
-                .bound
-                .as_ref()
-                // SAFETY: `factory` is a live `IDXGIFactory1` owned by `ws.bound`.
-                .is_some_and(|b| unsafe { b.factory.IsCurrent() }.as_bool());
-            if let BindAction::Rebind(_) =
-                ws.binding
-                    .prepare_wait(self.target_monitor, epoch, factory_current)
-            {
-                ws.bound = None;
-                ws.last_tick_qpc = None;
-                let Some(bound) = bind_dxgi_output(self.target_monitor) else {
-                    ws.binding.mark_unbound(RebindReason::DxgiError);
-                    return ClockWaitResult::Error;
-                };
-                ws.bound = Some(bound);
-                ws.binding.mark_bound(self.target_monitor, epoch);
-            }
-            if self.is_control_signaled() {
-                return ClockWaitResult::ControlSignaled;
-            }
-            let Some(bound) = ws.bound.as_ref() else {
-                ws.binding.mark_unbound(RebindReason::Initial);
-                return ClockWaitResult::Error;
-            };
-            let output_hz = bound.output_hz;
-            let qpc_freq = query_qpc_freq();
-            let call_start_qpc = query_qpc().unwrap_or(0);
-            // SAFETY: `bound.output` is a live `IDXGIOutput` owned by `ws.bound`.
-            let wait_res = unsafe { bound.output.WaitForVBlank() };
-            let call_end_qpc = query_qpc().unwrap_or(call_start_qpc);
-
-            match wait_res {
-                Ok(()) => {
-                    let period_us = resolve_period_floor_us(output_hz, query_dwm_period_us(qpc_freq));
-                    match evaluate_period_floor(
-                        ws.last_tick_qpc,
-                        call_start_qpc,
-                        call_end_qpc,
-                        qpc_freq.unwrap_or(0),
-                        period_us,
-                    ) {
-                        PeriodFloorAction::TickNow => {
-                            if self.is_control_signaled() {
-                                return ClockWaitResult::ControlSignaled;
-                            }
-                            ws.last_tick_qpc = Some(call_end_qpc);
-                            ClockWaitResult::VblankTick
-                        }
-                        PeriodFloorAction::SleepFloor { remaining_ms } => {
-                            // SAFETY: `ctrl_event` is a valid live Win32 event handle owned by
-                            // `self`; wakes immediately on unsubscribe or `WM_DISPLAYCHANGE`.
-                            let wait = unsafe { WaitForSingleObject(self.ctrl_event, remaining_ms) };
-                            if wait == WAIT_OBJECT_0 {
-                                ClockWaitResult::ControlSignaled
-                            } else if wait == WAIT_TIMEOUT {
-                                ws.last_tick_qpc = Some(query_qpc().unwrap_or(call_end_qpc));
-                                ClockWaitResult::VblankTick
-                            } else {
-                                ws.last_tick_qpc = None;
-                                ClockWaitResult::Error
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    ws.last_tick_qpc = None;
-                    match ws.binding.on_wait_hresult(err.code().0) {
-                        DxgiWaitOutcome::Timeout => ClockWaitResult::Timeout,
-                        DxgiWaitOutcome::ErrorRebind => {
-                            ws.bound = None;
-                            ClockWaitResult::Error
-                        }
-                        DxgiWaitOutcome::VblankTick => ClockWaitResult::VblankTick,
-                    }
-                }
-            }
-        }
-
-        #[allow(unsafe_code)]
-        fn backoff_after_error(&self, timeout_ms: u32) {
-            // SAFETY: `ctrl_event` is a valid live Win32 event handle owned by `self`.
-            unsafe { WaitForSingleObject(self.ctrl_event, timeout_ms) };
-        }
+    #[cfg(target_os = "windows")]
+    pub(crate) fn take_ready(&self) -> Option<ProbeResult> {
+        let mut s = crate::sync::lock_unpoisoned(&self.state);
+        let res = s.result.take()?;
+        s.in_flight = false;
+        Some(res)
     }
 
-    type HubMap = HashMap<MonitorKey, Arc<HubInner<Win10VblankBackend>>>;
-    static VBLANK_HUBS: OnceLock<Mutex<HubMap>> = OnceLock::new();
-
-    fn hubs_map() -> &'static Mutex<HubMap> {
-        VBLANK_HUBS.get_or_init(|| Mutex::new(HashMap::new()))
+    pub(crate) fn request_release(&self) {
+        let mut s = crate::sync::lock_unpoisoned(&self.state);
+        s.release_requested = true;
+        self.helper_cv.notify_one();
     }
 
-    fn spawn_monitor_hub(monitor: MonitorKey) -> Option<Arc<HubInner<Win10VblankBackend>>> {
-        let backend = Win10VblankBackend::new(monitor)?;
-        let inner = HubInner::new(backend);
-        let worker_inner = Arc::clone(&inner);
-        std::thread::Builder::new()
-            .name("rune-dxgi-vblank".into())
-            .spawn(move || run_clock_loop(worker_inner, COMPOSITOR_WAIT_TIMEOUT_MS))
-            .ok()?;
-        Some(inner)
-    }
-
-    /// Active subscription to a per-`HMONITOR` Windows 10 DXGI vblank fallback worker.
-    pub(crate) struct VblankSubscription {
-        hub: Arc<HubInner<Win10VblankBackend>>,
-        id: u64,
-    }
-
-    impl Drop for VblankSubscription {
-        fn drop(&mut self) {
-            self.hub.unsubscribe(self.id);
-        }
-    }
-
-    /// Subscribes `wake` to the Windows 10 per-`HMONITOR` DXGI vblank clock, lazily spawning its
-    /// worker thread on the first active subscription for `monitor`.
-    pub(crate) fn subscribe(monitor: MonitorKey, wake: Waker) -> Option<VblankSubscription> {
-        let mut map = crate::sync::lock_unpoisoned(hubs_map());
-        if let Some(existing) = map.get(&monitor).cloned()
-            && let Some(id) = existing.try_subscribe(Arc::clone(&wake))
+    pub(crate) fn shutdown(&self) {
+        let mut s = crate::sync::lock_unpoisoned(&self.state);
+        s.shutdown = true;
+        #[cfg(test)]
         {
-            return Some(VblankSubscription { hub: existing, id });
+            s.ctrl_signaled = true;
+            self.waiter_cv.notify_all();
         }
-        if map.len() >= MAX_CACHED_HUBS {
-            map.retain(|&key, hub| key == monitor || !hub.try_shutdown_if_empty());
-        }
-        let hub = spawn_monitor_hub(monitor)?;
-        let id = hub.try_subscribe(wake)?;
-        map.insert(monitor, Arc::clone(&hub));
-        Some(VblankSubscription { hub, id })
+        self.helper_cv.notify_one();
     }
 
-    /// Reads the current vblank counters for `monitor` without creating any thread or DXGI factory.
-    pub(crate) fn counters(monitor: MonitorKey) -> ClockCounters {
-        let Some(map_mutex) = VBLANK_HUBS.get() else {
-            return ClockCounters::default();
-        };
-        let map = crate::sync::lock_unpoisoned(map_mutex);
-        map.get(&monitor)
-            .map_or_else(ClockCounters::default, |hub| hub.counters())
+    #[cfg(test)]
+    pub(crate) fn reset_control_flag(&self) {
+        crate::sync::lock_unpoisoned(&self.state).ctrl_signaled = false;
     }
 
-    /// Bumps the display-topology epoch and wakes active Win10 vblank workers so they immediately
-    /// re-enumerate `IDXGIFactory1` and re-bind `IDXGIOutput` (leaving parked workers asleep).
-    pub(crate) fn notify_display_change() {
-        DISPLAY_EPOCH.fetch_add(1, Ordering::Release);
-        let Some(map_mutex) = VBLANK_HUBS.get() else {
-            return;
-        };
-        let map = crate::sync::lock_unpoisoned(map_mutex);
-        for hub in map.values() {
-            hub.signal_if_active();
+    #[cfg(test)]
+    pub(crate) fn signal_control_flag(&self) {
+        let mut s = crate::sync::lock_unpoisoned(&self.state);
+        s.ctrl_signaled = true;
+        self.waiter_cv.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_bounded_condvar(&self, timeout_ms: u32) -> BoundedProbeWait {
+        let s = crate::sync::lock_unpoisoned(&self.state);
+        let timeout = std::time::Duration::from_millis(u64::from(timeout_ms));
+        let (mut s, _) = self
+            .waiter_cv
+            .wait_timeout_while(s, timeout, |st| {
+                !st.ctrl_signaled && !st.shutdown && st.result.is_none()
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        if s.ctrl_signaled || s.shutdown {
+            return BoundedProbeWait::ControlSignaled;
         }
+        if let Some(res) = s.result.take() {
+            s.in_flight = false;
+            return BoundedProbeWait::Ready(res);
+        }
+        BoundedProbeWait::TimedOut
     }
 }
 
+/// Worker loop executed on the single reusable `"rune-dxgi-probe"` thread per active monitor hub.
+pub(crate) fn run_probe_helper<S: DoneSignal, T>(
+    core: Arc<ProbeCore<S>>,
+    mut state: T,
+    mut run_probe: impl FnMut(&mut T, u64) -> ProbeResult,
+    mut on_release: impl FnMut(&mut T),
+) {
+    let mut last_gen = 0u64;
+    loop {
+        let (req_gen, epoch, do_release) = {
+            let mut s = crate::sync::lock_unpoisoned(&core.state);
+            loop {
+                if s.shutdown {
+                    drop(s);
+                    on_release(&mut state);
+                    return;
+                }
+                if s.release_requested && !s.in_flight {
+                    s.release_requested = false;
+                    break (0, 0, true);
+                }
+                if s.in_flight && s.requested_gen != last_gen {
+                    break (s.requested_gen, s.requested_epoch, false);
+                }
+                s = core.helper_cv.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        if do_release {
+            on_release(&mut state);
+            continue;
+        }
+        last_gen = req_gen;
+        let res = run_probe(&mut state, epoch);
+        let mut s = crate::sync::lock_unpoisoned(&core.state);
+        if s.shutdown {
+            s.in_flight = false;
+            drop(s);
+            on_release(&mut state);
+            return;
+        }
+        if s.release_requested {
+            s.result = None;
+            s.in_flight = false;
+            s.release_requested = false;
+            drop(s);
+            on_release(&mut state);
+            continue;
+        }
+        s.result = Some(res);
+        core.done.signal_done();
+        #[cfg(test)]
+        core.waiter_cv.notify_all();
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod imp;
 #[cfg(target_os = "windows")]
 pub(crate) use imp::{
     VblankSubscription, counters, monitor_key_for_window, notify_display_change, subscribe,

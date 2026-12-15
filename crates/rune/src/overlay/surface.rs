@@ -181,6 +181,15 @@ impl OverlayCore {
         self.assert_no_live_frame_texture();
         let Some(live) = self.surface.live_mut() else { return };
         if (live.scale - scale).abs() < f32::EPSILON {
+            #[cfg(target_os = "windows")]
+            if let Some(w) = live.backing.window() {
+                let hz = w
+                    .current_monitor()
+                    .and_then(|m| m.refresh_rate_millihertz())
+                    .map(|mhz| mhz as f64 / 1000.0);
+                let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(w);
+                live.compositor_pace.on_display_changed(hz, monitor);
+            }
             return;
         }
         live.scale = scale;
@@ -239,7 +248,7 @@ impl OverlayCore {
                 .window()
                 .map_or(
                     crate::platform::win32::vblank_clock::MonitorKey::PRIMARY,
-                    crate::platform::win32::vblank_clock::monitor_key_for_window,
+                    |w| crate::platform::win32::vblank_clock::monitor_key_for_window(w),
                 );
             live.compositor_pace.on_surface_reconfigured(hz, monitor);
         }

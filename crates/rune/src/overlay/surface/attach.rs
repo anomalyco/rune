@@ -444,7 +444,7 @@ impl OverlayCore {
                     .window()
                     .map_or(
                         crate::platform::win32::vblank_clock::MonitorKey::PRIMARY,
-                        crate::platform::win32::vblank_clock::monitor_key_for_window,
+                        |w| crate::platform::win32::vblank_clock::monitor_key_for_window(w),
                     );
                 crate::window::CompositorPace::for_surface(
                     self.frame_wake.clone(),

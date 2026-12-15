@@ -200,10 +200,25 @@ impl ClockBackend for Win32ClockBackend {
     #[allow(unsafe_code)]
     fn wait_compositor_clock(&self, timeout_ms: u32) -> ClockWaitResult {
         let handles = [self.ctrl_event];
+        let started = crate::time::now();
         // SAFETY: `handles` is a 1-element array pointing to a valid live Win32 event handle owned
         // by `self` for the duration of this call; `wait_fn` is `DCompositionWaitForCompositorClock`.
         let raw = unsafe { (self.wait_fn)(1, handles.as_ptr(), timeout_ms) };
-        classify_dcomp_wait_result(raw)
+        let res = classify_dcomp_wait_result(raw);
+        if res == ClockWaitResult::Timeout {
+            let min_ms = u64::from(timeout_ms / 2).max(1);
+            let elapsed_ms =
+                crate::time::now().saturating_duration_since(started).as_millis() as u64;
+            if elapsed_ms < min_ms {
+                let remaining_ms =
+                    u64::from(timeout_ms).saturating_sub(elapsed_ms).max(1) as u32;
+                // SAFETY: `ctrl_event` is a valid live Win32 event handle owned by `self`.
+                if unsafe { WaitForSingleObject(self.ctrl_event, remaining_ms) } == WAIT_OBJECT_0 {
+                    return ClockWaitResult::ControlSignaled;
+                }
+            }
+        }
+        res
     }
 
     #[allow(unsafe_code)]
