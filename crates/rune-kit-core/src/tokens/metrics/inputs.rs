@@ -1,6 +1,6 @@
 //! Input-control metrics (`SwitchMetrics`, `SwitchLook`, `FieldMetrics`, `TextAreaMetrics`,
-//! `CheckboxColors`, `SegmentedMetrics`, `ProgressMetrics`, `KeybindMetrics`,
-//! `StandardSwitchMetrics`) and their built-in tables.
+//! `CheckboxColors`, `CheckboxMetrics`, `SegmentedMetrics`, `SegmentedLook`,
+//! `ProgressMetrics`, `KeybindMetrics`, `StandardSwitchMetrics`) and their built-in tables.
 
 use rune::{Color, TextStyle};
 
@@ -157,6 +157,43 @@ impl CheckboxColors {
     }
 }
 
+/// A [`Checkbox`](crate::Checkbox)'s spacing and unscaled label/description line heights.
+///
+/// ```
+/// # use rune_kit_core::{Checkbox, CheckboxMetrics, Kit};
+/// let mut k = Kit::neutral(true);
+/// k.metrics.checkbox_metrics = Some(CheckboxMetrics {
+///     gap: 8.0,
+///     text_gap: 2.0,
+///     ..CheckboxMetrics::kit(&k)
+/// });
+/// let _ = Checkbox::new(true).label("Remember me").build(&k);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CheckboxMetrics {
+    /// Horizontal gap between the checkbox indicator box and its text column (`12.0` by default).
+    pub gap: f32,
+    /// Vertical gap between the visible label and description (`0.0` by default).
+    pub text_gap: f32,
+    /// Unscaled line height for the checkbox label in points (`24.0` by default).
+    pub label_line_height: f32,
+    /// Unscaled line height for the checkbox description in points (`15.6` by default).
+    pub description_line_height: f32,
+}
+
+impl CheckboxMetrics {
+    /// The built-in spacing and line heights: `12.0` gap, `0.0` text gap, `24.0` label line
+    /// height, and `15.6` description line height.
+    pub fn kit(_k: &Kit) -> CheckboxMetrics {
+        CheckboxMetrics {
+            gap: 12.0,
+            text_gap: 0.0,
+            label_line_height: 24.0,
+            description_line_height: 15.6,
+        }
+    }
+}
+
 /// A [`SegmentedControl`](crate::SegmentedControl)'s height, horizontal segment padding, corner
 /// radius, and the groove left around the selected pill and between segments.
 ///
@@ -188,6 +225,69 @@ impl SegmentedMetrics {
     /// pill that fills its segment (no inset, no gap).
     pub fn kit(k: &Kit) -> SegmentedMetrics {
         SegmentedMetrics { height: 28.0, padding_x: 12.0, radius: k.radius.md, inset: 0.0, gap: 0.0 }
+    }
+}
+
+/// How a [`SegmentedControl`](crate::SegmentedControl) paints its track groove, active indicator,
+/// and segment text/icon inks.
+///
+/// ```
+/// # use rune_kit_core::{Kit, SegmentedControl, SegmentedLook};
+/// let mut k = Kit::neutral(true);
+/// k.metrics.segmented_look = Some(SegmentedLook::flat(&k));
+/// let _ = SegmentedControl::new(&["List", "Grid"], Some(0)).build(&k);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SegmentedLook {
+    /// Fill colour of the outer track groove (`k.c.layer_01` by default).
+    pub track_fill: Color,
+    /// Spread/border width of the track outline in points (`0.5` by default; `0.0` omits it).
+    pub track_border_width: f32,
+    /// Colour of the track outline (`k.c.border_base` by default).
+    pub track_border_color: Color,
+    /// Fill colour of the active segment indicator (`k.c.bg_base` by default).
+    pub indicator_fill: Color,
+    /// Spread/border width of the active indicator outline in points (`0.5` by default; `0.0`
+    /// omits it).
+    pub indicator_border_width: f32,
+    /// Colour of the active indicator outline (`k.c.border_strong` by default).
+    pub indicator_border_color: Color,
+    /// Text and icon ink colour for selected (and hovered) segments (`k.c.text_base` by default).
+    pub active_ink: Color,
+    /// Text and icon ink colour for unselected segments (`k.c.text_muted` by default).
+    pub inactive_ink: Color,
+    /// Flat presentation: paints crisp hairline borders instead of raised spread box shadows
+    /// ([`SegmentedLook::flat`] also zeroes both border widths unless overridden).
+    pub flat: bool,
+}
+
+impl SegmentedLook {
+    /// The built-in raised look: `k.c.layer_01` groove with a `0.5`-point `k.c.border_base` ring,
+    /// `k.c.bg_base` indicator with a `0.5`-point `k.c.border_strong` ring, and `k.c.text_base` /
+    /// `k.c.text_muted` inks.
+    pub fn kit(k: &Kit) -> SegmentedLook {
+        SegmentedLook {
+            track_fill: k.c.layer_01,
+            track_border_width: 0.5,
+            track_border_color: k.c.border_base,
+            indicator_fill: k.c.bg_base,
+            indicator_border_width: 0.5,
+            indicator_border_color: k.c.border_strong,
+            active_ink: k.c.text_base,
+            inactive_ink: k.c.text_muted,
+            flat: false,
+        }
+    }
+
+    /// Plain flat look: `flat: true` with zero track and indicator border widths, keeping the
+    /// kit's track, indicator, and ink fills.
+    pub fn flat(k: &Kit) -> SegmentedLook {
+        SegmentedLook {
+            track_border_width: 0.0,
+            indicator_border_width: 0.0,
+            flat: true,
+            ..SegmentedLook::kit(k)
+        }
     }
 }
 

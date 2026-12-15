@@ -382,3 +382,98 @@ fn radio_group_empty_and_all_disabled_are_safe() {
     assert_eq!(find_a11y(&tree, "empty").unwrap()["role"], "radio-group");
     assert_eq!(find_a11y(&tree, "all-dis").unwrap()["setSize"], 2);
 }
+
+#[test]
+fn radio_group_aria_disabled_lands_without_selecting_and_no_focus_follows() {
+    #[derive(Default)]
+    struct App {
+        sel: Option<usize>,
+        manual: Option<usize>,
+        group_aria_hits: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col()
+            .gap(8.0)
+            .child(
+                RadioGroup::new("rg")
+                    .label("Plan")
+                    .selected_opt(s.sel)
+                    .item(RadioItem::new("free", "Free"))
+                    .item(RadioItem::new("pro", "Pro").aria_disabled(true))
+                    .item(RadioItem::new("legacy", "Legacy").disabled(true))
+                    .item(RadioItem::new("team", "Team"))
+                    .render_item(|st| {
+                        let tag = if st.aria_disabled { "aria-off" } else { "normal" };
+                        row().size(80.0, 20.0).child(text(tag).a11y_hidden())
+                    })
+                    .on_select(|s: &mut App, i, _| s.sel = Some(i))
+                    .build(),
+            )
+            .child(
+                RadioGroup::new("man")
+                    .label("Manual")
+                    .selected_opt(s.manual)
+                    .no_focus_follows()
+                    .item(RadioItem::new("a", "A").visual(el().size(60.0, 20.0)))
+                    .item(RadioItem::new("b", "B").visual(el().size(60.0, 20.0)))
+                    .on_select(|s: &mut App, i, _| s.manual = Some(i))
+                    .build(),
+            )
+            .child(
+                RadioGroup::new("ga")
+                    .label("Locked")
+                    .aria_disabled(true)
+                    .item(RadioItem::new("x", "X").visual(el().size(60.0, 20.0)))
+                    .item(RadioItem::new("y", "Y").visual(el().size(60.0, 20.0)))
+                    .on_select(|s: &mut App, _, _| s.group_aria_hits += 1)
+                    .build(),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        App { sel: Some(0), manual: Some(0), group_aria_hits: 0 },
+        view,
+        (240.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    let tree = rt.accessibility_json();
+    assert!(has_state(find_a11y(&tree, "rg-item-1").unwrap(), "disabled"));
+    assert!(has_state(find_a11y(&tree, "ga").unwrap(), "disabled"));
+    assert!(has_state(find_a11y(&tree, "ga-item-0").unwrap(), "disabled"));
+
+    // Down from 0 lands on aria-disabled item 1 without selecting; Space/Enter/click do nothing;
+    // next Down skips hard-disabled item 2 and selects item 3.
+    rt.update(|_, tx| tx.focus("rg-item-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("rg-item-1"));
+    assert_eq!(rt.state.sel, Some(0), "moving onto aria_disabled must not select");
+    press_text(&mut rt, " ");
+    press_key(&mut rt, Key::Enter);
+    click_key(&mut rt, "rg-item-1");
+    assert_eq!(rt.state.sel, Some(0), "activating aria_disabled must not select");
+    press_key(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("rg-item-3"));
+    assert_eq!(rt.state.sel, Some(3), "hard-disabled item 2 skipped and item 3 selected");
+
+    // no_focus_follows moves focus on arrow without selecting until Space/Enter.
+    rt.update(|_, tx| tx.focus("man-item-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("man-item-1"));
+    assert_eq!(rt.state.manual, Some(0));
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.manual, Some(1));
+
+    // Group-level aria_disabled stays focusable and suppresses selection.
+    rt.update(|_, tx| tx.focus("ga-item-0", true));
+    settle(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("ga-item-0"));
+    press_key(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("ga-item-1"));
+    press_text(&mut rt, " ");
+    assert_eq!(rt.state.group_aria_hits, 0);
+}

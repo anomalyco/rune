@@ -213,3 +213,142 @@ fn styled_and_headless_radio_group_match_a11y_and_roving_navigation() {
     press_key(&mut rt, Key::Enter);
     assert_eq!((rt.state.solo_styled, rt.state.solo_headless), (2, 2));
 }
+
+#[test]
+fn radio_group_and_item_parity_keys_orientation_gap_slots_and_aria_disabled() {
+    use rune::Orientation;
+
+    #[derive(Default)]
+    struct App {
+        sel: usize,
+        aria_hits: usize,
+        group_aria_hits: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .gap(12.0)
+            .child(
+                RadioGroup::new()
+                    .key("horiz-rg")
+                    .label("Layout")
+                    .description("Pick orientation")
+                    .hide_label()
+                    .hide_description()
+                    .horizontal()
+                    .gap(20.0)
+                    .item(
+                        RadioItem::new("First", s.sel == 0)
+                            .key("opt-first")
+                            .description("First desc")
+                            .hide_description()
+                            .on_select(|s: &mut App| s.sel = 0),
+                    )
+                    .item(
+                        RadioItem::new("Second", s.sel == 1)
+                            .key("opt-second")
+                            .aria_disabled(true)
+                            .on_select(|s: &mut App| s.aria_hits += 1),
+                    )
+                    .item(
+                        RadioItem::new("Third", s.sel == 2)
+                            .key("opt-third")
+                            .hide_label()
+                            .on_select(|s: &mut App| s.sel = 2),
+                    )
+                    .build(&k),
+            )
+            .child(
+                RadioGroup::new()
+                    .key("vert-rg")
+                    .orientation(Orientation::Vertical)
+                    .aria_disabled(true)
+                    .item(
+                        RadioItem::new("Rich", true)
+                            .key("opt-rich")
+                            .content(row().key("rich-slot").child(text("Custom")))
+                            .on_select(|s: &mut App| s.group_aria_hits += 1),
+                    )
+                    .item(
+                        RadioItem::new("Styled", false)
+                            .key("opt-styled")
+                            .label_with(|style, ink| text("Styled").key("styled-slot").font(style).color(ink))
+                            .on_select(|s: &mut App| s.group_aria_hits += 1),
+                    )
+                    .build(&k),
+            )
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (420.0, 320.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let els = rt.elements();
+    let by_key = |key: &str| {
+        els.iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+    };
+    let child_under = |root_key: &str, child_key: &str| {
+        let root_path = &by_key(root_key).path;
+        els.iter().find(|e| {
+            e.key.as_deref() == Some(child_key)
+                && e.path.starts_with(root_path)
+                && e.path.as_bytes().get(root_path.len()) == Some(&b'/')
+        })
+    };
+
+    // Custom keys, hidden group label/description, hidden item label/description, custom slots.
+    assert!(child_under("horiz-rg", "label").is_none());
+    assert!(child_under("horiz-rg", "description").is_none());
+    assert!(child_under("opt-first", "description").is_none());
+    assert!(child_under("opt-third", "text").is_none());
+    assert!(child_under("opt-rich", "rich-slot").is_some());
+    assert!(child_under("opt-styled", "styled-slot").is_some());
+
+    // Horizontal layout with 20pt gap places opt-second to the right of opt-first.
+    let r0 = by_key("opt-first").rect;
+    let r1 = by_key("opt-second").rect;
+    assert!((r1[0] - (r0[0] + r0[2] + 20.0)).abs() < 0.5, "20pt horizontal gap: {r0:?} vs {r1:?}");
+
+    // Accessibility attributes & orientations.
+    let tree = rt.accessibility_json();
+    let hg = find_a11y(&tree, "horiz-rg").unwrap();
+    assert_eq!(hg["orientation"], "horizontal");
+    assert_eq!(hg["name"], "Layout");
+    assert_eq!(hg["description"], "Pick orientation");
+    assert_eq!(find_a11y(hg, "opt-first").unwrap()["description"], "First desc");
+    assert_eq!(find_a11y(hg, "opt-third").unwrap()["name"], "Third");
+    assert!(states_of(find_a11y(hg, "opt-second").unwrap()).contains(&"disabled"));
+
+    let vg = find_a11y(&tree, "vert-rg").unwrap();
+    assert_eq!(vg["orientation"], "vertical");
+    assert!(states_of(vg).contains(&"disabled"));
+    assert!(states_of(find_a11y(vg, "opt-rich").unwrap()).contains(&"disabled"));
+
+    // Roving lands on aria_disabled opt-second without selecting, then moves to opt-third and selects it.
+    rt.update(|_, tx| tx.focus("opt-first", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(
+        rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key).as_deref(),
+        Some("opt-second")
+    );
+    assert_eq!((rt.state.sel, rt.state.aria_hits), (0, 0));
+    press_text(&mut rt, " ");
+    press_key(&mut rt, Key::Enter);
+    assert_eq!((rt.state.sel, rt.state.aria_hits), (0, 0));
+    press_key(&mut rt, Key::Right);
+    assert_eq!(rt.state.sel, 2);
+
+    // Group aria_disabled stays focusable while blocking activation.
+    rt.update(|_, tx| tx.focus("opt-rich", true));
+    settle(&mut rt);
+    assert_eq!(
+        rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key).as_deref(),
+        Some("opt-rich")
+    );
+    press_key(&mut rt, Key::Down);
+    press_text(&mut rt, " ");
+    assert_eq!(rt.state.group_aria_hits, 0);
+}

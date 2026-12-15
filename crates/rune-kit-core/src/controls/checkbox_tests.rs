@@ -573,3 +573,187 @@ fn hide_label_with_description_and_visible_label_layouts() {
     assert_eq!(both_a11y["name"], "Complete task");
     assert_eq!(both_a11y["description"], "Extra");
 }
+
+#[test]
+fn checkbox_metrics_hide_description_wrap_aria_disabled_and_slots() {
+    use rune::{Key, KeyEvent, Mods};
+    use crate::CheckboxMetrics;
+
+    #[derive(Default)]
+    struct App {
+        aria_hits: usize,
+        hard_hits: usize,
+    }
+
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        let mut custom_k = Kit::neutral(true);
+        custom_k.metrics.checkbox_metrics = Some(CheckboxMetrics {
+            gap: 6.0,
+            text_gap: 4.0,
+            label_line_height: 18.0,
+            description_line_height: 14.0,
+        });
+        let k = Kit::neutral(true);
+        col()
+            .items_start()
+            .gap(8.0)
+            .child(
+                Checkbox::new(true)
+                    .label("Metrics")
+                    .description("Sub")
+                    .build(&custom_k)
+                    .key("cb-metrics"),
+            )
+            .child(
+                Checkbox::new(false)
+                    .label("Override")
+                    .description("Sub")
+                    .gap(20.0)
+                    .text_gap(8.0)
+                    .line_height(28.0)
+                    .build(&custom_k)
+                    .key("cb-override"),
+            )
+            .child(
+                Checkbox::new(false)
+                    .label("Hidden desc")
+                    .description("Screen reader only")
+                    .hide_description()
+                    .build(&k)
+                    .key("cb-hide-desc"),
+            )
+            .child(
+                Checkbox::new(false)
+                    .label("Both hidden")
+                    .description("Also hidden")
+                    .hide_label()
+                    .hide_description()
+                    .build(&k)
+                    .key("cb-hide-both"),
+            )
+            .child(
+                col().w(90.0).child(
+                    Checkbox::new(false)
+                        .label("A long wrapping checkbox label for narrow width")
+                        .wrap()
+                        .build(&k)
+                        .key("cb-wrap"),
+                ),
+            )
+            .child(
+                col().w(80.0).child(
+                    Checkbox::new(false)
+                        .label("superlongunbrokentokenwithoutspaces")
+                        .wrap_anywhere()
+                        .build(&k)
+                        .key("cb-wrap-any"),
+                ),
+            )
+            .child(
+                Checkbox::new(false)
+                    .label("Aria off")
+                    .aria_disabled(true)
+                    .on_toggle(|s: &mut App| s.aria_hits += 1)
+                    .build(&k)
+                    .key("cb-aria-dis"),
+            )
+            .child(
+                Checkbox::new(false)
+                    .label("Hard wins")
+                    .disabled(true)
+                    .aria_disabled(true)
+                    .on_toggle(|s: &mut App| s.hard_hits += 1)
+                    .build(&k)
+                    .key("cb-hard-dis"),
+            )
+            .child(
+                Checkbox::new(true)
+                    .label("Rich content")
+                    .content(row().key("custom-slot").child(text("Badge")))
+                    .build(&k)
+                    .key("cb-content"),
+            )
+            .child(
+                Checkbox::new(true)
+                    .label("Custom label")
+                    .label_with(|style, ink| text("Styled").key("styled-lbl").font(style).color(ink))
+                    .build(&k)
+                    .key("cb-label-with"),
+            )
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (400.0, 560.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let els = rt.elements();
+    let by_key = |key: &str| {
+        els.iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+    };
+    let child_under = |root_key: &str, child_key: &str| {
+        let root_path = &by_key(root_key).path;
+        els.iter().find(|e| {
+            e.key.as_deref() == Some(child_key)
+                && e.path.starts_with(root_path)
+                && e.path.as_bytes().get(root_path.len()) == Some(&b'/')
+        })
+    };
+
+    // CheckboxMetrics gap + text_gap + line heights vs per-control overrides.
+    let m_ctrl = child_under("cb-metrics", "control").unwrap();
+    let m_content = child_under("cb-metrics", "content").unwrap();
+    let m_lbl = child_under("cb-metrics", "label").unwrap();
+    let m_desc = child_under("cb-metrics", "description").unwrap();
+    assert!((m_content.rect[0] - (m_ctrl.rect[0] + m_ctrl.rect[2] + 6.0)).abs() < 0.5);
+    assert!((m_desc.rect[1] - (m_lbl.rect[1] + m_lbl.rect[3] + 4.0)).abs() < 0.5);
+
+    let o_ctrl = child_under("cb-override", "control").unwrap();
+    let o_content = child_under("cb-override", "content").unwrap();
+    let o_lbl = child_under("cb-override", "label").unwrap();
+    let o_desc = child_under("cb-override", "description").unwrap();
+    assert!((o_content.rect[0] - (o_ctrl.rect[0] + o_ctrl.rect[2] + 20.0)).abs() < 0.5);
+    assert!((o_desc.rect[1] - (o_lbl.rect[1] + o_lbl.rect[3] + 8.0)).abs() < 0.5);
+    assert!(o_lbl.rect[3] > m_lbl.rect[3]);
+
+    // hide_description keeps aria-description while omitting visual description; hide both omits content.
+    assert!(child_under("cb-hide-desc", "label").is_some());
+    assert!(child_under("cb-hide-desc", "description").is_none());
+    assert!(child_under("cb-hide-both", "content").is_none());
+    assert!((by_key("cb-hide-both").rect[2] - 16.0).abs() < 0.5);
+
+    // wrap & wrap_anywhere grow taller than one line inside narrow containers.
+    assert!(child_under("cb-wrap", "label").unwrap().rect[3] > 30.0);
+    assert!(child_under("cb-wrap-any", "label").unwrap().rect[3] > 30.0);
+
+    // Custom slots render while preserving a11y names.
+    assert!(child_under("cb-content", "custom-slot").is_some());
+    assert!(child_under("cb-label-with", "styled-lbl").is_some());
+
+    let tree = rt.accessibility_json();
+    assert_eq!(find_a11y(&tree, "cb-hide-desc").unwrap()["description"], "Screen reader only");
+    assert_eq!(find_a11y(&tree, "cb-hide-both").unwrap()["name"], "Both hidden");
+    assert_eq!(find_a11y(&tree, "cb-hide-both").unwrap()["description"], "Also hidden");
+    assert_eq!(find_a11y(&tree, "cb-content").unwrap()["name"], "Rich content");
+    assert_eq!(find_a11y(&tree, "cb-label-with").unwrap()["name"], "Custom label");
+    assert!(states_of(find_a11y(&tree, "cb-aria-dis").unwrap()).contains(&"disabled"));
+
+    // aria_disabled stays focusable and drops toggle handlers; hard disabled refuses focus.
+    rt.update(|_, tx| tx.focus("cb-aria-dis", true));
+    rt.frame(0.0);
+    assert_eq!(rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key).as_deref(), Some("cb-aria-dis"));
+    rt.key(KeyEvent { key: Key::Text(" ".into()), mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    let r = by_key("cb-aria-dis").rect;
+    rt.pointer_down(r[0] + 4.0, r[1] + 4.0);
+    rt.pointer_up(r[0] + 4.0, r[1] + 4.0);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.state.aria_hits, 0);
+
+    rt.update(|_, tx| tx.focus("cb-hard-dis", true));
+    rt.frame(0.0);
+    assert_ne!(rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key).as_deref(), Some("cb-hard-dis"));
+    assert_eq!(rt.state.hard_hits, 0);
+}
