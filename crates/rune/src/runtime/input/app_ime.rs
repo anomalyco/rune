@@ -350,7 +350,13 @@ impl RuntimeCore {
                                     mods: crate::Mods::default(),
                                 };
                                 self.note_key_down(app, None, Some(&ev.key), false);
-                                let outcome = self.route_key(app, &ev, false, one);
+                                let outcome = self.route_key_with_cause(
+                                    app,
+                                    &ev,
+                                    false,
+                                    crate::InputCause::ImeCommit,
+                                    one,
+                                );
                                 self.kbd.note_key_consumed(outcome.consumed());
                                 outcome.commits()
                             }

@@ -431,7 +431,7 @@ impl RuntimeCore {
             }
             Action::Files(event) => self.run_files(app, event, one),
             Action::AppDrag(event) => self.run_app_drag(app, *event, one),
-            Action::Key { ev, repeat, stage } => {
+            Action::Key { ev, repeat, stage, ime_commit } => {
                 if self.kbd.held_gate(None, Some(&ev.key), repeat) {
                     self.kbd.note_key_consumed(false);
                     return false;
@@ -441,6 +441,8 @@ impl RuntimeCore {
                 }
                 let outcome = if stage {
                     self.route_stage_key(app, &ev, one)
+                } else if ime_commit {
+                    self.route_key_with_cause(app, &ev, repeat, crate::InputCause::ImeCommit, one)
                 } else {
                     self.route_key(app, &ev, repeat, one)
                 };

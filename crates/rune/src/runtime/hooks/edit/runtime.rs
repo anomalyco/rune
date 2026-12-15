@@ -12,15 +12,14 @@ impl RuntimeCore {
     pub(in crate::runtime) fn with_focused_state_dyn(
         &mut self,
         app: &mut dyn AppDriver,
-        cause: crate::InputCause,
-        f: &mut dyn FnMut(crate::states::States<'_>, &EditFn, &mut Tx) -> EditOutcome,
+        f: &mut dyn FnMut(crate::states::States<'_>, &EditFn, &mut Tx) -> (EditOutcome, crate::InputCause),
         app_closure: bool,
         tx: &mut Tx,
     ) -> bool {
         let Some(h) = edit() else {
             return false;
         };
-        (h.with_focused_state_dyn)(self, app, cause, f, app_closure, tx)
+        (h.with_focused_state_dyn)(self, app, f, app_closure, tx)
     }
 
     #[inline]

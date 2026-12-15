@@ -126,6 +126,8 @@ pub(crate) struct TextInputState {
     /// secure field inserts the buffer (matching paste), while deletions in a secure field never
     /// record into it; zeroized on drop.
     pub(in crate::runtime) kill_buffer: zeroize::Zeroizing<String>,
+    /// Temporary `InputCause` override for secure-field IME commits routed as `Key::Text`.
+    pub(in crate::runtime) key_cause_override: Option<crate::InputCause>,
     /// `Runtime::use_clipboard`: a test clipboard that replaces the OS one.
     clipboard: Option<crate::clipboard::MemoryClipboard>,
 }
@@ -187,6 +189,7 @@ impl TextInputState {
             next_clipboard_read: 0,
             clear_secret_request: false,
             kill_buffer: zeroize::Zeroizing::new(String::new()),
+            key_cause_override: None,
             clipboard: None,
         }
     }

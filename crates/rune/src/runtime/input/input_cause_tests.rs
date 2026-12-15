@@ -114,14 +114,8 @@ fn node_path<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
         .to_owned()
 }
 
-fn rect_center<S: 'static>(rt: &Runtime<S>, key: &str) -> (f32, f32) {
-    let r = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some(key))
-        .expect("element rect")
-        .rect;
-    ((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5)
+fn element_center<S: 'static>(rt: &Runtime<S>, key: &str) -> (f32, f32) {
+    rt.find(key).expect("element center")
 }
 
 #[test]
@@ -245,7 +239,7 @@ fn keyboard_typing_linebreak_delete_undo_redo_and_non_change_scoping() {
         s.app_keys.push(tx.input_cause());
         false
     });
-    let (bx, by) = rect_center(&rt, "btn");
+    let (bx, by) = element_center(&rt, "btn");
     rt.pointer_down(bx, by);
     rt.pointer_up(bx, by);
     rt.frame(0.0);
@@ -334,7 +328,7 @@ fn text_drag_drop_insert_and_source_delete_report_drop() {
     let mut rt = make_rt("hello world");
 
     // 1. External text drop into field -> Drop.
-    let (fx, fy) = rect_center(&rt, "field");
+    let (fx, fy) = element_center(&rt, "field");
     rt.drop_text("!", Some((fx, fy)));
     rt.frame(0.0);
     assert!(rt.state.edit.text.contains('!'));
@@ -529,4 +523,130 @@ fn platform_edit_commands_map_delete_linebreak_and_yank_causes() {
     assert_eq!(rt.state.edit.text, "hello world\n");
     assert_eq!(rt.state.changes.last().copied(), Some(Some(InputCause::LineBreak)));
     assert!(rt.state.selections.iter().all(Option::is_none));
+
+    // Leading no-op DeleteBackward at offset 0 followed by InsertLineBreak must report LineBreak,
+    // not Delete.
+    rt.update(|s, _| {
+        s.edit = TextEdit::new("hello");
+        s.edit.focused = true;
+        s.edit.set_caret(0);
+    });
+    rt.frame(0.0);
+    rt.state.changes.clear();
+    rt.core_mut().queue_edit_commands(KeyCommands {
+        cmds: vec![EditCmd::DeleteBackward, EditCmd::InsertLineBreak],
+        from_selector: true,
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "\nhello");
+    assert_eq!(rt.state.changes, [Some(InputCause::LineBreak)]);
+}
+
+#[test]
+fn secure_field_ime_commit_preserves_ime_commit_cause() {
+    use crate::runtime::KeyboardEdit;
+
+    struct SecState {
+        pw: TextEdit,
+        causes: Vec<Option<InputCause>>,
+        sels: Vec<Option<InputCause>>,
+    }
+    fn sec_view(s: &SecState, _: &mut Cx<SecState>) -> El {
+        col().size(300.0, 80.0).child(
+            text_input(&s.pw, style())
+                .key("pw")
+                .single_line()
+                .secure()
+                .size(260.0, 32.0)
+                .on_edit(|s: &mut SecState| &mut s.pw)
+                .on_input_change(|s: &mut SecState, tx| s.causes.push(tx.input_cause()))
+                .on_input_selection(|s: &mut SecState, tx| s.sels.push(tx.input_cause())),
+        )
+    }
+    let mut pw = TextEdit::default().secure();
+    pw.focused = true;
+    let mut rt = Runtime::new(
+        SecState { pw, causes: Vec::new(), sels: Vec::new() },
+        sec_view,
+        (300.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // 1. iOS-style KeyboardEdit::Ime(Ime::Commit) on focused secure field -> ImeCommit.
+    let target = rt.core().keyboard_target().expect("focused secure field target");
+    rt.core_mut()
+        .queue_keyboard_edit(target, KeyboardEdit::Ime(Ime::Commit("abc".into())));
+    rt.frame(0.0);
+    assert_eq!(rt.state.pw.text.as_str(), "abc");
+    assert_eq!(rt.state.causes, [Some(InputCause::ImeCommit)]);
+    assert!(rt.state.sels.iter().all(Option::is_none));
+
+    // Following ordinary Key::Text still reports Typed (override never leaks).
+    rt.key(KeyEvent { key: Key::Text("!".into()), mods: Mods::NONE });
+    rt.frame(0.0);
+    assert_eq!(rt.state.pw.text.as_str(), "abc!");
+    assert_eq!(rt.state.causes.last().copied(), Some(Some(InputCause::Typed)));
+
+    // 2. Android-style commit_secure_text -> ImeCommit.
+    assert!(rt.core_mut().commit_secure_text("xyz".into()));
+    rt.frame(0.0);
+    assert_eq!(rt.state.pw.text.as_str(), "abc!xyz");
+    assert_eq!(rt.state.causes.last().copied(), Some(Some(InputCause::ImeCommit)));
+
+    // Following ordinary Key::Text still reports Typed.
+    rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::NONE });
+    rt.frame(0.0);
+    assert_eq!(rt.state.pw.text.as_str(), "abc!xyz?");
+    assert_eq!(rt.state.causes.last().copied(), Some(Some(InputCause::Typed)));
+    assert!(rt.state.sels.iter().all(Option::is_none));
+}
+
+#[test]
+fn multiline_text_key_with_linebreak_reports_line_break_cause() {
+    let mut rt = make_rt("a");
+
+    rt.key(KeyEvent { key: Key::Text("\n".into()), mods: Mods::NONE });
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "a\n");
+    assert_eq!(rt.state.changes, [Some(InputCause::LineBreak)]);
+
+    rt.key(KeyEvent { key: Key::Text("\r".into()), mods: Mods::NONE });
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "a\n\r");
+    assert_eq!(rt.state.changes.last().copied(), Some(Some(InputCause::LineBreak)));
+
+    rt.key(KeyEvent { key: Key::Text("\r\n".into()), mods: Mods::NONE });
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "a\n\r\n");
+    assert_eq!(rt.state.changes.last().copied(), Some(Some(InputCause::LineBreak)));
+
+    // On a single-line field, line breaks are stripped so Key::Text("x\ny") reports Typed.
+    struct Single {
+        edit: TextEdit,
+        causes: Vec<Option<InputCause>>,
+    }
+    fn single_view(s: &Single, _: &mut Cx<Single>) -> El {
+        col().size(300.0, 60.0).child(
+            text_input(&s.edit, style())
+                .key("single")
+                .single_line()
+                .size(260.0, 32.0)
+                .on_edit(|s: &mut Single| &mut s.edit)
+                .on_input_change(|s: &mut Single, tx| s.causes.push(tx.input_cause())),
+        )
+    }
+    let mut edit = TextEdit::default();
+    edit.focused = true;
+    let mut srt = Runtime::new(
+        Single { edit, causes: Vec::new() },
+        single_view,
+        (300.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    srt.frame(0.0);
+    srt.key(KeyEvent { key: Key::Text("x\ny".into()), mods: Mods::NONE });
+    srt.frame(0.0);
+    assert_eq!(srt.state.edit.text, "xy");
+    assert_eq!(srt.state.causes, [Some(InputCause::Typed)]);
 }

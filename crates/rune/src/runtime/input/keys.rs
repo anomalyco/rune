@@ -420,10 +420,12 @@ impl RuntimeCore {
                 one.live_only();
                 return true;
             }
+            let single_line = self.focused_input().is_some_and(|i| i.single_line);
+            let cause = self.edit.key_cause_override.unwrap_or_else(|| focused::key_input_cause(ev, key_platform, single_line));
             let layout = self.focused_layout();
             if self.with_focused(
                 app,
-                focused::key_input_cause(ev, key_platform),
+                cause,
                 |e| {
                     let view = layout.as_ref().map(TextLayout::view);
                     if read_only { e.key_in_read_only_on(ev, view, key_platform) } else { e.key_in_on(ev, view, key_platform) }
@@ -641,10 +643,9 @@ impl RuntimeCore {
         let layout = self.focused_layout();
         let page_lines = self.focused_page_lines(layout.as_ref());
         let mut kill = std::mem::take(&mut self.edit.kill_buffer);
-        let ok = self.with_focused(
+        let ok = self.with_focused_resolved(
             app,
-            focused::edit_cmds_cause(cmds),
-            |e| e.apply_commands(cmds, layout.as_ref().map(TextLayout::view), read_only, Some(&mut kill), page_lines),
+            |e| focused::apply_commands_with_cause(e, cmds, layout.as_ref().map(TextLayout::view), read_only, Some(&mut kill), page_lines),
             one,
         );
         self.edit.kill_buffer = kill;
@@ -658,21 +659,26 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn with_focused(&mut self, app: &mut dyn AppDriver, cause: crate::InputCause, f: impl FnOnce(&mut crate::edit::TextEdit) -> EditOutcome, tx: &mut Tx) -> bool {
         let mut f = Some(f);
-        self.with_focused_state_dyn(app, cause, &mut |state, access, _| access(state).map_or_else(EditOutcome::default, f.take().expect("focused edit runs once")), false, tx)
+        self.with_focused_state_dyn(app, &mut |state, access, _| (access(state).map_or_else(EditOutcome::default, f.take().expect("focused edit runs once")), cause), false, tx)
+    }
+
+    #[inline]
+    fn with_focused_resolved(&mut self, app: &mut dyn AppDriver, f: impl FnOnce(&mut crate::edit::TextEdit) -> (EditOutcome, crate::InputCause), tx: &mut Tx) -> bool {
+        let mut f = Some(f);
+        self.with_focused_state_dyn(app, &mut |state, access, _| access(state).map_or_else(|| (EditOutcome::default(), crate::InputCause::Other), f.take().expect("focused edit runs once")), false, tx)
     }
 
     /// [`Self::with_focused`] for an edit that needs the app state (an app's paste hook).
     #[inline]
     pub(in crate::runtime) fn with_focused_state(&mut self, app: &mut dyn AppDriver, cause: crate::InputCause, f: impl FnOnce(crate::states::States<'_>, &crate::el::EditFn, &mut Tx) -> EditOutcome, tx: &mut Tx) -> bool {
         let mut f = Some(f);
-        self.with_focused_state_dyn(app, cause, &mut |state, access, tx| f.take().expect("focused edit runs once")(state, access, tx), true, tx)
+        self.with_focused_state_dyn(app, &mut |state, access, tx| (f.take().expect("focused edit runs once")(state, access, tx), cause), true, tx)
     }
 
     pub(in crate::runtime) fn with_focused_state_dyn_impl(
         &mut self,
         app: &mut dyn AppDriver,
-        cause: crate::InputCause,
-        f: &mut dyn FnMut(crate::states::States<'_>, &crate::el::EditFn, &mut Tx) -> EditOutcome,
+        f: &mut dyn FnMut(crate::states::States<'_>, &crate::el::EditFn, &mut Tx) -> (EditOutcome, crate::InputCause),
         app_closure: bool,
         tx: &mut Tx,
     ) -> bool {
@@ -710,7 +716,7 @@ impl RuntimeCore {
         self.edit.input_click.clear_last();
         let guard = crate::runtime::selection::click::StateOverrideGuard::new(app, &access, saved_overrides);
         let prev_commit = tx.commit;
-        let mut out = f(guard.app.states(), guard.access, tx);
+        let (mut out, cause) = f(guard.app.states(), guard.access, tx);
         drop(guard);
         // Submit and Escape's blur act once per press; held keys still type, move and delete.
         if tx.key_repeat { out.submit = false; out.blur = false; }
