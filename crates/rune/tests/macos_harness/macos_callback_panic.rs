@@ -90,14 +90,26 @@ mod mac {
         }
     }
 
-    pub fn main() {
-        if std::env::var_os(CASE).is_some() {
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_secs(15));
-                eprintln!("macos_callback_panic: child timed out");
-                std::process::exit(99);
-            });
+    struct WatchdogGuard(Option<std::sync::mpsc::Sender<()>>);
+    impl Drop for WatchdogGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() { let _sent = tx.send(()); }
         }
+    }
+
+    pub fn main() {
+        let _watchdog = if std::env::var_os(CASE).is_some() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if matches!(rx.recv_timeout(Duration::from_secs(15)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                    eprintln!("macos_callback_panic: child timed out");
+                    std::process::exit(99);
+                }
+            });
+            Some(WatchdogGuard(Some(tx)))
+        } else {
+            None
+        };
         match rune::env::var(CASE).as_deref() {
             Some("probe_nested_tracking") => case_probe_nested_tracking(),
             Some("resumed_uncaught") => case_resumed_uncaught(),

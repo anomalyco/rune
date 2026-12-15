@@ -246,12 +246,11 @@ impl HeadlessGpu {
                 match prewarmed {
                     Some(pair) => pair,
                     None => {
-                        let (gpu, renderer) = Gpu::for_headless_setup_with_policy(features, allow_software_gl, |gpu| {
+                        Gpu::for_headless_setup_with_policy(features, allow_software_gl, |gpu| {
                             Renderer::try_new_classified(&gpu.device, target_format)
                                 .map_err(crate::render::SurfaceSetupError::from_shader)
                         })
-                        .map_err(classify_headless_gpu_setup_error)?;
-                        (Arc::new(gpu), renderer)
+                        .map_err(classify_headless_gpu_setup_error)?
                     }
                 }
             }

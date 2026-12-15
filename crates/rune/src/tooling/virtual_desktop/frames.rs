@@ -97,13 +97,12 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
             (gpu, need_overlay.then_some(renderer))
         }
         None => {
-            let (gpu, overlay_renderer) = Gpu::for_headless_setup(features, |gpu| {
+            Gpu::for_headless_setup(features, |gpu| {
                 let mut renderer = Renderer::try_new_classified(&gpu.device, OFFSCREEN_FORMAT_LINEAR)
                     .map_err(crate::render::SurfaceSetupError::from_shader)?;
                 renderer.set_srgb_blend(false);
                 Ok(need_overlay.then_some(renderer))
-            }).map_err(|e| StartError::Headless(e.message))?;
-            (Arc::new(gpu), overlay_renderer)
+            }).map_err(|e| StartError::Headless(e.message))?
         }
     };
     let max = gpu.device.limits().max_texture_dimension_2d;

@@ -24,7 +24,7 @@ fn main() {
 
     fn pump(secs: f64) {
         // SAFETY: called on the main thread; `kCFRunLoopDefaultMode` is a static CoreFoundation constant.
-        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, secs, 0) };
+        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, secs, 1) };
     }
 
     fn pull(v: &Player, wake: &Arc<rune_core::live::Wake>) {
@@ -130,8 +130,8 @@ fn main() {
             !v.is_seeking() && v.presented_time().is_some_and(|p| (p - expected_pts).abs() < 1e-3)
         });
         // Let AVPlayer settle its internal seek queue, matching a paused user pause before stepping.
-        for _ in 0..8 {
-            pump(0.01);
+        for _ in 0..2 {
+            pump(0.005);
             pull(v, wake);
         }
         let pts = v.presented_time().expect("presented_time after seek");
@@ -181,9 +181,11 @@ fn main() {
             let before_pushes = pushes.load(Ordering::SeqCst);
             v.step(delta);
             pull(&v, &wake);
-            wait_until(label, &v, &wake, Duration::from_secs(5), || !v.is_seeking());
-            for _ in 0..8 {
-                pump(0.01);
+            wait_until(label, &v, &wake, Duration::from_secs(5), || {
+                !v.is_seeking() && pushes.load(Ordering::SeqCst) > before_pushes
+            });
+            for _ in 0..2 {
+                pump(0.005);
                 pull(&v, &wake);
             }
             let got_pts = v.presented_time().expect("presented_time after step");
@@ -220,9 +222,11 @@ fn main() {
                     let before = pushes.load(Ordering::SeqCst);
                     v.step(delta);
                     pull(&v, &wake);
-                    wait_until("step-after-step", &v, &wake, Duration::from_secs(5), || !v.is_seeking());
-                    for _ in 0..5 {
-                        pump(0.01);
+                    wait_until("step-after-step", &v, &wake, Duration::from_secs(5), || {
+                        !v.is_seeking() && pushes.load(Ordering::SeqCst) > before
+                    });
+                    for _ in 0..2 {
+                        pump(0.005);
                         pull(&v, &wake);
                     }
                     let got = v.presented_time().unwrap();
@@ -243,8 +247,8 @@ fn main() {
                 wait_until("seek overrides in-flight snap", &v, &wake, Duration::from_secs(5), || {
                     !v.is_seeking() && v.presented_time().is_some_and(|p| (p - 0.75).abs() < 1e-3)
                 });
-                for _ in 0..8 {
-                    pump(0.01);
+                for _ in 0..2 {
+                    pump(0.005);
                     pull(&v, &wake);
                 }
                 let after_override = v.presented_time().unwrap();
@@ -271,9 +275,11 @@ fn main() {
             let before = vfr_pushes.load(Ordering::SeqCst);
             vfr.step(delta);
             pull(&vfr, &vfr_wake);
-            wait_until(label, &vfr, &vfr_wake, Duration::from_secs(5), || !vfr.is_seeking());
-            for _ in 0..8 {
-                pump(0.01);
+            wait_until(label, &vfr, &vfr_wake, Duration::from_secs(5), || {
+                !vfr.is_seeking() && vfr_pushes.load(Ordering::SeqCst) > before
+            });
+            for _ in 0..2 {
+                pump(0.005);
                 pull(&vfr, &vfr_wake);
             }
             let got = vfr.presented_time().unwrap();
