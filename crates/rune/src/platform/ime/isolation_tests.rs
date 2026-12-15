@@ -185,6 +185,174 @@ fn windows_cancel_guard_requires_matching_non_null_focus_hwnd() {
     assert!(windows_should_cancel_ime(0x1010, 0x1010));
 }
 
+#[test]
+fn runtime_ime_queries_report_plain_focused_input_preedit_and_zoom_window_area() {
+    use crate::{Cx, El, Env, Ime, Runtime, TextEdit, TextStyle, col, text_input};
+
+    struct State {
+        edit: TextEdit,
+        zoom: f32,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        cx.zoom(s.zoom);
+        col().size(300.0, 120.0).child(
+            text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                .key("plain")
+                .size(200.0, 40.0)
+                .on_edit(|s: &mut State| &mut s.edit),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            edit: TextEdit::new("hello world"),
+            zoom: 1.5,
+        },
+        view,
+        (300.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Unfocused: every public IME query returns None.
+    assert_eq!(rt.ime_area(), None);
+    assert_eq!(rt.window_ime_area(), None);
+    assert_eq!(rt.ime_text(), None);
+    assert_eq!(rt.focused_preedit(), None);
+
+    // Focused plain input: view/window IME area, paragraph ImeText, and word_at work.
+    rt.update(|s, _| {
+        s.edit.focused = true;
+        s.edit.set_selection(6, 11);
+    });
+    rt.frame(0.0);
+
+    let view_area = rt.ime_area().expect("plain focused input publishes ime_area");
+    assert_eq!(Some(view_area), rt.ime_area);
+    assert!(view_area[2] > 0.0 && view_area[3] > 0.0);
+    let win_area = rt
+        .window_ime_area()
+        .expect("plain focused input publishes window_ime_area");
+    assert_eq!(win_area, rt.to_window(view_area));
+    for k in 0..4 {
+        assert!((win_area[k] - view_area[k] * 1.5).abs() < 1e-3);
+    }
+    let ime_text = rt.ime_text().expect("plain focused input publishes ime_text");
+    assert_eq!(
+        ime_text,
+        ImeText {
+            text: "hello world".to_owned(),
+            start: 0,
+            selection: 6..11,
+        }
+    );
+    assert_eq!(ime_text.word_at(0), 0..5);
+    assert_eq!(ime_text.word_at(6), 6..11);
+    assert_eq!(rt.focused_preedit(), None);
+
+    // Active IME preedit: area stays live, ime_text pauses (None), focused_preedit reports preedit.
+    rt.ime(Ime::Preedit("かな".into(), Some((0, 6)), Vec::new()));
+    rt.frame(0.0);
+
+    let pre_area = rt.ime_area().expect("active preedit publishes ime_area");
+    assert_eq!(rt.window_ime_area(), Some(rt.to_window(pre_area)));
+    assert_eq!(rt.ime_text(), None);
+    assert_eq!(rt.focused_preedit(), Some(("かな", Some((0, 6)))));
+
+    // Commit replaces selection, clears focused_preedit, and resumes ime_text.
+    rt.ime(Ime::Commit("仮名".into()));
+    rt.frame(0.0);
+
+    let committed_area = rt.ime_area().expect("post-commit input keeps ime_area");
+    assert_eq!(rt.window_ime_area(), Some(rt.to_window(committed_area)));
+    assert_eq!(rt.focused_preedit(), None);
+    let committed = rt.ime_text().expect("ime_text resumes after commit");
+    assert_eq!(committed.text, "hello 仮名");
+    assert_eq!(committed.start, 0);
+    assert_eq!(committed.selection, "hello 仮名".len().."hello 仮名".len());
+
+    // Blur returns every IME query to None.
+    rt.update(|s, _| s.edit.focused = false);
+    rt.frame(0.0);
+
+    assert_eq!(rt.ime_area(), None);
+    assert_eq!(rt.window_ime_area(), None);
+    assert_eq!(rt.ime_text(), None);
+    assert_eq!(rt.focused_preedit(), None);
+}
+
+#[test]
+fn runtime_ime_queries_return_none_for_secure_edit_and_secure_ancestor() {
+    use crate::{Cx, El, Env, Ime, Runtime, TextEdit, TextStyle, col, text_input};
+
+    fn secure_edit_view(s: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        col().size(240.0, 80.0).child(
+            text_input(s, TextStyle::new(14.0, 400.0))
+                .single_line()
+                .secure()
+                .key("secret")
+                .size(200.0, 40.0)
+                .on_edit(|s: &mut TextEdit| s),
+        )
+    }
+
+    let mut secret = TextEdit::new("hunter2").secure();
+    secret.focused = true;
+    let mut rt = Runtime::new(secret, secure_edit_view, (240.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.has_secure_focus());
+    assert_eq!(rt.ime_area(), None);
+    assert_eq!(rt.window_ime_area(), None);
+    assert_eq!(rt.ime_text(), None);
+    assert_eq!(rt.focused_preedit(), None);
+
+    rt.ime(Ime::Preedit("かな".into(), Some((0, 6)), Vec::new()));
+    rt.frame(0.0);
+    assert_eq!(rt.ime_area(), None);
+    assert_eq!(rt.window_ime_area(), None);
+    assert_eq!(rt.ime_text(), None);
+    assert_eq!(rt.focused_preedit(), None);
+
+    // Non-secure TextEdit inside an El::secure ancestor must also suppress all IME queries.
+    fn secure_ancestor_view(s: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        col().size(240.0, 80.0).secure().child(
+            text_input(s, TextStyle::new(14.0, 400.0))
+                .single_line()
+                .key("nested")
+                .size(200.0, 40.0)
+                .on_edit(|s: &mut TextEdit| s),
+        )
+    }
+
+    let mut nested = TextEdit::new("vault-token");
+    nested.focused = true;
+    let mut rt = Runtime::new(
+        nested,
+        secure_ancestor_view,
+        (240.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(!rt.state.is_secure(), "backing TextEdit itself is non-secure");
+    assert_eq!(rt.ime_area(), None);
+    assert_eq!(rt.window_ime_area(), None);
+    assert_eq!(rt.ime_text(), None);
+    assert_eq!(rt.focused_preedit(), None);
+
+    rt.ime(Ime::Preedit("かな".into(), Some((0, 6)), Vec::new()));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.preedit(),
+        Some(("かな", Some((0, 6)))),
+        "backing non-secure TextEdit holds preedit while ancestor El::secure suppresses exposure",
+    );
+    assert_eq!(rt.ime_area(), None);
+    assert_eq!(rt.window_ime_area(), None);
+    assert_eq!(rt.ime_text(), None);
+    assert_eq!(rt.focused_preedit(), None);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn windows_cancel_checks_get_focus_before_imm_get_context() {
