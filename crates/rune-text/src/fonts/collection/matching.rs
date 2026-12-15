@@ -414,7 +414,7 @@ pub(crate) fn compute_synthesis(face: &FaceInfo, attrs: Attributes) -> Synthesis
                         synth.vars[len] = (*b"ital", 1.0);
                         len += 1;
                     } else if face.has_slant_axis() {
-                        synth.vars[len] = (*b"slnt", DEFAULT_OBLIQUE_ANGLE);
+                        synth.vars[len] = (*b"slnt", -DEFAULT_OBLIQUE_ANGLE);
                         len += 1;
                     } else {
                         synth.skew = DEFAULT_OBLIQUE_ANGLE as i8;
@@ -425,7 +425,7 @@ pub(crate) fn compute_synthesis(face: &FaceInfo, attrs: Attributes) -> Synthesis
                 if face.style() == FontStyle::Normal {
                     let degrees = angle.unwrap_or(DEFAULT_OBLIQUE_ANGLE);
                     if face.has_slant_axis() {
-                        synth.vars[len] = (*b"slnt", degrees);
+                        synth.vars[len] = (*b"slnt", if degrees == 0.0 { 0.0 } else { -degrees });
                         len += 1;
                     } else if face.has_italic_axis() && degrees > 0.0 {
                         synth.vars[len] = (*b"ital", 1.0);

@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use icu_locale_core::{LanguageIdentifier, langid};
-use icu_properties::props::{GeneralCategory, Script as IcuScript};
+use icu_properties::props::{BidiClass, GeneralCategory, Script as IcuScript};
 use icu_segmenter::options::{
     LineBreakOptions, LineBreakStrictness as IcuStrictness,
     LineBreakWordOption as IcuWordOption, WordBreakInvariantOptions,
@@ -57,6 +57,8 @@ const F_FORCE_NORM: u16 = 1 << 5;
 const F_EMOJI_PRES: u16 = 1 << 6;
 const F_VAR_SEL: u16 = 1 << 7;
 const F_REG_IND: u16 = 1 << 8;
+const F_L1_RESETTABLE: u16 = 1 << 9;
+const F_L1_X9_TRANSPARENT: u16 = 1 << 10;
 
 impl CharInfo {
     #[inline] pub const fn is_grapheme_start(self) -> bool { (self.flags & F_GRAPHEME_START) != 0 }
@@ -68,6 +70,8 @@ impl CharInfo {
     #[inline] pub const fn is_emoji_presentation(self) -> bool { (self.flags & F_EMOJI_PRES) != 0 }
     #[inline] pub const fn is_variation_selector(self) -> bool { (self.flags & F_VAR_SEL) != 0 }
     #[inline] pub const fn is_region_indicator(self) -> bool { (self.flags & F_REG_IND) != 0 }
+    #[inline] pub const fn is_l1_resettable(self) -> bool { (self.flags & F_L1_RESETTABLE) != 0 }
+    #[inline] pub const fn is_l1_x9_transparent(self) -> bool { (self.flags & F_L1_X9_TRANSPARENT) != 0 }
     #[inline] fn set_soft_wrap(&mut self, v: bool) {
         if v { self.flags |= F_SOFT_WRAP; } else { self.flags &= !F_SOFT_WRAP; }
     }
@@ -371,6 +375,7 @@ fn push_unicode_info(out: &mut Vec<CharInfo>, ch: char, data: &UnicodeData, is_g
     let gc = data.general_category(ch);
     let gcb = data.grapheme_cluster_break(ch);
     let is_vs = data.is_variation_selector(ch);
+    let bidi_class = data.bidi_class(ch);
     let mut flags = 0_u16;
     if is_g { flags |= F_GRAPHEME_START; }
     if is_w { flags |= F_WORD_BOUNDARY; }
@@ -381,8 +386,24 @@ fn push_unicode_info(out: &mut Vec<CharInfo>, ch: char, data: &UnicodeData, is_g
     if data.is_emoji_presentation(ch) { flags |= F_EMOJI_PRES; }
     if is_vs { flags |= F_VAR_SEL; }
     if data.is_region_indicator(ch) { flags |= F_REG_IND; }
+    match bidi_class {
+        BidiClass::WhiteSpace
+        | BidiClass::SegmentSeparator
+        | BidiClass::ParagraphSeparator
+        | BidiClass::FirstStrongIsolate
+        | BidiClass::LeftToRightIsolate
+        | BidiClass::RightToLeftIsolate
+        | BidiClass::PopDirectionalIsolate => flags |= F_L1_RESETTABLE,
+        BidiClass::LeftToRightEmbedding
+        | BidiClass::RightToLeftEmbedding
+        | BidiClass::LeftToRightOverride
+        | BidiClass::RightToLeftOverride
+        | BidiClass::PopDirectionalFormat
+        | BidiClass::BoundaryNeutral => flags |= F_L1_X9_TRANSPARENT,
+        _ => {}
+    }
     out.push(CharInfo { script, whitespace: Whitespace::from_char(ch), emoji_cat: data.emoji_category(ch), flags });
-    needs_bidi_resolution(data.bidi_class(ch))
+    needs_bidi_resolution(bidi_class)
 }
 
 #[inline]
@@ -393,7 +414,13 @@ const fn ascii_base_info(b: u8) -> CharInfo {
         b'0'..=b'9' | b'#' | b'*' => EmojiSegmentationCategory::KeycapBase,
         _ => EmojiSegmentationCategory::Other,
     };
-    CharInfo { script, whitespace: Whitespace::from_char(b as char), emoji_cat, flags: if is_ctrl { F_CONTROL } else { F_CONTRIBUTES } }
+    let mut flags = if is_ctrl { F_CONTROL } else { F_CONTRIBUTES };
+    match b {
+        0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x1C..=0x20 => flags |= F_L1_RESETTABLE,
+        0x00..=0x08 | 0x0E..=0x1B | 0x7F => flags |= F_L1_X9_TRANSPARENT,
+        _ => {}
+    }
+    CharInfo { script, whitespace: Whitespace::from_char(b as char), emoji_cat, flags }
 }
 
 const WB_OTHER: u8 = 0;

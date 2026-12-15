@@ -17,7 +17,7 @@ use crate::fonts::locale::{
 
 use super::super::analyze::CharInfo;
 use super::super::ascii_table::{ASCII_START, AsciiShapeTable};
-use super::super::shaped::{Glyph, RUN_FLAG_HAS_MULTI_SPAN, RUN_FLAG_IS_EMOJI, ShapedCluster, ShapedFace, ShapedParagraphBuilder, ShapedRun};
+use super::super::shaped::{Glyph, L1_ENTRY_INDEX_MASK, L1_ENTRY_X9_BIT, RUN_FLAG_HAS_MULTI_SPAN, RUN_FLAG_IS_EMOJI, ShapedCluster, ShapedFace, ShapedParagraphBuilder, ShapedRun};
 use super::super::spans::SpanInput;
 use super::super::unicode::{
     EmojiDFA, EmojiPresentationStyle, UnicodeData, Whitespace, contributes_to_shaping,
@@ -441,14 +441,7 @@ pub fn emit_harfrust_run(
                 builder.has_multi_span_cluster = true;
             }
             let c_ch = text[b_start as usize..].chars().next().unwrap_or('\0');
-            if is_l1_non_ws_control(c_ch) {
-                builder.l1_resettable_clusters.push(cluster_idx);
-                match c_ch {
-                    '\u{2066}' | '\u{2067}' | '\u{2068}' => builder.isolate_events.push((cluster_idx, 1)),
-                    '\u{2069}' => builder.isolate_events.push((cluster_idx, -1)),
-                    _ => {}
-                }
-            }
+            record_cluster_l1(builder, cluster_idx, info, c_ch);
             let (glyph_data, glyph_len, is_inline) = if gi == 0 && !is_newline {
                 if let Some(ig) = inline_glyph {
                     (ig.id, 1, true)
@@ -504,9 +497,27 @@ pub fn emit_harfrust_run(
     });
 }
 
+/// Records UAX #9 Rule L1 classification and isolate depth events for one emitted cluster
+/// outside the `Whitespace` fast path (shared by HarfRust and browser platform-font emitters).
 #[inline]
-const fn is_l1_non_ws_control(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+pub(super) fn record_cluster_l1(
+    builder: &mut ShapedParagraphBuilder,
+    cluster_idx: u32,
+    info: CharInfo,
+    first_ch: char,
+) {
+    if matches!(info.whitespace, Whitespace::OtherSpaceSeparator | Whitespace::None) {
+        if info.is_l1_resettable() {
+            builder.l1_resettable_clusters.push(cluster_idx & L1_ENTRY_INDEX_MASK);
+        } else if info.is_l1_x9_transparent() {
+            builder.l1_resettable_clusters.push((cluster_idx & L1_ENTRY_INDEX_MASK) | L1_ENTRY_X9_BIT);
+        }
+    }
+    match first_ch {
+        '\u{2066}' | '\u{2067}' | '\u{2068}' => builder.isolate_events.push((cluster_idx, 1)),
+        '\u{2069}' => builder.isolate_events.push((cluster_idx, -1)),
+        _ => {}
+    }
 }
 
 /// Fast single-pass emitter for HarfRust-verified plain-ASCII LTR runs via [`AsciiShapeTable`].

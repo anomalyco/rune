@@ -6,7 +6,7 @@
 
 use rune_core::fx::FxHashMap;
 
-use super::super::shaped::{LogicalItem, ShapedParagraph};
+use super::super::shaped::{L1Class, LogicalItem, ShapedParagraph};
 use super::super::unicode::Whitespace;
 use super::super::{Alignment, AlignmentOptions, BidiLevel, BreakReason};
 use super::{LineExtra, LineRecord, PendingItem};
@@ -174,47 +174,61 @@ pub(super) fn apply_line_l1(
             PendingItem::Text { bidi_level, .. } | PendingItem::Box { bidi_level, .. } => bidi_level.to_u8() != 0,
         });
     }
-    let mut split_at: Option<(usize, u32)> = None;
-    let mut i = logical_items.len();
-    while i > 0 {
-        i -= 1;
+    let mut committed: Option<(usize, u32)> = None;
+    'scan: for i in (0..logical_items.len()).rev() {
         match logical_items[i] {
-            PendingItem::Box { .. } => break,
-            PendingItem::Text { cluster_start, cluster_end, bidi_level, .. } => {
-                let mut first_trailing = cluster_end;
-                while first_trailing > cluster_start {
-                    let prev = first_trailing - 1;
-                    if shaped.is_l1_resettable(prev as usize) {
-                        first_trailing = prev;
-                    } else {
-                        break;
-                    }
-                }
-                if first_trailing == cluster_end {
-                    break;
-                }
-                if first_trailing == cluster_start {
-                    if bidi_level != para_level {
-                        if let PendingItem::Text { bidi_level: ref mut lvl, .. } = logical_items[i] {
-                            *lvl = para_level;
+            PendingItem::Box { .. } => break 'scan,
+            PendingItem::Text { cluster_start, cluster_end, .. } => {
+                let mut cur = cluster_end;
+                while cur > cluster_start {
+                    let prev = cur - 1;
+                    match shaped.l1_class(prev as usize) {
+                        L1Class::Resettable => {
+                            committed = Some((i, prev));
+                            cur = prev;
                         }
+                        L1Class::X9Transparent => {
+                            cur = prev;
+                        }
+                        L1Class::Other => break 'scan,
                     }
-                } else {
-                    if bidi_level != para_level {
-                        split_at = Some((i, first_trailing));
-                    }
-                    break;
                 }
             }
         }
     }
-    if let Some((idx, split_cluster)) = split_at {
-        if let PendingItem::Text { run_idx, cluster_start, cluster_end, bidi_level } = logical_items[idx] {
-            logical_items[idx] = PendingItem::Text { run_idx, cluster_start, cluster_end: split_cluster, bidi_level };
-            logical_items.insert(
-                idx + 1,
-                PendingItem::Text { run_idx, cluster_start: split_cluster, cluster_end, bidi_level: para_level },
-            );
+    if let Some((commit_idx, split_cluster)) = committed {
+        for item in &mut logical_items[(commit_idx + 1)..] {
+            if let PendingItem::Text { bidi_level, .. } = item {
+                *bidi_level = para_level;
+            }
+        }
+        if let PendingItem::Text { run_idx, cluster_start, cluster_end, bidi_level } = logical_items[commit_idx]
+            && bidi_level != para_level
+        {
+            if split_cluster == cluster_start {
+                logical_items[commit_idx] = PendingItem::Text {
+                    run_idx,
+                    cluster_start,
+                    cluster_end,
+                    bidi_level: para_level,
+                };
+            } else {
+                logical_items[commit_idx] = PendingItem::Text {
+                    run_idx,
+                    cluster_start,
+                    cluster_end: split_cluster,
+                    bidi_level,
+                };
+                logical_items.insert(
+                    commit_idx + 1,
+                    PendingItem::Text {
+                        run_idx,
+                        cluster_start: split_cluster,
+                        cluster_end,
+                        bidi_level: para_level,
+                    },
+                );
+            }
         }
     }
     logical_items.iter().any(|it| match *it {
@@ -294,14 +308,30 @@ pub(super) fn compute_hanging_whitespace(
     (hanging, justify_end, hanging_gaps)
 }
 
-/// Sums exact unsplit atom advances over `start..end`.
+/// Sums exact unsplit atom advances over `start..end`, falling back to per-cluster shares
+/// for ligatures split across style slices so adjacent slices never double-count or drop width.
 pub(super) fn slice_advance(shaped: &ShapedParagraph, start: usize, end: usize) -> f32 {
     let (mut sum, mut ci) = (0.0_f32, start);
+    let total_clusters = shaped.clusters.len();
     while ci < end {
+        if shaped.clusters[ci].is_ligature_cont() {
+            sum += shaped.clusters[ci].advance;
+            ci += 1;
+            continue;
+        }
         let mut atom_end = ci + 1;
-        while atom_end < end && shaped.clusters[atom_end].is_ligature_cont() { atom_end += 1; }
-        sum += shaped.atom_raw_advance(ci, atom_end);
-        ci = atom_end;
+        while atom_end < total_clusters && shaped.clusters[atom_end].is_ligature_cont() {
+            atom_end += 1;
+        }
+        if atom_end <= end {
+            sum += shaped.atom_raw_advance(ci, atom_end);
+            ci = atom_end;
+        } else {
+            for c in &shaped.clusters[ci..end] {
+                sum += c.advance;
+            }
+            ci = end;
+        }
     }
     sum
 }
