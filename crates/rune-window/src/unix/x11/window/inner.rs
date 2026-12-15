@@ -402,13 +402,33 @@ impl X11WindowInner {
         }
     }
 
-    pub(crate) fn update_unmapped_net_wm_state(&self, add: &[xproto::Atom], remove: &[xproto::Atom]) {
+    /// Serializes hidden (`Visibility::No`) `_NET_WM_STATE` read-modify-write updates under
+    /// `self.state` so concurrent property changes and `set_visible(true)` cannot race, and bails
+    /// out without replacing the property if reading the existing atoms fails.
+    pub(crate) fn update_unmapped_net_wm_state_locked(
+        &self,
+        _state: &X11WindowState,
+        add: &[xproto::Atom],
+        remove: &[xproto::Atom],
+    ) {
         let xcb = self.xconn.xcb();
         let atoms = self.xconn.atoms();
-        let existing = self
-            .xconn
-            .get_property_u32(self.xwindow, atoms._NET_WM_STATE, xproto::AtomEnum::ATOM.into())
-            .unwrap_or_default();
+        let Ok(cookie) = xcb.get_property(
+            false,
+            self.xwindow,
+            atoms._NET_WM_STATE,
+            xproto::AtomEnum::ATOM,
+            0,
+            1024,
+        ) else {
+            return;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return;
+        };
+        let Some(existing) = parse_net_wm_state_reply(&reply) else {
+            return;
+        };
         let updated = sync_unmapped_net_wm_state_atoms(&existing, add, remove);
         xcb.change_property32(
             PropMode::REPLACE,
@@ -423,16 +443,17 @@ impl X11WindowInner {
 
     pub(crate) fn apply_maximized(&self, maximized: bool) {
         let atoms = self.xconn.atoms();
-        let visibility = self.state.lock().unwrap().visibility;
-        if x11_net_wm_state_transport(visibility) == X11NetWmStateTransport::Property {
+        let st = self.state.lock().unwrap();
+        if x11_net_wm_state_transport(st.visibility) == X11NetWmStateTransport::Property {
             let max_atoms = [atoms._NET_WM_STATE_MAXIMIZED_HORZ, atoms._NET_WM_STATE_MAXIMIZED_VERT];
             if maximized {
-                self.update_unmapped_net_wm_state(&max_atoms, &[]);
+                self.update_unmapped_net_wm_state_locked(&st, &max_atoms, &[]);
             } else {
-                self.update_unmapped_net_wm_state(&[], &max_atoms);
+                self.update_unmapped_net_wm_state_locked(&st, &[], &max_atoms);
             }
             return;
         }
+        drop(st);
         self.send_net_wm_state(
             u32::from(maximized),
             atoms._NET_WM_STATE_MAXIMIZED_HORZ,
@@ -451,23 +472,26 @@ impl X11WindowInner {
 
     pub(crate) fn apply_window_level(&self, level: WindowLevel) {
         let atoms = self.xconn.atoms();
-        let visibility = self.state.lock().unwrap().visibility;
-        if x11_net_wm_state_transport(visibility) == X11NetWmStateTransport::Property {
+        let st = self.state.lock().unwrap();
+        if x11_net_wm_state_transport(st.visibility) == X11NetWmStateTransport::Property {
             match level {
                 WindowLevel::AlwaysOnTop => {
-                    self.update_unmapped_net_wm_state(
+                    self.update_unmapped_net_wm_state_locked(
+                        &st,
                         &[atoms._NET_WM_STATE_ABOVE],
                         &[atoms._NET_WM_STATE_BELOW],
                     );
                 }
                 WindowLevel::AlwaysOnBottom => {
-                    self.update_unmapped_net_wm_state(
+                    self.update_unmapped_net_wm_state_locked(
+                        &st,
                         &[atoms._NET_WM_STATE_BELOW],
                         &[atoms._NET_WM_STATE_ABOVE],
                     );
                 }
                 WindowLevel::Normal => {
-                    self.update_unmapped_net_wm_state(
+                    self.update_unmapped_net_wm_state_locked(
+                        &st,
                         &[],
                         &[atoms._NET_WM_STATE_ABOVE, atoms._NET_WM_STATE_BELOW],
                     );
@@ -475,6 +499,7 @@ impl X11WindowInner {
             }
             return;
         }
+        drop(st);
         self.send_net_wm_state(
             u32::from(level == WindowLevel::AlwaysOnTop),
             atoms._NET_WM_STATE_ABOVE,
@@ -606,15 +631,19 @@ impl X11WindowInner {
         }
     }
 
-    pub(crate) fn on_mapped_or_visible(&self) {
-        let action = {
-            let mut st = self.state.lock().unwrap();
-            step_x11_mapped_or_visible(
-                &mut st.visibility,
-                &mut st.desired_fullscreen,
-                &mut st.pending_focus,
-            )
-        };
+    pub(crate) fn apply_mapped_or_visible_state(
+        state: &Mutex<X11WindowState>,
+    ) -> X11MapOrVisibleAction {
+        let mut guard = state.lock().unwrap();
+        let st = &mut *guard;
+        step_x11_mapped_or_visible(
+            &mut st.visibility,
+            &mut st.desired_fullscreen,
+            &mut st.pending_focus,
+        )
+    }
+
+    pub(crate) fn finish_mapped_or_visible(&self, action: X11MapOrVisibleAction) {
         match action {
             X11MapOrVisibleAction::Unmap => {
                 self.xconn.xcb().unmap_window(self.xwindow).ok();
@@ -630,6 +659,28 @@ impl X11WindowInner {
             }
         }
     }
+
+    pub(crate) fn on_mapped_or_visible(&self) {
+        self.finish_mapped_or_visible(Self::apply_mapped_or_visible_state(&self.state));
+    }
+}
+
+/// Parses a `_NET_WM_STATE` `GetPropertyReply`.
+///
+/// Returns `Some(Vec::new())` when the property is absent (`type_ == NONE && format == 0`),
+/// `Some(atoms)` for a complete 32-bit `ATOM` list, and `None` for truncated or mismatched
+/// replies so callers never overwrite unrelated atoms on read failure.
+pub(crate) fn parse_net_wm_state_reply(reply: &xproto::GetPropertyReply) -> Option<Vec<u32>> {
+    if reply.type_ == u32::from(xproto::AtomEnum::NONE) && reply.format == 0 {
+        return Some(Vec::new());
+    }
+    if reply.type_ != u32::from(xproto::AtomEnum::ATOM)
+        || reply.format != 32
+        || reply.bytes_after != 0
+    {
+        return None;
+    }
+    Some(reply.value32()?.collect())
 }
 
 fn pick_visual(

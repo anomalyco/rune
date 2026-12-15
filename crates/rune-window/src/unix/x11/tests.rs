@@ -1,19 +1,26 @@
+use std::sync::Mutex;
+
 use x11rb::protocol::Event as XrbEvent;
 use x11rb::protocol::xproto::{
-    CONFIGURE_NOTIFY_EVENT, ConfigureNotifyEvent, MAP_NOTIFY_EVENT, MapNotifyEvent,
-    REPARENT_NOTIFY_EVENT, ReparentNotifyEvent,
+    AtomEnum, CONFIGURE_NOTIFY_EVENT, ConfigureNotifyEvent, GetPropertyReply, MAP_NOTIFY_EVENT,
+    MapNotifyEvent, REPARENT_NOTIFY_EVENT, ReparentNotifyEvent,
 };
 use x11rb::x11_utils::{ExtInfoProvider, ExtensionInformation, Serialize, TryParse};
 
+use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::platform::x11::{
     X11_SEND_EVENT_MASK, X11MapOrVisibleAction, X11NetWmStateAtoms, X11NetWmStateTransport,
-    build_initial_net_wm_state_atoms, evaluate_x11_configure_notify, should_defer_x11_fullscreen,
-    step_x11_mapped_or_visible, sync_unmapped_net_wm_state_atoms, x11_net_wm_state_transport,
+    build_initial_net_wm_state_atoms, should_defer_x11_fullscreen,
+    sync_unmapped_net_wm_state_atoms, x11_net_wm_state_transport,
 };
-use crate::window::{Fullscreen, WindowLevel};
+use crate::window::{CursorGrabMode, Fullscreen, WindowButtons, WindowLevel};
 
-use super::window::Visibility;
+use super::events::{
+    apply_configure_notify_state, apply_map_notify_state, apply_reparent_notify_state,
+};
+use super::window::inner::parse_net_wm_state_reply;
+use super::window::{Visibility, X11WindowInner, X11WindowState};
 
 struct NoExtensions;
 
@@ -36,12 +43,70 @@ fn wire_configure_notify(ev: &ConfigureNotifyEvent) -> [u8; 32] {
     wire
 }
 
+fn make_window_state(
+    parent: u32,
+    size: PhysicalSize<u32>,
+    pos: PhysicalPosition<i32>,
+    visibility: Visibility,
+    pending_focus: bool,
+    desired_fullscreen: Option<Option<Fullscreen>>,
+) -> Mutex<X11WindowState> {
+    Mutex::new(X11WindowState {
+        parent,
+        inner_size: size,
+        inner_position: pos,
+        scale_factor: 1.0,
+        title: String::new(),
+        resizable: true,
+        decorated: true,
+        enabled_buttons: WindowButtons::all(),
+        min_inner_size: None,
+        max_inner_size: None,
+        resize_increments: None,
+        base_size: None,
+        aspect_ratio: None,
+        visibility,
+        has_focus: false,
+        pending_focus,
+        desired_fullscreen,
+        theme: None,
+        cursor: Cursor::default(),
+        cursor_visible: true,
+        transient_cursor: None,
+        cursor_grab: CursorGrabMode::None,
+    })
+}
+
 #[test]
-fn x11rb_configure_notify_wire_parse_distinguishes_synthetic_from_reparented() {
+fn x11rb_configure_notify_dispatch_handles_reparented_synthetic_and_root_parent() {
     let root: u32 = 1;
     let wm_frame: u32 = 42;
     let client: u32 = 100;
+    let state = make_window_state(
+        root,
+        PhysicalSize::new(800, 600),
+        PhysicalPosition::new(250, 150),
+        Visibility::Yes,
+        false,
+        None,
+    );
 
+    // Reparent the window into the WM frame via the production ReparentNotify helper.
+    let reparent = ReparentNotifyEvent {
+        response_type: REPARENT_NOTIFY_EVENT,
+        sequence: 1,
+        event: client,
+        window: client,
+        parent: wm_frame,
+        x: 0,
+        y: 0,
+        override_redirect: false,
+    };
+    assert!(!apply_reparent_notify_state(&state, &reparent));
+    assert_eq!(state.lock().unwrap().parent, wm_frame);
+
+    // Non-synthetic server ConfigureNotify with parent-relative (0, 0): parsed from 32-byte wire
+    // format, translated OUTSIDE `state` mutex, and bogus (0, 0) move is suppressed.
     let raw_non_synthetic = ConfigureNotifyEvent {
         response_type: CONFIGURE_NOTIFY_EVENT,
         sequence: 7,
@@ -63,25 +128,27 @@ fn x11rb_configure_notify_wire_parse_distinguishes_synthetic_from_reparented() {
     assert_eq!(parsed_real.response_type, CONFIGURE_NOTIFY_EVENT);
     assert_eq!(ConfigureNotifyEvent::try_parse(&wire_real).expect("try_parse").0.x, 0);
 
-    // Reparented resize with parent-relative (0, 0) keeps cached root origin when unchanged.
-    let mut parent = wm_frame;
-    let suppressed = evaluate_x11_configure_notify(
-        parsed_real.response_type,
-        parsed_real.override_redirect,
-        parent == root,
-        parsed_real.x,
-        parsed_real.y,
-        parsed_real.width,
-        parsed_real.height,
-        PhysicalSize::new(800, 600),
-        PhysicalPosition::new(250, 150),
-        || Some((250, 150)),
-    );
+    let suppressed = apply_configure_notify_state(&state, root, &parsed_real, || {
+        assert!(
+            state.try_lock().is_ok(),
+            "translate_coordinates must execute outside win.state mutex"
+        );
+        Some((250, 150))
+    });
     assert!(suppressed.resized);
     assert!(!suppressed.moved);
     assert_eq!(suppressed.new_pos, PhysicalPosition::new(250, 150));
+    assert_eq!(state.lock().unwrap().inner_size, PhysicalSize::new(1024, 768));
+    assert_eq!(state.lock().unwrap().inner_position, PhysicalPosition::new(250, 150));
 
-    // Synthetic WM ConfigureNotify (22 | 0x80) parses as ConfigureNotify and preserves bit 7.
+    // Real top-left resize move on reparented window emits Moved with translated root origin.
+    let top_left = apply_configure_notify_state(&state, root, &parsed_real, || Some((210, 130)));
+    assert!(!top_left.resized);
+    assert!(top_left.moved);
+    assert_eq!(top_left.new_pos, PhysicalPosition::new(210, 130));
+    assert_eq!(state.lock().unwrap().inner_position, PhysicalPosition::new(210, 130));
+
+    // Synthetic WM ConfigureNotify (22 | 0x80) parses as ConfigureNotify and trusts (ev.x, ev.y).
     let raw_synthetic = ConfigureNotifyEvent {
         response_type: CONFIGURE_NOTIFY_EVENT | X11_SEND_EVENT_MASK,
         x: 400,
@@ -94,48 +161,35 @@ fn x11rb_configure_notify_wire_parse_distinguishes_synthetic_from_reparented() {
         other => panic!("expected ConfigureNotify, got {other:?}"),
     };
     assert_eq!(parsed_synth.response_type, CONFIGURE_NOTIFY_EVENT | X11_SEND_EVENT_MASK);
-    let moved = evaluate_x11_configure_notify(
-        parsed_synth.response_type,
-        parsed_synth.override_redirect,
-        parent == root,
-        parsed_synth.x,
-        parsed_synth.y,
-        parsed_synth.width,
-        parsed_synth.height,
-        PhysicalSize::new(1024, 768),
-        PhysicalPosition::new(250, 150),
-        || panic!("synthetic event must trust (ev.x, ev.y) directly"),
-    );
+    let moved = apply_configure_notify_state(&state, root, &parsed_synth, || {
+        panic!("synthetic event must trust (ev.x, ev.y) directly")
+    });
     assert!(!moved.resized);
     assert!(moved.moved);
     assert_eq!(moved.new_pos, PhysicalPosition::new(400, 260));
 
-    // Unreparented (parent == root) also trusts (ev.x, ev.y) directly.
-    parent = root;
-    let direct = evaluate_x11_configure_notify(
-        parsed_real.response_type,
-        parsed_real.override_redirect,
-        parent == root,
-        parsed_real.x,
-        parsed_real.y,
-        parsed_real.width,
-        parsed_real.height,
-        PhysicalSize::new(1024, 768),
-        PhysicalPosition::new(400, 260),
-        || panic!("root-parented window must trust (ev.x, ev.y) directly"),
-    );
+    // Reparenting back to root makes non-synthetic ConfigureNotify trust (ev.x, ev.y) directly.
+    let unreparent = ReparentNotifyEvent { parent: root, ..reparent };
+    apply_reparent_notify_state(&state, &unreparent);
+    let direct = apply_configure_notify_state(&state, root, &parsed_real, || {
+        panic!("root-parented window must trust (ev.x, ev.y) directly")
+    });
     assert_eq!(direct.new_pos, PhysicalPosition::new(0, 0));
 }
 
 #[test]
-fn reparent_preserves_pending_focus_until_matching_map_notify_and_syncs_net_wm_state() {
+fn reparent_map_and_visibility_dispatch_preserve_focus_and_flush_once() {
     let root: u32 = 1;
     let frame: u32 = 55;
     let client: u32 = 99;
-    let mut parent = root;
-    let mut visibility = Visibility::YesWait;
-    let mut desired_fullscreen = Some(Some(Fullscreen::Borderless(None)));
-    let mut pending_focus = true;
+    let state = make_window_state(
+        root,
+        PhysicalSize::new(800, 600),
+        PhysicalPosition::new(0, 0),
+        Visibility::YesWait,
+        true,
+        Some(Some(Fullscreen::Borderless(None))),
+    );
 
     let reparent = ReparentNotifyEvent {
         response_type: REPARENT_NOTIFY_EVENT,
@@ -147,14 +201,15 @@ fn reparent_preserves_pending_focus_until_matching_map_notify_and_syncs_net_wm_s
         y: 0,
         override_redirect: false,
     };
-    // Reparent updates parent tracking without prematurely stealing pending_focus.
-    assert_eq!(parent, root);
-    parent = reparent.parent;
-    assert_ne!(parent, root);
-    assert!(pending_focus);
-    assert!(should_defer_x11_fullscreen(visibility));
+    assert!(!apply_reparent_notify_state(&state, &reparent));
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.parent, frame);
+        assert!(st.pending_focus, "ReparentNotify must not steal pending_focus");
+        assert!(should_defer_x11_fullscreen(st.visibility));
+    }
 
-    // Substructure MapNotify (event != window) is ignored; self MapNotify flushes YesWait.
+    // Substructure MapNotify (event != window) is ignored by production dispatch.
     let child_map = MapNotifyEvent {
         response_type: MAP_NOTIFY_EVENT,
         sequence: 2,
@@ -162,25 +217,63 @@ fn reparent_preserves_pending_focus_until_matching_map_notify_and_syncs_net_wm_s
         window: client,
         override_redirect: false,
     };
-    assert_ne!(child_map.event, child_map.window);
+    assert_eq!(apply_map_notify_state(&state, &child_map), None);
+    assert_eq!(state.lock().unwrap().visibility, Visibility::YesWait);
+    assert!(state.lock().unwrap().pending_focus);
 
+    // Matching MapNotify (event == window) transitions YesWait -> Yes and drains both.
     let self_map = MapNotifyEvent { event: client, ..child_map };
-    assert_eq!(self_map.event, self_map.window);
-    let action = step_x11_mapped_or_visible(
-        &mut visibility,
-        &mut desired_fullscreen,
-        &mut pending_focus,
-    );
-    assert_eq!(visibility, Visibility::Yes);
+    let mapped = apply_map_notify_state(&state, &self_map);
     assert_eq!(
-        action,
-        X11MapOrVisibleAction::Apply {
+        mapped,
+        Some(X11MapOrVisibleAction::Apply {
             fullscreen: Some(Some(Fullscreen::Borderless(None))),
             focus: true,
-        }
+        })
     );
+    assert_eq!(state.lock().unwrap().visibility, Visibility::Yes);
+    assert!(!state.lock().unwrap().pending_focus);
 
-    // Pre-map & unmapped _NET_WM_STATE property updates preserve MODAL and SKIP_TASKBAR.
+    // Subsequent VisibilityNotify is idempotent once visibility is Yes.
+    let second = X11WindowInner::apply_mapped_or_visible_state(&state);
+    assert_eq!(second, X11MapOrVisibleAction::Apply { fullscreen: None, focus: false });
+}
+
+#[test]
+fn net_wm_state_reply_parser_and_unmapped_sync_guard_unrelated_atoms() {
+    let missing = GetPropertyReply {
+        format: 0,
+        sequence: 1,
+        length: 0,
+        type_: u32::from(AtomEnum::NONE),
+        bytes_after: 0,
+        value_len: 0,
+        value: Vec::new(),
+    };
+    assert_eq!(parse_net_wm_state_reply(&missing), Some(Vec::new()));
+
+    let mut value = Vec::new();
+    value.extend_from_slice(&90u32.to_ne_bytes());
+    value.extend_from_slice(&91u32.to_ne_bytes());
+    let valid = GetPropertyReply {
+        format: 32,
+        sequence: 2,
+        length: 2,
+        type_: u32::from(AtomEnum::ATOM),
+        bytes_after: 0,
+        value_len: 2,
+        value,
+    };
+    let existing = parse_net_wm_state_reply(&valid).expect("valid ATOM[] reply");
+    assert_eq!(existing, vec![90, 91]);
+    assert_eq!(sync_unmapped_net_wm_state_atoms(&existing, &[13], &[12]), vec![90, 91, 13]);
+
+    // Truncated or mismatched replies return None so callers bail out without replacing atoms.
+    let truncated = GetPropertyReply { bytes_after: 4, ..valid.clone() };
+    assert_eq!(parse_net_wm_state_reply(&truncated), None);
+    let wrong_type = GetPropertyReply { type_: u32::from(AtomEnum::CARDINAL), ..valid };
+    assert_eq!(parse_net_wm_state_reply(&wrong_type), None);
+
     let atoms = X11NetWmStateAtoms {
         maximized_horz: 10,
         maximized_vert: 11,
@@ -188,12 +281,10 @@ fn reparent_preserves_pending_focus_until_matching_map_notify_and_syncs_net_wm_s
         below: 13,
         fullscreen: 14,
     };
-    let initial = build_initial_net_wm_state_atoms(&atoms, true, WindowLevel::AlwaysOnTop, true);
-    assert_eq!(initial, vec![10, 11, 12, 14]);
+    assert_eq!(
+        build_initial_net_wm_state_atoms(&atoms, true, WindowLevel::AlwaysOnTop, true),
+        vec![10, 11, 12, 14]
+    );
     assert_eq!(x11_net_wm_state_transport(Visibility::No), X11NetWmStateTransport::Property);
     assert_eq!(x11_net_wm_state_transport(Visibility::Yes), X11NetWmStateTransport::ClientMessage);
-    assert_eq!(
-        sync_unmapped_net_wm_state_atoms(&[90, 91, 12], &[13], &[12]),
-        vec![90, 91, 13]
-    );
 }

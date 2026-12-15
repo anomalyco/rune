@@ -2,7 +2,7 @@
 
 pub(crate) mod inner;
 
-pub(crate) use self::inner::{Visibility, X11WindowInner};
+pub(crate) use self::inner::{Visibility, X11WindowInner, X11WindowState};
 
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
@@ -293,25 +293,29 @@ impl PlatformWindow for X11Window {
 
     fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
         let want_fs = fullscreen.is_some();
-        let visibility = {
-            let mut st = self.inner.state.lock().unwrap();
-            if should_defer_x11_fullscreen(st.visibility) {
-                st.desired_fullscreen = Some(fullscreen);
-                st.visibility
-            } else {
-                drop(st);
-                self.inner.apply_fullscreen(fullscreen);
-                return;
+        let mut st = self.inner.state.lock().unwrap();
+        if should_defer_x11_fullscreen(st.visibility) {
+            st.desired_fullscreen = Some(fullscreen);
+            if st.visibility == Visibility::No {
+                let atoms = self.inner.xconn.atoms();
+                if want_fs {
+                    self.inner.update_unmapped_net_wm_state_locked(
+                        &st,
+                        &[atoms._NET_WM_STATE_FULLSCREEN],
+                        &[],
+                    );
+                } else {
+                    self.inner.update_unmapped_net_wm_state_locked(
+                        &st,
+                        &[],
+                        &[atoms._NET_WM_STATE_FULLSCREEN],
+                    );
+                }
             }
-        };
-        if visibility == Visibility::No {
-            let atoms = self.inner.xconn.atoms();
-            if want_fs {
-                self.inner.update_unmapped_net_wm_state(&[atoms._NET_WM_STATE_FULLSCREEN], &[]);
-            } else {
-                self.inner.update_unmapped_net_wm_state(&[], &[atoms._NET_WM_STATE_FULLSCREEN]);
-            }
+            return;
         }
+        drop(st);
+        self.inner.apply_fullscreen(fullscreen);
     }
 
     fn fullscreen(&self) -> Option<Fullscreen> {
