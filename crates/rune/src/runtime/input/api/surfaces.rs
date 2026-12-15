@@ -66,7 +66,7 @@ impl<S: 'static> Runtime<S> {
         /// before returning from that press event.
         ///
         /// ```no_run
-        /// # fn handle(rt: &mut rune::Runtime<()>, window: &winit::window::Window) {
+        /// # fn handle(rt: &mut rune::Runtime<()>, window: &rune_window::window::Window) {
         /// if let Some(edge) = rt.take_resize_action() {
         ///     let _ = window.drag_resize_window(edge.into());
         /// }
