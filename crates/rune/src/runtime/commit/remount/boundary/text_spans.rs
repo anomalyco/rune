@@ -1,18 +1,18 @@
-//! Scrollport text-layout walking and clean reused-span skipping for `LayoutBoundary` remounts.
+//! Scrollport text-layout walking and O(1) clean reused-span skipping for `LayoutBoundary` remounts.
 
 use super::*;
 
-/// Whether `nodes[ni]` (matched to `old` inside a `same_path` reused span with no active reflow
-/// widths) is guaranteed to keep its existing text layout without inline placement or relayout.
+/// Whether `n` (whose `local.w`, `local.h`, and `inset` were already matched bit-for-bit to `old`
+/// inside `place_interior_subtree` with `!needs_inline_placement` on both `n` and its parent) is
+/// guaranteed to keep its existing text layout without relayout. Returns `Some(true)` for a clean
+/// text node, `Some(false)` for a non-text node, and `None` when the node must be visited.
 #[inline]
-fn remount_node_text_clean(
-    nodes: &[Node],
-    ni: usize,
+pub(super) fn remount_node_text_clean_in_span(
+    n: &Node,
     old: &Node,
     text_epoch: u64,
     scale_bits: u32,
 ) -> Option<bool> {
-    let n = &nodes[ni];
     let Some(tn) = n.cold.text_ref() else {
         return Some(false);
     };
@@ -29,73 +29,14 @@ fn remount_node_text_clean(
         && spec.cold.live.is_none()
         && spec.cold.advance_in.is_none()
         && spec.shape().is_some_and(|(sb, _)| sb == scale_bits)
-        && !text_layout::needs_inline_placement(spec)
-        && n.local.w > 0.0
-        && !n.parent().is_some_and(|p| {
-            nodes[p]
-                .text_spec()
-                .is_some_and(text_layout::needs_inline_placement)
-        })
-        && n.local.w.to_bits() == old.local.w.to_bits()
-        && n.local.h.to_bits() == old.local.h.to_bits()
-        && n.same_inset_bits(old);
+        && n.local.w > 0.0;
     clean.then_some(true)
 }
 
-/// Collects sorted, non-overlapping clean reused spans `(start, end, has_text)` strictly inside
-/// `(new_scroll_idx + 1)..new_scroll_end` so scrollport text layout visits only newly mounted or
-/// dirty text nodes (mirroring `solve_inner`'s `clean_text_spans` fast-skip).
-fn collect_clean_scrollport_text_spans(
-    old_nodes: &[Node],
-    nodes: &[Node],
-    reused: &[memo_reuse::ReusedSpan],
-    new_scroll_idx: usize,
-    new_scroll_end: usize,
-    text_epoch: u64,
-    scale_bits: u32,
-) -> Vec<(usize, usize, bool)> {
-    debug_assert!(reused.windows(2).all(|w| w[0].new_start + w[0].len <= w[1].new_start));
-    let mut out = Vec::new();
-    let lo_bound = new_scroll_idx + 1;
-    for span in reused {
-        if !span.same_path
-            || span.old_start + span.len > old_nodes.len()
-            || span.new_start + span.len > nodes.len()
-        {
-            continue;
-        }
-        let start = span.new_start.max(lo_bound);
-        let end = (span.new_start + span.len).min(new_scroll_end);
-        if start >= end {
-            continue;
-        }
-        let mut run_start = None::<usize>;
-        let mut run_has_text = false;
-        for ni in start..end {
-            let oi = span.old_start + (ni - span.new_start);
-            if let Some(has_text) = remount_node_text_clean(nodes, ni, &old_nodes[oi], text_epoch, scale_bits) {
-                if run_start.is_none() {
-                    run_start = Some(ni);
-                    run_has_text = has_text;
-                } else {
-                    run_has_text |= has_text;
-                }
-            } else if let Some(rs) = run_start.take() {
-                out.push((rs, ni, run_has_text));
-                run_has_text = false;
-            }
-        }
-        if let Some(rs) = run_start {
-            out.push((rs, end, run_has_text));
-        }
-    }
-    out
-}
-
 impl Measurement<'_> {
-    /// Walks `(new_scroll_idx + 1)..new_scroll_end`, skipping clean reused text spans while
-    /// `text.text_epoch() == start_text_epoch` and `self.reflow_widths` is empty, and running
-    /// [`Self::layout_remount_text_at`] only on newly mounted or dirty text nodes.
+    /// Walks `(new_scroll_idx + 1)..new_scroll_end`, jumping directly past each pre-validated
+    /// `(start, end, has_text)` span in `clean_text_spans` in O(1) while `text.text_epoch()`
+    /// stays at `start_text_epoch`, and visiting only newly mounted or dirty text nodes.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn layout_remount_scrollport_text(
         &mut self,
@@ -103,37 +44,23 @@ impl Measurement<'_> {
         text: &mut TextSystem,
         nodes: &mut [Node],
         reused: &[memo_reuse::ReusedSpan],
+        clean_text_spans: &[(usize, usize, bool)],
         new_scroll_idx: usize,
         new_scroll_end: usize,
         start_text_epoch: u64,
         scale: f32,
         any_kept: &mut bool,
     ) -> usize {
-        let clean_text = if text.text_epoch() == start_text_epoch
-            && self.reflow_widths.is_none_or(|m| m.is_empty())
-        {
-            collect_clean_scrollport_text_spans(
-                self.nodes,
-                nodes,
-                reused,
-                new_scroll_idx,
-                new_scroll_end,
-                start_text_epoch,
-                scale.to_bits(),
-            )
-        } else {
-            Vec::new()
-        };
         let mut text_visited = 0usize;
         let mut clean_idx = 0usize;
         let mut span_idx = 0usize;
         let mut i = new_scroll_idx + 1;
         while i < new_scroll_end {
-            if !clean_text.is_empty() && text.text_epoch() == start_text_epoch {
-                while clean_idx < clean_text.len() && clean_text[clean_idx].1 <= i {
+            if !clean_text_spans.is_empty() && text.text_epoch() == start_text_epoch {
+                while clean_idx < clean_text_spans.len() && clean_text_spans[clean_idx].1 <= i {
                     clean_idx += 1;
                 }
-                if let Some(&(cs, ce, has_text)) = clean_text.get(clean_idx)
+                if let Some(&(cs, ce, has_text)) = clean_text_spans.get(clean_idx)
                     && cs == i
                 {
                     if has_text {

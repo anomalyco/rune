@@ -403,9 +403,7 @@ impl LayoutStore {
             (crate::cache::CompactCache::new(), None)
         } else if slot.cache_overflow == NO_OVERFLOW {
             (slot.cache, None)
-        } else if let Some(cf) = self.cache_overflows.entries[slot.cache_overflow as usize]
-            .cold_final.as_ref().and_then(crate::cache::ParkedColdFinal::from_cold_final)
-        {
+        } else if let Some(cf) = self.cache_overflows.parked_cold_final(slot.cache_overflow) {
             (slot.cache, Some(cf))
         } else {
             (crate::cache::CompactCache::new(), None)

@@ -217,10 +217,10 @@ fn place_interior_node(
     tables.set_node_inset(&mut nodes[i], l.inset);
 }
 
-/// Places `(start + 1)..end`, copying clean reused interior spans (such as stationary virtual
-/// strips and fixed-size `.absolute(..)` OOF cards whose Taffy slots were not rewritten) verbatim
-/// without per-node `box_layout` or `NodeTables` inset updates. Returns the count of nodes placed
-/// via `taffy.box_layout`.
+/// Places `(start + 1)..end`, copying clean reused interior spans verbatim without per-node
+/// `box_layout` or `NodeTables` inset updates and collecting `(span_start, span_end, has_text)`
+/// clean reused text spans in the same single walk so scrollport text layout skips them in O(1).
+#[allow(clippy::too_many_arguments)]
 fn place_interior_subtree(
     taffy: &LayoutEngine,
     old_nodes: &[Node],
@@ -229,109 +229,178 @@ fn place_interior_subtree(
     reused: &[memo_reuse::ReusedSpan],
     start: usize,
     end: usize,
-) -> usize {
+    text_check: Option<(u64, u32)>,
+) -> (usize, Vec<(usize, usize, bool)>) {
     let can_fast_span = boxes_clean_since_apply(taffy);
+    let mut clean_text_spans: Vec<(usize, usize, bool)> = Vec::new();
+    let mut cur_clean: Option<(usize, usize, bool)> = None;
     let mut span_idx = 0usize;
     let mut placed_count = 0usize;
     let mut i = start + 1;
     while i < end {
         place_interior_node(taffy, nodes, tables, i);
         placed_count += 1;
-        if can_fast_span {
-            while span_idx < reused.len()
-                && reused[span_idx].new_start + reused[span_idx].len <= i
-            {
-                span_idx += 1;
-            }
-            if let Some(span) = reused.get(span_idx)
-                && span.new_start == i
-                && span.same_path
-                && span.len > 1
-                && span.old_start + span.len <= old_nodes.len()
-                && span.new_start + span.len <= end
-                && nodes[i].flow() != Flow::Rtl
-                && nodes[i].local.w > 0.0
-                && nodes[i].local.h > 0.0
-                && !nodes[i]
-                    .text_spec()
-                    .is_some_and(text_layout::needs_inline_placement)
-            {
-                let old_root = &old_nodes[span.old_start];
-                let root_sized_same = nodes[i].id != NodeId(0)
-                    && nodes[i].id == old_root.id
-                    && nodes[i].taffy == old_root.taffy
-                    && nodes[i].local.w.to_bits() == old_root.local.w.to_bits()
-                    && nodes[i].local.h.to_bits() == old_root.local.h.to_bits()
-                    && nodes[i].same_inset_bits(old_root);
-                if root_sized_same {
-                    let same_target =
-                        nodes[i].target.map(f32::to_bits) == old_root.target.map(f32::to_bits);
-                    let span_root = i;
-                    let mut k = 1usize;
-                    while k < span.len {
-                        let ni = span_root + k;
-                        let oi = span.old_start + k;
-                        let old = &old_nodes[oi];
-                        let n = &nodes[ni];
-                        let parent = n.parent();
-                        let can_copy = n.id != NodeId(0)
-                            && n.id == old.id
-                            && n.taffy == old.taffy
-                            && !is_box_written(taffy, n.taffy)
-                            && n.flow() != Flow::Rtl
-                            && parent.is_some_and(|p| {
-                                p >= span_root && p < ni && nodes[p].flow() != Flow::Rtl
-                            })
-                            && !n
-                                .text_spec()
-                                .is_some_and(text_layout::needs_inline_placement);
-                        if !can_copy {
-                            break;
-                        }
-                        let p = parent.unwrap();
-                        nodes[ni].local = old.local;
-                        if same_target {
-                            nodes[ni].target = old.target;
-                        } else {
-                            let x = nodes[p].target[0] + old.local.x;
-                            let y = nodes[p].target[1] + old.local.y;
-                            nodes[ni].target = [x, y, x + old.local.w, y + old.local.h];
-                        }
-                        nodes[ni].copy_inset_from(old);
-                        #[cfg(debug_assertions)]
-                        {
-                            let expected = taffy.box_layout(nodes[ni].taffy);
-                            debug_assert!(
-                                rect_bits_eq(
-                                    nodes[ni].local,
-                                    MRect::new(expected.x, expected.y, expected.w, expected.h)
-                                ),
-                                "remount interior reused span local mismatch at node {ni}"
-                            );
-                            let ex = nodes[p].target[0] + expected.x;
-                            let ey = nodes[p].target[1] + expected.y;
-                            let expected_target = [ex, ey, ex + expected.w, ey + expected.h];
-                            debug_assert_eq!(
-                                nodes[ni].target.map(f32::to_bits),
-                                expected_target.map(f32::to_bits),
-                                "remount interior reused span target mismatch at node {ni}"
-                            );
-                            debug_assert_eq!(
-                                tables.node_inset(&nodes[ni]).map(f32::to_bits),
-                                expected.inset.map(f32::to_bits),
-                                "remount interior reused span inset mismatch at node {ni}"
-                            );
-                        }
-                        k += 1;
+        while span_idx < reused.len()
+            && reused[span_idx].new_start + reused[span_idx].len <= i
+        {
+            span_idx += 1;
+        }
+        if can_fast_span
+            && let Some(span) = reused.get(span_idx)
+            && span.new_start == i
+            && span.same_path
+            && span.len > 1
+            && span.old_start + span.len <= old_nodes.len()
+            && span.new_start + span.len <= end
+            && nodes[i].flow() != Flow::Rtl
+            && nodes[i].local.w > 0.0
+            && nodes[i].local.h > 0.0
+            && !nodes[i]
+                .text_spec()
+                .is_some_and(text_layout::needs_inline_placement)
+        {
+            let old_root = &old_nodes[span.old_start];
+            let root_sized_same = nodes[i].id != NodeId(0)
+                && nodes[i].id == old_root.id
+                && nodes[i].taffy == old_root.taffy
+                && nodes[i].local.w.to_bits() == old_root.local.w.to_bits()
+                && nodes[i].local.h.to_bits() == old_root.local.h.to_bits()
+                && nodes[i].same_inset_bits(old_root);
+            if root_sized_same {
+                let same_target =
+                    nodes[i].target.map(f32::to_bits) == old_root.target.map(f32::to_bits);
+                let root_parent_inline = nodes[i].parent().is_some_and(|p| {
+                    nodes[p].text_spec().is_some_and(text_layout::needs_inline_placement)
+                });
+                let root_text_clean = text_check.filter(|_| !root_parent_inline).and_then(|(te, sb)| {
+                    super::text_spans::remount_node_text_clean_in_span(&nodes[i], old_root, te, sb)
+                });
+                let mut interior_text_clean = text_check.is_some();
+                let mut interior_has_text = false;
+                let span_root = i;
+                let mut k = 1usize;
+                while k < span.len {
+                    let ni = span_root + k;
+                    let oi = span.old_start + k;
+                    let old = &old_nodes[oi];
+                    let n = &nodes[ni];
+                    let parent = n.parent();
+                    let can_copy = n.id != NodeId(0)
+                        && n.id == old.id
+                        && n.taffy == old.taffy
+                        && !is_box_written(taffy, n.taffy)
+                        && n.flow() != Flow::Rtl
+                        && parent.is_some_and(|p| {
+                            p >= span_root && p < ni && nodes[p].flow() != Flow::Rtl
+                        })
+                        && !n
+                            .text_spec()
+                            .is_some_and(text_layout::needs_inline_placement);
+                    if !can_copy {
+                        break;
                     }
-                    i = span_root + k;
-                    continue;
+                    let p = parent.unwrap();
+                    nodes[ni].local = old.local;
+                    if same_target {
+                        nodes[ni].target = old.target;
+                    } else {
+                        let x = nodes[p].target[0] + old.local.x;
+                        let y = nodes[p].target[1] + old.local.y;
+                        nodes[ni].target = [x, y, x + old.local.w, y + old.local.h];
+                    }
+                    nodes[ni].copy_inset_from(old);
+                    if interior_text_clean
+                        && let Some((te, sb)) = text_check
+                    {
+                        match super::text_spans::remount_node_text_clean_in_span(&nodes[ni], old, te, sb) {
+                            Some(has_text) => interior_has_text |= has_text,
+                            None => interior_text_clean = false,
+                        }
+                    }
+                    #[cfg(debug_assertions)]
+                    {
+                        let expected = taffy.box_layout(nodes[ni].taffy);
+                        debug_assert!(
+                            rect_bits_eq(
+                                nodes[ni].local,
+                                MRect::new(expected.x, expected.y, expected.w, expected.h)
+                            ),
+                            "remount interior reused span local mismatch at node {ni}"
+                        );
+                        let ex = nodes[p].target[0] + expected.x;
+                        let ey = nodes[p].target[1] + expected.y;
+                        let expected_target = [ex, ey, ex + expected.w, ey + expected.h];
+                        debug_assert_eq!(
+                            nodes[ni].target.map(f32::to_bits),
+                            expected_target.map(f32::to_bits),
+                            "remount interior reused span target mismatch at node {ni}"
+                        );
+                        debug_assert_eq!(
+                            tables.node_inset(&nodes[ni]).map(f32::to_bits),
+                            expected.inset.map(f32::to_bits),
+                            "remount interior reused span inset mismatch at node {ni}"
+                        );
+                    }
+                    k += 1;
                 }
+                if interior_text_clean && k > 1 {
+                    let (cs, has_text) = match root_text_clean {
+                        Some(rh) => (span_root, rh || interior_has_text),
+                        None => (span_root + 1, interior_has_text),
+                    };
+                    if let Some((rs, re, rh)) = cur_clean.take() {
+                        if re == cs {
+                            cur_clean = Some((rs, span_root + k, rh || has_text));
+                        } else {
+                            clean_text_spans.push((rs, re, rh));
+                            cur_clean = Some((cs, span_root + k, has_text));
+                        }
+                    } else {
+                        cur_clean = Some((cs, span_root + k, has_text));
+                    }
+                } else if let Some(run) = cur_clean.take() {
+                    clean_text_spans.push(run);
+                }
+                i = span_root + k;
+                continue;
             }
+        }
+        let node_clean = text_check.and_then(|(te, sb)| {
+            let span = reused.get(span_idx)?;
+            if !span.same_path || i < span.new_start || i >= span.new_start + span.len {
+                return None;
+            }
+            let old = old_nodes.get(span.old_start + (i - span.new_start))?;
+            let n = &nodes[i];
+            if n.local.w.to_bits() != old.local.w.to_bits()
+                || n.local.h.to_bits() != old.local.h.to_bits()
+                || !n.same_inset_bits(old)
+                || n.text_spec().is_some_and(text_layout::needs_inline_placement)
+                || n.parent().is_some_and(|p| nodes[p].text_spec().is_some_and(text_layout::needs_inline_placement))
+            {
+                return None;
+            }
+            super::text_spans::remount_node_text_clean_in_span(n, old, te, sb)
+        });
+        match (cur_clean, node_clean) {
+            (Some((rs, re, rh)), Some(ht)) if re == i => cur_clean = Some((rs, i + 1, rh || ht)),
+            (Some(run), Some(ht)) => {
+                clean_text_spans.push(run);
+                cur_clean = Some((i, i + 1, ht));
+            }
+            (None, Some(ht)) => cur_clean = Some((i, i + 1, ht)),
+            (Some(run), None) => {
+                clean_text_spans.push(run);
+                cur_clean = None;
+            }
+            (None, None) => {}
         }
         i += 1;
     }
-    placed_count
+    if let Some(run) = cur_clean {
+        clean_text_spans.push(run);
+    }
+    (placed_count, clean_text_spans)
 }
 
 impl Measurement<'_> {
@@ -525,7 +594,10 @@ impl Measurement<'_> {
                 }
             }
         }
-        let placed_count = place_interior_subtree(
+        let text_check = (text.text_epoch() == start_text_epoch
+            && self.reflow_widths.is_none_or(|m| m.is_empty()))
+            .then_some((start_text_epoch, scale.to_bits()));
+        let (placed_count, clean_text_spans) = place_interior_subtree(
             taffy,
             self.nodes,
             nodes,
@@ -533,6 +605,7 @@ impl Measurement<'_> {
             reused,
             new_scroll_idx,
             new_scroll_end,
+            text_check,
         );
 
         if let Err(blocker) = emit_boundary.layout_reads.check_list_projections(
@@ -551,6 +624,7 @@ impl Measurement<'_> {
             text,
             nodes,
             reused,
+            &clean_text_spans,
             new_scroll_idx,
             new_scroll_end,
             start_text_epoch,

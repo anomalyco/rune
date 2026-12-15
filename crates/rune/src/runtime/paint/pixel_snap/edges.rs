@@ -177,7 +177,7 @@ pub(super) fn start(r: [f32; 4], rigid: [f32; 2], parent: Option<Rest>, cap_thin
 
 /// Resting edges `lo..hi` on `axis` with equal whole-pixel gaps to `parent`'s resting
 /// rounding, if the rest `ra..rb` is centred in the parent's and the parent snaps on that axis.
-pub(super) fn resting(parent: Rest, axis: usize, (ra, rb): (f32, f32)) -> Option<(f32, f32)> {
+pub(in crate::runtime) fn resting(parent: Rest, axis: usize, (ra, rb): (f32, f32)) -> Option<(f32, f32)> {
     let (a, b) = (axis, axis + 2);
     if parent.at[a].fract() != 0.0 || parent.at[b].fract() != 0.0 {
         return None;

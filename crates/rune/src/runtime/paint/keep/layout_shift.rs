@@ -7,12 +7,15 @@ use crate::runtime::paint::retained::keep::prev_paint_slices;
 use crate::runtime::rect::intersect;
 
 mod offscreen;
+mod outline;
 mod slack_text;
 #[cfg(test)]
 mod sticky_tests;
 
 use super::*;
 use offscreen::{offscreen_node_rect_px, offscreen_still_hidden_x};
+pub(super) use outline::rebase_outline_glyph_x;
+use outline::validate_outline_text_x;
 use slack_text::{SlackTextPatch, check_slack_text_leaf};
 
 const MAX_STACK_DEPTH: usize = 64;
@@ -81,24 +84,6 @@ pub(super) struct LayoutShiftPlan {
     pub(super) entering_in_scroll: bool,
     pub(super) slack_text: Option<SlackTextPatch>,
     pub(super) outline_x_rebase: Option<(f32, f32, f32)>,
-}
-
-/// Rebases a copied unscaled Windfoil outline glyph (`KIND_GLYPH && radii[3] == 1.0`) from
-/// `(prev_ox, cur_ox, d_int)` to match `push_outline` bit-for-bit across both quarter-pixel and
-/// 1/60-pixel CoreText subpixel quantization.
-#[inline]
-pub(super) fn rebase_outline_glyph_x(q: &mut Instance, src: &Instance, prev_ox: f32, cur_ox: f32, d_int: f32) {
-    if src.params[1] == crate::render::KIND_GLYPH && src.radii[3] == 1.0 {
-        let raw_pen = src.radii[0] - prev_ox;
-        let mut pen_i = raw_pen.floor();
-        let mut subpx = ((raw_pen - pen_i) * 60.0).round();
-        if subpx >= 60.0 {
-            pen_i += 1.0;
-            subpx = 0.0;
-        }
-        q.radii[0] = ((pen_i + d_int) + subpx / 60.0) + cur_ox;
-        q.rect[0] = ((src.rect[0] - prev_ox).round() + d_int) + cur_ox;
-    }
 }
 
 #[inline(always)]
@@ -170,23 +155,7 @@ fn eval_node_snap_x(
             if let Some(spec) = n.text() {
                 let ox = pv.out_x[0] - pv.out_x[0].round();
                 if (old_flags & shift::HAS_OUTLINE_GLYPH) != 0 {
-                    let prev_ox = pv.prev_out_x[0] - pv.prev_out_x[0].round();
-                    let d_int = pv.out_x[0].round() - pv.prev_out_x[0].round();
-                    if !rt.text.draws_outline_glides() || n.input.is_some()
-                        || ox.abs() < 1.0 / 256.0 || prev_ox.abs() < 1.0 / 256.0 || !d_int.is_finite()
-                    { return None; }
-                    let flow = n.text_layout()?.view();
-                    let raw_ins = rt.tree.tables.node_inset(n);
-                    let (ins0, ins2) = (raw_ins[0] * s, raw_ins[2] * s);
-                    let tw = crate::runtime::text_width(flow.full_width());
-                    let prev_rest = crate::runtime::commit::text_layout::text_x_flow(
-                        spec, pv.prev_out_x[0] + pv.exact_off_x + ins0, pv.prev_out_x[1] + pv.exact_off_x - ins2, tw, flow, 1.0,
-                    ) - prev_ox;
-                    let cur_rest = crate::runtime::commit::text_layout::text_x_flow(
-                        spec, pv.out_x[0] + pv.exact_off_x + ins0, pv.out_x[1] + pv.exact_off_x - ins2, tw, flow, 1.0,
-                    ) - ox;
-                    if (prev_rest + d_int).to_bits() != cur_rest.to_bits() { return None; }
-                    outline_rebase = Some((prev_ox, ox, d_int));
+                    outline_rebase = Some(validate_outline_text_x(rt, n, spec, &pv, ox, s)?);
                 }
                 if (old_flags & shift::HAS_ATLAS_GLYPH) != 0
                     && (pv.shift_x != pv.shift_x.trunc() || (rt.text.draws_outline_glides() && ox.abs() >= 1.0 / 256.0))

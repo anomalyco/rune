@@ -136,6 +136,14 @@ impl CacheOverflowPool {
     }
 
     #[inline]
+    pub(crate) fn parked_cold_final(&self, ov_idx: u32) -> Option<ParkedColdFinal> {
+        self.entries[ov_idx as usize]
+            .cold_final
+            .as_ref()
+            .and_then(ParkedColdFinal::from_cold_final)
+    }
+
+    #[inline]
     pub(crate) fn release(&mut self, handle: &mut u32) {
         let idx = *handle;
         if idx != NO_OVERFLOW {

@@ -170,6 +170,11 @@ impl Scene {
             return;
         }
         let Some(b) = self.active_or_promote(to) else { return };
+        if !self.presence_entering(b) && self.node_transition(b).insertion == Effect::IDENTITY {
+            self.track_set(b, prop::TRAVEL, Vec2::ZERO);
+            self.track_animate(b, prop::TRAVEL, Vec2::new(1.0, 1.0), Anim { token, ..Anim::INSTANT });
+            return;
+        }
         let sp_tid = self.store.track_id(to, prop::PRESENCE);
         let fx_tid = self.store.track_id(to, prop::PRESENCE_OPACITY);
         let sp_active = sp_tid.is_some_and(|t| self.store.is_active(t) && self.store.target(to, prop::PRESENCE) == Some(1.0));
