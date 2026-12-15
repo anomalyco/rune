@@ -57,41 +57,40 @@ define_class!(
     impl PlatformNode {
         #[unsafe(method_id(accessibilityParent))]
         fn parent(&self) -> Option<Retained<AnyObject>> {
-            self.resolve_with_context(|node, _, context| {
-                if let Some(parent) = node.filtered_parent(&filter) {
-                    Some(Retained::into_super(Retained::into_super(Retained::into_super(
-                        context.get_or_create_platform_node(parent.id()),
-                    ))))
-                } else {
-                    context
-                        .view
-                        .load()
-                        .and_then(|view| NSAccessibility::accessibilityParent(&*view))
-                }
-            })
-            .flatten()
+            enum Parent {
+                Node(Retained<AnyObject>),
+                FallbackView(Retained<NSView>),
+            }
+            let resolved = self
+                .resolve_with_context(|node, _, context| {
+                    if let Some(parent) = node.filtered_parent(&filter) {
+                        Some(Parent::Node(Retained::into_super(Retained::into_super(
+                            Retained::into_super(context.get_or_create_platform_node(parent.id())),
+                        ))))
+                    } else {
+                        context.view.load().map(Parent::FallbackView)
+                    }
+                })
+                .flatten();
+            match resolved {
+                Some(Parent::Node(obj)) => Some(obj),
+                Some(Parent::FallbackView(view)) => NSAccessibility::accessibilityParent(&*view),
+                None => None,
+            }
         }
 
         #[unsafe(method_id(accessibilityWindow))]
         fn window(&self) -> Option<Retained<AnyObject>> {
-            self.resolve_with_context(|_, _, context| {
-                context
-                    .view
-                    .load()
-                    .and_then(|view| NSAccessibility::accessibilityParent(&*view))
-            })
-            .flatten()
+            self.resolve_with_context(|_, _, context| context.view.load())
+                .flatten()
+                .and_then(|view| NSAccessibility::accessibilityParent(&*view))
         }
 
         #[unsafe(method_id(accessibilityTopLevelUIElement))]
         fn top_level(&self) -> Option<Retained<AnyObject>> {
-            self.resolve_with_context(|_, _, context| {
-                context
-                    .view
-                    .load()
-                    .and_then(|view| NSAccessibility::accessibilityParent(&*view))
-            })
-            .flatten()
+            self.resolve_with_context(|_, _, context| context.view.load())
+                .flatten()
+                .and_then(|view| NSAccessibility::accessibilityParent(&*view))
         }
 
         #[unsafe(method_id(accessibilityChildren))]
@@ -123,22 +122,25 @@ define_class!(
 
         #[unsafe(method(accessibilityFrame))]
         fn frame(&self) -> NSRect {
-            self.resolve_with_context(|node, _, context| {
-                let Some(view) = context.view.load() else {
-                    return NSRect::ZERO;
-                };
-                node.bounding_box().map_or_else(
-                    || {
-                        if node.is_root() {
-                            NSAccessibility::accessibilityFrame(&*view)
-                        } else {
-                            NSRect::ZERO
-                        }
-                    },
-                    |rect| to_ns_rect(&view, rect),
-                )
-            })
-            .unwrap_or(NSRect::ZERO)
+            let Some((view, bounds, is_root)) = self
+                .resolve_with_context(|node, _, context| {
+                    let view = context.view.load()?;
+                    Some((view, node.bounding_box(), node.is_root()))
+                })
+                .flatten()
+            else {
+                return NSRect::ZERO;
+            };
+            bounds.map_or_else(
+                || {
+                    if is_root {
+                        NSAccessibility::accessibilityFrame(&*view)
+                    } else {
+                        NSRect::ZERO
+                    }
+                },
+                |rect| to_ns_rect(&view, rect),
+            )
         }
 
         #[unsafe(method_id(accessibilityRole))]
@@ -215,26 +217,26 @@ define_class!(
         fn set_value(&self, value: Option<&AnyObject>) {
             let Some(value) = value else { return; };
             if let Some(string) = value.downcast_ref::<NSString>() {
-                self.resolve_with_context(|node, tree, context| {
-                    if let Some((target_node, target_tree)) = tree.locate_node(node.id()) {
-                        context.do_action(ActionRequest {
-                            action: Action::SetValue,
-                            target_tree,
-                            target_node,
-                            data: Some(ActionData::Value(string.to_string().into())),
-                        });
-                    }
+                let s = string.to_string();
+                let _ = self.resolve_action(|node, tree| {
+                    let (target_node, target_tree) = tree.locate_node(node.id())?;
+                    Some(ActionRequest {
+                        action: Action::SetValue,
+                        target_tree,
+                        target_node,
+                        data: Some(ActionData::Value(s.into())),
+                    })
                 });
             } else if let Some(number) = value.downcast_ref::<NSNumber>() {
-                self.resolve_with_context(|node, tree, context| {
-                    if let Some((target_node, target_tree)) = tree.locate_node(node.id()) {
-                        context.do_action(ActionRequest {
-                            action: Action::SetValue,
-                            target_tree,
-                            target_node,
-                            data: Some(ActionData::NumericValue(number.doubleValue())),
-                        });
-                    }
+                let n = number.doubleValue();
+                let _ = self.resolve_action(|node, tree| {
+                    let (target_node, target_tree) = tree.locate_node(node.id())?;
+                    Some(ActionRequest {
+                        action: Action::SetValue,
+                        target_tree,
+                        target_node,
+                        data: Some(ActionData::NumericValue(n)),
+                    })
                 });
             }
         }
@@ -291,72 +293,67 @@ define_class!(
 
         #[unsafe(method(setAccessibilityFocused:))]
         fn set_focused(&self, focused: bool) {
-            self.resolve_with_context(|node, tree, context| {
+            let _ = self.resolve_action(|node, tree| {
                 let target = if focused { *node } else { tree.root() };
-                if target.is_focusable(&filter)
-                    && let Some((target_node, target_tree)) = tree.locate_node(target.id())
-                {
-                    context.do_action(ActionRequest {
-                        action: Action::Focus,
-                        target_tree,
-                        target_node,
-                        data: None,
-                    });
+                if !target.is_focusable(&filter) {
+                    return None;
                 }
+                let (target_node, target_tree) = tree.locate_node(target.id())?;
+                Some(ActionRequest {
+                    action: Action::Focus,
+                    target_tree,
+                    target_node,
+                    data: None,
+                })
             });
         }
 
         #[unsafe(method(accessibilityPerformPress))]
         fn press(&self) -> bool {
-            self.resolve_with_context(|node, tree, context| {
-                let clickable = node.is_clickable(&filter);
-                if clickable
-                    && let Some((target_node, target_tree)) = tree.locate_node(node.id())
-                {
-                    context.do_action(ActionRequest {
-                        action: Action::Click,
-                        target_tree,
-                        target_node,
-                        data: None,
-                    });
+            self.resolve_action(|node, tree| {
+                if !node.is_clickable(&filter) {
+                    return None;
                 }
-                clickable
+                let (target_node, target_tree) = tree.locate_node(node.id())?;
+                Some(ActionRequest {
+                    action: Action::Click,
+                    target_tree,
+                    target_node,
+                    data: None,
+                })
             })
-            .unwrap_or(false)
         }
 
         #[unsafe(method(accessibilityPerformIncrement))]
         fn increment(&self) -> bool {
-            self.resolve_with_context(|node, tree, context| {
-                let ok = node.supports_increment(&filter);
-                if ok && let Some((target_node, target_tree)) = tree.locate_node(node.id()) {
-                    context.do_action(ActionRequest {
-                        action: Action::Increment,
-                        target_tree,
-                        target_node,
-                        data: None,
-                    });
+            self.resolve_action(|node, tree| {
+                if !node.supports_increment(&filter) {
+                    return None;
                 }
-                ok
+                let (target_node, target_tree) = tree.locate_node(node.id())?;
+                Some(ActionRequest {
+                    action: Action::Increment,
+                    target_tree,
+                    target_node,
+                    data: None,
+                })
             })
-            .unwrap_or(false)
         }
 
         #[unsafe(method(accessibilityPerformDecrement))]
         fn decrement(&self) -> bool {
-            self.resolve_with_context(|node, tree, context| {
-                let ok = node.supports_decrement(&filter);
-                if ok && let Some((target_node, target_tree)) = tree.locate_node(node.id()) {
-                    context.do_action(ActionRequest {
-                        action: Action::Decrement,
-                        target_tree,
-                        target_node,
-                        data: None,
-                    });
+            self.resolve_action(|node, tree| {
+                if !node.supports_decrement(&filter) {
+                    return None;
                 }
-                ok
+                let (target_node, target_tree) = tree.locate_node(node.id())?;
+                Some(ActionRequest {
+                    action: Action::Decrement,
+                    target_tree,
+                    target_node,
+                    data: None,
+                })
             })
-            .unwrap_or(false)
         }
 
         #[unsafe(method(accessibilityNotifiesWhenDestroyed))]
@@ -447,22 +444,21 @@ define_class!(
 
         #[unsafe(method(setAccessibilitySelected:))]
         fn set_selected(&self, selected: bool) {
-            self.resolve_with_context(|node, tree, context| {
+            let _ = self.resolve_action(|node, tree| {
                 if !node.is_clickable(&filter)
                     || !NodeWrapper(node).is_item_like()
                     || !node.is_selectable()
                     || node.is_selected() == Some(selected)
                 {
-                    return;
+                    return None;
                 }
-                if let Some((target_node, target_tree)) = tree.locate_node(node.id()) {
-                    context.do_action(ActionRequest {
-                        action: Action::Click,
-                        target_tree,
-                        target_node,
-                        data: None,
-                    });
-                }
+                let (target_node, target_tree) = tree.locate_node(node.id())?;
+                Some(ActionRequest {
+                    action: Action::Click,
+                    target_tree,
+                    target_node,
+                    data: None,
+                })
             });
         }
 
@@ -553,22 +549,21 @@ define_class!(
 
         #[unsafe(method(setAccessibilityDisclosed:))]
         fn set_disclosed(&self, disclosed: bool) {
-            self.resolve_with_context(|node, tree, context| {
+            let _ = self.resolve_action(|node, tree| {
                 if !is_disclosing_row(node) || node.data().is_expanded() == Some(disclosed) {
-                    return;
+                    return None;
                 }
                 let action = if disclosed { Action::Expand } else { Action::Collapse };
                 if !node.supports_action(action, &filter) {
-                    return;
+                    return None;
                 }
-                if let Some((target_node, target_tree)) = tree.locate_node(node.id()) {
-                    context.do_action(ActionRequest {
-                        action,
-                        target_tree,
-                        target_node,
-                        data: None,
-                    });
-                }
+                let (target_node, target_tree) = tree.locate_node(node.id())?;
+                Some(ActionRequest {
+                    action,
+                    target_tree,
+                    target_node,
+                    data: None,
+                })
             });
         }
 
@@ -630,23 +625,21 @@ define_class!(
 
         #[unsafe(method(accessibilityPerformPick))]
         fn pick(&self) -> bool {
-            self.resolve_with_context(|node, tree, context| {
+            self.resolve_action(|node, tree| {
                 let selectable = node.is_clickable(&filter)
                     && NodeWrapper(node).is_item_like()
                     && node.is_selectable();
-                if selectable
-                    && let Some((target_node, target_tree)) = tree.locate_node(node.id())
-                {
-                    context.do_action(ActionRequest {
-                        action: Action::Click,
-                        target_tree,
-                        target_node,
-                        data: None,
-                    });
+                if !selectable {
+                    return None;
                 }
-                selectable
+                let (target_node, target_tree) = tree.locate_node(node.id())?;
+                Some(ActionRequest {
+                    action: Action::Click,
+                    target_tree,
+                    target_node,
+                    data: None,
+                })
             })
-            .unwrap_or(false)
         }
 
         #[unsafe(method_id(accessibilityLinkedUIElements))]
@@ -742,7 +735,7 @@ impl PlatformNode {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let context = self.ivars().context.upgrade()?;
             super::subclass::note_ax_query(&context.last_ax_query_ms);
-            let tree = context.tree.borrow();
+            let tree = context.read_tree();
             let node = tree.node_by_id(self.ivars().node_id)?;
             Some(f(&node, &tree, &context))
         }))
@@ -755,6 +748,25 @@ impl PlatformNode {
         F: FnOnce(&NodeRef<'_>) -> T,
     {
         self.resolve_with_context(|node, _, _| f(node))
+    }
+
+    /// Resolves an [`ActionRequest`] under the tree read lock, drops the guard, and dispatches
+    /// the action callback lock-free so re-entrant handlers reading [`crate::SharedA11yTree`]
+    /// cannot deadlock.
+    pub(super) fn resolve_action<F>(&self, f: F) -> bool
+    where
+        F: FnOnce(&NodeRef<'_>, &A11yTree) -> Option<ActionRequest>,
+    {
+        let Some((context, request)) = self
+            .resolve_with_context(|node, tree, context| {
+                f(node, tree).map(|req| (Rc::clone(context), req))
+            })
+            .flatten()
+        else {
+            return false;
+        };
+        context.do_action(request);
+        true
     }
 
     fn children_internal(&self) -> Option<Retained<NSArray<PlatformNode>>> {

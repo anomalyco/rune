@@ -117,10 +117,19 @@ fn part_a_direct_unmount_prunes_all_sub_node_kinds_and_keeps_kept_boxes() {
     rt.frame(0.0);
     let (mut link, mut mirror) = activate_mirror(&mut rt);
 
-    // Confirm all 5 panel sub-node kinds and the kept long_field lines_box exist in `tree.sent`.
+    // Confirm all 5 panel sub-node kinds and the kept long_field lines_box exist in `tree.shared`.
+    let has_sub_nodes = |shared: &rune_a11y::A11yTree, id: rune_a11y::NodeId| {
+        shared.entry(id).is_some_and(|e| {
+            e.node
+                .children()
+                .iter()
+                .any(|&c| super::super::split_id(c).1 != 0)
+        })
+    };
     let (panel_ids, kept_lbox_id) = {
         let view = rt.core().semantic_view();
         let tree = view.a11y().expect("active tree");
+        let shared = tree.shared.read();
         let find_nid = |k: &str| {
             view.nodes()
                 .iter()
@@ -140,26 +149,26 @@ fn part_a_direct_unmount_prunes_all_sub_node_kinds_and_keeps_kept_boxes() {
         let panel_lbox = super::super::lines_box_id(panel_long_nid);
         let kept_lbox = super::super::lines_box_id(kept_long_nid);
 
-        assert!(tree.sent[&plain_el.0].has_sub_nodes(), "plain selectable row owns TextRun");
-        assert!(tree.sent[&heading_el.0].has_sub_nodes(), "rich heading owns block_id -> line_id");
+        assert!(has_sub_nodes(&shared, plain_el), "plain selectable row owns TextRun");
+        assert!(has_sub_nodes(&shared, heading_el), "rich heading owns block_id -> line_id");
         assert!(
-            tree.sent.contains_key(&super::super::block_id(heading_nid, 0).0),
+            shared.contains_node(super::super::block_id(heading_nid, 0)),
             "expected block_id(0) for rich heading"
         );
         assert!(
-            tree.sent.contains_key(&super::super::link_id(link_nid, 0).0),
+            shared.contains_node(super::super::link_id(link_nid, 0)),
             "expected link_id(0)"
         );
         assert!(
-            tree.sent.contains_key(&super::super::icon_id(icon_nid, 0).0),
+            shared.contains_node(super::super::icon_id(icon_nid, 0)),
             "expected icon_id(0)"
         );
         assert!(
-            tree.sent.contains_key(&panel_lbox.0) && tree.sent[&panel_lbox.0].has_sub_nodes(),
+            shared.contains_node(panel_lbox) && has_sub_nodes(&shared, panel_lbox),
             "expected panel lines_box_id -> drawn_line_id"
         );
         assert!(
-            tree.sent.contains_key(&kept_lbox.0) && tree.sent[&kept_lbox.0].has_sub_nodes(),
+            shared.contains_node(kept_lbox) && has_sub_nodes(&shared, kept_lbox),
             "expected kept lines_box_id -> drawn_line_id"
         );
         (
@@ -185,15 +194,15 @@ fn part_a_direct_unmount_prunes_all_sub_node_kinds_and_keeps_kept_boxes() {
     {
         let view = rt.core().semantic_view();
         let tree = view.a11y().expect("active tree");
+        let shared = tree.shared.read();
         for id in &panel_ids {
             assert!(
-                !tree.sent.contains_key(&id.0),
-                "unmounted panel node/sub-node {id:?} leaked in tree.sent"
+                !shared.contains_node(*id),
+                "unmounted panel node/sub-node {id:?} leaked in tree.shared"
             );
         }
         assert!(
-            tree.sent.contains_key(&kept_lbox_id.0)
-                && tree.sent[&kept_lbox_id.0].has_sub_nodes(),
+            shared.contains_node(kept_lbox_id) && has_sub_nodes(&shared, kept_lbox_id),
             "kept_long lines_box_id and drawn lines must stay intact after sibling unmount"
         );
     }

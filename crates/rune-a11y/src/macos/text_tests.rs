@@ -51,7 +51,7 @@ fn make_context(update: TreeUpdate) -> (Rc<Context>, Rc<RefCell<Vec<ActionReques
 
 fn platform_node(ctx: &Rc<Context>, target: NodeId) -> Retained<PlatformNode> {
     let id = {
-        let tree = ctx.tree.borrow();
+        let tree = ctx.read_tree();
         tree.node_by_id(target).map(|n| n.id())
             .unwrap_or_else(|| panic!("missing node {target:?}"))
     };
@@ -124,12 +124,12 @@ fn ax_header(node: &PlatformNode) -> Option<Retained<PlatformNode>> {
 }
 
 fn node_id_of(node: &PlatformNode, ctx: &Rc<Context>) -> NodeId {
-    let tree = ctx.tree.borrow();
+    let tree = ctx.read_tree();
     tree.locate_node(node.ivars().node_id).unwrap().0
 }
 
 fn row_ids(rows: &NSArray<PlatformNode>, ctx: &Rc<Context>) -> Vec<NodeId> {
-    let tree = ctx.tree.borrow();
+    let tree = ctx.read_tree();
 
     (0..rows.len())
         .map(|i| {

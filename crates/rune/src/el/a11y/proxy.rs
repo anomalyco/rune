@@ -2,7 +2,7 @@
 //! `El::a11y_scroll_y`, `El::a11y_selected`, `El::a11y_actions`, `El::a11y_omit_bounds`,
 //! `El::a11y_focused`, `El::a11y_modal`).
 
-use crate::accesskit;
+use crate::a11y;
 
 use super::*;
 
@@ -27,14 +27,14 @@ pub(crate) struct A11yProxy {
 }
 
 impl El {
-    /// Use this element's presented box as a native AccessKit viewport. Descendants outside
+    /// Use this element's presented box as a native accessibility viewport. Descendants outside
     /// the box keep their identity and actions with no bounds. Paint and input are unaffected.
     pub fn a11y_clip(mut self) -> Self {
         self.cold_mut().a11y.more().proxy.clip = true;
         self
     }
 
-    /// Report a caller-owned vertical scroll offset and range in points to native AccessKit.
+    /// Report a caller-owned vertical scroll offset and range in points to native accessibility.
     /// Non-finite values and inverted ranges (`min > max`) are ignored (clearing any earlier
     /// proxy range). A native Rune scroller reports its own state. Adds no scrolling,
     /// transforms, clipping, or scroll actions.
@@ -51,38 +51,38 @@ impl El {
     }
 
     /// Report a selectable item's (`tab`, `option`, `listitem`, `treeitem`, `row`, `gridcell`)
-    /// or button's selected state to native AccessKit without altering Rune's focus groups.
+    /// or button's selected state to native accessibility without altering Rune's focus groups.
     /// Non-selectable roles ignore this setting.
     pub fn a11y_selected(mut self, selected: bool) -> Self {
         self.cold_mut().a11y.more().proxy.selected = Some(selected);
         self
     }
 
-    /// Override the native AccessKit actions advertised on this element. `Action::Click` and
+    /// Override the native accessibility actions advertised on this element. `Action::Click` and
     /// `Action::Focus` delegate to an enclosing [`El::on_a11y_action`] without altering pointer
     /// hit-testing or keyboard focusability. An empty slice leaves no default element actions.
     /// Other actions in the slice are ignored; custom actions registered via
     /// [`El::a11y_action`] remain available.
-    pub fn a11y_actions(mut self, actions: &[accesskit::Action]) -> Self {
+    pub fn a11y_actions(mut self, actions: &[a11y::Action]) -> Self {
         self.cold_mut().a11y.more().proxy.actions =
             Some(crate::a11y::actions::EXPLICIT.map(|action| actions.contains(&action)));
         self
     }
 
-    /// Leave this node's bounds out of the native AccessKit tree. Children keep their bounds.
+    /// Leave this node's bounds out of the native accessibility tree. Children keep their bounds.
     pub fn a11y_omit_bounds(mut self) -> Self {
         self.cold_mut().a11y.more().proxy.omit_bounds = true;
         self
     }
 
-    /// Mark the native AccessKit focus target without moving Rune's keyboard focus. The first
+    /// Mark the native accessibility focus target without moving Rune's keyboard focus. The first
     /// reachable marked node wins. Without one, the tree follows Rune's keyboard focus.
     pub fn a11y_focused(mut self) -> Self {
         self.cold_mut().a11y.more().proxy.focused = true;
         self
     }
 
-    /// Mark this node as modal in native AccessKit. The caller owns input capture and hiding
+    /// Mark this node as modal in native accessibility. The caller owns input capture and hiding
     /// background semantics. Composes with Rune's existing scoped-modal `Dialog`/`AlertDialog`
     /// rule; use [`El::modal_trap`] for a Rune-owned input trap.
     pub fn a11y_modal(mut self) -> Self {

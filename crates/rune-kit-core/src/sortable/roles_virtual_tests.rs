@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use rune::accesskit::{Node, NodeId, Role};
+use rune::a11y::{Node, NodeId, Role};
 use rune::{Cx, El, Env, Key, KeyEvent, Runtime, col, el, row, text};
 
 use super::*;

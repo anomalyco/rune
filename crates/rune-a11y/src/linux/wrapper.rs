@@ -527,7 +527,7 @@ impl NodeWrapper<'_> {
             }
         }
         bounds.map(|bounds| {
-            let new_origin = window_bounds.accesskit_point_to_atspi_point(
+            let new_origin = window_bounds.tree_point_to_atspi_point(
                 bounds.origin(),
                 self.0.filtered_parent(&filter),
                 coord_type,

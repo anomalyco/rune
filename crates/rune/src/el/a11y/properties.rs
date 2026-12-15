@@ -63,7 +63,7 @@ impl El {
         /// picker's chosen item, a colour well's colour, a step counter's "3 of 5". Text fields
         /// report their text and range controls their number without it.
         [a11y_more(value)] a11y_value(text: impl Into<String>) => Some(text.into());
-        /// Whether a toggleable or selectable control is on across native AccessKit and the web
+        /// Whether a toggleable or selectable control is on across native accessibility and the web
         /// accessibility mirror:
         ///
         /// - `checkbox`, `switch`, `radio`, `menuitem`, `menuitemcheckbox`, `menuitemradio`, and

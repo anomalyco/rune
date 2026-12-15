@@ -255,7 +255,7 @@ impl Tree<'_> {
     fn name(&self, n: &Node) -> Option<String> {
         if let Some(l) = n.label() { return Some(l.to_owned()); }
         if n.role() == Role::Label { return n.value().map(str::to_owned); }
-        if !super::roles::named_by_accesskit(n.role()) { return None; }
+        if !super::roles::named_by_bridge(n.role()) { return None; }
         let mut out = String::new();
         let mut count = 0usize;
         self.descendant_labels(n, &mut out, &mut count);

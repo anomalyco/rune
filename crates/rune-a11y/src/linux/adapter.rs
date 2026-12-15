@@ -13,7 +13,7 @@ use crate::geometry::Rect;
 use crate::long_text::{content_key as long_content_key, long_text};
 use crate::model::{NodeId, TreeUpdate};
 use crate::roles::{ActionHandler, ActivationHandler, DeactivationHandler, Role};
-use crate::tree::{A11yTree, BridgeChangeHandler, ChangeFlags, NodeRef};
+use crate::tree::{A11yTree, BridgeChangeHandler, ChangeFlags, NodeRef, NoopChangeHandler, SharedA11yTree};
 
 use super::context::{
     ActionDispatch, ActionHandlerMutex, AdapterContext, AppContext, Message,
@@ -373,9 +373,28 @@ impl TreeAdapter {
         root_window_bounds: WindowBounds,
         action_handler: Arc<dyn ActionDispatch>,
     ) -> Self {
-        let tree = A11yTree::new(initial_state, is_window_focused);
-        let focus_id = tree.focus().map(|n| n.id());
-        let context = AdapterContext::new(app_context, tree, action_handler, root_window_bounds);
+        let shared = SharedA11yTree::new(A11yTree::new(initial_state, is_window_focused));
+        Self::from_shared(
+            id,
+            app_context,
+            sink,
+            shared,
+            root_window_bounds,
+            action_handler,
+        )
+    }
+
+    pub(crate) fn from_shared(
+        id: usize,
+        app_context: &Arc<RwLock<AppContext>>,
+        sink: EventSink,
+        shared: SharedA11yTree,
+        root_window_bounds: WindowBounds,
+        action_handler: Arc<dyn ActionDispatch>,
+    ) -> Self {
+        let focus_id = shared.read().focus().map(|n| n.id());
+        let context =
+            AdapterContext::with_shared_tree(app_context, shared, action_handler, root_window_bounds);
         context.write_app_context().push_adapter(id, &context);
         let adapter = Self { id, sink, context };
         adapter.register_tree();
@@ -431,15 +450,31 @@ impl TreeAdapter {
 
     pub(crate) fn update(&mut self, update: TreeUpdate) {
         let mut handler = AdapterChangeHandler::new(self);
-        let mut tree = self.context.tree.write().unwrap();
+        let mut tree = self.context.write_tree();
         tree.apply_update(update, &mut handler);
         drop(tree);
         handler.emit_selection_changed();
     }
 
+    pub(crate) fn commit_shared_with(
+        &mut self,
+        shared: &mut SharedA11yTree,
+        apply: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
+    ) {
+        if !self.context.tree.ptr_eq(shared) {
+            *shared = self.context.tree.clone();
+        }
+        let mut handler = AdapterChangeHandler::new(self);
+        {
+            let mut tree = self.context.write_tree();
+            apply(&mut tree, &mut handler);
+        }
+        handler.emit_selection_changed();
+    }
+
     pub(crate) fn update_window_focus_state(&mut self, is_focused: bool) {
         let mut handler = AdapterChangeHandler::new(self);
-        let mut tree = self.context.tree.write().unwrap();
+        let mut tree = self.context.write_tree();
         tree.update_host_focus(is_focused, &mut handler);
     }
 
@@ -587,6 +622,57 @@ impl Adapter {
                 *state = AdapterState::Active(active);
             }
             AdapterState::Active(active) => active.update(update_factory()),
+        }
+    }
+
+    pub fn commit_shared_full(
+        &mut self,
+        shared: &mut SharedA11yTree,
+        apply_reset: &mut dyn FnMut(&mut A11yTree),
+        apply_diff: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
+    ) {
+        let mut state = self.state.lock().unwrap();
+        match &mut *state {
+            AdapterState::Inactive { .. } => {
+                drop(state);
+                apply_reset(&mut shared.write());
+            }
+            AdapterState::Pending {
+                is_window_focused,
+                root_window_bounds,
+                action_handler,
+            } => {
+                {
+                    let mut tree = shared.write();
+                    apply_reset(&mut tree);
+                    tree.set_host_focused(*is_window_focused);
+                }
+                let active = TreeAdapter::from_shared(
+                    self.id,
+                    get_or_init_app_context(),
+                    EventSink::Channel(self.messages.clone()),
+                    shared.clone(),
+                    *root_window_bounds,
+                    Arc::clone(action_handler),
+                );
+                *state = AdapterState::Active(active);
+            }
+            AdapterState::Active(active) => active.commit_shared_with(shared, apply_diff),
+        }
+    }
+
+    pub fn commit_shared_delta(
+        &mut self,
+        shared: &mut SharedA11yTree,
+        apply: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
+    ) {
+        let mut state = self.state.lock().unwrap();
+        match &mut *state {
+            AdapterState::Inactive { .. } | AdapterState::Pending { .. } => {
+                drop(state);
+                apply(&mut shared.write(), &mut NoopChangeHandler);
+            }
+            AdapterState::Active(active) => active.commit_shared_with(shared, apply),
         }
     }
 

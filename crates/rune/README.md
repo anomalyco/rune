@@ -31,9 +31,7 @@ wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 ```
 
-Rune's other forks — the AccessKit adapters
-(`rune-accesskit-*`) — are path dependencies inside the Rune checkout, so no
-patch entry is needed for them (an old workspace listing `accesskit_*` must remove those entries when bumping, or Cargo will fail to match the renamed packages).
+All native accessibility bridges (`crates/rune-a11y`), windowing (`crates/rune-window`), and SVG (`crates/rune-svg`) live in first-party workspace crates with no vendored or path-dependency forks.
 
 ### From a mirror or without network
 
@@ -302,8 +300,9 @@ consumes them:
 
 ## Accessibility
 
-Every window and overlay exposes its tree through [AccessKit](https://accesskit.dev) (macOS
-`NSAccessibility` / VoiceOver, Windows UI Automation / Narrator & NVDA, Linux AT-SPI / Orca) via
+Every window and overlay exposes its tree through Rune's owned `rune-a11y` bridges (macOS
+`NSAccessibility` / VoiceOver, Windows UI Automation / Narrator & NVDA, Linux AT-SPI2 / Orca,
+Android `AccessibilityNodeProvider` / TalkBack, and iOS `UIAccessibility`) via
 the default `accessibility` feature (`crates/rune/src/a11y/`), and browser builds maintain a
 semantic DOM mirror (`WEB.md`).
 

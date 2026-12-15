@@ -403,7 +403,7 @@ impl<S> Cx<S> {
     #[inline(always)]
     pub fn absorb<T>(&mut self, other: Cx<T>) { self.core.absorb(other.core); }
 
-    /// Whether the native AccessKit adapter has activated this surface's accessibility tree.
+    /// Whether the native accessibility adapter has activated this surface's accessibility tree.
     /// Check before building accessibility-only proxy elements, and include it in the version
     /// of any memo that depends on it. The view rebuilds when the active state changes.
     #[inline(always)]

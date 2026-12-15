@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use rune::accesskit::Action;
+use rune::a11y::Action;
 use rune::{Align, Cx, El, Key, col, text};
 use rune_kit::diff::{DiffLabel, DiffMode, DiffOptions, DiffState, DiffView, FileDiff, FoldRow, LineKind, Side};
 use rune_kit::*;

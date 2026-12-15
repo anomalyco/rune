@@ -88,10 +88,10 @@ fn notes_close_request_defers_when_edited_and_dialog_cancels_or_closes() {
 
     // Accessibility tree exposes the dialog and its action buttons.
     let tree = rt.accessibility_tree();
-    assert!(tree.nodes.iter().any(|(_, n)| n.role() == rune::accesskit::Role::Dialog && n.label() == Some("Unsaved changes")));
+    assert!(tree.nodes.iter().any(|(_, n)| n.role() == rune::a11y::Role::Dialog && n.label() == Some("Unsaved changes")));
     for expected in ["Cancel", "Discard & Close", "Save & Close"] {
         assert!(
-            tree.nodes.iter().any(|(_, n)| n.role() == rune::accesskit::Role::Button && n.label() == Some(expected)),
+            tree.nodes.iter().any(|(_, n)| n.role() == rune::a11y::Role::Button && n.label() == Some(expected)),
             "missing dialog button {expected}",
         );
     }
@@ -148,10 +148,10 @@ fn notes_quit_request_defers_when_edited_and_dialog_cancels_or_quits() {
     assert!(rt.find("close-confirm-dialog").is_some());
 
     let tree = rt.accessibility_tree();
-    assert!(tree.nodes.iter().any(|(_, n)| n.role() == rune::accesskit::Role::Dialog && n.label() == Some("Unsaved changes")));
+    assert!(tree.nodes.iter().any(|(_, n)| n.role() == rune::a11y::Role::Dialog && n.label() == Some("Unsaved changes")));
     for expected in ["Cancel", "Discard & Quit", "Save & Quit"] {
         assert!(
-            tree.nodes.iter().any(|(_, n)| n.role() == rune::accesskit::Role::Button && n.label() == Some(expected)),
+            tree.nodes.iter().any(|(_, n)| n.role() == rune::a11y::Role::Button && n.label() == Some(expected)),
             "missing dialog button {expected}",
         );
     }

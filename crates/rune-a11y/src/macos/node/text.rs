@@ -412,30 +412,32 @@ impl PlatformNode {
     }
 
     pub(super) fn text_frame_for_range(&self, range: NSRange) -> NSRect {
-        self.resolve_with_context(|node, _, context| {
-            let Some(view) = context.view.load() else {
-                return NSRect::ZERO;
-            };
-            if let Some((text, _)) = long_text(node) {
-                let state = drawn_state(node, text);
-                let (a, b) = long_bytes(text, range, state.content_key);
-                let rects = bounding_boxes(node, text, a, b);
-                if let Some(rect) = rects.into_iter().reduce(|r1, r2| r1.union(r2)) {
-                    return to_ns_rect(&view, rect);
-                }
-                return NSRect::ZERO;
-            }
-            if node.supports_text_ranges()
-                && let Some(range) = from_ns_range(node, range)
-            {
-                let rects = range.bounding_boxes();
-                if let Some(rect) = rects.into_iter().reduce(|r1, r2| r1.union(r2)) {
-                    return to_ns_rect(&view, rect);
-                }
-            }
-            NSRect::ZERO
-        })
-        .unwrap_or(NSRect::ZERO)
+        let Some((view, rect)) = self
+            .resolve_with_context(|node, _, context| {
+                let view = context.view.load()?;
+                let rect = if let Some((text, _)) = long_text(node) {
+                    let state = drawn_state(node, text);
+                    let (a, b) = long_bytes(text, range, state.content_key);
+                    bounding_boxes(node, text, a, b)
+                        .into_iter()
+                        .reduce(|r1, r2| r1.union(r2))?
+                } else if node.supports_text_ranges()
+                    && let Some(range) = from_ns_range(node, range)
+                {
+                    range
+                        .bounding_boxes()
+                        .into_iter()
+                        .reduce(|r1, r2| r1.union(r2))?
+                } else {
+                    return None;
+                };
+                Some((view, rect))
+            })
+            .flatten()
+        else {
+            return NSRect::ZERO;
+        };
+        to_ns_rect(&view, rect)
     }
 
     pub(super) fn text_line_for_index(&self, index: NSInteger) -> NSInteger {
@@ -536,13 +538,13 @@ impl PlatformNode {
     }
 
     pub(super) fn text_set_selected_text_range(&self, range: NSRange) {
-        self.resolve_with_context(|node, tree, context| {
+        let _ = self.resolve_action(|node, tree| {
             if let Some((text, _)) = long_text(node) {
                 let state = drawn_state(node, text);
                 let (a, b) = long_bytes(text, range, state.content_key);
                 let (target_node, target_tree) = node.locate();
                 let at = |character_index| TextPosition { node: target_node, character_index };
-                context.do_action(ActionRequest {
+                return Some(ActionRequest {
                     action: Action::SetTextSelection,
                     target_tree,
                     target_node,
@@ -551,19 +553,19 @@ impl PlatformNode {
                         focus: at(b),
                     })),
                 });
-                return;
             }
             if node.supports_text_ranges()
                 && let Some(range) = from_ns_range(node, range)
                 && let Some((target_node, target_tree)) = tree.locate_node(node.id())
             {
-                context.do_action(ActionRequest {
+                return Some(ActionRequest {
                     action: Action::SetTextSelection,
                     target_tree,
                     target_node,
                     data: Some(ActionData::SetTextSelection(range.to_text_selection())),
                 });
             }
+            None
         });
     }
 }

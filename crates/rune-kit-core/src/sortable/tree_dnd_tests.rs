@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune::accesskit::Role;
+use rune::a11y::Role;
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, el, text};
 
 use super::*;

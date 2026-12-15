@@ -322,6 +322,7 @@ fn handle_focus_message(
     apply_focus_event(shared, hwnd, event, sample, raise);
 }
 
+#[cfg(test)]
 fn update_with(
     shared: &SharedState,
     hwnd: isize,
@@ -581,10 +582,6 @@ impl Adapter {
         self.win_events.set(RootWinEventState::default());
     }
 
-    pub(super) fn update(&mut self, update: rune_a11y::TreeUpdate) {
-        update_with(&self.shared, self.hwnd, update, &sample_focus, &mut raise_events);
-    }
-
     pub(super) fn idle_deadline(&self) -> Option<crate::time::Instant> {
         self.shared.state.try_borrow().ok().and_then(|s| s.idle_probe.deadline())
     }
@@ -598,6 +595,63 @@ impl Adapter {
             &sample_focus,
             raise_events,
         )
+    }
+}
+
+impl super::tree::TreeCommitTarget for Adapter {
+    fn commit_full(
+        &mut self,
+        shared_tree: &mut rune_a11y::SharedA11yTree,
+        apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
+        apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+    ) {
+        self.shared.reconcile_pending.set(false);
+        apply_focus_event(
+            &self.shared,
+            self.hwnd,
+            FocusEvent::Reconcile(sample_focus(self.hwnd)),
+            &sample_focus,
+            &mut raise_events,
+        );
+        let events = match self.shared.state.try_borrow_mut() {
+            Ok(mut s) => s
+                .adapter
+                .commit_shared_full(shared_tree, apply_reset, apply_diff),
+            Err(_) => {
+                apply_reset(&mut shared_tree.write());
+                None
+            }
+        };
+        if let Some(events) = events {
+            raise_events(events);
+        }
+        flush_pending_focus(&self.shared, self.hwnd, &sample_focus, &mut raise_events);
+    }
+
+    fn commit_delta(
+        &mut self,
+        shared_tree: &mut rune_a11y::SharedA11yTree,
+        apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+    ) {
+        self.shared.reconcile_pending.set(false);
+        apply_focus_event(
+            &self.shared,
+            self.hwnd,
+            FocusEvent::Reconcile(sample_focus(self.hwnd)),
+            &sample_focus,
+            &mut raise_events,
+        );
+        let events = match self.shared.state.try_borrow_mut() {
+            Ok(mut s) => s.adapter.commit_shared_delta(shared_tree, apply),
+            Err(_) => {
+                apply(&mut shared_tree.write(), &mut rune_a11y::NoopChangeHandler);
+                None
+            }
+        };
+        if let Some(events) = events {
+            raise_events(events);
+        }
+        flush_pending_focus(&self.shared, self.hwnd, &sample_focus, &mut raise_events);
     }
 }
 

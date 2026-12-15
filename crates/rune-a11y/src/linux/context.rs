@@ -15,7 +15,7 @@ use zbus::{Connection, Proxy};
 
 use crate::model::NodeId;
 use crate::roles::{ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler};
-use crate::tree::A11yTree;
+use crate::tree::{A11yTree, SharedA11yTree};
 
 use super::adapter::{AdapterState, EventSink, TreeAdapter};
 use super::bus::{Bus, map_or_ignoring_recoverable_error, zbus_error_is_unrecoverable};
@@ -47,7 +47,7 @@ impl<H: ActionHandler + Send> ActionDispatch for ActionHandlerMutex<H> {
 
 pub(crate) struct AdapterContext {
     pub(crate) app_context: Arc<RwLock<AppContext>>,
-    pub(crate) tree: RwLock<A11yTree>,
+    pub(crate) tree: SharedA11yTree,
     pub(crate) action_handler: Arc<dyn ActionDispatch>,
     pub(crate) root_window_bounds: RwLock<WindowBounds>,
 }
@@ -64,22 +64,26 @@ impl Debug for AdapterContext {
 }
 
 impl AdapterContext {
-    pub(crate) fn new(
+    pub(crate) fn with_shared_tree(
         app_context: &Arc<RwLock<AppContext>>,
-        tree: A11yTree,
+        tree: SharedA11yTree,
         action_handler: Arc<dyn ActionDispatch>,
         root_window_bounds: WindowBounds,
     ) -> Arc<Self> {
         Arc::new(Self {
             app_context: Arc::clone(app_context),
-            tree: RwLock::new(tree),
+            tree,
             action_handler,
             root_window_bounds: RwLock::new(root_window_bounds),
         })
     }
 
     pub(crate) fn read_tree(&self) -> RwLockReadGuard<'_, A11yTree> {
-        self.tree.read().unwrap()
+        self.tree.read()
+    }
+
+    pub(crate) fn write_tree(&self) -> RwLockWriteGuard<'_, A11yTree> {
+        self.tree.write()
     }
 
     pub(crate) fn read_root_window_bounds(&self) -> RwLockReadGuard<'_, WindowBounds> {
