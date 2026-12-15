@@ -2965,11 +2965,13 @@ export function syncRuneFocus(h, focused) {
     h.runeFocused = next;
     if (h.tabExiting && !next) {
         h.priorHostFocus = null;
+        if (h.inhibitShortcutsWanted) reconcileKeyboardLock(h);
         return;
     }
     if (was && !next && !h.key && !h.appIme && typeof h.menu?.done !== 'function' && activeElementIn(h) === h.canvas) {
         releaseHostFocus(h, h.canvas);
     }
+    if (h.inhibitShortcutsWanted) reconcileKeyboardLock(h);
 }
 
 function clickThroughPointHits(h, clientX, clientY) {
@@ -3105,7 +3107,6 @@ let keyboardLockEpoch = 0;
 function isHandleKeyboardFocused(h) {
     if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
     if (!h.embedded && !h.page) return true;
-    if (h.focused || h.runeFocused || h.domFocused) return true;
     const active = activeElementIn(h);
     if (!active) return false;
     return active === h.canvas
@@ -3174,8 +3175,9 @@ function reconcileKeyboardLock(h) {
         () => {
             const stillVisible = typeof document.visibilityState === 'string' ? document.visibilityState === 'visible' : !document.hidden;
             const isCurrentOwner = keyboardLockOwner === h && keyboardLockEpoch === epoch;
+            const newerOwnerActive = keyboardLockOwner !== null && !isCurrentOwner;
             if (h.shortcutsLockGen !== gen || h.disposed || !h.inhibitShortcutsWanted || !isHandleKeyboardFocused(h) || !stillVisible || !isHandleFullScreen(h) || !isCurrentOwner) {
-                if (isCurrentOwner) {
+                if (!newerOwnerActive) {
                     keyboardLockOwner = null;
                     keyboardLockEpoch++;
                     try { globalThis.navigator?.keyboard?.unlock?.(); } catch {}
@@ -5763,6 +5765,7 @@ export function syncPage(h, height, focused) {
     // The clipper is as tall as the page, so the band's overscan past the document's end is
     // clipped instead of making the page scrollable past its foot.
     if (h.band && h.band.style.height !== `${height}px`) h.band.style.height = `${height}px`;
+    if (h.inhibitShortcutsWanted) reconcileKeyboardLock(h);
 }
 
 function ensureWebImagesLayer(h) {

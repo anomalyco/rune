@@ -6410,6 +6410,60 @@ test('syncInhibitShortcuts guards stale lock promises across owners and checks e
     assert.equal(unlockCalls, 1, 'destroying active owner unlocks exactly once');
 });
 
+test('syncInhibitShortcuts unlocks a pending lock that resolves after disable or destroy and ignores stale focus flags', async () => {
+    const { doc, body, canvas: initCanvas, h: initH } = setup();
+    bridge.destroy(initH);
+    initCanvas.remove();
+
+    const container = doc.createElement('div');
+    const canvas = doc.createElement('canvas');
+    container.append(canvas);
+    body.append(container);
+    doc.visibilityState = 'visible';
+    doc.hasFocus = () => true;
+    doc.fullscreenElement = container;
+
+    const events = [];
+    const prevKeyboard = globalThis.navigator.keyboard;
+    let resolvePending;
+    let lockCalls = 0;
+    let unlockCalls = 0;
+    const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), true, false, false);
+    try {
+        globalThis.navigator.keyboard = {
+            lock() {
+                lockCalls++;
+                return new Promise(r => { resolvePending = r; });
+            },
+            unlock() { unlockCalls++; },
+        };
+
+        // Even if cached h.focused is stale true, live DOM activeElement on body prevents lock.
+        h.focused = true;
+        doc.activeElement = body;
+        bridge.syncInhibitShortcuts(h, true);
+        assert.equal(lockCalls, 0, 'stale h.focused must not bypass live DOM focus check');
+
+        // Focus canvas -> pending lock starts.
+        doc.activeElement = canvas;
+        bridge.syncPage(h, 200, true);
+        assert.equal(lockCalls, 1);
+
+        // Disable while lock() is still pending -> when promise resolves with no newer owner, unlock() must run!
+        bridge.syncInhibitShortcuts(h, false);
+        assert.equal(unlockCalls, 0);
+        resolvePending();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(unlockCalls, 1, 'stale pending lock must unlock once resolved when no newer owner exists');
+        assert.deepEqual(events.filter(e => e.kind === 'shortcuts_inhibit'), []);
+    } finally {
+        bridge.destroy(h);
+        if (prevKeyboard === undefined) delete globalThis.navigator.keyboard;
+        else globalThis.navigator.keyboard = prevKeyboard;
+    }
+});
+
 test('syncKeepAwake acquires, stays idempotent, releases on disable, and releases on destroy', async () => {
     const { doc, h } = setup();
     doc.visibilityState = 'visible';
