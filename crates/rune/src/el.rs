@@ -135,7 +135,7 @@ pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, TextCold, Text
 pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpanProof, SharedSpans, TextAnchor, TextPath, TextShadow, TextSpec, TextStr, TextStroke};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use tx::PreparedRequest;
-pub(crate) use tx::{AnchorReadFn, Commit, ElementsReadFn, FocusAsk, FrameDamageReadFn, GpuResourcesRead, LayoutReadFn, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, PickFn, PickRead, PickStackFn, PresentedReadFn, ScrollOffsetReadFn, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TextLineFn, TextOffsetFn, TraceCalls, innermost_hover_key, normalize_wake_deadline};
+pub(crate) use tx::{AnchorReadFn, Commit, ElementsReadFn, FocusAsk, FrameDamageReadFn, GpuResourcesRead, LayoutReadFn, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, PickFn, PickRead, PickStackFn, PresentedReadFn, ScrollOffsetReadFn, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TextHitFn, TextLineFn, TextOffsetFn, TraceCalls, innermost_hover_key, normalize_wake_deadline};
 pub use tx::{InputCause, PressActivation, ScrollFling, ScrollGlide, Shell, Tx, WakeKey};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};

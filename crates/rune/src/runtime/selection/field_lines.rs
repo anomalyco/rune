@@ -141,17 +141,20 @@ impl RuntimeCore {
         } else {
             crate::el::InputVisualSource::Layout(n.text_layout().cloned()?)
         };
+        let caret_rect = self.input_caret_rect_for(&self.tree.nodes, i, inp, spec, caret, affinity);
         Some(crate::el::InputVisualSnapshot {
             path: n.path.to_string(),
             key: n.key.as_deref().map(str::to_owned),
             source,
             caret,
             affinity,
+            caret_rect,
         })
     }
 
     /// Snapshot of the currently focused mounted non-secure text field for synchronous
-    /// `Tx::input_visual_line` and `Tx::input_at_visual_edge` queries during key dispatch.
+    /// `Tx::input_visual_line`, `Tx::input_at_visual_edge`, and `Tx::input_caret` queries during
+    /// key dispatch.
     pub(in crate::runtime) fn focused_input_visual_for(
         &self,
         live: Option<&crate::edit::TextEdit>,
@@ -175,6 +178,15 @@ impl RuntimeCore {
     pub fn input_at_visual_edge(&self, key: &str, top: bool) -> Option<bool> {
         let i = self.live_named(None, key)?;
         Some(self.node_input_visual(i, None)?.at_visual_edge(top))
+    }
+
+    /// Caret line `[x, y, w, h]` in window points of the text field named `key` (focused or not,
+    /// including non-empty selections at the active focus byte), matching [`Cx::caret`](crate::Cx::caret).
+    /// Returns `None` when `key` is empty, missing, exiting, unmounted, not a text field, secure,
+    /// or not yet laid out.
+    pub fn input_caret(&self, key: &str) -> Option<[f32; 4]> {
+        let i = self.live_named(None, key)?;
+        self.node_input_visual(i, None)?.caret_rect
     }
 }
 

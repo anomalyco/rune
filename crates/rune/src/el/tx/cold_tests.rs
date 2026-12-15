@@ -44,6 +44,7 @@ fn hot_requests_and_reads_box_nothing() {
     assert_eq!(tx.input_visual_line("field"), None);
     assert_eq!(tx.input_at_visual_edge("field", true), None);
     assert_eq!(tx.input_at_visual_edge("field", false), None);
+    assert_eq!(tx.input_caret("field"), None);
     assert_eq!(tx.press_activation(), None);
     assert!(tx.active_app_drag().is_none());
     assert_eq!(tx.take_cold(|cold| &mut cold.title), None);

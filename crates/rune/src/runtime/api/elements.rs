@@ -310,6 +310,26 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn text_offset_at(&self, key: &str, x: f32, y: f32) -> Option<usize> { self.core().text_offset_at(key, x, y) }
 
+    /// Hit-test window point (`x`, `y`) in points against live, drawn, non-secure text elements
+    /// and text fields inside the subtree rooted at `within` (key or key path), as of the last
+    /// presented frame. When `nearest` is `true` and no text directly contains (`x`, `y`), falls
+    /// back to the nearest visible text band in reading order. Running handlers can call
+    /// [`Tx::text_at_in`](crate::Tx::text_at_in).
+    #[inline(always)]
+    pub fn text_at_in(&self, within: &str, x: f32, y: f32, nearest: bool) -> Option<TextHit> {
+        self.core().text_at_in(within, x, y, nearest)
+    }
+
+    /// Hit-test window horizontal coordinate `x` (in points) on the first (`top == true`) or
+    /// last (`top == false`) visual line of the mounted, non-exiting, non-secure text or text
+    /// field named `key`, preserving `El::scale`, `El::rotate`, scrolling, and single-line
+    /// horizontal scroll. Running handlers can call
+    /// [`Tx::text_offset_on_edge_line`](crate::Tx::text_offset_on_edge_line).
+    #[inline(always)]
+    pub fn text_offset_on_edge_line(&self, key: &str, top: bool, x: f32) -> Option<usize> {
+        self.core().text_offset_on_edge_line(key, top, x)
+    }
+
     /// The trailing visual caret rect `[x, y, w, h]` in window points of the last grapheme that
     /// has started to appear inside the mounted, non-exiting, non-secure text element or
     /// container subtree named `key` (key or key path).
@@ -360,6 +380,13 @@ impl<S: 'static> Runtime<S> {
     /// [`Tx::input_at_visual_edge`](crate::Tx::input_at_visual_edge) synchronously.
     #[inline(always)]
     pub fn input_at_visual_edge(&self, key: &str, top: bool) -> Option<bool> { self.core().input_at_visual_edge(key, top) }
+
+    /// Caret line `[x, y, w, h]` in window points of the text field named `key` (focused or not,
+    /// including non-empty selections at the active focus byte), matching
+    /// [`Cx::caret`](crate::Cx::caret). Inside key handlers, call
+    /// [`Tx::input_caret`](crate::Tx::input_caret) synchronously.
+    #[inline(always)]
+    pub fn input_caret(&self, key: &str) -> Option<[f32; 4]> { self.core().input_caret(key) }
 
     #[inline(always)]
     pub fn contains(&self, key: &str, x: f32, y: f32) -> bool { self.core().contains(key, x, y) }

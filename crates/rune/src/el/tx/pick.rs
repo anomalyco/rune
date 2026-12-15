@@ -9,6 +9,7 @@ use crate::Tx;
 pub(crate) type PickFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::Picked>, &mut Tx)>;
 pub(crate) type PickStackFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<crate::Picked>, &mut Tx)>;
 pub(crate) type TextOffsetFn = Box<dyn FnOnce(crate::states::States<'_>, Option<usize>, &mut Tx)>;
+pub(crate) type TextHitFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::TextHit>, &mut Tx)>;
 pub(crate) type TextLineFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::TextLine>, &mut Tx)>;
 pub(crate) type ElementsReadFn = Box<dyn FnOnce(crate::states::States<'_>, &[crate::ElementInfo], &mut Tx)>;
 pub(crate) type FrameDamageReadFn = Box<dyn FnOnce(crate::states::States<'_>, &crate::FrameDamage, &mut Tx)>;
@@ -38,6 +39,19 @@ pub(crate) enum PickRead {
         key: String,
         x: f32,
         y: f32,
+        f: Rc<std::cell::Cell<Option<TextOffsetFn>>>,
+    },
+    TextAtIn {
+        within: String,
+        x: f32,
+        y: f32,
+        nearest: bool,
+        f: Rc<std::cell::Cell<Option<TextHitFn>>>,
+    },
+    TextOffsetOnEdgeLine {
+        key: String,
+        top: bool,
+        x: f32,
         f: Rc<std::cell::Cell<Option<TextOffsetFn>>>,
     },
     TextLine {
@@ -72,6 +86,8 @@ impl std::fmt::Debug for PickRead {
             Self::Element { .. } => f.write_str("PickRead::Element"),
             Self::Stack { .. } => f.write_str("PickRead::Stack"),
             Self::TextOffset { .. } => f.write_str("PickRead::TextOffset"),
+            Self::TextAtIn { .. } => f.write_str("PickRead::TextAtIn"),
+            Self::TextOffsetOnEdgeLine { .. } => f.write_str("PickRead::TextOffsetOnEdgeLine"),
             Self::TextLine { .. } => f.write_str("PickRead::TextLine"),
             Self::Elements { .. } => f.write_str("PickRead::Elements"),
             Self::FrameDamage { .. } => f.write_str("PickRead::FrameDamage"),
@@ -151,6 +167,16 @@ impl Tx {
     #[inline(never)]
     fn push_text_offset(&mut self, key: String, x: f32, y: f32, f: TextOffsetFn) {
         self.cold_mut().pick_reads.push(PickRead::TextOffset { key, x, y, f: Rc::new(Cell::new(Some(f))) });
+    }
+
+    #[inline(never)]
+    fn push_text_at_in(&mut self, within: String, x: f32, y: f32, nearest: bool, f: TextHitFn) {
+        self.cold_mut().pick_reads.push(PickRead::TextAtIn { within, x, y, nearest, f: Rc::new(Cell::new(Some(f))) });
+    }
+
+    #[inline(never)]
+    fn push_text_offset_on_edge_line(&mut self, key: String, top: bool, x: f32, f: TextOffsetFn) {
+        self.cold_mut().pick_reads.push(PickRead::TextOffsetOnEdgeLine { key, top, x, f: Rc::new(Cell::new(Some(f))) });
     }
 
     #[inline(never)]
@@ -346,6 +372,79 @@ impl Tx {
         f: impl FnOnce(StateAccess<'_>, Option<usize>, &mut Tx) + 'static,
     ) {
         self.push_text_offset(key.into(), x, y, Box::new(move |s, offset, tx| f(StateAccess::new(s), offset, tx)));
+    }
+
+    /// Hit-test window point (`x`, `y`) against text elements and text fields inside the
+    /// subtree rooted at `within` (key or key path) from the last presented frame, matching
+    /// [`Runtime::text_at_in`](crate::Runtime::text_at_in). Runs `f` after this handler, before
+    /// its view commit, so cross-block drag selection resolves element and byte offset in the
+    /// same frame.
+    ///
+    /// Pass window points (e.g. [`Drag::window_point`](crate::Drag::window_point) or
+    /// [`PointerEvent::window_x`](crate::PointerEvent::window_x)/`window_y`). When `nearest`
+    /// is `true`, points outside direct text boxes fall back to the nearest visible text band in
+    /// reading order. Queries queued by `f` itself wait until the next frame.
+    pub fn text_at_in<S: 'static>(
+        &mut self,
+        within: impl Into<String>,
+        x: f32,
+        y: f32,
+        nearest: bool,
+        f: impl FnOnce(&mut S, Option<crate::TextHit>, &mut Tx) + 'static,
+    ) {
+        self.push_text_at_in(within.into(), x, y, nearest, Box::new(move |s, hit, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, hit, tx); }
+        }));
+    }
+
+    /// [`Self::text_at_in`] delivering the active state via [`StateAccess`] so non-generic
+    /// handlers can hit-test subtree text without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    pub fn text_at_in_erased(
+        &mut self,
+        within: impl Into<String>,
+        x: f32,
+        y: f32,
+        nearest: bool,
+        f: impl FnOnce(StateAccess<'_>, Option<crate::TextHit>, &mut Tx) + 'static,
+    ) {
+        self.push_text_at_in(within.into(), x, y, nearest, Box::new(move |s, hit, tx| f(StateAccess::new(s), hit, tx)));
+    }
+
+    /// Hit-test window horizontal coordinate `x` (in points) on the first (`top == true`) or
+    /// last (`top == false`) visual line of the text or text field named `key`, matching
+    /// [`Runtime::text_offset_on_edge_line`](crate::Runtime::text_offset_on_edge_line). Runs `f`
+    /// after this handler, before its view commit.
+    ///
+    /// Pair with [`Tx::input_caret`](crate::Tx::input_caret) inside `on_input_key` so `Up` /
+    /// `Down` navigation across stacked multi-line text fields lands on the matching column in a
+    /// single commit without an intermediate frame. Queries queued by `f` itself wait until the
+    /// next frame.
+    pub fn text_offset_on_edge_line<S: 'static>(
+        &mut self,
+        key: impl Into<String>,
+        top: bool,
+        x: f32,
+        f: impl FnOnce(&mut S, Option<usize>, &mut Tx) + 'static,
+    ) {
+        self.push_text_offset_on_edge_line(key.into(), top, x, Box::new(move |s, offset, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, offset, tx); }
+        }));
+    }
+
+    /// [`Self::text_offset_on_edge_line`] delivering the active state via [`StateAccess`] so
+    /// non-generic handlers can resolve edge-line text offsets without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    pub fn text_offset_on_edge_line_erased(
+        &mut self,
+        key: impl Into<String>,
+        top: bool,
+        x: f32,
+        f: impl FnOnce(StateAccess<'_>, Option<usize>, &mut Tx) + 'static,
+    ) {
+        self.push_text_offset_on_edge_line(key.into(), top, x, Box::new(move |s, offset, tx| f(StateAccess::new(s), offset, tx)));
     }
 
     /// The visual line holding byte `byte` of the text field named `key` (focused or not), as
