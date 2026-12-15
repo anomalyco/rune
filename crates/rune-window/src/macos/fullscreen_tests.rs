@@ -66,6 +66,45 @@ fn fullscreen_target_window_level_maps_exclusive_borderless_and_windowed() {
     assert!(!rects_approx_eq(base_rect, rect(10.0, 20.0, 800.0, 600.5)));
 }
 
+#[test]
+fn exclusive_to_borderless_presentation_options_never_apply_windowed_opts() {
+    use rune_objc::app_kit::NSApplicationPresentationOptions;
+
+    use super::fullscreen::borderless_presentation_options_from_exclusive;
+
+    let default_borderless = NSApplicationPresentationOptions::FullScreen
+        | NSApplicationPresentationOptions::AutoHideDock
+        | NSApplicationPresentationOptions::AutoHideMenuBar;
+    let game_borderless = NSApplicationPresentationOptions::FullScreen
+        | NSApplicationPresentationOptions::HideDock
+        | NSApplicationPresentationOptions::HideMenuBar;
+
+    // No saved options or windowed options saved during direct None -> Exclusive
+    // must fall back to fullscreen-compatible borderless options.
+    assert_eq!(borderless_presentation_options_from_exclusive(None, false), default_borderless);
+    assert_eq!(borderless_presentation_options_from_exclusive(None, true), game_borderless);
+    assert_eq!(
+        borderless_presentation_options_from_exclusive(
+            Some(NSApplicationPresentationOptions::Default),
+            false,
+        ),
+        default_borderless,
+    );
+    assert_eq!(
+        borderless_presentation_options_from_exclusive(
+            Some(NSApplicationPresentationOptions::Default),
+            true,
+        ),
+        game_borderless,
+    );
+
+    // Fullscreen options saved during Borderless -> Exclusive are preserved verbatim.
+    let saved_fs = NSApplicationPresentationOptions::FullScreen
+        | NSApplicationPresentationOptions::AutoHideMenuBar;
+    assert_eq!(borderless_presentation_options_from_exclusive(Some(saved_fs), false), saved_fs);
+    assert_eq!(borderless_presentation_options_from_exclusive(Some(saved_fs), true), saved_fs);
+}
+
 const APPKIT_CHILD_ENV: &str = "RUNE_WINDOW_APPKIT_CHILD";
 
 type MainThreadTest = (&'static str, fn(super::MainThreadMarker));
@@ -434,5 +473,31 @@ fn exclusive_fullscreen_preserves_shield_level_and_restores_window_level_on_main
 
     // Restoring from fullscreen restores the recorded non-fullscreen window level.
     delegate.restore_state_from_fullscreen();
+    assert_eq!(delegate.window().level(), window_level_to_ns(WindowLevel::AlwaysOnBottom));
+
+    // Hiding a window before native fullscreen enters releases Exclusive state & shield level.
+    let mode2 = VideoModeHandle::new(
+        MonitorHandle::new(MonitorInfo {
+            name: Some("Synthetic".into()),
+            size: PhysicalSize::new(1920, 1080),
+            position: PhysicalPosition::new(0, 0),
+            scale_factor: 2.0,
+            refresh_rate_millihertz: Some(60_000),
+            native_id: MonitorNativeId::Unknown(0),
+            video_modes: vec![],
+        }),
+        VideoModeInfo {
+            size: PhysicalSize::new(1920, 1080),
+            bit_depth: 32,
+            refresh_rate_millihertz: 60_000,
+        },
+    );
+    delegate.state().initial_fullscreen.set(true);
+    delegate.state().fullscreen.replace(Some(Fullscreen::Exclusive(mode2)));
+    delegate.reassert_exclusive_fullscreen_level();
+    assert_eq!(delegate.window().level(), shield_level);
+    delegate.set_visible(false);
+    assert!(delegate.state().fullscreen.borrow().is_none());
+    assert!(delegate.state().pending_fullscreen.borrow().is_none());
     assert_eq!(delegate.window().level(), window_level_to_ns(WindowLevel::AlwaysOnBottom));
 }

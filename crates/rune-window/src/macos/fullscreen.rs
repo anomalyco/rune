@@ -53,6 +53,24 @@ pub(crate) fn fullscreen_target_window_level(
     }
 }
 
+pub(crate) fn borderless_presentation_options_from_exclusive(
+    saved: Option<NSApplicationPresentationOptions>,
+    is_borderless_game: bool,
+) -> NSApplicationPresentationOptions {
+    if let Some(opts) = saved
+        && opts.contains(NSApplicationPresentationOptions::FullScreen)
+    {
+        return opts;
+    }
+    let flags = if is_borderless_game {
+        NSApplicationPresentationOptions::HideDock | NSApplicationPresentationOptions::HideMenuBar
+    } else {
+        NSApplicationPresentationOptions::AutoHideDock
+            | NSApplicationPresentationOptions::AutoHideMenuBar
+    };
+    NSApplicationPresentationOptions::FullScreen | flags
+}
+
 pub(crate) fn rects_approx_eq(a: NSRect, b: NSRect) -> bool {
     (a.origin.x - b.origin.x).abs() < 0.5
         && (a.origin.y - b.origin.y).abs() < 0.5
@@ -328,7 +346,11 @@ impl RuneWindowDelegate {
         );
         self.state().pending_fullscreen_retry_gen.set(None);
         if should {
-            self.window().toggle_full_screen(None);
+            if let Some(fs) = self.state().pending_fullscreen.take() {
+                self.set_fullscreen_inner(Some(fs), false);
+            } else {
+                self.window().toggle_full_screen(None);
+            }
         }
     }
 
@@ -342,7 +364,14 @@ impl RuneWindowDelegate {
     pub(crate) fn apply_fullscreen_hide_action(&self, action: FullscreenHideAction) {
         match action {
             FullscreenHideAction::None => {}
-            FullscreenHideAction::OrderOut => self.window().order_out(None),
+            FullscreenHideAction::OrderOut => {
+                if self.state().fullscreen.borrow().is_some()
+                    && !self.window().style_mask().contains(NSWindowStyleMask::FullScreen)
+                {
+                    self.restore_state_from_fullscreen();
+                }
+                self.window().order_out(None);
+            }
             FullscreenHideAction::ExitFullScreen => {
                 self.state().initial_fullscreen.set(false);
                 self.invalidate_fullscreen_retry();
@@ -486,6 +515,13 @@ impl RuneWindowDelegate {
         if let Some(Fullscreen::Exclusive(mode)) = prev {
             restore_and_release_display(&mode.monitor());
         }
+        if let Some(opts) = self.state().save_presentation_opts.take()
+            && !opts.contains(NSApplicationPresentationOptions::FullScreen)
+        {
+            let _mtm = self.mtm();
+            // SAFETY: `_mtm` proves main-thread execution.
+            unsafe { NSApplication::shared_application() }.set_presentation_options(opts);
+        }
         self.window().set_level(window_level_to_ns(self.state().window_level.get()));
         self.state().deferred_maximized.set(None);
         let maximized = self.state().maximized.get();
@@ -596,6 +632,9 @@ impl RuneWindowDelegate {
         }
         self.state().pending_fullscreen.replace(None);
         self.invalidate_fullscreen_retry();
+        if fullscreen.is_none() {
+            self.state().initial_fullscreen.set(false);
+        }
 
         let old_fullscreen = self.state().fullscreen.borrow().clone();
         if fullscreen == old_fullscreen {
@@ -639,9 +678,6 @@ impl RuneWindowDelegate {
             else {
                 return;
             };
-            if matches!(old_fullscreen, Some(Fullscreen::Borderless(_))) {
-                self.state().save_presentation_opts.set(Some(app.presentation_options()));
-            }
             let info = VideoModeInfo {
                 size: video_mode.size(),
                 bit_depth: video_mode.bit_depth(),
@@ -700,11 +736,14 @@ impl RuneWindowDelegate {
                 self.window().set_level(target_level);
             }
             (Some(Fullscreen::Exclusive(mode)), Some(Fullscreen::Borderless(_))) => {
-                let opts = self.state().save_presentation_opts.get().unwrap_or(
-                    NSApplicationPresentationOptions::FullScreen
-                        | NSApplicationPresentationOptions::AutoHideDock
-                        | NSApplicationPresentationOptions::AutoHideMenuBar,
+                let saved = self.state().save_presentation_opts.get();
+                let opts = borderless_presentation_options_from_exclusive(
+                    saved,
+                    self.is_borderless_game(),
                 );
+                if saved.is_some_and(|o| o.contains(NSApplicationPresentationOptions::FullScreen)) {
+                    self.state().save_presentation_opts.set(None);
+                }
                 app.set_presentation_options(opts);
                 restore_and_release_display(&mode.monitor());
                 self.window().set_level(target_level);
@@ -759,7 +798,7 @@ impl RuneWindowDelegate {
         } else {
             let new_mask = self.saved_style();
             self.state().is_simple_fullscreen.set(false);
-            if let Some(opts) = self.state().save_presentation_opts.get() {
+            if let Some(opts) = self.state().save_presentation_opts.take() {
                 app.set_presentation_options(opts);
             }
             let frame = self.state().standard_frame.get().unwrap_or(DEFAULT_STANDARD_FRAME);
