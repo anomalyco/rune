@@ -257,27 +257,30 @@ impl<'a> SegmentsIter<'a> {
 
     pub fn has_valid_tangent(&self) -> bool {
         let mut iter = self.clone();
-        while let Some(seg) = iter.next() {
+        loop {
+            let prev = iter.last_point;
+            let Some(seg) = iter.next() else {
+                return false;
+            };
             match seg {
                 Segment::MoveTo(_) | Segment::Close => return false,
                 Segment::LineTo(p) => {
-                    if iter.last_point != p {
+                    if prev != p {
                         return true;
                     }
                 }
                 Segment::QuadTo(p1, p2) | Segment::ConicTo(p1, p2, _) => {
-                    if iter.last_point != p1 || iter.last_point != p2 {
+                    if prev != p1 || prev != p2 {
                         return true;
                     }
                 }
                 Segment::CubicTo(p1, p2, p3) => {
-                    if iter.last_point != p1 || iter.last_point != p2 || iter.last_point != p3 {
+                    if prev != p1 || prev != p2 || prev != p3 {
                         return true;
                     }
                 }
             }
         }
-        false
     }
 
     #[inline]

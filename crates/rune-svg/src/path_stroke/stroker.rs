@@ -78,6 +78,7 @@ pub struct PathStroker {
     first_outer_pt: Point,
     first_outer_pt_index_in_contour: usize,
     segment_count: i32,
+    first_is_line: bool,
     prev_is_line: bool,
 
     cap: Cap,
@@ -116,6 +117,7 @@ impl PathStroker {
             first_outer_pt: Point::ZERO,
             first_outer_pt_index_in_contour: 0,
             segment_count: -1,
+            first_is_line: false,
             prev_is_line: false,
             cap: Cap::Butt,
             join: Join::Miter,
@@ -203,6 +205,7 @@ impl PathStroker {
         self.first_outer_pt = Point::ZERO;
         self.first_outer_pt_index_in_contour = 0;
         self.segment_count = -1;
+        self.first_is_line = false;
         self.prev_is_line = false;
 
         self.cap = stroke.cap;
@@ -220,46 +223,31 @@ impl PathStroker {
         self.found_tangents = false;
         self.join_completed = false;
 
-        let mut last_segment_is_line = false;
         let mut iter = path.segments();
         iter.set_auto_close(true);
         while let Some(segment) = iter.next() {
             match segment {
                 Segment::MoveTo(p) => self.move_to(p),
-                Segment::LineTo(p) => {
-                    self.line_to(p, Some(&iter));
-                    last_segment_is_line = true;
-                }
-                Segment::QuadTo(p1, p2) => {
-                    self.quad_to(p1, p2);
-                    last_segment_is_line = false;
-                }
-                Segment::CubicTo(p1, p2, p3) => {
-                    self.cubic_to(p1, p2, p3);
-                    last_segment_is_line = false;
-                }
-                Segment::ConicTo(p1, p2, w) => {
-                    self.conic_to(p1, p2, w);
-                    last_segment_is_line = false;
-                }
+                Segment::LineTo(p) => self.line_to(p, Some(&iter)),
+                Segment::QuadTo(p1, p2) => self.quad_to(p1, p2),
+                Segment::CubicTo(p1, p2, p3) => self.cubic_to(p1, p2, p3),
+                Segment::ConicTo(p1, p2, w) => self.conic_to(p1, p2, w),
                 Segment::Close => {
                     if stroke.cap != Cap::Butt {
                         if self.has_only_move_to() {
                             self.line_to(self.first_pt, None);
-                            last_segment_is_line = true;
                             continue;
                         }
                         if self.is_current_contour_empty() {
-                            last_segment_is_line = true;
                             continue;
                         }
                     }
-                    self.finish_contour(true, last_segment_is_line);
+                    self.finish_contour(true);
                 }
             }
         }
 
-        self.finish_contour(false, last_segment_is_line);
+        self.finish_contour(false);
         self.outer.finish_into(out)
     }
 
@@ -272,11 +260,13 @@ impl PathStroker {
 
     fn move_to(&mut self, p: Point) {
         if self.segment_count > 0 {
-            self.finish_contour(false, false);
+            self.finish_contour(false);
         }
         self.segment_count = 0;
         self.first_pt = p;
         self.prev_pt = p;
+        self.first_is_line = false;
+        self.prev_is_line = false;
         self.join_completed = false;
     }
 
@@ -302,16 +292,17 @@ impl PathStroker {
         self.post_join_to(p, normal, unit_normal);
     }
 
-    fn finish_contour(&mut self, close: bool, curr_is_line: bool) {
+    fn finish_contour(&mut self, close: bool) {
         if self.segment_count > 0 {
             if close {
-                let (prev_u, prev_pt, first_u, rad, inv_ml, prev_l, join) = (
+                let (prev_u, prev_pt, first_u, rad, inv_ml, prev_l, first_l, join) = (
                     self.prev_unit_normal,
                     self.prev_pt,
                     self.first_unit_normal,
                     self.radius,
                     self.inv_miter_limit,
                     self.prev_is_line,
+                    self.first_is_line,
                     self.join,
                 );
                 apply_join(
@@ -322,7 +313,7 @@ impl PathStroker {
                     rad,
                     inv_ml,
                     prev_l,
-                    curr_is_line,
+                    first_l,
                     self.builders(),
                 );
                 self.outer.close();
@@ -333,7 +324,7 @@ impl PathStroker {
                 self.outer.close();
             } else {
                 let pt = self.inner.last_point().unwrap_or(Point::ZERO);
-                let other_end = curr_is_line.then_some(&self.inner);
+                let other_end = self.prev_is_line.then_some(&self.inner);
                 apply_cap(
                     self.cap,
                     self.prev_pt,
@@ -344,7 +335,7 @@ impl PathStroker {
                 );
                 self.outer.reverse_path_to(&self.inner);
 
-                let other_start = self.prev_is_line.then_some(&self.inner);
+                let other_start = self.first_is_line.then_some(&self.inner);
                 apply_cap(
                     self.cap,
                     self.first_pt,
@@ -398,6 +389,7 @@ impl PathStroker {
             self.first_normal = *normal;
             self.first_unit_normal = *unit_normal;
             self.first_outer_pt = Point::new(prev_x + normal.x, prev_y + normal.y);
+            self.first_is_line = curr_is_line;
 
             self.outer
                 .move_to(self.first_outer_pt.x, self.first_outer_pt.y);

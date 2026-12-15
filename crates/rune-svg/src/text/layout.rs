@@ -17,13 +17,13 @@ pub(crate) struct StyledGlyphPath {
     pub(crate) style: InheritedStyle,
 }
 
-struct TextSpanRun {
-    text: String,
-    style: InheritedStyle,
-    new_x: Option<f32>,
-    new_y: Option<f32>,
-    dx: f32,
-    dy: f32,
+pub(crate) struct TextSpanRun {
+    pub(crate) text: String,
+    pub(crate) style: InheritedStyle,
+    pub(crate) new_x: Option<f32>,
+    pub(crate) new_y: Option<f32>,
+    pub(crate) dx: f32,
+    pub(crate) dy: f32,
 }
 
 /// Compiles a `<text>` or `<foreignObject>` element into positioned glyph outlines.
@@ -149,8 +149,22 @@ pub(crate) fn compile_text_element(
     Ok(out)
 }
 
+#[derive(Default)]
+struct WsStreamState {
+    started_non_ws: bool,
+    prev_was_ws: bool,
+}
+
+#[derive(Default)]
+struct PendingPos {
+    x: Option<f32>,
+    y: Option<f32>,
+    dx: f32,
+    dy: f32,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn collect_text_runs(
+pub(crate) fn collect_text_runs(
     doc: &XmlDoc,
     sheet: &Stylesheet,
     defs: &DefsTable,
@@ -162,7 +176,7 @@ fn collect_text_runs(
     runs: &mut Vec<TextSpanRun>,
 ) -> Result<(), SvgError> {
     enum Frame {
-        Child(NodeId, InheritedStyle, Option<f32>, Option<f32>, f32, f32),
+        Child(NodeId, InheritedStyle),
         PopAncestor,
     }
 
@@ -170,26 +184,29 @@ fn collect_text_runs(
     let mut stack: Vec<Frame> = Vec::new();
     let children: Vec<NodeId> = doc.children(root).collect();
     for cid in children.into_iter().rev() {
-        stack.push(Frame::Child(cid, base_style.clone(), None, None, 0.0, 0.0));
+        stack.push(Frame::Child(cid, base_style.clone()));
     }
+
+    let mut ws_state = WsStreamState::default();
+    let mut pending = PendingPos::default();
 
     while let Some(frame) = stack.pop() {
         match frame {
             Frame::PopAncestor => {
                 ancestors.pop();
             }
-            Frame::Child(nid, mut style, pending_x, pending_y, pending_dx, pending_dy) => {
+            Frame::Child(nid, mut style) => {
                 match &doc.node(nid).kind {
                     NodeKind::Text(raw) => {
-                        let text = collapse_svg_ws(raw, style.xml_space_preserve);
+                        let text = stream_svg_ws(raw, style.xml_space_preserve, &mut ws_state);
                         if !text.is_empty() {
                             runs.push(TextSpanRun {
                                 text,
                                 style,
-                                new_x: pending_x,
-                                new_y: pending_y,
-                                dx: pending_dx,
-                                dy: pending_dy,
+                                new_x: pending.x.take(),
+                                new_y: pending.y.take(),
+                                dx: std::mem::take(&mut pending.dx),
+                                dy: std::mem::take(&mut pending.dy),
                             });
                         }
                     }
@@ -208,10 +225,14 @@ fn collect_text_runs(
                             ancestors.pop();
                             continue;
                         }
-                        let nx = parse_first_coord(doc.attr(nid, "x"), vp[0], style.font_size).or(pending_x);
-                        let ny = parse_first_coord(doc.attr(nid, "y"), vp[1], style.font_size).or(pending_y);
-                        let ndx = pending_dx + parse_first_coord(doc.attr(nid, "dx"), vp[0], style.font_size).unwrap_or(0.0);
-                        let ndy = pending_dy + parse_first_coord(doc.attr(nid, "dy"), vp[1], style.font_size).unwrap_or(0.0);
+                        if let Some(ex) = parse_first_coord(doc.attr(nid, "x"), vp[0], style.font_size) {
+                            pending.x = Some(ex);
+                        }
+                        if let Some(ey) = parse_first_coord(doc.attr(nid, "y"), vp[1], style.font_size) {
+                            pending.y = Some(ey);
+                        }
+                        pending.dx += parse_first_coord(doc.attr(nid, "dx"), vp[0], style.font_size).unwrap_or(0.0);
+                        pending.dy += parse_first_coord(doc.attr(nid, "dy"), vp[1], style.font_size).unwrap_or(0.0);
 
                         if t == "tref" {
                             if let Some(href) = doc.href(nid)
@@ -219,15 +240,15 @@ fn collect_text_runs(
                                 && let Some(target) = defs.get(tid)
                             {
                                 let raw = doc.collect_text(target, budget.max_tref_bytes)?;
-                                let text = collapse_svg_ws(&raw, style.xml_space_preserve);
+                                let text = stream_svg_ws(&raw, style.xml_space_preserve, &mut ws_state);
                                 if !text.is_empty() {
                                     runs.push(TextSpanRun {
                                         text,
                                         style,
-                                        new_x: nx,
-                                        new_y: ny,
-                                        dx: ndx,
-                                        dy: ndy,
+                                        new_x: pending.x.take(),
+                                        new_y: pending.y.take(),
+                                        dx: std::mem::take(&mut pending.dx),
+                                        dy: std::mem::take(&mut pending.dy),
                                     });
                                 }
                             }
@@ -237,12 +258,8 @@ fn collect_text_runs(
 
                         stack.push(Frame::PopAncestor);
                         let sub: Vec<NodeId> = doc.children(nid).collect();
-                        for (i, cid) in sub.into_iter().enumerate().rev() {
-                            if i == 0 {
-                                stack.push(Frame::Child(cid, style.clone(), nx, ny, ndx, ndy));
-                            } else {
-                                stack.push(Frame::Child(cid, style.clone(), None, None, 0.0, 0.0));
-                            }
+                        for cid in sub.into_iter().rev() {
+                            stack.push(Frame::Child(cid, style.clone()));
                         }
                     }
                     NodeKind::Element { .. } => {}
@@ -250,6 +267,8 @@ fn collect_text_runs(
             }
         }
     }
+
+    trim_trailing_default_ws(runs);
     Ok(())
 }
 
@@ -258,27 +277,59 @@ fn parse_first_coord(raw: Option<&str>, vp_len: f32, font_size: f32) -> Option<f
     Length::parse(tok).map(|l| l.resolve(vp_len, font_size))
 }
 
-fn collapse_svg_ws(raw: &str, preserve: bool) -> String {
+fn stream_svg_ws(raw: &str, preserve: bool, state: &mut WsStreamState) -> String {
     if preserve {
-        return raw.replace(['\r', '\n', '\t'], " ");
+        let out = raw.replace(['\r', '\n', '\t'], " ");
+        if let Some(last) = out.chars().next_back() {
+            state.started_non_ws = true;
+            state.prev_was_ws = last == ' ';
+        }
+        return out;
     }
     let mut out = String::with_capacity(raw.len());
-    let mut prev_ws = false;
     for ch in raw.chars() {
         if matches!(ch, '\r' | '\n') {
             continue;
         }
         if ch == ' ' || ch == '\t' {
-            if !prev_ws {
+            if state.started_non_ws && !state.prev_was_ws {
                 out.push(' ');
-                prev_ws = true;
+                state.prev_was_ws = true;
             }
         } else {
             out.push(ch);
-            prev_ws = false;
+            state.started_non_ws = true;
+            state.prev_was_ws = false;
         }
     }
-    out.trim().to_string()
+    out
+}
+
+fn trim_trailing_default_ws(runs: &mut Vec<TextSpanRun>) {
+    while let Some(last) = runs.last_mut() {
+        if last.style.xml_space_preserve {
+            break;
+        }
+        let trimmed_len = last.text.trim_end_matches(' ').len();
+        if trimmed_len == last.text.len() {
+            break;
+        }
+        last.text.truncate(trimmed_len);
+        if last.text.is_empty() {
+            runs.pop();
+        } else {
+            break;
+        }
+    }
+}
+
+fn collapse_svg_ws(raw: &str, preserve: bool) -> String {
+    let mut state = WsStreamState::default();
+    let mut out = stream_svg_ws(raw, preserve, &mut state);
+    if !preserve {
+        out.truncate(out.trim_end_matches(' ').len());
+    }
+    out
 }
 
 fn dominant_baseline_offset(b: DominantBaseline, ascent: f32, descent: f32, font_size: f32) -> f32 {
