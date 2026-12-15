@@ -7,7 +7,6 @@ use crate::native_surface::dmabuf_barrier::{AccessMask, BarrierSpec, ImageLayout
 use crate::native_surface::fence::{WaitStep, poll_sync_fd};
 use ash::vk;
 use std::os::fd::{AsRawFd, OwnedFd};
-use rune_gpu::hal::api::Vulkan;
 
 fn vk_layout(layout: ImageLayout) -> vk::ImageLayout {
     match layout {
@@ -101,21 +100,14 @@ pub(crate) fn encode_barrier_cb(
     }
     let mut encoder =
         device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor { label: Some(label) });
-    // SAFETY: borrows the raw Vulkan device only to record `vkCmdPipelineBarrier`.
-    let hal_device = unsafe { device.as_hal::<Vulkan>() }?;
-    let mut recorded = false;
-    // SAFETY: `encoder` is fresh and used exclusively via `as_hal_mut`; we neither end nor
-    // destroy its `VkCommandBuffer`. Every entry in `images` is a live `VkImage` on `hal_device`
-    // with matching usage, single mip/layer, and spec-valid aspect mask.
-    unsafe {
-        encoder.as_hal_mut::<Vulkan, _, _>(|hal_enc| {
-            if let Some(hal_enc) = hal_enc {
-                encode_barrier_into(hal_device.raw_device(), hal_enc.raw_handle(), spec, images);
-                recorded = true;
-            }
-        });
+    // SAFETY: `encoder` is fresh and unlocked; every entry in `images` is a live single-mip,
+    // single-layer `VkImage` belonging to `device` with a spec-valid aspect mask.
+    let recorded = unsafe {
+        encoder.with_raw_vk_cmd(|raw_dev, cmd| {
+            encode_barrier_into(raw_dev, cmd, spec, images);
+        })
     }
-    drop(hal_device);
+    .is_some();
     recorded.then(|| encoder.finish())
 }
 
@@ -149,10 +141,12 @@ pub(crate) fn import_sync_file_semaphore(
     fd: OwnedFd,
     missing_vulkan_err: &str,
 ) -> Result<vk::Semaphore, String> {
-    // SAFETY: borrows the raw Vulkan device only to create and import a binary `VkSemaphore`.
-    let hal = unsafe { device.as_hal::<Vulkan>() }.ok_or_else(|| missing_vulkan_err.to_string())?;
-    let instance = hal.shared_instance().raw_instance();
-    let raw_device = hal.raw_device();
+    let instance = device
+        .try_raw_vk_instance()
+        .ok_or_else(|| missing_vulkan_err.to_string())?;
+    let raw_device = device
+        .try_raw_vk_device()
+        .ok_or_else(|| missing_vulkan_err.to_string())?;
     // SAFETY: creates a plain binary `VkSemaphore` with default flags on `raw_device`.
     let semaphore =
         unsafe { raw_device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
@@ -186,11 +180,8 @@ pub(crate) fn stage_wait_semaphores(queue: &rune_gpu::Queue, semaphores: &[vk::S
     if semaphores.is_empty() {
         return;
     }
-    // SAFETY: borrows the raw Vulkan queue only to stage wait semaphores for the next submit.
-    if let Some(hal) = unsafe { queue.as_hal::<Vulkan>() } {
-        for &sem in semaphores {
-            hal.add_wait_semaphore(sem, None, vk::PipelineStageFlags::ALL_COMMANDS);
-        }
+    for &sem in semaphores {
+        queue.add_vk_wait_semaphore(sem, None, vk::PipelineStageFlags::ALL_COMMANDS);
     }
 }
 
@@ -200,9 +191,7 @@ pub(crate) fn destroy_semaphores(device: &rune_gpu::Device, semaphores: Vec<vk::
     if semaphores.is_empty() {
         return;
     }
-    // SAFETY: borrows the raw Vulkan device while `device` is kept alive by the caller.
-    if let Some(hal) = unsafe { device.as_hal::<Vulkan>() } {
-        let raw_device = hal.raw_device();
+    if let Some(raw_device) = device.try_raw_vk_device() {
         for sem in semaphores {
             // SAFETY: caller guarantees `sem` was either never submitted or its submission finished.
             unsafe { raw_device.destroy_semaphore(sem, None) };

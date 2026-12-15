@@ -151,15 +151,8 @@ pub(super) fn current_shader_fingerprint_for_tier(tier: VulkanCacheTier) -> &'st
 }
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
-#[allow(unsafe_code)]
 pub(super) fn backend_device_props(adapter: &rune_gpu::Adapter) -> (u32, u32, [u8; 16]) {
-    // SAFETY: borrows the Vulkan HAL adapter only to copy its immutable
-    // `VkPhysicalDeviceProperties` value (API version, driver version, pipeline cache UUID).
-    if let Some(hal) = unsafe { adapter.as_hal::<rune_gpu::hal::api::Vulkan>() } {
-        let p = hal.physical_device_capabilities().properties();
-        return (p.api_version, p.driver_version, p.pipeline_cache_uuid);
-    }
-    (0, 0, [0u8; 16])
+    adapter.pipeline_cache_props()
 }
 
 #[cfg(target_os = "macos")]

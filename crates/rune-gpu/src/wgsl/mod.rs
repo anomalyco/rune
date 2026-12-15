@@ -159,9 +159,9 @@ pub struct WgslRuntimeHooks {
 static RUNTIME_HOOKS: OnceLock<WgslRuntimeHooks> = OnceLock::new();
 
 /// Registers the first-party zero-dependency `rune_gpu::wgsl` translator into the process-wide
-/// lazy `OnceLock` hook table (and installs the DX12 WGSL hook when `direct_dx12` is active).
+/// lazy `OnceLock` hook table (and installs the DX12 WGSL hook on Windows).
 pub fn register_runtime_hooks() -> bool {
-    #[cfg(direct_dx12)]
+    #[cfg(target_os = "windows")]
     install_dx12_hook();
     RUNTIME_HOOKS
         .set(WgslRuntimeHooks {
@@ -196,7 +196,7 @@ pub fn compile_wgsl_to_spirv(
 
 /// Installs `rune_gpu::wgsl` (`WGSL -> HLSL SM 5.1 -> System32 d3dcompiler_47.dll`) as the
 /// runtime WGSL compiler hook on the direct DX12 backend.
-#[cfg(direct_dx12)]
+#[cfg(target_os = "windows")]
 pub fn install_dx12_hook() -> bool {
     use crate::dx12::shader::{
         Dx12WgslCompilerHooks, RootSignatureBindings, ShaderStageKind, compile_hlsl_fxc,

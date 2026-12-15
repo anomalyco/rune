@@ -7,88 +7,37 @@ use crate::{Blend, dxbc, variant};
 /// are cycled on one device.
 pub const MAX_PIPELINES_PER_FAMILY: usize = 16;
 
-/// Stable identity of a live `wgpu::Device`, distinct across separate `wgpu::Instance`s (unlike
-/// `wgpu::Device`'s `PartialEq`/`Hash`, which compares per-instance `DeviceId`s on `wgpu-core`).
+/// Stable process-unique identity of a live `rune_gpu::Device`, distinct across separate
+/// instances and device recreations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DeviceId {
-    #[cfg(not(target_arch = "wasm32"))]
-    Hal(usize),
-    #[cfg(all(target_arch = "wasm32", feature = "webgl"))]
-    Hal(usize),
-    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-    NativeMetal(usize),
-    #[cfg(target_arch = "wasm32")]
-    WebGpu(u64),
-}
+pub struct DeviceId(pub u64);
 
 impl DeviceId {
-    /// Extracts a unique identity for `device` without retaining any handle to it, or `None` if
-    /// the backend cannot be identified safely.
-    #[allow(unsafe_code)]
+    /// Extracts a unique identity for `device` without retaining any handle to it.
+    #[inline]
     pub fn of(device: &rune_gpu::Device) -> Option<Self> {
-        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-        if let Some(ptr) = rune_gpu::metal::device_identity(device) {
-            return Some(Self::NativeMetal(ptr));
-        }
-        #[cfg(target_os = "windows")]
-        // SAFETY: borrows the HAL device only to read its heap address as an identity key.
-        if let Some(hal) = unsafe { device.as_hal::<rune_gpu::hal::api::Dx12>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
-        }
-        #[cfg(all(target_vendor = "apple", feature = "wgpu-metal-fallback"))]
-        // SAFETY: borrows the HAL device only to read its heap address as an identity key.
-        if let Some(hal) = unsafe { device.as_hal::<rune_gpu::hal::api::Metal>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
-        }
-        #[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))]
-        // SAFETY: borrows the HAL device only to read its heap address as an identity key.
-        if let Some(hal) = unsafe { device.as_hal::<rune_gpu::hal::api::Vulkan>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
-        }
-        #[cfg(any(target_os = "android", all(target_os = "linux", feature = "gles"), all(target_arch = "wasm32", feature = "webgl")))]
-        // SAFETY: borrows the HAL device only to read its heap address as an identity key.
-        if let Some(hal) = unsafe { device.as_hal::<rune_gpu::hal::api::Gles>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
-        }
-        #[cfg(feature = "test-gpu-noop")]
-        // SAFETY: borrows the HAL device only to read its heap address as an identity key.
-        if let Some(hal) = unsafe { device.as_hal::<rune_gpu::hal::api::Noop>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
-        }
-        #[cfg(target_arch = "wasm32")]
-        if device.as_webgpu().is_some() {
-            return Some(Self::WebGpu(webgpu_device_id(device)));
-        }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(all(target_arch = "wasm32", feature = "webgl")))]
         {
-            None
+            Some(Self(device.key().as_u64()))
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(target_arch = "wasm32", feature = "webgl"))]
         {
-            let _ = device;
-            None
-        }
-    }
-}
-
-/// Extracts `WebDevice`'s process-unique `wgpu::cmp::Identifier` (`NonZeroU64`) via its `Hash`
-/// implementation (`DispatchDevice` discriminant + `WebDevice::ident`).
-#[cfg(target_arch = "wasm32")]
-fn webgpu_device_id(device: &rune_gpu::Device) -> u64 {
-    use std::hash::{Hash, Hasher};
-    struct CaptureU64(u64);
-    impl Hasher for CaptureU64 {
-        fn finish(&self) -> u64 { self.0 }
-        fn write(&mut self, bytes: &[u8]) {
-            for &b in bytes {
-                self.0 = self.0.wrapping_mul(0x100000001b3) ^ u64::from(b);
+            use std::hash::{Hash, Hasher};
+            struct CaptureU64(u64);
+            impl Hasher for CaptureU64 {
+                fn finish(&self) -> u64 { self.0 }
+                fn write(&mut self, bytes: &[u8]) {
+                    for &b in bytes {
+                        self.0 = self.0.wrapping_mul(0x100000001b3) ^ u64::from(b);
+                    }
+                }
+                fn write_u64(&mut self, i: u64) { self.0 = i; }
             }
+            let mut h = CaptureU64(0xcbf29ce484222325);
+            device.hash(&mut h);
+            Some(Self(h.finish()))
         }
-        fn write_u64(&mut self, i: u64) { self.0 = i; }
     }
-    let mut h = CaptureU64(0xcbf29ce484222325);
-    device.hash(&mut h);
-    h.finish()
 }
 
 /// Which built-in uber shader variant a renderer uses.

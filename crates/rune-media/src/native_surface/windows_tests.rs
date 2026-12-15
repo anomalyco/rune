@@ -54,9 +54,7 @@ fn make_shared_texture(
     width: u32,
     height: u32,
 ) -> ProducerTexture {
-    // SAFETY: borrows the raw DX12 device to create a shared BGRA8 texture for testing.
-    let hal = unsafe { device.as_hal::<Dx12>() }.expect("DX12 backend");
-    let raw = hal.raw_device();
+    let raw = device.try_raw_d3d12_device().expect("DX12 backend");
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
@@ -104,9 +102,7 @@ fn make_shared_texture(
 }
 
 fn make_shared_fence(device: &rune_gpu::Device, prefix: &str) -> TestSharedFence {
-    // SAFETY: borrows the raw DX12 device to create a shared fence for testing.
-    let hal = unsafe { device.as_hal::<Dx12>() }.expect("DX12 backend");
-    let raw = hal.raw_device();
+    let raw = device.try_raw_d3d12_device().expect("DX12 backend");
     // SAFETY: creates a shared fence starting at 0 on a live D3D12 device.
     let fence: ID3D12Fence =
         unsafe { raw.CreateFence(0, D3D12_FENCE_FLAG_SHARED) }.expect("CreateFence shared");
@@ -454,9 +450,7 @@ fn try_make_shared_d3d12_array(
 ) -> Option<ID3D12Resource> {
     use ::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE;
 
-    // SAFETY: borrows the raw DX12 device to create a shared texture array for testing.
-    let hal = unsafe { device.as_hal::<Dx12>() }?;
-    let raw = hal.raw_device();
+    let raw = device.try_raw_d3d12_device()?;
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()

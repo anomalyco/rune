@@ -7,7 +7,6 @@ use super::abi::select_memory_type;
 use super::vulkan::vk_target_format;
 use crate::native_surface::pipeline;
 use ash::vk;
-use rune_gpu::hal::api::Vulkan;
 
 // Validated with `glslc --target-env=vulkan1.0 -O` and `spirv-val --target-env vulkan1.0`.
 // Source:
@@ -122,12 +121,13 @@ pub(super) fn create_blit_target(
     format: rune_gpu::TextureFormat,
 ) -> Result<BlitTarget, String> {
     let vk_fmt = vk_target_format(format)?;
-    // SAFETY: borrows raw Vulkan handles to allocate a dedicated color-target image.
-    let hal = unsafe { device.as_hal::<Vulkan>() }
-        .ok_or_else(|| "AHardwareBuffer blit needs wgpu's Vulkan backend".to_string())?;
-    let instance = hal.shared_instance().raw_instance();
-    let physical = hal.raw_physical_device();
-    let raw = hal.raw_device();
+    let (Some(instance), Some(physical), Some(raw)) = (
+        device.try_raw_vk_instance(),
+        device.try_raw_physical_device(),
+        device.try_raw_vk_device(),
+    ) else {
+        return Err("AHardwareBuffer blit needs Rune's Vulkan backend".to_string());
+    };
 
     let img_info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
@@ -230,21 +230,10 @@ pub(super) fn create_blit_target(
     };
 
     let desc = pipeline::descriptor(size[0], size[1], format);
-    let hal_desc = rune_gpu::hal::TextureDescriptor {
-        label: Some("ahb blit target"),
-        size: desc.size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: desc.dimension,
-        format: desc.format,
-        usage: rune_gpu::TextureUses::RESOURCE,
-        memory_flags: rune_gpu::hal::MemoryFlags::empty(),
-        view_formats: Vec::new(),
-    };
     let drop_device = raw.clone();
-    let drop_cb: rune_gpu::hal::DropCallback = Box::new(move || {
-        // SAFETY: wgpu invokes `drop_cb` inside `destroy_texture` only after all GPU work
-        // referencing `image` has finished and while `drop_device` (`VkDevice`) is still alive.
+    let drop_cb: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+        // SAFETY: invoked when the texture retires after all GPU work referencing `image`
+        // completes while `drop_device` (`VkDevice`) is still alive.
         unsafe {
             drop_device.destroy_framebuffer(framebuffer, None);
             drop_device.destroy_image_view(view, None);
@@ -252,23 +241,16 @@ pub(super) fn create_blit_target(
             drop_device.free_memory(memory, None);
         }
     });
-    // SAFETY: `image` and `memory` were created on `hal`, match `hal_desc`, and stay alive
-    // until `drop_cb` runs.
-    let raw_tex = unsafe {
-        hal.texture_from_raw(
-            image,
-            &hal_desc,
-            Some(drop_cb),
-            rune_gpu::hal::vulkan::TextureMemory::External,
-        )
-    };
-    drop(hal);
-    // Wrap with `TextureUses::RESOURCE` (`SHADER_READ_ONLY_OPTIMAL`) and `TEXTURE_BINDING`
-    // usage so wgpu never transitions this image from `UNDEFINED` or to another layout; our
-    // blit render pass leaves it in `SHADER_READ_ONLY_OPTIMAL`.
-    // SAFETY: `raw_tex` belongs to `device` and matches `desc`.
+    // SAFETY: `image` and `memory` belong to `device`, match `desc`, and enter/leave in
+    // `SHADER_READ_ONLY_OPTIMAL`.
     let texture = unsafe {
-        device.create_texture_from_hal::<Vulkan>(raw_tex, &desc, rune_gpu::TextureUses::RESOURCE)
+        device.texture_from_vk_image_with_components(
+            image,
+            &desc,
+            Some(drop_cb),
+            vk::ComponentMapping::default(),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )
     };
     Ok(BlitTarget { texture, framebuffer })
 }

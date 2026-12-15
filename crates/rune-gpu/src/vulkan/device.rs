@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex};
 use ash::{ext, khr, vk};
 
 use super::{VulkanError, check_same_device, lock_unpoison};
-use super::allocator::{AllocationKind, AllocatorStats, MemoryClass, VulkanAllocation, VulkanAllocator};
+use super::allocator::{AllocationKind, AllocatorStats, MemoryClass, VulkanAllocator};
 use super::command::{CommandPoolRecycler, VulkanCommandEncoder, VulkanCommandPool};
 use super::descriptors::{
     DescriptorArena, VulkanBindGroup, VulkanBindGroupEntry, VulkanBindGroupLayout,
-    VulkanPipelineLayout, VulkanSampler, VulkanTextureView, VulkanTextureViewInner,
+    VulkanPipelineLayout, VulkanSampler, VulkanTextureView,
 };
 use super::instance::{VulkanAdapter, VulkanInstanceShared, VulkanPhysicalProperties, collect_device_extensions};
 use super::pipeline::{
@@ -22,15 +22,14 @@ use super::pipeline::{
     VulkanPipelineCache, VulkanRenderPipeline, VulkanShaderModule,
 };
 use super::readback::{UploadRing, VulkanBuffer};
-use super::sync::{RetainedObject, VulkanQueue, VulkanSync};
+use super::sync::{VulkanQueue, VulkanSync};
 use crate::error_hub::{DeviceLostCallback, ErrorHub, ErrorScopeGuard, UncapturedErrorHandler};
 pub use crate::types::DeviceKey;
 use crate::types::{
     AdapterInfo, BindGroupLayoutEntry, BufferDescriptor, DeviceDescriptor, DeviceLostReason,
-    ErrorFilter, ExternalTextureDescriptor, Extent3d, Features, InternalCounters, Label, Limits,
-    Origin3d, PollStatus, PollType, QuerySetDescriptor, SamplerDescriptor, TexelCopyTextureInfo,
-    TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
-    TextureViewDescriptor, TextureViewDimension,
+    ErrorFilter, ExternalTextureDescriptor, Features, InternalCounters, Label, Limits,
+    PollStatus, PollType, QuerySetDescriptor, SamplerDescriptor,
+    TextureDescriptor, TextureDimension, TextureFormat,
 };
 
 /// Tracked layout, stage, and access mask for one `(mip, layer)` image subresource (P1-1, P1-2).
@@ -366,6 +365,7 @@ impl VulkanDevice {
     #[must_use] pub fn raw_vk_instance(&self) -> &ash::Instance { &self.shared.instance.raw }
     #[must_use] pub fn raw_physical_device(&self) -> vk::PhysicalDevice { self.shared.physical_device }
     #[must_use] pub fn raw_vk_device(&self) -> &ash::Device { &self.shared.raw }
+    #[must_use] pub fn instance_api_version(&self) -> u32 { self.shared.instance.api_version }
     #[must_use] pub fn features(&self) -> Features { self.shared.features }
     #[must_use] pub fn limits(&self) -> Limits { self.shared.limits.clone() }
     #[must_use] pub fn adapter_info(&self) -> AdapterInfo { self.shared.adapter_info.clone() }
@@ -499,9 +499,35 @@ impl VulkanDevice {
         drop_callback: Option<Box<dyn FnOnce() + Send + Sync>>,
         view_components: vk::ComponentMapping,
     ) -> VulkanTexture {
+        // SAFETY: delegates with default `GENERAL` initial layout.
+        unsafe {
+            self.texture_from_raw_with_layout(
+                raw_image,
+                desc,
+                drop_callback,
+                view_components,
+                vk::ImageLayout::GENERAL,
+            )
+        }
+    }
+
+    /// Wraps an external `VkImage` with explicit component swizzle and initial `VkImageLayout`.
+    ///
+    /// # Safety
+    /// Same as [`Self::texture_from_raw_with_components`], plus `initial_layout` must match the
+    /// layout the image enters the first submission in.
+    pub unsafe fn texture_from_raw_with_layout(
+        &self,
+        raw_image: vk::Image,
+        desc: &TextureDescriptor<Label<'_>, &[TextureFormat]>,
+        drop_callback: Option<Box<dyn FnOnce() + Send + Sync>>,
+        view_components: vk::ComponentMapping,
+        initial_layout: vk::ImageLayout,
+    ) -> VulkanTexture {
         let array_layers = if desc.dimension == TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers.max(1) };
         let mip_levels = desc.mip_level_count.max(1);
         let subresources = (mip_levels as usize).saturating_mul(array_layers as usize).max(1);
+        let init_state = super::state_for_layout(initial_layout);
         VulkanTexture {
             inner: Arc::new(VulkanTextureInner {
                 shared: Arc::clone(&self.shared),
@@ -515,7 +541,7 @@ impl VulkanDevice {
                 dimension: desc.dimension,
                 usage: desc.usage,
                 view_components,
-                subresource_states: Mutex::new(vec![ImageAccessState::GENERAL; subresources]),
+                subresource_states: Mutex::new(vec![init_state; subresources]),
                 last_used_serial: AtomicU64::new(0),
                 _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),
             }),
@@ -570,7 +596,7 @@ impl VulkanDevice {
         }
         match crate::wgsl::compile_wgsl_to_spirv(wgsl, constants) {
             Some(Ok(words)) => Ok(VulkanShaderModule::from_spv(&self.shared, &words)?),
-            Some(Err(err)) => Err(VulkanError::InvalidArgument(err)),
+            Some(Err(err)) => Err(VulkanError::Shader(ShaderError::WgslCompile(err))),
             None => Err(VulkanError::Unsupported(
                 "WGSL source not found in precompiled builtin_spv archive",
             )),
@@ -660,142 +686,5 @@ impl VulkanDevice {
     }
 }
 
-pub enum TextureMemoryKind {
-    Owned(Option<VulkanAllocation>),
-    External { drop_callback: Option<Box<dyn FnOnce() + Send + Sync>> },
-    Swapchain,
-}
-
-pub(crate) struct VulkanTextureInner {
-    pub(crate) shared: Arc<VulkanDeviceShared>,
-    pub(crate) raw: vk::Image,
-    pub(crate) memory: TextureMemoryKind,
-    pub(crate) format: TextureFormat,
-    pub(crate) extent: Extent3d,
-    pub(crate) mip_level_count: u32,
-    pub(crate) array_layer_count: u32,
-    pub(crate) sample_count: u32,
-    pub(crate) dimension: TextureDimension,
-    pub(crate) usage: TextureUsages,
-    pub(crate) view_components: vk::ComponentMapping,
-    pub(crate) subresource_states: Mutex<Vec<ImageAccessState>>,
-    pub(crate) last_used_serial: AtomicU64,
-    pub(crate) _live: Option<super::query::VkLive>,
-}
-
-impl VulkanTextureInner {
-    #[inline]
-    pub(crate) fn subresource_index(&self, mip: u32, layer: u32) -> usize {
-        (mip as usize)
-            .saturating_mul(self.array_layer_count as usize)
-            .saturating_add(layer as usize)
-    }
-
-    pub(crate) fn snapshot_subresource(&self, mip: u32, layer: u32) -> ImageAccessState {
-        let idx = self.subresource_index(mip, layer);
-        lock_unpoison(&self.subresource_states)
-            .get(idx)
-            .copied()
-            .unwrap_or(ImageAccessState::UNDEFINED)
-    }
-
-    pub(crate) fn mark_used(&self, serial: u64) {
-        self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
-    }
-}
-
-impl Drop for VulkanTextureInner {
-    fn drop(&mut self) {
-        let used = self.last_used_serial.load(Ordering::Acquire);
-        match &mut self.memory {
-            TextureMemoryKind::Owned(alloc) => {
-                let obj = RetainedObject::Image { raw: self.raw, allocation: alloc.take() };
-                self.shared.sync.retire_at(&self.shared, used, obj);
-            }
-            TextureMemoryKind::External { drop_callback } => {
-                if let Some(cb) = drop_callback.take() {
-                    self.shared.sync.retire_at(&self.shared, used, RetainedObject::Callback(cb));
-                }
-            }
-            TextureMemoryKind::Swapchain => {}
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct VulkanTexture {
-    pub(crate) inner: Arc<VulkanTextureInner>,
-}
-
-impl VulkanTexture {
-    #[must_use] pub fn raw(&self) -> vk::Image { self.inner.raw }
-    #[must_use] pub fn format(&self) -> TextureFormat { self.inner.format }
-    #[must_use] pub fn extent(&self) -> Extent3d { self.inner.extent }
-    #[must_use] pub fn size(&self) -> Extent3d { self.inner.extent }
-    #[must_use] pub fn width(&self) -> u32 { self.inner.extent.width }
-    #[must_use] pub fn height(&self) -> u32 { self.inner.extent.height }
-    #[must_use] pub fn depth_or_array_layers(&self) -> u32 { self.inner.extent.depth_or_array_layers }
-    #[must_use] pub fn dimension(&self) -> TextureDimension { self.inner.dimension }
-    #[must_use] pub fn as_image_copy(&self) -> TexelCopyTextureInfo<&Self> {
-        TexelCopyTextureInfo { texture: self, mip_level: 0, origin: Origin3d::ZERO, aspect: TextureAspect::All }
-    }
-    pub fn destroy(&self) {}
-    #[must_use] pub fn mip_level_count(&self) -> u32 { self.inner.mip_level_count }
-    #[must_use] pub fn array_layer_count(&self) -> u32 { self.inner.array_layer_count }
-    #[must_use] pub fn sample_count(&self) -> u32 { self.inner.sample_count }
-    #[must_use] pub fn usage(&self) -> TextureUsages { self.inner.usage }
-    pub fn view_components(&self) -> vk::ComponentMapping { self.inner.view_components }
-    #[must_use] pub fn is_dedicated_allocation(&self) -> bool {
-        matches!(&self.inner.memory, TextureMemoryKind::Owned(Some(a)) if a.is_dedicated())
-    }
-
-    /// Returns the globally committed layout for `(mip_level, array_layer)`.
-    #[must_use]
-    pub fn committed_layout(&self, mip_level: u32, array_layer: u32) -> vk::ImageLayout {
-        self.inner.snapshot_subresource(mip_level, array_layer).layout
-    }
-
-    pub fn create_view(&self, desc: &TextureViewDescriptor<Label<'_>>) -> Result<VulkanTextureView, VulkanError> {
-        let format = desc.format.unwrap_or(self.inner.format);
-        let dim = desc.dimension.unwrap_or(match self.inner.dimension {
-            TextureDimension::D1 => TextureViewDimension::D1,
-            TextureDimension::D2 if self.inner.array_layer_count > 1 => TextureViewDimension::D2Array,
-            TextureDimension::D2 => TextureViewDimension::D2,
-            TextureDimension::D3 => TextureViewDimension::D3,
-        });
-        let level_count = desc.mip_level_count.unwrap_or(self.inner.mip_level_count.saturating_sub(desc.base_mip_level)).max(1);
-        let layer_count = desc.array_layer_count.unwrap_or(self.inner.array_layer_count.saturating_sub(desc.base_array_layer)).max(1);
-        let info = vk::ImageViewCreateInfo::default()
-            .image(self.inner.raw)
-            .view_type(super::texture_view_dim_to_vk(dim))
-            .format(super::texture_format_to_vk(format))
-            .components(self.inner.view_components)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: super::texture_aspect_flags(format, desc.aspect),
-                base_mip_level: desc.base_mip_level,
-                level_count,
-                base_array_layer: desc.base_array_layer,
-                layer_count,
-            });
-        // SAFETY: `self.inner.raw` is kept alive by the view's `Arc`.
-        let raw = unsafe { self.inner.shared.raw.create_image_view(&info, None) }
-            .map_err(|e| VulkanError::from_vk("vkCreateImageView", e))?;
-        Ok(VulkanTextureView {
-            inner: Arc::new(VulkanTextureViewInner {
-                shared: Arc::clone(&self.inner.shared),
-                raw,
-                texture: Some(Arc::clone(&self.inner)),
-                format,
-                extent: self.inner.extent.mip_level_size(desc.base_mip_level, self.inner.dimension),
-                sample_count: self.inner.sample_count,
-                base_mip_level: desc.base_mip_level,
-                mip_level_count: level_count,
-                base_array_layer: desc.base_array_layer,
-                array_layer_count: layer_count,
-                last_used_serial: AtomicU64::new(0),
-                _live: super::query::VkLive::new(&self.inner.shared.counters.texture_views),
-            }),
-        })
-    }
-}
-
+pub use super::texture::{TextureMemoryKind, VulkanTexture};
+pub(crate) use super::texture::VulkanTextureInner;

@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use crate::error_hub::{DeviceLostCallback, ErrorHub, ErrorScopeGuard, UncapturedErrorHandler};
+use crate::error_hub::{ErrorHub, ErrorScopeGuard, UncapturedErrorHandler};
 use crate::types::{
     AdapterInfo, AllocatorReport, Backend, Backends, BufferAddress, BufferDescriptor, BufferSize,
     CommandEncoderDescriptor, CreateSurfaceError, DeviceDescriptor, DeviceKey, DeviceType,
@@ -112,13 +112,19 @@ impl NoopDeviceInner {
 /// Pure-Rust headless GPU instance.
 #[derive(Clone, Debug)]
 pub struct NoopInstance {
+    id: DeviceKey,
     enabled: bool,
     options: NoopBackendOptions,
 }
+impl PartialEq for NoopInstance {
+    fn eq(&self, other: &Self) -> bool { self.id == other.id }
+}
+impl Eq for NoopInstance {}
 
 impl Default for NoopInstance {
     fn default() -> Self {
         Self {
+            id: DeviceKey::next(),
             enabled: true,
             options: NoopBackendOptions::enabled(),
         }
@@ -129,10 +135,13 @@ impl NoopInstance {
     /// Creates a noop instance from [`InstanceDescriptor`].
     #[must_use]
     pub fn new(desc: InstanceDescriptor) -> Self {
-        let enabled = cfg!(direct_noop)
-            || desc.backend_options.noop.enable
-            || desc.backends == Backends::NOOP;
+        let enabled = if cfg!(feature = "test-gpu-noop") {
+            desc.backend_options.noop.enable || desc.backends == Backends::NOOP
+        } else {
+            cfg!(direct_noop) || desc.backend_options.noop.enable || desc.backends == Backends::NOOP
+        };
         Self {
+            id: DeviceKey::next(),
             enabled,
             options: desc.backend_options.noop,
         }
@@ -305,8 +314,11 @@ impl NoopDevice {
         self.inner.hub.on_uncaptured_error(handler);
     }
 
-    pub fn set_device_lost_callback(&self, callback: DeviceLostCallback) {
-        self.inner.hub.set_device_lost_callback(callback);
+    pub fn set_device_lost_callback(
+        &self,
+        callback: impl FnOnce(crate::types::DeviceLostReason, String) + crate::types::WasmNotSend + 'static,
+    ) {
+        self.inner.hub.set_device_lost_callback(Box::new(callback));
     }
 
     /// Marks the device destroyed; the lost callback and `is_lost()` transition occur on the next
@@ -542,6 +554,8 @@ pub struct NoopSurfaceTexture {
     pub suboptimal: bool,
 }
 
+impl PartialEq for NoopSurfaceTexture { fn eq(&self, o: &Self) -> bool { self.texture == o.texture && self.suboptimal == o.suboptimal } }
+impl Eq for NoopSurfaceTexture {}
 impl NoopSurfaceTexture {
     #[inline]
     pub fn present(self) {}
@@ -577,7 +591,7 @@ impl NoopSurface<'_> {
     }
 
     #[must_use]
-    pub fn display_hdr_info(&self) -> DisplayHdrInfo {
+    pub fn display_hdr_info(&self, _adapter: &NoopAdapter) -> DisplayHdrInfo {
         DisplayHdrInfo::default()
     }
 
@@ -607,6 +621,14 @@ pub mod exports {
     /// Single-lifetime `TextureDescriptor<'a>` alias matching `wgpu::TextureDescriptor<'a>`.
     pub type TextureDescriptor<'a> =
         crate::types::TextureDescriptor<crate::types::Label<'a>, &'a [crate::types::TextureFormat]>;
+
+    /// Single-lifetime `ExternalTextureDescriptor<'a>` alias matching `wgpu::ExternalTextureDescriptor<'a>`.
+    pub type ExternalTextureDescriptor<'a> =
+        crate::types::ExternalTextureDescriptor<crate::types::Label<'a>>;
+
+    /// Single-lifetime `CommandEncoderDescriptor<'a>` alias matching `wgpu::CommandEncoderDescriptor<'a>`.
+    pub type CommandEncoderDescriptor<'a> =
+        crate::types::CommandEncoderDescriptor<crate::types::Label<'a>>;
 
     pub use crate::error_hub::{ErrorScopeGuard, UncapturedErrorHandler};
     pub use super::command::{

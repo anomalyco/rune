@@ -365,7 +365,7 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window). On `wasm32`,
     /// shared native windows are unsupported.
     pub fn compositor(mut self, compositor: impl crate::compose::Compositor<S> + Send) -> Self {
-        crate::gpu::register_metal_wgsl_compiler();
+        crate::gpu::register_wgsl_compiler();
         self.compositor = Some(Box::new(compositor));
         self
     }

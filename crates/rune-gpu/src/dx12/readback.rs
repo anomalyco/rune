@@ -201,6 +201,61 @@ pub struct Dx12BufferView<'a> {
     leases: Arc<Mutex<ActiveMapLeases>>,
 }
 
+/// Owned RAII read-only view into a persistently mapped `Dx12Buffer` (zero lifetime parameter).
+pub struct Dx12OwnedBufferView {
+    _owner: Dx12Buffer,
+    ptr: NonNull<u8>,
+    len: usize,
+    range: Range<u64>,
+    leases: Arc<Mutex<ActiveMapLeases>>,
+}
+// SAFETY: `_owner` pins the persistently mapped buffer and `leases` enforces read-only access.
+unsafe impl Send for Dx12OwnedBufferView {}
+impl Deref for Dx12OwnedBufferView {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is live and exclusively read-leased for `self.len` bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+impl Drop for Dx12OwnedBufferView {
+    fn drop(&mut self) {
+        self.leases.lock().unwrap_or_else(|e| e.into_inner()).release_read(&self.range);
+    }
+}
+
+/// Owned RAII exclusive mutable view into a persistently mapped `Dx12Buffer` (zero lifetime parameter).
+pub struct Dx12OwnedBufferViewMut {
+    _owner: Dx12Buffer,
+    ptr: NonNull<u8>,
+    len: usize,
+    range: Range<u64>,
+    leases: Arc<Mutex<ActiveMapLeases>>,
+}
+// SAFETY: `_owner` pins the persistently mapped buffer and `leases` enforces exclusive write access.
+unsafe impl Send for Dx12OwnedBufferViewMut {}
+impl Deref for Dx12OwnedBufferViewMut {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is exclusively leased against all overlapping readers/writers.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+impl DerefMut for Dx12OwnedBufferViewMut {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `self.ptr` is exclusively leased and `unmap()` is blocked while live.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+impl Drop for Dx12OwnedBufferViewMut {
+    fn drop(&mut self) {
+        self.leases.lock().unwrap_or_else(|e| e.into_inner()).release_write(&self.range);
+    }
+}
+
 impl Deref for Dx12BufferView<'_> {
     type Target = [u8];
 
@@ -482,6 +537,40 @@ impl Dx12Buffer {
                 .enqueue_staged_buffer_slice(slice, self.clone(), 0, self.size());
         }
         Ok(())
+    }
+
+    /// Owned counterpart of [`Self::get_mapped_range`] with no lifetime parameter.
+    pub fn get_mapped_range_owned(
+        &self,
+        range: Range<u64>,
+    ) -> Result<Dx12OwnedBufferView, types::MapRangeError> {
+        let v = self.get_mapped_range(range)?;
+        let owned = Dx12OwnedBufferView {
+            _owner: self.clone(),
+            ptr: v.ptr,
+            len: v.len,
+            range: v.range.clone(),
+            leases: Arc::clone(&v.leases),
+        };
+        std::mem::forget(v);
+        Ok(owned)
+    }
+
+    /// Owned counterpart of [`Self::get_mapped_range_mut`] with no lifetime parameter.
+    pub fn get_mapped_range_mut_owned(
+        &self,
+        range: Range<u64>,
+    ) -> Result<Dx12OwnedBufferViewMut, types::MapRangeError> {
+        let v = self.get_mapped_range_mut(range)?;
+        let owned = Dx12OwnedBufferViewMut {
+            _owner: self.clone(),
+            ptr: v.ptr,
+            len: v.len,
+            range: v.range.clone(),
+            leases: Arc::clone(&v.leases),
+        };
+        std::mem::forget(v);
+        Ok(owned)
     }
 
     /// Returns the current [`BufferMapState`].

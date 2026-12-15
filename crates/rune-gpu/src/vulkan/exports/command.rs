@@ -83,9 +83,7 @@ impl CommandEncoder {
             return;
         }
         let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(enc) = guard.as_mut() {
-            f(enc);
-        }
+        if let Some(enc) = guard.as_mut() { f(enc); }
     }
 
     /// Typed raw Vulkan command-buffer escape hatch for dmabuf / `AHardwareBuffer` interop.
@@ -252,18 +250,34 @@ impl CommandEncoder {
         buffer: &Buffer,
         mode: MapMode,
         bounds: S,
-        callback: impl FnOnce(Result<(), BufferAsyncError>) + Send + Sync + 'static,
+        callback: impl FnOnce(Result<(), BufferAsyncError>) + Send + 'static,
     ) {
         let Some(buf) = &buffer.raw else {
             callback(Err(BufferAsyncError));
             return;
         };
         let range = resolve_bounds(bounds, buf.size());
-        self.with_enc(|enc| enc.map_buffer_on_submit(buf, mode, range, Box::new(callback)));
+        let cell = Mutex::new(Some(callback));
+        self.with_enc(|enc| {
+            enc.map_buffer_on_submit(
+                buf,
+                mode,
+                range,
+                Box::new(move |res| {
+                    if let Some(cb) = cell.lock().unwrap_or_else(|e| e.into_inner()).take() { cb(res); }
+                }),
+            )
+        });
     }
 
-    pub fn on_submitted_work_done(&mut self, callback: impl FnOnce() + Send + Sync + 'static) {
-        self.with_enc(|enc| enc.on_submitted_work_done(callback));
+    pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + 'static) {
+        let cell = Mutex::new(Some(callback));
+        let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(enc) = guard.as_mut() {
+            enc.on_submitted_work_done(move || {
+                if let Some(cb) = cell.lock().unwrap_or_else(|e| e.into_inner()).take() { cb(); }
+            });
+        }
     }
 
     pub fn transition_resources<'a>(
@@ -277,7 +291,6 @@ impl CommandEncoder {
     pub fn pop_debug_group(&mut self) {}
     pub fn insert_debug_marker(&mut self, _label: &str) {}
 
-    #[must_use]
     pub fn begin_render_pass<'a>(&'a mut self, desc: &RenderPassDescriptor<'_>) -> RenderPass<'a> {
         let hub = Arc::clone(&self.hub);
         if self
@@ -356,9 +369,7 @@ impl CommandEncoder {
         };
         match began {
             Ok(()) => {
-                if let Some(ref oqs) = occlusion_qs {
-                    enc.uses.query_sets.push(oqs.clone());
-                }
+                if let Some(ref oqs) = occlusion_qs { enc.uses.query_sets.push(oqs.clone()); }
                 let end_timestamp = desc
                     .timestamp_writes
                     .as_ref()
@@ -520,9 +531,7 @@ impl RenderPass<'_> {
     }
 
     fn with_raw_pass(&mut self, f: impl FnOnce(&mut super::super::command::VulkanRenderPass<'_>)) {
-        if !self.active {
-            return;
-        }
+        if !self.active { return; }
         let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
         let Some(enc) = guard.as_mut() else { return };
         let mut temp = super::super::command::VulkanRenderPass {
@@ -545,11 +554,9 @@ impl RenderPass<'_> {
     }
 
     pub fn set_pipeline(&mut self, pipeline: &RenderPipeline) {
-        let Some(pl) = &pipeline.raw else { return };
+        let Some(pl) = pipeline.raw() else { return };
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| {
-            if let Err(err) = p.set_pipeline(pl) { report_vk_error(&hub, &err); }
-        });
+        self.with_raw_pass(|p| { if let Err(err) = p.set_pipeline(pl) { report_vk_error(&hub, &err); } });
     }
 
     pub fn set_bind_group<'b>(
@@ -560,34 +567,26 @@ impl RenderPass<'_> {
     ) {
         let Some(bg) = bind_group.into().and_then(|b| b.raw.as_ref()) else { return };
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| {
-            if let Err(err) = p.set_bind_group(index, bg, offsets) { report_vk_error(&hub, &err); }
-        });
+        self.with_raw_pass(|p| { if let Err(err) = p.set_bind_group(index, bg, offsets) { report_vk_error(&hub, &err); } });
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: BufferSlice<'_>) {
         let Some(buf) = &buffer_slice.buffer.raw else { return };
         let offset = buffer_slice.offset;
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| {
-            if let Err(err) = p.set_vertex_buffer(slot, buf, offset) { report_vk_error(&hub, &err); }
-        });
+        self.with_raw_pass(|p| { if let Err(err) = p.set_vertex_buffer(slot, buf, offset) { report_vk_error(&hub, &err); } });
     }
 
     pub fn set_index_buffer(&mut self, buffer_slice: BufferSlice<'_>, index_format: IndexFormat) {
         let Some(buf) = &buffer_slice.buffer.raw else { return };
         let offset = buffer_slice.offset;
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| {
-            if let Err(err) = p.set_index_buffer(buf, offset, index_format) { report_vk_error(&hub, &err); }
-        });
+        self.with_raw_pass(|p| { if let Err(err) = p.set_index_buffer(buf, offset, index_format) { report_vk_error(&hub, &err); } });
     }
 
     pub fn set_immediates(&mut self, offset: u32, data: &[u8]) {
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| {
-            if let Err(err) = p.set_immediates(offset, data) { report_vk_error(&hub, &err); }
-        });
+        self.with_raw_pass(|p| { if let Err(err) = p.set_immediates(offset, data) { report_vk_error(&hub, &err); } });
     }
 
     pub fn set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) {
@@ -629,31 +628,23 @@ impl RenderPass<'_> {
     pub fn draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) {
         let Some(buf) = &indirect_buffer.raw else { return };
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| {
-            if let Err(err) = p.draw_indirect(buf, indirect_offset) { report_vk_error(&hub, &err); }
-        });
+        self.with_raw_pass(|p| { if let Err(err) = p.draw_indirect(buf, indirect_offset) { report_vk_error(&hub, &err); } });
     }
 
     pub fn draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) {
         let Some(buf) = &indirect_buffer.raw else { return };
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| {
-            if let Err(err) = p.draw_indexed_indirect(buf, indirect_offset) { report_vk_error(&hub, &err); }
-        });
+        self.with_raw_pass(|p| { if let Err(err) = p.draw_indexed_indirect(buf, indirect_offset) { report_vk_error(&hub, &err); } });
     }
 
     pub fn begin_occlusion_query(&mut self, query_index: u32) {
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| {
-            if let Err(err) = p.begin_occlusion_query(query_index) { report_vk_error(&hub, &err); }
-        });
+        self.with_raw_pass(|p| { if let Err(err) = p.begin_occlusion_query(query_index) { report_vk_error(&hub, &err); } });
     }
 
     pub fn end_occlusion_query(&mut self) {
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| {
-            if let Err(err) = p.end_occlusion_query() { report_vk_error(&hub, &err); }
-        });
+        self.with_raw_pass(|p| { if let Err(err) = p.end_occlusion_query() { report_vk_error(&hub, &err); } });
     }
 
     pub fn push_debug_group(&mut self, _label: &str) {}
@@ -663,9 +654,7 @@ impl RenderPass<'_> {
 
 impl Drop for RenderPass<'_> {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
+        if !self.active { return; }
         self.active = false;
         let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
         let Some(enc) = guard.as_mut() else { return };
@@ -675,9 +664,7 @@ impl Drop for RenderPass<'_> {
         if let Some((qs, idx)) = self.end_timestamp.take() {
             enc.write_timestamp(&qs, idx).ok();
         }
-        if let Some(flag) = self.active_pass.take() {
-            flag.store(false, Ordering::Release);
-        }
+        if let Some(flag) = self.active_pass.take() { flag.store(false, Ordering::Release); }
     }
 }
 
@@ -712,9 +699,7 @@ impl ComputePass<'_> {
     }
 
     fn with_raw_pass(&mut self, f: impl FnOnce(&mut super::super::command::VulkanComputePass<'_>)) {
-        if !self.active {
-            return;
-        }
+        if !self.active { return; }
         let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
         let Some(enc) = guard.as_mut() else { return };
         let mut temp = super::super::command::VulkanComputePass {
@@ -734,9 +719,7 @@ impl ComputePass<'_> {
     pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) {
         let Some(pl) = &pipeline.raw else { return };
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| {
-            if let Err(err) = p.set_pipeline(pl) { report_vk_error(&hub, &err); }
-        });
+        self.with_raw_pass(|p| { if let Err(err) = p.set_pipeline(pl) { report_vk_error(&hub, &err); } });
     }
 
     pub fn set_bind_group<'b>(
@@ -747,16 +730,12 @@ impl ComputePass<'_> {
     ) {
         let Some(bg) = bind_group.into().and_then(|b| b.raw.as_ref()) else { return };
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| {
-            if let Err(err) = p.set_bind_group(index, bg, offsets) { report_vk_error(&hub, &err); }
-        });
+        self.with_raw_pass(|p| { if let Err(err) = p.set_bind_group(index, bg, offsets) { report_vk_error(&hub, &err); } });
     }
 
     pub fn set_immediates(&mut self, offset: u32, data: &[u8]) {
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| {
-            if let Err(err) = p.set_immediates(offset, data) { report_vk_error(&hub, &err); }
-        });
+        self.with_raw_pass(|p| { if let Err(err) = p.set_immediates(offset, data) { report_vk_error(&hub, &err); } });
     }
 
     pub fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {
@@ -766,11 +745,7 @@ impl ComputePass<'_> {
     pub fn dispatch_workgroups_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) {
         let Some(buf) = &indirect_buffer.raw else { return };
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| {
-            if let Err(err) = p.dispatch_workgroups_indirect(buf, indirect_offset) {
-                report_vk_error(&hub, &err);
-            }
-        });
+        self.with_raw_pass(|p| { if let Err(err) = p.dispatch_workgroups_indirect(buf, indirect_offset) { report_vk_error(&hub, &err); } });
     }
 
     pub fn push_debug_group(&mut self, _label: &str) {}
@@ -780,17 +755,13 @@ impl ComputePass<'_> {
 
 impl Drop for ComputePass<'_> {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
+        if !self.active { return; }
         self.active = false;
         let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
         let Some(enc) = guard.as_mut() else { return };
         if let Some((qs, idx)) = self.end_timestamp.take() {
             enc.write_timestamp(&qs, idx).ok();
         }
-        if let Some(flag) = self.active_pass.take() {
-            flag.store(false, Ordering::Release);
-        }
+        if let Some(flag) = self.active_pass.take() { flag.store(false, Ordering::Release); }
     }
 }

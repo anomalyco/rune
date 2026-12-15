@@ -86,7 +86,7 @@ pub fn warm_gpu_with(
     features: rune_gpu::Features,
     prepare: impl FnOnce(&rune_gpu::Device) + Send + 'static,
 ) {
-    crate::gpu::register_metal_wgsl_compiler();
+    crate::gpu::register_wgsl_compiler();
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     super::prewarm::warm(features, Some(Box::new(prepare)));
     #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
@@ -94,7 +94,7 @@ pub fn warm_gpu_with(
 }
 
 pub fn prewarm_gpu_with(prepare: impl FnOnce(crate::compose::GpuHandle) + Send + 'static) {
-    crate::gpu::register_metal_wgsl_compiler();
+    crate::gpu::register_wgsl_compiler();
     #[cfg(target_os = "macos")]
     super::prewarm::prepare(Box::new(prepare));
     #[cfg(not(target_os = "macos"))]

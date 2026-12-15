@@ -142,7 +142,8 @@ impl MetalFence {
         #[cfg(feature = "metal-backend")]
         {
             let event = objc2::runtime::ProtocolObject::<dyn objc2_metal::MTLEvent>::from_ref(&*self.event);
-            rune_gpu::metal::wait_for_event(encoder, event, self.value)
+            encoder.wait_for_metal_event(event, self.value);
+            true
         }
         #[cfg(not(feature = "metal-backend"))]
         {
@@ -151,35 +152,13 @@ impl MetalFence {
         }
     }
 
-    /// Enables strict relay-event sync lazily on a `wgpu` Metal queue before encoding starts.
-    #[allow(unsafe_code)]
-    pub(crate) fn ensure_wgpu_strict_sync(queue: &rune_gpu::Queue) -> Result<(), String> {
-        #[cfg(feature = "wgpu-metal-fallback")]
-        // SAFETY: borrows the underlying wgpu Metal queue only to call the idempotent
-        // `enable_strict_event_sync` helper.
-        if let Some(hal) = unsafe { queue.as_hal::<rune_gpu::hal::api::Metal>() } {
-            hal.enable_strict_event_sync()
-                .map_err(|e| format!("enable Metal strict event sync: {e}"))?;
-        }
-        #[cfg(not(feature = "wgpu-metal-fallback"))]
-        let _ = queue;
+    /// Direct Metal encodes event waits on `CommandEncoder` directly; no queue setup needed.
+    pub(crate) fn ensure_wgpu_strict_sync(_queue: &rune_gpu::Queue) -> Result<(), String> {
         Ok(())
     }
 
-    /// Stages `(event, value)` on a `wgpu` Metal queue immediately before `queue.submit`.
-    #[allow(unsafe_code)]
-    pub(crate) fn stage_wgpu_wait(&self, queue: &rune_gpu::Queue) -> bool {
-        if !self.needs_gpu_wait() {
-            return false;
-        }
-        #[cfg(feature = "wgpu-metal-fallback")]
-        // SAFETY: borrows the underlying wgpu Metal queue to stage a wait on the next submit.
-        if let Some(hal) = unsafe { queue.as_hal::<rune_gpu::hal::api::Metal>() } {
-            hal.add_wait_event(self.event.clone(), self.value);
-            return true;
-        }
-        #[cfg(not(feature = "wgpu-metal-fallback"))]
-        let _ = queue;
+    /// Direct Metal encodes event waits via `encode_native_wait`; queue staging is unused.
+    pub(crate) fn stage_wgpu_wait(&self, _queue: &rune_gpu::Queue) -> bool {
         false
     }
 

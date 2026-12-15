@@ -292,7 +292,11 @@ fn missing_for_native(
 pub fn wgpu_for(wanted: crate::Features) -> bool {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback"))]
     {
-        let missing = missing_for_native(wanted, crate::metal::FEATURES, crate::experimental::current());
+        #[cfg(direct_metal)]
+        let native_features = crate::metal::exports::convert::from_wgpu_features(crate::metal::FEATURES);
+        #[cfg(not(direct_metal))]
+        let native_features = crate::metal::FEATURES;
+        let missing = missing_for_native(wanted, native_features, crate::experimental::current());
         if !missing.is_empty() && DEFAULT == GpuBackend::Metal && defaulted(env().as_deref(), chosen()) {
             *MISSING.lock().unwrap_or_else(|e| e.into_inner()) = missing;
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

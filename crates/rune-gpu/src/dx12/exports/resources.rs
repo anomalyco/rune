@@ -3,6 +3,7 @@
 use core::fmt;
 use core::ops::{Bound, Deref, DerefMut, Range, RangeBounds};
 use std::sync::Arc;
+use crate::types::DeviceKey;
 
 use crate::error_hub::ErrorHub;
 use crate::types::{
@@ -19,7 +20,7 @@ use super::super::pipeline::{
     Dx12BindGroup, Dx12BindGroupLayout, Dx12ComputePipeline, Dx12PipelineLayout,
     Dx12RenderPipeline,
 };
-use super::super::readback::{Dx12BufferView, Dx12BufferViewMut};
+use super::super::readback::{Dx12OwnedBufferView, Dx12OwnedBufferViewMut};
 use super::super::shader::Dx12ShaderModule;
 use super::super::upload::{Dx12Buffer, Dx12Sampler, Dx12Texture, Dx12TextureView};
 use super::command::{BindingResource, BufferBinding};
@@ -68,6 +69,16 @@ impl fmt::Debug for Buffer {
             .finish()
     }
 }
+impl PartialEq for Buffer {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.raw, &other.raw) {
+            (Some(a), Some(b)) => a.identity() == b.identity(),
+            (None, None) => Arc::ptr_eq(&self.hub, &other.hub) && self.size == other.size,
+            _ => false,
+        }
+    }
+}
+impl Eq for Buffer {}
 
 impl Buffer {
     pub(super) fn valid(raw: Dx12Buffer, hub: Arc<ErrorHub>, counters: &Dx12Counters) -> Self {
@@ -126,14 +137,14 @@ impl Buffer {
     pub fn get_mapped_range<S: RangeBounds<BufferAddress>>(
         &self,
         bounds: S,
-    ) -> Result<BufferView<'_>, MapRangeError> {
+    ) -> Result<BufferView, MapRangeError> {
         self.slice(bounds).get_mapped_range()
     }
 
     pub fn get_mapped_range_mut<S: RangeBounds<BufferAddress>>(
         &self,
         bounds: S,
-    ) -> Result<BufferViewMut<'_>, MapRangeError> {
+    ) -> Result<BufferViewMut, MapRangeError> {
         self.slice(bounds).get_mapped_range_mut()
     }
 
@@ -177,7 +188,7 @@ impl<'a> BufferSlice<'a> {
         raw.map_async(mode, self.offset..end, callback);
     }
 
-    pub fn get_mapped_range(&self) -> Result<BufferView<'a>, MapRangeError> {
+    pub fn get_mapped_range(&self) -> Result<BufferView, MapRangeError> {
         let raw = self
             .buffer
             .raw
@@ -188,12 +199,12 @@ impl<'a> BufferSlice<'a> {
             .checked_add(self.size)
             .ok_or_else(|| MapRangeError("buffer range overflow".into()))?;
         let inner = raw
-            .get_mapped_range(self.offset..end)
+            .get_mapped_range_owned(self.offset..end)
             .map_err(|e| MapRangeError(e.to_string()))?;
         Ok(BufferView { inner })
     }
 
-    pub fn get_mapped_range_mut(&self) -> Result<BufferViewMut<'a>, MapRangeError> {
+    pub fn get_mapped_range_mut(&self) -> Result<BufferViewMut, MapRangeError> {
         let raw = self
             .buffer
             .raw
@@ -204,40 +215,49 @@ impl<'a> BufferSlice<'a> {
             .checked_add(self.size)
             .ok_or_else(|| MapRangeError("buffer range overflow".into()))?;
         let inner = raw
-            .get_mapped_range_mut(self.offset..end)
+            .get_mapped_range_mut_owned(self.offset..end)
             .map_err(|e| MapRangeError(e.to_string()))?;
         Ok(BufferViewMut { inner })
     }
 }
 
-pub struct BufferView<'a> {
-    inner: Dx12BufferView<'a>,
+pub struct BufferView {
+    inner: Dx12OwnedBufferView,
 }
-impl fmt::Debug for BufferView<'_> {
+impl fmt::Debug for BufferView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dx12ExportBufferView").field("len", &self.inner.len()).finish()
     }
 }
-impl Deref for BufferView<'_> {
+impl Deref for BufferView {
     type Target = [u8];
     #[inline]
     fn deref(&self) -> &[u8] { &self.inner }
 }
 
-pub struct BufferViewMut<'a> {
-    inner: Dx12BufferViewMut<'a>,
+pub struct BufferViewMut {
+    inner: Dx12OwnedBufferViewMut,
 }
-impl fmt::Debug for BufferViewMut<'_> {
+impl BufferViewMut {
+    #[inline]
+    pub fn slice<I: core::slice::SliceIndex<[u8], Output = [u8]>>(
+        &mut self,
+        bounds: I,
+    ) -> crate::types::WriteOnly<'_, [u8]> {
+        crate::types::WriteOnly::new(&mut self.inner[bounds])
+    }
+}
+impl fmt::Debug for BufferViewMut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dx12ExportBufferViewMut").field("len", &self.inner.len()).finish()
     }
 }
-impl Deref for BufferViewMut<'_> {
+impl Deref for BufferViewMut {
     type Target = [u8];
     #[inline]
     fn deref(&self) -> &[u8] { &self.inner }
 }
-impl DerefMut for BufferViewMut<'_> {
+impl DerefMut for BufferViewMut {
     #[inline]
     fn deref_mut(&mut self) -> &mut [u8] { &mut self.inner }
 }
@@ -292,6 +312,16 @@ impl fmt::Debug for Texture {
             .finish()
     }
 }
+impl PartialEq for Texture {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.raw, &other.raw) {
+            (Some(a), Some(b)) => a.identity() == b.identity(),
+            (None, None) => Arc::ptr_eq(&self.hub, &other.hub) && self.size == other.size,
+            _ => false,
+        }
+    }
+}
+impl Eq for Texture {}
 
 impl Texture {
     pub(super) fn valid(raw: Dx12Texture, hub: Arc<ErrorHub>, counters: Arc<Dx12Counters>, track_live: bool) -> Self {
@@ -335,9 +365,13 @@ impl Texture {
     #[inline] #[must_use] pub fn format(&self) -> TextureFormat { self.format }
     #[inline] #[must_use] pub fn usage(&self) -> TextureUsages { self.usage }
 
-    pub fn set_next_copy_subrects(&self, rects: &[[u32; 4]]) {
+    #[must_use]
+    pub fn set_next_copy_subrects(&self, rects: &[[u32; 4]]) -> bool {
         if let Some(raw) = &self.raw {
             raw.set_next_copy_subrects(rects);
+            true
+        } else {
+            false
         }
     }
 
@@ -349,16 +383,17 @@ impl Texture {
     #[must_use]
     pub fn create_view(&self, desc: &TextureViewDescriptor<Label<'_>>) -> TextureView {
         let Some(raw) = &self.raw else {
-            return TextureView { raw: None, _live: None };
+            return TextureView { raw: None, texture: self.clone(), _live: None };
         };
         match raw.create_view(desc) {
             Ok(v) => TextureView {
                 raw: Some(v),
+                texture: self.clone(),
                 _live: Some(Arc::new(Dx12Live::new(&self.counters.texture_views))),
             },
             Err(err) => {
                 report_dx12_error(&self.hub, &err);
-                TextureView { raw: None, _live: None }
+                TextureView { raw: None, texture: self.clone(), _live: None }
             }
         }
     }
@@ -369,7 +404,15 @@ impl Texture {
 #[derive(Clone)]
 pub struct TextureView {
     pub(crate) raw: Option<Dx12TextureView>,
+    texture: Texture,
     pub(crate) _live: Option<Arc<Dx12Live>>,
+}
+impl TextureView {
+    #[inline]
+    #[must_use]
+    pub fn texture(&self) -> &Texture {
+        &self.texture
+    }
 }
 impl fmt::Debug for TextureView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -379,6 +422,7 @@ impl fmt::Debug for TextureView {
 
 #[derive(Clone)]
 pub struct Sampler {
+    pub(crate) id: DeviceKey,
     pub(crate) raw: Option<Dx12Sampler>,
 }
 impl fmt::Debug for Sampler {
@@ -389,6 +433,7 @@ impl fmt::Debug for Sampler {
 
 #[derive(Clone)]
 pub struct BindGroupLayout {
+    pub(crate) id: DeviceKey,
     pub(crate) raw: Dx12BindGroupLayout,
 }
 impl fmt::Debug for BindGroupLayout {
@@ -411,6 +456,7 @@ impl fmt::Debug for BindGroup {
 #[derive(Clone)]
 pub struct PipelineLayout {
     pub(crate) raw: Option<Dx12PipelineLayout>,
+    pub(crate) layouts: Vec<Option<BindGroupLayout>>,
 }
 impl fmt::Debug for PipelineLayout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -420,8 +466,18 @@ impl fmt::Debug for PipelineLayout {
 
 #[derive(Clone)]
 pub struct ShaderModule {
-    pub(crate) raw: Option<Dx12ShaderModule>,
+    pub(crate) raw: Option<Arc<Dx12ShaderModule>>,
 }
+impl PartialEq for ShaderModule {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.raw, &other.raw) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+impl Eq for ShaderModule {}
 impl fmt::Debug for ShaderModule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dx12ExportShaderModule").field("valid", &self.raw.is_some()).finish()
@@ -444,20 +500,63 @@ impl PipelineCache {
     }
 }
 
-#[derive(Clone)]
-pub struct RenderPipeline {
+pub(crate) struct RenderPipelineInner {
     pub(crate) raw: Option<Dx12RenderPipeline>,
-    pub(crate) _live: Option<Arc<Dx12Live>>,
+    pub(crate) layouts: Vec<Option<BindGroupLayout>>,
+    pub(crate) _live: Option<Dx12Live>,
+}
+#[derive(Clone)]
+pub struct RenderPipeline(pub(crate) Arc<RenderPipelineInner>);
+impl PartialEq for RenderPipeline {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+}
+impl Eq for RenderPipeline {}
+impl RenderPipeline {
+    pub(crate) fn new(
+        raw: Option<Dx12RenderPipeline>,
+        layouts: Vec<Option<BindGroupLayout>>,
+        live: Option<Dx12Live>,
+    ) -> Self {
+        Self(Arc::new(RenderPipelineInner { raw, layouts, _live: live }))
+    }
+    #[inline]
+    pub(crate) fn raw(&self) -> Option<&Dx12RenderPipeline> {
+        self.0.raw.as_ref()
+    }
+    #[must_use]
+    pub fn get_bind_group_layout(&self, index: u32) -> BindGroupLayout {
+        self.0
+            .layouts
+            .get(index as usize)
+            .and_then(Clone::clone)
+            .unwrap_or_else(|| BindGroupLayout {
+                id: DeviceKey::next(),
+                raw: super::super::pipeline::Dx12BindGroupLayout::new(None, &[]),
+            })
+    }
 }
 impl fmt::Debug for RenderPipeline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Dx12ExportRenderPipeline").field("valid", &self.raw.is_some()).finish()
+        f.debug_struct("Dx12ExportRenderPipeline").field("valid", &self.0.raw.is_some()).finish()
     }
 }
 
 #[derive(Clone)]
 pub struct ComputePipeline {
     pub(crate) raw: Option<Dx12ComputePipeline>,
+    pub(crate) layouts: Vec<Option<BindGroupLayout>>,
+}
+impl ComputePipeline {
+    #[must_use]
+    pub fn get_bind_group_layout(&self, index: u32) -> BindGroupLayout {
+        self.layouts
+            .get(index as usize)
+            .and_then(Clone::clone)
+            .unwrap_or_else(|| BindGroupLayout {
+                id: DeviceKey::next(),
+                raw: super::super::pipeline::Dx12BindGroupLayout::new(None, &[]),
+            })
+    }
 }
 impl fmt::Debug for ComputePipeline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -489,6 +588,8 @@ pub struct ExternalTexture {
     pub(crate) params: ExternalTextureParams,
 }
 impl ExternalTexture {
+    pub fn destroy(&self) {}
+
     #[must_use]
     pub const fn params(&self) -> &ExternalTextureParams {
         &self.params
@@ -507,3 +608,20 @@ impl fmt::Debug for ExternalTexture {
             .finish()
     }
 }
+fn opt_arc_eq<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) { (Some(x), Some(y)) => Arc::ptr_eq(x, y), _ => false }
+}
+impl PartialEq for TextureView { fn eq(&self, o: &Self) -> bool { opt_arc_eq(&self._live, &o._live) } }
+impl Eq for TextureView {}
+impl PartialEq for Sampler { fn eq(&self, o: &Self) -> bool { self.id == o.id } }
+impl Eq for Sampler {}
+impl PartialEq for BindGroupLayout { fn eq(&self, o: &Self) -> bool { self.id == o.id } }
+impl Eq for BindGroupLayout {}
+impl PartialEq for BindGroup { fn eq(&self, o: &Self) -> bool { opt_arc_eq(&self._live, &o._live) } }
+impl Eq for BindGroup {}
+impl PartialEq for PipelineLayout { fn eq(&self, o: &Self) -> bool { match (&self.raw, &o.raw) { (Some(a), Some(b)) => a.raw == b.raw, _ => false } } }
+impl Eq for PipelineLayout {}
+impl PartialEq for ComputePipeline { fn eq(&self, o: &Self) -> bool { match (&self.raw, &o.raw) { (Some(a), Some(b)) => a.raw == b.raw, _ => false } } }
+impl Eq for ComputePipeline {}
+impl PartialEq for QuerySet { fn eq(&self, o: &Self) -> bool { match (&self.raw, &o.raw) { (Some(a), Some(b)) => a.raw == b.raw, _ => false } } }
+impl Eq for QuerySet {}

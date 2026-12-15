@@ -251,7 +251,7 @@ pub(super) fn track_view(group: &mut GroupRaw, view: &ViewRaw) {
 }
 
 impl BindGroupLayout {
-    fn invalid() -> Self {
+    pub(crate) fn invalid() -> Self {
         Self { entries: Arc::from([]), valid: false }
     }
 

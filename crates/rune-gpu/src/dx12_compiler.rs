@@ -185,12 +185,10 @@ pub(crate) fn flush_fallback_notice_in(
     true
 }
 
-/// Whether `instance` successfully initialized a DX12 HAL backend on Windows.
+/// Whether `instance` successfully initialized a DX12 backend on Windows.
 #[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
 pub fn instance_has_dx12(instance: &crate::Instance) -> bool {
-    // SAFETY: borrows wgpu's DX12 HAL instance solely to check whether DX12 initialized.
-    unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }.is_some()
+    instance.raw_factory().is_some()
 }
 
 /// Latches process-wide FXC fallback and queues the diagnostic notice for [`flush_fallback_notice`]

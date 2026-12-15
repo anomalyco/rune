@@ -374,22 +374,18 @@ pub fn try_uber_metallib<T>(
     // No storage/workgroup arrays or specialization constants are used (HAL cannot reflect those
     // from passthrough). Unsupported OS/GPU libraries and pipeline linkage failures are caught
     // before any draw. Pixel equivalence and regeneration tests check the committed artifact.
-    let shader = unsafe {
-        device.create_shader_module_passthrough(rune_gpu::ShaderModuleDescriptorPassthrough {
-            label: Some("uber"),
-            entry_points: std::borrow::Cow::Borrowed(&[
-                rune_gpu::PassthroughShaderEntryPoint {
-                    name: std::borrow::Cow::Borrowed("vs"),
-                    workgroup_size: (0, 0, 0),
-                },
-                rune_gpu::PassthroughShaderEntryPoint {
-                    name: std::borrow::Cow::Borrowed("fs"),
-                    workgroup_size: (0, 0, 0),
-                },
-            ]),
-            metallib: Some(std::borrow::Cow::Borrowed(metallib)),
-            ..Default::default()
-        })
+    let Ok(shader) = device.create_shader_metallib(
+        Some("uber"),
+        metallib,
+        &[("vs", [0; 3]), ("fs", [0; 3])],
+    ) else {
+        let _ = (
+            rune_core::task::block_on(internal_scope.pop()),
+            rune_core::task::block_on(memory_scope.pop()),
+            rune_core::task::block_on(validation_scope.pop()),
+        );
+        emit_metallib_fallback("uber_native.metallib didn't load; compiling uber shader from WGSL");
+        return None;
     };
     // Rune's backend keeps passthrough library load status on the module, so check it has both functions.
     #[cfg(feature = "metal-backend")]
@@ -528,7 +524,53 @@ pub fn uber_msl_with(wgsl_src: &str, bind_entries: &[rune_gpu::BindGroupLayoutEn
         .map(|attr| msl::AttributeMapping {
             shader_location: attr.shader_location,
             offset: attr.offset as u32,
-            format: attr.format,
+            format: match attr.format {
+                rune_gpu::VertexFormat::Uint8 => rune_gpu::NagaVertexFormat::Uint8,
+                rune_gpu::VertexFormat::Uint8x2 => rune_gpu::NagaVertexFormat::Uint8x2,
+                rune_gpu::VertexFormat::Uint8x4 => rune_gpu::NagaVertexFormat::Uint8x4,
+                rune_gpu::VertexFormat::Sint8 => rune_gpu::NagaVertexFormat::Sint8,
+                rune_gpu::VertexFormat::Sint8x2 => rune_gpu::NagaVertexFormat::Sint8x2,
+                rune_gpu::VertexFormat::Sint8x4 => rune_gpu::NagaVertexFormat::Sint8x4,
+                rune_gpu::VertexFormat::Unorm8 => rune_gpu::NagaVertexFormat::Unorm8,
+                rune_gpu::VertexFormat::Unorm8x2 => rune_gpu::NagaVertexFormat::Unorm8x2,
+                rune_gpu::VertexFormat::Unorm8x4 => rune_gpu::NagaVertexFormat::Unorm8x4,
+                rune_gpu::VertexFormat::Snorm8 => rune_gpu::NagaVertexFormat::Snorm8,
+                rune_gpu::VertexFormat::Snorm8x2 => rune_gpu::NagaVertexFormat::Snorm8x2,
+                rune_gpu::VertexFormat::Snorm8x4 => rune_gpu::NagaVertexFormat::Snorm8x4,
+                rune_gpu::VertexFormat::Uint16 => rune_gpu::NagaVertexFormat::Uint16,
+                rune_gpu::VertexFormat::Uint16x2 => rune_gpu::NagaVertexFormat::Uint16x2,
+                rune_gpu::VertexFormat::Uint16x4 => rune_gpu::NagaVertexFormat::Uint16x4,
+                rune_gpu::VertexFormat::Sint16 => rune_gpu::NagaVertexFormat::Sint16,
+                rune_gpu::VertexFormat::Sint16x2 => rune_gpu::NagaVertexFormat::Sint16x2,
+                rune_gpu::VertexFormat::Sint16x4 => rune_gpu::NagaVertexFormat::Sint16x4,
+                rune_gpu::VertexFormat::Unorm16 => rune_gpu::NagaVertexFormat::Unorm16,
+                rune_gpu::VertexFormat::Unorm16x2 => rune_gpu::NagaVertexFormat::Unorm16x2,
+                rune_gpu::VertexFormat::Unorm16x4 => rune_gpu::NagaVertexFormat::Unorm16x4,
+                rune_gpu::VertexFormat::Snorm16 => rune_gpu::NagaVertexFormat::Snorm16,
+                rune_gpu::VertexFormat::Snorm16x2 => rune_gpu::NagaVertexFormat::Snorm16x2,
+                rune_gpu::VertexFormat::Snorm16x4 => rune_gpu::NagaVertexFormat::Snorm16x4,
+                rune_gpu::VertexFormat::Float16 => rune_gpu::NagaVertexFormat::Float16,
+                rune_gpu::VertexFormat::Float16x2 => rune_gpu::NagaVertexFormat::Float16x2,
+                rune_gpu::VertexFormat::Float16x4 => rune_gpu::NagaVertexFormat::Float16x4,
+                rune_gpu::VertexFormat::Float32 => rune_gpu::NagaVertexFormat::Float32,
+                rune_gpu::VertexFormat::Float32x2 => rune_gpu::NagaVertexFormat::Float32x2,
+                rune_gpu::VertexFormat::Float32x3 => rune_gpu::NagaVertexFormat::Float32x3,
+                rune_gpu::VertexFormat::Float32x4 => rune_gpu::NagaVertexFormat::Float32x4,
+                rune_gpu::VertexFormat::Uint32 => rune_gpu::NagaVertexFormat::Uint32,
+                rune_gpu::VertexFormat::Uint32x2 => rune_gpu::NagaVertexFormat::Uint32x2,
+                rune_gpu::VertexFormat::Uint32x3 => rune_gpu::NagaVertexFormat::Uint32x3,
+                rune_gpu::VertexFormat::Uint32x4 => rune_gpu::NagaVertexFormat::Uint32x4,
+                rune_gpu::VertexFormat::Sint32 => rune_gpu::NagaVertexFormat::Sint32,
+                rune_gpu::VertexFormat::Sint32x2 => rune_gpu::NagaVertexFormat::Sint32x2,
+                rune_gpu::VertexFormat::Sint32x3 => rune_gpu::NagaVertexFormat::Sint32x3,
+                rune_gpu::VertexFormat::Sint32x4 => rune_gpu::NagaVertexFormat::Sint32x4,
+                rune_gpu::VertexFormat::Float64 => rune_gpu::NagaVertexFormat::Float64,
+                rune_gpu::VertexFormat::Float64x2 => rune_gpu::NagaVertexFormat::Float64x2,
+                rune_gpu::VertexFormat::Float64x3 => rune_gpu::NagaVertexFormat::Float64x3,
+                rune_gpu::VertexFormat::Float64x4 => rune_gpu::NagaVertexFormat::Float64x4,
+                rune_gpu::VertexFormat::Unorm10_10_10_2 => rune_gpu::NagaVertexFormat::Unorm10_10_10_2,
+                rune_gpu::VertexFormat::Unorm8x4Bgra => rune_gpu::NagaVertexFormat::Unorm8x4Bgra,
+            },
         })
         .collect();
     let vbm = msl::VertexBufferMapping {

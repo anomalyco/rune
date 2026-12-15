@@ -311,7 +311,7 @@ fragment float4 fs_main() {
             module: &shader,
             entry_point: Some("vs_main"),
             compilation_options: PipelineCompilationOptions::default(),
-            buffers: &[VertexBufferLayout {
+            buffers: &[Some(VertexBufferLayout {
                 array_stride: 8,
                 step_mode: VertexStepMode::Vertex,
                 attributes: &[VertexAttribute {
@@ -319,7 +319,7 @@ fragment float4 fs_main() {
                     offset: 0,
                     shader_location: 0,
                 }],
-            }],
+            })],
         },
         primitive: PrimitiveState::default(),
         depth_stencil: None,

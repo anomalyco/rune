@@ -62,7 +62,7 @@ pub struct VertexState<'a> {
     pub module: &'a ShaderModule,
     pub entry_point: Option<&'a str>,
     pub compilation_options: PipelineCompilationOptions<'a>,
-    pub buffers: &'a [VertexBufferLayout<'a>],
+    pub buffers: &'a [Option<VertexBufferLayout<'a>>],
 }
 
 #[derive(Clone, Debug)]

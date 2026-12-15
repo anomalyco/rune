@@ -6,7 +6,7 @@
 //! (such as Mesa Lavapipe) is present on the host, and skip cleanly on ICD-less runners.
 
 #![cfg(all(
-    feature = "direct-vulkan",
+    not(feature = "test-gpu-noop"),
     any(target_os = "linux", target_os = "android")
 ))]
 

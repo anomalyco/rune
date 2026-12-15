@@ -31,7 +31,7 @@ pub(super) mod begin;
 mod indirect;
 mod interface;
 
-#[cfg(test)]
+#[cfg(all(test, wgpu_backend))]
 #[path = "pass_tests.rs"]
 mod pass_tests;
 

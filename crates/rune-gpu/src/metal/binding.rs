@@ -16,7 +16,7 @@ use super::resource::BufferRaw;
 use super::store::Store;
 use super::submit::Keep;
 
-#[cfg(test)]
+#[cfg(all(test, wgpu_backend))]
 #[path = "binding_tests.rs"]
 mod binding_tests;
 

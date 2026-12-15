@@ -3,7 +3,7 @@
 //! Run on Windows with:
 //! `cargo test -p rune-gpu --features direct-dx12 --test dx12_backend`
 
-#![cfg(all(target_os = "windows", feature = "direct-dx12"))]
+#![cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};

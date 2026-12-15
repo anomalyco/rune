@@ -24,7 +24,7 @@ use crate::texture_clear::{
     ClearAspect, ClearMode, ClearTarget, buffer_copy_layout, mip_extent, plan_clear_texture,
 };
 
-use super::device::{MetalDevice, Shared};
+use super::device::Shared;
 use super::encode::{MetalEncoder, Rec, ZEROS, texture_block_copy_size, zero_page};
 use super::resource::{MetalTexture, TextureRaw};
 
@@ -485,22 +485,19 @@ pub(super) fn encode_clear_texture_direct(
 /// (`Ok(true)`), all belong to another backend (`Ok(false)`), or mix backends/devices
 /// (`Err(MipmapError::DeviceMismatch)`).
 pub(super) fn check_same_native_device(
-    device: &wgpu::Device,
-    encoder: &wgpu::CommandEncoder,
-    texture: &wgpu::Texture,
+    device: &crate::Device,
+    encoder: &crate::CommandEncoder,
+    texture: &crate::Texture,
 ) -> Result<bool, MipmapError> {
     match (
-        device.as_custom::<MetalDevice>(),
-        encoder.as_custom::<MetalEncoder>(),
-        texture.as_custom::<MetalTexture>(),
+        super::as_metal_device(device),
+        super::as_metal_encoder(encoder),
+        super::as_metal_texture(texture),
     ) {
         (None, None, None) => Ok(false),
         (Some(dev), Some(enc), Some(tex)) => {
-            if !Arc::ptr_eq(&dev.shared, &enc.shared_arc()) {
-                return Err(MipmapError::DeviceMismatch);
-            }
-            if let Some(tex_shared) = &tex.shared
-                && !Arc::ptr_eq(&dev.shared, tex_shared)
+            if !Arc::ptr_eq(&dev.shared, &enc.shared_arc())
+                || tex.shared.as_ref().is_some_and(|s| !Arc::ptr_eq(&dev.shared, s))
             {
                 return Err(MipmapError::DeviceMismatch);
             }
@@ -511,25 +508,19 @@ pub(super) fn check_same_native_device(
 }
 
 /// Whether `texture` is a valid (allocated) native Metal texture.
-pub(super) fn texture_is_valid(texture: &wgpu::Texture) -> bool {
-    texture
-        .as_custom::<MetalTexture>()
-        .is_some_and(|t| t.raw.is_valid())
+pub(super) fn texture_is_valid(texture: &crate::Texture) -> bool {
+    super::as_metal_texture(texture).is_some_and(|t| t.raw.is_valid())
 }
 
 /// Encodes `-[MTLBlitCommandEncoder generateMipmapsForTexture:]` when both `encoder` and
 /// `texture` belong to the same native Metal device.
-///
-/// Materializes any uninitialized mip-0 subresources before running the blit, and marks mips
-/// `1..mip_level_count` initialized across all layers afterwards so lazy zero-init never wipes
-/// freshly generated mipmaps.
 pub(super) fn encode_generate_mipmaps(
-    encoder: &mut wgpu::CommandEncoder,
-    texture: &wgpu::Texture,
+    encoder: &mut crate::CommandEncoder,
+    texture: &crate::Texture,
 ) -> Result<bool, MipmapError> {
     let (enc, metal_tex) = match (
-        encoder.as_custom::<MetalEncoder>(),
-        texture.as_custom::<MetalTexture>(),
+        super::as_metal_encoder(encoder),
+        super::as_metal_texture(texture),
     ) {
         (None, None) => return Ok(false),
         (Some(enc), Some(tex)) => (enc, tex),
@@ -545,6 +536,14 @@ pub(super) fn encode_generate_mipmaps(
     let Some(raw) = &tex.raw else {
         return Err(MipmapError::InvalidTexture);
     };
+    #[cfg(direct_metal)]
+    validate_metal_blit(
+        super::exports::convert::from_wgpu_texture_format(tex.format),
+        super::exports::convert::from_wgpu_texture_dim(tex.dimension),
+        tex.sample_count,
+        super::exports::convert::from_wgpu_features(enc_shared.device_features),
+    )?;
+    #[cfg(wgpu_backend)]
     validate_metal_blit(
         tex.format,
         tex.dimension,

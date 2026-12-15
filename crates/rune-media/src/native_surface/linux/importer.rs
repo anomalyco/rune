@@ -17,7 +17,6 @@ use crate::native_surface::pipeline::completion::{OnRead, ReadWorker};
 use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
-use rune_gpu::hal::api::Vulkan;
 
 /// How many imported buffers an importer keeps per path, and how many of their bytes: a producer
 /// cycles a few buffers per stream.
@@ -91,19 +90,12 @@ impl Importer {
         if !device.features().contains(rune_gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF) {
             return Err("this GPU device doesn't import dmabufs".into());
         }
-        let (queue_family_index, external_queue_family, has_external_semaphore_fd) = {
-            // SAFETY: only queries immutable Vulkan queue-family and enabled-extension metadata.
-            let hal =
-                unsafe { device.as_hal::<Vulkan>() }.ok_or("dmabufs need wgpu's Vulkan backend")?;
-            let exts = hal.enabled_device_extensions();
-            let has_foreign = exts.contains(&ash::ext::queue_family_foreign::NAME);
-            let has_sem_fd = exts.contains(&ash::khr::external_semaphore_fd::NAME);
-            (
-                hal.queue_family_index(),
-                ExternalQueueFamily::from_extension_support(has_foreign),
-                has_sem_fd,
-            )
-        };
+        let queue_family_index = device
+            .try_graphics_queue_family()
+            .ok_or("dmabufs need Rune's Vulkan backend")?;
+        let external_queue_family =
+            ExternalQueueFamily::from_extension_support(device.has_queue_family_foreign());
+        let has_external_semaphore_fd = device.has_external_semaphore_fd();
         let modifiers = vulkan::query_device_modifiers(device);
         let reads = ReadWorker::spawn_device("rune-dmabuf-read", device.clone(), READ_TIMEOUT)
             .map_err(|e| format!("start the dmabuf read thread: {e}"))?;
@@ -488,32 +480,13 @@ impl Importer {
     ) -> Result<DirectOpened, String> {
         let [width, height] = buffer.size;
         let desc = pipeline::descriptor(width, height, buffer.spec.hal_format);
-        let hal_desc = rune_gpu::hal::TextureDescriptor {
-            label: Some("dmabuf direct sample"),
-            size: desc.size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: desc.dimension,
-            format: desc.format,
-            usage: rune_gpu::TextureUses::RESOURCE,
-            memory_flags: rune_gpu::hal::MemoryFlags::empty(),
-            view_formats: Vec::new(),
-        };
-        // SAFETY: only the raw device is borrowed, for creating and wrapping the external VkImage.
-        let hal = unsafe { self.device.as_hal::<Vulkan>() }
-            .ok_or("dmabufs need wgpu's Vulkan backend")?;
-        let (raw, raw_image) = vulkan::import_vk_image(&hal, buffer, plan, &hal_desc)?;
-        drop(hal);
-        // Register as `RESOURCE` (`VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`) so wgpu's tracker
-        // emits no `UNDEFINED -> SHADER_READ_ONLY_OPTIMAL` discard barrier: `prepare_direct_submit`
-        // brackets every sampling submission with explicit `GENERAL <-> SHADER_READ_ONLY_OPTIMAL`
-        // foreign/external queue-family acquire and release barriers.
-        // SAFETY: `raw` was created on `self.device` matching `hal_desc`/`desc`, passed
-        // `plan_import` (`SAMPLED` + `SAMPLED_IMAGE_FILTER_LINEAR` importable), and
-        // `prepare_direct_submit` brackets every sampling submission.
-        let texture = unsafe {
-            self.device.create_texture_from_hal::<Vulkan>(raw, &desc, rune_gpu::TextureUses::RESOURCE)
-        };
+        let (texture, raw_image) = vulkan::import_vk_image(
+            &self.device,
+            buffer,
+            plan,
+            &desc,
+            ash::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )?;
         Ok(DirectOpened { texture, raw_image, aspects })
     }
 
@@ -534,31 +507,13 @@ impl Importer {
         let [width, height] = buffer.size;
         let mut desc = pipeline::descriptor(width, height, spec.hal_format);
         desc.usage = rune_gpu::TextureUsages::COPY_SRC;
-        let hal_desc = rune_gpu::hal::TextureDescriptor {
-            label: Some("dmabuf"),
-            size: desc.size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: desc.dimension,
-            format: desc.format,
-            usage: rune_gpu::TextureUses::COPY_SRC,
-            memory_flags: rune_gpu::hal::MemoryFlags::empty(),
-            view_formats: Vec::new(),
-        };
-        // SAFETY: only the raw device is borrowed, for creating and wrapping the external VkImage.
-        let hal = unsafe { self.device.as_hal::<Vulkan>() }
-            .ok_or("dmabufs need wgpu's Vulkan backend")?;
-        let (raw, raw_image) = vulkan::import_vk_image(&hal, buffer, plan, &hal_desc)?;
-        drop(hal);
-        // Register as `COPY_SRC` (`VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL`) so wgpu's tracker emits
-        // no `UNDEFINED -> TRANSFER_SRC_OPTIMAL` barrier of its own: `flush_batch` brackets every
-        // copy batch with explicit `GENERAL <-> TRANSFER_SRC_OPTIMAL` foreign/external
-        // queue-family acquire and release barriers that invalidate non-coherent GPU caches.
-        // SAFETY: `raw` was created on `self.device` matching `hal_desc`/`desc`, its required wgpu
-        // format features passed `plan_import`, and `flush_batch` acquires it before copy.
-        let texture = unsafe {
-            self.device.create_texture_from_hal::<Vulkan>(raw, &desc, rune_gpu::TextureUses::COPY_SRC)
-        };
+        let (texture, raw_image) = vulkan::import_vk_image(
+            &self.device,
+            buffer,
+            plan,
+            &desc,
+            ash::vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        )?;
         self.opened.push_back((Arc::downgrade(buffer), texture.clone(), raw_image, aspects));
         let bytes =
             |opened: &VecDeque<(Weak<DmabufBuffer>, rune_gpu::Texture, ash::vk::Image, BarrierAspects)>| {

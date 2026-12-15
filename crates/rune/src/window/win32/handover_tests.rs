@@ -659,7 +659,7 @@ fn dx12_swapchain_flags_omit_allow_tearing_for_vsynced_modes() {
     use windows::Win32::Graphics::Dxgi::{
         DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
     };
-    use rune_gpu::hal::dx12::swapchain_flags;
+    use rune_gpu::dx12::swapchain_flags;
 
     let waitable = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     let tearing = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;

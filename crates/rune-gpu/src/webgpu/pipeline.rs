@@ -52,6 +52,13 @@ pub struct WebGpuShaderModule {
     source: Rc<str>,
 }
 
+impl PartialEq for WebGpuShaderModule {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.raw, &other.raw)
+    }
+}
+impl Eq for WebGpuShaderModule {}
+
 impl WebGpuShaderModule {
     #[inline]
     pub(crate) fn raw(&self) -> &GpuShaderModule { &self.raw }
@@ -112,6 +119,8 @@ impl WebGpuShaderModule {
 pub struct WebGpuBindGroupLayout {
     pub(crate) raw: Rc<GpuBindGroupLayout>,
 }
+impl PartialEq for WebGpuBindGroupLayout { fn eq(&self, o: &Self) -> bool { Rc::ptr_eq(&self.raw, &o.raw) } }
+impl Eq for WebGpuBindGroupLayout {}
 impl WebGpuBindGroupLayout {
     #[inline]
     pub(crate) fn raw(&self) -> &GpuBindGroupLayout { &self.raw }
@@ -123,6 +132,8 @@ pub struct WebGpuBindGroup {
     pub(crate) raw: Rc<GpuBindGroup>,
     pub(crate) buffers: Rc<[WebGpuBuffer]>,
 }
+impl PartialEq for WebGpuBindGroup { fn eq(&self, o: &Self) -> bool { Rc::ptr_eq(&self.raw, &o.raw) } }
+impl Eq for WebGpuBindGroup {}
 impl WebGpuBindGroup {
     #[inline]
     pub(crate) fn raw(&self) -> &GpuBindGroup { &self.raw }
@@ -135,6 +146,8 @@ impl WebGpuBindGroup {
 pub struct WebGpuPipelineLayout {
     pub(crate) raw: Rc<GpuPipelineLayout>,
 }
+impl PartialEq for WebGpuPipelineLayout { fn eq(&self, o: &Self) -> bool { Rc::ptr_eq(&self.raw, &o.raw) } }
+impl Eq for WebGpuPipelineLayout {}
 impl WebGpuPipelineLayout {
     #[inline]
     pub(crate) fn raw(&self) -> &GpuPipelineLayout { &self.raw }
@@ -145,6 +158,11 @@ impl WebGpuPipelineLayout {
 pub struct WebGpuRenderPipeline {
     pub(crate) raw: Rc<GpuRenderPipeline>,
 }
+impl PartialEq for WebGpuRenderPipeline {
+    fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.raw, &other.raw) }
+}
+impl Eq for WebGpuRenderPipeline {}
+
 impl WebGpuRenderPipeline {
     #[inline]
     pub(crate) fn raw(&self) -> &GpuRenderPipeline { &self.raw }
@@ -159,6 +177,8 @@ impl WebGpuRenderPipeline {
 pub struct WebGpuComputePipeline {
     pub(crate) raw: Rc<GpuComputePipeline>,
 }
+impl PartialEq for WebGpuComputePipeline { fn eq(&self, o: &Self) -> bool { Rc::ptr_eq(&self.raw, &o.raw) } }
+impl Eq for WebGpuComputePipeline {}
 impl WebGpuComputePipeline {
     #[inline]
     pub(crate) fn raw(&self) -> &GpuComputePipeline { &self.raw }
@@ -214,7 +234,7 @@ pub struct VertexState<'a> {
     pub module: &'a WebGpuShaderModule,
     pub entry_point: Option<&'a str>,
     pub compilation_options: PipelineCompilationOptions<'a>,
-    pub buffers: &'a [VertexBufferLayout<'a>],
+    pub buffers: &'a [Option<VertexBufferLayout<'a>>],
 }
 
 #[derive(Clone, Debug)]
@@ -503,7 +523,11 @@ fn build_vertex_state(v: &VertexState<'_>) -> Object {
     }
     let buffers = Array::new_with_length(v.buffers.len() as u32);
     for (i, layout) in v.buffers.iter().enumerate() {
-        buffers.set(i as u32, build_vertex_buffer_layout(layout).into());
+        let val: JsValue = match layout {
+            Some(vb) => build_vertex_buffer_layout(vb).into(),
+            None => JsValue::NULL,
+        };
+        buffers.set(i as u32, val);
     }
     set_prop(&obj, "buffers", buffers.as_ref());
     obj

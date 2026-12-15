@@ -442,7 +442,7 @@ impl WebGpuTexture {
         if let Some(mips) = desc.mip_level_count { set_u32(&obj, "mipLevelCount", mips); }
         set_u32(&obj, "baseArrayLayer", desc.base_array_layer);
         if let Some(layers) = desc.array_layer_count { set_u32(&obj, "arrayLayerCount", layers); }
-        WebGpuTextureView { raw: Rc::new(self.inner.raw.create_view_with_descriptor(&obj)) }
+        WebGpuTextureView { raw: Rc::new(self.inner.raw.create_view_with_descriptor(&obj)), texture: self.clone() }
     }
 
     #[inline] pub fn destroy(&self) { self.inner.raw.destroy(); }
@@ -459,19 +459,26 @@ impl WebGpuTexture {
 }
 
 #[derive(Clone, Debug)]
-pub struct WebGpuTextureView { pub(crate) raw: Rc<GpuTextureView> }
+pub struct WebGpuTextureView { pub(crate) raw: Rc<GpuTextureView>, texture: WebGpuTexture }
+impl PartialEq for WebGpuTextureView { fn eq(&self, o: &Self) -> bool { Rc::ptr_eq(&self.raw, &o.raw) } }
+impl Eq for WebGpuTextureView {}
 impl WebGpuTextureView {
     #[inline] pub(crate) fn raw(&self) -> &GpuTextureView { &self.raw }
+    #[inline] #[must_use] pub fn texture(&self) -> &WebGpuTexture { &self.texture }
 }
 
 #[derive(Clone, Debug)]
 pub struct WebGpuSampler { pub(crate) raw: Rc<GpuSampler> }
+impl PartialEq for WebGpuSampler { fn eq(&self, o: &Self) -> bool { Rc::ptr_eq(&self.raw, &o.raw) } }
+impl Eq for WebGpuSampler {}
 impl WebGpuSampler {
     #[inline] pub(crate) fn raw(&self) -> &GpuSampler { &self.raw }
 }
 
 #[derive(Clone, Debug)]
 pub struct WebGpuQuerySet { pub(crate) raw: Rc<GpuQuerySet> }
+impl PartialEq for WebGpuQuerySet { fn eq(&self, o: &Self) -> bool { Rc::ptr_eq(&self.raw, &o.raw) } }
+impl Eq for WebGpuQuerySet {}
 impl WebGpuQuerySet {
     #[inline] pub(crate) fn raw(&self) -> &GpuQuerySet { &self.raw }
     #[inline] pub fn destroy(&self) { self.raw.destroy(); }
@@ -479,6 +486,7 @@ impl WebGpuQuerySet {
 
 #[derive(Clone, Debug)]
 pub struct WebGpuExternalTexture { pub(crate) raw: Rc<GpuExternalTexture> }
+impl WebGpuExternalTexture { pub fn destroy(&self) {} }
 impl WebGpuExternalTexture {
     #[inline] pub(crate) fn raw(&self) -> &GpuExternalTexture { &self.raw }
 }
@@ -602,6 +610,18 @@ impl WebGpuQueue {
         }
 
         SubmissionIndex::new(seq)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get_timestamp_period(&self) -> f32 {
+        1.0
+    }
+
+    /// Presents a surface texture acquired from a [`crate::webgpu::surface::WebGpuSurface`].
+    #[inline]
+    pub fn present(&self, frame: crate::webgpu::surface::WebGpuSurfaceTexture) {
+        frame.present();
     }
 
     pub fn on_submitted_work_done(&self, callback: impl FnOnce() + 'static) {

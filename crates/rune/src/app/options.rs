@@ -215,7 +215,7 @@ impl<S: 'static> App<S> {
     /// instead of Rune's default pass (see `compose`).
     #[inline]
     pub fn compositor(mut self, compositor: impl crate::compose::Compositor<S>) -> Self {
-        crate::gpu::register_metal_wgsl_compiler();
+        crate::gpu::register_wgsl_compiler();
         self.compositor = Some(Box::new(compositor));
         self
     }

@@ -673,3 +673,59 @@ pub mod wgt {
         STORAGE_BINDING_SIZE_ALIGNMENT, TRANSFORM_BUFFER_ALIGNMENT, TextureTransition,
     };
 }
+
+/// Write-only slice view matching `wgpu::WriteOnly` for mapped staging writes.
+pub struct WriteOnly<'a, T: ?Sized>(&'a mut T);
+
+impl<'a, T: ?Sized> WriteOnly<'a, T> {
+    #[inline]
+    pub fn new(inner: &'a mut T) -> Self {
+        Self(inner)
+    }
+}
+
+impl<'a, T> WriteOnly<'a, [T]> {
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub fn slice<I: core::slice::SliceIndex<[T], Output = [T]>>(
+        &mut self,
+        bounds: I,
+    ) -> WriteOnly<'_, [T]> {
+        WriteOnly(&mut self.0[bounds])
+    }
+
+    #[inline]
+    pub fn copy_from_slice(&mut self, src: &[T])
+    where
+        T: Copy,
+    {
+        self.0.copy_from_slice(src);
+    }
+
+    #[inline]
+    pub fn fill(&mut self, value: T)
+    where
+        T: Clone,
+    {
+        self.0.fill(value);
+    }
+
+    #[inline]
+    pub fn into_chunks<const N: usize>(
+        self,
+    ) -> (WriteOnly<'a, [[T; N]]>, WriteOnly<'a, [T]>) {
+        let (chunks, rem) = self.0.as_chunks_mut::<N>();
+        (WriteOnly(chunks), WriteOnly(rem))
+    }
+}

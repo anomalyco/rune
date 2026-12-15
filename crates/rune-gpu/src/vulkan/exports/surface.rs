@@ -144,8 +144,13 @@ impl Queue {
         self.0.get_timestamp_period()
     }
 
-    pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + Sync + 'static) {
-        self.0.on_submitted_work_done(callback);
+    pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + 'static) {
+        let cell = std::sync::Mutex::new(Some(callback));
+        self.0.on_submitted_work_done(move || {
+            if let Some(cb) = cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                cb();
+            }
+        });
     }
 }
 
@@ -207,6 +212,8 @@ pub struct SurfaceTexture {
     raw: SharedFrameSlot,
 }
 
+impl PartialEq for SurfaceTexture { fn eq(&self, o: &Self) -> bool { self.texture == o.texture && self.suboptimal == o.suboptimal } }
+impl Eq for SurfaceTexture {}
 impl fmt::Debug for SurfaceTexture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VulkanExportSurfaceTexture")
@@ -361,7 +368,7 @@ impl<'window> Surface<'window> {
     }
 
     #[must_use]
-    pub fn display_hdr_info(&self) -> DisplayHdrInfo {
+    pub fn display_hdr_info(&self, _adapter: &Adapter) -> DisplayHdrInfo {
         DisplayHdrInfo::default()
     }
 

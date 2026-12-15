@@ -27,7 +27,7 @@ fn active_trim_waits_for_the_last_compilation_and_purges_once() {
 #[test]
 fn dx12_trim_skips_in_flight_builds_and_excludes_new_ones_until_clear() {
     use super::{DeviceId, DevicePipelineCache};
-    let cache = DevicePipelineCache::new(Some(DeviceId::Hal(1)));
+    let cache = DevicePipelineCache::new(Some(DeviceId(1)));
     let base = rune_core::time::now();
     let at = |secs| base + Duration::from_secs(secs);
     let compiled = |time| {
@@ -49,14 +49,7 @@ fn dx12_trim_skips_in_flight_builds_and_excludes_new_ones_until_clear() {
 }
 
 fn test_device_id(n: usize) -> super::DeviceId {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        super::DeviceId::Hal(n)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        super::DeviceId::WebGpu(n as u64)
-    }
+    super::DeviceId(n as u64)
 }
 
 #[test]

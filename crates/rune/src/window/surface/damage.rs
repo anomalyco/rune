@@ -551,68 +551,21 @@ pub(crate) fn overlay_present_damage_with(
 /// (`wgpu_hal::vulkan::Surface::{presents_rects, set_present_rects}`), using the `without_patch`
 /// trait fallback so downstream workspaces without `[patch.crates-io]` still compile and stay whole.
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
-#[allow(unsafe_code)]
 pub(crate) mod vulkan_present {
-    // Unused when the vendored wgpu-hal's inherent methods take the call.
-    #[allow(unused_imports)]
-    use without_patch::PresentRects as _;
-
-    mod without_patch {
-        #[allow(dead_code)]
-        pub(super) trait PresentRects {
-            fn presents_rects(&self) -> bool {
-                false
-            }
-            fn set_present_rects(&self, _rects: &[[i32; 4]]) {}
-        }
-
-        impl PresentRects for rune_gpu::hal::vulkan::Surface {}
-    }
-
     pub(crate) fn presents_rects(surface: &rune_gpu::Surface<'_>) -> bool {
-        // SAFETY: borrows the Vulkan HAL surface handle only to query swapchain support.
-        unsafe { surface.as_hal::<rune_gpu::hal::api::Vulkan>() }.is_some_and(|hal| {
-            let hal: &rune_gpu::hal::vulkan::Surface = &hal;
-            hal.presents_rects()
-        })
+        surface.presents_rects()
     }
 
     pub(crate) fn set_present_rects(surface: &rune_gpu::Surface<'_>, rects: &[[i32; 4]]) {
-        // SAFETY: borrows the Vulkan HAL surface handle only to stage dirty rects for the next present.
-        if let Some(hal) = unsafe { surface.as_hal::<rune_gpu::hal::api::Vulkan>() } {
-            let hal: &rune_gpu::hal::vulkan::Surface = &hal;
-            hal.set_present_rects(rects);
-        }
+        surface.set_present_rects(rects);
     }
 }
 
-/// Bridge into the vendored `wgpu-hal` DX12 swap-chain back-buffer count hook
-/// (`wgpu_hal::dx12::Surface::buffer_count`), using the `without_patch` trait fallback so
-/// downstream workspaces without `[patch.crates-io]` still compile and fail closed to `Whole`.
+/// Queries the DX12 swap-chain back-buffer count directly from Rune's DX12 surface.
 #[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
 mod dx12_copy_ring {
-    // Unused when the vendored wgpu-hal's inherent `buffer_count` takes the call.
-    #[allow(unused_imports)]
-    use without_patch::BufferCount as _;
-
-    mod without_patch {
-        #[allow(dead_code)]
-        pub(super) trait BufferCount {
-            fn buffer_count(&self) -> Option<u32> {
-                None
-            }
-        }
-
-        impl BufferCount for rune_gpu::hal::dx12::Surface {}
-    }
-
     pub(super) fn buffer_count(surface: &rune_gpu::Surface<'_>) -> Option<u8> {
-        // SAFETY: borrows the DX12 HAL surface handle only to read the swap-chain buffer count.
-        let count = unsafe { surface.as_hal::<rune_gpu::hal::api::Dx12>() }.and_then(|hal| {
-            let hal: &rune_gpu::hal::dx12::Surface = &hal;
-            hal.buffer_count()
-        })?;
+        let count = surface.buffer_count()?;
         u8::try_from(count).ok().filter(|&n| n >= 2)
     }
 }

@@ -412,7 +412,7 @@ fn verify_msl_with_xcrun(label: &str, msl_src: &str) {
 #[cfg(not(target_os = "macos"))]
 fn verify_msl_with_xcrun(_label: &str, _msl_src: &str) {}
 
-#[cfg(all(target_os = "windows", direct_dx12))]
+#[cfg(target_os = "windows")]
 fn verify_hlsl_with_fxc(label: &str, hlsl_src: &str, eps: &[(String, WgslStage, &'static str)]) {
     for (entry, _stage, profile) in eps {
         let bytes = crate::dx12::shader::compile_hlsl_fxc(hlsl_src, entry, profile)
@@ -421,7 +421,7 @@ fn verify_hlsl_with_fxc(label: &str, hlsl_src: &str, eps: &[(String, WgslStage, 
     }
 }
 
-#[cfg(not(all(target_os = "windows", direct_dx12)))]
+#[cfg(not(target_os = "windows"))]
 fn verify_hlsl_with_fxc(_label: &str, _hlsl_src: &str, _eps: &[(String, WgslStage, &'static str)]) {}
 
 const REAL_ELEMENT_SHADER_PRELUDE_AND_USER: &str = r#"

@@ -318,8 +318,7 @@ impl DxgiPresentTracker {
         if matches!(self.state, State::Unsupported) {
             return None;
         }
-        // SAFETY: borrows the live DX12 swap chain only for the duration of `GetLastPresentCount`.
-        let swap_chain = unsafe { surface.as_hal::<rune_gpu::hal::api::Dx12>()?.swap_chain()? };
+        let swap_chain = surface.swap_chain()?;
         self.record_present_with(&SwapChainSeam(&swap_chain), now, refresh_hz)
     }
 
@@ -381,10 +380,7 @@ impl DxgiPresentTracker {
             reports.drop_pending();
             return true;
         }
-        // SAFETY: borrows the live DX12 swap chain only for the duration of `GetFrameStatistics`.
-        let Some(swap_chain) =
-            (unsafe { surface.as_hal::<rune_gpu::hal::api::Dx12>().and_then(|h| h.swap_chain()) })
-        else {
+        let Some(swap_chain) = surface.swap_chain() else {
             return false;
         };
         let mut pending = std::mem::take(&mut self.pending_scratch);

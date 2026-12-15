@@ -169,13 +169,9 @@ impl DragDevice {
         if release_value == 0 {
             return Ok(());
         }
-        // SAFETY: accesses only the raw D3D12 command queue to enqueue a GPU wait on our live
-        // shared fence.
-        let hal = unsafe { queue.as_hal::<rune_gpu::hal::api::Dx12>() }
-            .ok_or_else(|| "drag resize sync requires D3D12 queue".to_owned())?;
-        // SAFETY: `self.release.d3d12` was created on this queue's device.
-        unsafe { hal.as_raw().Wait(&self.release.d3d12, release_value) }
-            .map_err(|e| d3d_err("D3D12 queue wait on release fence", &e))
+        queue
+            .wait_d3d12_fence(&self.release.d3d12, release_value)
+            .map_err(|e| format!("D3D12 queue wait on release fence: {e}"))
     }
 
     /// Signals the shared `ready` fence on `queue` after D3D12 submitted a drag frame, returning
@@ -183,13 +179,9 @@ impl DragDevice {
     pub(crate) fn signal_after_d3d12(&mut self, queue: &rune_gpu::Queue) -> Result<u64, String> {
         self.next_ready += 1;
         let value = self.next_ready;
-        // SAFETY: accesses only the raw D3D12 command queue to enqueue a GPU signal on our live
-        // shared fence.
-        let hal = unsafe { queue.as_hal::<rune_gpu::hal::api::Dx12>() }
-            .ok_or_else(|| "drag resize sync requires D3D12 queue".to_owned())?;
-        // SAFETY: `self.ready.d3d12` was created on this queue's device.
-        unsafe { hal.as_raw().Signal(&self.ready.d3d12, value) }
-            .map_err(|e| d3d_err("D3D12 queue signal on ready fence", &e))?;
+        queue
+            .signal_d3d12_fence(&self.ready.d3d12, value)
+            .map_err(|e| format!("D3D12 queue signal on ready fence: {e}"))?;
         Ok(value)
     }
 

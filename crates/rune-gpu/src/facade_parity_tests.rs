@@ -91,7 +91,7 @@ facade_parity_suite!(noop_parity, crate::noop::exports, {
     crate::noop::exports::Instance::new(desc)
 });
 
-#[cfg(direct_vulkan)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 facade_parity_suite!(
     vulkan_parity,
     crate::vulkan::exports,
@@ -100,7 +100,7 @@ facade_parity_suite!(
     )
 );
 
-#[cfg(direct_dx12)]
+#[cfg(target_os = "windows")]
 facade_parity_suite!(
     dx12_parity,
     crate::dx12::exports,

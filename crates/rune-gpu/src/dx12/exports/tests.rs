@@ -111,7 +111,7 @@ fn dx12_exports_offscreen_render_readback_forget_lifetime_and_abandoned_callback
     let abandoned_fired = Arc::new(AtomicBool::new(false));
     let af2 = Arc::clone(&abandoned_fired);
     {
-        let mut abandoned = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        let abandoned = device.create_command_encoder(&CommandEncoderDescriptor::default());
         abandoned.on_submitted_work_done(move || af2.store(true, Ordering::SeqCst));
         drop(abandoned);
     }
@@ -215,20 +215,20 @@ float4 ps_main(VsOut i) : SV_Target {
 }
 ";
     let vs = super::resources::ShaderModule {
-        raw: Some(
+        raw: Some(Arc::new(
             device
                 .0
                 .create_shader_hlsl(Some("vs"), hlsl, "vs_main", "vs_5_1")
                 .expect("compile HLSL VS"),
-        ),
+        )),
     };
     let ps = super::resources::ShaderModule {
-        raw: Some(
+        raw: Some(Arc::new(
             device
                 .0
                 .create_shader_hlsl(Some("ps"), hlsl, "ps_main", "ps_5_1")
                 .expect("compile HLSL PS"),
-        ),
+        )),
     };
     let pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
         label: Some("empty_pl"),

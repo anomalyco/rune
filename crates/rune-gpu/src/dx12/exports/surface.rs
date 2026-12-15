@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{HANDLE, RECT};
 use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
-use windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS;
+use windows::Win32::Graphics::Dxgi::{DXGI_FRAME_STATISTICS, IDXGISwapChain3};
 
 use crate::types::{
     BufferAddress, BufferSize, CommandEncoderDescriptor, DisplayHdrInfo, Extent3d, SubmissionIndex,
@@ -111,6 +111,8 @@ pub struct SurfaceTexture {
     raw: Option<Dx12SurfaceTexture>,
 }
 
+impl PartialEq for SurfaceTexture { fn eq(&self, o: &Self) -> bool { self.texture == o.texture && self.suboptimal == o.suboptimal } }
+impl Eq for SurfaceTexture {}
 impl fmt::Debug for SurfaceTexture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dx12ExportSurfaceTexture")
@@ -184,7 +186,7 @@ impl<'window> Surface<'window> {
     }
 
     #[must_use]
-    pub fn display_hdr_info(&self) -> DisplayHdrInfo {
+    pub fn display_hdr_info(&self, _adapter: &Adapter) -> DisplayHdrInfo {
         self.raw.display_hdr_info()
     }
 
@@ -196,6 +198,11 @@ impl<'window> Surface<'window> {
     #[must_use]
     pub fn waitable_handle(&self) -> Option<HANDLE> {
         self.raw.waitable_handle()
+    }
+
+    #[must_use]
+    pub fn swap_chain(&self) -> Option<IDXGISwapChain3> {
+        self.raw.swap_chain()
     }
 
     #[must_use]

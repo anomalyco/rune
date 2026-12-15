@@ -490,7 +490,7 @@ impl<T: 'static> OverlaySpec<T> {
     /// compositor. `Frame::draw_ui` keeps the overlay's transparent clear. Runtime-only
     /// hidden timer updates do not render or call the compositor.
     pub fn compositor(mut self, compositor: impl crate::compose::Compositor<T>) -> Self {
-        crate::gpu::register_metal_wgsl_compiler();
+        crate::gpu::register_wgsl_compiler();
         self.compositor = Some(Box::new(compositor));
         self
     }

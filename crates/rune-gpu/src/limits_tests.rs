@@ -13,8 +13,8 @@ impl Drop for ResetGuard {
     }
 }
 
-fn desktop_adapter() -> wgpu::Limits {
-    wgpu::Limits {
+fn desktop_adapter() -> crate::Limits {
+    crate::Limits {
         max_texture_array_layers: 2048,
         max_bind_groups: 8,
         max_sampled_textures_per_shader_stage: 48,
@@ -31,16 +31,16 @@ fn desktop_adapter() -> wgpu::Limits {
         max_mesh_multiview_view_count: 4,
         max_blas_primitive_count: 1 << 24,
         max_ray_dispatch_count: 1 << 20,
-        ..wgpu::Limits::default()
+        ..crate::Limits::default()
     }
 }
 
-fn runes_baseline(adapter: &wgpu::Limits) -> wgpu::Limits {
-    wgpu::Limits {
+fn runes_baseline(adapter: &crate::Limits) -> crate::Limits {
+    crate::Limits {
         max_non_sampler_bindings: 16_384u32.min(adapter.max_non_sampler_bindings),
         max_buffer_size: adapter.max_buffer_size,
         max_storage_buffer_binding_size: adapter.max_storage_buffer_binding_size,
-        ..wgpu::Limits::default()
+        ..crate::Limits::default()
     }
 }
 
@@ -49,7 +49,7 @@ fn raises_requested_fields_up_to_adapter_without_disturbing_unrelated_limits() {
     let adapter = desktop_adapter();
     let baseline = runes_baseline(&adapter);
 
-    let resolved = apply_with(baseline.clone(), &adapter, wgpu::Features::empty(), |a, limits| {
+    let resolved = apply_with(baseline.clone(), &adapter, crate::Features::empty(), |a, limits| {
         limits.max_texture_array_layers = a.max_texture_array_layers;
         limits.max_bind_groups = u32::MAX;
     });
@@ -68,7 +68,7 @@ fn preserves_runes_baseline_when_modifier_lowers_limits() {
     let adapter = desktop_adapter();
     let baseline = runes_baseline(&adapter);
 
-    let resolved = apply_with(baseline.clone(), &adapter, wgpu::Features::empty(), |_, limits| {
+    let resolved = apply_with(baseline.clone(), &adapter, crate::Features::empty(), |_, limits| {
         limits.max_texture_array_layers = 16;
         limits.max_bind_groups = 1;
         limits.max_non_sampler_bindings = 512;
@@ -89,12 +89,12 @@ fn explicit_non_sampler_bindings_raise_is_honored_and_clamped() {
     let adapter = desktop_adapter();
     let baseline = runes_baseline(&adapter);
 
-    let raised = apply_with(baseline.clone(), &adapter, wgpu::Features::empty(), |_, limits| {
+    let raised = apply_with(baseline.clone(), &adapter, crate::Features::empty(), |_, limits| {
         limits.max_non_sampler_bindings = 65_536;
     });
     assert_eq!(raised.max_non_sampler_bindings, 65_536);
 
-    let clamped = apply_with(baseline, &adapter, wgpu::Features::empty(), |_, limits| {
+    let clamped = apply_with(baseline, &adapter, crate::Features::empty(), |_, limits| {
         limits.max_non_sampler_bindings = u32::MAX;
     });
     assert_eq!(clamped.max_non_sampler_bindings, adapter.max_non_sampler_bindings);
@@ -106,7 +106,7 @@ fn normalizes_buffer_offset_alignments_to_valid_powers_of_two_within_range() {
     let baseline = runes_baseline(&adapter); // uniform=256, storage=256
 
     // Non-power-of-two rounds up safely within [adapter, baseline].
-    let mid = apply_with(baseline.clone(), &adapter, wgpu::Features::empty(), |_, limits| {
+    let mid = apply_with(baseline.clone(), &adapter, crate::Features::empty(), |_, limits| {
         limits.min_uniform_buffer_offset_alignment = 100;
         limits.min_storage_buffer_offset_alignment = 48;
     });
@@ -114,7 +114,7 @@ fn normalizes_buffer_offset_alignments_to_valid_powers_of_two_within_range() {
     assert_eq!(mid.min_storage_buffer_offset_alignment, 64);
 
     // Zero or better-than-adapter clamps to adapter's alignment.
-    let best = apply_with(baseline.clone(), &adapter, wgpu::Features::empty(), |_, limits| {
+    let best = apply_with(baseline.clone(), &adapter, crate::Features::empty(), |_, limits| {
         limits.min_uniform_buffer_offset_alignment = 0;
         limits.min_storage_buffer_offset_alignment = 16;
     });
@@ -122,7 +122,7 @@ fn normalizes_buffer_offset_alignments_to_valid_powers_of_two_within_range() {
     assert_eq!(best.min_storage_buffer_offset_alignment, 32);
 
     // Worse-than-baseline or u32::MAX preserves baseline.
-    let worst = apply_with(baseline, &adapter, wgpu::Features::empty(), |_, limits| {
+    let worst = apply_with(baseline, &adapter, crate::Features::empty(), |_, limits| {
         limits.min_uniform_buffer_offset_alignment = u32::MAX;
         limits.min_storage_buffer_offset_alignment = 512;
     });
@@ -136,7 +136,7 @@ fn feature_gated_limits_stay_zero_unless_required_features_enable_them() {
     let baseline = runes_baseline(&adapter);
 
     // Copying the entire adapter without enabling optional features must keep gated limits at 0.
-    let no_features = apply_with(baseline.clone(), &adapter, wgpu::Features::empty(), |a, limits| {
+    let no_features = apply_with(baseline.clone(), &adapter, crate::Features::empty(), |a, limits| {
         *limits = a.clone();
     });
     assert_eq!(no_features.max_immediate_size, 0);
@@ -152,10 +152,10 @@ fn feature_gated_limits_stay_zero_unless_required_features_enable_them() {
     assert!(no_features.check_limits(&adapter));
 
     // Enabling specific features unlocks only their corresponding limits.
-    let enabled = wgpu::Features::IMMEDIATES
-        | wgpu::Features::MULTIVIEW
-        | wgpu::Features::TEXTURE_BINDING_ARRAY
-        | wgpu::Features::EXPERIMENTAL_MESH_SHADER;
+    let enabled = crate::Features::IMMEDIATES
+        | crate::Features::MULTIVIEW
+        | crate::Features::TEXTURE_BINDING_ARRAY
+        | crate::Features::EXPERIMENTAL_MESH_SHADER;
     let with_features = apply_with(baseline, &adapter, enabled, |a, limits| {
         *limits = a.clone();
     });
@@ -181,7 +181,7 @@ fn process_wide_set_and_clear_round_trip() {
     clear();
     assert!(current().is_none());
     assert_eq!(
-        apply(baseline.clone(), &adapter, wgpu::Features::empty()).max_texture_array_layers,
+        apply(baseline.clone(), &adapter, crate::Features::empty()).max_texture_array_layers,
         256,
     );
 
@@ -190,13 +190,13 @@ fn process_wide_set_and_clear_round_trip() {
     });
     assert!(current().is_some());
     assert_eq!(
-        apply(baseline.clone(), &adapter, wgpu::Features::empty()).max_texture_array_layers,
+        apply(baseline.clone(), &adapter, crate::Features::empty()).max_texture_array_layers,
         2048,
     );
 
     clear();
     assert_eq!(
-        apply(baseline, &adapter, wgpu::Features::empty()).max_texture_array_layers,
+        apply(baseline, &adapter, crate::Features::empty()).max_texture_array_layers,
         256,
     );
 }

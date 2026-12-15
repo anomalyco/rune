@@ -290,8 +290,7 @@ fn surface_importer_imports_windows_shared_texture_and_signals_fence() {
     #[allow(unsafe_code)]
     // SAFETY: borrows the live DX12 device to create a shared texture and shared fence for this test.
     let (tex_name, _tex_res, tex_handle, fence_name, fence, fence_handle) = unsafe {
-        let hal = gpu.device.as_hal::<rune_gpu::hal::api::Dx12>().expect("DX12 backend");
-        let raw = hal.raw_device();
+        let raw = gpu.device.try_raw_d3d12_device().expect("DX12 backend");
         let pid = std::process::id();
         let tex_name = format!("Local\\rune-importer-test-tex-{pid}");
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };

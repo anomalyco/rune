@@ -244,7 +244,7 @@ fn apply_edr_metadata_to_layer(layer: &CAMetalLayer, metadata: Option<&EdrMetada
 /// Attaches or clears `CAMetalLayer.EDRMetadata` on `surface` (works on both Rune's native Metal
 /// backend and wgpu's Metal backend).
 pub(in super::super) fn set_edr_metadata(
-    surface: &wgpu::Surface<'_>,
+    surface: &crate::Surface<'_>,
     metadata: Option<&EdrMetadata>,
 ) -> bool {
     #[cfg(any(target_os = "macos", target_os = "ios"))]

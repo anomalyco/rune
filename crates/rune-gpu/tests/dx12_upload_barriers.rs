@@ -8,7 +8,7 @@
 //! Run on Windows with:
 //! `cargo test -p rune-gpu --features direct-dx12 --test dx12_upload_barriers`
 
-#![cfg(all(target_os = "windows", feature = "direct-dx12"))]
+#![cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
 
 use rune_gpu::dx12::types::{
     BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Color,
@@ -162,6 +162,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             layout: &pl,
             module: &shader,
             entry_point: "cs_main",
+            constants: &[],
         })
         .expect("compute pipeline");
 
@@ -580,6 +581,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             layout: &pl,
             module: &shader,
             entry_point: "cs_main",
+            constants: &[],
         })
         .expect("combo cp");
 

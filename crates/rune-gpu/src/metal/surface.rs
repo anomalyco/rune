@@ -148,6 +148,15 @@ enum ResolvedColorSpace {
 /// `target` must hold a valid, non-null, live `CALayer`, AppKit `NSView`, or UIKit `UIView`
 /// handle for the duration of this call; AppKit and UIKit view targets must be created on the
 /// main thread.
+/// Wraps a non-null `CALayer` / `CAMetalLayer` pointer into a retained `CAMetalLayer`.
+///
+/// # Safety
+/// `ptr` must be a live `CALayer` / `CAMetalLayer` pointer.
+pub(super) unsafe fn from_ca_layer_direct(ptr: std::ptr::NonNull<std::ffi::c_void>) -> Retained<CAMetalLayer> {
+    // SAFETY: caller upholds live `CALayer` / `CAMetalLayer` pointer invariant.
+    unsafe { raw_layer::from_ca_layer(ptr) }
+}
+
 pub(super) fn from_layer_direct(layer: Retained<CAMetalLayer>) -> MetalSurface {
     let id = NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed);
     MetalSurface {
@@ -191,10 +200,12 @@ pub(super) fn display_hdr_info_direct(layer: &CAMetalLayer) -> wgpu::DisplayHdrI
     hosting::display_hdr_info_for_layer(layer).unwrap_or_default()
 }
 
+#[cfg_attr(not(wgpu_backend), allow(dead_code))]
 fn from_metal_layer(layer: Retained<CAMetalLayer>) -> DispatchSurface {
     DispatchSurface::custom(from_layer_direct(layer))
 }
 
+#[cfg_attr(not(wgpu_backend), allow(dead_code))]
 pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurface {
     // SAFETY: caller guarantees `target` holds a live layer or view (on the main thread for AppKit/UIKit views).
     let layer = unsafe {
@@ -212,6 +223,7 @@ pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurfac
 /// One-shot `InstanceInterface` wrapper used by [`create_surface_from_layer`] to construct a
 /// `wgpu::Surface<'static>` directly from a `CALayer` pointer without `wgpu/metal`'s
 /// `SurfaceTargetUnsafe::CoreAnimationLayer` variant.
+#[cfg_attr(not(wgpu_backend), allow(dead_code))]
 struct CaLayerSurfaceFactory(std::ptr::NonNull<std::ffi::c_void>);
 send_sync!(CaLayerSurfaceFactory);
 super::shader::debug_stub!(CaLayerSurfaceFactory);
@@ -241,6 +253,7 @@ impl InstanceInterface for CaLayerSurfaceFactory {
 ///
 /// `layer` must be a valid, live `CALayer` / `CAMetalLayer` pointer that outlives the returned
 /// surface.
+#[cfg_attr(not(wgpu_backend), allow(dead_code))]
 pub(crate) unsafe fn create_surface_from_layer(layer: *mut std::ffi::c_void) -> Result<wgpu::Surface<'static>, String> {
     let Some(ptr) = std::ptr::NonNull::new(layer) else {
         return Err("null CAMetalLayer pointer".into());
@@ -610,16 +623,28 @@ impl SurfaceOutputDetailInterface for MetalOutput {
 
 /// Fast-path update of `max_in_flight` and `CAMetalLayer.maximumDrawableCount` for a
 /// configured Rune native Metal surface without running a full `Surface::configure`.
-pub fn set_surface_frame_latency(surface: &wgpu::Surface<'_>, max_in_flight: u32) -> bool {
-    surface
-        .as_custom::<MetalSurface>()
-        .is_some_and(|metal| metal.set_frame_latency(max_in_flight))
+pub fn set_surface_frame_latency(surface: &crate::Surface<'_>, max_in_flight: u32) -> bool {
+    #[cfg(direct_metal)]
+    {
+        surface.raw.set_frame_latency(max_in_flight)
+    }
+    #[cfg(wgpu_backend)]
+    {
+        surface
+            .as_custom::<MetalSurface>()
+            .is_some_and(|metal| metal.set_frame_latency(max_in_flight))
+    }
+    #[cfg(not(any(direct_metal, wgpu_backend)))]
+    {
+        let _ = (surface, max_in_flight);
+        false
+    }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, wgpu_backend, target_os = "macos"))]
 #[path = "surface_cache_tests.rs"]
 mod surface_cache_tests;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, wgpu_backend, target_os = "macos"))]
 #[path = "surface_latency_tests.rs"]
 mod surface_latency_tests;

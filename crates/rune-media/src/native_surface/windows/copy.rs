@@ -7,7 +7,6 @@ use super::{COPY_SLOTS, format};
 use crate::native_surface::{Format, pipeline};
 use ::windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use std::sync::{Arc, Weak};
-use rune_gpu::hal::api::Dx12;
 
 /// Cached `rune_gpu::Texture` HAL wrapper(s) over an opened shared `ID3D12Resource`, created once per
 /// handle open and reused across frames instead of creating and dropping ephemeral `rune_gpu::Texture`
@@ -156,27 +155,12 @@ pub(super) fn wrap_shared_resource(
         let mut desc = pipeline::descriptor(width, height, plane_formats[0]);
         desc.size.depth_or_array_layers = array_size;
         desc.usage = rune_gpu::TextureUsages::COPY_SRC;
-        // SAFETY: `resource` was opened on `device` and validated against `desc`.
-        let hal = unsafe {
-            rune_gpu::hal::dx12::Device::texture_from_raw(
-                resource.clone(),
-                desc.format,
-                desc.dimension,
-                desc.size,
-                desc.mip_level_count,
-                desc.sample_count,
-            )
-        };
         let initial_state = if array_size == 1 {
-            // Single-slice shared resource enters and leaves each submission in COMMON (`PRESENT`).
-            rune_gpu::TextureUses::PRESENT
+            ::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON
         } else {
-            // Multi-slice shared array relies on D3D12 implicit COMMON -> COPY_SOURCE promotion
-            // and post-submission decay back to COMMON.
-            rune_gpu::TextureUses::COPY_SRC
+            ::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_SOURCE
         };
-        // SAFETY: `hal` matches `desc` and belongs to `device`.
-        let source = unsafe { device.create_texture_from_hal::<Dx12>(hal, &desc, initial_state) };
+        let source = device.texture_from_d3d12(resource.clone(), &desc, initial_state);
         return CachedSourceTextures::Single(source);
     }
     let (cw, ch) = (width / 2, height / 2);
@@ -184,24 +168,12 @@ pub(super) fn wrap_shared_resource(
         let mut desc = pipeline::descriptor(w, h, tex_fmt);
         desc.size.depth_or_array_layers = array_size;
         desc.usage = rune_gpu::TextureUsages::COPY_SRC;
-        // SAFETY: `res` is a validated 2D single-mip NV12/P010 texture of `width`x`height` with
-        // `array_size` slices on `device`; `plane_idx` selects luma (0) or chroma (1).
-        let hal = unsafe {
-            rune_gpu::hal::dx12::Device::texture_from_raw(
-                res,
-                desc.format,
-                desc.dimension,
-                desc.size,
-                desc.mip_level_count,
-                desc.sample_count,
-            )
-        }
-        .with_plane_slice(plane_idx);
-        // Register as `COPY_SRC` so wgpu emits no redundant aliased transition barriers: D3D12
-        // implicitly promotes shared resources from COMMON to COPY_SOURCE on read and decays them
-        // back to COMMON after `ExecuteCommandLists`.
-        // SAFETY: `hal` matches `desc` and is only read via `CopyTextureRegion`.
-        unsafe { device.create_texture_from_hal::<Dx12>(hal, &desc, rune_gpu::TextureUses::COPY_SRC) }
+        device.texture_from_d3d12_plane(
+            res,
+            &desc,
+            ::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+            plane_idx,
+        )
     };
     let src_y = wrap_plane(resource.clone(), width, height, plane_formats[0], 0);
     let src_uv = wrap_plane(resource.clone(), cw, ch, plane_formats[1], 1);

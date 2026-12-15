@@ -12,7 +12,7 @@
 #![allow(unsafe_code)]
 
 pub mod command;
-mod convert;
+pub(crate) mod convert;
 mod pipeline_direct;
 pub mod resources;
 pub mod surface;
@@ -33,11 +33,10 @@ use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTexture};
 
 pub use raw_window_handle as rwh;
 
-pub use crate::error_hub::{DeviceLostCallback, ErrorScopeGuard, UncapturedErrorHandler};
+pub use crate::error_hub::{ErrorScopeGuard, UncapturedErrorHandler};
 use crate::types::{
-    AdapterInfo, AllocatorReport, Backends, BufferDescriptor, CommandEncoderDescriptor,
-    CreateSurfaceError, DeviceDescriptor, DeviceKey, DownlevelCapabilities, ErrorFilter,
-    ExternalTextureDescriptor, ExternalTextureParams, Features, InstanceDescriptor,
+    AdapterInfo, AllocatorReport, Backends, BufferDescriptor, CreateSurfaceError, DeviceDescriptor, DeviceKey, DownlevelCapabilities, ErrorFilter,
+    ExternalTextureParams, Features, InstanceDescriptor,
     InternalCounters, Label, Limits, PipelineCacheDescriptor, PollError, PollStatus, PollType,
     PresentationTimestamp, QuerySetDescriptor, QueryType, RequestAdapterError,
     RequestAdapterOptions, RequestDeviceError, SamplerDescriptor, ShaderModuleDescriptor,
@@ -72,13 +71,35 @@ pub use resources::{
 pub type TextureDescriptor<'a> =
     crate::types::TextureDescriptor<crate::types::Label<'a>, &'a [crate::types::TextureFormat]>;
 
-#[derive(Clone, Debug, Default)]
-pub struct Instance;
+/// Single-lifetime `ExternalTextureDescriptor<'a>` alias matching `wgpu::ExternalTextureDescriptor<'a>`.
+pub type ExternalTextureDescriptor<'a> =
+    crate::types::ExternalTextureDescriptor<crate::types::Label<'a>>;
+
+/// Single-lifetime `CommandEncoderDescriptor<'a>` alias matching `wgpu::CommandEncoderDescriptor<'a>`.
+pub type CommandEncoderDescriptor<'a> =
+    crate::types::CommandEncoderDescriptor<crate::types::Label<'a>>;
+
+#[derive(Clone, Debug)]
+pub struct Instance {
+    id: DeviceKey,
+    backends: Backends,
+}
+impl PartialEq for Instance {
+    fn eq(&self, other: &Self) -> bool { self.id == other.id }
+}
+impl Eq for Instance {}
+
+impl Default for Instance {
+    fn default() -> Self {
+        Self { id: DeviceKey::next(), backends: Backends::METAL }
+    }
+}
 
 impl Instance {
     #[must_use]
-    pub fn new(_desc: InstanceDescriptor) -> Self {
-        Self
+    pub fn new(desc: InstanceDescriptor) -> Self {
+        super::init_direct_hooks();
+        Self { id: DeviceKey::next(), backends: desc.backends }
     }
 
     #[must_use]
@@ -87,7 +108,7 @@ impl Instance {
     }
 
     pub fn enumerate_adapters(&self, backends: Backends) -> Ready<Vec<Adapter>> {
-        if !backends.contains(Backends::METAL) {
+        if !(self.backends & backends).contains(Backends::METAL) {
             return ready(Vec::new());
         }
         ready(
@@ -102,6 +123,16 @@ impl Instance {
         &self,
         options: &RequestAdapterOptions<&Surface<'_>>,
     ) -> Ready<Result<Adapter, RequestAdapterError>> {
+        if !self.backends.contains(Backends::METAL) || options.force_fallback_adapter {
+            return ready(Err(RequestAdapterError::NotFound {
+                active_backends: self.backends & Backends::METAL,
+                requested_backends: self.backends,
+                supported_backends: Backends::METAL,
+                no_fallback_backends: if options.force_fallback_adapter { Backends::METAL } else { Backends::empty() },
+                no_adapter_backends: Backends::empty(),
+                incompatible_surface_backends: Backends::empty(),
+            }));
+        }
         let Some(dev) = super::preferred(super::devices(), convert::to_wgpu_power_pref(options.power_preference)) else {
             return ready(Err(RequestAdapterError::NotFound {
                 active_backends: Backends::METAL,
@@ -291,6 +322,13 @@ impl Device {
         &self.0.shared.device
     }
 
+    /// Fallible borrow of the underlying Apple `id<MTLDevice>` (uniform across `direct_metal` and `direct_noop`).
+    #[inline]
+    #[must_use]
+    pub fn try_raw_metal_device(&self) -> Option<&ProtocolObject<dyn MTLDevice>> {
+        Some(&self.0.shared.device)
+    }
+
     /// Wraps an externally created `id<MTLTexture>` (e.g. CoreVideo or Mach surface) with an
     /// `owner` keeping its backing memory valid until GPU completion.
     #[must_use]
@@ -381,8 +419,11 @@ impl Device {
         self.0.shared.error_hub.on_uncaptured_error(handler);
     }
 
-    pub fn set_device_lost_callback(&self, cb: DeviceLostCallback) {
-        self.0.shared.error_hub.set_device_lost_callback(cb);
+    pub fn set_device_lost_callback(
+        &self,
+        cb: impl FnOnce(crate::types::DeviceLostReason, String) + Send + 'static,
+    ) {
+        self.0.shared.error_hub.set_device_lost_callback(Box::new(cb));
     }
 
     pub fn destroy(&self) {
@@ -479,11 +520,16 @@ impl Device {
             .iter()
             .map(|slot| slot.map(|l| &*l.raw))
             .collect();
+        let saved_layouts: Vec<Option<BindGroupLayout>> = desc
+            .bind_group_layouts
+            .iter()
+            .map(|slot| slot.cloned())
+            .collect();
         match RawPipelineLayout::try_from_groups(&groups, desc.immediate_size) {
-            Ok(pl) => PipelineLayout { raw: Some(Arc::new(pl)) },
+            Ok(pl) => PipelineLayout { raw: Some(Arc::new(pl)), layouts: saved_layouts },
             Err(msg) => {
                 self.0.shared.error_hub.report_validation(msg);
-                PipelineLayout { raw: None }
+                PipelineLayout { raw: None, layouts: saved_layouts }
             }
         }
     }
@@ -506,12 +552,18 @@ impl Device {
 
     #[must_use]
     pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline {
-        pipeline_direct::create_render_pipeline_direct(&self.0.shared, desc)
+        let raw = pipeline_direct::create_render_pipeline_direct(&self.0.shared, desc);
+        let layouts = desc.layout.map(|pl| pl.layouts.clone()).unwrap_or_default();
+        RenderPipeline::new(raw.0.raw.clone(), layouts)
     }
 
     #[must_use]
     pub fn create_compute_pipeline(&self, desc: &ComputePipelineDescriptor<'_>) -> ComputePipeline {
-        pipeline_direct::create_compute_pipeline_direct(&self.0.shared, desc)
+        let mut pipe = pipeline_direct::create_compute_pipeline_direct(&self.0.shared, desc);
+        if let Some(pl) = desc.layout {
+            pipe.layouts = pl.layouts.clone();
+        }
+        pipe
     }
 
     /// # Safety
@@ -554,7 +606,7 @@ impl Device {
     #[must_use]
     pub fn create_external_texture(
         &self,
-        desc: &ExternalTextureDescriptor<Label<'_>>,
+        desc: &ExternalTextureDescriptor<'_>,
         planes: &[&TextureView],
     ) -> ExternalTexture {
         let params = ExternalTextureParams::from_desc(desc);
@@ -580,7 +632,7 @@ impl Device {
     }
 
     #[must_use]
-    pub fn create_command_encoder(&self, desc: &CommandEncoderDescriptor<Label<'_>>) -> CommandEncoder {
+    pub fn create_command_encoder(&self, desc: &CommandEncoderDescriptor<'_>) -> CommandEncoder {
         CommandEncoder::new(self.0.shared.clone(), MetalEncoder::new(self.0.shared.clone(), desc.label))
     }
 

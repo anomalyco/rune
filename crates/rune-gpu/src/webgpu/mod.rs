@@ -38,24 +38,7 @@ pub use device::{WebGpuAdapter, WebGpuDevice, WebGpuInstance, raw_js_device};
 #[cfg(direct_webgpu)]
 pub use resources::WebGpuQueue;
 
-/// Write-only slice view matching `wgpu::WriteOnly` for mapped staging writes.
-pub struct WriteOnly<'a, T: ?Sized>(&'a mut T);
-
-impl<'a, T: ?Sized> WriteOnly<'a, T> {
-    #[inline] pub fn new(inner: &'a mut T) -> Self { Self(inner) }
-}
-
-impl<'a, T> WriteOnly<'a, [T]> {
-    #[inline] #[must_use] pub fn len(&self) -> usize { self.0.len() }
-    #[inline] #[must_use] pub fn is_empty(&self) -> bool { self.0.is_empty() }
-    #[inline] pub fn slice<I: core::slice::SliceIndex<[T], Output = [T]>>(&mut self, bounds: I) -> WriteOnly<'_, [T]> { WriteOnly(&mut self.0[bounds]) }
-    #[inline] pub fn copy_from_slice(&mut self, src: &[T]) where T: Copy { self.0.copy_from_slice(src); }
-    #[inline] pub fn fill(&mut self, value: T) where T: Clone { self.0.fill(value); }
-    #[inline] pub fn into_chunks<const N: usize>(self) -> (WriteOnly<'a, [[T; N]]>, WriteOnly<'a, [T]>) {
-        let (chunks, rem) = self.0.as_chunks_mut::<N>();
-        (WriteOnly(chunks), WriteOnly(rem))
-    }
-}
+pub use crate::types::WriteOnly;
 
 static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -557,6 +540,14 @@ pub mod exports {
     /// Single-lifetime `TextureDescriptor<'a>` alias matching `wgpu::TextureDescriptor<'a>`.
     pub type TextureDescriptor<'a> =
         crate::types::TextureDescriptor<crate::types::Label<'a>, &'a [crate::types::TextureFormat]>;
+
+    /// Single-lifetime `ExternalTextureDescriptor<'a>` alias matching `wgpu::ExternalTextureDescriptor<'a>`.
+    pub type ExternalTextureDescriptor<'a> =
+        crate::types::ExternalTextureDescriptor<crate::types::Label<'a>>;
+
+    /// Single-lifetime `CommandEncoderDescriptor<'a>` alias matching `wgpu::CommandEncoderDescriptor<'a>`.
+    pub type CommandEncoderDescriptor<'a> =
+        crate::types::CommandEncoderDescriptor<crate::types::Label<'a>>;
 
     pub use super::command::{
         ComputePassDescriptor, ComputePassTimestampWrites, RenderBundleEncoderDescriptor,

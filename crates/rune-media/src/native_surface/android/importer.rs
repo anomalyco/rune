@@ -10,7 +10,6 @@ use crate::native_surface::fence;
 use crate::native_surface::pipeline::completion::{OnRead, ReadWorker};
 use std::sync::Arc;
 use std::time::Duration;
-use rune_gpu::hal::api::Vulkan;
 
 mod pools;
 mod submit;
@@ -78,10 +77,9 @@ impl Importer {
                     .into(),
             );
         }
-        // SAFETY: read-only query of Vulkan queue family index on live device.
-        let queue_family_index = unsafe { device.as_hal::<Vulkan>() }
-            .ok_or("AHardwareBuffer import needs wgpu's Vulkan backend")?
-            .queue_family_index();
+        let queue_family_index = device
+            .try_graphics_queue_family()
+            .ok_or("AHardwareBuffer import needs Rune's Vulkan backend")?;
         let external_queue_family =
             ExternalQueueFamily::from_extension_support(caps.queue_family_foreign);
         let reads = ReadWorker::spawn_device("rune-ahb-read", device.clone(), READ_TIMEOUT)

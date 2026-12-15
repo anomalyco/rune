@@ -264,6 +264,7 @@ pub struct Dx12Texture {
     pub dimension: types::TextureDimension,
     pub format: types::TextureFormat,
     pub usage: types::TextureUsages,
+    pub plane_slice: u32,
     pub(crate) subresource_states: Arc<Mutex<Vec<D3D12_RESOURCE_STATES>>>,
     pub(crate) copy_subrects: Arc<Mutex<Vec<[u32; 4]>>>,
     pub(crate) device: ID3D12Device,
@@ -349,6 +350,7 @@ impl Dx12Texture {
             dimension: desc.dimension,
             format: desc.format,
             usage: desc.usage,
+            plane_slice: 0,
             subresource_states: Arc::new(Mutex::new(vec![D3D12_RESOURCE_STATE_COMMON; sub_count])),
             copy_subrects: Arc::new(Mutex::new(Vec::new())),
             device: device.clone(),
@@ -357,6 +359,7 @@ impl Dx12Texture {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn from_existing(
         device: ID3D12Device,
         heaps: Arc<DescriptorHeaps>,
@@ -364,13 +367,25 @@ impl Dx12Texture {
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
         initial_state: D3D12_RESOURCE_STATES,
     ) -> Self {
+        Self::from_existing_plane(device, heaps, resource, desc, initial_state, 0)
+    }
+
+    pub(crate) fn from_existing_plane(
+        device: ID3D12Device,
+        heaps: Arc<DescriptorHeaps>,
+        resource: ID3D12Resource,
+        desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
+        initial_state: D3D12_RESOURCE_STATES,
+        plane_slice: u32,
+    ) -> Self {
         let mips = desc.mip_level_count.max(1);
         let array_layers = if desc.dimension == types::TextureDimension::D3 {
             1
         } else {
             desc.size.depth_or_array_layers.max(1)
         };
-        let sub_count = (mips as usize) * (array_layers as usize);
+        let planes = (plane_slice as usize).saturating_add(1);
+        let sub_count = (mips as usize) * (array_layers as usize) * planes;
         Self {
             resource,
             size: desc.size,
@@ -380,6 +395,7 @@ impl Dx12Texture {
             dimension: desc.dimension,
             format: desc.format,
             usage: desc.usage,
+            plane_slice,
             subresource_states: Arc::new(Mutex::new(vec![initial_state; sub_count])),
             copy_subrects: Arc::new(Mutex::new(Vec::new())),
             device,
@@ -433,7 +449,9 @@ impl Dx12Texture {
 
     #[inline]
     pub fn calc_subresource(&self, mip_level: u32, array_layer: u32) -> u32 {
-        mip_level + array_layer * self.mip_level_count
+        mip_level
+            + array_layer * self.mip_level_count
+            + self.plane_slice * self.mip_level_count * self.array_layer_count
     }
 
     /// Returns the currently committed D3D12 resource state of `subresource` (updated on `submit`).
@@ -591,7 +609,7 @@ impl Dx12Texture {
                     srv_desc.Anonymous.Texture2D = D3D12_TEX2D_SRV {
                         MostDetailedMip: base_mip,
                         MipLevels: mip_count,
-                        PlaneSlice: desc.aspect.to_plane().unwrap_or(0),
+                        PlaneSlice: desc.aspect.to_plane().unwrap_or(self.plane_slice),
                         ResourceMinLODClamp: 0.0,
                     };
                 }
@@ -602,7 +620,7 @@ impl Dx12Texture {
                         MipLevels: mip_count,
                         FirstArraySlice: base_layer,
                         ArraySize: layer_count,
-                        PlaneSlice: 0,
+                        PlaneSlice: desc.aspect.to_plane().unwrap_or(self.plane_slice),
                         ResourceMinLODClamp: 0.0,
                     };
                 }

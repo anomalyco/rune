@@ -179,6 +179,14 @@ impl Dx12Instance {
             .with_waitable_mode(self.waitable_mode.clone())
     }
 
+    /// Wraps a live `IDXGIAdapter1` enumerated from this instance's DXGI factory without creating
+    /// a D3D12 device.
+    pub fn wrap_dxgi_adapter(&self, raw: IDXGIAdapter1) -> Option<Dx12Adapter> {
+        // SAFETY: `raw` is a live `IDXGIAdapter1`.
+        let desc = unsafe { raw.GetDesc1() }.ok()?;
+        Some(self.wrap_adapter(raw, desc))
+    }
+
     fn wrap_adapter(&self, raw: IDXGIAdapter1, desc: DXGI_ADAPTER_DESC1) -> Dx12Adapter {
         let name = decode_adapter_name(&desc);
         let is_software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0
@@ -228,6 +236,10 @@ impl Dx12Adapter {
 
     pub fn luid(&self) -> LUID {
         self.desc.AdapterLuid
+    }
+
+    pub fn raw_dxgi_adapter(&self) -> &IDXGIAdapter1 {
+        &self.raw
     }
 
     #[must_use]
@@ -536,12 +548,23 @@ impl Dx12Device {
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
         initial_state: D3D12_RESOURCE_STATES,
     ) -> Dx12Texture {
-        Dx12Texture::from_existing(
+        self.texture_from_raw_plane(resource, desc, initial_state, 0)
+    }
+
+    pub fn texture_from_raw_plane(
+        &self,
+        resource: ID3D12Resource,
+        desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
+        initial_state: D3D12_RESOURCE_STATES,
+        plane_slice: u32,
+    ) -> Dx12Texture {
+        Dx12Texture::from_existing_plane(
             self.raw.clone(),
             Arc::clone(&self.heaps),
             resource,
             desc,
             initial_state,
+            plane_slice,
         )
     }
 
