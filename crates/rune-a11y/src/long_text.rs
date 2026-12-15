@@ -14,7 +14,7 @@ use crate::tree::NodeRef;
 mod drawn;
 
 pub use drawn::{
-    DrawnLine, DrawnState, bounding_boxes, byte_at_point, drawn_lines, drawn_state,
+    DrawnLine, DrawnState, bounding_boxes, byte_at_point, content_key, drawn_lines, drawn_state,
     is_visual_line_end, spelling_in_range, spelling_run_at, spelling_spans,
 };
 use drawn::{bands, line_is_hard_end, visual_lines};
@@ -46,6 +46,7 @@ struct Checkpoints {
     content_key: u64,
     len: usize,
     edge: [u8; 32],
+    total_usv: usize,
     marks: Vec<Mark>,
 }
 
@@ -73,9 +74,13 @@ fn edge_sample(s: &str) -> [u8; 32] {
     out
 }
 
-fn with_checkpoints<R>(s: &str, content_key: u64, f: impl FnOnce(&[Mark]) -> R) -> R {
+fn with_checkpoints_total<R>(
+    s: &str,
+    content_key: u64,
+    f: impl FnOnce(&[Mark], Option<usize>) -> R,
+) -> R {
     if content_key == 0 || s.len() <= CHECKPOINT_STRIDE {
-        return f(&[Mark { byte: 0, utf16: 0, usv: 0, newlines: 0 }]);
+        return f(&[Mark { byte: 0, utf16: 0, usv: 0, newlines: 0 }], None);
     }
     let edge = edge_sample(s);
     CHECKPOINTS.with(|cell| {
@@ -86,18 +91,20 @@ fn with_checkpoints<R>(s: &str, content_key: u64, f: impl FnOnce(&[Mark]) -> R) 
             .flatten()
             .find(|c| c.content_key == content_key && c.len == s.len() && c.edge == edge)
         {
-            return f(hit.marks.as_slice());
+            return f(hit.marks.as_slice(), Some(hit.total_usv));
         }
         let mut marks = Vec::with_capacity(s.len() / CHECKPOINT_STRIDE + 2);
         marks.push(Mark { byte: 0, utf16: 0, usv: 0, newlines: 0 });
+        let mut usv = 0usize;
         let mut utf16 = 0usize;
         let mut newlines = 0usize;
         let mut next_at = CHECKPOINT_STRIDE;
-        for (usv, (k, ch)) in s.char_indices().enumerate() {
+        for (k, ch) in s.char_indices() {
             if k >= next_at {
                 marks.push(Mark { byte: k, utf16, usv, newlines });
                 next_at = k + CHECKPOINT_STRIDE;
             }
+            usv += 1;
             utf16 += ch.len_utf16();
             if ch == '\n' {
                 newlines += 1;
@@ -109,13 +116,18 @@ fn with_checkpoints<R>(s: &str, content_key: u64, f: impl FnOnce(&[Mark]) -> R) 
             content_key,
             len: s.len(),
             edge,
+            total_usv: usv,
             marks,
         });
-        let marks = ring.slots[idx]
+        let (marks, total) = ring.slots[idx]
             .as_ref()
-            .map_or(&[][..], |c| c.marks.as_slice());
-        f(marks)
+            .map_or((&[][..], None), |c| (c.marks.as_slice(), Some(c.total_usv)));
+        f(marks, total)
     })
+}
+
+fn with_checkpoints<R>(s: &str, content_key: u64, f: impl FnOnce(&[Mark]) -> R) -> R {
+    with_checkpoints_total(s, content_key, |marks, _| f(marks))
 }
 
 /// Returns the text value and self-targeted selection when `node` uses Rune's long-text protocol.
@@ -567,9 +579,21 @@ impl<'a> Text<'a> {
         self.from_utf16_with(units, 0)
     }
 
+    pub fn usv_count_with(self, key: u64) -> usize {
+        with_checkpoints_total(self.0, key, |_, total| total.unwrap_or_else(|| usv_len(self.0)))
+    }
+
     pub fn usv_with(self, i: usize, key: u64) -> usize {
         let i = self.clamp(i);
-        with_checkpoints(self.0, key, |marks| {
+        if i == 0 {
+            return 0;
+        }
+        with_checkpoints_total(self.0, key, |marks, total| {
+            if i == self.0.len()
+                && let Some(total) = total
+            {
+                return total;
+            }
             let idx = marks.partition_point(|m| m.byte <= i).saturating_sub(1);
             let m = marks
                 .get(idx)
@@ -620,6 +644,38 @@ impl<'a> Text<'a> {
     #[inline]
     pub fn from_usv(self, count: usize) -> usize {
         self.from_usv_with(count, 0)
+    }
+
+    /// Converts Unicode scalar value index `target` to a UTF-8 byte offset, returning `None`
+    /// when `target` exceeds the text's USV count.
+    pub fn checked_from_usv_with(self, target: usize, key: u64) -> Option<usize> {
+        if target == 0 {
+            return Some(0);
+        }
+        with_checkpoints_total(self.0, key, |marks, total| {
+            if let Some(total) = total {
+                if target > total {
+                    return None;
+                }
+                if target == total {
+                    return Some(self.0.len());
+                }
+            }
+            let idx = marks.partition_point(|m| m.usv <= target).saturating_sub(1);
+            let m = marks
+                .get(idx)
+                .copied()
+                .unwrap_or(Mark { byte: 0, utf16: 0, usv: 0, newlines: 0 });
+            let mut seen = m.usv;
+            let tail = self.0.get(m.byte..).unwrap_or("");
+            for (k, _) in tail.char_indices() {
+                if seen == target {
+                    return Some(m.byte + k);
+                }
+                seen += 1;
+            }
+            (seen == target).then_some(self.0.len())
+        })
     }
 }
 

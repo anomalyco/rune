@@ -352,43 +352,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "atspi"
-version = "0.29.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c77886257be21c9cd89a4ae7e64860c6f0eefca799bb79127913052bd0eefb3d"
-dependencies = [
- "atspi-common",
- "atspi-proxies",
-]
-
-[[package]]
-name = "atspi-common"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20c5617155740c98003016429ad13fe43ce7a77b007479350a9f8bf95a29f63d"
-dependencies = [
- "enumflags2",
- "serde",
- "static_assertions",
- "zbus",
- "zbus-lockstep",
- "zbus-lockstep-macros",
- "zbus_names",
- "zvariant",
-]
-
-[[package]]
-name = "atspi-proxies"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2230e48787ed3eb4088996eab66a32ca20c0b67bbd4fd6cdfe79f04f1f04c9fc"
-dependencies = [
- "atspi-common",
- "serde",
- "zbus",
-]
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1483,17 +1446,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "futures-macro"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.9",
-]
-
-[[package]]
 name = "futures-task"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1506,7 +1458,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
  "futures-core",
- "futures-macro",
  "futures-task",
  "pin-project-lite",
  "slab",
@@ -4127,7 +4078,6 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "rune-a11y",
- "rune-accesskit-unix",
  "rune-accesskit-windows",
  "rune-core",
  "rune-edit",
@@ -4180,38 +4130,17 @@ name = "rune-a11y"
 version = "0.0.1"
 dependencies = [
  "accesskit",
+ "async-channel",
+ "async-executor",
+ "async-io",
+ "futures-lite",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
  "rune-core",
-]
-
-[[package]]
-name = "rune-accesskit-atspi-common"
-version = "0.21.1"
-dependencies = [
- "accesskit",
- "accesskit_consumer",
- "atspi-common",
- "phf",
- "serde",
- "zvariant",
-]
-
-[[package]]
-name = "rune-accesskit-unix"
-version = "0.24.1"
-dependencies = [
- "accesskit",
- "async-channel",
- "async-executor",
- "async-task",
- "atspi",
- "futures-lite",
- "futures-util",
- "rune-accesskit-atspi-common",
  "serde",
  "zbus",
+ "zvariant",
 ]
 
 [[package]]
@@ -4301,6 +4230,7 @@ version = "0.0.1"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
+ "js-sys",
  "libc",
  "naga",
  "objc2",
@@ -4313,8 +4243,11 @@ dependencies = [
  "raw-window-handle",
  "rune-core",
  "rune-staging",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wayland-client",
  "wayland-protocols",
+ "web-sys",
  "wgpu",
  "wgpu-core",
  "wgpu-naga-bridge",
@@ -4733,6 +4666,9 @@ version = "0.0.1"
 dependencies = [
  "brotli-decompressor",
  "bytemuck",
+ "harfrust",
+ "icu_locale_core",
+ "icu_normalizer",
  "icu_properties",
  "icu_segmenter",
  "js-sys",
@@ -4864,6 +4800,8 @@ dependencies = [
  "bitflags 2.13.2",
  "block2",
  "js-sys",
+ "libc",
+ "libloading",
  "log",
  "objc2",
  "objc2-app-kit",
@@ -4873,7 +4811,12 @@ dependencies = [
  "raw-window-handle",
  "rune-core",
  "wasm-bindgen",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "web-sys",
+ "x11rb",
+ "xkbcommon-dl",
 ]
 
 [[package]]
@@ -7051,30 +6994,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zbus-lockstep"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6998de05217a084b7578728a9443d04ea4cd80f2a0839b8d78770b76ccd45863"
-dependencies = [
- "zbus_xml",
- "zvariant",
-]
-
-[[package]]
-name = "zbus-lockstep-macros"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10da05367f3a7b7553c8cdf8fa91aee6b64afebe32b51c95177957efc47ca3a0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "zbus-lockstep",
- "zbus_xml",
- "zvariant",
-]
-
-[[package]]
 name = "zbus_macros"
 version = "5.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7097,18 +7016,6 @@ checksum = "812a12be4ead7a59e18ea8f047d08add0066b73bc62fc1467066a2472ae088dd"
 dependencies = [
  "serde",
  "winnow",
- "zvariant",
-]
-
-[[package]]
-name = "zbus_xml"
-version = "5.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1586c021a01ca0a9216dcd874e546382e156a5cbab5fab6cb5f10087e22682a"
-dependencies = [
- "serde",
- "winnow",
- "zbus_names",
  "zvariant",
 ]
 

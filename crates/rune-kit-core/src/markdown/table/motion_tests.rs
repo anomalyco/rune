@@ -3,6 +3,7 @@ use rune::{Color, Cx, Env, GrowthSpec, PillStyle, Runtime, col};
 
 use super::super::*;
 
+mod arrival_tests;
 mod entry_tests;
 
 struct StreamDoc {
@@ -371,10 +372,7 @@ fn closing_table_glides_widest_last_row_preserves_mid_flight_spring_and_handles_
         assert!(w_mid > w_open + 1.0 && w_target - w_mid > 80.0, "final row spring launched: {w_open} -> {w_mid} -> {w_target}");
 
         // Stream ends (`streaming: true -> false`) on the very next SSE event while the spring is in flight.
-        rt.update(|d, tx| {
-            tx.instant();
-            d.streaming = false;
-        });
+        rt.update(|d, tx| { tx.instant(); d.streaming = false; });
         rt.frame(dt);
         let w_after_end = table_outer(&rt).rect[2];
         assert!(
@@ -579,10 +577,7 @@ fn aligned_and_rtl_cell_ink_keeps_gliding_when_streaming_ends_mid_flight() {
         let c2_mid = by_suffix(&rt, "/r0/c2");
         assert!(c2_mid.target[2] - c2_mid.rect[2] > 60.0, "spring is mid-flight before stream end: {c2_mid:?}");
 
-        rt.update(|d, tx| {
-            tx.instant();
-            d.streaming = false;
-        });
+        rt.update(|d, tx| { tx.instant(); d.streaming = false; });
 
         let mut prev_code_right = cell_ink_bounds(&rt, c2_mid.rect, 1.0, "mid `42`").1;
         for step in 0..120 {

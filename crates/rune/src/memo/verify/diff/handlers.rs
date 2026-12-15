@@ -38,6 +38,7 @@ pub(super) fn same_focus_semantic(a: &FocusSpec, b: &FocusSpec) -> bool {
         ring_except,
         default,
         press_on_return,
+        press_on_space_release,
         highlight,
         fill,
         border,
@@ -85,6 +86,7 @@ pub(super) fn same_focus_semantic(a: &FocusSpec, b: &FocusSpec) -> bool {
         && a.ring_except == *ring_except
         && a.default == *default
         && a.press_on_return == *press_on_return
+        && a.press_on_space_release == *press_on_space_release
         && a.highlight == *highlight
         && a.fill == *fill
         && a.border == *border
@@ -478,6 +480,7 @@ fn diff_handlers_rare(
         on_visible,
         on_intersection,
         on_mount,
+        on_unmount,
         drawn_rect,
         reveal_caret,
         on_scroll_offset,
@@ -608,6 +611,7 @@ fn diff_handlers_rare(
         && a.on_visible.is_some() == on_visible.is_some()
         && a.on_intersection.is_some() == on_intersection.is_some()
         && a.on_mount.is_some() == on_mount.is_some()
+        && a.on_unmount.is_some() == on_unmount.is_some()
         && a.on_scroll_offset.is_some() == on_scroll_offset.is_some()
         && a.selection_copy.is_some() == selection_copy.is_some()
         && a.selection_copy_html.is_some() == selection_copy_html.is_some()

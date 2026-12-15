@@ -1,5 +1,5 @@
 use crate::el::InputSpec;
-use crate::tooling::test_alloc::{ReleaseCheck, allocs, watch_release};
+use crate::tooling::test_alloc::{ReleaseCheck, allocs, peak_delta, watch_release};
 use crate::{Cx, El, Env, Key, KeyEvent, Mods, RetainedRegion, Runtime, TextEdit, TextStyle, col, el, memo, text, text_input};
 
 fn editor_node_text<'a, S>(rt: &'a Runtime<S>, key: &str) -> &'a String {
@@ -759,7 +759,11 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
     InputSpec::reset_pool_stats();
     for step in 1..=3 {
         rt_memo.update(|s, _| s.tick += 1);
-        rt_memo.frame(step as f64 / 60.0);
+        let (_, peak) = peak_delta(|| rt_memo.frame(step as f64 / 60.0));
+        assert!(
+            peak < 256 * 1024,
+            "memo step {step}: unchanged memo sibling commit must not CoW-clone 1 MiB InputSpec (peak={peak})",
+        );
         assert_eq!(
             editor_node_text(&rt_memo, "big-memo-doc").as_ptr(),
             memo_ptr,
@@ -799,7 +803,11 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
             tx.instant();
             s.sibling_region.invalidate();
         });
-        rt_ret.frame(step as f64 / 60.0);
+        let (_, peak) = peak_delta(|| rt_ret.frame(step as f64 / 60.0));
+        assert!(
+            peak < 256 * 1024,
+            "retained step {step}: sibling RetainedRegion splice must not CoW-clone 1 MiB InputSpec (peak={peak})",
+        );
         let stats = rt_ret.retained_stats();
         assert_eq!(
             (stats.splices, stats.fallbacks, stats.regions_rebuilt),
@@ -819,4 +827,112 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
         assert_eq!(InputSpec::pool_stats(), (0, 0));
     }
     drop(rt_ret);
+}
+
+fn acquire_snapshot_view(s: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+    let style = TextStyle::new(14.0, 400.0);
+    let spec = InputSpec::acquire_snapshot(s);
+    col().size(640.0, 480.0).child(
+        spec.into_text_input(style)
+            .key("acquired")
+            .w(600.0)
+            .on_edit(|e: &mut TextEdit| e),
+    )
+}
+
+#[test]
+fn acquire_snapshot_and_into_text_input_reuse_pool_with_zero_misses_and_evict_secure() {
+    std::thread::spawn(|| {
+        InputSpec::clear_pool();
+        InputSpec::reset_pool_stats();
+
+        let mut doc = TextEdit::new(make_ascii_doc(128 * 1024));
+        doc.focused = true;
+        let initial_len = doc.text.len();
+
+        let mut rt = Runtime::new(
+            doc,
+            acquire_snapshot_view,
+            (640.0, 480.0),
+            Env::new(true, 1.0),
+        );
+
+        // Frame 0: pool miss, exact-fit capacity on unedited mount.
+        rt.frame(0.0);
+        assert_eq!(InputSpec::pool_stats(), (0, 1));
+        assert_eq!(editor_node_text(&rt, "acquired").capacity(), initial_len);
+
+        // Warm 3 edit frames so both ping-pong buffers hold bounded editing slack.
+        for w in 1..=2 {
+            rt.update(|s, _| s.insert("w"));
+            rt.frame(w as f64 / 60.0);
+        }
+        let ptr_a = editor_node_text(&rt, "acquired").as_ptr();
+        let cap_a = editor_node_text(&rt, "acquired").capacity();
+
+        rt.update(|s, _| s.insert("w"));
+        rt.frame(3.0 / 60.0);
+        let ptr_b = editor_node_text(&rt, "acquired").as_ptr();
+        assert_ne!(ptr_a, ptr_b);
+        assert_eq!(InputSpec::pool_len(), 1);
+        assert_eq!(
+            InputSpec::pool_leased_bytes(),
+            std::mem::size_of::<InputSpec>() + cap_a,
+        );
+
+        // Steady Key::Text, Ime::Commit, paste, and Cmd+Z undo ping-pong with zero pool misses.
+        InputSpec::reset_pool_stats();
+        let mut step = 0usize;
+        let mut frame_idx = 4usize;
+        let check = |rt: &Runtime<TextEdit>, step: &mut usize| {
+            let t = editor_node_text(rt, "acquired");
+            let expected = if *step % 2 == 0 { ptr_a } else { ptr_b };
+            assert_eq!(t.as_ptr(), expected, "step {step}: acquire_snapshot reallocated");
+            assert!(t.capacity() <= t.len() + 256 * 1024 + 4096);
+            *step += 1;
+        };
+
+        for _ in 0..2 {
+            rt.key(KeyEvent { key: Key::Text("x".into()), mods: Mods::default() });
+            rt.frame(frame_idx as f64 / 60.0);
+            frame_idx += 1;
+            check(&rt, &mut step);
+        }
+        for _ in 0..2 {
+            rt.ime(crate::Ime::Commit("ab".into()));
+            rt.frame(frame_idx as f64 / 60.0);
+            frame_idx += 1;
+            check(&rt, &mut step);
+        }
+        let before_paste = rt.state.text.len();
+        rt.paste("p".repeat(1024));
+        rt.frame(frame_idx as f64 / 60.0);
+        frame_idx += 1;
+        assert_eq!(rt.state.text.len(), before_paste + 1024);
+        check(&rt, &mut step);
+
+        rt.key(KeyEvent { key: Key::Command('z'), mods: Mods::CMD });
+        rt.frame(frame_idx as f64 / 60.0);
+        assert_eq!(rt.state.text.len(), before_paste);
+        check(&rt, &mut step);
+
+        assert_eq!(InputSpec::pool_stats(), (step as u64, 0));
+
+        // Active trim_unused releases parked capacity.
+        rt.core_mut().trim_unused();
+        assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
+
+        // Re-warm pool, then verify secure `acquire_snapshot` evicts the model's pooled slot.
+        rt.update(|s, _| s.insert("z"));
+        rt.frame(20.0 / 60.0);
+        assert_eq!(InputSpec::pool_len(), 1);
+        rt.update(|s, _| s.set_secure(true));
+        rt.frame(21.0 / 60.0);
+        assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
+
+        drop(rt);
+        assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
+    })
+    .join()
+    .unwrap();
 }
