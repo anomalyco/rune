@@ -415,11 +415,14 @@ std::thread_local! {
     static ACTIVE_READY_NOTIFY: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// RAII guard for the post-ready notification window. Tracks re-entrant `Image::wait()` calls on
-/// the current thread and unconditionally broadcasts `WAIT_READY` on drop (including on panic).
+/// RAII guard for decode-completion notification windows. Tracks re-entrant `Image::wait()`
+/// calls on the current thread and unconditionally broadcasts `target_wait` (`WAIT_READY` or
+/// `WAIT_DEFERRED`) on drop, even if a subscriber or waker panics.
 pub(crate) struct ReadyNotifyGuard<'a> {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     state: &'a State,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    target_wait: u8,
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     _marker: std::marker::PhantomData<&'a State>,
 }
@@ -435,7 +438,11 @@ impl Drop for ReadyNotifyGuard<'_> {
                     stack.remove(pos);
                 }
             });
-            self.state.notify_wait_ready();
+            if self.target_wait == WAIT_READY {
+                self.state.notify_wait_ready();
+            } else {
+                self.state.notify_wait_deferred();
+            }
         }
     }
 }
@@ -582,12 +589,21 @@ impl State {
         {
             let ptr = std::ptr::from_ref(self).addr();
             let _ = ACTIVE_READY_NOTIFY.try_with(|stack| stack.borrow_mut().push(ptr));
-            Some(ReadyNotifyGuard { state: self })
+            Some(ReadyNotifyGuard { state: self, target_wait: WAIT_READY })
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
             Some(ReadyNotifyGuard { _marker: std::marker::PhantomData })
         }
+    }
+
+    /// Enters an unwind-safe notification window for a GPU-budget-deferred decode: re-entrant
+    /// `Image::wait()` on this thread returns immediately and `WAIT_DEFERRED` is broadcast on drop.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn begin_deferred_notify(&self) -> ReadyNotifyGuard<'_> {
+        let ptr = std::ptr::from_ref(self).addr();
+        let _ = ACTIVE_READY_NOTIFY.try_with(|stack| stack.borrow_mut().push(ptr));
+        ReadyNotifyGuard { state: self, target_wait: WAIT_DEFERRED }
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -611,10 +627,9 @@ impl State {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn wait_ready(&self) {
         let ptr = std::ptr::from_ref(self).addr();
-        if self.is_ready()
-            && ACTIVE_READY_NOTIFY
-                .try_with(|stack| stack.borrow().contains(&ptr))
-                .unwrap_or(false)
+        if ACTIVE_READY_NOTIFY
+            .try_with(|stack| stack.borrow().contains(&ptr))
+            .unwrap_or(false)
         {
             return;
         }

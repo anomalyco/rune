@@ -364,14 +364,14 @@ impl Image {
         if on_worker && still_non_empty && self.0.gpu_budget_active() {
             match budget_outcome {
                 BudgetTailPublish::NoUploader | BudgetTailPublish::NotBudgeted => {
+                    let _notify = self.0.begin_deferred_notify();
                     self.notify_followers_decoded();
-                    self.0.notify_wait_deferred();
                     crate::gpu_upload::defer_pre_device_tail(Arc::downgrade(&self.0));
                     return false;
                 }
                 BudgetTailPublish::Rejected(rejected_gen) => {
+                    let _notify = self.0.begin_deferred_notify();
                     self.notify_followers_decoded();
-                    self.0.notify_wait_deferred();
                     crate::gpu_upload::defer_rejected_tail(Arc::downgrade(&self.0), rejected_gen);
                     return false;
                 }
@@ -464,11 +464,12 @@ impl Image {
             Some(Err(f)) => (Err(DecodeFailure { error: f.error.clone(), not_found: f.not_found }), false),
             None => (Err(DecodeFailure::from(ImageError("canonical decode cancelled".into()))), false),
         };
-        if self.0.decoded.set(slot).is_ok() && has_mips && !self.0.has_any_live_uploader() {
-            self.0.pixels.notify_all();
-        }
+        let set_ok = self.0.decoded.set(slot).is_ok();
         if deferred {
-            self.0.notify_wait_deferred();
+            let _notify = self.0.begin_deferred_notify();
+            if set_ok && has_mips && !self.0.has_any_live_uploader() {
+                self.0.pixels.notify_all();
+            }
         }
         matches!(self.0.decoded.get(), Some(Ok(_)))
     }
