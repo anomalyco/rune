@@ -423,3 +423,145 @@ fn memo_partial_rebuild_and_lensless_temporary_editor_stay_isolated_without_loop
     .join()
     .unwrap();
 }
+
+#[test]
+fn unkeyed_code_views_in_memo_stay_isolated_when_sibling_zero_is_skipped_and_explicit_waits_for_layout() {
+    std::thread::spawn(|| {
+        let k = Kit::neutral(true);
+        let src = js_fixture();
+
+        // 1. Pre-layout explicit wrap_width must NOT report is_wrap_settled() == true before
+        //    layout observes a positive finite width (both CodeEditor and CodeView).
+        let ed_pre = CodeLayoutHandle::new();
+        let ed_tmp = TextEdit::new(&src);
+        drop(
+            CodeEditor::new(&ed_tmp)
+                .plain()
+                .wrap(true)
+                .wrap_width(Some(180.0))
+                .layout_handle(&ed_pre)
+                .build(&k),
+        );
+        assert!(!ed_pre.is_wrap_settled(), "CodeEditor explicit wrap_width must not settle pre-layout");
+
+        let cv_pre = CodeLayoutHandle::new();
+        drop(
+            CodeView::new(&src)
+                .plain()
+                .wrap(true)
+                .wrap_width(Some(180.0))
+                .layout_handle(&cv_pre)
+                .build(&k),
+        );
+        assert!(!cv_pre.is_wrap_settled(), "CodeView explicit wrap_width must not settle pre-layout");
+
+        // 2. Two UNKEYED CodeViews (no .key(), no .cache_key(), no model_id) built from ONE shared
+        //    helper inside distinct rune::memo blocks must keep independent wrap widths even when
+        //    sibling 0 is memo-skipped while sibling 1 rebuilds.
+        fn build_unkeyed_cv(k: &Kit, src: &str, layout: &CodeLayoutHandle) -> El {
+            CodeView::new(src).plain().wrap(true).height(200.0).layout_handle(layout).build(k)
+        }
+        struct MemoCvApp {
+            left_src: String,
+            right_src: String,
+            l0: CodeLayoutHandle,
+            l1: CodeLayoutHandle,
+            left_builds: Rc<Cell<usize>>,
+            right_builds: Rc<Cell<usize>>,
+        }
+        fn memo_cv_view(s: &MemoCvApp, _: &mut Cx<MemoCvApp>) -> El {
+            let k = Kit::neutral(true);
+            let k0 = (s.left_src.as_str(), s.l0.text_rect().map(|r| r[2].to_bits()));
+            let k1 = (s.right_src.as_str(), s.l1.text_rect().map(|r| r[2].to_bits()));
+            let left_el = rune::memo("unkeyed-cv-0", k0, || {
+                s.left_builds.set(s.left_builds.get() + 1);
+                build_unkeyed_cv(&k, &s.left_src, &s.l0)
+            });
+            let right_el = rune::memo("unkeyed-cv-1", k1, || {
+                s.right_builds.set(s.right_builds.get() + 1);
+                build_unkeyed_cv(&k, &s.right_src, &s.l1)
+            });
+            row()
+                .w_full()
+                .child(col().key("ucv-0").w(260.0).child(left_el))
+                .child(col().key("ucv-1").w(640.0).child(right_el))
+        }
+
+        let l0 = CodeLayoutHandle::new();
+        let l1 = CodeLayoutHandle::new();
+        let lb = Rc::new(Cell::new(0));
+        let rb = Rc::new(Cell::new(0));
+        let mut rt = Runtime::new(
+            MemoCvApp {
+                left_src: src.clone(),
+                right_src: src.clone(),
+                l0: l0.clone(),
+                l1: l1.clone(),
+                left_builds: Rc::clone(&lb),
+                right_builds: Rc::clone(&rb),
+            },
+            memo_cv_view,
+            (960.0, 260.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(2.0 / 60.0);
+        assert!(l0.is_wrap_settled() && l1.is_wrap_settled());
+        let w0 = l0.snapshot().unwrap().wrap_width().expect("narrow unkeyed cv width");
+        let w1 = l1.snapshot().unwrap().wrap_width().expect("wide unkeyed cv width");
+        assert!(w1 > w0 + 300.0, "unkeyed memo CodeViews must have distinct widths ({w0} vs {w1})");
+
+        // Update ONLY sibling 1 so sibling 0 is memo-skipped: sibling 1 must NOT collide with
+        // sibling 0's width or incur an extra layout-feedback rebuild.
+        lb.set(0);
+        rb.set(0);
+        rt.update(|s, _| {
+            s.right_src = s.right_src.replace("42", "99");
+        });
+        rt.frame(3.0 / 60.0);
+        rt.frame(4.0 / 60.0);
+        assert_eq!(lb.get(), 0, "sibling 0 must stay memo-skipped");
+        assert_eq!(rb.get(), 1, "sibling 1 must rebuild once using its own memo-scoped wrap width");
+        assert!(l1.is_wrap_settled());
+        assert_eq!(l1.snapshot().unwrap().wrap_width().map(f32::to_bits), Some(w1.to_bits()));
+
+        // 3. Same-size edit on a settled explicit wrap_width editor stays settled.
+        struct ExpEditApp {
+            code: TextEdit,
+            layout: CodeLayoutHandle,
+        }
+        fn exp_edit_view(s: &ExpEditApp, _: &mut Cx<ExpEditApp>) -> El {
+            let k = Kit::neutral(true);
+            col().w(260.0).child(
+                CodeEditor::new(&s.code)
+                    .plain()
+                    .wrap(true)
+                    .wrap_width(Some(180.0))
+                    .height(160.0)
+                    .layout_handle(&s.layout)
+                    .on_edit(|st: &mut ExpEditApp| &mut st.code)
+                    .build(&k),
+            )
+        }
+        let el = CodeLayoutHandle::new();
+        let mut ert = Runtime::new(
+            ExpEditApp { code: TextEdit::new(&src), layout: el.clone() },
+            exp_edit_view,
+            (320.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        ert.frame(0.0);
+        assert!(el.is_wrap_settled());
+        ert.update(|s, _| {
+            let r = s.code.line_range(1);
+            s.code.set_selection(r.end - 1, r.end);
+            s.code.insert("8");
+        });
+        ert.frame(1.0 / 60.0);
+        assert!(el.is_wrap_settled(), "same-size edit on settled explicit wrap_width editor must stay settled");
+    })
+    .join()
+    .unwrap();
+}

@@ -106,6 +106,7 @@ impl CodeSurfaceOpts {
             self.site.file(),
             self.site.line(),
             self.site.column(),
+            rune::memo::current_memo_site_id(),
             self.key.as_deref(),
             self.cache_key,
             highlight_key,
@@ -137,6 +138,7 @@ impl CodeSurfaceOpts {
         wrap: bool,
         gutter_slot: Option<&Rc<RefCell<GutterCaches>>>,
         site_key: u64,
+        call_site_key: u64,
         line_count: usize,
         style: TextStyle,
         gutter_width: Option<f32>,
@@ -159,11 +161,11 @@ impl CodeSurfaceOpts {
             return ResolvedWrapWidth { wrap_width: None, confirmed: true, expected_gutter_w, pad_x2 };
         }
         if let Some(w) = self.wrap_width {
-            return ResolvedWrapWidth { wrap_width: Some(w), confirmed: true, expected_gutter_w, pad_x2 };
+            return ResolvedWrapWidth { wrap_width: Some(w), confirmed: false, expected_gutter_w, pad_x2 };
         }
-        if let Some(w) =
-            gutter_slot.and_then(|slot| slot.borrow().wrap_width_for_chrome(site_key, expected_gutter_w, pad_x2))
-        {
+        if let Some(w) = gutter_slot.and_then(|slot| {
+            slot.borrow().wrap_width_for_chrome_with_fallback(site_key, call_site_key, expected_gutter_w, pad_x2)
+        }) {
             return ResolvedWrapWidth { wrap_width: Some(w), confirmed: true, expected_gutter_w, pad_x2 };
         }
         let estimated = self.estimate_wrap_width(expected_gutter_w, pad_x2);

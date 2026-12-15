@@ -97,7 +97,11 @@ impl CodeEditor {
         // Compute wrap width and gutter/active-line plan only when needed.
         let lang = self.language.as_deref();
         let model_id = self.lens.is_some().then(|| edit.model_id());
-        let base_site_key = self.surface.site_key(lang, self.highlight_key, model_id);
+        let call_site_key = self.surface.site_key(lang, self.highlight_key, None);
+        let base_site_key = match model_id {
+            Some(id) => self.surface.site_key(lang, self.highlight_key, Some(id)),
+            None => call_site_key,
+        };
         let show_active_line = self.highlight_active_line && !disabled;
         let has_plan = self.surface.line_numbers || show_active_line;
         let need_source_meta = !self.surface.folds.is_empty() || self.surface.layout_handle.is_some();
@@ -128,11 +132,11 @@ impl CodeEditor {
         let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(gutter_caches_slot);
         let site_key = gutter_slot
             .as_ref()
-            .map_or(base_site_key, |slot| slot.borrow_mut().claim_site_key(base_site_key));
+            .map_or(base_site_key, |slot| slot.borrow_mut().claim_site_key(call_site_key, base_site_key));
         let consumed_wrap = has_plan || self.surface.layout_handle.is_some();
 
         let mut used_wrap_width = None;
-        let mut wrap_confirmed = !self.wrap || explicit_wrap_width.is_some();
+        let mut wrap_confirmed = !self.wrap;
         let mut expected_gutter_w = 0.0f32;
         let mut pad_x2 = 2.0 * pad_x;
         let mut wrap_pending = false;
@@ -171,6 +175,7 @@ impl CodeEditor {
                 self.wrap,
                 gutter_slot.as_ref(),
                 site_key,
+                call_site_key,
                 line_count,
                 style,
                 self.gutter_width,
@@ -227,6 +232,7 @@ impl CodeEditor {
                     self.wrap,
                     gutter_slot.as_ref(),
                     site_key,
+                    call_site_key,
                     starts.len(),
                     style,
                     self.gutter_width,
@@ -252,7 +258,10 @@ impl CodeEditor {
                 },
                 !pending,
             );
-            handle.publish_snapshot(snapshot, confirmed);
+            let settled = confirmed
+                || (explicit_wrap_width.is_some()
+                    && handle.text_rect().is_some_and(|r| r[2].is_finite() && r[2] > 0.0));
+            handle.publish_snapshot(snapshot, settled);
         }
 
         // Syntax highlighting spans (incrementally cached per model & revision) + user spans;
@@ -315,6 +324,7 @@ impl CodeEditor {
             self.wrap,
             gutter_slot,
             site_key,
+            call_site_key,
             used_wrap_width,
             expected_gutter_w,
             pad_x2,
@@ -475,6 +485,7 @@ pub(super) fn attach_layout_observer(
     wrap: bool,
     gutter_slot: Option<Rc<RefCell<GutterCaches>>>,
     site_key: u64,
+    call_site_key: u64,
     used_wrap_width: Option<f32>,
     expected_gutter_w: f32,
     pad_x2: f32,
@@ -482,14 +493,20 @@ pub(super) fn attach_layout_observer(
     layout_handle: Option<CodeLayoutHandle>,
 ) -> El {
     if wrap && let Some(slot) = gutter_slot {
-        let mounted_pin = slot.borrow_mut().pin_wrap_width(site_key);
+        let mounted_pin = slot.borrow_mut().pin_wrap_width_for_call_site(site_key, call_site_key);
         el.on_layout_any_exact(move |rect, tx| {
             let _keep_alive = &mounted_pin;
             let has_valid_width = rect[2].is_finite() && rect[2] > 0.0;
             if has_valid_width {
-                slot.borrow_mut().record_wrap_width(site_key, rect[2], expected_gutter_w, pad_x2);
+                slot.borrow_mut().record_wrap_width_for_call_site(
+                    site_key,
+                    call_site_key,
+                    rect[2],
+                    expected_gutter_w,
+                    pad_x2,
+                );
             } else {
-                slot.borrow_mut().clear_wrap_width(site_key);
+                slot.borrow_mut().clear_wrap_width_for_call_site(site_key, call_site_key);
             }
             let width_matches = has_valid_width && used_wrap_width.map(f32::to_bits) == Some(rect[2].to_bits());
             let needs_rebuild = consumed_wrap && has_valid_width && !width_matches;
@@ -501,7 +518,7 @@ pub(super) fn attach_layout_observer(
             }
         })
     } else if let Some(h) = layout_handle {
-        el.on_layout_any(move |rect, tx| {
+        el.on_layout_any_exact(move |rect, tx| {
             let settled = !wrap || (rect[2].is_finite() && rect[2] > 0.0);
             h.record_text_rect(rect, settled);
             tx.live_only();
