@@ -60,8 +60,9 @@ pub fn band_glyphs_exceed(layout: &Layout<Ink>, lines: Range<usize>, limit: usiz
 /// Computes certified raster-space horizontal pen limits `(xb_lo, xb_hi)` for `glyph_run` from
 /// its font's `head` table bounding box (`x_min`/`x_max`, scaled by `font_size * k / upem`,
 /// plus oblique shear, synthetic bold, and `extra_pad`), so any glyph with `px < xb_lo || px > xb_hi`
-/// cannot intersect `x_band`. Returns `None` when `head` bounds are unavailable, non-finite, or
-/// non-outline colour bitmaps apply so the caller falls back cleanly to unculled emission.
+/// cannot intersect `x_band`. Returns `None` for runs with active non-zero variation coordinates,
+/// colour/bitmap tables (`COLR`, `SVG `, `CBDT`, `sbix`), or unavailable/non-finite `head`
+/// bounds so the caller falls back cleanly to unculled emission.
 #[doc(hidden)]
 pub fn certified_run_x_limits(
     glyph_run: &parley::GlyphRun<'_, Ink>,
@@ -74,10 +75,15 @@ pub fn certified_run_x_limits(
         return None;
     }
     let run = glyph_run.run();
+    if run.normalized_coords().iter().any(|c| c.to_bits() != 0) {
+        return None;
+    }
     let font = run.font();
     let font_ref = FontRef::from_index(font.data.as_ref(), font.index).ok()?;
-    if font_ref.table_data(skrifa::Tag::new(b"CBDT")).is_some()
-        || font_ref.table_data(skrifa::Tag::new(b"sbix")).is_some()
+    if font_ref.colr().is_ok()
+        || font_ref.svg().is_ok()
+        || font_ref.cbdt().is_ok()
+        || font_ref.sbix().is_ok()
     {
         return None;
     }
@@ -92,12 +98,11 @@ pub fn certified_run_x_limits(
     if !scale.is_finite() || scale <= 0.0 {
         return None;
     }
-    let var_scale = if run.normalized_coords().is_empty() { 1.0 } else { 2.0 };
-    let x_min_px = f32::from(x_min) * scale * var_scale;
-    let x_max_px = f32::from(x_max) * scale * var_scale;
+    let x_min_px = f32::from(x_min) * scale;
+    let x_max_px = f32::from(x_max) * scale;
     let skew_pad = if run.synthesis().skew().is_some() {
         let y_ext = f32::from(head.y_min().unsigned_abs().max(head.y_max().unsigned_abs()));
-        y_ext * scale * var_scale * f32::from(SYNTHETIC_OBLIQUE).to_radians().tan().abs()
+        y_ext * scale * f32::from(SYNTHETIC_OBLIQUE).to_radians().tan().abs()
     } else {
         0.0
     };
