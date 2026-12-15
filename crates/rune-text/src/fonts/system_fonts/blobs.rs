@@ -128,11 +128,12 @@ impl BlobCache {
 
     fn shrink_tables(&mut self) {
         let cap = self.map.len().saturating_mul(2).max(IDLE_BLOB_ENTRIES);
-        if self.map.capacity() > cap {
+        if self.map.capacity() > crate::hash_usable_cap(cap) {
             self.map.shrink_to(cap);
         }
-        if self.order.capacity() > cap {
-            self.order.shrink_to(cap);
+        let order_cap = cap.max(self.order.len());
+        if self.order.capacity() > crate::deque_usable_cap(order_cap) {
+            self.order.shrink_to(order_cap);
         }
         self.sync_gauge();
     }

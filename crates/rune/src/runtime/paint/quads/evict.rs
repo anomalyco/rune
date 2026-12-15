@@ -345,7 +345,8 @@ impl TextQuads {
             } else {
                 len.saturating_mul(2).max(64)
             };
-            let lim = if idle { cap.saturating_mul(2) } else { cap };
+            let lim = if idle { cap.saturating_mul(2) } else { cap }
+                .max(crate::runtime::hash_usable_cap(cap));
             if self.entries.capacity() > lim {
                 self.entries.shrink_to(cap);
             }

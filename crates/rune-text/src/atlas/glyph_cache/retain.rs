@@ -62,7 +62,7 @@ impl GlyphCache {
                 .len()
                 .saturating_add(self.entries.len() >> 2)
                 .max(64);
-            if self.entries.capacity() > cap {
+            if self.entries.capacity() > crate::hash_usable_cap(cap) {
                 self.entries.shrink_to(cap);
             }
             self.sync_gauge();
@@ -76,9 +76,23 @@ impl GlyphCache {
         } else {
             let cap = self.entries.len().max(16);
             let target = cap.saturating_add(cap >> 2);
-            if self.entries.capacity() > target {
+            if self.entries.capacity() > crate::hash_usable_cap(target) {
                 self.entries.shrink_to(target);
             }
+        }
+        let touch_cap = self.entries.len().max(64);
+        let touch_hash_cap = crate::hash_usable_cap(touch_cap);
+        self.touch_single.clear();
+        if self.touch_single.capacity() > touch_hash_cap {
+            self.touch_single.shrink_to(touch_cap);
+        }
+        self.touch_para_groups.clear();
+        if self.touch_para_groups.capacity() > touch_hash_cap {
+            self.touch_para_groups.shrink_to(touch_cap);
+        }
+        self.touch_newest.clear();
+        if self.touch_newest.capacity() > touch_cap {
+            self.touch_newest.shrink_to(touch_cap);
         }
         self.sync_gauge();
     }
@@ -174,10 +188,12 @@ impl GlyphCache {
         if self.entries.is_empty() {
             return;
         }
-        type FxSet = std::collections::HashSet<usize, std::hash::BuildHasherDefault<rune_motion::Fx>>;
-        type FxMap = HashMap<usize, u32, std::hash::BuildHasherDefault<rune_motion::Fx>>;
-        let mut single = FxSet::default();
-        let mut para_groups = FxMap::default();
+        let single = &mut self.touch_single;
+        let para_groups = &mut self.touch_para_groups;
+        let newest = &mut self.touch_newest;
+        single.clear();
+        para_groups.clear();
+        newest.clear();
         let mut group_count = 0u32;
         for tl in layouts {
             match tl {
@@ -217,9 +233,10 @@ impl GlyphCache {
                     e.used = frame;
                 }
             }
+            single.clear();
             return;
         }
-        let mut newest = vec![0u64; group_count as usize];
+        newest.resize(group_count as usize, 0);
         for (k, e) in &self.entries {
             if let Some(&g) = para_groups.get(&k.layout) {
                 let slot = &mut newest[g as usize];
@@ -233,5 +250,8 @@ impl GlyphCache {
                 e.used = frame;
             }
         }
+        single.clear();
+        para_groups.clear();
+        newest.clear();
     }
 }

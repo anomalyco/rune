@@ -252,6 +252,89 @@ fn rest_is_idempotent_with_zero_allocations_on_repeat() {
 }
 
 #[test]
+fn rest_is_idempotent_with_zero_allocations_while_document_is_open() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let doc = "# Heading\n\nParagraph with **bold** and `code`.\n\n```rust\nfn main() {}\n```\n";
+    let mut rt = Runtime::new(
+        AppState { doc: Some(doc.to_owned()) },
+        view,
+        (900.0, 700.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.rest();
+
+    let live_after_first = heap().live;
+    let allocs_before = procwatch::alloc::thread_allocations();
+    rt.rest();
+    let allocs_after = procwatch::alloc::thread_allocations();
+    let live_after_second = heap().live;
+
+    assert_eq!(allocs_after, allocs_before, "repeated rest() with visible document allocates nothing");
+    assert_eq!(live_after_second, live_after_first, "repeated rest() with visible document changes no heap bytes");
+
+    rt.update(|s, tx| {
+        tx.instant();
+        s.doc = None;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.rest();
+}
+
+#[test]
+fn guarded_shrink_to_performs_zero_allocations_on_repeat() {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let hash_usable_cap = |cap: usize| -> usize {
+        if cap == 0 {
+            0
+        } else if cap < 4 {
+            3
+        } else if cap < 8 {
+            7
+        } else {
+            ((cap * 8 / 7).next_power_of_two() / 8) * 7
+        }
+    };
+    let deque_usable_cap = |cap: usize| -> usize {
+        if cap == 0 { 0 } else { cap.next_power_of_two() }
+    };
+
+    for cap in [0usize, 1, 2, 3, 4, 7, 8, 14, 15, 16, 20, 28, 32, 56, 64, 112] {
+        let mut map: HashMap<usize, usize> = HashMap::with_capacity(256);
+        let mut set: HashSet<usize> = HashSet::with_capacity(256);
+        let mut deque: VecDeque<usize> = VecDeque::with_capacity(256);
+
+        if map.capacity() > hash_usable_cap(cap) {
+            map.shrink_to(cap);
+        }
+        if set.capacity() > hash_usable_cap(cap) {
+            set.shrink_to(cap);
+        }
+        if deque.capacity() > deque_usable_cap(cap) {
+            deque.shrink_to(cap);
+        }
+
+        let allocs_before = procwatch::alloc::thread_allocations();
+        if map.capacity() > hash_usable_cap(cap) {
+            map.shrink_to(cap);
+        }
+        if set.capacity() > hash_usable_cap(cap) {
+            set.shrink_to(cap);
+        }
+        if deque.capacity() > deque_usable_cap(cap) {
+            deque.shrink_to(cap);
+        }
+        let allocs_after = procwatch::alloc::thread_allocations();
+        assert_eq!(
+            allocs_after, allocs_before,
+            "second guarded shrink_to({cap}) must allocate nothing"
+        );
+    }
+}
+
+#[test]
 fn active_tab_flip_without_rest_keeps_within_stale_budget_and_avoids_reshaping() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     // Fit comfortably inside the desktop 2 MiB STALE_BYTES LRU ceiling.

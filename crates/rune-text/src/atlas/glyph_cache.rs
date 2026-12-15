@@ -211,6 +211,11 @@ pub struct GlyphCache {
     /// Last `(inks, apple)` key parts observed in `glyphs_in_lines_cached` for O(1) `forget`.
     last_inks: u64,
     last_apple: u8,
+    /// Reusable scratch collections for `touch_text_layouts` so repeat `rest()` calls perform
+    /// zero temporary allocations.
+    touch_single: std::collections::HashSet<usize, std::hash::BuildHasherDefault<rune_motion::Fx>>,
+    touch_para_groups: HashMap<usize, u32, std::hash::BuildHasherDefault<rune_motion::Fx>>,
+    touch_newest: Vec<u64>,
     /// Lines flattened out of Parley, a running count.
     #[doc(hidden)]
     pub flattened: u64,
@@ -490,6 +495,9 @@ impl GlyphCache {
         self.spare_ring.clear();
         self.spare_ring.shrink_to_fit();
         self.spare_ring_bytes = 0;
+        self.touch_single.clear();
+        self.touch_para_groups.clear();
+        self.touch_newest.clear();
         self.bytes = 0;
         self.sync_gauge();
     }
@@ -501,6 +509,9 @@ impl GlyphCache {
         self.spare_frame = 0;
         self.spare_ring = VecDeque::new();
         self.spare_ring_bytes = 0;
+        self.touch_single = Default::default();
+        self.touch_para_groups = Default::default();
+        self.touch_newest = Vec::new();
         self.bytes = 0;
         self.sync_gauge();
     }

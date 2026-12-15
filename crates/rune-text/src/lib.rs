@@ -692,6 +692,43 @@ pub struct TextSystem {
 }
 
 
+/// Usable element capacity `hashbrown` allocates for `shrink_to(cap)` (`HashMap` / `HashSet`).
+///
+/// Gating `m.shrink_to(cap)` on `m.capacity() > hash_usable_cap(cap)` keeps repeated idle trims
+/// idempotent with zero reallocations.
+#[inline]
+pub(crate) const fn hash_usable_cap(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    if cap < 4 {
+        return 3;
+    }
+    if cap < 8 {
+        return 7;
+    }
+    let Some(scaled) = cap.checked_mul(8) else {
+        return usize::MAX;
+    };
+    let Some(buckets) = (scaled / 7).checked_next_power_of_two() else {
+        return usize::MAX;
+    };
+    (buckets / 8) * 7
+}
+
+/// Usable element capacity `VecDeque` allocates for `shrink_to(cap)`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(crate) const fn deque_usable_cap(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let Some(c) = cap.checked_next_power_of_two() else {
+        return usize::MAX;
+    };
+    c
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod core_text_tests;
 

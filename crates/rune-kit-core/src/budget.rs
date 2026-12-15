@@ -309,7 +309,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
             }
         } else {
             let cap = (self.map.len().saturating_mul(2)).max(8);
-            if self.map.capacity() > cap {
+            if self.map.capacity() > hash_usable_cap(cap) {
                 self.map.shrink_to(cap);
             }
         }
@@ -406,7 +406,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
             return;
         }
         let cap = (self.map.len().saturating_mul(2)).max(8);
-        if self.map.capacity() > cap.saturating_mul(2) {
+        if self.map.capacity() > cap.saturating_mul(2).max(hash_usable_cap(cap)) {
             self.map.shrink_to(cap);
         }
     }
@@ -486,6 +486,30 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         }
         self.sync_gauge();
     }
+}
+
+/// Usable element capacity `hashbrown` allocates for `shrink_to(cap)` (`HashMap` / `HashSet`).
+///
+/// Gating `m.shrink_to(cap)` on `m.capacity() > hash_usable_cap(cap)` keeps repeated idle trims
+/// idempotent with zero reallocations.
+#[inline]
+pub(crate) const fn hash_usable_cap(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    if cap < 4 {
+        return 3;
+    }
+    if cap < 8 {
+        return 7;
+    }
+    let Some(scaled) = cap.checked_mul(8) else {
+        return usize::MAX;
+    };
+    let Some(buckets) = (scaled / 7).checked_next_power_of_two() else {
+        return usize::MAX;
+    };
+    (buckets / 8) * 7
 }
 
 #[cfg(test)]

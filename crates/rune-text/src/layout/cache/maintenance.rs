@@ -280,7 +280,7 @@ impl TextSystem {
             floor: usize,
         ) {
             let cap = (m.len().saturating_mul(2)).max(floor);
-            if m.capacity() > cap {
+            if m.capacity() > crate::hash_usable_cap(cap) {
                 m.shrink_to(cap);
             }
         }
@@ -408,7 +408,7 @@ impl TextSystem {
         }
         fn shrink_cache<T>(c: &mut Cache<T>, floor: usize) {
             let cap = c.len().saturating_add(c.len() >> 2).max(floor);
-            if c.capacity() > cap {
+            if c.capacity() > crate::hash_usable_cap(cap) {
                 c.shrink_to(cap);
             }
         }

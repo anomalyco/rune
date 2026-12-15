@@ -744,3 +744,71 @@ fn dense_idle_page0_is_preserved_while_sparse_tall_idle_page0_is_compacted() {
     assert_eq!(dense.atlas.page_used_rows(0), 0);
     assert_eq!(dense.atlas.cpu_bytes(), 0);
 }
+
+#[test]
+fn hash_and_deque_usable_cap_guards_repeat_shrink_to() {
+    use std::collections::{HashMap, HashSet};
+
+    for cap in [0usize, 1, 2, 3, 4, 7, 8, 14, 15, 16, 20, 28, 32, 56, 64, 112, 128] {
+        let mut map: HashMap<usize, usize> = HashMap::with_capacity(256);
+        let mut set: HashSet<usize> = HashSet::with_capacity(256);
+        let limit = crate::hash_usable_cap(cap);
+        assert!(map.capacity() > limit);
+        map.shrink_to(cap);
+        assert!(
+            map.capacity() <= limit,
+            "HashMap::shrink_to({cap}) left capacity {} > hash_usable_cap({cap}) = {limit}",
+            map.capacity()
+        );
+        assert!(set.capacity() > limit);
+        set.shrink_to(cap);
+        assert!(
+            set.capacity() <= limit,
+            "HashSet::shrink_to({cap}) left capacity {} > hash_usable_cap({cap}) = {limit}",
+            set.capacity()
+        );
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::collections::VecDeque;
+            let mut deque: VecDeque<usize> = VecDeque::with_capacity(256);
+            let dlimit = crate::deque_usable_cap(cap);
+            assert!(deque.capacity() > dlimit);
+            deque.shrink_to(cap);
+            assert!(
+                deque.capacity() <= dlimit,
+                "VecDeque::shrink_to({cap}) left capacity {} > deque_usable_cap({cap}) = {dlimit}",
+                deque.capacity()
+            );
+        }
+    }
+}
+
+#[test]
+fn touch_text_layouts_reuses_scratch_buffers_across_repeat_rest() {
+    let mut ts = TextSystem::default();
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let style = TextStyle::new(14.0, 400.0);
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+    let l1 = ts.layout_rich("Visible heading", &[], style, 1.0, Some(300.0));
+    let l2 = ts.layout_rich("Visible subtitle", &[], style, 1.0, Some(300.0));
+    let _ = cached(&mut ts, &l1, [0.0, 0.0], 1.0, false, all.clone());
+    let _ = cached(&mut ts, &l2, [0.0, 24.0], 1.0, false, all);
+    let visible = [TextLayout::Single(Rc::clone(&l1)), TextLayout::Single(Rc::clone(&l2))];
+
+    ts.begin_frame();
+    ts.glyph_cache.touch_text_layouts(visible.iter());
+    ts.glyph_cache.trim(true);
+    let cap_after_first = ts.glyph_cache.touch_single.capacity();
+    assert!(cap_after_first > 0);
+    assert!(cap_after_first <= crate::hash_usable_cap(64));
+
+    ts.glyph_cache.touch_text_layouts(visible.iter());
+    ts.glyph_cache.trim(true);
+    assert_eq!(
+        ts.glyph_cache.touch_single.capacity(),
+        cap_after_first,
+        "repeat touch + trim(true) must keep scratch capacity stable with zero reallocations"
+    );
+    assert_eq!(ts.glyph_cache.len(), 2);
+}

@@ -344,7 +344,7 @@ impl Masks {
         }
         self.icons.retain(|k, _| live.contains_key(k));
         let cap = self.icons.len().saturating_mul(2).max(16);
-        if self.icons.capacity() > cap {
+        if self.icons.capacity() > crate::hash_usable_cap(cap) {
             self.icons.shrink_to(cap);
         }
     }
@@ -356,7 +356,7 @@ impl Masks {
         }
         self.fonts.retain(|id, _| live.contains(id));
         let cap = self.fonts.len().saturating_mul(2).max(8);
-        if self.fonts.capacity() > cap {
+        if self.fonts.capacity() > crate::hash_usable_cap(cap) {
             self.fonts.shrink_to(cap);
         }
     }
