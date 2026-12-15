@@ -28,14 +28,23 @@ use crate::types;
 const TEMP_LISTS_RETAIN_CAPACITY: usize = 64;
 const ALLOCATOR_POOL_CAP: usize = 8;
 
-fn ensure_buffer_unmapped(buf: &Dx12Buffer) -> Result<(), Dx12Error> {
+pub(crate) fn ensure_buffer_submittable(
+    buf: &Dx12Buffer,
+    upcoming_serial: u64,
+) -> Result<(), Dx12Error> {
     match *buf.map_state.lock().unwrap_or_else(|e| e.into_inner()) {
-        BufferMapState::Mapped { .. } | BufferMapState::PendingMap { .. } => {
+        BufferMapState::Mapped { .. } => Err(Dx12Error::InvalidArgument(
+            "cannot submit command buffer referencing a mapped buffer".into(),
+        )),
+        BufferMapState::PendingMap { submission, .. } if submission < upcoming_serial => {
             Err(Dx12Error::InvalidArgument(
-                "cannot submit command buffer referencing a mapped or pending-map buffer".into(),
+                "cannot submit command buffer referencing a buffer with an in-flight map_async"
+                    .into(),
             ))
         }
-        BufferMapState::Unmapped | BufferMapState::Destroyed => Ok(()),
+        BufferMapState::PendingMap { .. }
+        | BufferMapState::Unmapped
+        | BufferMapState::Destroyed => Ok(()),
     }
 }
 
@@ -63,7 +72,7 @@ pub struct Dx12SyncState {
     pub drain: DrainTracker,
     pub upload_ring: Arc<UploadRing>,
     pub removed: Arc<AtomicBool>,
-    submit_lock: Mutex<()>,
+    pub(crate) submit_lock: Mutex<()>,
     allocator_pool: Mutex<Vec<(ID3D12CommandAllocator, AllocatorTrimState)>>,
     temp_lists: Mutex<Vec<Option<ID3D12CommandList>>>,
     in_flight: Mutex<VecDeque<InFlightSubmission>>,
@@ -465,15 +474,19 @@ impl Dx12Queue {
             if self.sync.removal_fence.is_removed(&self.sync.device) {
                 return Err(Dx12Error::DeviceLost("submit on removed device".into()));
             }
+            let upcoming_serial = self.sync.fence.last_submitted().saturating_add(1);
             for cb in &user_buffers {
                 for buf in &cb.retained.buffers {
-                    ensure_buffer_unmapped(buf)?;
+                    ensure_buffer_submittable(buf, upcoming_serial)?;
                 }
                 for bg in &cb.retained.bind_groups {
                     for (buf, _) in bg.buffers_to_bind.iter() {
-                        ensure_buffer_unmapped(buf)?;
+                        ensure_buffer_submittable(buf, upcoming_serial)?;
                     }
                 }
+            }
+            for buf in self.sync.upload_ring.staged_buffer_destinations() {
+                ensure_buffer_submittable(&buf, upcoming_serial)?;
             }
             let mut submitted_buffers = Vec::with_capacity(user_buffers.len() + 2);
             if let Some(up) = self

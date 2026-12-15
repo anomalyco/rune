@@ -271,8 +271,18 @@ impl Dx12Buffer {
         range: Range<u64>,
         callback: impl FnOnce(Result<(), types::BufferAsyncError>) + Send + 'static,
     ) {
-        let submission = self.sync.fence.last_submitted();
-        self.schedule_map(mode, range, submission, callback);
+        let immediate = {
+            let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let submission = self
+                .sync
+                .fence
+                .last_submitted()
+                .max(self.last_used_serial.load(Ordering::Acquire));
+            self.schedule_map_deferred(mode, range, submission, callback)
+        };
+        if let Some(cb) = immediate {
+            cb();
+        }
     }
 
     /// Schedules CPU mapping tied to the NEXT queue submission serial (`last_submitted + 1`).
@@ -282,24 +292,18 @@ impl Dx12Buffer {
         range: Range<u64>,
         callback: impl FnOnce(Result<(), types::BufferAsyncError>) + Send + 'static,
     ) {
-        let next_submission = self.sync.fence.last_submitted().saturating_add(1);
-        self.schedule_map(mode, range, next_submission, callback);
-    }
-
-    pub(crate) fn schedule_map(
-        &self,
-        mode: types::MapMode,
-        range: Range<u64>,
-        submission: u64,
-        callback: impl FnOnce(Result<(), types::BufferAsyncError>) + Send + 'static,
-    ) {
-        if let Some(immediate) = self.schedule_map_deferred(mode, range, submission, callback) {
-            immediate();
+        let immediate = {
+            let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let next_submission = self.sync.fence.last_submitted().saturating_add(1);
+            self.schedule_map_deferred(mode, range, next_submission, callback)
+        };
+        if let Some(cb) = immediate {
+            cb();
         }
     }
 
     /// Schedules a buffer map without invoking any immediate callback under caller locks;
-    /// returns any ready callback for the caller to run strictly after releasing all locks (P1-3).
+    /// caller must hold `self.sync.submit_lock` and run any returned callback strictly outside it.
     pub(crate) fn schedule_map_deferred(
         &self,
         mode: types::MapMode,
@@ -458,6 +462,7 @@ impl Dx12Buffer {
     /// [`Dx12BufferView`] or [`Dx12BufferViewMut`] guard is still alive, and enqueues any
     /// `DEFAULT`-heap `mapped_at_creation` staging slice for GPU copy on the next submit.
     pub fn unmap(&self) -> Result<(), Dx12Error> {
+        let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
         let leases = self.map_leases.lock().unwrap_or_else(|e| e.into_inner());
         if !leases.is_empty() {
@@ -471,8 +476,6 @@ impl Dx12Buffer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        drop(leases);
-        drop(st);
         if let Some(slice) = staged {
             self.sync
                 .upload_ring

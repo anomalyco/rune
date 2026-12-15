@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, D
 use super::resource::{Dx12Buffer, Dx12Texture};
 use crate::dx12::command::RetainedResources;
 use crate::dx12::readback::BufferMapState;
-use crate::dx12::sync::DrainTracker;
+use crate::dx12::sync::{DrainTracker, ensure_buffer_submittable};
 use crate::dx12::{Dx12CommandBuffer, Dx12Error, borrow_interface_temporarily, map_texture_format};
 use crate::types;
 
@@ -300,6 +300,18 @@ impl UploadRing {
         Ok(slice)
     }
 
+    pub(crate) fn staged_buffer_destinations(&self) -> Vec<Dx12Buffer> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .staged
+            .iter()
+            .filter_map(|copy| match copy {
+                StagedCopy::Buffer { dst, .. } => Some(dst.clone()),
+                StagedCopy::Texture { .. } => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn enqueue_staged_buffer_slice(
         &self,
         slice: UploadSlice,
@@ -331,44 +343,66 @@ impl UploadRing {
             return Err(Dx12Error::InvalidArgument("write_buffer out of bounds".into()));
         }
         if dst.heap_type == D3D12_HEAP_TYPE_UPLOAD {
-            // Serialize direct host writes against other `write_buffer` calls and reject writes
-            // while any CPU mapping or view lease is active.
+            // Serialize direct host writes against other `write_buffer` calls and queue submits;
+            // never hold `submit_lock` across a blocking GPU fence wait.
             let _write_guard = dst.host_write_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let in_flight = dst.last_used_serial.load(Ordering::Acquire);
-            if in_flight > 0 {
-                let unmapped = *dst.map_state.lock().unwrap_or_else(|e| e.into_inner())
-                    == BufferMapState::Unmapped;
-                if unmapped {
-                    let _ = dst.sync.fence.wait(device, in_flight, None)?;
+            loop {
+                let submit_guard = dst.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let map_state = dst.map_state.lock().unwrap_or_else(|e| e.into_inner());
+                if *map_state != BufferMapState::Unmapped {
+                    return Err(Dx12Error::InvalidArgument(
+                        "cannot write_buffer into an UPLOAD buffer while mapped".into(),
+                    ));
                 }
-            }
-            let map_state = dst.map_state.lock().unwrap_or_else(|e| e.into_inner());
-            if *map_state != BufferMapState::Unmapped {
-                return Err(Dx12Error::InvalidArgument(
-                    "cannot write_buffer into an UPLOAD buffer while mapped".into(),
-                ));
-            }
-            if !dst.map_leases.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-                return Err(Dx12Error::InvalidArgument(
-                    "cannot write_buffer while mapped range views are active".into(),
-                ));
-            }
-            if let Some(ptr) = dst.mapped_ptr {
-                // SAFETY: bounds checked with `checked_add`, serialized by `host_write_lock`,
-                // verified unmapped with zero active view leases, and synced past `last_used_serial`.
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        data.as_ptr(),
-                        ptr.as_ptr().add(offset as usize),
-                        data.len(),
-                    );
+                let leases = dst.map_leases.lock().unwrap_or_else(|e| e.into_inner());
+                if !leases.is_empty() {
+                    return Err(Dx12Error::InvalidArgument(
+                        "cannot write_buffer while mapped range views are active".into(),
+                    ));
                 }
-                return Ok(());
+                let used = dst.last_used_serial.load(Ordering::Acquire);
+                if used > 0 {
+                    let Some(done) = dst.sync.fence.reached(device) else {
+                        return Err(Dx12Error::DeviceLost(
+                            "device removed during write_buffer".into(),
+                        ));
+                    };
+                    if done < used {
+                        drop(leases);
+                        drop(map_state);
+                        drop(submit_guard);
+                        let _ = dst.sync.fence.wait(device, used, None)?;
+                        continue;
+                    }
+                }
+                if let Some(ptr) = dst.mapped_ptr {
+                    // SAFETY: bounds checked with `checked_add`, serialized by `host_write_lock`
+                    // and `submit_lock`, verified unmapped with zero active view leases, and GPU
+                    // has reached `last_used_serial`.
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            data.as_ptr(),
+                            ptr.as_ptr().add(offset as usize),
+                            data.len(),
+                        );
+                    }
+                    return Ok(());
+                }
+                break;
             }
+        }
+        {
+            let upcoming = dst.sync.fence.last_submitted().saturating_add(1);
+            ensure_buffer_submittable(dst, upcoming)?;
         }
         let mut slice = self.alloc_upload_slice(device, data.len() as u64, 4)?;
         slice.copy_from_slice(data);
-        self.enqueue_staged_buffer_slice(slice, dst.clone(), offset, data.len() as u64);
+        {
+            let _submit_guard = dst.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let upcoming = dst.sync.fence.last_submitted().saturating_add(1);
+            ensure_buffer_submittable(dst, upcoming)?;
+            self.enqueue_staged_buffer_slice(slice, dst.clone(), offset, data.len() as u64);
+        }
         Ok(())
     }
 

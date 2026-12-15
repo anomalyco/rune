@@ -304,6 +304,51 @@ fn upload_slab_pinning_overlapping_submits_and_map_write_sync() {
 
     assert_eq!(readback_bytes(&device, &rb_a, 256), vec![0x11; 256]);
     assert_eq!(readback_bytes(&device, &rb_b, 256), vec![0x22; 256]);
+
+    // Part C: Dx12Buffer::map_buffer_on_submit() must NOT be rejected by its intended submit.
+    let mut enc_mos = device
+        .create_command_encoder(&CommandEncoderDescriptor { label: Some("mos") })
+        .expect("enc_mos");
+    enc_mos
+        .copy_buffer_to_buffer(&upload_buf, 0, &rb_a, 0, 256)
+        .expect("copy mos");
+    rb_a.map_buffer_on_submit(MapMode::Read, 0..256, |r| {
+        assert!(r.is_ok(), "map_buffer_on_submit callback must succeed");
+    });
+    queue
+        .submit([enc_mos.finish().expect("fin mos")])
+        .expect("submit must accept buffer with PendingMap armed for upcoming serial");
+    device.poll(PollType::wait_indefinitely()).expect("poll mos");
+    device.poll(PollType::Poll).expect("poll mos map");
+    assert_eq!(
+        rb_a.get_mapped_range(0..256).expect("mos view").to_vec(),
+        vec![0x22; 256]
+    );
+
+    // Part D: Staged copy into a mapped MAP_READ | COPY_DST destination must be rejected.
+    assert!(
+        matches!(
+            queue.write_buffer(&rb_a, 0, &[0x5A; 256]),
+            Err(Dx12Error::InvalidArgument(_))
+        ),
+        "write_buffer into a mapped MAP_READ buffer must fail"
+    );
+    rb_a.unmap().expect("unmap rb_a");
+    queue
+        .write_buffer(&rb_a, 0, &[0x5A; 256])
+        .expect("stage write into unmapped rb_a");
+    rb_a.map_async(MapMode::Read, 0..256, |r| assert!(r.is_ok()));
+    device.poll(PollType::Poll).expect("poll rb_a mapped");
+    assert!(
+        matches!(queue.submit(std::iter::empty()), Err(Dx12Error::InvalidArgument(_))),
+        "empty submit must reject staged copy into a currently mapped buffer"
+    );
+    rb_a.unmap().expect("unmap rb_a before flush");
+    queue
+        .submit(std::iter::empty())
+        .expect("empty submit flushes staged copy once unmapped");
+    device.poll(PollType::wait_indefinitely()).expect("poll flush");
+    assert_eq!(readback_bytes(&device, &rb_a, 256), vec![0x5A; 256]);
 }
 
 #[test]
