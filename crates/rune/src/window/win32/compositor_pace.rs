@@ -1,14 +1,16 @@
 //! Per-window and per-overlay bridge between `rune_present::pacing::compositor_clock`
-//! (`CompositorPacer` + `FlipSequentialGuard`) and the shared Win11 compositor-clock thread
-//! (`crate::platform::win32::compositor_clock`).
+//! (`CompositorPacer` + `FlipSequentialGuard`) and the Windows pacing clock threads
+//! (`DCompositionWaitForCompositorClock` on Win11 and per-`HMONITOR` DXGI `WaitForVBlank`
+//! fallback on Win10).
 
 use crate::platform::win32::compositor_clock::{
     self, ClockCounters, ClockSubscription,
 };
+use crate::platform::win32::vblank_clock::{MonitorKey, monitor_key_for_window};
 use crate::runtime::Waker;
 use crate::time::Instant;
 use crate::window::surface::{
-    Win, env_win32_compositor_clock_override, should_use_win32_compositor_pacer,
+    Win, Win32ClockKind, env_win32_compositor_clock_override, resolve_win32_pacer_clock,
 };
 use rune_present::pacing::compositor_clock::{
     CompositorAdmission, CompositorPacer, CompositorPacerRollback, CompositorSkip,
@@ -28,16 +30,22 @@ pub(in crate::window) enum CompositorGateOutcome {
     Wait,
 }
 
-/// Seam over the process-wide Win11 compositor clock so `CompositorPaceInner` is unit-testable
-/// off-screen with deterministic counters and subscription tracking.
+/// Seam over the process-wide Windows pacing clock (Win11 DComp or Win10 per-`HMONITOR` DXGI
+/// vblank fallback) so `CompositorPaceInner` is unit-testable off-screen with deterministic
+/// counters and subscription tracking.
 pub(crate) trait ClockSource: Default {
     type Subscription;
-    fn is_supported(&self) -> bool;
-    fn counters(&self) -> ClockCounters;
-    fn subscribe(&self, wake: Waker) -> Option<Self::Subscription>;
+    fn clock_kind(&self) -> Win32ClockKind;
+    fn counters(&self, kind: Win32ClockKind, monitor: MonitorKey) -> ClockCounters;
+    fn subscribe(
+        &self,
+        kind: Win32ClockKind,
+        monitor: MonitorKey,
+        wake: Waker,
+    ) -> Option<Self::Subscription>;
 }
 
-/// Production zero-sized clock source backed by `platform::win32::compositor_clock`.
+/// Production zero-sized clock source backed by `platform::win32::{compositor_clock, vblank_clock}`.
 #[derive(Default)]
 pub(crate) struct GlobalClock;
 
@@ -45,22 +53,27 @@ impl ClockSource for GlobalClock {
     type Subscription = ClockSubscription;
 
     #[inline]
-    fn is_supported(&self) -> bool {
-        compositor_clock::is_supported()
+    fn clock_kind(&self) -> Win32ClockKind {
+        compositor_clock::clock_kind()
     }
 
     #[inline]
-    fn counters(&self) -> ClockCounters {
-        compositor_clock::counters()
+    fn counters(&self, kind: Win32ClockKind, monitor: MonitorKey) -> ClockCounters {
+        compositor_clock::counters_for_kind(kind, monitor)
     }
 
     #[inline]
-    fn subscribe(&self, wake: Waker) -> Option<Self::Subscription> {
-        compositor_clock::subscribe(wake)
+    fn subscribe(
+        &self,
+        kind: Win32ClockKind,
+        monitor: MonitorKey,
+        wake: Waker,
+    ) -> Option<Self::Subscription> {
+        compositor_clock::subscribe_for_kind(kind, monitor, wake)
     }
 }
 
-/// Per-surface Win11 compositor-clock pacing controller.
+/// Per-surface Windows compositor/vblank pacing controller.
 pub(crate) type CompositorPace = CompositorPaceInner<GlobalClock>;
 
 /// Generic core behind [`CompositorPace`] parameterized by [`ClockSource`] for unit tests.
@@ -69,7 +82,8 @@ pub(crate) struct CompositorPaceInner<C: ClockSource> {
     pacer: CompositorPacer,
     subscription: Option<C::Subscription>,
     wake: Option<Waker>,
-    enabled: bool,
+    active_clock: Win32ClockKind,
+    monitor: MonitorKey,
     seen_timeout_seq: u64,
     seen_error_seq: u64,
     pending_rollback: Option<CompositorPacerRollback>,
@@ -91,7 +105,8 @@ impl<C: ClockSource> CompositorPaceInner<C> {
             pacer: CompositorPacer::new(None),
             subscription: None,
             wake,
-            enabled: false,
+            active_clock: Win32ClockKind::None,
+            monitor: MonitorKey::PRIMARY,
             seen_timeout_seq: 0,
             seen_error_seq: 0,
             pending_rollback: None,
@@ -106,29 +121,32 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         Self::with_clock(C::default(), Some(wake))
     }
 
-    /// Creates a pacer configured immediately for `(present_mode, backend, display_hz)`.
+    /// Creates a pacer configured immediately for `(present_mode, backend, display_hz, monitor)`.
     pub(crate) fn for_surface(
         wake: Option<Waker>,
         present_mode: wgpu::PresentMode,
         backend: wgpu::Backend,
         display_hz: Option<f64>,
+        monitor: MonitorKey,
     ) -> Self {
         let mut this = Self::with_clock(C::default(), wake);
-        this.configure_for_surface(present_mode, backend, display_hz);
+        this.configure_for_surface(present_mode, backend, display_hz, monitor);
         this
     }
 
-    /// Configures or disables compositor pacing for a newly attached or replaced GPU surface.
+    /// Configures or disables compositor/vblank pacing for a newly attached or replaced GPU surface.
     pub(crate) fn configure_for_surface(
         &mut self,
         present_mode: wgpu::PresentMode,
         backend: wgpu::Backend,
         display_hz: Option<f64>,
+        monitor: MonitorKey,
     ) {
         self.configure_for_surface_with_env(
             present_mode,
             backend,
             display_hz,
+            monitor,
             env_win32_compositor_clock_override(),
         );
     }
@@ -138,29 +156,40 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         present_mode: wgpu::PresentMode,
         backend: wgpu::Backend,
         display_hz: Option<f64>,
+        monitor: MonitorKey,
         env_compositor_clock: Option<bool>,
     ) {
-        self.enabled = should_use_win32_compositor_pacer(
+        self.monitor = monitor;
+        self.active_clock = resolve_win32_pacer_clock(
             present_mode,
             backend,
-            self.clock.is_supported(),
+            self.clock.clock_kind(),
             env_compositor_clock,
         );
         self.subscription = None;
         self.pacer.set_display_hz(display_hz);
         self.pacer.reset();
-        let c = self.clock.counters();
+        let c = self.clock.counters(self.active_clock, self.monitor);
         self.seen_timeout_seq = c.timeout_seq;
         self.seen_error_seq = c.error_seq;
         self.pending_rollback = None;
-        self.current_flip_decision = FlipSequentialDecision::PRESERVING;
+        self.current_flip_decision = self.default_flip_decision();
         self.current_frame_admitted = false;
         self.deferred_quiet = false;
     }
 
-    /// Disables compositor pacing and drops any active subscription (e.g. CPU fallback).
+    #[inline]
+    const fn default_flip_decision(&self) -> FlipSequentialDecision {
+        if self.active_clock.allows_preserving_copy_ring() {
+            FlipSequentialDecision::PRESERVING
+        } else {
+            FlipSequentialDecision::FORCE_WHOLE
+        }
+    }
+
+    /// Disables compositor/vblank pacing and drops any active subscription (e.g. CPU fallback).
     pub(crate) fn disable(&mut self) {
-        self.enabled = false;
+        self.active_clock = Win32ClockKind::None;
         self.subscription = None;
         self.pacer.stop();
         self.pending_rollback = None;
@@ -171,19 +200,31 @@ impl<C: ClockSource> CompositorPaceInner<C> {
 
     #[inline]
     pub(crate) fn is_enabled(&self) -> bool {
-        self.enabled
+        self.active_clock.is_available()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn clock_kind(&self) -> Win32ClockKind {
+        self.active_clock
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn monitor(&self) -> MonitorKey {
+        self.monitor
     }
 
     #[inline]
     pub(crate) fn is_enabled_and_usable(&self) -> bool {
-        self.enabled && self.pacer.is_usable()
+        self.is_enabled() && self.pacer.is_usable()
     }
 
-    /// Whether the shared compositor clock is actively driving `DisplayTick` redraws for this
+    /// Whether the backing Windows clock is actively driving `DisplayTick` redraws for this
     /// surface (false while idle, paused for `FrameCap`, disabled, or in `Fallback`).
     #[inline]
     pub(crate) fn paced(&self) -> bool {
-        self.enabled && self.pacer.is_active() && self.subscription.is_some()
+        self.is_enabled() && self.pacer.is_active() && self.subscription.is_some()
     }
 
     #[inline]
@@ -191,26 +232,68 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         self.paced().then(|| self.pacer.tick_after(now))
     }
 
-    pub(crate) fn on_display_changed(&mut self, display_hz: Option<f64>) {
+    pub(crate) fn on_display_changed(&mut self, display_hz: Option<f64>, monitor: MonitorKey) {
+        let monitor_changed = self.monitor != monitor;
+        self.monitor = monitor;
         self.pacer.set_display_hz(display_hz);
-        self.pacer.recover();
+        if monitor_changed && self.active_clock == Win32ClockKind::DxgiVblankFallback {
+            // Win10 vblank hubs are keyed per-HMONITOR with independent `tick_seq` counter spaces
+            // (and always force `NonPreserving` + whole `Present(0, 0)`), so rebind only this
+            // surface's subscription without invalidating other monitors' DXGI factories.
+            let was_subscribed = self.subscription.take().is_some();
+            self.pacer.reset();
+            let c = self.clock.counters(self.active_clock, self.monitor);
+            self.seen_timeout_seq = c.timeout_seq;
+            self.seen_error_seq = c.error_seq;
+            self.pending_rollback = None;
+            self.current_frame_admitted = false;
+            self.deferred_quiet = false;
+            self.current_flip_decision = self.default_flip_decision();
+            if was_subscribed && self.is_enabled_and_usable() {
+                let _ = self.ensure_subscribed();
+            }
+        } else {
+            // Win11 shares one global DComp clock across all monitors: never reset
+            // `FlipSequentialGuard` on monitor moves so mid-vblank moves stay fail-closed.
+            self.pacer.recover();
+        }
     }
 
-    pub(crate) fn on_surface_reconfigured(&mut self, display_hz: Option<f64>) {
+    pub(crate) fn on_surface_reconfigured(
+        &mut self,
+        display_hz: Option<f64>,
+        monitor: MonitorKey,
+    ) {
+        let monitor_changed = self.monitor != monitor;
+        self.monitor = monitor;
         self.pacer.set_display_hz(display_hz);
-        self.pacer.reset_flip_guard();
-        self.current_flip_decision = FlipSequentialDecision::PRESERVING;
+        if monitor_changed && self.active_clock == Win32ClockKind::DxgiVblankFallback {
+            let was_subscribed = self.subscription.take().is_some();
+            self.pacer.reset();
+            let c = self.clock.counters(self.active_clock, self.monitor);
+            self.seen_timeout_seq = c.timeout_seq;
+            self.seen_error_seq = c.error_seq;
+            self.pending_rollback = None;
+            self.current_frame_admitted = false;
+            self.deferred_quiet = false;
+            if was_subscribed && self.is_enabled_and_usable() {
+                let _ = self.ensure_subscribed();
+            }
+        } else {
+            self.pacer.reset_flip_guard();
+        }
+        self.current_flip_decision = self.default_flip_decision();
     }
 
     pub(crate) fn admit_once(&mut self) {
-        if self.enabled {
+        if self.is_enabled() {
             self.pacer.admit_once();
         }
     }
 
     #[inline]
     pub(crate) fn has_urgent_admission(&self) -> bool {
-        self.enabled && self.pacer.is_urgent()
+        self.is_enabled() && self.pacer.is_urgent()
     }
 
     #[inline]
@@ -223,10 +306,10 @@ impl<C: ClockSource> CompositorPaceInner<C> {
     /// Returns `true` when this poll transitioned the pacer into `Fallback` and dropped its
     /// subscription so the host should immediately fall back to `Slot`/`UnpacedPresent`.
     pub(crate) fn poll_clock_health(&mut self) -> bool {
-        if !self.enabled || !self.pacer.is_usable() {
+        if !self.is_enabled_and_usable() {
             return false;
         }
-        let c = self.clock.counters();
+        let c = self.clock.counters(self.active_clock, self.monitor);
         let new_timeouts = c.timeout_seq.saturating_sub(self.seen_timeout_seq);
         let new_errors = c.error_seq.saturating_sub(self.seen_error_seq);
         self.seen_timeout_seq = c.timeout_seq;
@@ -247,7 +330,8 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         degraded
     }
 
-    /// Subscribes to the shared Win11 compositor clock if not already subscribed.
+    /// Subscribes to the backing Windows clock (Win11 DComp or Win10 per-`HMONITOR` DXGI vblank)
+    /// if not already subscribed.
     pub(crate) fn ensure_subscribed(&mut self) -> bool {
         if !self.is_enabled_and_usable() {
             self.subscription = None;
@@ -260,10 +344,10 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         let Some(wake) = self.wake.as_ref().cloned() else {
             return false;
         };
-        let c = self.clock.counters();
+        let c = self.clock.counters(self.active_clock, self.monitor);
         self.seen_timeout_seq = c.timeout_seq;
         self.seen_error_seq = c.error_seq;
-        match self.clock.subscribe(wake) {
+        match self.clock.subscribe(self.active_clock, self.monitor, wake) {
             Some(sub) => {
                 self.subscription = Some(sub);
                 self.pacer.activate();
@@ -276,8 +360,13 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         }
     }
 
-    /// Claims a frame slot against the shared clock's current `tick_seq` and evaluates
+    /// Claims a frame slot against the backing clock's current `tick_seq` and evaluates
     /// `FlipSequentialGuard` for the admitted frame.
+    ///
+    /// On Windows 10 (`Win32ClockKind::DxgiVblankFallback`), always forces
+    /// `FlipSequentialDecision::FORCE_WHOLE` (`CopyRingTarget::NonPreserving` + whole
+    /// `Present(0, 0)`) because `IDXGIOutput::WaitForVBlank` aligns to monitor scanout rather than
+    /// DWM's composition commit boundary.
     pub(crate) fn claim_frame(
         &mut self,
         from_display_tick: bool,
@@ -292,7 +381,7 @@ impl<C: ClockSource> CompositorPaceInner<C> {
             self.pending_rollback = None;
             return CompositorAdmission::Wait(CompositorSkip::Fallback);
         }
-        let tick_seq = self.clock.counters().tick_seq;
+        let tick_seq = self.clock.counters(self.active_clock, self.monitor).tick_seq;
         let (admission, rollback) = self.pacer.claim(tick_seq, from_display_tick, now);
         match admission {
             CompositorAdmission::Wait(_) => {
@@ -306,7 +395,11 @@ impl<C: ClockSource> CompositorPaceInner<C> {
             CompositorAdmission::RestedNow
             | CompositorAdmission::Tick { .. }
             | CompositorAdmission::UrgentNow => {
-                self.current_flip_decision = self.pacer.evaluate_flip_guard(Some(tick_seq), now);
+                self.current_flip_decision = if self.active_clock.allows_preserving_copy_ring() {
+                    self.pacer.evaluate_flip_guard(Some(tick_seq), now)
+                } else {
+                    FlipSequentialDecision::FORCE_WHOLE
+                };
                 self.pending_rollback = Some(rollback);
                 self.current_frame_admitted = true;
                 admission
@@ -320,8 +413,12 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         self.deferred_quiet = false;
         self.pacer.set_display_hz(display_hz);
         let _ = self.pacer.take_urgent();
-        let tick_seq = self.clock.counters().tick_seq;
-        self.current_flip_decision = self.pacer.evaluate_flip_guard(Some(tick_seq), now);
+        let tick_seq = self.clock.counters(self.active_clock, self.monitor).tick_seq;
+        self.current_flip_decision = if self.active_clock.allows_preserving_copy_ring() {
+            self.pacer.evaluate_flip_guard(Some(tick_seq), now)
+        } else {
+            FlipSequentialDecision::FORCE_WHOLE
+        };
         self.pending_rollback = None;
         self.current_frame_admitted = true;
     }
@@ -336,45 +433,48 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         self.deferred_quiet = false;
     }
 
-    /// Records a completed GPU presentation at `at`, sampling the shared compositor clock's
-    /// **actual** current tick at presentation time so a slow frame crossing vblank `T -> T + 1`
-    /// records `T + 1` (preventing a second preserving/dirty-rect present in tick `T + 1`).
+    /// Records a completed GPU presentation at `at`, sampling the backing clock's **actual**
+    /// current tick at presentation time so a slow frame crossing vblank `T -> T + 1` records
+    /// `T + 1` (preventing a second preserving/dirty-rect present in tick `T + 1`).
     pub(crate) fn note_presented(&mut self, at: Instant) {
         self.pending_rollback = None;
         self.deferred_quiet = false;
-        if self.enabled {
-            let actual_tick = self.clock.counters().tick_seq;
+        if self.is_enabled() {
+            let actual_tick = self.clock.counters(self.active_clock, self.monitor).tick_seq;
             self.pacer.note_presented(Some(actual_tick), at);
         }
         self.current_frame_admitted = false;
-        self.current_flip_decision = FlipSequentialDecision::PRESERVING;
+        self.current_flip_decision = self.default_flip_decision();
     }
 
     /// Whether the currently-prepared frame may use `CopyRingTarget::Preserving` under DX12
-    /// `PresentMode::Mailbox` (1-per-tick compositor-clock paced with no mid-vblank overwrite).
+    /// `PresentMode::Mailbox` (Win11 1-per-tick DWM-commit-aligned pacing only; always `false`
+    /// under Win10 scanout `WaitForVBlank` fallback).
     #[inline]
     pub(crate) fn allows_preserving_copy_ring(&self) -> bool {
-        self.enabled
+        self.active_clock.allows_preserving_copy_ring()
             && self.pacer.is_usable()
             && self.current_frame_admitted
             && self.current_flip_decision.allows_preserving_copy_ring()
     }
 
     /// Whether the currently-submitted frame must skip `hal.set_present_rects(...)` so DX12
-    /// executes a whole `Present(0, 0)` (mid-vblank urgent present or unconfirmed fallback).
+    /// executes a whole `Present(0, 0)` (always `true` under Win10 scanout `WaitForVBlank`
+    /// fallback, mid-vblank urgent presents, or unconfirmed fallback).
     #[inline]
     pub(crate) fn forces_whole_present(&self) -> bool {
-        self.enabled
-            && (!self.pacer.is_usable()
+        self.active_clock.is_available()
+            && (!self.active_clock.allows_preserving_copy_ring()
+                || !self.pacer.is_usable()
                 || !self.current_frame_admitted
                 || self.current_flip_decision.force_whole_present_and_reseed)
     }
 
     /// Schedules the follow-up wake for a non-idle visible frame.
     ///
-    /// Returns `true` when the shared compositor clock owns the next wake (caller must skip
-    /// `request_redraw` and keep `UnpacedPresent` inert), or `false` when paused for `FrameCap`,
-    /// covered/minimized, disabled, or in `Fallback`.
+    /// Returns `true` when the backing clock owns the next wake (caller must skip `request_redraw`
+    /// and keep `UnpacedPresent` inert), or `false` when paused for `FrameCap`, covered/minimized,
+    /// disabled, or in `Fallback`.
     pub(crate) fn schedule_non_idle(
         &mut self,
         cap_defers: bool,
@@ -390,8 +490,8 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         self.ensure_subscribed()
     }
 
-    /// Pauses compositor-clock subscription while `FrameCap` (`ambient_fps` / `unfocused_fps`)
-    /// defers redraws so the shared thread parks at 0 wakeups.
+    /// Pauses clock subscription while `FrameCap` (`ambient_fps` / `unfocused_fps`) defers redraws
+    /// so the backing worker thread parks at 0 wakeups.
     pub(crate) fn pause_for_frame_cap(&mut self) {
         self.subscription = None;
         self.pacer.coast_immediate();
@@ -418,13 +518,14 @@ impl<C: ClockSource> CompositorPaceInner<C> {
 }
 
 impl Win {
-    /// Configures this window's Win11 compositor-clock pacer for its current `config` and GPU
-    /// `backend`.
+    /// Configures this window's Windows compositor/vblank pacer for its current `config`, GPU
+    /// `backend`, and current monitor `HMONITOR`.
     pub(in crate::window) fn configure_compositor_pace(&mut self, backend: wgpu::Backend) {
         let hz = self.cached_display_hz();
+        let monitor = monitor_key_for_window(&self.window);
         self.native
             .compositor_pace
-            .configure_for_surface(self.config.present_mode, backend, hz);
+            .configure_for_surface(self.config.present_mode, backend, hz, monitor);
     }
 
     /// Polls shared clock health on `WakeEvent::DisplayTick`, returning `true` when the pacer just
@@ -433,7 +534,7 @@ impl Win {
         self.native.compositor_pace.poll_clock_health()
     }
 
-    /// Runs compositor-clock admission inside `WindowFrame::gate` before checking `win32::Slot`.
+    /// Runs compositor/vblank admission inside `WindowFrame::gate` before checking `win32::Slot`.
     pub(in crate::window) fn gate_compositor_pace(
         &mut self,
         hidden: bool,
