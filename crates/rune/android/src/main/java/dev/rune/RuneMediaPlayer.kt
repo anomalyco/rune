@@ -114,15 +114,40 @@ class RuneMediaPlayer private constructor(
         }
     }
 
-    private val workerThread: Thread = Thread(
-        { runWorker() },
-        "rune-media-player",
-    ).apply {
-        isDaemon = true
-        start()
+    @Volatile private var hlsEngine: RuneHlsEngine? = null
+
+    private val workerThread: Thread? = if (
+        (sourceKind == SOURCE_FILE_PATH || sourceKind == SOURCE_URI) &&
+        RuneHlsEngine.isLikelyHlsUrl(source)
+    ) {
+        val engine = RuneHlsEngine(
+            appContext = appContext,
+            sourceKind = sourceKind,
+            source = source,
+            headers = headers,
+            videoEnabled = videoEnabled,
+            initialRate = 0f,
+            initialMuted = muted,
+            initialVolume = volume,
+            initialPendingSeekUs = -1L,
+            initialPendingSeekExact = true,
+            onNotify = { notifyNative() },
+        )
+        hlsEngine = engine
+        engine.start()
+        null
+    } else {
+        Thread(
+            { runWorker() },
+            "rune-media-player",
+        ).apply {
+            isDaemon = true
+            start()
+        }
     }
 
     fun getStatusLongs(): LongArray {
+        hlsEngine?.let { return it.getStatusLongs() }
         var flags = 0L
         if (ready) flags = flags or FLAG_READY
         if (ended) flags = flags or FLAG_ENDED
@@ -140,11 +165,14 @@ class RuneMediaPlayer private constructor(
         )
     }
 
-    fun getError(): String? = errorMessage
+    fun getError(): String? {
+        hlsEngine?.let { return it.getError() }
+        return errorMessage
+    }
 
     fun setRate(rate: Float) {
         val clean = if (rate.isFinite() && rate > 0f) rate.coerceIn(0.01f, 64f) else 0f
-        stateLock.withLock {
+        val engine = stateLock.withLock {
             if (closed.get()) return
             targetRate = clean
             if (clean > 0f && ended) {
@@ -155,31 +183,37 @@ class RuneMediaPlayer private constructor(
             }
             audioDirty = true
             stateChanged.signalAll()
+            hlsEngine
         }
+        engine?.setRate(rate)
     }
 
     fun setVolume(value: Float) {
         val clean = if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
-        stateLock.withLock {
+        val engine = stateLock.withLock {
             if (closed.get()) return
             volume = clean
             audioDirty = true
             stateChanged.signalAll()
+            hlsEngine
         }
+        engine?.setVolume(value)
     }
 
     fun setMuted(value: Boolean) {
-        stateLock.withLock {
+        val engine = stateLock.withLock {
             if (closed.get()) return
             muted = value
             audioDirty = true
             stateChanged.signalAll()
+            hlsEngine
         }
+        engine?.setMuted(value)
     }
 
     fun seekTo(targetUs: Long, exact: Boolean) {
         val clamped = targetUs.coerceAtLeast(0L)
-        stateLock.withLock {
+        val engine = stateLock.withLock {
             if (closed.get()) return
             pendingSeekUs = clamped
             pendingSeekExact = exact
@@ -187,12 +221,14 @@ class RuneMediaPlayer private constructor(
             seeking = true
             positionUs = clamped
             stateChanged.signalAll()
+            hlsEngine
         }
+        engine?.seekTo(targetUs, exact)
     }
 
     fun restart(rate: Float) {
         val clean = if (rate.isFinite() && rate > 0f) rate.coerceIn(0.01f, 64f) else 1f
-        stateLock.withLock {
+        val engine = stateLock.withLock {
             if (closed.get()) return
             pendingRestart = true
             pendingSeekUs = 0L
@@ -203,19 +239,24 @@ class RuneMediaPlayer private constructor(
             positionUs = 0L
             audioDirty = true
             stateChanged.signalAll()
+            hlsEngine
         }
+        engine?.restart(rate)
     }
 
     fun pauseForBackground() {
-        stateLock.withLock {
+        val engine = stateLock.withLock {
             if (closed.get()) return
             targetRate = 0f
             audioDirty = true
             stateChanged.signalAll()
+            hlsEngine
         }
+        engine?.pauseForBackground()
     }
 
     fun takeFrame(): Array<Any>? {
+        hlsEngine?.let { return it.takeFrame() }
         return stateLock.withLock {
             val f = latestFrame
             latestFrame = null
@@ -227,23 +268,57 @@ class RuneMediaPlayer private constructor(
         if (!closed.compareAndSet(false, true)) {
             return
         }
-        stateLock.withLock {
+        val engine = stateLock.withLock {
             latestFrame = null
             targetRate = 0f
             stateChanged.signalAll()
+            val current = hlsEngine
+            hlsEngine = null
+            current
         }
-        workerThread.interrupt()
-        if (Thread.currentThread() !== workerThread) {
-            try {
-                workerThread.join(1500L)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
+        engine?.close()
+        val worker = workerThread
+        if (worker != null) {
+            worker.interrupt()
+            if (Thread.currentThread() !== worker) {
+                try {
+                    worker.join(1500L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
             }
         }
         // Always release MediaCodec, MediaExtractor, AudioTrack, and ImageReader cleanly even if
         // workerThread.join(1500L) timed out or was interrupted; resourceLock + resourcesReleased
         // guarantees neither close() nor an exiting worker ever double-releases a handle.
         releaseResources()
+    }
+
+    private fun handOffToHlsEngine() {
+        val created = stateLock.withLock {
+            if (closed.get()) return
+            val seekUs = if (pendingRestart) 0L else pendingSeekUs
+            val seekExact = if (pendingRestart) true else pendingSeekExact
+            val engine = RuneHlsEngine(
+                appContext = appContext,
+                sourceKind = sourceKind,
+                source = source,
+                headers = headers,
+                videoEnabled = videoEnabled,
+                initialRate = targetRate,
+                initialMuted = muted,
+                initialVolume = volume,
+                initialPendingSeekUs = seekUs,
+                initialPendingSeekExact = seekExact,
+                onNotify = { notifyNative() },
+            )
+            hlsEngine = engine
+            engine
+        }
+        created.start()
+        if (closed.get()) {
+            created.close()
+        }
     }
 
     private fun isClosedOrReleased(): Boolean =
@@ -451,12 +526,24 @@ class RuneMediaPlayer private constructor(
 
         try {
             if (isClosedOrReleased()) return
-            val opened = openExtractorWithRegistration(
-                sourceKind,
-                source,
-                headers,
-                streamHandle,
-            ) { registerOpenedExtractor(it) } ?: return
+            val opened = try {
+                openExtractorWithRegistration(
+                    sourceKind,
+                    source,
+                    headers,
+                    streamHandle,
+                ) { registerOpenedExtractor(it) } ?: return
+            } catch (ioe: IOException) {
+                if (!isClosedOrReleased() &&
+                    sourceKind == SOURCE_URI &&
+                    RuneHlsEngine.isHttpUrl(source) &&
+                    RuneHlsEngine.sniffHlsHttp(source, headers)
+                ) {
+                    handOffToHlsEngine()
+                    return
+                }
+                throw ioe
+            }
             if (isClosedOrReleased()) return
             val extractor = opened.extractor
 
@@ -851,15 +938,15 @@ class RuneMediaPlayer private constructor(
     }
 
     companion object {
-        private const val SOURCE_FILE_PATH = 0
-        private const val SOURCE_URI = 1
+        internal const val SOURCE_FILE_PATH = 0
+        internal const val SOURCE_URI = 1
         private const val SOURCE_STREAM = 2
 
-        private const val FLAG_READY = 1L shl 0
-        private const val FLAG_ENDED = 1L shl 1
-        private const val FLAG_SEEKING = 1L shl 2
-        private const val FLAG_HAS_AUDIO = 1L shl 3
-        private const val FLAG_HAS_ERROR = 1L shl 4
+        internal const val FLAG_READY = 1L shl 0
+        internal const val FLAG_ENDED = 1L shl 1
+        internal const val FLAG_SEEKING = 1L shl 2
+        internal const val FLAG_HAS_AUDIO = 1L shl 3
+        internal const val FLAG_HAS_ERROR = 1L shl 4
 
         private const val MAX_VIDEO_DIM = 16384
         private const val MAX_FRAME_PIXELS = 33_554_432L
@@ -906,7 +993,23 @@ class RuneMediaPlayer private constructor(
             streamHandle: Long,
             videoEnabled: Boolean,
         ): LongArray {
-            val opened = openExtractor(sourceKind, source, buildHeaderMap(headerKeys, headerValues), streamHandle)
+            val headerMap = buildHeaderMap(headerKeys, headerValues)
+            if ((sourceKind == SOURCE_FILE_PATH || sourceKind == SOURCE_URI) &&
+                RuneHlsEngine.isLikelyHlsUrl(source)
+            ) {
+                return RuneHlsEngine.probeMetadata(appContext, sourceKind, source, headerMap, videoEnabled)
+            }
+            val opened = try {
+                openExtractor(sourceKind, source, headerMap, streamHandle)
+            } catch (ioe: IOException) {
+                if (sourceKind == SOURCE_URI &&
+                    RuneHlsEngine.isHttpUrl(source) &&
+                    RuneHlsEngine.sniffHlsHttp(source, headerMap)
+                ) {
+                    return RuneHlsEngine.probeMetadata(appContext, sourceKind, source, headerMap, videoEnabled)
+                }
+                throw ioe
+            }
             try {
                 val tracks = selectTracks(opened.extractor, videoEnabled)
                 if (tracks.videoIndex < 0 && tracks.audioIndex < 0) {
@@ -947,7 +1050,23 @@ class RuneMediaPlayer private constructor(
             streamHandle: Long,
             atUs: Long,
         ): Array<Any>? {
-            val opened = openExtractor(sourceKind, source, buildHeaderMap(headerKeys, headerValues), streamHandle)
+            val headerMap = buildHeaderMap(headerKeys, headerValues)
+            if ((sourceKind == SOURCE_FILE_PATH || sourceKind == SOURCE_URI) &&
+                RuneHlsEngine.isLikelyHlsUrl(source)
+            ) {
+                return RuneHlsEngine.decodeStill(appContext, sourceKind, source, headerMap, atUs)
+            }
+            val opened = try {
+                openExtractor(sourceKind, source, headerMap, streamHandle)
+            } catch (ioe: IOException) {
+                if (sourceKind == SOURCE_URI &&
+                    RuneHlsEngine.isHttpUrl(source) &&
+                    RuneHlsEngine.sniffHlsHttp(source, headerMap)
+                ) {
+                    return RuneHlsEngine.decodeStill(appContext, sourceKind, source, headerMap, atUs)
+                }
+                throw ioe
+            }
             var videoCodec: MediaCodec? = null
             var reader: ImageReader? = null
             try {
@@ -1199,7 +1318,7 @@ class RuneMediaPlayer private constructor(
             )
         }
 
-        private fun validateDimensions(width: Int, height: Int) {
+        internal fun validateDimensions(width: Int, height: Int) {
             if (width <= 0 || height <= 0 || width > MAX_VIDEO_DIM || height > MAX_VIDEO_DIM) {
                 throw IllegalArgumentException("video dimensions ${width}x${height} exceed limit")
             }
@@ -1262,7 +1381,7 @@ class RuneMediaPlayer private constructor(
             }
         }
 
-        private fun extractYuvFramePacket(
+        internal fun extractYuvFramePacket(
             image: Image,
             rotationDegrees: Int,
             ptsUs: Long,
