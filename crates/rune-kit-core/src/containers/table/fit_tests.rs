@@ -9,7 +9,7 @@ use std::rc::Rc;
 use rune::runtime::ElementInfo;
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el};
 
-use super::fit::{resolve_anchor_index, sample_row_range};
+use super::fit::{direct_sample_row_range, resolve_anchor_index, sample_row_range};
 use super::{Cell, ColumnFit, SortDir, Table, TableColumn, TableRowNesting, TableState, TableStyle};
 use crate::Kit;
 
@@ -574,7 +574,7 @@ fn anchor_lookup_never_scans_unbounded_and_tiny_row_height_clamps_without_overfl
     // Large-overscan interior window (2,001 rows): anchor near estimated top resolves quickly,
     // while a miss stays strictly bounded (<= 512 row_id probes) without truncating built_window.
     let probes = StdCell::new(0usize);
-    let hit = resolve_anchor_index("r-49965", Some((49_000, 51_000)), 100_000, 80.0 * 28.0, 28.0, 8.0, &|i| {
+    let hit = resolve_anchor_index("r-49965", Some((49_000, 51_000)), 100_000, None, 80.0 * 28.0, 28.0, 8.0, &|i| {
         probes.set(probes.get() + 1);
         Cow::Owned(format!("r-{i}"))
     });
@@ -582,7 +582,7 @@ fn anchor_lookup_never_scans_unbounded_and_tiny_row_height_clamps_without_overfl
     assert!(probes.get() <= 20, "near-viewport anchor should resolve quickly, got {}", probes.get());
 
     probes.set(0);
-    let miss = resolve_anchor_index("missing", Some((49_000, 51_000)), 100_000, 80.0 * 28.0, 28.0, 8.0, &|i| {
+    let miss = resolve_anchor_index("missing", Some((49_000, 51_000)), 100_000, None, 80.0 * 28.0, 28.0, 8.0, &|i| {
         probes.set(probes.get() + 1);
         Cow::Owned(format!("r-{i}"))
     });
@@ -590,12 +590,25 @@ fn anchor_lookup_never_scans_unbounded_and_tiny_row_height_clamps_without_overfl
     assert!(probes.get() <= 512, "large-overscan anchor miss must probe <= 512 rows, got {}", probes.get());
 
     probes.set(0);
-    let miss_no_window = resolve_anchor_index("missing", None, 100_000, 240.0, 28.0, 2.0, &|i| {
+    let miss_no_window = resolve_anchor_index("missing", None, 100_000, None, 240.0, 28.0, 2.0, &|i| {
         probes.set(probes.get() + 1);
         Cow::Owned(format!("r-{i}"))
     });
     assert_eq!(miss_no_window, None);
     assert!(probes.get() <= 512, "unbuilt anchor miss must probe <= 512 rows, got {}", probes.get());
+
+    // Live scroll_row resolves anchor 200 immediately even when eager overscan retains 0..720!
+    probes.set(0);
+    assert_eq!(
+        resolve_anchor_index("r-200", Some((0, 719)), 5_000, Some(200), 80.0 * 28.0, 28.0, 8.0, &|i| {
+            probes.set(probes.get() + 1);
+            Cow::Owned(format!("r-{i}"))
+        }),
+        Some(200)
+    );
+    assert_eq!(probes.get(), 1, "live scroll_row=200 hits anchor 200 on probe #1");
+    let direct_retained = direct_sample_row_range(5_000, Some((0, 719)), 80.0 * 28.0, 28.0, 8.0);
+    assert_eq!(direct_retained, 0..720, "direct measure_column_fit samples entire mounted window <= 1024");
 
     // Asymmetric overscan (vis=80, overscan=8.0 -> ov=640): exact viewport top at anchor=0
     // (0..720), partially-clipped top anchor=200 (0..920), and near-bottom anchor=4920 (4280..5000).
@@ -607,21 +620,21 @@ fn anchor_lookup_never_scans_unbounded_and_tiny_row_height_clamps_without_overfl
         probes.set(0);
         let key = format!("r-{anchor}");
         assert_eq!(
-            resolve_anchor_index(&key, Some(win), count, 80.0 * 28.0, 28.0, 8.0, &|i| {
+            resolve_anchor_index(&key, Some(win), count, None, 80.0 * 28.0, 28.0, 8.0, &|i| {
                 probes.set(probes.get() + 1);
                 Cow::Owned(format!("r-{i}"))
             }),
             Some(anchor)
         );
         assert!(probes.get() <= 2, "anchor={anchor} must resolve immediately, got {} probes", probes.get());
-        let fallback = sample_row_range(count, None, Some(win), 80.0 * 28.0, 28.0, 8.0);
+        let fallback = sample_row_range(count, None, None, Some(win), 80.0 * 28.0, 28.0, 8.0);
         assert!(fallback.contains(&anchor), "anchor={anchor} must be inside fallback {fallback:?}");
         assert!(fallback.len() <= 128);
     }
 
     // Tiny positive row_height values saturate/clamp cleanly without usize::MAX overflow.
     for tiny in [f32::MIN_POSITIVE, 1e-30, 1e-12] {
-        let r = sample_row_range(100_000, None, Some((49_980, 50_024)), 240.0, tiny, 2.0);
+        let r = sample_row_range(100_000, None, None, Some((49_980, 50_024)), 240.0, tiny, 2.0);
         assert!(r.len() <= 128, "tiny row_height={tiny}: len={}", r.len());
         assert!(r.contains(&50_002), "tiny row_height={tiny}: range {r:?} must cover visible rows");
     }

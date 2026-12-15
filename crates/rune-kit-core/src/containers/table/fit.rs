@@ -21,6 +21,9 @@ pub(super) type FitWithFn<S> = Rc<dyn Fn(&mut S, &str, ColumnFit, &mut Tx)>;
 const MAX_MEASURE_BYTES: usize = 8192;
 /// Tables with at most this many rows measure every row; larger tables sample an O(window) slice.
 const FULL_SCAN_LIMIT: usize = 128;
+/// Maximum mounted-window rows sampled in full by direct [`Table::measure_column_fit`] when no
+/// live scroll offset or anchor is available.
+const DIRECT_MOUNTED_SAMPLE_CAP: usize = 1024;
 /// Default `El::virtual_overscan` viewport multiplier when [`Table::virtual_overscan`] is unset.
 pub(super) const DEFAULT_OVERSCAN: f32 = 2.0;
 /// Maximum `El::virtual_overscan` viewport multiplier (matching `rune`'s `MAX_OVERSCAN`).
@@ -121,12 +124,18 @@ impl<S: 'static> FitDoubleClick<S> {
         if count > FULL_SCAN_LIMIT
             && let Some(rows_path) = target.rows_path.clone()
         {
+            let scroll_y = Rc::new(std::cell::Cell::new(None::<f32>));
+            let sy_write = scroll_y.clone();
             tx.live_only();
+            tx.read_scroll_offset(rows_path.as_ref(), move |_: &mut S, pos, tx: &mut Tx| {
+                sy_write.set(pos.map(|p| p.offset[1]));
+                tx.live_only();
+            });
             tx.read_anchor(rows_path.as_ref(), move |s: &mut S, anchor, tx: &mut Tx| {
-                self.apply(s, &left, &target, anchor.as_ref().map(|(id, _)| id.as_str()), tx);
+                self.apply(s, &left, &target, anchor.as_ref().map(|(id, _)| id.as_str()), scroll_y.get(), tx);
             });
         } else {
-            self.apply(s, &left, &target, None, tx);
+            self.apply(s, &left, &target, None, None, tx);
         }
     }
 
@@ -136,6 +145,7 @@ impl<S: 'static> FitDoubleClick<S> {
         left: &TableColumn,
         target: &FitTarget,
         anchor_id: Option<&str>,
+        scroll_y: Option<f32>,
         tx: &mut Tx,
     ) {
         let count = (self.len)(s);
@@ -149,19 +159,29 @@ impl<S: 'static> FitDoubleClick<S> {
                 rh,
             )
         };
+        let scroll_row = scroll_row_from_offset(scroll_y, row_h, count);
         let s_ref: &S = &*s;
         let anchor_idx = anchor_id.and_then(|id| {
             resolve_anchor_index(
                 id,
                 built_window,
                 count,
+                scroll_row,
                 viewport,
                 row_h,
                 target.overscan,
                 &|i| (self.row_id)(s_ref, i),
             )
         });
-        let range = sample_row_range(count, anchor_idx, built_window, viewport, row_h, target.overscan);
+        let range = sample_row_range(
+            count,
+            anchor_idx,
+            scroll_row,
+            built_window,
+            viewport,
+            row_h,
+            target.overscan,
+        );
         let fit = measure_column_with_range(
             s,
             left,
@@ -305,10 +325,26 @@ fn probe_radial_from<'a>(
     None
 }
 
+fn scroll_row_from_offset(scroll_y: Option<f32>, row_h: f32, count: usize) -> Option<usize> {
+    let y = scroll_y.filter(|v| v.is_finite() && *v >= 0.0)?;
+    if count == 0 {
+        return None;
+    }
+    let rh = if row_h.is_finite() && row_h > 0.0 { row_h } else { 28.0 };
+    let raw = (y / rh).floor();
+    let idx = if raw.is_finite() {
+        raw.clamp(0.0, (count - 1) as f32) as usize
+    } else {
+        count - 1
+    };
+    Some(idx)
+}
+
 pub(super) fn resolve_anchor_index<'a>(
     anchor_id: &str,
     built_window: Option<(usize, usize)>,
     count: usize,
+    scroll_row: Option<usize>,
     viewport_h: f32,
     row_h: f32,
     overscan: f32,
@@ -316,6 +352,10 @@ pub(super) fn resolve_anchor_index<'a>(
 ) -> Option<usize> {
     if count == 0 {
         return None;
+    }
+    if let Some(sr) = scroll_row {
+        let center = sr.min(count - 1);
+        return probe_radial_from(anchor_id, center, 0, count - 1, MAX_ANCHOR_PROBES, row_id);
     }
     let (first, last) = match built_window {
         Some((f, l)) if f <= l && f < count => (f, l.min(count - 1)),
@@ -332,6 +372,7 @@ pub(super) fn resolve_anchor_index<'a>(
 pub(super) fn sample_row_range(
     count: usize,
     anchor_idx: Option<usize>,
+    scroll_row: Option<usize>,
     built_window: Option<(usize, usize)>,
     viewport_h: f32,
     row_h: f32,
@@ -346,6 +387,8 @@ pub(super) fn sample_row_range(
     let before = WINDOW_MARGIN.min(span.saturating_sub(visible));
     let start = if let Some(anchor) = anchor_idx {
         anchor.saturating_sub(before).min(count.saturating_sub(span))
+    } else if let Some(sr) = scroll_row {
+        sr.min(count - 1).saturating_sub(before).min(count.saturating_sub(span))
     } else if let Some((first, last)) = built_window {
         let est_top = estimate_viewport_top(first, last, count, visible_est, overscan);
         est_top.saturating_sub(before).min(count.saturating_sub(span))
@@ -354,6 +397,25 @@ pub(super) fn sample_row_range(
     };
     let end = start.saturating_add(span).min(count);
     start..end
+}
+
+pub(super) fn direct_sample_row_range(
+    count: usize,
+    built_window: Option<(usize, usize)>,
+    viewport_h: f32,
+    row_h: f32,
+    overscan: f32,
+) -> Range<usize> {
+    if count <= FULL_SCAN_LIMIT {
+        return 0..count;
+    }
+    if let Some((first, last)) = built_window {
+        let len = last.saturating_sub(first).saturating_add(1);
+        if len <= DIRECT_MOUNTED_SAMPLE_CAP {
+            return first..last.saturating_add(1).min(count);
+        }
+    }
+    sample_row_range(count, None, None, built_window, viewport_h, row_h, overscan)
 }
 
 fn measure_column_with_range<S>(
@@ -491,7 +553,7 @@ impl<S: 'static> Table<S> {
         let count = (self.handlers.len)(s);
         let row_h = if state.row_height > 0.0 { state.row_height } else { style.row_height };
         let range =
-            sample_row_range(count, None, state.built_row_window(count), state.viewport, row_h, overscan);
+            direct_sample_row_range(count, state.built_row_window(count), state.viewport, row_h, overscan);
         Some(measure_column_with_range(
             s,
             col,
