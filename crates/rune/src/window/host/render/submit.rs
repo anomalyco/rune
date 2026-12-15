@@ -352,6 +352,7 @@ pub(in crate::window::host) fn submit_and_present_window(
         && let handover::SurfaceMode::Rebinding { handover } = std::mem::take(&mut l.native.mode)
     {
         under_dcomp_dirty = false;
+        l.native.under_dcomp_pending_commit = None;
         if let Err(error) = handover.commit() {
             let msg = format!("the window's new swap chain couldn't take over: {error}");
             terminal_commit_error = crate::window::host::create::handle_rebind_commit_failure(
@@ -373,9 +374,10 @@ pub(in crate::window::host) fn submit_and_present_window(
     }
     #[cfg(target_os = "windows")]
     if should_commit_dirty_under_dcomp(
+        &mut l.native.under_dcomp_pending_commit,
         under_dcomp_dirty,
         matches!(l.native.mode, handover::SurfaceMode::Rebinding { .. }),
-        l.native.mode.handover().is_some(),
+        l.native.mode.handover().map(|h| h.generation()),
         || {
             let poll = wgpu::PollType::Wait { submission_index: Some(frame_submission.clone()), timeout: None };
             idle_wait.wait_submission_live(|| rune_gpu::health::poll(&gpu.device, poll), || gpu.is_lost())
@@ -753,36 +755,41 @@ pub(in crate::window::host) struct FrameIdleWait {
     submission_ok: Option<bool>,
 }
 
+type PollOut = Result<wgpu::PollStatus, rune_gpu::health::PollFailed>;
+
 impl FrameIdleWait {
-    pub(in crate::window::host) fn wait_live(
-        &mut self,
-        poll: impl FnOnce() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
-        is_lost: impl FnOnce() -> bool,
-    ) -> bool {
+    fn latch_lost(&mut self) -> bool {
+        self.polled_ok = Some(false);
         #[cfg(any(target_os = "windows", test))]
-        if self.submission_ok == Some(false) { self.polled_ok = Some(false); }
+        { self.submission_ok = Some(false); }
+        false
+    }
+
+    pub(in crate::window::host) fn wait_live(&mut self, poll: impl FnOnce() -> PollOut, is_lost: impl FnOnce() -> bool) -> bool {
         let ok = *self.polled_ok.get_or_insert_with(|| super::super::draw::settle::should_commit_rebind(&poll(), false));
-        ok && !is_lost()
+        if ok && !is_lost() { true } else { self.latch_lost() }
     }
 
     #[cfg(any(target_os = "windows", test))]
-    pub(in crate::window::host) fn wait_submission_live(
-        &mut self,
-        poll: impl FnOnce() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
-        is_lost: impl FnOnce() -> bool,
-    ) -> bool {
-        if let Some(ok) = self.polled_ok { return ok && !is_lost(); }
-        let ok = *self.submission_ok.get_or_insert_with(|| super::super::draw::settle::should_commit_rebind(&poll(), false));
-        ok && !is_lost()
+    pub(in crate::window::host) fn wait_submission_live(&mut self, poll: impl FnOnce() -> PollOut, is_lost: impl FnOnce() -> bool) -> bool {
+        let ok = self.polled_ok.unwrap_or_else(|| {
+            *self.submission_ok.get_or_insert_with(|| super::super::draw::settle::should_commit_rebind(&poll(), false))
+        });
+        if ok && !is_lost() { true } else { self.latch_lost() }
     }
 }
 
 #[cfg(any(target_os = "windows", test))]
 pub(super) fn should_commit_dirty_under_dcomp(
-    under_dcomp_dirty: bool, is_rebinding: bool, has_handover: bool,
-    wait_submission_live: impl FnOnce() -> bool,
+    pending_commit: &mut Option<u64>, sync_dirty: bool, is_rebinding: bool,
+    handover_gen: Option<u64>, wait_submission_live: impl FnOnce() -> bool,
 ) -> bool {
-    under_dcomp_dirty && !is_rebinding && has_handover && wait_submission_live()
+    let Some(hgen) = handover_gen else { *pending_commit = None; return false; };
+    if *pending_commit != Some(hgen) { *pending_commit = sync_dirty.then_some(hgen); }
+    if *pending_commit != Some(hgen) || is_rebinding { return false; }
+    let ok = wait_submission_live();
+    if ok { *pending_commit = None; }
+    ok
 }
 
 #[cfg(test)]

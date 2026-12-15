@@ -126,18 +126,61 @@ fn native_view_empty_cache_latches_only_after_sync_and_resyncs_on_transitions_or
 #[test]
 fn dirty_under_dcomp_skips_polling_when_unchanged_rebinding_or_without_handover() {
     let calls = Cell::new(0u32);
-    let run = |dirty: bool, rebinding: bool, has_handover: bool| {
-        should_commit_dirty_under_dcomp(dirty, rebinding, has_handover, || {
+    let run = |pending: &mut Option<u64>, dirty: bool, rebinding: bool, hgen: Option<u64>| {
+        should_commit_dirty_under_dcomp(pending, dirty, rebinding, hgen, || {
             calls.set(calls.get() + 1);
             true
         })
     };
 
-    assert!(!run(false, false, true), "unchanged plan must not poll or commit");
-    assert!(!run(true, true, true), "active Rebinding owns its full-idle commit gate");
-    assert!(!run(true, false, false), "hosts without a handover cannot commit");
-    assert!(!run(false, true, false));
+    let mut pending = None;
+    assert!(!run(&mut pending, false, false, Some(7)), "unchanged plan must not poll or commit");
+    assert_eq!(pending, None);
+    assert!(!run(&mut pending, true, true, Some(7)), "active Rebinding owns its full-idle commit gate");
+    assert_eq!(pending, Some(7), "Rebinding preserves pending commit until handover commits or clears");
+    assert!(!run(&mut pending, true, false, None), "hosts without a handover cannot commit");
+    assert_eq!(pending, None, "dropping handover clears stale pending commit");
+    assert!(!run(&mut pending, false, true, None));
     assert_eq!(calls.get(), 0, "skipped preconditions must invoke zero submission waits");
+}
+
+#[test]
+fn dirty_under_dcomp_preserves_pending_commit_and_retries_on_identical_next_frame() {
+    let mut pending = None;
+    let polls = Cell::new(0u32);
+
+    // Frame 1: dirty visual update, but submission wait fails -> commit suppressed, pending kept.
+    assert!(!should_commit_dirty_under_dcomp(&mut pending, true, false, Some(42), || {
+        polls.set(polls.get() + 1);
+        false
+    }));
+    assert_eq!(pending, Some(42), "suppressed commit must retain pending state for next frame");
+    assert_eq!(polls.get(), 1);
+
+    // Frame 2: identical visual plan (`sync_dirty == false`) retries and commits once live.
+    assert!(should_commit_dirty_under_dcomp(&mut pending, false, false, Some(42), || {
+        polls.set(polls.get() + 1);
+        true
+    }));
+    assert_eq!(pending, None, "successful commit clears pending state");
+    assert_eq!(polls.get(), 2);
+
+    // Frame 3: steady identical frame after commit performs zero polls.
+    assert!(!should_commit_dirty_under_dcomp(&mut pending, false, false, Some(42), || {
+        polls.set(polls.get() + 1);
+        true
+    }));
+    assert_eq!(polls.get(), 2, "clean frame after commit must not poll again");
+
+    // Rotating to a new handover generation drops stale pending state from the old generation.
+    assert!(!should_commit_dirty_under_dcomp(&mut pending, true, false, Some(42), || false));
+    assert_eq!(pending, Some(42));
+    assert!(!should_commit_dirty_under_dcomp(&mut pending, false, false, Some(43), || {
+        polls.set(polls.get() + 1);
+        true
+    }));
+    assert_eq!(pending, None, "handover generation change must discard stale pending commit");
+    assert_eq!(polls.get(), 2);
 }
 
 #[test]
@@ -146,7 +189,8 @@ fn dirty_under_dcomp_waits_once_and_commits_only_when_submission_finishes_live()
     let mut ok_wait = FrameIdleWait::default();
     let polls = Cell::new(0u32);
     let mut commit = |lost: bool| {
-        should_commit_dirty_under_dcomp(true, false, true, || {
+        let mut pending = None;
+        should_commit_dirty_under_dcomp(&mut pending, true, false, Some(1), || {
             ok_wait.wait_submission_live(
                 || {
                     polls.set(polls.get() + 1);
@@ -165,8 +209,9 @@ fn dirty_under_dcomp_waits_once_and_commits_only_when_submission_finishes_live()
     // Failed submission poll suppresses commit and does not re-poll.
     let mut err_wait = FrameIdleWait::default();
     let err_polls = Cell::new(0u32);
+    let mut err_pending = None;
     for _ in 0..2 {
-        assert!(!should_commit_dirty_under_dcomp(true, false, true, || {
+        assert!(!should_commit_dirty_under_dcomp(&mut err_pending, true, false, Some(1), || {
             err_wait.wait_submission_live(
                 || {
                     err_polls.set(err_polls.get() + 1);
@@ -176,6 +221,7 @@ fn dirty_under_dcomp_waits_once_and_commits_only_when_submission_finishes_live()
             )
         }));
     }
+    assert_eq!(err_pending, Some(1));
     assert_eq!(err_polls.get(), 1, "failed submission wait must not re-poll in the same frame");
 }
 
@@ -273,6 +319,32 @@ fn frame_idle_wait_cross_memoizes_full_device_and_submission_waits() {
     ));
     assert_eq!(se_polls.get(), 1);
     assert_eq!(le_polls.get(), 0, "failed submission poll must short-circuit later wait_live without re-polling");
+
+    // 5. Successful narrow submission poll followed by device loss latches loss so a later
+    //    wait_live never invokes a full-device poll on the lost device.
+    let mut sub_ok_then_lost = FrameIdleWait::default();
+    let lost_sub_polls = Cell::new(0u32);
+    let lost_live_polls = Cell::new(0u32);
+    assert!(!sub_ok_then_lost.wait_submission_live(
+        || {
+            lost_sub_polls.set(lost_sub_polls.get() + 1);
+            Ok(wgpu::PollStatus::WaitSucceeded)
+        },
+        || true,
+    ));
+    assert!(!sub_ok_then_lost.wait_live(
+        || {
+            lost_live_polls.set(lost_live_polls.get() + 1);
+            Ok(wgpu::PollStatus::QueueEmpty)
+        },
+        || false,
+    ));
+    assert_eq!(lost_sub_polls.get(), 1);
+    assert_eq!(
+        lost_live_polls.get(),
+        0,
+        "device loss observed after wait_submission_live must latch and skip subsequent wait_live polls",
+    );
 }
 
 #[test]
@@ -296,8 +368,9 @@ fn dirty_under_dcomp_waits_for_live_wgpu_submission_index() {
     let _sub2 = gpu.queue.submit([enc2.finish()]);
 
     let mut wait = FrameIdleWait::default();
+    let mut pending = None;
     let polls = Cell::new(0u32);
-    assert!(should_commit_dirty_under_dcomp(true, false, true, || {
+    assert!(should_commit_dirty_under_dcomp(&mut pending, true, false, Some(9), || {
         wait.wait_submission_live(
             || {
                 polls.set(polls.get() + 1);
@@ -312,6 +385,7 @@ fn dirty_under_dcomp_waits_for_live_wgpu_submission_index() {
             || gpu.is_lost(),
         )
     }));
+    assert_eq!(pending, None);
     assert_eq!(polls.get(), 1);
 
     // Full-device wait after the targeted submission wait drains the remaining queue cleanly.
