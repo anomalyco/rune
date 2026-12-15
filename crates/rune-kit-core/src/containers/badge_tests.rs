@@ -365,6 +365,14 @@ fn badge_role_non_live_a11y_label_and_children_guard_against_echo() {
                     .key("exposed-status"),
             )
             .child(
+                Badge::new("Tag")
+                    .non_live()
+                    .a11y_children(true)
+                    .trailing(el().key("remove-tag").role("button").label("Remove Tag").size(12.0, 12.0))
+                    .build(&k)
+                    .key("exposed-non-live"),
+            )
+            .child(
                 Badge::new("Chip")
                     .non_live()
                     .a11y_children(true)
@@ -390,6 +398,7 @@ fn badge_role_non_live_a11y_label_and_children_guard_against_echo() {
     let tree = rt.accessibility_json();
     let nl_node = find_a11y(&tree, "non-live").expect("non-live node");
     assert_ne!(nl_node["role"], "status");
+    assert!(nl_node.get("name").is_none(), "non-live outer group has no duplicate name: {nl_node}");
     let nl_label = find_a11y(nl_node, "label").expect("non-live inner label exposed in a11y");
     assert_eq!(nl_label["name"], "Static tag");
 
@@ -407,14 +416,22 @@ fn badge_role_non_live_a11y_label_and_children_guard_against_echo() {
     assert_eq!(nll_node["name"], "Version 2.1");
     assert!(nll_node["children"].is_null(), "inner label hidden when a11y_label is set: {nll_node}");
 
-    // a11y_children(true) exposes inner label and trailing button, omits outer label, keeps icon hidden.
-    let exp = by_key("exposed-status");
-    assert_eq!(exp.role, "status");
-    assert_eq!(exp.label, None, "no outer label echo when a11y_children is true");
+    // role="status" + a11y_children(true): outer status keeps exact label "Rust" without smashing
+    // trailing button names into it, inner label stays hidden (no echo), icon hidden, button exposed.
     let exp_node = find_a11y(&tree, "exposed-status").expect("exposed-status a11y");
+    assert_eq!(exp_node["role"], "status");
+    assert_eq!(exp_node["name"], "Rust", "status name must not absorb trailing button label: {exp_node}");
     assert!(find_a11y(exp_node, "icon").is_none(), "decorative vector icon stays hidden");
-    assert_eq!(find_a11y(exp_node, "label").expect("label child")["name"], "Rust");
-    assert_eq!(find_a11y(exp_node, "dismiss").expect("trailing button")["role"], "button");
+    assert!(find_a11y(exp_node, "label").is_none(), "inner text hidden to prevent status echo: {exp_node}");
+    let dismiss = find_a11y(exp_node, "dismiss").expect("trailing button");
+    assert_eq!((dismiss["role"].as_str(), dismiss["name"].as_str()), (Some("button"), Some("Remove Rust")));
+
+    // non_live() + a11y_children(true): outer group has no name; inner label and button both expose cleanly.
+    let nl_exp = find_a11y(&tree, "exposed-non-live").expect("exposed-non-live a11y");
+    assert_ne!(nl_exp["role"], "status");
+    assert!(nl_exp.get("name").is_none(), "group has no duplicate name: {nl_exp}");
+    assert_eq!(find_a11y(nl_exp, "label").expect("label child")["name"], "Tag");
+    assert_eq!(find_a11y(nl_exp, "remove-tag").expect("trailing button")["name"], "Remove Tag");
 
     // a11y_children(true) + a11y_label exposes leading/trailing slots while hiding raw text to avoid echo.
     let exp_lab = find_a11y(&tree, "exposed-labeled").expect("exposed-labeled a11y");
@@ -426,6 +443,19 @@ fn badge_role_non_live_a11y_label_and_children_guard_against_echo() {
 
 #[test]
 fn badge_custom_font_truncate_wrap_anywhere_and_dir() {
+    const LONG: &str = "very_long_unbroken_identifier_path_segment_for_wrapping_and_truncation";
+    fn font_view(big_font: &TextStyle, _: &mut Cx<TextStyle>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .w(120.0)
+            .gap(6.0)
+            .items_start()
+            .child(Badge::new("Metric 99").font(*big_font).build(&k).key("custom-font"))
+            .child(col().w(96.0).child(Badge::new(LONG).truncate().build(&k).key("trunc")))
+            .child(col().w(96.0).child(Badge::new(LONG).wrap_anywhere().build(&k).key("wrap")))
+            .child(Badge::new("RTL").icon(k.glyph.check).dir(Direction::Rtl).build(&k).key("dir-rtl"))
+    }
+
     let k = Kit::neutral(true);
     let big_font = TextStyle { size: 16.0, line_height: 20.0, ..k.ty.mono };
     let default_w = Badge::new("Metric 99").measure_width(&k);
@@ -433,20 +463,7 @@ fn badge_custom_font_truncate_wrap_anywhere_and_dir() {
     assert!(custom_sz[0] > default_w + 10.0, "custom font widens pre-layout measurement: {default_w} vs {}", custom_sz[0]);
     assert_eq!(Badge::new("Metric 99").font(big_font).measure_width(&k), custom_sz[0]);
 
-    let long = "very_long_unbroken_identifier_path_segment_for_wrapping_and_truncation";
-    let view = move |_: &(), _: &mut Cx<()>| {
-        let k = Kit::neutral(true);
-        col()
-            .w(120.0)
-            .gap(6.0)
-            .items_start()
-            .child(Badge::new("Metric 99").font(big_font).build(&k).key("custom-font"))
-            .child(col().w(96.0).child(Badge::new(long).truncate().build(&k).key("trunc")))
-            .child(col().w(96.0).child(Badge::new(long).wrap_anywhere().build(&k).key("wrap")))
-            .child(Badge::new("RTL").icon(k.glyph.check).dir(Direction::Rtl).build(&k).key("dir-rtl"))
-    };
-
-    let mut rt = Runtime::new((), view, (240.0, 400.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(big_font, font_view, (240.0, 400.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let els = rt.elements();
     let by_key = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}"));

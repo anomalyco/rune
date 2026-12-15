@@ -600,18 +600,64 @@ fn disabled_suppresses_interactions_and_cancels_active_drag_without_orphaned_shi
     assert!((rt.state.ratio - 0.5).abs() < 1e-6);
 
     // Static handle_overlay(El) mounts inside handle.
-    let k = Kit::neutral(true);
-    let mut rt2 = rune::Runtime::new(
-        (),
-        move |_: &(), _: &mut rune::Cx<()>| {
-            SplitPane::vertical(0.5, el().key("t"), el().key("b"))
-                .key("vsplit")
-                .handle_overlay(el().key("static-pill").size(24.0, 4.0).a11y_hidden())
-                .build(&k)
-        },
-        (400.0, 300.0),
-        rune::Env::new(true, 1.0),
-    );
+    fn static_overlay_view(_: &(), _: &mut rune::Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        SplitPane::vertical(0.5, el().key("t"), el().key("b"))
+            .key("vsplit")
+            .handle_overlay(el().key("static-pill").size(24.0, 4.0).a11y_hidden())
+            .build(&k)
+    }
+    let mut rt2 = rune::Runtime::new((), static_overlay_view, (400.0, 300.0), rune::Env::new(true, 1.0));
     rt2.frame(0.0);
     assert!(rt2.elements().iter().any(|e| e.key.as_deref() == Some("static-pill")));
+}
+
+#[test]
+fn disabling_nested_split_mid_drag_clears_earlier_sibling_pane_shield() {
+    struct NestedApp {
+        outer: f32,
+        inner: f32,
+        inner_disabled: bool,
+    }
+    fn nested_view(s: &NestedApp, _: &mut rune::Cx<NestedApp>) -> El {
+        let k = Kit::neutral(true);
+        let inner = SplitPane::vertical(
+            s.inner,
+            el().key("pane-b").fill(Color::TRANSPARENT),
+            el().key("pane-c").fill(Color::TRANSPARENT),
+        )
+        .key("inner-split")
+        .disabled(s.inner_disabled)
+        .on_change(|st: &mut NestedApp, r| st.inner = r)
+        .build(&k);
+        SplitPane::horizontal(s.outer, el().key("pane-a").fill(Color::TRANSPARENT), inner)
+            .key("outer-split")
+            .on_change(|st: &mut NestedApp, r| st.outer = r)
+            .build(&k)
+    }
+
+    let mut rt = rune::Runtime::new(
+        NestedApp { outer: 0.4, inner: 0.5, inner_disabled: false },
+        nested_view,
+        (600.0, 400.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Dragging the nested vertical split shields the earlier sibling pane (pane-a / split-first).
+    let (hx, hy) = rt.find("inner-split-handle").expect("inner handle");
+    rt.pointer_down(hx, hy);
+    rt.frame(0.0);
+    assert!(
+        rt.elements().iter().any(|e| e.path.contains("/outer-split/split-panes/split-first/split-drag-shield")),
+        "earlier sibling pane-a must be shielded while nested split drags",
+    );
+
+    // Disabling the nested split mid-drag clears every shield on the same frame — zero orphan on split-first.
+    rt.update(|s, tx| { s.inner_disabled = true; tx.instant(); });
+    rt.frame(0.0);
+    assert!(
+        !rt.elements().iter().any(|e| e.key.as_deref() == Some("split-drag-shield")),
+        "disabling nested split mid-drag must not orphan split-drag-shield on earlier sibling panes",
+    );
 }

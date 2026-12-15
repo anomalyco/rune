@@ -892,6 +892,7 @@ fn build_parts_key_inline_trailing_and_custom_surface_styling() {
         let (hdr, body) = Collapsible::new("Details", s.open)
             .key("sec")
             .arrow_always()
+            .arrow_end()
             .arrow_glyph(k.glyph.caret_right)
             .arrow_color(INK)
             .arrow_rotation(0.25, 1.25)
@@ -936,10 +937,14 @@ fn build_parts_key_inline_trailing_and_custom_surface_styling() {
     assert!(info.rect[0] >= trig.rect[0] + trig.rect[2] - 0.5, "inline_trailing sits beside trigger");
     assert!(reset.rect[0] > info.rect[0] + info.rect[2] + 40.0, "spacer separates inline_trailing from trailing");
 
+    let end_arrow = els.iter().find(|e| e.path.ends_with("/header/arrow")).expect("end arrow");
+    assert!(end_arrow.rect[0] > info.rect[0] + info.rect[2] + 40.0, "arrow_end stays after spacer past inline_trailing");
+    assert!(end_arrow.rect[0] + end_arrow.rect[2] <= reset.rect[0] + 0.5, "arrow_end sits before trailing");
+
     let card = by_key("card");
     let card_trig = by_key("card-trigger");
     assert_eq!((card.fill, card.radius, card_trig.fill, card_trig.radius), (BG, 9.0, HDR, 9.0));
-    let arrow_ic = els.iter().find(|e| e.path.ends_with("/sec-trigger/#0/arrow/#0")).expect("arrow icon");
+    let arrow_ic = els.iter().find(|e| e.path.ends_with("/header/arrow/#0")).expect("arrow icon");
     assert_eq!(arrow_ic.text_color, Some(INK));
 
     // Hovering trigger applies hover_fill; pressing inline_trailing/trailing does not toggle.
@@ -952,10 +957,15 @@ fn build_parts_key_inline_trailing_and_custom_surface_styling() {
     rt.frame(0.0);
     assert_eq!((rt.state.infos, rt.state.resets, rt.state.toggles, rt.state.open), (1, 1, 0, false));
 
-    // Pressing trigger opens split content under body-host with scoped key "sec-content".
+    // Pressing trigger opens split content under body-host; pressing far-end arrow toggles it closed.
     rt.click("sec-trigger");
     rt.frame(0.0);
     assert_eq!((rt.state.toggles, rt.state.open), (1, true));
     let content = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("sec-content")).expect("sec-content");
     assert!(content.path.contains("/body-host/sec-content"), "content mounted in separate host: {}", content.path);
+    let (ax, ay) = (end_arrow.rect[0] + end_arrow.rect[2] * 0.5, end_arrow.rect[1] + end_arrow.rect[3] * 0.5);
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(0.0);
+    assert_eq!((rt.state.toggles, rt.state.open), (2, false));
 }

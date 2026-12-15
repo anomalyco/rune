@@ -5,8 +5,8 @@ use rune::{Color, El, Transition, TxHandler, col, el, memo, row};
 use rune_headless::split_drag::{clamp_ratio, ratio_bounds};
 
 use super::drag::{
-    SplitDrag, active_drag, cached_span, has_active_drag, kept, path_contains, pointer_all, rect_height, rect_width,
-    split_map,
+    SplitDrag, active_drag, cached_span, cancel_unique_drag, has_active_drag, kept, path_contains, pointer_all,
+    rect_height, rect_width, split_map,
 };
 use super::{DEFAULT_LABEL, HandleCfg, HandleOverlay, MinApplies, SplitAxis, SplitPane, drawn_ratio, is_overlay_span};
 use crate::Kit;
@@ -44,6 +44,11 @@ impl SplitPane {
         let (min_r, max_r) = ratio_bounds(available, eff_min_first, self.min_second);
         let drawn = drawn_ratio(self.ratio, available, eff_min_first, self.min_second, min_applies);
         let disabled = self.disabled;
+        if disabled && rune::current_runtime_id() != 0 {
+            // Cancel before flatten runs so earlier sibling panes in a nested split tree never
+            // see a stale active drag and mount an orphaned `split-drag-shield`.
+            cancel_unique_drag(&split_map(), has_explicit_key.then_some(container_key.as_str()), axis);
+        }
         let divider_color = self.divider_color.unwrap_or(k.c.border_muted);
         let active_color = self.active_color.unwrap_or(k.c.border_focus);
         let hover_key: Option<Rc<str>> = (!disabled && self.hover_color.is_some())

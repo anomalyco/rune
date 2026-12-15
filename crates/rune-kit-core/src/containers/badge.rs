@@ -285,10 +285,13 @@ impl Badge {
         if let Some(role) = self.role {
             e = e.role(role);
         }
-        let has_a11y_label = self.a11y_label.is_some();
+        // Prevent duplicate announcements and stop content-named roles (like `status`) from
+        // smashing exposed trailing button labels into the badge's own accessible name.
+        let outer_has_label =
+            self.a11y_label.is_some() || (self.role.is_some() && (!self.a11y_children || !self.label.is_empty()));
         if let Some(a11y_label) = self.a11y_label {
             e = e.label(a11y_label);
-        } else if self.role.is_some() && !self.a11y_children {
+        } else if outer_has_label {
             e = e.label(self.label.clone());
         }
         let has_leading = self.leading.is_some();
@@ -308,8 +311,7 @@ impl Badge {
                 BadgeTextMode::Truncate => label_el.truncate(),
                 BadgeTextMode::WrapAnywhere => label_el.wrap_anywhere().shrink().min_w(0.0),
             };
-            let expose_label = (self.a11y_children || self.role.is_none()) && !has_a11y_label;
-            if !expose_label {
+            if outer_has_label {
                 label_el = label_el.a11y_hidden();
             }
             e = e.child(label_el);

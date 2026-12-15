@@ -17,7 +17,7 @@
 
 use std::f32::consts::FRAC_PI_2;
 
-use rune::{Color, El, Icon, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, Icon, TextStyle, Tx, TxHandler, col, el, icon, row, spacer, text};
 
 use crate::headless::Disclosure;
 use crate::{ControlSize, Kit, State};
@@ -89,6 +89,7 @@ pub struct Collapsible {
     content: Vec<El>,
     state: State,
     disclosure: Disclosure,
+    on_toggles: Vec<TxHandler>,
 }
 
 impl Collapsible {
@@ -125,6 +126,7 @@ impl Collapsible {
             content: Vec::new(),
             state: State::Rest,
             disclosure: Disclosure::new("", open).trigger_key("trigger").content_key("content"),
+            on_toggles: Vec::new(),
         }
     }
     /// Sets a base key scoping the trigger and content region keys to `"{key}-trigger"` and
@@ -310,11 +312,15 @@ impl Collapsible {
     }
     crate::controls::state_setters!();
     pub fn on_toggle<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.disclosure = self.disclosure.on_toggle(f);
+        let h = TxHandler::new(move |s: &mut S, _: &mut Tx| f(s));
+        self.disclosure = self.disclosure.on_toggle_handler(h.clone());
+        self.on_toggles.push(h);
         self
     }
     pub fn on_toggle_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.disclosure = self.disclosure.on_toggle_tx(f);
+        let h = TxHandler::new(f);
+        self.disclosure = self.disclosure.on_toggle_handler(h.clone());
+        self.on_toggles.push(h);
         self
     }
 
@@ -353,6 +359,8 @@ impl Collapsible {
         let has_trailing = !self.trailing.is_empty();
         let has_inline_trailing = !self.inline_trailing.is_empty();
         let has_header_row = has_trailing || has_inline_trailing;
+        let end_arrow_outside = has_inline_trailing && self.arrow_place == ArrowPlace::End;
+        let mut outer_arrow = None;
         let leading =
             (!self.leading.is_empty()).then(|| row().key("leading").gap(m.gap).center_y().children(self.leading));
         let mut inner = row().gap(m.gap).center_y();
@@ -374,8 +382,15 @@ impl Collapsible {
                 if let Some(leading) = leading {
                     inner = inner.child(leading);
                 }
-                if has_inline_trailing {
-                    inner = inner.child(title).child(arrow);
+                if end_arrow_outside {
+                    inner = inner.child(title);
+                    let mut end_arrow = arrow.a11y_hidden().focusable(false);
+                    if enabled {
+                        for h in self.on_toggles {
+                            end_arrow = end_arrow.on_press(h);
+                        }
+                    }
+                    outer_arrow = Some(end_arrow);
                 } else {
                     inner = inner.w_full().child(title).child(spacer()).child(arrow);
                     if self.grow_header {
@@ -384,7 +399,7 @@ impl Collapsible {
                 }
             }
         }
-        if self.grow_header && (self.arrow_place != ArrowPlace::End || has_inline_trailing) {
+        if self.grow_header && (self.arrow_place != ArrowPlace::End || end_arrow_outside) {
             inner = inner.shrink().min_w(0.0);
         }
         let header_radius = self.radius.unwrap_or_else(|| k.radius_sm());
@@ -439,6 +454,9 @@ impl Collapsible {
                 header_row = header_row.fill(hf);
             }
             header_row = header_row.gap(m.gap).center_y().child(trigger).child(inline).child(spacer());
+            if let Some(end_arrow) = outer_arrow {
+                header_row = header_row.child(end_arrow);
+            }
             if has_trailing {
                 let trailing = row().key("trailing").gap(m.gap).center_y().children(self.trailing);
                 header_row = header_row.child(trailing);
