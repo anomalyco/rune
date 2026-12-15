@@ -191,6 +191,7 @@ pub(crate) enum Effect {
         attempt: Attempt,
         secs: f64,
     },
+    CancelWakeTimer,
     Key {
         key: MappedKey,
         pressed: bool,

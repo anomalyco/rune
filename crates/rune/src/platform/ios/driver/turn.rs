@@ -85,7 +85,7 @@ impl<S: 'static> BoxedApp<S> {
         if let Some(menus) = &mut self.menus {
             menus.drain();
         }
-        dirty |= host.runtime_mut().hidden_wake();
+        dirty |= host.runtime_mut().poll_hidden();
         host.flush_clipboard();
         let core = host.runtime().core();
         let wake_after_secs = core

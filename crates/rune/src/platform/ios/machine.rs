@@ -142,6 +142,7 @@ pub(crate) struct State {
     pub(crate) pending_wake: bool,
     pub(crate) wake_timer: Option<Attempt>,
     wake_seq: Seq,
+    pub(crate) background_poll: bool,
     pub(crate) audio_background_mode: bool,
     pub(crate) background_task_active: bool,
     background_task_expired: bool,
@@ -173,6 +174,7 @@ impl Default for State {
             pending_wake: false,
             wake_timer: None,
             wake_seq: Seq::default(),
+            background_poll: false,
             audio_background_mode: false,
             background_task_active: false,
             background_task_expired: false,
@@ -194,6 +196,16 @@ impl Default for State {
 }
 
 impl State {
+    /// Initializes lifecycle state for a live UIKit `RuneView`, enabling non-drawing background
+    /// `AppSpec::poll` turns and recording whether `Info.plist` declares `UIBackgroundModes = ["audio"]`.
+    pub(crate) fn for_ios_view(audio_background_mode: bool) -> Self {
+        Self {
+            background_poll: true,
+            audio_background_mode,
+            ..Self::default()
+        }
+    }
+
     #[inline]
     pub(crate) fn can_draw(&self) -> bool {
         !self.destroyed
@@ -337,6 +349,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             effects.push(Effect::ClockChanged(kind));
         }
         Event::WillTerminate => {
+            if state.wake_timer.take().is_some() {
+                effects.push(Effect::CancelWakeTimer);
+            }
             sync_background_task(state, &mut effects, false);
             if !state.terminated {
                 state.terminated = true;
@@ -495,9 +510,20 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             dirty,
             wake_after_secs,
         } => {
+            if state.terminated {
+                if state.wake_timer.take().is_some() {
+                    effects.push(Effect::CancelWakeTimer);
+                }
+                sync_background_task(state, &mut effects, false);
+                return effects;
+            }
             state.pending_wake |= dirty;
             let finite_wake = wake_after_secs.filter(|secs| secs.is_finite());
-            if !state.can_draw() && matches!(state.surface, Surface::Attached { .. }) {
+            if state.background_poll
+                && !state.foreground
+                && !state.can_draw()
+                && matches!(state.surface, Surface::Attached { .. })
+            {
                 if let Some(secs) = finite_wake {
                     let attempt = state.wake_seq.next();
                     state.wake_timer = Some(attempt);
@@ -508,8 +534,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 } else {
                     state.wake_timer = None;
                 }
-                let want_task = !state.foreground
-                    && state.audio_background_mode
+                let want_task = state.audio_background_mode
                     && !state.background_task_expired
                     && finite_wake.is_some();
                 sync_background_task(state, &mut effects, want_task);
@@ -522,10 +547,15 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             sync_background_task(state, &mut effects, false);
         }
         Event::Wake => {
-            state.background_task_expired = false;
+            if state.terminated {
+                return effects;
+            }
             if state.can_draw() {
                 ensure_link_running(state, &mut effects);
-            } else if matches!(state.surface, Surface::Attached { .. }) {
+            } else if state.background_poll
+                && !state.foreground
+                && matches!(state.surface, Surface::Attached { .. })
+            {
                 state.wake_timer = None;
                 effects.push(Effect::BackgroundTick);
             } else {
@@ -533,12 +563,18 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             }
         }
         Event::WakeTimer(attempt) => {
+            if state.terminated {
+                return effects;
+            }
             if state.wake_timer == Some(attempt) {
                 state.wake_timer = None;
                 if state.can_draw() {
                     state.pending_wake = false;
                     effects.push(Effect::DrawFrame { target_timestamp: None });
-                } else if matches!(state.surface, Surface::Attached { .. }) {
+                } else if state.background_poll
+                    && !state.foreground
+                    && matches!(state.surface, Surface::Attached { .. })
+                {
                     effects.push(Effect::BackgroundTick);
                 } else {
                     state.pending_wake = true;

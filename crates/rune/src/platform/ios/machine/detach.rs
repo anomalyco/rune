@@ -77,7 +77,11 @@ pub(super) fn detach_everything(state: &mut State, effects: &mut Effects<Effect>
     if !matches!(why, Detach::Destroy) && (state.link == LinkState::Running || state.wake_timer.is_some()) {
         state.pending_wake = true;
     }
-    state.wake_timer = None;
+    if matches!(why, Detach::Destroy) && state.wake_timer.take().is_some() {
+        effects.push(Effect::CancelWakeTimer);
+    } else {
+        state.wake_timer = None;
+    }
     ensure_link_stopped(state, effects);
     let attached = matches!(state.surface, Surface::Attached { .. });
     match why {
@@ -106,7 +110,9 @@ pub(super) fn detach_everything(state: &mut State, effects: &mut Effects<Effect>
             if was_foreground {
                 effects.push(Effect::TrimMemory { all: true, memory_warning: false });
             }
-            effects.push(Effect::BackgroundTick);
+            if state.background_poll && !state.terminated {
+                effects.push(Effect::BackgroundTick);
+            }
             return;
         }
         // Destruction hides without notifying the host, releases any background task, and drops its surface.

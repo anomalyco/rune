@@ -112,16 +112,18 @@ fn background_stops_display_link_cancels_touches_trims_memory_and_foreground_res
             Effect::StopDisplayLink,
             Effect::SetActive(false),
             Effect::SetVisible(false),
-            Effect::TrimMemory { all: true, memory_warning: false },
-            Effect::BackgroundTick,
+            Effect::TrimMemory {
+                all: true,
+                memory_warning: false,
+            },
         ]
     );
     assert!(!s.can_draw());
     assert_eq!(s.link, LinkState::Stopped);
 
-    // Stray display-link ticks or scroll-to-top never draw/start the link; wakes run a non-drawing background tick.
+    // A stray display-link tick, wake, or scroll-to-top while backgrounded must never draw or start the link.
     assert!(collect(&mut s, Event::DisplayLinkTick { target_timestamp: Some(1.516) }).is_empty());
-    assert_eq!(collect(&mut s, Event::Wake), vec![Effect::BackgroundTick]);
+    assert!(collect(&mut s, Event::Wake).is_empty());
     assert!(collect(&mut s, Event::ScrollToTop).is_empty());
     assert_eq!(s.link, LinkState::Stopped);
 

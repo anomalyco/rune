@@ -566,6 +566,10 @@ unsafe fn run_event(
                     inner.wake_timer =
                         schedule_wake_after(Arc::clone(slot), attempt, remaining_secs);
                 }
+                Effect::CancelWakeTimer => {
+                    inner.wake_timer = None;
+                    wake_deadline = None;
+                }
                 Effect::Key {
                     key,
                     pressed,

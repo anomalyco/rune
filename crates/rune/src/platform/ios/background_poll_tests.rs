@@ -22,7 +22,7 @@ fn attach(state: &mut State) {
 
 #[test]
 fn background_runs_poll_tick_clamps_to_10hz_and_keeps_display_link_stopped() {
-    let mut s = State::default();
+    let mut s = State::for_ios_view(false);
     attach(&mut s);
 
     let bg = collect(&mut s, Event::Backgrounded);
@@ -73,7 +73,7 @@ fn background_runs_poll_tick_clamps_to_10hz_and_keeps_display_link_stopped() {
 
 #[test]
 fn background_idle_and_non_finite_wakes_disarm_timer_and_latch_dirty_for_foreground() {
-    let mut s = State::default();
+    let mut s = State::for_ios_view(false);
     attach(&mut s);
     let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
     assert!(!s.pending_wake);
@@ -143,7 +143,7 @@ fn background_idle_and_non_finite_wakes_disarm_timer_and_latch_dirty_for_foregro
 
 #[test]
 fn background_wake_runs_tick_and_supersedes_pending_timer_while_detached_wake_stays_latched() {
-    let mut s = State::default();
+    let mut s = State::for_ios_view(false);
 
     // Before surface attach, Wake only latches `pending_wake` (never emits BackgroundTick).
     assert!(collect(&mut s, Event::Wake).is_empty());
@@ -180,7 +180,7 @@ fn background_wake_runs_tick_and_supersedes_pending_timer_while_detached_wake_st
 
 #[test]
 fn background_task_never_activates_without_audio_background_mode() {
-    let mut s = State::default();
+    let mut s = State::for_ios_view(false);
     assert!(!s.audio_background_mode);
     attach(&mut s);
 
@@ -197,9 +197,8 @@ fn background_task_never_activates_without_audio_background_mode() {
 }
 
 #[test]
-fn background_task_tracks_active_wakes_and_never_re_requests_after_expiration() {
-    let mut s = State::default();
-    s.audio_background_mode = true;
+fn background_task_tracks_active_wakes_and_expiration_stays_latched_until_foreground() {
+    let mut s = State::for_ios_view(true);
     attach(&mut s);
 
     let _ = collect(&mut s, Event::Backgrounded);
@@ -236,8 +235,8 @@ fn background_task_tracks_active_wakes_and_never_re_requests_after_expiration() 
     };
     assert!(s.background_task_active);
 
-    // When UIKit fires expiration, we release the task and NEVER re-request on subsequent timer
-    // ticks (preventing 0x8badf00d watchdog termination).
+    // When UIKit fires expiration, we release the task and NEVER re-request while still
+    // backgrounded — neither on WakeTimer nor on fresh Event::Wake (preventing 0x8badf00d loops).
     assert_eq!(
         collect(&mut s, Event::BackgroundTaskExpired),
         vec![Effect::SetBackgroundTask(false)]
@@ -257,7 +256,8 @@ fn background_task_tracks_active_wakes_and_never_re_requests_after_expiration() 
     assert!(matches!(fx3.as_slice(), [Effect::ScheduleWakeAfter { .. }]));
     assert!(!s.background_task_active);
 
-    // A fresh async Wake clears the expired latch so new background work can acquire a task again.
+    // Fresh async Wake while STILL backgrounded runs BackgroundTick, but does NOT renew
+    // SetBackgroundTask(true) until the app returns to the foreground.
     assert_eq!(collect(&mut s, Event::Wake), vec![Effect::BackgroundTick]);
     let fx4 = collect(
         &mut s,
@@ -266,8 +266,22 @@ fn background_task_tracks_active_wakes_and_never_re_requests_after_expiration() 
             wake_after_secs: Some(0.5),
         },
     );
+    assert!(matches!(fx4.as_slice(), [Effect::ScheduleWakeAfter { .. }]));
+    assert!(!s.background_task_active);
+
+    // Returning to foreground clears the expiration latch so the next background session can
+    // acquire a fresh task again.
+    let _ = collect(&mut s, Event::Foregrounded);
+    let _ = collect(&mut s, Event::Backgrounded);
+    let fx5 = collect(
+        &mut s,
+        Event::BackgroundTickDone {
+            dirty: false,
+            wake_after_secs: Some(0.5),
+        },
+    );
     assert!(matches!(
-        fx4.as_slice(),
+        fx5.as_slice(),
         [Effect::ScheduleWakeAfter { .. }, Effect::SetBackgroundTask(true)]
     ));
     assert!(s.background_task_active);
@@ -287,11 +301,105 @@ fn background_task_tracks_active_wakes_and_never_re_requests_after_expiration() 
 }
 
 #[test]
-fn foreground_become_active_detach_terminate_and_destroy_all_release_background_task() {
-    // 1. Foregrounded releases the task and resets expiration for future background cycles.
+fn will_terminate_and_destroy_cancel_wake_timer_release_task_and_block_late_background_events() {
+    // 1. WillTerminate cancels armed wake timer, releases background task, and blocks late wakes.
     {
-        let mut s = State::default();
-        s.audio_background_mode = true;
+        let mut s = State::for_ios_view(true);
+        attach(&mut s);
+        let _ = collect(&mut s, Event::Backgrounded);
+        let fx = collect(
+            &mut s,
+            Event::BackgroundTickDone {
+                dirty: false,
+                wake_after_secs: Some(0.5),
+            },
+        );
+        let attempt = match fx.as_slice() {
+            [Effect::ScheduleWakeAfter { attempt, .. }, Effect::SetBackgroundTask(true)] => *attempt,
+            other => panic!("unexpected effects: {other:?}"),
+        };
+        assert_eq!(s.wake_timer, Some(attempt));
+        assert!(s.background_task_active);
+
+        let term = collect(&mut s, Event::WillTerminate);
+        assert_eq!(
+            term,
+            vec![
+                Effect::CancelWakeTimer,
+                Effect::SetBackgroundTask(false),
+                Effect::WillTerminate,
+            ]
+        );
+        assert_eq!(s.wake_timer, None);
+        assert!(!s.background_task_active);
+        assert!(s.terminated);
+
+        // Late Wake, WakeTimer, BackgroundTickDone, or Backgrounded after WillTerminate MUST
+        // never emit BackgroundTick, ScheduleWakeAfter, or SetBackgroundTask(true).
+        assert!(collect(&mut s, Event::Wake).is_empty());
+        assert!(collect(&mut s, Event::WakeTimer(attempt)).is_empty());
+        assert!(
+            collect(
+                &mut s,
+                Event::BackgroundTickDone {
+                    dirty: true,
+                    wake_after_secs: Some(0.5),
+                },
+            )
+            .is_empty()
+        );
+        assert!(collect(&mut s, Event::Backgrounded).is_empty());
+        assert_eq!(s.wake_timer, None);
+        assert!(!s.background_task_active);
+    }
+
+    // 2. Direct Destroy cancels armed wake timer, releases task, and ignores all later events.
+    {
+        let mut s = State::for_ios_view(true);
+        attach(&mut s);
+        let _ = collect(&mut s, Event::Backgrounded);
+        let fx = collect(
+            &mut s,
+            Event::BackgroundTickDone {
+                dirty: false,
+                wake_after_secs: Some(0.5),
+            },
+        );
+        let attempt = match fx.as_slice() {
+            [Effect::ScheduleWakeAfter { attempt, .. }, Effect::SetBackgroundTask(true)] => *attempt,
+            other => panic!("unexpected effects: {other:?}"),
+        };
+        assert_eq!(s.wake_timer, Some(attempt));
+        assert!(s.background_task_active);
+
+        let destroyed = collect(&mut s, Event::Destroy);
+        assert!(destroyed.contains(&Effect::CancelWakeTimer));
+        assert!(destroyed.contains(&Effect::SetBackgroundTask(false)));
+        assert_eq!(destroyed.last(), Some(&Effect::Shutdown));
+        assert_eq!(s.wake_timer, None);
+        assert!(!s.background_task_active);
+        assert!(s.destroyed);
+
+        assert!(collect(&mut s, Event::Wake).is_empty());
+        assert!(collect(&mut s, Event::WakeTimer(attempt)).is_empty());
+        assert!(
+            collect(
+                &mut s,
+                Event::BackgroundTickDone {
+                    dirty: true,
+                    wake_after_secs: Some(0.5),
+                },
+            )
+            .is_empty()
+        );
+    }
+}
+
+#[test]
+fn foreground_become_active_and_detach_release_background_task() {
+    // 1. Foregrounded releases the task.
+    {
+        let mut s = State::for_ios_view(true);
         attach(&mut s);
         let _ = collect(&mut s, Event::Backgrounded);
         let _ = collect(
@@ -310,8 +418,7 @@ fn foreground_become_active_detach_terminate_and_destroy_all_release_background_
 
     // 2. BecomeActive releases the task and resets expiration.
     {
-        let mut s = State::default();
-        s.audio_background_mode = true;
+        let mut s = State::for_ios_view(true);
         attach(&mut s);
         let _ = collect(&mut s, Event::Backgrounded);
         let _ = collect(
@@ -325,7 +432,6 @@ fn foreground_become_active_detach_terminate_and_destroy_all_release_background_
         assert!(!s.background_task_active);
 
         let _ = collect(&mut s, Event::BecomeActive);
-        // Subsequent background cycle can acquire the task again because expiration was reset.
         let _ = collect(&mut s, Event::Backgrounded);
         let fx = collect(
             &mut s,
@@ -344,8 +450,7 @@ fn foreground_become_active_detach_terminate_and_destroy_all_release_background_
 
     // 3. WindowDetached releases the task.
     {
-        let mut s = State::default();
-        s.audio_background_mode = true;
+        let mut s = State::for_ios_view(true);
         attach(&mut s);
         let _ = collect(&mut s, Event::Backgrounded);
         let _ = collect(
@@ -360,55 +465,14 @@ fn foreground_become_active_detach_terminate_and_destroy_all_release_background_
         assert!(detached.contains(&Effect::SetBackgroundTask(false)));
         assert!(!s.background_task_active);
     }
-
-    // 4. WillTerminate releases the task.
-    {
-        let mut s = State::default();
-        s.audio_background_mode = true;
-        attach(&mut s);
-        let _ = collect(&mut s, Event::Backgrounded);
-        let _ = collect(
-            &mut s,
-            Event::BackgroundTickDone {
-                dirty: false,
-                wake_after_secs: Some(0.5),
-            },
-        );
-        assert!(s.background_task_active);
-        let term = collect(&mut s, Event::WillTerminate);
-        assert!(term.contains(&Effect::SetBackgroundTask(false)));
-        assert!(term.contains(&Effect::WillTerminate));
-        assert!(!s.background_task_active);
-    }
-
-    // 5. Destroy releases the task before Shutdown.
-    {
-        let mut s = State::default();
-        s.audio_background_mode = true;
-        attach(&mut s);
-        let _ = collect(&mut s, Event::Backgrounded);
-        let _ = collect(
-            &mut s,
-            Event::BackgroundTickDone {
-                dirty: false,
-                wake_after_secs: Some(0.5),
-            },
-        );
-        assert!(s.background_task_active);
-        let destroyed = collect(&mut s, Event::Destroy);
-        assert!(destroyed.contains(&Effect::SetBackgroundTask(false)));
-        assert_eq!(destroyed.last(), Some(&Effect::Shutdown));
-        assert!(!s.background_task_active);
-    }
 }
 
 #[test]
-fn zero_bounds_foreground_runs_background_tick_without_requesting_background_task() {
-    let mut s = State::default();
-    s.audio_background_mode = true;
+fn zero_bounds_foreground_latches_pending_wake_without_background_task() {
+    let mut s = State::for_ios_view(true);
     attach(&mut s);
 
-    // Collapsing bounds to zero keeps Surface::Attached while preventing drawing.
+    // Collapsing bounds to zero keeps Surface::Attached while preventing drawing in foreground.
     let _ = collect(
         &mut s,
         Event::LayoutChanged {
@@ -420,18 +484,7 @@ fn zero_bounds_foreground_runs_background_tick_without_requesting_background_tas
     assert!(!s.can_draw());
     assert!(matches!(s.surface, Surface::Attached { .. }));
 
-    assert_eq!(collect(&mut s, Event::Wake), vec![Effect::BackgroundTick]);
-    let fx = collect(
-        &mut s,
-        Event::BackgroundTickDone {
-            dirty: true,
-            wake_after_secs: Some(0.016),
-        },
-    );
-    assert!(matches!(
-        fx.as_slice(),
-        [Effect::ScheduleWakeAfter { secs, .. }] if *secs == MIN_BACKGROUND_WAKE_SECS
-    ));
+    assert!(collect(&mut s, Event::Wake).is_empty());
     assert!(!s.background_task_active);
     assert!(s.pending_wake);
 }

@@ -336,8 +336,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     };
     let initial_chrome = app.current_system_chrome().to_packed_u16();
     let inspect = inspect::IosInspectController::from_launch(app.as_mut(), &waker);
-    let mut state = State::default();
-    state.audio_background_mode = bg_task::has_audio_background_mode();
+    let state = State::for_ios_view(bg_task::has_audio_background_mode());
     let cell = Box::into_raw(Box::new(ViewCell {
         slot,
         pump: EventPump::new(),
