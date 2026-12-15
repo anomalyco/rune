@@ -55,7 +55,7 @@ fn pointer_drag_slop_commit_and_click_swallow() {
     });
     assert!(st.is_dragging());
     assert_eq!(st.dragged_ids(), &["a"]);
-    assert_eq!(st.target(), Some(SortableTarget { group: None, index: 2, drop_onto: None }));
+    assert_eq!(st.target(), Some(SortableTarget::gap(None, 2)));
 
     let fx: Vec<_> = st.step(SortableEvent::PointerUp { cancelled: false }).into_iter().collect();
     assert_eq!(
@@ -140,10 +140,7 @@ fn drop_onto_nesting_target_fires_when_hovering_center_band() {
         items: &items,
         scroll_offset: 0.0,
     });
-    assert_eq!(
-        st.target(),
-        Some(SortableTarget { group: None, index: 0, drop_onto: Some("b".into()) })
-    );
+    assert_eq!(st.target(), Some(SortableTarget::onto(None, 0, "b")));
     let fx: Vec<_> = st.step(SortableEvent::PointerUp { cancelled: false }).into_iter().collect();
     assert_eq!(
         fx,
@@ -260,4 +257,366 @@ fn aria_sortable_helpers_expose_list_and_grabbed_listitem() {
     assert_eq!(i0["roleDescription"], "reorderable item, grabbed");
     let i1 = find_a11y(&tree, "i1").expect("i1");
     assert_eq!(i1["position"], 2);
+}
+
+fn kanban_groups() -> Vec<SortableGroupBounds> {
+    vec![
+        SortableGroupBounds::new("todo", 2)
+            .label("To Do")
+            .header_rect([0.0, 0.0, 200.0, 28.0])
+            .body_rect([0.0, 28.0, 200.0, 80.0]),
+        SortableGroupBounds::new("locked", 2)
+            .label("Read Only")
+            .header_rect([0.0, 120.0, 200.0, 28.0])
+            .body_rect([0.0, 148.0, 200.0, 80.0])
+            .locked(true),
+        SortableGroupBounds::new("empty", 0)
+            .label("Empty")
+            .header_rect([0.0, 240.0, 200.0, 28.0])
+            .body_rect([0.0, 268.0, 200.0, 60.0]),
+        SortableGroupBounds::new("done", 3)
+            .label("Done")
+            .header_rect([0.0, 340.0, 200.0, 28.0])
+            .collapsed(true),
+    ]
+}
+
+fn kanban_items() -> Vec<SortableItemBounds> {
+    vec![
+        SortableItemBounds::new("t0", 0, [0.0, 28.0, 200.0, 40.0]).group("todo"),
+        SortableItemBounds::new("t1", 1, [0.0, 68.0, 200.0, 40.0]).group("todo"),
+        SortableItemBounds::new("l0", 0, [0.0, 148.0, 200.0, 40.0]).group("locked"),
+        SortableItemBounds::new("l1", 1, [0.0, 188.0, 200.0, 40.0]).group("locked"),
+    ]
+}
+
+#[test]
+fn grouped_pointer_targets_collapsed_empty_and_locked_groups() {
+    let groups = kanban_groups();
+    let items = kanban_items();
+    let dragged = vec!["t0".to_owned()];
+
+    // Hovering empty group's body resolves to index 0 gap (not on_header).
+    assert_eq!(
+        resolve_sortable_target_in_groups(
+            &items,
+            &groups,
+            &dragged,
+            [50.0, 290.0],
+            SortableAxis::Vertical,
+            0.0,
+            None,
+        ),
+        Some(SortableTarget::gap(Some("empty".into()), 0))
+    );
+
+    // Hovering collapsed group's header resolves to on_header append at item_count = 3.
+    assert_eq!(
+        resolve_sortable_target_in_groups(
+            &items,
+            &groups,
+            &dragged,
+            [50.0, 354.0],
+            SortableAxis::Vertical,
+            0.0,
+            None,
+        ),
+        Some(SortableTarget::header("done", 3))
+    );
+
+    // Hovering a locked group's header or body returns None.
+    assert_eq!(
+        resolve_sortable_target_in_groups(
+            &items,
+            &groups,
+            &dragged,
+            [50.0, 130.0],
+            SortableAxis::Vertical,
+            0.0,
+            None,
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_sortable_target_in_groups(
+            &items,
+            &groups,
+            &dragged,
+            [50.0, 170.0],
+            SortableAxis::Vertical,
+            0.0,
+            None,
+        ),
+        None
+    );
+
+    // Dragging out of a locked group is blocked before entering PointerDragging.
+    let mut st = SortableState::new();
+    st.step(SortableEvent::PointerDown {
+        item_ids: vec!["l0".into()],
+        group: Some("locked".into()),
+        index: 0,
+        pointer: [50.0, 160.0],
+        scroll_offset: 0.0,
+    });
+    st.step(SortableEvent::PointerMoveInGroups {
+        pointer: [50.0, 290.0],
+        items: &items,
+        groups: &groups,
+        scroll_offset: 0.0,
+    });
+    assert!(!st.is_dragging());
+    assert!(st.step(SortableEvent::PointerUp { cancelled: false }).is_empty());
+
+    // Dragging from unlocked into locked hides target and restores on release.
+    st.step(SortableEvent::PointerDown {
+        item_ids: vec!["t0".into()],
+        group: Some("todo".into()),
+        index: 0,
+        pointer: [50.0, 40.0],
+        scroll_offset: 0.0,
+    });
+    st.step(SortableEvent::PointerMoveInGroups {
+        pointer: [50.0, 170.0],
+        items: &items,
+        groups: &groups,
+        scroll_offset: 0.0,
+    });
+    assert!(st.is_dragging());
+    assert!(st.target().is_none(), "hovering locked group must hide active target");
+    let fx: Vec<_> = st.step(SortableEvent::PointerUp { cancelled: false }).into_iter().collect();
+    assert_eq!(
+        fx,
+        vec![SortableEffect::RestoreOrder {
+            item_ids: vec!["t0".into()],
+            origin_group: Some("todo".into()),
+            origin_index: 0,
+        }]
+    );
+
+    // Dragging onto collapsed group's header commits append to that group.
+    st.step(SortableEvent::PointerDown {
+        item_ids: vec!["t0".into()],
+        group: Some("todo".into()),
+        index: 0,
+        pointer: [50.0, 40.0],
+        scroll_offset: 0.0,
+    });
+    st.step(SortableEvent::PointerMoveInGroups {
+        pointer: [50.0, 354.0],
+        items: &items,
+        groups: &groups,
+        scroll_offset: 0.0,
+    });
+    assert_eq!(st.target(), Some(SortableTarget::header("done", 3)));
+    let fx: Vec<_> = st.step(SortableEvent::PointerUp { cancelled: false }).into_iter().collect();
+    assert_eq!(
+        fx,
+        vec![SortableEffect::CommitMove(SortableMultiMove {
+            item_ids: vec!["t0".into()],
+            to_group: Some("done".into()),
+            to_index: 3,
+        })]
+    );
+}
+
+#[test]
+fn can_drop_onto_predicate_requires_all_dragged_ids_and_falls_back_to_gap() {
+    let items = flat_items();
+    // Allow "a" onto "b", forbid "c" onto "b" (e.g. cycle prevention).
+    let mut st = SortableState::new()
+        .drop_onto_fraction(0.5)
+        .can_drop_onto(|dragged, target| !(dragged == "c" && target == "b"));
+
+    // Preserve Clone + Debug + PartialEq on SortableState with predicate attached.
+    let cloned = st.clone();
+    assert_eq!(st, cloned);
+    assert!(format!("{st:?}").contains("CanDropOntoPredicate"));
+
+    // Single allowed drag hits drop_onto centre band of "b" (y = 50..70).
+    st.step(SortableEvent::PointerDown {
+        item_ids: vec!["a".into()],
+        group: None,
+        index: 0,
+        pointer: [10.0, 10.0],
+        scroll_offset: 0.0,
+    });
+    st.step(SortableEvent::PointerMove {
+        pointer: [10.0, 60.0],
+        items: &items,
+        scroll_offset: 0.0,
+    });
+    assert_eq!(st.target(), Some(SortableTarget::onto(None, 0, "b")));
+    st.cancel();
+
+    // Multi-drag ["a", "c"]: "c" fails predicate -> falls back to midpoint gap (y = 55 < mid 60 -> index 0).
+    st.step(SortableEvent::PointerDown {
+        item_ids: vec!["a".into(), "c".into()],
+        group: None,
+        index: 0,
+        pointer: [10.0, 10.0],
+        scroll_offset: 0.0,
+    });
+    st.step(SortableEvent::PointerMove {
+        pointer: [10.0, 55.0],
+        items: &items,
+        scroll_offset: 0.0,
+    });
+    assert_eq!(st.target(), Some(SortableTarget::gap(None, 0)));
+
+    // Past midpoint (y = 65 > mid 60) -> index 1 gap (after "b").
+    st.step(SortableEvent::PointerMove {
+        pointer: [10.0, 65.0],
+        items: &items,
+        scroll_offset: 0.0,
+    });
+    assert_eq!(st.target(), Some(SortableTarget::gap(None, 1)));
+}
+
+#[test]
+fn keyboard_cross_group_move_skips_locked_restores_origin_and_uses_custom_announcer() {
+    let groups = kanban_groups();
+    let custom: SortableAnnounceFn = std::rc::Rc::new(|ev| match ev {
+        SortableAnnouncement::Lifted { label, group, position, total, .. } => {
+            format!("LIFT:{label}:{}:{position}/{total}", group.unwrap_or("-"))
+        }
+        SortableAnnouncement::Moved { label, group, position, total, .. } => {
+            format!("MOVE:{label}:{}:{position}/{total}", group.unwrap_or("-"))
+        }
+        SortableAnnouncement::Dropped { label, group, position, total, .. } => {
+            format!("DROP:{label}:{}:{position}/{total}", group.unwrap_or("-"))
+        }
+        SortableAnnouncement::Cancelled { label, group, position, total, .. } => {
+            format!("CANCEL:{label}:{}:{position}/{total}", group.unwrap_or("-"))
+        }
+        _ => String::new(),
+    });
+    let mut st = SortableState::new().announcement_formatter_fn(custom);
+    assert_eq!(st, st.clone());
+
+    // Cannot lift or Alt+Arrow out of locked group.
+    let (h, _) = st.handle_key_in_groups(&key(Key::Enter), "l0", "Locked", "locked", 0, &groups);
+    assert!(!h);
+    let (h, _) =
+        st.handle_key_in_groups(&alt_key(Key::Down), "l0", "Locked", "locked", 0, &groups);
+    assert!(!h);
+
+    // Lift item 1 in "todo" ("To Do"), step Down across locked into "empty", then onto collapsed "done".
+    let (h, fx) = st.handle_key_in_groups(&key(Key::Enter), "t1", "Task 1", "todo", 1, &groups);
+    assert!(h);
+    assert_eq!(
+        fx.into_iter().collect::<Vec<_>>(),
+        vec![SortableEffect::Announce("LIFT:Task 1:To Do:2/2".into())]
+    );
+
+    let (h, fx) = st.handle_key_in_groups(&key(Key::Down), "t1", "Task 1", "todo", 1, &groups);
+    assert!(h);
+    assert_eq!(st.target(), Some(SortableTarget::gap(Some("empty".into()), 0)));
+    assert_eq!(
+        fx.into_iter().collect::<Vec<_>>(),
+        vec![SortableEffect::Announce("MOVE:Task 1:Empty:1/1".into())]
+    );
+
+    let (h, fx) = st.handle_key_in_groups(&key(Key::Down), "t1", "Task 1", "todo", 1, &groups);
+    assert!(h);
+    assert_eq!(st.target(), Some(SortableTarget::header("done", 3)));
+    assert_eq!(
+        fx.into_iter().collect::<Vec<_>>(),
+        vec![SortableEffect::Announce("MOVE:Task 1:Done:4/4".into())]
+    );
+
+    // Escape restores origin_group ("todo") and origin_index (1) with origin_len (2).
+    let (h, fx) = st.handle_key_in_groups(&key(Key::Escape), "t1", "Task 1", "todo", 1, &groups);
+    assert!(h);
+    assert!(!st.is_keyboard_lifted());
+    let fx_vec: Vec<_> = fx.into_iter().collect();
+    assert!(fx_vec.contains(&SortableEffect::RestoreOrder {
+        item_ids: vec!["t1".into()],
+        origin_group: Some("todo".into()),
+        origin_index: 1,
+    }));
+    assert!(fx_vec.contains(&SortableEffect::Announce("CANCEL:Task 1:To Do:2/2".into())));
+
+    // Lift at index 0 in "todo", move to index 0 in "empty", and drop: commits even though index == 0!
+    st.handle_key_in_groups(&key(Key::Enter), "t0", "Task 0", "todo", 0, &groups);
+    st.handle_key_in_groups(&key(Key::Down), "t0", "Task 0", "todo", 0, &groups);
+    st.handle_key_in_groups(&key(Key::Down), "t0", "Task 0", "todo", 0, &groups);
+    assert_eq!(st.target(), Some(SortableTarget::gap(Some("empty".into()), 0)));
+    let (h, fx) = st.handle_key_in_groups(&key(Key::Enter), "t0", "Task 0", "todo", 0, &groups);
+    assert!(h);
+    let fx_vec: Vec<_> = fx.into_iter().collect();
+    assert!(fx_vec.contains(&SortableEffect::CommitMove(SortableMultiMove {
+        item_ids: vec!["t0".into()],
+        to_group: Some("empty".into()),
+        to_index: 0,
+    })));
+    assert!(fx_vec.contains(&SortableEffect::Announce("DROP:Task 0:Empty:1/1".into())));
+
+    // Alt+Arrow directly crosses into unlocked empty group from last slot of "todo".
+    let (h, fx) =
+        st.handle_key_in_groups(&alt_key(Key::Down), "t1", "Task 1", "todo", 1, &groups);
+    assert!(h);
+    assert!(fx.into_iter().any(|e| matches!(
+        e,
+        SortableEffect::CommitMove(SortableMultiMove {
+            to_group: Some(g),
+            to_index: 0,
+            ..
+        }) if g == "empty"
+    )));
+
+    // Default announcement includes group display name when present.
+    assert_eq!(
+        default_sortable_announcement(SortableAnnouncement::Moved {
+            label: "Card",
+            group: Some("Done"),
+            position: 4,
+            total: 4,
+        }),
+        "Moved Card to position 4 of 4 in Done."
+    );
+}
+
+#[test]
+fn auto_scroll_tick_in_groups_scrolls_and_updates_target() {
+    let groups = kanban_groups();
+    let items = kanban_items();
+    let mut st = SortableState::new();
+    st.step(SortableEvent::PointerDown {
+        item_ids: vec!["t0".into()],
+        group: Some("todo".into()),
+        index: 0,
+        pointer: [50.0, 40.0],
+        scroll_offset: 50.0,
+    });
+    st.step(SortableEvent::PointerMoveInGroups {
+        pointer: [50.0, 354.0],
+        items: &items,
+        groups: &groups,
+        scroll_offset: 50.0,
+    });
+    // First tick seeds clock; second tick scrolls near bottom edge of 0..360 viewport.
+    assert!(st
+        .step(SortableEvent::AutoScrollTickInGroups {
+            now: 1.0,
+            viewport_start: 0.0,
+            viewport_extent: 360.0,
+            max_scroll: 300.0,
+            items: &items,
+            groups: &groups,
+        })
+        .is_empty());
+    let fx: Vec<_> = st
+        .step(SortableEvent::AutoScrollTickInGroups {
+            now: 1.05,
+            viewport_start: 0.0,
+            viewport_extent: 360.0,
+            max_scroll: 300.0,
+            items: &items,
+            groups: &groups,
+        })
+        .into_iter()
+        .collect();
+    assert!(matches!(fx.as_slice(), [SortableEffect::ScrollTo(off)] if *off > 50.0));
+    assert_eq!(st.target(), Some(SortableTarget::header("done", 3)));
 }

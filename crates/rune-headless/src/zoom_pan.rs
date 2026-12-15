@@ -15,10 +15,16 @@ use std::rc::Rc;
 use rune::machine::Effects;
 use rune::{Drag, DragHandler, El, Key, KeyEvent, KeyHandler, Live, MagnifyEvent, MagnifyHandler, Phase, Tx, WheelEvent, WheelHandler};
 
-pub use geometry::{CanvasBounds, DEFAULT_MAX_SCALE, DEFAULT_MIN_SCALE, ZoomPanGeom, ZoomPanView, clamp_axis};
+pub use geometry::{
+    CanvasBounds, DEFAULT_MAX_SCALE, DEFAULT_MIN_SCALE, QuarterTurn, ZoomFitMode, ZoomPanGeom,
+    ZoomPanView, clamp_axis,
+};
 
 /// Default zoom step factor for keyboard zoom (`+`/`-`, √2).
 pub const ZOOM_STEP: f32 = std::f32::consts::SQRT_2;
+
+/// Default per-notch zoom multiplier for discrete mouse-wheel magnification (`1.2x` per notch).
+pub const DEFAULT_NOTCH_ZOOM_STEP: f32 = 1.2;
 
 /// Pointer travel in points before a canvas press becomes a pan drag.
 pub const DRAG_THRESHOLD: f32 = 3.0;
@@ -32,6 +38,39 @@ pub fn wheel_zoom_factor(delta_y: f32) -> f32 {
 /// Zoom factor for one trackpad pinch / magnification event `delta`.
 pub fn magnify_zoom_factor(delta: f32) -> f32 {
     (1.0 + delta).max(0.01)
+}
+
+/// Zoom factor for a [`MagnifyEvent`], applying discrete reciprocal `notch_step.powf(ticks)`
+/// stepping when `e.ticks` is finite and non-zero, or continuous [`magnify_zoom_factor`] when
+/// `e.ticks` is `None`, zero, or non-finite.
+///
+/// Non-finite or `<= 1.0` values for `notch_step` fall back to [`DEFAULT_NOTCH_ZOOM_STEP`].
+pub fn magnify_event_zoom_factor(e: MagnifyEvent, notch_step: f32) -> f32 {
+    if let Some(ticks) = e.ticks
+        && ticks.is_finite()
+        && ticks != 0.0
+    {
+        let step = if notch_step.is_finite() && notch_step > 1.0 {
+            notch_step
+        } else {
+            DEFAULT_NOTCH_ZOOM_STEP
+        };
+        return step.powf(ticks).max(0.01);
+    }
+    magnify_zoom_factor(e.delta)
+}
+
+/// When pointer drags on the canvas background are allowed to pan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PanDragPolicy {
+    /// Pointer drags always pan (subject to [`CanvasBounds`]) (default).
+    #[default]
+    Always,
+    /// Pointer drags pan only while [`ZoomPan::overflows`] is `true`; double-click still fits.
+    WhenOverflowing,
+    /// Disables pointer drag panning and resets any in-flight gesture to idle immediately.
+    Never,
 }
 
 /// How a plain mouse wheel behaves on a [`ZoomPan`] canvas.
@@ -156,6 +195,10 @@ pub fn decode_zoom_pan_key(ev: &KeyEvent) -> Option<ZoomPanKeyAction> {
     }
 }
 
+fn sanitize_notch_step(step: f32) -> f32 {
+    if step.is_finite() && step > 1.0 { step } else { DEFAULT_NOTCH_ZOOM_STEP }
+}
+
 /// One pane's zoom and pan state backed by a [`Live`] offset so panning a held view updates the
 /// GPU layer without rebuilding the view (`Tx::live_only`).
 pub struct ZoomPan {
@@ -164,6 +207,10 @@ pub struct ZoomPan {
     geom: Cell<ZoomPanGeom>,
     pan: Live<[f32; 2]>,
     wheel_mode: WheelMode,
+    rotation: QuarterTurn,
+    fit_mode: ZoomFitMode,
+    pan_drag_policy: PanDragPolicy,
+    notch_zoom_step: f32,
 }
 
 impl Default for ZoomPan {
@@ -174,6 +221,10 @@ impl Default for ZoomPan {
             geom: Cell::default(),
             pan: Live::new([0.0, 0.0]),
             wheel_mode: WheelMode::default(),
+            rotation: QuarterTurn::default(),
+            fit_mode: ZoomFitMode::default(),
+            pan_drag_policy: PanDragPolicy::default(),
+            notch_zoom_step: DEFAULT_NOTCH_ZOOM_STEP,
         }
     }
 }
@@ -185,6 +236,10 @@ impl std::fmt::Debug for ZoomPan {
             .field("gesture", &self.gesture)
             .field("geom", &self.geom)
             .field("wheel_mode", &self.wheel_mode)
+            .field("rotation", &self.rotation)
+            .field("fit_mode", &self.fit_mode)
+            .field("pan_drag_policy", &self.pan_drag_policy)
+            .field("notch_zoom_step", &self.notch_zoom_step)
             .finish()
     }
 }
@@ -200,10 +255,8 @@ impl ZoomPan {
         let geom = ZoomPanGeom { bounds: CanvasBounds::Unbounded, ..ZoomPanGeom::default() };
         Self {
             view: ZoomPanView::Held { scale: 1.0, pan: [0.0, 0.0] },
-            gesture: ZoomPanGesture::default(),
             geom: Cell::new(geom),
-            pan: Live::new([0.0, 0.0]),
-            wheel_mode: WheelMode::default(),
+            ..Self::default()
         }
     }
 
@@ -221,6 +274,108 @@ impl ZoomPan {
     pub fn with_wheel_mode(mut self, mode: WheelMode) -> Self {
         self.wheel_mode = mode;
         self
+    }
+
+    /// Current discrete 90-degree clockwise content rotation (default [`QuarterTurn::Zero`]).
+    pub fn rotation(&self) -> QuarterTurn {
+        self.rotation
+    }
+
+    /// Builder-style discrete rotation configuration.
+    pub fn with_rotation(mut self, rotation: QuarterTurn) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    /// Sets content rotation to `rotation`, rotating any held pan around the viewport centre
+    /// (`Cw90` maps `[px, py]` to `[-py, px]`) and reclamping against rotated bounds.
+    pub fn set_rotation(&mut self, rotation: QuarterTurn, tx: &mut Tx) {
+        if rotation == self.rotation {
+            return;
+        }
+        let delta = self.rotation.delta_to(rotation);
+        self.rotation = rotation;
+        match self.view {
+            ZoomPanView::Fit => self.pan.set([0.0, 0.0]),
+            ZoomPanView::Held { scale, pan } => {
+                let g = self.geom.get();
+                let scale = g.clamp_scale(scale);
+                let rotated_pan = g.clamp_pan_rotated(scale, delta.rotate_vec(pan), rotation);
+                self.view = ZoomPanView::Held { scale, pan: rotated_pan };
+                self.pan.set(rotated_pan);
+            }
+        }
+        tx.instant();
+    }
+
+    /// Rotates content 90 degrees clockwise about the viewport centre.
+    pub fn rotate_cw(&mut self, tx: &mut Tx) {
+        self.set_rotation(self.rotation.cw(), tx);
+    }
+
+    /// Rotates content 90 degrees counter-clockwise about the viewport centre.
+    pub fn rotate_ccw(&mut self, tx: &mut Tx) {
+        self.set_rotation(self.rotation.ccw(), tx);
+    }
+
+    /// Current fit sizing mode (default [`ZoomFitMode::Fit`]).
+    pub fn fit_mode(&self) -> ZoomFitMode {
+        self.fit_mode
+    }
+
+    /// Builder-style fit sizing mode configuration.
+    pub fn with_fit_mode(mut self, mode: ZoomFitMode) -> Self {
+        self.fit_mode = mode;
+        self
+    }
+
+    /// Sets the fit sizing mode (`Fit` contain vs `Fill` cover) and syncs the live pan offset.
+    pub fn set_fit_mode(&mut self, mode: ZoomFitMode, tx: &mut Tx) {
+        if self.fit_mode == mode {
+            return;
+        }
+        self.fit_mode = mode;
+        self.pan.set(self.resolved().1);
+        tx.instant();
+    }
+
+    /// Current pointer drag panning policy (default [`PanDragPolicy::Always`]).
+    pub fn pan_drag_policy(&self) -> PanDragPolicy {
+        self.pan_drag_policy
+    }
+
+    /// Builder-style pointer drag panning policy configuration.
+    pub fn with_pan_drag_policy(mut self, policy: PanDragPolicy) -> Self {
+        self.pan_drag_policy = policy;
+        if policy == PanDragPolicy::Never {
+            self.gesture = ZoomPanGesture::Idle;
+        }
+        self
+    }
+
+    /// Sets the pointer drag panning policy (resetting any active gesture when set to `Never`).
+    pub fn set_pan_drag_policy(&mut self, policy: PanDragPolicy) {
+        self.pan_drag_policy = policy;
+        if policy == PanDragPolicy::Never {
+            self.gesture = ZoomPanGesture::Idle;
+        }
+    }
+
+    /// Current per-notch magnification multiplier (default [`DEFAULT_NOTCH_ZOOM_STEP`]).
+    pub fn notch_zoom_step(&self) -> f32 {
+        self.notch_zoom_step
+    }
+
+    /// Builder-style per-notch magnification multiplier (values `<= 1.0` or non-finite fall back
+    /// to [`DEFAULT_NOTCH_ZOOM_STEP`]).
+    pub fn with_notch_zoom_step(mut self, step: f32) -> Self {
+        self.notch_zoom_step = sanitize_notch_step(step);
+        self
+    }
+
+    /// Sets the per-notch magnification multiplier for discrete `MagnifyEvent::ticks` stepping.
+    pub fn set_notch_zoom_step(&mut self, step: f32) {
+        self.notch_zoom_step = sanitize_notch_step(step);
     }
 
     /// The raw [`ZoomPanView`] state (`Fit` or `Held`).
@@ -252,7 +407,7 @@ impl ZoomPan {
 
     /// Current resolved `(scale, pan)` pair.
     pub fn resolved(&self) -> (f32, [f32; 2]) {
-        self.geom.get().resolve(self.view)
+        self.geom.get().resolve_with(self.view, self.fit_mode, self.rotation)
     }
 
     /// True until the user pans or zooms (and again after [`Self::fit`]).
@@ -268,7 +423,7 @@ impl ZoomPan {
     /// Drawn content rectangle `[x, y, w, h]` in viewport points.
     pub fn content_rect(&self) -> [f32; 4] {
         let (scale, pan) = self.resolved();
-        self.geom.get().content_rect(scale, pan)
+        self.geom.get().content_rect_rotated(scale, pan, self.rotation)
     }
 
     /// Converts a point in viewport coordinates (from top-left) to content coordinates.
@@ -284,13 +439,13 @@ impl ZoomPan {
     /// Converts a viewport-space point to world-space coordinates.
     pub fn screen_to_world(&self, at: [f32; 2]) -> [f32; 2] {
         let (scale, pan) = self.resolved();
-        self.geom.get().screen_to_world(scale, pan, at)
+        self.geom.get().screen_to_world_rotated(scale, pan, at, self.rotation)
     }
 
     /// Converts a world-space point to viewport-space coordinates.
     pub fn world_to_screen(&self, at: [f32; 2]) -> [f32; 2] {
         let (scale, pan) = self.resolved();
-        self.geom.get().world_to_screen(scale, pan, at)
+        self.geom.get().world_to_screen_rotated(scale, pan, at, self.rotation)
     }
 
     /// Fits the content to the pane, refitting on resize until touched again.
@@ -303,7 +458,7 @@ impl ZoomPan {
     /// Fits an arbitrary world-space rectangle `[x, y, w, h]` into the padded viewport room and
     /// switches to [`ZoomPanView::Held`].
     pub fn fit_rect(&mut self, world_rect: [f32; 4], tx: &mut Tx) {
-        let (scale, pan) = self.geom.get().fit_rect(world_rect);
+        let (scale, pan) = self.geom.get().fit_rect_rotated(world_rect, self.rotation);
         self.view = ZoomPanView::Held { scale, pan };
         self.pan.set(pan);
         tx.instant();
@@ -313,7 +468,8 @@ impl ZoomPan {
     pub fn zoom_at(&mut self, scale: f32, at: [f32; 2], tx: &mut Tx) {
         let g = self.geom.get();
         let (from, pan) = self.resolved();
-        let Some((next, next_pan)) = g.zoom_about(from, pan, scale, at) else {
+        let Some((next, next_pan)) = g.zoom_about_rotated(from, pan, scale, at, self.rotation)
+        else {
             return;
         };
         self.hold(next, next_pan, tx);
@@ -334,7 +490,7 @@ impl ZoomPan {
     /// Holds an explicit `(scale, pan)` if it changes the resolved view.
     fn hold(&mut self, scale: f32, pan: [f32; 2], tx: &mut Tx) -> bool {
         let g = self.geom.get();
-        let next = (scale, g.clamp_pan(scale, pan));
+        let next = (scale, g.clamp_pan_rotated(scale, pan, self.rotation));
         if next == self.resolved() {
             return false;
         }
@@ -359,18 +515,30 @@ impl ZoomPan {
         self.geom.set(geom);
         let (scale, pan) = self.resolved();
         self.pan.set(pan);
-        (scale, geom.content_origin(scale))
+        (scale, geom.content_origin_rotated(scale, self.rotation))
     }
 
     /// True when the canvas can pan (always true for unbounded canvases, or when scaled content
     /// overflows the padded viewport on either axis).
     pub fn overflows(&self) -> bool {
         let (scale, _) = self.resolved();
-        self.geom.get().overflows(scale)
+        self.geom.get().overflows_rotated(scale, self.rotation)
     }
 
     /// Advances the internal gesture state machine for `event` and executes its effects.
     pub fn step_event(&mut self, event: ZoomPanEvent, tx: &mut Tx) {
+        match self.pan_drag_policy {
+            PanDragPolicy::Never => {
+                self.gesture = ZoomPanGesture::Idle;
+                return;
+            }
+            PanDragPolicy::WhenOverflowing
+                if matches!(event, ZoomPanEvent::Moved { .. }) && !self.overflows() =>
+            {
+                return;
+            }
+            PanDragPolicy::Always | PanDragPolicy::WhenOverflowing => {}
+        }
         // The first move of a drag changes the cursor, so it commits a rebuild.
         let panning = self.gesture.panning();
         for effect in step_gesture(&mut self.gesture, event) {
@@ -456,7 +624,11 @@ impl ZoomPan {
             }
             return false;
         }
-        self.zoom_at(self.scale() * magnify_zoom_factor(e.delta), [e.x, e.y], tx);
+        self.zoom_at(
+            self.scale() * magnify_event_zoom_factor(e, self.notch_zoom_step),
+            [e.x, e.y],
+            tx,
+        );
         true
     }
 
