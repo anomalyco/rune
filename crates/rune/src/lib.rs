@@ -692,13 +692,12 @@ pub use runtime::{
     VirtualEdgeScrollStatus, VirtualEndpointGeometry, VirtualEndpointState, VirtualRangeGeometry,
     VirtualSelectionAffinity, VirtualSelectionEndpoint, VirtualSelectionHit, VirtualSelectionQuery,
     VirtualSelectionRange, VirtualSelectionRect, Waker, WheelCurve, commit_generation,
-    gesture_arena, provided, scene_clock, scene_focus, scene_hover, scene_window,
+    gesture_arena, is_live_commit, provided, register_thread_rest_hook, register_thread_trim_hook,
+    runtime_commit_generation, runtime_slot, runtime_slot_with_trim, scene_clock, scene_focus,
+    scene_hover, scene_window,
 };
 #[doc(hidden)]
-pub use runtime::{
-    child_path, is_live_commit, path_segment, register_thread_rest_hook, register_thread_trim_hook,
-    runtime_commit_generation, runtime_slot, runtime_slot_with_trim, scroll_watch_state,
-};
+pub use runtime::{child_path, path_segment, scroll_watch_state};
 pub use session_lock::{SessionLockEvent, SessionLockHandle, session_lock_supported};
 pub use shape::{
     Area, DEFAULT_DIAGRAM_PATH_TOLERANCE, DEFAULT_MITER_LIMIT, DiagramPaintKind, DiagramPathKey,
