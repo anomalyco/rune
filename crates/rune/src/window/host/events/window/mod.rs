@@ -50,12 +50,36 @@ impl Host {
                 not(target_os = "ios"),
                 not(target_os = "android")
             ))]
-            self.cancel_wayland_flash();
+            {
+                if self.wayland
+                    && let Some(w) = &self.win
+                {
+                    let _ = crate::platform::wayland::popup::wire::consumes_parent_window_event(
+                        &w.window, &event,
+                    );
+                }
+                self.cancel_wayland_flash();
+            }
             self.destroyed(event_loop);
             return;
         }
         // A window replaying `--window-script` takes its pointer from the script alone.
         if self.drops_window_script_event(&event) {
+            return;
+        }
+        #[cfg(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ))]
+        if self.wayland
+            && self.win.as_ref().is_some_and(|w| {
+                crate::platform::wayland::popup::wire::consumes_parent_window_event(
+                    &w.window, &event,
+                )
+            })
+        {
             return;
         }
         if self.poll_gpu_loss() {

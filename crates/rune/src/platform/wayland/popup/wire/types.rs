@@ -335,9 +335,22 @@ pub(super) struct SeatEntry {
     pub(super) input: SeatInputState,
 }
 
+/// One active grabbing popup in display-wide topmost order (bottom-to-top).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GrabEntry {
+    pub(super) key: WirePopupKey,
+    pub(super) seat: u32,
+    pub(super) root_surface_id: Option<u32>,
+}
+
 pub(super) struct StagedConfigure {
     pub(super) parent_popup: Option<PopupId>,
     pub(super) parent_geometry: Option<ParentGeometry>,
+    /// Root toplevel `wl_surface` protocol ID (inherited by nested popups) for parent-surface
+    /// grab keyboard routing on compositors such as Hyprland.
+    pub(super) root_surface_id: Option<u32>,
+    /// `wl_seat` registry global name that holds this popup's grab, if any.
+    pub(super) grab_seat: Option<u32>,
     pub(super) requested_width: i32,
     pub(super) requested_height: i32,
     pub(super) phase: WirePopupPhase,
@@ -529,7 +542,7 @@ pub(super) fn build_positioner(
 pub(super) fn collect_unwind_extras(
     key: WirePopupKey,
     creation_order: &[WirePopupKey],
-    grab_stack: &[WirePopupKey],
+    grab_stack: &[GrabEntry],
     staged: &FxHashMap<WirePopupKey, StagedConfigure>,
 ) -> Vec<WirePopupKey> {
     if creation_order.len() <= 1 {
@@ -537,9 +550,9 @@ pub(super) fn collect_unwind_extras(
     }
     let mut to_unwind = FxHashSet::default();
     to_unwind.insert(key);
-    if let Some(pos) = grab_stack.iter().position(|k| *k == key) {
-        for &upper in &grab_stack[(pos + 1)..] {
-            to_unwind.insert(upper);
+    if let Some(pos) = grab_stack.iter().position(|e| e.key == key) {
+        for upper in &grab_stack[(pos + 1)..] {
+            to_unwind.insert(upper.key);
         }
     }
     // Single forward pass suffices because every child appears strictly after its parent.
@@ -564,16 +577,16 @@ pub(super) fn collect_unwind_extras(
 }
 
 pub(super) fn resolve_seat_grab(
-    grab_stack: &[WirePopupKey],
+    grab_stack: &[GrabEntry],
     seats: &FxHashMap<u32, SeatEntry>,
     key: WirePopupKey,
     parent_popup: Option<PopupId>,
     grab: Option<WireGrabRequest>,
-) -> Result<Option<(WlSeat, u32)>, PopupFallbackReason> {
+) -> Result<Option<(u32, WlSeat, u32)>, PopupFallbackReason> {
     let Some(req) = grab else {
         return Ok(None);
     };
-    let topmost_ok = match (grab_stack.last().copied(), parent_popup) {
+    let topmost_ok = match (grab_stack.last().map(|e| e.key), parent_popup) {
         (None, None) => true,
         (Some(top), Some(pid)) => {
             top == WirePopupKey {
@@ -596,7 +609,7 @@ pub(super) fn resolve_seat_grab(
         };
     }
     match seats.get(&req.seat) {
-        Some(entry) => Ok(Some((entry.seat.clone(), req.serial))),
+        Some(entry) => Ok(Some((req.seat, entry.seat.clone(), req.serial))),
         None if req.required => Err(PopupFallbackReason::StaleSerial),
         None => Ok(None),
     }

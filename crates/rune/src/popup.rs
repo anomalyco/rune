@@ -82,6 +82,7 @@ pub use placement::{PopupPlacement, ResolvedPopupPlacement, sanitize_scale_facto
 pub use retry::{
     FrameRetryState, INITIAL_FRAME_RETRY_SECS, MAX_FRAME_RETRY_ATTEMPTS, MAX_FRAME_RETRY_SECS,
 };
+pub(crate) use types::AxisSide;
 pub use types::{
     MAX_NOTIFICATIONS_PER_HOST, MAX_POPUP_DEPTH, MAX_POPUPS_PER_HOST, PopupAnchorEdge,
     PopupAnchorRect, PopupConstraintAdjustment, PopupDismissReason, PopupFallbackReason,

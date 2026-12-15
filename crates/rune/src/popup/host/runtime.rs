@@ -91,7 +91,9 @@ pub(super) trait PopupRuntimeOps {
     fn sync_context_rect_scale(&mut self, rect: PopupAnchorRect, scale: f32);
     fn should_invalidate_on_redraw(&self) -> bool;
     fn set_context_source(&mut self, source: ContentSource) -> bool;
-    fn frame(&mut self, dt: f64) -> bool;
+    fn frame_after_gap(&mut self, gap: f64) -> bool;
+    fn animating(&self) -> bool;
+    fn next_wake(&self) -> Option<std::time::Duration>;
     fn paint_count(&self) -> u64;
     fn window_focus(&mut self, focused: bool);
     fn focus_autofocus(&mut self) -> bool;
@@ -181,8 +183,16 @@ impl<S: 'static> PopupRuntimeOps for TypedPopupRuntime<S> {
         true
     }
 
-    fn frame(&mut self, dt: f64) -> bool {
-        self.rt.frame(dt)
+    fn frame_after_gap(&mut self, gap: f64) -> bool {
+        self.rt.frame_after_gap(gap)
+    }
+
+    fn animating(&self) -> bool {
+        self.rt.animating()
+    }
+
+    fn next_wake(&self) -> Option<std::time::Duration> {
+        self.rt.next_wake()
     }
 
     fn paint_count(&self) -> u64 {

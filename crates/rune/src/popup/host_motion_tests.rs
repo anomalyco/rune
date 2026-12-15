@@ -1,0 +1,288 @@
+//! Deterministic tests for `#7999` `PopupHost` motion clock, `wl_surface.frame` pacing,
+//! evicted-`FrameReady` recovery, no-rebuild motion/input frames, and wake scheduling.
+
+use std::cell::Cell;
+use std::time::Duration;
+
+use crate::time::Instant;
+use crate::{Color, Curve, Cx, Easing, El, Env, Runtime, el, oklch};
+
+use super::super::host::PopupMotionState;
+use super::super::{FrameRetryState, MAX_FRAME_RETRY_ATTEMPTS, PopupContext};
+use super::*;
+
+fn advance(clock: &Rc<Cell<Instant>>, delta: Duration) {
+    clock.set(clock.get() + delta);
+}
+
+fn present_count(shared: &Rc<RefCell<MockShared>>, id: PopupId) -> usize {
+    shared
+        .borrow()
+        .ops
+        .iter()
+        .filter(|op| matches!(op, MockOp::PresentFrame { id: oid, .. } if *oid == id))
+        .count()
+}
+
+fn schedule_on_parent_rt(host: &mut PopupHost, parent_clock_step: f64) -> (Option<f64>, Option<Duration>) {
+    let mut rt = Runtime::new((), |_, _| el(), (100.0, 100.0), Env::new(true, 1.0));
+    rt.frame(parent_clock_step);
+    let mut due = None;
+    rt.update(|_, tx| {
+        due = host.schedule_retry_wake(tx);
+    });
+    (due, rt.next_wake())
+}
+
+#[test]
+fn motion_ticks_spring_animation_to_idle_without_rebuilding_builder_view() {
+    let (mut host, shared, clock) = host_with_mock_and_clock();
+    let builds = Rc::new(Cell::new(0u32));
+    let b = Rc::clone(&builds);
+
+    let popup = host
+        .open_interactive(&PopupSpec::new(sample_placement()), move |ctx: &PopupContext| {
+            b.set(b.get() + 1);
+            el().key("btn")
+                .size(ctx.rect().width(), ctx.rect().height())
+                .fill(oklch(0.25, 0.02, 250.0))
+                .hover_fill(oklch(0.45, 0.08, 250.0))
+                .hover_motion(
+                    Curve::tween(0.12, Easing::EASE_OUT),
+                    Curve::tween(0.12, Easing::EASE_OUT),
+                )
+        })
+        .into_handle()
+        .expect("open");
+
+    let rect = PopupAnchorRect::new(0.0, 0.0, 180.0, 60.0);
+    map_popup(&mut host, &shared, popup.id(), rect, 1);
+    assert_eq!(builds.get(), 1, "initial configure builds view once");
+    assert_eq!(host.content_motion_state(popup.id()), Some(PopupMotionState::Idle));
+    assert_eq!(host.next_motion_delay(), None);
+
+    // Pointer hover starts a color spring animation; input-only frame must NOT rebuild builder.
+    advance(&clock, Duration::from_secs(2));
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::PointerEnter {
+            id: popup.id(),
+            x: 40.0,
+            y: 20.0,
+        });
+    let _ = host.poll_events();
+    assert_eq!(builds.get(), 1, "input-only frame must not rebuild builder view");
+    assert!(matches!(
+        host.content_motion_state(popup.id()),
+        Some(PopupMotionState::Running { .. })
+    ));
+    // Unpaced platform schedules 8 ms motion step without touching FrameRetryState.
+    assert_eq!(host.next_motion_delay(), Some(0.008));
+    assert_eq!(host.frame_retry_state(), FrameRetryState::Idle);
+    assert_eq!(host.next_retry_deadline(10.0), None);
+
+    // Step animation frames until the spring settles back to Idle.
+    let before = present_count(&shared, popup.id());
+    let mut ticks = 0;
+    while matches!(
+        host.content_motion_state(popup.id()),
+        Some(PopupMotionState::Running { .. })
+    ) && ticks < 80
+    {
+        advance(&clock, Duration::from_millis(16));
+        let _ = host.poll_events();
+        ticks += 1;
+    }
+    assert!(ticks > 1 && ticks < 80, "animation must progress and settle (ticks={ticks})");
+    assert!(
+        present_count(&shared, popup.id()) > before,
+        "motion ticks must present intermediate frames"
+    );
+    assert_eq!(
+        builds.get(),
+        1,
+        "motion-only frames must NEVER rebuild builder views"
+    );
+    assert_eq!(host.content_motion_state(popup.id()), Some(PopupMotionState::Idle));
+    assert_eq!(host.next_motion_delay(), None);
+
+    // Once Idle, advancing time and polling produces zero extra presents.
+    let settled_presents = present_count(&shared, popup.id());
+    advance(&clock, Duration::from_millis(50));
+    let _ = host.poll_events();
+    assert_eq!(present_count(&shared, popup.id()), settled_presents);
+
+    // Explicit request_redraw DOES rebuild the builder view.
+    assert!(host.request_redraw(popup.id()));
+    let _ = host.poll_events();
+    assert_eq!(builds.get(), 2);
+}
+
+#[test]
+fn wayland_frame_pending_suppresses_running_timer_and_recovers_from_evicted_frame_ready() {
+    let (mut host, shared, clock) = host_with_mock_and_clock();
+    let popup = host
+        .open_interactive(&PopupSpec::new(sample_placement()), |ctx| {
+            el().key("anim")
+                .size(ctx.rect().width(), ctx.rect().height())
+                .fill(Color::BLACK)
+                .hover_fill(Color::WHITE)
+                .hover_motion(
+                    Curve::tween(0.25, Easing::EASE_OUT),
+                    Curve::tween(0.25, Easing::EASE_OUT),
+                )
+        })
+        .into_handle()
+        .expect("open");
+
+    let rect = PopupAnchorRect::new(0.0, 0.0, 120.0, 60.0);
+    map_popup(&mut host, &shared, popup.id(), rect, 1);
+
+    // Arm Wayland wl_surface.frame callback while starting animation.
+    shared.borrow_mut().frame_pending.insert(popup.id());
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::PointerEnter {
+            id: popup.id(),
+            x: 20.0,
+            y: 20.0,
+        });
+    let _ = host.poll_events();
+    assert!(matches!(
+        host.content_motion_state(popup.id()),
+        Some(PopupMotionState::Running { .. })
+    ));
+    // While wl_surface.frame is pending, next_motion_delay() returns None and schedule_retry_wake
+    // schedules no polling timer.
+    assert_eq!(host.next_motion_delay(), None);
+    let (scheduled, _) = schedule_on_parent_rt(&mut host, 1.0);
+    assert_eq!(scheduled, None);
+
+    // Polling mid-callback does not present an extra unpaced motion frame.
+    let before = present_count(&shared, popup.id());
+    advance(&clock, Duration::from_millis(8));
+    let _ = host.poll_events();
+    assert_eq!(present_count(&shared, popup.id()), before);
+
+    // Simulate a deferred dirty present gated on wl_surface.frame, followed by wl_callback.done
+    // whose noisy FrameReady event was evicted from a full mailbox (frame_pending becomes false
+    // WITHOUT any BackendEvent::FrameReady arriving!).
+    shared.borrow_mut().defer_present = true;
+    shared.borrow_mut().defer_for_frame_cb = true;
+    assert!(host.request_redraw(popup.id()));
+    let _ = host.poll_events();
+    assert!(host.has_pending_frames());
+    assert!(!host.has_retryable_frames());
+
+    // Compositor finishes frame callback, but FrameReady was evicted -> backend reports not pending.
+    shared.borrow_mut().defer_present = false;
+    shared.borrow_mut().defer_for_frame_cb = false;
+    shared.borrow_mut().frame_pending.remove(&popup.id());
+    let before_recover = present_count(&shared, popup.id());
+    advance(&clock, Duration::from_millis(16));
+    let _ = host.poll_events();
+    assert_eq!(
+        present_count(&shared, popup.id()),
+        before_recover + 1,
+        "flush_dirty_popups must recover automatically when is_frame_pending clears without FrameReady"
+    );
+    assert!(!host.has_pending_frames());
+}
+
+struct WakeState {
+    armed: bool,
+    fired: bool,
+}
+
+fn wake_view(s: &WakeState, _: &mut Cx<WakeState>) -> El {
+    let fill = if s.fired { Color::WHITE } else { Color::BLACK };
+    el().key("timer")
+        .size(120.0, 60.0)
+        .fill(fill)
+        .on_hover_change(|s: &mut WakeState, over, tx| {
+            if over && !s.armed {
+                s.armed = true;
+                tx.wake_after(Duration::from_millis(500));
+            }
+        })
+}
+
+#[test]
+fn waiting_wake_reports_exact_due_delay_even_with_frame_pending_and_folds_into_schedule_retry_wake() {
+    let (mut host, shared, clock) = host_with_mock_and_clock();
+    let popup = host
+        .open_stateful(
+            &PopupSpec::new(sample_placement()),
+            |_| WakeState {
+                armed: false,
+                fired: false,
+            },
+            wake_view,
+        )
+        .into_handle()
+        .expect("open_stateful");
+
+    let rect = PopupAnchorRect::new(0.0, 0.0, 120.0, 60.0);
+    map_popup(&mut host, &shared, popup.id(), rect, 1);
+
+    // Arm a 500 ms wake while wl_surface.frame is pending: Waiting still reports exact due - now!
+    shared.borrow_mut().frame_pending.insert(popup.id());
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::PointerEnter {
+            id: popup.id(),
+            x: 10.0,
+            y: 10.0,
+        });
+    let _ = host.poll_events();
+    assert!(matches!(
+        host.content_motion_state(popup.id()),
+        Some(PopupMotionState::Waiting { .. })
+    ));
+    let delay0 = host.next_motion_delay().expect("waiting delay");
+    assert!(
+        (delay0 - 0.5).abs() < 1e-3,
+        "expected ~0.5 s waiting delay, got {delay0}"
+    );
+
+    // Advance 200 ms: still before due -> zero repaint, remaining delay ~0.3 s.
+    let presents_before = present_count(&shared, popup.id());
+    advance(&clock, Duration::from_millis(200));
+    let _ = host.poll_events();
+    assert_eq!(present_count(&shared, popup.id()), presents_before);
+    let delay1 = host.next_motion_delay().expect("remaining delay");
+    assert!(
+        (delay1 - 0.3).abs() < 1e-3,
+        "expected ~0.3 s remaining delay, got {delay1}"
+    );
+
+    // schedule_retry_wake folds Waiting delay into tx.wake_at(clock + delay).
+    let (scheduled, next_wake) = schedule_on_parent_rt(&mut host, 0.0);
+    assert!(
+        scheduled.is_some_and(|d| (d - 0.3).abs() < 1e-3),
+        "schedule_retry_wake must schedule Waiting wake, got {scheduled:?}"
+    );
+    assert!(next_wake.is_some());
+
+    // Advance remaining 300 ms and clear frame_pending: due fires and transitions back to Idle.
+    shared.borrow_mut().frame_pending.remove(&popup.id());
+    advance(&clock, Duration::from_millis(300));
+    let _ = host.poll_events();
+    assert_eq!(present_count(&shared, popup.id()), presents_before + 1);
+    assert_eq!(host.content_motion_state(popup.id()), Some(PopupMotionState::Idle));
+    assert_eq!(host.next_motion_delay(), None);
+
+    // Acquire-miss retry state remains strictly bounded at MAX_FRAME_RETRY_ATTEMPTS.
+    shared.borrow_mut().defer_present = true;
+    assert!(host.request_redraw(popup.id()));
+    let _ = host.poll_events();
+    let mut t = 1.0;
+    for _ in 1..=MAX_FRAME_RETRY_ATTEMPTS {
+        t = host.next_retry_deadline(t).expect("retry attempt");
+    }
+    assert_eq!(host.next_retry_deadline(t), None);
+    assert_eq!(host.frame_retry_state(), FrameRetryState::Exhausted);
+}
