@@ -33,11 +33,33 @@ fn scrim_fracs(scroll_key: &str) -> Rc<[Live<f32>; 2]> {
     created
 }
 
+/// Infers horizontal RTL layout directly from unscrolled Taffy geometry (`list_key` mirrored to
+/// `scroll_key`'s physical right edge, or placed at negative `x` inside an outer RTL scroller) so
+/// initial-mount layout-read passes select the right-edge band before `on_scroll_offset` runs.
+fn inferred_rtl_from_layout(list_key: &str, scroll_key: &str) -> Option<bool> {
+    let scroll_edges = rune::memo::layout_with(scroll_key, |r| {
+        (r[0].round() as i32, (r[0] + r[2]).round() as i32)
+    })?;
+    let list_edges = rune::memo::layout_with(list_key, |r| {
+        (r[0].round() as i32, (r[0] + r[2]).round() as i32)
+    })?;
+    let left_err = (list_edges.0 - scroll_edges.0).abs();
+    let right_err = (list_edges.1 - scroll_edges.1).abs();
+    if left_err != right_err {
+        Some(right_err < left_err)
+    } else if list_edges.0 < 0 {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// The stretch of the strip whose tabs are built, in points along it from its first tab: the
 /// intersection of `scroll_key`'s window-space span with `[0.0, win_axis]` relative to
-/// `list_key`'s window-space origin, quantized to whole steps of `step` with one step of overscan
-/// on each side. Quantizing inside `window_layout_with` ensures scrolling re-runs the view once
-/// per step rather than every frame; before first layout it falls back to `fallback`.
+/// `list_key`'s window-space origin (or physical right edge under horizontal RTL), quantized to
+/// whole steps of `step` with one step of overscan on each side. Quantizing inside
+/// `window_layout_with` ensures scrolling re-runs the view once per step rather than every frame;
+/// before first layout it falls back to `fallback`.
 pub(super) fn band(
     list_key: &str,
     scroll_key: &str,
@@ -47,7 +69,7 @@ pub(super) fn band(
     fallback: f32,
 ) -> (f32, f32) {
     let a = usize::from(vertical);
-    let rtl_x = !vertical && rtl;
+    let rtl_x = !vertical && inferred_rtl_from_layout(list_key, scroll_key).unwrap_or(rtl);
     let win_axis = if vertical { rune::memo::window_height() } else { rune::memo::window_width() }
         .filter(|&v| v > 0.0);
     let scroll_span = rune::memo::window_layout_with(scroll_key, move |w| {

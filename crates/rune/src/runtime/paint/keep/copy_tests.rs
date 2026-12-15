@@ -641,14 +641,18 @@ fn passive_matched_hits_paint_keep_layout_shift_and_subsequent_flight_takeoff() 
         if !s.active_b {
             tab_a = tab_a.child(pill("pill-a"));
         }
-        let mut tab_b = row()
-            .key("tab-b")
-            .size(110.0, 28.0)
-            .fill(Color::srgb(0x24262E))
-            .child(text("Settings").font(style));
+        let mut nav = col().key("nav").size(120.0, 80.0).gap(4.0).child(tab_a);
         if s.active_b {
-            tab_b = tab_b.child(pill("pill-b"));
+            nav = nav.child(
+                row()
+                    .key("tab-b")
+                    .size(110.0, 28.0)
+                    .fill(Color::srgb(0x24262E))
+                    .child(text("Settings").font(style))
+                    .child(pill("pill-b")),
+            );
         }
+        let spacer_fill = if s.tick % 2 == 0 { Color::srgb(0x181A20) } else { Color::srgb(0x1C1F26) };
         col()
             .key("root")
             .size(360.0, 140.0)
@@ -657,15 +661,8 @@ fn passive_matched_hits_paint_keep_layout_shift_and_subsequent_flight_takeoff() 
                 row()
                     .key("bar")
                     .size(360.0, 80.0)
-                    .child(el().key("spacer").size(s.spacer_w, 80.0))
-                    .child(
-                        col()
-                            .key("nav")
-                            .size(120.0, 80.0)
-                            .gap(4.0)
-                            .child(tab_a)
-                            .child(tab_b),
-                    ),
+                    .child(el().key("spacer").size(s.spacer_w, 80.0).fill(spacer_fill))
+                    .child(nav),
             )
     }
 
@@ -694,8 +691,10 @@ fn passive_matched_hits_paint_keep_layout_shift_and_subsequent_flight_takeoff() 
             .iter()
             .position(|n| n.key.as_deref() == Some("nav"))
             .expect("nav node");
+        let nav_len = rt.core().paint.keep.recs[nav_idx].end as usize - nav_idx;
+        assert!(nav_len >= 4, "{mode}: nav subtree must contain nav + tab-a + text + pill-a");
 
-        // 1. Passive El::matched subtree itself fits PaintKeep and reuses on sibling tick.
+        // 1. Both hdr and spacer mutate; ONLY the passive El::matched `nav` subtree is clean.
         for r in [&mut rt, &mut fresh] {
             r.update(|s, tx| {
                 tx.instant();
@@ -706,26 +705,30 @@ fn passive_matched_hits_paint_keep_layout_shift_and_subsequent_flight_takeoff() 
         fresh.core_mut().paint.keep.off_once = true;
         fresh.frame(1.0 / 60.0);
         assert_eq!(rt.paint_keep_mismatches(), 0, "{mode}: tick mismatches");
+        assert_eq!(rt.core().paint.keep.why[0], 0, "{mode}: passive El::matched must record zero unfit nodes");
         assert!(
-            (rt.core().paint.keep.scan_flags[pill_idx] & SCAN_FITS) != 0,
-            "{mode}: passive El::matched node must pass static_ok / SCAN_FITS"
+            (rt.core().paint.keep.scan_flags[pill_idx] & SCAN_FITS) != 0
+                && (rt.core().paint.keep.scan_flags[pill_idx] & SCAN_KEEP) != 0,
+            "{mode}: passive El::matched pill-a must pass SCAN_FITS and SCAN_KEEP"
         );
         assert!(
             rt.core().paint.keep.recs[nav_idx].keep() && rt.core().paint.keep.recs[pill_idx].keep(),
             "{mode}: nav subtree and passive El::matched pill-a must remain keep-eligible"
         );
-        if force_copy {
-            assert!(
-                rt.core().paint.keep.unshifted_kept >= (rt.core().paint.keep.recs[nav_idx].end as usize - nav_idx),
-                "{mode}: passive El::matched nav subtree must be copied via PaintKeep"
-            );
-        }
+        assert_eq!(
+            rt.core().paint.keep.unshifted_kept,
+            nav_len,
+            "{mode}: exact passive El::matched nav subtree ({nav_len} nodes) must be reused via PaintKeep"
+        );
         assert_paint_parity(&rt, &fresh, &format!("{mode}: passive matched PaintKeep"));
 
-        // 2. Horizontal layout shift of the passive El::matched subtree reuses via LayoutShift.
+        // 2. Both hdr and spacer mutate and spacer widens; ONLY the passive El::matched `nav`
+        //    subtree is eligible for horizontal LayoutShift.
+        let shifted_before = rt.core().paint.keep.stats.shifted_hits;
         for r in [&mut rt, &mut fresh] {
             r.update(|s, tx| {
                 tx.instant();
+                s.tick = 2;
                 s.spacer_w = 84.0;
             });
         }
@@ -733,16 +736,17 @@ fn passive_matched_hits_paint_keep_layout_shift_and_subsequent_flight_takeoff() 
         fresh.core_mut().paint.keep.off_once = true;
         fresh.frame(1.0 / 60.0);
         assert_eq!(rt.paint_keep_mismatches(), 0, "{mode}: layout shift mismatches");
+        assert_eq!(rt.core().paint.keep.why[0], 0, "{mode}: layout shift must record zero unfit nodes");
+        assert_eq!(rt.core().paint.keep.unshifted_kept, 0, "{mode}: no unrelated unshifted nodes on shift step");
         assert!(
             rt.core().paint.keep.recs[pill_idx].keep(),
             "{mode}: passive El::matched pill-a must stay keep-eligible across LayoutShift"
         );
-        if force_copy {
-            assert!(
-                rt.core().paint.keep.stats.shifted_hits > 0,
-                "{mode}: passive El::matched nav subtree must reuse via LayoutShift (shifted_hits > 0)"
-            );
-        }
+        assert_eq!(
+            rt.core().paint.keep.stats.shifted_hits - shifted_before,
+            nav_len as u64,
+            "{mode}: exact passive El::matched nav subtree ({nav_len} nodes) must reuse via LayoutShift"
+        );
         assert_paint_parity(&rt, &fresh, &format!("{mode}: passive matched LayoutShift"));
 
         // 3. Subsequent matched flight takeoff from the kept/shifted source matches fresh paint.

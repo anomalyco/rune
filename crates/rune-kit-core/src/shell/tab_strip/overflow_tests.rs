@@ -339,11 +339,6 @@ fn rtl_horizontal_tab_strip_virtualizes_from_right_edge_across_scroll() {
         col().size(320.0, 60.0).dir(rune::Direction::Rtl).child(strip.build(&k))
     }
 
-    let mut rt = Runtime::new(RtlStrip, rtl_view, (320.0, 60.0), Env::new(true, 1.0));
-    for _ in 0..10 {
-        rt.frame(1.0 / 60.0);
-    }
-
     let mounted_rtl_tabs = |rt: &Runtime<RtlStrip>| -> usize {
         rt.elements()
             .into_iter()
@@ -356,8 +351,29 @@ fn rtl_horizontal_tab_strip_virtualizes_from_right_edge_across_scroll() {
             .count()
     };
 
+    // Initial mount (single frame, zero scroll callbacks yet) must already infer RTL from layout
+    // and keep right-edge leading tabs mounted rather than jumping to the far trailing end.
+    let mut rt = Runtime::new(RtlStrip, rtl_view, (320.0, 60.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let count_initial = mounted_rtl_tabs(&rt);
+    assert!(
+        count_initial > 0 && count_initial <= 40,
+        "initial-mount RTL strip must mount bounded start band, got {count_initial}"
+    );
+    assert!(
+        rt.elements().iter().any(|e| e.key.as_deref() == Some("t-r1")),
+        "initial-mount RTL strip must keep leading right-edge tab t-r1 mounted"
+    );
+    assert!(
+        !rt.elements().iter().any(|e| e.key.as_deref() == Some("t-r110")),
+        "initial-mount RTL strip must not mistakenly mount far trailing tab t-r110 as if LTR"
+    );
+
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
     let count_start = mounted_rtl_tabs(&rt);
-    assert!(count_start > 0 && count_start <= 40, "RTL strip must mount bounded start band, got {count_start}");
+    assert!(count_start > 0 && count_start <= 40, "settled RTL strip must stay bounded, got {count_start}");
     assert!(
         rt.elements().iter().any(|e| e.key.as_deref() == Some("t-r1")),
         "RTL strip at scroll 0 must mount leading tabs near the right edge"

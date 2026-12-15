@@ -762,7 +762,9 @@ fn deadline_flush_emits_updated_bounds_during_perpetual_motion() {
                         el().key("action")
                             .role("button")
                             .label(format!("Clicks {}", s.clicks))
-                            .size(120.0, 24.0),
+                            .size(120.0, 24.0)
+                            .focusable(true)
+                            .on_press(|s: &mut S| s.clicks += 1),
                     )
                     .child(
                         el().key("moved-btn")
@@ -783,22 +785,32 @@ fn deadline_flush_emits_updated_bounds_during_perpetual_motion() {
     let _ = link.receive_core(rt.core_mut(), "Deadline");
     let init = link.update_paced(rt.core_mut(), &mut throttle, t0).expect("initial tree");
     mirror.apply(init);
+    let (action_id, _) = mirror.by_key("action").expect("action");
     let (moved_id, moved_init) = mirror.by_key("moved-btn").expect("moved-btn");
     let x0_init = moved_init.bounds().expect("initial bounds").x0;
 
-    // Start a layout spring and fire an urgent label edit mid-motion: bounds-only sibling is suppressed.
+    // Start a layout spring and fire a genuine CommitWhy::INPUT click mid-motion so the paced
+    // urgent update flushes the clicked label while suppressing the bounds-only sibling.
     rt.update(|s, tx| {
         s.sidebar_w = 240.0;
         tx.motion(Spring::new(0.45, 0.0));
     });
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
-    rt.update(|s, _| s.clicks = 1);
+    let (ax, ay) = rt.find("action").expect("action center");
+    rt.pointer_move(ax, ay);
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
     rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicks, 1);
     assert!(rt.core().a11y_non_streaming_motion_active());
 
     let t_urg = t0 + Duration::from_millis(50);
     let mid = link.update_paced(rt.core_mut(), &mut throttle, t_urg).expect("urgent mid-motion sync");
+    assert!(
+        mid.nodes.iter().any(|(id, n)| *id == action_id && n.label() == Some("Clicks 1")),
+        "urgent CommitWhy::INPUT label edit must flush immediately mid-motion"
+    );
     assert!(
         !mid.nodes.iter().any(|(id, _)| *id == moved_id),
         "urgent mid-motion sync must suppress bounds-only sibling"
