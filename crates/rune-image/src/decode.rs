@@ -432,6 +432,7 @@ pub(crate) fn hash_limits(hash: &mut rune_core::blake3::Hasher, limits: ImageLim
         u8::from(limits.mips()),
         u8::from(limits.gpu_only()),
     ]);
+    hash.update(&limits.max_encoded_bytes().to_le_bytes());
 }
 
 #[cfg(test)]
