@@ -2,7 +2,35 @@
 //! (`WindowFromPoint`) and macOS (`+[NSWindow windowNumberAtPoint:belowWindowWithWindowNumber:]`),
 //! with front-to-back focus-order fallback on Wayland, X11, and other platforms.
 
+use std::sync::OnceLock;
+
 use super::AnyHost;
+
+type RouteCrossWindowFn = fn(
+    &mut [Option<Box<dyn AnyHost>>],
+    &FocusOrder,
+    usize,
+    DragRouteEvent,
+) -> DragRouteOutcome;
+
+static APP_DRAG_ROUTE_HOOK: OnceLock<RouteCrossWindowFn> = OnceLock::new();
+
+/// Registers the cross-window in-app drag router and `AnyHost` vtable hooks once on first
+/// [`crate::DragPayload`] construction.
+#[inline]
+pub(crate) fn register_app_drag_hooks() {
+    if APP_DRAG_ROUTE_HOOK.get().is_some() {
+        return;
+    }
+    register_app_drag_hooks_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_app_drag_hooks_cold() {
+    APP_DRAG_ROUTE_HOOK.set(route_cross_window_app_drag_impl).ok();
+    super::host::any_host::register_app_drag_host_hooks();
+}
 
 /// Result of asking the OS which top-level native window is visually frontmost under a screen point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +202,26 @@ pub(in crate::window) struct DragRouteOutcome {
 /// while an in-app drag is globally active, delivering to the visually topmost window under the
 /// pointer (including when another window covers `source_slot`'s own viewport).
 pub(in crate::window) fn route_cross_window_app_drag(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    focus_order: &FocusOrder,
+    source_slot: usize,
+    event: DragRouteEvent,
+) -> DragRouteOutcome {
+    if let Some(route) = APP_DRAG_ROUTE_HOOK.get() {
+        return route(hosts, focus_order, source_slot, event);
+    }
+    #[cfg(test)]
+    {
+        route_cross_window_app_drag_impl(hosts, focus_order, source_slot, event)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (hosts, focus_order, source_slot, event);
+        DragRouteOutcome { skip_source_event: false, wake_pending: false }
+    }
+}
+
+fn route_cross_window_app_drag_impl(
     hosts: &mut [Option<Box<dyn AnyHost>>],
     focus_order: &FocusOrder,
     source_slot: usize,

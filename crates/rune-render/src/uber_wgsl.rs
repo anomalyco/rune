@@ -4,37 +4,110 @@
 //! on `wasm32`). Classic and Windfoil uber sources are assembled on demand and cached in a
 //! `OnceLock` so `clip.wgsl` and `shader.wgsl` are never duplicated in `.rodata`.
 
+#[cfg(not(all(
+    target_vendor = "apple",
+    feature = "metal-backend",
+    not(feature = "metal-wgsl-compiler"),
+    not(feature = "wgpu-metal-fallback"),
+    not(test),
+    not(feature = "test-hooks"),
+)))]
 use std::sync::OnceLock;
 
 include!(concat!(env!("OUT_DIR"), "/uber_wgsl.rs"));
 
-/// `clip.wgsl` followed by `shader.wgsl`, assembled once on first shader compile.
+/// `clip.wgsl` followed by `shader.wgsl`, assembled once on first shader compile (or its
+/// pre-hashed `"b3:<hex>"` sentinel on WGSL-compiler-free Apple builds).
 pub fn classic() -> &'static str {
-    static CLASSIC: OnceLock<String> = OnceLock::new();
-    CLASSIC.get_or_init(|| [CLIP, "\n", SHADER].concat()).as_str()
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "metal-backend",
+        not(feature = "metal-wgsl-compiler"),
+        not(feature = "wgpu-metal-fallback"),
+        not(test),
+        not(feature = "test-hooks"),
+    ))]
+    {
+        CLASSIC_B3
+    }
+    #[cfg(not(all(
+        target_vendor = "apple",
+        feature = "metal-backend",
+        not(feature = "metal-wgsl-compiler"),
+        not(feature = "wgpu-metal-fallback"),
+        not(test),
+        not(feature = "test-hooks"),
+    )))]
+    {
+        static CLASSIC: OnceLock<String> = OnceLock::new();
+        CLASSIC.get_or_init(|| [CLIP, "\n", SHADER].concat()).as_str()
+    }
 }
 
-/// Classic with `outline.wgsl`'s glyph branch spliced in, followed by `outline.wgsl`.
+/// Classic with `outline.wgsl`'s glyph branch spliced in, followed by `outline.wgsl` (or its
+/// pre-hashed `"b3:<hex>"` sentinel on WGSL-compiler-free Apple builds).
 pub fn windfoil() -> &'static str {
-    static WINDFOIL: OnceLock<String> = OnceLock::new();
-    WINDFOIL
-        .get_or_init(|| {
-            [
-                CLIP,
-                "\n",
-                SHADER.replacen(GLYPH_BRANCH, OUTLINE_BRANCH, 1).as_str(),
-                "\n",
-                OUTLINE,
-            ]
-            .concat()
-        })
-        .as_str()
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "metal-backend",
+        not(feature = "metal-wgsl-compiler"),
+        not(feature = "wgpu-metal-fallback"),
+        not(test),
+        not(feature = "test-hooks"),
+    ))]
+    {
+        WINDFOIL_B3
+    }
+    #[cfg(not(all(
+        target_vendor = "apple",
+        feature = "metal-backend",
+        not(feature = "metal-wgsl-compiler"),
+        not(feature = "wgpu-metal-fallback"),
+        not(test),
+        not(feature = "test-hooks"),
+    )))]
+    {
+        static WINDFOIL: OnceLock<String> = OnceLock::new();
+        WINDFOIL
+            .get_or_init(|| {
+                [
+                    CLIP,
+                    "\n",
+                    SHADER.replacen(GLYPH_BRANCH, OUTLINE_BRANCH, 1).as_str(),
+                    "\n",
+                    OUTLINE,
+                ]
+                .concat()
+            })
+            .as_str()
+    }
 }
 
 /// Specialized 24 B compact gray-glyph WGSL (`clip.wgsl` + `glyph_compact.wgsl`).
 pub fn glyph_compact() -> &'static str {
-    static COMPACT: OnceLock<String> = OnceLock::new();
-    COMPACT.get_or_init(|| [CLIP, "\n", GLYPH_COMPACT].concat()).as_str()
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "metal-backend",
+        not(feature = "metal-wgsl-compiler"),
+        not(feature = "wgpu-metal-fallback"),
+        not(test),
+        not(feature = "test-hooks"),
+    ))]
+    {
+        GLYPH_COMPACT_B3
+    }
+    #[cfg(not(all(
+        target_vendor = "apple",
+        feature = "metal-backend",
+        not(feature = "metal-wgsl-compiler"),
+        not(feature = "wgpu-metal-fallback"),
+        not(test),
+        not(feature = "test-hooks"),
+    )))]
+    {
+        static COMPACT: OnceLock<String> = OnceLock::new();
+        COMPACT.get_or_init(|| [CLIP, "\n", GLYPH_COMPACT].concat()).as_str()
+    }
 }
 
 /// Standalone SIMD32 unfaded 24 B compact gray-glyph WGSL (`glyph_compact_unfaded.wgsl`, no `clip.wgsl`).
@@ -45,28 +118,91 @@ pub fn glyph_compact_unfaded() -> &'static str {
 /// Specialized 24 B compact dual-source LCD-glyph WGSL (`enable dual_source_blending;` +
 /// `clip.wgsl` + `glyph_compact_lcd.wgsl`).
 pub fn glyph_compact_lcd() -> &'static str {
-    static COMPACT_LCD: OnceLock<String> = OnceLock::new();
-    COMPACT_LCD
-        .get_or_init(|| ["enable dual_source_blending;\n", CLIP, "\n", GLYPH_COMPACT_LCD].concat())
-        .as_str()
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "metal-backend",
+        not(feature = "metal-wgsl-compiler"),
+        not(feature = "wgpu-metal-fallback"),
+        not(test),
+        not(feature = "test-hooks"),
+    ))]
+    {
+        GLYPH_COMPACT_LCD_B3
+    }
+    #[cfg(not(all(
+        target_vendor = "apple",
+        feature = "metal-backend",
+        not(feature = "metal-wgsl-compiler"),
+        not(feature = "wgpu-metal-fallback"),
+        not(test),
+        not(feature = "test-hooks"),
+    )))]
+    {
+        static COMPACT_LCD: OnceLock<String> = OnceLock::new();
+        COMPACT_LCD
+            .get_or_init(|| ["enable dual_source_blending;\n", CLIP, "\n", GLYPH_COMPACT_LCD].concat())
+            .as_str()
+    }
 }
 
 /// Standalone SIMD32 unfaded 24 B compact dual-source LCD-glyph WGSL (`enable dual_source_blending;`
 /// + `glyph_compact_lcd_unfaded.wgsl`, no `clip.wgsl`).
 pub fn glyph_compact_lcd_unfaded() -> &'static str {
-    static COMPACT_LCD_UNFADED: OnceLock<String> = OnceLock::new();
-    COMPACT_LCD_UNFADED
-        .get_or_init(|| ["enable dual_source_blending;\n", GLYPH_COMPACT_LCD_UNFADED].concat())
-        .as_str()
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "metal-backend",
+        not(feature = "metal-wgsl-compiler"),
+        not(feature = "wgpu-metal-fallback"),
+        not(test),
+        not(feature = "test-hooks"),
+    ))]
+    {
+        GLYPH_COMPACT_LCD_UNFADED_B3
+    }
+    #[cfg(not(all(
+        target_vendor = "apple",
+        feature = "metal-backend",
+        not(feature = "metal-wgsl-compiler"),
+        not(feature = "wgpu-metal-fallback"),
+        not(test),
+        not(feature = "test-hooks"),
+    )))]
+    {
+        static COMPACT_LCD_UNFADED: OnceLock<String> = OnceLock::new();
+        COMPACT_LCD_UNFADED
+            .get_or_init(|| ["enable dual_source_blending;\n", GLYPH_COMPACT_LCD_UNFADED].concat())
+            .as_str()
+    }
 }
 
 /// Specialized outline-free dual-source LCD atlas glyph WGSL (`enable dual_source_blending;` +
 /// `clip.wgsl` + `glyph_lcd_atlas.wgsl`).
 pub fn glyph_lcd_atlas() -> &'static str {
-    static LCD_ATLAS: OnceLock<String> = OnceLock::new();
-    LCD_ATLAS
-        .get_or_init(|| ["enable dual_source_blending;\n", CLIP, "\n", GLYPH_LCD_ATLAS].concat())
-        .as_str()
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "metal-backend",
+        not(feature = "metal-wgsl-compiler"),
+        not(feature = "wgpu-metal-fallback"),
+        not(test),
+        not(feature = "test-hooks"),
+    ))]
+    {
+        GLYPH_LCD_ATLAS_B3
+    }
+    #[cfg(not(all(
+        target_vendor = "apple",
+        feature = "metal-backend",
+        not(feature = "metal-wgsl-compiler"),
+        not(feature = "wgpu-metal-fallback"),
+        not(test),
+        not(feature = "test-hooks"),
+    )))]
+    {
+        static LCD_ATLAS: OnceLock<String> = OnceLock::new();
+        LCD_ATLAS
+            .get_or_init(|| ["enable dual_source_blending;\n", CLIP, "\n", GLYPH_LCD_ATLAS].concat())
+            .as_str()
+    }
 }
 
 /// Batched blur-atlas pass WGSL (`blur_atlas.wgsl`).
@@ -76,10 +212,31 @@ pub fn blur_atlas() -> &'static str {
 
 /// Batched blur-atlas composite WGSL (`clip.wgsl` + `blur_atlas_composite.wgsl`).
 pub fn blur_atlas_composite() -> &'static str {
-    static BLUR_ATLAS_COMP: OnceLock<String> = OnceLock::new();
-    BLUR_ATLAS_COMP
-        .get_or_init(|| [CLIP, "\n", BLUR_ATLAS_COMPOSITE].concat())
-        .as_str()
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "metal-backend",
+        not(feature = "metal-wgsl-compiler"),
+        not(feature = "wgpu-metal-fallback"),
+        not(test),
+        not(feature = "test-hooks"),
+    ))]
+    {
+        BLUR_ATLAS_COMPOSITE_B3
+    }
+    #[cfg(not(all(
+        target_vendor = "apple",
+        feature = "metal-backend",
+        not(feature = "metal-wgsl-compiler"),
+        not(feature = "wgpu-metal-fallback"),
+        not(test),
+        not(feature = "test-hooks"),
+    )))]
+    {
+        static BLUR_ATLAS_COMP: OnceLock<String> = OnceLock::new();
+        BLUR_ATLAS_COMP
+            .get_or_init(|| [CLIP, "\n", BLUR_ATLAS_COMPOSITE].concat())
+            .as_str()
+    }
 }
 
 /// Build-time digest covering Rune's built-in WGSL shaders so persisted Vulkan pipeline caches
