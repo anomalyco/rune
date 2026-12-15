@@ -7,6 +7,14 @@ mod selection;
 
 #[cfg(test)]
 pub(crate) use selection::{take_range_box_cluster_visits, take_range_box_line_visits};
+
+#[cfg(test)]
+thread_local! {
+    static PRIMARY_X_CLUSTER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PRIMARY_X_RUN_START_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)] pub(crate) fn take_primary_x_cluster_visits() -> usize { PRIMARY_X_CLUSTER_VISITS.with(|c| c.replace(0)) }
+#[cfg(test)] pub(crate) fn take_primary_x_run_start_visits() -> usize { PRIMARY_X_RUN_START_VISITS.with(|c| c.replace(0)) }
 pub(crate) use selection::{
     RangeBoxCache, clamp_adjacent_line_overlaps_by, for_each_pill_box,
     for_each_pill_box_with_lookup, range_boxes_unclamped,
@@ -206,11 +214,17 @@ fn primary_x_unidirectional(line: &parley::Line<'_, Ink>, base_rtl: bool, at: us
     let mut next: Option<(usize, f32)> = None;
     let mut snapped: Option<(usize, f32)> = None;
     for run in line.runs() {
-        if run.is_rtl() != base_rtl {
-            return None;
-        }
+        if run.is_rtl() != base_rtl { return None; }
+        let rr = run.text_range();
+        if rr.start >= rr.end { continue; }
+        let can_snap = snapped.is_none() && rr.start < at && at < rr.end;
+        let can_prev = rr.start < at && prev.is_none_or(|(best, _)| rr.end >= best);
+        let can_next = prev.is_none() && snapped.is_none() && rr.end > at && next.is_none_or(|(best, _)| rr.start < best);
+        if !can_snap && !can_prev && !can_next { continue; }
+        #[cfg(test)] PRIMARY_X_RUN_START_VISITS.with(|c| c.set(c.get() + 1));
         let mut cx = run_start_x(m, &run);
         for cl in run.visual_clusters() {
+            #[cfg(test)] PRIMARY_X_CLUSTER_VISITS.with(|c| c.set(c.get() + 1));
             let adv = cl.advance();
             if !cl.is_hard_line_break() {
                 if cl.is_rtl() != base_rtl {
@@ -229,6 +243,7 @@ fn primary_x_unidirectional(line: &parley::Line<'_, Ink>, base_rtl: bool, at: us
                 if r.start >= at && next.is_none_or(|(best, _)| r.start < best) {
                     next = Some((r.start, leading));
                 }
+                if (base_rtl && r.end <= at) || (!base_rtl && r.end >= at) { break; }
             }
             cx += adv;
         }
@@ -730,192 +745,5 @@ mod overlap_tests;
 mod tests;
 
 #[cfg(test)]
-mod fast_path_tests {
-    use super::*;
-    use parley::{BreakReason, layout::Affinity};
-
-    fn linear_line_for_cursor(
-        layout: &Layout<Ink>,
-        at: usize,
-        affinity: Affinity,
-    ) -> Option<usize> {
-        let n = layout.len();
-        if n == 0 { return None; }
-        for (li, line) in layout.lines().enumerate() {
-            let lr = line.text_range();
-            if lr.start > lr.end { continue; }
-            if at < lr.end {
-                if at == lr.start && li > 0 && affinity == Affinity::Upstream
-                    && let Some(prev) = layout.get(li - 1) && prev.break_reason() != BreakReason::Explicit
-                {
-                    return Some(li - 1);
-                }
-                return Some(li);
-            }
-            if at == lr.end {
-                if li + 1 < n {
-                    if line.break_reason() != BreakReason::Explicit && affinity == Affinity::Upstream {
-                        return Some(li);
-                    }
-                    continue;
-                }
-                return Some(li);
-            }
-        }
-        Some(n - 1)
-    }
-
-    #[test]
-    fn binary_line_for_cursor_and_direct_hit_match_reference_across_all_shapes() {
-        let mut ts = TextSystem::default();
-        let style = TextStyle::new(14.0, 400.0);
-
-        let ltr_multi = "fi office   \nshort\n\nline with trailing spaces   \n";
-        let wrapped = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
-        let rtl_mixed = "مرحبا Hello 123\nالشحنة world وصلت\nنهاية\n";
-        let rtl_pure = "تمام يا أستاذ هذا نص عربي طويل يلتف على أكثر من سطر بدون فواصل صريحة";
-        // Independent pre-optimization reference walking `line.runs()` + `Cursor::from_byte_index`.
-        fn reference_point_on_plain_line(
-            layout: &Layout<Ink>,
-            line_ix: usize,
-            line: &parley::Line<'_, Ink>,
-            x: f32,
-        ) -> (usize, Affinity) {
-            use parley::editing::Cursor;
-            let rtl = layout.is_rtl();
-            let (m, r) = (line.metrics(), line.text_range());
-            if r.start == r.end
-                && line_ix + 1 == layout.len()
-                && line.runs().all(|run| run.visual_clusters().next().is_none())
-            {
-                let c = Cursor::from_point(layout, 0.0, f32::INFINITY);
-                return (c.index(), c.affinity());
-            }
-            if line_has_mixed_dir(line, rtl) {
-                let clusters = line_clusters(line);
-                let stops = line_stops(&clusters, rtl, line);
-                let chosen = if x <= stops[0].1 {
-                    stops[0].0
-                } else if x >= stops.last().unwrap().1 {
-                    stops.last().unwrap().0
-                } else {
-                    stops
-                        .windows(2)
-                        .find_map(|w| {
-                            (x <= w[1].1).then(|| {
-                                if x - w[0].1 <= (w[1].1 - w[0].1) * 0.5 { w[0].0 } else { w[1].0 }
-                            })
-                        })
-                        .unwrap_or_else(|| stops.last().unwrap().0)
-                };
-                let c = Cursor::from_byte_index(layout, chosen, trailing_affinity(layout, line, line_ix, chosen));
-                return (c.index(), c.affinity());
-            }
-            let explicit_start = || {
-                if line.break_reason() == BreakReason::Explicit && r.end > r.start {
-                    parley::Cluster::from_byte_index(layout, r.end - 1).map(|c| c.text_range().start)
-                } else {
-                    None
-                }
-            };
-            if x <= m.inline_min_coord + m.offset {
-                let c = if rtl {
-                    if let Some(s) = explicit_start() {
-                        Cursor::from_byte_index(layout, s, Affinity::Downstream)
-                    } else {
-                        Cursor::from_byte_index(layout, r.end, Affinity::Upstream)
-                    }
-                } else {
-                    Cursor::from_byte_index(layout, r.start, Affinity::Downstream)
-                };
-                return (c.index(), c.affinity());
-            }
-            for run in line.runs() {
-                let mut cx = run_start_x(m, &run);
-                for cl in run.visual_clusters() {
-                    let adv = cl.advance();
-                    if x <= cx + adv {
-                        let leading = cluster_leading_half(x, cx, adv);
-                        let (idx, aff) = if cl.is_rtl() {
-                            if cl.is_hard_line_break() {
-                                (cl.text_range().start, Affinity::Downstream)
-                            } else if leading {
-                                (cl.text_range().end, Affinity::Upstream)
-                            } else {
-                                (cl.text_range().start, Affinity::Downstream)
-                            }
-                        } else if leading || cl.is_hard_line_break() {
-                            (cl.text_range().start, Affinity::Downstream)
-                        } else {
-                            (cl.text_range().end, Affinity::Upstream)
-                        };
-                        let c = Cursor::from_byte_index(layout, idx, aff);
-                        return (c.index(), c.affinity());
-                    }
-                    cx += adv;
-                }
-            }
-            let c = if rtl {
-                Cursor::from_byte_index(layout, r.start, Affinity::Downstream)
-            } else if let Some(s) = explicit_start() {
-                Cursor::from_byte_index(layout, s, Affinity::Downstream)
-            } else {
-                Cursor::from_byte_index(layout, r.end, Affinity::Upstream)
-            };
-            (c.index(), c.affinity())
-        }
-
-        let emoji_lig = "fi fl 👨‍👩‍👧‍👦 café 👍🏽\nnext line\n";
-        let empty = "";
-        let neg_track_text = "tight tracking across multiple runs\nsecond line";
-        let neg_track_style = TextStyle::new(14.0, 400.0).tracking(-6.0);
-
-        let layouts: Vec<(&str, Rc<Layout<Ink>>, usize)> = vec![
-            ("ltr_multi", ts.layout_rich(ltr_multi, &[], style, 2.0, Some(600.0)), ltr_multi.len()),
-            ("wrapped", ts.layout_rich(wrapped, &[], style, 2.0, Some(150.0)), wrapped.len()),
-            ("rtl_mixed", ts.layout_rich_with(rtl_mixed, &[], style, 2.0, Some(600.0), RichLayoutOptions::new().direction(Direction::Auto)), rtl_mixed.len()),
-            ("rtl_pure", ts.layout_rich_with(rtl_pure, &[], style, 2.0, Some(220.0), RichLayoutOptions::new().direction(Direction::Auto)), rtl_pure.len()),
-            ("emoji_lig", ts.layout_rich(emoji_lig, &[], style, 2.0, Some(600.0)), emoji_lig.len()),
-            ("neg_track", ts.layout_rich(neg_track_text, &[], neg_track_style, 2.0, Some(600.0)), neg_track_text.len()),
-            ("empty", ts.layout_rich(empty, &[], style, 2.0, Some(300.0)), empty.len()),
-            (
-                "inline_box_only_line",
-                ts.layout_inline_with(
-                    "top\n\nbottom",
-                    &[],
-                    &[InlineBoxRun { at: 4, slot: InlineBox::new(36.0, 16.0), child: 0 }],
-                    style,
-                    1.0,
-                    Some(200.0),
-                    RichLayoutOptions::default(),
-                ),
-                "top\n\nbottom".len(),
-            ),
-        ];
-
-        for (label, l, text_len) in &layouts {
-            // Verify binary-search `line_for_cursor` matches linear scan on every byte + past EOF.
-            for byte in 0..=(text_len + 2) {
-                for aff in [Affinity::Downstream, Affinity::Upstream] {
-                    let got = line_for_cursor(l, byte, aff).map(|(i, _)| i);
-                    let want = linear_line_for_cursor(l, byte, aff);
-                    assert_eq!(got, want, "{label}: line_for_cursor mismatch at byte={byte} aff={aff:?}");
-                }
-            }
-
-            // Verify `byte_and_affinity_from_point_on_line` matches the independent reference across all x.
-            if l.inline_boxes().next().is_none() {
-                let max_x = l.full_width().max(l.width()) + 40.0;
-                for li in 0..l.len() {
-                    let line = l.get(li).unwrap();
-                    for step in 0..=32 {
-                        let x = -20.0 + (max_x + 20.0) * (step as f32 / 32.0);
-                        let direct = byte_and_affinity_from_point_on_line(l, li, &line, x);
-                        let reference = reference_point_on_plain_line(l, li, &line, x);
-                        assert_eq!(direct, reference, "{label}: line={li} x={x:.2} mismatch");
-                    }
-                }
-            }
-        }
-    }
-}
+#[path = "cursor/fast_path_tests.rs"]
+mod fast_path_tests;
