@@ -554,6 +554,15 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
                 &uncached,
                 &format!("48-line scale={scale} step={step}"),
             );
+            for (idx, inst) in cached.instances.iter().enumerate() {
+                if inst.params[1] == crate::render::KIND_GLYPH && inst.rect[1] == 0.0 {
+                    assert_eq!(
+                        inst.rect[1].to_bits(),
+                        0.0f32.to_bits(),
+                        "48-line scale={scale} step={step} inst[{idx}]: rect[1] == 0.0 must be +0.0"
+                    );
+                }
+            }
             assert_eq!(cached.stats.glyphs, uncached.stats.glyphs);
         }
         assert!(

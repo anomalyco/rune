@@ -122,7 +122,7 @@ fn start(tail: f32, lazy: bool, outer_lazy: bool, snap: bool) -> Runtime<State> 
     let s = State {
         shape: Shape {
             expanded: false,
-            tail,
+            tail: 0.0,
             overscan: 2.,
         },
         lazy,
@@ -131,6 +131,11 @@ fn start(tail: f32, lazy: bool, outer_lazy: bool, snap: bool) -> Runtime<State> 
         scroll: Rc::default(),
     };
     let mut rt = Runtime::new(s, view, (300., 1030.), Env::new(true, SCALE));
+    rt.frame(0.0);
+    rt.update(move |s, tx| {
+        s.shape.tail = tail;
+        tx.instant();
+    });
     advance(&mut rt);
     rt
 }

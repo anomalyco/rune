@@ -652,3 +652,60 @@ fn cache_invalidation_paint_keep_observe_pointer_memo_and_size_invariants() {
     assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
+
+#[test]
+fn plain_tab_moves_perform_zero_commits_while_on_focus_change_commits_once() {
+    #[derive(Default)]
+    struct S {
+        focus_hits: u32,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        row()
+            .size(300.0, 80.0)
+            .child(
+                el().key("plain-a")
+                    .label("Plain A")
+                    .size(80.0, 40.0)
+                    .focusable(true)
+                    .on_press(|_: &mut S| {}),
+            )
+            .child(
+                el().key("plain-b")
+                    .label("Plain B")
+                    .size(80.0, 40.0)
+                    .focusable(true)
+                    .on_press(|_: &mut S| {}),
+            )
+            .child(
+                el().key("tracked")
+                    .label("Tracked")
+                    .size(80.0, 40.0)
+                    .focusable(true)
+                    .on_focus_change(|s: &mut S, focused, _| {
+                        if focused {
+                            s.focus_hits += 1;
+                        }
+                    }),
+            )
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (300.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let commits0 = rt.stats.commits;
+
+    tab(&mut rt);
+    rt.frame(0.0);
+    assert_eq!(rt.focused_key().as_deref(), Some("plain-a"));
+    assert_eq!(rt.stats.commits, commits0, "plain Tab onto first stop performs 0 commits");
+
+    tab(&mut rt);
+    rt.frame(0.0);
+    assert_eq!(rt.focused_key().as_deref(), Some("plain-b"));
+    assert_eq!(rt.stats.commits, commits0, "plain Tab between stops performs 0 commits");
+
+    tab(&mut rt);
+    rt.frame(0.0);
+    assert_eq!(rt.focused_key().as_deref(), Some("tracked"));
+    assert_eq!(rt.state.focus_hits, 1);
+    assert_eq!(rt.stats.commits, commits0 + 1, "Tab into state-mutating on_focus_change commits once");
+}
