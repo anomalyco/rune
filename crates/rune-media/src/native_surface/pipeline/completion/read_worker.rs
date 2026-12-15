@@ -160,8 +160,32 @@ impl<T: Send + 'static> ReadWorker<T> {
         }
     }
 
-    /// True once `ReadExitGuard::drop` has released the worker's closure and device.
+    /// Queues `item` onto this worker (cancelling any pending idle retirement while `Running`).
+    /// If the worker is already `Stopping` or `Stopped`, spawns a fresh worker via `respawn`,
+    /// queues `item` onto it, and fences the retiring worker on drop. Returns `Err(item)` only if
+    /// `respawn` fails or the fresh worker rejects `item`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn send_or_respawn(
+        &mut self,
+        item: T,
+        respawn: impl FnOnce() -> std::io::Result<Self>,
+    ) -> Result<(), T> {
+        match self.send(item) {
+            Ok(()) => Ok(()),
+            Err(item) => match respawn() {
+                Ok(fresh) => {
+                    let old = std::mem::replace(self, fresh);
+                    let res = self.send(item);
+                    drop(old);
+                    res
+                }
+                Err(_) => Err(item),
+            },
+        }
+    }
+
+    /// True once `ReadExitGuard::drop` has released the worker's closure and device.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_stopped(&self) -> bool {
         matches!(
             *self.shared.state.lock().unwrap_or_else(|e| e.into_inner()),

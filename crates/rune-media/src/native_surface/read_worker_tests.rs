@@ -485,3 +485,96 @@ fn read_worker_retire_when_idle_drains_in_flight_exits_and_fences_stop() {
         "DeviceWitness must drop before detached ReadWorker::drop returns"
     );
 }
+
+#[test]
+fn read_worker_send_or_respawn_recovers_from_stopping_and_stopped_races() {
+    struct BlockingDropWitness {
+        dropping_tx: mpsc::Sender<()>,
+        release_rx: mpsc::Receiver<()>,
+        dropped: Arc<AtomicBool>,
+    }
+    impl Drop for BlockingDropWitness {
+        fn drop(&mut self) {
+            self.dropping_tx.send(()).ok();
+            self.release_rx.recv().ok();
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // 1. Race against `QueueState::Stopping`: worker 1 drained after `retire_when_idle`, entered
+    //    `Stopping`, and is still dropping its closure/device (so `is_stopped()` is still false).
+    //    `send_or_respawn` must respawn worker 2, execute item 2 on worker 2 without error, and
+    //    fence worker 1's drop before returning.
+    let dropped1 = Arc::new(AtomicBool::new(false));
+    let (dropping_tx, dropping_rx) = mpsc::channel();
+    let (drop_release_tx, drop_release_rx) = mpsc::channel();
+    let witness1 = BlockingDropWitness {
+        dropping_tx,
+        release_rx: drop_release_rx,
+        dropped: dropped1.clone(),
+    };
+    let (entered1_tx, entered1_rx) = mpsc::channel();
+    let (release1_tx, release1_rx) = mpsc::channel();
+    let mut worker = ReadWorker::<u32>::spawn("test-dmabuf-read", move |id| {
+        let _ = &witness1;
+        assert_eq!(id, 1);
+        entered1_tx.send(()).ok();
+        release1_rx.recv().ok();
+        ControlFlow::Continue(())
+    })
+    .expect("spawn worker 1");
+
+    assert!(worker.send(1).is_ok());
+    entered1_rx.recv_timeout(WAIT_TIMEOUT).expect("entered 1");
+    assert!(!worker.retire_when_idle());
+    release1_tx.send(()).ok();
+    dropping_rx
+        .recv_timeout(WAIT_TIMEOUT)
+        .expect("worker 1 entered Stopping and began dropping its closure");
+    assert!(
+        !worker.is_stopped(),
+        "worker 1 must still be in Stopping (not Stopped) when send_or_respawn races it"
+    );
+
+    let (ran_tx, ran_rx) = mpsc::channel();
+    let respawns = Arc::new(AtomicUsize::new(0));
+    let respawns_c = respawns.clone();
+    let ran_tx_2 = ran_tx.clone();
+    let drop_release_tx = Mutex::new(Some(drop_release_tx));
+    let send_res = worker.send_or_respawn(2, move || {
+        respawns_c.fetch_add(1, Ordering::SeqCst);
+        ReadWorker::spawn("test-dmabuf-read", move |id| {
+            ran_tx_2.send(id).ok();
+            // Unblock worker 1's drop only after worker 2 has actively received item 2.
+            if let Some(tx) = drop_release_tx.lock().unwrap().take() {
+                tx.send(()).ok();
+            }
+            ControlFlow::Continue(())
+        })
+    });
+    assert!(send_res.is_ok(), "send_or_respawn must recover cleanly from Stopping");
+    assert_eq!(respawns.load(Ordering::SeqCst), 1);
+    assert_eq!(ran_rx.recv_timeout(WAIT_TIMEOUT), Ok(2));
+    assert!(
+        dropped1.load(Ordering::SeqCst),
+        "retiring worker 1 must finish dropping before send_or_respawn returns"
+    );
+
+    // 2. Race against `QueueState::Stopped`: after worker 2 retires and reaches `Stopped`,
+    //    `send_or_respawn` spawns worker 3 cleanly.
+    if !worker.retire_when_idle() {
+        worker.wait_stopped();
+    }
+    assert!(worker.is_stopped());
+    let respawns_c2 = respawns.clone();
+    let send_res2 = worker.send_or_respawn(3, move || {
+        respawns_c2.fetch_add(1, Ordering::SeqCst);
+        ReadWorker::spawn("test-dmabuf-read", move |id| {
+            ran_tx.send(id).ok();
+            ControlFlow::Continue(())
+        })
+    });
+    assert!(send_res2.is_ok(), "send_or_respawn must recover cleanly from Stopped");
+    assert_eq!(respawns.load(Ordering::SeqCst), 2);
+    assert_eq!(ran_rx.recv_timeout(WAIT_TIMEOUT), Ok(3));
+}

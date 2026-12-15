@@ -189,14 +189,8 @@ impl Importer {
                 callbacks.push(f);
             }
         }
-        if self.reads.is_stopped()
-            && let Ok(fresh) =
-                ReadWorker::spawn_device("rune-dmabuf-read", self.device.clone(), READ_TIMEOUT)
-        {
-            self.reads = fresh;
-        }
         acquire::finish_wait_semaphores(
-            &self.reads,
+            &mut self.reads,
             &self.device,
             READ_TIMEOUT,
             submission,
