@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use super::{Attempt, LazyError, LazyOptions, LazySlot, LazyState, next_attempt};
+use super::{Attempt, LazyCompleter, LazyError, LazyOptions, LazySlot, LazyState, next_attempt};
 use crate::Waker;
 
 fn counting_waker() -> (Waker, Arc<AtomicUsize>) {

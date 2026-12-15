@@ -268,9 +268,13 @@ impl SplitLoader {
     /// Strict O(1) no-op when `chunk` is empty, already loading, or already loaded. Otherwise
     /// starts a single fenced fetch with zero foreground waiters so any subsequent foreground
     /// [`Self::request`] coalesces onto the same in-flight fetch.
-    pub fn prefetch(&mut self, chunk: impl Into<Box<str>>, now: f64) -> Effects<SplitEffect> {
+    pub fn prefetch(&mut self, chunk: impl AsRef<str>, now: f64) -> Effects<SplitEffect> {
+        let name = chunk.as_ref();
+        if name.is_empty() || self.chunks.contains_key(name) {
+            return Effects::none();
+        }
         self.step(SplitEvent::Prefetch {
-            chunk: chunk.into(),
+            chunk: Box::from(name),
             now,
         })
     }
