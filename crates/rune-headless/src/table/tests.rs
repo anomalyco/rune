@@ -783,4 +783,43 @@ fn multi_select_row_clicks_support_shift_cmd_shift_and_default_ids() {
     click_row(&mut rt_num, "multi-row-1", plain);
     click_row(&mut rt_num, "multi-row-4", shift);
     assert_eq!(selected_sorted(&rt_num.state.table), ["1", "2", "3", "4"]);
+
+    // Reordering or shrinking live rows before a queued Shift-click fires (prior to next frame)
+    // must resolve against the rendered snapshot rather than panicking OOB or mis-indexing.
+    let mut rt_mut = Runtime::new(
+        App {
+            table: TableState::new(),
+            rows: vec!["r0", "r1", "r2", "r3", "r4", "r5"],
+            use_row_id: true,
+        },
+        view,
+        (260.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt_mut.frame(0.0);
+    click_row(&mut rt_mut, "multi-row-r1", plain);
+    let (x4, y4) = center_of(&rt_mut, "multi-row-r4");
+    rt_mut.update(|a, _| a.rows.reverse());
+    rt_mut.physical_input(PhysicalInput::Modifiers(shift));
+    rt_mut.pointer_move(x4, y4);
+    rt_mut.pointer_down(x4, y4);
+    rt_mut.pointer_up(x4, y4);
+    rt_mut.frame(0.016);
+    rt_mut.physical_input(PhysicalInput::Modifiers(plain));
+    rt_mut.frame(0.016);
+    assert_eq!(selected_sorted(&rt_mut.state.table), ["r1", "r2", "r3", "r4"]);
+
+    // After reverse, r1 sits at rendered index 4 and r0 at rendered index 5; truncating live
+    // rows to 2 before the queued Shift-click fires must not panic out of bounds.
+    click_row(&mut rt_mut, "multi-row-r1", plain);
+    let (x0, y0) = center_of(&rt_mut, "multi-row-r0");
+    rt_mut.update(|a, _| a.rows.truncate(2));
+    rt_mut.physical_input(PhysicalInput::Modifiers(shift));
+    rt_mut.pointer_move(x0, y0);
+    rt_mut.pointer_down(x0, y0);
+    rt_mut.pointer_up(x0, y0);
+    rt_mut.frame(0.016);
+    rt_mut.physical_input(PhysicalInput::Modifiers(plain));
+    rt_mut.frame(0.016);
+    assert_eq!(selected_sorted(&rt_mut.state.table), ["r0", "r1"]);
 }

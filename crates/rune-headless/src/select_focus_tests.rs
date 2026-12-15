@@ -60,6 +60,7 @@ fn build_select(s: &FocusApp) -> Select {
         .open(s.open)
         .trigger(row().size(140.0, 28.0))
         .render_option(|opt| row().size(140.0, 24.0).child(text(opt.label).a11y_hidden()))
+        .on_close_tx(|a: &mut FocusApp, _| a.open = false)
         .on_choose(|a: &mut FocusApp, id, _| {
             a.current = Some(id.to_owned());
             a.chooses.push(id.to_owned());
@@ -92,6 +93,12 @@ fn select_modal_focus_honors_highlighted_and_preserves_aria_selected() {
         );
         rt.frame(0.0);
         assert_eq!(focused_key(&rt).as_deref(), Some("fruit-option-cherry"), "split={split}");
+        press(&mut rt, Key::Tab);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("fruit-option-cherry"),
+            "split={split}: Tab must stay trapped in modal listbox",
+        );
         let tree = rt.accessibility_json();
         let apple = find_a11y(&tree, "fruit-option-apple").expect("apple");
         let cherry = find_a11y(&tree, "fruit-option-cherry").expect("cherry");
@@ -123,5 +130,7 @@ fn select_modal_focus_honors_highlighted_and_preserves_aria_selected() {
         );
         rt_dis.frame(0.0);
         assert_eq!(focused_key(&rt_dis).as_deref(), Some("fruit-option-apple"), "split={split}");
+        press(&mut rt_dis, Key::Escape);
+        assert!(!rt_dis.state.open, "split={split}: Escape dismisses modal listbox");
     }
 }
