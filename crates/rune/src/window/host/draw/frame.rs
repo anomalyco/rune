@@ -423,6 +423,9 @@ impl FrameHost for WindowFrame<'_> {
                 && crate::window::is_wide_color_config(&l.config));
         let compositor_draws_own = self.host.app.compositor_draws_own();
         let virtual_clock = self.host.virtual_clock_enabled();
+        if self.try_skip_idle_armed_pose_tick(loop_gate, urgent_admitted, compositor_draws_own, srgb_matches, virtual_clock) {
+            return Gate::Skip;
+        }
         let resolved = super::quiet::resolve_pose_frame_decision(
             self.host.app.as_mut(),
             &self.host.app_woken,

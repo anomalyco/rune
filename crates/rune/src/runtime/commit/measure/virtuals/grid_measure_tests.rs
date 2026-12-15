@@ -434,3 +434,88 @@ fn unscrolled_virtual_viewport_resize_past_mounted_window_rebuilds() {
     );
     assert_eq!(resized_rows, fresh_rows);
 }
+
+#[test]
+fn fixed_uniform_cell_height_accepts_handlers_pixels_and_non_layout_cold_rejects_layout_hazards() {
+    use std::borrow::Cow;
+    use crate::runtime::commit::measure::virtuals::fixed_uniform_cell_height;
+    use crate::{Color, Cursor, Cx, El, Env, Pixels, Runtime, ScrollSpec, SurfaceFit, col, el, text};
+
+    let px = Pixels::from_rgba(4, 4, vec![255; 64]);
+    let card = col()
+        .size(200.0, 248.0)
+        .radius(10.0)
+        .fill(Color::srgb_u8(28, 30, 36))
+        .border(1.0, Color::srgb_u8(60, 64, 72))
+        .hover_border(Color::srgb_u8(120, 140, 220))
+        .cursor(Cursor::Pointer)
+        .label("card")
+        .on_press(|_: &mut ()| {})
+        .child(el().size(200.0, 196.0).pixels_fit(&px, SurfaceFit::Fill));
+    assert_eq!(fixed_uniform_cell_height(&card), Some(248.0));
+
+    let root_px = el().size(120.0, 96.0).pixels_fit(&px, SurfaceFit::Fill);
+    assert_eq!(fixed_uniform_cell_height(&root_px), Some(96.0));
+
+    // Reject layout-affecting fields: border_layout, text, min_h/max_h, aspect_fit, h < padding_y.
+    assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 248.0).border(2.0, Color::WHITE).border_layout()), None);
+    assert_eq!(fixed_uniform_cell_height(&text("hi").size(200.0, 40.0)), None);
+    assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 100.0).min_h(50.0)), None);
+    assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 100.0).max_h(150.0)), None);
+    assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 100.0).aspect_fit(1.5)), None);
+    assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 20.0).py(16.0)), None);
+    // Reject non-zero or unresolved (Auto / Percent) vertical margins that expand grid track size.
+    assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 248.0).my(8.0)), None);
+    assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 248.0).mt(4.0)), None);
+    assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 248.0).mb(4.0)), None);
+    let mut auto_margin = col().size(200.0, 248.0);
+    auto_margin.style.margin_top = taffy::style::LengthPercentageAuto::auto();
+    assert_eq!(fixed_uniform_cell_height(&auto_margin), None);
+    let mut pct_margin = col().size(200.0, 248.0);
+    pct_margin.style.margin_bottom = taffy::style::LengthPercentageAuto::percent(0.05);
+    assert_eq!(fixed_uniform_cell_height(&pct_margin), None);
+
+    // End-to-end virtual_grid remount with handler/pixel cards preserves uniform row heights.
+    fn grid_view(_px: &Pixels, _: &mut Cx<Pixels>) -> El {
+        col().w_full().h_full().child(
+            col()
+                .key("scroll")
+                .w_full()
+                .h_full()
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("grid")
+                        .w_full()
+                        .gap(14.0)
+                        .virtual_grid_cols(4)
+                        .virtual_grid(
+                            200,
+                            (180.0, 248.0),
+                            |_, i| Cow::Owned(format!("c-{i}")),
+                            |px: &Pixels, _| {
+                                col()
+                                    .size(180.0, 248.0)
+                                    .border(1.0, Color::srgb_u8(60, 64, 72))
+                                    .hover_border(Color::srgb_u8(120, 140, 220))
+                                    .cursor(Cursor::Pointer)
+                                    .on_press(|_: &mut Pixels| {})
+                                    .child(el().size(180.0, 196.0).pixels_fit(px, SurfaceFit::Fill))
+                            },
+                        ),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new(px, grid_view, (800.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    while rt.frame(1.0 / 60.0) {}
+    let remounts0 = rt.stats.remounts;
+    rt.update(|_, tx| tx.scroll_to_y("scroll", 1500.0));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.stats.remounts > remounts0, "virtual_grid scroll must remount");
+    let v = &rt.core().commit.virtuals["#0/scroll/grid"];
+    for r in v.mounted_row_range() {
+        assert_eq!(v.row_end(r + 1) - v.prefix(r), 248.0, "row {r} height must match uniform 248.0");
+    }
+}

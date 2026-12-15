@@ -271,7 +271,8 @@ impl RuntimeCore {
         }
         let pose_vp = jumps.first().map(|j| j.0).filter(|&vp| anchors.is_empty() && !any_glide && jumps.iter().all(|&(id, h, ..)| !h && id == vp));
         let prev_pose_y = pose_vp.and_then(|id| self.scroll.scrolls.get(&id).map(|st| st.offset));
-        self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps, &mut hand_moved);
+        let jump_now = self.now_clock();
+        self.scroll.apply_jumps(&self.tree.nodes, jump_now, &jumps, &mut hand_moved);
         // Landing mounts the virtual rows there, which measure and can move the end it clamped to.
         // Pass 0 shifts the window if needed; follow-up passes run only when the measured jump left
         // part of the viewport uncovered, letting remaining overscan fill over subsequent frames.
@@ -303,7 +304,7 @@ impl RuntimeCore {
                     jumps[*j].2 = self.snap_offset_target(vi, horiz, raw_to, max);
                 }
             }
-            self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps, &mut hand_moved);
+            self.scroll.apply_jumps(&self.tree.nodes, jump_now, &jumps, &mut hand_moved);
         }
         self.materialize_eager_scroll_culls();
         for &(id, _, _, _, _) in &jumps {
