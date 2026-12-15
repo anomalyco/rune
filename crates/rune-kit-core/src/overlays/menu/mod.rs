@@ -576,7 +576,7 @@ impl Menu {
                         mnemonics.push(target);
                     }
                     let hover = has_controlled_sub
-                        .then(|| aim.as_ref())
+                        .then_some(aim.as_ref())
                         .flatten()
                         .map(|aim| RowHover {
                             index: i,
