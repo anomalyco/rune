@@ -199,7 +199,7 @@ fn accessibility_tree_and_web_mirror_match_hard_break() {
     assert_eq!(rt_soft.a11y_json(), rt_hard.a11y_json());
 
     // AccessKit tree roles, values, and bounds must match a CommonMark hard break.
-    type NodeSummary = (rune::accesskit::Role, Option<String>, Option<String>, Option<[i32; 4]>);
+    type NodeSummary = (rune::a11y::Role, Option<String>, Option<String>, Option<[i32; 4]>);
     let summarize = |rt: &Runtime<(&'static str, bool)>| {
         let tree = rt.accessibility_tree();
         let mut nodes: Vec<NodeSummary> = tree
@@ -217,7 +217,7 @@ fn accessibility_tree_and_web_mirror_match_hard_break() {
     let hard_nodes = summarize(&rt_hard);
     assert_eq!(soft_nodes, hard_nodes);
     assert!(
-        soft_nodes.iter().filter(|(r, ..)| *r == rune::accesskit::Role::TextRun).count() >= 2,
+        soft_nodes.iter().filter(|(r, ..)| *r == rune::a11y::Role::TextRun).count() >= 2,
         "AccessKit tree should expose separate TextRuns for the two lines: {soft_nodes:?}"
     );
 }

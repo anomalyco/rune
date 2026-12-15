@@ -262,7 +262,7 @@ impl PlatformNode {
             };
             if let Some(bounds) = bounds {
                 let wb = context.read_root_window_bounds();
-                let origin = wb.accesskit_point_to_atspi_point(bounds.origin(), Some(node), coord_type);
+                let origin = wb.tree_point_to_atspi_point(bounds.origin(), Some(node), coord_type);
                 Ok(bounds.with_origin(origin).into())
             } else {
                 Ok(AtspiRect::INVALID)
@@ -273,7 +273,7 @@ impl PlatformNode {
     pub(crate) fn offset_at_point(&self, x: i32, y: i32, coord_type: CoordType) -> Result<i32> {
         self.resolve_for_text_with_context(|node, _, context| {
             let wb = context.read_root_window_bounds();
-            let pt = wb.atspi_point_to_accesskit_point(Point::new(f64::from(x), f64::from(y)), Some(node), coord_type);
+            let pt = wb.atspi_point_to_tree_point(Point::new(f64::from(x), f64::from(y)), Some(node), coord_type);
             let pt = node.transform().inverse() * pt;
             if let Some((text, _)) = long_text(&node) {
                 return match long_byte_at_point(&node, text, pt, false) {
@@ -381,7 +381,7 @@ impl PlatformNode {
             };
             if let Some(rect) = rect {
                 let wb = context.read_root_window_bounds();
-                let origin = wb.accesskit_point_to_atspi_point(rect.origin(), Some(node), coord_type);
+                let origin = wb.tree_point_to_atspi_point(rect.origin(), Some(node), coord_type);
                 Ok(rect.with_origin(origin).into())
             } else {
                 Ok(AtspiRect::INVALID)
@@ -492,7 +492,7 @@ impl PlatformNode {
     ) -> Result<bool> {
         self.resolve_for_text_with_context(|node, tree, context| {
             let wb = context.read_root_window_bounds();
-            let target_point = wb.atspi_point_to_accesskit_point(Point::new(f64::from(x), f64::from(y)), Some(node), coord_type);
+            let target_point = wb.atspi_point_to_tree_point(Point::new(f64::from(x), f64::from(y)), Some(node), coord_type);
             let rect = if let Some((text, _)) = long_text(&node) {
                 long_byte_range_from_offsets(text, start_offset, end_offset, long_content_key(&node))
                     .and_then(|(a, b)| long_bounding_boxes(&node, text, a, b).into_iter().reduce(|a, b| a.union(b)))

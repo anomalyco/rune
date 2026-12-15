@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Stage, package, verify, and (optionally) publish Rune's 30-crate development build
-# (`rune-ui`, twenty `rune-ui-*` internal crates, three `rune-ui-*` vendored forks, and six
+# Stage, package, verify, and (optionally) publish Rune's 28-crate development build
+# (`rune-ui`, twenty-one `rune-ui-*` internal crates, and six
 # public `rune-ui-*` companion crates) to crates.io without modifying any committed manifest in the repository.
 #
 # Usage:
@@ -18,9 +18,9 @@ usage() {
 Usage: scripts/publish-crates.sh --version <semver> [options]
 
 Stages a clean git archive of <rev> outside the repository, rewrites only the
-staged manifests for the 30-crate publish closure (rune-ui, twenty rune-ui-*
-internal crates, three rune-ui-* vendored forks, and six public rune-ui-*
-companion crates), scans for public-repo hygiene and secrets, packages all 30
+staged manifests for the 28-crate publish closure (rune-ui, twenty-one rune-ui-*
+internal crates, and six public rune-ui-*
+companion crates), scans for public-repo hygiene and secrets, packages all 28
 .crate archives in dependency order, verifies an isolated unpacked consumer
 build, and publishes only when --publish is explicitly passed.
 

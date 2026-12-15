@@ -1,4 +1,4 @@
-use rune::accesskit::{Action, ActionData};
+use rune::a11y::{Action, ActionData};
 use rune::{
     Color, Cx, El, Env, GesturePhase, Haptic, Key, KeyEvent, Mods, Runtime, ScrollSpec, TouchPhase,
     WheelEvent, col,

@@ -15,7 +15,7 @@
 
 use std::fmt::Write as _;
 
-use rune_a11y::{Action, ActionData, ActionRequest, Node, NodeId, Orientation, Role, TreeId};
+use rune_a11y::{A11yTree, Action, ActionData, ActionRequest, Node, NodeId, Orientation, Role, TreeId};
 
 use crate::a11y::roles;
 use crate::runtime::HashMap;
@@ -69,7 +69,7 @@ pub(crate) struct AndroidCustomAction {
     /// Non-colliding Android `AccessibilityAction` id in `0x3F00_0000..=0x3FFF_FFFF`.
     pub(crate) android_id: i32,
     /// Original AccessKit `CustomAction::id` sent back in `ActionData::CustomAction`.
-    pub(crate) accesskit_id: i32,
+    pub(crate) custom_id: i32,
     /// Label announced by TalkBack in the Actions menu.
     pub(crate) label: String,
 }
@@ -204,8 +204,8 @@ pub(crate) const fn is_custom_action_id(action_id: i32) -> bool {
 /// or emitting duplicates.
 #[derive(Clone, Debug)]
 pub(crate) struct CustomActionIdMap {
-    accesskit_to_android: HashMap<i32, i32>,
-    android_to_accesskit: HashMap<i32, i32>,
+    custom_to_android: HashMap<i32, i32>,
+    android_to_custom: HashMap<i32, i32>,
     next_offset: u32,
     capacity: u32,
 }
@@ -225,17 +225,17 @@ impl CustomActionIdMap {
     /// Creates an allocator capped at `capacity` slots (clamped to [`CUSTOM_ACTION_ID_CAPACITY`]).
     pub(crate) fn with_capacity(capacity: u32) -> Self {
         Self {
-            accesskit_to_android: HashMap::default(),
-            android_to_accesskit: HashMap::default(),
+            custom_to_android: HashMap::default(),
+            android_to_custom: HashMap::default(),
             next_offset: 0,
             capacity: capacity.min(CUSTOM_ACTION_ID_CAPACITY),
         }
     }
 
-    /// Returns the stable Android custom action ID for `accesskit_id`, allocating the next
+    /// Returns the stable Android custom action ID for `custom_id`, allocating the next
     /// sequential ID in `0x3F00_0000..=0x3FFF_FFFF` if unseen, or `None` if the namespace is full.
-    pub(crate) fn get_or_assign(&mut self, accesskit_id: i32) -> Option<i32> {
-        if let Some(&android_id) = self.accesskit_to_android.get(&accesskit_id) {
+    pub(crate) fn get_or_assign(&mut self, custom_id: i32) -> Option<i32> {
+        if let Some(&android_id) = self.custom_to_android.get(&custom_id) {
             return Some(android_id);
         }
         if self.next_offset >= self.capacity {
@@ -243,25 +243,25 @@ impl CustomActionIdMap {
         }
         let android_id = CUSTOM_ACTION_ID_PREFIX | (self.next_offset as i32);
         self.next_offset += 1;
-        self.accesskit_to_android.insert(accesskit_id, android_id);
-        self.android_to_accesskit.insert(android_id, accesskit_id);
+        self.custom_to_android.insert(custom_id, android_id);
+        self.android_to_custom.insert(android_id, custom_id);
         Some(android_id)
     }
 
     /// Looks up the AccessKit custom action ID previously assigned to `android_id`.
     #[inline]
-    pub(crate) fn accesskit_id(&self, android_id: i32) -> Option<i32> {
+    pub(crate) fn custom_id(&self, android_id: i32) -> Option<i32> {
         if !is_custom_action_id(android_id) {
             return None;
         }
-        self.android_to_accesskit.get(&android_id).copied()
+        self.android_to_custom.get(&android_id).copied()
     }
 
-    /// Looks up the Android custom action ID previously assigned to `accesskit_id`, if any.
+    /// Looks up the Android custom action ID previously assigned to `custom_id`, if any.
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
-    pub(crate) fn android_id(&self, accesskit_id: i32) -> Option<i32> {
-        self.accesskit_to_android.get(&accesskit_id).copied()
+    pub(crate) fn android_id(&self, custom_id: i32) -> Option<i32> {
+        self.custom_to_android.get(&custom_id).copied()
     }
 }
 
@@ -291,7 +291,7 @@ pub(crate) fn custom_actions_for_node(
         }
         out.push(AndroidCustomAction {
             android_id,
-            accesskit_id: ca.id,
+            custom_id: ca.id,
             label: ca.description.clone(),
         });
     }
@@ -309,11 +309,11 @@ pub(crate) fn resolve_custom_action_request(
     if node.is_disabled() || !node.supports_action(Action::CustomAction) {
         return None;
     }
-    let accesskit_id = id_map.accesskit_id(android_action_id)?;
+    let custom_id = id_map.custom_id(android_action_id)?;
     let active = node
         .custom_actions()
         .iter()
-        .any(|ca| ca.id == accesskit_id && !ca.description.trim().is_empty());
+        .any(|ca| ca.id == custom_id && !ca.description.trim().is_empty());
     if !active {
         return None;
     }
@@ -321,7 +321,7 @@ pub(crate) fn resolve_custom_action_request(
         action: Action::CustomAction,
         target_tree: TreeId::ROOT,
         target_node,
-        data: Some(ActionData::CustomAction(accesskit_id)),
+        data: Some(ActionData::CustomAction(custom_id)),
     })
 }
 
@@ -341,7 +341,7 @@ pub(crate) const fn pane_event_class_name(role: Role) -> &'static str {
 }
 
 /// Extracts the trimmed non-blank pane title for a pane-role `node` from `label` or `labelled_by`.
-pub(crate) fn pane_title_for_node(node: &Node, nodes: &HashMap<u64, Node>) -> Option<String> {
+pub(crate) fn pane_title_for_node(node: &Node, tree: &A11yTree) -> Option<String> {
     if !is_pane_role(node.role()) {
         return None;
     }
@@ -353,7 +353,7 @@ pub(crate) fn pane_title_for_node(node: &Node, nodes: &HashMap<u64, Node>) -> Op
     }
     let mut out = String::new();
     for &ref_id in node.labelled_by() {
-        let Some(other) = nodes.get(&ref_id.0) else {
+        let Some(other) = tree.entry(ref_id).map(|e| &e.node) else {
             continue;
         };
         let piece = if other.role() == Role::Label {
@@ -500,12 +500,12 @@ fn selection_mode_for_container(role: Role, node: &Node) -> i32 {
 
 fn collect_table_rows(
     children: &[NodeId],
-    nodes: &HashMap<u64, Node>,
+    tree: &A11yTree,
     focus: Option<NodeId>,
     out: &mut Vec<NodeId>,
 ) {
     for &cid in children {
-        let Some(child) = nodes.get(&cid.0) else {
+        let Some(child) = tree.entry(cid).map(|e| &e.node) else {
             continue;
         };
         if focus != Some(cid) && child.is_hidden() {
@@ -514,17 +514,17 @@ fn collect_table_rows(
         match child.role() {
             Role::Row => out.push(cid),
             Role::RowGroup | Role::GenericContainer => {
-                collect_table_rows(child.children(), nodes, focus, out);
+                collect_table_rows(child.children(), tree, focus, out);
             }
             _ => {}
         }
     }
 }
 
-fn count_row_cells(row: &Node, nodes: &HashMap<u64, Node>, focus: Option<NodeId>) -> usize {
+fn count_row_cells(row: &Node, tree: &A11yTree, focus: Option<NodeId>) -> usize {
     let mut total = 0usize;
     for &cid in row.children() {
-        let Some(child) = nodes.get(&cid.0) else {
+        let Some(child) = tree.entry(cid).map(|e| &e.node) else {
             continue;
         };
         if focus != Some(cid) && child.is_hidden() {
@@ -533,16 +533,17 @@ fn count_row_cells(row: &Node, nodes: &HashMap<u64, Node>, focus: Option<NodeId>
         if is_cell_role(child.role()) {
             total += child.column_span().unwrap_or(1).max(1);
         } else if child.role() == Role::GenericContainer {
-            total += count_row_cells(child, nodes, focus);
+            total += count_row_cells(child, tree, focus);
         }
     }
     total
 }
 
-fn has_cell_children(children: &[NodeId], nodes: &HashMap<u64, Node>) -> bool {
+fn has_cell_children(children: &[NodeId], tree: &A11yTree) -> bool {
     children.iter().any(|cid| {
-        nodes
-            .get(&cid.0)
+        tree
+            .entry(*cid)
+            .map(|e| &e.node)
             .is_some_and(|child| is_cell_role(child.role()))
     })
 }
@@ -556,12 +557,12 @@ struct ListScan {
 fn scan_list_items(
     children: &[NodeId],
     container_role: Role,
-    nodes: &HashMap<u64, Node>,
+    tree: &A11yTree,
     focus: Option<NodeId>,
     scan: &mut ListScan,
 ) {
     for &cid in children {
-        let Some(child) = nodes.get(&cid.0) else {
+        let Some(child) = tree.entry(cid).map(|e| &e.node) else {
             continue;
         };
         if focus != Some(cid) && child.is_hidden() {
@@ -572,7 +573,7 @@ fn scan_list_items(
             || (child_role == Role::Group && child.size_of_set().is_none())
             || child_role == Role::RowGroup
         {
-            scan_list_items(child.children(), container_role, nodes, focus, scan);
+            scan_list_items(child.children(), container_role, tree, focus, scan);
             continue;
         }
         if is_collection_item_in(child_role, container_role) || child.position_in_set().is_some() {
@@ -591,13 +592,13 @@ fn scan_list_items(
 pub(super) fn derive_collection_info(
     role: Role,
     node: &Node,
-    nodes: &HashMap<u64, Node>,
+    tree: &A11yTree,
     focus: Option<NodeId>,
     parent_ctx: Option<CollectionContext>,
 ) -> Option<(AndroidCollectionInfo, CollectionContext)> {
     if roles::table_container(role) {
         let mut rows = Vec::new();
-        collect_table_rows(node.children(), nodes, focus, &mut rows);
+        collect_table_rows(node.children(), tree, focus, &mut rows);
         let row_count = node
             .row_count()
             .or_else(|| node.size_of_set())
@@ -611,8 +612,8 @@ pub(super) fn derive_collection_info(
             });
         let counted_cols = rows
             .iter()
-            .filter_map(|rid| nodes.get(&rid.0))
-            .map(|r| count_row_cells(r, nodes, focus))
+            .filter_map(|rid| tree.entry(*rid).map(|e| &e.node))
+            .map(|r| count_row_cells(r, tree, focus))
             .max()
             .unwrap_or(0);
         let column_count = node
@@ -657,7 +658,7 @@ pub(super) fn derive_collection_info(
         any_positioned: false,
         item_set_size: None,
     };
-    scan_list_items(node.children(), role, nodes, focus, &mut scan);
+    scan_list_items(node.children(), role, tree, focus, &mut scan);
 
     // Implicit containers (`Group`, `Log`, `Region`, `ScrollView`) only become collections when
     // they carry an explicit `size_of_set` or directly wrap positioned items (virtual lists).
@@ -705,7 +706,7 @@ pub(super) fn derive_collection_item(
     role: Role,
     node: &Node,
     filtered_children: &[NodeId],
-    nodes: &HashMap<u64, Node>,
+    tree: &A11yTree,
     parent_ctx: Option<CollectionContext>,
     ordinal: &mut i32,
 ) -> (Option<AndroidCollectionItemInfo>, Option<CollectionContext>, bool) {
@@ -738,7 +739,7 @@ pub(super) fn derive_collection_item(
             .unwrap_or(*ordinal);
         let row_span = node.row_span().map(clamp_span).unwrap_or(1);
         *ordinal = resolved_row.saturating_add(row_span).max(*ordinal + 1);
-        if has_cell_children(filtered_children, nodes) {
+        if has_cell_children(filtered_children, tree) {
             let row_ctx = CollectionContext {
                 container_role: parent_ctx.map_or(Role::Table, |c| c.container_role),
                 horizontal: false,

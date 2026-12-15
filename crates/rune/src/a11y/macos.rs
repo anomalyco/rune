@@ -112,11 +112,35 @@ mod native {
             })
         }
 
-        pub(in super::super) fn update(&mut self, update: rune_a11y::TreeUpdate) {
-            if let Some(events) = self.adapter.update_if_active(|| update) {
+    }
+
+    impl super::super::tree::TreeCommitTarget for Adapter {
+        fn commit_full(
+            &mut self,
+            shared: &mut rune_a11y::SharedA11yTree,
+            apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
+            apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+        ) {
+            if let Some(events) = self
+                .adapter
+                .commit_shared_full(shared, apply_reset, apply_diff)
+            {
                 rune_a11y::macos::SubclassingAdapter::raise_events(events);
             }
         }
+
+        fn commit_delta(
+            &mut self,
+            shared: &mut rune_a11y::SharedA11yTree,
+            apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+        ) {
+            if let Some(events) = self.adapter.commit_shared_delta(shared, apply) {
+                rune_a11y::macos::SubclassingAdapter::raise_events(events);
+            }
+        }
+    }
+
+    impl Adapter {
 
         pub(in super::super) fn focus(&mut self, focused: bool) {
             if let Some(events) = self.adapter.update_view_focus_state(focused) {

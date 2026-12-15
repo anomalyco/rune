@@ -313,4 +313,327 @@ impl fmt::Debug for Node {
 
 
 
+impl TextRunData {
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let Self {
+            character_lengths,
+            word_starts,
+            character_positions,
+            character_widths,
+            previous_on_line: _,
+            next_on_line: _,
+        } = self;
+        core::mem::size_of::<Self>()
+            + character_lengths.len()
+            + word_starts.len()
+            + character_positions
+                .as_deref()
+                .map_or(0, core::mem::size_of_val)
+            + character_widths
+                .as_deref()
+                .map_or(0, core::mem::size_of_val)
+    }
+}
+
+impl NodeMore {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let Self {
+            controls,
+            details,
+            described_by,
+            flow_to,
+            labelled_by,
+            owns,
+            radio_group,
+            active_descendant: _,
+            error_message: _,
+            in_page_link_target: _,
+            member_of: _,
+            popup_for: _,
+            description,
+            access_key,
+            author_id,
+            class_name,
+            font_family,
+            html_id,
+            keyboard_shortcut,
+            language,
+            placeholder,
+            role_description,
+            state_description,
+            tooltip,
+            url,
+            row_index_text,
+            column_index_text,
+            braille_label,
+            braille_role_description,
+            scroll_x: _,
+            scroll_x_min: _,
+            scroll_x_max: _,
+            scroll_y: _,
+            scroll_y_min: _,
+            scroll_y_max: _,
+            numeric_value: _,
+            min_numeric_value: _,
+            max_numeric_value: _,
+            numeric_value_step: _,
+            numeric_value_jump: _,
+            font_size: _,
+            font_weight: _,
+            row_count: _,
+            column_count: _,
+            row_index: _,
+            column_index: _,
+            row_span: _,
+            column_span: _,
+            level: _,
+            size_of_set: _,
+            position_in_set: _,
+            color_value: _,
+            background_color: _,
+            foreground_color: _,
+            overline: _,
+            strikethrough: _,
+            underline: _,
+            invalid: _,
+            toggled: _,
+            live: _,
+            orientation: _,
+            sort_direction: _,
+            aria_current: _,
+            auto_complete: _,
+            has_popup: _,
+            list_style: _,
+            text_align: _,
+            vertical_offset: _,
+            transform: _,
+            text_selection: _,
+            tree_id: _,
+            custom_actions,
+        } = self;
+        let id_vecs = (controls.capacity()
+            + details.capacity()
+            + described_by.capacity()
+            + flow_to.capacity()
+            + labelled_by.capacity()
+            + owns.capacity()
+            + radio_group.capacity())
+            * core::mem::size_of::<NodeId>();
+        let strs = [
+            description,
+            access_key,
+            author_id,
+            class_name,
+            font_family,
+            html_id,
+            keyboard_shortcut,
+            language,
+            placeholder,
+            role_description,
+            state_description,
+            tooltip,
+            url,
+            row_index_text,
+            column_index_text,
+            braille_label,
+            braille_role_description,
+        ]
+        .into_iter()
+        .map(|s| s.as_deref().map_or(0, str::len))
+        .sum::<usize>();
+        let actions = custom_actions.capacity() * core::mem::size_of::<CustomAction>()
+            + custom_actions
+                .iter()
+                .map(|a| a.description.capacity())
+                .sum::<usize>();
+        core::mem::size_of::<Self>() + id_vecs + strs + actions
+    }
+
+    fn eq_fields_ignoring_transform(&self, other: &Self) -> bool {
+        let Self {
+            controls,
+            details,
+            described_by,
+            flow_to,
+            labelled_by,
+            owns,
+            radio_group,
+            active_descendant,
+            error_message,
+            in_page_link_target,
+            member_of,
+            popup_for,
+            description,
+            access_key,
+            author_id,
+            class_name,
+            font_family,
+            html_id,
+            keyboard_shortcut,
+            language,
+            placeholder,
+            role_description,
+            state_description,
+            tooltip,
+            url,
+            row_index_text,
+            column_index_text,
+            braille_label,
+            braille_role_description,
+            scroll_x,
+            scroll_x_min,
+            scroll_x_max,
+            scroll_y,
+            scroll_y_min,
+            scroll_y_max,
+            numeric_value,
+            min_numeric_value,
+            max_numeric_value,
+            numeric_value_step,
+            numeric_value_jump,
+            font_size,
+            font_weight,
+            row_count,
+            column_count,
+            row_index,
+            column_index,
+            row_span,
+            column_span,
+            level,
+            size_of_set,
+            position_in_set,
+            color_value,
+            background_color,
+            foreground_color,
+            overline,
+            strikethrough,
+            underline,
+            invalid,
+            toggled,
+            live,
+            orientation,
+            sort_direction,
+            aria_current,
+            auto_complete,
+            has_popup,
+            list_style,
+            text_align,
+            vertical_offset,
+            transform: _,
+            text_selection,
+            tree_id,
+            custom_actions,
+        } = self;
+        *controls == other.controls
+            && *details == other.details
+            && *described_by == other.described_by
+            && *flow_to == other.flow_to
+            && *labelled_by == other.labelled_by
+            && *owns == other.owns
+            && *radio_group == other.radio_group
+            && *active_descendant == other.active_descendant
+            && *error_message == other.error_message
+            && *in_page_link_target == other.in_page_link_target
+            && *member_of == other.member_of
+            && *popup_for == other.popup_for
+            && *description == other.description
+            && *access_key == other.access_key
+            && *author_id == other.author_id
+            && *class_name == other.class_name
+            && *font_family == other.font_family
+            && *html_id == other.html_id
+            && *keyboard_shortcut == other.keyboard_shortcut
+            && *language == other.language
+            && *placeholder == other.placeholder
+            && *role_description == other.role_description
+            && *state_description == other.state_description
+            && *tooltip == other.tooltip
+            && *url == other.url
+            && *row_index_text == other.row_index_text
+            && *column_index_text == other.column_index_text
+            && *braille_label == other.braille_label
+            && *braille_role_description == other.braille_role_description
+            && *scroll_x == other.scroll_x
+            && *scroll_x_min == other.scroll_x_min
+            && *scroll_x_max == other.scroll_x_max
+            && *scroll_y == other.scroll_y
+            && *scroll_y_min == other.scroll_y_min
+            && *scroll_y_max == other.scroll_y_max
+            && *numeric_value == other.numeric_value
+            && *min_numeric_value == other.min_numeric_value
+            && *max_numeric_value == other.max_numeric_value
+            && *numeric_value_step == other.numeric_value_step
+            && *numeric_value_jump == other.numeric_value_jump
+            && *font_size == other.font_size
+            && *font_weight == other.font_weight
+            && *row_count == other.row_count
+            && *column_count == other.column_count
+            && *row_index == other.row_index
+            && *column_index == other.column_index
+            && *row_span == other.row_span
+            && *column_span == other.column_span
+            && *level == other.level
+            && *size_of_set == other.size_of_set
+            && *position_in_set == other.position_in_set
+            && *color_value == other.color_value
+            && *background_color == other.background_color
+            && *foreground_color == other.foreground_color
+            && *overline == other.overline
+            && *strikethrough == other.strikethrough
+            && *underline == other.underline
+            && *invalid == other.invalid
+            && *toggled == other.toggled
+            && *live == other.live
+            && *orientation == other.orientation
+            && *sort_direction == other.sort_direction
+            && *aria_current == other.aria_current
+            && *auto_complete == other.auto_complete
+            && *has_popup == other.has_popup
+            && *list_style == other.list_style
+            && *text_align == other.text_align
+            && *vertical_offset == other.vertical_offset
+            && *text_selection == other.text_selection
+            && *tree_id == other.tree_id
+            && *custom_actions == other.custom_actions
+    }
+
+    fn is_empty_ignoring_transform(&self) -> bool {
+        self.eq_fields_ignoring_transform(&NodeMore::default())
+    }
+}
+
+impl Node {
+    /// Approximate Rust heap bytes owned by this node (excluding inline `size_of::<Node>()`).
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.children.capacity() * core::mem::size_of::<NodeId>()
+            + self.label.as_deref().map_or(0, str::len)
+            + self.value.as_deref().map_or(0, str::len)
+            + self.text_run.as_deref().map_or(0, TextRunData::heap_bytes)
+            + self.more.as_deref().map_or(0, NodeMore::heap_bytes)
+    }
+
+    /// Structural equality comparing every semantic property, relation, child list, and text-run
+    /// field while ignoring `bounds` (`NodeFlags::HAS_BOUNDS`) and `transform`.
+    pub fn eq_ignoring_geometry(&self, other: &Self) -> bool {
+        let mask = !NodeFlags::HAS_BOUNDS;
+        let more_eq = match (self.more.as_deref(), other.more.as_deref()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.eq_fields_ignoring_transform(b),
+            (Some(m), None) | (None, Some(m)) => m.is_empty_ignoring_transform(),
+        };
+        self.role == other.role
+            && self.text_direction == other.text_direction
+            && (self.flags.0 & mask) == (other.flags.0 & mask)
+            && self.actions == other.actions
+            && self.child_actions == other.child_actions
+            && self.children == other.children
+            && self.label == other.label
+            && self.value == other.value
+            && self.text_run == other.text_run
+            && more_eq
+    }
+}
+
 mod props;

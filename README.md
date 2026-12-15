@@ -60,8 +60,7 @@ naga = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 
 Rune is pre-release. Pin a rev of `dev`; `dev` is never rewritten. Cargo does not inherit
 `[patch.crates-io]` from a dependency, so put those patches in your workspace root `Cargo.toml` at
-the same `rev`. Rune's other forks (the AccessKit adapters, `tiny-skia-path`) are path dependencies
-inside the Rune checkout, so they need no patch. When pinning or bumping `rev`, check Rune's
+the same `rev`. When pinning or bumping `rev`, check Rune's
 [`Cargo.toml`](Cargo.toml) for the current `[patch.crates-io]` list and see
 [Depending on Rune](crates/rune/README.md#depending-on-rune) for details. To build from an internal
 mirror or without network, see

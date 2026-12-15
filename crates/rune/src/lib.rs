@@ -1,5 +1,5 @@
 //! Rune: GPU-rendered Rust UI framework with keyed element trees, Taffy layout, analytic springs,
-//! Parley/Windfoil text, native Metal and wgpu backends, overlays, AccessKit accessibility, media,
+//! Parley/Windfoil text, native Metal and wgpu backends, overlays, owned `rune-a11y` accessibility, media,
 //! and headless tooling.
 
 #[cfg(all(
@@ -119,9 +119,8 @@ pub(crate) use runtime::{
 pub(crate) use tooling::virtual_desktop as desktop;
 pub(crate) use window::titlebar;
 
-/// AccessKit's types, for [`El::on_a11y_action`], [`Runtime::accessibility_tree`] and [`Runtime::accessibility_action`].
+/// Accessibility link and semantic tree types, for [`El::on_a11y_action`], [`Runtime::accessibility_tree`] and [`Runtime::accessibility_action`].
 pub use a11y::AccessibilityLink;
-pub use rune_a11y as accesskit;
 pub use app::{
     App, AppHandle, CloseResponse, FocusExit, GpuFallback, GpuFallbackStage, IslandHandle,
     IslandMemory, IslandMemorySharing, MAX_SAVED_STATE_BYTES, QuitResponse,
@@ -443,6 +442,7 @@ pub use render::{
     set_gpu_limits, set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache,
     shutdown_gpu, warm_gpu, warm_gpu_cache, warm_gpu_with,
 };
+pub use rune_a11y;
 pub use rune_core::{
     Affine2, BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, DateFieldFormat, DateOrder,
     DateSep, DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity,

@@ -1,4 +1,4 @@
-use rune::accesskit::{Action, ActionData};
+use rune::a11y::{Action, ActionData};
 use rune::{Cx, Env, Key, KeyEvent, Mods, Runtime, TextEdit, col, row, text};
 
 use super::*;

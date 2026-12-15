@@ -68,7 +68,7 @@ pub(crate) fn accessible_name(
     let spoken = text_spec.map(text::spoken_text);
     let spoken_non_blank = spoken.as_deref().filter(|s| !s.trim().is_empty());
     let named_from_children = resolved_role
-        .is_some_and(|r| roles::named_from_content(r) || roles::named_by_accesskit(r));
+        .is_some_and(|r| roles::named_from_content(r) || roles::named_by_bridge(r));
     let cname = (!has_author && text_spec.is_none() && named_from_children)
         .then(|| content_name(view, i))
         .filter(|s| !s.is_empty());
@@ -505,7 +505,7 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
     }
     let cname = (author.is_none()
         && text_spec.is_none()
-        && (roles::named_from_content(resolved_role) || roles::named_by_accesskit(resolved_role)))
+        && (roles::named_from_content(resolved_role) || roles::named_by_bridge(resolved_role)))
         .then(|| content_name(view, i))
         .filter(|s| !s.is_empty());
     // A list item nothing lands on (a document's list) is read through its children, as ARIA

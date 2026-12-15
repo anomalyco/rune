@@ -3,7 +3,7 @@
 //! panes during drags, double-press balance callback, fine/coarse keyboard stepping and opt-in
 //! `tab_stop`, `separator` accessibility role/orientation/label/range, and lost-release recovery.
 
-use rune::accesskit::{Action, ActionData};
+use rune::a11y::{Action, ActionData};
 use rune::{Color, Cursor, Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, el};
 use rune_kit::{Kit, SplitAxis, SplitPane};
 

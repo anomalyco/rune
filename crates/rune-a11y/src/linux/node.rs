@@ -252,7 +252,7 @@ impl PlatformNode {
     pub(crate) fn accessible_at_point(&self, x: i32, y: i32, coord_type: CoordType) -> Result<Option<NodeId>> {
         self.resolve_with_context(|node, _, context| {
             let wb = context.read_root_window_bounds();
-            let pt = wb.atspi_point_to_accesskit_point(Point::new(f64::from(x), f64::from(y)), Some(node), coord_type);
+            let pt = wb.atspi_point_to_tree_point(Point::new(f64::from(x), f64::from(y)), Some(node), coord_type);
             let pt = node.transform().inverse() * pt;
             Ok(node.node_at_point(pt, &filter).map(|hit| hit.id()))
         })
@@ -289,7 +289,7 @@ impl PlatformNode {
     pub(crate) fn scroll_to_point(&self, coord_type: CoordType, x: i32, y: i32) -> Result<bool> {
         self.resolve_with_context(|node, tree, context| {
             let wb = context.read_root_window_bounds();
-            let pt = wb.atspi_point_to_accesskit_point(Point::new(f64::from(x), f64::from(y)), node.filtered_parent(&filter), coord_type);
+            let pt = wb.atspi_point_to_tree_point(Point::new(f64::from(x), f64::from(y)), node.filtered_parent(&filter), coord_type);
             let (target_node, target_tree) = tree.locate_node(self.id).ok_or(Error::Defunct)?;
             context.do_action(ActionRequest { action: Action::ScrollToPoint, target_tree, target_node, data: Some(ActionData::ScrollToPoint(pt)) });
             Ok(true)
