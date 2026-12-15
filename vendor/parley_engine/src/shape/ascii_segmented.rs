@@ -507,7 +507,7 @@ impl SegmentedAsciiScratch {
             shaper_grew,
             harf_calls: 0,
         };
-        if !run_key_matches && protect_hot {
+        if protect_hot {
             return self.shape_transient(runner, plan);
         }
         if run_key_matches && retain_after {
@@ -524,9 +524,6 @@ impl SegmentedAsciiScratch {
                 suffix += 1;
             }
             let reused = prefix + suffix;
-            if reused == 0 && protect_hot {
-                return self.shape_transient(runner, plan);
-            }
             if reused > 0 && (suffix == 0 || m_new - reused <= MAX_MID_SPLICE_SPANS) {
                 return self.apply_incremental(runner, plan, prefix, suffix);
             }
@@ -621,34 +618,16 @@ impl SegmentedAsciiScratch {
             return self.finish_ok(runner);
         }
 
-        if suffix == 0 {
-            self.glyph_infos.truncate(old_glyph_start);
-            self.glyph_positions.truncate(old_glyph_start);
-            self.cached_bytes.truncate(old_text_start);
-            self.cached_spans.truncate(prefix);
-            let extra = plan.dirty_bytes().saturating_sub(old_text_start);
-            self.glyph_infos.reserve(extra);
-            self.glyph_positions.reserve(extra);
-            self.cached_bytes.reserve(extra);
-            self.cached_spans.reserve(mid_new);
-            let targets = Some((&mut self.cached_bytes, &mut self.cached_spans, 0, 0));
-            if !runner.shape_spans_into(
-                &dirty_spans[prefix..],
-                &mut self.glyph_infos,
-                &mut self.glyph_positions,
-                None,
-                targets,
-            ) {
-                return self.fail_and_clear(runner);
-            }
-            self.rebuild_span_glyphs(dirty_spans);
-            self.reused_spans += reused;
-            return self.finish_ok(runner);
-        }
-
-        // `suffix > 0` and `2 <= mid_new <= MAX_MID_SPLICE_SPANS`: stage reshaped middle spans
-        // locally and verify every guard before mutating retained buffers.
-        let (mut s_infos, mut s_pos, mut s_bytes) = (Vec::new(), Vec::new(), Vec::new());
+        // Stage all replacement spans locally (both `suffix == 0` and `suffix > 0`) and verify
+        // every boundary guard before truncating or mutating retained buffers.
+        let extra = if suffix == 0 {
+            plan.dirty_bytes().saturating_sub(old_text_start)
+        } else {
+            0
+        };
+        let mut s_infos = Vec::with_capacity(extra);
+        let mut s_pos = Vec::with_capacity(extra);
+        let mut s_bytes = Vec::with_capacity(extra);
         let mut s_spans = Vec::with_capacity(mid_new);
         let targets = Some((&mut s_bytes, &mut s_spans, old_glyph_start, old_text_start));
         if !runner.shape_spans_into(

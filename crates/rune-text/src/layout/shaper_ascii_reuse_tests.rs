@@ -51,10 +51,11 @@ fn shape_with_all_options(
     shaped
 }
 
-fn shape_multi_item(
+fn shape_multi_item_with_features(
     shaper: &mut Shaper,
     parts: &[(&str, f32)],
     font: &FontInstance,
+    features: &[parley::FontFeature],
 ) -> ShapedText {
     let mut full = String::new();
     let mut items = Vec::with_capacity(parts.len());
@@ -67,7 +68,7 @@ fn shape_multi_item(
             options: ShapeOptions {
                 font_size,
                 language: None,
-                features: &[],
+                features,
                 variations: &[],
             },
         });
@@ -340,12 +341,88 @@ fn multi_run_cross_run_context_and_seam_kerning_edges_match_zero_ulp() {
         ("arrow-non-ascii-2", [("Ω ", 12.0), (arrow_mid.as_str(), 14.0), (" π", 12.0)]),
     ];
     for (label, parts) in multi_cases {
-        let exp_ref = shape_multi_item(&mut ds.reference, &parts, &inter);
-        let exp_nr = shape_multi_item(&mut ds.no_reuse, &parts, &inter);
-        let actual = shape_multi_item(&mut ds.warm, &parts, &inter);
+        let exp_ref = shape_multi_item_with_features(&mut ds.reference, &parts, &inter, &[]);
+        let exp_nr = shape_multi_item_with_features(&mut ds.no_reuse, &parts, &inter, &[]);
+        let actual = shape_multi_item_with_features(&mut ds.warm, &parts, &inter, &[]);
         assert_shaped_bit_identical(&exp_ref, &actual, &format!("{label} vs full HarfRust"));
         assert_shaped_bit_identical(&exp_nr, &actual, &format!("{label} vs uncached segmented"));
     }
+
+    // 1b. Active multi-run `!whole_text && !text_is_plain_ascii` segmented reuse on IBMPlexMono
+    // with `frac=1` (zero `edge_context_unsafe_mask`, only `i`/`j` in `non_ascii_context_unsafe`),
+    // asserting exact `ascii_segmented_harf_calls()` and `ascii_segmented_reused_spans()` so
+    // silent full-run fallback cannot pass undetected.
+    let mono = plex_mono_font();
+    let frac_on = [parley::FontFeature::new(parley::setting::Tag::new(b"frac"), 1)];
+    let mut mono_ds = DualShapers::fresh();
+    for _ in 0..8 {
+        let _ = shape_with_all_options(&mut mono_ds.warm, "warmup mono", &mono, 14.0, &frac_on, &[]);
+        let _ = shape_with_all_options(
+            &mut mono_ds.no_reuse,
+            "warmup mono",
+            &mono,
+            14.0,
+            &frac_on,
+            &[],
+        );
+    }
+    let frac_gap =
+        "Amber lantern cool harbor, copper meadow warm breeze, pebble oak wood road along the beach ";
+    let mut frac_mid = String::new();
+    for _ in 0..12 {
+        frac_mid.push_str("1/2 ");
+        frac_mid.push_str(frac_gap);
+    }
+    let mut check_multi_mono = |parts: [(&str, f32); 3], label: &str| -> (usize, usize, usize) {
+        let exp_ref =
+            shape_multi_item_with_features(&mut mono_ds.reference, &parts, &mono, &frac_on);
+        let exp_nr =
+            shape_multi_item_with_features(&mut mono_ds.no_reuse, &parts, &mono, &frac_on);
+        let hits_pre = mono_ds.warm.ascii_table_hits();
+        let calls_pre = mono_ds.warm.ascii_segmented_harf_calls();
+        let reused_pre = mono_ds.warm.ascii_segmented_reused_spans();
+        let actual = shape_multi_item_with_features(&mut mono_ds.warm, &parts, &mono, &frac_on);
+        assert_shaped_bit_identical(&exp_ref, &actual, &format!("{label} vs full HarfRust"));
+        assert_shaped_bit_identical(&exp_nr, &actual, &format!("{label} vs uncached segmented"));
+        (
+            mono_ds.warm.ascii_table_hits() - hits_pre,
+            mono_ds.warm.ascii_segmented_harf_calls() - calls_pre,
+            mono_ds.warm.ascii_segmented_reused_spans() - reused_pre,
+        )
+    };
+    assert_eq!(
+        check_multi_mono([("é ", 12.0), (frac_mid.as_str(), 14.0), (" 世界", 12.0)], "mono multi prime"),
+        (1, 12, 0)
+    );
+    // Changing non-ASCII pre-context invalidates only span 0 (at d_start == 0) and reuses 11 spans.
+    assert_eq!(
+        check_multi_mono([("Ω ", 12.0), (frac_mid.as_str(), 14.0), (" π", 12.0)], "mono multi pre-ctx change"),
+        (1, 1, 11)
+    );
+    // Editing one middle fraction span inside the non-whole-text run reuses the other 11 spans.
+    let mid_idx = frac_mid.match_indices("1/2 ").nth(6).expect("span 6 present").0;
+    let mut frac_edited = frac_mid.clone();
+    frac_edited.replace_range(mid_idx..mid_idx + 3, "3/4");
+    assert_eq!(
+        check_multi_mono([("Ω ", 12.0), (frac_edited.as_str(), 14.0), (" π", 12.0)], "mono multi mid edit"),
+        (1, 1, 11)
+    );
+    // Trailing fraction at d_end == run_len sees post-context from item 2; changing item 2
+    // invalidates only that trailing span and reuses all 12 preceding spans.
+    let mut frac_tail = frac_edited;
+    frac_tail.push_str("1/2");
+    assert_eq!(
+        check_multi_mono([("Ω ", 12.0), (frac_tail.as_str(), 14.0), (" π", 12.0)], "mono multi tail prime"),
+        (1, 1, 12)
+    );
+    assert_eq!(
+        check_multi_mono([("Ω ", 12.0), (frac_tail.as_str(), 14.0), (" 日本", 12.0)], "mono multi post-ctx change"),
+        (1, 1, 12)
+    );
+    assert!(mono_ds.warm.ascii_segmented_reused_spans() >= 46);
+    assert!(
+        mono_ds.warm.ascii_segmented_harf_calls() < mono_ds.no_reuse.ascii_segmented_harf_calls()
+    );
 
     // 2. Sweep single-byte seam-kerning edits (`'V'`) across offsets 1..=30 after `[000005]` so
     // inside-pad bytes, the exact `right_seam_byte`, `post[0..5]` context, and far clean bytes
@@ -391,12 +468,37 @@ fn interleaved_short_two_span_ui_status_bar_preserves_512_span_cache() {
     let act_mono = shape_with_options(&mut ds.warm, &status_bar, &mono, 14.0, &[]);
     assert_shaped_bit_identical(&exp_mono, &act_mono, "interleaved mono status bar");
 
+    // Short 2-span status bar sharing the exact last singleton span (`[000519]`) of the 520-span
+    // paragraph must ALSO bypass via transient buffers rather than evicting the 512-span cache.
+    let shared_tail_bar = format!("[009912] {CLEAN_SEGMENT_GAP}[000519] {CLEAN_SEGMENT_GAP}");
+    assert_eq!(
+        ds.check_inter(&shared_tail_bar, &inter, "shared-suffix 2-span status bar"),
+        (1, 2, 0)
+    );
+
     // Next edit on the 520-span paragraph must STILL reuse 511 of 512 spans.
     let edited = base.replacen("[000260]", "[000269]", 1);
     assert_eq!(
         ds.check_inter(&edited, &inter, "520-span edit after interleaved status bars"),
         (1, 1, 511),
         "interleaved short 2-span UI status bars must not evict the 512-span cache"
+    );
+
+    // Uncoalesced 16-span paragraph (> INLINE_DIRTY_SPANS): a short 2-span label sharing exact
+    // span 0 (`[000000]`) must NOT evict the 16-span cache via prefix matching.
+    let mut ds16 = DualShapers::warmed_inter(&inter);
+    let para16 = segmented_paragraph(16, CLEAN_SEGMENT_GAP);
+    assert_eq!(ds16.check_inter(&para16, &inter, "hot 16-span cache prime"), (1, 16, 0));
+    let shared_head_bar = format!("[000000] {CLEAN_SEGMENT_GAP}[009934] {CLEAN_SEGMENT_GAP}");
+    assert_eq!(
+        ds16.check_inter(&shared_head_bar, &inter, "shared-span-0 2-span status bar"),
+        (1, 2, 0)
+    );
+    let para16_edited = para16.replacen("[000008]", "[000089]", 1);
+    assert_eq!(
+        ds16.check_inter(&para16_edited, &inter, "16-span edit after shared-span-0 label"),
+        (1, 1, 15),
+        "short label sharing span 0 must not evict the hot 16-span cache"
     );
 }
 
@@ -419,6 +521,18 @@ fn guard_failure_during_incremental_reuse_rolls_back_and_recovers_cleanly() {
     assert_eq!(ds.check_inter(&base, &inter, "recovery after mid guard failure"), (1, 16, 0));
     let edited = base.replacen("[000008]", "[000088]", 1);
     assert_eq!(ds.check_inter(&edited, &inter, "edit after guard recovery"), (1, 1, 15));
+
+    // 1b. Suffix-free multi-span (`mid_new >= 2 && suffix == 0`) guard failure on the 2nd appended
+    // span stages and verifies before mutating retained buffers, rolls back cleanly, and recovers.
+    let mut tail_multi_fail = edited.clone();
+    tail_multi_fail.push_str("[777777] ");
+    tail_multi_fail.push_str(CLEAN_SEGMENT_GAP);
+    tail_multi_fail.push_str(&"\n".repeat(24));
+    tail_multi_fail.push_str("[888888] ");
+    tail_multi_fail.push_str(CLEAN_SEGMENT_GAP);
+    let (htf, _, rtf) = ds.check_inter(&tail_multi_fail, &inter, "suffix-free multi-span guard fail");
+    assert_eq!((htf, rtf), (0, 0));
+    assert_eq!(ds.check_inter(&base, &inter, "recovery after suffix-free multi-span fail"), (1, 16, 0));
 
     // 2. Late guard failure on 520-span coalesced paragraph clears retained state and recovers.
     let over_512 = segmented_paragraph(520, CLEAN_SEGMENT_GAP);

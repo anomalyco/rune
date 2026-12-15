@@ -1664,10 +1664,10 @@ index 0000000000..4d026fad38
 +}
 diff --git a/src/shape/ascii_segmented.rs b/src/shape/ascii_segmented.rs
 new file mode 100644
-index 0000000000..c5d0712c6e
+index 0000000000..3af4b22b76
 --- /dev/null
 +++ b/src/shape/ascii_segmented.rs
-@@ -0,0 +1,786 @@
+@@ -0,0 +1,765 @@
 +// Copyright 2026 the Parley Authors
 +// SPDX-License-Identifier: Apache-2.0 OR MIT
 +
@@ -2177,7 +2177,7 @@ index 0000000000..c5d0712c6e
 +            shaper_grew,
 +            harf_calls: 0,
 +        };
-+        if !run_key_matches && protect_hot {
++        if protect_hot {
 +            return self.shape_transient(runner, plan);
 +        }
 +        if run_key_matches && retain_after {
@@ -2194,9 +2194,6 @@ index 0000000000..c5d0712c6e
 +                suffix += 1;
 +            }
 +            let reused = prefix + suffix;
-+            if reused == 0 && protect_hot {
-+                return self.shape_transient(runner, plan);
-+            }
 +            if reused > 0 && (suffix == 0 || m_new - reused <= MAX_MID_SPLICE_SPANS) {
 +                return self.apply_incremental(runner, plan, prefix, suffix);
 +            }
@@ -2291,34 +2288,16 @@ index 0000000000..c5d0712c6e
 +            return self.finish_ok(runner);
 +        }
 +
-+        if suffix == 0 {
-+            self.glyph_infos.truncate(old_glyph_start);
-+            self.glyph_positions.truncate(old_glyph_start);
-+            self.cached_bytes.truncate(old_text_start);
-+            self.cached_spans.truncate(prefix);
-+            let extra = plan.dirty_bytes().saturating_sub(old_text_start);
-+            self.glyph_infos.reserve(extra);
-+            self.glyph_positions.reserve(extra);
-+            self.cached_bytes.reserve(extra);
-+            self.cached_spans.reserve(mid_new);
-+            let targets = Some((&mut self.cached_bytes, &mut self.cached_spans, 0, 0));
-+            if !runner.shape_spans_into(
-+                &dirty_spans[prefix..],
-+                &mut self.glyph_infos,
-+                &mut self.glyph_positions,
-+                None,
-+                targets,
-+            ) {
-+                return self.fail_and_clear(runner);
-+            }
-+            self.rebuild_span_glyphs(dirty_spans);
-+            self.reused_spans += reused;
-+            return self.finish_ok(runner);
-+        }
-+
-+        // `suffix > 0` and `2 <= mid_new <= MAX_MID_SPLICE_SPANS`: stage reshaped middle spans
-+        // locally and verify every guard before mutating retained buffers.
-+        let (mut s_infos, mut s_pos, mut s_bytes) = (Vec::new(), Vec::new(), Vec::new());
++        // Stage all replacement spans locally (both `suffix == 0` and `suffix > 0`) and verify
++        // every boundary guard before truncating or mutating retained buffers.
++        let extra = if suffix == 0 {
++            plan.dirty_bytes().saturating_sub(old_text_start)
++        } else {
++            0
++        };
++        let mut s_infos = Vec::with_capacity(extra);
++        let mut s_pos = Vec::with_capacity(extra);
++        let mut s_bytes = Vec::with_capacity(extra);
 +        let mut s_spans = Vec::with_capacity(mid_new);
 +        let targets = Some((&mut s_bytes, &mut s_spans, old_glyph_start, old_text_start));
 +        if !runner.shape_spans_into(
@@ -4274,7 +4253,7 @@ index 0000000000..2163f94950
 +    Some(())
 +}
 diff --git a/src/shape/cache.rs b/src/shape/cache.rs
-index 1184813e98..4ff7ca7db7 100644
+index 1184813e98..5b001bea7a 100644
 --- a/src/shape/cache.rs
 +++ b/src/shape/cache.rs
 @@ -2,9 +2,12 @@
@@ -4357,14 +4336,21 @@ index 1184813e98..4ff7ca7db7 100644
  pub(crate) struct ShapePlanId {
      /// The font collection's blob ID.
      font_blob_id: u64,
-@@ -105,6 +161,17 @@ pub(crate) struct ShapePlanId {
+@@ -105,6 +161,24 @@ pub(crate) struct ShapePlanId {
      variations: Option<Box<[FontVariation]>>,
  }
  
 +impl ShapePlanId {
 +    #[inline]
 +    pub(crate) fn heap_bytes(&self) -> usize {
-+        self.features.len() * size_of::<harfrust::Feature>()
++        // `harfrust::Language` wraps `SmallVec<[u8; 8]>`, spilling tags > 8 bytes to the heap.
++        const INLINE_LANGUAGE_BYTES: usize = 8;
++        let language_bytes = self.language.as_ref().map_or(0, |lang| {
++            let len = lang.as_bytes().len();
++            if len > INLINE_LANGUAGE_BYTES { len } else { 0 }
++        });
++        language_bytes
++            + self.features.len() * size_of::<harfrust::Feature>()
 +            + self
 +                .variations
 +                .as_ref()
@@ -4375,7 +4361,7 @@ index 1184813e98..4ff7ca7db7 100644
  pub(crate) struct ShapePlanKey<'a> {
      /// The font collection's blob ID.
      font_blob_id: u64,
-@@ -176,3 +243,102 @@ impl<'a> From<ShapePlanKey<'a>> for ShapePlanId {
+@@ -176,3 +250,102 @@ impl<'a> From<ShapePlanKey<'a>> for ShapePlanId {
          }
      }
  }

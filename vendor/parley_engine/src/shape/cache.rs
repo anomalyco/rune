@@ -164,7 +164,14 @@ pub(crate) struct ShapePlanId {
 impl ShapePlanId {
     #[inline]
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.features.len() * size_of::<harfrust::Feature>()
+        // `harfrust::Language` wraps `SmallVec<[u8; 8]>`, spilling tags > 8 bytes to the heap.
+        const INLINE_LANGUAGE_BYTES: usize = 8;
+        let language_bytes = self.language.as_ref().map_or(0, |lang| {
+            let len = lang.as_bytes().len();
+            if len > INLINE_LANGUAGE_BYTES { len } else { 0 }
+        });
+        language_bytes
+            + self.features.len() * size_of::<harfrust::Feature>()
             + self
                 .variations
                 .as_ref()
