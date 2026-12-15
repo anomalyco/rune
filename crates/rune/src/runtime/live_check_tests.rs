@@ -619,3 +619,165 @@ fn scrolled_anchored_live_only_mutation_still_warns() {
         );
     }
 }
+
+/// A non-fit sibling anchored to a clamped `anchored_fit` overlay must stay verifiable: scrolling
+/// horizontally without mutations produces zero warnings, while mutating the sibling's width in a
+/// `Tx::live_only()` handler still emits a `"layout rect"` warning on that sibling.
+#[test]
+fn non_fit_sibling_anchored_to_clamped_fit_overlay_still_warns() {
+    struct State {
+        wide: bool,
+        mutate: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let target = el()
+            .key("target")
+            .pin(Some(140.0), Some(200.0), None, None)
+            .size(60.0, 24.0);
+        let scroll = col()
+            .key("scroll")
+            .size(400.0, 240.0)
+            .scroll_xy()
+            .child(el().key("track").size(900.0, 240.0).child(target));
+        let rows = col().key("rows").children((0..20).map(|k| el().key(format!("r{k}")).w(100.0).h(20.0)));
+        let list = col().key("list").shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(rows);
+        let fit_pop = col()
+            .key("fit_pop")
+            .w(100.0)
+            .child(list)
+            .anchored_fit("target", crate::el::Side::Bottom, Align::Start, 4.0);
+        let badge = col()
+            .key("badge")
+            .w(if s.wide { 80.0 } else { 40.0 })
+            .h(24.0)
+            .anchored("fit_pop", crate::el::Side::Right, Align::Start, 4.0);
+        let cell = el()
+            .key("cell")
+            .w(400.0)
+            .h(60.0)
+            .on_hover_change(|s: &mut State, inside, tx: &mut Tx| {
+                if inside && s.mutate { s.wide = true; }
+                tx.live_only();
+            });
+        col().size(400.0, 300.0).child(scroll).child(fit_pop).child(badge).child(cell)
+    }
+
+    for mutate in [false, true] {
+        let mut rt = Runtime::new(State { wide: false, mutate }, view, (400.0, 300.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(!rt.commit.reuse.above_fit_styles.is_empty(), "fit_pop must be clamped");
+        rt.wheel_xy(360.0, 40.0, -60.0, 0.0);
+        for _ in 0..60 { rt.frame(1.0 / 60.0); }
+        assert!(rt.scroll_offset_f64("scroll").unwrap().0 > 1.0);
+        let (cx, cy) = rt.find("cell").unwrap();
+        let checks = rt.frame.live_checks();
+        rt.pointer_move(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.frame.live_checks() > checks, "mutate={mutate}: hover was checked");
+        if mutate {
+            assert_eq!(rt.frame.live_only_warnings().len(), 1, "{:#?}", rt.frame.live_only_warnings());
+            let w = &rt.frame.live_only_warnings()[0];
+            assert!(w.contains("layout rect") && w.contains("/badge"), "{w}");
+        } else {
+            assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
+        }
+    }
+}
+
+/// An explicit-rect overlay (`anchored_rect`) bounded by a moving anchored panel (`anchored_in`)
+/// must resolve its boundary through the recomputed scroll-current rects to 0 ULP with zero
+/// false-positive warnings.
+#[test]
+fn anchored_rect_with_moving_anchored_boundary_does_not_warn() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let thumb = el()
+            .key("thumb")
+            .pin(Some(200.0), Some(20.0), None, None)
+            .size(24.0, 24.0);
+        let scroll = col()
+            .key("scroll")
+            .size(400.0, 200.0)
+            .scroll_xy()
+            .child(el().key("track").size(900.0, 200.0).child(thumb));
+        let outer = col()
+            .key("outer")
+            .size(160.0, 120.0)
+            .anchored("thumb", crate::el::Side::Bottom, Align::Start, 4.0)
+            .child(el().key("panel").pin(Some(1.0), Some(1.0), None, None).size(150.0, 110.0));
+        let rect_pop = col()
+            .key("rect_pop")
+            .size(48.0, 24.0)
+            .anchored_rect([10.0, 70.0, 10.0, 10.0], crate::el::Side::Bottom, Align::Start, 4.0)
+            .anchored_in("panel");
+        let cell = el()
+            .key("cell")
+            .w(400.0)
+            .h(60.0)
+            .on_hover_change(|_: &mut (), _, tx: &mut Tx| { tx.live_only(); });
+        col().size(400.0, 260.0).child(scroll).child(outer).child(rect_pop).child(cell)
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 260.0), Env::new(true, 1.0));
+    rt.set_wheel_glide(false);
+    rt.frame(0.0);
+    rt.wheel_xy(40.0, 100.0, -139.9, 0.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0);
+    let ox = rt.scroll_offset_f64("scroll").unwrap().0;
+    assert!((ox - 139.9).abs() < 1e-3, "expected exact fractional scroll offset, got {ox}");
+    let (cx, cy) = rt.find("cell").unwrap();
+    let checks = rt.frame.live_checks();
+    rt.pointer_move(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.frame.live_checks() > checks, "live-only hover must be checked");
+    assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
+}
+
+/// A `span_y_of` descendant (offset `1.0`) tracking an anchored overlay scrolled across a
+/// fractional move (`200.0 -> 60.1`) must stay bit-exact (`61.099998`, not `61.100006`) and emit
+/// zero false-positive `Tx::live_only()` warnings.
+#[test]
+fn span_y_of_child_under_fractional_anchor_scroll_does_not_warn() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let thumb = el()
+            .key("thumb")
+            .pin(Some(40.0), Some(200.0), None, None)
+            .size(40.0, 24.0);
+        let scroll = col()
+            .key("scroll")
+            .size(400.0, 260.0)
+            .scroll_xy()
+            .child(el().key("track").size(400.0, 800.0).child(thumb));
+        let overlay = col()
+            .key("overlay")
+            .size(80.0, 40.0)
+            .anchored("thumb", crate::el::Side::Right, Align::Start, 4.0);
+        let span_bg = col()
+            .key("span_bg")
+            .pin(Some(200.0), Some(0.0), None, None)
+            .w(60.0)
+            .span_y_of("overlay")
+            .child(el().key("span_child").pin(Some(0.0), Some(1.0), None, None).size(20.0, 10.0));
+        let cell = el()
+            .key("cell")
+            .w(400.0)
+            .h(60.0)
+            .on_hover_change(|_: &mut (), _, tx: &mut Tx| { tx.live_only(); });
+        col().size(400.0, 320.0).child(scroll).child(overlay).child(span_bg).child(cell)
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 320.0), Env::new(true, 1.0));
+    rt.set_wheel_glide(false);
+    rt.frame(0.0);
+    rt.wheel_xy(320.0, 100.0, 0.0, -139.9);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0);
+    let oy = rt.scroll_offset_f64("scroll").unwrap().1;
+    assert!((oy - 139.9).abs() < 1e-3, "expected exact fractional scroll offset, got {oy}");
+    let (cx, cy) = rt.find("cell").unwrap();
+    let checks = rt.frame.live_checks();
+    rt.pointer_move(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.frame.live_checks() > checks, "live-only hover must be checked");
+    assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
+}
