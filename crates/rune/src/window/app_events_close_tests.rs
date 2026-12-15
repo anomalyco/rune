@@ -385,7 +385,7 @@ fn assistive_click_on_custom_close_button_asks_on_close_request_before_closing()
     host.app.rt_mut().set_caption(Some(crate::titlebar::Caption::new(36.0)));
     host.app.frame(0.0);
     assert!(
-        host.app.rt_mut().accessibility_action("rune-caption-close", accesskit::Action::Click, None),
+        host.app.rt_mut().accessibility_action("rune-caption-close", rune_a11y::Action::Click, None),
         "custom close button must accept AccessKit Click",
     );
     host.app.frame(0.0);
@@ -401,7 +401,7 @@ fn assistive_click_on_custom_close_button_asks_on_close_request_before_closing()
         let mut host = GuardedHost::new(false, with_hook, false, events.clone(), &mem);
         host.app.rt_mut().set_caption(Some(crate::titlebar::Caption::new(36.0)));
         host.app.frame(0.0);
-        assert!(host.app.rt_mut().accessibility_action("rune-caption-close", accesskit::Action::Click, None));
+        assert!(host.app.rt_mut().accessibility_action("rune-caption-close", rune_a11y::Action::Click, None));
         host.app.frame(0.0);
         assert_eq!(host.shell_step(), ShellCloseAction::UserCloseRequest);
         assert!(host.life.finished());

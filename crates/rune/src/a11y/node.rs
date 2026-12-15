@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 
-use accesskit::{
+use rune_a11y::{
     Action as Ak, Affine, AriaCurrent as AkCurrent, AutoComplete as AkAuto, HasPopup as AkPopup,
     Live, Node as AkNode, Orientation as AkOrient, Role, Toggled,
 };
@@ -524,10 +524,10 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
     }
     if let Some(rd) = role_description(view, i) { node.set_role_description(rd); }
     if let Some(m) = more {
-        if m.invalid() { node.set_invalid(accesskit::Invalid::True); }
+        if m.invalid() { node.set_invalid(rune_a11y::Invalid::True); }
         if m.read_only { node.set_read_only(); }
         if let Some(asc) = m.sorted {
-            node.set_sort_direction(if asc { accesskit::SortDirection::Ascending } else { accesskit::SortDirection::Descending });
+            node.set_sort_direction(if asc { rune_a11y::SortDirection::Ascending } else { rune_a11y::SortDirection::Descending });
         }
         if m.busy { node.set_busy(); }
         if m.multiselectable() { node.set_multiselectable(); }

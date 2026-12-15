@@ -1,0 +1,1 @@
+- Reading a streaming text caret with `El::reveal_caret_into` no longer requests an extra frame when nothing follows the caret.

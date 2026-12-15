@@ -3,7 +3,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use accesskit::Role;
+use rune_a11y::Role;
 use rune_core::fx::FxHasher;
 
 use super::super::super::node::A11yModalMask;

@@ -261,6 +261,7 @@ impl Renderer {
         self.set_layer_drop_shadows(input.layer_drop_shadows);
         self.set_layer_scroll_fade_blurs(&[]);
         self.set_backdrop_filters(&[]);
+        self.set_effect_backdrops(&[]);
         if self.arm_pose_ui(
             device,
             queue,

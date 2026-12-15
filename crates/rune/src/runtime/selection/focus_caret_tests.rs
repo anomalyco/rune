@@ -147,7 +147,7 @@ fn default_off_focus_gain_leaves_scroll_unchanged() {
 
     rt.update(|_, tx| tx.blur());
     rt.frame(1.0 / 120.0);
-    assert!(rt.accessibility_action("field", accesskit::Action::Focus, None));
+    assert!(rt.accessibility_action("field", rune_a11y::Action::Focus, None));
     rt.frame(1.0 / 120.0);
     assert!(rt.state.edit.focused);
     assert_eq!(scroll_y(&rt, "viewport"), 0.0, "default-off AccessKit Focus does not scroll");
@@ -181,7 +181,7 @@ fn tab_tx_focus_model_focus_and_a11y_reveal_offscreen_caret() {
         .iter()
         .find(|(_, n)| n.author_id() == Some("field"))
         .expect("a11y field");
-    assert_eq!(field_node.role(), accesskit::Role::MultilineTextInput);
+    assert_eq!(field_node.role(), rune_a11y::Role::MultilineTextInput);
     assert_eq!(tree.focus, *field_id);
 
     // 2. Tx::focus reveals offscreen caret in the middle (respecting scroll_margin).
@@ -221,7 +221,7 @@ fn tab_tx_focus_model_focus_and_a11y_reveal_offscreen_caret() {
     });
     rt.frame(1.0 / 120.0);
     assert_eq!(scroll_y(&rt, "viewport"), 0.0);
-    assert!(rt.accessibility_action("field", accesskit::Action::Focus, None));
+    assert!(rt.accessibility_action("field", rune_a11y::Action::Focus, None));
     rt.frame(1.0 / 120.0);
     assert!(rt.state.edit.focused);
     assert_caret_in_y(&rt, 16.0, "AccessKit Focus");

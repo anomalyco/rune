@@ -1,11 +1,11 @@
 //! Compact metadata retained per sent AccessKit node (`A11yTree::sent`).
 //!
-//! AccessKit's platform adapter already owns the full `accesskit::Node` tree (labels, values,
+//! AccessKit's platform adapter already owns the full `rune_a11y::Node` tree (labels, values,
 //! per-character cluster/position/width vectors). Retaining only structural children, bounds,
 //! rare scroll-rebuild/live metadata, and a 128-bit content fingerprint avoids duplicating every
 //! node's heap payloads on the Rune side while preserving exact diffing and scroll updates.
 
-use accesskit::{
+use rune_a11y::{
     Affine, ListStyle, Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextSelection,
 };
 

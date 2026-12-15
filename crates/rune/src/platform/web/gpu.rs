@@ -1,7 +1,7 @@
 //! WebGPU and WebGL2 backend setup, canvas surface configuration, and GPU frame submission.
 
 use std::{cell::{Cell, RefCell}, rc::Rc};
-use winit::event_loop::EventLoopProxy;
+use rune_window::event_loop::EventLoopProxy;
 use crate::{render::{Gpu, Renderer}, runtime::RuntimeCore, time::Instant};
 pub(super) use super::draw::{CpuFallbackOutcome, Draw};
 pub(super) use super::readback::{DoneBarrier, FINISH_LIMIT, Readback, drift_wanted, when_done};

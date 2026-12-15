@@ -69,7 +69,7 @@ mod mac {
     struct Readback { radius: f64, continuous: bool, masks: bool, shadow: bool }
 
     fn read(window: &WindowHandle) -> Readback {
-        use winit::raw_window_handle::RawWindowHandle;
+        use raw_window_handle::RawWindowHandle;
         window.with_raw_handle(|raw| {
             let RawWindowHandle::AppKit(handle) = raw.as_raw() else { panic!("not AppKit") };
             let view = handle.ns_view.as_ptr().cast::<AnyObject>();

@@ -1,6 +1,6 @@
 //! Live-region suppression across modal open/close cycles in `A11yTree`.
 
-use accesskit::{Live, Node, NodeId, Role, TreeUpdate};
+use rune_a11y::{Live, Node, NodeId, Role, TreeUpdate};
 use rune_core::fx::{FxHashMap, FxHashSet};
 
 use crate::{AccessibilityLink, Cx, El, Env, LiveRegion, Runtime, col, row, text};

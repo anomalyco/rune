@@ -20,7 +20,7 @@ mod throttle_tests;
 mod bridge {
     use std::time::Duration;
 
-    use accesskit::{ActionHandler, ActionRequest, NodeId};
+    use rune_a11y::{ActionHandler, ActionRequest, NodeId};
     use accesskit_android::jni::Env;
     use accesskit_android::jni::objects::JObject;
     use accesskit_android::jni::sys::{jfloat, jint};
@@ -55,8 +55,8 @@ mod bridge {
     /// pacing.
     pub(crate) struct Adapter {
         link: AccessibilityLink,
-        activation: Activation,
-        actions: Actions,
+        activation: rune_a11y::ak_compat::CompatActivation<Activation>,
+        actions: rune_a11y::ak_compat::CompatActions<Actions>,
         inner: accesskit_android::Adapter,
         index: AndroidTreeIndex,
         throttle: State,
@@ -66,8 +66,8 @@ mod bridge {
     impl Adapter {
         pub(crate) fn new(wake: crate::Waker) -> Self {
             let link = AccessibilityLink::with_wake(wake);
-            let activation = Activation(link.shared.clone());
-            let actions = Actions(link.shared.clone());
+            let activation = rune_a11y::ak_compat::CompatActivation(Activation(link.shared.clone()));
+            let actions = rune_a11y::ak_compat::CompatActions(Actions(link.shared.clone()));
             Self {
                 link,
                 activation,
@@ -117,7 +117,7 @@ mod bridge {
                     Effect::SyncNow => {
                         if let Some(update) = self.link.update(rt) {
                             outcome.pane_events = self.index.apply_update_and_pane_events(&update);
-                            outcome.events = self.inner.update_if_active(|| update);
+                            outcome.events = self.inner.update_if_active(|| rune_a11y::ak_compat::to_ak_tree_update(update));
                         }
                     }
                     Effect::WakeAfter { attempt, delay } => {
@@ -136,9 +136,9 @@ mod bridge {
             virtual_view_id: jint,
         ) -> Option<NodeId> {
             struct NodeIdProbe(Option<NodeId>);
-            impl ActionHandler for NodeIdProbe {
-                fn do_action(&mut self, request: ActionRequest) {
-                    self.0 = Some(request.target_node);
+            impl rune_a11y::ak_compat::upstream::ActionHandler for NodeIdProbe {
+                fn do_action(&mut self, request: rune_a11y::ak_compat::upstream::ActionRequest) {
+                    self.0 = Some(rune_a11y::ak_compat::from_ak_node_id(request.target_node));
                 }
             }
             let null = JObject::null();
@@ -235,7 +235,7 @@ mod bridge {
             let Some(request) = self.index.resolve_custom_action_for_node(node_id, action) else {
                 return false;
             };
-            self.actions.do_action(request);
+            self.actions.0.do_action(request);
             true
         }
 

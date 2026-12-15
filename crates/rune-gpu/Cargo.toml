@@ -3,10 +3,17 @@ name = "rune-gpu"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "GPU adapter selection, backend dispatch, and native Apple Metal backend for Rune."
+description = "GPU adapter selection, backend dispatch, native Apple Metal backend, and direct WebGPU backend for Rune."
 
 [features]
-default = ["gles", "metal-backend", "metal-ray-query", "metal-wgsl-compiler", "wgpu-metal-fallback"]
+default = ["gles", "metal-backend", "metal-ray-query", "metal-wgsl-compiler", "wgpu-metal-fallback", "wgpu-webgpu"]
+# wasm32: opt-in direct static WebGPU backend (`cfg(direct_webgpu)`) speaking straight to the
+# browser's `navigator.gpu` via compact stable `#[wasm_bindgen]` bindings with zero `wgpu`,
+# zero `wgpu-core`, zero `wgpu-hal`, zero `glow`, zero `naga`, and zero unstable `web-sys` flags.
+direct-webgpu = []
+# wasm32: wgpu WebGPU pass-through backend (on by default until callers complete migration to
+# `direct-webgpu`). Disabled when building `--no-default-features --features direct-webgpu`.
+wgpu-webgpu = ["dep:wgpu"]
 # Linux: fall back to OpenGL/GLES when no hardware Vulkan adapter is available, and honor
 # `RUNE_GPU_BACKEND=gl`/`gles`. Off (for example with `default-features = false`), Vulkan-only
 # Linux builds omit `wgpu-hal/gles`, `glow`, `khronos-egl`, and `naga/glsl-out`. No effect on
@@ -47,6 +54,12 @@ metal-wgsl-compiler = ["dep:naga", "dep:wgpu-naga-bridge"]
 # `GpuBackend::Wgpu`, iOS default wgpu, and runtime fallback. Off (with `metal-backend` on),
 # Apple builds omit `wgpu-hal/metal` and rely solely on Rune's native Metal backend.
 wgpu-metal-fallback = ["wgpu/metal", "metal-wgsl-compiler"]
+# Windows: opt-in direct static DX12 backend (`windows 0.62`, zero `wgpu` vtables).
+# Kept opt-in until `rune-render` and `rune` finish migrating off `wgpu` on Windows.
+direct-dx12 = []
+# Linux and Android: Rune's direct static Vulkan backend (`ash 0.38`), opt-in while the default
+# `wgpu` surface remains active. Zero effect on non-Linux/Android targets.
+direct-vulkan = ["dep:ash", "dep:libc", "dep:libloading"]
 # Live GPU resource counters (`Device::get_internal_counters`) for the storage-swap buffer-count test.
 test-gpu-counters = ["wgpu/counters"]
 
@@ -56,10 +69,27 @@ bytemuck = { workspace = true }
 procwatch = { workspace = true }
 raw-window-handle = { version = "0.6", default-features = false, features = ["alloc"] }
 rune-core = { workspace = true }
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 wgpu = { workspace = true, features = ["std", "wgsl"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-wgpu = { workspace = true, features = ["webgpu"] }
+js-sys = { workspace = true }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+web-sys = { workspace = true, features = [
+    "DomException",
+    "Event",
+    "EventTarget",
+    "HtmlCanvasElement",
+    "HtmlVideoElement",
+    "ImageBitmap",
+    "OffscreenCanvas",
+    "VideoFrame",
+    "Window",
+    "WorkerGlobalScope",
+] }
+wgpu = { workspace = true, features = ["std", "wgsl", "webgpu"], optional = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 libc = { workspace = true, optional = true }
@@ -78,7 +108,7 @@ wgpu = { workspace = true, features = ["custom"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 wgpu = { workspace = true, features = ["dx12"] }
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_LibraryLoader"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
 windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -95,11 +125,16 @@ wgpu-core = { version = "~30.0.1", default-features = false, features = ["gles"]
 # Android emulators and older drivers may expose GLES without Vulkan.
 wgpu = { workspace = true, features = ["gles"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+ash = { version = "0.38", optional = true }
+libc = { workspace = true, optional = true }
+libloading = { version = "0.8", optional = true }
+
 # wgpu's Vulkan backend everywhere but Windows (D3D12 above) and Apple (Metal above).
 [target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
 wgpu = { workspace = true, features = ["vulkan"] }
 
-[dev-dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rune-staging = { workspace = true }
 
 # `CFString`'s `Display`, which a surface test reads a color space's name with.

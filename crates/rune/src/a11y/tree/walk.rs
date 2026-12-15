@@ -1,6 +1,6 @@
 //! Accessibility tree walk, changed-node building, and virtual set/row numbering.
 
-use accesskit::{Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role};
+use rune_a11y::{Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role};
 
 use super::super::key_index::Relations;
 use super::cache::SpokenCache;
@@ -520,9 +520,9 @@ pub(super) fn build_with_reuse(
                 ann_node.set_label(words);
             }
             ann_node.set_live(if how == crate::LiveRegion::Assertive {
-                accesskit::Live::Assertive
+                rune_a11y::Live::Assertive
             } else {
-                accesskit::Live::Polite
+                rune_a11y::Live::Polite
             });
             ann_node.set_bounds(AkRect {
                 x0: 0.0,
@@ -568,7 +568,7 @@ pub(super) fn build_with_reuse(
                     .is_some_and(|m| m.list_start.is_some())
             })
         {
-            built.set_list_style(accesskit::ListStyle::Numeric);
+            built.set_list_style(rune_a11y::ListStyle::Numeric);
         }
         if let Some(list) = view.virtual_list(&n.path) {
             if let Some(size) = virtual_container_set_size(list, s.role) {

@@ -5,12 +5,12 @@
 //! # fn _draw(
 //! #     glass: &mut GlassRenderer,
 //! #     gi: &LightRenderer,
-//! #     device: &wgpu::Device,
-//! #     queue: &wgpu::Queue,
-//! #     encoder: &mut wgpu::CommandEncoder,
+//! #     device: &rune_gpu::Device,
+//! #     queue: &rune_gpu::Queue,
+//! #     encoder: &mut rune_gpu::CommandEncoder,
 //! #     lights: &[GlassLight],
-//! #     lit: &wgpu::TextureView,
-//! #     target: &wgpu::TextureView,
+//! #     lit: &rune_gpu::TextureView,
+//! #     target: &rune_gpu::TextureView,
 //! #     (x, y, w, h, s): (f32, f32, f32, f32, f32),
 //! # ) {
 //! let card = Glass::rounded(x, y, w, h, 40.0 * s).thickness(36.0 * s).bevel(28.0 * s).gap(10.0 * s);
@@ -220,7 +220,7 @@ impl std::error::Error for GlassCapacityError {}
 
 /// Maximum number of `stride`-byte items that fit inside a single read-only storage binding and
 /// round-trip losslessly through `glass.wgsl`'s `f32` uniform counts (`u.size.zw`).
-fn max_storage_items(limits: &wgpu::Limits, stride: usize) -> usize {
+fn max_storage_items(limits: &rune_gpu::Limits, stride: usize) -> usize {
     if stride == 0 {
         return 0;
     }
@@ -258,11 +258,11 @@ fn plan_capacities(
     Ok((target_glass, target_lights))
 }
 
-fn storage_buffer(device: &wgpu::Device, label: &str, cap: usize, stride: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
+fn storage_buffer(device: &rune_gpu::Device, label: &str, cap: usize, stride: usize) -> rune_gpu::Buffer {
+    device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some(label),
         size: (cap.max(1) as u64) * (stride as u64),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::STORAGE | rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
 }
@@ -273,25 +273,25 @@ pub struct GlassRenderer {
     pub height: u32,
     /// Mips in the frost pyramid (fewer than `LEVELS` for small targets).
     mips: u32,
-    uniform: wgpu::Buffer,
-    glass: wgpu::Buffer,
+    uniform: rune_gpu::Buffer,
+    glass: rune_gpu::Buffer,
     glass_cap: usize,
     max_glass: usize,
-    lights: wgpu::Buffer,
+    lights: rune_gpu::Buffer,
     lights_cap: usize,
     max_lights: usize,
-    sampler: wgpu::Sampler,
-    pipe: wgpu::RenderPipeline,
-    bgl: wgpu::BindGroupLayout,
-    down: wgpu::RenderPipeline,
-    down_bgl: wgpu::BindGroupLayout,
-    pyramid: wgpu::TextureView,
-    levels: Vec<wgpu::TextureView>,
-    down_bgs: Vec<wgpu::BindGroup>,
+    sampler: rune_gpu::Sampler,
+    pipe: rune_gpu::RenderPipeline,
+    bgl: rune_gpu::BindGroupLayout,
+    down: rune_gpu::RenderPipeline,
+    down_bgl: rune_gpu::BindGroupLayout,
+    pyramid: rune_gpu::TextureView,
+    levels: Vec<rune_gpu::TextureView>,
+    down_bgs: Vec<rune_gpu::BindGroup>,
     /// The pyramid's first level, keyed on the backdrop.
-    first_bg: crate::BindCache<wgpu::TextureView>,
+    first_bg: crate::BindCache<rune_gpu::TextureView>,
     /// Keyed on the backdrop and fluence; cleared whenever `glass` or `lights` grows.
-    bg: crate::BindCache<[wgpu::TextureView; 2]>,
+    bg: crate::BindCache<[rune_gpu::TextureView; 2]>,
     staging: Option<rune_staging::Staging>,
 }
 
@@ -309,29 +309,29 @@ pub(crate) fn pyramid_mip_dims(width: u32, height: u32) -> Vec<(u32, u32)> {
 }
 
 impl GlassRenderer {
-    pub fn new(device: &wgpu::Device, width: u32, height: u32, format: wgpu::TextureFormat) -> GlassRenderer {
+    pub fn new(device: &rune_gpu::Device, width: u32, height: u32, format: rune_gpu::TextureFormat) -> GlassRenderer {
         crate::metal::register_builtin_library();
-        let f = wgpu::ShaderStages::FRAGMENT;
+        let f = rune_gpu::ShaderStages::FRAGMENT;
         let limits = device.limits();
         let max_glass = max_storage_items(&limits, std::mem::size_of::<Glass>());
         let max_lights = max_storage_items(&limits, std::mem::size_of::<GlassLight>());
         let glass_cap = INITIAL_GLASS.min(max_glass);
         let lights_cap = INITIAL_GLIGHTS.min(max_lights);
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        let uniform = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("glass u"),
             size: std::mem::size_of::<GlassU>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let glass = storage_buffer(device, "glass", glass_cap, std::mem::size_of::<Glass>());
         let lights = storage_buffer(device, "glass lights", lights_cap, std::mem::size_of::<GlassLight>());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("glass linear"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: rune_gpu::FilterMode::Linear,
+            min_filter: rune_gpu::FilterMode::Linear,
+            mipmap_filter: rune_gpu::MipmapFilterMode::Linear,
+            address_mode_u: rune_gpu::AddressMode::ClampToEdge,
+            address_mode_v: rune_gpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
         let bgl = crate::layout(
@@ -347,21 +347,21 @@ impl GlassRenderer {
                 crate::bgl::sampler(6, f),
             ],
         );
-        let pipeline = |label: &str, src: &'static str, vs: &str, fs: &str, layout: &wgpu::BindGroupLayout, fmt: wgpu::TextureFormat| {
-            let m = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(layout)], immediate_size: 0 });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = |label: &str, src: &'static str, vs: &str, fs: &str, layout: &rune_gpu::BindGroupLayout, fmt: rune_gpu::TextureFormat| {
+            let m = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some(label), source: rune_gpu::ShaderSource::Wgsl(src.into()) });
+            let pl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(layout)], immediate_size: 0 });
+            device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pl),
-                vertex: wgpu::VertexState { module: &m, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },
-                primitive: wgpu::PrimitiveState::default(),
+                vertex: rune_gpu::VertexState { module: &m, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },
+                primitive: rune_gpu::PrimitiveState::default(),
                 depth_stencil: None,
                 multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
+                fragment: Some(rune_gpu::FragmentState {
                     module: &m,
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: fmt, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(rune_gpu::ColorTargetState { format: fmt, blend: None, write_mask: rune_gpu::ColorWrites::ALL })],
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -369,26 +369,26 @@ impl GlassRenderer {
         };
         let pipe = pipeline("glass", section("glass"), "vs", "fs", &bgl, format);
         let down_bgl = crate::layout(device, "glass down", &[crate::bgl::f2(0, f), crate::bgl::sampler(1, f)]);
-        let down = pipeline("glass down", section("pyramid"), "vs_down", "fs_down", &down_bgl, wgpu::TextureFormat::Rgba16Float);
+        let down = pipeline("glass down", section("pyramid"), "vs_down", "fs_down", &down_bgl, rune_gpu::TextureFormat::Rgba16Float);
         let dims = pyramid_mip_dims(width, height);
         let half = dims[0];
         let mips = dims.len() as u32;
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("glass pyramid"),
-            size: wgpu::Extent3d { width: half.0, height: half.1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: half.0, height: half.1, depth_or_array_layers: 1 },
             mip_level_count: mips,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            dimension: rune_gpu::TextureDimension::D2,
+            format: rune_gpu::TextureFormat::Rgba16Float,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let pyramid = tex.create_view(&Default::default());
-        let levels: Vec<wgpu::TextureView> = (0..mips)
-            .map(|k| tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: k, mip_level_count: Some(1), ..Default::default() }))
+        let levels: Vec<rune_gpu::TextureView> = (0..mips)
+            .map(|k| tex.create_view(&rune_gpu::TextureViewDescriptor { base_mip_level: k, mip_level_count: Some(1), ..Default::default() }))
             .collect();
         let down_bgs = (1..mips as usize)
-            .map(|k| crate::bind(device, &down_bgl, [crate::tv(&levels[k - 1]), wgpu::BindingResource::Sampler(&sampler)]))
+            .map(|k| crate::bind(device, &down_bgl, [crate::tv(&levels[k - 1]), rune_gpu::BindingResource::Sampler(&sampler)]))
             .collect();
         GlassRenderer {
             width,
@@ -435,14 +435,14 @@ impl GlassRenderer {
         self.lights_cap
     }
 
-    fn pass<'a>(encoder: &'a mut wgpu::CommandEncoder, target: &'a wgpu::TextureView, label: &'a str) -> wgpu::RenderPass<'a> {
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+    fn pass<'a>(encoder: &'a mut rune_gpu::CommandEncoder, target: &'a rune_gpu::TextureView, label: &'a str) -> rune_gpu::RenderPass<'a> {
+        encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some(label),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: target,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK), store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -461,15 +461,15 @@ impl GlassRenderer {
     #[allow(clippy::too_many_arguments)]
     pub fn try_render(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
         glass: &[Glass],
         lights: &[GlassLight],
         settings: GlassSettings,
-        backdrop: &wgpu::TextureView,
-        fluence: &wgpu::TextureView,
-        target: &wgpu::TextureView,
+        backdrop: &rune_gpu::TextureView,
+        fluence: &rune_gpu::TextureView,
+        target: &rune_gpu::TextureView,
     ) -> Result<(), GlassCapacityError> {
         let (target_glass, target_lights) =
             plan_capacities(self.glass_cap, glass.len(), self.max_glass, self.lights_cap, lights.len(), self.max_lights)?;
@@ -501,7 +501,7 @@ impl GlassRenderer {
         staging.flush(encoder);
         if ng > 0 {
             let first = self.first_bg.get(backdrop.clone(), || {
-                crate::bind(device, &self.down_bgl, [crate::tv(backdrop), wgpu::BindingResource::Sampler(&self.sampler)])
+                crate::bind(device, &self.down_bgl, [crate::tv(backdrop), rune_gpu::BindingResource::Sampler(&self.sampler)])
             });
             for k in 0..self.mips as usize {
                 let mut pass = Self::pass(encoder, &self.levels[k], "glass pyramid");
@@ -521,7 +521,7 @@ impl GlassRenderer {
                     crate::tv(backdrop),
                     crate::tv(&self.pyramid),
                     crate::tv(fluence),
-                    wgpu::BindingResource::Sampler(&self.sampler),
+                    rune_gpu::BindingResource::Sampler(&self.sampler),
                 ],
             )
         });
@@ -546,15 +546,15 @@ impl GlassRenderer {
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
         glass: &[Glass],
         lights: &[GlassLight],
         settings: GlassSettings,
-        backdrop: &wgpu::TextureView,
-        fluence: &wgpu::TextureView,
-        target: &wgpu::TextureView,
+        backdrop: &rune_gpu::TextureView,
+        fluence: &rune_gpu::TextureView,
+        target: &rune_gpu::TextureView,
     ) {
         if let Err(err) = self.try_render(device, queue, encoder, glass, lights, settings, backdrop, fluence, target) {
             capacity_panic(&err);

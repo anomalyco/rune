@@ -132,7 +132,7 @@ fn el_mono_tab_columns_measures_highlights_copies_and_exposes_raw_tabs_in_a11y()
     let raw_tab_labels = tree
         .nodes
         .iter()
-        .filter_map(|(_, n)| (n.role() == accesskit::Role::Label).then(|| n.value()).flatten())
+        .filter_map(|(_, n)| (n.role() == rune_a11y::Role::Label).then(|| n.value()).flatten())
         .filter(|&v| v == SRC)
         .count();
     assert!(raw_tab_labels >= 5, "a11y labels must preserve raw tabs: count={raw_tab_labels}");

@@ -635,12 +635,12 @@ fn link_hover_alone_exposes_link_a11y_role_and_web_mirror_without_click_action()
     let link_node = update
         .nodes
         .iter()
-        .find_map(|(_, n)| (n.role() == accesskit::Role::Link).then_some(n))
+        .find_map(|(_, n)| (n.role() == rune_a11y::Role::Link).then_some(n))
         .expect("AccessKit link node");
     assert_eq!(link_node.label(), Some("Rune docs"));
     assert_eq!(link_node.url(), Some("https://example.com/rune"));
-    assert!(link_node.supports_action(accesskit::Action::Focus));
-    assert!(!link_node.supports_action(accesskit::Action::Click));
+    assert!(link_node.supports_action(rune_a11y::Action::Focus));
+    assert!(!link_node.supports_action(rune_a11y::Action::Click));
 
     // Web accessibility mirror exposes the inline <a> run.
     let items = rt.core().web_a11y_items();

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use accesskit::{Action, Affine, Node, NodeId, Rect, Role};
+use rune_a11y::{Action, Affine, Node, NodeId, Rect, Role};
 
 use super::super::semantics::{
     ActivePane, AndroidNodeSemantics, CollectionContext, custom_actions_for_node,

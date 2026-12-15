@@ -792,6 +792,7 @@ impl Renderer {
             self.prepare_backdrops(device, viewport, cull_root_blurs);
             // Requires `prepare_surfaces` to have run before `prepare` so native-surface draw boundaries are current.
             self.prepare_backdrop_blur(device, queue, instances, viewport, byte_source, unsubmitted_flush, cull_root_blurs);
+            self.prepare_effect_backdrops(instances, viewport);
         }
         self.finalize_shadow_prefix_stamp(write_out.installed_proof, viewport, mode);
         if self.first_frame_submitted.load(Ordering::Acquire) {

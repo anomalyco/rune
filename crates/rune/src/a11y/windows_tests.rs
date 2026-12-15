@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use accesskit::{Action as Ak, ActionRequest, TreeId};
+use rune_a11y::{Action as Ak, ActionRequest, TreeId};
 use accesskit_windows::{LPARAM, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     OBJID_CLIENT, WA_ACTIVE, WA_CLICKACTIVE, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_KILLFOCUS,
@@ -382,7 +382,7 @@ fn vendored_accesskit_windows_exposes_table_headers_and_patch_preserves_it() {
 
 #[test]
 fn rune_table_with_spanning_headers_emits_windows_table_metadata() {
-    use accesskit::Role;
+    use rune_a11y::Role;
 
     fn table_view(_: &(), _: &mut Cx<()>) -> El {
         col().size(480.0, 240.0).child(
@@ -514,7 +514,7 @@ fn vendored_accesskit_windows_raises_uia_notification_events_and_patch_preserves
 
 #[test]
 fn rune_announce_and_live_region_updates_deliver_through_windows_adapter() {
-    use accesskit::Live;
+    use rune_a11y::Live;
     use crate::a11y::tree::ANNOUNCER;
     use crate::{LiveRegion, Tx};
 
@@ -797,11 +797,12 @@ fn reentrant_wm_getobject_during_disconnect_never_feeds_delta_to_placeholder() {
         link.update_paced(rt.core_mut(), &mut throttle, t1).is_none(),
         "pending Asked::Reactivate must suppress incremental delta emission",
     );
-    let delta = accesskit::TreeUpdate {
+    let delta = rune_a11y::TreeUpdate {
         nodes: Vec::new(),
         tree: None,
         tree_id: TreeId::ROOT,
-        focus: accesskit::NodeId(0),
+        focus: rune_a11y::NodeId(0),
+        kind: rune_a11y::UpdateKind::Incremental,
     };
     let mut ignore: fn(accesskit_windows::QueuedEvents) = drop;
     update_with(&shared, hwnd, delta, &sample, &mut ignore);
@@ -900,7 +901,7 @@ fn notify_events_coalesces_structure_and_location_during_motion_and_flushes_once
 
 #[test]
 fn bounds_only_update_skips_platform_node_creation_while_property_changes_still_notify() {
-    use accesskit::{Affine, Node, NodeId, Rect, Role, TreeInfo, TreeUpdate};
+    use rune_a11y::{Affine, Node, NodeId, Rect, Role, TreeInfo, TreeUpdate};
 
     let hwnd: isize = 0x5061;
     let sample = |h: isize| NativeFocus::from_handles(h, hwnd, hwnd);
@@ -934,6 +935,7 @@ fn bounds_only_update_skips_platform_node_creation_while_property_changes_still_
         tree: Some(TreeInfo::new(NodeId(1))),
         tree_id: TreeId::ROOT,
         focus: NodeId(1),
+        kind: rune_a11y::UpdateKind::Full,
     };
     let mut ignore: fn(accesskit_windows::QueuedEvents) = drop;
     update_with(&shared, hwnd, full, &sample, &mut ignore);
@@ -950,6 +952,7 @@ fn bounds_only_update_skips_platform_node_creation_while_property_changes_still_
         tree: None,
         tree_id: TreeId::ROOT,
         focus: NodeId(1),
+        kind: rune_a11y::UpdateKind::Incremental,
     };
     update_with(&shared, hwnd, bounds_delta, &sample, &mut ignore);
     assert_eq!(
@@ -965,6 +968,7 @@ fn bounds_only_update_skips_platform_node_creation_while_property_changes_still_
         tree: None,
         tree_id: TreeId::ROOT,
         focus: NodeId(1),
+        kind: rune_a11y::UpdateKind::Incremental,
     };
     update_with(&shared, hwnd, label_delta, &sample, &mut ignore);
     assert!(

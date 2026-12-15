@@ -10,14 +10,14 @@ pub fn run() {
     for (tiles, w, h) in [(1, 1920, 1080), (4, 1920, 1080), (9, 1920, 1080), (1, 3840, 2160), (1, 5120, 2880)] {
         let columns = (tiles as f32).sqrt() as u32;
         let size = (w * columns, h * columns);
-        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let target = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("video benchmark"),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
@@ -78,15 +78,15 @@ pub fn run() {
                 renderer.prepare(&gpu.device, &gpu.queue, &draws, size);
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
                 {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                         label: Some("video benchmark"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                             view: &view,
                             depth_slice: None,
                             resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
+                            ops: rune_gpu::Operations {
+                                load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
+                                store: rune_gpu::StoreOp::Store,
                             },
                         })],
                         depth_stencil_attachment: None,
@@ -107,7 +107,7 @@ pub fn run() {
                 }
             }
             let mut gpu_ms = timings.lock().unwrap().clone();
-            if gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            if gpu.device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY) {
                 assert_eq!(gpu_ms.len(), 30, "every submitted frame must have a valid GPU timestamp pair");
             }
             for s in &surfaces {

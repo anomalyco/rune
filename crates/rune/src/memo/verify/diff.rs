@@ -325,6 +325,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         motion_snaps,
         reflow_motion,
         reflow_turn,
+        glide_wrap,
         hairline,
         no_offset_snap,
         growth_card,
@@ -475,6 +476,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         && a.blend_mode == *blend_mode
         && a.paint_contain == *paint_contain
         && a.motion_snaps == *motion_snaps && a.reflow_motion == *reflow_motion && opt_box_eq(&a.reflow_turn, reflow_turn)
+        && a.glide_wrap == *glide_wrap
         && a.hairline == *hairline
         && a.no_offset_snap == *no_offset_snap
         && a.growth_card == *growth_card
