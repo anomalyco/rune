@@ -123,7 +123,7 @@ default-members = [
     "crates/rune-taffy",
     "themes/opencode",
 ]
-exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/resvg", "vendor/sctk-adwaita", "vendor/tiny-skia-path", "vendor/usvg", "vendor/wgpu", "vendor/wgpu-hal", "vendor/winit"]
+exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/resvg", "vendor/tiny-skia-path", "vendor/usvg", "vendor/wgpu", "vendor/wgpu-hal", "vendor/winit"]
 
 # wgpu-hal as published plus `vendor/wgpu-hal.patch`: `dx12::Instance::expose_adapter` (validated via `EnumAdapterByLuid`, a `wgpu::Adapter` for the
 # one adapter Rune picks through DXGI, with no device made on the others, `crates/rune-gpu/src/pick.rs`), pre-`CreateSwapChainFor*` `EnumAdapterByLuid` guard in `dx12::Surface::configure` (preventing Windows 11 `dxgi!InternalGetAdapterDesc` null-deref), FXC loaded on
@@ -163,24 +163,11 @@ naga = { path = "vendor/naga" }
 # and nine shell DLLs, before every window's first frame), a window given a position is made there, so it is
 # born at that display's scale instead of crossing to it and being resized, and Windows system DLLs
 # (`uxtheme.dll`, `user32.dll`, `shcore.dll`, `ntdll.dll`) load via `LoadLibraryExA` with
-# `LOAD_LIBRARY_SEARCH_SYSTEM32`; and
-# `WindowExtWayland::content_corner_radius` tells an app the radius its content leaves its bottom
-# corners to while a client-side frame rounds the window (see `vendor/sctk-adwaita`); and on a Wayland
-# compositor without the decoration protocol the client-side frame's two system reads start with
-# the event loop (`sctk_adwaita::read_system_config_early`). Re-made by
-# `scripts/vendor-winit.sh <version>` when winit is bumped; apps that build Rune patch it too.
+# `LOAD_LIBRARY_SEARCH_SYSTEM32`; plus Wayland `xdg-toplevel-icon-v1`, `wayland_wm_state`,
+# `xdg_surface` / `wayland_window_geometry`, pointer gestures/warp, X11 XSync/IME/DND, and macOS
+# IME/swipe/fullscreen fixes. Re-made by `scripts/vendor-winit.sh <version>` when winit is bumped;
+# apps that build Rune patch it too.
 winit = { path = "vendor/winit" }
-# sctk-adwaita as published plus `vendor/sctk-adwaita.patch`: the visible one-point border a
-# Wayland client-side frame draws follows the window's rounded bottom corners, as the headerbar it
-# draws above them rounds the top two, instead of drawing a square L over the shadow's rounded
-# cut-out; and `AdwaitaFrame::content_corner_radius` says what radius the content's own bottom
-# corners take, for the app to clear outside (`window/surface/corners.rs`); and
-# `read_system_config_early` starts the first frame's system reads (colour scheme and button
-# layout via `dbus-send`, plus the `ab_glyph` titlebar font via `gsettings` and `fc-match` when
-# enabled) on threads of their own instead of in the window's first configure. Re-made by
-# `scripts/vendor-sctk-adwaita.sh <version>` when sctk-adwaita is bumped; apps that build Rune
-# patch it too.
-sctk-adwaita = { path = "vendor/sctk-adwaita" }
 # parley_engine as published plus `vendor/parley_engine.patch`: UAX #9 rule L1 for a paragraph's
 # trailing whitespace and isolates (BidiTest.txt 770,241 of 770,241; 644,283 without it), and
 # shaping that stops redoing work from the same inputs: an analyzer keeps the ICU segmenters it

@@ -119,13 +119,14 @@ pub trait WindowExtWayland {
     fn wayland_window_geometry(&self) -> Option<(i32, i32, u32, u32)>;
 
     /// Rune: the radius, in logical points, of the arc the window's content takes at its bottom
-    /// corners. A client-side frame (`sctk-adwaita`) draws a one-point border around the window
-    /// and rounds its corners while it floats, so the content's own square corners would show
-    /// past it.
-    ///
-    /// Zero when the frame draws the window square (maximized or tiled), when no client-side
-    /// frame is drawn (server side decorations, or decorations off), and on X11.
+    /// corners while floating under a Wayland client-side frame (`0.0` when maximized, tiled,
+    /// full screen, server-decorated, borderless, or on X11).
     fn content_corner_radius(&self) -> f32;
+
+    /// Rune: sets the floating bottom corner radius (in logical points) that Rune's own Wayland
+    /// client-side frame clears, updating `wl_surface.set_opaque_region` so the compositor blends
+    /// only the rounded bottom corner squares.
+    fn set_content_corner_radius(&self, radius: f32);
 
     /// Rune: whether a client-side frame draws the window's decorations, true whatever state the
     /// frame is in: a maximized, tiled or fullscreen window keeps its frame, which hides parts of
@@ -185,6 +186,19 @@ impl WindowExtWayland for Window {
             crate::platform_impl::Window::X(_) => 0.,
             #[cfg(wayland_platform)]
             crate::platform_impl::Window::Wayland(window) => window.content_corner_radius(),
+        }
+    }
+
+    #[inline]
+    fn set_content_corner_radius(&self, radius: f32) {
+        #[allow(clippy::single_match)]
+        match &self.window {
+            #[cfg(x11_platform)]
+            crate::platform_impl::Window::X(_) => {
+                let _ = radius;
+            },
+            #[cfg(wayland_platform)]
+            crate::platform_impl::Window::Wayland(window) => window.set_content_corner_radius(radius),
         }
     }
 

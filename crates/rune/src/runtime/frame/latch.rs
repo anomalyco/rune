@@ -497,7 +497,13 @@ impl RuntimeCore {
         if let Some(cursor) = tx.take_cold(|cold| &mut cold.cursor_override) {
             self.pointer.cursor_override = cursor;
         }
-        if let Some(title) = tx.take_cold(|cold| &mut cold.title) { self.host.window_title.set(title); }
+        if let Some(title) = tx.take_cold(|cold| &mut cold.title) {
+            let changed = self.host.window_title.current() != Some(title.as_str());
+            self.host.window_title.set(title);
+            if changed && self.host.titlebar.caption.is_some_and(|c| c.system_bar) {
+                self.commit.dirty = true;
+            }
+        }
         if let Some(scheme) = tx.take_cold(|cold| &mut cold.color_scheme) { self.set_color_scheme(scheme); self.host.window_color_scheme = Some(scheme); }
         if let Some(backdrop) = tx.take_cold(|cold| &mut cold.window_backdrop) { self.host.window_backdrop_request = Some(backdrop); }
         if let Some(transparent) = tx.take_cold(|cold| &mut cold.window_transparent) { self.host.window_transparent_request = Some(transparent); }

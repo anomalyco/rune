@@ -186,7 +186,7 @@ impl RuntimeCore {
             motion: full.then_some(&self.motion),
         });
         if !full {
-            (m.window_key, m.display_features, m.caption, m.server_resize_edges, m.system_languages, m.system_hour_cycle) = (None, None, None, None, None, None);
+            (m.window_key, m.window_title, m.display_features, m.caption, m.server_resize_edges, m.system_languages, m.system_hour_cycle) = (None, None, None, None, None, None, None);
             (m.pointer_locked, m.keyboard_cues, m.caption_dark) = (false, false, false);
             (m.titlebar_inset, m.defaults) = (0.0, cx::ViewDefaults::default());
             m.keyboard_inset_read = Rc::new(std::cell::Cell::new(false));
@@ -315,16 +315,11 @@ impl Measurement<'_> {
     }
 
     fn wrap_root_chrome(&self, root: El, cx: cx::CxCore) -> (El, cx::CxCore) {
-        // The Windows caption buttons go over everything the view drew, in a frame around it.
+        // Caption buttons (and Rune's Linux GPU system headerbar) wrap the view's root.
         if let Some(caption) = &self.caption {
             let symbol = cx.caption_color.unwrap_or(if self.caption_dark { Color::WHITE } else { Color::BLACK });
-            // At the height this run sets (`Cx::titlebar_height`, a zoom's), in this commit: the
-            // window's frame takes it after, and drawing the old one first would spring the buttons
-            // to the new one, at launch and on every zoom step.
-            let height = cx.titlebar.height.or(cx.titlebar.titlebar.map(|t| t.height())).unwrap_or(caption.height);
-            let hidden = caption.hidden || cx.titlebar.titlebar.is_some_and(|t| !t.has_controls());
-            let caption = crate::titlebar::Caption { height, hidden, ..*caption };
-            return (crate::titlebar::frame(root, &caption, symbol, (self.env.scale, self.zoom), self.content_sizing.fits_height()), cx);
+            let caption = caption.with_view_titlebar(cx.titlebar);
+            return (crate::titlebar::frame(root, &caption, self.window_title, self.caption_dark, symbol, (self.env.scale, self.zoom), self.content_sizing.fits_height()), cx);
         }
         if let Some(sides) = self.server_resize_edges {
             return (crate::titlebar::resize_edges_frame(root, sides, self.zoom, self.content_sizing.fits_height()), cx);

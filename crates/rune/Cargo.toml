@@ -234,23 +234,14 @@ speech = ["dep:rune-speech"]
 # dictionary loader are not compiled and `El::spellcheck` falls back to a no-op on Linux and web.
 # No effect on Windows (`ISpellChecker`) or macOS (`NSSpellChecker`).
 hunspell = ["rune-spell/hunspell"]
-# Linux/Wayland: draw Adwaita client-side window frames and buttons on compositors without
-# server-side decorations (such as GNOME), via `winit/wayland-csd-adwaita-notitle` (`sctk-adwaita`
-# and `tiny-skia`). On by default and implied by `wayland-csd-title`. Disable with
-# `default-features = false` to omit `sctk-adwaita` in custom-chrome (`App::titlebar` / borderless)
-# Linux builds, or re-enable without `wayland-csd-title` for size-minimal system-decorated builds
-# that want titleless Adwaita frames without `ab_glyph`. No effect on other platforms or
-# compositors that draw server-side decorations.
-wayland-csd-frame = ["winit/wayland-csd-adwaita-notitle"]
-# Linux/Wayland: render window titles in `sctk-adwaita`'s client-side headerbar on compositors
-# without server-side decorations (such as GNOME), via `winit/wayland-csd-adwaita` (`ab_glyph`,
-# `ttf-parser`, and a 31 KB fallback Cantarell font). On by default so plain system-decorated
-# windows show their `AppSpec` / `Window::set_title` title out of the box; implies
-# `wayland-csd-frame`. Disable with `default-features = false` (optionally re-enabling
-# `wayland-csd-frame` alone for titleless Adwaita frames without `ab_glyph`) for custom-chrome or
-# size-minimal Linux builds. No effect on other platforms or compositors that draw server-side
-# decorations.
-wayland-csd-title = ["wayland-csd-frame", "winit/wayland-csd-adwaita"]
+# Linux/Wayland compatibility feature (no-op). Rune now renders its own GPU Linux/Wayland system
+# headerbar directly on compositors without server-side decorations (`zxdg_decoration_manager_v1`
+# absent) without `sctk-adwaita` or `ab_glyph`. Retained in `default` so downstream manifests
+# naming this feature keep building with zero changes.
+wayland-csd-frame = []
+# Linux/Wayland compatibility feature (no-op, implies `wayland-csd-frame`). Rune's GPU Linux
+# system headerbar always renders the window title without `sctk-adwaita` or `ab_glyph`.
+wayland-csd-title = ["wayland-csd-frame"]
 # Linux desktop services over D-Bus (zbus over async-io): the desktop's light or dark preference
 # (the Settings portal), the system tray (`Tray`), global shortcuts on Wayland (the
 # GlobalShortcuts portal), the Secret Service (`rune::credentials`) and, with `native-file-dialog`,
@@ -335,9 +326,8 @@ rune-text = { workspace = true }
 rune-transfer = { workspace = true }
 # Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
 wgpu = { workspace = true, features = ["std", "wgsl"] }
-# Wayland client-side decorations are gated behind the default `wayland-csd-frame` and
-# `wayland-csd-title` features so custom-chrome Linux builds with `default-features = false`
-# omit `sctk-adwaita`.
+# Rune draws its own GPU Linux/Wayland client-side frame when `zxdg_decoration_manager_v1` is
+# absent, so `winit` never enables its built-in Adwaita CSD features.
 winit = { workspace = true, features = ["rwh_06", "wayland", "wayland-dlopen"] }
 taffy = { workspace = true, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
 parley = { workspace = true, features = ["std"] }
