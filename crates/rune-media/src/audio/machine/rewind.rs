@@ -362,6 +362,73 @@ pub(super) fn resume_phase(phase: &mut Phase, latency: u64, now: Instant) -> Eff
     }
 }
 
+impl Phase {
+    /// Total stream frames written to the OS device in the current segment (including unheard
+    /// device-buffered tail frames preserved across pause or interruption).
+    pub(crate) fn total_written_frames(&self) -> u64 {
+        match *self {
+            Self::Playing {
+                segment_base,
+                written,
+                pending,
+                ..
+            }
+            | Self::Draining {
+                segment_base,
+                written,
+                pending,
+                ..
+            } => match pending {
+                Some(PendingDevice::PauseRewind { total_written, .. }) => total_written,
+                Some(PendingDevice::FlushOnly) => 0,
+                None => segment_base.saturating_add(written),
+            },
+            Self::Interrupted { total_written, .. } => total_written,
+            Self::Paused { heard, pending, .. } => match pending {
+                Some(PendingDevice::PauseRewind { total_written, .. }) => total_written,
+                _ => heard,
+            },
+            Self::Ended { heard } | Self::DeviceLost { heard, .. } => heard,
+        }
+    }
+
+    /// Switches a pull-mode phase whose render cursor was just rolled back to `heard` out of
+    /// draining so the render callback re-renders the unheard tail and reaches EOF naturally.
+    pub(crate) fn clear_draining_for_pull_rewind(&mut self) {
+        match *self {
+            Self::Draining {
+                heard,
+                written: 0,
+                segment_base,
+                latency: 0,
+                anchor_at,
+                anchor_heard,
+                pending,
+                ..
+            } => {
+                *self = Self::Playing {
+                    heard,
+                    written: 0,
+                    segment_base,
+                    latency: 0,
+                    anchor_at,
+                    anchor_heard,
+                    started: false,
+                    underrun: false,
+                    pending,
+                };
+            }
+            Self::Paused {
+                ref mut resume_draining,
+                ..
+            } => {
+                *resume_draining = false;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The tail the device never played goes back ahead of the unread ring.
 fn rewind_unheard(total_written: u64, final_heard: u64) -> Effects<Effect> {
     let unheard = total_written.saturating_sub(final_heard);

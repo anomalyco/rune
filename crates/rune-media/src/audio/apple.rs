@@ -335,12 +335,14 @@ impl CoreAudioSink {
     }
 
     fn check_rebind(&self) -> Result<(), SinkError> {
-        // On iOS, defer rebind while an interruption (phone call, Siri, alarm) is still active so
-        // `AVAudioSession::setActive:YES` does not fail mid-interruption and transition to Lost.
-        if self.is_session_interrupted() {
-            return Ok(());
-        }
         if let Some(msg) = rebind_message(self.pool.rebind_reason.load(Ordering::Acquire)) {
+            // Check `is_session_interrupted()` AFTER observing `rebind_reason` (Acquire):
+            // `interruption_began` sets `interruption_pending` before `interruption_ended`
+            // publishes `rebind_reason` (Release), so rapid begin+end is guaranteed to defer
+            // here and transition through `Interrupted` -> `Resumed` instead of silently rebinding.
+            if self.is_session_interrupted() {
+                return Ok(());
+            }
             return Err(SinkError::Rebind(msg.to_owned()));
         }
         Ok(())

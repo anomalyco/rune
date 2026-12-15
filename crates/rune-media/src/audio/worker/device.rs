@@ -47,6 +47,7 @@ impl DriverState {
 
         let now = (shared.clock)();
         finish_step(shared, |g| {
+            let prev_drain_end = if pull_mode { g.render.drain_end() } else { None };
             let outcome = apply_event(
                 g,
                 old_rate,
@@ -66,6 +67,9 @@ impl DriverState {
             }
             if pull_mode {
                 g.render.rollback_to(g.phase.heard_floor());
+                if let Some(end) = prev_drain_end {
+                    g.render.set_drain_end(end);
+                }
             }
             outcome
         })
@@ -151,6 +155,9 @@ impl DriverState {
         let lat_res = flush_res.and_then(|()| dev.latency_frames());
         if let Err(SinkError::Rebind(reason)) = lat_res {
             return self.rebind_device(shared, reason);
+        }
+        if dev.is_interrupted() {
+            return self.record_interrupted(shared);
         }
         let now = (shared.clock)();
         let sample_rate = shared.sample_rate();

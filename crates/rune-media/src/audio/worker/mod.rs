@@ -522,6 +522,7 @@ fn clamp_channels(candidate: u16, fallback: u16) -> u16 {
 }
 
 pub(super) fn apply_event(g: &mut Inner, sample_rate: u32, event: Event) -> StepOutcome {
+    let is_finish = matches!(event, Event::Finish { .. });
     let mut wake_worker = false;
     let mut tell_waker = None;
     for effect in step(&mut g.phase, sample_rate, event) {
@@ -546,6 +547,13 @@ pub(super) fn apply_event(g: &mut Inner, sample_rate: u32, event: Event) -> Step
                 tell_waker = Some(g.event_generation);
             }
         }
+    }
+    if is_finish
+        && g.pull_mode
+        && g.phase.rejects_push_draining()
+        && !matches!(g.phase, Phase::Ended { .. })
+    {
+        g.render.set_drain_end(g.phase.total_written_frames());
     }
     StepOutcome {
         wake_worker,

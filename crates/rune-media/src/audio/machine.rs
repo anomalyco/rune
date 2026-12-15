@@ -211,42 +211,6 @@ impl Phase {
         matches!(self, Self::DeviceLost { .. })
     }
 
-    /// Switches a pull-mode phase whose render cursor was just rolled back to `heard` out of
-    /// draining so the render callback re-renders the unheard tail and reaches EOF naturally.
-    pub(crate) fn clear_draining_for_pull_rewind(&mut self) {
-        match *self {
-            Self::Draining {
-                heard,
-                written: 0,
-                segment_base,
-                latency: 0,
-                anchor_at,
-                anchor_heard,
-                pending,
-                ..
-            } => {
-                *self = Self::Playing {
-                    heard,
-                    written: 0,
-                    segment_base,
-                    latency: 0,
-                    anchor_at,
-                    anchor_heard,
-                    started: false,
-                    underrun: false,
-                    pending,
-                };
-            }
-            Self::Paused {
-                ref mut resume_draining,
-                ..
-            } => {
-                *resume_draining = false;
-            }
-            _ => {}
-        }
-    }
-
     /// Pending device flush/rewind action, if any.
     pub(crate) fn pending_device(&self) -> Option<PendingDevice> {
         match *self {

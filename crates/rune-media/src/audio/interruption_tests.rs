@@ -623,3 +623,80 @@ fn rapid_interruption_begin_and_end_before_worker_polls_emits_both_events() {
     combined.extend_from_slice(&h2.captured_i16());
     assert_eq!(combined, samples);
 }
+
+#[test]
+fn continuous_pull_callback_explicit_finish_interruption_ends_at_exact_boundary() {
+    let clock = FakeClock::new();
+    let (h1, d1) = FakeHandle::new(4);
+    let (h2, d2) = FakeHandle::new(4);
+    // Default 48 kHz pull quantum is 240 frames -> 2 quanta = 480 frames accepted on h1.
+    // With latency = 300: 180 heard and 300 unheard (240 + 60 across two quanta on h2, exercising
+    // both multi-quantum and sub-quantum drain_end capping).
+    h1.set_latency(300);
+    h1.set_permits(Some(2));
+    h2.set_latency(300);
+
+    let cb_calls = Arc::new(AtomicUsize::new(0));
+    let cb_calls_inner = cb_calls.clone();
+    let spec = AudioOutputSpec::new(SampleFormat::F32, 48_000, 1)
+        .on_render(move |dst, info| {
+            cb_calls_inner.fetch_add(1, Ordering::SeqCst);
+            // Continuous synthesizer: always fills the entire slice and never calls finish().
+            for (i, sample) in dst.iter_mut().enumerate() {
+                *sample = ((info.frame_index() + i as u64) as f32) / 1_000.0;
+            }
+            dst.len()
+        })
+        .validate()
+        .unwrap();
+
+    let audio = AudioOutput::from_device_with_reopen(
+        spec,
+        d1,
+        single_reopen(d2, 48_000, 1),
+        clock.clock_fn(),
+    )
+    .unwrap();
+    audio.play();
+    wait_until("480 continuous pull frames accepted", || {
+        audio.accepted_frames() == 480 && audio.heard_frames() == 180
+    });
+
+    // Caller explicitly finishes the continuous stream -> Draining with 300 unheard frames (180..480).
+    audio.finish();
+    assert_eq!(audio.state(), AudioOutputState::Draining);
+
+    // Mid-drain interruption freezes playback at frame 180.
+    h1.begin_interruption();
+    wait_until("continuous pull interrupted mid-drain", || audio.is_interrupted());
+    assert_eq!(audio.take_events(), vec![AudioEvent::Interrupted]);
+    assert_eq!(audio.heard_frames(), 180);
+
+    // Rebind must re-render ONLY frames 180..480 (240 + 60 across two quanta), then re-enter
+    // Draining and end cleanly at frame 480 instead of running forever.
+    h1.end_interruption_rebind("iOS audio session interruption ended");
+    h1.wait_for("old continuous pull sink dropped", |s| s.dropped);
+    h2.wait_for("rebound sink received exact 300 unheard tail frames", |s| {
+        s.captured.len() == 300 * 4
+    });
+    wait_until("re-entered Draining at exact 480 boundary", || {
+        audio.state() == AudioOutputState::Draining
+    });
+    let calls_at_drain = cb_calls.load(Ordering::SeqCst);
+
+    h2.set_latency(0);
+    wait_until("continuous pull ended cleanly", || {
+        audio.state() == AudioOutputState::Ended
+    });
+    assert_eq!(audio.heard_frames(), 480);
+    assert_eq!(cb_calls.load(Ordering::SeqCst), calls_at_drain);
+    assert_eq!(audio.take_events(), vec![AudioEvent::Resumed, AudioEvent::Ended]);
+
+    let mut combined = h1.captured_f32()[..180].to_vec();
+    combined.extend_from_slice(&h2.captured_f32());
+    assert_eq!(combined.len(), 480);
+    for (idx, got) in combined.iter().enumerate() {
+        let exp = (idx as f32) / 1_000.0;
+        assert!((got - exp).abs() < 1e-6, "frame {idx}: {got} != {exp}");
+    }
+}

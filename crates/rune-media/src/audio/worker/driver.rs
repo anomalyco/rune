@@ -279,9 +279,9 @@ impl DriverState {
         let sample_rate = shared.sample_rate();
         let channels = shared.channels();
         let frame_bytes = shared.frame_bytes();
-        let (info, volume, muted, started) = {
+        let (info, volume, muted, started, drain_remaining) = {
             let now = (shared.clock)();
-            let g = shared.lock_inner();
+            let mut g = shared.lock_inner();
             #[cfg(not(target_arch = "wasm32"))]
             if g.stop {
                 return Work::Exit;
@@ -300,16 +300,28 @@ impl DriverState {
             if g.flush_seq != flush_seq {
                 return Work::Again;
             }
+            let drain_remaining = g.render.remaining_before_drain();
+            if drain_remaining == Some(0) {
+                let outcome = apply_event(&mut g, sample_rate, Event::Finish { now, has_buffered: false });
+                drop(g);
+                shared.tell_if(outcome.tell_waker);
+                return Work::Again;
+            }
             let latency = g.phase.latency_at(now, sample_rate);
             (
                 g.render.info(sample_rate, channels, latency),
                 g.volume,
                 g.muted,
                 started,
+                drain_remaining,
             )
         };
 
         let ch = usize::from(channels);
+        let max_frames = match drain_remaining {
+            Some(rem) => max_frames.min(rem.min(usize::MAX as u64) as usize),
+            None => max_frames,
+        };
         let sample_count = max_frames.saturating_mul(ch).min(self.buffers.render.len());
         let capped_frames = sample_count / ch.max(1);
         if capped_frames == 0 {
