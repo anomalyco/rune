@@ -831,8 +831,10 @@ fn dx12_copy_ring_target_fails_closed_for_non_fifo_present_modes() {
 fn win32_compositor_clock_precedence_latency_and_copy_ring_matrix() {
     use super::damage::copy_ring_target_with_count_and_pacing;
     use super::policy::{
+        Win32ClockKind::{self, DcompCompositorClock, DxgiVblankFallback},
         parse_compositor_clock_env, resolve_present_mode_with_compositor_clock,
-        should_use_win32_compositor_pacer, win32_compositor_clock_default_mailbox,
+        resolve_win32_pacer_clock, select_win32_clock_kind, should_use_win32_compositor_pacer,
+        win32_compositor_clock_default_mailbox,
     };
     use crate::render::CopyRingTarget;
     use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
@@ -846,73 +848,51 @@ fn win32_compositor_clock_precedence_latency_and_copy_ring_matrix() {
     assert_eq!(parse_compositor_clock_env(""), None);
     assert_eq!(parse_compositor_clock_env("maybe"), None);
 
-    // Default (None) stays off on Win10 & Win11; Win10 stays off even with =1.
-    assert!(!win32_compositor_clock_default_mailbox(None, true, wgpu::Backend::Dx12));
-    assert!(!win32_compositor_clock_default_mailbox(Some(false), true, wgpu::Backend::Dx12));
-    assert!(!win32_compositor_clock_default_mailbox(Some(true), false, wgpu::Backend::Dx12));
-    assert!(!win32_compositor_clock_default_mailbox(Some(true), true, wgpu::Backend::Vulkan));
-    assert!(win32_compositor_clock_default_mailbox(Some(true), true, wgpu::Backend::Dx12));
+    // Backend selection: Win11 DComp > Win10 DXGI WaitForVBlank fallback > None.
+    assert_eq!(select_win32_clock_kind(true, true), DcompCompositorClock);
+    assert_eq!(select_win32_clock_kind(true, false), DcompCompositorClock);
+    assert_eq!(select_win32_clock_kind(false, true), DxgiVblankFallback);
+    assert_eq!(select_win32_clock_kind(false, false), Win32ClockKind::None);
+
+    // Default (None) keeps AutoVsync on both Win10 and Win11; =1 promotes DX12 on Win10 & Win11.
+    for kind in [DcompCompositorClock, DxgiVblankFallback] {
+        assert!(!win32_compositor_clock_default_mailbox(None, kind, wgpu::Backend::Dx12));
+        assert!(!win32_compositor_clock_default_mailbox(Some(false), kind, wgpu::Backend::Dx12));
+        assert!(!win32_compositor_clock_default_mailbox(Some(true), kind, wgpu::Backend::Vulkan));
+        assert!(win32_compositor_clock_default_mailbox(Some(true), kind, wgpu::Backend::Dx12));
+    }
+    assert!(!win32_compositor_clock_default_mailbox(Some(true), Win32ClockKind::None, wgpu::Backend::Dx12));
 
     let dx12 = &[Mailbox, Fifo, Immediate][..];
     let dx12_no_mailbox = &[Fifo, Immediate][..];
 
     // Precedence: RUNE_PRESENT_MODE > RUNE_VSYNC > builder present_mode > RUNE_WIN32_COMPOSITOR_CLOCK=1 > AutoVsync.
-    assert_eq!(
-        resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, None, true, 2, false),
-        AutoVsync,
-        "default unset must keep AutoVsync"
-    );
-    assert_eq!(
-        resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, None, true, 2, true),
-        Mailbox,
-        "RUNE_WIN32_COMPOSITOR_CLOCK=1 promotes Win11 DX12 with frame_latency>=2 to Mailbox"
-    );
-    assert_eq!(
-        resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, None, true, 1, true),
-        AutoVsync,
-        "frame_latency <= 1 must stay AutoVsync/Fifo even with RUNE_WIN32_COMPOSITOR_CLOCK=1"
-    );
-    assert_eq!(
-        resolve_present_mode_with_compositor_clock(dx12_no_mailbox, false, true, None, None, None, true, 2, true),
-        AutoVsync,
-        "falls back to AutoVsync when Mailbox is not advertised"
-    );
-    assert_eq!(
-        resolve_present_mode_with_compositor_clock(dx12, false, true, Some(Fifo), None, None, true, 2, true),
-        Fifo,
-        "builder .present_mode(Fifo) beats RUNE_WIN32_COMPOSITOR_CLOCK=1"
-    );
-    assert_eq!(
-        resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, Some(false), true, 2, true),
-        AutoNoVsync,
-        "RUNE_VSYNC=0 beats RUNE_WIN32_COMPOSITOR_CLOCK=1"
-    );
-    assert_eq!(
-        resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, Some(true), true, 2, true),
-        AutoVsync,
-        "RUNE_VSYNC=1 beats RUNE_WIN32_COMPOSITOR_CLOCK=1 and must not promote to Mailbox"
-    );
-    assert_eq!(
-        resolve_present_mode_with_compositor_clock(dx12, false, true, None, Some(Fifo), Some(false), true, 2, true),
-        Fifo,
-        "RUNE_PRESENT_MODE beats RUNE_VSYNC and RUNE_WIN32_COMPOSITOR_CLOCK=1"
-    );
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, None, true, 2, false), AutoVsync);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, None, true, 2, true), Mailbox);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, None, true, 1, true), AutoVsync);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12_no_mailbox, false, true, None, None, None, true, 2, true), AutoVsync);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, Some(Fifo), None, None, true, 2, true), Fifo);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, Some(false), true, 2, true), AutoNoVsync);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, Some(true), true, 2, true), AutoVsync);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, Some(Fifo), Some(false), true, 2, true), Fifo);
 
-    // Pacer engagement: engages on Win11 DX12 Mailbox unless RUNE_WIN32_COMPOSITOR_CLOCK=0.
-    assert!(should_use_win32_compositor_pacer(Mailbox, wgpu::Backend::Dx12, true, None));
-    assert!(should_use_win32_compositor_pacer(Mailbox, wgpu::Backend::Dx12, true, Some(true)));
-    assert!(!should_use_win32_compositor_pacer(Mailbox, wgpu::Backend::Dx12, true, Some(false)));
-    assert!(!should_use_win32_compositor_pacer(Mailbox, wgpu::Backend::Dx12, false, Some(true)));
-    assert!(!should_use_win32_compositor_pacer(AutoVsync, wgpu::Backend::Dx12, true, None));
-    assert!(!should_use_win32_compositor_pacer(Fifo, wgpu::Backend::Dx12, true, Some(true)));
+    // Pacer backend resolution: Win11 DComp & Win10 DXGI vblank engage on DX12 Mailbox unless =0.
+    assert_eq!(resolve_win32_pacer_clock(Mailbox, wgpu::Backend::Dx12, DcompCompositorClock, None), DcompCompositorClock);
+    assert_eq!(resolve_win32_pacer_clock(Mailbox, wgpu::Backend::Dx12, DxgiVblankFallback, None), DxgiVblankFallback);
+    assert_eq!(resolve_win32_pacer_clock(Mailbox, wgpu::Backend::Dx12, DxgiVblankFallback, Some(true)), DxgiVblankFallback);
+    assert_eq!(resolve_win32_pacer_clock(Mailbox, wgpu::Backend::Dx12, DxgiVblankFallback, Some(false)), Win32ClockKind::None);
+    assert!(!should_use_win32_compositor_pacer(Mailbox, wgpu::Backend::Dx12, DcompCompositorClock, Some(false)));
+    assert!(!should_use_win32_compositor_pacer(Mailbox, wgpu::Backend::Dx12, Win32ClockKind::None, Some(true)));
+    assert!(!should_use_win32_compositor_pacer(AutoVsync, wgpu::Backend::Dx12, DxgiVblankFallback, None));
+    assert!(!should_use_win32_compositor_pacer(Fifo, wgpu::Backend::Dx12, DcompCompositorClock, Some(true)));
 
-    // CopyRingTarget: compositor-paced 1-per-tick Mailbox gets Preserving; unpaced/urgent fails closed.
+    // CopyRingTarget: Win11 DComp allows Preserving; Win10 scanout WaitForVBlank forces NonPreserving.
     assert_eq!(
-        copy_ring_target_with_count_and_pacing(Some(3), 9, Mailbox, true, true),
+        copy_ring_target_with_count_and_pacing(Some(3), 9, Mailbox, true, DcompCompositorClock.allows_preserving_copy_ring()),
         CopyRingTarget::Preserving { generation: 9, buffer_count: 3 }
     );
     assert_eq!(
-        copy_ring_target_with_count_and_pacing(Some(3), 9, Mailbox, true, false),
+        copy_ring_target_with_count_and_pacing(Some(3), 9, Mailbox, true, DxgiVblankFallback.allows_preserving_copy_ring()),
         CopyRingTarget::NonPreserving
     );
     for mode in [Immediate, AutoNoVsync, FifoRelaxed] {
