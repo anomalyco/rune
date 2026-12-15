@@ -1,0 +1,469 @@
+//! DOM pointer, coalesced move, wheel, keyboard, and focus listeners for a Web canvas.
+
+use std::any::Any;
+use std::cell::{Cell, OnceCell};
+use std::rc::Rc;
+
+use bitflags::bitflags;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::prelude::wasm_bindgen;
+use wasm_bindgen::{JsCast, JsValue};
+use web_sys::{
+    Event, FocusEvent, HtmlCanvasElement, KeyboardEvent, MouseEvent, PointerEvent, WheelEvent,
+    Window,
+};
+
+use crate::dpi::{LogicalPosition, PhysicalPosition, Position};
+use crate::event::{
+    DeviceEvent, DeviceId, ElementState, Force, MouseButton, MouseScrollDelta, RawKeyEvent, Touch,
+    TouchPhase, WindowEvent,
+};
+use crate::keyboard::{Modifiers, ModifiersState};
+
+use super::canvas::EventListenerHandle;
+use super::{BrowserEngine, browser_engine, keyboard, scale_factor};
+
+bitflags! {
+    /// W3C Pointer Events `buttons` bitmask.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct ButtonsState: u16 {
+        const LEFT    = 0b00001;
+        const RIGHT   = 0b00010;
+        const MIDDLE  = 0b00100;
+        const BACK    = 0b01000;
+        const FORWARD = 0b10000;
+    }
+}
+
+impl From<MouseButton> for ButtonsState {
+    fn from(btn: MouseButton) -> Self {
+        match btn {
+            MouseButton::Left => Self::LEFT,
+            MouseButton::Right => Self::RIGHT,
+            MouseButton::Middle => Self::MIDDLE,
+            MouseButton::Back => Self::BACK,
+            MouseButton::Forward => Self::FORWARD,
+            MouseButton::Other(bits) => Self::from_bits_retain(bits),
+        }
+    }
+}
+
+pub(crate) fn mouse_button_id(btn: MouseButton) -> u32 {
+    match btn {
+        MouseButton::Left => 0,
+        MouseButton::Right => 1,
+        MouseButton::Middle => 2,
+        MouseButton::Back => 3,
+        MouseButton::Forward => 4,
+        MouseButton::Other(v) => u32::from(v),
+    }
+}
+
+pub(crate) fn mouse_buttons(event: &MouseEvent) -> ButtonsState {
+    ButtonsState::from_bits_retain(event.buttons())
+}
+
+pub(crate) fn mouse_button(event: &MouseEvent) -> Option<MouseButton> {
+    match event.button() {
+        -1 => None,
+        0 => Some(MouseButton::Left),
+        1 => Some(MouseButton::Middle),
+        2 => Some(MouseButton::Right),
+        3 => Some(MouseButton::Back),
+        4 => Some(MouseButton::Forward),
+        n => u16::try_from(n).ok().map(MouseButton::Other),
+    }
+}
+
+pub(crate) fn mouse_offset_position(event: &MouseEvent) -> LogicalPosition<f64> {
+    #[wasm_bindgen]
+    extern "C" {
+        type MouseEventOffsetExt;
+        #[wasm_bindgen(method, getter, js_name = offsetX)]
+        fn offset_x(this: &MouseEventOffsetExt) -> f64;
+        #[wasm_bindgen(method, getter, js_name = offsetY)]
+        fn offset_y(this: &MouseEventOffsetExt) -> f64;
+    }
+    let ext: &MouseEventOffsetExt = event.unchecked_ref();
+    LogicalPosition::new(ext.offset_x(), ext.offset_y())
+}
+
+pub(crate) fn mouse_client_position(event: &MouseEvent) -> LogicalPosition<f64> {
+    #[wasm_bindgen]
+    extern "C" {
+        type MouseEventClientExt;
+        #[wasm_bindgen(method, getter, js_name = clientX)]
+        fn client_x(this: &MouseEventClientExt) -> f64;
+        #[wasm_bindgen(method, getter, js_name = clientY)]
+        fn client_y(this: &MouseEventClientExt) -> f64;
+    }
+    let ext: &MouseEventClientExt = event.unchecked_ref();
+    LogicalPosition::new(ext.client_x(), ext.client_y())
+}
+
+/// Samples the canvas padding-box origin once per outer `pointermove` so coalesced coordinates
+/// avoid per-sample layout hit-tests and WebKit/Gecko undispatched-event offset jumps.
+pub(crate) fn canvas_origin(canvas: &HtmlCanvasElement) -> LogicalPosition<f64> {
+    let rect = canvas.get_bounding_client_rect();
+    LogicalPosition::new(
+        rect.left() + f64::from(canvas.client_left()),
+        rect.top() + f64::from(canvas.client_top()),
+    )
+}
+
+pub(crate) fn mouse_position_in_origin(
+    event: &MouseEvent,
+    origin: LogicalPosition<f64>,
+) -> LogicalPosition<f64> {
+    let client = mouse_client_position(event);
+    LogicalPosition::new(client.x - origin.x, client.y - origin.y)
+}
+
+pub(crate) fn has_coalesced_events_support(event: &PointerEvent) -> bool {
+    thread_local! {
+        static SUPPORTED: OnceCell<bool> = const { OnceCell::new() };
+    }
+    SUPPORTED.with(|cell| {
+        *cell.get_or_init(|| {
+            #[wasm_bindgen]
+            extern "C" {
+                type CoalescedExt;
+                #[wasm_bindgen(method, getter, js_name = getCoalescedEvents)]
+                fn get_coalesced(this: &CoalescedExt) -> JsValue;
+            }
+            !event.unchecked_ref::<CoalescedExt>().get_coalesced().is_undefined()
+        })
+    })
+}
+
+/// Yields coalesced pointer samples when supported and non-empty, falling back to `[event]`
+/// (for Safari/iOS where `getCoalescedEvents()` is absent or returns an empty array).
+pub(crate) fn pointer_move_events(event: PointerEvent) -> Vec<PointerEvent> {
+    if has_coalesced_events_support(&event) {
+        let coalesced = event.get_coalesced_events();
+        if coalesced.length() > 0 {
+            return coalesced.into_iter().map(PointerEvent::unchecked_from_js).collect();
+        }
+    }
+    vec![event]
+}
+
+/// Browser-normalized pointer delta extractor (Gecko coalesced `clientX/Y` workaround).
+pub(crate) enum MouseDelta {
+    Chromium,
+    Gecko { old_position: LogicalPosition<f64>, old_delta: LogicalPosition<f64> },
+    Other,
+}
+
+impl MouseDelta {
+    pub(crate) fn init(window: &Window, event: &PointerEvent) -> Self {
+        match browser_engine(window) {
+            Some(BrowserEngine::Chromium) => Self::Chromium,
+            Some(BrowserEngine::Gecko) if has_coalesced_events_support(event) => Self::Gecko {
+                old_position: mouse_client_position(event),
+                old_delta: LogicalPosition::new(f64::from(event.movement_x()), f64::from(event.movement_y())),
+            },
+            _ => Self::Other,
+        }
+    }
+
+    pub(crate) fn delta(&mut self, event: &MouseEvent) -> Position {
+        match self {
+            Self::Chromium => PhysicalPosition::new(event.movement_x(), event.movement_y()).into(),
+            Self::Gecko { old_position, old_delta } => {
+                let new_position = mouse_client_position(event);
+                let dx = new_position.x - old_position.x + old_delta.x;
+                let dy = new_position.y - old_position.y + old_delta.y;
+                *old_position = new_position;
+                *old_delta = LogicalPosition::new(0.0, 0.0);
+                LogicalPosition::new(dx, dy).into()
+            }
+            Self::Other => LogicalPosition::new(f64::from(event.movement_x()), f64::from(event.movement_y())).into(),
+        }
+    }
+}
+
+pub(crate) fn wheel_delta(window: &Window, event: &WheelEvent) -> Option<MouseScrollDelta> {
+    let (x, y) = (-event.delta_x(), -event.delta_y());
+    match event.delta_mode() {
+        WheelEvent::DOM_DELTA_LINE => Some(MouseScrollDelta::LineDelta(x as f32, y as f32)),
+        WheelEvent::DOM_DELTA_PIXEL => {
+            Some(MouseScrollDelta::PixelDelta(LogicalPosition::new(x, y).to_physical(scale_factor(window))))
+        }
+        _ => None,
+    }
+}
+
+fn modifiers_from_flags(
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    meta: bool,
+    get_state: impl Fn(&str) -> bool,
+) -> ModifiersState {
+    let mut state = ModifiersState::empty();
+    if shift { state |= ModifiersState::SHIFT; }
+    if ctrl { state |= ModifiersState::CONTROL; }
+    if alt { state |= ModifiersState::ALT; }
+    if meta { state |= ModifiersState::SUPER; }
+    if get_state("CapsLock") { state |= ModifiersState::CAPS_LOCK; }
+    if get_state("NumLock") { state |= ModifiersState::NUM_LOCK; }
+    if get_state("ScrollLock") { state |= ModifiersState::SCROLL_LOCK; }
+    if get_state("AltGraph") { state |= ModifiersState::ALT_GRAPH; }
+    if get_state("Hyper") { state |= ModifiersState::HYPER; }
+    state
+}
+
+pub(crate) fn keyboard_modifiers(e: &KeyboardEvent) -> ModifiersState {
+    modifiers_from_flags(e.shift_key(), e.ctrl_key(), e.alt_key(), e.meta_key(), |k| e.get_modifier_state(k))
+}
+
+pub(crate) fn mouse_modifiers(e: &MouseEvent) -> ModifiersState {
+    modifiers_from_flags(e.shift_key(), e.ctrl_key(), e.alt_key(), e.meta_key(), |k| e.get_modifier_state(k))
+}
+
+fn sync_mods(next: ModifiersState, mods: &Cell<ModifiersState>, emit: &dyn Fn(WindowEvent)) {
+    if mods.replace(next) != next {
+        emit(WindowEvent::ModifiersChanged(Modifiers::from(next)));
+    }
+}
+
+/// Owned DOM input listener handles for a single canvas.
+#[derive(Default)]
+pub(crate) struct CanvasInputListeners {
+    handles: Vec<Box<dyn Any>>,
+}
+
+impl CanvasInputListeners {
+    pub(crate) fn clear(&mut self) {
+        self.handles.clear();
+    }
+
+    pub(crate) fn attach(
+        &mut self,
+        window: Window,
+        canvas: HtmlCanvasElement,
+        has_focus: Rc<Cell<bool>>,
+        prevent_default: Rc<Cell<bool>>,
+        emit: Rc<dyn Fn(WindowEvent)>,
+    ) {
+        self.handles.clear();
+        let mods = Rc::new(Cell::new(ModifiersState::empty()));
+        let push_ptr = |h: &mut Vec<Box<dyn Any>>, name: &'static str, cb: Closure<dyn FnMut(PointerEvent)>| {
+            h.push(Box::new(EventListenerHandle::new(canvas.clone(), name, cb)));
+        };
+
+        for (name, enter) in [("pointerover", true), ("pointerout", false)] {
+            push_ptr(&mut self.handles, name, Closure::new({
+                let (mods, emit) = (Rc::clone(&mods), Rc::clone(&emit));
+                move |e: PointerEvent| {
+                    sync_mods(mouse_modifiers(&e), &mods, emit.as_ref());
+                    if e.pointer_type() != "touch" {
+                        let device_id = DeviceId(e.pointer_id() as u64);
+                        emit(if enter { WindowEvent::CursorEntered { device_id } } else { WindowEvent::CursorLeft { device_id } });
+                    }
+                }
+            }));
+        }
+
+        for (name, pressed) in [("pointerdown", true), ("pointerup", false)] {
+            push_ptr(&mut self.handles, name, Closure::new({
+                let (window, canvas, prevent, mods, emit) = (
+                    window.clone(), canvas.clone(), Rc::clone(&prevent_default), Rc::clone(&mods), Rc::clone(&emit),
+                );
+                move |e: PointerEvent| {
+                    if pressed && prevent.get() {
+                        e.prevent_default();
+                        canvas.focus().ok();
+                    }
+                    sync_mods(mouse_modifiers(&e), &mods, emit.as_ref());
+                    let pos = mouse_offset_position(&e).to_physical(scale_factor(&window));
+                    let device_id = DeviceId(e.pointer_id() as u64);
+                    let ptype = e.pointer_type();
+                    if ptype == "touch" {
+                        emit(WindowEvent::Touch(Touch {
+                            device_id,
+                            phase: if pressed { TouchPhase::Started } else { TouchPhase::Ended },
+                            location: pos,
+                            force: Some(Force::Normalized(f64::from(e.pressure()))),
+                            id: e.pointer_id() as u64,
+                        }));
+                    } else if let Some(button) = mouse_button(&e) {
+                        emit(WindowEvent::CursorMoved { device_id, position: pos });
+                        emit(WindowEvent::MouseInput {
+                            device_id,
+                            state: if pressed { ElementState::Pressed } else { ElementState::Released },
+                            button,
+                        });
+                        if pressed && ptype == "mouse" {
+                            canvas.set_pointer_capture(e.pointer_id()).ok();
+                        }
+                    }
+                }
+            }));
+        }
+
+        push_ptr(&mut self.handles, "pointermove", Closure::new({
+            let (window, canvas, prevent, mods, emit) = (
+                window.clone(), canvas.clone(), Rc::clone(&prevent_default), Rc::clone(&mods), Rc::clone(&emit),
+            );
+            move |e: PointerEvent| {
+                sync_mods(mouse_modifiers(&e), &mods, emit.as_ref());
+                let scale = scale_factor(&window);
+                let device_id = DeviceId(e.pointer_id() as u64);
+                if let Some(button) = mouse_button(&e) {
+                    if prevent.get() {
+                        e.prevent_default();
+                        canvas.focus().ok();
+                    }
+                    let pos = mouse_offset_position(&e).to_physical(scale);
+                    let state = if mouse_buttons(&e).contains(button.into()) { ElementState::Pressed } else { ElementState::Released };
+                    emit(WindowEvent::CursorMoved { device_id, position: pos });
+                    emit(WindowEvent::MouseInput { device_id, state, button });
+                    return;
+                }
+                let origin = canvas_origin(&canvas);
+                let is_touch = e.pointer_type() == "touch";
+                let id = e.pointer_id() as u64;
+                for sample in pointer_move_events(e) {
+                    let pos = mouse_position_in_origin(&sample, origin).to_physical(scale);
+                    if is_touch {
+                        emit(WindowEvent::Touch(Touch {
+                            device_id, phase: TouchPhase::Moved, location: pos,
+                            force: Some(Force::Normalized(f64::from(sample.pressure()))), id,
+                        }));
+                    } else {
+                        emit(WindowEvent::CursorMoved { device_id, position: pos });
+                    }
+                }
+            }
+        }));
+
+        push_ptr(&mut self.handles, "pointercancel", Closure::new({
+            let (window, emit) = (window.clone(), Rc::clone(&emit));
+            move |e: PointerEvent| {
+                if e.pointer_type() == "touch" {
+                    let id = e.pointer_id() as u64;
+                    emit(WindowEvent::Touch(Touch {
+                        device_id: DeviceId(id), phase: TouchPhase::Cancelled,
+                        location: mouse_offset_position(&e).to_physical(scale_factor(&window)),
+                        force: Some(Force::Normalized(f64::from(e.pressure()))), id,
+                    }));
+                }
+            }
+        }));
+
+        self.handles.push(Box::new(EventListenerHandle::new(
+            canvas.clone(), "wheel",
+            Closure::<dyn FnMut(WheelEvent)>::new({
+                let (window, prevent, mods, emit) = (window.clone(), Rc::clone(&prevent_default), Rc::clone(&mods), Rc::clone(&emit));
+                move |e: WheelEvent| {
+                    if prevent.get() { e.prevent_default(); }
+                    sync_mods(mouse_modifiers(&e), &mods, emit.as_ref());
+                    if let Some(delta) = wheel_delta(&window, &e) {
+                        emit(WindowEvent::MouseWheel { device_id: DeviceId::dummy(), delta, phase: TouchPhase::Moved });
+                    }
+                }
+            }),
+        )));
+
+        for (name, state) in [("keydown", ElementState::Pressed), ("keyup", ElementState::Released)] {
+            self.handles.push(Box::new(EventListenerHandle::new(
+                canvas.clone(), name,
+                Closure::<dyn FnMut(KeyboardEvent)>::new({
+                    let (prevent, mods, emit) = (Rc::clone(&prevent_default), Rc::clone(&mods), Rc::clone(&emit));
+                    move |e: KeyboardEvent| {
+                        if prevent.get() { e.prevent_default(); }
+                        sync_mods(keyboard_modifiers(&e), &mods, emit.as_ref());
+                        emit(WindowEvent::KeyboardInput {
+                            device_id: DeviceId::dummy(), event: keyboard::build_key_event(&e, state), is_synthetic: false,
+                        });
+                    }
+                }),
+            )));
+        }
+
+        for (name, focused) in [("focus", true), ("blur", false)] {
+            self.handles.push(Box::new(EventListenerHandle::new(
+                canvas.clone(), name,
+                Closure::<dyn FnMut(FocusEvent)>::new({
+                    let (has_focus, emit) = (Rc::clone(&has_focus), Rc::clone(&emit));
+                    move |_: FocusEvent| { has_focus.set(focused); emit(WindowEvent::Focused(focused)); }
+                }),
+            )));
+        }
+
+        for name in ["touchstart", "touchend", "contextmenu"] {
+            self.handles.push(Box::new(EventListenerHandle::new(
+                canvas.clone(), name,
+                Closure::<dyn FnMut(Event)>::new({
+                    let prevent = Rc::clone(&prevent_default);
+                    move |e: Event| { if prevent.get() { e.prevent_default(); } }
+                }),
+            )));
+        }
+    }
+}
+
+/// Attaches window-wide raw device-event listeners (`pointermove`, `wheel`, `pointerdown/up`,
+/// `keydown/keyup`) gated by `active()`.
+pub(crate) fn attach_global_device_listeners(
+    window: &Window,
+    list: &mut Vec<Box<dyn Any>>,
+    active: Rc<dyn Fn() -> bool>,
+    emit: Rc<dyn Fn(DeviceId, DeviceEvent)>,
+) {
+    list.push(Box::new(EventListenerHandle::new(
+        window.clone(), "pointermove",
+        Closure::<dyn FnMut(PointerEvent)>::new({
+            let (win, active, emit) = (window.clone(), Rc::clone(&active), Rc::clone(&emit));
+            move |e: PointerEvent| {
+                if !active() { return; }
+                let scale = scale_factor(&win);
+                let mut delta = MouseDelta::init(&win, &e);
+                let device_id = DeviceId(e.pointer_id() as u64);
+                for sample in pointer_move_events(e) {
+                    let d = delta.delta(&sample).to_physical::<f64>(scale);
+                    emit(device_id, DeviceEvent::MouseMotion { delta: (d.x, d.y) });
+                }
+            }
+        }),
+    )));
+    list.push(Box::new(EventListenerHandle::new(
+        window.clone(), "wheel",
+        Closure::<dyn FnMut(WheelEvent)>::new({
+            let (win, active, emit) = (window.clone(), Rc::clone(&active), Rc::clone(&emit));
+            move |e: WheelEvent| {
+                if active() && let Some(delta) = wheel_delta(&win, &e) {
+                    emit(DeviceId::dummy(), DeviceEvent::MouseWheel { delta });
+                }
+            }
+        }),
+    )));
+    for (name, state) in [("pointerdown", ElementState::Pressed), ("pointerup", ElementState::Released)] {
+        list.push(Box::new(EventListenerHandle::new(
+            window.clone(), name,
+            Closure::<dyn FnMut(PointerEvent)>::new({
+                let (active, emit) = (Rc::clone(&active), Rc::clone(&emit));
+                move |e: PointerEvent| {
+                    if active() && let Some(btn) = mouse_button(&e) {
+                        emit(DeviceId(e.pointer_id() as u64), DeviceEvent::Button { button: mouse_button_id(btn), state });
+                    }
+                }
+            }),
+        )));
+    }
+    for (name, state) in [("keydown", ElementState::Pressed), ("keyup", ElementState::Released)] {
+        list.push(Box::new(EventListenerHandle::new(
+            window.clone(), name,
+            Closure::<dyn FnMut(KeyboardEvent)>::new({
+                let (active, emit) = (Rc::clone(&active), Rc::clone(&emit));
+                move |e: KeyboardEvent| {
+                    if active() {
+                        emit(DeviceId::dummy(), DeviceEvent::Key(RawKeyEvent { physical_key: keyboard::physical_key(&e.code()), state }));
+                    }
+                }
+            }),
+        )));
+    }
+}

@@ -55,6 +55,28 @@ impl WebCanvasHandle {
     pub fn downcast_ref<C: 'static>(&self) -> Option<&C> {
         (*self.inner).as_any().downcast_ref::<C>()
     }
+
+    /// Borrows the underlying `web_sys::HtmlCanvasElement` on `wasm32`.
+    #[cfg(all(target_arch = "wasm32", feature = "web"))]
+    #[inline]
+    pub fn as_html_canvas(&self) -> Option<&web_sys::HtmlCanvasElement> {
+        self.downcast_ref::<web_sys::HtmlCanvasElement>()
+    }
+
+    /// Clones the underlying `web_sys::HtmlCanvasElement` on `wasm32`.
+    #[cfg(all(target_arch = "wasm32", feature = "web"))]
+    #[inline]
+    pub fn to_html_canvas(&self) -> Option<web_sys::HtmlCanvasElement> {
+        self.downcast_ref::<web_sys::HtmlCanvasElement>().cloned()
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+impl From<web_sys::HtmlCanvasElement> for WebCanvasHandle {
+    #[inline]
+    fn from(canvas: web_sys::HtmlCanvasElement) -> Self {
+        Self::new(canvas)
+    }
 }
 
 impl fmt::Debug for WebCanvasHandle {
@@ -108,6 +130,8 @@ pub struct WebEventLoopConfig {
 /// Web-specific builders on [`WindowAttributes`].
 pub trait WindowAttributesExtWebSys {
     fn with_canvas(self, canvas: Option<WebCanvasHandle>) -> Self;
+    #[cfg(all(target_arch = "wasm32", feature = "web"))]
+    fn with_html_canvas(self, canvas: Option<web_sys::HtmlCanvasElement>) -> Self;
     fn with_canvas_id(self, canvas_id: Option<String>) -> Self;
     fn with_prevent_default(self, prevent_default: bool) -> Self;
     fn with_focusable(self, focusable: bool) -> Self;
@@ -117,6 +141,11 @@ pub trait WindowAttributesExtWebSys {
 impl WindowAttributesExtWebSys for WindowAttributes {
     fn with_canvas(mut self, canvas: Option<WebCanvasHandle>) -> Self {
         self.web.canvas = canvas;
+        self
+    }
+    #[cfg(all(target_arch = "wasm32", feature = "web"))]
+    fn with_html_canvas(mut self, canvas: Option<web_sys::HtmlCanvasElement>) -> Self {
+        self.web.canvas = canvas.map(WebCanvasHandle::new);
         self
     }
     fn with_canvas_id(mut self, canvas_id: Option<String>) -> Self {
@@ -141,6 +170,9 @@ impl WindowAttributesExtWebSys for WindowAttributes {
 pub trait WindowExtWebSys {
     /// Returns the DOM canvas handle backing this window, if running on the Web backend.
     fn canvas(&self) -> Option<WebCanvasHandle>;
+    /// Returns the backing `web_sys::HtmlCanvasElement` on `wasm32`.
+    #[cfg(all(target_arch = "wasm32", feature = "web"))]
+    fn html_canvas(&self) -> Option<web_sys::HtmlCanvasElement>;
     /// Returns the DOM `id` of the backing canvas, if assigned.
     fn canvas_id(&self) -> Option<String>;
     /// Returns whether default browser event handling is prevented on this canvas.
@@ -151,6 +183,10 @@ pub trait WindowExtWebSys {
 
 impl WindowExtWebSys for Window {
     fn canvas(&self) -> Option<WebCanvasHandle> { self.platform().web_canvas() }
+    #[cfg(all(target_arch = "wasm32", feature = "web"))]
+    fn html_canvas(&self) -> Option<web_sys::HtmlCanvasElement> {
+        self.platform().web_canvas().and_then(|handle| handle.to_html_canvas())
+    }
     fn canvas_id(&self) -> Option<String> { self.platform().web_canvas_id() }
     fn prevent_default(&self) -> bool { self.platform().web_prevent_default() }
     fn set_prevent_default(&self, prevent_default: bool) {
@@ -242,6 +278,8 @@ pub fn register_web_listener_detacher(hook: fn()) {
 /// Idempotently detaches all Web DOM listeners, observers, timers, and `requestAnimationFrame`
 /// callbacks registered by the Web windowing backend (no-op off Web).
 pub fn detach_all_web_listeners() {
+    #[cfg(all(target_arch = "wasm32", feature = "web"))]
+    crate::web::detach_all_web_listeners();
     let hook = *WEB_LISTENER_DETACHER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(f) = hook {
         f();

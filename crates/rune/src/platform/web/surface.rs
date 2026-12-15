@@ -3,7 +3,7 @@
 
 use std::{cell::Cell, rc::Rc};
 use wasm_bindgen::JsCast;
-use winit::{event_loop::EventLoopProxy, platform::web::WindowExtWebSys, window::Window};
+use rune_window::{event_loop::EventLoopProxy, platform::web::WindowExtWebSys, window::Window};
 use super::{Running, Wake, gpu, large_viewport, web_math};
 
 /// The overscan a page's canvas carries above and below the window, in CSS points: the distance
@@ -218,11 +218,11 @@ impl Running {
         })
     }
 
-    pub(super) fn resize_surface(&mut self, window: &Window, size: winit::dpi::PhysicalSize<u32>, scale: f32) {
+    pub(super) fn resize_surface(&mut self, window: &Window, size: rune_window::dpi::PhysicalSize<u32>, scale: f32) {
         let _ = self.resize_surface_changed(window, size, scale);
     }
 
-    pub(super) fn resize_surface_changed(&mut self, window: &Window, size: winit::dpi::PhysicalSize<u32>, scale: f32) -> bool {
+    pub(super) fn resize_surface_changed(&mut self, window: &Window, size: rune_window::dpi::PhysicalSize<u32>, scale: f32) -> bool {
         let base_scale = web_math::viewport_keyboard::sanitize_device_scale(scale);
         self.input.device_scale = base_scale;
         let max_dim = self.max_dim();
@@ -232,7 +232,7 @@ impl Running {
             set_band_height(window, band);
             self.app.rt_mut().set_band(band, view);
         }
-        let css_rect = window.canvas().map(|c| {
+        let css_rect = window.html_canvas().map(|c| {
             let r = c.get_bounding_client_rect();
             (r.width() as f32, r.height() as f32)
         });
@@ -365,7 +365,7 @@ impl Running {
         let top = self.app.rt().page_offset();
         if self.band == Some(top) { return; }
         self.band = Some(top);
-        if let Some(canvas) = window.canvas() {
+        if let Some(canvas) = window.html_canvas() {
             canvas.style().set_property("transform", super::page::fmt_translate_y(top).as_str()).ok();
         }
     }
@@ -388,7 +388,7 @@ pub(super) fn band_css(window: &Window, scale: f32, max_dim: u32) -> (f32, f32) 
 
 /// The canvas's CSS height is its band, in points.
 pub(super) fn set_band_height(window: &Window, band: f32) {
-    if let Some(canvas) = window.canvas() {
+    if let Some(canvas) = window.html_canvas() {
         let height = super::page::fmt_px(band);
         if canvas.style().get_property_value("height").unwrap_or_default() != height.as_str() {
             canvas.style().set_property("height", height.as_str()).ok();

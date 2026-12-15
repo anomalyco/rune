@@ -281,21 +281,21 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| crate::input::host_events::mouse_button_core(rt, app, input, control_click))
     }
 
-    pub(super) fn sync_modifiers(&mut self, mods: &mut winit::keyboard::ModifiersState, next: winit::keyboard::ModifiersState) -> bool {
+    pub(super) fn sync_modifiers(&mut self, mods: &mut rune_window::keyboard::ModifiersState, next: rune_window::keyboard::ModifiersState) -> bool {
         self.driver(|rt, app| crate::input::host_events::sync_modifiers(rt, app, mods, next))
     }
 
     pub(super) fn keyboard(
         &mut self,
-        event: &winit::event::KeyEvent,
-        mods: winit::keyboard::ModifiersState,
+        event: &rune_window::event::KeyEvent,
+        mods: rune_window::keyboard::ModifiersState,
     ) -> bool {
         self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, None, false))
     }
 
     pub(super) fn touch_at_with(
         &mut self,
-        touch: &winit::event::Touch,
+        touch: &rune_window::event::Touch,
         time: f64,
         telemetry: Option<crate::el::PointerTelemetry>,
     ) {

@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use winit::keyboard::ModifiersState;
-use winit::window::Window;
+use rune_window::keyboard::ModifiersState;
+use rune_window::window::Window;
 
 use super::{hide_menu, sync_gesture, sync_key, sync_tab_exit, sync_visual_viewport, sync_wheel};
 use crate::platform::web::{Draw, INSETS, LARGE_VIEWPORT, PRIMARY_POINTER, Running, file_dialog, hover_none};
