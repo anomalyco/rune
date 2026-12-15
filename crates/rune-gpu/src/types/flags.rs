@@ -420,3 +420,13 @@ bitflags::bitflags! {
         const NO_DUPLICATE_ANY_HIT_INVOCATION = 1 << 1;
     }
 }
+
+bitflags::bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Ord, Eq, Hash)]
+    pub struct WgslLanguageFeatures: u32 {
+        const ReadOnlyAndReadWriteStorageTextures = 1 << 0;
+        const Packed4x8IntegerDotProduct = 1 << 1;
+        const UnrestrictedPointerParameters = 1 << 2;
+        const PointerCompositeAccess = 1 << 3;
+    }
+}

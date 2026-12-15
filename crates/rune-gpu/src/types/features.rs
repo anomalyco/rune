@@ -202,6 +202,10 @@ feature_consts!(
     ]
 );
 
+/// Raw 128-bit feature bit storage (`[wgpu_bits, webgpu_bits]`) matching `wgpu_types::FeatureBits`.
+#[derive(Default, Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FeatureBits(pub [u64; 2]);
+
 impl Features {
     #[must_use]
     pub const fn empty() -> Self {
@@ -220,8 +224,56 @@ impl Features {
     }
 
     #[must_use]
+    pub const fn bits(&self) -> FeatureBits {
+        FeatureBits([self.features_wgpu.bits(), self.features_webgpu.bits()])
+    }
+
+    #[must_use]
+    pub const fn from_bits(bits: FeatureBits) -> Option<Self> {
+        let Some(features_wgpu) = FeaturesWGPU::from_bits(bits.0[0]) else {
+            return None;
+        };
+        let Some(features_webgpu) = FeaturesWebGPU::from_bits(bits.0[1]) else {
+            return None;
+        };
+        Some(Self {
+            features_wgpu,
+            features_webgpu,
+        })
+    }
+
+    #[must_use]
+    pub const fn from_bits_truncate(bits: FeatureBits) -> Self {
+        Self {
+            features_wgpu: FeaturesWGPU::from_bits_truncate(bits.0[0]),
+            features_webgpu: FeaturesWebGPU::from_bits_truncate(bits.0[1]),
+        }
+    }
+
+    #[must_use]
+    pub const fn from_bits_retain(bits: FeatureBits) -> Self {
+        Self {
+            features_wgpu: FeaturesWGPU::from_bits_retain(bits.0[0]),
+            features_webgpu: FeaturesWebGPU::from_bits_retain(bits.0[1]),
+        }
+    }
+
+    #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.features_wgpu.is_empty() && self.features_webgpu.is_empty()
+    }
+
+    #[must_use]
+    pub const fn is_all(&self) -> bool {
+        self.features_wgpu.is_all() && self.features_webgpu.is_all()
+    }
+
+    #[must_use]
+    pub const fn complement(self) -> Self {
+        Self {
+            features_wgpu: self.features_wgpu.complement(),
+            features_webgpu: self.features_webgpu.complement(),
+        }
     }
 
     #[must_use]
@@ -244,6 +296,11 @@ impl Features {
     pub fn remove(&mut self, other: Self) {
         self.features_wgpu.remove(other.features_wgpu);
         self.features_webgpu.remove(other.features_webgpu);
+    }
+
+    pub fn toggle(&mut self, other: Self) {
+        self.features_wgpu.toggle(other.features_wgpu);
+        self.features_webgpu.toggle(other.features_webgpu);
     }
 
     pub fn set(&mut self, other: Self, value: bool) {
@@ -273,6 +330,52 @@ impl Features {
             features_wgpu: self.features_wgpu.difference(other.features_wgpu),
             features_webgpu: self.features_webgpu.difference(other.features_webgpu),
         }
+    }
+
+    #[must_use]
+    pub const fn symmetric_difference(self, other: Self) -> Self {
+        Self {
+            features_wgpu: self.features_wgpu.symmetric_difference(other.features_wgpu),
+            features_webgpu: self
+                .features_webgpu
+                .symmetric_difference(other.features_webgpu),
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Self> + '_ {
+        self.features_wgpu
+            .iter()
+            .map(|f| Self {
+                features_wgpu: f,
+                features_webgpu: FeaturesWebGPU::empty(),
+            })
+            .chain(self.features_webgpu.iter().map(|f| Self {
+                features_wgpu: FeaturesWGPU::empty(),
+                features_webgpu: f,
+            }))
+    }
+
+    pub fn iter_names(&self) -> impl Iterator<Item = (&'static str, Self)> + '_ {
+        self.features_wgpu
+            .iter_names()
+            .map(|(name, f)| {
+                (
+                    name,
+                    Self {
+                        features_wgpu: f,
+                        features_webgpu: FeaturesWebGPU::empty(),
+                    },
+                )
+            })
+            .chain(self.features_webgpu.iter_names().map(|(name, f)| {
+                (
+                    name,
+                    Self {
+                        features_wgpu: FeaturesWGPU::empty(),
+                        features_webgpu: f,
+                    },
+                )
+            }))
     }
 
     #[must_use]
@@ -383,6 +486,21 @@ impl BitXorAssign for Features {
         self.features_webgpu ^= rhs.features_webgpu;
     }
 }
+impl core::fmt::Display for Features {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut iter = self.iter_names();
+        let mut next = iter.next();
+        while let Some((name, _)) = next {
+            f.write_str(name)?;
+            next = iter.next();
+            if next.is_some() {
+                f.write_str(" | ")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Not for Features {
     type Output = Self;
     #[inline]

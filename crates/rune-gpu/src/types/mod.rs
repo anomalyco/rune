@@ -14,10 +14,11 @@ mod features;
 mod flags;
 mod format;
 mod limits;
-mod macros;
+pub(crate) mod macros;
 mod options;
 mod pipeline;
 mod surface;
+mod texture;
 
 use core::fmt;
 use core::time::Duration;
@@ -33,6 +34,7 @@ pub use limits::*;
 pub use options::*;
 pub use pipeline::*;
 pub use surface::*;
+pub use texture::*;
 
 /// Byte offset into a GPU buffer.
 pub type BufferAddress = u64;

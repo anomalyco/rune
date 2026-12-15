@@ -236,12 +236,18 @@ pub enum SurfaceTarget<'window> {
     Window(Box<dyn WindowHandle + 'window>),
 }
 
+impl<'window> SurfaceTarget<'window> {
+    pub fn from_window_without_display(window: impl WindowHandle + 'window) -> Self {
+        Self::Window(Box::new(window))
+    }
+}
+
 impl<'window, T> From<T> for SurfaceTarget<'window>
 where
-    T: WindowHandle + 'window,
+    T: DisplayAndWindowHandle + 'window,
 {
     fn from(window: T) -> Self {
-        Self::Window(Box::new(window))
+        Self::DisplayAndWindow(Box::new(window))
     }
 }
 

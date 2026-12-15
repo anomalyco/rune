@@ -622,6 +622,15 @@ pub struct RenderBundleDescriptor<L = Label<'static>> {
     pub label: L,
 }
 
+impl<L> RenderBundleDescriptor<L> {
+    #[must_use]
+    pub fn map_label<'a, K>(&'a self, fun: impl FnOnce(&'a L) -> K) -> RenderBundleDescriptor<K> {
+        RenderBundleDescriptor {
+            label: fun(&self.label),
+        }
+    }
+}
+
 impl<T> Default for RenderBundleDescriptor<Option<T>> {
     fn default() -> Self {
         Self { label: None }

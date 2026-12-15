@@ -7,7 +7,7 @@
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use objc2_metal::{MTLDevice, MTLGPUFamily, MTLOrigin, MTLRegion, MTLResource, MTLSize, MTLStorageMode, MTLTexture};
+use objc2_metal::{MTLDevice, MTLGPUFamily, MTLOrigin, MTLRegion, MTLSize, MTLTexture};
 use wgpu::TextureUsages as U;
 
 use crate::lazy_init::Subresource;

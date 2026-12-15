@@ -11,7 +11,6 @@ All workspace members live in the root [`Cargo.toml`](Cargo.toml). Apps depend o
 ### Zero-Rune-dependency base crates
 
 - `crates/rune-motion`: analytic springs, tweens, decay, presence transitions, and `Scene`.
-- `crates/rune-staging`: reused per-frame GPU upload staging chunks and GPU health polling.
 - `crates/rune-taffy`: compact retained layout store (`CompactStyle`, `LayoutStore`) driving Taffy's Flexbox, Grid, and Block solvers.
 - `crates/rune-justify`: total-fit (Knuth–Plass style) paragraph line breaking and word spacing from measured widths.
 - `crates/procwatch`: process footprint, per-thread CPU, counting allocator, byte gauges, and loopback JSON (depends on `libc` only).
@@ -23,11 +22,11 @@ All workspace members live in the root [`Cargo.toml`](Cargo.toml). Apps depend o
 ### Core stack beneath `rune`
 
 ```text
-rune-motion   rune-justify   rune-staging   rune-taffy   rune-preview   procwatch
-    │              │              │              │             │            │
-    ▼              │              │              │             │            │
-rune-core ─────────┼──────────────┼──► rune-gpu (also depends on rune-staging)
-  │   │   │        │              │       │                    │            │
+rune-motion   rune-justify   rune-taffy   rune-preview   procwatch
+    │              │             │             │            │
+    ▼              │             │             │            │
+rune-core ─────────┼─────────────┼──► rune-gpu ──► rune-staging
+  │   │   │        │             │       │                  │
   │   │   ▼        │              │       │                    │            │
   │   │ rune-image │              │       │                    │            │
   │   │     │      │              │       │                    │            │

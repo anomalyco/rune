@@ -246,11 +246,57 @@ pub enum Dx12AgilitySDKLoadFailure {
     Error,
 }
 
+impl Dx12AgilitySDKLoadFailure {
+    #[must_use]
+    pub fn from_env() -> Option<Self> {
+        match rune_core::env::var("WGPU_DX12_AGILITY_SDK_REQUIRE")?.as_str() {
+            "1" => Some(Self::Error),
+            "0" => Some(Self::Fallback),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_env(self) -> Self {
+        Self::from_env().unwrap_or(self)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Dx12AgilitySDK {
     pub sdk_version: u32,
     pub sdk_path: String,
     pub on_load_failure: Dx12AgilitySDKLoadFailure,
+}
+
+impl Dx12AgilitySDK {
+    #[must_use]
+    pub fn from_env() -> Option<Self> {
+        let sdk_path = rune_core::env::var("WGPU_DX12_AGILITY_SDK_PATH")?;
+        let sdk_version = rune_core::env::var("WGPU_DX12_AGILITY_SDK_VERSION")?
+            .parse::<u32>()
+            .ok()?;
+        let on_load_failure = Dx12AgilitySDKLoadFailure::from_env().unwrap_or_default();
+        Some(Self {
+            sdk_version,
+            sdk_path,
+            on_load_failure,
+        })
+    }
+
+    #[must_use]
+    pub fn with_env(mut self) -> Self {
+        if let Some(sdk_path) = rune_core::env::var("WGPU_DX12_AGILITY_SDK_PATH") {
+            self.sdk_path = sdk_path;
+        }
+        if let Some(v) = rune_core::env::var("WGPU_DX12_AGILITY_SDK_VERSION")
+            && let Ok(sdk_version) = v.parse::<u32>()
+        {
+            self.sdk_version = sdk_version;
+        }
+        self.on_load_failure = self.on_load_failure.with_env();
+        self
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -271,7 +317,7 @@ impl Dx12BackendOptions {
             latency_waitable_object: Dx12UseFrameLatencyWaitableObject::from_env()
                 .unwrap_or_default(),
             force_shader_model: ForceShaderModelToken::default(),
-            agility_sdk: None,
+            agility_sdk: Dx12AgilitySDK::from_env(),
         }
     }
 
@@ -282,7 +328,10 @@ impl Dx12BackendOptions {
             presentation_system: self.presentation_system.with_env(),
             latency_waitable_object: self.latency_waitable_object.with_env(),
             force_shader_model: ForceShaderModelToken::default(),
-            agility_sdk: self.agility_sdk,
+            agility_sdk: self
+                .agility_sdk
+                .map(Dx12AgilitySDK::with_env)
+                .or_else(Dx12AgilitySDK::from_env),
         }
     }
 }

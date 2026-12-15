@@ -365,7 +365,6 @@ impl Shared {
     }
 
     /// Pending command buffers waiting for completion, for tests.
-    #[cfg(test)]
     pub(in super::super) fn pending_cbs(&self) -> Vec<(u64, Obj<dyn MTLCommandBuffer>)> {
         self.lock()
             .retire

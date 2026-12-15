@@ -5,6 +5,8 @@
 //! symmetric with the standalone `types` surface used by direct-Metal builds.
 
 pub use ::wgpu::{
+    // Alignment, query, and subgroup constants
+    AABB_GEOMETRY_MIN_STRIDE,
     // Acceleration structures (ray queries)
     AccelerationStructureFlags,
     AccelerationStructureGeometryFlags,
@@ -60,7 +62,6 @@ pub use ::wgpu::{
     BufferUses,
     BufferView,
     BufferViewMut,
-    // Alignment, query, and subgroup constants
     COPY_BUFFER_ALIGNMENT,
     COPY_BYTES_PER_ROW_ALIGNMENT,
     // Geometry, coordinates, and color
@@ -93,6 +94,7 @@ pub use ::wgpu::{
     DepthBiasState,
     DepthStencilState,
     Device,
+    DeviceDescriptor,
     DeviceLostReason,
     DeviceType,
     DisplayAndWindowHandle,
@@ -261,6 +263,7 @@ pub use ::wgpu::{
     WasmNotSend,
     WasmNotSendSync,
     WasmNotSync,
+    WgslLanguageFeatures,
     WindowHandle,
     WriteOnly,
     WriteOnlyIter,

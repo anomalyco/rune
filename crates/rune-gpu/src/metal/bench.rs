@@ -77,7 +77,13 @@ pub fn last_submission_serial(device: &wgpu::Device) -> u64 {
 
 #[doc(hidden)]
 pub fn buffers_created(device: &wgpu::Device) -> u64 {
-    device.as_custom::<MetalDevice>().unwrap().shared.buffers.load(std::sync::atomic::Ordering::Relaxed)
+    device
+        .as_custom::<MetalDevice>()
+        .unwrap()
+        .shared
+        .buffers
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .max(0) as u64
 }
 
 #[doc(hidden)]

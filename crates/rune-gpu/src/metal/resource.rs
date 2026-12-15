@@ -79,7 +79,6 @@ pub(crate) struct TextureRaw {
     /// Per-(mip, layer) lazy zero-init state for Private `RENDER_ATTACHMENT` and `Shared` textures.
     pub(super) lazy_init: Option<LazyInit>,
     /// Per-subresource CPU zeroing invocations on this texture (test hook).
-    #[cfg(test)]
     pub(super) zero_count: AtomicU64,
     /// What keeps a texture this backend didn't make valid (`texture_from_raw`).
     pub(super) owner: Option<Owner>,
@@ -359,7 +358,6 @@ impl TextureRaw {
         let mtl_format = raw.pixelFormat();
         TextureRaw { raw: Some(raw), size, format, mtl_format, dimension: wgpu::TextureDimension::D2, raw_type: MTLTextureType::Type2D, sample_count: 1,
             layers: 1, mips: 1, usage, drawable: true, shared_storage: false, uses: None, lazy_init: None,
-            #[cfg(test)]
             zero_count: AtomicU64::new(0),
             owner: None, live: None }
     }
@@ -381,11 +379,9 @@ impl TextureRaw {
 
     #[inline]
     pub(super) fn note_zeroed(&self) {
-        #[cfg(test)]
         self.zero_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn zero_count(&self) -> u64 {
         self.zero_count.load(Ordering::Relaxed)
     }
@@ -464,7 +460,6 @@ impl MetalTexture {
         let owner: Owner = Arc::new(OwnedTexturePurgeGuard { raw: mtl.clone(), uses: uses.clone() });
         let raw = TextureRaw { raw: Some(mtl), size, format: desc.format, mtl_format, dimension: desc.dimension, raw_type, sample_count, layers,
             mips: desc.mip_level_count, usage: desc.usage, drawable: false, shared_storage: is_shared, uses, lazy_init,
-            #[cfg(test)]
             zero_count: AtomicU64::new(0),
             owner: Some(owner), live: Some(Live::new(&shared.textures)) };
         MetalTexture { raw: Arc::new(raw), shared: Some(shared.clone()) }
@@ -500,7 +495,6 @@ impl MetalTexture {
         let raw = TextureRaw {
             raw: None, size: desc.size, format: desc.format, mtl_format, dimension: desc.dimension, raw_type, sample_count, layers,
             mips: desc.mip_level_count, usage: desc.usage, drawable: false, shared_storage: false, uses: None, lazy_init: None,
-            #[cfg(test)]
             zero_count: AtomicU64::new(0),
             owner: None, live: None,
         };
@@ -519,7 +513,6 @@ impl MetalTexture {
         let raw = TextureRaw { raw: Some(raw), size, format: desc.format, mtl_format, dimension: desc.dimension, raw_type, sample_count,
             layers: stored_layers, mips: desc.mip_level_count.max(1), usage: desc.usage, drawable: false, shared_storage: false,
             uses: None, lazy_init: None,
-            #[cfg(test)]
             zero_count: AtomicU64::new(0),
             owner: Some(owner), live: None };
         MetalTexture { raw: Arc::new(raw), shared: None }

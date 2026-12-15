@@ -109,51 +109,61 @@ fn assert_limits_match(a: &t::Limits, b: &::wgpu::Limits) {
 
 #[test]
 fn alignment_and_query_constants_match_wgpu() {
-    assert_eq!(
-        t::COPY_BYTES_PER_ROW_ALIGNMENT,
-        ::wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
-    );
-    assert_eq!(
-        t::QUERY_RESOLVE_BUFFER_ALIGNMENT,
-        ::wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT
-    );
-    assert_eq!(t::COPY_BUFFER_ALIGNMENT, ::wgpu::COPY_BUFFER_ALIGNMENT);
-    assert_eq!(t::MAP_ALIGNMENT, ::wgpu::MAP_ALIGNMENT);
-    assert_eq!(t::VERTEX_ALIGNMENT, ::wgpu::VERTEX_ALIGNMENT);
-    assert_eq!(
-        t::IMMEDIATE_DATA_ALIGNMENT,
-        ::wgpu::IMMEDIATE_DATA_ALIGNMENT
-    );
-    assert_eq!(
-        t::STORAGE_BINDING_SIZE_ALIGNMENT,
-        ::wgpu::wgt::STORAGE_BINDING_SIZE_ALIGNMENT
-    );
-    assert_eq!(t::QUERY_SET_MAX_QUERIES, ::wgpu::QUERY_SET_MAX_QUERIES);
-    assert_eq!(t::QUERY_SIZE, ::wgpu::QUERY_SIZE);
-    assert_eq!(
-        t::MINIMUM_SUBGROUP_MIN_SIZE,
-        ::wgpu::MINIMUM_SUBGROUP_MIN_SIZE
-    );
-    assert_eq!(
-        t::MAXIMUM_SUBGROUP_MAX_SIZE,
-        ::wgpu::MAXIMUM_SUBGROUP_MAX_SIZE
-    );
-    assert_eq!(
-        t::AABB_GEOMETRY_MIN_STRIDE,
-        ::wgpu::wgt::AABB_GEOMETRY_MIN_STRIDE
-    );
-    assert_eq!(
-        t::TRANSFORM_BUFFER_ALIGNMENT,
-        ::wgpu::wgt::TRANSFORM_BUFFER_ALIGNMENT
-    );
-    assert_eq!(
-        t::INSTANCE_BUFFER_ALIGNMENT,
-        ::wgpu::wgt::INSTANCE_BUFFER_ALIGNMENT
-    );
-    assert_eq!(
-        t::TextureFormat::MAX_TARGET_PIXEL_BYTE_COST,
-        ::wgpu::TextureFormat::MAX_TARGET_PIXEL_BYTE_COST
-    );
+    let pairs_u32 = [
+        (
+            t::COPY_BYTES_PER_ROW_ALIGNMENT,
+            ::wgpu::COPY_BYTES_PER_ROW_ALIGNMENT,
+        ),
+        (
+            t::IMMEDIATE_DATA_ALIGNMENT,
+            ::wgpu::IMMEDIATE_DATA_ALIGNMENT,
+        ),
+        (
+            t::STORAGE_BINDING_SIZE_ALIGNMENT,
+            ::wgpu::wgt::STORAGE_BINDING_SIZE_ALIGNMENT,
+        ),
+        (t::QUERY_SET_MAX_QUERIES, ::wgpu::QUERY_SET_MAX_QUERIES),
+        (t::QUERY_SIZE, ::wgpu::QUERY_SIZE),
+        (
+            t::MINIMUM_SUBGROUP_MIN_SIZE,
+            ::wgpu::MINIMUM_SUBGROUP_MIN_SIZE,
+        ),
+        (
+            t::MAXIMUM_SUBGROUP_MAX_SIZE,
+            ::wgpu::MAXIMUM_SUBGROUP_MAX_SIZE,
+        ),
+        (
+            t::TextureFormat::MAX_TARGET_PIXEL_BYTE_COST,
+            ::wgpu::TextureFormat::MAX_TARGET_PIXEL_BYTE_COST,
+        ),
+    ];
+    for (a, b) in pairs_u32 {
+        assert_eq!(a, b);
+    }
+    let pairs_u64 = [
+        (
+            t::QUERY_RESOLVE_BUFFER_ALIGNMENT,
+            ::wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT,
+        ),
+        (t::COPY_BUFFER_ALIGNMENT, ::wgpu::COPY_BUFFER_ALIGNMENT),
+        (t::MAP_ALIGNMENT, ::wgpu::MAP_ALIGNMENT),
+        (t::VERTEX_ALIGNMENT, ::wgpu::VERTEX_ALIGNMENT),
+        (
+            t::AABB_GEOMETRY_MIN_STRIDE,
+            ::wgpu::wgt::AABB_GEOMETRY_MIN_STRIDE,
+        ),
+        (
+            t::TRANSFORM_BUFFER_ALIGNMENT,
+            ::wgpu::wgt::TRANSFORM_BUFFER_ALIGNMENT,
+        ),
+        (
+            t::INSTANCE_BUFFER_ALIGNMENT,
+            ::wgpu::wgt::INSTANCE_BUFFER_ALIGNMENT,
+        ),
+    ];
+    for (a, b) in pairs_u64 {
+        assert_eq!(a, b);
+    }
 }
 
 #[test]
@@ -410,6 +420,16 @@ fn all_bitflags_match_wgpu_bit_values() {
         ::wgpu::AccelerationStructureGeometryFlags,
         [OPAQUE, NO_DUPLICATE_ANY_HIT_INVOCATION,]
     );
+    check_bits!(
+        t::WgslLanguageFeatures,
+        ::wgpu::WgslLanguageFeatures,
+        [
+            ReadOnlyAndReadWriteStorageTextures,
+            Packed4x8IntegerDotProduct,
+            UnrestrictedPointerParameters,
+            PointerCompositeAccess,
+        ]
+    );
 }
 
 #[test]
@@ -522,44 +542,53 @@ fn feature_flags_and_masks_match_wgpu() {
         assert_eq!(tf.features_webgpu.bits(), wf.features_webgpu.bits());
         assert_eq!(tf.features_wgpu.bits(), wf.features_wgpu.bits());
     }
+    let mut f = t::Features::SHADER_F16 | t::Features::CLEAR_TEXTURE;
+    assert_eq!(t::Features::from_bits(f.bits()), Some(f));
+    assert_eq!(f.iter().count(), 2);
+    f.toggle(t::Features::SHADER_F16);
+    assert_eq!(f, t::Features::CLEAR_TEXTURE);
 }
 
 #[test]
 fn limits_presets_and_helpers_match_wgpu() {
-    assert_limits_match(&t::Limits::default(), &::wgpu::Limits::default());
-    assert_limits_match(
-        &t::Limits::downlevel_defaults(),
-        &::wgpu::Limits::downlevel_defaults(),
-    );
-    assert_limits_match(
-        &t::Limits::downlevel_webgl2_defaults(),
-        &::wgpu::Limits::downlevel_webgl2_defaults(),
-    );
-    assert_limits_match(&t::Limits::unlimited(), &::wgpu::Limits::unlimited());
-    assert_limits_match(
-        &t::Limits::default().using_resolution(t::Limits::downlevel_defaults()),
-        &::wgpu::Limits::default().using_resolution(::wgpu::Limits::downlevel_defaults()),
-    );
-    assert_limits_match(
-        &t::Limits::default().using_alignment(t::Limits::unlimited()),
-        &::wgpu::Limits::default().using_alignment(::wgpu::Limits::unlimited()),
-    );
-    assert_limits_match(
-        &t::Limits::default().using_minimum_supported_acceleration_structure_values(),
-        &::wgpu::Limits::default().using_minimum_supported_acceleration_structure_values(),
-    );
-    assert_limits_match(
-        &t::Limits::default().using_recommended_minimum_mesh_shader_values(),
-        &::wgpu::Limits::default().using_recommended_minimum_mesh_shader_values(),
-    );
-    assert_limits_match(
-        &t::Limits::downlevel_defaults().or_better_values_from(&t::Limits::default()),
-        &::wgpu::Limits::downlevel_defaults().or_better_values_from(&::wgpu::Limits::default()),
-    );
-    assert_limits_match(
-        &t::Limits::default().or_worse_values_from(&t::Limits::downlevel_defaults()),
-        &::wgpu::Limits::default().or_worse_values_from(&::wgpu::Limits::downlevel_defaults()),
-    );
+    for (tl, wl) in [
+        (t::Limits::default(), ::wgpu::Limits::default()),
+        (
+            t::Limits::downlevel_defaults(),
+            ::wgpu::Limits::downlevel_defaults(),
+        ),
+        (
+            t::Limits::downlevel_webgl2_defaults(),
+            ::wgpu::Limits::downlevel_webgl2_defaults(),
+        ),
+        (t::Limits::unlimited(), ::wgpu::Limits::unlimited()),
+        (
+            t::Limits::default().using_resolution(t::Limits::downlevel_defaults()),
+            ::wgpu::Limits::default().using_resolution(::wgpu::Limits::downlevel_defaults()),
+        ),
+        (
+            t::Limits::default().using_alignment(t::Limits::unlimited()),
+            ::wgpu::Limits::default().using_alignment(::wgpu::Limits::unlimited()),
+        ),
+        (
+            t::Limits::default().using_minimum_supported_acceleration_structure_values(),
+            ::wgpu::Limits::default().using_minimum_supported_acceleration_structure_values(),
+        ),
+        (
+            t::Limits::default().using_recommended_minimum_mesh_shader_values(),
+            ::wgpu::Limits::default().using_recommended_minimum_mesh_shader_values(),
+        ),
+        (
+            t::Limits::downlevel_defaults().or_better_values_from(&t::Limits::default()),
+            ::wgpu::Limits::downlevel_defaults().or_better_values_from(&::wgpu::Limits::default()),
+        ),
+        (
+            t::Limits::default().or_worse_values_from(&t::Limits::downlevel_defaults()),
+            ::wgpu::Limits::default().or_worse_values_from(&::wgpu::Limits::downlevel_defaults()),
+        ),
+    ] {
+        assert_limits_match(&tl, &wl);
+    }
     let (mut t_zero, mut w_zero) = (t::Limits::unlimited(), ::wgpu::Limits::unlimited());
     t_zero.zero_native_only();
     w_zero.zero_native_only();
@@ -623,7 +652,7 @@ fn vertex_format_sizes_and_attr_array_macro_match_wgpu() {
         Unorm8x4Bgra,
     );
 
-    let t_attrs = crate::__rune_gpu_types_vertex_attr_array![
+    let t_attrs = crate::types::macros::types_vertex_attr_array![
         0 => Float32x2, 1 => Float32, 2 => Uint16x4, 5 => Unorm8x4, 6 => Float16x2, 7 => Float64x3,
     ];
     let w_attrs = ::wgpu::vertex_attr_array![
@@ -659,83 +688,20 @@ fn check_sample_type(
 
 #[test]
 fn texture_format_all_20_methods_match_wgpu() {
+    #[rustfmt::skip]
     let pairs = fmt_pairs!(
-        R8Unorm,
-        R8Snorm,
-        R8Uint,
-        R8Sint,
-        R16Uint,
-        R16Sint,
-        R16Unorm,
-        R16Snorm,
-        R16Float,
-        Rg8Unorm,
-        Rg8Snorm,
-        Rg8Uint,
-        Rg8Sint,
-        R32Uint,
-        R32Sint,
-        R32Float,
-        Rg16Uint,
-        Rg16Sint,
-        Rg16Unorm,
-        Rg16Snorm,
-        Rg16Float,
-        Rgba8Unorm,
-        Rgba8UnormSrgb,
-        Rgba8Snorm,
-        Rgba8Uint,
-        Rgba8Sint,
-        Bgra8Unorm,
-        Bgra8UnormSrgb,
-        Rgb9e5Ufloat,
-        Rgb10a2Uint,
-        Rgb10a2Unorm,
-        Rg11b10Ufloat,
-        R64Uint,
-        Rg32Uint,
-        Rg32Sint,
-        Rg32Float,
-        Rgba16Uint,
-        Rgba16Sint,
-        Rgba16Unorm,
-        Rgba16Snorm,
-        Rgba16Float,
-        Rgba32Uint,
-        Rgba32Sint,
-        Rgba32Float,
-        Stencil8,
-        Depth16Unorm,
-        Depth24Plus,
-        Depth24PlusStencil8,
-        Depth32Float,
-        Depth32FloatStencil8,
-        NV12,
-        P010,
-        Bc1RgbaUnorm,
-        Bc1RgbaUnormSrgb,
-        Bc2RgbaUnorm,
-        Bc2RgbaUnormSrgb,
-        Bc3RgbaUnorm,
-        Bc3RgbaUnormSrgb,
-        Bc4RUnorm,
-        Bc4RSnorm,
-        Bc5RgUnorm,
-        Bc5RgSnorm,
-        Bc6hRgbUfloat,
-        Bc6hRgbFloat,
-        Bc7RgbaUnorm,
-        Bc7RgbaUnormSrgb,
-        Etc2Rgb8Unorm,
-        Etc2Rgb8UnormSrgb,
-        Etc2Rgb8A1Unorm,
-        Etc2Rgb8A1UnormSrgb,
-        Etc2Rgba8Unorm,
-        Etc2Rgba8UnormSrgb,
-        EacR11Unorm,
-        EacR11Snorm,
-        EacRg11Unorm,
-        EacRg11Snorm,
+        R8Unorm, R8Snorm, R8Uint, R8Sint, R16Uint, R16Sint, R16Unorm, R16Snorm, R16Float,
+        Rg8Unorm, Rg8Snorm, Rg8Uint, Rg8Sint, R32Uint, R32Sint, R32Float, Rg16Uint, Rg16Sint,
+        Rg16Unorm, Rg16Snorm, Rg16Float, Rgba8Unorm, Rgba8UnormSrgb, Rgba8Snorm, Rgba8Uint,
+        Rgba8Sint, Bgra8Unorm, Bgra8UnormSrgb, Rgb9e5Ufloat, Rgb10a2Uint, Rgb10a2Unorm,
+        Rg11b10Ufloat, R64Uint, Rg32Uint, Rg32Sint, Rg32Float, Rgba16Uint, Rgba16Sint,
+        Rgba16Unorm, Rgba16Snorm, Rgba16Float, Rgba32Uint, Rgba32Sint, Rgba32Float, Stencil8,
+        Depth16Unorm, Depth24Plus, Depth24PlusStencil8, Depth32Float, Depth32FloatStencil8,
+        NV12, P010, Bc1RgbaUnorm, Bc1RgbaUnormSrgb, Bc2RgbaUnorm, Bc2RgbaUnormSrgb, Bc3RgbaUnorm,
+        Bc3RgbaUnormSrgb, Bc4RUnorm, Bc4RSnorm, Bc5RgUnorm, Bc5RgSnorm, Bc6hRgbUfloat,
+        Bc6hRgbFloat, Bc7RgbaUnorm, Bc7RgbaUnormSrgb, Etc2Rgb8Unorm, Etc2Rgb8UnormSrgb,
+        Etc2Rgb8A1Unorm, Etc2Rgb8A1UnormSrgb, Etc2Rgba8Unorm, Etc2Rgba8UnormSrgb, EacR11Unorm,
+        EacR11Snorm, EacRg11Unorm, EacRg11Snorm,
     );
     let aspects = [
         (t::TextureAspect::All, ::wgpu::TextureAspect::All),

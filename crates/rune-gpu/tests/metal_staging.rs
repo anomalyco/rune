@@ -38,6 +38,10 @@ struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 @fragment fn fs(i: VOut) -> @location(0) vec4<f32> { return textureSample(tex, samp, i.uv); }
 "#;
 
+fn make_rgba(device: &wgpu::Device, size: (u32, u32), usage: U) -> wgpu::Texture {
+    make_2d(device, size, wgpu::TextureFormat::Rgba8Unorm, usage)
+}
+
 fn make_2d(
     device: &wgpu::Device,
     (width, height): (u32, u32),
@@ -276,12 +280,12 @@ impl DrawHarness {
         pass.draw(0..4, 0..instances);
     }
 
-    fn submit_read(
+    fn submit_draw(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         tex: &wgpu::Texture,
-    ) -> Vec<u8> {
+    ) -> wgpu::Texture {
         let target = make_2d(
             device,
             (tex.width(), tex.height()),
@@ -295,7 +299,11 @@ impl DrawHarness {
         let mut enc = device.create_command_encoder(&Default::default());
         self.draw_into(&mut enc, &view, &group, true, None, 1);
         queue.submit([enc.finish()]);
-        read_rgba(device, queue, &target)
+        target
+    }
+
+    fn submit_read(&self, d: &wgpu::Device, q: &wgpu::Queue, tex: &wgpu::Texture) -> Vec<u8> {
+        read_rgba(d, q, &self.submit_draw(d, q, tex))
     }
 }
 
@@ -360,18 +368,8 @@ fn shared_texture_row_copy_grows_without_blit_encoder_or_copy_src() {
     let staging = rune_staging::Staging::new(&device, &queue);
     let harness = DrawHarness::load(&device);
 
-    let old = make_2d(
-        &device,
-        (64, 64),
-        wgpu::TextureFormat::Rgba8Unorm,
-        U::TEXTURE_BINDING | U::COPY_DST,
-    );
-    let grown = make_2d(
-        &device,
-        (64, 128),
-        wgpu::TextureFormat::Rgba8Unorm,
-        U::TEXTURE_BINDING | U::COPY_DST,
-    );
+    let old = make_rgba(&device, (64, 64), U::TEXTURE_BINDING | U::COPY_DST);
+    let grown = make_rgba(&device, (64, 128), U::TEXTURE_BINDING | U::COPY_DST);
     assert!(bench::texture_is_shared_storage(&old) && bench::texture_is_shared_storage(&grown));
     assert!(!old.usage().contains(U::COPY_SRC));
 
@@ -459,12 +457,7 @@ fn full_first_write_skips_cpu_zeroing_and_preserves_exact_bytes() {
         bench::shared_texture_zeros(&device),
     );
 
-    let tex = make_2d(
-        &device,
-        (w, h),
-        wgpu::TextureFormat::Rgba8Unorm,
-        U::TEXTURE_BINDING | U::COPY_DST,
-    );
+    let tex = make_rgba(&device, (w, h), U::TEXTURE_BINDING | U::COPY_DST);
     assert!(bench::texture_is_shared_storage(&tex) && bench::texture_has_uninit(&tex));
     assert_eq!(
         (
@@ -499,7 +492,7 @@ fn full_first_write_skips_cpu_zeroing_and_preserves_exact_bytes() {
     );
     assert!(!bench::texture_has_uninit(&tex));
     assert_eq!(bench::blit_encoders(&device), blits_before);
-    assert_eq!(harness.submit_read(&device, &queue, &tex), pattern);
+    let target = harness.submit_draw(&device, &queue, &tex);
     assert_eq!(
         (
             bench::blit_encoders(&device),
@@ -507,14 +500,10 @@ fn full_first_write_skips_cpu_zeroing_and_preserves_exact_bytes() {
         ),
         (blits_before, 0)
     );
+    assert_eq!(read_rgba(&device, &queue, &target), pattern);
 
     let blits_staging = bench::blit_encoders(&device);
-    let tex2 = make_2d(
-        &device,
-        (64, 64),
-        wgpu::TextureFormat::Rgba8Unorm,
-        U::TEXTURE_BINDING | U::COPY_DST,
-    );
+    let tex2 = make_rgba(&device, (64, 64), U::TEXTURE_BINDING | U::COPY_DST);
     bench::pollute_subresource(&tex2, 0, 0, 0xCD);
     let staging = rune_staging::Staging::new(&device, &queue);
     let solid = fill_rgba(64, 64, [42, 180, 99, 255]);
@@ -524,8 +513,9 @@ fn full_first_write_skips_cpu_zeroing_and_preserves_exact_bytes() {
         (1, 0)
     );
     assert_eq!(bench::blit_encoders(&device), blits_staging);
-    assert_eq!(harness.submit_read(&device, &queue, &tex2), solid);
+    let target2 = harness.submit_draw(&device, &queue, &tex2);
     assert_eq!(bench::blit_encoders(&device), blits_staging);
+    assert_eq!(read_rgba(&device, &queue, &target2), solid);
 }
 
 #[test]
@@ -540,12 +530,7 @@ fn partial_first_write_zeroes_before_writing_rect() {
     let (patch_a, patch_b) = (fill_rgba(100, 100, rect_a), fill_rgba(16, 16, rect_b));
 
     let blits_before = bench::blit_encoders(&device);
-    let tex = make_2d(
-        &device,
-        (w, h),
-        wgpu::TextureFormat::Rgba8Unorm,
-        U::TEXTURE_BINDING | U::COPY_DST,
-    );
+    let tex = make_rgba(&device, (w, h), U::TEXTURE_BINDING | U::COPY_DST);
     bench::pollute_subresource(&tex, 0, 0, 0xCD);
     let write_rect = |t: &wgpu::Texture, x, y, rw, rh, data: &[u8]| {
         queue.write_texture(
@@ -579,8 +564,9 @@ fn partial_first_write_zeroes_before_writing_rect() {
     write_rect(&tex, 150, 150, 16, 16, &patch_b);
     assert_eq!(bench::texture_zero_count(&tex), 1);
 
-    let pixels = harness.submit_read(&device, &queue, &tex);
+    let target = harness.submit_draw(&device, &queue, &tex);
     assert_eq!(bench::blit_encoders(&device), blits_before);
+    let pixels = read_rgba(&device, &queue, &target);
     for y in 0..h {
         for x in 0..w {
             let at = ((y * w + x) * 4) as usize;
@@ -596,12 +582,7 @@ fn partial_first_write_zeroes_before_writing_rect() {
     }
 
     let blits_rect = bench::blit_encoders(&device);
-    let tex2 = make_2d(
-        &device,
-        (w, h),
-        wgpu::TextureFormat::Rgba8Unorm,
-        U::TEXTURE_BINDING | U::COPY_DST,
-    );
+    let tex2 = make_rgba(&device, (w, h), U::TEXTURE_BINDING | U::COPY_DST);
     bench::pollute_subresource(&tex2, 0, 0, 0xCD);
     let staging = rune_staging::Staging::new(&device, &queue);
     staging.write_texture_rect(&tex2, 10, 10, 100, 100, &patch_a);
@@ -610,8 +591,9 @@ fn partial_first_write_zeroes_before_writing_rect() {
         (1, 1)
     );
     assert_eq!(bench::blit_encoders(&device), blits_rect);
-    let pixels2 = harness.submit_read(&device, &queue, &tex2);
+    let target2 = harness.submit_draw(&device, &queue, &tex2);
     assert_eq!(bench::blit_encoders(&device), blits_rect);
+    let pixels2 = read_rgba(&device, &queue, &target2);
     for y in 0..h {
         for x in 0..w {
             let at = ((y * w + x) * 4) as usize;
@@ -632,12 +614,7 @@ fn idle_shared_texture_writes_in_place_and_reads_exact_pixels() {
         return;
     }
 
-    let shared_tex = make_2d(
-        &device,
-        (64, 64),
-        wgpu::TextureFormat::Rgba8Unorm,
-        U::TEXTURE_BINDING | U::COPY_DST,
-    );
+    let shared_tex = make_rgba(&device, (64, 64), U::TEXTURE_BINDING | U::COPY_DST);
     assert!(bench::texture_is_shared_storage(&shared_tex));
     queue.submit([]);
     assert_eq!(bench::last_submission_serial(&device), 0);
@@ -647,17 +624,12 @@ fn idle_shared_texture_writes_in_place_and_reads_exact_pixels() {
         U::TEXTURE_BINDING | U::COPY_DST | U::STORAGE_BINDING,
         U::TEXTURE_BINDING | U::COPY_DST | U::COPY_SRC,
     ] {
-        let priv_tex = make_2d(&device, (16, 16), wgpu::TextureFormat::Rgba8Unorm, usage);
+        let priv_tex = make_rgba(&device, (16, 16), usage);
         assert!(bench::texture_is_private_storage(&priv_tex));
     }
 
     let harness = DrawHarness::sample(&device);
-    let target = make_2d(
-        &device,
-        (64, 64),
-        wgpu::TextureFormat::Rgba8Unorm,
-        U::RENDER_ATTACHMENT | U::COPY_SRC,
-    );
+    let target = make_rgba(&device, (64, 64), U::RENDER_ATTACHMENT | U::COPY_SRC);
     let target_view = target.create_view(&Default::default());
     let group = harness.bind(&device, &shared_tex);
 
@@ -716,25 +688,10 @@ fn busy_shared_texture_falls_back_to_staged_blit_preserving_order() {
     }
 
     let harness = DrawHarness::sample(&device);
-    let tex = make_2d(
-        &device,
-        (32, 32),
-        wgpu::TextureFormat::Rgba8Unorm,
-        U::TEXTURE_BINDING | U::COPY_DST,
-    );
+    let tex = make_rgba(&device, (32, 32), U::TEXTURE_BINDING | U::COPY_DST);
     let group = harness.bind(&device, &tex);
-    let target1 = make_2d(
-        &device,
-        (32, 32),
-        wgpu::TextureFormat::Rgba8Unorm,
-        U::RENDER_ATTACHMENT | U::COPY_SRC,
-    );
-    let target2 = make_2d(
-        &device,
-        (32, 32),
-        wgpu::TextureFormat::Rgba8Unorm,
-        U::RENDER_ATTACHMENT | U::COPY_SRC,
-    );
+    let target1 = make_rgba(&device, (32, 32), U::RENDER_ATTACHMENT | U::COPY_SRC);
+    let target2 = make_rgba(&device, (32, 32), U::RENDER_ATTACHMENT | U::COPY_SRC);
     let (view1, view2) = (
         target1.create_view(&Default::default()),
         target2.create_view(&Default::default()),
@@ -822,17 +779,11 @@ fn inflight_shared_texture_stress_loop_never_writes_in_place_while_gpu_reads() {
     const TARGET_H: u32 = (FRAMES / COLS) * TILE;
 
     let harness = DrawHarness::sample(&device);
-    let tex = make_2d(
-        &device,
-        (128, 128),
-        wgpu::TextureFormat::Rgba8Unorm,
-        U::TEXTURE_BINDING | U::COPY_DST,
-    );
+    let tex = make_rgba(&device, (128, 128), U::TEXTURE_BINDING | U::COPY_DST);
     let group = harness.bind(&device, &tex);
-    let target = make_2d(
+    let target = make_rgba(
         &device,
         (TARGET_W, TARGET_H),
-        wgpu::TextureFormat::Rgba8Unorm,
         U::RENDER_ATTACHMENT | U::COPY_SRC,
     );
     let target_view = target.create_view(&Default::default());
@@ -884,19 +835,9 @@ fn texture_writes_reap_completed_work_without_running_its_callbacks() {
         return;
     }
     let harness = DrawHarness::sample(&device);
-    let tex = make_2d(
-        &device,
-        (32, 32),
-        wgpu::TextureFormat::Rgba8Unorm,
-        U::TEXTURE_BINDING | U::COPY_DST,
-    );
+    let tex = make_rgba(&device, (32, 32), U::TEXTURE_BINDING | U::COPY_DST);
     let group = harness.bind(&device, &tex);
-    let target = make_2d(
-        &device,
-        (32, 32),
-        wgpu::TextureFormat::Rgba8Unorm,
-        U::RENDER_ATTACHMENT | U::COPY_SRC,
-    );
+    let target = make_rgba(&device, (32, 32), U::RENDER_ATTACHMENT | U::COPY_SRC);
     let view = target.create_view(&Default::default());
     let staging = rune_staging::Staging::new(&device, &queue);
     for (through_staging, px) in [(false, [0, 255, 0, 255]), (true, [0, 0, 255, 255])] {
@@ -945,32 +886,19 @@ fn non_shared_devices_use_private_storage_and_staged_uploads() {
     );
     bench::set_shared_textures(&device, false);
 
-    let sampled = make_2d(
-        &device,
-        (32, 32),
-        wgpu::TextureFormat::Rgba8Unorm,
-        U::TEXTURE_BINDING | U::COPY_DST,
-    );
+    let sampled = make_rgba(&device, (32, 32), U::TEXTURE_BINDING | U::COPY_DST);
     assert!(
         bench::texture_is_private_storage(&sampled) && !bench::texture_has_uses_tracker(&sampled)
     );
-    let dummy = make_2d(
-        &device,
-        (1, 1),
-        wgpu::TextureFormat::Rgba8Unorm,
-        U::TEXTURE_BINDING,
-    );
+    let dummy = make_rgba(&device, (1, 1), U::TEXTURE_BINDING);
     assert!(bench::texture_is_private_storage(&dummy));
 
     let harness = DrawHarness::sample(&device);
-    let target = make_2d(
-        &device,
-        (32, 32),
-        wgpu::TextureFormat::Rgba8Unorm,
-        U::RENDER_ATTACHMENT | U::COPY_SRC,
+    let target = make_rgba(&device, (32, 32), U::RENDER_ATTACHMENT | U::COPY_SRC);
+    let (view, group) = (
+        target.create_view(&Default::default()),
+        harness.bind(&device, &sampled),
     );
-    let view = target.create_view(&Default::default());
-    let group = harness.bind(&device, &sampled);
     let staging = rune_staging::Staging::new(&device, &queue);
     staging.write_texture_rect(
         &sampled,
@@ -987,8 +915,10 @@ fn non_shared_devices_use_private_storage_and_staged_uploads() {
     staging.flush(&mut enc);
     harness.draw_into(&mut enc, &view, &group, true, None, 1);
     queue.submit([enc.finish()]);
-    let pixels = read_rgba(&device, &queue, &target);
+    let px = read_rgba(&device, &queue, &target);
     let at = ((12 * 32 + 12) * 4) as usize;
-    assert_eq!(&pixels[at..at + 4], &[40, 200, 120, 255]);
-    assert_eq!(&pixels[0..4], &[0, 0, 0, 0]);
+    assert_eq!(
+        (&px[at..at + 4], &px[0..4]),
+        (&[40, 200, 120, 255][..], &[0, 0, 0, 0][..])
+    );
 }
