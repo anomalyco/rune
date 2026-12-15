@@ -281,7 +281,7 @@ pub fn measure_line_heights_with(
             }
         }
 
-        let mut guard = EphemeralGuard(t);
+        let guard = EphemeralGuard(t);
         let mut ephemeral_primed = false;
         let mut empty_h: Option<f32> = None;
         let normal_keep = if secure {
