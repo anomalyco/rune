@@ -627,6 +627,8 @@ pub(in crate::a11y::tree) fn walk_cached(
         }
     }
 
+    let same_commits = can_use_prev && commits == cache.prev_commits;
+    let modal_changed = !can_use_prev || modal_active != cache.prev_modal_active;
     std::mem::swap(&mut cache.prev, &mut cache.next);
     cache.focus = proxy_focus.unwrap_or(focus).0;
     cache.proxy_focus = proxy_focus;
@@ -674,6 +676,10 @@ pub(in crate::a11y::tree) fn walk_cached(
 
     A11yWalkOutcome {
         relations_dirty: full || relations_dirty,
+        same_commits,
+        tree_changed: full || tree_changed,
+        caret_dirty: full || caret_dirty,
+        modal_changed,
         #[cfg(test)]
         stats,
     }

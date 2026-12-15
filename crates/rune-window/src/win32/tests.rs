@@ -333,3 +333,65 @@ fn syskeydown_alt_f4_fullscreen_styles_pack_points_and_dpi_refit_guards() {
     // SAFETY: null HWND is a safe no-op smoke test verifying linkage without `SendInput`.
     unsafe { force_window_active(super::show_plan::dummy_null_hwnd()) };
 }
+#[test]
+fn icon_and_mask_is_word_aligned_1bpp_msb_first() {
+    use super::icon::build_icon_and_mask;
+
+    assert_eq!(build_icon_and_mask(&[0, 0, 0, 0], 1, 1), vec![0x80, 0x00]);
+    assert_eq!(build_icon_and_mask(&[255, 0, 0, 255], 1, 1), vec![0x00, 0x00]);
+
+    let mut rgba15 = vec![255u8; 15 * 15 * 4];
+    rgba15[3] = 0;
+    rgba15[14 * 4 + 3] = 0;
+    let m15 = build_icon_and_mask(&rgba15, 15, 15);
+    assert_eq!(m15.len(), 30);
+    assert_eq!((m15[0], m15[1]), (0x80, 0x02));
+
+    let mut rgba16 = vec![255u8; 16 * 16 * 4];
+    rgba16[15 * 4 + 3] = 0;
+    let m16 = build_icon_and_mask(&rgba16, 16, 16);
+    assert_eq!(m16.len(), 32);
+    assert_eq!((m16[0], m16[1]), (0x00, 0x01));
+
+    let mut rgba17 = vec![255u8; 17 * 2 * 4];
+    rgba17[16 * 4 + 3] = 0;
+    let m17 = build_icon_and_mask(&rgba17, 17, 2);
+    assert_eq!(m17.len(), 8);
+    assert_eq!(&m17[0..4], &[0x00, 0x00, 0x80, 0x00]);
+}
+
+#[test]
+fn event_loop_enforces_singleton_recreation_attempt_and_destroyed_window_rejects_handle() {
+    use std::ffi::c_void;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use raw_window_handle::HandleError;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+
+    use crate::backend::PlatformWindowHandle;
+    use crate::event_loop::{EventLoop, EventLoopError};
+    use crate::platform::windows::EventLoopBuilderExtWindows;
+
+    let mut b1 = EventLoop::<u32>::with_user_event();
+    b1.with_any_thread(true);
+    let _first = b1.build();
+    let mut b2 = EventLoop::<u32>::with_user_event();
+    b2.with_any_thread(true);
+    assert!(matches!(b2.build(), Err(EventLoopError::RecreationAttempt)));
+
+    // SAFETY: `GetCurrentThreadId` takes no arguments.
+    let tid = unsafe { GetCurrentThreadId() };
+    let destroyed = Arc::new(AtomicBool::new(false));
+    let dummy_hwnd = HWND(std::ptr::with_exposed_provenance_mut::<c_void>(0x1234));
+    let win = super::window::Win32Window::dummy_for_destroyed_test(
+        dummy_hwnd,
+        Arc::clone(&destroyed),
+        tid,
+    );
+    assert!(win.window_handle().is_ok());
+    destroyed.store(true, Ordering::Release);
+    assert!(matches!(win.window_handle(), Err(HandleError::Unavailable)));
+    std::mem::forget(win);
+}

@@ -634,3 +634,159 @@ fn on_identity_nodes_gen_chains_paint_keep_and_prev_summary_across_measure_bumps
         "same_topo_known fast path must stay active after identity nodes_gen bump"
     );
 }
+
+#[test]
+fn passive_matched_hits_paint_keep_layout_shift_and_subsequent_flight_takeoff() {
+    #[derive(Clone)]
+    struct S {
+        tick: u32,
+        spacer_w: f32,
+        active_b: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let style = TextStyle::new(13.0, 400.0);
+        let pill = |k: &str| {
+            el().key(k)
+                .matched("nav-pill")
+                .size(48.0, 18.0)
+                .radius(4.0)
+                .fill(Color::srgb(0x408CF2))
+        };
+        let mut tab_a = row()
+            .key("tab-a")
+            .size(110.0, 28.0)
+            .fill(Color::srgb(0x24262E))
+            .child(text("Overview").font(style));
+        if !s.active_b {
+            tab_a = tab_a.child(pill("pill-a"));
+        }
+        let mut nav = col().key("nav").size(120.0, 80.0).gap(4.0).child(tab_a);
+        if s.active_b {
+            nav = nav.child(
+                row()
+                    .key("tab-b")
+                    .size(110.0, 28.0)
+                    .fill(Color::srgb(0x24262E))
+                    .child(text("Settings").font(style))
+                    .child(pill("pill-b")),
+            );
+        }
+        let spacer_fill = if s.tick % 2 == 0 { Color::srgb(0x181A20) } else { Color::srgb(0x1C1F26) };
+        col()
+            .key("root")
+            .size(360.0, 140.0)
+            .child(el().key("hdr").size(340.0, 24.0).child(text(format!("t={}", s.tick)).font(style)))
+            .child(
+                row()
+                    .key("bar")
+                    .size(360.0, 80.0)
+                    .child(el().key("spacer").size(s.spacer_w, 80.0).fill(spacer_fill))
+                    .child(nav),
+            )
+    }
+
+    let env = Env::new(true, 1.0);
+    for (mode, force_copy) in [("strict-verify", false), ("force-copy", true)] {
+        let init = S { tick: 0, spacer_w: 20.0, active_b: false };
+        let mut rt = Runtime::new(init.clone(), view, (360.0, 140.0), env);
+        let mut fresh = Runtime::new(init, view, (360.0, 140.0), env);
+        rt.set_paint_keep_strict(true);
+        rt.set_paint_keep_copies(force_copy);
+        rt.frame(0.0);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(0.0);
+
+        let pill_idx = rt
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some("pill-a"))
+            .expect("pill-a node");
+        let nav_idx = rt
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some("nav"))
+            .expect("nav node");
+        let nav_len = rt.core().paint.keep.recs[nav_idx].end as usize - nav_idx;
+        assert!(nav_len >= 4, "{mode}: nav subtree must contain nav + tab-a + text + pill-a");
+
+        // 1. Both hdr and spacer mutate; ONLY the passive El::matched `nav` subtree is clean.
+        for r in [&mut rt, &mut fresh] {
+            r.update(|s, tx| {
+                tx.instant();
+                s.tick = 1;
+            });
+        }
+        rt.frame(1.0 / 60.0);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+        assert_eq!(rt.paint_keep_mismatches(), 0, "{mode}: tick mismatches");
+        assert_eq!(rt.core().paint.keep.why[0], 0, "{mode}: passive El::matched must record zero unfit nodes");
+        assert!(
+            (rt.core().paint.keep.scan_flags[pill_idx] & SCAN_FITS) != 0
+                && (rt.core().paint.keep.scan_flags[pill_idx] & SCAN_KEEP) != 0,
+            "{mode}: passive El::matched pill-a must pass SCAN_FITS and SCAN_KEEP"
+        );
+        assert!(
+            rt.core().paint.keep.recs[nav_idx].keep() && rt.core().paint.keep.recs[pill_idx].keep(),
+            "{mode}: nav subtree and passive El::matched pill-a must remain keep-eligible"
+        );
+        assert_eq!(
+            rt.core().paint.keep.unshifted_kept,
+            nav_len,
+            "{mode}: exact passive El::matched nav subtree ({nav_len} nodes) must be reused via PaintKeep"
+        );
+        assert_paint_parity(&rt, &fresh, &format!("{mode}: passive matched PaintKeep"));
+
+        // 2. Both hdr and spacer mutate and spacer widens; ONLY the passive El::matched `nav`
+        //    subtree is eligible for horizontal LayoutShift.
+        let shifted_before = rt.core().paint.keep.stats.shifted_hits;
+        for r in [&mut rt, &mut fresh] {
+            r.update(|s, tx| {
+                tx.instant();
+                s.tick = 2;
+                s.spacer_w = 84.0;
+            });
+        }
+        rt.frame(1.0 / 60.0);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+        assert_eq!(rt.paint_keep_mismatches(), 0, "{mode}: layout shift mismatches");
+        assert_eq!(rt.core().paint.keep.why[0], 0, "{mode}: layout shift must record zero unfit nodes");
+        assert_eq!(rt.core().paint.keep.unshifted_kept, 0, "{mode}: no unrelated unshifted nodes on shift step");
+        assert!(
+            rt.core().paint.keep.recs[pill_idx].keep(),
+            "{mode}: passive El::matched pill-a must stay keep-eligible across LayoutShift"
+        );
+        assert_eq!(
+            rt.core().paint.keep.stats.shifted_hits - shifted_before,
+            nav_len as u64,
+            "{mode}: exact passive El::matched nav subtree ({nav_len} nodes) must reuse via LayoutShift"
+        );
+        assert_paint_parity(&rt, &fresh, &format!("{mode}: passive matched LayoutShift"));
+
+        // 3. Subsequent matched flight takeoff from the kept/shifted source matches fresh paint.
+        for r in [&mut rt, &mut fresh] {
+            r.update(|s, _| {
+                s.active_b = true;
+            });
+        }
+        for step in 0..8 {
+            rt.frame(1.0 / 60.0);
+            fresh.core_mut().paint.keep.off_once = true;
+            fresh.frame(1.0 / 60.0);
+            if step == 0 {
+                assert!(
+                    !rt.core().motion.flying.is_empty(),
+                    "{mode}: matched flight must take off from kept/shifted source"
+                );
+            }
+            assert_eq!(rt.paint_keep_mismatches(), 0, "{mode}: flight step={step} mismatches");
+            assert_paint_parity(&rt, &fresh, &format!("{mode}: passive matched flight step={step}"));
+        }
+    }
+}

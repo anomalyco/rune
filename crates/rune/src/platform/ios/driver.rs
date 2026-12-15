@@ -332,9 +332,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.shared.set_visible(true);
         self.apply_env(scale);
         self.announce_created();
-        if let Some(menus) = &mut self.menus {
-            menus.drain();
-        }
+        if let Some(menus) = &mut self.menus { menus.drain(); if let Some(h) = self.host.as_mut() { menus.sync_app_menu_title(h.runtime_mut().core_mut()); } }
         crate::native_menu::ios::request_rebuild();
         Ok(())
     }

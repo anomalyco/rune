@@ -63,14 +63,12 @@ impl WinIcon {
     }
 
     fn from_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Self, BadIcon> {
-        let pixel_count = rgba.len() / 4;
+        let and_mask = build_icon_and_mask(rgba, width, height);
         let mut bgra = rgba.to_vec();
-        let mut and_mask = Vec::with_capacity(pixel_count);
         for px in bgra.chunks_exact_mut(4) {
-            and_mask.push(px[3].wrapping_sub(u8::MAX));
             px.swap(0, 2);
         }
-        // SAFETY: `and_mask` and `bgra` cover all `width * height` pixels at 32 bpp.
+        // SAFETY: `and_mask` is 1-bpp WORD-aligned and `bgra` covers `width * height` pixels at 32 bpp.
         let handle = unsafe {
             CreateIcon(None, width as i32, height as i32, 1, 32, and_mask.as_ptr(), bgra.as_ptr())
         }
@@ -79,7 +77,7 @@ impl WinIcon {
     }
 
     fn from_resource(resource_id: u16, size: Option<PhysicalSize<u32>>) -> Result<Self, BadIcon> {
-        Self::from_resource_ptr(PCWSTR::from_raw(resource_id as usize as *const u16), size)
+        Self::from_resource_ptr(PCWSTR::from_raw(std::ptr::without_provenance::<u16>(resource_id as usize)), size)
     }
 
     fn from_resource_name(name: &str, size: Option<PhysicalSize<u32>>) -> Result<Self, BadIcon> {
@@ -214,4 +212,22 @@ pub(crate) fn create_custom_cursor(source: &CustomCursorSource) -> io::Result<Ar
         let hicon = created.map_err(|_| io::Error::last_os_error())?;
         Ok(Arc::new(RaiiCursor { handle: HCURSOR(hicon.0) }))
     }
+}
+/// Builds a 1-bpp WORD-aligned monochrome AND mask for Win32 `CreateIcon` (MSB-first,
+/// `stride = ((width + 15) / 16) * 2` bytes/row; bit = `1` where `alpha == 0`, `0` where opaque).
+pub(crate) fn build_icon_and_mask(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let stride = w.div_ceil(16) * 2;
+    let mut mask = vec![0u8; stride * h];
+    for y in 0..h {
+        let row_off = y * stride;
+        for x in 0..w {
+            let alpha = rgba[(y * w + x) * 4 + 3];
+            if alpha == 0 {
+                mask[row_off + (x >> 3)] |= 0x80u8 >> (x & 7);
+            }
+        }
+    }
+    mask
 }

@@ -57,24 +57,30 @@ pub(super) fn drain_startup_queue<T>(
     }
 }
 
-#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
 #[inline(never)]
 pub(super) fn sync_native_menubar_startup(
     core: &mut RuntimeCore,
-    menus: &crate::native_menu::MenuGuard,
+    menus: &mut crate::native_menu::MenuGuard,
 ) {
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
     core.set_has_native_menubar(menus.has_native_menubar());
+    menus.sync_app_menu_title(core);
 }
 
-#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
 #[inline(never)]
 pub(super) fn sync_native_menubar_after_drain(
     core: &mut RuntimeCore,
-    menus: &crate::native_menu::MenuGuard,
+    menus: &mut crate::native_menu::MenuGuard,
 ) -> bool {
-    let before = core.needs_commit();
-    core.set_has_native_menubar(menus.has_native_menubar());
-    !before && core.needs_commit()
+    #[allow(unused_mut)]
+    let mut dirtied = menus.sync_app_menu_title(core);
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    {
+        let before = core.needs_commit();
+        core.set_has_native_menubar(menus.has_native_menubar());
+        dirtied |= !before && core.needs_commit();
+    }
+    dirtied
 }
 
 /// Non-generic arguments passed to [`WindowApp::render_compositor`], which constructs
