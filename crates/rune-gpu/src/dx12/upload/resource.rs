@@ -1,9 +1,11 @@
 //! Concrete DX12 GPU resources: persistently mapped committed `UPLOAD`/`READBACK` buffers,
-//! TLSF-placed or committed `DEFAULT` buffers and textures, views, and deduplicated samplers.
+//! placed or committed `DEFAULT` buffers and textures, per-subresource state tracking, views,
+//! and deduplicated samplers.
 
 #![allow(unsafe_code)]
 
 use std::ptr::{self, NonNull};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -11,7 +13,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DE
 
 use super::{Dx12MemoryAllocator, HeapClass, PlacedAllocation};
 use crate::dx12::descriptor_heap::{CpuHandle, DescriptorHeaps, SamplerDescKey};
-use crate::dx12::readback::BufferMapState;
+use crate::dx12::readback::{ActiveMapLeases, BufferMapState};
 use crate::dx12::sync::Dx12SyncState;
 use crate::dx12::{
     Dx12Error, borrow_interface_temporarily, map_texture_format, map_texture_format_srv,
@@ -19,7 +21,6 @@ use crate::dx12::{
 };
 use crate::types;
 
-/// Inner ownership record dropped when the last `Dx12Buffer` handle drops.
 struct Dx12BufferInner {
     resource: ID3D12Resource,
     mapped_ptr: Option<NonNull<u8>>,
@@ -28,7 +29,8 @@ struct Dx12BufferInner {
 
 // SAFETY: `mapped_ptr` points into `resource`'s persistently mapped host memory; unmapped in `Drop`.
 unsafe impl Send for Dx12BufferInner {}
-// SAFETY: access to `mapped_ptr` is gated by `BufferMapState` or exclusive write paths.
+// SAFETY: access to `mapped_ptr` is synchronized via `BufferMapState`, `ActiveMapLeases`, and
+// `host_write_lock`.
 unsafe impl Sync for Dx12BufferInner {}
 
 impl Drop for Dx12BufferInner {
@@ -45,17 +47,20 @@ impl Drop for Dx12BufferInner {
 pub struct Dx12Buffer {
     pub resource: ID3D12Resource,
     pub gpu_va: u64,
-    pub size: u64,
+    size: u64,
     pub usage: types::BufferUsages,
     pub(crate) heap_type: D3D12_HEAP_TYPE,
     pub(crate) mapped_ptr: Option<NonNull<u8>>,
     pub(crate) state: Arc<Mutex<D3D12_RESOURCE_STATES>>,
     pub(crate) map_state: Arc<Mutex<BufferMapState>>,
+    pub(crate) map_leases: Arc<Mutex<ActiveMapLeases>>,
+    pub(crate) map_gen: Arc<AtomicU64>,
+    pub(crate) host_write_lock: Arc<Mutex<()>>,
     pub(crate) sync: Arc<Dx12SyncState>,
-    _inner: Arc<Dx12BufferInner>,
+    inner: Arc<Dx12BufferInner>,
 }
 
-// SAFETY: `mapped_ptr` is owned by `_inner` and synchronized by `map_state` / `Dx12Queue`.
+// SAFETY: `mapped_ptr` is owned by `inner` and synchronized by `map_state`/`map_leases`/`host_write_lock`.
 unsafe impl Send for Dx12Buffer {}
 // SAFETY: all mutable state inside `Dx12Buffer` is synchronized via `Mutex` / atomics.
 unsafe impl Sync for Dx12Buffer {}
@@ -68,7 +73,7 @@ impl Dx12Buffer {
         desc: &types::BufferDescriptor<types::Label<'_>>,
     ) -> Result<Self, Dx12Error> {
         let aligned_size = if desc.usage.contains(types::BufferUsages::UNIFORM) {
-            (desc.size.max(4) + 255) & !255
+            (desc.size.max(4).saturating_add(255)) & !255
         } else {
             desc.size.max(4)
         };
@@ -102,11 +107,7 @@ impl Dx12Buffer {
         let (resource, placed) = if heap_type == D3D12_HEAP_TYPE_DEFAULT {
             allocator.alloc_default_resource(device, HeapClass::Buffers, &rdesc, initial_state, None)?
         } else {
-            // Host-visible (`UPLOAD` / `READBACK`) ALWAYS uses `CreateCommittedResource`!
-            let hp = D3D12_HEAP_PROPERTIES {
-                Type: heap_type,
-                ..Default::default()
-            };
+            let hp = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
             let mut raw: Option<ID3D12Resource> = None;
             // SAFETY: valid committed host-visible buffer descriptor.
             unsafe {
@@ -120,12 +121,10 @@ impl Dx12Buffer {
                 )
             }
             .map_err(|e| Dx12Error::from_win("CreateCommittedResource(host buffer)", &e))?;
-            let res = raw.ok_or_else(|| Dx12Error::OutOfMemory("null host buffer".into()))?;
-            (res, None)
+            (raw.ok_or_else(|| Dx12Error::OutOfMemory("null host buffer".into()))?, None)
         };
         set_debug_name(&resource, desc.label);
 
-        // Persistently map committed `UPLOAD` and `READBACK` buffers ONCE at creation.
         let mapped_ptr = if heap_type != D3D12_HEAP_TYPE_DEFAULT {
             let mut ptr_raw = ptr::null_mut();
             let read_range = if heap_type == D3D12_HEAP_TYPE_UPLOAD {
@@ -143,10 +142,7 @@ impl Dx12Buffer {
         // SAFETY: live D3D12 buffer has a constant GPU virtual address for its lifetime.
         let gpu_va = unsafe { resource.GetGPUVirtualAddress() };
         let initial_map_state = if desc.mapped_at_creation && mapped_ptr.is_some() {
-            BufferMapState::Mapped {
-                mode: types::MapMode::Write,
-                range: 0..desc.size,
-            }
+            BufferMapState::Mapped { mode: types::MapMode::Write, range: 0..desc.size }
         } else {
             BufferMapState::Unmapped
         };
@@ -164,17 +160,27 @@ impl Dx12Buffer {
             mapped_ptr,
             state: Arc::new(Mutex::new(initial_state)),
             map_state: Arc::new(Mutex::new(initial_map_state)),
+            map_leases: Arc::new(Mutex::new(ActiveMapLeases::default())),
+            map_gen: Arc::new(AtomicU64::new(0)),
+            host_write_lock: Arc::new(Mutex::new(())),
             sync: Arc::clone(sync),
-            _inner: inner,
+            inner,
         })
     }
 
+    #[inline]
     pub fn size(&self) -> u64 {
         self.size
     }
 
+    #[inline]
     pub fn usage(&self) -> types::BufferUsages {
         self.usage
+    }
+
+    #[inline]
+    pub(crate) fn identity(&self) -> usize {
+        Arc::as_ptr(&self.inner).addr()
     }
 
     pub(crate) fn transition_on(
@@ -222,25 +228,26 @@ impl Dx12Buffer {
     }
 }
 
-struct Dx12TextureInner {
+pub(crate) struct Dx12TextureInner {
     _placed: Option<PlacedAllocation>,
 }
 
-/// Concrete zero-vtable DX12 GPU texture.
+/// Concrete zero-vtable DX12 GPU texture with per-subresource state tracking.
 #[derive(Clone)]
 pub struct Dx12Texture {
     pub resource: ID3D12Resource,
     pub size: types::Extent3d,
     pub mip_level_count: u32,
+    pub array_layer_count: u32,
     pub sample_count: u32,
     pub dimension: types::TextureDimension,
     pub format: types::TextureFormat,
     pub usage: types::TextureUsages,
-    pub(crate) state: Arc<Mutex<D3D12_RESOURCE_STATES>>,
+    pub(crate) subresource_states: Arc<Mutex<Vec<D3D12_RESOURCE_STATES>>>,
     pub(crate) copy_subrects: Arc<Mutex<Vec<[u32; 4]>>>,
     pub(crate) device: ID3D12Device,
     pub(crate) heaps: Arc<DescriptorHeaps>,
-    _inner: Arc<Dx12TextureInner>,
+    pub(crate) inner: Arc<Dx12TextureInner>,
 }
 
 impl Dx12Texture {
@@ -277,18 +284,21 @@ impl Dx12Texture {
             types::TextureDimension::D2 => D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             types::TextureDimension::D3 => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
         };
+        let mips = desc.mip_level_count.max(1);
+        let array_layers = if desc.dimension == types::TextureDimension::D3 {
+            1
+        } else {
+            desc.size.depth_or_array_layers.max(1)
+        };
         let rdesc = D3D12_RESOURCE_DESC {
             Dimension: dim,
             Alignment: 0,
             Width: u64::from(desc.size.width),
             Height: desc.size.height,
             DepthOrArraySize: desc.size.depth_or_array_layers as u16,
-            MipLevels: desc.mip_level_count as u16,
+            MipLevels: mips as u16,
             Format: dxgi_fmt,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: desc.sample_count.max(1),
-                Quality: 0,
-            },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: desc.sample_count.max(1), Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             Flags: flags,
         };
@@ -308,19 +318,21 @@ impl Dx12Texture {
             None,
         )?;
         set_debug_name(&resource, desc.label);
+        let sub_count = (mips as usize) * (array_layers as usize);
         Ok(Self {
             resource,
             size: desc.size,
-            mip_level_count: desc.mip_level_count.max(1),
+            mip_level_count: mips,
+            array_layer_count: array_layers,
             sample_count: desc.sample_count.max(1),
             dimension: desc.dimension,
             format: desc.format,
             usage: desc.usage,
-            state: Arc::new(Mutex::new(D3D12_RESOURCE_STATE_COMMON)),
+            subresource_states: Arc::new(Mutex::new(vec![D3D12_RESOURCE_STATE_COMMON; sub_count])),
             copy_subrects: Arc::new(Mutex::new(Vec::new())),
             device: device.clone(),
             heaps: Arc::clone(heaps),
-            _inner: Arc::new(Dx12TextureInner { _placed: placed }),
+            inner: Arc::new(Dx12TextureInner { _placed: placed }),
         })
     }
 
@@ -331,24 +343,40 @@ impl Dx12Texture {
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
         initial_state: D3D12_RESOURCE_STATES,
     ) -> Self {
+        let mips = desc.mip_level_count.max(1);
+        let array_layers = if desc.dimension == types::TextureDimension::D3 {
+            1
+        } else {
+            desc.size.depth_or_array_layers.max(1)
+        };
+        let sub_count = (mips as usize) * (array_layers as usize);
         Self {
             resource,
             size: desc.size,
-            mip_level_count: desc.mip_level_count.max(1),
+            mip_level_count: mips,
+            array_layer_count: array_layers,
             sample_count: desc.sample_count.max(1),
             dimension: desc.dimension,
             format: desc.format,
             usage: desc.usage,
-            state: Arc::new(Mutex::new(initial_state)),
+            subresource_states: Arc::new(Mutex::new(vec![initial_state; sub_count])),
             copy_subrects: Arc::new(Mutex::new(Vec::new())),
             device,
             heaps,
-            _inner: Arc::new(Dx12TextureInner { _placed: None }),
+            inner: Arc::new(Dx12TextureInner { _placed: None }),
         }
     }
 
-    /// Stages subrectangles `[x, y, width, height]` for the next full-extent
-    /// `copy_texture_to_texture` targeting this texture (e.g. damage-rect retained blit).
+    #[inline]
+    pub(crate) fn identity(&self) -> usize {
+        Arc::as_ptr(&self.inner).addr()
+    }
+
+    #[inline]
+    pub(crate) fn subresource_count(&self) -> usize {
+        (self.mip_level_count as usize) * (self.array_layer_count as usize)
+    }
+
     pub fn set_next_copy_subrects(&self, rects: &[[u32; 4]]) {
         let mut guard = self.copy_subrects.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
@@ -365,12 +393,25 @@ impl Dx12Texture {
         mip_level + array_layer * self.mip_level_count
     }
 
-    pub(crate) fn transition_all_on(
+    /// Returns the currently committed D3D12 resource state of `subresource` (updated on `submit`).
+    pub fn committed_subresource_state(&self, subresource: u32) -> D3D12_RESOURCE_STATES {
+        let guard = self.subresource_states.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(subresource as usize)
+            .copied()
+            .unwrap_or(D3D12_RESOURCE_STATE_COMMON)
+    }
+
+    pub(crate) fn transition_subresource_on(
         &self,
         list: &ID3D12GraphicsCommandList,
+        subresource: u32,
         target: D3D12_RESOURCE_STATES,
     ) {
-        let mut cur = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut states = self.subresource_states.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cur) = states.get_mut(subresource as usize) else {
+            return;
+        };
         if *cur == target {
             if target == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
                 let barrier = D3D12_RESOURCE_BARRIER {
@@ -395,19 +436,17 @@ impl Dx12Texture {
                 Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
                     // SAFETY: `self.resource` outlives this synchronous `ResourceBarrier` call.
                     pResource: unsafe { borrow_interface_temporarily(&self.resource) },
-                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    Subresource: subresource,
                     StateBefore: *cur,
                     StateAfter: target,
                 }),
             },
         };
-        // SAFETY: valid state transition barrier on open command list.
+        // SAFETY: valid per-subresource transition barrier on open command list.
         unsafe { list.ResourceBarrier(&[barrier]) };
         *cur = target;
     }
 
-    /// Creates a [`Dx12TextureView`] populating CPU RTV / DSV / SRV / UAV descriptors matching
-    /// the texture's usages.
     pub fn create_view(
         &self,
         desc: &types::TextureViewDescriptor<types::Label<'_>>,
@@ -422,7 +461,7 @@ impl Dx12Texture {
             if self.dimension == types::TextureDimension::D3 {
                 1
             } else {
-                self.size.depth_or_array_layers.saturating_sub(base_layer).max(1)
+                self.array_layer_count.saturating_sub(base_layer).max(1)
             }
         });
         let view_dim = desc.dimension.unwrap_or(match self.dimension {
@@ -456,10 +495,7 @@ impl Dx12Texture {
                 };
             } else {
                 rtv_desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-                rtv_desc.Anonymous.Texture2D = D3D12_TEX2D_RTV {
-                    MipSlice: base_mip,
-                    PlaneSlice: 0,
-                };
+                rtv_desc.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: base_mip, PlaneSlice: 0 };
             }
             // SAFETY: `self.resource` and `h.raw` are valid for creating an RTV.
             unsafe { self.device.CreateRenderTargetView(&self.resource, Some(&rtv_desc), h.raw) };
@@ -568,10 +604,7 @@ impl Dx12Texture {
                 ..Default::default()
             };
             uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-            uav_desc.Anonymous.Texture2D = D3D12_TEX2D_UAV {
-                MipSlice: base_mip,
-                PlaneSlice: 0,
-            };
+            uav_desc.Anonymous.Texture2D = D3D12_TEX2D_UAV { MipSlice: base_mip, PlaneSlice: 0 };
             // SAFETY: `self.resource` and `h.raw` are valid for creating a UAV.
             unsafe {
                 self.device
@@ -586,7 +619,9 @@ impl Dx12Texture {
             texture: self.clone(),
             format,
             base_mip,
+            mip_count,
             base_layer,
+            layer_count,
             inner: Arc::new(Dx12TextureViewInner {
                 rtv,
                 dsv,
@@ -608,17 +643,13 @@ struct Dx12TextureViewInner {
 
 impl Drop for Dx12TextureViewInner {
     fn drop(&mut self) {
-        if let Some(h) = self.rtv {
-            self.heaps.rtv.free(h);
-        }
-        if let Some(h) = self.dsv {
-            self.heaps.dsv.free(h);
-        }
-        if let Some(h) = self.srv {
-            self.heaps.cbv_cpu.free(h);
-        }
-        if let Some(h) = self.uav {
-            self.heaps.cbv_cpu.free(h);
+        // SAFETY: each handle is uniquely owned by this `Dx12TextureViewInner`, freed once on drop,
+        // and any in-flight command buffers retain a clone of `Dx12TextureView` until completion.
+        unsafe {
+            if let Some(h) = self.rtv { self.heaps.rtv.free(h); }
+            if let Some(h) = self.dsv { self.heaps.dsv.free(h); }
+            if let Some(h) = self.srv { self.heaps.cbv_cpu.free(h); }
+            if let Some(h) = self.uav { self.heaps.cbv_cpu.free(h); }
         }
     }
 }
@@ -629,7 +660,9 @@ pub struct Dx12TextureView {
     pub texture: Dx12Texture,
     pub format: types::TextureFormat,
     pub base_mip: u32,
+    pub mip_count: u32,
     pub base_layer: u32,
+    pub layer_count: u32,
     inner: Arc<Dx12TextureViewInner>,
 }
 
@@ -638,17 +671,14 @@ impl Dx12TextureView {
     pub(crate) fn rtv(&self) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         self.inner.rtv.map(|h| h.raw)
     }
-
     #[inline]
     pub(crate) fn dsv(&self) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         self.inner.dsv.map(|h| h.raw)
     }
-
     #[inline]
     pub(crate) fn srv(&self) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         self.inner.srv.map(|h| h.raw)
     }
-
     #[inline]
     pub(crate) fn uav(&self) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         self.inner.uav.map(|h| h.raw)
@@ -683,10 +713,7 @@ impl Dx12Sampler {
         let (heap_index, key) = heaps.samplers.create_sampler(device, &d3d)?;
         Ok(Self {
             heap_index,
-            _inner: Arc::new(Dx12SamplerInner {
-                key,
-                heaps: Arc::clone(heaps),
-            }),
+            _inner: Arc::new(Dx12SamplerInner { key, heaps: Arc::clone(heaps) }),
         })
     }
 }

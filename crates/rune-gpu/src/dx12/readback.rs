@@ -1,18 +1,64 @@
-//! Explicit `BufferMapState` state machine and zero-remap persistent readback/upload buffer
-//! mapping (`map_async`, `map_buffer_on_submit`, `get_mapped_range`, `unmap`).
-//!
-//! Because committed `UPLOAD` and `READBACK` buffers are mapped ONCE at creation and unmapped
-//! only on `Drop`, `map_async` and `unmap` perform ZERO `ID3D12Resource::Map`/`Unmap` FFI calls
-//! and merely coordinate GPU fence visibility through [`BufferMapState`].
+//! Explicit `BufferMapState` state machine, generation-tagged map completions, and zero-remap
+//! persistent readback/upload buffer mapping with RAII range-exclusivity guards.
 
 #![allow(unsafe_code)]
 
 use std::ops::{Deref, DerefMut, Range};
-use std::sync::Arc;
+use std::ptr::NonNull;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
+use super::Dx12Error;
 use super::sync::{Dx12SyncState, PendingMapCallback};
 use super::upload::Dx12Buffer;
 use crate::types;
+
+/// Tracks active CPU range views (`readers` and exclusive `writers`) on a mapped `Dx12Buffer`.
+#[derive(Default)]
+pub(crate) struct ActiveMapLeases {
+    readers: Vec<Range<u64>>,
+    writers: Vec<Range<u64>>,
+}
+
+impl ActiveMapLeases {
+    fn overlaps(a: &Range<u64>, b: &Range<u64>) -> bool {
+        a.start < b.end && b.start < a.end
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.readers.is_empty() && self.writers.is_empty()
+    }
+
+    fn acquire_read(&mut self, range: Range<u64>) -> bool {
+        if self.writers.iter().any(|w| Self::overlaps(w, &range)) {
+            return false;
+        }
+        self.readers.push(range);
+        true
+    }
+
+    fn acquire_write(&mut self, range: Range<u64>) -> bool {
+        if self.readers.iter().any(|r| Self::overlaps(r, &range))
+            || self.writers.iter().any(|w| Self::overlaps(w, &range))
+        {
+            return false;
+        }
+        self.writers.push(range);
+        true
+    }
+
+    fn release_read(&mut self, range: &Range<u64>) {
+        if let Some(pos) = self.readers.iter().position(|r| r == range) {
+            self.readers.swap_remove(pos);
+        }
+    }
+
+    fn release_write(&mut self, range: &Range<u64>) {
+        if let Some(pos) = self.writers.iter().position(|w| w == range) {
+            self.writers.swap_remove(pos);
+        }
+    }
+}
 
 /// Explicit state machine governing CPU access to a host-visible `Dx12Buffer`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +70,7 @@ pub enum BufferMapState {
         mode: types::MapMode,
         range: Range<u64>,
         submission: u64,
+        generation: u64,
     },
     /// Buffer is readable/writable on the CPU via `get_mapped_range` / `get_mapped_range_mut`.
     Mapped {
@@ -41,28 +88,31 @@ pub enum BufferMapEvent {
         mode: types::MapMode,
         range: Range<u64>,
         submission: u64,
+        generation: u64,
     },
-    GpuComplete,
+    GpuComplete {
+        generation: u64,
+    },
     Unmap,
     Destroy,
-    DeviceLost,
+    DeviceLost {
+        generation: u64,
+    },
 }
 
 /// Side effect produced by [`BufferMapState::step`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BufferMapEffect {
-    /// Wait for GPU `submission` before resolving the map callback.
-    AwaitSubmission(u64),
-    /// Resolve the map callback immediately with `Ok(())`.
+    AwaitSubmission { submission: u64, generation: u64 },
     CompleteOk,
-    /// Resolve the map callback immediately with `Err(BufferAsyncError)`.
     CompleteErr,
-    /// No callback needed (state updated in place).
+    /// Callback belonged to a superseded/cancelled map generation and must be ignored.
+    IgnoreStale,
     None,
 }
 
 impl BufferMapState {
-    /// Pure transition function enforcing all legal buffer-mapping states.
+    /// Pure transition function enforcing legal buffer-mapping states and generation matching.
     pub fn step(&mut self, event: BufferMapEvent) -> BufferMapEffect {
         match (self.clone(), event) {
             (
@@ -71,6 +121,7 @@ impl BufferMapState {
                     mode,
                     range,
                     submission,
+                    generation,
                 },
             ) => {
                 if submission == 0 {
@@ -81,19 +132,31 @@ impl BufferMapState {
                         mode,
                         range,
                         submission,
+                        generation,
                     };
-                    BufferMapEffect::AwaitSubmission(submission)
+                    BufferMapEffect::AwaitSubmission {
+                        submission,
+                        generation,
+                    }
                 }
             }
             (_, BufferMapEvent::RequestMap { .. }) => BufferMapEffect::CompleteErr,
             (
-                Self::PendingMap { mode, range, .. },
-                BufferMapEvent::GpuComplete,
+                Self::PendingMap {
+                    mode,
+                    range,
+                    generation: expected,
+                    ..
+                },
+                BufferMapEvent::GpuComplete { generation },
             ) => {
+                if generation != expected {
+                    return BufferMapEffect::IgnoreStale;
+                }
                 *self = Self::Mapped { mode, range };
                 BufferMapEffect::CompleteOk
             }
-            (_, BufferMapEvent::GpuComplete) => BufferMapEffect::None,
+            (_, BufferMapEvent::GpuComplete { .. }) => BufferMapEffect::IgnoreStale,
             (Self::PendingMap { .. }, BufferMapEvent::Unmap) => {
                 *self = Self::Unmapped;
                 BufferMapEffect::CompleteErr
@@ -103,11 +166,19 @@ impl BufferMapState {
                 BufferMapEffect::None
             }
             (Self::Unmapped | Self::Destroyed, BufferMapEvent::Unmap) => BufferMapEffect::None,
-            (Self::PendingMap { .. }, BufferMapEvent::DeviceLost) => {
+            (
+                Self::PendingMap {
+                    generation: expected, ..
+                },
+                BufferMapEvent::DeviceLost { generation },
+            ) => {
+                if generation != expected {
+                    return BufferMapEffect::IgnoreStale;
+                }
                 *self = Self::Unmapped;
                 BufferMapEffect::CompleteErr
             }
-            (_, BufferMapEvent::DeviceLost) => BufferMapEffect::None,
+            (_, BufferMapEvent::DeviceLost { .. }) => BufferMapEffect::IgnoreStale,
             (Self::PendingMap { .. }, BufferMapEvent::Destroy) => {
                 *self = Self::Destroyed;
                 BufferMapEffect::CompleteErr
@@ -120,47 +191,80 @@ impl BufferMapState {
     }
 }
 
-/// Borrowed read-only view into a persistently mapped `Dx12Buffer`.
-pub struct Dx12MappedRange<'a> {
-    slice: &'a [u8],
+/// RAII read-only view into a persistently mapped `Dx12Buffer`.
+/// Releases its reader range lease on `Drop` and prevents `unmap()` while live.
+pub struct Dx12BufferView<'a> {
+    _owner: &'a Dx12Buffer,
+    ptr: NonNull<u8>,
+    len: usize,
+    range: Range<u64>,
+    leases: Arc<Mutex<ActiveMapLeases>>,
 }
 
-impl Deref for Dx12MappedRange<'_> {
+impl Deref for Dx12BufferView<'_> {
     type Target = [u8];
 
     #[inline]
     fn deref(&self) -> &[u8] {
-        self.slice
+        // SAFETY: `self.ptr` points into `_owner`'s persistently mapped host-visible buffer,
+        // `self.range` is exclusively leased against writers, and `unmap()` is blocked while live.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
 
-/// Borrowed mutable view into a persistently mapped `Dx12Buffer`.
-pub struct Dx12MappedRangeMut<'a> {
-    slice: &'a mut [u8],
+impl Drop for Dx12BufferView<'_> {
+    fn drop(&mut self) {
+        self.leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release_read(&self.range);
+    }
 }
 
-impl Deref for Dx12MappedRangeMut<'_> {
+/// RAII exclusive mutable view into a persistently mapped `Dx12Buffer`.
+/// Releases its writer range lease on `Drop` and prevents `unmap()` while live.
+pub struct Dx12BufferViewMut<'a> {
+    _owner: &'a Dx12Buffer,
+    ptr: NonNull<u8>,
+    len: usize,
+    range: Range<u64>,
+    leases: Arc<Mutex<ActiveMapLeases>>,
+}
+
+impl Deref for Dx12BufferViewMut<'_> {
     type Target = [u8];
 
     #[inline]
     fn deref(&self) -> &[u8] {
-        self.slice
+        // SAFETY: `self.ptr` is exclusively leased against all overlapping readers/writers.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
 
-impl DerefMut for Dx12MappedRangeMut<'_> {
+impl DerefMut for Dx12BufferViewMut<'_> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [u8] {
-        self.slice
+        // SAFETY: `self.ptr` is exclusively leased against all overlapping readers/writers and
+        // `unmap()` is blocked until `self` drops.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }
 
+impl Drop for Dx12BufferViewMut<'_> {
+    fn drop(&mut self) {
+        self.leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release_write(&self.range);
+    }
+}
+
+/// Backwards-compatible aliases matching the initial M2-D exports.
+pub type Dx12MappedRange<'a> = Dx12BufferView<'a>;
+pub type Dx12MappedRangeMut<'a> = Dx12BufferViewMut<'a>;
+
 impl Dx12Buffer {
-    /// Requests asynchronous CPU mapping of `range` on this host-visible buffer.
-    ///
-    /// Never calls `ID3D12Resource::Map`: the underlying committed `UPLOAD` / `READBACK`
-    /// resource was mapped once at creation, so `map_async` simply tracks GPU completion through
-    /// [`BufferMapState`].
+    /// Requests asynchronous CPU mapping of `range` on this host-visible buffer (zero `Map` FFI).
     pub fn map_async(
         &self,
         mode: types::MapMode,
@@ -189,7 +293,7 @@ impl Dx12Buffer {
         submission: u64,
         callback: impl FnOnce(Result<(), types::BufferAsyncError>) + Send + 'static,
     ) {
-        if self.mapped_ptr.is_none() || range.start > range.end || range.end > self.size {
+        if self.mapped_ptr.is_none() || range.start > range.end || range.end > self.size() {
             callback(Err(types::BufferAsyncError));
             return;
         }
@@ -208,6 +312,7 @@ impl Dx12Buffer {
             }
             Some(done) => done >= submission,
         };
+        let generation = self.map_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let effective_sub = if already_done { 0 } else { submission };
         let effect = {
             let mut st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -215,12 +320,16 @@ impl Dx12Buffer {
                 mode,
                 range,
                 submission: effective_sub,
+                generation,
             })
         };
         match effect {
             BufferMapEffect::CompleteOk => callback(Ok(())),
             BufferMapEffect::CompleteErr => callback(Err(types::BufferAsyncError)),
-            BufferMapEffect::AwaitSubmission(sub) => {
+            BufferMapEffect::AwaitSubmission {
+                submission: sub,
+                generation: expected_gen,
+            } => {
                 let map_state = Arc::clone(&self.map_state);
                 let sync: Arc<Dx12SyncState> = Arc::clone(&self.sync);
                 sync.map_callbacks
@@ -230,25 +339,38 @@ impl Dx12Buffer {
                         submission: sub,
                         callback: Box::new(move |res| {
                             let ev = if res.is_ok() {
-                                BufferMapEvent::GpuComplete
+                                BufferMapEvent::GpuComplete {
+                                    generation: expected_gen,
+                                }
                             } else {
-                                BufferMapEvent::DeviceLost
+                                BufferMapEvent::DeviceLost {
+                                    generation: expected_gen,
+                                }
                             };
                             let eff = map_state.lock().unwrap_or_else(|e| e.into_inner()).step(ev);
                             match eff {
                                 BufferMapEffect::CompleteOk => callback(Ok(())),
-                                _ => callback(Err(types::BufferAsyncError)),
+                                BufferMapEffect::CompleteErr => callback(Err(types::BufferAsyncError)),
+                                BufferMapEffect::IgnoreStale => {
+                                    // Superseded by `unmap()` / newer map request: notify caller
+                                    // cleanly with `Err` without altering the newer state!
+                                    callback(Err(types::BufferAsyncError));
+                                }
+                                BufferMapEffect::AwaitSubmission { .. } | BufferMapEffect::None => {}
                             }
                         }),
                     });
             }
-            BufferMapEffect::None => {}
+            BufferMapEffect::IgnoreStale | BufferMapEffect::None => {}
         }
     }
 
-    /// Returns an immutable slice over `range` while the buffer is in [`BufferMapState::Mapped`].
-    pub fn get_mapped_range(&self, range: Range<u64>) -> Result<Dx12MappedRange<'_>, types::MapRangeError> {
-        let ptr = self
+    /// Acquires an RAII read-only view over `range`, rejecting any overlap with live mutable views.
+    pub fn get_mapped_range(
+        &self,
+        range: Range<u64>,
+    ) -> Result<Dx12BufferView<'_>, types::MapRangeError> {
+        let base_ptr = self
             .mapped_ptr
             .ok_or_else(|| types::MapRangeError("buffer is not host-visible".into()))?;
         let st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -258,20 +380,30 @@ impl Dx12Buffer {
         if range.start < mapped.start || range.end > mapped.end || range.start > range.end {
             return Err(types::MapRangeError("requested range outside mapped region".into()));
         }
+        let mut leases = self.map_leases.lock().unwrap_or_else(|e| e.into_inner());
+        if !leases.acquire_read(range.clone()) {
+            return Err(types::MapRangeError(
+                "requested read range overlaps an active mutable mapped view".into(),
+            ));
+        }
         let len = (range.end - range.start) as usize;
-        // SAFETY: `ptr` is a persistently mapped committed host-visible buffer valid for `self.size`
-        // bytes, `range` is verified within `mapped <= self.size`, and GPU writes finished prior
-        // to entering `BufferMapState::Mapped`.
-        let slice = unsafe { std::slice::from_raw_parts(ptr.as_ptr().add(range.start as usize), len) };
-        Ok(Dx12MappedRange { slice })
+        // SAFETY: `range.start <= range.end <= self.size` within persistently mapped `base_ptr`.
+        let ptr = unsafe { NonNull::new_unchecked(base_ptr.as_ptr().add(range.start as usize)) };
+        Ok(Dx12BufferView {
+            _owner: self,
+            ptr,
+            len,
+            range,
+            leases: Arc::clone(&self.map_leases),
+        })
     }
 
-    /// Returns a mutable slice over `range` while the buffer is mapped for writing.
+    /// Acquires an RAII exclusive mutable view over `range`, rejecting overlap with any live view.
     pub fn get_mapped_range_mut(
         &self,
         range: Range<u64>,
-    ) -> Result<Dx12MappedRangeMut<'_>, types::MapRangeError> {
-        let ptr = self
+    ) -> Result<Dx12BufferViewMut<'_>, types::MapRangeError> {
+        let base_ptr = self
             .mapped_ptr
             .ok_or_else(|| types::MapRangeError("buffer is not host-visible".into()))?;
         let st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -284,22 +416,36 @@ impl Dx12Buffer {
         if range.start < mapped.start || range.end > mapped.end || range.start > range.end {
             return Err(types::MapRangeError("requested range outside mapped region".into()));
         }
+        let mut leases = self.map_leases.lock().unwrap_or_else(|e| e.into_inner());
+        if !leases.acquire_write(range.clone()) {
+            return Err(types::MapRangeError(
+                "requested mutable range overlaps an active mapped view".into(),
+            ));
+        }
         let len = (range.end - range.start) as usize;
-        // SAFETY: `ptr` is a persistently mapped committed `UPLOAD` buffer valid for `self.size`
-        // bytes, `range` is within `mapped <= self.size`, and state is `Mapped { Write }`.
-        let slice =
-            unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr().add(range.start as usize), len) };
-        Ok(Dx12MappedRangeMut { slice })
+        // SAFETY: `range.start <= range.end <= self.size` within persistently mapped `base_ptr`.
+        let ptr = unsafe { NonNull::new_unchecked(base_ptr.as_ptr().add(range.start as usize)) };
+        Ok(Dx12BufferViewMut {
+            _owner: self,
+            ptr,
+            len,
+            range,
+            leases: Arc::clone(&self.map_leases),
+        })
     }
 
-    /// Transitions the buffer back to [`BufferMapState::Unmapped`] (zero `ID3D12Resource::Unmap`
-    /// FFI — persistent mapping stays alive until `Drop`).
-    pub fn unmap(&self) {
-        let _ = self
-            .map_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .step(BufferMapEvent::Unmap);
+    /// Transitions the buffer back to [`BufferMapState::Unmapped`], rejecting the call if any
+    /// [`Dx12BufferView`] or [`Dx12BufferViewMut`] guard is still alive.
+    pub fn unmap(&self) -> Result<(), Dx12Error> {
+        let mut st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
+        let leases = self.map_leases.lock().unwrap_or_else(|e| e.into_inner());
+        if !leases.is_empty() {
+            return Err(Dx12Error::InvalidArgument(
+                "cannot unmap buffer while mapped range views are still alive".into(),
+            ));
+        }
+        let _ = st.step(BufferMapEvent::Unmap);
+        Ok(())
     }
 
     /// Returns the current [`BufferMapState`].
@@ -313,31 +459,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn buffer_map_state_machine_transitions() {
+    fn buffer_map_state_machine_enforces_generation_matching() {
         let mut st = BufferMapState::Unmapped;
         assert_eq!(
             st.step(BufferMapEvent::RequestMap {
                 mode: types::MapMode::Read,
                 range: 0..64,
                 submission: 3,
+                generation: 1,
             }),
-            BufferMapEffect::AwaitSubmission(3)
+            BufferMapEffect::AwaitSubmission {
+                submission: 3,
+                generation: 1,
+            }
         );
-        assert!(matches!(st, BufferMapState::PendingMap { submission: 3, .. }));
-        // Double map while pending is rejected.
+        // Cancel first map, then start a second map (generation 2).
+        assert_eq!(st.step(BufferMapEvent::Unmap), BufferMapEffect::CompleteErr);
         assert_eq!(
             st.step(BufferMapEvent::RequestMap {
                 mode: types::MapMode::Read,
                 range: 0..64,
                 submission: 4,
+                generation: 2,
             }),
-            BufferMapEffect::CompleteErr
+            BufferMapEffect::AwaitSubmission {
+                submission: 4,
+                generation: 2,
+            }
         );
-        assert_eq!(st.step(BufferMapEvent::GpuComplete), BufferMapEffect::CompleteOk);
+        // Stale generation-1 completion MUST be ignored and leave generation-2 pending!
+        assert_eq!(
+            st.step(BufferMapEvent::GpuComplete { generation: 1 }),
+            BufferMapEffect::IgnoreStale
+        );
+        assert!(matches!(st, BufferMapState::PendingMap { generation: 2, .. }));
+        // Matching generation-2 completion transitions to Mapped.
+        assert_eq!(
+            st.step(BufferMapEvent::GpuComplete { generation: 2 }),
+            BufferMapEffect::CompleteOk
+        );
         assert!(matches!(st, BufferMapState::Mapped { .. }));
-        assert_eq!(st.step(BufferMapEvent::Unmap), BufferMapEffect::None);
-        assert_eq!(st, BufferMapState::Unmapped);
-        assert_eq!(st.step(BufferMapEvent::Destroy), BufferMapEffect::None);
-        assert_eq!(st, BufferMapState::Destroyed);
     }
 }

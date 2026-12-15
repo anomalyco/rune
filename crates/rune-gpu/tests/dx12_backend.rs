@@ -21,16 +21,18 @@ use rune_gpu::dx12::types::{
     TextureUsages, TextureViewDescriptor, TextureViewDimension, VertexAttribute,
     VertexBufferLayout, VertexFormat, VertexStepMode,
 };
+use rune_gpu::dx12::types::SurfaceColorSpace;
 use rune_gpu::dx12::{
     Dx12BindGroupDescriptor, Dx12BindGroupEntry, Dx12BindingResource, Dx12Device,
     Dx12FragmentState, Dx12Instance, Dx12PipelineLayoutDescriptor, Dx12Queue,
     Dx12RenderPassColorAttachment, Dx12RenderPassDescriptor, Dx12RenderPipelineDescriptor,
-    Dx12VertexState, ensure_factory_has_adapter_luid, supports_d3d12_placed_suballocation,
-    swapchain_flags,
+    Dx12VertexState, ensure_factory_has_adapter_luid, map_surface_color_space,
+    supports_d3d12_placed_suballocation, swapchain_flags,
 };
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_HEAP_TIER_1, D3D12_RESOURCE_HEAP_TIER_2,
+    D3D12_RESOURCE_HEAP_TIER_1, D3D12_RESOURCE_HEAP_TIER_2, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_PRESENT,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
@@ -79,48 +81,13 @@ fn windfoil_bind_entries() -> [BindGroupLayoutEntry; 7] {
     };
     let sampler = BindingType::Sampler(SamplerBindingType::Filtering);
     [
-        BindGroupLayoutEntry {
-            binding: 0,
-            visibility: ShaderStages::VERTEX_FRAGMENT,
-            ty: uniform,
-            count: None,
-        },
-        BindGroupLayoutEntry {
-            binding: 1,
-            visibility: ShaderStages::FRAGMENT,
-            ty: atlas,
-            count: None,
-        },
-        BindGroupLayoutEntry {
-            binding: 2,
-            visibility: ShaderStages::FRAGMENT,
-            ty: images,
-            count: None,
-        },
-        BindGroupLayoutEntry {
-            binding: 3,
-            visibility: ShaderStages::VERTEX_FRAGMENT,
-            ty: uniform,
-            count: None,
-        },
-        BindGroupLayoutEntry {
-            binding: 4,
-            visibility: ShaderStages::FRAGMENT,
-            ty: sampler,
-            count: None,
-        },
-        BindGroupLayoutEntry {
-            binding: 5,
-            visibility: ShaderStages::FRAGMENT,
-            ty: outlines,
-            count: None,
-        },
-        BindGroupLayoutEntry {
-            binding: 6,
-            visibility: ShaderStages::FRAGMENT,
-            ty: images,
-            count: None,
-        },
+        BindGroupLayoutEntry { binding: 0, visibility: ShaderStages::VERTEX_FRAGMENT, ty: uniform, count: None },
+        BindGroupLayoutEntry { binding: 1, visibility: ShaderStages::FRAGMENT, ty: atlas, count: None },
+        BindGroupLayoutEntry { binding: 2, visibility: ShaderStages::FRAGMENT, ty: images, count: None },
+        BindGroupLayoutEntry { binding: 3, visibility: ShaderStages::VERTEX_FRAGMENT, ty: uniform, count: None },
+        BindGroupLayoutEntry { binding: 4, visibility: ShaderStages::FRAGMENT, ty: sampler, count: None },
+        BindGroupLayoutEntry { binding: 5, visibility: ShaderStages::FRAGMENT, ty: outlines, count: None },
+        BindGroupLayoutEntry { binding: 6, visibility: ShaderStages::FRAGMENT, ty: images, count: None },
     ]
 }
 
@@ -147,10 +114,7 @@ fn zero_device_adapter_enumeration_and_swapchain_guards() {
     }
 
     // Bogus LUID must fail cleanly before entering DXGI swapchain creation.
-    let bogus = LUID {
-        LowPart: 0xDEAD_BEEF,
-        HighPart: 0x7FFF_1234,
-    };
+    let bogus = LUID { LowPart: 0xDEAD_BEEF, HighPart: 0x7FFF_1234 };
     assert!(
         ensure_factory_has_adapter_luid(instance.raw_factory(), bogus).is_err(),
         "bogus adapter LUID must be rejected before CreateSwapChain"
@@ -268,11 +232,7 @@ fn persistent_upload_texture_write_subrect_copy_and_exact_rgba_readback() {
     let tex = device
         .create_texture(&TextureDescriptor {
             label: Some("upload_src_tex"),
-            size: Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
+            size: Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
@@ -288,16 +248,8 @@ fn persistent_upload_texture_write_subrect_copy_and_exact_rgba_readback() {
             0,
             Origin3d::ZERO,
             &expected,
-            TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row_bytes),
-                rows_per_image: Some(h),
-            },
-            Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
+            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(h) },
+            Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         )
         .expect("write_texture");
 
@@ -318,16 +270,8 @@ fn persistent_upload_texture_write_subrect_copy_and_exact_rgba_readback() {
         0,
         Origin3d::ZERO,
         &readback,
-        TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(row_bytes),
-            rows_per_image: Some(h),
-        },
-        Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
+        TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(h) },
+        Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     )
     .expect("copy_texture_to_buffer");
     let cmd = enc.finish().expect("finish encoder");
@@ -350,17 +294,13 @@ fn persistent_upload_texture_write_subrect_copy_and_exact_rgba_readback() {
             .expect("get_mapped_range");
         assert_eq!(&*view, expected.as_slice(), "readback RGBA bytes must match bit-for-bit");
     }
-    readback.unmap();
+    readback.unmap().expect("unmap");
 
     // Verify `set_next_copy_subrects` copies ONLY the staged subrectangles.
     let dst_tex = device
         .create_texture(&TextureDescriptor {
             label: Some("subrect_dst_tex"),
-            size: Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
+            size: Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
@@ -376,16 +316,8 @@ fn persistent_upload_texture_write_subrect_copy_and_exact_rgba_readback() {
             0,
             Origin3d::ZERO,
             &zeros,
-            TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row_bytes),
-                rows_per_image: Some(h),
-            },
-            Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
+            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(h) },
+            Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         )
         .expect("zero dst_tex");
     dst_tex.set_next_copy_subrects(&[[8, 8, 16, 16]]);
@@ -400,11 +332,7 @@ fn persistent_upload_texture_write_subrect_copy_and_exact_rgba_readback() {
         &dst_tex,
         0,
         Origin3d::ZERO,
-        Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
+        Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     )
     .expect("copy_texture_to_texture");
     enc2.copy_texture_to_buffer(
@@ -412,16 +340,8 @@ fn persistent_upload_texture_write_subrect_copy_and_exact_rgba_readback() {
         0,
         Origin3d::ZERO,
         &readback,
-        TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(row_bytes),
-            rows_per_image: Some(h),
-        },
-        Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
+        TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(h) },
+        Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     )
     .expect("copy dst_tex to readback");
     queue.submit([enc2.finish().expect("finish 2")]).expect("submit 2");
@@ -442,7 +362,7 @@ fn persistent_upload_texture_write_subrect_copy_and_exact_rgba_readback() {
         assert_eq!(&view[inside_off..inside_off + 4], &expected[inside_off..inside_off + 4]);
         assert_eq!(&view[0..4], &[0, 0, 0, 0]);
     }
-    readback.unmap();
+    readback.unmap().expect("unmap");
 }
 
 #[test]
@@ -663,11 +583,7 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
             0,
             Origin3d::ZERO,
             &premul_row,
-            TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(256),
-                rows_per_image: Some(1),
-            },
+            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(1) },
             Extent3d { width: 64, height: 1, depth_or_array_layers: 1 },
         )
         .expect("write premul_src");
@@ -729,7 +645,7 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
             })
             .expect("begin_render_pass");
         pass.set_pipeline(&alpha_pso);
-        pass.set_bind_group(0, &alpha_bg, &[]);
+        pass.set_bind_group(0, &alpha_bg, &[]).expect("set_bind_group");
         pass.draw(0..3, 0..1);
     }
     enc.copy_texture_to_buffer(
@@ -737,11 +653,7 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
         0,
         Origin3d::ZERO,
         &readback,
-        TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(256),
-            rows_per_image: Some(1),
-        },
+        TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(1) },
         Extent3d { width: 64, height: 1, depth_or_array_layers: 1 },
     )
     .expect("copy_texture_to_buffer");
@@ -759,7 +671,7 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
         assert!((62..=65).contains(&px[2]), "B expected ~64, got {}", px[2]);
         assert_eq!(px[3], 128, "A expected 128, got {}", px[3]);
     }
-    readback.unmap();
+    readback.unmap().expect("unmap");
 }
 
 #[test]
@@ -807,12 +719,7 @@ fn fence_completion_empty_encoder_skip_and_descriptor_heap_trimming() {
     // Weak SamplerIndexBuffer cache shares one GPU buffer across bind groups and evicts on drop.
     let bgl = device.create_bind_group_layout(
         Some("samp_bgl"),
-        &[BindGroupLayoutEntry {
-            binding: 0,
-            visibility: ShaderStages::FRAGMENT,
-            ty: BindingType::Sampler(SamplerBindingType::Filtering),
-            count: None,
-        }],
+        &[BindGroupLayoutEntry { binding: 0, visibility: ShaderStages::FRAGMENT, ty: BindingType::Sampler(SamplerBindingType::Filtering), count: None }],
     );
     let bg1 = device
         .create_bind_group(&Dx12BindGroupDescriptor {
@@ -866,4 +773,193 @@ fn fence_completion_empty_encoder_skip_and_descriptor_heap_trimming() {
         1,
         "trailing empty CPU heaps must pop back down to the 1-heap warm floor"
     );
+}
+#[test]
+fn concurrent_submits_early_drop_retention_and_upload_slice_pinning() {
+    let (_instance, device, queue) = open_warp();
+
+    // 1. Retained UploadSlice prevents slab recycling while slice is alive.
+    let mut pinned_slice = queue.alloc_upload_slice(64, 4).expect("alloc pinned slice");
+    pinned_slice[0] = 0xAA;
+    let cb_empty = device
+        .create_command_encoder(&CommandEncoderDescriptor { label: Some("pin_submit") })
+        .expect("enc")
+        .finish()
+        .expect("finish");
+    queue.submit([cb_empty]).expect("submit while slice pinned");
+    device.poll(PollType::wait_indefinitely()).expect("poll while slice pinned");
+    assert_eq!(
+        device.upload_ring_stats().recycled_slabs,
+        0,
+        "slab with live UploadSlice must NOT be recycled"
+    );
+    assert_eq!(pinned_slice[0], 0xAA);
+    drop(pinned_slice);
+    device.poll(PollType::wait_indefinitely()).expect("poll after slice drop");
+    assert!(
+        device.upload_ring_stats().recycled_slabs >= 1,
+        "slab must recycle once all UploadSlice leases drop"
+    );
+
+    // 2. Concurrent multi-threaded submissions serialize cleanly with zero race.
+    let mut threads = Vec::new();
+    for t in 0u8..4 {
+        let dev = device.clone();
+        let q = queue.clone();
+        threads.push(thread::spawn(move || {
+            let buf = dev
+                .create_buffer(&BufferDescriptor {
+                    label: Some("mt_dst"),
+                    size: 256,
+                    usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                })
+                .expect("mt buf");
+            let rb = dev
+                .create_buffer(&BufferDescriptor {
+                    label: Some("mt_rb"),
+                    size: 256,
+                    usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+                .expect("mt rb");
+            let payload = vec![0x10 + t; 256];
+            q.write_buffer(&buf, 0, &payload).expect("mt write_buffer");
+            let mut enc = dev
+                .create_command_encoder(&CommandEncoderDescriptor { label: Some("mt_enc") })
+                .expect("mt enc");
+            enc.copy_buffer_to_buffer(&buf, 0, &rb, 0, 256).expect("mt copy");
+            // Drop `buf` immediately after submit — `RetainedResources` must keep it alive!
+            let cmd = enc.finish().expect("mt finish");
+            q.submit([cmd]).expect("mt submit");
+            drop(buf);
+            dev.poll(PollType::wait_indefinitely()).expect("mt poll");
+            rb.map_async(MapMode::Read, 0..256, |r| assert!(r.is_ok()));
+            dev.poll(PollType::Poll).expect("mt poll map");
+            let view = rb.get_mapped_range(0..256).expect("mt view");
+            assert_eq!(&*view, payload.as_slice());
+            drop(view);
+            rb.unmap().expect("mt unmap");
+        }));
+    }
+    for th in threads {
+        th.join().expect("mt thread join");
+    }
+
+    // 3. Non-zero array_layer write_texture + copy_texture_to_buffer round-trip.
+    let arr_tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("array_tex"),
+            size: Extent3d { width: 64, height: 4, depth_or_array_layers: 2 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+            view_formats: &[] as &[TextureFormat],
+        })
+        .expect("array_tex");
+    let layer0 = vec![0x11u8; 256 * 4];
+    let layer1 = vec![0x77u8; 256 * 4];
+    let lay = TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(4) };
+    let ext = Extent3d { width: 64, height: 4, depth_or_array_layers: 1 };
+    queue.write_texture(&arr_tex, 0, Origin3d { x: 0, y: 0, z: 0 }, &layer0, lay, ext).expect("w0");
+    queue.write_texture(&arr_tex, 0, Origin3d { x: 0, y: 0, z: 1 }, &layer1, lay, ext).expect("w1");
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("arr_rb"),
+            size: 1024,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .expect("arr_rb");
+    let mut enc = device
+        .create_command_encoder(&CommandEncoderDescriptor { label: Some("arr_copy") })
+        .expect("enc");
+    enc.copy_texture_to_buffer(&arr_tex, 0, Origin3d { x: 0, y: 0, z: 1 }, &rb, lay, ext)
+        .expect("copy layer 1");
+    queue.submit([enc.finish().expect("finish")]).expect("submit");
+    drop(arr_tex);
+    device.poll(PollType::wait_indefinitely()).expect("poll");
+    rb.map_async(MapMode::Read, 0..1024, |r| assert!(r.is_ok()));
+    device.poll(PollType::Poll).expect("poll map");
+    let view = rb.get_mapped_range(0..1024).expect("view");
+    assert_eq!(&*view, layer1.as_slice());
+    drop(view);
+    rb.unmap().expect("unmap");
+}
+
+#[test]
+fn mapped_range_exclusivity_present_barrier_and_color_space_guards() {
+    let (_instance, device, queue) = open_warp();
+
+    // 1. Mapped range exclusivity & unmap rejection while views are live.
+    let buf = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("excl_upload"),
+            size: 128,
+            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        })
+        .expect("excl_upload");
+    assert!(queue.write_buffer(&buf, 0, &[1, 2, 3, 4]).is_err(), "write_buffer while mapped must fail");
+    let r1 = buf.get_mapped_range(0..64).expect("r1");
+    let r2 = buf.get_mapped_range(0..64).expect("overlapping read r2 allowed");
+    assert!(buf.get_mapped_range_mut(32..96).is_err(), "overlapping mut view must fail");
+    let mut w_disjoint = buf.get_mapped_range_mut(64..128).expect("disjoint mut view allowed");
+    w_disjoint[0] = 42;
+    assert!(buf.get_mapped_range_mut(64..96).is_err(), "overlapping mut/mut must fail");
+    assert!(buf.unmap().is_err(), "unmap must fail while views are live");
+    drop((r1, r2, w_disjoint));
+    buf.unmap().expect("unmap succeeds once all views drop");
+    queue.write_buffer(&buf, 0, &[9, 8, 7, 6]).expect("write_buffer succeeds once unmapped");
+
+    // 2. PRESENT barrier flush & abandoned encoder state isolation.
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("present_tex"),
+            size: Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[] as &[TextureFormat],
+        })
+        .expect("present_tex");
+    let view = tex.create_view(&TextureViewDescriptor::default()).expect("view");
+    let mut enc = device
+        .create_command_encoder(&CommandEncoderDescriptor { label: Some("present_enc") })
+        .expect("enc");
+    {
+        let _pass = enc
+            .begin_render_pass(&Dx12RenderPassDescriptor {
+                label: Some("clear_for_present"),
+                color_attachments: &[Some(Dx12RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: Operations { load: LoadOp::Clear(Color::BLUE), store: StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+            })
+            .expect("begin_render_pass");
+    }
+    enc.transition_for_present(&tex);
+    queue.submit([enc.finish().expect("finish")]).expect("submit");
+    assert_eq!(tex.committed_subresource_state(0), D3D12_RESOURCE_STATE_PRESENT);
+
+    // Abandoned encoder must NOT mutate committed texture state.
+    let mut abandoned = device
+        .create_command_encoder(&CommandEncoderDescriptor { label: Some("abandoned") })
+        .expect("abandoned");
+    abandoned.queue_texture_transition(&tex, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    drop(abandoned);
+    assert_eq!(tex.committed_subresource_state(0), D3D12_RESOURCE_STATE_PRESENT);
+
+    // 3. Exact DXGI color space validation (rejects mislabeled DisplayP3 / HLG).
+    assert!(map_surface_color_space(SurfaceColorSpace::Srgb).is_ok());
+    assert!(map_surface_color_space(SurfaceColorSpace::ExtendedSrgbLinear).is_ok());
+    assert!(map_surface_color_space(SurfaceColorSpace::Bt2100Pq).is_ok());
+    assert!(map_surface_color_space(SurfaceColorSpace::DisplayP3).is_err());
+    assert!(map_surface_color_space(SurfaceColorSpace::Bt2100Hlg).is_err());
 }

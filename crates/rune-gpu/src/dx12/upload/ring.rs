@@ -1,20 +1,47 @@
-//! Persistently mapped 4 MiB `D3D12_HEAP_TYPE_UPLOAD` slab ring recycled by completed `u64` serial.
+//! Persistently mapped 4 MiB `D3D12_HEAP_TYPE_UPLOAD` slab ring recycled by completed `u64`
+//! serial and pinned by RAII [`UploadSlice`] leases so no slab can be recycled or unmapped while
+//! any CPU writer slice is still alive.
 
 #![allow(unsafe_code)]
 
 use std::collections::VecDeque;
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::resource::{Dx12Buffer, Dx12Texture};
+use crate::dx12::command::RetainedResources;
+use crate::dx12::readback::BufferMapState;
 use crate::dx12::sync::DrainTracker;
 use crate::dx12::{Dx12CommandBuffer, Dx12Error, borrow_interface_temporarily, map_texture_format};
 use crate::types;
 
 const UPLOAD_SLAB_SIZE: u64 = 4 * 1024 * 1024;
+
+/// Shared persistently mapped slab backing one or more [`UploadSlice`]s.
+pub(crate) struct UploadSlabInner {
+    pub(crate) resource: ID3D12Resource,
+    mapped: NonNull<u8>,
+    size: u64,
+    active_leases: AtomicUsize,
+}
+
+// SAFETY: `mapped` points into `resource`'s persistently mapped `UPLOAD` buffer; unmapped only in
+// `Drop` once all `Arc<UploadSlabInner>` clones (including every `UploadSlice`) have dropped.
+unsafe impl Send for UploadSlabInner {}
+// SAFETY: disjoint bump subranges are written by `UploadSlice`s while `active_leases` prevents
+// reuse or unmap until every slice drops.
+unsafe impl Sync for UploadSlabInner {}
+
+impl Drop for UploadSlabInner {
+    fn drop(&mut self) {
+        // SAFETY: `resource` was persistently mapped once at creation on subresource 0.
+        unsafe { self.resource.Unmap(0, None) };
+    }
+}
 
 /// Reference to a persistently mapped CPU-writable upload slice returned by `alloc_upload_slice`.
 #[derive(Clone)]
@@ -24,23 +51,32 @@ pub struct UploadRef {
     pub size: u64,
 }
 
-/// Exclusive CPU-writable handle into a persistently mapped 4 MiB `UPLOAD` slab.
+/// Exclusive CPU-writable RAII handle into a persistently mapped 4 MiB `UPLOAD` slab.
+///
+/// Pins its backing `UploadSlabInner` via an `Arc` and lease counter so the slab cannot be
+/// recycled or unmapped while this slice is still alive.
 pub struct UploadSlice {
     pub upload_ref: UploadRef,
+    slab: Arc<UploadSlabInner>,
     ptr: NonNull<u8>,
     len: usize,
 }
 
+// SAFETY: `UploadSlice` owns exclusive access to its disjoint byte subrange inside `self.slab`.
+unsafe impl Send for UploadSlice {}
+// SAFETY: `&UploadSlice` exposes only shared `&[u8]` reads over its disjoint byte subrange.
+unsafe impl Sync for UploadSlice {}
+
 impl UploadSlice {
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `ptr` is an exclusively bumped subslice inside a persistently mapped `UPLOAD` slab.
+        // SAFETY: `self.slab` keeps the persistent mapping alive and this subrange is exclusive.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `ptr` is an exclusively bumped subslice inside a persistently mapped `UPLOAD` slab.
+        // SAFETY: `self.slab` keeps the persistent mapping alive and `&mut self` grants exclusivity.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }
@@ -48,41 +84,34 @@ impl UploadSlice {
 impl std::ops::Deref for UploadSlice {
     type Target = [u8];
     #[inline]
-    fn deref(&self) -> &[u8] { self.as_slice() }
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
 }
 
 impl std::ops::DerefMut for UploadSlice {
     #[inline]
-    fn deref_mut(&mut self) -> &mut [u8] { self.as_mut_slice() }
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl Drop for UploadSlice {
+    fn drop(&mut self) {
+        self.slab.active_leases.fetch_sub(1, Ordering::Release);
+    }
 }
 
 struct UploadSlab {
-    resource: ID3D12Resource,
-    mapped: NonNull<u8>,
-    size: u64,
+    inner: Arc<UploadSlabInner>,
     cursor: u64,
     serial: u64,
     transient: bool,
 }
 
-// SAFETY: `mapped` points into `resource`'s persistently mapped `UPLOAD` buffer; freed in `Drop`.
-unsafe impl Send for UploadSlab {}
-// SAFETY: all access to `UploadSlab` is synchronized by `UploadRing`'s mutex.
-unsafe impl Sync for UploadSlab {}
-
-impl Drop for UploadSlab {
-    fn drop(&mut self) {
-        // SAFETY: `resource` was persistently mapped once at creation on subresource 0.
-        unsafe { self.resource.Unmap(0, None) };
-    }
-}
-
 impl UploadSlab {
     fn new(device: &ID3D12Device, size: u64, transient: bool) -> Result<Self, Dx12Error> {
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_UPLOAD,
-            ..Default::default()
-        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Alignment: 0,
@@ -117,26 +146,39 @@ impl UploadSlab {
         let mapped = NonNull::new(ptr_raw.cast::<u8>())
             .ok_or_else(|| Dx12Error::OutOfMemory("Map(UploadSlab) returned null".into()))?;
         Ok(Self {
-            resource,
-            mapped,
-            size,
+            inner: Arc::new(UploadSlabInner {
+                resource,
+                mapped,
+                size,
+                active_leases: AtomicUsize::new(0),
+            }),
             cursor: 0,
             serial: 0,
             transient,
         })
     }
 
-    fn try_alloc(&mut self, size: u64, align: u64) -> Option<(u64, NonNull<u8>)> {
+    fn try_alloc(&mut self, size: u64, align: u64) -> Option<UploadSlice> {
         let align = align.max(1);
-        let offset = (self.cursor + align - 1) & !(align - 1);
+        let offset = (self.cursor.checked_add(align - 1)?) & !(align - 1);
         let end = offset.checked_add(size)?;
-        if end > self.size {
+        if end > self.inner.size {
             return None;
         }
         self.cursor = end;
-        // SAFETY: `offset < end <= self.size` inside `self.mapped`.
-        let ptr = unsafe { NonNull::new_unchecked(self.mapped.as_ptr().add(offset as usize)) };
-        Some((offset, ptr))
+        self.inner.active_leases.fetch_add(1, Ordering::AcqRel);
+        // SAFETY: `offset < end <= self.inner.size` inside persistently mapped `self.inner.mapped`.
+        let ptr = unsafe { NonNull::new_unchecked(self.inner.mapped.as_ptr().add(offset as usize)) };
+        Some(UploadSlice {
+            upload_ref: UploadRef {
+                resource: self.inner.resource.clone(),
+                offset,
+                size,
+            },
+            slab: Arc::clone(&self.inner),
+            ptr,
+            len: size as usize,
+        })
     }
 }
 
@@ -156,6 +198,7 @@ enum StagedCopy {
         origin: types::Origin3d,
         size: types::Extent3d,
         row_pitch: u32,
+        rows_per_slice: u32,
         format: DXGI_FORMAT,
     },
 }
@@ -198,11 +241,6 @@ impl UploadRing {
         })
     }
 
-    /// Suballocates a CPU-writable slice from a persistently mapped `UPLOAD` slab.
-    ///
-    /// # Safety
-    /// The returned `&mut [u8]` is valid until the next `submit()` + `retire_up_to()` recycles
-    /// the slab; callers must finish writing to the slice before calling `queue.submit()`.
     pub(crate) fn alloc_upload_slice(
         &self,
         device: &ID3D12Device,
@@ -217,27 +255,17 @@ impl UploadRing {
         if size > UPLOAD_SLAB_SIZE / 2 {
             let mut slab = UploadSlab::new(device, size.max(256), true)?;
             guard.total_map_calls += 1;
-            let (offset, ptr) = slab
+            let slice = slab
                 .try_alloc(size, align)
                 .ok_or_else(|| Dx12Error::OutOfMemory("transient upload alloc failed".into()))?;
-            let resource = slab.resource.clone();
             guard.active.push(slab);
-            return Ok(UploadSlice {
-                upload_ref: UploadRef { resource, offset, size },
-                ptr,
-                len: size as usize,
-            });
+            return Ok(slice);
         }
 
         if let Some(last) = guard.active.last_mut() {
             if !last.transient {
-                if let Some((offset, ptr)) = last.try_alloc(size, align) {
-                    let resource = last.resource.clone();
-                    return Ok(UploadSlice {
-                        upload_ref: UploadRef { resource, offset, size },
-                        ptr,
-                        len: size as usize,
-                    });
+                if let Some(slice) = last.try_alloc(size, align) {
+                    return Ok(slice);
                 }
             }
         }
@@ -249,16 +277,11 @@ impl UploadRing {
             guard.total_map_calls += 1;
             UploadSlab::new(device, UPLOAD_SLAB_SIZE, false)?
         };
-        let (offset, ptr) = slab
+        let slice = slab
             .try_alloc(size, align)
             .ok_or_else(|| Dx12Error::OutOfMemory("upload slab alloc failed".into()))?;
-        let resource = slab.resource.clone();
         guard.active.push(slab);
-        Ok(UploadSlice {
-            upload_ref: UploadRef { resource, offset, size },
-            ptr,
-            len: size as usize,
-        })
+        Ok(slice)
     }
 
     pub(crate) fn stage_buffer_write(
@@ -268,22 +291,44 @@ impl UploadRing {
         offset: u64,
         data: &[u8],
     ) -> Result<(), Dx12Error> {
-        if offset + data.len() as u64 > dst.size {
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| Dx12Error::InvalidArgument("write_buffer offset overflow".into()))?;
+        if end > dst.size() {
             return Err(Dx12Error::InvalidArgument("write_buffer out of bounds".into()));
         }
-        // Fast path: directly copy into persistently mapped UPLOAD buffer with zero staging copy!
         if dst.heap_type == D3D12_HEAP_TYPE_UPLOAD {
+            // Serialize direct host writes against other `write_buffer` calls and reject writes
+            // while any CPU mapping or view lease is active.
+            let _write_guard = dst.host_write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let map_state = dst.map_state.lock().unwrap_or_else(|e| e.into_inner());
+            if *map_state != BufferMapState::Unmapped {
+                return Err(Dx12Error::InvalidArgument(
+                    "cannot write_buffer into an UPLOAD buffer while mapped".into(),
+                ));
+            }
+            if !dst.map_leases.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                return Err(Dx12Error::InvalidArgument(
+                    "cannot write_buffer while mapped range views are active".into(),
+                ));
+            }
             if let Some(ptr) = dst.mapped_ptr {
-                // SAFETY: `dst` is persistently mapped for `dst.size` bytes and bounds were checked.
+                // SAFETY: bounds checked with `checked_add`, serialized by `host_write_lock`, and
+                // verified unmapped with zero active view leases.
                 unsafe {
-                    ptr::copy_nonoverlapping(data.as_ptr(), ptr.as_ptr().add(offset as usize), data.len());
+                    ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        ptr.as_ptr().add(offset as usize),
+                        data.len(),
+                    );
                 }
                 return Ok(());
             }
         }
         let mut slice = self.alloc_upload_slice(device, data.len() as u64, 4)?;
         slice.copy_from_slice(data);
-        let upload_ref = slice.upload_ref;
+        let upload_ref = slice.upload_ref.clone();
+        drop(slice);
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -309,16 +354,57 @@ impl UploadRing {
         layout: types::TexelCopyBufferLayout,
         size: types::Extent3d,
     ) -> Result<(), Dx12Error> {
+        if mip_level >= dst.mip_level_count {
+            return Err(Dx12Error::InvalidArgument("write_texture mip_level out of range".into()));
+        }
         let (bw, bh) = dst.format.block_dimensions();
-        let bpb = dst.format.block_copy_size(None).unwrap_or(4);
-        let width_blocks = size.width.div_ceil(bw);
-        let height_blocks = size.height.div_ceil(bh);
-        let dense_row = width_blocks * bpb;
+        let bpb = dst
+            .format
+            .block_copy_size(None)
+            .ok_or_else(|| Dx12Error::InvalidArgument("unsupported texture format for copy".into()))?;
+        let mip_ext = dst.size.mip_level_size(mip_level, dst.dimension);
+        let end_x = origin.x.checked_add(size.width).ok_or_else(|| {
+            Dx12Error::InvalidArgument("write_texture x + width overflow".into())
+        })?;
+        let end_y = origin.y.checked_add(size.height).ok_or_else(|| {
+            Dx12Error::InvalidArgument("write_texture y + height overflow".into())
+        })?;
+        let end_z = origin.z.checked_add(size.depth_or_array_layers).ok_or_else(|| {
+            Dx12Error::InvalidArgument("write_texture z + depth overflow".into())
+        })?;
+        if end_x > mip_ext.width || end_y > mip_ext.height || end_z > mip_ext.depth_or_array_layers {
+            return Err(Dx12Error::InvalidArgument("write_texture region exceeds mip extent".into()));
+        }
+        if origin.x % bw != 0 || origin.y % bh != 0 || size.width % bw != 0 || size.height % bh != 0
+        {
+            return Err(Dx12Error::InvalidArgument(
+                "write_texture origin/size must align to format block dimensions".into(),
+            ));
+        }
+
+        let width_blocks = size.width / bw;
+        let height_blocks = size.height / bh;
+        let dense_row = width_blocks.checked_mul(bpb).ok_or_else(|| {
+            Dx12Error::InvalidArgument("write_texture row size overflow".into())
+        })?;
         let src_row_stride = layout.bytes_per_row.unwrap_or(dense_row);
-        let dst_row_pitch =
-            (dense_row + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & !(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
+        if src_row_stride < dense_row {
+            return Err(Dx12Error::InvalidArgument("bytes_per_row smaller than row size".into()));
+        }
+        let align_mask = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1;
+        let dst_row_pitch = (dense_row.checked_add(align_mask).ok_or_else(|| {
+            Dx12Error::InvalidArgument("write_texture row pitch overflow".into())
+        })?) & !align_mask;
         let src_rows_per_img = layout.rows_per_image.unwrap_or(height_blocks);
-        let total_bytes = u64::from(dst_row_pitch) * u64::from(height_blocks) * u64::from(size.depth_or_array_layers);
+        if src_rows_per_img < height_blocks {
+            return Err(Dx12Error::InvalidArgument("rows_per_image smaller than height blocks".into()));
+        }
+        let slice_bytes = u64::from(dst_row_pitch)
+            .checked_mul(u64::from(height_blocks))
+            .ok_or_else(|| Dx12Error::InvalidArgument("write_texture slice bytes overflow".into()))?;
+        let total_bytes = slice_bytes
+            .checked_mul(u64::from(size.depth_or_array_layers))
+            .ok_or_else(|| Dx12Error::InvalidArgument("write_texture total bytes overflow".into()))?;
 
         let mut slice = self.alloc_upload_slice(
             device,
@@ -326,20 +412,26 @@ impl UploadRing {
             u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT),
         )?;
         let upload_ref = slice.upload_ref.clone();
-        let src_base = layout.offset as usize;
+        let src_base = usize::try_from(layout.offset)
+            .map_err(|_| Dx12Error::InvalidArgument("layout offset overflows usize".into()))?;
+        let copy_len = dense_row as usize;
         for z in 0..size.depth_or_array_layers {
             for y in 0..height_blocks {
                 let s_off = src_base
-                    + (z as usize) * (src_rows_per_img as usize) * (src_row_stride as usize)
-                    + (y as usize) * (src_row_stride as usize);
-                let d_off = ((z * height_blocks + y) as usize) * (dst_row_pitch as usize);
-                let copy_len = dense_row as usize;
-                if s_off + copy_len > data.len() {
+                    .checked_add((z as usize).saturating_mul(src_rows_per_img as usize).saturating_mul(src_row_stride as usize))
+                    .and_then(|v| v.checked_add((y as usize).saturating_mul(src_row_stride as usize)))
+                    .ok_or_else(|| Dx12Error::InvalidArgument("source copy offset overflow".into()))?;
+                let s_end = s_off
+                    .checked_add(copy_len)
+                    .ok_or_else(|| Dx12Error::InvalidArgument("source copy end overflow".into()))?;
+                if s_end > data.len() {
                     return Err(Dx12Error::InvalidArgument("write_texture data slice too small".into()));
                 }
-                slice[d_off..d_off + copy_len].copy_from_slice(&data[s_off..s_off + copy_len]);
+                let d_off = ((z * height_blocks + y) as usize) * (dst_row_pitch as usize);
+                slice[d_off..d_off + copy_len].copy_from_slice(&data[s_off..s_end]);
             }
         }
+        drop(slice);
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -352,11 +444,13 @@ impl UploadRing {
                 origin,
                 size,
                 row_pitch: dst_row_pitch,
+                rows_per_slice: height_blocks,
                 format: map_texture_format(dst.format),
             });
         Ok(())
     }
 
+    /// Flushes staged CPU-to-GPU copies onto a direct command list (called under `submit_lock`).
     pub(crate) fn flush_staged_copies(
         &self,
         device: &ID3D12Device,
@@ -369,18 +463,16 @@ impl UploadRing {
             }
             std::mem::take(&mut guard.staged)
         };
-        // SAFETY: create a lightweight direct allocator + list for this upload batch.
-        let allocator: ID3D12CommandAllocator = unsafe {
-            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-        }
-        .map_err(|e| Dx12Error::from_win("CreateCommandAllocator(upload)", &e))?;
+        // SAFETY: create a direct allocator + command list for this upload batch.
+        let allocator: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+                .map_err(|e| Dx12Error::from_win("CreateCommandAllocator(upload)", &e))?;
         // SAFETY: create an open direct command list using `allocator`.
-        let list: ID3D12GraphicsCommandList = unsafe {
-            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
-        }
-        .map_err(|e| Dx12Error::from_win("CreateCommandList(upload)", &e))?;
+        let list: ID3D12GraphicsCommandList =
+            unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
+                .map_err(|e| Dx12Error::from_win("CreateCommandList(upload)", &e))?;
 
-        let mut keep_resources: Vec<ID3D12Resource> = Vec::with_capacity(copies.len() * 2);
+        let mut retained = RetainedResources::default();
         for copy in copies {
             match copy {
                 StagedCopy::Buffer {
@@ -393,8 +485,8 @@ impl UploadRing {
                     dst.transition_on(&list, D3D12_RESOURCE_STATE_COPY_DEST);
                     // SAFETY: valid buffer copy region inside live `src` and `dst`.
                     unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, &src, src_offset, size) };
-                    keep_resources.push(src);
-                    keep_resources.push(dst.resource.clone());
+                    retained.raw_resources.push(src);
+                    retained.buffers.push(dst);
                 }
                 StagedCopy::Texture {
                     src,
@@ -404,41 +496,75 @@ impl UploadRing {
                     origin,
                     size,
                     row_pitch,
+                    rows_per_slice,
                     format,
                 } => {
-                    dst.transition_all_on(&list, D3D12_RESOURCE_STATE_COPY_DEST);
-                    let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-                        // SAFETY: `src` is pushed to `keep_resources` and outlives this call.
-                        pResource: unsafe { borrow_interface_temporarily(&src) },
-                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                                Offset: src_offset,
-                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                                    Format: format,
-                                    Width: size.width,
-                                    Height: size.height,
-                                    Depth: size.depth_or_array_layers,
-                                    RowPitch: row_pitch,
+                    if dst.dimension == types::TextureDimension::D3 {
+                        let sub = dst.calc_subresource(mip_level, 0);
+                        dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
+                        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                            // SAFETY: `src` is kept in `retained.raw_resources`.
+                            pResource: unsafe { borrow_interface_temporarily(&src) },
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                    Offset: src_offset,
+                                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                        Format: format,
+                                        Width: size.width,
+                                        Height: size.height,
+                                        Depth: size.depth_or_array_layers,
+                                        RowPitch: row_pitch,
+                                    },
                                 },
                             },
-                        },
-                    };
-                    let subresource = dst.calc_subresource(mip_level, 0);
-                    let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
-                        // SAFETY: `dst.resource` is pushed to `keep_resources` and outlives this call.
-                        pResource: unsafe { borrow_interface_temporarily(&dst.resource) },
-                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                            SubresourceIndex: subresource,
-                        },
-                    };
-                    // SAFETY: valid placed-footprint-to-subresource copy on open command list.
-                    unsafe {
-                        list.CopyTextureRegion(&dst_loc, origin.x, origin.y, origin.z, &src_loc, None);
+                        };
+                        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                            // SAFETY: `dst` is kept in `retained.textures`.
+                            pResource: unsafe { borrow_interface_temporarily(&dst.resource) },
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                        };
+                        // SAFETY: valid 3D placed-footprint copy on open command list.
+                        unsafe {
+                            list.CopyTextureRegion(&dst_loc, origin.x, origin.y, origin.z, &src_loc, None);
+                        }
+                    } else {
+                        let slice_bytes = u64::from(row_pitch) * u64::from(rows_per_slice);
+                        for layer_idx in 0..size.depth_or_array_layers {
+                            let sub = dst.calc_subresource(mip_level, origin.z + layer_idx);
+                            dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
+                            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                                // SAFETY: `src` is kept in `retained.raw_resources`.
+                                pResource: unsafe { borrow_interface_temporarily(&src) },
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                        Offset: src_offset + u64::from(layer_idx) * slice_bytes,
+                                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                            Format: format,
+                                            Width: size.width,
+                                            Height: size.height,
+                                            Depth: 1,
+                                            RowPitch: row_pitch,
+                                        },
+                                    },
+                                },
+                            };
+                            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                                // SAFETY: `dst` is kept in `retained.textures`.
+                                pResource: unsafe { borrow_interface_temporarily(&dst.resource) },
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                            };
+                            // SAFETY: valid per-array-layer copy on open command list.
+                            unsafe {
+                                list.CopyTextureRegion(&dst_loc, origin.x, origin.y, 0, &src_loc, None);
+                            }
+                        }
                     }
-                    keep_resources.push(src);
-                    keep_resources.push(dst.resource.clone());
+                    retained.raw_resources.push(src);
+                    retained.textures.push(dst);
                 }
             }
         }
@@ -446,10 +572,14 @@ impl UploadRing {
         // SAFETY: closing open upload command list prior to submission.
         unsafe { list.Close() }.map_err(|e| Dx12Error::from_win("Close(upload)", &e))?;
         Ok(Some(Dx12CommandBuffer {
-            _allocator: Some(allocator),
+            allocator: Some(allocator),
+            trim_state: None,
+            stats: Default::default(),
             list: Some(list),
             drain_marker,
-            _keep: keep_resources,
+            initial_tex_states: Vec::new(),
+            initial_buf_states: Vec::new(),
+            retained,
         }))
     }
 
@@ -466,15 +596,20 @@ impl UploadRing {
         let mut dropped_transients = Vec::new();
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            while guard.in_flight.front().is_some_and(|s| s.serial <= completed) {
-                if let Some(slab) = guard.in_flight.pop_front() {
+            let mut keep_pinned = VecDeque::new();
+            while let Some(slab) = guard.in_flight.pop_front() {
+                let leases = slab.inner.active_leases.load(Ordering::Acquire);
+                if slab.serial <= completed && leases == 0 {
                     if slab.transient || guard.recycled.len() >= 4 {
                         dropped_transients.push(slab);
                     } else {
                         guard.recycled.push(slab);
                     }
+                } else {
+                    keep_pinned.push_back(slab);
                 }
             }
+            guard.in_flight = keep_pinned;
         }
         drop(dropped_transients);
     }

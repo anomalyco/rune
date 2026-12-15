@@ -145,7 +145,12 @@ impl D3d12Lib {
         Ok(unsafe { ID3D12Device::from_raw(raw) })
     }
 
-    pub fn serialize_root_signature(
+    /// Serializes a D3D12 v1.0 root signature descriptor.
+    ///
+    /// # Safety
+    /// `desc.pParameters` and every nested `pDescriptorRanges` pointer must be valid for their
+    /// declared lengths.
+    pub(crate) unsafe fn serialize_root_signature(
         &self,
         desc: &D3D12_ROOT_SIGNATURE_DESC,
     ) -> Result<Vec<u8>, Dx12Error> {
@@ -326,6 +331,53 @@ impl CommandSignatures {
             dispatch: make(
                 D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
                 size_of::<types::DispatchIndirectArgs>() as u32,
+            )?,
+        })
+    }
+
+    /// Builds indirect command signatures that also write 3-dword `SpecialConstants` at
+    /// `special_constants_root` before executing draw/dispatch.
+    pub(crate) fn create_with_special_constants(
+        device: &ID3D12Device,
+        root_sig: &ID3D12RootSignature,
+        special_constants_root: u32,
+    ) -> Result<Self, Dx12Error> {
+        let const_arg = D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                    RootParameterIndex: special_constants_root,
+                    DestOffsetIn32BitValues: 0,
+                    Num32BitValuesToSet: 3,
+                },
+            },
+        };
+        let make = |arg_ty: D3D12_INDIRECT_ARGUMENT_TYPE, args_size: usize| -> Result<ID3D12CommandSignature, Dx12Error> {
+            let args = [
+                const_arg,
+                D3D12_INDIRECT_ARGUMENT_DESC { Type: arg_ty, ..Default::default() },
+            ];
+            let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: (12 + args_size) as u32,
+                NumArgumentDescs: args.len() as u32,
+                pArgumentDescs: args.as_ptr(),
+                NodeMask: 0,
+            };
+            let mut out: Option<ID3D12CommandSignature> = None;
+            // SAFETY: valid indirect command signature with root constants bound to `root_sig`.
+            unsafe { device.CreateCommandSignature(&desc, root_sig, &mut out) }
+                .map_err(|e| Dx12Error::from_win("CreateCommandSignature(special)", &e))?;
+            out.ok_or_else(|| Dx12Error::OutOfMemory("CreateCommandSignature returned null".into()))
+        };
+        Ok(Self {
+            draw: make(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, size_of::<types::DrawIndirectArgs>())?,
+            draw_indexed: make(
+                D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+                size_of::<types::DrawIndexedIndirectArgs>(),
+            )?,
+            dispatch: make(
+                D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+                size_of::<types::DispatchIndirectArgs>(),
             )?,
         })
     }

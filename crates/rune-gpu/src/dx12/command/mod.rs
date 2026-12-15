@@ -1,9 +1,11 @@
 //! Single-pass direct DX12 command encoding with explicit `EncodingState`, `ListState`, and
-//! vendor-aware `AllocatorTrimState` state machines, deferred-open barrier coalescing,
-//! `set_next_copy_subrects` support, lazy `CommandSignatures`, and `4x/2x` scratch hysteresis.
+//! vendor-aware `AllocatorTrimState` state machines, per-subresource local barrier tracking
+//! reconciled at `submit()`, full GPU resource retention, validated copy footprints, and
+//! pooled command allocators.
 
 #![allow(unsafe_code)]
 
+mod copy;
 mod pass;
 mod state;
 
@@ -13,6 +15,7 @@ pub use state::{
     EncodingEvent, EncodingState, ListState, SubmissionStats,
 };
 
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::ptr;
@@ -21,15 +24,44 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::dx12::device::Dx12Device;
+use crate::dx12::pipeline::{Dx12BindGroup, Dx12ComputePipeline, Dx12RenderPipeline};
 use crate::dx12::upload::{Dx12Buffer, Dx12Texture, Dx12TextureView};
 use crate::dx12::{Dx12Error, borrow_interface_temporarily, map_texture_format, set_debug_name};
 use crate::types;
 
 const BARRIER_RETAIN_FLOOR: usize = 64;
 
-/// Coalesced deferred transition barrier recorded before the command list is opened.
+/// Holds strong references to every GPU dependency referenced by a command buffer until its
+/// submission fence completes on the GPU (preventing early `PlacedAllocation`, descriptor heap,
+/// sampler-index buffer, PSO, and query heap UAFs).
+#[derive(Default)]
+pub(crate) struct RetainedResources {
+    pub buffers: Vec<Dx12Buffer>,
+    pub textures: Vec<Dx12Texture>,
+    pub views: Vec<Dx12TextureView>,
+    pub bind_groups: Vec<Dx12BindGroup>,
+    pub render_pipelines: Vec<Dx12RenderPipeline>,
+    pub compute_pipelines: Vec<Dx12ComputePipeline>,
+    pub query_sets: Vec<Dx12QuerySet>,
+    pub raw_resources: Vec<ID3D12Resource>,
+}
+
+/// First-required and final local state of a texture's subresources recorded by one encoder.
+pub(crate) struct RecordedTextureStates {
+    pub texture: Dx12Texture,
+    pub subs: Vec<Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>>,
+}
+
+/// First-required and final local state of a `DEFAULT` buffer recorded by one encoder.
+pub(crate) struct RecordedBufferState {
+    pub buffer: Dx12Buffer,
+    pub first_needed: D3D12_RESOURCE_STATES,
+    pub final_state: D3D12_RESOURCE_STATES,
+}
+
 struct PendingBarrier {
     resource: ID3D12Resource,
+    subresource: u32,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
     is_uav: bool,
@@ -37,13 +69,18 @@ struct PendingBarrier {
 
 /// Concrete finished DX12 command buffer ready for `Dx12Queue::submit`.
 pub struct Dx12CommandBuffer {
-    pub(crate) _allocator: Option<ID3D12CommandAllocator>,
+    pub(crate) allocator: Option<ID3D12CommandAllocator>,
+    pub(crate) trim_state: Option<AllocatorTrimState>,
+    pub(crate) stats: SubmissionStats,
     pub(crate) list: Option<ID3D12GraphicsCommandList>,
     pub(crate) drain_marker: Option<(u32, u32)>,
-    pub(crate) _keep: Vec<ID3D12Resource>,
+    pub(crate) initial_tex_states: Vec<RecordedTextureStates>,
+    pub(crate) initial_buf_states: Vec<RecordedBufferState>,
+    pub(crate) retained: RetainedResources,
 }
 
 /// Concrete DX12 query heap (`Timestamp` or `Occlusion`).
+#[derive(Clone)]
 pub struct Dx12QuerySet {
     pub raw: ID3D12QueryHeap,
     pub ty: types::QueryType,
@@ -60,22 +97,14 @@ impl Dx12QuerySet {
             types::QueryType::Timestamp => D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
             types::QueryType::PipelineStatistics(_) => D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,
         };
-        let qdesc = D3D12_QUERY_HEAP_DESC {
-            Type: heap_ty,
-            Count: desc.count,
-            NodeMask: 0,
-        };
+        let qdesc = D3D12_QUERY_HEAP_DESC { Type: heap_ty, Count: desc.count, NodeMask: 0 };
         let mut raw: Option<ID3D12QueryHeap> = None;
         // SAFETY: valid query heap descriptor on live `ID3D12Device`.
         unsafe { device.CreateQueryHeap(&qdesc, &mut raw) }
             .map_err(|e| Dx12Error::from_win("CreateQueryHeap", &e))?;
         let raw = raw.ok_or_else(|| Dx12Error::OutOfMemory("CreateQueryHeap returned null".into()))?;
         set_debug_name(&raw, desc.label);
-        Ok(Self {
-            raw,
-            ty: desc.ty,
-            count: desc.count,
-        })
+        Ok(Self { raw, ty: desc.ty, count: desc.count })
     }
 }
 
@@ -107,6 +136,9 @@ pub struct Dx12ComputePassDescriptor<'a> {
 }
 
 /// Concrete zero-vtable DX12 command encoder.
+///
+/// Tracks resource transitions locally per subresource without mutating shared resource state
+/// until `Dx12Queue::submit()` so abandoned encoders never corrupt shared GPU state.
 pub struct Dx12CommandEncoder {
     pub(super) device: Dx12Device,
     allocator: ID3D12CommandAllocator,
@@ -116,15 +148,14 @@ pub struct Dx12CommandEncoder {
     trim_state: AllocatorTrimState,
     pub(super) stats: SubmissionStats,
     pending_barriers: Vec<PendingBarrier>,
-    pub(super) keep: Vec<ID3D12Resource>,
+    local_tex_states: HashMap<usize, RecordedTextureStates>,
+    local_buf_states: HashMap<usize, RecordedBufferState>,
+    pub(super) retained: RetainedResources,
 }
 
 impl Dx12CommandEncoder {
     pub(crate) fn new(device: &Dx12Device, label: types::Label<'_>) -> Result<Self, Dx12Error> {
-        // SAFETY: create a direct command allocator on the live `ID3D12Device`.
-        let allocator: ID3D12CommandAllocator =
-            unsafe { device.raw.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
-                .map_err(|e| Dx12Error::from_win("CreateCommandAllocator", &e))?;
+        let (allocator, trim_state) = device.sync.acquire_allocator(device.vendor_id)?;
         set_debug_name(&allocator, label);
         let mut encoding = EncodingState::Idle;
         let _ = encoding.step(EncodingEvent::Begin);
@@ -134,10 +165,12 @@ impl Dx12CommandEncoder {
             list: None,
             encoding,
             list_state: ListState::Closed,
-            trim_state: AllocatorTrimState::for_vendor(device.vendor_id),
+            trim_state,
             stats: SubmissionStats::default(),
             pending_barriers: Vec::new(),
-            keep: Vec::new(),
+            local_tex_states: HashMap::new(),
+            local_buf_states: HashMap::new(),
+            retained: RetainedResources::default(),
         })
     }
 
@@ -153,77 +186,138 @@ impl Dx12CommandEncoder {
         self.trim_state
     }
 
-    /// Queues a texture transition barrier, coalescing adjacent transitions on the same resource.
-    pub fn queue_texture_transition(&mut self, texture: &Dx12Texture, target: D3D12_RESOURCE_STATES) {
-        let mut cur = texture.state.lock().unwrap_or_else(|e| e.into_inner());
-        if *cur == target {
-            if target == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+    /// Records a local per-subresource transition without mutating shared `Dx12Texture` state.
+    pub fn queue_texture_subresource(
+        &mut self,
+        texture: &Dx12Texture,
+        subresource: u32,
+        target: D3D12_RESOURCE_STATES,
+    ) {
+        let idx = subresource as usize;
+        let sub_count = texture.subresource_count();
+        if idx >= sub_count {
+            return;
+        }
+        let entry = self
+            .local_tex_states
+            .entry(texture.identity())
+            .or_insert_with(|| RecordedTextureStates {
+                texture: texture.clone(),
+                subs: vec![None; sub_count],
+            });
+        match entry.subs[idx] {
+            None => {
+                // First use in this encoder: submit-time preamble will emit `shared -> target`.
+                entry.subs[idx] = Some((target, target));
+                let _ = self.encoding.step(EncodingEvent::QueueBarrier);
+            }
+            Some((first, prev)) => {
+                if prev == target {
+                    if target == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                        self.pending_barriers.push(PendingBarrier {
+                            resource: texture.resource.clone(),
+                            subresource,
+                            before: target,
+                            after: target,
+                            is_uav: true,
+                        });
+                        let _ = self.encoding.step(EncodingEvent::QueueBarrier);
+                    }
+                    return;
+                }
+                entry.subs[idx] = Some((first, target));
+                if let Some(last) = self.pending_barriers.last_mut() {
+                    if !last.is_uav
+                        && last.resource == texture.resource
+                        && last.subresource == subresource
+                        && last.after == prev
+                    {
+                        last.after = target;
+                        if last.before == last.after {
+                            self.pending_barriers.pop();
+                        }
+                        return;
+                    }
+                }
                 self.pending_barriers.push(PendingBarrier {
                     resource: texture.resource.clone(),
-                    before: target,
+                    subresource,
+                    before: prev,
                     after: target,
-                    is_uav: true,
+                    is_uav: false,
                 });
                 let _ = self.encoding.step(EncodingEvent::QueueBarrier);
             }
-            return;
         }
-        let before = *cur;
-        *cur = target;
-        drop(cur);
-        // Coalesce with previous queued transition on the same resource if present.
-        if let Some(prev) = self.pending_barriers.last_mut() {
-            if !prev.is_uav && prev.resource == texture.resource && prev.after == before {
-                prev.after = target;
-                if prev.before == prev.after {
-                    self.pending_barriers.pop();
-                }
-                return;
-            }
-        }
-        self.pending_barriers.push(PendingBarrier {
-            resource: texture.resource.clone(),
-            before,
-            after: target,
-            is_uav: false,
-        });
-        let _ = self.encoding.step(EncodingEvent::QueueBarrier);
     }
 
-    /// Queues a buffer transition barrier (no-op for committed `UPLOAD`/`READBACK` buffers).
+    /// Records transitions for a texture view's `(mip, layer)` subresource range.
+    pub fn queue_texture_view(
+        &mut self,
+        view: &Dx12TextureView,
+        target: D3D12_RESOURCE_STATES,
+    ) {
+        for layer in view.base_layer..(view.base_layer + view.layer_count) {
+            for mip in view.base_mip..(view.base_mip + view.mip_count) {
+                let sub = view.texture.calc_subresource(mip, layer);
+                self.queue_texture_subresource(&view.texture, sub, target);
+            }
+        }
+    }
+
+    /// Records transitions across all subresources of `texture`.
+    pub fn queue_texture_transition(&mut self, texture: &Dx12Texture, target: D3D12_RESOURCE_STATES) {
+        for sub in 0..(texture.subresource_count() as u32) {
+            self.queue_texture_subresource(texture, sub, target);
+        }
+    }
+
+    /// Records a local buffer transition without mutating shared `Dx12Buffer` state.
     pub fn queue_buffer_transition(&mut self, buffer: &Dx12Buffer, target: D3D12_RESOURCE_STATES) {
         if buffer.heap_type != D3D12_HEAP_TYPE_DEFAULT {
             return;
         }
-        let mut cur = buffer.state.lock().unwrap_or_else(|e| e.into_inner());
-        if *cur == target {
-            if target == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
-                self.pending_barriers.push(PendingBarrier {
-                    resource: buffer.resource.clone(),
-                    before: target,
-                    after: target,
-                    is_uav: true,
-                });
-                let _ = self.encoding.step(EncodingEvent::QueueBarrier);
+        let id = buffer.identity();
+        if let Some(rec) = self.local_buf_states.get_mut(&id) {
+            let prev = rec.final_state;
+            if prev == target {
+                if target == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                    self.pending_barriers.push(PendingBarrier {
+                        resource: buffer.resource.clone(),
+                        subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        before: target,
+                        after: target,
+                        is_uav: true,
+                    });
+                    let _ = self.encoding.step(EncodingEvent::QueueBarrier);
+                }
+                return;
             }
-            return;
+            rec.final_state = target;
+            self.pending_barriers.push(PendingBarrier {
+                resource: buffer.resource.clone(),
+                subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                before: prev,
+                after: target,
+                is_uav: false,
+            });
+            let _ = self.encoding.step(EncodingEvent::QueueBarrier);
+        } else {
+            self.local_buf_states.insert(
+                id,
+                RecordedBufferState {
+                    buffer: buffer.clone(),
+                    first_needed: target,
+                    final_state: target,
+                },
+            );
+            let _ = self.encoding.step(EncodingEvent::QueueBarrier);
         }
-        let before = *cur;
-        *cur = target;
-        drop(cur);
-        self.pending_barriers.push(PendingBarrier {
-            resource: buffer.resource.clone(),
-            before,
-            after: target,
-            is_uav: false,
-        });
-        let _ = self.encoding.step(EncodingEvent::QueueBarrier);
     }
 
-    fn ensure_list(&mut self) -> Result<&ID3D12GraphicsCommandList, Dx12Error> {
+    pub(super) fn ensure_list(&mut self) -> Result<&ID3D12GraphicsCommandList, Dx12Error> {
         let eff = self.encoding.step(EncodingEvent::RecordCommand);
-        if eff == EncodingEffect::OpenListAndFlushBarriers || self.list_state == ListState::Closed
-        {
+        if eff == EncodingEffect::OpenListAndFlushBarriers || self.list_state == ListState::Closed {
             if self.list.is_none() {
                 // SAFETY: create an open direct command list using `self.allocator`.
                 let list: ID3D12GraphicsCommandList = unsafe {
@@ -249,9 +343,7 @@ impl Dx12CommandEncoder {
     }
 
     fn bind_descriptor_heaps(&self) {
-        let Some(list) = self.list.as_ref() else {
-            return;
-        };
+        let Some(list) = self.list.as_ref() else { return };
         let heaps = [
             Some(self.device.heaps.general.raw.clone()),
             Some(self.device.heaps.samplers.raw.clone()),
@@ -264,9 +356,7 @@ impl Dx12CommandEncoder {
         if self.pending_barriers.is_empty() {
             return;
         }
-        let Some(list) = self.list.as_ref() else {
-            return;
-        };
+        let Some(list) = self.list.as_ref() else { return };
         let used = self.pending_barriers.len();
         let mut raw_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(used);
         for b in &self.pending_barriers {
@@ -276,7 +366,7 @@ impl Dx12CommandEncoder {
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                     Anonymous: D3D12_RESOURCE_BARRIER_0 {
                         UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                            // SAFETY: `b.resource` outlives `ResourceBarrier` and is pushed to `self.keep`.
+                            // SAFETY: `b.resource` outlives `ResourceBarrier` and is kept in `retained`.
                             pResource: unsafe { borrow_interface_temporarily(&b.resource) },
                         }),
                     },
@@ -287,16 +377,16 @@ impl Dx12CommandEncoder {
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                     Anonymous: D3D12_RESOURCE_BARRIER_0 {
                         Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                            // SAFETY: `b.resource` outlives `ResourceBarrier` and is pushed to `self.keep`.
+                            // SAFETY: `b.resource` outlives `ResourceBarrier` and is kept in `retained`.
                             pResource: unsafe { borrow_interface_temporarily(&b.resource) },
-                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            Subresource: b.subresource,
                             StateBefore: b.before,
                             StateAfter: b.after,
                         }),
                     },
                 });
             }
-            self.keep.push(b.resource.clone());
+            self.retained.raw_resources.push(b.resource.clone());
         }
         // SAFETY: `raw_barriers` slice and all borrowed resources remain live during `ResourceBarrier`.
         unsafe { list.ResourceBarrier(&raw_barriers) };
@@ -308,211 +398,10 @@ impl Dx12CommandEncoder {
         }
     }
 
-    pub fn copy_buffer_to_buffer(
-        &mut self,
-        src: &Dx12Buffer,
-        src_offset: u64,
-        dst: &Dx12Buffer,
-        dst_offset: u64,
-        size: u64,
-    ) -> Result<(), Dx12Error> {
-        if size == 0 {
-            return Ok(());
-        }
-        self.queue_buffer_transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        self.queue_buffer_transition(dst, D3D12_RESOURCE_STATE_COPY_DEST);
-        self.keep.push(src.resource.clone());
-        self.keep.push(dst.resource.clone());
-        let list = self.ensure_list()?;
-        // SAFETY: valid buffer copy region on open command list.
-        unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, &src.resource, src_offset, size) };
-        self.stats.commands += 1;
-        Ok(())
-    }
-
-    pub fn copy_texture_to_buffer(
-        &mut self,
-        src: &Dx12Texture,
-        mip_level: u32,
-        origin: types::Origin3d,
-        dst: &Dx12Buffer,
-        layout: types::TexelCopyBufferLayout,
-        size: types::Extent3d,
-    ) -> Result<(), Dx12Error> {
-        self.queue_texture_transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        self.queue_buffer_transition(dst, D3D12_RESOURCE_STATE_COPY_DEST);
-        self.keep.push(src.resource.clone());
-        self.keep.push(dst.resource.clone());
-        let bpb = src.format.block_copy_size(None).unwrap_or(4);
-        let row_pitch = layout.bytes_per_row.unwrap_or(size.width * bpb);
-        let list = self.ensure_list()?;
-        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: `src.resource` was pushed to `self.keep` and outlives `CopyTextureRegion`.
-            pResource: unsafe { borrow_interface_temporarily(&src.resource) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: src.calc_subresource(mip_level, origin.z),
-            },
-        };
-        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: `dst.resource` was pushed to `self.keep` and outlives `CopyTextureRegion`.
-            pResource: unsafe { borrow_interface_temporarily(&dst.resource) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: layout.offset,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: map_texture_format(src.format),
-                        Width: size.width,
-                        Height: size.height,
-                        Depth: size.depth_or_array_layers,
-                        RowPitch: row_pitch,
-                    },
-                },
-            },
-        };
-        let src_box = D3D12_BOX {
-            left: origin.x,
-            top: origin.y,
-            front: 0,
-            right: origin.x + size.width,
-            bottom: origin.y + size.height,
-            back: size.depth_or_array_layers,
-        };
-        // SAFETY: valid texture-to-buffer region copy on open command list.
-        unsafe { list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(&src_box)) };
-        self.stats.commands += 1;
-        Ok(())
-    }
-
-    pub fn copy_buffer_to_texture(
-        &mut self,
-        src: &Dx12Buffer,
-        layout: types::TexelCopyBufferLayout,
-        dst: &Dx12Texture,
-        mip_level: u32,
-        origin: types::Origin3d,
-        size: types::Extent3d,
-    ) -> Result<(), Dx12Error> {
-        self.queue_buffer_transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        self.queue_texture_transition(dst, D3D12_RESOURCE_STATE_COPY_DEST);
-        self.keep.push(src.resource.clone());
-        self.keep.push(dst.resource.clone());
-        let bpb = dst.format.block_copy_size(None).unwrap_or(4);
-        let row_pitch = layout.bytes_per_row.unwrap_or(size.width * bpb);
-        let list = self.ensure_list()?;
-        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: `src.resource` was pushed to `self.keep` and outlives `CopyTextureRegion`.
-            pResource: unsafe { borrow_interface_temporarily(&src.resource) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: layout.offset,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: map_texture_format(dst.format),
-                        Width: size.width,
-                        Height: size.height,
-                        Depth: size.depth_or_array_layers,
-                        RowPitch: row_pitch,
-                    },
-                },
-            },
-        };
-        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: `dst.resource` was pushed to `self.keep` and outlives `CopyTextureRegion`.
-            pResource: unsafe { borrow_interface_temporarily(&dst.resource) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: dst.calc_subresource(mip_level, origin.z),
-            },
-        };
-        // SAFETY: valid buffer-to-texture region copy on open command list.
-        unsafe { list.CopyTextureRegion(&dst_loc, origin.x, origin.y, 0, &src_loc, None) };
-        self.stats.commands += 1;
-        Ok(())
-    }
-
-    /// Copies texture regions, honoring any `set_next_copy_subrects` staged on `dst`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn copy_texture_to_texture(
-        &mut self,
-        src: &Dx12Texture,
-        src_mip: u32,
-        src_origin: types::Origin3d,
-        dst: &Dx12Texture,
-        dst_mip: u32,
-        dst_origin: types::Origin3d,
-        size: types::Extent3d,
-    ) -> Result<(), Dx12Error> {
-        let subrects = dst.take_copy_subrects();
-        self.queue_texture_transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        self.queue_texture_transition(dst, D3D12_RESOURCE_STATE_COPY_DEST);
-        self.keep.push(src.resource.clone());
-        self.keep.push(dst.resource.clone());
-        let list = self.ensure_list()?;
-        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: `src.resource` was pushed to `self.keep`.
-            pResource: unsafe { borrow_interface_temporarily(&src.resource) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: src.calc_subresource(src_mip, src_origin.z),
-            },
-        };
-        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: `dst.resource` was pushed to `self.keep`.
-            pResource: unsafe { borrow_interface_temporarily(&dst.resource) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: dst.calc_subresource(dst_mip, dst_origin.z),
-            },
-        };
-        let use_subrects = !subrects.is_empty()
-            && src_mip == 0
-            && dst_mip == 0
-            && src_origin == types::Origin3d::ZERO
-            && dst_origin == types::Origin3d::ZERO
-            && size.depth_or_array_layers == 1
-            && size.width == dst.size.width
-            && size.height == dst.size.height
-            && subrects
-                .iter()
-                .all(|&[x, y, w, h]| w > 0 && h > 0 && x + w <= size.width && y + h <= size.height);
-        if use_subrects {
-            let count = subrects.len() as u32;
-            for [x, y, w, h] in subrects {
-                let b = D3D12_BOX {
-                    left: x,
-                    top: y,
-                    front: 0,
-                    right: x + w,
-                    bottom: y + h,
-                    back: 1,
-                };
-                // SAFETY: validated subrect inside `src` and `dst`.
-                unsafe { list.CopyTextureRegion(&dst_loc, x, y, 0, &src_loc, Some(&b)) };
-            }
-            self.stats.commands += count;
-        } else {
-            let b = D3D12_BOX {
-                left: src_origin.x,
-                top: src_origin.y,
-                front: 0,
-                right: src_origin.x + size.width,
-                bottom: src_origin.y + size.height,
-                back: size.depth_or_array_layers,
-            };
-            // SAFETY: valid texture-to-texture region copy on open command list.
-            unsafe {
-                list.CopyTextureRegion(&dst_loc, dst_origin.x, dst_origin.y, 0, &src_loc, Some(&b));
-            }
-            self.stats.commands += 1;
-        }
-        Ok(())
-    }
-
     pub fn write_timestamp(&mut self, query_set: &Dx12QuerySet, query_index: u32) -> Result<(), Dx12Error> {
+        self.retained.query_sets.push(query_set.clone());
         let list = self.ensure_list()?;
-        // SAFETY: `query_set.raw` is a live timestamp query heap and `query_index < count`.
+        // SAFETY: `query_set.raw` is a live timestamp query heap kept in `self.retained.query_sets`.
         unsafe { list.EndQuery(&query_set.raw, D3D12_QUERY_TYPE_TIMESTAMP, query_index) };
         self.stats.commands += 1;
         Ok(())
@@ -526,7 +415,8 @@ impl Dx12CommandEncoder {
         destination_offset: u64,
     ) -> Result<(), Dx12Error> {
         self.queue_buffer_transition(destination, D3D12_RESOURCE_STATE_COPY_DEST);
-        self.keep.push(destination.resource.clone());
+        self.retained.query_sets.push(query_set.clone());
+        self.retained.buffers.push(destination.clone());
         let list = self.ensure_list()?;
         let qtype = match query_set.ty {
             types::QueryType::Timestamp => D3D12_QUERY_TYPE_TIMESTAMP,
@@ -548,8 +438,9 @@ impl Dx12CommandEncoder {
         Ok(())
     }
 
-    /// Transitions a texture explicitly into `PRESENT` state prior to `Dx12SurfaceTexture::present`.
+    /// Transitions a texture into `PRESENT` state prior to `Dx12SurfaceTexture::present`.
     pub fn transition_for_present(&mut self, texture: &Dx12Texture) {
+        self.retained.textures.push(texture.clone());
         self.queue_texture_transition(texture, D3D12_RESOURCE_STATE_PRESENT);
     }
 
@@ -564,8 +455,9 @@ impl Dx12CommandEncoder {
 
         for opt_ca in desc.color_attachments {
             let Some(ca) = opt_ca else { continue };
-            self.queue_texture_transition(&ca.view.texture, D3D12_RESOURCE_STATE_RENDER_TARGET);
-            self.keep.push(ca.view.texture.resource.clone());
+            self.queue_texture_view(ca.view, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            self.retained.views.push(ca.view.clone());
+            self.retained.textures.push(ca.view.texture.clone());
             let rtv = ca
                 .view
                 .rtv()
@@ -576,7 +468,8 @@ impl Dx12CommandEncoder {
                 vp_h = (ca.view.texture.size.height >> ca.view.base_mip).max(1);
             }
             if let Some(res_target) = ca.resolve_target {
-                self.keep.push(res_target.texture.resource.clone());
+                self.retained.views.push(res_target.clone());
+                self.retained.textures.push(res_target.texture.clone());
                 resolves.push((
                     ca.view.texture.clone(),
                     ca.view.base_mip,
@@ -588,8 +481,9 @@ impl Dx12CommandEncoder {
         }
 
         let dsv_info = if let Some(ref ds) = desc.depth_stencil_attachment {
-            self.queue_texture_transition(&ds.view.texture, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-            self.keep.push(ds.view.texture.resource.clone());
+            self.queue_texture_view(ds.view, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            self.retained.views.push(ds.view.clone());
+            self.retained.textures.push(ds.view.texture.clone());
             let dsv = ds
                 .view
                 .dsv()
@@ -606,15 +500,11 @@ impl Dx12CommandEncoder {
         let list = self.ensure_list()?;
         let raw_rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = rtv_handles.iter().map(|(h, _)| *h).collect();
         let dsv_raw = dsv_info.map(|(h, _, _)| h);
-        // SAFETY: all RTV/DSV handles belong to live textures transitioned into RT/DS states.
+        // SAFETY: all RTV/DSV handles belong to live views retained until fence completion.
         unsafe {
             list.OMSetRenderTargets(
                 raw_rtvs.len() as u32,
-                if raw_rtvs.is_empty() {
-                    None
-                } else {
-                    Some(raw_rtvs.as_ptr())
-                },
+                if raw_rtvs.is_empty() { None } else { Some(raw_rtvs.as_ptr()) },
                 false,
                 dsv_raw.as_ref().map(ptr::from_ref),
             );
@@ -655,12 +545,7 @@ impl Dx12CommandEncoder {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
-        let scissor = RECT {
-            left: 0,
-            top: 0,
-            right: vp_w as i32,
-            bottom: vp_h as i32,
-        };
+        let scissor = RECT { left: 0, top: 0, right: vp_w as i32, bottom: vp_h as i32 };
         // SAFETY: setting default viewport & scissor matching attachment dimensions.
         unsafe {
             list.RSSetViewports(&[vp]);
@@ -668,8 +553,7 @@ impl Dx12CommandEncoder {
         }
         self.stats.commands += 1;
 
-        Ok(Dx12RenderPass::new(
-            self, resolves))
+        Ok(Dx12RenderPass::new(self, resolves))
     }
 
     pub fn begin_compute_pass<'a>(
@@ -680,31 +564,59 @@ impl Dx12CommandEncoder {
         Ok(Dx12ComputePass::new(self))
     }
 
-    /// Closes the command list (recording a WARP `DrainTracker` marker when active) and returns
-    /// the finished [`Dx12CommandBuffer`]. Empty encoders skip opening/closing completely!
+    /// Flushes any trailing pending barriers (e.g. `transition_for_present`), records a WARP
+    /// `DrainTracker` marker when active, closes the list, and returns [`Dx12CommandBuffer`].
     pub fn finish(mut self) -> Result<Dx12CommandBuffer, Dx12Error> {
+        let has_trailing = !self.pending_barriers.is_empty();
         let eff = self.encoding.step(EncodingEvent::Finish);
-        if eff == EncodingEffect::OpenListAndFlushBarriers {
-            let _ = self.ensure_list()?;
+        if has_trailing {
+            if self.list.is_none() {
+                let _ = self.ensure_list()?;
+            } else {
+                self.flush_pending_barriers();
+            }
+        } else if eff == EncodingEffect::OpenListAndFlushBarriers && self.list.is_some() {
+            self.flush_pending_barriers();
         }
-        if eff == EncodingEffect::SkipEmpty || self.list.is_none() {
+
+        let initial_tex_states: Vec<RecordedTextureStates> =
+            self.local_tex_states.into_values().collect();
+        let initial_buf_states: Vec<RecordedBufferState> =
+            self.local_buf_states.into_values().collect();
+
+        if self.list.is_none() {
+            // Return unused allocator to the pool immediately!
+            self.device.sync.release_allocator(
+                self.allocator,
+                self.trim_state,
+                SubmissionStats::default(),
+            );
             return Ok(Dx12CommandBuffer {
-                _allocator: None,
+                allocator: None,
+                trim_state: None,
+                stats: SubmissionStats::default(),
                 list: None,
                 drain_marker: None,
-                _keep: Vec::new(),
+                initial_tex_states,
+                initial_buf_states,
+                retained: self.retained,
             });
         }
         let list = self.list.take().expect("list present");
         let drain_marker = self.device.sync.drain.record(&list);
         // SAFETY: closing an open direct command list prior to `ExecuteCommandLists`.
-        unsafe { list.Close() }.map_err(|e| Dx12Error::from_win("ID3D12GraphicsCommandList::Close", &e))?;
+        unsafe { list.Close() }
+            .map_err(|e| Dx12Error::from_win("ID3D12GraphicsCommandList::Close", &e))?;
         self.list_state = ListState::Closed;
         Ok(Dx12CommandBuffer {
-            _allocator: Some(self.allocator),
+            allocator: Some(self.allocator),
+            trim_state: Some(self.trim_state),
+            stats: self.stats,
             list: Some(list),
             drain_marker,
-            _keep: self.keep,
+            initial_tex_states,
+            initial_buf_states,
+            retained: self.retained,
         })
     }
 }

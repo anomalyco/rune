@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::Dx12Error;
 use crate::types;
@@ -23,7 +23,6 @@ use crate::types;
 pub const SAMPLER_HEAP_CAPACITY: u32 = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
 /// Shader-visible CBV/SRV/UAV heap capacity (`1,000,000` descriptors, Tier 1-3 safe).
 pub const GENERAL_HEAP_CAPACITY: u32 = 1_000_000;
-/// Retained capacity floor for `StageVec` hysteresis.
 const CPU_HEAP_STAGE_RETAIN_CAPACITY: usize = 64;
 
 /// A single CPU descriptor handle allocated from a [`CpuPool`], carrying its owning chunk index.
@@ -65,8 +64,7 @@ impl RetiredHeaps {
     }
 }
 
-/// Thin `Vec` wrapper for staging CPU descriptor handles that applies `4x/2x` hysteresis on
-/// `clear()` so peak bind-group bursts do not retain oversized staging arrays permanently.
+/// Thin `Vec` wrapper for staging CPU descriptor handles applying `4x/2x` hysteresis on `clear()`.
 pub struct StageVec(Vec<D3D12_CPU_DESCRIPTOR_HANDLE>);
 
 impl StageVec {
@@ -80,8 +78,8 @@ impl StageVec {
         let cap = self.0.capacity();
         let high = used.saturating_mul(4).max(CPU_HEAP_STAGE_RETAIN_CAPACITY);
         if cap > high {
-            let target = used.saturating_mul(2).max(CPU_HEAP_STAGE_RETAIN_CAPACITY);
-            self.0.shrink_to(target);
+            self.0
+                .shrink_to(used.saturating_mul(2).max(CPU_HEAP_STAGE_RETAIN_CAPACITY));
         }
     }
 
@@ -107,7 +105,6 @@ impl Default for StageVec {
     }
 }
 
-/// Simple coalescing range allocator for contiguous descriptor slices.
 struct RangeFreeList {
     free: Vec<Range<u32>>,
     allocated: u32,
@@ -149,12 +146,10 @@ impl RangeFreeList {
         self.allocated = self.allocated.saturating_sub(len);
         let pos = self.free.partition_point(|r| r.start < range.start);
         self.free.insert(pos, range);
-        // Coalesce with next range if contiguous.
         if pos + 1 < self.free.len() && self.free[pos].end == self.free[pos + 1].start {
             self.free[pos].end = self.free[pos + 1].end;
             self.free.remove(pos + 1);
         }
-        // Coalesce with previous range if contiguous.
         if pos > 0 && self.free[pos - 1].end == self.free[pos].start {
             self.free[pos - 1].end = self.free[pos].end;
             self.free.remove(pos);
@@ -174,7 +169,7 @@ pub struct GeneralHeap {
 }
 
 impl GeneralHeap {
-    pub fn new(device: &ID3D12Device, capacity: u32) -> Result<Self, Dx12Error> {
+    pub(crate) fn new(device: &ID3D12Device, capacity: u32) -> Result<Self, Dx12Error> {
         let ty = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: ty, NumDescriptors: capacity, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
         // SAFETY: `device` is a live `ID3D12Device` and `desc` is valid.
@@ -199,26 +194,33 @@ impl GeneralHeap {
         })
     }
 
-    pub fn allocate(&self, count: u32) -> Result<DualHandle, Dx12Error> {
+    pub(crate) fn allocate(&self, count: u32) -> Result<DualHandle, Dx12Error> {
         let range = self
             .ranges
-            .lock().unwrap_or_else(|e| e.into_inner())
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .allocate(count)
             .ok_or_else(|| Dx12Error::OutOfMemory("shader-visible CBV/SRV/UAV heap exhausted".into()))?;
         Ok(self.at(range.start, count))
     }
 
-    pub fn free(&self, handle: DualHandle) {
+    /// Returns a previously allocated slice back to the heap's free-list.
+    ///
+    /// # Safety
+    /// `handle` must have been allocated from `self`, must not be freed more than once, and must
+    /// no longer be referenced by any in-flight GPU command list.
+    pub(crate) unsafe fn free(&self, handle: DualHandle) {
         if handle.count == 0 {
             return;
         }
         self.ranges
-            .lock().unwrap_or_else(|e| e.into_inner())
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .free(handle.offset..(handle.offset + handle.count));
     }
 
     #[inline]
-    pub fn at(&self, offset: u32, count: u32) -> DualHandle {
+    pub(crate) fn at(&self, offset: u32, count: u32) -> DualHandle {
         let byte_off = u64::from(offset) * self.handle_size;
         DualHandle {
             cpu: D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu_start.ptr + byte_off as usize },
@@ -266,7 +268,7 @@ impl SamplerDescKey {
 }
 
 struct SamplerHeapState {
-    by_key: HashMap<SamplerDescKey, (u32, u32)>, // key -> (heap_index, refcount)
+    by_key: HashMap<SamplerDescKey, (u32, u32)>,
     free_slots: Vec<u32>,
     next_fresh: u32,
 }
@@ -282,7 +284,7 @@ pub struct SamplerHeap {
 }
 
 impl SamplerHeap {
-    pub fn new(device: &ID3D12Device) -> Result<Self, Dx12Error> {
+    pub(crate) fn new(device: &ID3D12Device) -> Result<Self, Dx12Error> {
         let ty = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
         let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: ty, NumDescriptors: SAMPLER_HEAP_CAPACITY, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
         // SAFETY: `device` is a live `ID3D12Device` and `desc` is clamped to `2048`.
@@ -310,14 +312,12 @@ impl SamplerHeap {
         })
     }
 
-    /// Returns the base GPU descriptor handle bound once to the global sampler root table.
     #[inline]
     pub fn gpu_base(&self) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         self.gpu_start
     }
 
-    /// Creates or deduplicates a sampler descriptor, returning its `[0..2048)` heap index.
-    pub fn create_sampler(
+    pub(crate) fn create_sampler(
         &self,
         device: &ID3D12Device,
         desc: &D3D12_SAMPLER_DESC,
@@ -339,15 +339,16 @@ impl SamplerHeap {
                 "DX12 shader-visible sampler heap (2048 unique descriptors) exhausted".into(),
             ));
         };
-        let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu_start.ptr + (u64::from(slot) * self.handle_size) as usize };
+        let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.cpu_start.ptr + (u64::from(slot) * self.handle_size) as usize,
+        };
         // SAFETY: `cpu` is a valid slot inside this sampler heap and `desc` is valid.
         unsafe { device.CreateSampler(desc, cpu) };
         st.by_key.insert(key, (slot, 1));
         Ok((slot, key))
     }
 
-    /// Decrements the refcount for `key`, recycling its heap slot once unused.
-    pub fn release_sampler(&self, key: SamplerDescKey) {
+    pub(crate) fn release_sampler(&self, key: SamplerDescKey) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Entry::Occupied(mut occ) = st.by_key.entry(key) {
             let (slot, refcount) = occ.get_mut();
@@ -376,17 +377,14 @@ impl Drop for SamplerIndexBuffer {
     fn drop(&mut self) {
         if let Some(cache) = self.cache.upgrade() {
             let mut map = cache.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(weak) = map.get(self.indices.as_ref()) {
-                if weak.strong_count() == 0 {
-                    map.remove(self.indices.as_ref());
-                }
+            if map.get(self.indices.as_ref()).is_some_and(|w| w.strong_count() == 0) {
+                map.remove(self.indices.as_ref());
             }
         }
     }
 }
 
-/// `Weak` deduplication cache of shared [`SamplerIndexBuffer`]s so repeated bind-group builds
-/// (such as blur pyramids) avoid per-bind-group `CreateCommittedResource` latency.
+/// `Weak` deduplication cache of shared [`SamplerIndexBuffer`]s.
 #[derive(Default)]
 pub struct SamplerIndexCache {
     entries: Mutex<HashMap<Box<[u32]>, Weak<SamplerIndexBuffer>>>,
@@ -397,7 +395,7 @@ impl SamplerIndexCache {
         Arc::new(Self::default())
     }
 
-    pub fn get_or_create(
+    pub(crate) fn get_or_create(
         self: &Arc<Self>,
         device: &ID3D12Device,
         indices: &[u32],
@@ -408,7 +406,6 @@ impl SamplerIndexCache {
                 return Ok(existing);
             }
         }
-        // Build an immutable UPLOAD-heap structured buffer populated once on CPU.
         let byte_size = std::mem::size_of_val(indices).max(4) as u64;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
@@ -419,7 +416,7 @@ impl SamplerIndexCache {
             DepthOrArraySize: 1,
             MipLevels: 1,
             Format: DXGI_FORMAT_UNKNOWN,
-            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             Flags: D3D12_RESOURCE_FLAG_NONE,
         };
@@ -473,7 +470,6 @@ impl SamplerIndexCache {
     }
 }
 
-/// One fixed-size CPU-only descriptor heap chunk inside a [`CpuPool`].
 pub(crate) struct FixedSizeHeap {
     _raw: ID3D12DescriptorHeap,
     cpu_start: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -523,7 +519,9 @@ impl FixedSizeHeap {
             return None;
         };
         self.live += 1;
-        let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu_start.ptr + (u64::from(slot) * self.handle_size) as usize };
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.cpu_start.ptr + (u64::from(slot) * self.handle_size) as usize,
+        };
         Some((slot, handle))
     }
 
@@ -545,11 +543,11 @@ pub struct CpuPool {
 }
 
 impl CpuPool {
-    pub fn new(ty: D3D12_DESCRIPTOR_HEAP_TYPE, chunk_size: u32) -> Self {
+    pub(crate) fn new(ty: D3D12_DESCRIPTOR_HEAP_TYPE, chunk_size: u32) -> Self {
         Self { ty, chunk_size, heaps: Mutex::new(Vec::new()) }
     }
 
-    pub fn alloc(&self, device: &ID3D12Device) -> Result<CpuHandle, Dx12Error> {
+    pub(crate) fn alloc(&self, device: &ID3D12Device) -> Result<CpuHandle, Dx12Error> {
         let mut heaps = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
         for (idx, heap) in heaps.iter_mut().enumerate() {
             if let Some((slot, raw)) = heap.alloc() {
@@ -567,14 +565,21 @@ impl CpuPool {
 
     /// Frees `handle`, popping any trailing empty heaps beyond the 1-heap warm floor and
     /// dropping their COM `ID3D12DescriptorHeap` handles strictly OUTSIDE the mutex.
-    pub fn free(&self, handle: CpuHandle) {
-        let retired = self.free_returning_retired(handle);
+    ///
+    /// # Safety
+    /// `handle` must have been allocated from `self`, must not be freed more than once, and must
+    /// no longer be referenced by any active GPU command list.
+    pub(crate) unsafe fn free(&self, handle: CpuHandle) {
+        // SAFETY: forwarded to caller's single-free and GPU-idle precondition.
+        let retired = unsafe { self.free_returning_retired(handle) };
         drop(retired);
     }
 
-    /// Frees `handle` and returns retired trailing heaps so callers can inspect or drop them
-    /// outside any lock.
-    pub fn free_returning_retired(&self, handle: CpuHandle) -> RetiredHeaps {
+    /// Frees `handle` and returns retired trailing heaps so callers drop them outside locks.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::free`].
+    pub(crate) unsafe fn free_returning_retired(&self, handle: CpuHandle) -> RetiredHeaps {
         let mut retired = RetiredHeaps::default();
         let mut heaps = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(heap) = heaps.get_mut(handle.heap_index) {
@@ -585,7 +590,6 @@ impl CpuPool {
                 retired.push(popped);
             }
         }
-        // Shrink Vec backing storage if it overshot with 4x/2x hysteresis.
         let used = heaps.len();
         if heaps.capacity() > used.saturating_mul(4).max(4) {
             heaps.shrink_to(used.saturating_mul(2).max(4));
@@ -623,12 +627,10 @@ pub struct DescriptorHeaps {
 }
 
 impl DescriptorHeaps {
-    pub fn new(device: &ID3D12Device) -> Result<Self, Dx12Error> {
-        let general = GeneralHeap::new(device, GENERAL_HEAP_CAPACITY)?;
-        let samplers = SamplerHeap::new(device)?;
+    pub(crate) fn new(device: &ID3D12Device) -> Result<Self, Dx12Error> {
         Ok(Self {
-            general,
-            samplers,
+            general: GeneralHeap::new(device, GENERAL_HEAP_CAPACITY)?,
+            samplers: SamplerHeap::new(device)?,
             rtv: CpuPool::new(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 64),
             dsv: CpuPool::new(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 32),
             cbv_cpu: CpuPool::new(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 256),
@@ -637,9 +639,12 @@ impl DescriptorHeaps {
         })
     }
 
-    /// Copies a batch of CPU-only CBV/SRV/UAV descriptors into a contiguous shader-visible slice
-    /// in `GeneralHeap`, staging through `StageVec` (with `4x/2x` hysteresis on clear).
-    pub fn upload_view_table(
+    /// Copies a batch of CPU-only CBV/SRV/UAV descriptors into a contiguous shader-visible slice.
+    ///
+    /// # Safety
+    /// Every handle in `src_handles` must be a valid live CPU-only `CBV_SRV_UAV` descriptor
+    /// created on `device`.
+    pub(crate) unsafe fn upload_view_table(
         &self,
         device: &ID3D12Device,
         src_handles: &[D3D12_CPU_DESCRIPTOR_HANDLE],
@@ -655,8 +660,8 @@ impl DescriptorHeaps {
             stage.push(h);
         }
         let ones = vec![1u32; src_handles.len()];
-        // SAFETY: `dst` is an exclusively allocated contiguous slice of `count` descriptors in
-        // `self.general`, and every handle in `stage` is a live CPU-only CBV/SRV/UAV descriptor.
+        // SAFETY: caller guarantees every handle in `src_handles` is a live CPU-only CBV/SRV/UAV
+        // descriptor; `dst` is an exclusively allocated contiguous slice in `self.general`.
         unsafe {
             device.CopyDescriptors(
                 1,
@@ -672,7 +677,6 @@ impl DescriptorHeaps {
         Ok(dst)
     }
 
-    /// Converts a `types::SamplerDescriptor` into a `D3D12_SAMPLER_DESC`.
     pub fn build_sampler_desc(desc: &types::SamplerDescriptor<types::Label<'_>>) -> D3D12_SAMPLER_DESC {
         let border = match desc.border_color {
             Some(types::SamplerBorderColor::TransparentBlack) | None => [0.0, 0.0, 0.0, 0.0],

@@ -46,7 +46,8 @@ pub use pipeline::{
     Dx12RenderPipeline, Dx12RenderPipelineDescriptor, Dx12VertexState, Dx12FragmentState,
 };
 pub use readback::{
-    BufferMapEffect, BufferMapEvent, BufferMapState, Dx12MappedRange, Dx12MappedRangeMut,
+    BufferMapEffect, BufferMapEvent, BufferMapState, Dx12BufferView, Dx12BufferViewMut,
+    Dx12MappedRange, Dx12MappedRangeMut,
 };
 pub use shader::{
     Dx12ShaderBinary, Dx12ShaderModule, Dx12WgslCompilerHooks, RootSignatureBindings, ShaderError,
