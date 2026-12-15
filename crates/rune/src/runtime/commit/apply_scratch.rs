@@ -151,6 +151,8 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) time_scales: Vec<f32>,
     pub(in crate::runtime) arrivals: Vec<(Rc<str>, usize, bool)>,
     pub(in crate::runtime) mounted: Vec<bool>,
+    /// Per node: inside an `El::mount_whole` subtree on its mounting (or reviving) commit.
+    pub(in crate::runtime) whole_mounted: Vec<bool>,
     pub(in crate::runtime) slid: Vec<bool>,
     pub(in crate::runtime) top_moved: Vec<f32>,
     pub(in crate::runtime) rides_y: Vec<bool>,
@@ -322,6 +324,7 @@ impl ApplyScratch {
         shrink_clear(&mut self.time_scales, 64);
         shrink_clear(&mut self.arrivals, 64);
         shrink_clear(&mut self.mounted, 64);
+        shrink_clear(&mut self.whole_mounted, 64);
         shrink_clear(&mut self.slid, 64);
         shrink_clear(&mut self.top_moved, 64);
         shrink_clear(&mut self.rides_y, 64);
@@ -376,6 +379,7 @@ impl ApplyScratch {
             + self.time_scales.capacity() * size_of::<f32>()
             + self.arrivals.capacity() * size_of::<(Rc<str>, usize, bool)>()
             + self.mounted.capacity() * size_of::<bool>()
+            + self.whole_mounted.capacity() * size_of::<bool>()
             + self.slid.capacity() * size_of::<bool>()
             + self.top_moved.capacity() * size_of::<f32>()
             + self.rides_y.capacity() * size_of::<bool>()
@@ -718,6 +722,51 @@ pub(in crate::runtime::commit) fn in_vertical_growth_row(
         cur = p;
     }
     false
+}
+
+/// Marks nodes inside any mounting or reviving `El::mount_whole` subtree (and relocated
+/// `El::portal`s owned by it). Leaves `out` empty with zero allocations if none are mounting.
+pub(in crate::runtime::commit) fn mark_mounting_whole_subtrees(
+    nodes: &[Node], mount_whole_indices: &[usize], portal_roots: &[usize],
+    non_preorder: bool, scene: &Scene, out: &mut Vec<bool>,
+) {
+    out.clear();
+    for &mw in mount_whole_indices {
+        let id = nodes[mw].id;
+        if scene.slot_of(id).is_none() || matches!(scene.phase(id), Some(PresencePhase::Exiting { .. })) {
+            if out.is_empty() { out.resize(nodes.len(), false); }
+            out[mw] = true;
+        }
+    }
+    if out.is_empty() { return; }
+    for &pr in portal_roots {
+        if out[pr] { continue; }
+        let Some(owner_path) = nodes[pr].portal_owner_path() else { continue };
+        for &mw in mount_whole_indices {
+            if !out[mw] { continue; }
+            let mw_path = nodes[mw].path.as_str();
+            if owner_path == mw_path || owner_path.strip_prefix(mw_path).is_some_and(|r| r.starts_with('/')) {
+                out[pr] = true;
+                break;
+            }
+        }
+    }
+    if !non_preorder {
+        for i in 0..nodes.len() {
+            if !out[i] && nodes[i].parent().is_some_and(|p| out[p]) { out[i] = true; }
+        }
+    } else {
+        for i in 0..nodes.len() {
+            if out[i] { continue; }
+            let (mut cur, mut steps) = (nodes[i].parent(), 0usize);
+            while let Some(p) = cur {
+                if out[p] { out[i] = true; break; }
+                steps += 1;
+                if steps >= nodes.len() { break; }
+                cur = nodes[p].parent();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
