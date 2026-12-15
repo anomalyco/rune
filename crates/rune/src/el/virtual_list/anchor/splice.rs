@@ -64,15 +64,17 @@ impl VirtualList {
             }
         }
         if range.is_empty() && added == 0 {
-            return Some(offset.and_then(|o| self.capture_anchor_in_viewport(o, |_| true)));
+            return Some(
+                offset
+                    .filter(|&o| self.anchors_at(o))
+                    .and_then(|o| self.capture_anchor_in_viewport(o, |_| true)),
+            );
         }
         self.materialize_pending();
         let survives = |k: &str| self.index_of(k).is_some_and(|i| !range.contains(&i));
-        let anchor = if self.no_anchor {
-            None
-        } else {
-            offset.and_then(|o| self.capture_anchor_in_viewport(o, survives))
-        };
+        let anchor = offset
+            .filter(|&o| self.anchors_at(o))
+            .and_then(|o| self.capture_anchor_in_viewport(o, survives));
         let held = match offset {
             Some(o) => anchor.is_some() || self.any_visible_in_viewport(o, survives),
             None => range.len() < prev_len,

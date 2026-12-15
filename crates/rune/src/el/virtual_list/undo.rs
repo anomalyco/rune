@@ -136,6 +136,7 @@ pub(crate) struct VirtualListDelta {
     pinned_headers: PinnedHeaders,
     gap: f32,
     no_anchor: bool,
+    anchor_off_top: bool,
     anchor: Option<(String, f64)>,
     anchor_offset: Option<f64>,
     keys_version: Option<u64>,
@@ -214,6 +215,7 @@ impl VirtualListDelta {
             pinned_headers: v.pinned_headers.clone(),
             gap: v.gap,
             no_anchor: v.no_anchor,
+            anchor_off_top: v.anchor_off_top,
             anchor: v.anchor.clone(),
             anchor_offset: v.anchor_offset,
             keys_version: v.keys_version,
@@ -360,6 +362,7 @@ impl VirtualListDelta {
         v.pinned_headers = self.pinned_headers;
         v.gap = self.gap;
         v.no_anchor = self.no_anchor;
+        v.anchor_off_top = self.anchor_off_top;
         v.anchor = self.anchor;
         v.anchor_offset = self.anchor_offset;
         v.keys_version = self.keys_version;

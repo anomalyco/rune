@@ -49,7 +49,7 @@ impl RuntimeCore {
         let mut keeps = Vec::new();
         for &s in &lists.scrolls {
             let n = &self.tree.nodes[s];
-            if !n.scroll_edges.anchor || n.scroll_edges.no_anchor || !n.scroll_axes.y() {
+            if !n.scroll_edges.viewport_anchor() || n.scroll_edges.no_anchor || !n.scroll_axes.y() {
                 continue;
             }
             if !self.scroll.anchor_holds(&self.tree.nodes, s) {

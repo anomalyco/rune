@@ -189,7 +189,7 @@ impl Measurement<'_> {
             );
             let can_anchor = crate::runtime::commit::measure::virtuals::nested_anchor::list_may_own_anchor(self.virtuals, &path, true, raw_offset);
             let v = self.virtuals.get_mut(&path).expect("virtual list");
-            v.anchor = if held || pinned || v.passed() || v.no_anchor || !can_anchor { None } else { v.first_visible(offset, |_| true) };
+            v.anchor = if held || pinned || v.passed() || !v.anchors_at(offset) || !can_anchor { None } else { v.first_visible(offset, |_| true) };
             if held || !can_anchor {
                 v.anchor_offset = None;
             }
