@@ -12,15 +12,17 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(feature = "macos-backdrop")]
+mod backdrop;
 mod live;
 mod mask;
 mod sync;
 mod views;
 
 use super::{
-    cpu_material_update, material_sync_flag, materials_require_sync, slots_match_draws_by,
-    CpuMaterialUpdate, FadeMaskKey, MaterialDraw, MaterialSlotState, Mode, PresentFlag,
-    SystemMaterial,
+    BackdropConfig, CpuMaterialUpdate, FadeMaskKey, MaterialDraw, MaterialSlotState, Mode,
+    PresentFlag, SystemMaterial, cpu_material_update, material_sync_flag, materials_require_sync,
+    slots_match_draws_by,
 };
 use live::Transaction;
 pub(super) use live::{unwatch_live_end, watch_live_end};
@@ -34,7 +36,7 @@ use objc2::{msg_send, sel};
 use std::{cell::Cell, rc::Rc};
 #[cfg(test)]
 pub(super) use views::make_view;
-use views::{glass_effect_class, metal_layer, retain_content_view};
+use views::{backdrop_availability_runtime, glass_effect_class, metal_layer, retain_content_view};
 
 /// The host view: flipped, so frames come straight from Rune's top-left points, never hit by
 /// pointer events, and hidden from AppKit accessibility so backdrop effect views neither appear
@@ -77,10 +79,14 @@ pub(super) struct Slot {
     /// Frame, corner radius and curve last set, and the alpha (`None` once hidden).
     shape: Option<([f64; 4], f64, bool)>,
     shown: Option<f64>,
-    /// Last applied `(material, blendingMode, state)` on `NSVisualEffectView` (`None` for glass).
+    /// Last applied `(material, blendingMode, state)` on `NSVisualEffectView` (`None` for glass/backdrop).
     pub(super) ve_config: Option<(isize, isize, isize)>,
-    /// Last applied fade mask key on `NSVisualEffectView` (`None` for glass or unmasked).
+    /// Last applied fade mask key on `NSVisualEffectView` (`None` for glass/backdrop or unmasked).
     pub(super) fade: Option<FadeMaskKey>,
+    /// Last applied filter config on `SystemMaterial::Backdrop` (`None` for glass/visual-effect).
+    pub(super) backdrop: Option<BackdropConfig>,
+    /// Digest of last applied upper-backdrop overlap cutouts (`0` when unmasked or non-backdrop).
+    pub(super) backdrop_cutout_digest: u64,
 }
 
 
@@ -105,6 +111,9 @@ pub(crate) struct Materials {
     /// Consecutive frames where every shown native material kept the exact same geometry, corner
     /// radius/curve, alpha, visual-effect config, fade mask, and owner.
     static_frames: u8,
+    /// Latched true if runtime `CABackdropLayer` / `CAFilter` setup ever fails so subsequent
+    /// frames fall back cleanly to `SystemMaterial::Popover` without retrying a broken backdrop.
+    backdrop_failed: bool,
 }
 
 impl Materials {
@@ -125,6 +134,7 @@ impl Materials {
             slots: Vec::new(),
             masks: mask::MaskCache::new(),
             static_frames: 0,
+            backdrop_failed: false,
         }
     }
 
@@ -142,6 +152,11 @@ impl Materials {
         }
         let mode = self.mode;
         let has_glass = glass_effect_class().is_some();
+        let (has_backdrop, has_backdrop_tone) = if self.backdrop_failed {
+            (false, false)
+        } else {
+            backdrop_availability_runtime()
+        };
         slots_match_draws_by(
             self.slots.len(),
             |i| {
@@ -153,11 +168,13 @@ impl Materials {
                     shown: s.shown,
                     ve_config: s.ve_config,
                     fade: s.fade,
+                    backdrop: s.backdrop,
+                    backdrop_cutout_digest: s.backdrop_cutout_digest,
                 }
             },
             draws,
             scale,
-            |m| mode.resolve_with(m, has_glass),
+            |m, p| mode.resolve_draw_with(m, p, has_glass, has_backdrop, has_backdrop_tone),
         )
     }
 
@@ -522,6 +539,11 @@ impl Materials {
     #[cfg(test)]
     pub(super) fn slot_is_glass(&self, index: usize) -> Option<bool> {
         self.slots.get(index).map(|s| s.glass)
+    }
+
+    #[cfg(test)]
+    pub(super) fn slot_material(&self, index: usize) -> Option<SystemMaterial> {
+        self.slots.get(index).map(|s| s.material)
     }
 
     #[cfg(test)]

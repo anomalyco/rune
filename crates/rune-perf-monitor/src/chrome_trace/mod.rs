@@ -16,6 +16,7 @@ use crate::monitor::WindowMonitor;
 use crate::spans::nanos_to_us_round_u64;
 use crate::stages::{EXPORT_STAGE_COUNT, MAX_STACK_DEPTH, stage_index};
 
+mod build_events;
 mod json;
 
 /// Default bounded event capacity for opt-in Chrome Trace recording (~500–1,000 frames of nested
@@ -72,6 +73,10 @@ pub(crate) enum TraceEventKind {
         render_passes: Option<u8>,
         damage_pct: Option<u8>,
     },
+    /// Pipeline compilation span (`"ph":"X"`, UI or `EffectWarm` track, `cat: "gpu.pipeline"`).
+    PipelineBuild(build_events::PipelineBuildTrace),
+    /// Offscreen layer-target allocation/reuse marker (`"ph":"i"`, UI track, `cat: "gpu.layer"`).
+    LayerTargetAlloc(build_events::LayerTargetAllocTrace),
     /// Nested host interruption marker (`"ph":"i"`, `"s":"t"`, UI track, `cat: "stage"`).
     Interrupted,
 }
@@ -81,8 +86,9 @@ impl TraceEvent {
     fn sort_key(&self) -> (u64, u8, Reverse<u64>, u64) {
         let (phase_rank, dur_ns) = match self.kind {
             TraceEventKind::Stage { dur_ns, .. } => (0, dur_ns),
+            TraceEventKind::PipelineBuild(pb) => (0, pb.dur_ns),
             TraceEventKind::GpuFrame { gpu_us, .. } => (0, u64::from(gpu_us).saturating_mul(1_000)),
-            TraceEventKind::Encoded { .. } | TraceEventKind::Interrupted => (1, 0),
+            TraceEventKind::Encoded { .. } | TraceEventKind::LayerTargetAlloc(_) | TraceEventKind::Interrupted => (1, 0),
         };
         (self.ts_ns, phase_rank, Reverse(dur_ns), self.order)
     }
@@ -399,6 +405,8 @@ impl ChromeTraceRecorder {
             FrameObservation::GpuMeta(meta) => {
                 self.gpu_meta = Some(Box::new((*meta).clone()));
             }
+            FrameObservation::PipelineBuilt(ev) => self.record_pipeline_build(ev),
+            FrameObservation::LayerTargetAllocated(ev) => self.record_layer_target_alloc(ev),
             FrameObservation::Interrupted => {
                 self.open_len = 0;
                 self.push_event(self.last_ts_ns, TraceEventKind::Interrupted);

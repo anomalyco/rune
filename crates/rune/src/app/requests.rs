@@ -232,10 +232,14 @@ pub(crate) struct SharedCore {
     /// Incoming shared content queued for `App::on_share`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     shares: Mutex<Vec<crate::SharedContent>>,
+    /// Type-erased purge callback installed by `Shared<S>` so `SharedCore::close_host()`
+    /// immediately drops queued per-island updates even on web hosts holding only `Arc<SharedCore>`.
+    #[cfg(any(target_arch = "wasm32", test))]
+    on_close_island_updates: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl SharedCore {
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     #[inline]
     pub(crate) fn id(&self) -> u64 {
         self.id.0
@@ -252,6 +256,23 @@ impl SharedCore {
         !self.is_closed() && crate::sync::lock_unpoisoned(&self.wake).is_some()
     }
 
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn set_island_updates_purge(&self, purge: Box<dyn FnOnce() + Send>) {
+        if self.is_closed() {
+            purge();
+            return;
+        }
+        let mut slot = crate::sync::lock_unpoisoned(&self.on_close_island_updates);
+        if self.is_closed() {
+            drop(slot);
+            purge();
+            return;
+        }
+        if slot.is_none() {
+            *slot = Some(purge);
+        }
+    }
+
     /// Closes this core's queues and waker once its host finishes, dropping pending and later
     /// requests without clearing `window_error`.
     pub(crate) fn close_host(&self) {
@@ -264,11 +285,18 @@ impl SharedCore {
         let dropped_spotlight = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.spotlight_opens));
         let dropped_services = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.services));
         let dropped_shares = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.shares));
+        #[cfg(any(target_arch = "wasm32", test))]
+        let purge_island_updates =
+            crate::sync::lock_unpoisoned(&self.on_close_island_updates).take();
         #[cfg(not(target_arch = "wasm32"))]
         self.close_overlays();
         #[cfg(target_arch = "wasm32")]
         drop(std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)));
         drop((dropped_native, dropped_wake, dropped_requests, dropped_args, dropped_spotlight, dropped_services, dropped_shares));
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some(purge) = purge_island_updates {
+            purge();
+        }
     }
 
     /// Installs the event loop's wake-up and wakes it once for requests made before it existed.

@@ -24,9 +24,12 @@ enum CpuRelease {
 }
 
 impl CpuRelease {
-    fn release(self) {
+    fn release(self) -> Option<Arc<FrameInner>> {
         match self {
-            Self::Decoded(handle, decoded) => handle.release_cpu(&decoded),
+            Self::Decoded(handle, decoded) => {
+                handle.release_cpu(&decoded);
+                None
+            }
             Self::Pixels(bytes) => bytes.release(),
         }
     }
@@ -185,9 +188,7 @@ impl ImageAtlas {
                 for idx in converted_dirty {
                     self.mark_page_dirty(idx);
                 }
-                for item in to_release {
-                    item.release();
-                }
+                self.release_cpu_items(to_release);
             }
             Backing::Cpu => {
                 self.has_cpu_page_data = !self.pages.is_empty();
@@ -228,6 +229,7 @@ impl ImageAtlas {
                             for key in rb.missing_slots {
                                 if let Some(slot) = self.slots.get_mut(&key) {
                                     slot.generation = 0;
+                                    slot.gpu_only_reloadable = false;
                                 }
                             }
                             if any_missing {
@@ -293,8 +295,20 @@ impl ImageAtlas {
             {
                 if reset_generation {
                     slot.generation = 0;
+                    slot.gpu_only_reloadable = false;
                 }
                 out.push(inner);
+            }
+        }
+    }
+
+    fn release_cpu_items(&mut self, to_release: Vec<CpuRelease>) {
+        for item in to_release {
+            if let Some(inner) = item.release()
+                && let Some(slot) = self.slots.get_mut(&(inner.source_id, 0))
+            {
+                slot.gpu_only_reloadable =
+                    slot.static_rgba && slot.generation != 0 && inner.is_gpu_only_reloadable();
             }
         }
     }
@@ -449,9 +463,7 @@ impl ImageAtlas {
         if fallback_changed && let Some(page) = self.pages.get_mut(index) {
             page.bump_content_gen();
         }
-        for item in to_release {
-            item.release();
-        }
+        self.release_cpu_items(to_release);
         self.sync_gauge();
         Self::notify_gpu_only_reloads(reload_pixels);
     }
@@ -613,6 +625,7 @@ impl ImageAtlas {
             }
             LiveSlotResult::RgbaGpuOnlyMissing(inner) => {
                 slot.generation = 0;
+                slot.gpu_only_reloadable = false;
                 UploadLiveOutcome::RgbaGpuOnlyReloadNeeded(inner)
             }
         }
@@ -749,6 +762,7 @@ impl ImageAtlas {
                 && inner.is_gpu_only_released()
             {
                 slot.generation = 0;
+                slot.gpu_only_reloadable = false;
                 reloads.push(inner);
             }
         }

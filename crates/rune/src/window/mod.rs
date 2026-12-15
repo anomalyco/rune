@@ -270,6 +270,8 @@ pub(crate) use surface::{pacing_for_present_mode, poll_pace};
 pub(crate) use surface::{wide_color_space_of, window_frame_latency_if_known};
 #[cfg(target_os = "windows")]
 pub(crate) use win32::resize_sync::valid_rects as win32_valid_rects;
+#[cfg(any(target_os = "windows", all(test, not(target_arch = "wasm32"))))]
+pub(crate) use surface::Win32ClockKind;
 #[cfg(target_os = "windows")]
 pub(crate) use win32::compositor_pace::CompositorPace;
 #[cfg(target_os = "windows")]

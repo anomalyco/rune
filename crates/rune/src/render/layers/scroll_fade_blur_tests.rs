@@ -674,7 +674,10 @@ fn scroll_fade_blur_gpu_child_drop_shadow_and_reach_only_halo_visible_in_strip()
     );
 
     // Updating the child drop shadow must invalidate strip reuse rather than keeping a stale strip.
-    rt.update(|a, _| *a = 0.0);
+    rt.update(|a, tx| {
+        tx.instant();
+        *a = 0.0;
+    });
     rt.frame(2.0 / 60.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
     let img2 = target.read(&gpu.device);
