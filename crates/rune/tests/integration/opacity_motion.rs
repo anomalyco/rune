@@ -1,6 +1,6 @@
 //! An `opacity_motion` with its own delay and start velocity keeps running across commits that
 //! leave the opacity alone, instead of starting over (and waiting out its delay) at each one.
-use rune::{Anim, App, AppSpec, Color, Curve, Cx, Easing, El, Env, Runtime, ScrollSpec, Spring, Velocity, col, el};
+use rune::{Anim, AppSpec, Color, Curve, Cx, Easing, El, Env, Runtime, ScrollSpec, Spring, Velocity, col, el};
 
 struct S {
     shown: bool,
@@ -54,7 +54,6 @@ fn a_hidden_element_stays_still_across_commits() {
 
 struct ScrollFade {
     at_bottom: bool,
-    watch_offset: bool,
 }
 
 fn scroll_fade_view(s: &ScrollFade, _: &mut Cx<ScrollFade>) -> El {
@@ -64,9 +63,6 @@ fn scroll_fade_view(s: &ScrollFade, _: &mut Cx<ScrollFade>) -> El {
         .h_full()
         .scroll(ScrollSpec { stick_bottom: true })
         .on_at_bottom(|s: &mut ScrollFade, at| s.at_bottom = at);
-    if s.watch_offset {
-        list = list.on_scroll_offset(|_| {});
-    }
     for i in 0..40 {
         list = list.child(el().key(format!("r{i}")).w_full().h(40.0));
     }
@@ -88,26 +84,22 @@ fn badge_opacity(rt: &Runtime<ScrollFade>) -> f32 {
         .opacity
 }
 
-fn scroll_fade_runtime(headless_app: bool, at_bottom: bool, watch_offset: bool) -> Runtime<ScrollFade> {
+fn scroll_fade_runtime(headless_app: bool, at_bottom: bool) -> Runtime<ScrollFade> {
     let size = (300.0, 200.0);
     let env = Env::new(true, 1.0);
     if headless_app {
-        App::new(AppSpec::new(
-            "ScrollFade",
-            size,
-            move || ScrollFade { at_bottom, watch_offset },
-            scroll_fade_view,
-        ))
-        .headless_runtime(size, env)
+        AppSpec::without_init("ScrollFade", size, scroll_fade_view)
+            .with_state(ScrollFade { at_bottom })
+            .headless_runtime(size, env)
     } else {
-        Runtime::new(ScrollFade { at_bottom, watch_offset }, scroll_fade_view, size, env)
+        Runtime::new(ScrollFade { at_bottom }, scroll_fade_view, size, env)
     }
 }
 
 #[test]
 fn on_at_bottom_update_preserves_explicit_opacity_animation() {
     for (label, headless_app) in [("bare", false), ("headless_app", true)] {
-        let mut rt = scroll_fade_runtime(headless_app, true, false);
+        let mut rt = scroll_fade_runtime(headless_app, true);
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
         assert!(rt.state.at_bottom, "{label}: starts at bottom");
@@ -158,12 +150,10 @@ fn on_at_bottom_update_preserves_explicit_opacity_animation() {
 
 #[test]
 fn initial_mount_and_explicit_instant_or_settle_still_snap_at_bottom_opacity() {
-    // Initial mount (`commits0 == 0`) snaps even when initial state starts mismatched (`at_bottom = false`).
-    for (label, headless_app, watch_offset) in [
-        ("bare_mount", false, true),
-        ("headless_app_mount", true, false),
-    ] {
-        let mut rt = scroll_fade_runtime(headless_app, false, watch_offset);
+    // Initial mount (`commits0 == 0`) snaps even when initial state starts mismatched (`at_bottom = false`)
+    // and without `on_scroll_offset`.
+    for (label, headless_app) in [("bare_mount", false), ("headless_app_mount", true)] {
+        let mut rt = scroll_fade_runtime(headless_app, false);
         let anim = rt.frame(0.0);
         assert!(rt.state.at_bottom, "{label}: initial mount syncs at_bottom");
         assert!(badge_opacity(&rt) < 1e-4, "{label}: initial mount snaps opacity to 0.0: {}", badge_opacity(&rt));
@@ -177,7 +167,7 @@ fn initial_mount_and_explicit_instant_or_settle_still_snap_at_bottom_opacity() {
         ("headless_app_instant", true, false),
         ("headless_app_settle", true, true),
     ] {
-        let mut rt = scroll_fade_runtime(headless_app, true, false);
+        let mut rt = scroll_fade_runtime(headless_app, true);
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
         rt.wheel(150.0, 100.0, 400.0);
