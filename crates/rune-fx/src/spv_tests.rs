@@ -10,7 +10,7 @@ fn fx_spv_archive_and_table_are_valid_and_sorted() {
     assert!(bytes.len() > 1024, "fx_vulkan.spv must not be empty");
     assert_eq!(spv::LIBRARY.as_words()[0], rune_gpu::builtin_spv::SPIRV_MAGIC);
     assert_eq!(
-        rune_core::blake3::hash(bytes).to_hex().as_str(),
+        rune_gpu::builtin_spv::archive_blake3_hex(bytes).as_str(),
         spv::table::ARCHIVE_BLAKE3,
         "fx_vulkan.spv payload hash must match ARCHIVE_BLAKE3"
     );

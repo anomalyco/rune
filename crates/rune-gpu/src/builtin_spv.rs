@@ -336,3 +336,9 @@ pub(crate) fn registered_occurrences(
 #[cfg(test)]
 #[path = "builtin_spv_tests.rs"]
 mod tests;
+
+/// Returns the lowercase hex BLAKE3 digest of a raw `.spv` archive payload.
+#[must_use]
+pub fn archive_blake3_hex(bytes: &[u8]) -> String {
+    rune_core::blake3::hash(bytes).to_hex().to_string()
+}
