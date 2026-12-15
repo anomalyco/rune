@@ -9,6 +9,8 @@
 pub mod compose;
 pub(crate) mod keymap;
 pub(crate) mod state;
+#[cfg(test)]
+mod tests;
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ops::Deref;
@@ -276,6 +278,32 @@ impl KeyboardContext {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_in_memory(
+        keymap_str: &str,
+        compose_str: &str,
+        locale: &str,
+    ) -> Option<Self> {
+        let context = XkbContext::new()?;
+        let keymap = XkbKeymap::new_from_str(&context, keymap_str)?;
+        let state = XkbState::new(&keymap)?;
+        let compose_table =
+            XkbComposeTable::new_from_buffer(&context, compose_str.as_bytes(), locale)?;
+        let compose_state1 = compose_table.new_state()?;
+        let compose_state2 = compose_table.new_state()?;
+        Some(Self {
+            #[cfg(feature = "x11")]
+            core_keyboard_id: 0,
+            state: Some(state),
+            keymap: Some(keymap),
+            compose_state1: Some(compose_state1),
+            compose_state2: Some(compose_state2),
+            _compose_table: Some(compose_table),
+            context,
+            scratch_buffer: Vec::with_capacity(16),
+        })
+    }
+
     #[cfg(feature = "x11")]
     pub(crate) fn from_x11_xkb(xcb: *mut std::ffi::c_void) -> Result<Self, XkbError> {
         if xkb::x11::xkbcommon_x11_option().is_none() {
@@ -501,9 +529,9 @@ impl<'a, 'b> KeyEventResults<'a, 'b> {
                     let state = self.context.compose_state1.as_mut().ok_or(())?;
                     Ok(state.get_string(self.context.scratch_buffer))
                 }
-                xkb_compose_status::XKB_COMPOSE_COMPOSING
-                | xkb_compose_status::XKB_COMPOSE_CANCELLED => Ok(None),
-                xkb_compose_status::XKB_COMPOSE_NOTHING => Err(()),
+                xkb_compose_status::XKB_COMPOSE_COMPOSING => Ok(None),
+                xkb_compose_status::XKB_COMPOSE_CANCELLED
+                | xkb_compose_status::XKB_COMPOSE_NOTHING => Err(()),
             },
             _ => Err(()),
         }
