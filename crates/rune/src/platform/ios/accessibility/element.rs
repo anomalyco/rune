@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-use accesskit::NodeId;
+use rune_a11y::NodeId;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, NSObject, Sel};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};

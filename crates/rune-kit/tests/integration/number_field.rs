@@ -3,7 +3,7 @@
 //! stepping while Left/Right move the caret, optional stepper buttons, read-only/disabled,
 //! prefix/suffix, and spinbutton accessibility.
 
-use rune::accesskit::{Action, ActionData, Role};
+use rune::a11y::{Action, ActionData, Role};
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el};
 use rune_kit::{Field, FieldMetrics, Kit, NumberField, NumberFieldState};
 

@@ -161,9 +161,9 @@ pub struct AtlasCaptureSlot {
     pub slab_slot: slab::SlabSlot,
     pub slab_gen: u64,
     pub binding: u64,
-    pub base: wgpu::BindGroup,
-    pub images: Vec<Option<wgpu::BindGroup>>,
-    pub glyphs: Vec<Option<wgpu::BindGroup>>,
+    pub base: rune_gpu::BindGroup,
+    pub images: Vec<Option<rune_gpu::BindGroup>>,
+    pub glyphs: Vec<Option<rune_gpu::BindGroup>>,
     pub bound_images: Vec<(usize, u64)>,
     pub bound_glyphs: Vec<(usize, u64)>,
     pub needed_images: Vec<usize>,
@@ -193,8 +193,8 @@ pub struct TileCaptureSlot {
     pub slab_slot: slab::SlabSlot,
     pub slab_gen: u64,
     pub binding: u64,
-    pub base: wgpu::BindGroup,
-    pub images: Vec<Option<wgpu::BindGroup>>,
+    pub base: rune_gpu::BindGroup,
+    pub images: Vec<Option<rune_gpu::BindGroup>>,
     pub bound_images: Vec<(usize, u64)>,
     pub needed_images: Vec<usize>,
 }
@@ -270,19 +270,19 @@ pub struct ActiveAtlasTile {
 /// buffers/bind groups.
 pub struct AtlasPage {
     pub depth: u16,
-    pub format: wgpu::TextureFormat,
+    pub format: rune_gpu::TextureFormat,
     pub texture: rune_staging::OwnedTexture,
-    pub view: wgpu::TextureView,
+    pub view: rune_gpu::TextureView,
     pub active_size: [u32; 2],
     pub pool_exclusive: bool,
     /// Dedicated Direct-H output texture allocated ONLY when `!pool_exclusive && direct_count > 0`
     /// so `page.texture` stays 100% immutable without multi-page `ScratchPool` clobbering.
-    pub direct_scratch: Option<(rune_staging::OwnedTexture, wgpu::TextureView)>,
+    pub direct_scratch: Option<(rune_staging::OwnedTexture, rune_gpu::TextureView)>,
     pub direct_scratch_gen: u64,
     /// Dedicated Reduced output texture allocated ONLY when `!pool_exclusive && reduced_count > 0`
     /// so `page.texture` stays 100% immutable without multi-page `ScratchPool` clobbering.
-    pub reduced_scratch: Option<(rune_staging::OwnedTexture, wgpu::TextureView)>,
-    pub reduced_scratch_bind: Option<wgpu::BindGroup>,
+    pub reduced_scratch: Option<(rune_staging::OwnedTexture, rune_gpu::TextureView)>,
+    pub reduced_scratch_bind: Option<rune_gpu::BindGroup>,
     pub reduced_scratch_gen: u64,
     pub capture: AtlasCaptureSlot,
     pub tile_slots: Vec<Option<TileCaptureSlot>>,
@@ -303,12 +303,12 @@ pub struct AtlasPage {
     /// [0] Direct H, [1] Reduced Pre, [2] Reduced H, [3] Reduced V.
     pub pass_uniforms: [rune_staging::OwnedBuffer; 4],
     /// [0] Direct H, [1] Reduced Pre (both reading immutable `self.view`).
-    pub atlas_binds: [wgpu::BindGroup; 2],
+    pub atlas_binds: [rune_gpu::BindGroup; 2],
     /// Reduced V reading `ScratchPool::primary` with `pass_uniforms[3]`.
-    pub primary_v_bind: Option<wgpu::BindGroup>,
+    pub primary_v_bind: Option<rune_gpu::BindGroup>,
     pub primary_gen: u64,
     /// Reduced H reading `ScratchPool::work` with `pass_uniforms[2]` (exclusive mode).
-    pub work_h_bind: Option<wgpu::BindGroup>,
+    pub work_h_bind: Option<rune_gpu::BindGroup>,
     pub work_gen: u64,
     pub direct_quads: rune_staging::OwnedBuffer,
     pub direct_quads_cap: usize,
@@ -316,14 +316,14 @@ pub struct AtlasPage {
     pub reduced_quads_cap: usize,
     pub composite_quads: rune_staging::OwnedBuffer,
     pub composite_quads_cap: usize,
-    pub main_composite: wgpu::BindGroup,
-    pub parent_composites: Vec<((u64, u32), wgpu::BindGroup)>,
-    pub direct_main_composite: Option<wgpu::BindGroup>,
-    pub direct_parent_composites: Vec<((u64, u32), wgpu::BindGroup)>,
+    pub main_composite: rune_gpu::BindGroup,
+    pub parent_composites: Vec<((u64, u32), rune_gpu::BindGroup)>,
+    pub direct_main_composite: Option<rune_gpu::BindGroup>,
+    pub direct_parent_composites: Vec<((u64, u32), rune_gpu::BindGroup)>,
     pub direct_comp_gen: u64,
     pub direct_comp_uses_pool: bool,
-    pub reduced_main_composite: Option<wgpu::BindGroup>,
-    pub reduced_parent_composites: Vec<((u64, u32), wgpu::BindGroup)>,
+    pub reduced_main_composite: Option<rune_gpu::BindGroup>,
+    pub reduced_parent_composites: Vec<((u64, u32), rune_gpu::BindGroup)>,
     pub reduced_comp_gen: u64,
     pub reduced_comp_uses_pool: bool,
     pub composite_binding: u64,
@@ -427,7 +427,7 @@ impl AtlasPage {
         &self,
         source: BlurCompositeSource,
         parent_key: Option<(u64, u32)>,
-    ) -> Option<&wgpu::BindGroup> {
+    ) -> Option<&rune_gpu::BindGroup> {
         match (source, parent_key) {
             (BlurCompositeSource::AtlasPage, None) => Some(&self.main_composite),
             (BlurCompositeSource::AtlasPage, Some(key)) => self
@@ -539,9 +539,9 @@ impl BlurAtlasState {
     #[inline]
     pub fn has_pipelines_for(
         &self,
-        layer_fmt: wgpu::TextureFormat,
-        main_fmt: wgpu::TextureFormat,
-        extra: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
+        layer_fmt: rune_gpu::TextureFormat,
+        main_fmt: rune_gpu::TextureFormat,
+        extra: &[(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)],
     ) -> bool {
         self.pipelines.as_ref().is_some_and(|p| {
             p.get_blur(layer_fmt).is_some()

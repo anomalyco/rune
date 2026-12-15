@@ -348,7 +348,7 @@ impl<S: 'static> Runtime<S> {
 
     /// 0-based visual line `(line, total)` holding the caret of the text field named `key`
     /// (focused or not), accounting for soft wrapping, explicit newlines, IME preedit, and
-    /// [`Affinity`](crate::text::parley::Affinity). Returns `None` when `key` is empty, missing,
+    /// [`Affinity`](crate::text::Affinity). Returns `None` when `key` is empty, missing,
     /// exiting, unmounted, not a text field, secure, or not yet laid out. Inside key handlers,
     /// call [`Tx::input_visual_line`](crate::Tx::input_visual_line) synchronously.
     #[inline(always)]
@@ -421,4 +421,12 @@ impl<S: 'static> Runtime<S> {
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn surface_dark(&self) -> bool { self.core().surface_dark() }
+
+    /// Returns `(text_ptr_addr, text_capacity)` for the first live mounted input node matching
+    /// `key_or_path`, reading `NodeCold` immutably without cloning CoW-shared `InputSpec` buffers.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn input_snapshot_buffer(&self, key_or_path: &str) -> Option<(usize, usize)> {
+        self.core().input_snapshot_buffer(key_or_path)
+    }
 }

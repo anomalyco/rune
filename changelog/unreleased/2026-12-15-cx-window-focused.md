@@ -1,0 +1,1 @@
+- **Reactive `Cx::window_focused()` matching `Runtime::window_focused()` (Fixes #7371).** Views, `memo`/`region` scopes, and `RetainedRegion` builders can now read `cx.window_focused()` directly and rebuild automatically when window focus transitions, while non-reading views and sibling memos incur zero extra commits.

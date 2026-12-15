@@ -1,16 +1,21 @@
-//! Scroll-only and lazy-paragraph-fill incremental AccessKit tree updates.
+//! Scroll-only and lazy-paragraph-fill incremental accessibility tree updates.
 //! Rebuilds scroll viewports, sticky subtree nodes (plus any owned text/link/icon sub-nodes),
 //! and affected long-field `lines_box_id` containers without walking regular scrolling rows.
 
 use std::hash::{Hash, Hasher};
 
-use accesskit::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeUpdate};
+use rune_a11y::{
+    A11yTree as CanonicalTree, DetachMode, Node as AkNode, NodeId as AkId, Rect as AkRect, Role,
+    UpdateKind,
+};
 
 use super::super::key_index::Relations;
 use super::super::semantic::SemanticRevision;
 use super::super::{node, text};
-use super::sent;
-use super::{Changes, Sent, Stamp, Walk, element_id, focus_now, lines_box_id, rect, split_id};
+use super::update::TreeCommitTarget;
+use super::{
+    Changes, Stamp, Walk, element_id, focus_now, is_top_sent_id, lines_box_id, rect, split_id,
+};
 use crate::runtime::semantic::{SemanticHost, SemanticView};
 
 impl Walk {
@@ -21,15 +26,21 @@ impl Walk {
         if r.x0 > r.x1 || r.y0 > r.y1 {
             return Some(None);
         }
-        Some(Some(rect([r.x0 as f32, r.y0 as f32, r.width() as f32, r.height() as f32], shift)))
+        Some(Some(rect(
+            [r.x0 as f32, r.y0 as f32, r.width() as f32, r.height() as f32],
+            shift,
+        )))
     }
 
     pub(in crate::a11y) fn clip_bounds(&self, bounds: AkRect, shift: [f64; 2]) -> Option<AkRect> {
-        let Some(clip) = self.content_clip(shift) else { return Some(bounds) };
+        let Some(clip) = self.content_clip(shift) else {
+            return Some(bounds);
+        };
         let clip = clip?;
         let clipped = bounds.intersect(clip);
         // The intersection of disjoint boxes can also collapse onto the node's origin.
-        (!clipped.is_empty() || (clipped == bounds && clip.contains(bounds.origin()))).then_some(clipped)
+        (!clipped.is_empty() || (clipped == bounds && clip.contains(bounds.origin())))
+            .then_some(clipped)
     }
 
     pub(in crate::a11y) fn hash_clip(&self, h: &mut impl Hasher) {
@@ -39,195 +50,344 @@ impl Walk {
     }
 }
 
+/// Re-attaches walk-derived set/table/selection attributes from `old` onto a rebuilt node.
+#[inline]
+fn apply_scroll_attrs(old: &AkNode, built: &mut AkNode) {
+    if let Some(size) = old.size_of_set() {
+        built.set_size_of_set(size);
+    }
+    if let Some(pos) = old.position_in_set() {
+        built.set_position_in_set(pos);
+    }
+    if let Some(ls) = old.list_style() {
+        built.set_list_style(ls);
+    }
+    if let Some(rows) = old.row_count() {
+        built.set_row_count(rows);
+    }
+    if let Some(row) = old.row_index() {
+        built.set_row_index(row);
+    }
+    if built.text_selection().is_none()
+        && let Some(&sel) = old.text_selection()
+    {
+        built.set_text_selection(sel);
+    }
+}
+
+/// Re-attaches retained children and walk-derived attributes from `old` onto a rebuilt node.
+#[inline]
+fn apply_scroll_extras(old: &AkNode, built: &mut AkNode) {
+    built.set_children(old.children().to_vec());
+    apply_scroll_attrs(old, built);
+}
+
+struct ScrollUpsert {
+    id: AkId,
+    node: AkNode,
+    print: u64,
+    pass: u32,
+    skip_if_equal: bool,
+}
+
+#[derive(Default)]
+struct ScrollPlan {
+    upserts: Vec<ScrollUpsert>,
+    bumps: Vec<(AkId, u64)>,
+    removals: Vec<AkId>,
+    drop_sub_prints: Vec<u64>,
+    structure: bool,
+    moved: bool,
+}
+
 /// A turn that only scrolled or filled waiting paragraphs: updates scroll viewports, sticky
 /// subtree nodes (plus any text/link/icon sub-nodes they own), and affected long fields'
-/// `lines_box_id` containers alone, without walking regular scrolling rows.
-pub(super) fn scrolled(
+/// `lines_box_id` containers alone directly in the shared [`CanonicalTree`], without walking
+/// regular scrolling rows.
+pub(super) fn scrolled_in_place(
     host: &mut SemanticHost<'_>,
     stamp: Stamp,
-) -> Option<(TreeUpdate, SemanticRevision)> {
-    let (scrollers, mut sticky_nodes, long_fields, scroll_rels) = {
+    target: &mut dyn TreeCommitTarget,
+    on_revision: &mut dyn FnMut(SemanticRevision),
+    mut out_delta: Option<&mut Vec<(AkId, AkNode)>>,
+) -> Option<(AkId, SemanticRevision)> {
+    let (scrollers, mut sticky_nodes, long_fields, scroll_rels, mut shared, tree_pass) = {
         let tree = host.a11y_mut()?;
         (
             std::mem::take(&mut tree.scrollers),
             std::mem::take(&mut tree.sticky_nodes),
             std::mem::take(&mut tree.long_fields),
             std::mem::take(&mut tree.scroll_rels),
+            tree.shared.clone(),
+            tree.pass,
         )
     };
     let rels = Relations::precomputed(&scroll_rels);
-    let mut changed = Vec::new();
-    let (mut structure, mut moved) = (false, false);
-    for &(i, w) in &scrollers {
+    let mut plan = ScrollPlan::default();
+    {
         let view = host.view();
-        if i >= view.nodes().len() { continue; }
-        let was_sticky = w.in_sticky;
-        let is_own_sticky = view.has_anchor(i) || (view.has_sticky() && view.has_sticky_at(i));
-        let w = if w.scrolled || was_sticky || is_own_sticky || w.in_transform || w.clip.is_some() {
-            walk_at(view, i)
-        } else {
-            w
-        };
-        let Some(resolved_role) = node::role(view, i) else { continue };
-        let mut built = node::build_node(view, i, resolved_role, &w, &rels);
-        let nid = view.nodes()[i].id;
-        let id = element_id(nid);
-        let lbox = lines_box_id(nid);
-        let has_text_kids = {
-            let tree = host.a11y_mut()?;
-            let Some(old) = tree.sent.get_mut(&id.0) else { continue };
-            let has_text = was_sticky
-                && old.children().iter().any(|&c| split_id(c).1 != 0 && c != lbox);
-            old.apply_scroll_extras(&mut built);
-            let new_hash = sent::hash_node(&built);
+        let old_tree = shared.read();
+        for &(i, w) in &scrollers {
+            if i >= view.nodes().len() {
+                continue;
+            }
+            let was_sticky = w.in_sticky;
+            let is_own_sticky = view.has_anchor(i) || (view.has_sticky() && view.has_sticky_at(i));
+            let w = if w.scrolled || was_sticky || is_own_sticky || w.in_transform || w.clip.is_some()
+            {
+                walk_at(view, i)
+            } else {
+                w
+            };
+            let Some(resolved_role) = node::role(view, i) else {
+                continue;
+            };
+            let mut built = node::build_node(view, i, resolved_role, &w, &rels);
+            let nid = view.nodes()[i].id;
+            let id = element_id(nid);
+            let lbox = lines_box_id(nid);
+            let Some(old) = old_tree.entry(id) else {
+                continue;
+            };
+            let has_text_kids = was_sticky
+                && old
+                    .node
+                    .children()
+                    .iter()
+                    .any(|&c| split_id(c).1 != 0 && c != lbox);
+            apply_scroll_extras(&old.node, &mut built);
             let next_print = old.print.wrapping_add(1);
-            if !old.matches_hash(new_hash) {
-                moved = true;
-                let old_pass = old.pass;
-                let before = old.heap_bytes();
-                old.update_from_node_hashed(next_print, old_pass, &built, new_hash);
-                let after = old.heap_bytes();
-                tree.sent_heap_bytes = tree.sent_heap_bytes - before + after;
-                changed.push((id, built));
+            if old.node != built {
+                plan.moved = true;
+                plan.upserts.push(ScrollUpsert {
+                    id,
+                    node: built,
+                    print: next_print,
+                    pass: old.pass,
+                    skip_if_equal: false,
+                });
             } else {
                 // Its fingerprint no longer matches what was sent: the next walk rebuilds it.
-                old.print = next_print;
+                plan.bumps.push((id, next_print));
             }
-            has_text
-        };
-        if has_text_kids {
-            sync_sticky_text(host, i, id, resolved_role, &w, &rels, None, lbox, &mut changed, &mut structure, &mut moved);
+            if has_text_kids {
+                sync_sticky_text(
+                    view,
+                    &old_tree,
+                    i,
+                    id,
+                    resolved_role,
+                    &w,
+                    &rels,
+                    None,
+                    lbox,
+                    next_print,
+                    tree_pass,
+                    &mut plan,
+                );
+            }
         }
-    }
-    for &mut (i, ref mut last_origin) in &mut sticky_nodes {
-        let view = host.view();
-        if i >= view.nodes().len() { continue; }
-        let w = walk_at(view, i);
-        let d = view.drawn()[i];
-        let origin = [f64::from(d[0]) + w.shift[0], f64::from(d[1]) + w.shift[1]];
-        let omit = view.nodes()[i].a11y.more.as_deref().is_some_and(|m| m.proxy.omit_bounds);
-        // Clipped by an `El::a11y_clip` viewport or omitted via `El::a11y_omit_bounds`.
-        let new_bounds = (!omit).then(|| w.clip_bounds(rect(d, w.shift), w.shift)).flatten();
-        let nid = view.nodes()[i].id;
-        let id = element_id(nid);
-        let lbox = lines_box_id(nid);
-        enum StickyAction {
-            None,
-            RebuildBounds(Role),
-            SyncText(Role),
-        }
-        let action = {
-            let tree = host.a11y()?;
-            let Some(old) = tree.sent.get(&id.0) else { continue };
-            let has_text = old.children().iter().any(|&c| split_id(c).1 != 0 && c != lbox);
-            let bounds_same = old.bounds() == new_bounds;
+        for &mut (i, ref mut last_origin) in &mut sticky_nodes {
+            if i >= view.nodes().len() {
+                continue;
+            }
+            let w = walk_at(view, i);
+            let d = view.drawn()[i];
+            let origin = [f64::from(d[0]) + w.shift[0], f64::from(d[1]) + w.shift[1]];
+            let omit = view.nodes()[i]
+                .a11y
+                .more
+                .as_deref()
+                .is_some_and(|m| m.proxy.omit_bounds);
+            let new_bounds = (!omit)
+                .then(|| w.clip_bounds(rect(d, w.shift), w.shift))
+                .flatten();
+            let nid = view.nodes()[i].id;
+            let id = element_id(nid);
+            let lbox = lines_box_id(nid);
+            let Some(old) = old_tree.entry(id) else {
+                *last_origin = origin;
+                continue;
+            };
+            let has_text = old
+                .node
+                .children()
+                .iter()
+                .any(|&c| split_id(c).1 != 0 && c != lbox);
+            let bounds_same = old.node.bounds() == new_bounds;
             if !has_text {
-                if !bounds_same { StickyAction::RebuildBounds(old.role()) } else { StickyAction::None }
-            } else if bounds_same
-                && origin[0].to_bits() == last_origin[0].to_bits()
-                && origin[1].to_bits() == last_origin[1].to_bits()
-            {
-                StickyAction::None
-            } else {
-                StickyAction::SyncText(old.role())
-            }
-        };
-        match action {
-            StickyAction::None => {}
-            StickyAction::RebuildBounds(resolved_role) => {
-                let mut built = node::build_node(host.view(), i, resolved_role, &w, &rels);
-                match new_bounds { Some(b) => built.set_bounds(b), None => built.clear_bounds() }
-                let tree = host.a11y_mut()?;
-                if let Some(old) = tree.sent.get_mut(&id.0) {
-                    old.apply_scroll_extras(&mut built);
-                    let next_print = old.print.wrapping_add(1);
-                    let old_pass = old.pass;
-                    let before = old.heap_bytes();
-                    old.update_from_node(next_print, old_pass, &built);
-                    let after = old.heap_bytes();
-                    tree.sent_heap_bytes = tree.sent_heap_bytes - before + after;
-                    changed.push((id, built));
-                    moved = true;
+                if !bounds_same {
+                    let resolved_role = old.node.role();
+                    let mut built = node::build_node(view, i, resolved_role, &w, &rels);
+                    match new_bounds {
+                        Some(b) => built.set_bounds(b),
+                        None => built.clear_bounds(),
+                    }
+                    apply_scroll_extras(&old.node, &mut built);
+                    plan.upserts.push(ScrollUpsert {
+                        id,
+                        node: built,
+                        print: old.print.wrapping_add(1),
+                        pass: old.pass,
+                        skip_if_equal: false,
+                    });
+                    plan.moved = true;
                 }
+            } else if !bounds_same
+                || origin[0].to_bits() != last_origin[0].to_bits()
+                || origin[1].to_bits() != last_origin[1].to_bits()
+            {
+                let resolved_role = old.node.role();
+                sync_sticky_text(
+                    view,
+                    &old_tree,
+                    i,
+                    id,
+                    resolved_role,
+                    &w,
+                    &rels,
+                    Some(new_bounds),
+                    lbox,
+                    old.print,
+                    tree_pass,
+                    &mut plan,
+                );
             }
-            StickyAction::SyncText(resolved_role) => {
-                sync_sticky_text(host, i, id, resolved_role, &w, &rels, Some(new_bounds), lbox, &mut changed, &mut structure, &mut moved);
-            }
+            *last_origin = origin;
         }
-        *last_origin = origin;
-    }
-    for &i in &long_fields {
-        let view = host.view();
-        if i >= view.nodes().len() || !text::uses_long_field(view, i) { continue; }
-        let w = walk_at(view, i);
-        let box_print = text::lines_box_print(view, i, &w);
-        let box_id = lines_box_id(view.nodes()[i].id);
-        let same = view.a11y().is_some_and(|t| t.sent.get(&box_id.0).is_some_and(|o| o.print == box_print));
-        if same { continue; }
-        let built = text::build_lines_box(view, i, &w);
-        let Some(tree) = host.a11y_mut() else { break };
-        let old_kids: Vec<AkId> = tree.sent.get(&box_id.0).map(|o| o.children().to_vec()).unwrap_or_default();
-        // Borrows the new children in place (no `to_vec`); `built` is moved only after this loop.
-        let new_kids: &[AkId] = built.first().map_or(&[][..], |(_, b)| b.children());
-        for old_kid in old_kids {
-            if !new_kids.contains(&old_kid) {
-                tree.sent_remove(old_kid.0);
-                structure = true;
+        for &i in &long_fields {
+            if i >= view.nodes().len() || !text::uses_long_field(view, i) {
+                continue;
             }
-        }
-        let pass = tree.pass;
-        for (id, built_node) in built {
-            let built_hash = sent::hash_node(&built_node);
-            match tree.sent.get_mut(&id.0) {
-                Some(old) => {
-                    if !old.matches_hash(built_hash) {
-                        structure |= old.children() != built_node.children();
-                        moved |= old.bounds() != built_node.bounds();
-                        let before = old.heap_bytes();
-                        old.update_from_node_hashed(box_print, pass, &built_node, built_hash);
-                        let after = old.heap_bytes();
-                        tree.sent_heap_bytes = tree.sent_heap_bytes - before + after;
-                        changed.push((id, built_node));
-                    } else {
-                        old.print = box_print;
-                        old.pass = pass;
+            let w = walk_at(view, i);
+            let box_print = text::lines_box_print(view, i, &w);
+            let box_id = lines_box_id(view.nodes()[i].id);
+            if old_tree
+                .entry(box_id)
+                .is_some_and(|o| o.print == box_print)
+            {
+                continue;
+            }
+            let built = text::build_lines_box(view, i, &w);
+            let new_kids: &[AkId] = built.first().map_or(&[][..], |(_, b)| b.children());
+            if let Some(old_box) = old_tree.entry(box_id) {
+                for &old_kid in old_box.node.children() {
+                    if !new_kids.contains(&old_kid) {
+                        plan.removals.push(old_kid);
+                        plan.structure = true;
                     }
                 }
-                None => {
-                    structure = true;
-                    tree.sent_insert(id.0, Sent::from_node_hashed(box_print, pass, None, &built_node, built_hash));
-                    changed.push((id, built_node));
-                }
+            }
+            for (id, built_node) in built {
+                plan.upserts.push(ScrollUpsert {
+                    id,
+                    node: built_node,
+                    print: box_print,
+                    pass: tree_pass,
+                    skip_if_equal: true,
+                });
             }
         }
     }
     #[cfg(test)]
     let built_key_index = rels.is_built();
     let revision = host.next_semantic_revision();
+    on_revision(revision);
     let (focus, drawn_gen) = {
         let view = host.view();
         (focus_now(view), view.drawn_gen())
     };
+
+    let mut plan = Some(plan);
+    let mut structure = false;
+    let mut moved = false;
+    let mut top_delta: isize = 0;
+    let mut drop_sub_prints = Vec::new();
+    target.commit_delta(&mut shared, &mut |a11y_tree, handler| {
+        let Some(p) = plan.take() else {
+            return;
+        };
+        structure = p.structure;
+        moved = p.moved;
+        drop_sub_prints = p.drop_sub_prints;
+        a11y_tree.transact(
+            UpdateKind::ScrolledOnly,
+            DetachMode::Explicit,
+            focus,
+            |tx| {
+                for rem_id in p.removals {
+                    if tx.remove_known(rem_id) {
+                        if is_top_sent_id(rem_id.0) {
+                            top_delta -= 1;
+                        }
+                        structure = true;
+                    }
+                }
+                for item in p.upserts {
+                    let will_emit = if item.skip_if_equal {
+                        tx.entry(item.id)
+                            .is_none_or(|old| old.node != item.node)
+                    } else {
+                        true
+                    };
+                    if will_emit
+                        && let Some(out) = out_delta.as_deref_mut()
+                    {
+                        if let Some((_, existing)) = out.iter_mut().find(|(k, _)| *k == item.id) {
+                            *existing = item.node.clone();
+                        } else {
+                            out.push((item.id, item.node.clone()));
+                        }
+                    }
+                    let outcome = tx.upsert(
+                        item.id,
+                        item.node,
+                        item.print,
+                        item.pass,
+                        item.skip_if_equal,
+                    );
+                    if outcome.inserted && is_top_sent_id(item.id.0) {
+                        top_delta += 1;
+                    }
+                    structure |= outcome.structure_changed;
+                    moved |= outcome.moved;
+                }
+                for (id, next_print) in p.bumps {
+                    tx.set_print(id, next_print);
+                }
+            },
+            handler,
+        );
+    });
+
     let tree = host.a11y_mut()?;
+    tree.shared = shared;
+    tree.top_count = tree.top_count.saturating_add_signed(top_delta);
+    for id in drop_sub_prints {
+        tree.sub_prints.remove(&id);
+    }
     tree.scrollers = scrollers;
     tree.sticky_nodes = sticky_nodes;
     tree.long_fields = long_fields;
     tree.scroll_rels = scroll_rels;
     #[cfg(test)]
-    { tree.last_scroll_built_key_index = built_key_index; }
+    {
+        tree.last_scroll_built_key_index = built_key_index;
+    }
     tree.stamp = Some(stamp);
     tree.drawn_gen = drawn_gen;
     tree.changes = Changes { structure, moved };
     tree.revision = revision;
-    Some((TreeUpdate { nodes: changed, tree: None, tree_id: TreeId::ROOT, focus }, revision))
+    Some((focus, revision))
 }
 
 /// Rebuilds the non-`lines_box_id` text sub-nodes (runs, heading blocks, inline links, named
-/// icons, grid rows) of a sticky element `i` during [`scrolled`], diffing them into
-/// `changed` and `tree.sent` while leaving element children and any `lines_box_id` intact.
+/// icons, grid rows) of a sticky element `i` during [`scrolled_in_place`], recording deltas in
+/// `plan` while leaving element children and any `lines_box_id` intact.
 #[allow(clippy::too_many_arguments)]
 fn sync_sticky_text(
-    host: &mut SemanticHost<'_>,
+    view: SemanticView<'_>,
+    old_tree: &CanonicalTree,
     i: usize,
     id: AkId,
     resolved_role: Role,
@@ -235,33 +395,43 @@ fn sync_sticky_text(
     rels: &Relations<'_>,
     new_bounds: Option<Option<AkRect>>,
     lbox: AkId,
-    changed: &mut Vec<(AkId, AkNode)>,
-    structure: &mut bool,
-    moved: &mut bool,
+    mut parent_print: u64,
+    pass: u32,
+    plan: &mut ScrollPlan,
 ) {
-    let (old_sub_ids, elem_kids) = {
-        let Some(tree) = host.a11y() else { return };
-        let Some(old) = tree.sent.get(&id.0) else { return };
-        let elem_kids: Vec<AkId> = old.children().iter().copied().filter(|&c| split_id(c).1 == 0).collect();
-        let mut stack: Vec<u64> = old.children().iter()
-            .map(|c| c.0)
-            .filter(|&k| split_id(AkId(k)).1 != 0 && k != lbox.0)
-            .collect();
-        let mut old_sub_ids = Vec::new();
-        while let Some(k) = stack.pop() {
-            old_sub_ids.push(k);
-            if let Some(sub) = tree.sent.get(&k) {
-                stack.extend(
-                    sub.children().iter()
-                        .map(|c| c.0)
-                        .filter(|&c| split_id(AkId(c)).1 != 0 && c != lbox.0),
-                );
-            }
-        }
-        (old_sub_ids, elem_kids)
+    let Some(old) = old_tree.entry(id) else {
+        return;
     };
+    let elem_kids: Vec<AkId> = old
+        .node
+        .children()
+        .iter()
+        .copied()
+        .filter(|&c| split_id(c).1 == 0)
+        .collect();
+    let mut stack: Vec<AkId> = old
+        .node
+        .children()
+        .iter()
+        .copied()
+        .filter(|&c| split_id(c).1 != 0 && c != lbox)
+        .collect();
+    let mut old_sub_ids = Vec::new();
+    while let Some(k) = stack.pop() {
+        old_sub_ids.push(k);
+        if let Some(sub) = old_tree.entry(k) {
+            stack.extend(
+                sub.node
+                    .children()
+                    .iter()
+                    .copied()
+                    .filter(|&c| split_id(c).1 != 0 && c != lbox),
+            );
+        }
+    }
+
     let mut built = vec![(id, AkNode::new(resolved_role))];
-    text::text_nodes(host.view(), i, w, &mut built);
+    text::text_nodes(view, i, w, &mut built);
     let mut built_ids: Vec<u64> = built.iter().skip(1).map(|(sid, _)| sid.0).collect();
     built_ids.sort_unstable();
 
@@ -270,91 +440,81 @@ fn sync_sticky_text(
     new_kids.extend_from_slice(first_kids);
     new_kids.extend(elem_kids);
     let new_sel = built[0].1.text_selection().copied();
-    let (parent_changed, bounds_changed, kids_changed, sel_changed) = {
-        let Some(tree) = host.a11y() else { return };
-        let Some(old) = tree.sent.get(&id.0) else { return };
-        let bc = new_bounds.is_some_and(|bounds| old.bounds() != bounds);
-        let kc = old.children() != new_kids.as_slice();
-        let sc = new_sel.is_some_and(|sel| old.text_selection() != Some(&sel));
-        (bc || kc || sc, bc, kc, sc)
-    };
-    let rebuilt_parent = parent_changed.then(|| {
-        let mut parent = node::build_node(host.view(), i, resolved_role, w, rels);
-        if let Some(bounds) = new_bounds {
-            match bounds { Some(b) => parent.set_bounds(b), None => parent.clear_bounds() }
-        }
-        parent
-    });
+    let bounds_changed = new_bounds.is_some_and(|bounds| old.node.bounds() != bounds);
+    let kids_changed = old.node.children() != new_kids.as_slice();
+    let sel_changed = new_sel.is_some_and(|sel| old.node.text_selection() != Some(&sel));
+    let parent_changed = bounds_changed || kids_changed || sel_changed;
 
-    let Some(tree) = host.a11y_mut() else { return };
-    let pass = tree.pass;
-    let mut parent_print = 0u64;
-    if let Some(old) = tree.sent.get_mut(&id.0) {
-        if bounds_changed { *moved = true; }
-        if kids_changed { *structure = true; }
-        if let Some(mut parent) = rebuilt_parent {
-            old.apply_scroll_attrs(&mut parent);
-            parent.set_children(new_kids);
-            if sel_changed && let Some(sel) = new_sel {
-                parent.set_text_selection(sel);
-            }
-            let next_print = old.print.wrapping_add(1);
-            let old_pass = old.pass;
-            let before = old.heap_bytes();
-            old.update_from_node(next_print, old_pass, &parent);
-            let after = old.heap_bytes();
-            tree.sent_heap_bytes = tree.sent_heap_bytes - before + after;
-            if let Some((_, existing)) = changed.iter_mut().find(|(k, _)| *k == id) {
-                *existing = parent;
-            } else {
-                changed.push((id, parent));
+    if bounds_changed {
+        plan.moved = true;
+    }
+    if kids_changed {
+        plan.structure = true;
+    }
+    if parent_changed {
+        let mut parent = node::build_node(view, i, resolved_role, w, rels);
+        if let Some(bounds) = new_bounds {
+            match bounds {
+                Some(b) => parent.set_bounds(b),
+                None => parent.clear_bounds(),
             }
         }
-        parent_print = old.print;
+        apply_scroll_attrs(&old.node, &mut parent);
+        parent.set_children(new_kids);
+        if sel_changed && let Some(sel) = new_sel {
+            parent.set_text_selection(sel);
+        }
+        let next_print = parent_print.wrapping_add(1);
+        parent_print = next_print;
+        plan.bumps.retain(|&(bid, _)| bid != id);
+        if let Some(existing) = plan.upserts.iter_mut().find(|u| u.id == id) {
+            existing.node = parent;
+            existing.print = next_print;
+            existing.pass = old.pass;
+            existing.skip_if_equal = false;
+        } else {
+            plan.upserts.push(ScrollUpsert {
+                id,
+                node: parent,
+                print: next_print,
+                pass: old.pass,
+                skip_if_equal: false,
+            });
+        }
     }
+
     let mut any_sub_changed = false;
     for old_k in old_sub_ids {
-        if built_ids.binary_search(&old_k).is_err() {
-            tree.sent_remove(old_k);
-            *structure = true;
+        if built_ids.binary_search(&old_k.0).is_err() {
+            plan.removals.push(old_k);
+            plan.structure = true;
             any_sub_changed = true;
         }
     }
     for (sub_id, sub_node) in built.into_iter().skip(1) {
-        let sub_hash = sent::hash_node(&sub_node);
-        match tree.sent.get_mut(&sub_id.0) {
-            Some(old) => {
-                if !old.matches_hash(sub_hash) {
-                    *structure |= old.children() != sub_node.children();
-                    *moved |= old.bounds() != sub_node.bounds() || old.transform() != sub_node.transform();
-                    let before = old.heap_bytes();
-                    old.update_from_node_hashed(parent_print, pass, &sub_node, sub_hash);
-                    let after = old.heap_bytes();
-                    tree.sent_heap_bytes = tree.sent_heap_bytes - before + after;
-                    changed.push((sub_id, sub_node));
-                    any_sub_changed = true;
-                } else {
-                    old.print = parent_print;
-                    old.pass = pass;
-                }
-            }
-            None => {
-                *structure = true;
-                tree.sent_insert(sub_id.0, Sent::from_node_hashed(parent_print, pass, None, &sub_node, sub_hash));
-                changed.push((sub_id, sub_node));
-                any_sub_changed = true;
-            }
+        let changed = old_tree
+            .entry(sub_id)
+            .is_none_or(|o| o.node != sub_node);
+        if changed {
+            any_sub_changed = true;
         }
+        plan.upserts.push(ScrollUpsert {
+            id: sub_id,
+            node: sub_node,
+            print: parent_print,
+            pass,
+            skip_if_equal: true,
+        });
     }
     if any_sub_changed || parent_changed {
-        tree.sub_prints.remove(&id.0);
+        plan.drop_sub_prints.push(id.0);
     }
-    if any_sub_changed && !parent_changed && let Some(old) = tree.sent.get_mut(&id.0) {
-        old.print = old.print.wrapping_add(1);
+    if any_sub_changed && !parent_changed {
+        plan.bumps.push((id, parent_print.wrapping_add(1)));
     }
 }
 
-/// Container roles eligible to establish a local AccessKit coordinate frame via
+/// Container roles eligible to establish a local accessibility coordinate frame via
 /// `Affine::translate((origin_x, origin_y))`.
 #[inline]
 pub(super) const fn is_transform_container_role(role: Role) -> bool {
@@ -390,7 +550,14 @@ pub(super) const fn is_transform_container_role(role: Role) -> bool {
             | Role::Footer
             | Role::SectionHeader
             | Role::SectionFooter
+            | Role::TabList
             | Role::TabPanel
+            | Role::Menu
+            | Role::MenuBar
+            | Role::RadioGroup
+            | Role::Table
+            | Role::Grid
+            | Role::TreeGrid
             | Role::Log
             | Role::Feed
             | Role::Toolbar
@@ -448,7 +615,10 @@ fn walk_at(view: SemanticView<'_>, i: usize) -> Walk {
         cur = nodes[p].parent();
     }
     let has_sticky = view.has_sticky();
-    let mut w = Walk { clip_y: [0.0, view.viewport().1], ..Walk::default() };
+    let mut w = Walk {
+        clip_y: [0.0, view.viewport().1],
+        ..Walk::default()
+    };
     for p in ancs.into_iter().rev() {
         w.in_sticky = w.in_sticky || view.has_anchor(p) || (has_sticky && view.has_sticky_at(p));
         let p_role = (!w.in_leaf_control).then(|| node::role(view, p)).flatten();

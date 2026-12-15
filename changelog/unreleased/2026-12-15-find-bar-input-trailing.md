@@ -1,0 +1,1 @@
+- `rune-kit`: added `FindBar::input_trailing(El)` to place a trailing accessory (such as a localized Clear button) inside the query `TextInput` (`{input_key}/trailing`) while keeping `.option(..)` controls outside the input; disabled `FindBar` instances automatically disable the trailing control (#7627).

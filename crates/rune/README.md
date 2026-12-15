@@ -26,15 +26,12 @@ copy every patch listed in Rune's [root `Cargo.toml`](../../Cargo.toml) into you
 rune = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
+wgpu = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 ```
 
-Rune's other forks — the AccessKit adapters
-(`rune-accesskit-*`) and `tiny-skia-path` — are path dependencies inside the Rune checkout, so no
-patch entry is needed for them (an old workspace listing `accesskit_*` must remove those entries when bumping, or Cargo will fail to match the renamed packages).
+All native accessibility bridges (`crates/rune-a11y`), windowing (`crates/rune-window`), and SVG (`crates/rune-svg`) live in first-party workspace crates with no vendored or path-dependency forks.
 
 ### From a mirror or without network
 
@@ -58,7 +55,9 @@ build with `--offline` or `--frozen`.
 
 1. Read `git show <rev>:Cargo.toml` and align `rev` and the `[patch.crates-io]` crate list across
    your workspace.
-2. Run `cargo check` and verify zero `Patch ... was not used` warnings.
+2. Run `cargo check` and verify zero `Patch ... was not used` warnings. If Cargo warns that a patch
+   was unused because a newer compatible point release exists on crates.io, pin the lockfile to the
+   patched version with `cargo update -p <crate> --precise <patched-version>`.
 3. On web targets, match `wasm-bindgen-cli` to the locked `wasm-bindgen` version (see
    [`WEB.md`](../../WEB.md)).
 4. Verify in CI with [`scripts/check_rune_pins.py`](../../scripts/check_rune_pins.py):
@@ -301,8 +300,9 @@ consumes them:
 
 ## Accessibility
 
-Every window and overlay exposes its tree through [AccessKit](https://accesskit.dev) (macOS
-`NSAccessibility` / VoiceOver, Windows UI Automation / Narrator & NVDA, Linux AT-SPI / Orca) via
+Every window and overlay exposes its tree through Rune's owned `rune-a11y` bridges (macOS
+`NSAccessibility` / VoiceOver, Windows UI Automation / Narrator & NVDA, Linux AT-SPI2 / Orca,
+Android `AccessibilityNodeProvider` / TalkBack, and iOS `UIAccessibility`) via
 the default `accessibility` feature (`crates/rune/src/a11y/`), and browser builds maintain a
 semantic DOM mirror (`WEB.md`).
 

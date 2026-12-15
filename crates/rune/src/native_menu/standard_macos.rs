@@ -1,15 +1,13 @@
-//! Installs the standard items in `NSApp.mainMenu` (`default_macos::add_standard`) and adds
-//! their actions to winit's view, so a focused Rune window answers them instead of AppKit
-//! swallowing the keys. AppKit consumes a
-//! key equivalent whose item is disabled (no responder implements its action), so without
-//! these methods ⌘C would never reach Rune's own text editing. Main thread only.
+//! Installs the standard items in `NSApp.mainMenu` (`default_macos::add_standard`) and wires
+//! their responder callback onto `RuneView` natively (zero runtime `class_addMethod`), so a
+//! focused Rune window answers them instead of AppKit swallowing the keys. Main thread only.
 
 #![allow(unsafe_code)]
 
-use super::{default_macos, standard::{self, KeyDown, Standard, ITEMS}};
+use super::{default_macos, standard::{self, KeyDown, Standard}};
 use crate::runtime::Unhandled;
-use std::{cell::Cell, ffi::{c_char, c_void}, sync::Arc};
-use objc2::{ClassType, MainThreadMarker, msg_send, rc::Retained, runtime::{AnyClass, AnyObject, Bool, Sel}};
+use std::{cell::Cell, sync::Arc};
+use objc2::{ClassType, MainThreadMarker, msg_send, rc::Retained, runtime::{AnyClass, AnyObject, Sel}};
 use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSPanel, NSView, NSWindow, NSWindowButton};
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSProcessInfo, NSString};
 
@@ -17,15 +15,11 @@ thread_local! {
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
     /// Whether a window start has looked for winit's default menu yet.
     static CHECKED: Cell<bool> = const { Cell::new(false) };
-    static HOOKED: Cell<bool> = const { Cell::new(false) };
     /// Whether the standard items wait for AppKit to finish launching the app (`settle`).
     static SETTLES: Cell<bool> = const { Cell::new(false) };
     /// What the key a menu item is handing Rune does if no handler takes it: a standard item's
     /// own ⌘-letter, or whatever key an app's `keys_first` item was picked by.
     static UNHANDLED: Cell<Option<(Option<char>, Unhandled)>> = const { Cell::new(None) };
-}
-unsafe extern "C" {
-    fn class_addMethod(class: *const AnyClass, selector: Sel, implementation: *const c_void, types: *const c_char) -> Bool;
 }
 
 /// At a window's start: the standard items, when the app asked (`App::standard_menus`) or the
@@ -42,7 +36,7 @@ pub(crate) fn install(opt_in: bool) {
     INSTALLED.with(|i| i.set(true));
     default_macos::add_standard(&app);
     SETTLES.with(|s| s.set(crate::platform::macos::launching()));
-    hook_view_class();
+    winit::platform::macos::set_standard_menu_action_handler(Some(handle_standard_action));
 }
 
 /// Each turn of the event loop. The standard items made while AppKit still launched the app
@@ -84,7 +78,7 @@ impl Drop for UnhandledGuard {
 
 /// The same keys-first route, before NSMenu handles a repeated key equivalent.
 pub(super) fn defer_event(event: &NSEvent, run: Arc<dyn Fn() + Send + Sync>) -> bool {
-    let (Some(mtm), Some(class)) = (MainThreadMarker::new(), AnyClass::get(c"WinitView")) else { return false };
+    let (Some(mtm), Some(class)) = (MainThreadMarker::new(), AnyClass::get(c"RuneView")) else { return false };
     // SAFETY: main thread; the event, window and view are retained.
     unsafe {
         let app = NSApplication::sharedApplication(mtm);
@@ -102,28 +96,12 @@ pub(super) fn defer_event(event: &NSEvent, run: Arc<dyn Fn() + Send + Sync>) -> 
     true
 }
 
-/// After each window creation: winit registers its view class with the first window.
-pub(crate) fn adopt() { hook_view_class(); }
+/// No-op: `RuneView` declares the standard responder selectors natively.
+pub(crate) fn adopt() {}
 
-fn hook_view_class() {
-    if !INSTALLED.with(Cell::get) || HOOKED.with(Cell::get) { return; }
-    // Every Rune window's content view is a WinitView (or a per-instance subclass of it).
-    let Some(class) = AnyClass::get(c"WinitView") else { return };
-    for item in &ITEMS {
-        let sel = Sel::register(&std::ffi::CString::new(item.action).expect("selector"));
-        // SAFETY: runtime mutation on the main thread. The implementation has the exact
-        // `-(void)action:(id)sender` ABI. Adding never replaces a method the class defines.
-        let added = unsafe { class_addMethod(class, sel, action as *const c_void, c"v@:@".as_ptr()) };
-        if !added.as_bool() { eprintln!("rune: standard menus: the window view already answers {}", item.action); }
-    }
-    HOOKED.with(|h| h.set(true));
-}
-
-extern "C" fn action(this: *mut AnyObject, selector: Sel, _sender: *mut AnyObject) {
+fn handle_standard_action(view: &NSView, selector: Sel) {
     let Some(item) = selector.name().to_str().ok().and_then(standard::by_action) else { return };
-    // SAFETY: AppKit sends menu actions on the main thread to a live WinitView.
-    let view = unsafe { &*(this as *const NSView) };
-    // SAFETY: `view` is a live `WinitView` on the main thread, as `perform` requires.
+    // SAFETY: AppKit sends menu actions on the main thread to a live `RuneView`.
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { perform(view, item) })).is_err() {
         eprintln!("rune: standard menu action panicked");
     }

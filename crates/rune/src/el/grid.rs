@@ -17,9 +17,9 @@ use rune_taffy::prelude::*;
 use super::{El, TextSpec, base};
 use crate::color::Color;
 use crate::shape::Shape;
-use parley::Layout;
+use crate::text::BrokenParagraph;
 
-use crate::text::{Ink, Span};
+use crate::text::{Span};
 use crate::tok::TextStyle;
 
 /// One row of a [`grid`]. Build it once per row the terminal shows and hand the same `Rc` back
@@ -99,8 +99,8 @@ pub(crate) struct LaidRow {
     pub(crate) width: u32,
     pub(crate) epoch: u64,
     pub(crate) flow: crate::el::Flow,
-    pub(crate) line: Rc<Layout<Ink>>,
-    pub(crate) cells: Vec<Rc<Layout<Ink>>>,
+    pub(crate) line: Rc<BrokenParagraph>,
+    pub(crate) cells: Vec<Rc<BrokenParagraph>>,
 }
 
 impl GridRow {
@@ -259,7 +259,7 @@ impl GridRow {
         if let Ok(laid) = self.laid.try_borrow()
             && let Some(l) = laid.as_ref()
         {
-            bytes = bytes.saturating_add(l.cells.capacity().saturating_mul(std::mem::size_of::<Rc<Layout<Ink>>>()));
+            bytes = bytes.saturating_add(l.cells.capacity().saturating_mul(std::mem::size_of::<Rc<BrokenParagraph>>()));
         }
         bytes
     }

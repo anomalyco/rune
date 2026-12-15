@@ -13,19 +13,19 @@ const HIGH_PERFORMANCE: u8 = 2;
 
 static PREFERENCE: AtomicU8 = AtomicU8::new(NONE);
 
-const fn encode(preference: wgpu::PowerPreference) -> u8 {
+const fn encode(preference: crate::PowerPreference) -> u8 {
     match preference {
-        wgpu::PowerPreference::None => NONE,
-        wgpu::PowerPreference::LowPower => LOW_POWER,
-        wgpu::PowerPreference::HighPerformance => HIGH_PERFORMANCE,
+        crate::PowerPreference::None => NONE,
+        crate::PowerPreference::LowPower => LOW_POWER,
+        crate::PowerPreference::HighPerformance => HIGH_PERFORMANCE,
     }
 }
 
-const fn decode(raw: u8) -> wgpu::PowerPreference {
+const fn decode(raw: u8) -> crate::PowerPreference {
     match raw {
-        LOW_POWER => wgpu::PowerPreference::LowPower,
-        HIGH_PERFORMANCE => wgpu::PowerPreference::HighPerformance,
-        _ => wgpu::PowerPreference::None,
+        LOW_POWER => crate::PowerPreference::LowPower,
+        HIGH_PERFORMANCE => crate::PowerPreference::HighPerformance,
+        _ => crate::PowerPreference::None,
     }
 }
 
@@ -34,23 +34,23 @@ const fn decode(raw: u8) -> wgpu::PowerPreference {
 /// Returns `true` when the preference changed, so a caller with a prewarmed or parked GPU built
 /// under the previous preference can restart or discard it. Passing
 /// [`wgpu::PowerPreference::None`] restores Rune's default automatic selection.
-pub fn choose(preference: wgpu::PowerPreference) -> bool {
+pub fn choose(preference: crate::PowerPreference) -> bool {
     let next = encode(preference);
     PREFERENCE.swap(next, Ordering::AcqRel) != next
 }
 
 /// Returns the currently configured process-wide startup GPU power preference
 /// (`wgpu::PowerPreference::None` by default).
-pub fn current() -> wgpu::PowerPreference {
+pub fn current() -> crate::PowerPreference {
     decode(PREFERENCE.load(Ordering::Acquire))
 }
 
 /// Returns the active explicit app power preference (`Some(LowPower)` or
 /// `Some(HighPerformance)`), or `None` when the app left adapter selection at its default
 /// (`wgpu::PowerPreference::None`).
-pub fn preferred() -> Option<wgpu::PowerPreference> {
+pub fn preferred() -> Option<crate::PowerPreference> {
     match current() {
-        wgpu::PowerPreference::None => None,
+        crate::PowerPreference::None => None,
         preference => Some(preference),
     }
 }

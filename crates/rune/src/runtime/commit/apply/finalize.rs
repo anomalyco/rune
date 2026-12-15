@@ -225,6 +225,7 @@ impl RuntimeCore {
                 &self.pointer.hover_within,
                 &self.pointer.hover_delays,
                 self.pointer.link_hover.as_deref().map(|h| h.node_id),
+                self.pointer.text_hover.active_node_id(),
                 &mut pruned,
                 tracing.then_some(&mut self.motion.landed),
             );
@@ -270,6 +271,11 @@ impl RuntimeCore {
                 true
             });
         }
+        let motion = &mut self.motion;
+        motion.wrap_glides.retain(|id, g| {
+            self.scene.store().is_animating(*id, prop::FRAME)
+                && self.tree.node_index.get(id).is_some_and(|&i| i < present_len && g.matches(&self.tree.nodes[i]))
+        });
         next_summary.mark_valid(
             self.tree.nodes_gen(),
             present_len,
@@ -277,6 +283,9 @@ impl RuntimeCore {
             self.tree.nodes.as_ptr() as usize,
         );
         scratch.next_summary = std::mem::take(&mut scratch.prev_summary);
+        if !next_summary.mount_whole.is_empty() {
+            scratch.next_summary.warm_mount_whole(next_summary.mount_whole.len());
+        }
         scratch.prev_summary = next_summary;
         scratch.last_apply_scene_gen = Some(self.scene.mutation_gen());
         self.commit.apply_scratch = scratch;
@@ -358,6 +367,7 @@ impl RuntimeCore {
         }
         self.commit.apply_scratch.prev_summary.scroll = scroll_indices;
         let any_loop = self.prune_detached_tables_from_summary(true, present_len);
+        self.sync_unmount_lifecycle_on_commit();
         self.sync_layer_paint_order(present_len, landed, layer_order_structurally_same);
         self.refresh_modal_index();
         self.tree.built = false;
@@ -428,7 +438,8 @@ impl RuntimeCore {
         if self.kbd.modal_scope.is_some() && self.focused_index().is_none() {
             modal_cb |= self.sync_modals(app);
         }
-        modal_cb || step_cb || follows_cb || self.kbd.focus_request.is_some()
+        let space_cb = self.sync_armed_space(app);
+        modal_cb || step_cb || follows_cb || space_cb || self.kbd.focus_request.is_some()
     }
 }
 
@@ -573,6 +584,13 @@ fn recycle_replaced_inputs(
             return;
         }
         if !is_present || !node_index.get(&old.id).is_some_and(|&ni| ni < present_len) {
+            return;
+        }
+        if !old
+            .cold
+            .extra()
+            .is_some_and(|e| e.cold.strong_count() == 1 && e.cold.rare.strong_count() == 1)
+        {
             return;
         }
         if let Some(boxed) = old

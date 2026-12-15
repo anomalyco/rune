@@ -92,3 +92,7 @@ pub use types::{
 #[cfg(test)]
 #[path = "popup/popup_tests.rs"]
 mod tests;
+
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use crate::platform::macos::panel_reattach_count as macos_panel_reattach_count;

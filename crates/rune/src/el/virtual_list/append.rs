@@ -3,10 +3,12 @@
 use super::*;
 
 impl VirtualList {
-    /// Attempts the `El::virtual_rows_append_only` fast path when `count > self.keys.len()` and
-    /// `self.keys` is non-empty: checks the existing prefix with [`Self::mismatch_before_append`]
-    /// (warning once in debug builds on a broken promise), reads only `self.keys.len()..count`,
-    /// and delegates to [`Self::append_row_keys`]. Returns `None` to fall back to the full path.
+    /// Attempts the `El::virtual_rows_append_only` fast path when `count > logical_item_count()`
+    /// and `self.keys` is non-empty: checks the existing prefix (including captured Frame-0
+    /// bootstrap probes when unhydrated) with [`Self::mismatch_before_append`] (warning once in
+    /// debug builds on a broken promise), hydrates any unhydrated Frame-0 prefix before reading
+    /// `logical_item_count()..count`, and delegates to [`Self::append_row_keys`]. Returns `None`
+    /// to fall back to the full path.
     pub(crate) fn try_append_rows(
         &mut self,
         path: &str,
@@ -15,30 +17,83 @@ impl VirtualList {
         commit: u64,
         offset: Option<f64>,
     ) -> Option<Option<(String, f64)>> {
-        if self.keys.is_empty() || rows.count <= self.keys.len() {
+        let logical_len = self.logical_item_count();
+        if self.keys.is_empty() || rows.count <= logical_len {
             return None;
         }
-        if let Some((i, got)) = self.mismatch_before_append(rows, state) {
+        if self.keys.len() < logical_len
+            && self
+                .prefix_bootstrap
+                .as_ref()
+                .and_then(|p| p.append_probes.as_ref())
+                .is_none()
+        {
+            return None;
+        }
+        if let Some((i, expected, got)) = self.mismatch_before_append(rows, state) {
             #[cfg(debug_assertions)]
-            crate::tooling::perf_warn::virtual_rows_append_broken(path, self.append_source, i, &self.keys[i], &got);
-            let _ = (path, i, got);
+            crate::tooling::perf_warn::virtual_rows_append_broken(
+                path,
+                self.append_source,
+                i,
+                expected.as_str(),
+                &got,
+            );
+            let _ = (path, i, expected, got);
             return None;
         }
-        let new = rows.collect_keys_range(state, self.keys.len()..rows.count);
-        self.append_row_keys(new, commit, offset)
+        if self.keys.len() < logical_len {
+            let prefix_born = self.born.front().copied().unwrap_or(commit);
+            let tail = rows.collect_keys_range(state, self.keys.len()..logical_len);
+            self.append_row_keys_inner(tail, prefix_born, offset, false)?;
+            self.prefix_bootstrap = None;
+        }
+        let new = rows.collect_keys_range(state, logical_len..rows.count);
+        self.append_row_keys_inner(new, commit, offset, true)
     }
 
     /// Checks whether the existing rows still match `rows` before taking the append-only fast
-    /// path. Always probes the start, midpoint and end of `self.keys` (at most 3 calls, O(1));
-    /// debug builds also check the currently mounted window (`self.range`). Returns the first
-    /// mismatched `(index, actual_key)`, or `None` when every checked row matches.
+    /// path. Always probes the start, midpoint and end of the logical row range (at most 3 calls,
+    /// O(1), using captured [`PrefixBootstrap::append_probes`] while prefix-bootstrapped); debug
+    /// builds also check the currently mounted window (`self.range`). Returns the first mismatched
+    /// `(index, expected_key, actual_key)`, or `None` when every checked row matches.
     pub(crate) fn mismatch_before_append(
         &self,
         rows: &crate::el::virtual_rows::RowSource,
         state: crate::states::StatesRef<'_>,
-    ) -> Option<(usize, String)> {
+    ) -> Option<(usize, RowKey, String)> {
         let len = self.keys.len();
         if len == 0 {
+            return None;
+        }
+        let probes = self
+            .prefix_bootstrap
+            .as_ref()
+            .filter(|p| len < p.total_items)
+            .and_then(|p| p.append_probes.as_deref());
+        if let Some(probes) = probes {
+            if let Some(got) = rows.key_mismatch(state, 0, self.keys[0].as_str()) {
+                return Some((0, self.keys[0].clone(), got));
+            }
+            let mut prev = 0usize;
+            for (i, expected) in probes {
+                if *i == prev { continue; }
+                prev = *i;
+                if let Some(got) = rows.key_mismatch(state, *i, expected.as_str()) {
+                    return Some((*i, expected.clone(), got));
+                }
+            }
+            #[cfg(debug_assertions)]
+            {
+                let start = self.range.start.min(len);
+                let end = self.range.end.min(len);
+                for i in start..end {
+                    if i == 0 || i == probes[0].0 || i == probes[1].0 { continue; }
+                    if let Some(got) = rows.key_mismatch(state, i, self.keys[i].as_str()) {
+                        return Some((i, self.keys[i].clone(), got));
+                    }
+                }
+            }
             return None;
         }
         let mut prev = usize::MAX;
@@ -46,7 +101,7 @@ impl VirtualList {
             if i == prev { continue; }
             prev = i;
             if let Some(got) = rows.key_mismatch(state, i, self.keys[i].as_str()) {
-                return Some((i, got));
+                return Some((i, self.keys[i].clone(), got));
             }
         }
         #[cfg(debug_assertions)]
@@ -56,7 +111,7 @@ impl VirtualList {
             for i in start..end {
                 if i == 0 || i == len / 2 || i == len - 1 { continue; }
                 if let Some(got) = rows.key_mismatch(state, i, self.keys[i].as_str()) {
-                    return Some((i, got));
+                    return Some((i, self.keys[i].clone(), got));
                 }
             }
         }
@@ -73,6 +128,18 @@ impl VirtualList {
         self.append_row_keys(new.into_iter().map(RowKey::from).collect(), commit, offset)
     }
 
+    /// Extends a Frame-0 prefix-bootstrapped list's contiguous key prefix without flagging
+    /// `append_only_fast`. Returns `None` without mutating `self` if any key duplicates.
+    pub(crate) fn extend_prefix_keys(
+        &mut self,
+        new: Vec<RowKey>,
+        fallback_commit: u64,
+        offset: Option<f64>,
+    ) -> Option<Option<(String, f64)>> {
+        let prefix_born = self.born.front().copied().unwrap_or(fallback_commit);
+        self.append_row_keys_inner(new, prefix_born, offset, false)
+    }
+
     /// Appends `new` rows after the current ones in O(`new.len()`), keeping every existing row's
     /// index, measured height and birth commit. Returns `None`, changing nothing, when any new
     /// key duplicates an existing row or another new key (the caller then falls back to
@@ -82,6 +149,16 @@ impl VirtualList {
         new: Vec<RowKey>,
         commit: u64,
         offset: Option<f64>,
+    ) -> Option<Option<(String, f64)>> {
+        self.append_row_keys_inner(new, commit, offset, true)
+    }
+
+    fn append_row_keys_inner(
+        &mut self,
+        new: Vec<RowKey>,
+        commit: u64,
+        offset: Option<f64>,
+        mark_append_only: bool,
     ) -> Option<Option<(String, f64)>> {
         let vp = f64::from(self.viewport);
         if new.is_empty() {
@@ -173,7 +250,11 @@ impl VirtualList {
         self.held = held;
         self.clear_reported_visible();
         #[cfg(debug_assertions)]
-        { self.append_only_fast = true; }
+        if mark_append_only {
+            self.append_only_fast = true;
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = mark_append_only;
         Some(anchor)
     }
 

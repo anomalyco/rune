@@ -1,0 +1,1 @@
+- **Text editing (`rune-edit`):** Dispatch macOS `Ctrl+K` across all active carets via `multi_delete_to_end` and route `Key::Tab` (and `EditCmd::InsertTab`) inside `Block::Code` through `insert_with` so both operations edit all carets atomically with full undo/redo parity.

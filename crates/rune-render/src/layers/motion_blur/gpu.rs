@@ -10,12 +10,12 @@ use std::mem::size_of;
 use std::num::NonZeroU64;
 
 /// Group 1 bind-group layout entries for shutter motion-blurred layer composites.
-pub const fn bind_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
-    [wgpu::BindGroupLayoutEntry {
+pub const fn bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 1] {
+    [rune_gpu::BindGroupLayoutEntry {
         binding: 0,
-        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
+        visibility: rune_gpu::ShaderStages::VERTEX_FRAGMENT,
+        ty: rune_gpu::BindingType::Buffer {
+            ty: rune_gpu::BufferBindingType::Uniform,
             has_dynamic_offset: true,
             min_binding_size: NonZeroU64::new(size_of::<MotionBlurUniforms>() as u64),
         },
@@ -40,15 +40,15 @@ pub const fn motion_blur_abi_hash() -> u64 {
 /// Compiles the motion-blur layer composite pipeline directly from WGSL (bypassing DXBC), for
 /// `regen_dxbc`.
 pub(crate) fn compile_wgsl_now(
-    device: &wgpu::Device,
-    bind_layout: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    bind_layout: &rune_gpu::BindGroupLayout,
+    format: rune_gpu::TextureFormat,
 ) {
-    let mb_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let mb_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
         label: Some("motion blur bind layout"),
         entries: &bind_entries(),
     });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: Some("motion blur layer composite"),
         bind_group_layouts: &[Some(bind_layout), Some(&mb_layout)],
         immediate_size: 0,
@@ -66,10 +66,10 @@ pub(crate) fn compile_wgsl_now(
             primitive: metallib::uber_primitive(),
             fragment_entry: Some("fs"),
             fragment_constants: &[],
-            targets: &[Some(wgpu::ColorTargetState {
+            targets: &[Some(rune_gpu::ColorTargetState {
                 format,
                 blend: Some(blend_mode_state(BlendMode::Normal)),
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: rune_gpu::ColorWrites::ALL,
             })],
             cache: None,
         },
@@ -77,24 +77,24 @@ pub(crate) fn compile_wgsl_now(
 }
 
 fn make_uniform_slab(
-    device: &wgpu::Device,
-    mb_layout: &wgpu::BindGroupLayout,
+    device: &rune_gpu::Device,
+    mb_layout: &rune_gpu::BindGroupLayout,
     stride: u32,
     capacity: usize,
-) -> (rune_staging::OwnedBuffer, wgpu::BindGroup) {
+) -> (rune_staging::OwnedBuffer, rune_gpu::BindGroup) {
     let bytes = u64::from(stride) * (capacity.max(1) as u64);
-    let buffer = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("motion blur uniforms"),
         size: bytes,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     }));
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bind_group = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
         label: Some("motion blur uniforms"),
         layout: mb_layout,
-        entries: &[wgpu::BindGroupEntry {
+        entries: &[rune_gpu::BindGroupEntry {
             binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
                 buffer: &buffer,
                 offset: 0,
                 size: NonZeroU64::new(size_of::<MotionBlurUniforms>() as u64),
@@ -110,21 +110,21 @@ impl MotionBlurPipelines {
         self.uniforms.size()
     }
 
-    pub fn new(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout) -> Self {
+    pub fn new(device: &rune_gpu::Device, bind_layout: &rune_gpu::BindGroupLayout) -> Self {
         Self::new_with_key(device, bind_layout, None)
     }
 
     pub fn new_with_key(
-        device: &wgpu::Device,
-        bind_layout: &wgpu::BindGroupLayout,
+        device: &rune_gpu::Device,
+        bind_layout: &rune_gpu::BindGroupLayout,
         uber_key: Option<cache::UberKey>,
     ) -> Self {
         rune_gpu::register_effects_metallib();
-        let mb_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let mb_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("motion blur bind layout"),
             entries: &bind_entries(),
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
             label: Some("motion blur layer composite"),
             bind_group_layouts: &[Some(bind_layout), Some(&mb_layout)],
             immediate_size: 0,
@@ -168,13 +168,13 @@ impl MotionBlurPipelines {
         self.last_built_precompiled
     }
 
-    fn ensure_shaders(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    fn ensure_shaders(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         if self.shader.is_some() {
             return;
         }
         let wgsl = source();
         #[cfg(target_os = "windows")]
-        let precompiled = if format != wgpu::TextureFormat::Rgba8Snorm
+        let precompiled = if format != rune_gpu::TextureFormat::Rgba8Snorm
             && matches!(
                 self.uber_key,
                 Some(cache::UberKey::Windfoil { precompiled: true })
@@ -199,7 +199,7 @@ impl MotionBlurPipelines {
         self.shader = Some(shaders);
     }
 
-    pub fn ensure(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, blend: BlendMode) {
+    pub fn ensure(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat, blend: BlendMode) {
         if self
             .entries
             .iter()
@@ -220,10 +220,10 @@ impl MotionBlurPipelines {
                     primitive: metallib::uber_primitive(),
                     fragment_entry: Some("fs"),
                     fragment_constants: &[],
-                    targets: &[Some(wgpu::ColorTargetState {
+                    targets: &[Some(rune_gpu::ColorTargetState {
                         format,
                         blend: Some(blend_mode_state(blend)),
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask: rune_gpu::ColorWrites::ALL,
                     })],
                     cache: pipeline_cache.as_deref(),
                 },
@@ -263,7 +263,7 @@ impl MotionBlurPipelines {
         self.entries.push((format, blend, pipeline));
     }
 
-    pub fn ensure_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn ensure_for_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         // At most `BlendMode::COUNT` distinct modes: dedup on the stack in first-seen order.
         let mut modes = [BlendMode::Normal; BlendMode::COUNT];
         let mut len = 1;
@@ -280,7 +280,7 @@ impl MotionBlurPipelines {
 
     fn upload(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
         blurs: &[LayerMotionBlurDraw],
     ) {
@@ -305,9 +305,9 @@ impl MotionBlurPipelines {
     #[inline]
     pub fn get(
         &self,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         blend: BlendMode,
-    ) -> Option<&wgpu::RenderPipeline> {
+    ) -> Option<&rune_gpu::RenderPipeline> {
         self.entries
             .iter()
             .find(|(f, b, _)| *f == format && *b == blend)
@@ -325,7 +325,7 @@ impl Renderer {
     /// the current frame contains at least one visible motion-blurred layer.
     pub fn ensure_motion_blur_layer_pipelines(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         plus_lighter: bool,
     ) {
         // Runs every frame with an isolated layer: dedup the (at most `BlendMode::COUNT`) modes
@@ -376,7 +376,7 @@ impl Renderer {
     /// Uploads uniform blocks for this frame's pending motion-blur draws when the cache is active.
     pub fn upload_layer_motion_blurs(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
     ) {
         if let Some(cache) = self.layers.motion_blur.as_mut()
@@ -390,7 +390,7 @@ impl Renderer {
     pub fn draw_motion_blur_layer(
         &self,
         pass: &mut ActivePass<'_, '_>,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         blend: BlendMode,
         target: &Target,
         mb_idx: usize,
@@ -400,8 +400,8 @@ impl Renderer {
 
     pub(crate) fn draw_motion_blur_pass(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        format: wgpu::TextureFormat,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        format: rune_gpu::TextureFormat,
         blend: BlendMode,
         target: &Target,
         mb_idx: usize,

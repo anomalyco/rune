@@ -46,7 +46,10 @@ use icu_plurals::{PluralOperands, PluralRules};
     feature = "runtime",
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
-use writeable::Writeable;
+use writeable::{Part, PartsWrite, Writeable};
+
+#[cfg(feature = "runtime")]
+use rune_core::{DateFieldFormat, DecimalSymbols, HourCycle, Weekday};
 
 #[cfg(all(feature = "runtime", target_arch = "wasm32", target_os = "unknown"))]
 use crate::Decimal;
@@ -113,9 +116,11 @@ impl PluralCategory {
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 pub(crate) struct Formats {
+    tag: Box<str>,
     locale: Locale,
     plurals: OnceLock<Option<PluralRules>>,
     decimal: OnceLock<Option<DecimalFormatter>>,
+    decimal_symbols: OnceLock<DecimalSymbols>,
     list: OnceLock<Option<ListFormatter>>,
     list_or: OnceLock<Option<ListFormatter>>,
 }
@@ -127,9 +132,11 @@ pub(crate) struct Formats {
 impl Formats {
     pub(crate) fn new(tag: &str) -> Self {
         Self {
+            tag: Box::from(tag),
             locale: Locale::try_from_str(tag).unwrap_or(Locale::UNKNOWN),
             plurals: OnceLock::new(),
             decimal: OnceLock::new(),
+            decimal_symbols: OnceLock::new(),
             list: OnceLock::new(),
             list_or: OnceLock::new(),
         }
@@ -137,9 +144,11 @@ impl Formats {
 
     pub(crate) fn root() -> Self {
         Self {
+            tag: Box::from("und"),
             locale: Locale::UNKNOWN,
             plurals: OnceLock::new(),
             decimal: OnceLock::new(),
+            decimal_symbols: OnceLock::new(),
             list: OnceLock::new(),
             list_or: OnceLock::new(),
         }
@@ -219,21 +228,105 @@ impl Formats {
         self.format(value)
     }
 
+    pub(crate) fn decimal_symbols(&self) -> DecimalSymbols {
+        *self.decimal_symbols.get_or_init(|| {
+            if let Some(formatter) = self.decimal_formatter() {
+                let mut probe = Decimal::from(12_345_678);
+                probe.multiply_pow10(-1);
+                let mut sink = SymbolSink::default();
+                if formatter.format(&probe).write_to_parts(&mut sink).is_ok()
+                    && let Some(decimal) = sink.decimal
+                {
+                    return DecimalSymbols::new(decimal, sink.grouping);
+                }
+            }
+            DecimalSymbols::from_locale(&self.tag)
+        })
+    }
+
+    pub(crate) fn date_field_format(&self) -> DateFieldFormat {
+        DateFieldFormat::from_locale(&self.tag)
+    }
+
+    pub(crate) fn hour_cycle(&self) -> HourCycle {
+        rune_core::hour_cycle::from_locale_tag(&self.tag).unwrap_or(HourCycle::H24)
+    }
+
+    pub(crate) fn first_day_of_week(&self) -> Weekday {
+        Weekday::first_day_from_locale(&self.tag)
+    }
+
+    fn decimal_formatter(&self) -> Option<&DecimalFormatter> {
+        self.decimal
+            .get_or_init(|| {
+                DecimalFormatter::try_new((&self.locale).into(), DecimalFormatterOptions::default())
+                    .or_else(|_| {
+                        DecimalFormatter::try_new(
+                            Locale::UNKNOWN.into(),
+                            DecimalFormatterOptions::default(),
+                        )
+                    })
+                    .ok()
+            })
+            .as_ref()
+    }
+
     fn format(&self, value: &Decimal) -> String {
-        let formatter = self.decimal.get_or_init(|| {
-            DecimalFormatter::try_new((&self.locale).into(), DecimalFormatterOptions::default())
-                .or_else(|_| {
-                    DecimalFormatter::try_new(
-                        Locale::UNKNOWN.into(),
-                        DecimalFormatterOptions::default(),
-                    )
-                })
-                .ok()
-        });
-        match formatter {
+        match self.decimal_formatter() {
             Some(formatter) => formatter.format(value).write_to_string().into_owned(),
             None => value.to_string(),
         }
+    }
+}
+
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+#[derive(Default)]
+struct SymbolSink {
+    active: Option<Part>,
+    decimal: Option<char>,
+    grouping: Option<char>,
+}
+
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+impl core::fmt::Write for SymbolSink {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        if let Some(part) = self.active {
+            let mut chars = s.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                if part == icu_decimal::parts::DECIMAL && self.decimal.is_none() {
+                    self.decimal = Some(ch);
+                } else if part == icu_decimal::parts::GROUP && self.grouping.is_none() {
+                    self.grouping = Some(ch);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+impl PartsWrite for SymbolSink {
+    type SubPartsWrite = Self;
+
+    fn with_part(
+        &mut self,
+        part: Part,
+        mut f: impl FnMut(&mut Self::SubPartsWrite) -> core::fmt::Result,
+    ) -> core::fmt::Result {
+        let prev = self.active;
+        self.active = Some(part);
+        let res = f(self);
+        self.active = prev;
+        res
     }
 }
 
@@ -289,6 +382,22 @@ impl Formats {
 
     pub(crate) fn format_decimal(&self, value: &Decimal) -> String {
         crate::web_intl::format_decimal(&self.locale, value)
+    }
+
+    pub(crate) fn decimal_symbols(&self) -> DecimalSymbols {
+        crate::web_intl::decimal_symbols(&self.locale)
+    }
+
+    pub(crate) fn date_field_format(&self) -> DateFieldFormat {
+        crate::web_intl::date_field_format(&self.locale)
+    }
+
+    pub(crate) fn hour_cycle(&self) -> HourCycle {
+        crate::web_intl::hour_cycle(&self.locale)
+    }
+
+    pub(crate) fn first_day_of_week(&self) -> Weekday {
+        Weekday::first_day_from_locale(&self.locale)
     }
 }
 
@@ -381,6 +490,26 @@ impl LocaleFormats {
     /// `items` joined as this locale's long disjunction list (`a, b, or c`, `a, b oder c`).
     pub fn list_or<S: AsRef<str>>(&self, items: &[S]) -> String {
         self.0.list_or(items.iter().map(AsRef::as_ref))
+    }
+
+    /// Decimal and thousands-grouping separators for this locale.
+    pub fn decimal_symbols(&self) -> DecimalSymbols {
+        self.0.decimal_symbols()
+    }
+
+    /// Short numeric date segment order, separators, and padding rules for this locale.
+    pub fn date_field_format(&self) -> DateFieldFormat {
+        self.0.date_field_format()
+    }
+
+    /// Default 12-hour vs. 24-hour clock cycle for this locale (honoring `-u-hc-*`).
+    pub fn hour_cycle(&self) -> HourCycle {
+        self.0.hour_cycle()
+    }
+
+    /// First day of the week for this locale (honoring `-u-fw-*` and CLDR `weekData`).
+    pub fn first_day_of_week(&self) -> Weekday {
+        self.0.first_day_of_week()
     }
 }
 

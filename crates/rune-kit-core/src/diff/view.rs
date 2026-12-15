@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{Drag, El, GrowthSpec, Icon, ScrollPos, ScrollSpec, TextHighlight, Tx, col, memo, row};
+use rune::{Drag, El, GrowthSpec, Icon, ScrollPos, ScrollSpec, TextHighlight, TextStyle, Tx, col, memo, row};
 
 use super::state::{Annotation, DiffState, Expand, LineRange, Row};
 use super::{DiffMode, DiffRowMeta, LineKind, LineRef, Side};
@@ -83,7 +83,7 @@ trait DiffBind {
     fn bind_toggle_file(&self, el: El, f: usize, sticky: bool) -> El;
     fn bind_root_key(&self, el: El, root_key: String) -> El;
     fn bind_field(&self, el: El) -> El;
-    fn bind_place(&self, el: El, f: usize, line: u32, adv: f32) -> El;
+    fn bind_place(&self, el: El, f: usize, line: u32, font: TextStyle) -> El;
 }
 
 macro_rules! diff_handlers {
@@ -157,7 +157,7 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
         [fwd] bind_code_tap(f: usize, at: LineRef) => actions::bind_code_tap;
         [fwd] bind_root_key(root_key: String) => actions::bind_root_key;
         [fwd] bind_field() => edit::bind_field;
-        [fwd] bind_place(f: usize, line: u32, adv: f32) => edit::bind_place;
+        [fwd] bind_place(f: usize, line: u32, font: TextStyle) => edit::bind_place;
     }
 
     fn can_comment(&self, f: usize, at: LineRef) -> bool {
@@ -482,6 +482,9 @@ impl View {
         let count = st.rows.len();
         let root_key = key.clone();
         let mut list = col().key("rows").w_full().selection_group(true).role("list").label(self.label(DiffLabel::List));
+        if st.instant_edit_rows() {
+            list = list.instant_changes();
+        }
         let mut root = col().key(key).dir(rune::Direction::Ltr).w_full().fill(self.look.bg);
         root = if self.whole {
             root.child(list.children((0..count).map(|i| self.row(s, st, i).key(st.keys[i].to_key_string()))))

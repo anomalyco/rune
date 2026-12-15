@@ -116,14 +116,6 @@ impl El {
         /// allocation.
         [boxed(drop)] accepts_drag_handler(handler: AcceptsDragHandler) => accepts_drag;
 
-        /// [`El::on_drag_payload`] accepting a pre-erased [`DragPayloadHandler`] without an extra `Rc`
-        /// allocation.
-        [boxed(app_drag)] on_drag_payload_handler(handler: DragPayloadHandler) => payload;
-
-        /// [`El::drag_preview`] accepting a pre-erased [`DragPreviewHandler`] without an extra `Rc`
-        /// allocation.
-        [boxed(app_drag)] drag_preview_handler(handler: DragPreviewHandler) => preview_el;
-
         /// [`El::accepts_payload`] accepting a pre-erased [`AcceptsPayloadHandler`] without an extra
         /// `Rc` allocation.
         [boxed(app_drop)] accepts_payload_handler(handler: AcceptsPayloadHandler) => accepts;
@@ -141,6 +133,24 @@ impl El {
         [boxed(app_drop)] on_payload_hover_handler(handler: PayloadHoverHandler) => on_hover;
     }
 
+    /// [`El::on_drag_payload`] accepting a pre-erased [`DragPayloadHandler`] without an extra `Rc`
+    /// allocation.
+    #[inline]
+    pub fn on_drag_payload_handler(mut self, handler: DragPayloadHandler) -> Self {
+        rune_render::layers::register_layer_effects();
+        self.handlers.app_drag.get_or_insert_default().payload = Some(handler.0);
+        self
+    }
+
+    /// [`El::drag_preview`] accepting a pre-erased [`DragPreviewHandler`] without an extra `Rc`
+    /// allocation.
+    #[inline]
+    pub fn drag_preview_handler(mut self, handler: DragPreviewHandler) -> Self {
+        rune_render::layers::register_layer_effects();
+        self.handlers.app_drag.get_or_insert_default().preview_el = Some(handler.0);
+        self
+    }
+
     /// [`El::on_payload_drop`] accepting a pre-erased [`PayloadDropHandler`] without an extra `Rc`
     /// allocation.
     ///
@@ -148,6 +158,7 @@ impl El {
     /// type filter(s) already registered by [`El::on_payload_drop_as`].
     #[inline]
     pub fn on_payload_drop_handler(mut self, handler: PayloadDropHandler) -> Self {
+        rune_render::layers::register_layer_effects();
         self.handlers
             .app_drop
             .get_or_insert_default()

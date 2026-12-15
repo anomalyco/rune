@@ -30,7 +30,7 @@ const SOFT_TRIM_MAX_FACES: usize = 64;
 pub(crate) struct Job<'a> {
     pub font: &'a FontRef<'a>,
     /// The bytes `font` reads, kept alive for DirectWrite while it holds the font.
-    pub blob: &'a parley::fontique::Blob<u8>,
+    pub blob: &'a crate::fonts::blob::FontBlob,
     pub key: (u64, u32, u64),
     pub coords: &'a [i16],
     pub glyph: u16,
@@ -261,7 +261,7 @@ impl DirectWrite {
         factory: &IDWriteFactory6,
         loader_slot: &mut Option<IDWriteInMemoryFontFileLoader>,
         font: &FontRef<'_>,
-        blob: &parley::fontique::Blob<u8>,
+        blob: &crate::fonts::blob::FontBlob,
         index: u32,
     ) -> Option<Source> {
         if loader_slot.is_none() {
@@ -411,11 +411,11 @@ mod tests {
             .lines()
             .flat_map(|line| line.items())
             .find_map(|item| match item {
-                parley::PositionedLayoutItem::GlyphRun(run) => {
+                crate::PositionedItem::GlyphRun(run) => {
                     let r = run.run();
                     let font = r.font();
                     let g = run.glyphs().next()?;
-                    Some((font.data.clone(), font.index, g.id as u16))
+                    Some((font.blob.clone(), font.index, g.id as u16))
                 }
                 _ => None,
             })

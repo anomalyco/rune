@@ -15,6 +15,7 @@ use super::widths::{
     CacheEpoch, FALLBACK_CONTENT_WIDTH, StripNaturalCache, apply_shrink_ratio, clamp_tab_width, intrinsic_shrink_ratio,
     mean_unpinned_width, scroll_bounds, shrink_intrinsic_bounds,
 };
+use super::band::{band, landing_slot, resolve_rtl_x, wrap_vertical_scrims};
 use super::{BAND_PAST, TabDensity, TabItemStatus, TabOrientation, TabOverflow, TabSlot, TabWords, auto_scroll, group, tab};
 use crate::{IconButton, Kit, ScrollOverflow, Spinner};
 
@@ -435,10 +436,11 @@ impl<'a> TabStripCore<'a> {
         let (resolved, pitches, dwell_anim) = if let Some(point) = drag.incoming() {
             // Evaluate drop-onto middle bands and drop midpoints against resting (N-tab) pitches
             // so shrinking N tabs to N+1 slots never shifts hit boundaries under the pointer.
+            let rtl_x = resolve_rtl_x(&list_key, &scroll_key, vertical, &auto);
             let resting = compute_widths(false, &drag);
             let resting_pitches = pitches_for(&resting);
             let candidate = if lazy_banded {
-                resolve_incoming_band_index(&resting_pitches, &room, gap, point, &auto, vertical).and_then(|ci| {
+                resolve_incoming_band_index(&resting_pitches, &room, gap, point, &auto, vertical, rtl_x).and_then(|ci| {
                     let item = build(ci);
                     let ok = item.allow_drop_onto.unwrap_or(strip_drop_onto);
                     snap_allow[ci] = ok;
@@ -447,14 +449,14 @@ impl<'a> TabStripCore<'a> {
                 })
             } else {
                 any_drop_onto
-                    .then(|| resolve_incoming_drop_onto(&resting_pitches, &room, gap, &snap_allow, point, &auto, vertical))
+                    .then(|| resolve_incoming_drop_onto(&resting_pitches, &room, gap, &snap_allow, point, &auto, vertical, rtl_x))
                     .flatten()
             };
             let step = step_incoming_dwell(&mut drag, candidate, self.drop_onto_dwell, &auto);
             if step.latched {
                 (resting, resting_pitches, step.dwell_anim)
             } else {
-                let slot = landing_slot(&resting_pitches, &room, pinned, point, &auto, vertical);
+                let slot = landing_slot(&resting_pitches, &room, pinned, point, &auto, vertical, rtl_x);
                 landing = Some(slot);
                 let opened = compute_widths(true, &drag);
                 let opened_pitches = pitches_for(&opened);
@@ -520,7 +522,7 @@ impl<'a> TabStripCore<'a> {
         let shown = (count > BAND_PAST).then(|| {
             let along = if vertical { (row_height + gap) * 6.0 } else { (representative_w + gap) * 4.0 };
             let fallback = if vertical { 1200.0 } else { self.viewport.unwrap_or(2000.0) };
-            let (lo, hi) = band(&st.list_key, &st.scroll_key, vertical, along.max(64.0), fallback);
+            let (lo, hi) = band(&st.list_key, &st.scroll_key, vertical, &st.auto, along.max(64.0), fallback);
             let mut start = 0.0;
             let mut built: Vec<bool> = pitches
                 .iter()
@@ -758,10 +760,9 @@ impl<'a> TabStripCore<'a> {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec { stick_bottom: false })
-                .scroll_fade(ScrollFade::feather(fade))
                 .scroll_margin(fade)
                 .child(list);
-            let scroll = auto_scroll::watch(scroll, &st.auto);
+            let scroll = wrap_vertical_scrims(auto_scroll::watch(scroll, &st.auto), &st.scroll_key, fade, st.base);
             col().key(self.key).w_full().grow(1.0).min_h(0.0).child(scroll).children(self.trailing).children(dwell_sentinel)
         } else {
             let list = rune_headless::tab_strip::aria_tab_list(row().key(st.list_key.clone()), self.label, None).gap(gap).center_y().children(tabs);
@@ -773,25 +774,4 @@ impl<'a> TabStripCore<'a> {
         };
         bind.bind_root_hover(root)
     }
-}
-
-/// The stretch of the strip whose tabs are built, in points along it from its first tab: what
-/// the scroll viewport shows, rounded out to whole steps of `step` and a step more each side. The
-/// view reads where the list is scrolled to in those steps, so a scroll runs it once a step, not
-/// every frame; before the first layout it's the strip's start and `fallback` long.
-fn band(list_key: &str, scroll_key: &str, vertical: bool, step: f32, fallback: f32) -> (f32, f32) {
-    let a = usize::from(vertical);
-    let start = rune::memo::layout_with(list_key, move |r| r[a]);
-    let at = start.and_then(|start| rune::memo::window_layout_with(list_key, move |w| ((start - w[a]) / step).floor() as i32)).unwrap_or(0);
-    let shows = rune::memo::layout_with(scroll_key, move |r| (r[2 + a] / step).ceil() as i32).unwrap_or((fallback / step).ceil() as i32);
-    ((at - 1) as f32 * step, (at + 2 + shows) as f32 * step)
-}
-
-/// The slot a tab dragged in from another strip lands in at `point` (view points): after each
-/// unpinned tab whose middle the point has passed, measured with each tab's own length (`pitches`)
-/// from where the strip's viewport drew and how far it has scrolled.
-fn landing_slot(pitches: &[f32], room: &[f32], pinned: usize, point: [f32; 2], auto: &auto_scroll::View, vertical: bool) -> usize {
-    let a = usize::from(vertical);
-    let along = point[a] - auto_scroll::rect(auto)[a] + auto_scroll::offset(auto, vertical);
-    rune_headless::tab_strip::landing_slot_along(pitches, room, pinned, along)
 }

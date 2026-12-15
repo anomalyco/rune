@@ -12,12 +12,12 @@ use crate::Renderer;
 
 /// Dispatch table for custom element-shader rendering and worker operations.
 pub(crate) struct ElementShaderRenderHooks {
-    pub(crate) warm_element_shaders: fn(&mut Renderer, &wgpu::Device),
-    pub(crate) check_layer_shaders: fn(&mut Renderer, &wgpu::Device),
+    pub(crate) warm_element_shaders: fn(&mut Renderer, &rune_gpu::Device),
+    pub(crate) check_layer_shaders: fn(&mut Renderer, &rune_gpu::Device),
     pub(crate) prepare_layer_shader:
-        fn(&mut Renderer, &wgpu::Device, &rune_staging::Staging, usize, usize, [f32; 4]),
+        fn(&mut Renderer, &rune_gpu::Device, &rune_staging::Staging, usize, usize, [f32; 4]),
     pub(crate) encode_layer_shader:
-        fn(&Cache, &mut wgpu::CommandEncoder, &Scratch, &wgpu::TextureView),
+        fn(&Cache, &mut rune_gpu::CommandEncoder, &Scratch, &rune_gpu::TextureView),
     pub(crate) cancel_worker_pending: fn(&mut CompileWorker),
     pub(crate) detach_shared_watchers: fn(&mut CompileWorker),
 }

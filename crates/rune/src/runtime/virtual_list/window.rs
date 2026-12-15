@@ -324,8 +324,32 @@ impl RuntimeCore {
                 .iter()
                 .any(|r| r.anchor != crate::runtime::scroll::offset::ScrollKeyAnchor::None)
         {
-            self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+            let mut hydrate_tx = Tx { commit: Commit::Instant, ..Tx::default() };
+            hydrate_tx.cold_mut().scroll_offsets.extend_from_slice(requests);
+            self.commit_virtual_scroll(app, &hydrate_tx);
         }
+    }
+
+    /// Hydrates any Frame-0 prefix-bootstrapped virtual list to its full key set before resolving
+    /// a `scroll_into_view` / `scroll_center` reveal whose target is not yet mounted or present in
+    /// the initial prefix key subset.
+    pub(in crate::runtime) fn hydrate_virtual_prefixes_for_reveal(
+        &mut self,
+        app: &mut dyn AppDriver,
+        r: &ScrollReveal,
+    ) {
+        if !self.has_unhydrated_virtual_prefix() || r.key.is_empty() {
+            return;
+        }
+        let (scope, key, highlight) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref());
+        if self.resolve_reveal_target(scope, key, highlight).is_some()
+            || self.resolve_virtual_row(scope, key).is_some()
+        {
+            return;
+        }
+        let mut hydrate_tx = Tx { commit: Commit::Instant, ..Tx::default() };
+        hydrate_tx.cold_mut().scroll_to.push(r.clone());
+        self.commit_virtual_scroll(app, &hydrate_tx);
     }
 
     /// Whether an index-built list should schedule a follow-up `VIRTUAL_FILL` frame:

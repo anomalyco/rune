@@ -1,0 +1,1 @@
+- Added `TextArea::scroll_fade(ScrollFade)` in `rune-kit` to apply `El::scroll_fade` strictly to the internal scroll viewport created by `auto_grow` or `max_height` while keeping any scroll bar, trailing accessory, and outer field chrome crisp (no-op on fixed-`rows` text areas) (#7719).

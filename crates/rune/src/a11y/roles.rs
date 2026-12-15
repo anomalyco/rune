@@ -4,7 +4,7 @@
 
 mod catalog;
 
-use accesskit::Role;
+use rune_a11y::Role;
 
 use crate::LiveRegion;
 pub(crate) use catalog::{AkRole, ROLES, RoleSpec};
@@ -239,7 +239,7 @@ impl AkRoleMeta {
     const NAMED_FROM_CONTENT: u8 = 1 << 0;
     const SELECTABLE_ITEM: u8 = 1 << 1;
     const LEAF_CONTROL: u8 = 1 << 2;
-    const NAMED_BY_ACCESSKIT: u8 = 1 << 3;
+    const NAMED_BY_BRIDGE: u8 = 1 << 3;
 
     const fn focus(mut self, role: &'static str) -> Self {
         self.focus_role = role;
@@ -258,7 +258,7 @@ impl AkRoleMeta {
         self
     }
     const fn ak_named(mut self) -> Self {
-        self.flags |= Self::NAMED_BY_ACCESSKIT;
+        self.flags |= Self::NAMED_BY_BRIDGE;
         self
     }
 
@@ -345,8 +345,8 @@ pub(crate) fn leaf_control(role: Role) -> bool {
 }
 
 /// Roles that take their name from the text inside them through AccessKit itself.
-pub(crate) fn named_by_accesskit(role: Role) -> bool {
-    ak_meta(role).has(AkRoleMeta::NAMED_BY_ACCESSKIT)
+pub(crate) fn named_by_bridge(role: Role) -> bool {
+    ak_meta(role).has(AkRoleMeta::NAMED_BY_BRIDGE)
 }
 
 /// Container roles that own an ordered set of items (`size_of_set` / ARIA `aria-setsize`),

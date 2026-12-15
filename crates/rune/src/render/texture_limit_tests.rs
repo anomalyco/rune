@@ -10,8 +10,8 @@ const LIMIT: u32 = 2048;
 
 fn small_gpu() -> Option<Gpu> {
     let base = Gpu::test_headless()?;
-    let limits = wgpu::Limits { max_texture_dimension_2d: LIMIT, ..base.device.limits() };
-    let (device, queue) = rune_core::task::block_on(base.adapter.request_device(&wgpu::DeviceDescriptor {
+    let limits = rune_gpu::Limits { max_texture_dimension_2d: LIMIT, ..base.device.limits() };
+    let (device, queue) = rune_core::task::block_on(base.adapter.request_device(&rune_gpu::DeviceDescriptor {
         label: Some("rune 2048"),
         required_features: base.device.features(),
         required_limits: limits,
@@ -23,7 +23,7 @@ fn small_gpu() -> Option<Gpu> {
 }
 
 fn scoped<T>(gpu: &Gpu, f: impl FnOnce() -> T) -> (T, Option<String>) {
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
     let out = f();
     (out, rune_core::task::block_on(scope.pop()).map(|e| e.to_string()))
 }

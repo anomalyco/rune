@@ -24,6 +24,8 @@ pub mod fault;
 #[cfg(feature = "runtime")]
 pub mod feed;
 #[cfg(feature = "runtime")]
+pub use feed::ChannelSwitch;
+#[cfg(feature = "runtime")]
 pub mod handoff;
 #[cfg(feature = "runtime")]
 pub mod hooks;

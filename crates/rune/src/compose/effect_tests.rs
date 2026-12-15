@@ -54,17 +54,17 @@ fn el_fx_dyn_matches_direct_effect_slot_configuration() {
 }
 
 struct CountingPainter {
-    features: wgpu::Features,
+    features: rune_gpu::Features,
     animating: bool,
     released: Arc<AtomicBool>,
 }
 
 impl EffectPainter for CountingPainter {
-    fn features(&self) -> wgpu::Features {
+    fn features(&self) -> rune_gpu::Features {
         self.features
     }
 
-    fn draw(&mut self, _pass: &mut wgpu::RenderPass<'_>, _site: &EffectSite<'_>) {}
+    fn draw(&mut self, _pass: &mut rune_gpu::RenderPass<'_>, _site: &EffectSite<'_>) {}
 
     fn release_gpu(&mut self) {
         self.released.store(true, Ordering::SeqCst);
@@ -99,13 +99,13 @@ fn effect_registry_non_generic_installer_and_stateless_adapter_work_across_state
     registry.register(
         GLOW_MARK,
         CountingPainter {
-            features: wgpu::Features::TIMESTAMP_QUERY,
+            features: rune_gpu::Features::TIMESTAMP_QUERY,
             animating: true,
             released: Arc::clone(&released),
         },
     );
     assert_eq!(registry.len(), 2);
-    assert!(registry.features().contains(wgpu::Features::TIMESTAMP_QUERY));
+    assert!(registry.features().contains(rune_gpu::Features::TIMESTAMP_QUERY));
     assert!(registry.animating());
 
     let boxed: Box<dyn EffectCompositor> = Box::new(registry);
@@ -159,7 +159,7 @@ fn stateless_compositor_and_effect_registry_render_headless_parity() {
             self.prepared.fetch_add(1, Ordering::SeqCst);
         }
 
-        fn draw(&mut self, _pass: &mut wgpu::RenderPass<'_>, site: &EffectSite<'_>) {
+        fn draw(&mut self, _pass: &mut rune_gpu::RenderPass<'_>, site: &EffectSite<'_>) {
             assert_eq!(site.mark, GLOW_MARK);
             assert_eq!(site.data, [1.0, 2.0, 3.0, 4.0]);
             self.drawn.fetch_add(1, Ordering::SeqCst);

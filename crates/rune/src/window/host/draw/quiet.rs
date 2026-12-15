@@ -398,7 +398,7 @@ impl WindowFrame<'_> {
             {
                 let suppress = crate::window::win32::alpha::should_suppress_under_punch(
                     l.native.mode.handover().is_some(),
-                    l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+                    l.config.alpha_mode == rune_gpu::CompositeAlphaMode::PreMultiplied,
                     l.native.under_alpha.is_refused(),
                 );
                 self.host.app.rt_mut().paint.set_suppress_under_punch(suppress);
@@ -749,7 +749,7 @@ pub(super) const fn desktop_quiet_redraw_eligible(
 pub(in crate::window::host) fn quiet_frame_unchanged(
     app: &dyn super::super::WindowApp,
     presented: Option<&Presented>,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
     renderer_srgb: bool,
     looped: bool,
     animating: bool,
@@ -939,14 +939,14 @@ mod tests {
         let srgb = rt.core().srgb_blend();
         assert!(quiet_tick_eligible(rt.core(), FrameDecision::Full, true, srgb));
 
-        let cfg = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        let cfg = rune_gpu::SurfaceConfiguration {
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
             width: 640,
             height: 20,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: rune_gpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 1,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
             view_formats: vec![],
             color_space: Default::default(),
         };

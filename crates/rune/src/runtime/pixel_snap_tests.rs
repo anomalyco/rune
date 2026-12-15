@@ -2,7 +2,7 @@ use super::*;
 use crate::render::{Gpu, KIND_GLYPH, KIND_RECT, Offscreen, Renderer};
 use crate::{Color, Cx, El, Env, Runtime, col, el, row, text};
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba8Unorm;
 
 fn snap(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2]) -> [f32; 4] {
     super::pixel_snap::snap(r, motion, rigid, None, |_, c| c).0

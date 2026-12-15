@@ -196,6 +196,31 @@ fn run_configured(
     super::display_queue::reset_closed();
     crate::tooling::perf_warn::launch::run_starts();
     crate::platform::ready_signal::run_starts();
+    // Start GPU and font prewarm before macOS `NSUserDefaults` / `launch::begin` and
+    // `EventLoop::build()` (`NSApplication::sharedApplication`). Neither touches AppKit or
+    // SkyLight off the main thread, preserving macOS Dock handoff while maximizing overlap with
+    // AppKit startup.
+    #[cfg(target_os = "macos")]
+    let prewarm = config.prewarm && !super::macos::skip_prewarm(config.cpu_first);
+    #[cfg(not(target_os = "macos"))]
+    let prewarm = config.prewarm;
+    if prewarm {
+        crate::render::prewarm_gpu_for(config.cpu_first);
+    }
+    if config.opens_at_launch {
+        let fonts = config.fonts;
+        static FONT_PREWARM: std::sync::Once = std::sync::Once::new();
+        FONT_PREWARM.call_once(|| {
+            std::thread::Builder::new()
+                .name("rune-font-prewarm".into())
+                .spawn(move || {
+                    #[cfg(target_os = "macos")]
+                    crate::platform::macos::launch::interactive();
+                    rune_text::fonts::face_weights::warm_fonts(fonts);
+                })
+                .ok();
+        });
+    }
     // `App::open_inactive` and `RUNE_OPEN_INACTIVE` leave activation alone at launch while
     // keeping a regular app's Dock icon and default menu bar.
     #[cfg(target_os = "macos")]
@@ -218,34 +243,12 @@ fn run_configured(
         activation.takes_activation(),
         config.macos_warm_launch(),
     )
-    .inspect_err(|_| crate::render::discard_prewarm())?;
-    // While AppKit starts up (skip when the app already supplied its own GPU, or on macOS when
-    // no Metal device exists / `CpuFirst::Only` opens on the CPU renderer).
-    #[cfg(target_os = "macos")]
-    let prewarm = config.prewarm && !super::macos::skip_prewarm(config.cpu_first);
-    #[cfg(not(target_os = "macos"))]
-    let prewarm = config.prewarm;
-    if prewarm {
-        crate::render::prewarm_gpu_for(config.cpu_first);
-    }
-    // Overlap any `App::init_send` prewarm stage on `"rune-app-init"` (P-cores on macOS) with
-    // `EventLoop::build()`'s platform initialization.
+    .inspect_err(|_| { let _ = crate::render::shutdown_prewarm(); })?;
+    // Overlap user `App::init_send` prewarm on `"rune-app-init"` (P-cores on macOS) with
+    // `EventLoop::build()` (`NSApplication::sharedApplication`), strictly after graphic-session
+    // validation so headless / no-session exits never invoke user init closures.
     if let Some(start) = start_prewarm_init {
         start();
-    }
-    // Warm the app's custom font collection (or the shared default Inter collection when
-    // `AppSpec::fonts` is empty) in parallel with `EventLoop::build()` so the first window's
-    // `TextSystem::for_window` hits an already-initialized `OnceLock` without parsing unused
-    // bundled default fonts.
-    if config.opens_at_launch {
-        let fonts = config.fonts;
-        static FONT_PREWARM: std::sync::Once = std::sync::Once::new();
-        FONT_PREWARM.call_once(|| {
-            std::thread::Builder::new()
-                .name("rune-font-prewarm".into())
-                .spawn(move || rune_text::fonts::face_weights::warm_fonts(fonts))
-                .ok();
-        });
     }
     #[allow(unused_mut)]
     let mut builder = EventLoop::<WakeEvent>::with_user_event();

@@ -46,7 +46,7 @@ impl ErrorLog {
 /// removal only at the device's next submission. False on other backends, whose loss reaches
 /// wgpu's lost callback.
 #[allow(unsafe_code)]
-pub fn removed(device: &wgpu::Device) -> bool {
+pub fn removed(device: &crate::Device) -> bool {
     #[cfg(target_os = "windows")]
     {
         // SAFETY: the device's D3D12 interface, asked whether it was removed.
@@ -66,7 +66,7 @@ pub enum PollFailed {
     /// The device is gone: nothing it was given will finish.
     Lost,
     /// The wait timed out, or named a submission the queue never had.
-    Wait(wgpu::PollError),
+    Wait(crate::PollError),
 }
 
 impl std::fmt::Display for PollFailed {
@@ -84,7 +84,7 @@ impl std::fmt::Display for PollFailed {
 /// device shows. Until wgpu returns that as an error, the panic is caught here, and only that
 /// one (wgpu holds no lock when it panics there; a callback's panic during the poll goes on).
 /// On D3D12 the removal is asked first, so it never reaches wgpu's panic.
-pub fn poll(device: &wgpu::Device, kind: wgpu::PollType) -> Result<wgpu::PollStatus, PollFailed> {
+pub fn poll(device: &crate::Device, kind: crate::PollType) -> Result<crate::PollStatus, PollFailed> {
     if removed(device) {
         return Err(PollFailed::Lost);
     }
@@ -100,7 +100,7 @@ pub fn poll(device: &wgpu::Device, kind: wgpu::PollType) -> Result<wgpu::PollSta
 /// goes on unwinding. Out of line, as a healthy poll never panics.
 #[cold]
 #[inline(never)]
-fn lost_or_resume(panic: Box<dyn std::any::Any + Send>) -> Result<wgpu::PollStatus, PollFailed> {
+fn lost_or_resume(panic: Box<dyn std::any::Any + Send>) -> Result<crate::PollStatus, PollFailed> {
     let message = panic
         .downcast_ref::<String>()
         .map(String::as_str)
@@ -135,7 +135,7 @@ unsafe impl Sync for RemovalFence {}
 impl Removal {
     /// Watches `device`; on other backends, and if the fence can't be made, it never reads removed.
     #[allow(unsafe_code)]
-    pub fn watch(device: &wgpu::Device) -> Removal {
+    pub fn watch(device: &crate::Device) -> Removal {
         #[cfg(target_os = "windows")]
         {
             // SAFETY: a fence made on the device's D3D12 interface, only ever read.
@@ -168,7 +168,7 @@ impl Removal {
 /// or adapter topology change so callers build a fresh `wgpu::Instance` instead of pairing a
 /// newly created device with a stale factory. Always `true` on non-DX12 backends.
 #[allow(unsafe_code)]
-pub fn instance_is_current(instance: &wgpu::Instance) -> bool {
+pub fn instance_is_current(instance: &crate::Instance) -> bool {
     #[cfg(target_os = "windows")]
     {
         // SAFETY: borrows wgpu's DX12 HAL instance only to query `IDXGIFactory1::IsCurrent`,
@@ -271,7 +271,7 @@ pub fn cached_instance_unlocked<K: PartialEq, I: Clone>(
 /// Errors captured by pushing `Validation`, `OutOfMemory`, and `Internal` error scopes around
 /// a synchronous `wgpu` operation and popping all three in reverse (LIFO) order.
 #[derive(Debug)]
-pub struct ScopeErrors<E = wgpu::Error> {
+pub struct ScopeErrors<E = crate::Error> {
     pub memory: Option<E>,
     pub internal: Option<E>,
     pub validation: Option<E>,
@@ -284,7 +284,7 @@ pub struct ScopeErrors<E = wgpu::Error> {
 /// Only the future resolver differs between targets (`rune_core::task::block_on` on native, immediate
 /// poll on `wasm32`); push and pop order are shared in one function so native tests cover the
 /// exact order executed on WebGL2.
-pub fn with_error_scopes<T>(device: &wgpu::Device, op: impl FnOnce() -> T) -> (T, ScopeErrors) {
+pub fn with_error_scopes<T>(device: &crate::Device, op: impl FnOnce() -> T) -> (T, ScopeErrors) {
     with_error_scopes_using(
         |filter| device.push_error_scope(filter),
         op,
@@ -296,13 +296,13 @@ pub fn with_error_scopes<T>(device: &wgpu::Device, op: impl FnOnce() -> T) -> (T
 /// runs `op`, and unconditionally pops `Internal`, `OutOfMemory`, then `Validation` in reverse
 /// order before returning.
 pub(crate) fn with_error_scopes_using<G, E, T>(
-    mut push: impl FnMut(wgpu::ErrorFilter) -> G,
+    mut push: impl FnMut(crate::ErrorFilter) -> G,
     op: impl FnOnce() -> T,
     mut pop: impl FnMut(G) -> Option<E>,
 ) -> (T, ScopeErrors<E>) {
-    let validation = push(wgpu::ErrorFilter::Validation);
-    let memory = push(wgpu::ErrorFilter::OutOfMemory);
-    let internal = push(wgpu::ErrorFilter::Internal);
+    let validation = push(crate::ErrorFilter::Validation);
+    let memory = push(crate::ErrorFilter::OutOfMemory);
+    let internal = push(crate::ErrorFilter::Internal);
     let out = op();
     // Pop strictly in reverse push order into locals so argument evaluation order or
     // short-circuiting combinators can never pop out of order or leave a scope open.
@@ -313,12 +313,12 @@ pub(crate) fn with_error_scopes_using<G, E, T>(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve_scope<F: std::future::Future<Output = Option<wgpu::Error>>>(fut: F) -> Option<wgpu::Error> {
+fn resolve_scope<F: std::future::Future<Output = Option<crate::Error>>>(fut: F) -> Option<crate::Error> {
     rune_core::task::block_on(fut)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn resolve_scope<F: std::future::Future<Output = Option<wgpu::Error>>>(fut: F) -> Option<wgpu::Error> {
+fn resolve_scope<F: std::future::Future<Output = Option<crate::Error>>>(fut: F) -> Option<crate::Error> {
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     match std::pin::pin!(fut).poll(&mut cx) {
         std::task::Poll::Ready(err) => err,

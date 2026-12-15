@@ -14,13 +14,13 @@ rune-headless = { workspace = true }
 rune-highlights = { workspace = true, optional = true }
 rune-mermaid = { workspace = true, optional = true }
 rune-motion = { workspace = true }
-# Search's accent folding (`search`): NFD, the data Parley already links.
+# Search's accent folding (`search`): NFD compiled data (shared with `rune-text`).
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 skrifa = { workspace = true, optional = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-tiny-skia = { workspace = true, optional = true }
+rune-svg = { workspace = true, optional = true }
 wasmi = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
@@ -99,7 +99,7 @@ math = [
     "markdown",
     "dep:rune-core",
     "dep:skrifa",
-    "dep:tiny-skia",
+    "dep:rune-svg",
     "dep:wasmi",
     "dep:js-sys",
     "dep:wasm-bindgen",

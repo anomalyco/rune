@@ -190,21 +190,21 @@ impl RuntimeCore {
 }
 
 #[inline]
-fn line_has_ink(layout: &parley::Layout<crate::text::Ink>, li: usize) -> bool {
+fn line_has_ink(layout: &crate::text::BrokenParagraph, li: usize) -> bool {
     let Some(line) = layout.get(li) else {
         return false;
     };
     line.items().any(|item| match item {
-        parley::PositionedLayoutItem::GlyphRun(gr) => {
+        crate::text::PositionedItem::GlyphRun(gr) => {
             !crate::text::is_hidden_size(gr.run().font_size()) && gr.glyphs().next().is_some()
         }
-        parley::PositionedLayoutItem::InlineBox(_) => true,
+        crate::text::PositionedItem::InlineBox(_) => true,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn note_omitted_layout_lines(
-    layout: &parley::Layout<crate::text::Ink>,
+    layout: &crate::text::BrokenParagraph,
     line_range: Range<usize>,
     piece_origin_y: f32,
     shown: [f32; 2],

@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
 
-use parley::fontique::{Blob, FallbackKey, Script, SourceId, SourceInfo, SourceKind};
+use crate::fonts::blob::FontBlob as Blob;
+use crate::fonts::locale::{FallbackKey, Script};
 use rune_core::tok::Family;
 
 use super::SharedDefaultFonts;
@@ -90,8 +91,8 @@ fn shared_default_reuses_collection_source_cache_loaded_files_and_aliases() {
     assert!(w1.font_files.is_empty());
     assert!(w2.font_files.is_empty());
 
-    let inter_w1 = w1.font_cx.collection.family_id("Inter").expect("Inter registered in w1");
-    let inter_w2 = w2.font_cx.collection.family_id("Inter").expect("Inter registered in w2");
+    let inter_w1 = w1.fonts.family_id("Inter").expect("Inter registered in w1");
+    let inter_w2 = w2.fonts.family_id("Inter").expect("Inter registered in w2");
     assert_eq!(inter_w1, inter_w2);
 
     // Loading a system font file in w1 makes it immediately visible in w2 and never duplicates
@@ -103,22 +104,20 @@ fn shared_default_reuses_collection_source_cache_loaded_files_and_aliases() {
     assert!(w2.font_files.contains_key(&plex_path));
 
     let plex_id = w2
-        .font_cx
-        .collection
+        .fonts
         .family_id("IBM Plex Mono")
         .expect("w2 must see family registered by w1 through shared Collection");
-    let faces_after_w1 = w2.font_cx.collection.family(plex_id).unwrap().fonts().len();
+    let faces_after_w1 = w2.fonts.family(plex_id).unwrap().fonts().len();
     assert_eq!(faces_after_w1, 1);
 
     w2.add_symbol_files(vec![plex_path.clone()]);
-    let faces_after_w2 = w2.font_cx.collection.family(plex_id).unwrap().fonts().len();
+    let faces_after_w2 = w2.fonts.family(plex_id).unwrap().fonts().len();
     assert_eq!(faces_after_w2, 1, "shared LoadedFiles must prevent duplicate face registration");
 
-    // SourceCache shares the same backing store so identical SourceIds return the same Blob.
-    let source = SourceInfo::new(SourceId::new(), SourceKind::Path(Arc::from(plex_path.as_path())));
-    let b1 = w1.font_cx.source_cache.get(&source).expect("w1 maps source");
-    let b2 = w2.font_cx.source_cache.get(&source).expect("w2 hits shared SourceCache");
-    assert_eq!(b1.id(), b2.id(), "shared SourceCache must reuse the same mapped Blob across TextSystems");
+    // Shared FontCollection shares the exact same FontBlob across sibling TextSystems.
+    let b1 = w1.fonts.family(plex_id).unwrap().fonts()[0].blob().clone();
+    let b2 = w2.fonts.family(plex_id).unwrap().fonts()[0].blob().clone();
+    assert_eq!(b1.id(), b2.id(), "shared FontCollection must reuse the same mapped FontBlob across TextSystems");
 }
 
 #[test]
@@ -126,7 +125,7 @@ fn custom_fonts_and_empty_stay_isolated_from_shared_default() {
     let shared = SharedDefaultFonts::new();
     let mut w1 = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
     let mut custom = TextSystem::new_local(&[PLEX], ("IBM Plex Mono", "IBM Plex Mono"));
-    let mut empty = TextSystem::empty();
+    let empty = TextSystem::empty();
 
     assert!(!w1.font_files.is_shared_with(&custom.font_files));
     assert!(!w1.font_files.is_shared_with(&empty.font_files));
@@ -137,13 +136,13 @@ fn custom_fonts_and_empty_stay_isolated_from_shared_default() {
     w1.add_symbol_files(vec![plex_path]);
     assert!(empty.font_files.is_empty());
     assert!(custom.font_files.is_empty());
-    assert!(empty.font_cx.collection.family_id("IBM Plex Mono").is_none());
+    assert!(empty.fonts.family_id("IBM Plex Mono").is_none());
 
     // Registering a custom synthetic font in `custom` must not leak into `w1`.
-    let custom_blob = Blob::new(Arc::new(make_test_font("Isolated Custom Font", &['A'], false)));
-    custom.font_cx.collection.register_fonts(custom_blob, None);
-    assert!(custom.font_cx.collection.family_id("Isolated Custom Font").is_some());
-    assert!(w1.font_cx.collection.family_id("Isolated Custom Font").is_none());
+    let custom_blob = Blob::from_vec(make_test_font("Isolated Custom Font", &['A'], false));
+    custom.fonts.register_fonts(custom_blob, None);
+    assert!(custom.fonts.family_id("Isolated Custom Font").is_some());
+    assert!(w1.fonts.family_id("Isolated Custom Font").is_none());
 }
 
 #[test]
@@ -152,20 +151,20 @@ fn shared_localized_aliases_resolve_in_sibling_window_without_reregistering() {
     let mut w1 = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
     let mut w2 = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
 
-    let blob = Blob::new(Arc::new(make_localized_font("Starlight Shared", "星光共享")));
+    let blob = Blob::from_vec(make_localized_font("Starlight Shared", "星光共享"));
     let path = PathBuf::from("synthetic-starlight-shared.ttf");
     w1.add_symbol_entries(vec![(path.clone(), blob.clone())]);
 
     let id = w2
         .family_aliases
-        .resolve_id(&mut w2.font_cx.collection, "星光共享")
+        .resolve_id(&w2.fonts, "星光共享")
         .expect("w2 must resolve localized alias recorded by w1");
-    assert_eq!(w2.font_cx.collection.family_name(id), Some("Starlight Shared"));
+    assert_eq!(w2.fonts.family_name(id).as_deref(), Some("Starlight Shared"));
     assert_eq!(w2.resolved_family(Family::Named("星光共享")).as_deref(), Some("Starlight Shared"));
 
     // Repeating preloaded registration in w2 hits LoadedFiles and must not duplicate faces.
     w2.add_symbol_entries(vec![(path, blob)]);
-    assert_eq!(w2.font_cx.collection.family(id).unwrap().fonts().len(), 1);
+    assert_eq!(w2.fonts.family(id).unwrap().fonts().len(), 1);
 }
 
 #[test]
@@ -184,7 +183,7 @@ fn concurrent_shared_file_loading_registers_each_face_once() {
                 let mut ts = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
                 barrier.wait();
                 ts.add_symbol_files(vec![path]);
-                let id = ts.font_cx.collection.family_id("IBM Plex Mono").expect("loaded");
+                let id = ts.fonts.family_id("IBM Plex Mono").expect("loaded");
                 (id, ts.font_files.len())
             })
         })
@@ -199,11 +198,11 @@ fn concurrent_shared_file_loading_registers_each_face_once() {
     let first_id = ids[0];
     assert!(ids.iter().all(|&id| id == first_id));
 
-    let mut verify = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    let verify = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
     assert_eq!(verify.font_files.len(), 1);
     assert_eq!(verify.font_files.family_ids(), vec![first_id]);
     assert_eq!(
-        verify.font_cx.collection.family(first_id).unwrap().fonts().len(),
+        verify.fonts.family(first_id).unwrap().fonts().len(),
         1,
         "concurrent shared loads must register the font file exactly once"
     );
@@ -215,31 +214,27 @@ fn shared_cjk_fallbacks_preserve_other_windows_languages() {
     let mut w1 = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
     let mut w2 = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
 
-    let yahei = Blob::new(Arc::new(make_test_font("Microsoft YaHei Mock", &['中', '文'], false)));
-    let malgun = Blob::new(Arc::new(make_test_font("Malgun Gothic Mock", &['한', '글'], false)));
+    let yahei = Blob::from_vec(make_test_font("Microsoft YaHei Mock", &['中', '文'], false));
+    let malgun = Blob::from_vec(make_test_font("Malgun Gothic Mock", &['한', '글'], false));
 
     assert!(w1.register_cjk_entries(vec![(PathBuf::from("mock-yahei.ttf"), yahei)]));
-    let yahei_id = w1.font_cx.collection.family_id("Microsoft YaHei Mock").unwrap();
+    let yahei_id = w1.fonts.family_id("Microsoft YaHei Mock").unwrap();
 
     // Window 2 loads Korean CJK; it must merge with (not overwrite) Window 1's Chinese CJK.
     assert!(w2.register_cjk_entries(vec![(PathBuf::from("mock-malgun.ttf"), malgun)]));
-    let malgun_id = w2.font_cx.collection.family_id("Malgun Gothic Mock").unwrap();
+    let malgun_id = w2.fonts.family_id("Malgun Gothic Mock").unwrap();
 
     let hani_w1: Vec<_> = w1
-        .font_cx
-        .collection
-        .fallback_families(FallbackKey::new(Script::from_bytes(*b"Hani"), None))
-        .collect();
+        .fonts
+        .fallback_families(FallbackKey::new(Script::from_bytes(*b"Hani"), None));
     assert!(hani_w1.contains(&yahei_id), "w1 must keep YaHei in Hani fallbacks: {hani_w1:?}");
     assert!(hani_w1.contains(&malgun_id), "w1 must see Malgun merged into Hani fallbacks: {hani_w1:?}");
 
     // Switching families on w2 triggers `sync_cjk_fallbacks` and must not clear w1's CJK fallbacks.
     w2.apply_families("Inter", "Nonexistent Shared Mono");
     let hani_after: Vec<_> = w1
-        .font_cx
-        .collection
-        .fallback_families(FallbackKey::new(Script::from_bytes(*b"Hani"), None))
-        .collect();
+        .fonts
+        .fallback_families(FallbackKey::new(Script::from_bytes(*b"Hani"), None));
     assert!(hani_after.contains(&yahei_id), "sync_cjk_fallbacks on w2 must preserve w1's CJK fallback");
     assert!(hani_after.contains(&malgun_id), "sync_cjk_fallbacks on w2 must preserve w2's CJK fallback");
 }
@@ -254,23 +249,19 @@ fn shared_script_fallbacks_do_not_duplicate_family_ids() {
         .iter()
         .position(|s| s.script == b"Arab")
         .expect("Arab script entry");
-    let blob = Blob::new(Arc::new(make_test_font("Shared Arabic Mock", &['ا', 'ب'], false)));
+    let blob = Blob::from_vec(make_test_font("Shared Arabic Mock", &['ا', 'ب'], false));
     let entry = (PathBuf::from("shared-arabic-mock.ttf"), blob);
 
     assert!(w1.register_script_entries(arab_index, vec![entry.clone()]));
     assert!(w2.register_script_entries(arab_index, vec![entry]));
 
-    let arab_id = w1.font_cx.collection.family_id("Shared Arabic Mock").unwrap();
+    let arab_id = w1.fonts.family_id("Shared Arabic Mock").unwrap();
     let arab_list: Vec<_> = w1
-        .font_cx
-        .collection
-        .fallback_families(FallbackKey::new(Script::from_bytes(*b"Arab"), None))
-        .collect();
+        .fonts
+        .fallback_families(FallbackKey::new(Script::from_bytes(*b"Arab"), None));
     let latn_list: Vec<_> = w1
-        .font_cx
-        .collection
-        .fallback_families(FallbackKey::new(Script::from_bytes(*b"Latn"), None))
-        .collect();
+        .fonts
+        .fallback_families(FallbackKey::new(Script::from_bytes(*b"Latn"), None));
     assert_eq!(arab_list.iter().filter(|&&id| id == arab_id).count(), 1);
     assert_eq!(latn_list.iter().filter(|&&id| id == arab_id).count(), 1);
 }
@@ -281,7 +272,7 @@ fn shared_async_fallbacks_bump_text_epoch_on_every_window_without_duplicating_fa
     let mut w1 = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
     let mut w2 = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
 
-    let blob = Blob::new(Arc::new(make_test_font("Async Shared Family", &['A', 'B'], false)));
+    let blob = Blob::from_vec(make_test_font("Async Shared Family", &['A', 'B'], false));
     let entry = (PathBuf::from("async-shared-family.ttf"), blob);
 
     w1.push_installed_family_for_test("Async Shared Family".into(), vec![entry.clone()]);
@@ -294,9 +285,9 @@ fn shared_async_fallbacks_bump_text_epoch_on_every_window_without_duplicating_fa
     assert!(w2.follow_async_fallbacks(), "w2 must still drop_shaped even though w1 already loaded the file");
     assert!(w2.text_epoch() > e2, "w2 text_epoch must advance after async fallback");
 
-    let id = w2.font_cx.collection.family_id("Async Shared Family").unwrap();
+    let id = w2.fonts.family_id("Async Shared Family").unwrap();
     assert_eq!(
-        w2.font_cx.collection.family(id).unwrap().fonts().len(),
+        w2.fonts.family(id).unwrap().fonts().len(),
         1,
         "racing async fallback completions across windows must not duplicate faces"
     );
@@ -334,9 +325,9 @@ fn shared_runtime_add_font_swaps_once_and_invalidates_every_window() {
     assert!(registry.follow(&mut w3));
     assert!(!registry.behind(&w3));
 
-    let id = w2.font_cx.collection.family_id(unique_name).expect("runtime font visible in w2");
+    let id = w2.fonts.family_id(unique_name).expect("runtime font visible in w2");
     assert_eq!(
-        w3.font_cx.collection.family(id).unwrap().fonts().len(),
+        w3.fonts.family(id).unwrap().fonts().len(),
         1,
         "shared runtime font swap must not duplicate faces across windows"
     );
@@ -365,14 +356,14 @@ fn custom_font_cache_shares_collection_across_windows_and_isolates_distinct_sets
     assert_eq!(cache.len(), 1);
 
     let mut w1 = TextSystem::new_with_shared_custom(&s1, ("IBM Plex Mono", "IBM Plex Mono"));
-    let mut w2 = TextSystem::new_with_shared_custom(&s2, ("IBM Plex Mono", "IBM Plex Mono"));
+    let w2 = TextSystem::new_with_shared_custom(&s2, ("IBM Plex Mono", "IBM Plex Mono"));
     assert!(w1.font_files.is_shared_with(&w2.font_files));
     assert!(w1.family_aliases.is_shared_with(&w2.family_aliases));
 
-    let plex_w1 = w1.font_cx.collection.family_id("IBM Plex Mono").expect("Plex in w1");
-    let plex_w2 = w2.font_cx.collection.family_id("IBM Plex Mono").expect("Plex in w2");
+    let plex_w1 = w1.fonts.family_id("IBM Plex Mono").expect("Plex in w1");
+    let plex_w2 = w2.fonts.family_id("IBM Plex Mono").expect("Plex in w2");
     assert_eq!(plex_w1, plex_w2);
-    assert_eq!(w1.font_cx.collection.family(plex_w1).unwrap().fonts().len(), 1);
+    assert_eq!(w1.fonts.family(plex_w1).unwrap().fonts().len(), 1);
 
     // Distinct custom set and reordered slices get separate shared stores isolated from `s1` and default.
     let s_pair = cache.get_or_init(&[PLEX, INTER_REG]).expect("pair caches");
@@ -382,7 +373,7 @@ fn custom_font_cache_shares_collection_across_windows_and_isolates_distinct_sets
     assert_eq!(cache.len(), 3);
 
     let default_store = SharedDefaultFonts::new();
-    let mut w_def = TextSystem::new_with_shared_default(&default_store, ("Inter", "ui-monospace"));
+    let w_def = TextSystem::new_with_shared_default(&default_store, ("Inter", "ui-monospace"));
     let w_pair = TextSystem::new_with_shared_custom(&s_pair, ("Inter", "IBM Plex Mono"));
     assert!(!w1.font_files.is_shared_with(&w_pair.font_files));
     assert!(!w1.font_files.is_shared_with(&w_def.font_files));
@@ -394,7 +385,7 @@ fn custom_font_cache_shares_collection_across_windows_and_isolates_distinct_sets
     assert!(!w_pair.font_files.contains_key(&inter_path));
     assert!(!w_def.font_files.contains_key(&inter_path));
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    assert!(w_def.font_cx.collection.family_id("IBM Plex Mono").is_none());
+    assert!(w_def.fonts.family_id("IBM Plex Mono").is_none());
 }
 
 #[test]
@@ -476,9 +467,9 @@ fn custom_font_cache_invalidates_when_face_weights_change_after_prewarm() {
             SharedDefaultFonts::with_fonts_and_weights(&[INTER_MED], &[])
         })
         .expect("prewarm caches under empty FaceWeights");
-    let mut w_pre = TextSystem::new_with_shared_custom(&prewarmed, ("Inter", "Inter"));
-    let pre_id = w_pre.font_cx.collection.family_id("Inter").expect("Inter in prewarmed store");
-    assert_eq!(w_pre.font_cx.collection.family(pre_id).unwrap().fonts()[0].weight().value(), 500.0);
+    let w_pre = TextSystem::new_with_shared_custom(&prewarmed, ("Inter", "Inter"));
+    let pre_id = w_pre.fonts.family_id("Inter").expect("Inter in prewarmed store");
+    assert_eq!(w_pre.fonts.family(pre_id).unwrap().fonts()[0].weight().value(), 500.0);
 
     // 2. `App::init` later declares `OVERRIDES_A`: cache must miss the stale prewarmed store and
     //    register a fresh store carrying the overridden weight 599.
@@ -492,9 +483,9 @@ fn custom_font_cache_invalidates_when_face_weights_change_after_prewarm() {
         "changing FaceWeights after prewarm must not reuse the stale prewarmed store",
     );
     assert_eq!(cache.len(), 2);
-    let mut w_ovr = TextSystem::new_with_shared_custom(&overridden, ("Inter", "Inter"));
-    let ovr_id = w_ovr.font_cx.collection.family_id("Inter").expect("Inter in overridden store");
-    assert_eq!(w_ovr.font_cx.collection.family(ovr_id).unwrap().fonts()[0].weight().value(), 599.0);
+    let w_ovr = TextSystem::new_with_shared_custom(&overridden, ("Inter", "Inter"));
+    let ovr_id = w_ovr.fonts.family_id("Inter").expect("Inter in overridden store");
+    assert_eq!(w_ovr.fonts.family(ovr_id).unwrap().fonts()[0].weight().value(), 599.0);
 
     // 3. Subsequent lookups with identical FaceWeights (same pointer or distinct slice with equal
     //    values) hit the cached overridden store in O(1) without rebuilding.
@@ -541,10 +532,9 @@ fn shared_default_fonts_registers_regular_only_on_boot_and_lazily_loads_medium_a
         "comma-separated mono list naming a family alongside ui-monospace must still run load_installed",
     );
 
-    let inter_id = w1.font_cx.collection.family_id(BUNDLED_INTER_FAMILY).expect("Inter family");
+    let inter_id = w1.fonts.family_id(BUNDLED_INTER_FAMILY).expect("Inter family");
     let weights_boot: Vec<f32> = w1
-        .font_cx
-        .collection
+        .fonts
         .family(inter_id)
         .unwrap()
         .fonts()
@@ -553,12 +543,12 @@ fn shared_default_fonts_registers_regular_only_on_boot_and_lazily_loads_medium_a
         .collect();
     assert_eq!(weights_boot, vec![400.0], "only Regular 400 registered on boot");
 
-    let first_glyph_blob_id = |layout: &parley::Layout<crate::Ink>| {
+    let first_glyph_blob_id = |layout: &crate::BrokenParagraph| {
         layout
             .lines()
             .flat_map(|line| line.items())
             .find_map(|item| match item {
-                parley::PositionedLayoutItem::GlyphRun(run) => Some(run.run().font().data.id()),
+                crate::PositionedItem::GlyphRun(run) => Some(run.run().font().blob.id()),
                 _ => None,
             })
             .expect("shaped glyph run")
@@ -577,18 +567,17 @@ fn shared_default_fonts_registers_regular_only_on_boot_and_lazily_loads_medium_a
         BundledInterMask::REGULAR_400.union(BundledInterMask::MEDIUM_500),
     );
     let f500 = w1.primary_font(Family::Sans, 500.0, false).expect("Medium 500 face");
-    assert_eq!(f500.blob.id(), crate::fonts::default_fonts::native_inter_blob(1).id());
+    assert_eq!(f500.face.blob().id(), crate::fonts::default_fonts::native_inter_blob(1).id());
 
     // Sibling window shaping weight 600.0 inflates & registers SemiBold 600 BEFORE glyph layout.
     let l600 = w2.layout_rich("Shelf Bench", &[], TextStyle::new(14.5, 600.0), 1.0, None);
     assert_eq!(first_glyph_blob_id(&l600), crate::fonts::default_fonts::native_inter_blob(2).id());
     assert_eq!(shared.state.bundled_inter_mask(), BundledInterMask::ALL);
     let f600 = w2.primary_font(Family::Sans, 600.0, false).expect("SemiBold 600 face");
-    assert_eq!(f600.blob.id(), crate::fonts::default_fonts::native_inter_blob(2).id());
+    assert_eq!(f600.face.blob().id(), crate::fonts::default_fonts::native_inter_blob(2).id());
 
     let mut weights_all: Vec<f32> = w1
-        .font_cx
-        .collection
+        .fonts
         .family(inter_id)
         .unwrap()
         .fonts()
@@ -612,11 +601,10 @@ fn warm_remaining_bundled_inter_populates_all_weights_after_regular_publishes() 
     shared.warm_remaining_bundled_inter();
     assert_eq!(shared.state.bundled_inter_mask(), BundledInterMask::ALL);
 
-    let mut ts = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
-    let inter_id = ts.font_cx.collection.family_id(BUNDLED_INTER_FAMILY).expect("Inter family");
+    let ts = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    let inter_id = ts.fonts.family_id(BUNDLED_INTER_FAMILY).expect("Inter family");
     let mut weights: Vec<f32> = ts
-        .font_cx
-        .collection
+        .fonts
         .family(inter_id)
         .unwrap()
         .fonts()
@@ -636,12 +624,12 @@ fn lazy_bundled_inter_matches_fully_warmed_css_weight_selection_across_all_weigh
     use crate::fonts::default_fonts::BundledInterMask;
     use rune_core::tok::{Family, TextStyle};
 
-    let first_glyph_blob_id = |layout: &parley::Layout<crate::Ink>| {
+    let first_glyph_blob_id = |layout: &crate::BrokenParagraph| {
         layout
             .lines()
             .flat_map(|line| line.items())
             .find_map(|item| match item {
-                parley::PositionedLayoutItem::GlyphRun(run) => Some(run.run().font().data.id()),
+                crate::PositionedItem::GlyphRun(run) => Some(run.run().font().blob.id()),
                 _ => None,
             })
             .expect("shaped glyph run")
@@ -665,8 +653,8 @@ fn lazy_bundled_inter_matches_fully_warmed_css_weight_selection_across_all_weigh
         let cold_primary = ts_cold.primary_font(Family::Sans, weight, false).expect("cold primary");
         let warm_primary = ts_warm.primary_font(Family::Sans, weight, false).expect("warm primary");
         assert_eq!(
-            cold_primary.blob.id(),
-            warm_primary.blob.id(),
+            cold_primary.face.blob().id(),
+            warm_primary.face.blob().id(),
             "cold lazy primary_font at weight {weight} must match fully-warmed Inter identically",
         );
 

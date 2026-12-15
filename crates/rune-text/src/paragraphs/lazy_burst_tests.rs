@@ -83,7 +83,7 @@ fn assert_line27_retained(
     pl: &ParagraphLayout,
     start: usize,
     end: usize,
-    line27_rc: &Rc<Layout<Ink>>,
+    line27_rc: &Rc<BrokenParagraph>,
     label: &str,
 ) {
     let p = pl
@@ -93,15 +93,15 @@ fn assert_line27_retained(
         .unwrap_or_else(|| panic!("{label}: line 27 must remain shaped at {start}..{end}"));
     assert!(
         Rc::ptr_eq(&p.layout, line27_rc),
-        "{label}: filled line 27 must keep identical Rc<Layout<Ink>> before any refill"
+        "{label}: filled line 27 must keep identical Rc<BrokenParagraph> before any refill"
     );
 }
 
-fn glyph_bits(l: &Layout<Ink>) -> Vec<u32> {
+fn glyph_bits(l: &BrokenParagraph) -> Vec<u32> {
     let mut out = Vec::new();
     for line in l.lines() {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(run) = item {
+            if let crate::PositionedItem::GlyphRun(run) = item {
                 out.extend(run.positioned_glyphs().flat_map(|g| [g.id, g.x.to_bits(), g.y.to_bits()]));
             }
         }
@@ -128,15 +128,15 @@ fn assert_full_parity(inc: &ParagraphLayout, cold: &ParagraphLayout, sample_byte
     }
     let (fi, fc) = (TextFlow::Paragraphs(inc), TextFlow::Paragraphs(cold));
     for &at in sample_bytes {
-        let ci = fi.caret(at, parley::layout::Affinity::Downstream, 2.0);
-        let cc = fc.caret(at, parley::layout::Affinity::Downstream, 2.0);
+        let ci = fi.caret(at, crate::Affinity::Downstream, 2.0);
+        let cc = fc.caret(at, crate::Affinity::Downstream, 2.0);
         assert_eq!(
             (ci.x0.to_bits(), ci.y0.to_bits(), ci.x1.to_bits(), ci.y1.to_bits()),
             (cc.x0.to_bits(), cc.y0.to_bits(), cc.x1.to_bits(), cc.y1.to_bits()),
             "{label}: caret at {at}"
         );
-        let mid_x = ((ci.x0 + ci.x1) * 0.5) as f32;
-        let mid_y = ((ci.y0 + ci.y1) * 0.5) as f32;
+        let mid_x = (ci.x0 + ci.x1) * 0.5;
+        let mid_y = (ci.y0 + ci.y1) * 0.5;
         let hi = fi.hit(mid_x, mid_y);
         let hc = fc.hit(mid_x, mid_y);
         assert_eq!((hi.index, hi.side, hi.before), (hc.index, hc.side, hc.before), "{label}: hit at {at}");
@@ -236,7 +236,7 @@ fn two_edits_before_one_layout_retain_filled_interior_lines_and_snapshot_immutab
             .expect("line 27 must remain shaped at shifted bytes +2");
         assert!(
             Rc::ptr_eq(&reused_27.layout, &line27_rc),
-            "{label}: filled line 27 must keep identical Rc<Layout<Ink>> across revision jump"
+            "{label}: filled line 27 must keep identical Rc<BrokenParagraph> across revision jump"
         );
 
         // Held rev 1 snapshot stays completely immutable.
@@ -458,11 +458,11 @@ fn ime_preedit_lifecycle_retains_filled_paragraphs_and_snapshot_before_refill() 
     let (l27_s, l27_e) = ranges[27];
 
     let mut doc_pre1 = doc0.clone();
-    doc_pre1.insert_str(3, "n");
+    doc_pre1.insert(3, 'n');
     let mut doc_pre2 = doc0.clone();
-    doc_pre2.insert_str(3, "に");
+    doc_pre2.insert(3, 'に');
     let mut doc_commit = doc0.clone();
-    doc_commit.insert_str(3, "日");
+    doc_commit.insert(3, '日');
     let hi_len = "日".len();
     let ni_len = "に".len();
     let mut doc_next = doc_commit.clone();
@@ -812,7 +812,7 @@ fn unhinted_display_transitions_preserve_prepared_lines_across_scripts_combining
         .iter()
         .find(|p| p.start_byte() == l27_s + shift && p.end_byte() == l27_e + shift && p.is_shaped())
         .expect("spanned line 27 must be eagerly shaped under wrap_anywhere");
-    assert!(!Rc::ptr_eq(&wrap_l27.layout, &line27_rc), "wrap_anywhere change must not reuse prior Rc<Layout<Ink>>");
+    assert!(!Rc::ptr_eq(&wrap_l27.layout, &line27_rc), "wrap_anywhere change must not reuse prior Rc<BrokenParagraph>");
     assert_full_parity(
         &drain_isolated(&pl_wrap),
         &cold_drained_input(&wrap_spec, scale, max_w),

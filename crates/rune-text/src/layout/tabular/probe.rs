@@ -1,6 +1,6 @@
 //! Parley single-line layout snapshot extraction for bit-exact tabular-digit verification.
 
-use parley::PositionedLayoutItem;
+use crate::{BrokenParagraph, LineMetrics, PositionedItem};
 
 use super::*;
 
@@ -54,8 +54,8 @@ pub(super) struct ClusterSnap {
     pub(super) space_or_nbsp: bool,
 }
 
-pub(super) fn line_metrics_bits(m: &parley::LineMetrics) -> [u32; 12] {
-    let parley::LineMetrics {
+pub(super) fn line_metrics_bits(m: &LineMetrics) -> [u32; 12] {
+    let LineMetrics {
         line_height,
         baseline,
         offset,
@@ -68,6 +68,7 @@ pub(super) fn line_metrics_bits(m: &parley::LineMetrics) -> [u32; 12] {
         block_max_coord,
         content_block_min_coord,
         content_block_max_coord,
+        ..
     } = *m;
     [
         line_height,
@@ -86,7 +87,7 @@ pub(super) fn line_metrics_bits(m: &parley::LineMetrics) -> [u32; 12] {
     .map(f32::to_bits)
 }
 
-pub(super) fn extract_snapshot(layout: &Layout<Ink>, expected_len: usize) -> Option<ProbeSnapshot> {
+pub(super) fn extract_snapshot(layout: &BrokenParagraph, expected_len: usize) -> Option<ProbeSnapshot> {
     if layout.len() != 1 || layout.is_rtl() || layout.inline_boxes().next().is_some() {
         return None;
     }
@@ -95,7 +96,7 @@ pub(super) fn extract_snapshot(layout: &Layout<Ink>, expected_len: usize) -> Opt
         return None;
     }
     let m = line.metrics();
-    let line_metrics = line_metrics_bits(m);
+    let line_metrics = line_metrics_bits(&m);
     let mut runs = Vec::new();
     let mut faces = Vec::new();
     let mut glyphs = Vec::with_capacity(expected_len);
@@ -103,7 +104,7 @@ pub(super) fn extract_snapshot(layout: &Layout<Ink>, expected_len: usize) -> Opt
     let mut expected_byte = 0usize;
 
     for item in line.items() {
-        let PositionedLayoutItem::GlyphRun(gr) = item else { return None };
+        let PositionedItem::GlyphRun(gr) = item else { return None };
         let run = gr.run();
         if run.is_rtl() || crate::is_hidden_size(run.font_size()) {
             return None;
@@ -122,7 +123,7 @@ pub(super) fn extract_snapshot(layout: &Layout<Ink>, expected_len: usize) -> Opt
             coords: coords.clone(),
             offset_bits: gr.offset().to_bits(),
             baseline_bits: gr.baseline().to_bits(),
-            brush: gr.style().brush.0,
+            brush: gr.span_id(),
         };
         let face_idx = u16::try_from(faces.len()).ok()?;
         runs.push(meta);
@@ -130,7 +131,8 @@ pub(super) fn extract_snapshot(layout: &Layout<Ink>, expected_len: usize) -> Opt
 
         // Verify strict 1-to-1 LTR cluster-to-glyph correspondence for every byte in this run.
         let mut cluster_count = 0usize;
-        for cl in run.visual_clusters() {
+        let mut cl_x = gr.offset() - m.inline_min_coord;
+        for cl in gr.visual_clusters() {
             if cl.is_rtl() || cl.is_hard_line_break() {
                 return None;
             }
@@ -145,10 +147,11 @@ pub(super) fn extract_snapshot(layout: &Layout<Ink>, expected_len: usize) -> Opt
                 start: r.start as u32,
                 end: r.end as u32,
                 advance_bits: cl.advance().to_bits(),
-                visual_offset_bits: cl.visual_offset().map(f32::to_bits),
+                visual_offset_bits: Some(cl_x.to_bits()),
                 word_boundary: cl.is_word_boundary(),
                 space_or_nbsp: cl.is_space_or_nbsp(),
             });
+            cl_x += cl.advance();
             expected_byte += 1;
             cluster_count += 1;
         }

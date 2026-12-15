@@ -3,17 +3,17 @@
 use rune::render::{Gpu, Offscreen};
 use rune_fx::*;
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba8UnormSrgb;
 
-fn make_striped_backdrop(gpu: &Gpu, w: u32, h: u32, cell: u32) -> (wgpu::Texture, wgpu::TextureView) {
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+fn make_striped_backdrop(gpu: &Gpu, w: u32, h: u32, cell: u32) -> (rune_gpu::Texture, rune_gpu::TextureView) {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("blur-slots backdrop"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: FORMAT,
-        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     let mut pixels = vec![0u8; (w * h * 4) as usize];
@@ -26,19 +26,19 @@ fn make_striped_backdrop(gpu: &Gpu, w: u32, h: u32, cell: u32) -> (wgpu::Texture
         }
     }
     gpu.queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
+        rune_gpu::TexelCopyTextureInfo {
             texture: &tex,
             mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
+            origin: rune_gpu::Origin3d::ZERO,
+            aspect: rune_gpu::TextureAspect::All,
         },
         &pixels,
-        wgpu::TexelCopyBufferLayout {
+        rune_gpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(w * 4),
             rows_per_image: Some(h),
         },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
     let view = tex.create_view(&Default::default());
     (tex, view)
@@ -57,7 +57,7 @@ fn lens(x: f32, y: f32, w: f32, h: f32, frost: f32) -> FxLayer {
     .at(1.0)
 }
 
-fn render_lenses(gpu: &Gpu, fx: &mut FxRenderer, w: u32, h: u32, bd: &wgpu::TextureView, layers: &[FxLayer]) -> (Vec<bool>, Vec<u8>) {
+fn render_lenses(gpu: &Gpu, fx: &mut FxRenderer, w: u32, h: u32, bd: &rune_gpu::TextureView, layers: &[FxLayer]) -> (Vec<bool>, Vec<u8>) {
     let target = Offscreen::with_format(&gpu.device, w, h, FORMAT);
     let stats = fx.prepare(
         &gpu.device,
@@ -69,15 +69,15 @@ fn render_lenses(gpu: &Gpu, fx: &mut FxRenderer, w: u32, h: u32, bd: &wgpu::Text
     let mut blurred = Vec::with_capacity(layers.len());
     for i in 0..layers.len() {
         blurred.push(fx.blur_backdrop(&gpu.device, &gpu.queue, &mut enc, bd, i));
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: if i == 0 { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load },
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: if i == 0 { rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK) } else { rune_gpu::LoadOp::Load },
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: None,
@@ -224,7 +224,7 @@ fn repeated_and_exact_mip_weights_exceed_256_lenses_without_fallback() {
         );
     }
     gpu.queue.submit([enc.finish()]);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
 }
 
 #[test]

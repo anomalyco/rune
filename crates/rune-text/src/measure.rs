@@ -20,6 +20,7 @@ use super::{TextMeasurer, TextSystem};
 #[cfg(test)]
 use super::{RichLayoutOptions, Span};
 
+pub(crate) mod cache;
 pub(crate) mod ink;
 mod middle;
 mod widths;
@@ -30,7 +31,8 @@ pub use widths::line_starts;
 pub use widths::{
     MeasuredLineMetrics, advance, content_widths, content_widths_styled, content_widths_with, measure,
     measure_byte_x_with, measure_byte_x_with_measurer, measure_inline, measure_inline_with,
-    measure_line_metrics, measure_line_metrics_styled, measure_line_metrics_with, measure_lines,
+    measure_line_heights_with, measure_line_metrics, measure_line_metrics_styled,
+    measure_line_metrics_with, measure_lines,
     measure_lines_styled, measure_lines_with, measure_styled, measure_with,
 };
 use rune_core::tok::TextStyle;
@@ -122,6 +124,7 @@ thread_local! {
 /// The underlying font collection stays `Arc`-shared in `SharedDefaultFonts`, so a subsequent
 /// out-of-view measurement rebuilds cheaply without re-parsing font files.
 pub(crate) fn rest() {
+    cache::clear_cache();
     let dropped = MEASURER
         .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
         .ok()

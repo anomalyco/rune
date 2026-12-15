@@ -24,6 +24,7 @@ use super::error::SplitError;
 use super::loader::{
     CallerId, ChunkState, SplitEffect, SplitLoader, is_valid_build_id, validate_chunk_build_id,
 };
+use super::prefetch::IdlePrefetchQueue;
 
 struct WaiterSlot {
     result: Option<Result<(), SplitError>>,
@@ -38,6 +39,8 @@ struct WebSplitRuntime {
     expected_build_id: Option<Box<str>>,
     loader: SplitLoader,
     waiters: HashMap<CallerId, WaiterSlot>,
+    idle_queue: IdlePrefetchQueue,
+    idle_scheduled: bool,
 }
 
 impl WebSplitRuntime {
@@ -49,6 +52,8 @@ impl WebSplitRuntime {
             expected_build_id: main_build,
             loader,
             waiters: HashMap::new(),
+            idle_queue: IdlePrefetchQueue::new(),
+            idle_scheduled: false,
         }
     }
 
@@ -81,6 +86,141 @@ fn with_runtime<R>(f: impl FnOnce(&mut WebSplitRuntime) -> R) -> R {
 /// Configures the timeout applied to subsequent browser split-chunk loads.
 pub fn set_deadline(deadline: Duration) {
     with_runtime(|rt| rt.loader.set_deadline(deadline));
+}
+
+/// Returns the observable [`ChunkState`] for `chunk` in the browser split loader.
+pub fn chunk_state(chunk: &str) -> ChunkState {
+    with_runtime(|rt| rt.loader.state(chunk))
+}
+
+/// Returns `true` when `chunk` has already been loaded and verified in the browser.
+pub fn is_chunk_loaded(chunk: &str) -> bool {
+    with_runtime(|rt| rt.loader.is_loaded(chunk))
+}
+
+/// Reads the logical split chunk names exposed by `window.__runeSplitChunks()` (installed by
+/// `web-chunk-loader.mjs` on `--split` builds), returning an empty `Vec` when absent.
+pub fn manifest_chunks() -> Vec<Box<str>> {
+    let Some(window) = web_sys::window() else {
+        return Vec::new();
+    };
+    let Ok(prop) = js_sys::Reflect::get(&window, &JsValue::from_str("__runeSplitChunks")) else {
+        return Vec::new();
+    };
+    let Ok(func) = prop.dyn_into::<js_sys::Function>() else {
+        return Vec::new();
+    };
+    let Ok(ret) = func.call0(&window) else {
+        return Vec::new();
+    };
+    if !js_sys::Array::is_array(&ret) {
+        return Vec::new();
+    }
+    let arr = js_sys::Array::from(&ret);
+    let len = arr.length();
+    let mut out = Vec::with_capacity(len as usize);
+    for idx in 0..len {
+        if let Some(name) = arr.get(idx).as_string()
+            && !name.is_empty()
+        {
+            out.push(name.into_boxed_str());
+        }
+    }
+    out
+}
+
+/// Starts a background fetch and compile of `chunk` if it is not already loading or loaded.
+///
+/// Safe no-op when `chunk` is empty or when the page was not built with `--split`
+/// (`window.__runeSplitLoad` is absent). Concurrent foreground calls to [`ensure_loaded`]
+/// coalesce onto the in-flight prefetch.
+pub fn prefetch(chunk: &str) {
+    if chunk.is_empty() || !has_js_split_load() {
+        return;
+    }
+    let effects = with_runtime(|rt| {
+        rt.refresh_main_build_id();
+        let now = rt.now_secs();
+        rt.loader.prefetch(chunk, now)
+    });
+    dispatch_effects(effects);
+}
+
+/// Queues every chunk listed by `window.__runeSplitChunks()` for background prefetching, draining
+/// one chunk per browser idle slice via `requestIdleCallback` (with a 50 ms `setTimeout` fallback
+/// on browsers without `requestIdleCallback`).
+pub fn prefetch_idle() {
+    if !has_js_split_load() {
+        return;
+    }
+    let chunks = manifest_chunks();
+    if chunks.is_empty() {
+        return;
+    }
+    let should_schedule = with_runtime(|rt| {
+        rt.idle_queue.enqueue_all(chunks, &rt.loader);
+        if !rt.idle_scheduled && !rt.idle_queue.is_empty() {
+            rt.idle_scheduled = true;
+            true
+        } else {
+            false
+        }
+    });
+    if should_schedule {
+        schedule_next_idle_slice();
+    }
+}
+
+fn has_js_split_load() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    js_sys::Reflect::get(&window, &JsValue::from_str("__runeSplitLoad"))
+        .ok()
+        .is_some_and(|prop| prop.dyn_into::<js_sys::Function>().is_ok())
+}
+
+fn drain_one_idle_chunk() {
+    let (effects, more) = with_runtime(|rt| {
+        rt.refresh_main_build_id();
+        let effects = if let Some(chunk) = rt.idle_queue.pop_next(&rt.loader) {
+            let now = rt.now_secs();
+            rt.loader.prefetch(chunk, now)
+        } else {
+            rune_core::machine::Effects::none()
+        };
+        let more = !rt.idle_queue.is_empty();
+        if !more {
+            rt.idle_scheduled = false;
+        }
+        (effects, more)
+    });
+    dispatch_effects(effects);
+    if more {
+        schedule_next_idle_slice();
+    }
+}
+
+fn schedule_next_idle_slice() {
+    let Some(window) = web_sys::window() else {
+        with_runtime(|rt| rt.idle_scheduled = false);
+        return;
+    };
+    let cb = wasm_bindgen::closure::Closure::once_into_js(drain_one_idle_chunk);
+    let scheduled = js_sys::Reflect::get(&window, &JsValue::from_str("requestIdleCallback"))
+        .ok()
+        .and_then(|prop| prop.dyn_into::<js_sys::Function>().ok())
+        .and_then(|func| func.call1(&window, &cb).ok())
+        .is_some();
+    if scheduled {
+        return;
+    }
+    if window
+        .set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 50)
+        .is_err()
+    {
+        with_runtime(|rt| rt.idle_scheduled = false);
+    }
 }
 
 /// Directly invokes `window.__runeSplitLoad(logical_name)` (emitted by

@@ -15,9 +15,9 @@ use super::warm::layer_resize_scale;
 )]
 #[inline]
 pub(in crate::overlay) const fn present_mode_commits_without_frame_callback(
-    mode: wgpu::PresentMode,
+    mode: rune_gpu::PresentMode,
 ) -> bool {
-    matches!(mode, wgpu::PresentMode::Mailbox | wgpu::PresentMode::Immediate)
+    matches!(mode, rune_gpu::PresentMode::Mailbox | rune_gpu::PresentMode::Immediate)
 }
 
 /// Gate decision for a shown overlay's `WaitingCommit` batch while a Wayland layer surface
@@ -127,7 +127,7 @@ impl OverlayFrame<'_> {
 
     #[cfg(target_os = "macos")]
     pub(in crate::overlay) fn needs_copy_src_upgrade(&self) -> bool {
-        self.core.gpu.as_ref().is_some_and(|gpu| gpu.backend() == wgpu::Backend::Metal)
+        self.core.gpu.as_ref().is_some_and(|gpu| gpu.backend() == rune_gpu::Backend::Metal)
             && self.core.surface.copy_src().is_some_and(crate::window::MetalCopySrc::needs_post_step_check)
             && self.frame_needs_copy_src()
     }
@@ -178,7 +178,7 @@ impl OverlayFrame<'_> {
 }
 
 impl FrameHost for OverlayFrame<'_> {
-    type Drawable = wgpu::SurfaceTexture;
+    type Drawable = rune_gpu::SurfaceTexture;
     type Prepared = PreparedOverlayFrame;
 
     fn gate(&mut self) -> Gate { gate(self) }
@@ -195,7 +195,7 @@ impl FrameHost for OverlayFrame<'_> {
 
     fn on_quiet_will_draw(&mut self) { on_quiet_will_draw(self) }
 
-    fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> { acquire(self) }
+    fn acquire(&mut self) -> Acquire<rune_gpu::SurfaceTexture> { acquire(self) }
 
     fn step_runtime(&mut self) -> StepInfo { step_runtime(self) }
 
@@ -209,7 +209,7 @@ impl FrameHost for OverlayFrame<'_> {
 
     fn sync_after_step(&mut self, info: &mut StepInfo) { work::sync_after_step(self, info) }
 
-    fn prepare_render(&mut self, drawable: wgpu::SurfaceTexture, _info: &mut StepInfo) -> RenderPrep<PreparedOverlayFrame> { work::prepare_render(self, drawable, _info) }
+    fn prepare_render(&mut self, drawable: rune_gpu::SurfaceTexture, _info: &mut StepInfo) -> RenderPrep<PreparedOverlayFrame> { work::prepare_render(self, drawable, _info) }
 
     fn render(&mut self, prepared: &mut PreparedOverlayFrame, info: &StepInfo) -> bool { work::render(self, prepared, info) }
 
@@ -642,7 +642,7 @@ fn on_quiet_will_draw(overlay: &mut OverlayFrame<'_>) {
 
 
 #[inline]
-fn acquire(overlay: &mut OverlayFrame<'_>) -> Acquire<wgpu::SurfaceTexture> {
+fn acquire(overlay: &mut OverlayFrame<'_>) -> Acquire<rune_gpu::SurfaceTexture> {
     if overlay.core.poll_terminal_gpu_loss(overlay.app) {
         return Acquire::Missed(crate::window::Missed::Unconfigured);
     }

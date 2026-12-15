@@ -4,10 +4,10 @@
 
 use super::settle::settle;
 use super::{
-    Attempt, DownloadingInfo, EXTERNAL_UNAVAILABLE, Effect, Event, ExternalCheckingPlan,
-    ExternalRefresh, Meta, NOT_READY, Plan, Refresh, STOPPED, State, Transition, Waiter,
-    active_attempt, check_waiters, download_required_state, installing_state, issue, plus,
-    ready_state, view, with_checks,
+    Attempt, CHANNEL_CHANGED, DownloadingInfo, EXTERNAL_UNAVAILABLE, Effect, Event,
+    ExternalCheckingPlan, ExternalRefresh, Meta, NOT_READY, Plan, Refresh, STOPPED, State,
+    Transition, View, Waiter, active_attempt, check_waiters, download_required_state,
+    installing_state, issue, plus, push_reject_installs, ready_state, view, with_checks,
 };
 
 pub fn transition(state: &State, event: Event) -> Transition {
@@ -34,7 +34,9 @@ pub fn transition(state: &State, event: Event) -> Transition {
     }
     if *state == State::Disabled {
         return match event {
-            Event::CheckRequested(w) => with_checks(state.clone(), vec![w], Vec::new()),
+            Event::CheckRequested(w) | Event::ChannelSwitchRequested(w) => {
+                with_checks(state.clone(), vec![w], Vec::new())
+            }
             Event::InstallRequested(w) => (
                 state.clone(),
                 vec![Effect::RejectInstalls(vec![w], NOT_READY.into())],
@@ -44,6 +46,7 @@ pub fn transition(state: &State, event: Event) -> Transition {
     }
     match event {
         Event::CheckRequested(w) => check_requested(state, w),
+        Event::ChannelSwitchRequested(w) => channel_switch_requested(state, w),
         Event::InstallRequested(w) => install_requested(state, w),
         Event::WaiterCancelled(w) => waiter_cancelled(state, w),
         settled => {
@@ -116,7 +119,9 @@ fn starting(waiters: &[Waiter], event: Event) -> Transition {
 
 fn after_dispose(state: &State, event: Event) -> Transition {
     match event {
-        Event::CheckRequested(w) => with_checks(state.clone(), vec![w], Vec::new()),
+        Event::CheckRequested(w) | Event::ChannelSwitchRequested(w) => {
+            with_checks(state.clone(), vec![w], Vec::new())
+        }
         Event::InstallRequested(w) => (
             state.clone(),
             vec![Effect::RejectInstalls(vec![w], STOPPED.into())],
@@ -263,6 +268,39 @@ fn check_requested(state: &State, w: Waiter) -> Transition {
         },
         _ => with_checks(state.clone(), vec![w], Vec::new()),
     }
+}
+
+fn channel_switch_requested(state: &State, w: Waiter) -> Transition {
+    if matches!(
+        state,
+        State::Installing {
+            plan: Plan::Restarting { .. } | Plan::Quitting,
+            ..
+        }
+    ) {
+        return with_checks(state.clone(), vec![w], Vec::new());
+    }
+    let mut effects = Vec::new();
+    if let Some(old_attempt) = active_attempt(state) {
+        effects.push(Effect::Cancel(old_attempt));
+    }
+    if let State::Installing { info, .. } = state {
+        push_reject_installs(&mut effects, &info.installs, CHANNEL_CHANGED.into());
+    }
+    let old_waiters = check_waiters(state);
+    if !old_waiters.is_empty() {
+        effects.push(Effect::ResolveChecks(old_waiters, View::Idle));
+    }
+    let (meta, attempt) = issue(state);
+    effects.push(Effect::Check(attempt));
+    (
+        State::Checking {
+            meta: Box::new(meta),
+            attempt,
+            waiters: vec![w],
+        },
+        effects,
+    )
 }
 
 fn install_requested(state: &State, w: Waiter) -> Transition {

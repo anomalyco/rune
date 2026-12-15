@@ -11,7 +11,7 @@ fn drop_shadow_cutout_motion_blur_dxbc_is_fresh() {
     let Some(gpu) = crate::render::Gpu::test_headless() else {
         return;
     };
-    let renderer = crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    let renderer = crate::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
 
     verify_paired_dxbc(
         PairedDxbcExpect {
@@ -88,7 +88,7 @@ fn drop_shadow_cutout_motion_blur_dxbc_loads_and_builds_pipelines() {
         &str,
         [&[u8]; 2],
         bool,
-        fn(&wgpu::Device, &str) -> Option<super::Shaders>,
+        fn(&rune_gpu::Device, &str) -> Option<super::Shaders>,
         String,
     ); 4] = [
         (
@@ -137,7 +137,7 @@ fn drop_shadow_cutout_motion_blur_dxbc_loads_and_builds_pipelines() {
         );
     }
 
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let r = crate::render::Renderer::new(&gpu.device, format);
 
     let mut ds = crate::render::layers::drop_shadow::DropShadowPipelines::new_with_key(

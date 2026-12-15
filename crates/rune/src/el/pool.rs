@@ -20,11 +20,21 @@
 //! `register_thread_trim_hook`, and drained cleanly to `0 B` on idle `rest()` via
 //! `register_thread_rest_hook`.
 
-use std::cell::{Cell, RefCell};
+#[cfg(test)]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::cold::{Cold, Empty, SharedBox};
 use crate::el::{El, Handlers, TextSpec, TextStr};
+
+mod recycle;
+
+pub(crate) use recycle::recycle_children;
+#[cfg(test)]
+pub(crate) use recycle::{
+    max_retained_scratch_bytes, pool_park_borrows, reset_pool_park_borrows, scratch_heap_bytes,
+};
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<SharedBox<TextSpec>>() == 8);
@@ -99,6 +109,13 @@ const fn bucket_for_cap(cap: usize) -> Option<usize> {
     }
 }
 
+#[inline]
+fn update_bucket_meta(bucket_meta_bytes: &mut usize, old_cap: usize, new_cap: usize, elem: usize) {
+    *bucket_meta_bytes = bucket_meta_bytes
+        .saturating_sub(old_cap.saturating_mul(elem))
+        .saturating_add(new_cap.saturating_mul(elem));
+}
+
 struct ElPool {
     children: [Vec<Vec<El>>; 5],
     children_buf_bytes: usize,
@@ -109,6 +126,10 @@ struct ElPool {
     exact_str_bufs: [Vec<Vec<u8>>; MAX_EXACT_STR_BUF_LEN],
     exact_str_buf_bytes: usize,
     exact_str_count: usize,
+    /// Incremental byte sum of outer `Vec` capacities across `children` (5) and
+    /// `exact_str_bufs` (96) so [`Self::retained_bytes`] stays `O(1)`.
+    bucket_meta_bytes: usize,
+    hooks_registered: bool,
     lease: procwatch::Lease,
 }
 
@@ -124,12 +145,52 @@ impl ElPool {
             exact_str_bufs: [const { Vec::new() }; MAX_EXACT_STR_BUF_LEN],
             exact_str_buf_bytes: 0,
             exact_str_count: 0,
+            bucket_meta_bytes: 0,
+            hooks_registered: false,
             lease: procwatch::Lease::empty(&EL_POOL_GAUGE),
         }
     }
 
     #[inline]
+    fn take_needs_hook_registration(&mut self) -> bool {
+        if self.hooks_registered {
+            false
+        } else {
+            self.hooks_registered = true;
+            true
+        }
+    }
+
+    #[inline]
     fn retained_bytes(&self) -> usize {
+        let vec_meta = |caps: usize, elem: usize| caps.saturating_mul(elem);
+        let text_b = self
+            .text_specs
+            .len()
+            .saturating_mul(TEXT_SPEC_RC_BYTES)
+            .saturating_add(vec_meta(
+                self.text_specs.capacity(),
+                std::mem::size_of::<Rc<TextSpec>>(),
+            ));
+        let hand_b = self
+            .handlers
+            .len()
+            .saturating_mul(HANDLERS_RC_BYTES)
+            .saturating_add(vec_meta(
+                self.handlers.capacity(),
+                std::mem::size_of::<Rc<Handlers>>(),
+            ));
+        self.children_buf_bytes
+            .saturating_add(self.bucket_meta_bytes)
+            .saturating_add(self.large_children_buf_bytes)
+            .saturating_add(text_b)
+            .saturating_add(hand_b)
+            .saturating_add(self.exact_str_buf_bytes)
+            .saturating_add(recycle::scratch_bytes())
+    }
+
+    #[cfg(test)]
+    fn recomputed_retained_bytes(&self) -> usize {
         let vec_meta = |caps: usize, elem: usize| caps.saturating_mul(elem);
         let bucket_vec: usize = self
             .children
@@ -164,6 +225,7 @@ impl ElPool {
             .saturating_add(hand_b)
             .saturating_add(self.exact_str_buf_bytes)
             .saturating_add(str_vec)
+            .saturating_add(recycle::scratch_bytes())
     }
 
     #[inline]
@@ -213,7 +275,18 @@ impl ElPool {
             return Some(children);
         }
         self.children_buf_bytes = self.children_buf_bytes.saturating_add(buf_bytes);
-        self.children[idx].push(children);
+        let bucket = &mut self.children[idx];
+        let old_cap = bucket.capacity();
+        bucket.push(children);
+        let new_cap = bucket.capacity();
+        if new_cap != old_cap {
+            update_bucket_meta(
+                &mut self.bucket_meta_bytes,
+                old_cap,
+                new_cap,
+                std::mem::size_of::<Vec<El>>(),
+            );
+        }
         None
     }
 
@@ -331,14 +404,23 @@ impl ElPool {
         }
         self.exact_str_buf_bytes = self.exact_str_buf_bytes.saturating_add(len);
         self.exact_str_count = self.exact_str_count.saturating_add(1);
+        let old_cap = bucket.capacity();
         bucket.push(buf);
+        let new_cap = bucket.capacity();
+        if new_cap != old_cap {
+            update_bucket_meta(
+                &mut self.bucket_meta_bytes,
+                old_cap,
+                new_cap,
+                EXACT_STR_SLOT_BYTES,
+            );
+        }
         None
     }
 }
 
 thread_local! {
     static EL_POOL: RefCell<ElPool> = const { RefCell::new(ElPool::new()) };
-    static REST_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
     static CHILDREN_POOL_HITS: Cell<u64> = const { Cell::new(0) };
     #[cfg(test)]
@@ -367,15 +449,11 @@ fn bump_stat(key: &'static std::thread::LocalKey<Cell<u64>>) {
     key.try_with(|c| c.set(c.get().wrapping_add(1))).ok();
 }
 
-#[inline]
-fn ensure_rest_hooks_registered() {
-    let already = REST_HOOKS_REGISTERED
-        .try_with(|c| c.replace(true))
-        .unwrap_or(true);
-    if !already {
-        crate::register_thread_rest_hook(clear_pool);
-        crate::register_thread_trim_hook(trim_pool);
-    }
+#[cold]
+#[inline(never)]
+fn register_rest_hooks_cold() {
+    crate::register_thread_rest_hook(clear_pool);
+    crate::register_thread_trim_hook(trim_pool);
 }
 
 #[inline]
@@ -452,118 +530,7 @@ fn children_cap_poolable(cap: usize) -> bool {
             || cap.saturating_mul(std::mem::size_of::<El>()) <= MAX_LARGE_CHILDREN_POOL_BYTES)
 }
 
-#[inline]
-fn park_single(vec: Option<Vec<El>>, rc: Option<Rc<TextSpec>>, str_buf: Option<(usize, Vec<u8>)>) {
-    if vec.is_none() && rc.is_none() && str_buf.is_none() {
-        return;
-    }
-    ensure_rest_hooks_registered();
-    let rejected = EL_POOL
-        .try_with(|cell| match cell.try_borrow_mut() {
-            Ok(mut pool) => {
-                let rv = vec.and_then(|v| pool.park_any_children_no_sync(v));
-                let rr = rc.and_then(|r| pool.park_text_spec_no_sync(r));
-                let rs = str_buf.and_then(|(l, b)| pool.park_exact_str_buf_no_sync(l, b));
-                pool.sync_gauge();
-                (rv, rr, rs)
-            }
-            Err(_) => (vec, rc, str_buf.map(|(_, b)| b)),
-        })
-        .ok();
-    drop(rejected);
-}
 
-/// Clears `children` strictly outside any TLS borrow, recursively harvesting uniquely-owned
-/// `Rc<TextSpec>`, exact-length `TextStr` buffers, and nested `Vec<El>` buffers before parking the
-/// batch under a single `EL_POOL` `try_borrow_mut` + `sync_gauge()`.
-#[inline]
-pub(crate) fn recycle_children(mut children: Vec<El>) {
-    if children.is_empty() {
-        park_single(
-            children_cap_poolable(children.capacity()).then_some(children),
-            None,
-            None,
-        );
-        return;
-    }
-    // Zero-alloc single-borrow fast path for 1-child leaf wrappers (e.g. reused grid/list cells).
-    if children.len() == 1 && children[0].children.capacity() == 0 {
-        let mut only = children.pop().unwrap();
-        let (rc, str_buf) = only
-            .text
-            .take()
-            .map_or((None, None), |t| harvest_text_spec(t.into_rc()));
-        drop(only);
-        park_single(
-            children_cap_poolable(children.capacity()).then_some(children),
-            rc,
-            str_buf,
-        );
-        return;
-    }
-    recycle_children_batched(children);
-}
-
-#[inline(never)]
-fn recycle_children_batched(root: Vec<El>) {
-    let (mut work, mut bufs, mut specs, mut strs) =
-        (Vec::with_capacity(8), Vec::new(), Vec::new(), Vec::new());
-    work.push(root);
-    while let Some(mut cur) = work.pop() {
-        for mut el in cur.drain(..) {
-            if let Some(t) = el.text.take() {
-                let (rc, sb) = harvest_text_spec(t.into_rc());
-                if let Some(r) = rc {
-                    specs.push(r);
-                }
-                if let Some(s) = sb {
-                    strs.push(s);
-                }
-            }
-            if el.children.capacity() != 0 {
-                let nested = std::mem::take(&mut el.children);
-                if !nested.is_empty() {
-                    work.push(nested);
-                } else if children_cap_poolable(nested.capacity()) {
-                    bufs.push(nested);
-                }
-            }
-            drop(el);
-        }
-        if children_cap_poolable(cur.capacity()) {
-            bufs.push(cur);
-        }
-    }
-    if bufs.is_empty() && specs.is_empty() && strs.is_empty() {
-        return;
-    }
-    ensure_rest_hooks_registered();
-    let (mut rej_bufs, mut rej_specs, mut rej_strs) = (Vec::new(), Vec::new(), Vec::new());
-    EL_POOL
-        .try_with(|cell| {
-            let Ok(mut pool) = cell.try_borrow_mut() else {
-                return;
-            };
-            for v in bufs.drain(..) {
-                if let Some(r) = pool.park_any_children_no_sync(v) {
-                    rej_bufs.push(r);
-                }
-            }
-            for r in specs.drain(..) {
-                if let Some(rej) = pool.park_text_spec_no_sync(r) {
-                    rej_specs.push(rej);
-                }
-            }
-            for (len, b) in strs.drain(..) {
-                if let Some(rej) = pool.park_exact_str_buf_no_sync(len, b) {
-                    rej_strs.push(rej);
-                }
-            }
-            pool.sync_gauge();
-        })
-        .ok();
-    drop((bufs, specs, strs, rej_bufs, rej_specs, rej_strs));
-}
 
 /// Allocates an exact-fit `Box<str>` copying `s`, reusing a parked exact-capacity `Vec<u8>`
 /// buffer from `EL_POOL` when `1 <= s.len() <= MAX_EXACT_STR_BUF_LEN`.
@@ -676,8 +643,15 @@ pub(crate) fn alloc_text_spec_box(value: TextSpec) -> SharedBox<TextSpec> {
 /// a single `EL_POOL` borrow + `sync_gauge()`, clearing all payloads strictly outside the borrow.
 #[inline]
 pub(crate) fn recycle_text_spec_rc(rc: Rc<TextSpec>) {
-    let (rc, str_buf) = harvest_text_spec(rc);
-    park_single(None, rc, str_buf);
+    let (mut rc, mut str_buf) = harvest_text_spec(rc);
+    if rc.is_none() && str_buf.is_none() {
+        return;
+    }
+    let mut specs = [rc.take()];
+    let mut strs = [str_buf.take()];
+    let s_slice = if specs[0].is_some() { &mut specs[..1] } else { &mut specs[..0] };
+    let b_slice = if strs[0].is_some() { &mut strs[..1] } else { &mut strs[..0] };
+    recycle::park_leaf_batch(None, s_slice, b_slice);
 }
 
 /// Allocates an `Rc<Handlers>` initialized to [`Handlers::EMPTY`], reusing a pooled allocation
@@ -703,25 +677,47 @@ pub(crate) fn recycle_handlers_rc(mut rc: Rc<Handlers>) {
         return;
     };
     handlers.reset_to_empty();
-    ensure_rest_hooks_registered();
+    let mut need_hooks = false;
     let rejected = EL_POOL
         .try_with(|cell| match cell.try_borrow_mut() {
-            Ok(mut pool) if pool.handlers.len() < MAX_HANDLERS_POOL_LEN => {
-                pool.handlers.push(rc);
-                pool.sync_gauge();
-                None
+            Ok(mut pool) => {
+                #[cfg(test)]
+                recycle::bump_park_borrows();
+                need_hooks = pool.take_needs_hook_registration();
+                if pool.handlers.len() < MAX_HANDLERS_POOL_LEN {
+                    pool.handlers.push(rc);
+                    pool.sync_gauge();
+                    None
+                } else {
+                    Some(rc)
+                }
             }
-            _ => Some(rc),
+            Err(_) => Some(rc),
         })
         .ok()
         .flatten();
     drop(rejected);
+    if need_hooks {
+        register_rest_hooks_cold();
+    }
+}
+
+#[inline]
+fn sync_pool_gauge() {
+    EL_POOL
+        .try_with(|cell| {
+            if let Ok(mut pool) = cell.try_borrow_mut() {
+                pool.sync_gauge();
+            }
+        })
+        .ok();
 }
 
 /// Trims excess pooled buffers/boxes on active periodic `trim_unused`, draining `large_children`,
 /// keeping a small warm floor on size-classed pools, dropping excess entries outside the TLS
 /// borrow, and updating `rune.el.pool`.
 pub(crate) fn trim_pool() {
+    recycle::clear_scratch();
     let drained = EL_POOL
         .try_with(|cell| {
             let mut pool = cell.try_borrow_mut().ok()?;
@@ -739,7 +735,17 @@ pub(crate) fn trim_pool() {
             }
             let (mut drop_children, mut released_bytes) = (Vec::new(), 0usize);
             for bucket in &mut p.children {
+                let old_cap = bucket.capacity();
                 let excess = trim_vec(bucket, TRIM_KEEP_CHILDREN_PER_BUCKET);
+                let new_cap = bucket.capacity();
+                if new_cap != old_cap {
+                    update_bucket_meta(
+                        &mut p.bucket_meta_bytes,
+                        old_cap,
+                        new_cap,
+                        std::mem::size_of::<Vec<El>>(),
+                    );
+                }
                 if !excess.is_empty() {
                     released_bytes = excess.iter().fold(released_bytes, |acc, v| {
                         acc.saturating_add(v.capacity().saturating_mul(std::mem::size_of::<El>()))
@@ -758,7 +764,17 @@ pub(crate) fn trim_pool() {
             let (mut drop_str_bufs, mut released_str_bytes, mut released_str_count) =
                 (Vec::new(), 0usize, 0usize);
             for bucket in &mut p.exact_str_bufs {
+                let old_cap = bucket.capacity();
                 let excess = trim_vec(bucket, TRIM_KEEP_STR_BUFS_PER_LEN);
+                let new_cap = bucket.capacity();
+                if new_cap != old_cap {
+                    update_bucket_meta(
+                        &mut p.bucket_meta_bytes,
+                        old_cap,
+                        new_cap,
+                        EXACT_STR_SLOT_BYTES,
+                    );
+                }
                 if !excess.is_empty() {
                     released_str_count = released_str_count.saturating_add(excess.len());
                     released_str_bytes = excess.iter().fold(released_str_bytes, |acc, v| {
@@ -786,6 +802,7 @@ pub(crate) fn trim_pool() {
 /// Releases every pooled child buffer, `large_children` slot, `Rc<TextSpec>`, `Rc<Handlers>`,
 /// and exact-length `TextStr` byte buffer on idle `rest()`, returning `rune.el.pool` to `0 B`.
 pub(crate) fn clear_pool() {
+    recycle::clear_scratch();
     let drained = EL_POOL
         .try_with(|cell| {
             let mut pool = cell.try_borrow_mut().ok()?;
@@ -805,6 +822,7 @@ pub(crate) fn clear_pool() {
             );
             p.exact_str_buf_bytes = 0;
             p.exact_str_count = 0;
+            p.bucket_meta_bytes = 0;
             p.sync_gauge();
             Some((
                 children,
@@ -926,6 +944,13 @@ pub(crate) fn handlers_pool_len() -> usize {
 pub(crate) fn pool_bytes() -> usize {
     EL_POOL
         .try_with(|cell| cell.try_borrow().map_or(0, |p| p.retained_bytes()))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) fn recomputed_pool_bytes() -> usize {
+    EL_POOL
+        .try_with(|cell| cell.try_borrow().map_or(0, |p| p.recomputed_retained_bytes()))
         .unwrap_or(0)
 }
 

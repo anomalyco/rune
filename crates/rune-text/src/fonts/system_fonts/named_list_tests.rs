@@ -3,7 +3,8 @@
 
 use std::ops::Range;
 
-use parley::{FontFamilyName, PositionedLayoutItem};
+use crate::fonts::css::FontFamilyName;
+use crate::PositionedItem;
 use rune_core::tok::{Family, TextStyle};
 use skrifa::{FontRef, MetadataProvider, string::StringId};
 
@@ -23,8 +24,8 @@ fn format_names(items: Vec<FontFamilyName<'_>>) -> Vec<String> {
         .collect()
 }
 
-fn font_name_of(font: &parley::FontData) -> String {
-    FontRef::from_index(font.data.as_ref(), font.index)
+fn font_name_of(font: &crate::engine::ShapedFace) -> String {
+    FontRef::from_index(font.blob.as_ref(), font.index)
         .ok()
         .and_then(|f| {
             f.localized_strings(StringId::TYPOGRAPHIC_FAMILY_NAME)
@@ -35,11 +36,11 @@ fn font_name_of(font: &parley::FontData) -> String {
         .unwrap_or_default()
 }
 
-fn families_covering(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<String> {
+fn families_covering(layout: &crate::BrokenParagraph, range: Range<usize>) -> Vec<String> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let r = gr.run().text_range();
             if r.start < range.end && r.end > range.start {
                 let name = font_name_of(gr.run().font());
@@ -179,7 +180,7 @@ fn named_list_ui_monospace_shapes_resolves_and_matches_system_mono_extents() {
 fn named_list_ui_monospace_updates_coverage_and_color_selection() {
     const PUA: char = '\u{E123}';
     let mut ts = TextSystem::new_local(&[INTER], ("Inter", "Inter"));
-    let inter_id = ts.family_aliases.resolve_id(&mut ts.font_cx.collection, "Inter").expect("Inter id");
+    let inter_id = ts.family_aliases.resolve_id(&ts.fonts, "Inter").expect("Inter id");
     let mono_id = register_test_font(&mut ts, make_test_font("MockSysMono", &[' ', 'a', PUA], false));
     let color_id = register_test_font(&mut ts, make_test_font("MockColorMono", &['\u{1F680}'], true));
     ts.system_mono = Some(vec!["MockSysMono".to_owned(), "MockColorMono".to_owned()]);

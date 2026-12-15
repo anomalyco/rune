@@ -1,5 +1,5 @@
 #[test]
-fn x11_feature_is_default_on_and_opt_out_drops_winit_x11_x11rb_and_linux_arboard() {
+fn x11_feature_is_default_on_and_opt_out_drops_rune_window_x11_x11rb_and_linux_arboard() {
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
     let transfer_manifest = std::fs::read_to_string(concat!(
@@ -9,8 +9,8 @@ fn x11_feature_is_default_on_and_opt_out_drops_winit_x11_x11rb_and_linux_arboard
     .expect("read crates/rune-transfer/Cargo.toml");
 
     assert!(
-        rune_manifest.contains(r#"x11 = ["winit/x11", "dep:x11rb", "rune-transfer/x11"]"#),
-        "rune must define x11 feature enabling winit/x11, dep:x11rb, and rune-transfer/x11"
+        rune_manifest.contains(r#"x11 = ["rune-window/x11", "dep:x11rb", "rune-transfer/x11"]"#),
+        "rune must define x11 feature enabling rune-window/x11, dep:x11rb, and rune-transfer/x11"
     );
 
     let default_line = rune_manifest
@@ -22,13 +22,20 @@ fn x11_feature_is_default_on_and_opt_out_drops_winit_x11_x11rb_and_linux_arboard
         "x11 must be enabled by default so default Linux builds keep X11 support"
     );
 
-    let winit_dep_line = rune_manifest
+    let linux_rune_section = rune_manifest
+        .split(
+            r#"[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]"#,
+        )
+        .nth(1)
+        .expect("crates/rune/Cargo.toml must declare Linux/BSD target dependencies");
+    let linux_rw_line = linux_rune_section
         .lines()
-        .find(|line| line.trim_start().starts_with("winit = {"))
-        .expect("crates/rune/Cargo.toml must declare winit dependency");
+        .take_while(|line| !line.trim_start().starts_with('['))
+        .find(|line| line.trim_start().starts_with("rune-window = {"))
+        .expect("crates/rune/Cargo.toml must declare Linux rune-window dependency");
     assert!(
-        !winit_dep_line.contains(r#""x11""#),
-        "base winit dependency must not hardcode x11 so default-features = false can omit X11"
+        !linux_rw_line.contains(r#""x11""#),
+        "base Linux rune-window dependency must not hardcode x11 so default-features = false can omit X11"
     );
 
     let x11rb_line = rune_manifest

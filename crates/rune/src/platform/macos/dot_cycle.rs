@@ -366,7 +366,7 @@ impl DotCycleLayers {
         scale: f32,
         color: DotCycleColorConfig,
         window: &winit::window::Window,
-        surface: &wgpu::Surface<'_>,
+        surface: &rune_gpu::Surface<'_>,
     ) -> bool {
         if self.matches(draws, scale, color) {
             if let Some(on) = self.update_flag(|f| f.dot_cycles(false)) {

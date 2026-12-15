@@ -1,5 +1,5 @@
 use super::*;
-use parley::layout::Affinity;
+use crate::Affinity;
 use rune_core::color::Color;
 
 const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
@@ -212,15 +212,15 @@ fn nowrap_rtl_multiline_right_aligns_short_lines_to_widest_line() {
     assert!((pc.y0 - sc.y0).abs() <= 1.0, "RTL short-line caret y0: {pc:?} vs {sc:?}");
 
     // Hit-testing on the right side of line 1 lands on line 1, matching Single.
-    let hit = pf.hit(pc.x0 as f32 - 2.0, (pc.y0 + pc.y1) as f32 * 0.5);
+    let hit = pf.hit(pc.x0 - 2.0, (pc.y0 + pc.y1) * 0.5);
     assert!(hit.index >= short_start && hit.index <= short_start + "קצר".len());
 }
 
-fn glyph_ids_of(layout: &Layout<Ink>) -> Vec<u32> {
+fn glyph_ids_of(layout: &BrokenParagraph) -> Vec<u32> {
     let mut ids = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+            if let crate::PositionedItem::GlyphRun(gr) = item {
                 ids.extend(gr.glyphs().map(|g| g.id));
             }
         }
@@ -354,7 +354,7 @@ fn packed_paragraph_flags_extra_isolates_and_pad_parity() {
     assert!(std::mem::size_of::<Paragraph>() <= 64);
 
     // Exhaustive round-trip of all 8 packed `(flow, shaped, run)` bitflag combinations.
-    let empty_layout = Rc::new(Layout::<Ink>::default());
+    let empty_layout = Rc::new(BrokenParagraph::default());
     for flow in [Flow::Ltr, Flow::Rtl] {
         for shaped in [false, true] {
             for run in [false, true] {
@@ -444,43 +444,25 @@ fn packed_paragraph_flags_extra_isolates_and_pad_parity() {
 }
 
 #[test]
-fn parley_engine_shaped_cluster_is_16_bytes_and_handles_combining_clusters() {
-    use std::sync::Arc;
-    use parley::fontique::{Blob, Synthesis};
-    use parley_engine::itemize::{Item, Segment};
-    use parley_engine::shape::{CharCluster, ShapedCluster};
-    use parley_engine::{
-        Analysis, AnalysisOptions, Analyzer, FontData, FontInstance, FontInstanceRef, FontSelector,
-        ShapeOptions, ShapedText, Shaper,
+fn engine_shaped_cluster_is_16_bytes_and_handles_combining_clusters() {
+    use crate::engine::{
+        AnalysisMode, BaseDirection, EngineScratch, FamilyStack, LineBreakConfig, LineHeight,
+        ShapedCluster, SpanInput,
     };
+    use crate::fonts::blob::FontBlob;
+    use crate::fonts::collection::FontCollection;
 
     assert_eq!(std::mem::size_of::<ShapedCluster>(), 16);
 
-    struct SingleFont(FontInstance);
-    impl FontSelector for SingleFont {
-        fn select_font(
-            &mut self,
-            _segment: &Segment,
-            _options: &ShapeOptions<'_>,
-            _cluster: &mut CharCluster,
-        ) -> Option<FontInstanceRef<'_>> {
-            Some(self.0.as_ref())
-        }
-    }
+    let mut fonts = FontCollection::new();
+    fonts.register_fonts(FontBlob::from_static(INTER), None);
+    let mut stack = FamilyStack::new();
+    stack.push(fonts.family_id("Inter").expect("Inter registered"));
+    let mut scratch = EngineScratch::new();
+    let mut default = SpanInput::plain(stack, 16.0);
+    default.line_height = LineHeight::Absolute(20.0);
 
-    let font = FontInstance {
-        font: FontData::new(Blob::new(Arc::new(INTER)), 0),
-        synthesis: Synthesis::default(),
-    };
-    let mut analyzer = Analyzer::new();
-    let mut analysis = Analysis::new();
-    let mut shaper = Shaper::default();
-    let mut shaped = ShapedText::new();
-
-    // Exercise combining-mark sequences crossing 0, 255, 256, 511, and >511 (600) marks.
-    // Trailing U+0323 (ccc=220) after U+0301 (ccc=230) triggers canonical mark reordering in
-    // HarfRust, merging the mark sequence into a single shaped cluster that our packer must
-    // represent losslessly up to 511 chars and split contiguously past 511.
+    // Exercise combining-mark sequences crossing 0, 1, 255, 256, 511, and 600 marks.
     for mark_count in [0usize, 1, 254, 255, 256, 510, 511, 600] {
         let mut text = String::with_capacity(1 + mark_count * 2 + 2);
         text.push('x');
@@ -490,61 +472,26 @@ fn parley_engine_shaped_cluster_is_16_bytes_and_handles_combining_clusters() {
             }
             text.push('\u{0323}');
         }
-        let total_chars = text.chars().count();
-        analyzer.analyze(&text, &AnalysisOptions::default(), &mut analysis);
-        let styles = vec![0u16; total_chars];
-        let items = [Item {
-            char_end: u32::try_from(total_chars).expect("test text fits in u32"),
-            options: ShapeOptions {
-                font_size: 16.0,
-                language: None,
-                features: &[],
-                variations: &[],
-            },
-        }];
-        shaper.shape_text(
+        let shaped = scratch.shape_paragraph(
             &text,
-            &analysis,
-            &styles,
-            items,
-            SingleFont(font.clone()),
-            &mut shaped,
+            &default,
+            &[],
+            &[],
+            &[],
+            BaseDirection::Ltr,
+            AnalysisMode::default(),
+            LineBreakConfig::default(),
+            true,
+            &fonts,
         );
-
-        assert_eq!(shaped.runs().len(), 1, "mark_count={mark_count}: single Latin run");
-        let clusters = shaped.shaped_clusters();
-        assert!(!clusters.is_empty(), "mark_count={mark_count}: clusters non-empty");
-        let mut cursor = 0u32;
-        for (idx, c) in clusters.iter().enumerate() {
-            let r = c.chars_range();
-            assert_eq!(r.start, cursor, "mark_count={mark_count}: contiguous start");
-            assert_eq!(c.char_len(), r.end - r.start, "mark_count={mark_count}: char_len matches range");
-            assert!(c.char_len() <= 511, "mark_count={mark_count}: cluster len <= 511, got {}", c.char_len());
-            // Continuation chunks split from a >511-char cluster carry zero glyphs and zero advance.
-            if idx > 0 && clusters[idx - 1].char_len() == 511 && !c.is_grapheme_start() {
-                assert_eq!(c.glyph_len(), 0, "mark_count={mark_count}: continuation chunk has 0 glyphs");
-                assert_eq!(c.advance, 0.0, "mark_count={mark_count}: continuation chunk has 0 advance");
-            }
+        assert_eq!(shaped.runs.len(), 1, "mark_count={mark_count}: single Latin run");
+        assert!(!shaped.clusters.is_empty(), "mark_count={mark_count}: clusters non-empty");
+        let mut cursor = 0usize;
+        for ci in 0..shaped.clusters.len() {
+            let r = shaped.cluster_byte_range(ci);
+            assert_eq!(r.start, cursor, "mark_count={mark_count}: contiguous byte start");
             cursor = r.end;
         }
-        assert_eq!(cursor as usize, total_chars, "mark_count={mark_count}: full coverage");
-
-        // Verify forward AND backward Atom/Grapheme traversal match exactly over wide/split clusters.
-        let slice = shaped.run_slice(0);
-        let fwd_atoms: Vec<_> = slice.atoms_start().map(|a| a.char_range()).collect();
-        let mut rev_atoms: Vec<_> = slice.atoms_end().rev().map(|a| a.char_range()).collect();
-        rev_atoms.reverse();
-        assert_eq!(fwd_atoms.last().map_or(0, |r| r.end) as usize, total_chars, "mark_count={mark_count}: atoms cover text");
-        assert_eq!(fwd_atoms, rev_atoms, "mark_count={mark_count}: forward/backward atoms match");
-
-        let fwd_graphemes: Vec<_> = slice.graphemes_start().map(|g| g.char_range()).collect();
-        let mut rev_graphemes = Vec::new();
-        let mut g_cur = slice.graphemes_end();
-        while let Some(g) = g_cur.prev() {
-            rev_graphemes.push(g.char_range());
-        }
-        rev_graphemes.reverse();
-        assert_eq!(fwd_graphemes.last().map_or(0, |r| r.end) as usize, total_chars, "mark_count={mark_count}: graphemes cover text");
-        assert_eq!(fwd_graphemes, rev_graphemes, "mark_count={mark_count}: forward/backward graphemes match");
+        assert_eq!(cursor, text.len(), "mark_count={mark_count}: full byte coverage");
     }
 }

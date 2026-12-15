@@ -2,7 +2,7 @@
 //! goldens. Bounds are in window points, transforms applied; names follow AccessKit's rules
 //! (a label, a label's value, or a button's text inside).
 
-use accesskit::{Action, Node, NodeId, Role, Toggled, TreeUpdate};
+use rune_a11y::{Action, Node, NodeId, Role, Toggled, TreeUpdate};
 use serde_json::{Value, json};
 
 use crate::runtime::{HashMap, HashSet};
@@ -88,12 +88,12 @@ impl Tree<'_> {
         if let Some(s) = n.size_of_set() { v["setSize"] = s.into(); }
         if let Some(ls) = n.list_style() {
             v["listStyle"] = match ls {
-                accesskit::ListStyle::Circle => "circle",
-                accesskit::ListStyle::Disc => "disc",
-                accesskit::ListStyle::Image => "image",
-                accesskit::ListStyle::Numeric => "numeric",
-                accesskit::ListStyle::Square => "square",
-                accesskit::ListStyle::Other => "other",
+                rune_a11y::ListStyle::Circle => "circle",
+                rune_a11y::ListStyle::Disc => "disc",
+                rune_a11y::ListStyle::Image => "image",
+                rune_a11y::ListStyle::Numeric => "numeric",
+                rune_a11y::ListStyle::Square => "square",
+                rune_a11y::ListStyle::Other => "other",
             }.into();
         }
         if let Some(r) = n.row_count() { v["rowCount"] = r.into(); }
@@ -123,43 +123,43 @@ impl Tree<'_> {
         }
         if let Some(hp) = n.has_popup() {
             v["hasPopup"] = match hp {
-                accesskit::HasPopup::Menu => "menu",
-                accesskit::HasPopup::Listbox => "listbox",
-                accesskit::HasPopup::Tree => "tree",
-                accesskit::HasPopup::Grid => "grid",
-                accesskit::HasPopup::Dialog => "dialog",
+                rune_a11y::HasPopup::Menu => "menu",
+                rune_a11y::HasPopup::Listbox => "listbox",
+                rune_a11y::HasPopup::Tree => "tree",
+                rune_a11y::HasPopup::Grid => "grid",
+                rune_a11y::HasPopup::Dialog => "dialog",
             }.into();
         }
         if let Some(o) = n.orientation() {
             v["orientation"] = match o {
-                accesskit::Orientation::Horizontal => "horizontal",
-                accesskit::Orientation::Vertical => "vertical",
+                rune_a11y::Orientation::Horizontal => "horizontal",
+                rune_a11y::Orientation::Vertical => "vertical",
             }.into();
         }
         if let Some(ac) = n.auto_complete() {
             v["autoComplete"] = match ac {
-                accesskit::AutoComplete::Inline => "inline",
-                accesskit::AutoComplete::List => "list",
-                accesskit::AutoComplete::Both => "both",
+                rune_a11y::AutoComplete::Inline => "inline",
+                rune_a11y::AutoComplete::List => "list",
+                rune_a11y::AutoComplete::Both => "both",
             }.into();
         }
         if let Some(cur) = n.aria_current() {
             let s = match cur {
-                accesskit::AriaCurrent::Page => Some("page"),
-                accesskit::AriaCurrent::Step => Some("step"),
-                accesskit::AriaCurrent::Location => Some("location"),
-                accesskit::AriaCurrent::Date => Some("date"),
-                accesskit::AriaCurrent::Time => Some("time"),
-                accesskit::AriaCurrent::True => Some("true"),
-                accesskit::AriaCurrent::False => None,
+                rune_a11y::AriaCurrent::Page => Some("page"),
+                rune_a11y::AriaCurrent::Step => Some("step"),
+                rune_a11y::AriaCurrent::Location => Some("location"),
+                rune_a11y::AriaCurrent::Date => Some("date"),
+                rune_a11y::AriaCurrent::Time => Some("time"),
+                rune_a11y::AriaCurrent::True => Some("true"),
+                rune_a11y::AriaCurrent::False => None,
             };
             if let Some(s) = s {
                 v["current"] = s.into();
             }
         }
         match n.sort_direction() {
-            Some(accesskit::SortDirection::Ascending) => v["sort"] = "ascending".into(),
-            Some(accesskit::SortDirection::Descending) => v["sort"] = "descending".into(),
+            Some(rune_a11y::SortDirection::Ascending) => v["sort"] = "ascending".into(),
+            Some(rune_a11y::SortDirection::Descending) => v["sort"] = "descending".into(),
             _ => {}
         }
         let mut states = Vec::new();
@@ -181,8 +181,8 @@ impl Tree<'_> {
         match n.is_expanded() { Some(true) => states.push("expanded"), Some(false) => states.push("collapsed"), None => {} }
         match n.is_selected() { Some(true) => states.push("selected"), Some(false) => states.push("unselected"), None => {} }
         match n.live() {
-            Some(accesskit::Live::Polite) => states.push("live-polite"),
-            Some(accesskit::Live::Assertive) => states.push("live-assertive"),
+            Some(rune_a11y::Live::Polite) => states.push("live-polite"),
+            Some(rune_a11y::Live::Assertive) => states.push("live-assertive"),
             _ => {}
         }
         if n.clips_children() { states.push("clips"); }
@@ -255,7 +255,7 @@ impl Tree<'_> {
     fn name(&self, n: &Node) -> Option<String> {
         if let Some(l) = n.label() { return Some(l.to_owned()); }
         if n.role() == Role::Label { return n.value().map(str::to_owned); }
-        if !super::roles::named_by_accesskit(n.role()) { return None; }
+        if !super::roles::named_by_bridge(n.role()) { return None; }
         let mut out = String::new();
         let mut count = 0usize;
         self.descendant_labels(n, &mut out, &mut count);

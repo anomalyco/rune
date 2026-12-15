@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::cell::Cell as StdCell;
 use std::rc::Rc;
 
-use rune::accesskit::Action;
+use rune::a11y::Action;
 use rune::runtime::ElementInfo;
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, PointerPress, Runtime, col, row};
 use rune_kit::{Cell, Kit, SortDir, Table, TableColumn, TableState, TableStyle};

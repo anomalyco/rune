@@ -287,7 +287,7 @@ impl Tx {
     /// path, as [`Runtime::text_line`](crate::Runtime::text_line) resolves it).
     ///
     /// Uses the field's live shaped layout, current caret byte offset (or active IME preedit
-    /// caret), and [`Affinity`](crate::text::parley::Affinity) so callers inside
+    /// caret), and [`Affinity`](crate::text::Affinity) so callers inside
     /// [`El::on_input_key`](crate::El::on_input_key) can distinguish soft-wrap boundaries
     /// (`Affinity::Upstream` at the end of line `n` vs `Affinity::Downstream` at the start of line
     /// `n + 1`) before the editor consumes `Up` or `Down`. An empty or single-line field returns
@@ -306,7 +306,7 @@ impl Tx {
 
     /// Whether the focused text field matching `key` currently has its caret on the first visual
     /// line (`top == true`) or the last visual line (`top == false`), respecting soft wrapping,
-    /// explicit line breaks, and [`Affinity`](crate::text::parley::Affinity).
+    /// explicit line breaks, and [`Affinity`](crate::text::Affinity).
     ///
     /// Equivalent to checking `line == 0` / `line + 1 >= total` on [`Tx::input_visual_line`],
     /// without scanning every paragraph of a multi-paragraph document. Returns `Some(true)` for
@@ -364,7 +364,7 @@ pub(crate) struct InputVisualSnapshot {
     pub(crate) key: Option<String>,
     pub(crate) source: InputVisualSource,
     pub(crate) caret: usize,
-    pub(crate) affinity: crate::text::parley::Affinity,
+    pub(crate) affinity: crate::text::Affinity,
 }
 
 #[derive(Clone)]

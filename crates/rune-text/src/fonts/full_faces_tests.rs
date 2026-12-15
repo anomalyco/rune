@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
-use parley::PositionedLayoutItem;
-use parley::fontique::Blob;
+use crate::PositionedItem;
+use crate::fonts::blob::FontBlob as Blob;
 use rune_core::tok::Family;
 
 use super::{MAX_FONT_BYTES, Registry};
 use crate::*;
 
-const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
+static PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
 const GEIST: &[u8] = include_bytes!("../../../../www/public/fonts/geist.ttf");
 const GEIST_WOFF2: &[u8] = include_bytes!("../../../../site/public/fonts/geist.woff2");
 const FULL: [&[u8]; 3] = [
@@ -29,7 +29,7 @@ fn shaped(ts: &mut TextSystem, texts: &[&str]) -> Vec<(u32, u32, bool)> {
             let layout = ts.layout_rich(text, &[], style, 2.0, None);
             for line in layout.lines() {
                 for item in line.items() {
-                    if let PositionedLayoutItem::GlyphRun(run) = item {
+                    if let PositionedItem::GlyphRun(run) = item {
                         out.extend(run.glyphs().map(|g| (g.x.to_bits(), g.advance.to_bits(), g.id == 0)));
                     }
                 }
@@ -69,7 +69,7 @@ fn swapping_in_the_full_faces_sets_what_the_cut_lacked() {
     let mut ts = TextSystem::new(&[FIRST[0], FIRST[1], FIRST[2], PLEX], ("Inter", "IBM Plex Mono"));
     assert_ne!(shaped(&mut ts, &texts), want, "the cut has Vietnamese, polytonic Greek or Kazakh");
     let first = shaped(&mut ts, &FIRST_TEXTS);
-    ts.swap_faces(&FULL.map(|f| Blob::new(Arc::new(f))));
+    ts.swap_faces(&FULL.map(Blob::from_static));
     ts.drop_shaped();
     assert_eq!(shaped(&mut ts, &texts), want);
     assert_eq!(shaped(&mut ts, &FIRST_TEXTS), first);
@@ -166,7 +166,7 @@ fn swap_faces_resolves_named_family_and_keeps_rtl_text_shaping() {
     assert_eq!(ts.resolved_family(Family::Named("IBM Plex Mono")).as_deref(), Some("Inter"));
     let before_w = ts.layout_rich("iiiiiiiiii", &[], style, 1.0, None).full_width();
 
-    ts.swap_faces(&[Blob::new(Arc::new(PLEX))]);
+    ts.swap_faces(&[Blob::from_static(PLEX)]);
     ts.drop_shaped();
     assert_eq!(ts.resolved_family(Family::Named("IBM Plex Mono")).as_deref(), Some("IBM Plex Mono"));
     let after_w = ts.layout_rich("iiiiiiiiii", &[], style, 1.0, None).full_width();
@@ -242,8 +242,8 @@ fn swap_faces_preserves_face_weights_ranges_and_populates_own_families() {
         let layout = ts.layout_rich("Hello", &[], style, 1.0, None);
         for line in layout.lines() {
             for item in line.items() {
-                if let PositionedLayoutItem::GlyphRun(gr) = item {
-                    return gr.run().font().data.as_ref().as_ptr();
+                if let PositionedItem::GlyphRun(gr) = item {
+                    return gr.run().font().blob.as_ref().as_ptr();
                 }
             }
         }
@@ -258,7 +258,7 @@ fn swap_faces_preserves_face_weights_ranges_and_populates_own_families() {
             .system_fonts(false),
     );
     plain.swap_faces_with(
-        &[Blob::new(Arc::new(INTER_REG)), Blob::new(Arc::new(INTER_SEMI))],
+        &[Blob::from_static(INTER_REG), Blob::from_static(INTER_SEMI)],
         &[],
     );
     plain.drop_shaped();
@@ -276,11 +276,11 @@ fn swap_faces_preserves_face_weights_ranges_and_populates_own_families() {
             .system_fonts(false),
     );
     let swapped = overridden.swap_faces_with(
-        &[Blob::new(Arc::new(INTER_REG)), Blob::new(Arc::new(INTER_SEMI))],
+        &[Blob::from_static(INTER_REG), Blob::from_static(INTER_SEMI)],
         &WEIGHTS,
     );
     overridden.drop_shaped();
-    let inter_id = overridden.font_cx.collection.family_id("Inter").expect("Inter registered");
+    let inter_id = overridden.fonts.family_id("Inter").expect("Inter registered");
     assert_eq!(swapped, vec![inter_id]);
     assert!(
         overridden.fallbacks.own_families.contains(&inter_id),
@@ -296,9 +296,9 @@ fn swap_faces_preserves_face_weights_ranges_and_populates_own_families() {
     );
 
     // Re-swapping the overridden Regular face replaces it in place with zero duplicate faces.
-    overridden.swap_faces_with(&[Blob::new(Arc::new(INTER_REG))], &WEIGHTS);
+    overridden.swap_faces_with(&[Blob::from_static(INTER_REG)], &WEIGHTS);
     assert_eq!(
-        overridden.font_cx.collection.family(inter_id).unwrap().fonts().len(),
+        overridden.fonts.family(inter_id).unwrap().fonts().len(),
         2,
         "re-swapping an overridden face must replace only its effective weight",
     );
@@ -312,12 +312,12 @@ fn swap_faces_preserves_face_weights_ranges_and_populates_own_families() {
             .families("Inter", "Inter")
             .system_fonts(false),
     );
-    let cid = collision.font_cx.collection.family_id("Inter").expect("Inter at native 400");
-    assert_eq!(collision.font_cx.collection.family(cid).unwrap().fonts().len(), 1);
-    assert!(collision.swap_faces_with(&[Blob::new(Arc::new(&b"invalid"[..]))], &WEIGHTS).is_empty());
-    collision.swap_faces_with(&[Blob::new(Arc::new(INTER_REG))], &WEIGHTS);
+    let cid = collision.fonts.family_id("Inter").expect("Inter at native 400");
+    assert_eq!(collision.fonts.family(cid).unwrap().fonts().len(), 1);
+    assert!(collision.swap_faces_with(&[Blob::from_static(&b"invalid"[..])], &WEIGHTS).is_empty());
+    collision.swap_faces_with(&[Blob::from_static(INTER_REG)], &WEIGHTS);
     assert_eq!(
-        collision.font_cx.collection.family(cid).unwrap().fonts().len(),
+        collision.fonts.family(cid).unwrap().fonts().len(),
         2,
         "overridden effective weight (599) must not unregister an existing face at native weight (400)",
     );
@@ -342,12 +342,12 @@ fn web_like_text_system_with(
     );
     let app_supplied_inter = ts
         .family_aliases
-        .resolve_id(&mut ts.font_cx.collection, "Inter")
+        .resolve_id(&ts.fonts, "Inter")
         .is_some();
     if !app_supplied_inter {
         for i in 0..crate::fonts::default_fonts::EMBEDDED_INTER_COUNT {
             crate::fonts::face_weights::register_blob_normalized(
-                &mut ts.font_cx.collection,
+                &mut ts.fonts,
                 &mut ts.family_aliases,
                 crate::fonts::default_fonts::embedded_inter_blob(i).clone(),
             );
@@ -388,7 +388,7 @@ fn embedded_inter_demand_stays_idle_for_custom_primary_with_ascii_and_uncovered_
     let cjk = ts.layout_rich("你好世界", &[], sans, 2.0, None);
     let has_notdef = cjk.lines().any(|line| {
         line.items().any(|item| match item {
-            PositionedLayoutItem::GlyphRun(gr) => gr.glyphs().any(|g| g.id == 0),
+            PositionedItem::GlyphRun(gr) => gr.glyphs().any(|g| g.id == 0),
             _ => false,
         })
     });
@@ -420,7 +420,7 @@ fn embedded_inter_demand_latches_when_missing_primary_falls_back_to_cut_inter() 
     let layout = ts.layout_rich("Hello fallback", &[], TextStyle::new(14.0, 400.0), 2.0, None);
     let used_cut_inter = layout.lines().any(|line| {
         line.items().any(|item| match item {
-            PositionedLayoutItem::GlyphRun(gr) => {
+            PositionedItem::GlyphRun(gr) => {
                 crate::fonts::default_fonts::is_embedded_inter_font(gr.run().font())
             }
             _ => false,
@@ -445,7 +445,7 @@ fn embedded_inter_demand_latches_for_explicit_inter_on_uncovered_vietnamese() {
     );
     let saw_uncovered_non_inter = layout.lines().any(|line| {
         line.items().any(|item| match item {
-            PositionedLayoutItem::GlyphRun(gr) => {
+            PositionedItem::GlyphRun(gr) => {
                 !crate::fonts::default_fonts::is_embedded_inter_font(gr.run().font())
                     && gr.glyphs().any(|g| g.id == 0)
             }
@@ -543,7 +543,7 @@ fn embedded_inter_demand_never_latches_for_app_supplied_inter_or_after_runtime_r
     let (mut replaced, replaced_demand) =
         web_like_text_system(&[GEIST, PLEX], ("Geist", "IBM Plex Mono"));
     assert!(replaced.has_embedded_inter);
-    replaced.swap_faces(&FULL.map(|f| Blob::new(Arc::new(f))));
+    replaced.swap_faces(&FULL.map(Blob::from_static));
     assert!(
         !replaced.has_embedded_inter,
         "replacing Inter via runtime faces must clear has_embedded_inter",
@@ -577,10 +577,10 @@ fn embedded_inter_demand_latches_for_explicit_inter_when_plex_covers_vietnamese(
     );
     let resolved_to_plex = layout.lines().any(|line| {
         line.items().any(|item| match item {
-            PositionedLayoutItem::GlyphRun(gr) => {
+            PositionedItem::GlyphRun(gr) => {
                 let font = gr.run().font();
                 !crate::fonts::default_fonts::is_embedded_inter_font(font)
-                    && std::ptr::eq(font.data.as_ref().as_ptr(), PLEX.as_ptr())
+                    && std::ptr::eq(font.blob.as_ref().as_ptr(), PLEX.as_ptr())
                     && gr.glyphs().all(|g| g.id != 0)
             }
             _ => false,
@@ -656,7 +656,7 @@ fn embedded_sans_only_with_custom_mono_omits_plex_and_latches_inter_demand() {
     assert!(!demand.is_requested());
     assert!(
         ts.family_aliases
-            .resolve_id(&mut ts.font_cx.collection, "IBM Plex Mono")
+            .resolve_id(&ts.fonts, "IBM Plex Mono")
             .is_none(),
         "embedded-sans-only build must not register bundled IBM Plex Mono",
     );
@@ -676,7 +676,7 @@ fn embedded_sans_only_with_custom_mono_omits_plex_and_latches_inter_demand() {
     let layout = ts.layout_rich("Hello Inter", &[], sans, 2.0, None);
     let used_cut_inter = layout.lines().any(|line| {
         line.items().any(|item| match item {
-            PositionedLayoutItem::GlyphRun(gr) => {
+            PositionedItem::GlyphRun(gr) => {
                 crate::fonts::default_fonts::is_embedded_inter_font(gr.run().font())
             }
             _ => false,

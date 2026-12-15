@@ -43,15 +43,18 @@ impl RuntimeCore {
         match event["kind"].as_str() {
             Some("a11y_press") => {
                 let Some(i) = self.live(path) else { return false };
-                if self.node_disabled(i) || !self.allowed(i) { return false; }
+                if !self.allowed(i) { return false; }
                 if self.tree.nodes[i].handlers.on_press.is_some() {
+                    if self.node_press_disabled(i) { return false; }
                     self.frame.queue.push(Action::Press(path.to_owned(), crate::PointerButton::Primary, false, None, 0));
                     true
+                } else if self.node_disabled(i) {
+                    false
                 } else if self.tree.nodes[i].input.is_some() {
                     self.queue_a11y(path.to_owned(), crate::a11y::actions::A11yAct::Focus(None));
                     true
                 } else {
-                    self.queue_a11y_delegate(i, accesskit::Action::Click)
+                    self.queue_a11y_delegate(i, rune_a11y::Action::Click)
                 }
             }
             Some("a11y_link") => {

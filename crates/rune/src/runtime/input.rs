@@ -50,8 +50,9 @@ pub(super) mod touch_machine;
 pub(super) mod user_presence;
 
 #[cfg(test)]
+mod aria_disabled_pressable_tests;
+#[cfg(test)]
 mod input_cause_tests;
-
 #[cfg(test)]
 mod substitutions_tests;
 

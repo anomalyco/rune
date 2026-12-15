@@ -47,6 +47,7 @@ mod api;
 mod drag;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 mod inspect;
+mod turn;
 
 pub(super) use api::IosApp;
 
@@ -60,33 +61,33 @@ struct PendingApp<S: 'static> {
 pub(super) struct BoxedApp<S: 'static> {
     pending: Option<PendingApp<S>>,
     pub(super) host: Option<LayerHost<S>>,
-    shared: Arc<Shared<S>>,
+    pub(super) shared: Arc<Shared<S>>,
     pub(super) color_scheme: ColorScheme,
     surface_config: super::host::IosSurfaceConfig,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_window: Option<crate::app::OnWindow>,
     on_window_released: Option<crate::app::OnWindow>,
-    on_ready: Option<crate::app::OnWindow>,
-    on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
-    on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
-    on_close: Option<fn(&mut S, &mut Tx)>,
-    on_quit: Option<fn(&mut S, &mut Tx)>,
+    pub(super) on_ready: Option<crate::app::OnWindow>,
+    pub(super) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
+    pub(super) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
+    pub(super) on_close: Option<fn(&mut S, &mut Tx)>,
+    pub(super) on_quit: Option<fn(&mut S, &mut Tx)>,
     on_edr_headroom: Option<crate::window::displays::edr::OnEdrHeadroom<S>>,
-    handle: WindowHandle,
+    pub(super) handle: WindowHandle,
     handle_events: Arc<std::sync::Mutex<Vec<crate::window::WakeEvent>>>,
-    system_chrome: crate::SystemChrome,
+    system_chrome: crate::SystemChrome, inhibit_shortcuts: bool,
     pending_system_chrome: Option<crate::SystemChrome>,
     #[cfg(feature = "accessibility")]
     root_name: String,
     announced: bool,
-    ready_notified: bool,
-    terminated: bool,
+    pub(super) ready_notified: bool,
+    pub(super) terminated: bool,
     pub(super) system_dark: bool,
     inspect_socket: Option<String>,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     inspect_deny_input: bool,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
-    presented_frames: Arc<std::sync::atomic::AtomicU64>,
+    pub(super) presented_frames: Arc<std::sync::atomic::AtomicU64>,
     accent: SystemAccent,
     reduced_motion: bool,
     increased_contrast: bool,
@@ -104,8 +105,8 @@ pub(super) struct BoxedApp<S: 'static> {
     network_status: Option<crate::NetworkStatus>,
     edr_headroom: crate::EdrHeadroom,
     incoming: Listeners,
-    remote_notifications: RemoteNotificationHost<S>,
-    menus: Option<crate::native_menu::MenuGuard>,
+    pub(super) remote_notifications: RemoteNotificationHost<S>,
+    pub(super) menus: Option<crate::native_menu::MenuGuard>,
 }
 
 impl<S: 'static> BoxedApp<S> {
@@ -113,7 +114,7 @@ impl<S: 'static> BoxedApp<S> {
         let incoming = crate::open_url::incoming::listen(&app);
         let remote_notifications = RemoteNotificationHost::from_app(&mut app);
         let color_scheme = app.color_scheme;
-        let system_chrome = app.system_chrome;
+        let (system_chrome, inhibit_shortcuts) = (app.system_chrome, app.inhibit_shortcuts);
         let surface_config = super::host::IosSurfaceConfig::from_app(&app);
         let compositor = app.compositor.take();
         let observability = app.observability.take();
@@ -153,9 +154,9 @@ impl<S: 'static> BoxedApp<S> {
             on_close,
             on_quit,
             on_edr_headroom,
-            handle: { let h = WindowHandle::new(&window_key); h.seed_system_chrome(system_chrome); h },
+            handle: { let h = WindowHandle::new(&window_key); h.seed_system_chrome(system_chrome); h.seed_inhibit_shortcuts(inhibit_shortcuts); h },
             handle_events: Arc::new(std::sync::Mutex::new(Vec::new())),
-            system_chrome,
+            system_chrome, inhibit_shortcuts,
             pending_system_chrome: None,
             #[cfg(feature = "accessibility")]
             root_name,
@@ -219,19 +220,15 @@ impl<S: 'static> BoxedApp<S> {
         }
     }
 
-    fn drain_handle_events(&mut self) {
-        let events = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.handle_events));
-        for event in events {
-            if let crate::window::WakeEvent::SystemChrome(_, chrome) = event {
-                self.handle.set_system_chrome_state(chrome);
-                if let Some(host) = self.host.as_mut() {
-                    _ = host.runtime_mut().core_mut().set_system_chrome(chrome);
-                } else if self.system_chrome != chrome {
-                    self.system_chrome = chrome;
-                    self.pending_system_chrome = Some(chrome);
-                }
+    pub(super) fn drain_handle_events(&mut self) {
+        for event in std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.handle_events)) {
+            match event {
+                crate::window::WakeEvent::SystemChrome(_, chrome) => { self.handle.set_system_chrome_state(chrome); if let Some(host) = self.host.as_mut() { _ = host.runtime_mut().core_mut().set_system_chrome(chrome); } else if self.system_chrome != chrome { self.system_chrome = chrome; self.pending_system_chrome = Some(chrome); } }
+                crate::window::WakeEvent::InhibitShortcuts(_, on) => { self.inhibit_shortcuts = on; self.handle.set_inhibit_shortcuts_state(on); if let Some(host) = self.host.as_mut() { let c = host.runtime_mut().core_mut(); _ = c.set_inhibit_shortcuts(on); _ = c.sync_shortcuts_inhibit_status(if on { crate::ShortcutsInhibitStatus::Unsupported } else { crate::ShortcutsInhibitStatus::Inactive }); } }
+                _ => {}
             }
         }
+        if let Some(host) = self.host.as_mut() && let Some(on) = host.runtime_mut().core_mut().host.window_inhibit_shortcuts.take() { self.inhibit_shortcuts = on; self.handle.set_inhibit_shortcuts_state(on); _ = host.runtime_mut().core_mut().sync_shortcuts_inhibit_status(if on { crate::ShortcutsInhibitStatus::Unsupported } else { crate::ShortcutsInhibitStatus::Inactive }); }
     }
 
     fn announce_created(&mut self) {
@@ -320,7 +317,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         {
             let rt = host.runtime_mut();
             rt.set_window_key(Some(self.handle.key()));
-            rt.core_mut().seed_system_chrome(self.system_chrome);
+            rt.core_mut().seed_system_chrome(self.system_chrome); rt.core_mut().host.inhibit_shortcuts = self.inhibit_shortcuts; if self.inhibit_shortcuts { let _ = rt.core_mut().sync_shortcuts_inhibit_status(crate::ShortcutsInhibitStatus::Unsupported); }
             rt.set_wide_color_depth(self.surface_config.wide_color_depth);
             picker::enable_host_file_dialogs(rt.core_mut());
             rt.core_mut().host.share_sheets = true;
@@ -331,9 +328,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.shared.set_visible(true);
         self.apply_env(scale);
         self.announce_created();
-        if let Some(menus) = &mut self.menus {
-            menus.drain();
-        }
+        if let Some(menus) = &mut self.menus { menus.drain(); if let Some(h) = self.host.as_mut() { menus.sync_app_menu_title(h.runtime_mut().core_mut()); } }
         crate::native_menu::ios::request_rebuild();
         Ok(())
     }
@@ -434,19 +429,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     fn trim_memory(&mut self, all: bool, memory_warning: bool) -> bool {
-        let Some(host) = &mut self.host else {
-            return false;
-        };
-        host.trim_memory(all);
-        if let Some(on_rest) = self.on_rest {
-            let _ = host.runtime_mut().update_if(|s, tx| on_rest(s, tx));
-        }
-        if memory_warning
-            && let Some(on_memory_warning) = self.on_memory_warning
-        {
-            let _ = host.runtime_mut().update_if(|s, tx| on_memory_warning(s, tx));
-        }
-        host.runtime().stale()
+        self.trim_memory_impl(all, memory_warning)
     }
 
     fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) {
@@ -462,18 +445,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     fn will_terminate(&mut self) {
-        if self.terminated {
-            return;
-        }
-        self.terminated = true;
-        if let Some(host) = &mut self.host {
-            if let Some(on_close) = self.on_close {
-                host.runtime_mut().update(|s, tx| on_close(s, tx));
-            }
-            if let Some(on_quit) = self.on_quit {
-                host.runtime_mut().update(|s, tx| on_quit(s, tx));
-            }
-        }
+        self.will_terminate_impl();
     }
 
     fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64, telemetry: crate::el::PointerTelemetry) {
@@ -640,39 +612,15 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     fn queue_keyboard_closed(&mut self, target: KeyboardTarget) { if let Some(h) = self.host.as_mut() { h.runtime_mut().core_mut().queue_keyboard_closed(target); } }
 
     fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame> {
-        self.drain_handle_events();
-        let host = self.host.as_mut()?;
-        let _ = host.receive_clipboard();
-        let _ = self.remote_notifications.drain(host.runtime_mut());
-        if let Some(menus) = &mut self.menus {
-            menus.drain();
-        }
-        let _ = self.shared.drain_window(host.runtime_mut(), |_| {});
-        if let Some(menus) = &mut self.menus {
-            menus.drain();
-        }
-        let out = host.frame_at(at);
-        if out.drew {
-            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
-            self.presented_frames.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            if !self.ready_notified {
-                self.ready_notified = true;
-                self.handle.set_ready(true);
-                if let Some(on_ready) = self.on_ready.as_mut() {
-                    on_ready(&self.handle);
-                }
-            }
-        }
-        Some(out)
+        self.frame_at_impl(at)
+    }
+
+    fn background_tick(&mut self) -> (bool, Option<f64>) {
+        self.background_tick_impl()
     }
 
     fn drain_background_remote_notifications(&mut self) {
-        if !self.remote_notifications.has_pending() {
-            return;
-        }
-        if let Some(host) = self.host.as_mut() {
-            let _ = self.remote_notifications.drain(host.runtime_mut());
-        }
+        self.drain_background_remote_notifications_impl();
     }
 
     fn take_haptics(&mut self) -> Vec<Haptic> {
@@ -714,7 +662,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     #[cfg(feature = "accessibility")]
-    fn perform_magic_tap(&mut self, target: Option<accesskit::NodeId>) -> bool {
+    fn perform_magic_tap(&mut self, target: Option<rune_a11y::NodeId>) -> bool {
         let Some(host) = &mut self.host else {
             return false;
         };

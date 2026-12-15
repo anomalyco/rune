@@ -20,10 +20,10 @@ use warm::{deliver_layer_ime, sync_layer_ime};
 use warm::layer_resize_scale;
 
 struct PreparedOverlayFrame {
-    frame: wgpu::SurfaceTexture,
-    view: wgpu::TextureView,
-    encoder: wgpu::CommandEncoder,
-    target_format: wgpu::TextureFormat,
+    frame: rune_gpu::SurfaceTexture,
+    view: rune_gpu::TextureView,
+    encoder: rune_gpu::CommandEncoder,
+    target_format: rune_gpu::TextureFormat,
     size: (u32, u32),
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     present_input: Option<crate::window::damage::PresentInput>,

@@ -85,7 +85,7 @@ fn grid_row_map_and_virtual_list_section_bookkeeping() {
     v.set_keys((0..11).map(|i| format!("k{i}")).collect(), 0, None);
     assert!(v.set_grid_layout(4, Some(Rc::clone(&full_rows))));
     assert!(!v.set_grid_layout(4, Some(Rc::clone(&full_rows))));
-    assert!(v.set_sticky_headers(Some(Rc::from([0, 6, 7]))));
+    assert!(v.set_sticky_headers(Some(Rc::from([(0, 0), (6, 0), (7, 0)]))));
 
     // Row layout at cols = 4:
     // row 0: [0]      (header 0, h=32)
@@ -126,7 +126,7 @@ fn grid_row_map_and_virtual_list_section_bookkeeping() {
     v.place(2..6);
     assert_eq!(v.range, 5..11);
     assert_eq!(v.mounted_row_range(), 2..6);
-    assert_eq!(v.pinned_header, Some(0));
+    assert_eq!(v.pinned_headers.as_slice(), &[0]);
 
     // Reflowing to cols = 2 updates row count cleanly:
     // row 0: [0], rows 1..4: 5 tiles -> 3 rows, row 4: [6], row 5: [7], rows 6..8: 3 tiles -> 2 rows = 8 rows.
@@ -660,7 +660,7 @@ fn sticky_section_header_ends_at_subsequent_non_sticky_section() {
     v.set_gap(8.0);
     v.set_keys((0..25).map(|i| format!("k{i}")).collect(), 0, None);
     assert!(v.set_grid_layout(4, Some(full_rows)));
-    assert!(v.set_sticky_headers(Some(Rc::from([0, 17, 21]))));
+    assert!(v.set_sticky_headers(Some(Rc::from([(0, 0), (17, 0), (21, 0)]))));
 
     // Row indices at cols = 4:
     // row 0: [0] hdr0 (sticky), rows 1..3: [1..6] tiles,
@@ -674,15 +674,15 @@ fn sticky_section_header_ends_at_subsequent_non_sticky_section() {
     assert_eq!(v.section_end(21), Some(v.row_end(10)));
 
     v.place(2..6);
-    assert_eq!(v.pinned_header, Some(0));
+    assert_eq!(v.pinned_headers.as_slice(), &[0]);
     v.place(3..8);
-    assert_eq!(v.pinned_header, None);
+    assert!(v.pinned_headers.is_empty());
     v.place(5..9);
-    assert_eq!(v.pinned_header, None);
+    assert!(v.pinned_headers.is_empty());
     v.place(8..12);
-    assert_eq!(v.pinned_header, Some(17));
+    assert_eq!(v.pinned_headers.as_slice(), &[17]);
     v.place(11..12);
-    assert_eq!(v.pinned_header, None);
+    assert!(v.pinned_headers.is_empty());
 
     // End-to-end headless Runtime check with mixed sticky / non-sticky / sticky sections.
     const COUNTS: [usize; 3] = [60, 80, 60];

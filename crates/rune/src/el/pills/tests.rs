@@ -1,7 +1,7 @@
 use crate::color::Color;
 use crate::el::{PillStyle, rich, text, text_input};
 use crate::text::{Span, TextSystem};
-use parley::Alignment;
+use crate::text::Alignment;
 use crate::{TextEdit, TextStyle};
 
 const INK: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
@@ -404,8 +404,8 @@ mod live {
         rt.frame(0.0);
         let a11y_styled = rt.accessibility_tree();
 
-        let field_value = |tree: &accesskit::TreeUpdate| {
-            tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::MultilineTextInput || n.role() == accesskit::Role::TextInput)
+        let field_value = |tree: &rune_a11y::TreeUpdate| {
+            tree.nodes.iter().find(|(_, n)| n.role() == rune_a11y::Role::MultilineTextInput || n.role() == rune_a11y::Role::TextInput)
                 .and_then(|(_, n)| n.value().map(str::to_owned))
         };
         assert_eq!(field_value(&a11y_styled), field_value(&a11y_plain));
@@ -622,10 +622,10 @@ mod live {
             // Accessibility value keeps the full shortcode text and adds no spurious Image child.
             let tree = rt.accessibility_tree();
             let field_node = tree.nodes.iter().find(|(_, n)| {
-                n.role() == accesskit::Role::MultilineTextInput || n.role() == accesskit::Role::TextInput
+                n.role() == rune_a11y::Role::MultilineTextInput || n.role() == rune_a11y::Role::TextInput
             }).expect("field a11y node");
             assert_eq!(field_node.1.value(), Some("oi :gato: @ada tudo"));
-            assert!(!tree.nodes.iter().any(|(_, n)| n.role() == accesskit::Role::Image), "replaced field pill emits no extra Image a11y node");
+            assert!(!tree.nodes.iter().any(|(_, n)| n.role() == rune_a11y::Role::Image), "replaced field pill emits no extra Image a11y node");
 
             // Primary and secondary clicks on the emoji image hit `emoji:gato`.
             let (ex, ey) = (img[0] + img[2] * 0.5, img[1] + img[3] * 0.5);

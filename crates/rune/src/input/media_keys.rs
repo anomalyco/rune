@@ -114,85 +114,48 @@ pub(crate) fn deliver_decoded(
 
 #[cfg(target_os = "macos")]
 mod macos {
-    #![allow(unsafe_code)]
+    #![forbid(unsafe_code)]
 
-    use objc2::rc::Retained;
-    use objc2::{ClassType, msg_send};
-    use objc2_app_kit::{NSEvent, NSView};
-    use objc2_foundation::NSObject;
-    use std::{cell::RefCell, rc::Rc};
+    use std::sync::{Arc, Mutex};
+
+    use winit::platform::macos::WindowExtMacOS;
 
     use super::{DecodedMediaKey, decode_system_defined, mods_from_macos_flags};
     use crate::edit::Mods;
 
-    /// `NSEventMaskSystemDefined` (`1 << NSEventTypeSystemDefined`, where `NSEventTypeSystemDefined = 14`).
-    const SYSTEM_DEFINED_MASK: usize = 1 << 14;
-
     pub(crate) struct MediaKeys {
-        token: Retained<NSObject>,
+        window_id: winit::window::WindowId,
         /// Decoded media key transitions, oldest first, since the last `take`.
-        events: Rc<RefCell<Vec<(DecodedMediaKey, Mods)>>>,
+        events: Arc<Mutex<Vec<(DecodedMediaKey, Mods)>>>,
     }
 
     impl MediaKeys {
-        /// Watch hardware media keys while the window showing winit's content view is key.
-        /// Consumes (`nil`) only recognized media key events while key, leaving volume,
-        /// brightness and unfocused apps untouched.
+        /// Arms hardware media-key interception directly on `window`'s `RuneView` via
+        /// `NSApplication::sendEvent:`, swallowing only recognized media keys while key.
         pub(crate) fn new(window: &winit::window::Window, wake: crate::Waker) -> Option<Self> {
-            let view: Retained<NSView> = crate::platform::macos::content_view(window)?;
-            let events = Rc::new(RefCell::new(Vec::new()));
-            let seen = events.clone();
-            let handler = block2::RcBlock::new(move |event: *mut NSEvent| -> *mut NSEvent {
-                // A panic passes the event on instead of unwinding into AppKit.
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| filter(&view, &seen, &wake, event)))
-                    .unwrap_or_else(|_| {
-                        eprintln!("rune: media key monitor panicked");
-                        event
-                    })
-            });
-            // SAFETY: the handler outlives the monitor, which `Drop` removes.
-            let token: Option<Retained<NSObject>> = unsafe {
-                msg_send![NSEvent::class(), addLocalMonitorForEventsMatchingMask: SYSTEM_DEFINED_MASK, handler: &*handler]
-            };
-            Some(Self { token: token?, events })
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&events);
+            window.set_media_key_tracking(Some(Arc::new(move |subtype, data1, flags| {
+                let Some(decoded) = decode_system_defined(subtype, data1) else {
+                    return false;
+                };
+                seen.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((decoded, mods_from_macos_flags(flags)));
+                wake();
+                true
+            })));
+            Some(Self { window_id: window.id(), events })
         }
 
         pub(crate) fn take(&self) -> Vec<(DecodedMediaKey, Mods)> {
-            std::mem::take(&mut *self.events.borrow_mut())
+            std::mem::take(&mut *self.events.lock().unwrap_or_else(|e| e.into_inner()))
         }
-    }
-
-    type Seen = Rc<RefCell<Vec<(DecodedMediaKey, Mods)>>>;
-
-    /// The monitor's answer for one event: nil when it was a media key for the key window, which
-    /// lands in `seen`, else the event itself.
-    fn filter(view: &NSView, seen: &Seen, wake: &crate::Waker, event: *mut NSEvent) -> *mut NSEvent {
-        if event.is_null() {
-            return event;
-        }
-        if !view.window().is_some_and(|w| w.isKeyWindow()) {
-            return event;
-        }
-        // SAFETY: AppKit passes a live NSEventTypeSystemDefined event on the main thread.
-        let (subtype, data1, flags): (i16, isize, usize) = unsafe {
-            (
-                msg_send![event, subtype],
-                msg_send![event, data1],
-                msg_send![event, modifierFlags],
-            )
-        };
-        let Some(decoded) = decode_system_defined(subtype, data1) else {
-            return event;
-        };
-        seen.borrow_mut().push((decoded, mods_from_macos_flags(flags)));
-        wake();
-        std::ptr::null_mut()
     }
 
     impl Drop for MediaKeys {
         fn drop(&mut self) {
-            // SAFETY: the token came from addLocalMonitorForEventsMatchingMask.
-            unsafe { let _: () = msg_send![NSEvent::class(), removeMonitor: &*self.token]; }
+            winit::platform::macos::clear_media_key_tracking(self.window_id);
         }
     }
 }

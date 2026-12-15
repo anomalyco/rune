@@ -823,7 +823,57 @@ fn macos_replacing_the_jump_menu_detaches_the_old_menus_items_on_main(mtm: objc2
 }
 
 #[cfg(target_os = "macos")]
+#[test]
+fn macos_app_menu_title_does_not_duplicate_app_menu() { crate::testing::on_main(); }
+
+#[cfg(target_os = "macos")]
+fn macos_app_menu_title_does_not_duplicate_app_menu_on_main(mtm: objc2::MainThreadMarker) {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+
+    let ns_app = NSApplication::sharedApplication(mtm);
+    ns_app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    ns_app.setMainMenu(None);
+
+    let app = app()
+        .app_menu_title("MyApp")
+        .menu_item(MenuItem::new("Settings", |_, _| {}).id("settings"))
+        .menu_item(MenuItem::new("Open", |_, _| {}).id("open").menu("File"));
+    let mut guard = MenuGuard::attach(&app.shared, false);
+    assert!(app.handle().take_menu_errors().is_empty());
+
+    let root = ns_app.mainMenu().expect("main menu installed");
+    let top_titles: Vec<String> = (0..root.numberOfItems())
+        .filter_map(|i| root.itemAtIndex(i))
+        .map(|item| default_macos::name(&item))
+        .collect();
+    assert!(
+        !top_titles.iter().any(|t| t == "MyApp"),
+        "macOS must not add a duplicate top-level menu for app_menu_title: {top_titles:?}",
+    );
+    assert!(top_titles.iter().any(|t| t == "File"), "File menu present: {top_titles:?}");
+
+    let app_sub = root
+        .itemAtIndex(0)
+        .and_then(|item| item.submenu())
+        .expect("native OS app menu at index 0");
+    let settings_count = (0..app_sub.numberOfItems())
+        .filter_map(|i| app_sub.itemAtIndex(i))
+        .filter(|item| item.title().to_string() == "Settings")
+        .count();
+    assert_eq!(settings_count, 1, "Location::App item appears once in the native app menu");
+
+    let mut rt = crate::Runtime::new((), |_, _| crate::el(), (100.0, 100.0), crate::Env::default());
+    rt.frame(0.0);
+    assert!(guard.sync_app_menu_title(rt.core_mut()));
+    assert_eq!(rt.app_menu_title(), Some("MyApp"));
+
+    drop(guard);
+    ns_app.setMainMenu(None);
+}
+
+#[cfg(target_os = "macos")]
 crate::testing::register_main_thread_tests! {
     macos_native_submenus_build_fire_and_clear => macos_native_submenus_build_fire_and_clear_on_main,
     macos_replacing_the_jump_menu_detaches_the_old_menus_items => macos_replacing_the_jump_menu_detaches_the_old_menus_items_on_main,
+    macos_app_menu_title_does_not_duplicate_app_menu => macos_app_menu_title_does_not_duplicate_app_menu_on_main,
 }

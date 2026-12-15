@@ -239,12 +239,9 @@ pub(crate) fn display_key(raw: winit::raw_window_handle::RawDisplayHandle) -> Op
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 fn window_wayland_ids(window: &winit::window::Window) -> Option<(usize, FocusOwner)> {
-    use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
-    let display = display_key(window.display_handle().ok()?.as_raw())?;
-    let surface = match window.window_handle().ok()?.as_raw() {
-        RawWindowHandle::Wayland(w) => w.surface.as_ptr() as u64,
-        _ => return None,
-    };
+    use winit::platform::wayland::WindowExtWayland;
+    let display = window.wayland_display_ptr()?.as_ptr() as usize;
+    let surface = window.wayland_surface_ptr()?.as_ptr() as u64;
     Some((display, FocusOwner(surface)))
 }
 

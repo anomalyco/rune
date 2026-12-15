@@ -20,7 +20,7 @@ use ui::{col, TextAtlas, UiInst, UiRenderer};
 const W: f32 = 640.0;
 const H: f32 = 360.0;
 const S: f32 = 2.0;
-const FMT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const FMT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba16Float;
 const EFFECTS: [&str; 15] = ["glow", "pulse", "electric", "fire", "motion", "distort", "extras", "liquid-metal", "plastic", "mesh-gradient", "dither", "grain-gradient", "fluted-glass", "fills", "fill-presets"];
 
 // ------------------------------------------------------------------ scene builder
@@ -173,32 +173,32 @@ impl<'a> B<'a> {
 // ------------------------------------------------------------------ GPU
 
 struct Ctx {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    device: rune_gpu::Device,
+    queue: rune_gpu::Queue,
     ui: UiRenderer,
     fx: FxRenderer,
     atlas: TextAtlas,
-    scene: wgpu::Texture,
-    scene_view: wgpu::TextureView,
-    backdrop: wgpu::Texture,
-    backdrop_view: wgpu::TextureView,
+    scene: rune_gpu::Texture,
+    scene_view: rune_gpu::TextureView,
+    backdrop: rune_gpu::Texture,
+    backdrop_view: rune_gpu::TextureView,
     out: Offscreen,
     pyramid: MaskPyramid,
-    src: Option<(wgpu::Texture, wgpu::TextureView, [u32; 2])>,
-    resolve: wgpu::RenderPipeline,
-    resolve_bg: wgpu::BindGroup,
+    src: Option<(rune_gpu::Texture, rune_gpu::TextureView, [u32; 2])>,
+    resolve: rune_gpu::RenderPipeline,
+    resolve_bg: rune_gpu::BindGroup,
     timestamps: bool,
     w: u32,
     h: u32,
 }
 
-fn tex(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> (wgpu::Texture, wgpu::TextureView) {
-    let t = device.create_texture(&wgpu::TextureDescriptor {
+fn tex(device: &rune_gpu::Device, w: u32, h: u32, format: rune_gpu::TextureFormat, usage: rune_gpu::TextureUsages) -> (rune_gpu::Texture, rune_gpu::TextureView) {
+    let t = device.create_texture(&rune_gpu::TextureDescriptor {
         label: None,
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
         usage,
         view_formats: &[],
@@ -207,14 +207,14 @@ fn tex(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat, usage
     (t, v)
 }
 
-fn pass<'e>(enc: &'e mut wgpu::CommandEncoder, view: &'e wgpu::TextureView, clear: Option<wgpu::Color>, ts: Option<wgpu::RenderPassTimestampWrites<'e>>) -> wgpu::RenderPass<'e> {
-    enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+fn pass<'e>(enc: &'e mut rune_gpu::CommandEncoder, view: &'e rune_gpu::TextureView, clear: Option<rune_gpu::Color>, ts: Option<rune_gpu::RenderPassTimestampWrites<'e>>) -> rune_gpu::RenderPass<'e> {
+    enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
         label: None,
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
             view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load: clear.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear), store: wgpu::StoreOp::Store },
+            ops: rune_gpu::Operations { load: clear.map_or(rune_gpu::LoadOp::Load, rune_gpu::LoadOp::Clear), store: rune_gpu::StoreOp::Store },
         })],
         depth_stencil_attachment: None,
         timestamp_writes: ts,
@@ -226,39 +226,57 @@ fn pass<'e>(enc: &'e mut wgpu::CommandEncoder, view: &'e wgpu::TextureView, clea
 impl Ctx {
     fn new(w: u32, h: u32) -> Ctx {
         let Gpu { adapter, device, queue, .. } = Gpu::headless();
-        let timestamps = device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let timestamps = device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY);
         eprintln!("adapter: {:?} timestamps={timestamps}", adapter.get_info().name);
         let ui = UiRenderer::new(&device, FMT);
         let fx = FxRenderer::new(&device, FMT, FxOptions { dither: false });
-        let u = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC;
+        let u = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_SRC;
         let (scene, scene_view) = tex(&device, w, h, FMT, u);
-        let (backdrop, backdrop_view) = tex(&device, w, h, FMT, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
-        let out = Offscreen::with_format(&device, w, h, wgpu::TextureFormat::Rgba8Unorm);
+        let (backdrop, backdrop_view) = tex(&device, w, h, FMT, rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST);
+        let out = Offscreen::with_format(&device, w, h, rune_gpu::TextureFormat::Rgba8Unorm);
         let pyramid = MaskPyramid::new(&device, w, h);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("resolve"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("resolve.wgsl").into()),
+            source: rune_gpu::ShaderSource::Wgsl(include_str!("resolve.wgsl").into()),
         });
-        let resolve = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let resolve_bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("resolve"),
-            layout: None,
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+            entries: &[rune_gpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Texture {
+                    sample_type: rune_gpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: rune_gpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let resolve_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+            label: Some("resolve"),
+            bind_group_layouts: &[Some(&resolve_bgl)],
+            immediate_size: 0,
+        });
+        let resolve = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
+            label: Some("resolve"),
+            layout: Some(&resolve_layout),
+            vertex: rune_gpu::VertexState { module: &module, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(rune_gpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs_resolve"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(rune_gpu::ColorTargetState { format: rune_gpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: rune_gpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
             cache: None,
         });
-        let resolve_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let resolve_bg = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: None,
-            layout: &resolve.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&scene_view) }],
+            layout: &resolve_bgl,
+            entries: &[rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(&scene_view) }],
         });
         Ctx {
             device,
@@ -294,12 +312,12 @@ impl Ctx {
         if let Some(r) = src_rect {
             let sz = [((r.w + 2.0 * SRC_PAD) * S) as u32, ((r.h + 2.0 * SRC_PAD) * S) as u32];
             if self.src.as_ref().is_none_or(|s| s.2 != sz) {
-                let (t, v) = tex(&self.device, sz[0], sz[1], FMT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
+                let (t, v) = tex(&self.device, sz[0], sz[1], FMT, rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING);
                 self.src = Some((t, v, sz));
             }
         }
         let src_view = self.src.as_ref().map(|s| &s.1);
-        let mut sources: Vec<&wgpu::TextureView> = vec![&self.pyramid.view];
+        let mut sources: Vec<&rune_gpu::TextureView> = vec![&self.pyramid.view];
         if let Some(v) = src_view {
             sources.push(v);
         }
@@ -308,7 +326,7 @@ impl Ctx {
         self.fx.prepare_with_encoder(&self.device, &self.queue, &mut enc, &frame, &slots);
         if !mask.is_empty() {
             {
-                let mut p = pass(&mut enc, &self.pyramid.levels[0], Some(wgpu::Color::TRANSPARENT), None);
+                let mut p = pass(&mut enc, &self.pyramid.levels[0], Some(rune_gpu::Color::TRANSPARENT), None);
                 self.ui.draw(&mut p, mask_r.clone());
             }
             self.fx.build_mips(&self.device, &mut enc, &self.pyramid);
@@ -316,11 +334,11 @@ impl Ctx {
         if let Some(s) = &self.src
             && !src.is_empty()
         {
-            let mut p = pass(&mut enc, &s.1, Some(wgpu::Color::TRANSPARENT), None);
+            let mut p = pass(&mut enc, &s.1, Some(rune_gpu::Color::TRANSPARENT), None);
             self.ui.draw(&mut p, src_r.clone());
         }
         {
-            let _ = pass(&mut enc, &self.scene_view, Some(wgpu::Color::BLACK), None);
+            let _ = pass(&mut enc, &self.scene_view, Some(rune_gpu::Color::BLACK), None);
         }
         for op in &ops {
             match op {
@@ -334,12 +352,12 @@ impl Ctx {
                     self.fx.draw_layer(&mut p, *i);
                 }
                 Op::Backdrop => {
-                    enc.copy_texture_to_texture(self.scene.as_image_copy(), self.backdrop.as_image_copy(), wgpu::Extent3d { width: self.w, height: self.h, depth_or_array_layers: 1 });
+                    enc.copy_texture_to_texture(self.scene.as_image_copy(), self.backdrop.as_image_copy(), rune_gpu::Extent3d { width: self.w, height: self.h, depth_or_array_layers: 1 });
                 }
             }
         }
         {
-            let mut p = pass(&mut enc, &self.out.view, Some(wgpu::Color::BLACK), None);
+            let mut p = pass(&mut enc, &self.out.view, Some(rune_gpu::Color::BLACK), None);
             p.set_pipeline(&self.resolve);
             p.set_bind_group(0, &self.resolve_bg, &[]);
             p.draw(0..3, 0..1);
@@ -486,23 +504,23 @@ fn timings() -> String {
     if !ctx.timestamps {
         return "timestamp queries unavailable on this adapter\n".into();
     }
-    let (_st, src_view) = tex(&ctx.device, 808, 408, FMT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
-    let qs = ctx.device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: 64 });
-    let qbuf = ctx.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 512, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
-    let rbuf = ctx.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 512, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    let (_st, src_view) = tex(&ctx.device, 808, 408, FMT, rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING);
+    let qs = ctx.device.create_query_set(&rune_gpu::QuerySetDescriptor { label: None, ty: rune_gpu::QueryType::Timestamp, count: 64 });
+    let qbuf = ctx.device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size: 512, usage: rune_gpu::BufferUsages::QUERY_RESOLVE | rune_gpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+    let rbuf = ctx.device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size: 512, usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     let period = ctx.queue.get_timestamp_period() as f64;
     let mut out = String::from("| effect | covered px (2x) | reads/px | noise/px | backdrop | GPU ms per draw (median; 10 draws/pass) |\n|---|---:|---:|---:|:-:|---:|\n");
     for (name, layer) in timing_layers() {
         let layers = [layer];
-        let sources: Vec<&wgpu::TextureView> = vec![&ctx.pyramid.view, &src_view];
+        let sources: Vec<&rune_gpu::TextureView> = vec![&ctx.pyramid.view, &src_view];
         let frame = FxFrame { viewport: [w, h], scale: S, layers: &layers, backdrop: Some(&ctx.backdrop_view), sources: &sources };
         let stats = ctx.fx.prepare(&ctx.device, &ctx.queue, &frame);
         let mut samples = Vec::with_capacity(24);
         for round in 0..4 {
             let mut enc = ctx.device.create_command_encoder(&Default::default());
             for k in 0..8u32 {
-                let tw = wgpu::RenderPassTimestampWrites { query_set: &qs, beginning_of_pass_write_index: Some(k * 2), end_of_pass_write_index: Some(k * 2 + 1) };
-                let mut p = pass(&mut enc, &ctx.scene_view, Some(wgpu::Color::BLACK), Some(tw));
+                let tw = rune_gpu::RenderPassTimestampWrites { query_set: &qs, beginning_of_pass_write_index: Some(k * 2), end_of_pass_write_index: Some(k * 2 + 1) };
+                let mut p = pass(&mut enc, &ctx.scene_view, Some(rune_gpu::Color::BLACK), Some(tw));
                 for _ in 0..DRAWS {
                     ctx.fx.draw_layer(&mut p, 0);
                 }
@@ -511,8 +529,8 @@ fn timings() -> String {
             enc.copy_buffer_to_buffer(&qbuf, 0, &rbuf, 0, 128);
             ctx.queue.submit([enc.finish()]);
             let sl = rbuf.slice(..128);
-            sl.map_async(wgpu::MapMode::Read, |_| {});
-            ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            sl.map_async(rune_gpu::MapMode::Read, |_| {});
+            ctx.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
             {
                 let d = sl.get_mapped_range().unwrap();
                 let v: &[u64] = bytemuck::cast_slice(&d);

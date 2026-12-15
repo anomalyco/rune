@@ -6,15 +6,15 @@ use crate::frame::host_step::Acquire;
 use crate::platform::embed_frame::{EmbedSurfaceEvent, EmbedSurfaceHealth};
 use crate::window::Missed;
 
-fn test_config(width: u32, height: u32) -> wgpu::SurfaceConfiguration {
-    wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+fn test_config(width: u32, height: u32) -> rune_gpu::SurfaceConfiguration {
+    rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Rgba8Unorm,
         width,
         height,
-        present_mode: wgpu::PresentMode::Fifo,
+        present_mode: rune_gpu::PresentMode::Fifo,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Auto,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Auto,
         view_formats: Vec::new(),
         color_space: Default::default(),
     }
@@ -191,7 +191,7 @@ fn apply_resize_config_commits_accepted_dimensions_and_skips_unchanged_size() {
 
 #[test]
 fn select_surface_alpha_follows_transparent_option_and_backend() {
-    use wgpu::{Backend, CompositeAlphaMode};
+    use rune_gpu::{Backend, CompositeAlphaMode};
 
     // Opaque default keeps Auto on both Vulkan and GLES even when a translucent mode is offered.
     assert_eq!(
@@ -235,7 +235,7 @@ fn select_surface_alpha_follows_transparent_option_and_backend() {
 
 #[test]
 fn apply_alpha_config_commits_accepted_mode_and_preserves_prior_on_refusal() {
-    use wgpu::CompositeAlphaMode;
+    use rune_gpu::CompositeAlphaMode;
 
     let mut config = test_config(1080, 1920);
     assert_eq!(config.alpha_mode, CompositeAlphaMode::Auto);
@@ -311,11 +311,11 @@ fn select_android_gpu_and_surface_uses_vulkan_without_probing_gl() {
             backend
         },
         |_, backend| Ok(format!("surface:{backend:?}")),
-        |_, _, backend| Ok((format!("gpu:{backend:?}"), wgpu::Backend::Vulkan, true)),
+        |_, _, backend| Ok((format!("gpu:{backend:?}"), rune_gpu::Backend::Vulkan, true)),
     )
     .expect("Vulkan should succeed on first attempt");
 
-    assert_eq!(*probed.borrow(), [wgpu::Backends::VULKAN], "GL must not be probed when Vulkan succeeds");
+    assert_eq!(*probed.borrow(), [rune_gpu::Backends::VULKAN], "GL must not be probed when Vulkan succeeds");
     assert_eq!(gpu, "gpu:Backends(VULKAN)");
     assert_eq!(surface, "surface:Backends(VULKAN)");
 }
@@ -330,20 +330,20 @@ fn select_android_gpu_and_surface_falls_back_to_gl_after_vulkan_surface_error() 
             backend
         },
         |_, backend| {
-            if backend == wgpu::Backends::VULKAN {
+            if backend == rune_gpu::Backends::VULKAN {
                 Err("vkCreateAndroidSurfaceKHR unavailable".into())
             } else {
                 Ok("egl-surface")
             }
         },
         |_, _, backend| {
-            assert_eq!(backend, wgpu::Backends::GL);
-            Ok(("gles-gpu", wgpu::Backend::Gl, true))
+            assert_eq!(backend, rune_gpu::Backends::GL);
+            Ok(("gles-gpu", rune_gpu::Backend::Gl, true))
         },
     )
     .expect("GL fallback should succeed after Vulkan surface failure");
 
-    assert_eq!(*probed.borrow(), [wgpu::Backends::VULKAN, wgpu::Backends::GL]);
+    assert_eq!(*probed.borrow(), [rune_gpu::Backends::VULKAN, rune_gpu::Backends::GL]);
     assert_eq!(gpu, "gles-gpu");
     assert_eq!(surface, "egl-surface");
 }
@@ -378,10 +378,10 @@ fn select_android_gpu_and_surface_drops_failed_vulkan_surface_before_probing_gl(
             })
         },
         |_, _, backend| {
-            if backend == wgpu::Backends::VULKAN {
+            if backend == rune_gpu::Backends::VULKAN {
                 Err("no GPU adapter: Vulkan disabled".into())
             } else {
-                Ok((DropLog::new(&log, "gpu:gl"), wgpu::Backend::Gl, true))
+                Ok((DropLog::new(&log, "gpu:gl"), rune_gpu::Backend::Gl, true))
             }
         },
     );
@@ -407,7 +407,7 @@ fn select_android_gpu_and_surface_rejects_mixed_backend_and_unsupported_surface(
         |_, backend| Ok(DropLog::new(&log, format!("surface:{backend:?}"))),
         |_, _, backend| {
             let gpu = DropLog::new(&log, format!("gpu:{backend:?}"));
-            Ok((gpu, wgpu::Backend::Gl, true))
+            Ok((gpu, rune_gpu::Backend::Gl, true))
         },
     );
     assert!(res.is_ok(), "matching GL attempt must succeed after rejecting mismatched Vulkan/GL pairing");
@@ -421,10 +421,10 @@ fn select_android_gpu_and_surface_rejects_mixed_backend_and_unsupported_surface(
 
     // Unsupported surface on Vulkan is rejected with a clear message.
     let unsupported_err = select_android_gpu_and_surface(
-        &[wgpu::Backends::VULKAN],
+        &[rune_gpu::Backends::VULKAN],
         |b| b,
         |_, _| Ok(()),
-        |_, _, _| Ok(((), wgpu::Backend::Vulkan, false)),
+        |_, _, _| Ok(((), rune_gpu::Backend::Vulkan, false)),
     )
     .expect_err("unsupported surface must be rejected");
     assert!(unsupported_err.contains("does not support ANativeWindow surface"), "{unsupported_err}");
@@ -433,25 +433,25 @@ fn select_android_gpu_and_surface_rejects_mixed_backend_and_unsupported_surface(
 #[test]
 fn select_android_gpu_and_surface_rejects_combined_or_empty_masks_and_reports_all_errors() {
     let mut created_surfaces = 0usize;
-    let err = select_android_gpu_and_surface::<wgpu::Backends, (), ()>(
-        &[wgpu::Backends::all(), wgpu::Backends::VULKAN | wgpu::Backends::GL, wgpu::Backends::empty()],
+    let err = select_android_gpu_and_surface::<rune_gpu::Backends, (), ()>(
+        &[rune_gpu::Backends::all(), rune_gpu::Backends::VULKAN | rune_gpu::Backends::GL, rune_gpu::Backends::empty()],
         |b| b,
         |_, _| {
             created_surfaces += 1;
             Ok(())
         },
-        |_, _, _| Ok(((), wgpu::Backend::Vulkan, true)),
+        |_, _, _| Ok(((), rune_gpu::Backend::Vulkan, true)),
     )
     .expect_err("non-single-backend masks must be rejected");
     assert_eq!(created_surfaces, 0, "mixed backend masks must never create an ANativeWindow surface");
     assert!(err.contains("expected a single backend mask"), "{err}");
 
-    let both_failed = select_android_gpu_and_surface::<wgpu::Backends, (), ()>(
+    let both_failed = select_android_gpu_and_surface::<rune_gpu::Backends, (), ()>(
         &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
         |b| b,
         |_, _| Ok(()),
         |_, _, backend| {
-            if backend == wgpu::Backends::VULKAN {
+            if backend == rune_gpu::Backends::VULKAN {
                 Err("vk-missing".into())
             } else {
                 Err("egl-bad-alloc".into())
@@ -465,19 +465,19 @@ fn select_android_gpu_and_surface_rejects_combined_or_empty_masks_and_reports_al
 
 #[test]
 fn android_backend_instance_cache_isolates_vulkan_and_gl_instances() {
-    let mut cache: Vec<(wgpu::Backends, bool, usize)> = Vec::new();
+    let mut cache: Vec<(rune_gpu::Backends, bool, usize)> = Vec::new();
     let mut next_id = 0usize;
-    let mut fetch = |backend: wgpu::Backends| {
+    let mut fetch = |backend: rune_gpu::Backends| {
         crate::gpu::health::cached_instance(&mut cache, backend, false, |_| true, || {
             next_id += 1;
             (next_id, false)
         })
     };
 
-    let vk_first = fetch(wgpu::Backends::VULKAN);
-    let gl_first = fetch(wgpu::Backends::GL);
-    let vk_second = fetch(wgpu::Backends::VULKAN);
-    let gl_second = fetch(wgpu::Backends::GL);
+    let vk_first = fetch(rune_gpu::Backends::VULKAN);
+    let gl_first = fetch(rune_gpu::Backends::GL);
+    let vk_second = fetch(rune_gpu::Backends::VULKAN);
+    let gl_second = fetch(rune_gpu::Backends::GL);
 
     assert_ne!(vk_first, gl_first, "Vulkan and GL must use separate cached wgpu instances");
     assert_eq!(vk_first, vk_second, "repeat Vulkan lookup must reuse cached instance");
@@ -489,7 +489,7 @@ fn android_backend_instance_cache_isolates_vulkan_and_gl_instances() {
 #[test]
 fn android_choreographer_pacing_prefers_mailbox_without_tearing_fallback() {
     use super::ANDROID_FRAME_CALLBACK_PACED;
-    use wgpu::PresentMode::{AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
 
     assert!(ANDROID_FRAME_CALLBACK_PACED, "RuneView drives every frame from Choreographer");
     assert_eq!(crate::window::present_mode(&[Mailbox, Fifo], ANDROID_FRAME_CALLBACK_PACED), Mailbox);
@@ -509,19 +509,19 @@ fn android_choreographer_pacing_prefers_mailbox_without_tearing_fallback() {
 fn android_present_offload_policy_guards_vulkan_plain_healthy_frames() {
     use super::{can_offload_present, can_offload_surface_present};
 
-    assert!(can_offload_present(wgpu::Backend::Vulkan, true, false));
-    assert!(!can_offload_present(wgpu::Backend::Gl, true, false), "GLES stays inline to avoid EGL thread-context contention");
-    assert!(!can_offload_present(wgpu::Backend::Vulkan, false, false), "non-plain submits with pending video waits stay inline");
-    assert!(!can_offload_present(wgpu::Backend::Vulkan, true, true), "lost GPU devices stay inline");
-    assert!(!can_offload_present(wgpu::Backend::Noop, true, false));
+    assert!(can_offload_present(rune_gpu::Backend::Vulkan, true, false));
+    assert!(!can_offload_present(rune_gpu::Backend::Gl, true, false), "GLES stays inline to avoid EGL thread-context contention");
+    assert!(!can_offload_present(rune_gpu::Backend::Vulkan, false, false), "non-plain submits with pending video waits stay inline");
+    assert!(!can_offload_present(rune_gpu::Backend::Vulkan, true, true), "lost GPU devices stay inline");
+    assert!(!can_offload_present(rune_gpu::Backend::Noop, true, false));
 
     // First frame on every newly attached surface stays inline so slow software Vulkan completes
     // submit + present before on_ready and warm_effects() run; steady-state frames still offload.
-    assert!(!can_offload_surface_present(wgpu::Backend::Vulkan, true, false, false));
-    assert!(can_offload_surface_present(wgpu::Backend::Vulkan, true, false, true));
-    assert!(!can_offload_surface_present(wgpu::Backend::Gl, true, false, true));
-    assert!(!can_offload_surface_present(wgpu::Backend::Vulkan, false, false, true));
-    assert!(!can_offload_surface_present(wgpu::Backend::Vulkan, true, true, true));
+    assert!(!can_offload_surface_present(rune_gpu::Backend::Vulkan, true, false, false));
+    assert!(can_offload_surface_present(rune_gpu::Backend::Vulkan, true, false, true));
+    assert!(!can_offload_surface_present(rune_gpu::Backend::Gl, true, false, true));
+    assert!(!can_offload_surface_present(rune_gpu::Backend::Vulkan, false, false, true));
+    assert!(!can_offload_surface_present(rune_gpu::Backend::Vulkan, true, true, true));
 }
 
 #[test]
@@ -586,15 +586,15 @@ fn select_android_gpu_and_surface_configured_falls_back_to_gl_after_vulkan_confi
             })
         },
         |_, _, backend| {
-            let actual = if backend == wgpu::Backends::VULKAN {
-                wgpu::Backend::Vulkan
+            let actual = if backend == rune_gpu::Backends::VULKAN {
+                rune_gpu::Backend::Vulkan
             } else {
-                wgpu::Backend::Gl
+                rune_gpu::Backend::Gl
             };
             Ok((DropLog::new(&log, format!("gpu:{backend:?}")), actual, true))
         },
         |_, _, backend| {
-            if backend == wgpu::Backends::VULKAN {
+            if backend == rune_gpu::Backends::VULKAN {
                 Err("the GPU device was lost (576x1280, Rgba8Unorm, Auto, Mailbox)".into())
             } else {
                 Ok("gles-swapchain")
@@ -634,11 +634,11 @@ fn select_android_gpu_and_surface_configured_keeps_healthy_vulkan_and_reports_al
             backend
         },
         |_, backend| Ok(format!("surface:{backend:?}")),
-        |_, _, backend| Ok((format!("gpu:{backend:?}"), wgpu::Backend::Vulkan, true)),
+        |_, _, backend| Ok((format!("gpu:{backend:?}"), rune_gpu::Backend::Vulkan, true)),
         |_, _, backend| Ok(format!("configured:{backend:?}")),
     )
     .expect("healthy Vulkan must succeed");
-    assert_eq!(probed, [wgpu::Backends::VULKAN]);
+    assert_eq!(probed, [rune_gpu::Backends::VULKAN]);
     assert_eq!(gpu, "gpu:Backends(VULKAN)");
     assert_eq!(surface, "surface:Backends(VULKAN)");
     assert_eq!(configured, "configured:Backends(VULKAN)");
@@ -660,11 +660,11 @@ fn select_android_gpu_and_surface_configured_keeps_healthy_vulkan_and_reports_al
             Ok(ActiveGuard(std::rc::Rc::clone(&active)))
         },
         |_, _, backend| {
-            let actual = if backend == wgpu::Backends::VULKAN { wgpu::Backend::Vulkan } else { wgpu::Backend::Gl };
+            let actual = if backend == rune_gpu::Backends::VULKAN { rune_gpu::Backend::Vulkan } else { rune_gpu::Backend::Gl };
             Ok(((), actual, true))
         },
         |_, _, backend| {
-            if backend == wgpu::Backends::VULKAN {
+            if backend == rune_gpu::Backends::VULKAN {
                 Err("vkCreateSwapchainKHR OOM".into())
             } else {
                 Err("eglCreateWindowSurface failed".into())
@@ -697,7 +697,7 @@ fn report_android_backend_fallback_emits_degraded_gpu_adapter_fallback_diagnosti
     });
 
     super::report_android_backend_fallback(
-        wgpu::Backends::GL,
+        rune_gpu::Backends::GL,
         "Vulkan: the GPU device was lost (576x1280, Rgba8Unorm, Auto, Mailbox)",
     );
 
@@ -714,7 +714,7 @@ fn report_android_backend_fallback_emits_degraded_gpu_adapter_fallback_diagnosti
 fn resolve_android_prewarm_effects_defaults_hardware_vulkan_to_all_and_honors_opt_out() {
     use crate::platform::android::prewarm::resolve_android_prewarm_effects;
     use crate::PrewarmEffects;
-    use wgpu::{Backend, DeviceType};
+    use rune_gpu::{Backend, DeviceType};
 
     // Unconfigured app defaults to ALL | SECONDARY on Android hardware Vulkan.
     let expected_android = PrewarmEffects::ALL.with(PrewarmEffects::SECONDARY);
@@ -861,7 +861,7 @@ fn android_present_mode_forwards_builder_and_ignores_env_and_no_vsync() {
     use crate::runtime::{SharedState, SharedWindowDefaults};
     use crate::window::{WindowHandle, resolve_present_mode};
     use crate::{App, AppSpec, SharedWindowSpec, WindowSpec, el};
-    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
 
     let mk_spec = || AppSpec::new("Test", (360.0, 800.0), || (), |_, _| el());
 

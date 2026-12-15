@@ -10,7 +10,7 @@ pub(super) struct NodePaint<'a> {
     pub(super) now: f64,
     pub(super) pinh: &'a Inh,
     pub(super) pinh_clip: [f32; 4],
-    pub(super) pcold: &'a InhCold,
+    pub(super) pcold_buf: Option<&'a InhCold>,
     pub(super) r: [f32; 4],
     pub(super) r_exact: [f32; 4],
     pub(super) raw_edges: [f32; 4],
@@ -69,7 +69,7 @@ pub(super) struct NodePaint<'a> {
 impl RuntimeCore {
     pub(super) fn paint_node_box(&mut self, node: NodePaint<'_>) -> (Option<usize>, Option<usize>, [f32; 4]) {
         let NodePaint {
-            i, s, now, pinh, pinh_clip, pcold, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
+            i, s, now, pinh, pinh_clip, pcold_buf, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
             radii, w, h, sc, scale_ratio, baked_stroke_scale, o, base_own, hairline_alpha, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin, rounded,
             vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion, scale_lands_at_one,
             snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer,
@@ -85,7 +85,7 @@ impl RuntimeCore {
         let srgb = self.paint.srgb_blend;
         // Subtree blur runs once after rasterization, never on each primitive as well.
         let (blur, k_px, target_s) = (0.0, sc * s, s * scale_ratio);
-        let (stroke_sc, stroke_user_sc) = if n.vis.resolve_screen_units(pcold.screen_units).non_scaling_strokes && sc > 1e-6 * scale_ratio {
+        let (stroke_sc, stroke_user_sc) = if n.vis.resolve_screen_units(pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)).screen_units).non_scaling_strokes && sc > 1e-6 * scale_ratio {
             (scale_ratio, 1.0)
         } else if scale_ratio == 1.0 {
             let ss = sc * baked_stroke_scale;
@@ -157,13 +157,14 @@ impl RuntimeCore {
         // `finish_node_paint` applies `ColorMatrix`, `fade`, and `pcold.rounded` after shadow
         // emission; only mark the caster opaque when none of those can lower its interior alpha
         // below 1.0 and expose a punched shadow hole.
-        let matrix_opaque = n.vis.resolve_color_matrix(pcold.color_matrix).is_none_or(|m| {
+        let (pc_cm, pc_rounded) = { let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)); (pc.color_matrix, pc.rounded) };
+        let matrix_opaque = n.vis.resolve_color_matrix(pc_cm).is_none_or(|m| {
             let c = m.as_slice();
             c[15] == 0.0 && c[16] == 0.0 && c[17] == 0.0 && c[18].is_finite() && c[19].is_finite() && c[18] + c[19] >= 1.0
         });
         let box_rect = [r[0], r[1], w, h];
         let box_shape = if n.vis_flags.continuous_corners() { radii.map(|v| -v) } else { radii };
-        let round_opaque = shadow_paint::own_round_preserves_opaque_caster(box_rect, box_shape, pcold.rounded, rounded);
+        let round_opaque = shadow_paint::own_round_preserves_opaque_caster(box_rect, box_shape, pc_rounded, rounded);
         let opaque = solid && o >= 1.0 && slant == 0.0 && n.vis.gradient.is_none() && n.vis.radial.is_none() && !n.vis.has_surface()
             && fade == [0.0; 4] && round_opaque && matrix_opaque;
         let see_through = casts && fill_a < 1.0 && (fill_a > 0.0 || n.vis.shadow_outside);
@@ -505,7 +506,7 @@ impl RuntimeCore {
         if !effect_emitted && let Some(effect) = n.vis.effect {
             let fade = crate::render::pack_fade(fade, clip, clip);
             let before_effect = self.instances.len();
-            faded_slot = paint_slots::push_effect(&mut self.instances, (effect, mark), ([r[0], r[1], w, h], radii, clip, fade), (s, sc), o, slant);
+            faded_slot = paint_slots::push_effect(&mut self.instances, &mut self.paint.effect_backdrops, (effect, mark), ([r[0], r[1], w, h], radii, clip, fade), (s, sc), o, slant);
             if self.instances.len() > before_effect {
                 self.paint.has_compositor_markers = true;
             }
@@ -549,13 +550,17 @@ impl RuntimeCore {
             && cover.is_none()
             && n.handlers.get().is_none() && n.focus.get().is_none()
             && !n.vis_flags.hit() && n.help.is_none();
-        let rigid = [pixel_snap::quantize_px(pinh.rigid[0] * s), scroll_pose::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s)];
-        let eff_shift = pixel_snap::rigid_shift_px(rigid, pcold.rigid_corr, pcold.rigid_gliding);
+        let (pc_rigid_err, pc_phase, pc_phase_err, pc_corr, pc_gliding, pc_still, pc_contain, pc_steady, pc_anchor, pc_anchor_to, pc_snap_off, pc_snap_parent) = {
+            let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
+            (pc.scroll_rigid_err, pc.snap_phase, pc.snap_phase_err, pc.rigid_corr, pc.rigid_gliding, pc.still, pc.snap_contain, pc.snap_steady, pc.anchor, pc.anchor_to, pc.snap_offset, pc.snap_parent)
+        };
+        let rigid = [pixel_snap::quantize_px(pinh.rigid[0] * s), scroll_pose::quantize_rigid_y(pinh.rigid[1], pc_rigid_err, pc_phase, pc_phase_err, s)];
+        let eff_shift = pixel_snap::rigid_shift_px(rigid, pc_corr, pc_gliding);
         let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
-        let moving_to_one = scale_motion == ScaleMotion::Moving && scale_lands_at_one && (pcold.still.0 - 1.0).abs() <= 1e-5;
-        let contain_px = pcold.snap_contain.map(|v| v * s);
+        let moving_to_one = scale_motion == ScaleMotion::Moving && scale_lands_at_one && (pc_still.0 - 1.0).abs() <= 1e-5;
+        let contain_px = pc_contain.map(|v| v * s);
         let contain_shift = [(contain_px[0] + 0.5).floor() - contain_px[0], (contain_px[1] + 0.5).floor() - contain_px[1]];
-        let steady = pcold.snap_steady.map(|v| pixel_snap::quantize_px(v * s));
+        let steady = pc_steady.map(|v| pixel_snap::quantize_px(v * s));
         let rigid_shift: [f32; 2] = core::array::from_fn(|a| {
             let (rg, st) = (rigid[a], steady[a]);
             (eff_shift[a] - rg) - ((st + 0.5).floor() - st) + contain_shift[a]
@@ -604,8 +609,8 @@ impl RuntimeCore {
         };
         let has_leaf = n.text().is_some() || n.vis.icon.is_some() || n.vis.cold.get().is_some_and(|c| c.shape.is_some() || c.shape_builder.is_some());
         let still_exact = (moving_to_one && cover.is_none() && has_leaf).then(|| {
-            let (_, sa, sat) = pcold.still;
-            if (sc - 1.0).abs() <= 1e-5 && pcold.anchor == sa && pcold.anchor_to == sat && own_off_will_snap.is_none() {
+            let (_, sa, sat) = pc_still;
+            if (sc - 1.0).abs() <= 1e-5 && pc_anchor == sa && pc_anchor_to == sat && own_off_will_snap.is_none() {
                 return r_exact;
             }
             let mut sr_pt = if sa != sat {
@@ -630,7 +635,7 @@ impl RuntimeCore {
                 sr_pt.map(|v| v * s)
             } else {
                 let mut sx = sr_pt.map(|v| grid(v, s) * s);
-                let mut od = if n.above.is_none() { pcold.snap_offset } else { [0.0; 2] };
+                let mut od = if n.above.is_none() { pc_snap_off } else { [0.0; 2] };
                 if let Some(own) = own_off_will_snap {
                     od[0] += own[0];
                     od[1] += own[1];
@@ -648,7 +653,7 @@ impl RuntimeCore {
             let still_snapped = if unscaled && snap_rest.is_some() && still_exact == r_exact {
                 r
             } else if snaps && !snap_disabled {
-                pixel_snap::snap_with_shift(still_exact, [0.0; 4], rigid, eff_shift, pcold.snap_parent.map(|p| p.rest()), |_, c| c).0
+                pixel_snap::snap_with_shift(still_exact, [0.0; 4], rigid, eff_shift, pc_snap_parent.map(|p| p.rest()), |_, c| c).0
             } else {
                 still_exact
             };
@@ -694,7 +699,7 @@ impl RuntimeCore {
                 rotated,
                 rigid,
                 rigid_shift: eff_shift,
-                rigid_gliding: pcold.rigid_gliding,
+                rigid_gliding: pc_gliding,
                 snaps,
                 radii,
                 sc, stroke_sc,
@@ -708,7 +713,7 @@ impl RuntimeCore {
                 loop_value,
                 cover,
                 scale_motion,
-                rest: pcold.still.0,
+                rest: pc_still.0,
                 still_exact,
                 still_r,
                 moving_to_one,
@@ -744,7 +749,8 @@ impl RuntimeCore {
             });
         }
         if self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) {
-            self.paint_dot_cycle(paint_keep::cycle::dot_cycle::DotCyclePaint { i, r, w, h, sc, o, hairline_alpha, effective_opacity, base_opacity, pinh, pcold, content_clip, fade, vp, mark, isolate, in_cache, skip_paint, in_open_layer, loop_vis, turn_index, direct_shape_turn, cover });
+            let pc_dc = pcold_buf.copied().unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
+            self.paint_dot_cycle(paint_keep::cycle::dot_cycle::DotCyclePaint { i, r, w, h, sc, o, hairline_alpha, effective_opacity, base_opacity, pinh, pcold: &pc_dc, content_clip, fade, vp, mark, isolate, in_cache, skip_paint, in_open_layer, loop_vis, turn_index, direct_shape_turn, cover });
         }
         if has_web_image {
             self.record_web_image(i, r, radii, border_inset, effective_opacity, pinh_clip, content_clip, turn_index);

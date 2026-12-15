@@ -56,6 +56,8 @@ use std::time::Duration;
 
 pub mod coordinator;
 #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+pub mod fingerprint;
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
 pub mod runtime;
 pub mod storage;
 
@@ -67,7 +69,8 @@ pub use coordinator::{
 };
 #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
 pub use runtime::{
-    AcquireMode, DeviceDiskCache, DiskReleaseAction, InstallReopenedResult,
+    AcquireMode, DeviceDiskCache, DiskReleaseAction, InstallReopenedResult, SaveCoordinators,
+    VulkanDiskCaches,
 };
 #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", any(test, feature = "test-hooks")))]
 pub use storage::{
@@ -111,8 +114,59 @@ pub const MACOS_CACHE_SUBDIR: &str = "pipeline-cache";
 #[cfg(any(target_os = "macos", any(test, feature = "test-hooks")))]
 pub const MACOS_MAX_CACHE_FILES: usize = 8;
 
-/// Filename prefix for persisted Vulkan pipeline cache files (`vk-<16 hex>.bin`).
+/// Filename prefix for persisted Vulkan auxiliary pipeline cache files (`vk-<16 hex>.bin`).
 pub const VULKAN_FILE_PREFIX: &str = "vk-";
+
+/// Filename prefix for persisted Vulkan uber/fill pipeline cache files (`vku-<16 hex>.bin`).
+///
+/// Prefix-disjoint from [`VULKAN_FILE_PREFIX`] (`"vk-"`) so `PrunePolicy::Private`'s
+/// `starts_with(prefix)` cleanup on one tier never deletes files belonging to the other tier.
+pub const VULKAN_UBER_FILE_PREFIX: &str = "vku-";
+
+/// Logical Vulkan pipeline cache tier: startup-critical uber + atlas-fill pipelines (`vku-*.bin`)
+/// versus auxiliary secondary/pinned/effect pipelines (`vk-*.bin`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VulkanCacheTier {
+    Uber,
+    Auxiliary,
+}
+
+impl VulkanCacheTier {
+    /// On-disk filename prefix for this tier (`"vku-"` vs `"vk-"`).
+    #[inline]
+    pub const fn file_prefix(self) -> &'static str {
+        match self {
+            Self::Uber => VULKAN_UBER_FILE_PREFIX,
+            Self::Auxiliary => VULKAN_FILE_PREFIX,
+        }
+    }
+
+    /// Diagnostic label passed to `wgpu::PipelineCacheDescriptor`.
+    #[inline]
+    pub const fn cache_label(self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            "rune-mtl-pipeline-cache"
+        } else {
+            match self {
+                Self::Uber => "rune-vku-pipeline-cache",
+                Self::Auxiliary => "rune-vk-pipeline-cache",
+            }
+        }
+    }
+
+    /// Background save thread name for this tier.
+    #[inline]
+    pub const fn save_thread_name(self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            "rune-mtl-cache-save"
+        } else {
+            match self {
+                Self::Uber => "rune-vku-cache-save",
+                Self::Auxiliary => "rune-vk-cache-save",
+            }
+        }
+    }
+}
 
 /// Filename prefix for persisted macOS Metal binary archive cache files (`mtl-<16 hex>.bin`).
 pub const METAL_FILE_PREFIX: &str = "mtl-";
@@ -406,3 +460,7 @@ pub fn set_android_vulkan_cache_dir(path: PathBuf) {
 pub fn android_vulkan_cache_dir() -> Option<PathBuf> {
     ANDROID_CACHE_DIR.get().cloned()
 }
+
+#[cfg(test)]
+#[path = "vulkan_cache/split_tests.rs"]
+mod split_tests;

@@ -2,7 +2,7 @@
 //! `El::on_input_change` dispatch path, strict scoping to `on_input_change`, panic-safe reset,
 //! and `Tx` size budget.
 
-use accesskit::{Action as Ak, ActionData};
+use rune_a11y::{Action as Ak, ActionData};
 use serde_json::json;
 
 use super::field_menu::{EditAction, FieldMenu};

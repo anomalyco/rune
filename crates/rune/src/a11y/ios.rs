@@ -1,6 +1,6 @@
 //! iOS accessibility (`UIAccessibility` for VoiceOver, Switch Control, and Voice Control).
 //!
-//! Pure cross-platform conversion from Rune's `accesskit::TreeUpdate` into UIKit-ready
+//! Pure cross-platform conversion from Rune's `rune_a11y::TreeUpdate` into UIKit-ready
 //! [`IosElement`] descriptors, semantic [`IosTraits`], action-request synthesis, live-region
 //! announcements, and 100 ms scroll-throttled sync (`a11y::android::throttle`). Compiles on
 //! every host target so unit tests verify every role, trait, action, announcement, focus move,
@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use accesskit::{Action, ActionRequest, Affine, AriaCurrent, Node, NodeId, Rect, Role, Toggled};
+use rune_a11y::{Action, ActionRequest, Affine, AriaCurrent, Node, NodeId, Rect, Role, Toggled};
 
 use crate::a11y::AccessibilityLink;
 use crate::a11y::android::throttle::{self, Effect, Event, State};
@@ -244,6 +244,32 @@ pub(crate) fn scroll_direction_to_action(
 
 /// Per-view iOS accessibility adapter uniting [`AccessibilityLink`], [`IosTreeState`], and the
 /// shared 100 ms scroll-pacing state machine (`a11y::android::throttle`).
+struct IosCommitTarget<'a> {
+    tree: &'a mut IosTreeState,
+    outcome: &'a mut IosUpdateOutcome,
+}
+
+impl crate::a11y::tree::TreeCommitTarget for IosCommitTarget<'_> {
+    fn commit_full(
+        &mut self,
+        shared: &mut rune_a11y::SharedA11yTree,
+        apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
+        _apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+    ) {
+        apply_reset(&mut shared.write());
+        *self.outcome = self.tree.sync_shared(shared.clone());
+    }
+
+    fn commit_delta(
+        &mut self,
+        shared: &mut rune_a11y::SharedA11yTree,
+        apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+    ) {
+        apply(&mut shared.write(), &mut rune_a11y::NoopChangeHandler);
+        *self.outcome = self.tree.sync_shared(shared.clone());
+    }
+}
+
 pub(crate) struct IosAdapter {
     link: AccessibilityLink,
     tree: IosTreeState,
@@ -301,10 +327,14 @@ impl IosAdapter {
     pub(crate) fn sync_immediate(&mut self, rt: &mut RuntimeCore, name: &str) -> IosSyncOutcome {
         self.activate();
         let _ = self.link.receive(rt, name);
-        let Some(update) = self.link.update(rt) else {
-            return IosSyncOutcome::default();
+        let mut outcome = IosUpdateOutcome::default();
+        let mut commit = IosCommitTarget {
+            tree: &mut self.tree,
+            outcome: &mut outcome,
         };
-        let outcome = self.tree.apply_update(&update);
+        if !self.link.sync_in_place(rt, &mut commit) {
+            return IosSyncOutcome::default();
+        }
         IosSyncOutcome {
             changed: outcome.changed,
             notifications: outcome.notifications,
@@ -345,8 +375,12 @@ impl IosAdapter {
         for effect in throttle::step(&mut self.seq, &mut self.throttle, event) {
             match effect {
                 Effect::SyncNow => {
-                    if let Some(update) = self.link.update(rt) {
-                        let applied = self.tree.apply_update(&update);
+                    let mut applied = IosUpdateOutcome::default();
+                    let mut commit = IosCommitTarget {
+                        tree: &mut self.tree,
+                        outcome: &mut applied,
+                    };
+                    if self.link.sync_in_place(rt, &mut commit) {
                         out.changed |= applied.changed;
                         out.notifications.extend(applied.notifications);
                     }

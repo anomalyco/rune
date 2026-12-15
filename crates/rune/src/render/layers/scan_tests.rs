@@ -102,7 +102,7 @@ fn empty_and_inverted_fractional_clips_plan_hidden_with_zero_targets() {
 fn gpu_empty_fractional_clips_emit_zero_pixels_and_subpixel_clips_render() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let (w, h) = (64u32, 64u32);
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let clear = [0.0, 0.0, 0.0, 0.0];
 
     let px = Pixels::new();
@@ -805,7 +805,7 @@ fn can_keep_unchanged_layers_retains_masked_scroll_fade_blur_and_tiled_and_fails
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.encode_layers(&mut enc);
         renderer.submit(&gpu.queue, enc);
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll device");
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll device");
     };
 
     // 0. Detached renderer (host_hooks == None) must fail closed even after submit/poll.

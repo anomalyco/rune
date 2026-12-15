@@ -421,7 +421,7 @@ pub(super) fn spec_middle_options(spec: &TextSpec) -> Option<&crate::text::Middl
         .flatten()
 }
 
-pub(super) fn spec_elide_keys(spec: &TextSpec, content: &str, scale: f32, mode: u8, param: usize, max_w: f32, align: parley::Alignment) -> Option<(u64, u64)> {
+pub(super) fn spec_elide_keys(spec: &TextSpec, content: &str, scale: f32, mode: u8, param: usize, max_w: f32, align: crate::text::Alignment) -> Option<(u64, u64)> {
     if spec.redacted || spec.cold.live.is_some() {
         return None;
     }
@@ -484,8 +484,8 @@ impl CutScratch {
         ellipsis: &str,
         scale: f32,
         max_w: Option<f32>,
-        align: parley::Alignment,
-    ) -> Rc<Layout<Ink>> {
+        align: crate::text::Alignment,
+    ) -> Rc<BrokenParagraph> {
         let content = input.content;
         bounded::record_clamp_layout_bytes(e.head + ellipsis.len() + (content.len() - e.tail));
         e.spans_into(&spec.spans, &mut self.spans);
@@ -576,7 +576,7 @@ pub(super) fn has_pill_overlap(pills: &[crate::text::PillChip], a: usize, b: usi
 /// (accounting for first-line `text_indent`).
 // `Take::next_back` walks backward from `l.len()`, turning `O(lines)` into `O(l.len() - lines)`.
 #[allow(clippy::double_ended_iterator_last)]
-pub(in crate::runtime) fn last_line_width(l: &Layout<Ink>, lines: usize) -> f32 {
+pub(in crate::runtime) fn last_line_width(l: &BrokenParagraph, lines: usize) -> f32 {
     l.lines().take(lines).last().map_or(0.0, |line| {
         let m = line.metrics();
         m.inline_min_coord + m.indent + m.advance - m.hanging_advance

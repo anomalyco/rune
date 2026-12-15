@@ -21,7 +21,7 @@ fn info(min: POINT, max: POINT) -> MINMAXINFO {
     }
 }
 
-/// What `DefSubclassProc` does to the buffer: the next procedure (winit) derives its own pointer
+/// What `RuneWndProc` does to the buffer: the next procedure (winit) derives its own pointer
 /// from `lParam` and sets track sizes sized for a standard title bar while the handler's handle
 /// stays alive.
 fn forward(lparam: LPARAM, min: POINT, max: POINT) {

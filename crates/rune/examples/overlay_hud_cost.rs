@@ -79,8 +79,8 @@ struct Hud {
     writes: usize,
     staged: bool,
     immediates: bool,
-    uniforms: Option<wgpu::Buffer>,
-    pipeline: Option<(wgpu::RenderPipeline, Option<wgpu::BindGroup>)>,
+    uniforms: Option<rune_gpu::Buffer>,
+    pipeline: Option<(rune_gpu::RenderPipeline, Option<rune_gpu::BindGroup>)>,
 }
 
 const SHADER: &str = "
@@ -93,39 +93,39 @@ BINDING
 ";
 
 /// A full-window triangle coloured from a uniform buffer, or from immediates.
-fn hud_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, uniforms: Option<&wgpu::Buffer>) -> (wgpu::RenderPipeline, Option<wgpu::BindGroup>) {
+fn hud_pipeline(device: &rune_gpu::Device, format: rune_gpu::TextureFormat, uniforms: Option<&rune_gpu::Buffer>) -> (rune_gpu::RenderPipeline, Option<rune_gpu::BindGroup>) {
     let binding = if uniforms.is_some() { "@group(0) @binding(0) var<uniform> fill: Fill;" } else { "var<immediate> fill: Fill;" };
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("hud"), source: wgpu::ShaderSource::Wgsl(SHADER.replace("BINDING", binding).into()),
+    let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
+        label: Some("hud"), source: rune_gpu::ShaderSource::Wgsl(SHADER.replace("BINDING", binding).into()),
     });
     let group = uniforms.map(|buffer| {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: None,
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, count: None,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            entries: &[rune_gpu::BindGroupLayoutEntry {
+                binding: 0, visibility: rune_gpu::ShaderStages::FRAGMENT, count: None,
+                ty: rune_gpu::BindingType::Buffer { ty: rune_gpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
             }],
         });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None, layout: &layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+        let group = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
+            label: None, layout: &layout, entries: &[rune_gpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
         });
         (layout, group)
     });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: None, bind_group_layouts: &[group.as_ref().map(|g| &g.0)], immediate_size: if uniforms.is_some() { 0 } else { 256 },
     });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipeline = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
         label: Some("hud"), layout: Some(&layout),
-        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(format.into())] }),
+        vertex: rune_gpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+        fragment: Some(rune_gpu::FragmentState { module: &shader, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(format.into())] }),
         primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None,
     });
     (pipeline, group.map(|g| g.1))
 }
 
 impl Compositor<()> for Hud {
-    fn features(&self) -> wgpu::Features {
-        if self.immediates { wgpu::Features::IMMEDIATES } else { wgpu::Features::empty() }
+    fn features(&self) -> rune_gpu::Features {
+        if self.immediates { rune_gpu::Features::IMMEDIATES } else { rune_gpu::Features::empty() }
     }
 
     fn render(&mut self, f: &mut Frame<'_, ()>) {
@@ -134,8 +134,8 @@ impl Compositor<()> for Hud {
         let phase = (self.start.elapsed().as_secs_f64() * 2.0).sin() * 0.5 + 0.5;
         let data = [phase as f32; 64];
         if self.writes > 0 && self.pipeline.is_none() {
-            let uniforms = (!self.immediates).then(|| self.uniforms.get_or_insert_with(|| f.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("hud uniforms"), size: 256, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            let uniforms = (!self.immediates).then(|| self.uniforms.get_or_insert_with(|| f.device.create_buffer(&rune_gpu::BufferDescriptor {
+                label: Some("hud uniforms"), size: 256, usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST, mapped_at_creation: false,
             })).clone());
             self.pipeline = Some(hud_pipeline(f.device, f.format, uniforms.as_ref()));
         }
@@ -147,11 +147,11 @@ impl Compositor<()> for Hud {
             }
         }
         {
-            let mut pass = f.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = f.encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("hud"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: f.target, resolve_target: None, depth_slice: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: phase * 0.4, a: 0.4 }), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color { r: 0.0, g: 0.0, b: phase * 0.4, a: 0.4 }), store: rune_gpu::StoreOp::Store },
                 })],
                 ..Default::default()
             });

@@ -23,10 +23,11 @@ web-browser = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 # Off (for example with `default-features = false`) or on non-macOS targets, `PdfPreview` stays
 # available and returns `PdfPreviewError::Unsupported`.
 pdf-preview = []
-# PNG, APNG, and ICNS PNG decoding directly via `png` (zero `image` crate dependency). On native
-# targets, disabling `png` omits the Rust PNG decoder and returns an `ImageError` naming `png`.
-# On browser `wasm32`, disabling `png` hands PNG and ICNS bytes to the browser's `createImageBitmap`
-# decoder instead.
+# PNG, APNG, and ICNS PNG decoding and straight-alpha RGBA8 PNG encoding (`encode_png_rgba8`)
+# directly via `png` (zero `image` crate dependency). On native targets, disabling `png` omits the
+# Rust PNG decoder and returns an `ImageError` naming `png`; off on any target, `encode_png_rgba8`
+# returns an `ImageError` naming `png`. On browser `wasm32`, disabling `png` hands PNG and ICNS
+# bytes to the browser's `createImageBitmap` decoder instead.
 png = ["dep:png"]
 # Native JPEG decoding directly via `zune-jpeg` (single JPEG decoder, zero `image` crate dep).
 # Off on native targets, JPEG bytes resolve to an `ImageError` naming `jpeg`. No effect on browser
@@ -61,17 +62,20 @@ ico = ["png"]
 # from `rune-image`'s dependency graph completely (unless opt-in `jxl` or `exr` is enabled).
 icc = ["dep:moxcms"]
 # SVG and SVGZ images (`ImageCache::svg`, `file`, `load_mime`, and `load` on sniffed SVG bytes),
-# and scalable Linux app icons, rasterized by resvg. Off, native targets resolve SVG images to
-# `Image::error`, while browser `wasm32` rasterizes `ImageCache` SVG/SVGZ loads natively via
-# isolated `<img>` + Canvas 2D without linking `resvg`/`usvg`/`tiny-skia`.
-svg = ["dep:resvg"]
-# resvg bundles its PNG, JPEG, GIF and WebP image support behind a single switch.
-# Keep plain SVG usable without the extra decoders in stripped builds.
-svg-raster = ["svg", "resvg/raster-images"]
+# and scalable Linux app icons, rasterized by pure-Rust `rune-svg`. Off, native targets resolve
+# SVG images to `Image::error`, while browser `wasm32` rasterizes `ImageCache` SVG/SVGZ loads
+# natively via isolated `<img>` + Canvas 2D.
+svg = ["dep:rune-svg", "rune-svg/svg"]
+# Embedded raster `<image>` / `<feImage>` decoding inside SVGs (PNG, JPEG, GIF, WebP).
+# Keep plain `svg` usable without extra raster decoders in stripped builds.
+svg-raster = ["svg", "png", "jpeg", "gif", "webp"]
 # Opt-in SVG `<text>` rasterization using app-supplied font bytes (`SvgRasterOptions`,
-# `svg_rgba_with_options`) via `resvg/text`, isolated from host system fonts. Off by default
+# `svg_rgba_with_options`) via `rune-svg/text`, isolated from host system fonts. Off by default
 # so vector-only builds avoid linking the SVG text shaping stack.
-svg-text = ["svg", "resvg/text"]
+svg-text = ["svg", "rune-svg/text"]
+# Backwards-compatible aliases (default `svg` / `svg-text` already run on `rune-svg`).
+native-svg = ["svg"]
+native-svg-text = ["svg-text"]
 # AVIF stills (`ImageCache::load` on AVIF bytes), decoded natively by rav1d (a pure-Rust port of
 # dav1d) with per-load pixel budgets enforced in rav1d (`frame_size_limit`), in preflight, and
 # before RGBA conversion; animated AVIF (`avis`) is rejected natively. Off, AVIF bytes resolve to
@@ -103,20 +107,20 @@ test-hooks = []
 [dependencies]
 # Direct optional raster codecs & embedded ICC conversion; opt-out via default-features = false.
 # `image` is strictly gated behind opt-in `exr` (off by default).
+gif = { version = "0.14", default-features = false, features = ["std"], optional = true }
 image = { workspace = true, optional = true }
 image-webp = { version = "0.2", optional = true }
 moxcms = { version = "0.8", default-features = false, features = ["lut", "sse_shaper_paths", "neon_shaper_paths"], optional = true }
 png = { workspace = true, optional = true }
 procwatch = { workspace = true }
-resvg = { workspace = true, optional = true }
+rune-svg = { workspace = true, optional = true }
 rune-core = { workspace = true }
-
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-gif = { version = "0.14", default-features = false, features = ["std"], optional = true }
-jxl-oxide = { version = "0.12", default-features = false, features = ["moxcms"], optional = true }
-libc = { workspace = true, optional = true }
 zune-core = { version = "0.5", default-features = false, features = ["std"], optional = true }
 zune-jpeg = { version = "0.5", default-features = false, features = ["std", "x86", "neon"], optional = true }
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+jxl-oxide = { version = "0.12", default-features = false, features = ["moxcms"], optional = true }
+libc = { workspace = true, optional = true }
 
 [target.'cfg(not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))'.dependencies]
 avif-parse = { version = "2.1", optional = true }

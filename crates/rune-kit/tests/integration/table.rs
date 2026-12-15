@@ -305,7 +305,7 @@ fn shrinking_rows_under_a_selection_stays_consistent() {
 
 #[test]
 fn row_hook_fires_secondary_press_across_full_row_and_preserves_cells_and_handlers() {
-    use rune::accesskit::Action;
+    use rune::a11y::Action;
     use rune::PointerPress;
 
     struct RowApp {

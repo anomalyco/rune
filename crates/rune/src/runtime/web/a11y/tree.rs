@@ -75,7 +75,7 @@ impl RuntimeCore {
     }
 
     /// Active BCP 47 language for `[data-rune-a11y]`'s `lang` attribute, when set.
-    pub(crate) fn web_a11y_root_lang(&self) -> Option<parley::fontique::Language> {
+    pub(crate) fn web_a11y_root_lang(&self) -> Option<crate::text::Language> {
         self.text.current_language()
     }
 
@@ -350,6 +350,7 @@ impl RuntimeCore {
                     item.expanded = n.a11y.expanded;
                     if is_range { item.range = range; item.value_text = value; } else { item.value = value; }
                     self.stamp_mirror_item(&mut item, i, label, help_as_name, n.a11y.disabled, busy, test_id, None);
+                    item.disabled_pressable = item.disabled && !self.node_press_disabled(i) && n.handlers.on_press.is_some();
                     if let Some(role) = control_role {
                         item.role = Some(role);
                         if self.a11y_role(i).is_some_and(roles::selectable_item) { item.selected = Some(n.focus.selected); }

@@ -140,7 +140,7 @@ impl RuntimeCore {
             self.edit.stop_edge_scroll();
         }
         self.edit.selectable.goal_x = None;
-        self.edit.selectable.affinity = parley::Affinity::Downstream;
+        self.edit.selectable.affinity = crate::text::Affinity::Downstream;
         self.cancel_pending_caret();
         self.edit.selectable.phase = phase::Phase::Placed(Box::new(sel));
         self.edit.selectable.bump_revision();

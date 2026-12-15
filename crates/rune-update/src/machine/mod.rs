@@ -195,6 +195,9 @@ pub enum Event {
     /// This build has no updater.
     Unavailable,
     CheckRequested(Waiter),
+    /// Cancel any in-progress check/stage attempt, discard staged state, and start a fresh check
+    /// after switching the feed channel at runtime.
+    ChannelSwitchRequested(Waiter),
     InstallRequested(Waiter),
     WaiterCancelled(Waiter),
     /// The feed's current release when it differs from the running one, `None` when up to date.
@@ -250,6 +253,7 @@ pub(super) const NOT_READY: &str = "Update is not ready to install";
 pub(super) const STOPPED: &str = "Updater stopped";
 pub(super) const QUIT_CANCELLED: &str = "Update cancelled";
 pub(super) const EXTERNAL_UNAVAILABLE: &str = "External installer is unavailable";
+pub(super) const CHANNEL_CHANGED: &str = "Feed channel changed";
 
 /// The starting state, until the worker reports whether this build updates.
 pub fn init() -> State {

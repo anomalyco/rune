@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use parley::fontique::{Blob, Collection, CollectionOptions, FontStyle, FontWeight, FontWidth};
+use crate::fonts::blob::FontBlob as Blob;
+use crate::fonts::collection::FontCollection as Collection;
+use crate::fonts::locale::{FontStyle, FontWeight, FontWidth};
 use skrifa::raw::TableProvider as _;
 use skrifa::raw::tables::head::MacStyle;
 
@@ -16,10 +18,10 @@ const GEIST: &[u8] = include_bytes!("../../../../www/public/fonts/geist.ttf");
 
 /// Reference oracle matching the pre-skrifa `Collection::register_fonts` probing path.
 fn probe_via_collection(
-    blob: &Blob<u8>,
+    blob: &Blob,
     faces: &[FaceWeights],
 ) -> Option<(Vec<ProbedTarget>, Option<FontWeight>)> {
-    let mut probe = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    let mut probe = Collection::new();
     let probed = probe.register_fonts(blob.clone(), None);
     if probed.is_empty() {
         return None;
@@ -28,7 +30,7 @@ fn probe_via_collection(
         [(id, fonts)] => match fonts.as_slice() {
             [font] => probe
                 .family_name(*id)
-                .and_then(|name| super::range_in(faces, name, font.weight().value()))
+                .and_then(|name| super::range_in(faces, &name, font.weight().value()))
                 .map(|range| FontWeight::new(range.1)),
             _ => None,
         },
@@ -36,7 +38,7 @@ fn probe_via_collection(
     };
     let mut targets = Vec::new();
     for (family_id, fonts) in probed {
-        let Some(name) = probe.family_name(family_id).map(str::to_owned) else {
+        let Some(name) = probe.family_name(family_id).map(|s| s.to_string()) else {
             continue;
         };
         for font in fonts {
@@ -155,7 +157,7 @@ fn probe_faces_matches_collection_on_static_and_variable_fonts() {
         ("IBM Plex Mono", PLEX),
         ("Geist variable", GEIST),
     ] {
-        let blob = Blob::new(Arc::new(bytes));
+        let blob = Blob::from_static(bytes);
         for faces in [&[][..], &overrides[..]] {
             let expected = probe_via_collection(&blob, faces);
             let actual = probe_faces(&blob, faces);
@@ -170,16 +172,16 @@ fn probe_faces_matches_collection_on_static_and_variable_fonts() {
     }
 
     // Confirm overrides apply only to matched weights.
-    let med_blob = Blob::new(Arc::new(INTER_MED));
+    let med_blob = Blob::from_static(INTER_MED);
     assert_eq!(probe_single_face_override(&med_blob, &overrides), Some(Some(FontWeight::new(599.0))));
-    let semi_blob = Blob::new(Arc::new(INTER_SEMI));
+    let semi_blob = Blob::from_static(INTER_SEMI);
     assert_eq!(probe_single_face_override(&semi_blob, &overrides), Some(None));
 }
 
 #[test]
 fn probe_faces_handles_multi_face_ttc_without_applying_single_face_override() {
     let ttc = pack_ttc(&[INTER_REG, INTER_SEMI]);
-    let blob = Blob::new(Arc::new(ttc));
+    let blob = Blob::from_vec(ttc);
     let overrides = [
         FaceWeights { family: "Inter", weight: 400.0, range: (100.0, 599.0) },
         FaceWeights { family: "Inter", weight: 600.0, range: (600.0, 900.0) },
@@ -193,7 +195,7 @@ fn probe_faces_handles_multi_face_ttc_without_applying_single_face_override() {
     assert_eq!(probe_single_face_override(&blob, &overrides), Some(None));
 
     // Additive registration keeps both TTC faces at their native weights.
-    let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    let mut collection = Collection::new();
     let mut aliases = crate::fonts::aliases::FamilyAliases::default();
     let ids = register_blob_with(&mut collection, &mut aliases, blob, &overrides);
     assert_eq!(ids.len(), 1);
@@ -211,7 +213,7 @@ fn probe_faces_handles_multi_face_ttc_without_applying_single_face_override() {
 fn probe_faces_falls_back_to_head_without_os2_and_rejects_unusable_blobs() {
     // 1. Missing OS/2 with normal head.macStyle -> weight 400, normal style.
     let no_os2 = rewrite_sfnt(INTER_REG, Some(b"OS/2"), Some(0));
-    let no_os2_blob = Blob::new(Arc::new(no_os2));
+    let no_os2_blob = Blob::from_vec(no_os2);
     assert_eq!(probe_faces(&no_os2_blob, &[]), probe_via_collection(&no_os2_blob, &[]));
     let (targets, _) = probe_faces(&no_os2_blob, &[]).expect("head-only font must probe");
     assert_eq!(targets.len(), 1);
@@ -227,7 +229,7 @@ fn probe_faces_falls_back_to_head_without_os2_and_rejects_unusable_blobs() {
         .head()
         .expect("head present");
     assert_eq!(parsed_head.mac_style(), MacStyle::BOLD | MacStyle::ITALIC);
-    let head_bi_blob = Blob::new(Arc::new(head_bi));
+    let head_bi_blob = Blob::from_vec(head_bi);
     let overrides = [FaceWeights { family: "Inter", weight: 700.0, range: (600.0, 900.0) }];
     assert_eq!(probe_faces(&head_bi_blob, &overrides), probe_via_collection(&head_bi_blob, &overrides));
     let (bi_targets, bi_override) = probe_faces(&head_bi_blob, &overrides).expect("head bold+italic");
@@ -237,14 +239,14 @@ fn probe_faces_falls_back_to_head_without_os2_and_rejects_unusable_blobs() {
 
     // 3. Missing cmap -> rejected identically to fontique::Collection::register_fonts.
     let no_cmap = rewrite_sfnt(INTER_REG, Some(b"cmap"), None);
-    let no_cmap_blob = Blob::new(Arc::new(no_cmap));
+    let no_cmap_blob = Blob::from_vec(no_cmap);
     assert_eq!(probe_faces(&no_cmap_blob, &[]), None);
     assert_eq!(probe_single_face_override(&no_cmap_blob, &[]), None);
     assert_eq!(probe_via_collection(&no_cmap_blob, &[]), None);
 
     // 4. Empty and garbage bytes -> None.
     for bad in [&[][..], &b"not an sfnt font"[..]] {
-        let blob = Blob::new(Arc::new(bad));
+        let blob = Blob::from_static(bad);
         assert_eq!(probe_faces(&blob, &[]), None);
         assert_eq!(probe_single_face_override(&blob, &[]), None);
     }
@@ -260,4 +262,73 @@ fn warm_fonts_caches_custom_font_slice_for_reuse() {
     let second = crate::system::shared_fonts::SharedDefaultFonts::for_custom(&CUSTOM_WARM_SLICE)
         .expect("subsequent lookup hits same cached store");
     assert!(Arc::ptr_eq(&first, &second), "warm_fonts must populate the shared OnceLock store");
+}
+
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-sans"),
+))]
+#[test]
+fn warm_default_fonts_initializes_regular_only_without_eager_heavy_weights() {
+    use crate::fonts::default_fonts::BundledInterMask;
+    let fresh = crate::system::shared_fonts::SharedDefaultFonts::new();
+    super::warm_default_fonts_store(&fresh);
+    let mask = fresh.bundled_inter_mask();
+    assert_eq!(
+        mask,
+        BundledInterMask::REGULAR_400,
+        "warm_default_fonts must keep Medium500 and SemiBold600 uninflated on cold start",
+    );
+    assert!(!mask.contains(BundledInterMask::MEDIUM_500));
+    assert!(!mask.contains(BundledInterMask::SEMIBOLD_600));
+}
+
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-sans"),
+))]
+#[test]
+fn lazy_bundled_inter_honors_weight_overrides_below_400_on_cold_query() {
+    use crate::fonts::default_fonts::BundledInterMask;
+
+    // Without overrides, <= 400 stays Regular400-only; with declared overrides (e.g. Medium 500
+    // remapped down to 300), even weight <= 400 requests Medium500 + SemiBold600 before matching.
+    assert_eq!(BundledInterMask::for_weight(300.0, false), BundledInterMask::NONE);
+    assert_eq!(BundledInterMask::for_weight(400.0, false), BundledInterMask::NONE);
+    assert_eq!(
+        BundledInterMask::for_weight(300.0, true),
+        BundledInterMask::MEDIUM_500.union(BundledInterMask::SEMIBOLD_600),
+    );
+    assert_eq!(
+        BundledInterMask::for_weight(400.0, true),
+        BundledInterMask::MEDIUM_500.union(BundledInterMask::SEMIBOLD_600),
+    );
+
+    // Exercise a cold TextSystem weight-300 lookup with Inter Medium (500) remapped down to 300
+    // without mutating process-wide DECLARED (parallel-test safe).
+    static OVERRIDE_MEDIUM_TO_300: [FaceWeights; 1] = [FaceWeights {
+        family: "Inter",
+        weight: 500.0,
+        range: (300.0, 300.0),
+    }];
+    let shared = crate::system::shared_fonts::SharedDefaultFonts::with_fonts_and_weights(
+        &[],
+        &OVERRIDE_MEDIUM_TO_300,
+    );
+    assert_eq!(shared.bundled_inter_mask(), BundledInterMask::REGULAR_400);
+    let mut ts = crate::TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    ts.ensure_bundled_inter_for_weight_with(300.0, true, || &OVERRIDE_MEDIUM_TO_300);
+    assert_eq!(
+        shared.bundled_inter_mask(),
+        BundledInterMask::ALL,
+        "cold weight-300 query with active FaceWeights overrides must lazily load Medium/SemiBold",
+    );
+    let primary = ts
+        .primary_font(rune_core::tok::Family::Sans, 300.0, false)
+        .expect("cold weight-300 query must resolve remapped Inter Medium face");
+    assert_eq!(
+        primary.face.weight().value(),
+        300.0,
+        "resolved face must carry the overridden weight 300 from Inter Medium",
+    );
 }

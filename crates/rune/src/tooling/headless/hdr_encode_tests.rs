@@ -32,41 +32,20 @@ use super::hdr_encode::{
 #[test]
 fn wgsl_parses_validates_and_matches_uniform_layout() {
     use std::mem::{offset_of, size_of};
-    use wgpu::naga::{
-        TypeInner,
-        front::wgsl,
-        proc::Layouter,
-        valid::{Capabilities, ValidationFlags, Validator},
-    };
+    use rune_gpu::wgsl::{parse_and_validate, struct_layout};
 
-    let module = wgsl::parse_str(WGSL)
-        .unwrap_or_else(|e| panic!("hdr_encode WGSL parse failed: {}", e.emit_to_string(WGSL)));
-    Validator::new(ValidationFlags::all(), Capabilities::default())
-        .validate(&module)
+    let module = parse_and_validate(WGSL)
         .unwrap_or_else(|e| panic!("hdr_encode WGSL validation failed: {e}"));
-
-    let mut layouter = Layouter::default();
-    layouter
-        .update(module.to_ctx())
-        .unwrap_or_else(|e| panic!("hdr_encode WGSL layout failed: {e}"));
-
-    let (handle, ty) = module
-        .types
-        .iter()
-        .find(|(_, t)| t.name.as_deref() == Some("HdrEncodeUniforms"))
+    let layout = struct_layout(&module, "HdrEncodeUniforms")
         .expect("WGSL struct HdrEncodeUniforms not found");
-    assert_eq!(layouter[handle].size as usize, size_of::<HdrEncodeUniforms>());
-    let TypeInner::Struct { members, span } = &ty.inner else {
-        panic!("HdrEncodeUniforms is not a struct");
-    };
-    assert_eq!(*span as usize, size_of::<HdrEncodeUniforms>());
+    assert_eq!(layout.size as usize, size_of::<HdrEncodeUniforms>());
     let expected: &[(&str, usize)] = &[
         ("params", offset_of!(HdrEncodeUniforms, params)),
         ("flags", offset_of!(HdrEncodeUniforms, flags)),
     ];
-    assert_eq!(members.len(), expected.len());
-    for (member, &(name, offset)) in members.iter().zip(expected) {
-        assert_eq!(member.name.as_deref(), Some(name));
+    assert_eq!(layout.fields.len(), expected.len());
+    for (member, &(name, offset)) in layout.fields.iter().zip(expected) {
+        assert_eq!(member.name.as_str(), name);
         assert_eq!(member.offset as usize, offset, "offset mismatch for {name}");
     }
 }
@@ -80,12 +59,12 @@ fn capture_encode_color_info_validation_and_plan_resolution() {
 
     // Native encoding matches `capture_color_info` across every supported format.
     for fmt in [
-        wgpu::TextureFormat::Rgba8Unorm,
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-        wgpu::TextureFormat::Bgra8Unorm,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-        wgpu::TextureFormat::Rgb10a2Unorm,
-        wgpu::TextureFormat::Rgba16Float,
+        rune_gpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureFormat::Rgba8UnormSrgb,
+        rune_gpu::TextureFormat::Bgra8Unorm,
+        rune_gpu::TextureFormat::Bgra8UnormSrgb,
+        rune_gpu::TextureFormat::Rgb10a2Unorm,
+        rune_gpu::TextureFormat::Rgba16Float,
     ] {
         for srgb_blend in [false, true] {
             assert_eq!(
@@ -106,7 +85,7 @@ fn capture_encode_color_info_validation_and_plan_resolution() {
         transfer: Transfer::Hlg,
         gamut: ColorGamut::Bt2020,
     };
-    for fmt in [wgpu::TextureFormat::Rgb10a2Unorm, wgpu::TextureFormat::Rgba16Float] {
+    for fmt in [rune_gpu::TextureFormat::Rgb10a2Unorm, rune_gpu::TextureFormat::Rgba16Float] {
         assert!(is_hdr_encode_format(fmt));
         assert_eq!(CaptureEncode::pq(4000.0).color_info(fmt, false), want_pq);
         assert_eq!(CaptureEncode::pq(4000.0).color_info(fmt, true), want_pq);
@@ -122,17 +101,17 @@ fn capture_encode_color_info_validation_and_plan_resolution() {
     assert_eq!(
         resolve_capture_plan(None, CaptureEncode::pq(4000.0), true),
         CapturePlan {
-            render_format: wgpu::TextureFormat::Rgba16Float,
-            sink_format: wgpu::TextureFormat::Rgb10a2Unorm,
+            render_format: rune_gpu::TextureFormat::Rgba16Float,
+            sink_format: rune_gpu::TextureFormat::Rgb10a2Unorm,
             srgb_blend: false,
             needs_hdr_pass: true,
         },
     );
     assert_eq!(
-        resolve_capture_plan(Some(wgpu::TextureFormat::Rgba16Float), CaptureEncode::Hlg, true),
+        resolve_capture_plan(Some(rune_gpu::TextureFormat::Rgba16Float), CaptureEncode::Hlg, true),
         CapturePlan {
-            render_format: wgpu::TextureFormat::Rgba16Float,
-            sink_format: wgpu::TextureFormat::Rgba16Float,
+            render_format: rune_gpu::TextureFormat::Rgba16Float,
+            sink_format: rune_gpu::TextureFormat::Rgba16Float,
             srgb_blend: false,
             needs_hdr_pass: true,
         },
@@ -160,11 +139,11 @@ fn capture_encode_color_info_validation_and_plan_resolution() {
 
     // 8-bit formats are rejected for HDR PQ / HLG encoding.
     for fmt in [
-        wgpu::TextureFormat::Rgba8Unorm,
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-        wgpu::TextureFormat::Bgra8Unorm,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-        wgpu::TextureFormat::R8Unorm,
+        rune_gpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureFormat::Rgba8UnormSrgb,
+        rune_gpu::TextureFormat::Bgra8Unorm,
+        rune_gpu::TextureFormat::Bgra8UnormSrgb,
+        rune_gpu::TextureFormat::R8Unorm,
     ] {
         assert!(!is_hdr_encode_format(fmt));
         assert!(validate_format_and_encode(Some(fmt), CaptureEncode::pq(1000.0)).is_err());
@@ -288,7 +267,7 @@ fn cpu_hlg_bt2020_round_trips_with_rune_media_hlg_decode() {
 // --- End-to-end headless GPU tests ---
 
 struct ReadbackFrame {
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     color: ColorInfo,
     width: u32,
     bytes: Vec<u8>,
@@ -300,16 +279,16 @@ struct ReadbackLog {
 }
 
 struct HdrReadbackSink {
-    format: Option<wgpu::TextureFormat>,
+    format: Option<rune_gpu::TextureFormat>,
     encode: CaptureEncode,
-    device: Option<wgpu::Device>,
-    pending: VecDeque<(wgpu::Texture, rune_staging::Readback)>,
+    device: Option<rune_gpu::Device>,
+    pending: VecDeque<(rune_gpu::Texture, rune_staging::Readback)>,
     log: Arc<Mutex<ReadbackLog>>,
 }
 
 impl HdrReadbackSink {
     fn new(
-        format: Option<wgpu::TextureFormat>,
+        format: Option<rune_gpu::TextureFormat>,
         encode: CaptureEncode,
         log: Arc<Mutex<ReadbackLog>>,
     ) -> Self {
@@ -318,7 +297,7 @@ impl HdrReadbackSink {
 }
 
 impl GpuFrameSink for HdrReadbackSink {
-    fn format(&self) -> Option<wgpu::TextureFormat> {
+    fn format(&self) -> Option<rune_gpu::TextureFormat> {
         self.format
     }
 
@@ -328,23 +307,23 @@ impl GpuFrameSink for HdrReadbackSink {
 
     fn acquire(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         request: &GpuFrameRequest,
-    ) -> Result<wgpu::Texture, String> {
+    ) -> Result<rune_gpu::Texture, String> {
         self.device = Some(device.clone());
         self.log.lock().unwrap().requests.push(*request);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("hdr-test-sink"),
-            size: wgpu::Extent3d {
+            size: rune_gpu::Extent3d {
                 width: request.width,
                 height: request.height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: request.format,
-            usage: request.required_usage | wgpu::TextureUsages::COPY_SRC,
+            usage: request.required_usage | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let bpp = request.format.block_copy_size(None).unwrap_or(4);
@@ -355,7 +334,7 @@ impl GpuFrameSink for HdrReadbackSink {
 
     fn before_submit(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut rune_gpu::CommandEncoder,
         _request: &GpuFrameRequest,
     ) -> Result<(), String> {
         if let Some((texture, rb)) = self.pending.back() {
@@ -445,7 +424,7 @@ fn headless_gpu_sink_pq_10bit_matches_pq_inv_eotf_monotonic_and_tagged_bt2020() 
     let encode = CaptureEncode::pq(4000.0);
     App::new(AppSpec::new("hdr-pq-10bit", (48.0, 8.0), || (), pq_patches_view))
         .gpu_frame_sink(HdrReadbackSink::new(
-            Some(wgpu::TextureFormat::Rgb10a2Unorm),
+            Some(rune_gpu::TextureFormat::Rgb10a2Unorm),
             encode,
             Arc::clone(&log),
         ))
@@ -460,13 +439,13 @@ fn headless_gpu_sink_pq_10bit_matches_pq_inv_eotf_monotonic_and_tagged_bt2020() 
         gamut: ColorGamut::Bt2020,
     };
     assert_eq!(log.requests.len(), 1);
-    assert_eq!(log.requests[0].format, wgpu::TextureFormat::Rgb10a2Unorm);
+    assert_eq!(log.requests[0].format, rune_gpu::TextureFormat::Rgb10a2Unorm);
     assert_eq!(log.requests[0].color, want_color);
     assert!(!log.requests[0].needs_copy_src());
 
     assert_eq!(log.frames.len(), 1);
     let frame = &log.frames[0];
-    assert_eq!(frame.format, wgpu::TextureFormat::Rgb10a2Unorm);
+    assert_eq!(frame.format, rune_gpu::TextureFormat::Rgb10a2Unorm);
     assert_eq!(frame.color, want_color);
 
     let mut prev_code: i32 = -1;
@@ -504,7 +483,7 @@ fn headless_gpu_sink_pq_rgba16float_custom_sdr_white_and_wide_gamut() {
     let log = Arc::new(Mutex::new(ReadbackLog { requests: Vec::new(), frames: Vec::new() }));
     App::new(AppSpec::new("hdr-pq-f16", (48.0, 8.0), || (), custom_pq_view))
         .gpu_frame_sink(HdrReadbackSink::new(
-            Some(wgpu::TextureFormat::Rgba16Float),
+            Some(rune_gpu::TextureFormat::Rgba16Float),
             encode,
             Arc::clone(&log),
         ))
@@ -514,7 +493,7 @@ fn headless_gpu_sink_pq_rgba16float_custom_sdr_white_and_wide_gamut() {
 
     let log = log.lock().unwrap();
     let frame = &log.frames[0];
-    assert_eq!(frame.format, wgpu::TextureFormat::Rgba16Float);
+    assert_eq!(frame.format, rune_gpu::TextureFormat::Rgba16Float);
     assert_eq!(
         frame.color,
         ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Pq, gamut: ColorGamut::Bt2020 },
@@ -574,8 +553,8 @@ fn headless_gpu_sink_hlg_10bit_default_and_f16_round_trip_with_rune_media() {
     };
 
     for (requested, want_fmt) in [
-        (None, wgpu::TextureFormat::Rgb10a2Unorm),
-        (Some(wgpu::TextureFormat::Rgba16Float), wgpu::TextureFormat::Rgba16Float),
+        (None, rune_gpu::TextureFormat::Rgb10a2Unorm),
+        (Some(rune_gpu::TextureFormat::Rgba16Float), rune_gpu::TextureFormat::Rgba16Float),
     ] {
         let log = Arc::new(Mutex::new(ReadbackLog { requests: Vec::new(), frames: Vec::new() }));
         App::new(AppSpec::new("hdr-hlg", (48.0, 8.0), || (), hlg_patches_view))
@@ -592,7 +571,7 @@ fn headless_gpu_sink_hlg_10bit_default_and_f16_round_trip_with_rune_media() {
         for (i, rgb) in inputs.into_iter().enumerate() {
             let want = encode_hlg_bt2020_cpu(rgb);
             let got = match want_fmt {
-                wgpu::TextureFormat::Rgb10a2Unorm => {
+                rune_gpu::TextureFormat::Rgb10a2Unorm => {
                     let px = unpack_rgb10a2_at(frame, (i as u32) * 8 + 4, 4);
                     assert_eq!(px[3], 3);
                     for c in 0..3 {
@@ -643,7 +622,7 @@ fn headless_gpu_sink_hdr_rejects_8bit_format_and_keeps_companion_srgb_readback_v
     let bad_log = Arc::new(Mutex::new(ReadbackLog { requests: Vec::new(), frames: Vec::new() }));
     let err = App::new(AppSpec::new("hdr-bad-fmt", (16.0, 8.0), || (), pq_patches_view))
         .gpu_frame_sink(HdrReadbackSink::new(
-            Some(wgpu::TextureFormat::Rgba8Unorm),
+            Some(rune_gpu::TextureFormat::Rgba8Unorm),
             CaptureEncode::pq(1000.0),
             bad_log,
         ))
@@ -662,7 +641,7 @@ fn headless_gpu_sink_hdr_rejects_8bit_format_and_keeps_companion_srgb_readback_v
     let cpu_out = Arc::clone(&cpu_frames);
     App::new(AppSpec::new("hdr-companion", (48.0, 8.0), || (), pq_patches_view))
         .gpu_frame_sink(HdrReadbackSink::new(
-            Some(wgpu::TextureFormat::Rgb10a2Unorm),
+            Some(rune_gpu::TextureFormat::Rgb10a2Unorm),
             CaptureEncode::pq(4000.0),
             Arc::clone(&hdr_log),
         ))

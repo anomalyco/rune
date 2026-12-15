@@ -60,43 +60,43 @@ fn assert_no_keep_mismatches<S: 'static>(_rt: &Runtime<S>) {
 
 /// Evaluates a fixed-function [`wgpu::BlendComponent`] on a channel, verifying algebra against
 /// [`BlendMode::blend_premul_f32`].
-fn eval_factor(factor: wgpu::BlendFactor, src: f32, sa: f32, dst: f32, da: f32) -> f32 {
+fn eval_factor(factor: rune_gpu::BlendFactor, src: f32, sa: f32, dst: f32, da: f32) -> f32 {
     match factor {
-        wgpu::BlendFactor::Zero => 0.0,
-        wgpu::BlendFactor::One => 1.0,
-        wgpu::BlendFactor::Src => src,
-        wgpu::BlendFactor::OneMinusSrc => 1.0 - src,
-        wgpu::BlendFactor::SrcAlpha => sa,
-        wgpu::BlendFactor::OneMinusSrcAlpha => 1.0 - sa,
-        wgpu::BlendFactor::Dst => dst,
-        wgpu::BlendFactor::OneMinusDst => 1.0 - dst,
-        wgpu::BlendFactor::DstAlpha => da,
-        wgpu::BlendFactor::OneMinusDstAlpha => 1.0 - da,
+        rune_gpu::BlendFactor::Zero => 0.0,
+        rune_gpu::BlendFactor::One => 1.0,
+        rune_gpu::BlendFactor::Src => src,
+        rune_gpu::BlendFactor::OneMinusSrc => 1.0 - src,
+        rune_gpu::BlendFactor::SrcAlpha => sa,
+        rune_gpu::BlendFactor::OneMinusSrcAlpha => 1.0 - sa,
+        rune_gpu::BlendFactor::Dst => dst,
+        rune_gpu::BlendFactor::OneMinusDst => 1.0 - dst,
+        rune_gpu::BlendFactor::DstAlpha => da,
+        rune_gpu::BlendFactor::OneMinusDstAlpha => 1.0 - da,
         other => panic!("unexpected BlendFactor in preset: {other:?}"),
     }
 }
 
-fn eval_component(comp: wgpu::BlendComponent, src: f32, sa: f32, dst: f32, da: f32) -> f32 {
+fn eval_component(comp: rune_gpu::BlendComponent, src: f32, sa: f32, dst: f32, da: f32) -> f32 {
     let sf = eval_factor(comp.src_factor, src, sa, dst, da);
     let df = eval_factor(comp.dst_factor, src, sa, dst, da);
     match comp.operation {
-        wgpu::BlendOperation::Add => src * sf + dst * df,
-        wgpu::BlendOperation::Subtract => src * sf - dst * df,
-        wgpu::BlendOperation::ReverseSubtract => dst * df - src * sf,
-        wgpu::BlendOperation::Min => {
-            assert_eq!(comp.src_factor, wgpu::BlendFactor::One, "WebGPU requires One for Min");
-            assert_eq!(comp.dst_factor, wgpu::BlendFactor::One, "WebGPU requires One for Min");
+        rune_gpu::BlendOperation::Add => src * sf + dst * df,
+        rune_gpu::BlendOperation::Subtract => src * sf - dst * df,
+        rune_gpu::BlendOperation::ReverseSubtract => dst * df - src * sf,
+        rune_gpu::BlendOperation::Min => {
+            assert_eq!(comp.src_factor, rune_gpu::BlendFactor::One, "WebGPU requires One for Min");
+            assert_eq!(comp.dst_factor, rune_gpu::BlendFactor::One, "WebGPU requires One for Min");
             src.min(dst)
         }
-        wgpu::BlendOperation::Max => {
-            assert_eq!(comp.src_factor, wgpu::BlendFactor::One, "WebGPU requires One for Max");
-            assert_eq!(comp.dst_factor, wgpu::BlendFactor::One, "WebGPU requires One for Max");
+        rune_gpu::BlendOperation::Max => {
+            assert_eq!(comp.src_factor, rune_gpu::BlendFactor::One, "WebGPU requires One for Max");
+            assert_eq!(comp.dst_factor, rune_gpu::BlendFactor::One, "WebGPU requires One for Max");
             src.max(dst)
         }
     }
 }
 
-fn eval_wgpu_blend_state(state: wgpu::BlendState, src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
+fn eval_wgpu_blend_state(state: rune_gpu::BlendState, src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
     [
         eval_component(state.color, src[0], src[3], dst[0], dst[3]),
         eval_component(state.color, src[1], src[3], dst[1], dst[3]),
@@ -170,7 +170,7 @@ fn normal_blend_mode_has_zero_cold_alloc_and_zero_layer_overhead() {
 fn wgpu_blend_state_presets_match_exact_math_and_webgpu_rules() {
     assert_eq!(blend_state(Blend::SourceOver), blend_mode_state(BlendMode::Normal));
     assert_eq!(blend_state(Blend::PlusLighter), blend_mode_state(BlendMode::PlusLighter));
-    assert_eq!(blend_mode_state(BlendMode::Normal), wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+    assert_eq!(blend_mode_state(BlendMode::Normal), rune_gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
 
     let test_pairs: &[([f32; 4], [f32; 4])] = &[
         ([0.6, 0.2, 0.8, 1.0], [0.5, 0.5, 0.5, 1.0]),
@@ -184,7 +184,7 @@ fn wgpu_blend_state_presets_match_exact_math_and_webgpu_rules() {
         // Premultiplied alpha must never square src alpha via BlendFactor::SrcAlpha.
         assert_ne!(
             state.alpha.src_factor,
-            wgpu::BlendFactor::SrcAlpha,
+            rune_gpu::BlendFactor::SrcAlpha,
             "{mode:?} alpha must use premultiplied One, not BlendComponent::OVER"
         );
         for &(src, dst) in test_pairs {
@@ -459,7 +459,7 @@ fn gpu_offscreen_and_cpu_boot_parity_across_all_blend_modes() {
 #[test]
 fn clear_color_derives_from_first_opaque_ground_rect_and_skips_in_ground_range() {
     use rune_render::draw::ground::{PassTarget, cleared_ground_range, ground_of};
-    use wgpu::TextureFormat as F;
+    use rune_gpu::TextureFormat as F;
 
     let bg = Color { r: 0.08, g: 0.12, b: 0.18, a: 1.0 };
     let accent = Color { r: 0.85, g: 0.35, b: 0.20, a: 1.0 };
@@ -510,7 +510,7 @@ fn clear_color_derives_from_first_opaque_ground_rect_and_skips_in_ground_range()
             tex_size: vp,
             plain_tex: true,
         };
-        let load = wgpu::LoadOp::Clear(wgpu::Color {
+        let load = rune_gpu::LoadOp::Clear(rune_gpu::Color {
             r: f64::from(clear[0]),
             g: f64::from(clear[1]),
             b: f64::from(clear[2]),

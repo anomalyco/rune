@@ -23,9 +23,11 @@ pub(crate) struct PendingIsland {
     pub(super) click_through_empty: bool,
     pub(super) preserve_host_focus: bool,
     pub(super) keep_awake: bool,
+    pub(super) inhibit_shortcuts: bool,
     pub(super) confirm_leave: bool,
     pub(super) ambient_period: Option<std::time::Duration>,
     pub(super) unfocused_period: Option<std::time::Duration>,
+    pub(super) rest_after: std::time::Duration,
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) gpu: Option<crate::render::Gpu>,
@@ -41,7 +43,7 @@ pub(crate) struct PendingIsland {
     pub(super) independent_shared: bool,
     pub(super) independent_quit_unmounts: bool,
     pub(super) control: Arc<IslandControl>,
-    pub(super) compositor_features: wgpu::Features,
+    pub(super) compositor_features: rune_gpu::Features,
     pub(super) extra_windows: Vec<PendingIsland>,
     #[cfg(debug_assertions)]
     pub(super) dev_state_key: Option<String>,
@@ -97,9 +99,11 @@ pub(crate) fn pending_from_app<S: 'static>(
     let click_through_empty = app.click_through_empty;
     let preserve_host_focus = app.preserve_host_focus;
     let keep_awake = app.keep_awake;
+    let inhibit_shortcuts = app.inhibit_shortcuts;
     let confirm_leave = app.confirm_leave;
     let ambient_period = app.ambient_period;
     let unfocused_period = app.unfocused_period;
+    let rest_after = app.window_options.rest_after_override().unwrap_or(app.rest_after);
     let cpu_first = app.cpu_first;
     let gpu_loss_policy = app.gpu_loss_policy;
     let gpu = app.gpu.take();
@@ -110,7 +114,7 @@ pub(crate) fn pending_from_app<S: 'static>(
     let on_frame_encoded = app.on_frame_encoded.take();
     let on_gpu_fallback = app.on_gpu_fallback.take();
     let shared = app.shared.core.clone();
-    let compositor_features = app.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features());
+    let compositor_features = app.compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features());
     #[cfg(debug_assertions)]
     let dev_state_key = app
         .dev_state
@@ -123,6 +127,7 @@ pub(crate) fn pending_from_app<S: 'static>(
         Some(window_key.clone()),
         automation,
         keep_awake,
+        inhibit_shortcuts,
         #[cfg(debug_assertions)]
         restore_key,
     );
@@ -138,9 +143,11 @@ pub(crate) fn pending_from_app<S: 'static>(
         click_through_empty,
         preserve_host_focus,
         keep_awake,
+        inhibit_shortcuts,
         confirm_leave,
         ambient_period,
         unfocused_period,
+        rest_after,
         cpu_first,
         gpu_loss_policy,
         gpu,
@@ -179,6 +186,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     let click_through_empty = island.click_through_empty;
     let preserve_host_focus = island.preserve_host_focus;
     let keep_awake = defaults.keep_awake;
+    let inhibit_shortcuts = defaults.inhibit_shortcuts;
     let cpu_first = super::super::web_math::cpu_canvas::resolve_island_cpu_first(island.cpu_first, defaults.cpu_first);
     let on_ready: Option<OnWindow> = island.on_ready.take().map(|f| f as OnWindow);
     let on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>> =
@@ -227,9 +235,11 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         click_through_empty,
         preserve_host_focus,
         keep_awake,
+        inhibit_shortcuts,
         confirm_leave: false,
         ambient_period: None,
         unfocused_period: None,
+        rest_after: crate::window::rest::REST_AFTER,
         cpu_first,
         gpu_loss_policy: crate::GpuLossPolicy::Recover,
         gpu: None,
@@ -243,7 +253,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         independent_shared: false,
         independent_quit_unmounts: false,
         control: handle.inner,
-        compositor_features: wgpu::Features::empty(),
+        compositor_features: rune_gpu::Features::empty(),
         extra_windows: Vec::new(),
         #[cfg(debug_assertions)]
         dev_state_key: None,

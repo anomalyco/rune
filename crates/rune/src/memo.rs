@@ -98,8 +98,8 @@ pub(crate) use built::{Built, BuiltRc, RetainedSiblingPlan, el_flatten_reusable,
 pub(crate) use reads::{
     Reads, Replayed, RetainedRegionReads, in_retained_region_reads, read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
     read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
-    read_network_status, read_popup_open, read_selection, read_shader_status, read_system_chrome,
-    read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_height,
+    read_network_status, read_popup_open, read_selection, read_shader_status, read_shortcuts_inhibit_status, read_system_chrome,
+    read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_focused, read_window_height,
     read_window_size, read_window_width,
     recording,
     recording_with,
@@ -128,11 +128,12 @@ pub(crate) fn is_verifying() -> bool {
 pub(crate) use region::{Verification, print_el};
 
 #[doc(hidden)]
-pub use cached::{PairHasher, build_scope, build_scope_pass, cached, digest};
+pub use cached::{PairHasher, build_scope, build_scope_pass, cached, current_memo_site_id, digest};
 pub use key::IntoMemoKey;
 pub use reads::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
-    window_layout, window_layout_in, window_layout_in_with, window_layout_with,
+    window_height, window_layout, window_layout_in, window_layout_in_with, window_layout_with,
+    window_size, window_width,
 };
 pub use region::{region, region_warnings, region_with};
 pub use retained::{
@@ -396,7 +397,7 @@ struct Scope {
     env: u64,
     provided: Option<Rc<provided::IdNode>>,
     scale: f32,
-    virtual_row: u64,
+    prev_virtual_row: cached::VirtualRowScope,
     retained_region: u64,
     /// The frames of the memos whose closures are running, innermost last.
     path: Vec<ScopeFrame>,
@@ -426,7 +427,7 @@ pub(crate) fn enter(
     srgb_blend: bool,
     chrome: [u32; 6],
     window_size: (f32, f32),
-    viewport_metrics: crate::runtime::ViewportMetrics,
+    viewport_metrics: crate::runtime::ViewportMetrics, window_focused: bool,
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
@@ -444,6 +445,7 @@ pub(crate) fn enter(
         chrome,
         crate::platform::scroll_bars::scoped(),
     );
+    let mut vrow_reset = cached::VirtualRowResetGuard::enter();
     let scope = Scope {
         verifying: false,
         cache,
@@ -451,15 +453,16 @@ pub(crate) fn enter(
         env,
         provided: None,
         scale,
-        virtual_row: 0,
+        prev_virtual_row: vrow_reset.prev(),
         retained_region: 0,
         path: Vec::new(),
         nested: Vec::new(),
         reads: Vec::new(),
-        seen: Seen { caret, layout, window_size, viewport_metrics },
+        seen: Seen { caret, layout, window_size, viewport_metrics, window_focused },
         replayed: Replayed::default(),
     };
     SCOPES.with_borrow_mut(|s| s.push(scope));
+    vrow_reset.disarm();
     Guard(true)
 }
 
@@ -542,8 +545,10 @@ pub(crate) fn in_retained_region<R>(region_id: u64, f: impl FnOnce() -> R) -> R 
 
 pub(crate) fn virtual_row_tag(list_path: &str, row_key: &str) -> u64 { hash_of(&(list_path, row_key)).max(1) }
 
+pub(crate) use cached::{in_virtual_row_lazy, virtual_list_seed};
+
 #[inline]
-pub(crate) fn in_virtual_row<R>(tag: u64, f: impl FnOnce() -> R) -> R { with_scope_field(tag, |s| &mut s.virtual_row, f) }
+pub(crate) fn in_virtual_row<R>(tag: u64, f: impl FnOnce() -> R) -> R { cached::in_virtual_row_eager(tag, f) }
 
 fn revive_matching(cache: &mut MemoCache, pass: u64, keep: impl Fn(&Entry) -> bool) {
     let mut nested = std::mem::take(&mut cache.nested_scratch);
@@ -577,13 +582,13 @@ pub(crate) fn enter_partial(
     srgb_blend: bool,
     chrome: [u32; 6],
     window_size: (f32, f32),
-    viewport_metrics: crate::runtime::ViewportMetrics,
+    viewport_metrics: crate::runtime::ViewportMetrics, window_focused: bool,
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
     let next = cache.pass + 1;
     revive_matching(&mut cache, next, |e| e.virtual_row == 0 || kept_rows.contains(&e.virtual_row));
-    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, caret, layout)
+    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, window_focused, caret, layout)
 }
 
 /// [`enter`] for an isolated [`RetainedRegion`] splice that skips running root `view()` and
@@ -602,7 +607,7 @@ pub(crate) fn enter_retained(
     srgb_blend: bool,
     chrome: [u32; 6],
     window_size: (f32, f32),
-    viewport_metrics: crate::runtime::ViewportMetrics,
+    viewport_metrics: crate::runtime::ViewportMetrics, window_focused: bool,
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
@@ -610,7 +615,7 @@ pub(crate) fn enter_retained(
     revive_matching(&mut cache, next, |e| {
         e.retained_region == 0 || !dirty_regions.contains(&e.retained_region)
     });
-    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, caret, layout)
+    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, window_focused, caret, layout)
 }
 
 /// Ends the view build [`enter`] began; dropped without [`Guard::finish`] (a panicking view),
@@ -623,15 +628,16 @@ impl Guard {
     #[track_caller]
     pub(crate) fn finish(mut self) -> (MemoCache, Replayed) {
         self.0 = false;
-        let Scope { cache, replayed, .. } = SCOPES.with_borrow_mut(|s| s.pop()).expect("memo scope");
+        let Scope { cache, replayed, prev_virtual_row, .. } = SCOPES.with_borrow_mut(|s| s.pop()).expect("memo scope");
+        cached::restore_active_virtual_row(prev_virtual_row);
         (cache, replayed)
     }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        if self.0 {
-            SCOPES.with_borrow_mut(|s| s.pop());
+        if self.0 && let Some(scope) = SCOPES.with_borrow_mut(|s| s.pop()) {
+            cached::restore_active_virtual_row(scope.prev_virtual_row);
         }
     }
 }

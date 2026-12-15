@@ -3,7 +3,7 @@
 //! the caret; a selectable text's lines likewise; a text's inline links as link nodes; and its
 //! named inline icons as images.
 
-use accesskit::{Action as Ak, Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection, TextPosition, TextSelection};
+use rune_a11y::{Action as Ak, Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection, TextPosition, TextSelection};
 use std::borrow::Cow;
 
 use super::node;
@@ -105,9 +105,9 @@ pub(crate) fn spoken_slice_with<'a>(spec: &'a TextSpec, input: Option<&'a crate:
 /// intermediate container, and lets the vendored adapters answer its ranges and boxes on demand.
 const RUN_MAX_BYTES: usize = 64 * 1024;
 /// Whether a field without runs marks its selection on itself, in its value's UTF-8 bytes. The
-/// vendored Windows, macOS, and Linux AT-SPI (`accesskit_atspi_common`) adapters read that on
-/// demand without materializing per-character `TextRun` nodes for long buffers.
-const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux"));
+/// native macOS, Linux, Android (`rune-a11y`), and Windows adapters read that on demand without
+/// materializing per-character `TextRun` nodes for long buffers.
+const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"));
 
 impl Walk {
     pub(super) fn set_run_bounds(&self, node: &mut AkNode, bounds: AkRect, positions: &mut [f32], from_right: bool) {

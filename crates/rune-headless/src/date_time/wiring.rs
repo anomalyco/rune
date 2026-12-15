@@ -2,11 +2,71 @@
 //! [`TimeField`](super::TimeField), [`DateField`](super::DateField), and
 //! [`DateTimeField`](super::DateTimeField).
 
-use std::rc::Rc;
+use std::any::Any;
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 
 use rune::{
-    BoolHandler, El, KeyHandler, StateAccess, StepHandler, Tx, TxHandler, ValueHandler, row, text,
+    BoolHandler, El, Key, KeyEvent, KeyHandler, StateAccess, StepHandler, Tx, TxHandler,
+    ValueHandler, row, text,
 };
+
+#[derive(Default)]
+struct LivePasteSlot {
+    mount_gen: u64,
+    wiring: Option<Rc<dyn Any>>,
+}
+
+/// Per-field-instance live paste anchor owned by each segmented field state.
+///
+/// Holds the latest mounted writable `WiringInner<B>` without any global map; `on_unmount_any`
+/// clears it and bumps `mount_gen`, while async clipboard callbacks hold only a `Weak` reference
+/// so unmounted, disabled, replaced, or multi-window fields can never leak or collide.
+#[derive(Clone, Default)]
+pub(crate) struct PasteSlot(Rc<RefCell<LivePasteSlot>>);
+
+impl core::fmt::Debug for PasteSlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("PasteSlot(..)")
+    }
+}
+
+impl PasteSlot {
+    fn update(&self, wiring: Option<Rc<dyn Any>>) {
+        let mut guard = self.0.borrow_mut();
+        if guard.wiring.is_none() && wiring.is_some() {
+            guard.mount_gen = guard.mount_gen.wrapping_add(1);
+        }
+        guard.wiring = wiring;
+    }
+
+    fn downgrade(&self) -> Weak<RefCell<LivePasteSlot>> {
+        Rc::downgrade(&self.0)
+    }
+}
+
+fn unmount_paste_slot(slot: &Weak<RefCell<LivePasteSlot>>) {
+    if let Some(rc) = slot.upgrade() {
+        let mut guard = rc.borrow_mut();
+        guard.wiring = None;
+        guard.mount_gen = guard.mount_gen.wrapping_add(1);
+    }
+}
+
+fn latest_live_wiring<B: FieldBackend>(
+    slot: &Weak<RefCell<LivePasteSlot>>,
+    captured_gen: u64,
+) -> Option<Rc<WiringInner<B>>> {
+    let rc = slot.upgrade()?;
+    let any = {
+        let guard = rc.borrow();
+        if guard.mount_gen != captured_gen {
+            return None;
+        }
+        Rc::clone(guard.wiring.as_ref()?)
+    };
+    Rc::downcast::<WiringInner<B>>(any).ok()
+}
 
 use super::bind::{ValueFn, notify, notify_change};
 use super::keys::{SegmentKey, SegmentOps, handle_segment_key};
@@ -123,13 +183,23 @@ impl<State, Value, Seg: FieldSegment> FieldCommon<State, Value, Seg> {
         }
     }
 
-    pub(super) fn finish_container<B: FieldBackend>(
+    pub(super) fn finish_container<B: FieldBackend<State = State>>(
         &mut self,
         show_invalid: bool,
-        seg_row: El,
+        mut seg_row: El,
         trailing: Option<El>,
         wire: Option<&SegmentFieldWiring<B>>,
     ) -> El {
+        let live = (!self.disabled && !self.read_only)
+            .then(|| wire.map(|w| Rc::clone(&w.0) as Rc<dyn Any>))
+            .flatten();
+        let slot = B::paste_slot(&self.state);
+        slot.update(live);
+        let slot_unmount = slot.downgrade();
+        seg_row = seg_row.on_unmount_any(move |tx| {
+            tx.live_only();
+            unmount_paste_slot(&slot_unmount);
+        });
         let (container, off) = (self.container.take().unwrap_or_else(row), self.disabled);
         let mut box_el = container.role("group").invalid(show_invalid).disabled(off);
         if let Some(key) = self.key.take()
@@ -221,6 +291,12 @@ macro_rules! impl_common_backend_ops {
         type Value = $Value;
         type Seg = $Seg;
 
+        fn state_id(state: &$State) -> u64 {
+            state.id
+        }
+        fn paste_slot(state: &$State) -> &$crate::date_time::wiring::PasteSlot {
+            &state.paste
+        }
         fn phase(state: &mut $State) -> &mut $crate::date_time::SegmentEditPhase<$Seg> {
             &mut state.phase
         }
@@ -266,6 +342,8 @@ pub(super) trait FieldBackend: 'static {
     type Value: Copy + 'static;
     type Seg: FieldSegment;
 
+    fn state_id(state: &Self::State) -> u64;
+    fn paste_slot(state: &Self::State) -> &PasteSlot;
     fn phase(state: &mut Self::State) -> &mut SegmentEditPhase<Self::Seg>;
     fn first_segment(&self) -> Self::Seg;
     fn segments(&self) -> Vec<Self::Seg>;
@@ -289,6 +367,23 @@ pub(super) trait FieldBackend: 'static {
     ) -> Option<Change<Self::Value>> {
         None
     }
+    fn apply_paste(&self, _state: &mut Self::State, _text: &str) -> Outcome<Self::Value> {
+        None
+    }
+}
+
+fn is_paste_key(ev: &KeyEvent) -> bool {
+    let no_cmd = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
+    if ev.key == Key::Insert && ev.mods.shift && no_cmd {
+        return true;
+    }
+    if ev.mods.shift || ev.mods.alt {
+        return false;
+    }
+    if ev.is_command('v') {
+        return true;
+    }
+    matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("v")) && (ev.mods.cmd || ev.mods.ctrl)
 }
 
 struct WiringInner<B: FieldBackend> {
@@ -299,6 +394,7 @@ struct WiringInner<B: FieldBackend> {
     backend: B,
     prefix: Rc<str>,
     read_only: bool,
+    paste_slot: Weak<RefCell<LivePasteSlot>>,
 }
 
 impl<B: FieldBackend> WiringInner<B> {
@@ -319,6 +415,7 @@ impl<B: FieldBackend> SegmentFieldWiring<B> {
         backend: B,
     ) -> Option<Self> {
         let lens = Rc::clone(common.lens.as_ref().filter(|_| !common.disabled)?);
+        let paste_slot = B::paste_slot(&common.state).downgrade();
         Some(Self(Rc::new(WiringInner {
             lens,
             on_change: common.on_change.clone(),
@@ -327,6 +424,7 @@ impl<B: FieldBackend> SegmentFieldWiring<B> {
             backend,
             prefix: Rc::from(prefix),
             read_only: common.read_only,
+            paste_slot,
         })))
     }
 
@@ -387,6 +485,46 @@ impl<B: FieldBackend> SegmentFieldWiring<B> {
             if let Some(hook) = &w.on_key
                 && hook.call(s.reborrow(), ev, tx)
             {
+                return true;
+            }
+            if is_paste_key(ev) {
+                if !w.read_only {
+                    let slot_weak = Weak::clone(&w.paste_slot);
+                    let captured_gen = slot_weak
+                        .upgrade()
+                        .map(|rc| rc.borrow().mount_gen);
+                    let orig_id = B::state_id((w.lens)(s.reborrow()));
+                    if let Some(captured_gen) = captured_gen {
+                        tx.read_clipboard_erased(move |mut s, content, tx| {
+                            // Upgrade Weak + verify mount_gen & live writable wiring BEFORE
+                            // resolving any lens so unmounting, disabling, replacing, or
+                            // cross-window rendering can never leak or apply a stale paste.
+                            let Some(latest) = latest_live_wiring::<B>(&slot_weak, captured_gen)
+                            else {
+                                return;
+                            };
+                            if latest.read_only {
+                                return;
+                            }
+                            let state = (latest.lens)(s.reborrow());
+                            if B::state_id(state) != orig_id || !B::phase(state).is_focused() {
+                                return;
+                            }
+                            if let Some((changed, committed)) =
+                                latest.backend.apply_paste(state, content.text())
+                            {
+                                notify(
+                                    s,
+                                    tx,
+                                    changed,
+                                    committed,
+                                    &latest.on_change,
+                                    &latest.on_commit,
+                                );
+                            }
+                        });
+                    }
+                }
                 return true;
             }
             let mut ops = FieldOps { s: &mut s, w: &w };

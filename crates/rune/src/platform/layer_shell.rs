@@ -46,7 +46,9 @@ mod surface;
 mod sync;
 mod text_input;
 mod watch;
-pub(crate) mod xkb;
+pub(crate) use winit::unix::xkb;
+#[cfg(test)]
+mod xkb_tests;
 pub(crate) use activation::PendingActivationToken;
 pub(crate) use dead::classify_turn_error;
 pub(crate) use dead::display_error;

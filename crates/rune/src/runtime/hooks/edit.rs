@@ -32,7 +32,7 @@ use crate::edit::EditOutcome;
 use crate::el::{EditFn, InputSpec, Tx};
 use crate::runtime::semantic::{SemanticHost, SemanticView};
 use crate::runtime::app_ime::{KeyboardEdit, KeyboardTarget};
-use crate::runtime::{AppDriver, HashMap, RuntimeCore, field_menu, frame, paint, selection};
+use crate::runtime::{AppDriver, RuntimeCore, field_menu, frame, paint, selection};
 
 /// Dispatch table for text-field editing, spellcheck, IME, field context menus, and field paint.
 #[allow(clippy::type_complexity)]
@@ -148,11 +148,14 @@ pub(crate) struct EditHooks {
         fn(&mut RuntimeCore, &mut dyn AppDriver, &str, crate::DragOutcome, &mut Tx) -> bool,
     pub(in crate::runtime) paint_text_field: fn(&mut RuntimeCore, &mut paint::content::TextLeaf),
     pub(in crate::runtime) single_line_scroll: fn(
-        &mut HashMap<String, f32>,
+        &mut selection::caret::TextInputState,
+        &crate::text::TextSystem,
         &str,
         &InputSpec,
         &str,
-        crate::text::TextFlow<'_>,
+        &crate::text::TextLayout,
+        bool,
+        bool,
         f32,
         f32,
     ) -> f32,
@@ -239,12 +242,12 @@ pub(crate) struct EditHooks {
     ),
     pub(crate) a11y_hash_input_text: fn(&InputSpec, &mut rune_core::fx::FxHasher),
     pub(crate) a11y_field_selection:
-        fn(SemanticView<'_>, usize, &str, &[Line]) -> Option<accesskit::TextSelection>,
+        fn(SemanticView<'_>, usize, &str, &[Line]) -> Option<rune_a11y::TextSelection>,
     pub(crate) a11y_field_display_selection: fn(&InputSpec, bool) -> Option<(usize, usize)>,
     pub(crate) a11y_input_drawn_text: for<'a> fn(&'a InputSpec) -> std::borrow::Cow<'a, str>,
     pub(crate) a11y_input_drawn_len:
         fn(Option<&crate::el::TextSpec>, &InputSpec) -> Option<usize>,
-    pub(crate) a11y_input_props: fn(SemanticView<'_>, usize, &InputSpec, &mut accesskit::Node),
+    pub(crate) a11y_input_props: fn(SemanticView<'_>, usize, &InputSpec, &mut rune_a11y::Node),
     pub(crate) a11y_uses_long_field: fn(SemanticView<'_>, usize) -> bool,
     pub(crate) a11y_long_field_lines_box_print:
         fn(SemanticView<'_>, usize, &crate::a11y::tree::Walk) -> u64,
@@ -253,7 +256,7 @@ pub(crate) struct EditHooks {
             SemanticView<'_>,
             usize,
             &crate::a11y::tree::Walk,
-        ) -> Vec<(accesskit::NodeId, accesskit::Node)>,
+        ) -> Vec<(rune_a11y::NodeId, rune_a11y::Node)>,
     pub(crate) a11y_hash_input_line_cache:
         fn(SemanticView<'_>, usize, &InputSpec, &mut rune_core::fx::FxHasher),
     pub(crate) a11y_focused_input_hash: fn(SemanticView<'_>) -> u64,
@@ -396,13 +399,17 @@ pub(crate) fn edit() -> Option<&'static EditHooks> {
     EDIT_HOOK.get()
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(in crate::runtime) fn single_line_scroll(
-    scrolls: &mut HashMap<String, f32>,
+    edit_state: &mut selection::caret::TextInputState,
+    text: &crate::text::TextSystem,
     path: &str,
     inp: &InputSpec,
     content: &str,
-    layout: crate::text::TextFlow<'_>,
+    laid: &crate::text::TextLayout,
+    redacted: bool,
+    keep_unfocused: bool,
     s: f32,
     visible: f32,
 ) -> f32 {
@@ -413,7 +420,7 @@ pub(in crate::runtime) fn single_line_scroll(
         );
         return 0.0;
     };
-    (h.single_line_scroll)(scrolls, path, inp, content, layout, s, visible)
+    (h.single_line_scroll)(edit_state, text, path, inp, content, laid, redacted, keep_unfocused, s, visible)
 }
 
 #[inline]

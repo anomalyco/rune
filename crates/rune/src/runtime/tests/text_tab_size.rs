@@ -132,7 +132,7 @@ fn el_mono_tab_columns_measures_highlights_copies_and_exposes_raw_tabs_in_a11y()
     let raw_tab_labels = tree
         .nodes
         .iter()
-        .filter_map(|(_, n)| (n.role() == accesskit::Role::Label).then(|| n.value()).flatten())
+        .filter_map(|(_, n)| (n.role() == rune_a11y::Role::Label).then(|| n.value()).flatten())
         .filter(|&v| v == SRC)
         .count();
     assert!(raw_tab_labels >= 5, "a11y labels must preserve raw tabs: count={raw_tab_labels}");
@@ -160,7 +160,7 @@ fn el_mono_tab_columns_measures_highlights_copies_and_exposes_raw_tabs_in_a11y()
     let trunc_el = text(SRC).font(style).mono_tab_columns(nz(8)).truncate();
     let trunc_spec = trunc_el.text.as_ref().unwrap();
     let cut_input = trunc_spec.as_text_input(1.0, false);
-    let cut_layout = rt.text.layout_cut(&cut_input, "\tlet", &[], 1.0, None, parley::Alignment::Start, true);
+    let cut_layout = rt.text.layout_cut(&cut_input, "\tlet", &[], 1.0, None, crate::text::Alignment::Start, true);
     let ref_layout = rt.text.layout_rich("        let", &[], style, 1.0, None);
     assert!((cut_layout.full_width() - ref_layout.full_width()).abs() < 0.5);
 }
@@ -224,7 +224,7 @@ fn live_text_and_text_input_preserve_custom_mono_tab_columns() {
         .as_ref()
         .unwrap()
         .view()
-        .caret(1, parley::Affinity::Downstream, 1.0)
+        .caret(1, crate::text::Affinity::Downstream, 1.0)
         .x0 as f32;
     let two_spaces_x = rt
         .text

@@ -301,7 +301,7 @@ impl<T: 'static> crate::overlay::OverlayApp for TestOverlayApp<'_, T> {
     fn deliver_after_committed(&mut self, _id: u64, _outcome: crate::CommittedOutcome) -> bool { false }
     fn cancel_all_after_committed(&mut self) -> bool { false }
     fn has_compositor(&self) -> bool { false }
-    fn compositor_features(&self) -> wgpu::Features { wgpu::Features::empty() }
+    fn compositor_features(&self) -> rune_gpu::Features { rune_gpu::Features::empty() }
     fn compositor_animating(&self) -> bool { false }
     fn render_compositor(&mut self, _args: crate::overlay::frame::OverlayRenderArgs<'_>) -> bool { false }
     fn release_compositor_gpu(&mut self) {}
@@ -309,7 +309,7 @@ impl<T: 'static> crate::overlay::OverlayApp for TestOverlayApp<'_, T> {
     fn apply_scene(&mut self, name: &str) -> Result<(), String> { Err(format!("no scene {name:?}; scenes: ")) }
     fn has_updates(&self) -> bool { false }
     fn has_pending_callbacks(&self) -> bool { false }
-    fn compositor_summary(&mut self, _device: &wgpu::Device) -> Option<String> { None }
+    fn compositor_summary(&mut self, _device: &rune_gpu::Device) -> Option<String> { None }
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler { crate::motion_gate::Sampler::new(&mut *self.0, hz) }
     fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) { gate.before(&mut *self.0); }
     fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) { gate.frame(&mut *self.0, awake); }

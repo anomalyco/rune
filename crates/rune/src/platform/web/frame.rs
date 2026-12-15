@@ -1,7 +1,7 @@
 //! Per-frame redraw loop and host frame request application.
 
 use std::{sync::Arc, time::Duration};
-use winit::{event_loop::{ActiveEventLoop, EventLoopProxy}, platform::web::WindowExtWebSys, window::Window};
+use rune_window::{event_loop::{ActiveEventLoop, EventLoopProxy}, platform::web::WindowExtWebSys, window::Window};
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{self, Acquire, FrameHost, Gate, PostStepCheck, ReacquireReason, RenderPrep, StepInfo};
 use crate::frame::stage::{FrameStage, StageGuard};
@@ -16,7 +16,7 @@ pub(super) use super::surface::{CPU_MAX_DIM, ResizeRedraw, band_css, set_band_he
 
 enum WebDrawable {
     Cpu,
-    Gpu(wgpu::SurfaceTexture),
+    Gpu(rune_gpu::SurfaceTexture),
 }
 
 enum PreparedWeb {
@@ -374,7 +374,7 @@ impl FrameHost for WebFrameHost<'_> {
 
     fn render(&mut self, prepared: &mut PreparedWeb, info: &StepInfo) -> bool {
         let _encode = StageGuard::enter(FrameStage::Encode);
-        let (size, has_comp) = (self.r.size, self.r.app.has_compositor());
+        let size = self.r.size;
         match (&mut self.r.draw, prepared) {
             // Degradable GPU-only features paint live via `Scene::degraded(true)` inside
             // `CpuCanvas::paint`; non-degradable `NeedsGpu` leaves the last frame up and escalates
@@ -385,19 +385,20 @@ impl FrameHost for WebFrameHost<'_> {
                     cpu.set_boot_cap(false);
                 }
                 let cap_boot = reason_caps && !self.r.in_canvas.manager.has_visible();
-                match cpu.paint(self.r.app.rt_mut(), size, cap_boot, has_comp, true) {
-                    Ok(_) => {
+                match cpu.paint(&mut *self.r.app, size, cap_boot, true, info.dt, info.update_ms) {
+                    Ok((_, comp_anim)) => {
                         cpu.paint_in_canvas(&mut self.r.in_canvas, size);
                         self.drawn = true; self.r.cpu_blocked_on_gpu = false;
                         capture_cpu_frames(cpu, self.r.app.rt_mut(), &self.r.frame_capture);
+                        comp_anim
                     }
                     Err(_) => {
                         self.drawn = false;
                         self.r.cpu_blocked_on_gpu = true;
                         self.cpu_needs_gpu_at = Some(self.now.unwrap_or_else(Instant::now));
+                        false
                     }
                 }
-                false
             }
             (Draw::HandingOver(h), PreparedWeb::HandingOver { gpu, flipping }) => {
                 let HandingOver { cpu, side, .. } = &mut **h;
@@ -406,7 +407,7 @@ impl FrameHost for WebFrameHost<'_> {
                 // redundant CPU paint unless GPU acquisition missed or encoding triggers a new check.
                 if !*flipping || gpu.is_none() {
                     let mut restore = self.flip_synced_gpu || self.r.app.rt().renderer_kind() != crate::RendererKind::Cpu;
-                    paint_handover_cpu(&mut restore, cpu, &mut *self.r.app, &mut self.r.in_canvas, size, has_comp, &mut self.drawn, &mut self.r.cpu_blocked_on_gpu);
+                    paint_handover_cpu(&mut restore, cpu, &mut *self.r.app, &mut self.r.in_canvas, size, &mut self.drawn, &mut self.r.cpu_blocked_on_gpu);
                     self.flip_synced_gpu = restore;
                 }
                 let comp = gpu.as_mut().is_some_and(|pg| {
@@ -415,7 +416,7 @@ impl FrameHost for WebFrameHost<'_> {
                     c
                 });
                 if *flipping && gpu.is_some() && side.renderer.checking_gpu() {
-                    paint_handover_cpu(&mut self.flip_synced_gpu, cpu, &mut *self.r.app, &mut self.r.in_canvas, size, has_comp, &mut self.drawn, &mut self.r.cpu_blocked_on_gpu);
+                    paint_handover_cpu(&mut self.flip_synced_gpu, cpu, &mut *self.r.app, &mut self.r.in_canvas, size, &mut self.drawn, &mut self.r.cpu_blocked_on_gpu);
                 }
                 if self.drawn && !*flipping {
                     capture_cpu_frames(cpu, self.r.app.rt_mut(), &self.r.frame_capture);
@@ -475,8 +476,8 @@ impl FrameHost for WebFrameHost<'_> {
                         // GPU submit/present failed (e.g. device lost mid-submit): never remove
                         // the visible CPU canvas; roll back any flip GPU sync and retry cleanly.
                         if flipping {
-                            let (size, has_comp) = (self.r.size, self.r.app.has_compositor());
-                            paint_handover_cpu(&mut self.flip_synced_gpu, cpu, &mut *self.r.app, &mut self.r.in_canvas, size, has_comp, &mut self.drawn, &mut self.r.cpu_blocked_on_gpu);
+                            let size = self.r.size;
+                            paint_handover_cpu(&mut self.flip_synced_gpu, cpu, &mut *self.r.app, &mut self.r.in_canvas, size, &mut self.drawn, &mut self.r.cpu_blocked_on_gpu);
                         }
                         self.retry_handover = true;
                     }
@@ -486,8 +487,8 @@ impl FrameHost for WebFrameHost<'_> {
                         self.handover_gpu_error = true;
                     }
                     if flipping {
-                        let (size, has_comp) = (self.r.size, self.r.app.has_compositor());
-                        paint_handover_cpu(&mut self.flip_synced_gpu, cpu, &mut *self.r.app, &mut self.r.in_canvas, size, has_comp, &mut self.drawn, &mut self.r.cpu_blocked_on_gpu);
+                        let size = self.r.size;
+                        paint_handover_cpu(&mut self.flip_synced_gpu, cpu, &mut *self.r.app, &mut self.r.in_canvas, size, &mut self.drawn, &mut self.r.cpu_blocked_on_gpu);
                     }
                 }
             }
@@ -692,7 +693,7 @@ impl Browser {
                 self.enter_terminal_gpu_loss(msg);
                 return;
             }
-            error(&msg, self.window.as_ref().and_then(|w| w.canvas()).as_ref(), embedded, document);
+            error(&msg, self.window.as_ref().and_then(|w| w.html_canvas()).as_ref(), embedded, document);
             self.end(event_loop);
             return;
         }

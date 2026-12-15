@@ -1,7 +1,7 @@
 //! Runtime integration and WAI-ARIA contract tests for standalone headless [`TimeField`],
 //! [`DateField`], [`DateTimeField`], and [`DatePicker`].
 
-use rune::accesskit::{Action, ActionData};
+use rune::a11y::{Action, ActionData};
 use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text};
 
 use super::*;

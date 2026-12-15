@@ -91,6 +91,8 @@ pub(crate) struct NodeRare {
     pub(in crate::runtime) transition_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
     pub(in crate::runtime) transition_opacity_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
     pub(in crate::runtime) enter_in_instant: bool,
+    /// `El::mount_whole`: mount this subtree whole on its mounting commit only.
+    pub(in crate::runtime) mount_whole: bool,
     /// `El::matched` id, with the element's own (not inherited) layout spring.
     pub(in crate::runtime) matched: Option<(Rc<str>, Option<Spring>)>,
     pub(in crate::runtime) matched_motion: Option<Box<rune_motion::Anim>>,
@@ -192,6 +194,7 @@ impl crate::cold::Empty for NodeRare {
         transition_motion: None,
         transition_opacity_motion: None,
         enter_in_instant: false,
+        mount_whole: false,
         matched: None,
         matched_motion: None,
         above: None,
@@ -211,6 +214,7 @@ impl crate::cold::Empty for NodeRare {
             overscroll_x: crate::el::OverscrollBehavior::Auto,
             overscroll_y: crate::el::OverscrollBehavior::Auto,
             keyboard_dismiss: crate::el::KeyboardDismissMode::None,
+            always_bounce: 0,
         },
         wheel_scrolls: None,
         stick_bottom_stop: None,

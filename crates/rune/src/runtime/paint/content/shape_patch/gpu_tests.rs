@@ -41,23 +41,23 @@ static TEST_SPINNER: crate::Icon = crate::Icon {
 };
 
 fn make_offscreen_target(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     label: &'static str,
     size: (u32, u32),
-) -> (wgpu::Texture, wgpu::TextureView, rune_staging::Readback) {
-    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-        | wgpu::TextureUsages::COPY_SRC
-        | wgpu::TextureUsages::COPY_DST;
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
+) -> (rune_gpu::Texture, rune_gpu::TextureView, rune_staging::Readback) {
+    let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+        | rune_gpu::TextureUsages::COPY_SRC
+        | rune_gpu::TextureUsages::COPY_DST;
+    let tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d {
+        size: rune_gpu::Extent3d {
             width: size.0,
             height: size.1,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
         usage,
         view_formats: &[],

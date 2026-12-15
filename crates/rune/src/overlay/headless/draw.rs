@@ -13,8 +13,8 @@ use super::ALPHA_EPS;
 pub(crate) fn draw_ui_faded(
     renderer: &mut Renderer,
     gpu: &Gpu,
-    encoder: &mut wgpu::CommandEncoder,
-    target: &wgpu::TextureView,
+    encoder: &mut rune_gpu::CommandEncoder,
+    target: &rune_gpu::TextureView,
     rt: &mut RuntimeCore,
     size: (u32, u32),
     clear: [f32; 4],
@@ -32,6 +32,7 @@ pub(crate) fn draw_ui_faded(
         renderer.set_layer_scroll_fade_blurs(&[]);
         renderer.set_layer_drop_shadows(&[]);
         renderer.set_backdrop_filters(&[]);
+        renderer.set_effect_backdrops(&[]);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &[], size);
         renderer.draw(encoder, target, clear);
         return;
@@ -81,6 +82,12 @@ pub(crate) fn draw_ui_faded(
     } else {
         let shifted: Vec<_> = rt.backdrop_filters().iter().copied().map(|mut f| { f.instance = f.instance.saturating_add(1); f }).collect();
         renderer.set_backdrop_filters(&shifted);
+    }
+    if rt.effect_backdrops().is_empty() {
+        renderer.set_effect_backdrops(&[]);
+    } else {
+        let shifted: Vec<_> = rt.effect_backdrops().iter().copied().map(|mut e| { e.at = e.at.saturating_add(1); e }).collect();
+        renderer.set_effect_backdrops(&shifted);
     }
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &wrapped, size);
     renderer.draw(encoder, target, clear);

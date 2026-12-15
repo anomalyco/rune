@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Weak;
 
-use winit::window::Window;
+use rune_window::window::Window;
 
 use crate::app::{IslandMemory, IslandMemorySharing, SurfaceConfigSummary};
 

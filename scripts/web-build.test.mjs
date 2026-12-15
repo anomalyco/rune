@@ -2135,6 +2135,7 @@ fi
         assert.match(cargoEnv, /CARGO_PROFILE_RELEASE_PANIC=abort/);
         assert.match(cargoEnv, /RUSTFLAGS=.*--cfg rune_wasm_split/);
         assert.match(cargoEnv, /RUSTFLAGS=.*-C link-arg=--emit-relocs/);
+        assert.match(cargoEnv, /RUSTFLAGS=.*-C link-arg=--no-merge-data-segments/);
 
         // 2. rune split invoked twice (pre-opt then --finalize-manifest) and did NOT inherit wasm-only RUSTFLAGS
         const splitCalls = readFileSync(splitLog, 'utf8').trim().split(/\r?\n/);
@@ -2144,6 +2145,7 @@ fi
         const splitEnv = readFileSync(splitEnvLog, 'utf8');
         assert.ok(!splitEnv.includes('--cfg rune_wasm_split'), `host rune-cli must not inherit --cfg rune_wasm_split: ${splitEnv}`);
         assert.ok(!splitEnv.includes('--emit-relocs'), `host rune-cli must not inherit --emit-relocs: ${splitEnv}`);
+        assert.ok(!splitEnv.includes('--no-merge-data-segments'), `host rune-cli must not inherit --no-merge-data-segments: ${splitEnv}`);
 
         // 3. wasm-bindgen invoked EXACTLY ONCE on main.wasm only with --keep-lld-exports, and snippets live once in snippets/
         const bindgenCalls = readFileSync(bindgenLog, 'utf8').trim().split(/\r?\n/);

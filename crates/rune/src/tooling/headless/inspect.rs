@@ -304,14 +304,14 @@ pub(super) fn run(
     for win in &mut pool.windows {
         win.app.rt_mut().interaction_flush();
     }
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_initial_frames(
     gpu: &Arc<Gpu>,
-    initial_renderer: &mut Option<(wgpu::TextureFormat, Renderer)>,
+    initial_renderer: &mut Option<(rune_gpu::TextureFormat, Renderer)>,
     pool: &mut WindowPool,
     surfaces: &mut Vec<Option<WindowSurface>>,
     clocks: &mut Vec<FrameClock>,

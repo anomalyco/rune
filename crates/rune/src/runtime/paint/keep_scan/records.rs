@@ -8,6 +8,53 @@ use crate::render::{KIND_LAYER, KIND_LAYER_END};
 #[cfg(debug_assertions)]
 use crate::runtime::paint::retained::keep::prev_paint_slices;
 
+#[cold]
+#[inline(never)]
+pub(in crate::runtime::paint::keep) fn classify_unfit_node(n: &Node) -> crate::frame::stage::PaintKeepMissReason {
+    use crate::frame::stage::PaintKeepMissReason;
+    if n.vis.has_surface()
+        || n.vis.pixels.is_some()
+        || n.vis.cold.get().is_some_and(|vc| vc.web_image.is_some())
+    {
+        return PaintKeepMissReason::ImageOrMedia;
+    }
+    if n.vis_flags.cache()
+        || n.vis_flags.raise()
+        || n.scroll_edges.fade_style.has_blur()
+        || n.vis.cold.get().is_some_and(|vc| {
+            vc.backdrop_blur > 0.0
+                || vc.effect.is_some_and(|e| e.backdrop_bounded)
+                || vc.shader.is_some()
+                || vc.mask.is_some()
+                || vc.motion_blur.is_some()
+                || vc.alpha_cast != 0
+        })
+        || n.cold.get().is_some_and(|c| {
+            c.material.is_some() || c.native_view.is_some() || c.retained_layer.is_some()
+        })
+    {
+        return PaintKeepMissReason::EffectOrLayer;
+    }
+    if n.vis.cold.get().is_some_and(|vc| vc.clip_in_scroll || vc.clip_fade_while_moving) {
+        return PaintKeepMissReason::ClipChanged;
+    }
+    if n.static_scale != 1.0 || n.scale_track() {
+        return PaintKeepMissReason::OpacityOrTransform;
+    }
+    if n.input.is_some() || n.ime_cursor() || n.text().is_some() {
+        return PaintKeepMissReason::TextOrSelection;
+    }
+    if n.growth.is_some()
+        || n.cold.get().is_some_and(|c| c.looping.is_some())
+    {
+        return PaintKeepMissReason::MotionActive;
+    }
+    if n.cold.get().is_some_and(|c| c.scroll.is_some() || c.scroll_axes.x() || c.sticky.is_some()) {
+        return PaintKeepMissReason::ScrollShiftBlocked;
+    }
+    PaintKeepMissReason::Other
+}
+
 /// A layer opened by node `owner` at instance `start` folded into its one primitive and took its
 /// marker out: what its subtree recorded after the marker moves down one. Only nodes recorded
 /// after `owner` this paint can have, all below `hi`.
@@ -229,6 +276,7 @@ impl RuntimeCore {
         now: PaintRec,
         was: PaintRec,
         sp: &shift::ShiftPlan,
+        outline_x_rebase: Option<(f32, f32, f32)>,
     ) -> bool {
         let prev_inst = prev_paint_slices(&self.paint, was).instances;
         let resampled = self.resampled_was_instances_for_shift(o, len, was.inst_start, prev_inst);
@@ -245,6 +293,9 @@ impl RuntimeCore {
                 depth = depth.saturating_sub(1);
             } else {
                 if sp.shift_x != 0.0 { exp.translate_geometry(sp.shift_x, 0.0); }
+                if let Some((prev_ox, cur_ox, d_int)) = outline_x_rebase {
+                    super::layout_shift::rebase_outline_glyph_x(&mut exp, q, prev_ox, cur_ox, d_int);
+                }
                 if depth > 0 { shift::layers::shift_open_clip(&mut exp.clip, sp.shift_x, 0.0); }
                 else if sp.clip_changed { super::reclip::patch_instance_clip(&mut exp, sp.old_outer_paint_clip, sp.outer_paint_clip, has_inner, sp.shift_x, 0.0); }
                 else if has_inner { shift::layers::shift_clip_against_outer(&mut exp.clip, sp.outer_paint_clip, sp.shift_x, 0.0); }

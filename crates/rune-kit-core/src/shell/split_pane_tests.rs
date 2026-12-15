@@ -355,7 +355,7 @@ fn min_applies_changes_draws_given_ratio_in_narrow_shrunk_and_wide_stages() {
 
 #[test]
 fn min_applies_changes_still_clamps_drag_keyboard_and_assistive_changes() {
-    use rune::accesskit::{Action, ActionData};
+    use rune::a11y::{Action, ActionData};
 
     let mut rt = rune::Runtime::new(
         MinApp {

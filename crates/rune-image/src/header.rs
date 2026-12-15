@@ -33,7 +33,7 @@ fn le_u32(bytes: &[u8], at: usize) -> Option<u32> { Some(u32::from_le_bytes(byte
 /// otherwise; animated AVIF and animated JPEG XL show their first frame on the web. Rejects
 /// oversized, zero-sized, malformed and non-Chrome formats so no unvalidated raster reaches
 /// `ImageDecoder` or `createImageBitmap`.
-#[cfg_attr(not(any(test, feature = "svg")), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn check(bytes: &[u8]) -> Result<(), ImageError> {
     check_with_limits(bytes, ImageLimits::new())
 }

@@ -195,6 +195,7 @@ pub(in crate::paragraphs) fn evict_model_edit_hints(model_id: u64) {
         .ok();
 }
 
+#[cfg(test)]
 pub(in crate::paragraphs) fn clear_edit_hints() {
     EDIT_HINTS
         .try_with(|cell| {
@@ -244,6 +245,8 @@ pub(crate) struct Keyed {
     pub(in crate::paragraphs) primary_face: Option<super::super::fallback_retain::PrimaryFace>,
     pub(in crate::paragraphs) unclean_shaped: u32,
     pub(in crate::paragraphs) cost_units: std::cell::Cell<u32>,
+    /// Exact `(shaped_bytes, shaped_count)` for O(1) settled/lazy `cache_cost` transitions.
+    pub(in crate::paragraphs) cost_shaped: std::cell::Cell<Option<(usize, usize)>>,
     pub(crate) tracked_bytes: std::cell::Cell<u32>,
 }
 
@@ -310,6 +313,7 @@ impl Keyed {
             primary_face: None,
             unclean_shaped: 0,
             cost_units: std::cell::Cell::new(0),
+            cost_shaped: std::cell::Cell::new(None),
             tracked_bytes: std::cell::Cell::new(0),
         }
     }

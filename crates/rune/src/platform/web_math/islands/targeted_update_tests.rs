@@ -128,7 +128,7 @@ fn build_harness() -> MultiHarness {
         srgb_blend: false,
         test_id_attribute: None,
         web_automation: false,
-        keep_awake: false,
+        keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
     };
     let primary = SharedIslandRuntime::from_primary(
@@ -486,7 +486,7 @@ fn pre_mount_fifo_queue_drains_in_order_on_mount() {
         srgb_blend: false,
         test_id_attribute: None,
         web_automation: false,
-        keep_awake: false,
+        keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
     };
     let mut primary = SharedIslandRuntime::from_primary(
@@ -552,7 +552,7 @@ fn multiple_sibling_islands_isolate_targeted_queues() {
         srgb_blend: false,
         test_id_attribute: None,
         web_automation: false,
-        keep_awake: false,
+        keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
     };
     let primary = SharedIslandRuntime::from_primary(
@@ -791,4 +791,29 @@ fn reentrant_unmount_cancels_and_drops_remaining_fifo_callbacks() {
     assert_eq!(rt.state.fifo_log, vec![10]);
     assert!(solo_weak.upgrade().is_none());
     assert_eq!(shared.total_island_update_queues(), 0);
+}
+
+#[test]
+fn targeted_focus_on_already_dirty_island_latches_and_marks_stale() {
+    let mut h = build_harness();
+    frame_island(&mut h.primary, 0.0);
+    // Island B has not framed yet, so its commit state is already dirty before the targeted update.
+    let notifies_before = h.notifies.get();
+
+    h.handle.update_island_if(&h.island_b_handle, |_, tx| {
+        tx.focus("btn-b2", true);
+        false
+    });
+    let (had, stale) = drain_targeted(&mut h.island_b, &h.island_b_handle);
+    assert!(had && stale, "Tx::focus must report stale even when dirty_before is already true");
+    assert_eq!(h.notifies.get(), notifies_before, "returning false must not dirty sibling islands");
+
+    frame_island(&mut h.island_b, 0.0);
+    assert!(h.island_b.rt().has_focus(), "Island B must apply latched focus on its first frame");
+    h.handle.update_island_if(&h.island_b_handle, |s, tx| {
+        s.observed_focused = tx.focused().map(str::to_owned);
+        false
+    });
+    drain_targeted(&mut h.island_b, &h.island_b_handle);
+    assert_eq!(h.island_b.state.borrow().observed_focused.as_deref(), Some("btn-b2"));
 }

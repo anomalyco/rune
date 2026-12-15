@@ -128,7 +128,7 @@ fn text_area_and_text_input_reveal_caret_on_focus() {
         .iter()
         .find(|(_, n)| n.label() == Some("Opt-in notes"))
         .expect("a11y opt-in");
-    assert_eq!(ak_node.role(), rune::accesskit::Role::MultilineTextInput);
+    assert_eq!(ak_node.role(), rune::a11y::Role::MultilineTextInput);
     assert_eq!(tree.focus, *ak_id);
 
     // Wheel-scrolling away from the caret while focused stays put across idle frames.

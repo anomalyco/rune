@@ -177,12 +177,12 @@ fn with_text_does_not_tag_measurer_with_newer_fonts_generation() {
             done.wait();
             let snapshot = MEASURER.with_borrow_mut(|m| {
                 let m = m.as_mut().expect("measurer set");
-                (m.generation, m.fonts_generation, m.text.font_cx.collection.family_id("IBM Plex Mono").is_some())
+                (m.generation, m.fonts_generation, m.text.fonts.family_id("IBM Plex Mono").is_some())
             });
             let _guard = with_families("Inter", "IBM Plex Mono");
             let override_has_plex = with_state(|f| f.as_ref().is_some_and(|f| f.fonts == with_plex));
             let adv = advance("iiiiiiiiii", mono_style);
-            let after_has_plex = with_text(|t| t.font_cx.collection.family_id("IBM Plex Mono").is_some());
+            let after_has_plex = with_text(|t| t.fonts.family_id("IBM Plex Mono").is_some());
             (snapshot, override_has_plex, adv, after_has_plex)
         });
 
@@ -215,13 +215,13 @@ fn scoped_fonts_generations_do_not_collide_across_guards() {
     {
         let _g1 = with_families("Inter", "Inter");
         note_fonts(&with_plex, ("Inter", "IBM Plex Mono"));
-        let has_plex = with_text(|t| t.font_cx.collection.family_id("IBM Plex Mono").is_some());
+        let has_plex = with_text(|t| t.fonts.family_id("IBM Plex Mono").is_some());
         assert!(has_plex);
     }
     {
         let _g2 = with_families("Inter", "Inter");
         note_fonts(&[base[0]], ("Inter", "Inter"));
-        let has_plex = with_text(|t| t.font_cx.collection.family_id("IBM Plex Mono").is_some());
+        let has_plex = with_text(|t| t.fonts.family_id("IBM Plex Mono").is_some());
         assert!(!has_plex, "second guard loaded different fonts and must not reuse the first guard's measurer");
     }
 }
@@ -300,7 +300,7 @@ fn thread_fonts_preserve_scope_and_seed_with_families() {
 
         // with_families seeds from this thread's THREAD_FONTS (still containing PLEX), not global FONTS.
         let _fam = with_families("Inter", "IBM Plex Mono");
-        let has_plex = with_text(|t| t.font_cx.collection.family_id("IBM Plex Mono").is_some());
+        let has_plex = with_text(|t| t.fonts.family_id("IBM Plex Mono").is_some());
         assert!(has_plex, "with_families must preserve this thread's fonts");
         assert_eq!(measure("iiiiiiiiii", &[], mono_style, None).0, plex_w);
     })
@@ -499,7 +499,9 @@ fn worker_measurer_trims_accumulated_layouts_every_256_calls() {
         rest();
         assert!(MEASURER.with_borrow(Option::is_none));
 
-        // 255 distinct short measurements fit well below STALE_BYTES so end_commit() alone keeps all 255.
+        // 255 distinct short measurements span 3 `EVICT_EVERY` commits (`calls` 64, 128, 192);
+        // at call 192 `PROB_MAX_AGE_COMMITS = 1` ages out the initial 63-item commit, leaving
+        // 3 * 64 = 192 cached fallback layouts before the 256th call.
         for i in 0..255 {
             let _ = measure(&format!("worker item {i}"), &[], style, None);
         }
@@ -507,10 +509,10 @@ fn worker_measurer_trims_accumulated_layouts_every_256_calls() {
             let m = m.as_ref().expect("measurer initialized");
             (m.text.cached_layout_count(), m.calls)
         });
-        assert_eq!(count_before, 255, "all 255 fallback layouts accumulate before the 256th call");
+        assert_eq!(count_before, 192, "192 fallback layouts survive PROB_MAX_AGE_COMMITS before the 256th call");
         assert_eq!(calls_before, 255);
 
-        // Call 256 runs end_commit() + trim_unused_local(), dropping prior commits' 191 layouts and
+        // Call 256 runs end_commit() + trim_unused_local(), dropping prior commits' 128 layouts and
         // keeping only the latest 64-call commit plus call 256 itself (65 total).
         let _ = measure("worker item 255", &[], style, None);
         let (count_after, calls_after, shapes_valid) = MEASURER.with_borrow(|m| {
@@ -518,7 +520,7 @@ fn worker_measurer_trims_accumulated_layouts_every_256_calls() {
             (
                 m.text.cached_layout_count(),
                 m.calls,
-                m.text.shapes.values().all(|k| m.text.layouts.contains_key(k)),
+                m.text.shape_index.values().all(|k| m.text.layouts.contains_key(k)),
             )
         });
         assert_eq!(calls_after, 256);

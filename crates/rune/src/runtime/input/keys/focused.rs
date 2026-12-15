@@ -190,6 +190,11 @@ impl RuntimeCore {
             stage,
             ime_commit,
         });
+        if self.has_active_pointer_or_touch_contact()
+            && let Some(q) = self.frame.queue.last_queued_mut()
+        {
+            q.space_suppressed = true;
+        }
     }
 
     /// Queue an auto-repeat of a held key, as the OS sends after the first press. Handlers see

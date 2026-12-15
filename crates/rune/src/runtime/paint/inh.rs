@@ -338,6 +338,61 @@ impl InhCold {
         self.snap_parent = None;
     }
 
+    /// Bit-for-bit check that every field hashed into `inh_keys`'s base hash matches
+    /// `InhCold::DEFAULT` (ignoring `clip_spill`, `snap_steady[0]`, `snap_contain[0]`,
+    /// `group_rect`, `fade_origin`, and `paint_fade_origin`) without copying `self`.
+    #[inline]
+    pub(in crate::runtime) fn is_base_default_sans_clip_spill(&self) -> bool {
+        let f2_zero = |a: [f32; 2]| (a[0].to_bits() | a[1].to_bits()) == 0;
+        let f4_zero = |a: [f32; 4]| (a[0].to_bits() | a[1].to_bits() | a[2].to_bits() | a[3].to_bits()) == 0;
+        let Self {
+            first_fade, fade, fade_origin: _, paint_fade, paint_fade_origin: _, rounded, outer,
+            anchor, anchor_to, blur, brightness, color_matrix, smart_invert_exempt, cover,
+            pressed, press_to, group_rect: _, group_hidden, still, held, scale_target,
+            scale_lands_at_one, press_off_by, snap_steady, snap_contain, snap_offset,
+            snap_phase, snap_phase_err, snap_phase_exact, snap_shift_int, scroll_dy_err,
+            scroll_rigid_err, exact_anchor_y, exact_anchor_to_y, has_exact_anchor,
+            in_scroll, rigid_corr, rigid_gliding, snap_layer, snap_parent, growth_bottom,
+            screen_units, clip_spill: _,
+        } = self;
+        const ONE: u32 = 1.0f32.to_bits();
+        *snap_layer == 0
+            && *snap_shift_int == 0
+            && !*group_hidden
+            && *scale_lands_at_one
+            && !*has_exact_anchor
+            && !*in_scroll
+            && !*smart_invert_exempt
+            && *rigid_gliding == [false; 2]
+            && *screen_units == crate::el::ScreenScale::NONE
+            && color_matrix.is_none()
+            && rounded.is_none()
+            && outer.is_none()
+            && press_to.is_none()
+            && snap_parent.is_none()
+            && growth_bottom.is_none()
+            && first_fade.to_bits() == ONE
+            && blur.to_bits() == 0
+            && brightness.to_bits() == ONE
+            && pressed.to_bits() == 0
+            && scale_target.to_bits() == ONE
+            && snap_phase.to_bits() == 0
+            && f2_zero(*anchor)
+            && f2_zero(*anchor_to)
+            && f2_zero(*cover)
+            && f2_zero(*press_off_by)
+            && snap_steady[1].to_bits() == 0
+            && snap_contain[1].to_bits() == 0
+            && f2_zero(*snap_offset)
+            && f2_zero(*rigid_corr)
+            && f4_zero(*fade)
+            && f4_zero(*paint_fade)
+            && (snap_phase_err.to_bits() | snap_phase_exact.to_bits() | scroll_dy_err.to_bits()
+                | scroll_rigid_err.to_bits() | exact_anchor_y.to_bits() | exact_anchor_to_y.to_bits()) == 0
+            && still.0.to_bits() == ONE && f2_zero(still.1) && f2_zero(still.2)
+            && held.0.to_bits() == ONE && f2_zero(held.1) && f2_zero(held.2)
+    }
+
     /// True when every field except `clip_spill` matches `InhCold::DEFAULT` (resolved clips are
     /// hashed and compared explicitly so crossing the 65,534 clip spill boundary stays invariant).
     #[inline]
@@ -601,6 +656,9 @@ pub(in crate::runtime) fn store_inh_mod_in(mods: &mut Vec<InhMod>, parent_mod_id
     if let Some(off) = mods[start..].iter().rposition(|e| e.eq_bits(&m)) {
         return (start + off) as u32 + 1;
     }
+    if mods.is_empty() {
+        keep::reserve_twin_headroom(mods, 1, 32);
+    }
     mods.push(m);
     mods.len() as u32
 }
@@ -621,12 +679,7 @@ pub(in crate::runtime) fn inh_keys(
     h.write_u32(m.turn);
     h.write_u8(p.scale_motion as u8);
     h.write_u8(p.flags);
-    let base_default = is_default_cold || {
-        let mut b = *c;
-        (b.snap_steady[0], b.snap_contain[0]) = (0.0, 0.0);
-        (b.group_rect, b.fade_origin, b.paint_fade_origin) = (DEFAULT_GROUP_RECT, NO_CLIP, NO_CLIP);
-        b.eq_sans_clip_spill(&InhCold::DEFAULT)
-    };
+    let base_default = is_default_cold || c.is_base_default_sans_clip_spill();
     if base_default {
         h.write_u8(0);
     } else {
