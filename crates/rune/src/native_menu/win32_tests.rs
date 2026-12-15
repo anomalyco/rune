@@ -407,8 +407,9 @@ fn windows_has_native_menubar_tracks_actual_attached_hmenu() {
     use crate::{App, AppSpec, el};
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GetMenu, IsWindowVisible, SetMenu, WS_OVERLAPPEDWINDOW,
+        DestroyWindow, GetMenu, IsWindowVisible, SetMenu, WS_OVERLAPPEDWINDOW,
     };
+    use winit::platform::windows::create_standalone_hwnd;
 
     struct HiddenWindow(HWND);
     impl Drop for HiddenWindow {
@@ -420,25 +421,8 @@ fn windows_has_native_menubar_tracks_actual_attached_hmenu() {
         }
     }
 
-    let class = super::wide("STATIC");
-    // SAFETY: hidden top-level STATIC window on this thread, destroyed on Drop.
-    let hwnd = unsafe {
-        CreateWindowExW(
-            0,
-            class.as_ptr(),
-            std::ptr::null(),
-            WS_OVERLAPPEDWINDOW,
-            0,
-            0,
-            200,
-            100,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null(),
-        )
-    };
-    assert!(!hwnd.is_null(), "CreateWindowExW failed");
+    let hwnd = create_standalone_hwnd(WS_OVERLAPPEDWINDOW, 0, [0, 0, 200, 100], false)
+        .expect("create_standalone_hwnd failed") as HWND;
     // SAFETY: `hwnd` is a live window just created on this thread.
     assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
     let win = HiddenWindow(hwnd);

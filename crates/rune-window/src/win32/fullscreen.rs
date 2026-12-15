@@ -11,7 +11,8 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromRect,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
+    CoUninitialize,
 };
 use windows::Win32::UI::Shell::{ITaskbarList, ITaskbarList2, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -44,24 +45,32 @@ impl Drop for ComGuard {
     }
 }
 
+/// Thread-local COM apartment + cached `ITaskbarList` / `ITaskbarList2`.
+/// Field order guarantees COM pointers release strictly BEFORE `com_guard` runs `CoUninitialize`.
+#[derive(Default)]
+struct ThreadComState {
+    taskbar_list: Option<ITaskbarList>,
+    taskbar_list2: Option<ITaskbarList2>,
+    com_guard: Option<ComGuard>,
+}
+
 thread_local! {
-    static COM_GUARD: RefCell<Option<ComGuard>> = const { RefCell::new(None) };
-    static TASKBAR_LIST: RefCell<Option<ITaskbarList>> = const { RefCell::new(None) };
-    static TASKBAR_LIST2: RefCell<Option<ITaskbarList2>> = const { RefCell::new(None) };
+    static COM_STATE: RefCell<ThreadComState> = RefCell::new(ThreadComState::default());
 }
 
 fn ensure_com_initialized() {
-    let initialized = COM_GUARD.with(|slot| slot.borrow().is_some());
+    let initialized = COM_STATE.with(|slot| slot.borrow().com_guard.is_some());
     if initialized {
         return;
     }
-    // SAFETY: initializes single-threaded COM with no TLS `RefCell` borrow held.
-    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    // SAFETY: initializes single-threaded COM without legacy OLE1 DDE and with no TLS borrow held.
+    // `RPC_E_CHANGED_MODE` on an MTA thread sets `owned = false` so `CoUninitialize` is never called.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
     let owned = hr == S_OK || hr == S_FALSE;
-    let redundant = COM_GUARD.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        if guard.is_none() {
-            *guard = Some(ComGuard(owned));
+    let redundant = COM_STATE.with(|slot| {
+        let mut state = slot.borrow_mut();
+        if state.com_guard.is_none() {
+            state.com_guard = Some(ComGuard(owned));
             false
         } else {
             owned
@@ -84,42 +93,42 @@ pub(crate) fn restore_exclusive_display_mode() {
 /// Lazily initializes `ITaskbarList` and adds or removes `hwnd` from the Windows taskbar.
 pub(crate) unsafe fn set_skip_taskbar(hwnd: HWND, skip: bool) {
     ensure_com_initialized();
-    let cached = TASKBAR_LIST.with(|slot| slot.borrow().clone());
+    let cached = COM_STATE.with(|slot| slot.borrow().taskbar_list.clone());
     let tb = match cached {
         Some(tb) => tb,
         None => {
             // SAFETY: standard COM activation of `CLSID_TaskbarList` with no TLS borrow held.
             let Ok(tb) = (unsafe { CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_ALL) })
             else { return };
-            // SAFETY: `tb` was freshly created on this STA thread; no TLS borrow is held.
+            // SAFETY: `tb` was freshly created on this thread; no TLS borrow is held.
             if unsafe { tb.HrInit() }.is_err() { return; }
-            let retired = TASKBAR_LIST.with(|slot| slot.borrow_mut().replace(tb.clone()));
+            let retired = COM_STATE.with(|slot| slot.borrow_mut().taskbar_list.replace(tb.clone()));
             drop(retired);
             tb
         }
     };
-    // SAFETY: `tb` is initialized on this STA thread and no TLS borrow is held.
+    // SAFETY: `tb` is initialized and no TLS borrow is held.
     crate::win32::ignore(unsafe { if skip { tb.DeleteTab(hwnd) } else { tb.AddTab(hwnd) } });
 }
 
 /// Lazily initializes `ITaskbarList2` and marks/unmarks `hwnd` as fullscreen for shell z-order.
 pub(crate) unsafe fn taskbar_mark_fullscreen(hwnd: HWND, fullscreen: bool) {
     ensure_com_initialized();
-    let cached = TASKBAR_LIST2.with(|slot| slot.borrow().clone());
+    let cached = COM_STATE.with(|slot| slot.borrow().taskbar_list2.clone());
     let tb = match cached {
         Some(tb) => tb,
         None => {
             // SAFETY: standard COM activation of `ITaskbarList2` with no TLS borrow held.
             let Ok(tb) = (unsafe { CoCreateInstance::<_, ITaskbarList2>(&TaskbarList, None, CLSCTX_ALL) })
             else { return };
-            // SAFETY: `tb` was freshly created on this STA thread; no TLS borrow is held.
+            // SAFETY: `tb` was freshly created on this thread; no TLS borrow is held.
             if unsafe { tb.HrInit() }.is_err() { return; }
-            let retired = TASKBAR_LIST2.with(|slot| slot.borrow_mut().replace(tb.clone()));
+            let retired = COM_STATE.with(|slot| slot.borrow_mut().taskbar_list2.replace(tb.clone()));
             drop(retired);
             tb
         }
     };
-    // SAFETY: `tb` is initialized on this STA thread and no TLS borrow is held.
+    // SAFETY: `tb` is initialized and no TLS borrow is held.
     crate::win32::ignore(unsafe { tb.MarkFullscreenWindow(hwnd, fullscreen) });
 }
 

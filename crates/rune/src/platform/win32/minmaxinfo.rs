@@ -1,5 +1,5 @@
 //! `WM_GETMINMAXINFO` carries a pointer to a `MINMAXINFO` that the next window procedure reads and
-//! writes while `DefSubclassProc` forwards the message (winit sets the track sizes it computed for
+//! writes while `RuneWndProc` forwards the message (winit sets the track sizes it computed for
 //! a standard title bar there). A Rust `&mut MINMAXINFO` held across that call would claim
 //! exclusive access to memory the callee mutates, which Rust's aliasing model makes undefined
 //! behaviour even when no pixel shows it. `MinMaxInfo` holds only the raw pointer: the track
@@ -31,7 +31,7 @@ impl MinMaxInfo {
         // SAFETY: `from_lparam`'s contract keeps `self.0` valid and aligned for reads during this
         // message's dispatch. `&raw const` projects to each field without creating a reference,
         // and each copy ends its access, so nothing outlives this call into a later
-        // `DefSubclassProc`.
+        // `RuneWndProc`.
         unsafe {
             (
                 (&raw const (*self.0).ptMinTrackSize.y).read(),

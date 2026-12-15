@@ -1,6 +1,6 @@
-//! UI Automation for a window: AccessKit's adapter answers the window's `WM_GETOBJECT`.
-//! AccessKit's own subclassing adapter must exist before the window first shows; Rune's windows
-//! open shown, so this subclasses with `SetWindowSubclass` instead, which works at any time.
+//! UI Automation for a window: `rune-a11y`'s adapter answers `WM_GETOBJECT`, focus, and theme
+//! messages via `RuneWndProc`'s ordered `Win32A11yHook` slot (after `Win32NativeViewHook` and
+//! ahead of `Win32ChromeHook`), with zero per-window Win32 subclasses.
 
 #![allow(unsafe_code)]
 
@@ -10,18 +10,17 @@ use std::time::Duration;
 
 use rune_a11y::windows::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, IsIconic, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_GETOBJECT,
-    WM_KILLFOCUS, WM_NCDESTROY, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
+    WM_KILLFOCUS, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
 };
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::platform::windows::{
+    Win32A11yHook, Win32HookOutcome, WindowExtWindows, set_hwnd_a11y_hook,
+};
 
 use crate::machine::Effects;
 
 use super::{Actions, Activation, Inbox};
-
-const SUBCLASS_ID: usize = 0x5255_4e41; // "RUNA"
 /// Grace period after activation / most recent `WM_GETOBJECT` before checking whether a traversed
 /// UIA client left no live listeners or COM references.
 const IDLE_DEACTIVATE_GRACE: Duration = Duration::from_secs(10);
@@ -219,6 +218,7 @@ struct SharedState {
     /// A focus or activation message arrived while `state` was already borrowed; reconcile once
     /// the borrow ends.
     reconcile_pending: Cell<bool>,
+    destroyed: Cell<bool>,
 }
 
 impl SharedState {
@@ -256,6 +256,7 @@ impl SharedState {
                 idle_probe: IdleProbe::Inactive,
             }),
             reconcile_pending: Cell::new(false),
+            destroyed: Cell::new(false),
         }
     }
 }
@@ -482,75 +483,55 @@ fn handle_wm_getobject_with<F: FnOnce() -> bool>(
     })
 }
 
-unsafe extern "system" fn subclass(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, wparam: usize, lparam: isize, _: usize, data: usize) -> isize {
-    let ptr = data as *const SharedState;
-    if message == WM_NCDESTROY {
-        // SAFETY: removes this subclass; if it was still installed, reclaims the ref `new` gave it.
-        unsafe {
-            if RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID) != 0 {
-                drop(Rc::from_raw(ptr));
+struct A11yHook(Rc<SharedState>);
+
+impl Win32A11yHook for A11yHook {
+    fn on_message(&self, hwnd: isize, message: u32, wparam: usize, lparam: isize) -> Win32HookOutcome {
+        let shared = &self.0;
+        match message {
+            WM_GETOBJECT => {
+                flush_pending_focus(shared, hwnd, &sample_focus, &mut raise_events);
+                let result = handle_wm_getobject_with(
+                    shared,
+                    wparam,
+                    lparam,
+                    move || {
+                        // SAFETY: `IsIconic` is a read-only Win32 query on this thread's live `HWND`.
+                        unsafe { IsIconic(hwnd as windows_sys::Win32::Foundation::HWND) != 0 }
+                    },
+                    crate::time::now(),
+                );
+                flush_pending_focus(shared, hwnd, &sample_focus, &mut raise_events);
+                if let Some(result) = result {
+                    let result: LRESULT = result.into();
+                    flush_pending_focus(shared, hwnd, &sample_focus, &mut raise_events);
+                    return Win32HookOutcome::Handled(result.0);
+                }
             }
-            return DefSubclassProc(hwnd, message, wparam, lparam);
-        }
-    }
-    // Hold a strong ref across UIA callbacks and `DefSubclassProc` so dropping `Adapter`
-    // re-entrantly cannot free `SharedState` while this frame is still on the stack.
-    // SAFETY: `ptr` is the live `Rc<SharedState>` owned by the subclass until removal.
-    let shared: Rc<SharedState> = unsafe {
-        Rc::increment_strong_count(ptr);
-        Rc::from_raw(ptr)
-    };
-    match message {
-        WM_GETOBJECT => {
-            flush_pending_focus(&shared, hwnd as isize, &sample_focus, &mut raise_events);
-            // The answer calls into UIA (`UiaReturnRawElementProvider`), which may send a nested
-            // `WM_GETOBJECT` or focus message: drop the `RefCell` borrow before converting it.
-            // Ignore `WM_GETOBJECT` probes while the window is minimized and inactive so taskbar /
-            // shell probes cannot wake `Placeholder` or build an `A11yTree`.
-            let result = handle_wm_getobject_with(
-                &shared,
-                wparam,
-                lparam,
-                move || {
-                    // SAFETY: `IsIconic` is a read-only Win32 query on this thread's live `HWND`.
-                    unsafe { IsIconic(hwnd) != 0 }
-                },
-                crate::time::now(),
-            );
-            flush_pending_focus(&shared, hwnd as isize, &sample_focus, &mut raise_events);
-            if let Some(result) = result {
-                let result: LRESULT = result.into();
-                flush_pending_focus(&shared, hwnd as isize, &sample_focus, &mut raise_events);
-                return result.0;
+            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+                if let Ok(s) = shared.state.try_borrow() {
+                    s.activation.0.push(|i| i.settings = true);
+                }
             }
+            WM_SETFOCUS | WM_KILLFOCUS | WM_ACTIVATEAPP | WM_ACTIVATE => {
+                handle_focus_message(shared, hwnd, message, wparam, &sample_focus, &mut raise_events);
+            }
+            _ => {}
         }
-        // Reduced motion, a contrast theme or the system colours changed: the runtime reads them
-        // again, without waiting for the window's next activation.
-        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
-            if let Ok(s) = shared.state.try_borrow() { s.activation.0.push(|i| i.settings = true); }
-        }
-        WM_SETFOCUS | WM_KILLFOCUS | WM_ACTIVATEAPP | WM_ACTIVATE => {
-            handle_focus_message(&shared, hwnd as isize, message, wparam, &sample_focus, &mut raise_events);
-        }
-        _ => {}
+        Win32HookOutcome::Pass
     }
-    // SAFETY: forwarding the message this subclass received.
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+
+    fn on_ncdestroy(&self, _hwnd: isize) {
+        self.0.destroyed.set(true);
+    }
 }
 
 impl Adapter {
     pub(super) fn new(window: &winit::window::Window, activation: Activation, actions: Actions) -> Option<Self> {
-        let RawWindowHandle::Win32(h) = window.window_handle().ok()?.as_raw() else { return None };
-        let hwnd = h.hwnd.get();
+        let hwnd = window.win32_hwnd()?;
         let shared = Rc::new(SharedState::new(hwnd, sample_focus(hwnd), activation, actions));
-        let data = Rc::into_raw(shared.clone());
-        // SAFETY: `data` is reclaimed exactly once, either by `Drop` or by `WM_NCDESTROY`,
-        // whichever succeeds in removing the subclass.
-        let ok = unsafe { SetWindowSubclass(hwnd as _, Some(subclass), SUBCLASS_ID, data as usize) };
-        if ok == 0 {
-            // SAFETY: `SetWindowSubclass` failed so the subclass never took ownership of `data`;
-            // reclaim the `Rc` ref created by `Rc::into_raw` above.
-            unsafe { drop(Rc::from_raw(data)); }
+        let hook: Rc<dyn Win32A11yHook> = Rc::new(A11yHook(Rc::clone(&shared)));
+        if !window.set_win32_a11y_hook(Some(hook)) {
             return None;
         }
         Some(Adapter { hwnd, shared, win_events: Cell::new(RootWinEventState::default()) })
@@ -622,12 +603,8 @@ impl Adapter {
 
 impl Drop for Adapter {
     fn drop(&mut self) {
-        // SAFETY: removes the callback installed in `new`; if it was still installed (not already
-        // removed by `WM_NCDESTROY`), reclaims the `Rc` ref owned by the subclass.
-        unsafe {
-            if RemoveWindowSubclass(self.hwnd as _, Some(subclass), SUBCLASS_ID) != 0 {
-                drop(Rc::from_raw(Rc::as_ptr(&self.shared)));
-            }
+        if !self.shared.destroyed.get() {
+            let _ = set_hwnd_a11y_hook(self.hwnd, None);
         }
     }
 }

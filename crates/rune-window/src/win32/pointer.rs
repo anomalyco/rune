@@ -1,5 +1,6 @@
 //! Win32 mouse, wheel, double-click, capture, touch (`WM_TOUCH`), and pointer (`WM_POINTER*`) handlers.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem;
 use std::ptr;
@@ -19,7 +20,8 @@ use windows::Win32::UI::Input::Touch::{
     TOUCHEVENTF_UP, TOUCHINPUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, PT_PEN, PT_TOUCH, WHEEL_DELTA, WM_CAPTURECHANGED, WM_LBUTTONDBLCLK,
+    GetClientRect, PT_MOUSE, PT_PEN, PT_TOUCH, PT_TOUCHPAD, WHEEL_DELTA, WM_CAPTURECHANGED,
+    WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP,
     WM_POINTERUPDATE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TOUCH, WM_XBUTTONDBLCLK,
@@ -31,7 +33,11 @@ use crate::event::{
     ElementState, Force, MouseButton, MouseScrollDelta, Touch, TouchPhase, WindowEvent,
 };
 
+use crate::platform::windows::{
+    Win32PenInfo, Win32PointerSample, Win32TouchInfo, hiword_i16, loword_i16,
+};
 use super::dll;
+use super::hooks::{ButtonDownKind, PressPointScope};
 use super::state::{CursorFlags, MouseProperties};
 use super::wndproc::{ProcResult, WindowData, update_modifiers};
 use super::{
@@ -134,44 +140,44 @@ pub(crate) unsafe fn handle_pointer_message(
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             // SAFETY: caller guarantees `window` is a valid HWND on this UI thread.
-            unsafe { emit_button_down(window, userdata, MouseButton::Left) };
+            unsafe { emit_button_down(window, lparam, userdata, MouseButton::Left, ButtonDownKind::Left) };
             Some(ProcResult::Value(0))
         }
         WM_LBUTTONUP => {
             // SAFETY: caller guarantees `window` is a valid HWND on this UI thread.
-            unsafe { emit_button_up(window, userdata, MouseButton::Left) };
+            unsafe { emit_button_up(window, lparam, userdata, MouseButton::Left) };
             Some(ProcResult::Value(0))
         }
         WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
             // SAFETY: caller guarantees `window` is a valid HWND on this UI thread.
-            unsafe { emit_button_down(window, userdata, MouseButton::Right) };
+            unsafe { emit_button_down(window, lparam, userdata, MouseButton::Right, ButtonDownKind::Right) };
             Some(ProcResult::Value(0))
         }
         WM_RBUTTONUP => {
             // SAFETY: caller guarantees `window` is a valid HWND on this UI thread.
-            unsafe { emit_button_up(window, userdata, MouseButton::Right) };
+            unsafe { emit_button_up(window, lparam, userdata, MouseButton::Right) };
             Some(ProcResult::Value(0))
         }
         WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
             // SAFETY: caller guarantees `window` is a valid HWND on this UI thread.
-            unsafe { emit_button_down(window, userdata, MouseButton::Middle) };
+            unsafe { emit_button_down(window, lparam, userdata, MouseButton::Middle, ButtonDownKind::Middle) };
             Some(ProcResult::Value(0))
         }
         WM_MBUTTONUP => {
             // SAFETY: caller guarantees `window` is a valid HWND on this UI thread.
-            unsafe { emit_button_up(window, userdata, MouseButton::Middle) };
+            unsafe { emit_button_up(window, lparam, userdata, MouseButton::Middle) };
             Some(ProcResult::Value(0))
         }
         WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => {
             let button = decode_xbutton(get_xbutton_wparam(wparam.0 as u32));
             // SAFETY: caller guarantees `window` is a valid HWND on this UI thread.
-            unsafe { emit_button_down(window, userdata, button) };
+            unsafe { emit_button_down(window, lparam, userdata, button, ButtonDownKind::X) };
             Some(ProcResult::Value(0))
         }
         WM_XBUTTONUP => {
             let button = decode_xbutton(get_xbutton_wparam(wparam.0 as u32));
             // SAFETY: caller guarantees `window` is a valid HWND on this UI thread.
-            unsafe { emit_button_up(window, userdata, button) };
+            unsafe { emit_button_up(window, lparam, userdata, button) };
             Some(ProcResult::Value(0))
         }
         WM_CAPTURECHANGED => {
@@ -210,7 +216,17 @@ fn decode_xbutton(xbutton: u16) -> MouseButton {
     }
 }
 
-unsafe fn emit_button_down(window: HWND, userdata: &WindowData, button: MouseButton) {
+unsafe fn emit_button_down(
+    window: HWND,
+    lparam: LPARAM,
+    userdata: &WindowData,
+    button: MouseButton,
+    kind: ButtonDownKind,
+) {
+    let x = i32::from(loword_i16(lparam.0));
+    let y = i32::from(hiword_i16(lparam.0));
+    let activated = userdata.hooks.take_pending_mouse_activate(kind);
+    let _scope = PressPointScope::enter(window, x, y, Some(activated));
     {
         let mut state = userdata.window_state_lock();
         state.mouse.capture_count = state.mouse.capture_count.saturating_add(1);
@@ -226,7 +242,10 @@ unsafe fn emit_button_down(window: HWND, userdata: &WindowData, button: MouseBut
     );
 }
 
-unsafe fn emit_button_up(window: HWND, userdata: &WindowData, button: MouseButton) {
+unsafe fn emit_button_up(window: HWND, lparam: LPARAM, userdata: &WindowData, button: MouseButton) {
+    let x = i32::from(loword_i16(lparam.0));
+    let y = i32::from(hiword_i16(lparam.0));
+    let _scope = PressPointScope::enter(window, x, y, None);
     let should_release = {
         let mut state = userdata.window_state_lock();
         state.mouse.capture_count = state.mouse.capture_count.saturating_sub(1);
@@ -292,15 +311,16 @@ unsafe fn handle_wm_touch(window: HWND, wparam: WPARAM, lparam: LPARAM, userdata
                 f64::from(pt.x) + f64::from(input.x % 100) / 100.0,
                 f64::from(pt.y) + f64::from(input.y % 100) / 100.0,
             );
-            userdata.send_window_event(
+            userdata.event_loop_runner.send_touch_event(
                 window_id,
-                WindowEvent::Touch(Touch {
+                Touch {
                     device_id: DEVICE_ID,
                     phase,
                     location: loc,
                     force: None,
                     id: u64::from(input.dwID),
-                }),
+                },
+                Some((None, Win32PointerSample::Touch(None))),
             );
         }
     }
@@ -424,37 +444,61 @@ unsafe fn handle_wm_pointer(window: HWND, wparam: WPARAM, userdata: &WindowData)
         else {
             continue;
         };
-        let force = match info.pointerType {
-            PT_TOUCH => dll::get_pointer_touch_info().and_then(|f| {
-                let mut ti = POINTER_TOUCH_INFO::default();
-                // SAFETY: `ti` is a valid writable `POINTER_TOUCH_INFO`.
-                unsafe { f(info.pointerId, &mut ti) }
-                    .as_bool()
-                    .then(|| normalize_pressure(ti.pressure))
-                    .flatten()
-            }),
-            PT_PEN => dll::get_pointer_pen_info().and_then(|f| {
-                let mut pi = POINTER_PEN_INFO::default();
-                // SAFETY: `pi` is a valid writable `POINTER_PEN_INFO`.
-                unsafe { f(info.pointerId, &mut pi) }
-                    .as_bool()
-                    .then(|| normalize_pressure(pi.pressure))
-                    .flatten()
-            }),
-            _ => None,
+        let (force, sample) = match info.pointerType {
+            PT_TOUCH => {
+                let ti_opt = dll::get_pointer_touch_info().and_then(|f| {
+                    let mut ti = POINTER_TOUCH_INFO::default();
+                    // SAFETY: `ti` is a valid writable `POINTER_TOUCH_INFO`.
+                    unsafe { f(info.pointerId, &mut ti) }.as_bool().then_some(ti)
+                });
+                let force = ti_opt.and_then(|ti| normalize_pressure(ti.pressure));
+                let touch_info = ti_opt.map(|ti| Win32TouchInfo {
+                    pointer_id: info.pointerId,
+                    touch_mask: ti.touchMask,
+                    contact_width_px: ti.rcContact.right.saturating_sub(ti.rcContact.left),
+                    contact_height_px: ti.rcContact.bottom.saturating_sub(ti.rcContact.top),
+                    pressure: ti.pressure,
+                });
+                (force, Some(Win32PointerSample::Touch(touch_info)))
+            }
+            PT_PEN => {
+                let pi_opt = dll::get_pointer_pen_info().and_then(|f| {
+                    let mut pi = POINTER_PEN_INFO::default();
+                    // SAFETY: `pi` is a valid writable `POINTER_PEN_INFO`.
+                    unsafe { f(info.pointerId, &mut pi) }.as_bool().then_some(pi)
+                });
+                let force = pi_opt.and_then(|pi| normalize_pressure(pi.pressure));
+                let pen_info = pi_opt.map(|pi| Win32PenInfo {
+                    pointer_id: info.pointerId,
+                    pen_flags: pi.penFlags,
+                    pen_mask: pi.penMask,
+                    pressure: pi.pressure,
+                    rotation: pi.rotation,
+                    tilt_x: pi.tiltX,
+                    tilt_y: pi.tiltY,
+                });
+                (force, Some(Win32PointerSample::Pen(pen_info)))
+            }
+            PT_MOUSE => (None, Some(Win32PointerSample::Mouse)),
+            PT_TOUCHPAD => (None, Some(Win32PointerSample::Touchpad)),
+            _ => (None, None),
         };
         if idx < current_frame_len && info.pointerId == pointer_id {
             originating_handled = true;
         }
-        userdata.send_window_event(
+        if let Some(s) = sample {
+            cache_pointer_source(info.pointerId, s, phase);
+        }
+        userdata.event_loop_runner.send_touch_event(
             window_id,
-            WindowEvent::Touch(Touch {
+            Touch {
                 device_id: DEVICE_ID,
                 phase,
                 location,
                 force,
                 id: u64::from(info.pointerId),
-            }),
+            },
+            sample.map(|s| (Some(info.pointerId), s)),
         );
     }
     if originating_handled {
@@ -465,48 +509,97 @@ unsafe fn handle_wm_pointer(window: HWND, wparam: WPARAM, userdata: &WindowData)
     originating_handled
 }
 
+const MAX_CACHED_POINTER_SOURCES: usize = 32;
+
+thread_local! {
+    static POINTER_SOURCES: RefCell<Vec<(u32, Win32PointerSample)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn cache_pointer_source(pointer_id: u32, sample: Win32PointerSample, phase: TouchPhase) {
+    let kind_only = match sample {
+        Win32PointerSample::Touch(_) => Win32PointerSample::Touch(None),
+        Win32PointerSample::Pen(_) => Win32PointerSample::Pen(None),
+        Win32PointerSample::Mouse => Win32PointerSample::Mouse,
+        Win32PointerSample::Touchpad => Win32PointerSample::Touchpad,
+    };
+    POINTER_SOURCES.with(|list| {
+        let mut list = list.borrow_mut();
+        if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            list.retain(|(id, _)| *id != pointer_id);
+            return;
+        }
+        if let Some((_, slot)) = list.iter_mut().find(|(id, _)| *id == pointer_id) {
+            *slot = kind_only;
+            return;
+        }
+        if list.len() >= MAX_CACHED_POINTER_SOURCES {
+            list.remove(0);
+        }
+        list.push((pointer_id, kind_only));
+    });
+}
+
+fn take_cached_pointer_source(pointer_id: u32) -> Option<Win32PointerSample> {
+    POINTER_SOURCES.with(|list| {
+        let mut list = list.borrow_mut();
+        list.iter().position(|(id, _)| *id == pointer_id).map(|i| list.swap_remove(i).1)
+    })
+}
+
 fn handle_wm_pointer_capture_changed(
     window: HWND,
     wparam: WPARAM,
     userdata: &WindowData,
 ) {
     let pointer_id = u32::from(loword(wparam.0 as u32));
-    let location = resolve_pointer_capture_location(window, pointer_id)
+    let (live_pos, live_sample) = resolve_pointer_capture_info(window, pointer_id);
+    let cached_sample = take_cached_pointer_source(pointer_id);
+    let sample = live_sample.or(cached_sample);
+    let location = live_pos
         .or_else(|| userdata.window_state_lock().mouse.last_position)
         .unwrap_or_else(|| PhysicalPosition::new(0.0, 0.0));
-    userdata.send_window_event(
+    userdata.event_loop_runner.send_touch_event(
         hwnd_to_window_id(window),
-        WindowEvent::Touch(Touch {
+        Touch {
             device_id: DEVICE_ID,
             phase: TouchPhase::Cancelled,
             location,
             force: None,
             id: u64::from(pointer_id),
-        }),
+        },
+        sample.map(|s| (Some(pointer_id), s)),
     );
 }
 
-fn resolve_pointer_capture_location(
+fn resolve_pointer_capture_info(
     window: HWND,
     pointer_id: u32,
-) -> Option<PhysicalPosition<f64>> {
-    let get_info = dll::get_pointer_info()?;
+) -> (Option<PhysicalPosition<f64>>, Option<Win32PointerSample>) {
+    let Some(get_info) = dll::get_pointer_info() else { return (None, None) };
     let mut info = POINTER_INFO::default();
     // SAFETY: `info` is a valid writable `POINTER_INFO` buffer for `GetPointerInfo`.
     if !unsafe { get_info(pointer_id, &mut info) }.as_bool() {
-        return None;
+        return (None, None);
     }
+    let sample = match info.pointerType {
+        PT_TOUCH => Some(Win32PointerSample::Touch(None)),
+        PT_PEN => Some(Win32PointerSample::Pen(None)),
+        PT_MOUSE => Some(Win32PointerSample::Mouse),
+        PT_TOUCHPAD => Some(Win32PointerSample::Touchpad),
+        _ => None,
+    };
     if let Some(get_rects) = dll::get_pointer_device_rects() {
         // SAFETY: `window` and `info` belong to the live `WM_POINTERCAPTURECHANGED` dispatch.
         if let Some(pos) = unsafe { pointer_info_client_location(window, &info, get_rects) } {
-            return Some(pos);
+            return (Some(pos), sample);
         }
     }
     let mut pt = info.ptPixelLocation;
     // SAFETY: converts pointer screen pixel coordinate to `window` client coordinates.
-    unsafe { ScreenToClient(window, &mut pt) }
+    let pos = unsafe { ScreenToClient(window, &mut pt) }
         .as_bool()
-        .then(|| PhysicalPosition::new(f64::from(pt.x), f64::from(pt.y)))
+        .then(|| PhysicalPosition::new(f64::from(pt.x), f64::from(pt.y)));
+    (pos, sample)
 }
 
 fn normalize_pressure(pressure: u32) -> Option<Force> {
