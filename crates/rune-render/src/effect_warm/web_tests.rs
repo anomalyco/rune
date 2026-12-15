@@ -6,7 +6,7 @@
 use super::{WEB_ASYNC_DEFAULT, resolve_web_prewarm_effects};
 use crate::effect_warm::PrewarmEffects;
 use crate::pipelines::cache::{self, DevicePipelineGuard, UberKey, UberPipelineKey};
-use crate::{Blend, OFFSCREEN_FORMAT, Renderer};
+use crate::{Blend, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer};
 
 fn test_adapter_and_device() -> Option<(rune_gpu::Adapter, rune_gpu::Device)> {
     let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
@@ -170,6 +170,29 @@ fn web_effect_warm_context_populates_device_pipeline_cache_including_blur_atlas(
         cached_blur_atlas_after.get_blur(layer_fmt),
         cached_blur_atlas.get_blur(layer_fmt),
     );
+
+    // A sibling renderer on the same device with a different surface format (e.g. shared-device
+    // island with `OFFSCREEN_FORMAT_LINEAR`) must still warm its format-specific backdrop composite
+    // pipeline even though the shared backdrop base pipelines are already cached.
+    let linear_renderer =
+        Renderer::try_new(&device, OFFSCREEN_FORMAT_LINEAR).expect("create linear renderer");
+    let linear_ctx = linear_renderer.web_effect_warm_context();
+    assert_eq!(linear_ctx.format(), OFFSCREEN_FORMAT_LINEAR);
+    assert!(
+        device_cache
+            .get_backdrop_composite_pipeline(linear_ctx.uber_key(), OFFSCREEN_FORMAT_LINEAR, precompiled)
+            .is_none(),
+        "different surface format composite must not be cached yet",
+    );
+    assert!(!linear_ctx.is_backdrop_blur_cached(&device_cache));
+    linear_ctx.prewarm_backdrop_blur(&device);
+    assert!(
+        device_cache
+            .get_backdrop_composite_pipeline(linear_ctx.uber_key(), OFFSCREEN_FORMAT_LINEAR, precompiled)
+            .is_some(),
+        "prewarm_backdrop_blur must warm format-specific composite even when base pipelines exist",
+    );
+    assert!(linear_ctx.is_backdrop_blur_cached(&device_cache));
 
     // A second renderer with the same UberKey must hit `DevicePipelineCache` for
     // `BlurAtlasPipelines` inside `breaker.rs::build_blur_atlas_pipelines_impl`.

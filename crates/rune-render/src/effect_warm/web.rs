@@ -150,10 +150,8 @@ impl WebEffectWarmContext {
     }
 
     pub(crate) fn prewarm_backdrop_blur_impl(&self, device: &rune_gpu::Device) {
-        let precompiled = cache::pass_precompiled();
         if let Some(c) = cache::for_device(device)
-            && (c.get_backdrop_blur_base(self.layer_format, precompiled).is_some()
-                || c.get_backdrop_composite_base(self.uber_key, precompiled).is_some())
+            && self.is_backdrop_blur_cached(&c)
         {
             return;
         }
