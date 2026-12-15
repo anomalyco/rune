@@ -181,7 +181,10 @@ pub(crate) struct PaintState {
     pub(in crate::runtime) isolated_text_quads: quads::TextQuads,
     /// Pooled per-node scratch reused across isolated `paint_*_at_scale` and
     /// `prepare_subtree_capture` walks (`SavedNodeScratch`), released on idle `rest()`.
-    pub(in crate::runtime::paint) isolated_node_scratch: Vec<(usize, Inh, [f32; 4], f32, bool)>,
+    pub(in crate::runtime::paint) isolated_node_scratch: Vec<(usize, Inh, [f32; 4])>,
+    /// Swap buffer for `inh_scratch` across isolated `paint_*_at_scale` window walks, avoiding
+    /// per-node scatter/gather while keeping live `inh_scratch` intact.
+    pub(in crate::runtime::paint) isolated_inh_scratch: Vec<Inh>,
     /// Pooled open-layer stack reused across isolated paint walks, released on idle `rest()`.
     pub(in crate::runtime::paint) isolated_layers_scratch: Vec<(usize, usize, usize)>,
     /// Previous isolated scaled paint's emitted `Instance` count for single-allocation reserve.
@@ -189,6 +192,11 @@ pub(crate) struct PaintState {
     /// Cached `(build_gen, nodes_gen, node_len, max_backdrop_blur_pt)` for O(1) repeated
     /// `backdrop_blur_crop_pad` checks in `paint_rect_at_scale`.
     pub(in crate::runtime::paint) isolated_backdrop_blur: Option<(u64, u64, usize, f32)>,
+    /// Cached `TextSystem::atlas.page_gens()` snapshot keyed by
+    /// `(clock, resets, page_count, page0_epoch)` so warm `TextQuads` probes borrow
+    /// `&[u64; MAX_OVERFLOW_PAGES]` without per-piece array copies or cross-atlas aliasing.
+    pub(in crate::runtime::paint) cached_page_gens_stamp: (u64, u64, usize, u64),
+    pub(in crate::runtime::paint) cached_page_gens: [u64; crate::text::MAX_OVERFLOW_PAGES],
     /// Bounded cache of gradient-shaded glyph RGBA images (`El::text_gradient`).
     pub(in crate::runtime) gradient_glyphs: super::content::GradientGlyphCache,
     /// `El::system_material` elements built this frame, in paint order.
@@ -339,9 +347,12 @@ impl PaintState {
             text_quads: quads::TextQuads::new(),
             isolated_text_quads: quads::TextQuads::new(),
             isolated_node_scratch: Vec::new(),
+            isolated_inh_scratch: Vec::new(),
             isolated_layers_scratch: Vec::new(),
             isolated_instance_cap: 0,
             isolated_backdrop_blur: None,
+            cached_page_gens_stamp: (u64::MAX, u64::MAX, usize::MAX, u64::MAX),
+            cached_page_gens: [0; crate::text::MAX_OVERFLOW_PAGES],
             gradient_glyphs: super::content::GradientGlyphCache::new(),
             materials: Vec::new(),
             web_images: Vec::new(),
@@ -404,6 +415,9 @@ impl PaintState {
             if self.isolated_node_scratch.capacity() > 64 {
                 self.isolated_node_scratch = Vec::new();
             }
+            if self.isolated_inh_scratch.capacity() > 64 {
+                self.isolated_inh_scratch = Vec::new();
+            }
             if self.isolated_layers_scratch.capacity() > 16 {
                 self.isolated_layers_scratch = Vec::new();
             }
@@ -416,6 +430,7 @@ impl PaintState {
     pub(in crate::runtime) fn clear_isolated_caches(&mut self) {
         self.isolated_text_quads.clear();
         self.isolated_node_scratch = Vec::new();
+        self.isolated_inh_scratch = Vec::new();
         self.isolated_layers_scratch = Vec::new();
         self.isolated_instance_cap = 0;
         self.isolated_backdrop_blur = None;

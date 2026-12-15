@@ -9,9 +9,18 @@ use crate::Kit;
 
 type HoverHook = Box<dyn FnOnce(crate::headless::HoverCard) -> crate::headless::HoverCard>;
 
+#[derive(Clone, Debug, Default, PartialEq)]
+enum HoverCardAnchor {
+    #[default]
+    Trigger,
+    Key(String),
+    Rect([f32; 4]),
+}
+
 /// A hover card: rich preview content anchored beside its trigger.
 pub struct HoverCard {
     key: String,
+    anchor: HoverCardAnchor,
     trigger: Option<El>,
     body: Vec<El>,
     open: bool,
@@ -36,6 +45,7 @@ impl HoverCard {
     fn new_owned(key: String) -> HoverCard {
         HoverCard {
             key,
+            anchor: HoverCardAnchor::Trigger,
             trigger: None,
             body: Vec::new(),
             open: false,
@@ -53,6 +63,21 @@ impl HoverCard {
     }
     pub fn trigger(mut self, t: El) -> Self {
         self.trigger = Some(t);
+        self
+    }
+    /// Anchors the open card to an independently keyed element instead of `{key}-trigger`, for
+    /// mounting via [`Self::build_overlay`]. Passing an empty string restores `{key}-trigger`.
+    /// Replaces any prior [`Self::anchor_rect`] (last call wins).
+    pub fn anchor_key(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        self.anchor = if key.is_empty() { HoverCardAnchor::Trigger } else { HoverCardAnchor::Key(key) };
+        self
+    }
+    /// Anchors the open card to an explicit window-point rect `[x, y, w, h]` via
+    /// [`El::anchored_rect_fit`](rune::El::anchored_rect_fit), for caret or canvas-anchored
+    /// previews. Replaces any prior [`Self::anchor_key`] (last call wins).
+    pub fn anchor_rect(mut self, rect: [f32; 4]) -> Self {
+        self.anchor = HoverCardAnchor::Rect(rect);
         self
     }
     pub fn child(mut self, c: El) -> Self {
@@ -207,8 +232,7 @@ impl HoverCard {
         self.surface = self.surface.surface_fill(fill);
         self
     }
-    /// Open on hover: the trigger reports entering (the app closes it on leaving or elsewhere).
-    pub fn build(self, k: &Kit, layer: &mut Vec<El>) -> El {
+    fn into_headless(self, k: &Kit) -> crate::headless::HoverCard {
         let mut floating = crate::headless::FloatingPlacement::new(self.placement).gap(self.gutter);
         if let Some(boundary) = self.boundary {
             floating = floating.boundary(boundary);
@@ -216,11 +240,16 @@ impl HoverCard {
         let mut card = crate::headless::HoverCard::new(self.key.as_str())
             .open(self.open)
             .floating(floating);
+        card = match self.anchor {
+            HoverCardAnchor::Trigger => card,
+            HoverCardAnchor::Key(key) => card.anchor_key(key),
+            HoverCardAnchor::Rect(rect) => card.anchor_rect(rect),
+        };
         if let Some(t) = self.trigger {
             card = card.trigger(t);
         }
         if !self.open {
-            return card.build(layer).w_full();
+            return card;
         }
         if let Some(r) = self.role {
             card = card.role(r);
@@ -240,6 +269,19 @@ impl HoverCard {
         let surface = raised_with(k, content, k.radius.lg, self.surface)
             .transition(Transition::scale_anchor(0.96, anchor_origin(side, align)))
             .token_motion(k.motion.overlay);
-        card.content(surface).build(layer).w_full()
+        card.content(surface)
+    }
+    /// Pushes only the open hover card surface into `layer` without rendering a trigger wrapper,
+    /// for cards anchored via [`Self::anchor_key`] or [`Self::anchor_rect`]. Does nothing while
+    /// closed.
+    pub fn build_overlay(self, k: &Kit, layer: &mut Vec<El>) {
+        if !self.open {
+            return;
+        }
+        self.into_headless(k).build_overlay(layer);
+    }
+    /// Open on hover: the trigger reports entering (the app closes it on leaving or elsewhere).
+    pub fn build(self, k: &Kit, layer: &mut Vec<El>) -> El {
+        self.into_headless(k).build(layer).w_full()
     }
 }

@@ -229,10 +229,10 @@ impl RuntimeCore {
     ) {
         if let Some(a) = self.tree.nodes[i].above.as_ref() {
             let path = &self.tree.nodes[i].path;
-            if self.paint.note_unresolved_anchor(path, &a.key) {
+            let label = if a.rect.is_some() { "<invalid-rect>" } else { a.key.as_str() };
+            if self.paint.note_unresolved_anchor(path, label) {
                 eprintln!(
-                    "rune: anchored overlay {path:?} could not resolve anchor {:?}; suppressed (never drawn at origin)",
-                    a.key,
+                    "rune: anchored overlay {path:?} could not resolve anchor {label:?}; suppressed (never drawn at origin)",
                 );
             }
         }
