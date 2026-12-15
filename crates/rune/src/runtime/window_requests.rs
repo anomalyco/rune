@@ -88,6 +88,8 @@ pub(crate) struct HostState {
     /// The window's content top-left in desktop pixels, as its host last saw it (`Drag::screen_point`).
     pub(in crate::runtime) window_pixels: Option<(i32, i32)>,
     pub(in crate::runtime) window_focused: Option<bool>,
+    /// Whether the last committed base view (or a reused `memo` / `region`) read `Cx::window_focused`.
+    pub(in crate::runtime) window_focused_read: bool,
     /// Per-window focus/press state for classifying [`Tx::press_activation`].
     pub(in crate::runtime) press_activation: crate::input::press_activation::WindowFocusActivation,
     /// The host's window frame isn't moving or about to: set by the host before each frame.
@@ -388,6 +390,7 @@ impl HostState {
             window_origin: (0.0, 0.0),
             window_pixels: None,
             window_focused: None,
+            window_focused_read: false,
             press_activation: crate::input::press_activation::WindowFocusActivation::Unfocused,
             window_resting: false,
             window_frame: None,

@@ -158,6 +158,11 @@ impl RetainedRegistry {
     }
 
     #[inline]
+    pub(crate) fn window_focused_read(&self) -> bool {
+        self.region_reads.window_focused
+    }
+
+    #[inline]
     pub(crate) fn clock_generation_read(&self) -> bool {
         self.region_reads.clock_generation
     }
