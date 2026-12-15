@@ -338,7 +338,7 @@ pub use native_view::{
     NativeViewId,
     NativeViewPlacement,
 };
-pub use open_path::{OpenPathError, PathAction, PathRequest, open_path, reveal_path};
+pub use open_path::{OpenPathError, OpenWithRequest, PathAction, PathRequest, open_path, open_paths_with, reveal_path};
 pub use open_url::instance::{LaunchArgs, release_instance, single_instance, url_schemes};
 pub use open_url::scheme::{
     ClaimUrlScheme, RegisterUrlScheme, RestoreUrlScheme, UrlSchemeError, UrlSchemeHandler,
