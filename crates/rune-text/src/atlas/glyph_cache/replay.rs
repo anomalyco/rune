@@ -2,10 +2,61 @@
 //! its [`GlyphCache`](super::GlyphCache) entry, later frames replay them bit for bit.
 use super::super::glyph_emit::{Placed, atlas_quad, first_line_in_band, place};
 use super::{
-    COLOR, EMPTY, ENTRY_BYTES, Entry, Glyph, Key, MAX_BUCKET, PLACED, PackedMask, UNFLAT,
-    color_as_mask, mask_as_color, pack_sub, take_spare,
+    COLOR, EMPTY, Entry, Key, MAX_BUCKET, MAX_ENTRY_GLYPHS, PLACED, PackedMask, UNFLAT,
+    color_as_mask, mask_as_color, pack_sub, push_spare, take_spare,
 };
 use crate::*;
+
+/// Counts non-hidden glyphs across `lines`, returning `Some((band_glyphs, unflat_glyphs))`
+/// when `band_glyphs <= limit`, or `None` as soon as non-hidden glyphs exceed `limit`.
+/// Already-flattened lines in `existing` contribute their cached glyph count in O(1).
+fn count_unflat_band_glyphs(
+    layout: &Layout<Ink>,
+    lines: std::ops::Range<usize>,
+    existing: Option<&[(u32, u32)]>,
+    limit: usize,
+) -> Option<(usize, usize)> {
+    let mut band_glyphs = 0usize;
+    let mut unflat_glyphs = 0usize;
+    for i in lines {
+        if let Some(&(s, e)) = existing.and_then(|ex| ex.get(i))
+            && s != UNFLAT
+        {
+            band_glyphs = band_glyphs.saturating_add((e - s) as usize);
+            if band_glyphs > limit {
+                return None;
+            }
+            continue;
+        }
+        let Some(line) = layout.get(i) else { continue };
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            if crate::is_hidden_size(gr.run().font_size()) {
+                continue;
+            }
+            let glyphs = gr.glyphs();
+            match glyphs.size_hint() {
+                (lo, Some(hi)) if lo == hi => {
+                    band_glyphs = band_glyphs.saturating_add(lo);
+                    unflat_glyphs = unflat_glyphs.saturating_add(lo);
+                    if band_glyphs > limit {
+                        return None;
+                    }
+                }
+                _ => {
+                    for _ in glyphs {
+                        band_glyphs += 1;
+                        unflat_glyphs += 1;
+                        if band_glyphs > limit {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some((band_glyphs, unflat_glyphs))
+}
 
 impl TextSystem {
     /// [`Self::glyphs_in_band`] for a layout a node paints frame after frame: the first frame
@@ -67,6 +118,48 @@ impl TextSystem {
         cache.last_inks = key.inks;
         cache.last_apple = key.apple;
         let frame = cache.frame;
+        let k_bits = k.to_bits();
+        let admission = if let Some(entry) = cache.entries.get_mut(&key) {
+            let fits = entry.k == k_bits && entry.inks == inks;
+            // A raster factor in motion changes every frame: draw directly until it rests.
+            if !fits && entry.used + 1 >= frame {
+                self.glyph_cache = cache;
+                return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
+            }
+            if fits
+                && entry.glyphs.len() <= MAX_ENTRY_GLYPHS
+                && entry.lines[start..end].iter().all(|&(s, _)| s != UNFLAT)
+            {
+                entry.used = frame;
+                let mut cursor = 0usize;
+                for i in start..end {
+                    self.replay(entry, i, origin, k, bytes, &mut cursor, out);
+                }
+                self.glyph_cache = cache;
+                return;
+            }
+            let needs_reset = !fits || entry.glyphs.len() > MAX_ENTRY_GLYPHS;
+            let existing = (!needs_reset).then_some(entry.lines.as_slice());
+            count_unflat_band_glyphs(layout, start..end, existing, MAX_ENTRY_GLYPHS)
+                .map(|(band, unflat)| (needs_reset, band, unflat))
+        } else {
+            count_unflat_band_glyphs(layout, start..end, None, MAX_ENTRY_GLYPHS)
+                .map(|(band, unflat)| (false, band, unflat))
+        };
+        let Some((needs_reset, band_glyphs, unflat_glyphs)) = admission else {
+            if let Some(old) = cache.entries.remove(&key) {
+                cache.bytes = cache.bytes.saturating_sub(old.size());
+                push_spare(
+                    &mut cache.spare_ring,
+                    &mut cache.spare_ring_bytes,
+                    old,
+                    frame.saturating_add(1),
+                );
+                cache.sync_gauge();
+            }
+            self.glyph_cache = cache;
+            return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
+        };
         let (entry, before) = match cache.entries.entry(key) {
             std::collections::hash_map::Entry::Occupied(o) => {
                 let size = o.get().size();
@@ -82,7 +175,7 @@ impl TextSystem {
                 e.layout = Rc::downgrade(layout);
                 e.inks.clear();
                 e.inks.extend_from_slice(inks);
-                e.k = k.to_bits();
+                e.k = k_bits;
                 e.atlas_clock = self.atlas.clock;
                 e.global_clock = self.atlas.global_clock();
                 e.page_gens = self.atlas.page_gens();
@@ -92,14 +185,9 @@ impl TextSystem {
                 (v.insert(e), 0)
             }
         };
-        let fits = entry.k == k.to_bits() && entry.inks == inks;
-        // A raster factor in motion changes every frame: draw directly until it rests.
-        if !fits && entry.used + 1 >= frame {
-            self.glyph_cache = cache;
-            return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
-        }
-        if !fits || entry.glyphs.len() * size_of::<Glyph>() > ENTRY_BYTES {
-            entry.k = k.to_bits();
+        let reset = needs_reset || entry.glyphs.len() + unflat_glyphs > MAX_ENTRY_GLYPHS;
+        if reset {
+            entry.k = k_bits;
             entry.inks.clear();
             entry.inks.extend_from_slice(inks);
             entry.atlas_clock = self.atlas.clock;
@@ -107,6 +195,14 @@ impl TextSystem {
             entry.page_gens = self.atlas.page_gens();
             entry.color_epoch = self.color_epoch;
             entry.clear(layout.len());
+        }
+        let target = if reset {
+            band_glyphs
+        } else {
+            entry.glyphs.len() + unflat_glyphs
+        };
+        if target > MAX_ENTRY_GLYPHS / 2 && entry.glyphs.capacity() < target {
+            entry.glyphs.reserve_exact(target - entry.glyphs.len());
         }
         entry.used = frame;
         let mut table = std::mem::take(&mut self.cluster_scratch);
