@@ -133,6 +133,7 @@ pub(in crate::runtime) struct Queued {
     pub(in crate::runtime) action: Action,
     pub(in crate::runtime) at: Option<Instant>,
     pub(in crate::runtime) input: bool,
+    pub(in crate::runtime) space_suppressed: bool,
     pub(in crate::runtime) press_activation: Option<crate::PressActivation>,
     pub(in crate::runtime) a11y_fence: Option<crate::a11y::semantic::QueuedActionFence>,
     pub(in crate::runtime) mods_snapshot: Option<ModifiersSnapshot>,
@@ -147,6 +148,7 @@ impl Queued {
             action,
             at,
             input,
+            space_suppressed: false,
             press_activation: None,
             a11y_fence: None,
             mods_snapshot: None,
@@ -272,6 +274,7 @@ impl ActionQueue {
             action,
             at,
             input,
+            space_suppressed: false,
             press_activation,
             a11y_fence: None,
             mods_snapshot: None,
@@ -289,10 +292,18 @@ impl ActionQueue {
             action,
             at,
             input,
+            space_suppressed: false,
             press_activation: None,
             a11y_fence: Some(fence),
             mods_snapshot: None,
         });
+    }
+    /// Marks every already-queued action as superseded by a subsequent pointer or touch press, so
+    /// an earlier queued Space key-down cannot arm `ArmedSpace` after a same-frame pointer click.
+    pub(in crate::runtime) fn suppress_queued_space(&mut self) {
+        for q in &mut self.items {
+            q.space_suppressed = true;
+        }
     }
     /// Captures `(mods, key_modifier_state)` on every queued action that has not yet been
     /// stamped, preserving arrival-time modifier state ahead of a subsequent transition.
@@ -707,6 +718,7 @@ pub(in crate::runtime) fn order_drag_ends(
         action: Action::DragEnd(path, outcome),
         at: None,
         input: true,
+        space_suppressed: false,
         press_activation: None,
         a11y_fence: None,
         mods_snapshot: None,

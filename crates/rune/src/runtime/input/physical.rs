@@ -129,6 +129,11 @@ impl RuntimeCore {
         if self.cancel_drag_key(&event) { self.kbd.note_key_consumed(true); return; }
         if matches!(event, PhysicalInput::Key { pressed: true, .. }) && self.pointer.autoscroll_key() { self.kbd.note_key_consumed(true); return; }
         self.frame.queue.push(Action::Physical(event, None, None));
+        if self.has_active_pointer_or_touch_contact()
+            && let Some(q) = self.frame.queue.last_queued_mut()
+        {
+            q.space_suppressed = true;
+        }
     }
 
     #[inline]
@@ -270,6 +275,11 @@ impl RuntimeCore {
         self.observe_mods(&event);
         let fallback = (key.is_some() || !commands.is_empty()).then(|| Fallback { key, base, unhandled, commands });
         self.frame.queue.push(Action::Physical(event, fallback, logical_modifier));
+        if self.has_active_pointer_or_touch_contact()
+            && let Some(q) = self.frame.queue.last_queued_mut()
+        {
+            q.space_suppressed = true;
+        }
         true
     }
     /// Modifier/release events have no logical action. When input is already queued,

@@ -773,3 +773,195 @@ fn pointer_down_elsewhere_disarms_armed_space_across_pointer_paths() {
     rt.frame(0.0);
     assert!(rt.state.pressed.is_empty());
 }
+#[test]
+fn same_frame_space_down_and_pointer_click_never_double_activates() {
+    let make = || {
+        let mut rt = Runtime::new(
+            SpaceReleaseApp { el_opt_in: true, mounted: true, ..Default::default() },
+            space_release_view,
+            (200.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus("a", true));
+        rt.frame(0.0);
+        rt
+    };
+
+    // 1. Space down + full mouse click before frame() -> Space up must not double-activate.
+    let mut rt = make();
+    rt.key(space_ev());
+    rt.pointer_down(40.0, 15.0);
+    rt.pointer_up(40.0, 15.0);
+    rt.frame(0.0);
+    assert!(rt.state.pressing == [true, false] && rt.state.pressed == ["a"] && !rt.wants_key_up());
+    rt.key_up(space_ev());
+    rt.frame(0.0);
+    assert!(rt.state.pressing == [true, false] && rt.state.pressed == ["a"]);
+
+    // 2. Pointer down + Space down while held + pointer up before frame() -> Space must not arm.
+    let mut rt = make();
+    rt.pointer_down(40.0, 15.0);
+    rt.key(space_ev());
+    rt.pointer_up(40.0, 15.0);
+    rt.frame(0.0);
+    assert!(rt.state.pressing == [true, false] && rt.state.pressed == ["a"] && !rt.wants_key_up());
+    rt.key_up(space_ev());
+    rt.frame(0.0);
+    assert!(rt.state.pressing == [true, false] && rt.state.pressed == ["a"]);
+
+    // 3. Space down + full touch tap before frame() -> Space up must not double-activate.
+    let mut rt = make();
+    rt.key(space_ev());
+    rt.touch(1, crate::TouchPhase::Started, 40.0, 15.0, 0.01);
+    rt.touch(1, crate::TouchPhase::Ended, 40.0, 15.0, 0.02);
+    rt.frame(0.03);
+    assert!(rt.state.pressing == [true, false] && rt.state.pressed == ["a"] && !rt.wants_key_up());
+    rt.key_up(space_ev());
+    rt.frame(0.04);
+    assert!(rt.state.pressing == [true, false] && rt.state.pressed == ["a"]);
+}
+
+#[test]
+fn touch_gesture_arena_and_active_touch_disarm_and_block_arm_space() {
+    #[derive(Default)]
+    struct TouchOverlap { pressing: Vec<bool>, pressed: usize, arena_hits: usize }
+
+    fn view(_: &TouchOverlap, _: &mut Cx<TouchOverlap>) -> El {
+        col().size(200.0, 100.0)
+            .child(
+                el().key("a").role("button").size(80.0, 30.0).focusable(true).press_on_space_release()
+                    .on_pressing_change(|s: &mut TouchOverlap, on, _| s.pressing.push(on))
+                    .on_press(|s: &mut TouchOverlap| s.pressed += 1),
+            )
+            .child(
+                el().key("arena").size(80.0, 30.0).on_gesture_arena(
+                    |a| { a.add(crate::runtime::input::arena::TapRecognizer::new()); },
+                    |s: &mut TouchOverlap, _, _| s.arena_hits += 1,
+                ),
+            )
+    }
+
+    let mut rt = Runtime::new(TouchOverlap::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("a", true));
+    rt.frame(0.0);
+
+    // Arena-consumed touch skips press_down yet must disarm armed Space and block re-arming while held.
+    rt.key(space_ev());
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressing, [true]);
+    rt.touch(1, crate::TouchPhase::Started, 40.0, 45.0, 0.01);
+    rt.frame(0.02);
+    assert!(rt.state.pressing == [true, false] && !rt.wants_key_up());
+    rt.key(space_ev());
+    rt.frame(0.03);
+    assert!(rt.state.pressing == [true, false] && !rt.wants_key_up());
+    rt.touch(1, crate::TouchPhase::Ended, 40.0, 45.0, 0.04);
+    rt.key_up(space_ev());
+    rt.frame(0.05);
+    assert_eq!(rt.state.pressed, 0);
+
+    // Active plain touch finger (even on empty space) must also block arm_space.
+    rt.touch(2, crate::TouchPhase::Started, 150.0, 15.0, 0.10);
+    rt.frame(0.11);
+    rt.key(space_ev());
+    rt.frame(0.12);
+    assert!(!rt.wants_key_up() && rt.state.pressing == [true, false]);
+    rt.touch(2, crate::TouchPhase::Ended, 150.0, 15.0, 0.13);
+    rt.key_up(space_ev());
+    rt.frame(0.14);
+    assert_eq!(rt.state.pressed, 0);
+}
+
+#[test]
+fn pointer_press_disarms_space_before_new_target_drag_and_press_on_down() {
+    #[derive(Default)]
+    struct OrderApp { log: Vec<&'static str> }
+
+    fn view(_: &OrderApp, _: &mut Cx<OrderApp>) -> El {
+        col().size(200.0, 100.0)
+            .child(
+                el().key("a").role("button").size(80.0, 30.0).focusable(true).press_on_space_release()
+                    .on_pressing_change(|s: &mut OrderApp, on, _| s.log.push(if on { "a:on" } else { "a:off" })),
+            )
+            .child(
+                el().key("b").role("button").size(80.0, 30.0).preserve_focus_on_press(true).press_on_down()
+                    .on_pressing_change(|s: &mut OrderApp, on, _| s.log.push(if on { "b:on" } else { "b:off" }))
+                    .on_drag(|s: &mut OrderApp, d: &mut crate::Drag, _| { if d.phase == crate::Phase::Down { s.log.push("b:drag"); } })
+                    .on_press(|s: &mut OrderApp| s.log.push("b:press")),
+            )
+    }
+
+    let mut rt = Runtime::new(OrderApp::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("a", true));
+    rt.frame(0.0);
+    rt.key(space_ev());
+    rt.frame(0.0);
+    assert_eq!(rt.state.log, ["a:on"]);
+
+    rt.pointer_down(40.0, 45.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.log, ["a:on", "a:off", "b:on", "b:drag", "b:press"]);
+    rt.pointer_up(40.0, 45.0);
+    rt.key_up(space_ev());
+    rt.frame(0.0);
+    assert_eq!(rt.state.log, ["a:on", "a:off", "b:on", "b:drag", "b:press", "b:off"]);
+}
+
+#[test]
+fn mid_hold_pressing_change_toggle_never_emits_unmatched_transition() {
+    #[derive(Default)]
+    struct ToggleApp { with_cb: bool, pressing: Vec<bool> }
+
+    fn view(s: &ToggleApp, _: &mut Cx<ToggleApp>) -> El {
+        let mut btn = el().key("a").role("button").size(80.0, 30.0).focusable(true)
+            .press_on_space_release().on_press(|_: &mut ToggleApp| {});
+        if s.with_cb { btn = btn.on_pressing_change(|st: &mut ToggleApp, on, _| st.pressing.push(on)); }
+        col().size(200.0, 60.0).child(btn)
+    }
+
+    // 1. Adding on_pressing_change mid-hold emits no unmatched false on cancel and no skipped true on pointer press.
+    let mut rt = Runtime::new(ToggleApp::default(), view, (200.0, 60.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("a", true));
+    rt.frame(0.0);
+    rt.key(space_ev());
+    rt.frame(0.0);
+    rt.update(|s, _| s.with_cb = true);
+    rt.frame(0.0);
+    rt.key(key_ev(Key::Escape));
+    rt.key_up(space_ev());
+    rt.frame(0.0);
+    assert!(rt.state.pressing.is_empty());
+
+    rt.update(|s, _| s.with_cb = false);
+    rt.frame(0.0);
+    rt.key(space_ev());
+    rt.frame(0.0);
+    rt.update(|s, _| s.with_cb = true);
+    rt.frame(0.0);
+    rt.pointer_down(40.0, 15.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressing, [true]);
+    rt.pointer_up(40.0, 15.0);
+    rt.key_up(space_ev());
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressing, [true, false]);
+
+    // 2. Removing on_pressing_change mid-hold still delivers paired false via captured fallback.
+    rt.state.pressing.clear();
+    rt.key(space_ev());
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressing, [true]);
+    rt.update(|s, _| s.with_cb = false);
+    rt.frame(0.0);
+    rt.pointer_down(150.0, 15.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressing, [true, false]);
+    rt.pointer_up(150.0, 15.0);
+    rt.key_up(space_ev());
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressing, [true, false]);
+}

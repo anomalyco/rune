@@ -647,6 +647,7 @@ impl RuntimeCore {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
         if self.record_raw_pointer_button(button, true) {
+            let _ = self.disarm_space_for_pointer(None);
             return;
         }
         let (x, y) = self.locked_point(x, y);
@@ -696,11 +697,12 @@ impl RuntimeCore {
         let clicks = self.pointer.press_click(&path, button, now, (x, y), self.double_click_interval, false);
         let d = self.down_drag(i, x, y, clicks, false);
         let drag_handler = self.drags_with(i, button).then(|| self.tree.nodes[i].handlers.on_drag.clone()).flatten();
-        if drag_handler.is_some() { self.frame.queue.push_press(Action::Drag(path.to_string(), d, button), activation); }
+        let has_drag = drag_handler.is_some();
         let mut held = capture::Held::new(path.to_string(), d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler).activation(activation).velocity(self.start_drag_velocity(false));
         held.click_slop = self.tree.nodes[i].handlers.click_slop;
         self.pointer.hold_press(held);
         self.begin_pressing_observer();
+        if has_drag { self.frame.queue.push_press(Action::Drag(path.to_string(), d, button), activation); }
         if prev_pos.is_some_and(|p| p != (x, y)) {
             self.refresh_hover(x, y);
         }

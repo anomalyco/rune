@@ -181,7 +181,7 @@ impl RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn touch_with_pointer(&mut self, app: &mut dyn AppDriver, id: u64, phase: TouchPhase, x: f32, y: f32, time: f64, pointer: cx::PrimaryPointer) {
         if phase != TouchPhase::Cancelled { self.sync_primary_pointer(pointer); }
-        if self.enqueue_raw_touch(id, phase, x, y, time, pointer) { return; }
+        if self.enqueue_raw_touch(id, phase, x, y, time, pointer) { if phase == TouchPhase::Started { let _ = self.disarm_space_for_pointer(None); } return; }
         match phase {
             TouchPhase::Started => self.touch_down(app, id, x, y, time),
             TouchPhase::Moved => self.touch_move(app, id, x, y, time),
@@ -424,8 +424,9 @@ impl RuntimeCore {
     }
 
     fn touch_down_inner(&mut self, app: &mut dyn AppDriver, id: u64, x: f32, y: f32, time: f64) {
-        if self.arena_pointer_down(app, id, (x, y), time, true, None) { return; }
+        if self.arena_pointer_down(app, id, (x, y), time, true, None) { let _ = self.disarm_space_for_pointer(None); return; }
         if self.pointer.touch.state.is_active() {
+            let _ = self.disarm_space_for_pointer(None);
             let targets = self.pointer.touch.state.second_down_midpoint(id, (x, y))
                 .map_or_else(TwoFingerTargets::default, |mid| self.two_finger_targets(mid));
             self.dispatch_touch(app, TouchInput::SecondDown { id, pos: (x, y), targets });
@@ -464,7 +465,7 @@ impl RuntimeCore {
         let (mode, start_hold) = if let Some(caught) = start.caught && !bypass_catch {
             // Landed on an actively coasting or rebounding viewport: skip `press_down` so flying
             // content neither flashes pressed highlight nor steals/blurs focus, and never arm a hold.
-            self.pointer.clear_press_clicks();
+            self.pointer.clear_press_clicks(); let _ = self.disarm_space_for_pointer(None);
             let _ = self.pointer.press.take_first();
             self.host.titlebar.other_press();
             self.sync_presented_scroll_chrome_for_input();

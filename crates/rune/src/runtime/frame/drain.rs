@@ -171,6 +171,7 @@ impl RuntimeCore {
                 action,
                 at,
                 input,
+                space_suppressed,
                 press_activation,
                 a11y_fence,
                 mods_snapshot,
@@ -400,7 +401,9 @@ impl RuntimeCore {
                         ),
                     );
                 }
+                self.kbd.space_arm_suppressed = space_suppressed;
                 let res = self.run_action(app, action, press_activation, mods_snapshot, tx);
+                self.kbd.space_arm_suppressed = false;
                 #[cfg(debug_assertions)]
                 let non_live = res.ran && checks == self.frame.live_checks();
                 #[cfg(not(debug_assertions))]

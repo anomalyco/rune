@@ -305,6 +305,7 @@ impl RuntimeCore {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
         if self.record_raw_pointer_button(crate::PointerButton::Secondary, true) {
+            let _ = self.disarm_space_for_pointer(None);
             return;
         }
         let (x, y) = self.locked_point(x, y);
@@ -431,9 +432,7 @@ impl RuntimeCore {
         };
         let d = self.down_drag(di, x, y, clicks, touch);
         let drag_handler = self.tree.nodes[di].handlers.on_drag.clone();
-        if drag_handler.is_some() {
-            self.frame.queue.push_press(Action::Drag(path.to_string(), d, crate::PointerButton::Secondary), activation);
-        }
+        let has_drag = drag_handler.is_some();
         let mut held = capture::Held::new(path.to_string(), d, crate::PointerButton::Secondary, (x, y), now, false, None)
             .drag_handler(drag_handler)
             .activation(activation)
@@ -442,6 +441,9 @@ impl RuntimeCore {
         held.touch = touch;
         self.pointer.hold_press(held);
         self.begin_pressing_observer();
+        if has_drag {
+            self.frame.queue.push_press(Action::Drag(path.to_string(), d, crate::PointerButton::Secondary), activation);
+        }
         true
     }
 

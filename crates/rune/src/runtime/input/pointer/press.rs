@@ -113,6 +113,7 @@ impl RuntimeCore {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
         if !touch && self.record_raw_pointer_button(crate::PointerButton::Primary, true) {
+            let _ = self.disarm_space_for_pointer(None);
             return false;
         }
         self.sync_pointer_lock();
@@ -343,20 +344,21 @@ impl RuntimeCore {
         let drag_out = self.drags_out(n).then_some(threshold);
         let app_drag_threshold = n.handlers.app_drag.as_ref().is_some_and(|s| s.payload.is_some()).then_some(threshold);
         let drag_handler = (drag_out.is_none() && app_drag_threshold.is_none()).then(|| n.handlers.on_drag.clone()).flatten();
-        if drag_handler.is_some() {
-            self.frame.queue.push_press(Action::Drag(path.to_string(), d, crate::PointerButton::Primary), activation);
-        }
+        let has_drag = drag_handler.is_some();
         let on_down = !touch && n.handlers.press_on_down && n.handlers.on_press.is_some();
-        if on_down {
-            let point = self.pointer_event(ti, x, y).with_touch(false);
-            self.frame.queue.push_press(Action::Press(path.to_string(), crate::PointerButton::Primary, false, Some(point), clicks), activation);
-        }
         let click_slop = n.handlers.click_slop.filter(|_| !touch);
+        let on_down_point = on_down.then(|| self.pointer_event(ti, x, y).with_touch(false));
         let mut held = capture::Held::new(path.to_string(), d, crate::PointerButton::Primary, (x, y), now, second, drag_out).on_link(link).pressed_on_down(on_down).drag_handler(drag_handler).activation(activation).velocity(self.start_drag_velocity(touch));
         held.click_slop = click_slop;
         held.touch = touch;
         self.pointer.hold_press(held);
         self.begin_pressing_observer();
+        if has_drag {
+            self.frame.queue.push_press(Action::Drag(path.to_string(), d, crate::PointerButton::Primary), activation);
+        }
+        if let Some(point) = on_down_point {
+            self.frame.queue.push_press(Action::Press(path.to_string(), crate::PointerButton::Primary, false, Some(point), clicks), activation);
+        }
         if !touch && prev_pos.is_some_and(|p| p != (x, y)) {
             self.refresh_hover(x, y);
         }
