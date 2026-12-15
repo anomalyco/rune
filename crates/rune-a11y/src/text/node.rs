@@ -56,6 +56,13 @@ inherited_text_properties! {
     (vertical_offset, VerticalOffset),
 }
 
+impl<'a> TextRange<'a> {
+    #[inline]
+    pub fn is_italic(&self) -> TextRangePropertyValue<bool> {
+        self.fetch_property(NodeRef::is_italic)
+    }
+}
+
 impl<'a> NodeRef<'a> {
     #[inline]
     pub fn is_italic(&self) -> bool {
