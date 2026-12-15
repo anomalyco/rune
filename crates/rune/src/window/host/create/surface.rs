@@ -90,6 +90,7 @@ impl Host {
         #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
         {
             self.parked_gpu = None;
+            self.parked_gpu_policy_epoch = 0;
         }
         let mut lost_epoch = None;
         let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
@@ -123,6 +124,7 @@ impl Host {
             rt.images.set_gpu_device_key(None);
             rt.images.invalidate();
         }
+        self.sync_gpu_adapter_info(None);
         crate::window::rest::maybe_trim_heap();
     }
 
@@ -594,18 +596,21 @@ impl Host {
     ) -> bool {
         match result {
             Ok(()) => {
-                let gpu_tier = self.gpu.as_ref().map(|(gpu, _)| crate::render::render_tier_for_adapter(&gpu.adapter.get_info()));
-                let on_software = self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == rune_gpu::DeviceType::Cpu);
+                let gpu_info = self.gpu.as_ref().map(|(gpu, _)| Arc::new(gpu.adapter.get_info()));
+                let gpu_tier = gpu_info.as_deref().map(crate::render::render_tier_for_adapter);
+                let on_software = gpu_info.as_deref().is_some_and(|info| info.device_type == rune_gpu::DeviceType::Cpu);
                 if let Some(w) = self.win.as_mut() {
                     w.backoff_step(BackoffEvent::Lapsed);
                     if on_software { w.surface_retries.note_software(); }
                 }
                 self.app.rt_mut().set_render_tier(gpu_tier);
+                self.sync_gpu_adapter_info(gpu_info);
                 true
             }
             Err(err) => match err.kind {
                 ReattachErrorKind::Cancelled => {
                     apply_reattach_failure_render_tier(self.app.rt_mut(), false);
+                    self.sync_gpu_adapter_info(None);
                     false
                 }
                 ReattachErrorKind::Suspended => {
@@ -617,6 +622,7 @@ impl Host {
                 }
                 ReattachErrorKind::NoSoftware => {
                     apply_reattach_failure_render_tier(self.app.rt_mut(), false);
+                    self.sync_gpu_adapter_info(None);
                     if let Some(w) = self.win.as_mut() { w.surface_retries.note_no_software(); }
                     self.give_up_surface(format!(
                         "the window's GPU surface was lost {SURFACE_TRIES} times and no software adapter is available: {}",
@@ -625,6 +631,7 @@ impl Host {
                 }
                 ReattachErrorKind::Failed => {
                     apply_reattach_failure_render_tier(self.app.rt_mut(), false);
+                    self.sync_gpu_adapter_info(None);
                     if let Some(w) = self.win.as_mut() { w.surface_retries.note_replace_failed(now); }
                     match self.win.as_ref().and_then(|w| w.surface_retries.retry(now, policy, software_available)) {
                         Some(at) => {
@@ -654,6 +661,7 @@ impl Host {
         self.wind_down();
         self.release_dropping_gpu();
         self.app.rt_mut().set_render_tier(None);
+        self.sync_gpu_adapter_info(None);
         self.idle = true;
         self.shared.set_window_error(Some(reason));
         false

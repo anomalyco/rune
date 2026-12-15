@@ -379,6 +379,7 @@ pub(in crate::window) fn apply_reattach_failure_render_tier(
         None
     };
     rt.set_render_tier(next);
+    rt.set_gpu_adapter_info(None);
 }
 
 /// Clears `gpu_pool` if it still upgrades to the evicted `old_gpu` or to any GPU already marked

@@ -84,12 +84,15 @@ impl Browser {
                     let mut mode = r.draw.mode();
                     match mode.step(WebDrawEvent::PendingGpuReady { restoring }).into_iter().next() {
                         Some(WebDrawEffect::InstallGpu) => {
+                            let adapter_info = std::sync::Arc::new(side.gpu.adapter.get_info());
                             r.draw = Draw::Gpu(side);
                             r.gpu_device_lost = false;
                             r.shares_gpu_device = shares_device;
                             r.sync_gpu_panic_state();
+                            self.shared.set_gpu_adapter_info(Some(adapter_info.clone()));
                             let rt = r.app.rt_mut();
                             rt.set_renderer_kind(crate::RendererKind::Gpu);
+                            rt.set_gpu_adapter_info(Some(adapter_info));
                             rt.text.atlas.resident_caches.clear();
                             rt.invalidate();
                             if let Some(window) = &self.window {
@@ -310,15 +313,11 @@ impl Browser {
             cpu.remove();
             r.cpu_blocked_on_gpu = false;
             r.last_presented = None;
+            let adapter_info = r.draw.gpu().map(|s| std::sync::Arc::new(s.gpu.adapter.get_info()));
+            self.shared.set_gpu_adapter_info(adapter_info.clone());
             r.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
-            if r.in_canvas.manager.has_visible() {
-                r.in_canvas.manager.for_each_rt_mut(|child| {
-                    if child.renderer_kind() != crate::RendererKind::Gpu {
-                        child.invalidate_text_atlas();
-                        child.set_renderer_kind(crate::RendererKind::Gpu);
-                    }
-                });
-            }
+            r.app.rt_mut().set_gpu_adapter_info(adapter_info.clone());
+            r.in_canvas.sync_handover_gpu(adapter_info);
             if let Some(window) = &self.window {
                 let _ = r.sync_surface_scale(window);
             }

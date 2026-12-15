@@ -282,9 +282,13 @@ impl Host {
             }
             None => {
                 // A shared device that can't composite this window's translucent pixels gets its own.
+                let current_epoch = crate::gpu::selector::policy_epoch();
                 let cached = self.gpu_pool.borrow().upgrade()
-                    .filter(|gpu| !gpu.is_lost())
-                    .or_else(crate::render::live_surface_gpu)
+                    .filter(|gpu| !gpu.is_lost() && gpu.policy_epoch() == current_epoch)
+                    .or_else(|| {
+                        crate::render::live_surface_gpu()
+                            .filter(|gpu| gpu.policy_epoch() == current_epoch)
+                    })
                     .and_then(|gpu| {
                         let surface = make_surface(&gpu.instance).ok()?;
                         crate::render::translucency::serves(&gpu, &surface, features, transparent).then_some((gpu, surface))

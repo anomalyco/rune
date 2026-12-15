@@ -179,7 +179,9 @@ impl FrameHost for WebFrameHost<'_> {
                 .into_iter()
                 .any(|e| e == HandoverEffect::SyncGpuRenderer);
             if sync_gpu {
+                let adapter_info = std::sync::Arc::new(side.gpu.adapter.get_info());
                 self.r.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
+                self.r.app.rt_mut().set_gpu_adapter_info(Some(adapter_info));
                 self.flip_synced_gpu = true;
             }
         }

@@ -537,13 +537,15 @@ impl Host {
                 return self.fail_surface("the GPU device was lost before handover".into(), tries);
             }
         }
-        let gpu_tier = self.gpu.as_ref().map(|(gpu, _)| crate::render::render_tier_for_adapter(&gpu.adapter.get_info()));
+        let gpu_info = self.gpu.as_ref().map(|(gpu, _)| std::sync::Arc::new(gpu.adapter.get_info()));
+        let gpu_tier = gpu_info.as_deref().map(crate::render::render_tier_for_adapter);
         if gpu_tier == Some(crate::RenderTier::SoftwareGpu) && let Some(w) = self.win.as_mut() { w.surface_retries.note_software(); }
         {
             let rt = self.app.rt_mut();
             rt.set_renderer_kind(crate::RendererKind::Gpu);
             rt.set_render_tier(gpu_tier);
         }
+        self.sync_gpu_adapter_info(gpu_info);
         self.wayland_backdrop_ready();
         self.sync_window_backdrop(false);
         crate::marks::mark("gpu.window.attached");
@@ -585,6 +587,8 @@ impl Host {
         crate::window::host::create::evict_stale_gpu_pool(&self.gpu_pool, old_gpu.as_ref());
         self.app.release_compositor_gpu();
         drop(old_gpu);
+        self.native_handle.set_gpu_adapter_info(None);
+        self.shared.set_gpu_adapter_info(None);
         self.app.rt_mut().reset_shader_statuses();
         crate::window::host::create::apply_reattach_failure_render_tier(self.app.rt_mut(), false);
         w.request_redraw();
@@ -636,6 +640,8 @@ impl Host {
         self.app.release_compositor_gpu();
         drop(old_gpu);
         crate::window::cpu_takes_atlases_back(self.app.rt_mut());
+        self.native_handle.set_gpu_adapter_info(None);
+        self.shared.set_gpu_adapter_info(None);
         {
             let rt = self.app.rt_mut();
             rt.set_renderer_kind(crate::RendererKind::Cpu);

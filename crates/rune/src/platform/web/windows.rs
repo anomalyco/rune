@@ -289,8 +289,10 @@ impl WebWindows {
         self.manager.for_each_rt_mut(|rt| {
             crate::window::cpu_takes_atlases_back(rt);
             rt.set_renderer_kind(crate::RendererKind::Cpu);
+            rt.set_gpu_adapter_info(None);
             rt.reset_shader_statuses();
         });
+        self.manager.sync_window_gpu_adapter_info(None, |_| false);
     }
 
     /// Drops GPU & CPU resources and marks every live window/overlay permanently closed.
@@ -301,23 +303,26 @@ impl WebWindows {
         self.manager.shutdown();
     }
 
-    pub(super) fn wants_redraw(&self) -> bool {
-        self.last_wants_redraw
-    }
-
-    pub(super) fn has_live_pending(&self) -> bool {
-        self.last_live_pending
-    }
-
-    pub(super) fn earliest_deadline(&self) -> Option<f64> {
-        self.last_deadline
+    pub(super) fn wants_redraw(&self) -> bool { self.last_wants_redraw }
+    pub(super) fn has_live_pending(&self) -> bool { self.last_live_pending }
+    pub(super) fn earliest_deadline(&self) -> Option<f64> { self.last_deadline }
+    pub(super) fn has_live_renderer(&self, idx: usize) -> bool { self.gpu.get(idx).is_some_and(Option::is_some) }
+    pub(super) fn sync_handover_gpu(&mut self, adapter_info: Option<Arc<rune_gpu::AdapterInfo>>) {
+        if !self.manager.has_visible() { return; }
+        let gpu = &self.gpu;
+        self.manager.for_each_slot_rt_mut(|idx, child| {
+            let live = gpu.get(idx).is_some_and(Option::is_some);
+            if child.renderer_kind() != crate::RendererKind::Gpu {
+                child.invalidate_text_atlas(); child.set_renderer_kind(crate::RendererKind::Gpu);
+            }
+            child.set_gpu_adapter_info(live.then(|| adapter_info.clone()).flatten());
+        });
+        self.manager.sync_window_gpu_adapter_info(adapter_info.as_ref(), |idx| self.has_live_renderer(idx));
     }
 
     pub(super) fn step(&mut self, dt: f64) -> bool {
         if !self.manager.has_visible() {
-            self.last_wants_redraw = false;
-            self.last_live_pending = false;
-            self.last_deadline = None;
+            (self.last_wants_redraw, self.last_live_pending, self.last_deadline) = (false, false, None);
             return false;
         }
         let summary = self.manager.step_all(dt);
@@ -337,17 +342,12 @@ impl WebWindows {
         canvas_px: (u32, u32),
         proxy: &EventLoopProxy<Wake>,
     ) {
-        if !self.manager.has_visible() || canvas_px.0 == 0 || canvas_px.1 == 0 {
-            return;
-        }
-        let format = side.renderer.format();
-        let srgb_blend = side.renderer.srgb_blend();
-        let gpu_slots = &mut self.gpu;
-        let staged = &mut self.staged;
+        if !self.manager.has_visible() || canvas_px.0 == 0 || canvas_px.1 == 0 { return; }
+        let (format, srgb_blend) = (side.renderer.format(), side.renderer.srgb_blend());
+        let adapter_info = Arc::new(side.gpu.adapter.get_info());
+        let (gpu_slots, staged) = (&mut self.gpu, &mut self.staged);
         self.manager.for_each_visible_draw(srgb_blend, |idx, style, rt| {
-            if gpu_slots.len() <= idx {
-                gpu_slots.resize_with(idx + 1, || None);
-            }
+            if gpu_slots.len() <= idx { gpu_slots.resize_with(idx + 1, || None); }
             let needs_new = gpu_slots[idx]
                 .as_ref()
                 .is_none_or(|g| g.format != format || g.srgb_blend != srgb_blend);
@@ -364,9 +364,11 @@ impl WebWindows {
                         rt.set_outline_gliding(side.gpu.outline_gliding());
                         rt.invalidate_text_atlas();
                         rt.set_renderer_kind(crate::RendererKind::Gpu);
+                        rt.set_gpu_adapter_info(Some(adapter_info.clone()));
                         gpu_slots[idx] = Some(SlotGpu { renderer, format, srgb_blend });
                     }
                     Err(err) => {
+                        gpu_slots[idx] = None; rt.set_gpu_adapter_info(None);
                         let msg = format!("failed to build renderer for in-canvas window: {err}");
                         web_sys::console::warn_1(&format!("rune: {msg}").into());
                         rune_core::diagnostic::emit(
@@ -386,6 +388,7 @@ impl WebWindows {
                 rt.set_outline_gliding(side.gpu.outline_gliding());
                 rt.invalidate_text_atlas();
                 rt.set_renderer_kind(crate::RendererKind::Gpu);
+                rt.set_gpu_adapter_info(Some(adapter_info.clone()));
             }
             slot_gpu.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
             slot_gpu.renderer.set_frame_wake(rt.live_wake());
@@ -394,9 +397,7 @@ impl WebWindows {
             }
             crate::frame::host_step::watch_element_shaders(&mut slot_gpu.renderer, &side.gpu, rt);
             build_window_instances(&rt.instances, style, staged);
-            if staged.is_empty() {
-                return;
-            }
+            if staged.is_empty() { return; }
             slot_gpu.renderer.set_fade_stops(rt.fade_stops());
             slot_gpu.renderer.set_element_shaders(rt.element_shaders());
             slot_gpu.renderer.set_layer_masks(rt.layer_masks());
@@ -408,6 +409,7 @@ impl WebWindows {
             slot_gpu.renderer.prepare_ui(&side.gpu.device, &side.gpu.queue, &mut rt.text.atlas, staged, canvas_px);
             slot_gpu.renderer.draw_over(encoder, target);
         });
+        self.manager.sync_window_gpu_adapter_info(Some(&adapter_info), |idx| self.has_live_renderer(idx));
     }
 
     /// Paints every visible in-canvas window and overlay onto `dst` (premultiplied BGRA8) in
@@ -441,6 +443,7 @@ impl WebWindows {
             if rt.renderer_kind() != crate::RendererKind::Cpu {
                 crate::window::cpu_takes_atlases_back(rt);
                 rt.set_renderer_kind(crate::RendererKind::Cpu);
+                rt.set_gpu_adapter_info(None);
             }
             if slot_cpu.size != (bw, bh) {
                 slot_cpu.buffer.clear();
@@ -471,6 +474,7 @@ impl WebWindows {
                 any = true;
             }
         });
+        self.manager.sync_window_gpu_adapter_info(None, |_| false);
         any
     }
 }

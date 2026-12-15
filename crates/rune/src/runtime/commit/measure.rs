@@ -224,6 +224,7 @@ impl Measurement<'_> {
             window_backdrop_supported: self.window_backdrop_supported,
             renderer_kind: self.renderer_kind,
             render_tier: self.render_tier,
+            gpu_adapter_info: self.gpu_adapter_info.clone(),
             caption_color: None,
             titlebar: Default::default(),
             system_accent: self.system_accent,

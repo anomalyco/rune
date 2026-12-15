@@ -181,6 +181,7 @@ impl HeadlessCpu {
     /// and clears any stale `El::cache()` residency entries from a previous renderer.
     pub(in crate::tooling::headless) fn attach_runtime(&self, rt: &mut RuntimeCore) {
         rt.set_renderer_kind(crate::RendererKind::Cpu);
+        rt.set_gpu_adapter_info(None);
         attach_text(&mut rt.text.atlas);
         let had_caches = !rt.text.atlas.resident_caches.is_empty()
             || !rt.text.atlas.resident_cache_tiles.is_empty();

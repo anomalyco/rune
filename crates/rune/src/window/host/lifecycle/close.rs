@@ -247,6 +247,7 @@ impl Host {
         self.clear_native_handle();
         self.win = None;
         self.app.rt_mut().set_render_tier(None);
+        self.sync_gpu_adapter_info(None);
         #[cfg(target_os = "macos")]
         self.app.rt_mut().paint.set_native_materials(false);
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -391,6 +392,15 @@ impl Host {
         self.native_handle.native.number.store(0, Ordering::Release);
         self.native_handle.native.concealed.store(false, Ordering::Release);
         self.native_handle.set_transient_outcome(None);
+        self.native_handle.set_gpu_adapter_info(None);
+    }
+
+    /// Publishes or clears the live GPU adapter identity across `WindowHandle`, `AppHandle`, and
+    /// `Cx` in lockstep.
+    pub(in crate::window) fn sync_gpu_adapter_info(&mut self, info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>) {
+        self.native_handle.set_gpu_adapter_info(info.clone());
+        self.shared.set_gpu_adapter_info(info.clone());
+        self.app.rt_mut().set_gpu_adapter_info(info);
     }
 
     /// Whether a close runs `on_close` (`Life::closes`).

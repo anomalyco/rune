@@ -716,6 +716,8 @@ impl Host {
             gpu: None,
             #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
             parked_gpu: None,
+            #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+            parked_gpu_policy_epoch: 0,
             initial_gpu, gpu_pool,
             shown: false,
             startup_error: None,

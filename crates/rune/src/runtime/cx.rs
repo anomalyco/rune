@@ -109,6 +109,7 @@ pub(crate) struct CxCore {
     pub(super) window_backdrop_supported: u8,
     pub(super) renderer_kind: crate::RendererKind,
     pub(super) render_tier: Option<crate::RenderTier>,
+    pub(super) gpu_adapter_info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>,
     /// `Cx::caption_color`, read once the view returns.
     pub(super) caption_color: Option<Color>,
     /// `Cx::foreground` and `Cx::focus_ring`, read once the view returns.
@@ -269,11 +270,6 @@ impl CxCore {
         self.window_size = size;
         self.viewport_metrics = viewport::ViewportMetrics::from_window_size(size);
     }
-    pub(crate) fn system_chrome(&self) -> crate::SystemChrome {
-        let value = self.system_chrome.get();
-        crate::memo::read_system_chrome(&self.system_chrome, value);
-        value
-    }
     pub(crate) fn clear_chrome(&mut self) {
         self.window_key = None;
         self.wm_state = crate::WindowManagerState::default();
@@ -287,6 +283,7 @@ impl CxCore {
         self.window_backdrop_supported = 0;
         self.renderer_kind = crate::RendererKind::Gpu;
         self.render_tier = None;
+        self.gpu_adapter_info = None;
     }
 
     cx_core_methods! { @get
