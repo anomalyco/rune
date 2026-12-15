@@ -88,9 +88,14 @@ fn pure_parsing_and_formatting_helpers() {
         recorded_list_in("pub const LIST: [&str; 2] = [\"aa\", \"bb\"];\n", "LIST"),
         vec!["aa".to_owned(), "bb".to_owned()]
     );
-    let src = "const PRIV: &str = r#\"hello \"world\"\"#;\npub const PUB: &str = r\"plain\";\n";
+    let src = "/*\nconst PRIV: &str = r#\"commented\"#;\n*/\n// /* not a block comment\nconst OTHER: &str = r#\"/* raw comment\"#;\nconst PRIV: &str = r#\"hello \"world\"\"#;\npub const PUB: &str = r\"plain\";\npub(crate) const CRATE: &str = r#\"crate_vis\"#;\npub(super) const SUPER: &str = r\"super_vis\";\npub(self) const SELF_VIS: &str = r\"self_vis\";\npub(in crate::foo) const PATH_VIS: &str = r#\"path_vis\"#;\npub(in ::crate::foo::bar) const ROOTED_VIS: &str = r#\"rooted_vis\"#;\n";
     assert_eq!(extract_const(src, "PRIV"), "hello \"world\"");
     assert_eq!(extract_const(src, "PUB"), "plain");
+    assert_eq!(extract_const(src, "CRATE"), "crate_vis");
+    assert_eq!(extract_const(src, "SUPER"), "super_vis");
+    assert_eq!(extract_const(src, "SELF_VIS"), "self_vis");
+    assert_eq!(extract_const(src, "PATH_VIS"), "path_vis");
+    assert_eq!(extract_const(src, "ROOTED_VIS"), "rooted_vis");
     let decl = parse_pinned_kind_decl("// comment\nconst PINNED_KIND: f32 = -1.0; // trailing\n");
     assert_eq!(decl, "const PINNED_KIND: f32 = -1.0;");
     validate_pinned_marker(&format!("// clip\n{decl}"), &format!("// wf\n{decl}"), &decl);
@@ -101,6 +106,25 @@ fn pure_parsing_and_formatting_helpers() {
     assert!(err.contains("RUNE_REQUIRE_PRECOMPILED_SHADERS"));
     assert!(err.contains("2 precompiled shader check(s) failed"));
     assert!(err.contains("shader A stale") && err.contains("shader B missing"));
+}
+
+#[test]
+#[should_panic(expected = "inline WGSL source missing")]
+fn extract_const_rejects_malformed_visibility() {
+    let _ = extract_const("pub(bogus) const FOO: &str = r#\"bad\"#;\n", "FOO");
+}
+
+#[test]
+#[should_panic(expected = "inline WGSL source missing")]
+fn extract_const_rejects_empty_in_path_visibility() {
+    let _ = extract_const("pub(in crate::) const FOO: &str = r#\"bad\"#;\n", "FOO");
+}
+
+#[test]
+#[should_panic(expected = "inline WGSL source missing")]
+fn extract_const_ignores_multiline_and_nested_block_comments() {
+    let src = "/*\nconst FOO: &str = r#\"outer\"#;\n/* inner */\npub(crate) const FOO: &str = r#\"still_commented\"#;\n*/\n";
+    let _ = extract_const(src, "FOO");
 }
 
 #[test]
