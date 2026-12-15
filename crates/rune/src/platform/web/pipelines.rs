@@ -18,7 +18,8 @@
 
 use std::sync::atomic::Ordering;
 use wasm_bindgen::prelude::*;
-use crate::render::{PrewarmEffects, Renderer, effect_warm::WebEffectWarmContext};
+use rune_render::effect_warm::WebEffectWarmContext;
+use crate::render::{PrewarmEffects, Renderer};
 
 #[wasm_bindgen(module = "/src/platform/web/pipelines.js")]
 extern "C" {
@@ -247,7 +248,7 @@ fn discover_effect_group(
 /// awaiting, and spawns one independent task per group so each replays into `DevicePipelineCache`
 /// as soon as its own async pipelines and error scope finish (skipping on quit, cache eviction,
 /// scope/pipeline failure, or entries already populated by Frame 1).
-fn warm_effects_after_core(
+pub(super) fn warm_effects_after_core(
     device: rune_gpu::Device,
     ctx: WebEffectWarmContext,
     effects: PrewarmEffects,
@@ -260,6 +261,20 @@ fn warm_effects_after_core(
         return;
     };
     if cache.is_evicted() {
+        return;
+    }
+    // Skip any group already populated in `DevicePipelineCache` (for example when a shared-device
+    // sibling island warms additional effects on top of the primary app's cached set).
+    let need_isolation = effects.contains(PrewarmEffects::ISOLATION) && !ctx.is_isolation_cached(&cache);
+    let need_plus_lighter =
+        effects.contains(PrewarmEffects::PLUS_LIGHTER) && !ctx.is_plus_lighter_cached(&cache);
+    let need_backdrop_blur =
+        effects.contains(PrewarmEffects::BACKDROP_BLUR) && !ctx.is_backdrop_blur_cached(&cache);
+    let need_layer_blur =
+        effects.contains(PrewarmEffects::LAYER_BLUR) && !ctx.is_layer_blur_cached(&cache);
+    let need_blur_atlas =
+        effects.contains(PrewarmEffects::LAYER_BLUR) && !ctx.is_blur_atlas_cached(&cache);
+    if !(need_isolation || need_plus_lighter || need_backdrop_blur || need_layer_blur || need_blur_atlas) {
         return;
     }
     let weak_cache = std::rc::Rc::downgrade(&cache);
@@ -276,25 +291,27 @@ fn warm_effects_after_core(
     let mut divert_guard = HookGuard { diverted: &diverted, active: true };
     let mut groups: Vec<(EffectGroup, u32, u32, i32)> = Vec::with_capacity(5);
     crate::render::without_pipeline_cache(|| {
-        if effects.contains(PrewarmEffects::ISOLATION) {
+        if need_isolation {
             discover_effect_group(&diverted, js, &mut groups, EffectGroup::Isolation, || {
                 ctx.prewarm_isolation(&device);
             });
         }
-        if effects.contains(PrewarmEffects::PLUS_LIGHTER) {
+        if need_plus_lighter {
             discover_effect_group(&diverted, js, &mut groups, EffectGroup::PlusLighter, || {
                 ctx.prewarm_plus_lighter(&device);
             });
         }
-        if effects.contains(PrewarmEffects::BACKDROP_BLUR) {
+        if need_backdrop_blur {
             discover_effect_group(&diverted, js, &mut groups, EffectGroup::BackdropBlur, || {
                 ctx.prewarm_backdrop_blur(&device);
             });
         }
-        if effects.contains(PrewarmEffects::LAYER_BLUR) {
+        if need_layer_blur {
             discover_effect_group(&diverted, js, &mut groups, EffectGroup::LayerBlur, || {
                 ctx.prewarm_layer_blur(&device);
             });
+        }
+        if need_blur_atlas {
             discover_effect_group(&diverted, js, &mut groups, EffectGroup::BlurAtlas, || {
                 ctx.prewarm_blur_atlas(&device);
             });

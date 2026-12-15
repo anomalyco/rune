@@ -196,7 +196,7 @@ impl WebEffectWarmContext {
         let device_cache = cache::for_device(device);
         if device_cache
             .as_ref()
-            .and_then(|c| c.get_blur_atlas(self.layer_format, self.format))
+            .and_then(|c| c.get_blur_atlas(self.uber_key, self.layer_format, self.format))
             .is_some()
         {
             return;
@@ -209,8 +209,65 @@ impl WebEffectWarmContext {
         }
         ba.drop_shader_modules();
         if let Some(c) = &device_cache {
-            c.put_blur_atlas(self.layer_format, self.format, ba);
+            c.put_blur_atlas(self.uber_key, self.layer_format, self.format, ba);
         }
+    }
+
+    /// Whether every isolated-layer uber pipeline for this context is already in `cache`.
+    pub fn is_isolation_cached(&self, cache: &cache::DevicePipelineCache) -> bool {
+        let has = |format, vertex_entry| {
+            cache
+                .get_uber_pipeline(cache::UberPipelineKey {
+                    uber: self.uber_key,
+                    format,
+                    vertex_entry,
+                    blend: Blend::SourceOver,
+                })
+                .is_some()
+        };
+        (self.layer_format == self.format || has(self.layer_format, self.vertex_entry))
+            && (self.vertex_entry == "vs"
+                || (has(self.format, "vs")
+                    && (self.layer_format == self.format || has(self.layer_format, "vs"))))
+    }
+
+    /// Whether every `Blend::PlusLighter` uber pipeline for this context is already in `cache`.
+    pub fn is_plus_lighter_cached(&self, cache: &cache::DevicePipelineCache) -> bool {
+        let has = |vertex_entry| {
+            cache
+                .get_uber_pipeline(cache::UberPipelineKey {
+                    uber: self.uber_key,
+                    format: self.layer_format,
+                    vertex_entry,
+                    blend: Blend::PlusLighter,
+                })
+                .is_some()
+        };
+        has(self.vertex_entry) && (self.vertex_entry == "vs" || has("vs"))
+    }
+
+    /// Whether `BackdropBlur` base and composite pipelines for this context are already in `cache`.
+    pub fn is_backdrop_blur_cached(&self, cache: &cache::DevicePipelineCache) -> bool {
+        let precompiled = cache::pass_precompiled();
+        cache.get_backdrop_blur_base(self.layer_format, precompiled).is_some()
+            && cache.get_backdrop_composite_base(self.uber_key, precompiled).is_some()
+            && cache
+                .get_backdrop_composite_pipeline(self.uber_key, self.format, precompiled)
+                .is_some()
+            && (self.layer_format == self.format
+                || cache
+                    .get_backdrop_composite_pipeline(self.uber_key, self.layer_format, precompiled)
+                    .is_some())
+    }
+
+    /// Whether `layer_blur::Pipeline` for this context's layer format is already in `cache`.
+    pub fn is_layer_blur_cached(&self, cache: &cache::DevicePipelineCache) -> bool {
+        cache.get_layer_blur(self.layer_format, cache::pass_precompiled()).is_some()
+    }
+
+    /// Whether `BlurAtlasPipelines` for this context's `(uber_key, layer_format, format)` is already in `cache`.
+    pub fn is_blur_atlas_cached(&self, cache: &cache::DevicePipelineCache) -> bool {
+        cache.get_blur_atlas(self.uber_key, self.layer_format, self.format).is_some()
     }
 
     /// Populates `DevicePipelineCache` for every enabled effect group in `effects` (including

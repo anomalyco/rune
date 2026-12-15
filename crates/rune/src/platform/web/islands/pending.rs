@@ -98,7 +98,7 @@ pub(crate) fn pending_from_app<S: 'static>(
     let fit_height = app.fit_content_height;
     let transparent = app.window_options.transparent;
     let srgb_blend = app.runtime.srgb_blend;
-    let prewarm_effects = crate::render::effect_warm::resolve_web_prewarm_effects(
+    let prewarm_effects = rune_render::effect_warm::resolve_web_prewarm_effects(
         app.prewarm_effects,
         app.prewarm_effects_explicit,
     );

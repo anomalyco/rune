@@ -443,7 +443,7 @@ impl<S: 'static> TypedWebApp<S> {
         let prewarm_shaders = std::mem::take(&mut app.prewarm_shaders);
         let families = app.spec.families;
         let srgb_blend = app.runtime.srgb_blend;
-        let prewarm_effects = crate::render::effect_warm::resolve_web_prewarm_effects(
+        let prewarm_effects = rune_render::effect_warm::resolve_web_prewarm_effects(
             app.prewarm_effects,
             app.prewarm_effects_explicit,
         );
@@ -577,7 +577,7 @@ impl<S: 'static> TypedWebApp<S> {
         let click_through_empty = app.click_through_empty;
         let preserve_host_focus = app.preserve_host_focus;
         let srgb_blend = app.runtime.srgb_blend;
-        let prewarm_effects = crate::render::effect_warm::resolve_web_prewarm_effects(
+        let prewarm_effects = rune_render::effect_warm::resolve_web_prewarm_effects(
             app.prewarm_effects,
             app.prewarm_effects_explicit,
         );

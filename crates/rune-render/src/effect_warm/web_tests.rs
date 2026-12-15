@@ -5,7 +5,7 @@
 
 use super::{WEB_ASYNC_DEFAULT, resolve_web_prewarm_effects};
 use crate::effect_warm::PrewarmEffects;
-use crate::pipelines::cache::{self, DevicePipelineGuard, UberPipelineKey};
+use crate::pipelines::cache::{self, DevicePipelineGuard, UberKey, UberPipelineKey};
 use crate::{Blend, OFFSCREEN_FORMAT, Renderer};
 
 fn test_adapter_and_device() -> Option<(rune_gpu::Adapter, rune_gpu::Device)> {
@@ -81,13 +81,21 @@ fn web_effect_warm_context_populates_device_pipeline_cache_including_blur_atlas(
     let precompiled = cache::pass_precompiled();
 
     // Fresh renderer has not populated optional effect families yet.
-    assert!(device_cache.get_blur_atlas(layer_fmt, format).is_none());
+    assert!(device_cache.get_blur_atlas(uber_key, layer_fmt, format).is_none());
     assert!(device_cache.get_layer_blur(layer_fmt, precompiled).is_none());
     assert!(device_cache.get_backdrop_blur_base(layer_fmt, precompiled).is_none());
+    assert!(!ctx.is_blur_atlas_cached(&device_cache));
+    assert!(!ctx.is_layer_blur_cached(&device_cache));
+    assert!(!ctx.is_backdrop_blur_cached(&device_cache));
 
     // Populate all four primary effect groups (including BlurAtlasPipelines) from the extracted
     // context alone — without constructing a second `Renderer`.
     ctx.prewarm_effects(&device, PrewarmEffects::ALL);
+    assert!(ctx.is_isolation_cached(&device_cache));
+    assert!(ctx.is_plus_lighter_cached(&device_cache));
+    assert!(ctx.is_backdrop_blur_cached(&device_cache));
+    assert!(ctx.is_layer_blur_cached(&device_cache));
+    assert!(ctx.is_blur_atlas_cached(&device_cache));
 
     // Isolation + PlusLighter uber pipelines.
     if layer_fmt != format {
@@ -126,13 +134,23 @@ fn web_effect_warm_context_populates_device_pipeline_cache_including_blur_atlas(
         .get_layer_blur(layer_fmt, precompiled)
         .expect("LAYER_BLUR must cache Gaussian pipeline");
     let cached_blur_atlas = device_cache
-        .get_blur_atlas(layer_fmt, format)
+        .get_blur_atlas(uber_key, layer_fmt, format)
         .expect("LAYER_BLUR must cache BlurAtlasPipelines");
     assert!(cached_blur_atlas.get_blur(layer_fmt).is_some());
     assert!(cached_blur_atlas.get_composite(format).is_some());
     if layer_fmt != format {
         assert!(cached_blur_atlas.get_composite(layer_fmt).is_some());
     }
+
+    // Distinct UberKeys (Classic vs Windfoil) must never collide in `DevicePipelineCache`.
+    let other_uber_key = match uber_key {
+        UberKey::Windfoil { precompiled } => UberKey::Classic { precompiled },
+        UberKey::Classic { precompiled } => UberKey::Windfoil { precompiled },
+    };
+    assert!(
+        device_cache.get_blur_atlas(other_uber_key, layer_fmt, format).is_none(),
+        "BlurAtlasPipelines cache entries must not collide across distinct UberKeys",
+    );
 
     // Re-running prewarm_effects must keep already-cached entries intact without overwriting them.
     ctx.prewarm_effects(&device, PrewarmEffects::ALL);
@@ -146,15 +164,15 @@ fn web_effect_warm_context_populates_device_pipeline_cache_including_blur_atlas(
         Some(layer_blur_pipe.pipelines[0].clone()),
     );
     let cached_blur_atlas_after = device_cache
-        .get_blur_atlas(layer_fmt, format)
+        .get_blur_atlas(uber_key, layer_fmt, format)
         .expect("BlurAtlasPipelines must remain cached");
     assert_eq!(
         cached_blur_atlas_after.get_blur(layer_fmt),
         cached_blur_atlas.get_blur(layer_fmt),
     );
 
-    // A second renderer on the same device must hit `DevicePipelineCache` for `BlurAtlasPipelines`
-    // inside `breaker.rs::build_blur_atlas_pipelines_impl`.
+    // A second renderer with the same UberKey must hit `DevicePipelineCache` for
+    // `BlurAtlasPipelines` inside `breaker.rs::build_blur_atlas_pipelines_impl`.
     let mut second = Renderer::try_new(&device, OFFSCREEN_FORMAT).expect("create second renderer");
     assert!(second.layers.blur_atlas.pipelines.is_none());
     second.build_blur_atlas_pipelines_impl(&device);
@@ -166,4 +184,29 @@ fn web_effect_warm_context_populates_device_pipeline_cache_including_blur_atlas(
         .expect("build_blur_atlas_pipelines_impl must install cached BlurAtlasPipelines");
     assert_eq!(installed.get_blur(layer_fmt), cached_blur_atlas.get_blur(layer_fmt));
     assert_eq!(installed.get_composite(format), cached_blur_atlas.get_composite(format));
+
+    // A Classic renderer has a distinct `UberKey` from Windfoil (when Windfoil is active):
+    // building unvalidated pipelines must NOT insert into `DevicePipelineCache` until
+    // `run_blur_atlas_breaker` confirms validation succeeded, and once cached it stays distinct.
+    let mut classic = Renderer::try_create(&device, OFFSCREEN_FORMAT, true).expect("create Classic renderer");
+    if classic.uber_key != uber_key {
+        let classic_layer_fmt = classic.layer_format();
+        assert!(device_cache.get_blur_atlas(classic.uber_key, classic_layer_fmt, format).is_none());
+        classic.build_blur_atlas_pipelines_impl(&device);
+        assert!(
+            device_cache.get_blur_atlas(classic.uber_key, classic_layer_fmt, format).is_none(),
+            "build_blur_atlas_pipelines_impl must not populate DevicePipelineCache before error-scope validation",
+        );
+        classic.layers.blur_atlas.clear_all();
+        crate::layers::register_layer_effects();
+        classic.run_blur_atlas_breaker(&device, crate::breaker::Event::Wanted);
+        let classic_cached = device_cache
+            .get_blur_atlas(classic.uber_key, classic_layer_fmt, format)
+            .expect("validated run_blur_atlas_breaker must cache Classic BlurAtlasPipelines");
+        assert_ne!(
+            classic_cached.get_blur(classic_layer_fmt),
+            cached_blur_atlas.get_blur(layer_fmt),
+            "Classic and Windfoil BlurAtlasPipelines entries must remain isolated",
+        );
+    }
 }
