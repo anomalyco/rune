@@ -56,10 +56,12 @@ struct FixtureOptions {
     beta_const: i32,
     beta_data: Vec<u8>,
     extra_beta_helper: bool,
+    beta_calls_host_import: bool,
     include_shared_func: bool,
     include_shared_data_direct: bool,
     include_relocs: bool,
     split_point_sections: Vec<String>,
+    wbg_unstable_payload: Option<Vec<u8>>,
 }
 
 impl Default for FixtureOptions {
@@ -68,10 +70,12 @@ impl Default for FixtureOptions {
             beta_const: 202,
             beta_data: b"BETA_ONLY".to_vec(),
             extra_beta_helper: false,
+            beta_calls_host_import: false,
             include_shared_func: true,
             include_shared_data_direct: false,
             include_relocs: true,
             split_point_sections: vec!["feature_a_entry\talpha\nfeature_b_entry\tbeta\n".into()],
+            wbg_unstable_payload: Some(b"WBG_UNSTABLE_METADATA_V1".to_vec()),
         }
     }
 }
@@ -328,15 +332,24 @@ fn build_fixture_wasm(opts: &FixtureOptions) -> Vec<u8> {
         b.push(0x0B);
         push_body(&mut sec_code, &mut code_relocs, &b, &local_relocs);
     }
-    // Func 7: beta_private() -> beta_const [+ beta_extra()]
+    // Func 7: beta_private() -> beta_const [+ wbg_log(1)] [+ beta_extra()]
     {
         let mut b = vec![0x00, 0x41];
         write_sleb128_i64(opts.beta_const as i64, &mut b);
+        let mut local_relocs = Vec::new();
+        if opts.beta_calls_host_import {
+            b.extend_from_slice(&[0x41, 0x01]);
+            let call_host_off = b.len() + 1;
+            b.push(0x10);
+            b.extend_from_slice(&encode_uleb128_u32_padded5(0)); // FunctionIndexLeb __wbg_log (host import 0)
+            local_relocs.push((0u8, call_host_off, 0u32, None));
+            b.push(0x6A);
+        }
         if opts.extra_beta_helper {
             b.extend_from_slice(&[0x10, 0x0B, 0x6A]);
         }
         b.push(0x0B);
-        push_body(&mut sec_code, &mut code_relocs, &b, &[]);
+        push_body(&mut sec_code, &mut code_relocs, &b, &local_relocs);
     }
     // Func 8: shared_util() -> shared_leaf() + load(shared_data)
     {
@@ -496,6 +509,9 @@ fn build_fixture_wasm(opts: &FixtureOptions) -> Vec<u8> {
         write_custom_section("reloc.DATA", &reloc_data, &mut wasm);
     }
 
+    if let Some(payload) = &opts.wbg_unstable_payload {
+        write_custom_section("__wasm_bindgen_unstable", payload, &mut wasm);
+    }
     for text in &opts.split_point_sections {
         write_custom_section(SPLIT_POINTS_SECTION, text.as_bytes(), &mut wasm);
     }
@@ -519,6 +535,7 @@ struct ModuleSummary {
     call_indirects: Vec<(u32, usize)>,
     /// `(func_index, raw_instruction_byte_len)` for every `Call` across code bodies.
     calls: Vec<(u32, usize)>,
+    custom_sections: BTreeMap<String, Vec<u8>>,
 }
 
 fn inspect_module(bytes: &[u8]) -> ModuleSummary {
@@ -534,6 +551,7 @@ fn inspect_module(bytes: &[u8]) -> ModuleSummary {
     let mut i32_consts = Vec::new();
     let mut call_indirects = Vec::new();
     let mut calls = Vec::new();
+    let mut custom_sections = BTreeMap::new();
 
     for payload in Parser::new(0).parse_all(bytes) {
         match payload.expect("parse emitted wasm") {
@@ -598,6 +616,9 @@ fn inspect_module(bytes: &[u8]) -> ModuleSummary {
                     data_payloads.push(seg.expect("data").data.to_vec());
                 }
             }
+            Payload::CustomSection(c) => {
+                custom_sections.insert(c.name().to_string(), c.data().to_vec());
+            }
             _ => {}
         }
     }
@@ -612,6 +633,7 @@ fn inspect_module(bytes: &[u8]) -> ModuleSummary {
         i32_consts,
         call_indirects,
         calls,
+        custom_sections,
     }
 }
 
@@ -927,4 +949,42 @@ fn omits_shared_chunk_when_chunks_share_no_helpers_or_data() {
     assert!(json.contains("\"shared\": null"));
     assert!(!output.manifest.chunks[0].imports.contains(&"shared".to_string()));
     assert!(!output.manifest.chunks[1].imports.contains(&"shared".to_string()));
+}
+
+#[test]
+fn preserves_wasm_bindgen_metadata_on_main_and_routes_chunk_host_imports_through_main() {
+    let fixture = build_fixture_wasm(&FixtureOptions {
+        beta_calls_host_import: true,
+        include_shared_func: false,
+        ..Default::default()
+    });
+    let output = split_wasm_bytes(&fixture, false).expect("split with chunk host import");
+
+    let main = inspect_module(&output.files["main.wasm"]);
+    assert_eq!(
+        main.custom_sections.get("__wasm_bindgen_unstable").map(Vec::as_slice),
+        Some(b"WBG_UNSTABLE_METADATA_V1".as_slice()),
+        "__wasm_bindgen_unstable must survive verbatim on main.wasm"
+    );
+    assert_eq!(
+        main.exports.get("__rune_host_0"),
+        Some(&ExternalKind::Func),
+        "main.wasm must re-export host import 0 under __rune_host_0 for chunk callers"
+    );
+
+    let beta_meta = &output.manifest.chunks[1];
+    assert_eq!(beta_meta.imports, vec!["main"]);
+    let beta = inspect_module(&output.files[&beta_meta.file]);
+    assert!(
+        !beta.custom_sections.contains_key("__wasm_bindgen_unstable"),
+        "__wasm_bindgen_unstable must be omitted from split chunks"
+    );
+    assert!(beta.imports.contains(&(MAIN_IMPORT_MODULE.into(), "__rune_host_0".into())));
+    assert!(
+        beta.imports
+            .iter()
+            .all(|(m, _)| m == MAIN_IMPORT_MODULE || m == SHARED_IMPORT_MODULE),
+        "split chunks must only import from __rune_main/__rune_shared, got {:?}",
+        beta.imports
+    );
 }

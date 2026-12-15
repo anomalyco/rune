@@ -98,19 +98,23 @@ pub(crate) fn plan_cross_module_exports(
     shared_funcs: &[u32],
     chunk_funcs: &BTreeMap<String, Vec<u32>>,
 ) -> ExportMaps {
-    let (mut main_needed_funcs, mut main_needed_globals, mut shared_needed_funcs) =
-        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut main_needed_funcs, mut main_needed_hosts, mut main_needed_globals, mut shared_needed_funcs) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
 
     for &f in shared_funcs.iter().chain(chunk_funcs.values().flat_map(|v| v.iter())) {
         if let Some(off) = module.defined_func_offset(f) {
             let body = &module.bodies[off];
             for &callee in &body.direct_funcs {
-                match func_owner.get(&callee) {
-                    Some(Owner::Main) => { main_needed_funcs.insert(callee); }
-                    Some(Owner::Shared) if func_owner.get(&f) != Some(&Owner::Shared) => {
-                        shared_needed_funcs.insert(callee);
+                if callee < module.num_imported_funcs {
+                    main_needed_hosts.insert(callee);
+                } else {
+                    match func_owner.get(&callee) {
+                        Some(Owner::Main) => { main_needed_funcs.insert(callee); }
+                        Some(Owner::Shared) if func_owner.get(&f) != Some(&Owner::Shared) => {
+                            shared_needed_funcs.insert(callee);
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
             main_needed_globals.extend(&body.used_globals);
@@ -165,6 +169,11 @@ pub(crate) fn plan_cross_module_exports(
                 target: PlannedExportTarget::Global(g_idx),
             });
         }
+    }
+    for &f in &main_needed_hosts {
+        let name = unique_export_name(&format!("__rune_host_{f}"), &mut used_main);
+        main_func_names.insert(f, name.clone());
+        main_exports.push(PlannedExport { name, target: PlannedExportTarget::Func(f) });
     }
     for &f in &main_needed_funcs {
         if !main_func_names.contains_key(&f) {
@@ -335,8 +344,7 @@ pub(crate) fn build_chunk_plan(
     split_point_symbols: Vec<String>,
 ) -> Result<ModulePlan, CliError> {
     let module = ctx.module;
-    let (mut host_funcs, mut main_funcs, mut shared_funcs) =
-        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut main_funcs, mut shared_funcs) = (BTreeSet::new(), BTreeSet::new());
     let (mut trampolines, mut needed_globals) = (BTreeSet::new(), BTreeSet::new());
     let mut needs_memory = owned_data
         .iter()
@@ -352,7 +360,8 @@ pub(crate) fn build_chunk_plan(
             needed_globals.extend(&body.used_globals);
             for &callee in &body.direct_funcs {
                 if callee < module.num_imported_funcs {
-                    host_funcs.insert(callee);
+                    // Route host imports through `main` exports (`__rune_host_<idx>`).
+                    main_funcs.insert(callee);
                 } else if ctx.func_owner.get(&callee) == Some(&owner) {
                 } else if ctx.func_owner.get(&callee) == Some(&Owner::Main) {
                     main_funcs.insert(callee);
@@ -435,7 +444,7 @@ pub(crate) fn build_chunk_plan(
     }
     needs_table |= !active_map.is_empty();
 
-    let mut imported_funcs = collect_host_func_imports(module, &host_funcs);
+    let mut imported_funcs = Vec::new();
     for f in main_funcs {
         imported_funcs.push(PlannedFuncImport {
             input_func_idx: f,

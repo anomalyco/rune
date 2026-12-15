@@ -17,6 +17,7 @@ use crate::split::patch::{
     patch_data_relocs, read_uleb128_u32, write_custom_section, write_section, write_sleb128_i64,
     write_str, write_uleb128_u32, write_uleb128_u64,
 };
+use crate::split::graph::Owner;
 use crate::split::plan::{ModulePlan, PlannedExportTarget};
 use crate::split::reloc::{ParsedDataKind, ParsedModule};
 
@@ -375,7 +376,9 @@ pub fn emit_module(module: &ParsedModule, plan: &ModulePlan) -> Result<Vec<u8>, 
     }
 
     for custom in &module.preserved_customs {
-        write_custom_section(&custom.name, &custom.data, &mut out);
+        if custom.name == "target_features" || plan.owner == Owner::Main {
+            write_custom_section(&custom.name, &custom.data, &mut out);
+        }
     }
 
     validate_wasm(&out, &plan.name)?;

@@ -479,7 +479,10 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
                             }
                             pending_relocs.push((name.to_string(), target, entries));
                         }
-                        _ if name == "target_features" => {
+                        _ if name == "target_features"
+                            || name == "__wasm_bindgen_unstable"
+                            || name.starts_with("__wasm_bindgen_") =>
+                        {
                             preserved_customs.push(PreservedCustomSection {
                                 name: name.to_string(),
                                 data: custom.data().to_vec(),
