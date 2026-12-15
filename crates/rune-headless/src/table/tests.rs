@@ -676,3 +676,111 @@ fn table_row_render_state_preserves_struct_literal_backwards_compatibility() {
     assert!(!state.is_cell_active(0));
     assert!(!state.is_cell_selected(0));
 }
+
+#[test]
+fn multi_select_row_clicks_support_shift_cmd_shift_and_default_ids() {
+    struct App {
+        table: TableState,
+        rows: Vec<&'static str>,
+        use_row_id: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut tbl = Table::new("multi")
+            .label("Items")
+            .container(col().size(240.0, 200.0))
+            .column(TableColumnSpec::new("name", "Name"))
+            .row_count(s.rows.len())
+            .estimated_row_height(24.0)
+            .multi_select(true)
+            .state(|a: &App| &a.table, |a: &mut App| &mut a.table)
+            .render_header(|h| row().size(200.0, 24.0).child(text(h.column.label.clone())))
+            .render_row(|_: &App, r| row().size(200.0, 24.0).child(text(r.id.to_owned())));
+        if s.use_row_id {
+            tbl = tbl.row_id(|a: &App, i| Cow::Borrowed(a.rows[i]));
+        }
+        tbl.build(&s.table)
+    }
+
+    fn click_row(rt: &mut Runtime<App>, key: &str, mods: Mods) {
+        let (x, y) = center_of(rt, key);
+        rt.physical_input(PhysicalInput::Modifiers(mods));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(0.016);
+    }
+
+    fn selected_sorted(st: &TableState) -> Vec<&str> {
+        let mut out: Vec<&str> = st.selected_rows().iter().map(String::as_str).collect();
+        out.sort_unstable();
+        out
+    }
+
+    let plain = Mods::default();
+    let shift = Mods { shift: true, ..plain };
+    let cmd = Mods { cmd: true, ..plain };
+    let cmd_shift = Mods { cmd: true, shift: true, ..plain };
+
+    let mut rt = Runtime::new(
+        App {
+            table: TableState::new(),
+            rows: vec!["r0", "r1", "r2", "r3", "r4", "r5"],
+            use_row_id: true,
+        },
+        view,
+        (260.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Plain click on r1 selects {r1} and anchors at r1.
+    click_row(&mut rt, "multi-row-r1", plain);
+    assert_eq!(selected_sorted(&rt.state.table), ["r1"]);
+    assert_eq!(rt.state.table.focused_row(), Some(1));
+
+    // Shift-click on r3 extends range from anchor r1 -> {r1, r2, r3}.
+    click_row(&mut rt, "multi-row-r3", shift);
+    assert_eq!(selected_sorted(&rt.state.table), ["r1", "r2", "r3"]);
+    assert_eq!(rt.state.table.focused_row(), Some(3));
+
+    // Cmd+Shift-click on r4 extends from anchor r1 -> {r1, r2, r3, r4} (must not wipe to {r4}).
+    click_row(&mut rt, "multi-row-r4", cmd_shift);
+    assert_eq!(selected_sorted(&rt.state.table), ["r1", "r2", "r3", "r4"]);
+    assert_eq!(rt.state.table.focused_row(), Some(4));
+
+    let a11y = rt.accessibility_json();
+    for id in ["r1", "r2", "r3", "r4"] {
+        let n = find_a11y(&a11y, &format!("multi-row-{id}")).expect("selected row");
+        assert!(has_a11y_state(n, "selected"), "{id} must be aria-selected: {n}");
+    }
+    for id in ["r0", "r5"] {
+        let n = find_a11y(&a11y, &format!("multi-row-{id}")).expect("unselected row");
+        assert!(!has_a11y_state(n, "selected"), "{id} must not be aria-selected: {n}");
+    }
+
+    // Cmd-click toggles r2 off and moves anchor to r2; reverse Shift-click on r0 selects {r0..=r2}.
+    click_row(&mut rt, "multi-row-r2", cmd);
+    assert_eq!(selected_sorted(&rt.state.table), ["r1", "r3", "r4"]);
+    click_row(&mut rt, "multi-row-r0", shift);
+    assert_eq!(selected_sorted(&rt.state.table), ["r0", "r1", "r2"]);
+    assert_eq!(rt.state.table.focused_row(), Some(0));
+
+    // Default numeric IDs (no row_id callback) also support Shift-click ranges.
+    let mut rt_num = Runtime::new(
+        App {
+            table: TableState::new(),
+            rows: vec!["r0", "r1", "r2", "r3", "r4", "r5"],
+            use_row_id: false,
+        },
+        view,
+        (260.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt_num.frame(0.0);
+    click_row(&mut rt_num, "multi-row-1", plain);
+    click_row(&mut rt_num, "multi-row-4", shift);
+    assert_eq!(selected_sorted(&rt_num.state.table), ["1", "2", "3", "4"]);
+}

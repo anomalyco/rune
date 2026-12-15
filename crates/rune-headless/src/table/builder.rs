@@ -706,23 +706,56 @@ impl Table {
                     if state_mut.is_some() || on_row_select.is_some() {
                         let id_owned = id_cow.into_owned();
                         let state_mut = state_mut.clone();
+                        let row_id = row_id_b.clone();
                         let on_row_select = on_row_select.clone();
                         let focus_key = focus_key.clone();
                         row_el = row_el.on_press(TxHandler::from_erased(
                             move |mut sa, tx| {
                                 if let Some(lens) = &state_mut {
-                                    let st = lens(sa.reborrow());
                                     let mods = tx.mods();
-                                    if multi && mods.cmd {
-                                        let id_c = id_owned.clone();
-                                        st.click_row(row_count, idx, true, mods, |_| {
-                                            id_c.clone()
-                                        });
+                                    if multi && mods.shift {
+                                        let anchor_id = lens(sa.reborrow())
+                                            .row_anchor()
+                                            .map(str::to_owned);
+                                        let (anchor_idx, lo, range_ids) = {
+                                            let s_ref = sa.as_state_ref();
+                                            let id_at = |i: usize| match &row_id {
+                                                Some(f) => f(s_ref, i),
+                                                None => Cow::Owned(i.to_string()),
+                                            };
+                                            let anchor_idx = anchor_id.as_deref().and_then(|a| {
+                                                (0..row_count).find(|&i| &*id_at(i) == a)
+                                            });
+                                            let a_idx = anchor_idx.unwrap_or(idx);
+                                            let (lo, hi) = (a_idx.min(idx), a_idx.max(idx));
+                                            let ids: Vec<String> =
+                                                (lo..=hi).map(|i| id_at(i).into_owned()).collect();
+                                            (anchor_idx, lo, ids)
+                                        };
+                                        lens(sa.reborrow()).click_row_with_anchor(
+                                            row_count,
+                                            idx,
+                                            anchor_idx,
+                                            true,
+                                            mods,
+                                            |i| range_ids[i - lo].clone(),
+                                        );
+                                    } else if multi && mods.cmd {
+                                        lens(sa.reborrow()).click_row_with_anchor(
+                                            row_count,
+                                            idx,
+                                            None,
+                                            true,
+                                            mods,
+                                            |_| id_owned.clone(),
+                                        );
                                     } else {
+                                        let st = lens(sa.reborrow());
                                         st.select_row(id_owned.clone());
                                         st.set_focused_row(Some(idx));
                                     }
                                     if interactive_grid && vis_col_count > 0 {
+                                        let st = lens(sa.reborrow());
                                         let col = st
                                             .cells()
                                             .active
