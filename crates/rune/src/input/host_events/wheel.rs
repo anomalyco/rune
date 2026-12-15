@@ -464,6 +464,7 @@ pub(crate) fn wheel_step(
 /// Translates a phased, pixel-precise OS touchpad scroll delta (physical pixels) with an
 /// explicit `momentum` flag (Windows `IDirectManipulation` inertia) into runtime pinch-wheel,
 /// `WheelEvent`, or pointer-less phase begin/end notifications, scaled by `scale` and `rt.zoom()`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn wheel_precise_step(

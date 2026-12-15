@@ -150,7 +150,7 @@ fn native(kind: Kind) -> Option<Instant> {
     matches.then(|| since_boot(crate::time::now(), NSProcessInfo::processInfo().systemUptime(), timestamp))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
 fn native(_: Kind) -> Option<Instant> { None }
 
 /// The `Instant` of an `NSEvent` timestamp, in seconds since boot like `uptime`, the system

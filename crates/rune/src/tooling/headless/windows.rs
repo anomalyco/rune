@@ -271,7 +271,7 @@ impl HostedWindow {
     }
 
     pub(super) fn start_on_desktop(&mut self, desktop: &VirtualDesktop) {
-        #[cfg(not(target_arch = "wasm32"))] if self.start_overlay_on_desktop(desktop) { return; }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] if self.start_overlay_on_desktop(desktop) { return; }
         let opened = desktop.open_at(self.app_options.position, self.size);
         self.app.rt_mut().set_window_origin((opened[0], opened[1]));
     }
