@@ -273,7 +273,7 @@ define_class!(
             ) {
                 None => {}
                 Some((CursorRectKind::Invisible, rect)) => {
-                    self.addCursorRect_cursor(rect, &invisible_cursor());
+                    self.addCursorRect_cursor(rect, &invisible_cursor(MainThreadMarker::from(self)));
                 }
                 Some((CursorRectKind::Custom, rect)) => {
                     self.addCursorRect_cursor(rect, &cursor_state.cursor);

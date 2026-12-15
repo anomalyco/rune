@@ -86,6 +86,27 @@ fn key_event_modifier_supplement_without_shadowing_and_key_helpers() {
     assert_eq!(NamedKey::Tab.to_text(), Some("\t"));
     assert_eq!(NamedKey::Space.to_text(), Some(" "));
     assert_eq!(NamedKey::Escape.to_text(), Some("\x1b"));
+    for named in [
+        NamedKey::Enter,
+        NamedKey::Tab,
+        NamedKey::Space,
+        NamedKey::Escape,
+        NamedKey::ArrowLeft,
+        NamedKey::AltGraph,
+        NamedKey::Control,
+        NamedKey::Super,
+        NamedKey::Hyper,
+        NamedKey::Meta,
+        NamedKey::CapsLock,
+        NamedKey::F1,
+        NamedKey::F12,
+        NamedKey::F35,
+        NamedKey::MediaPlayPause,
+        NamedKey::TVInputHDMI1,
+        NamedKey::BrowserBack,
+    ] {
+        assert_eq!(named.name(), format!("{named:?}"));
+    }
     assert_eq!(NamedKey::Backspace.to_text(), Some("\x08"));
     assert_eq!(NamedKey::Meta.to_text(), None);
     assert_eq!(NamedKey::Hyper.to_text(), None);

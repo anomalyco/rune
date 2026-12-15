@@ -22,6 +22,8 @@ pub(crate) mod window;
 pub(crate) mod wndproc;
 
 #[cfg(test)]
+mod atomics_tests;
+#[cfg(test)]
 mod hooks_tests;
 #[cfg(test)]
 mod tests;

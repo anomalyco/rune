@@ -27,7 +27,7 @@ use super::app::RuneApplicationDelegate;
 use super::monitor::{flip_window_screen_coordinates, ns_screen_for_display_id};
 use super::view::RuneView;
 use super::window_delegate::{AdoptedPanel, RuneWindowDelegate};
-use crate::backend::{PlatformWindow, PlatformWindowHandle};
+use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::event_loop::{ExternalError, NotSupportedError, OsError};
@@ -386,7 +386,7 @@ impl MacOsWindow {
     }
 }
 
-impl PlatformWindowHandle for MacOsWindow {
+impl WindowBackend for MacOsWindow {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         let Some(mtm) = MainThreadMarker::new() else {
             return Err(HandleError::Unavailable);
@@ -404,9 +404,6 @@ impl PlatformWindowHandle for MacOsWindow {
         // SAFETY: `AppKitDisplayHandle` holds no borrowed pointer and is valid process-wide.
         Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
-}
-
-impl PlatformWindow for MacOsWindow {
     fn id(&self) -> WindowId {
         self.id
     }
@@ -609,73 +606,75 @@ impl PlatformWindow for MacOsWindow {
     fn primary_monitor(&self) -> Option<MonitorHandle> {
         self.on_main(RuneWindowDelegate::primary_monitor)
     }
+}
 
-    fn macos_simple_fullscreen(&self) -> bool {
+impl MacOsWindow {
+    pub(crate) fn simple_fullscreen(&self) -> bool {
         self.on_main(RuneWindowDelegate::simple_fullscreen)
     }
 
-    fn macos_set_simple_fullscreen(&self, fullscreen: bool) -> bool {
+    pub(crate) fn set_simple_fullscreen(&self, fullscreen: bool) -> bool {
         self.on_main(move |d| d.set_simple_fullscreen(fullscreen))
     }
 
-    fn macos_has_shadow(&self) -> bool {
+    pub(crate) fn has_shadow(&self) -> bool {
         self.on_main(RuneWindowDelegate::has_shadow)
     }
 
-    fn macos_set_has_shadow(&self, has_shadow: bool) {
+    pub(crate) fn set_has_shadow(&self, has_shadow: bool) {
         self.on_main(move |d| d.set_has_shadow(has_shadow));
     }
 
-    fn macos_set_tabbing_identifier(&self, identifier: &str) {
+    pub(crate) fn set_tabbing_identifier(&self, identifier: &str) {
         let id = identifier.to_owned();
         self.on_main(move |d| d.set_tabbing_identifier(&id));
     }
 
-    fn macos_tabbing_identifier(&self) -> String {
+    pub(crate) fn tabbing_identifier(&self) -> String {
         self.on_main(RuneWindowDelegate::tabbing_identifier)
     }
 
-    fn macos_select_next_tab(&self) {
+    pub(crate) fn select_next_tab(&self) {
         self.on_main(RuneWindowDelegate::select_next_tab);
     }
 
-    fn macos_select_previous_tab(&self) {
+    pub(crate) fn select_previous_tab(&self) {
         self.on_main(RuneWindowDelegate::select_previous_tab);
     }
 
-    fn macos_select_tab_at_index(&self, index: usize) {
+    pub(crate) fn select_tab_at_index(&self, index: usize) {
         self.on_main(move |d| d.select_tab_at_index(index));
     }
 
-    fn macos_num_tabs(&self) -> usize {
+    pub(crate) fn num_tabs(&self) -> usize {
         self.on_main(RuneWindowDelegate::num_tabs)
     }
 
-    fn macos_is_document_edited(&self) -> bool {
+    pub(crate) fn is_document_edited(&self) -> bool {
         self.on_main(RuneWindowDelegate::is_document_edited)
     }
 
-    fn macos_set_document_edited(&self, edited: bool) {
+    pub(crate) fn set_document_edited(&self, edited: bool) {
         self.on_main(move |d| d.set_document_edited(edited));
     }
 
-    fn macos_set_option_as_alt(&self, option_as_alt: OptionAsAlt) {
+    pub(crate) fn set_option_as_alt(&self, option_as_alt: OptionAsAlt) {
         self.on_main(move |d| d.set_option_as_alt(option_as_alt));
     }
 
-    fn macos_option_as_alt(&self) -> OptionAsAlt {
+    pub(crate) fn option_as_alt(&self) -> OptionAsAlt {
         self.on_main(RuneWindowDelegate::option_as_alt)
     }
 
-    fn macos_set_borderless_game(&self, borderless_game: bool) {
+    pub(crate) fn set_borderless_game(&self, borderless_game: bool) {
         self.on_main(move |d| d.set_borderless_game(borderless_game));
     }
 
-    fn macos_is_borderless_game(&self) -> bool {
+    pub(crate) fn is_borderless_game(&self) -> bool {
         self.on_main(RuneWindowDelegate::is_borderless_game)
     }
 
-    fn macos_cancel_pending_hide(&self) {
+    pub(crate) fn cancel_pending_hide(&self) {
         self.on_main(RuneWindowDelegate::cancel_pending_hide);
     }
 }

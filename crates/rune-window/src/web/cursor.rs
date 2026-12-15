@@ -48,7 +48,13 @@ impl WebCursorHandler {
         } else {
             match &self.cursor {
                 Cursor::Icon(icon) => icon.name(),
-                Cursor::Custom(_) => CursorIcon::Default.name(),
+                Cursor::Custom(custom) => {
+                    if custom.source().rgba().chunks_exact(4).all(|px| px[3] == 0) {
+                        "none"
+                    } else {
+                        CursorIcon::Default.name()
+                    }
+                }
             }
         };
         let style = self.canvas.style();

@@ -188,10 +188,13 @@ impl WindowAttributesExtMacOS for WindowAttributes {
     fn with_borderless_game(mut self, borderless_game: bool) -> Self { self.macos.borderless_game = borderless_game; self }
 }
 
-#[cfg(all(target_os = "macos", feature = "macos"))]
-#[inline]
-fn macos_window(window: &Window) -> Option<&crate::macos::window::MacOsWindow> {
-    (window.platform() as &dyn std::any::Any).downcast_ref::<crate::macos::window::MacOsWindow>()
+macro_rules! on_macos {
+    ($then:expr, else $fallback:expr) => {{
+        #[cfg(all(target_os = "macos", feature = "macos"))]
+        { $then }
+        #[cfg(not(all(target_os = "macos", feature = "macos")))]
+        { $fallback }
+    }};
 }
 
 /// macOS-specific methods on [`Window`].
@@ -273,38 +276,30 @@ pub trait WindowExtMacOS {
 }
 
 impl WindowExtMacOS for Window {
-    fn simple_fullscreen(&self) -> bool { self.platform().macos_simple_fullscreen() }
-    fn set_simple_fullscreen(&self, fullscreen: bool) -> bool { self.platform().macos_set_simple_fullscreen(fullscreen) }
-    fn has_shadow(&self) -> bool { self.platform().macos_has_shadow() }
-    fn set_has_shadow(&self, has_shadow: bool) { self.platform().macos_set_has_shadow(has_shadow); }
-    fn set_tabbing_identifier(&self, identifier: &str) { self.platform().macos_set_tabbing_identifier(identifier); }
-    fn tabbing_identifier(&self) -> String { self.platform().macos_tabbing_identifier() }
-    fn select_next_tab(&self) { self.platform().macos_select_next_tab(); }
-    fn select_previous_tab(&self) { self.platform().macos_select_previous_tab(); }
-    fn select_tab_at_index(&self, index: usize) { self.platform().macos_select_tab_at_index(index); }
-    fn num_tabs(&self) -> usize { self.platform().macos_num_tabs() }
-    fn is_document_edited(&self) -> bool { self.platform().macos_is_document_edited() }
-    fn set_document_edited(&self, edited: bool) { self.platform().macos_set_document_edited(edited); }
-    fn set_option_as_alt(&self, option_as_alt: OptionAsAlt) { self.platform().macos_set_option_as_alt(option_as_alt); }
-    fn option_as_alt(&self) -> OptionAsAlt { self.platform().macos_option_as_alt() }
-    fn set_borderless_game(&self, borderless_game: bool) { self.platform().macos_set_borderless_game(borderless_game); }
-    fn is_borderless_game(&self) -> bool { self.platform().macos_is_borderless_game() }
-    fn cancel_pending_hide(&self) { self.platform().macos_cancel_pending_hide(); }
+    fn simple_fullscreen(&self) -> bool { on_macos!(self.inner.simple_fullscreen(), else false) }
+    fn set_simple_fullscreen(&self, fullscreen: bool) -> bool { on_macos!(self.inner.set_simple_fullscreen(fullscreen), else { let _ = fullscreen; false }) }
+    fn has_shadow(&self) -> bool { on_macos!(self.inner.has_shadow(), else true) }
+    fn set_has_shadow(&self, has_shadow: bool) { on_macos!(self.inner.set_has_shadow(has_shadow), else { let _ = has_shadow; }) }
+    fn set_tabbing_identifier(&self, identifier: &str) { on_macos!(self.inner.set_tabbing_identifier(identifier), else { let _ = identifier; }) }
+    fn tabbing_identifier(&self) -> String { on_macos!(self.inner.tabbing_identifier(), else String::new()) }
+    fn select_next_tab(&self) { on_macos!(self.inner.select_next_tab(), else ()) }
+    fn select_previous_tab(&self) { on_macos!(self.inner.select_previous_tab(), else ()) }
+    fn select_tab_at_index(&self, index: usize) { on_macos!(self.inner.select_tab_at_index(index), else { let _ = index; }) }
+    fn num_tabs(&self) -> usize { on_macos!(self.inner.num_tabs(), else 1) }
+    fn is_document_edited(&self) -> bool { on_macos!(self.inner.is_document_edited(), else false) }
+    fn set_document_edited(&self, edited: bool) { on_macos!(self.inner.set_document_edited(edited), else { let _ = edited; }) }
+    fn set_option_as_alt(&self, option_as_alt: OptionAsAlt) { on_macos!(self.inner.set_option_as_alt(option_as_alt), else { let _ = option_as_alt; }) }
+    fn option_as_alt(&self) -> OptionAsAlt { on_macos!(self.inner.option_as_alt(), else OptionAsAlt::None) }
+    fn set_borderless_game(&self, borderless_game: bool) { on_macos!(self.inner.set_borderless_game(borderless_game), else { let _ = borderless_game; }) }
+    fn is_borderless_game(&self) -> bool { on_macos!(self.inner.is_borderless_game(), else false) }
+    fn cancel_pending_hide(&self) { on_macos!(self.inner.cancel_pending_hide(), else ()) }
 
     #[cfg(target_os = "macos")]
     fn ns_view(
         &self,
         mtm: objc2::MainThreadMarker,
     ) -> Option<objc2::rc::Retained<objc2_app_kit::NSView>> {
-        #[cfg(feature = "macos")]
-        {
-            macos_window(self).map(|w| w.ns_view(mtm))
-        }
-        #[cfg(not(feature = "macos"))]
-        {
-            let _ = mtm;
-            None
-        }
+        on_macos!(Some(self.inner.ns_view(mtm)), else { let _ = mtm; None })
     }
 
     #[cfg(target_os = "macos")]
@@ -312,15 +307,7 @@ impl WindowExtMacOS for Window {
         &self,
         mtm: objc2::MainThreadMarker,
     ) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
-        #[cfg(feature = "macos")]
-        {
-            macos_window(self).and_then(|w| w.ns_window(mtm))
-        }
-        #[cfg(not(feature = "macos"))]
-        {
-            let _ = mtm;
-            None
-        }
+        on_macos!(self.inner.ns_window(mtm), else { let _ = mtm; None })
     }
 
     #[cfg(target_os = "macos")]
@@ -328,44 +315,19 @@ impl WindowExtMacOS for Window {
         &self,
         mtm: objc2::MainThreadMarker,
     ) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
-        #[cfg(feature = "macos")]
-        {
-            macos_window(self).map(|w| w.source_ns_window(mtm))
-        }
-        #[cfg(not(feature = "macos"))]
-        {
-            let _ = mtm;
-            None
-        }
+        on_macos!(Some(self.inner.source_ns_window(mtm)), else { let _ = mtm; None })
     }
 
     fn mouse_down_can_move_window(&self) -> bool {
-        #[cfg(all(target_os = "macos", feature = "macos"))]
-        {
-            macos_window(self).is_none_or(|w| w.mouse_down_can_move_window())
-        }
-        #[cfg(not(all(target_os = "macos", feature = "macos")))]
-        {
-            true
-        }
+        on_macos!(self.inner.mouse_down_can_move_window(), else true)
     }
 
     fn set_mouse_down_can_move_window(&self, can_move: bool) {
-        #[cfg(all(target_os = "macos", feature = "macos"))]
-        if let Some(w) = macos_window(self) {
-            w.set_mouse_down_can_move_window(can_move);
-        }
-        #[cfg(not(all(target_os = "macos", feature = "macos")))]
-        let _ = can_move;
+        on_macos!(self.inner.set_mouse_down_can_move_window(can_move), else { let _ = can_move; })
     }
 
     fn set_content_aspect_ratio(&self, ratio: Option<(f64, f64)>) {
-        #[cfg(all(target_os = "macos", feature = "macos"))]
-        if let Some(w) = macos_window(self) {
-            w.set_content_aspect_ratio(ratio);
-        }
-        #[cfg(not(all(target_os = "macos", feature = "macos")))]
-        let _ = ratio;
+        on_macos!(self.inner.set_content_aspect_ratio(ratio), else { let _ = ratio; })
     }
 
     #[cfg(target_os = "macos")]
@@ -375,24 +337,15 @@ impl WindowExtMacOS for Window {
         ordinary: bool,
         hit_test: Option<std::rc::Rc<dyn Fn(f32, f32) -> bool>>,
     ) -> bool {
-        #[cfg(feature = "macos")]
-        {
-            macos_window(self)
-                .is_some_and(|w| w.adopt_into_panel(panel, ordinary, hit_test))
-        }
-        #[cfg(not(feature = "macos"))]
-        {
+        on_macos!(self.inner.adopt_into_panel(panel, ordinary, hit_test), else {
             let _ = (panel, ordinary, hit_test);
             false
-        }
+        })
     }
 
     #[cfg(target_os = "macos")]
     fn detach_from_panel(&self) {
-        #[cfg(feature = "macos")]
-        if let Some(w) = macos_window(self) {
-            w.detach_from_panel();
-        }
+        on_macos!(self.inner.detach_from_panel(), else ())
     }
 
     #[cfg(target_os = "macos")]
@@ -401,16 +354,10 @@ impl WindowExtMacOS for Window {
         dragged_types: &[&str],
         handler: Option<std::rc::Rc<dyn MacosDragDestination>>,
     ) -> bool {
-        #[cfg(feature = "macos")]
-        {
-            macos_window(self)
-                .is_some_and(|w| w.set_drag_destination(dragged_types, handler))
-        }
-        #[cfg(not(feature = "macos"))]
-        {
+        on_macos!(self.inner.set_drag_destination(dragged_types, handler), else {
             let _ = (dragged_types, handler);
             false
-        }
+        })
     }
 
     #[cfg(target_os = "macos")]
@@ -418,123 +365,50 @@ impl WindowExtMacOS for Window {
         &self,
         handler: Option<std::rc::Rc<dyn MacosA11yViewHandler>>,
     ) -> Option<u64> {
-        #[cfg(feature = "macos")]
-        {
-            macos_window(self).and_then(|w| w.set_a11y_view_handler(handler))
-        }
-        #[cfg(not(feature = "macos"))]
-        {
-            let _ = handler;
-            None
-        }
+        on_macos!(self.inner.set_a11y_view_handler(handler), else { let _ = handler; None })
     }
 
     fn set_ime_document(&self, doc: Option<MacosImeDocument>) {
-        #[cfg(all(target_os = "macos", feature = "macos"))]
-        if let Some(w) = macos_window(self) {
-            w.set_ime_document(doc);
-        }
-        #[cfg(not(all(target_os = "macos", feature = "macos")))]
-        let _ = doc;
+        on_macos!(self.inner.set_ime_document(doc), else { let _ = doc; })
     }
 
     fn take_ime_clauses(&self, preedit: &str) -> Vec<(Range<usize>, bool)> {
-        #[cfg(all(target_os = "macos", feature = "macos"))]
-        {
-            macos_window(self).map_or_else(Vec::new, |w| w.take_ime_clauses(preedit))
-        }
-        #[cfg(not(all(target_os = "macos", feature = "macos")))]
-        {
-            let _ = preedit;
-            Vec::new()
-        }
+        on_macos!(self.inner.take_ime_clauses(preedit), else { let _ = preedit; Vec::new() })
     }
 
     fn take_ime_replacement(&self) -> Option<Range<usize>> {
-        #[cfg(all(target_os = "macos", feature = "macos"))]
-        {
-            macos_window(self).and_then(|w| w.take_ime_replacement())
-        }
-        #[cfg(not(all(target_os = "macos", feature = "macos")))]
-        {
-            None
-        }
+        on_macos!(self.inner.take_ime_replacement(), else None)
     }
 
     fn take_direct_commit(&self) -> Option<String> {
-        #[cfg(all(target_os = "macos", feature = "macos"))]
-        {
-            macos_window(self).and_then(|w| w.take_direct_commit())
-        }
-        #[cfg(not(all(target_os = "macos", feature = "macos")))]
-        {
-            None
-        }
+        on_macos!(self.inner.take_direct_commit(), else None)
     }
 
     fn take_key_commands(&self) -> Vec<String> {
-        #[cfg(all(target_os = "macos", feature = "macos"))]
-        {
-            macos_window(self).map_or_else(Vec::new, |w| w.take_key_commands())
-        }
-        #[cfg(not(all(target_os = "macos", feature = "macos")))]
-        {
-            Vec::new()
-        }
+        on_macos!(self.inner.take_key_commands(), else Vec::new())
     }
 
     fn take_quick_look(&self) -> Option<(f64, f64)> {
-        #[cfg(all(target_os = "macos", feature = "macos"))]
-        {
-            macos_window(self).and_then(|w| w.take_quick_look())
-        }
-        #[cfg(not(all(target_os = "macos", feature = "macos")))]
-        {
-            None
-        }
+        on_macos!(self.inner.take_quick_look(), else None)
     }
 
     fn discard_marked_text(&self) -> bool {
-        #[cfg(all(target_os = "macos", feature = "macos"))]
-        {
-            macos_window(self).is_some_and(|w| w.discard_marked_text())
-        }
-        #[cfg(not(all(target_os = "macos", feature = "macos")))]
-        {
-            false
-        }
+        on_macos!(self.inner.discard_marked_text(), else false)
     }
 
     fn set_fn_key_tracking(&self, enabled: bool) {
-        #[cfg(all(target_os = "macos", feature = "macos"))]
-        if let Some(w) = macos_window(self) {
-            w.set_fn_key_tracking(enabled);
-        }
-        #[cfg(not(all(target_os = "macos", feature = "macos")))]
-        let _ = enabled;
+        on_macos!(self.inner.set_fn_key_tracking(enabled), else { let _ = enabled; })
     }
 
     fn take_fn_key_transitions(&self) -> Vec<bool> {
-        #[cfg(all(target_os = "macos", feature = "macos"))]
-        {
-            macos_window(self).map_or_else(Vec::new, |w| w.take_fn_key_transitions())
-        }
-        #[cfg(not(all(target_os = "macos", feature = "macos")))]
-        {
-            Vec::new()
-        }
+        on_macos!(self.inner.take_fn_key_transitions(), else Vec::new())
     }
 
     fn set_media_key_tracking(
         &self,
         filter_and_wake: Option<Arc<dyn Fn(i16, isize, usize) -> bool + Send + Sync>>,
     ) {
-        #[cfg(all(target_os = "macos", feature = "macos"))]
-        if let Some(w) = macos_window(self) {
-            w.set_media_key_tracking(filter_and_wake);
-        }
-        #[cfg(not(all(target_os = "macos", feature = "macos")))]
-        let _ = filter_and_wake;
+        on_macos!(self.inner.set_media_key_tracking(filter_and_wake), else { let _ = filter_and_wake; })
     }
 }
 
@@ -565,10 +439,10 @@ pub trait ActiveEventLoopExtMacOS {
 }
 
 impl ActiveEventLoopExtMacOS for ActiveEventLoop {
-    fn hide_application(&self) { self.platform().hide_application(); }
-    fn hide_other_applications(&self) { self.platform().hide_other_applications(); }
-    fn set_allows_automatic_window_tabbing(&self, enabled: bool) { self.platform().set_allows_automatic_window_tabbing(enabled); }
-    fn allows_automatic_window_tabbing(&self) -> bool { self.platform().allows_automatic_window_tabbing() }
+    fn hide_application(&self) { on_macos!(self.inner.hide_application(), else ()) }
+    fn hide_other_applications(&self) { on_macos!(self.inner.hide_other_applications(), else ()) }
+    fn set_allows_automatic_window_tabbing(&self, enabled: bool) { on_macos!(self.inner.set_allows_automatic_window_tabbing(enabled), else { let _ = enabled; }) }
+    fn allows_automatic_window_tabbing(&self) -> bool { on_macos!(self.inner.allows_automatic_window_tabbing(), else false) }
 }
 
 /// macOS-specific monitor identifier accessors on [`MonitorHandle`].
@@ -789,4 +663,40 @@ pub fn clear_a11y_view_handler(view: &objc2_app_kit::NSView, token: u64) {
     crate::macos::a11y::clear_view_handler(view, token);
     #[cfg(not(feature = "macos"))]
     let _ = (view, token);
+}
+
+/// Resolves the canonical AppKit `NSCursor` for `icon` without calling `-[NSCursor set]`.
+///
+/// Requires `MainThreadMarker` so AppKit cursor access and thread-local caches stay strictly on
+/// the main thread.
+#[cfg(target_os = "macos")]
+pub fn ns_cursor_for_icon(
+    icon: crate::cursor::CursorIcon,
+    mtm: objc2::MainThreadMarker,
+) -> objc2::rc::Retained<objc2_app_kit::NSCursor> {
+    #[cfg(feature = "macos")]
+    {
+        crate::macos::cursor::cursor_from_icon(icon, mtm)
+    }
+    #[cfg(not(feature = "macos"))]
+    {
+        let _ = (icon, mtm);
+        objc2_app_kit::NSCursor::arrowCursor()
+    }
+}
+
+/// Returns the main-thread cached transparent `NSCursor` for hidden pointer cursors.
+#[cfg(target_os = "macos")]
+pub fn invisible_ns_cursor(
+    mtm: objc2::MainThreadMarker,
+) -> objc2::rc::Retained<objc2_app_kit::NSCursor> {
+    #[cfg(feature = "macos")]
+    {
+        crate::macos::cursor::invisible_cursor(mtm)
+    }
+    #[cfg(not(feature = "macos"))]
+    {
+        let _ = mtm;
+        objc2_app_kit::NSCursor::arrowCursor()
+    }
 }

@@ -33,10 +33,8 @@ use super::keyboard::dummy_event;
 use super::monitor;
 use super::window::MacOsWindow;
 use crate::backend::{
-    PlatformActiveLoop, PlatformDisplayHandle, PlatformEventLoop, PlatformEventLoopProxy,
-    PlatformWindow,
+    ActiveLoopBackend, DisplayBackend, EventLoopBackend, ProxyBackend,
 };
-use crate::cursor::{CustomCursor, CustomCursorSource};
 use crate::event::{DeviceEvents, Event};
 use crate::event_loop::{
     ActiveEventLoop, ApplicationHandler, ControlFlow, EventLoopClosed, EventLoopError,
@@ -447,9 +445,10 @@ impl EventHandler {
 // --- Display handle, Proxy, ActiveEventLoop, EventLoop ---
 
 #[derive(Clone, Debug)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct MacOsDisplayHandle;
 
-impl PlatformDisplayHandle for MacOsDisplayHandle {
+impl DisplayBackend for MacOsDisplayHandle {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         let raw = RawDisplayHandle::AppKit(AppKitDisplayHandle::new());
         // SAFETY: `AppKitDisplayHandle` holds no borrowed pointer and is valid process-wide.
@@ -472,11 +471,21 @@ impl Drop for WakeSource {
     }
 }
 
-/// Thread-safe proxy waking the macOS main `CFRunLoop`; derives `Send + Sync` automatically iff
-/// `T: Send` via `Mutex<mpsc::Sender<T>>` + `WakeSource`.
-pub(crate) struct MacOsProxy<T: Send + 'static> {
+struct MacOsProxyInner<T: Send + 'static> {
     sender: Mutex<mpsc::Sender<T>>,
     source: WakeSource,
+}
+
+/// Thread-safe proxy waking the macOS main `CFRunLoop`; derives `Send + Sync` automatically iff
+/// `T: Send` via `Arc<MacOsProxyInner<T>>`.
+pub(crate) struct MacOsProxy<T: Send + 'static> {
+    inner: Arc<MacOsProxyInner<T>>,
+}
+
+impl<T: Send + 'static> Clone for MacOsProxy<T> {
+    fn clone(&self) -> Self {
+        Self { inner: Arc::clone(&self.inner) }
+    }
 }
 
 impl<T: Send + 'static> MacOsProxy<T> {
@@ -501,16 +510,16 @@ impl<T: Send + 'static> MacOsProxy<T> {
         // SAFETY: `kCFRunLoopCommonModes` is a valid CoreFoundation mode constant.
         rl.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
         rl.wake_up();
-        Self { sender: Mutex::new(sender), source: WakeSource(source) }
+        Self { inner: Arc::new(MacOsProxyInner { sender: Mutex::new(sender), source: WakeSource(source) }) }
     }
 }
 
-impl<T: Send + 'static> PlatformEventLoopProxy<T> for MacOsProxy<T> {
+impl<T: Send + 'static> ProxyBackend<T> for MacOsProxy<T> {
     fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
-        let guard = self.sender.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.sender.lock().unwrap_or_else(|e| e.into_inner());
         guard.send(event).map_err(|mpsc::SendError(ev)| EventLoopClosed(ev))?;
         drop(guard);
-        self.source.0.signal();
+        self.inner.source.0.signal();
         if let Some(rl) = CFRunLoop::main() {
             rl.wake_up();
         }
@@ -525,17 +534,30 @@ pub(crate) struct MacOsActiveLoop {
 
 pub(crate) fn make_active_loop(delegate: Retained<RuneApplicationDelegate>) -> ActiveEventLoop {
     let mtm = MainThreadMarker::from(&*delegate);
-    ActiveEventLoop::new(Box::new(MacOsActiveLoop { delegate, mtm }))
+    ActiveEventLoop::from_inner(MacOsActiveLoop { delegate, mtm })
 }
 
-impl PlatformActiveLoop for MacOsActiveLoop {
-    fn create_window(&self, attrs: WindowAttributes) -> Result<Box<dyn PlatformWindow>, OsError> {
-        let win = MacOsWindow::new(&self.delegate, attrs, self.mtm)?;
-        Ok(Box::new(win))
+impl MacOsActiveLoop {
+    pub(crate) fn hide_application(&self) {
+        NSApplication::sharedApplication(self.mtm).hide(None);
     }
 
-    fn create_custom_cursor(&self, source: CustomCursorSource) -> CustomCursor {
-        CustomCursor::from_source(source)
+    pub(crate) fn hide_other_applications(&self) {
+        NSApplication::sharedApplication(self.mtm).hideOtherApplications(None);
+    }
+
+    pub(crate) fn set_allows_automatic_window_tabbing(&self, enabled: bool) {
+        NSWindow::setAllowsAutomaticWindowTabbing(enabled, self.mtm);
+    }
+
+    pub(crate) fn allows_automatic_window_tabbing(&self) -> bool {
+        NSWindow::allowsAutomaticWindowTabbing(self.mtm)
+    }
+}
+
+impl ActiveLoopBackend for MacOsActiveLoop {
+    fn create_window(&self, attrs: WindowAttributes) -> Result<MacOsWindow, OsError> {
+        MacOsWindow::new(&self.delegate, attrs, self.mtm)
     }
 
     fn available_monitors(&self) -> Vec<MonitorHandle> {
@@ -576,27 +598,11 @@ impl PlatformActiveLoop for MacOsActiveLoop {
     }
 
     fn owned_display_handle(&self) -> OwnedDisplayHandle {
-        OwnedDisplayHandle::new(Arc::new(MacOsDisplayHandle))
+        OwnedDisplayHandle::from_inner(MacOsDisplayHandle)
     }
 
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         MacOsDisplayHandle.display_handle()
-    }
-
-    fn hide_application(&self) {
-        NSApplication::sharedApplication(self.mtm).hide(None);
-    }
-
-    fn hide_other_applications(&self) {
-        NSApplication::sharedApplication(self.mtm).hideOtherApplications(None);
-    }
-
-    fn set_allows_automatic_window_tabbing(&self, enabled: bool) {
-        NSWindow::setAllowsAutomaticWindowTabbing(enabled, self.mtm);
-    }
-
-    fn allows_automatic_window_tabbing(&self) -> bool {
-        NSWindow::allowsAutomaticWindowTabbing(self.mtm)
     }
 }
 
@@ -655,13 +661,13 @@ impl<T: Send + 'static> MacOsEventLoop<T> {
     }
 }
 
-impl<T: Send + 'static> PlatformEventLoop<T> for MacOsEventLoop<T> {
+impl<T: Send + 'static> EventLoopBackend<T> for MacOsEventLoop<T> {
     fn create_proxy(&self) -> EventLoopProxy<T> {
-        EventLoopProxy::new(Arc::new(MacOsProxy::new(self.sender.clone())))
+        EventLoopProxy::from_inner(MacOsProxy::new(self.sender.clone()))
     }
 
     fn owned_display_handle(&self) -> OwnedDisplayHandle {
-        OwnedDisplayHandle::new(Arc::new(MacOsDisplayHandle))
+        OwnedDisplayHandle::from_inner(MacOsDisplayHandle)
     }
 
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
@@ -676,8 +682,8 @@ impl<T: Send + 'static> PlatformEventLoop<T> for MacOsEventLoop<T> {
         self.delegate.set_control_flow(control_flow);
     }
 
-    fn run_app_dyn(
-        self: Box<Self>,
+    fn run_app(
+        self,
         app_handler: &mut dyn ApplicationHandler<T>,
     ) -> Result<(), EventLoopError> {
         let receiver = Rc::clone(&self.receiver);

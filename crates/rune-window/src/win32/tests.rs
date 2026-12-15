@@ -31,7 +31,7 @@ use super::ime::{
     cursor_utf16_to_utf8_byte, has_preedit_update_flags, resolve_composition_cursor,
     should_emit_preedit, utf16_offset_to_utf8_byte,
 };
-use super::keyboard::surrogate::{SurrogateAssembler, TranslatedRing, keyed_char_is_text};
+use super::keyboard::surrogate::{InlineUtf16, SurrogateAssembler, TranslatedRing, keyed_char_is_text};
 use super::should_def_window_proc_syskeydown;
 use super::show_plan::{ApplyDiffShowPlan, MaximizeAction, plan_apply_diff_show};
 use super::state::WindowFlags;
@@ -40,7 +40,7 @@ use super::wndproc::should_refit_maximized_on_dpi_change;
 
 fn feed_bare(units: &[usize], ime_composing: bool) -> Vec<Option<String>> {
     let mut asm = SurrogateAssembler::default();
-    units.iter().map(|&u| asm.bare_char_text(u, ime_composing)).collect()
+    units.iter().map(|&u| asm.bare_char_text(u, ime_composing).map(|s| s.to_string())).collect()
 }
 
 #[test]
@@ -54,13 +54,14 @@ fn surrogate_assembler_pairs_split_halves_drops_lone_and_ignores_nul_controls_an
     assert_eq!(feed_bare(&[0xd83d, 0x00, 0xde00], false), [None, None, s("😀")]);
 
     let mut asm = SurrogateAssembler::default();
-    let mut high = vec![0xd83d];
+    let mut high = InlineUtf16::default();
+    high.push(0xd83d);
     assert!(!asm.resolve(&mut high));
     assert_eq!(asm.pending(), Some(0xd83d));
-    let mut empty = Vec::new();
+    let mut empty = InlineUtf16::default();
     assert!(!asm.resolve(&mut empty));
     assert_eq!(asm.pending(), Some(0xd83d));
-    assert_eq!(asm.bare_char_text(0xde00, false), s("😀"));
+    assert_eq!(asm.bare_char_text(0xde00, false).as_deref(), Some("😀"));
     assert_eq!(asm.pending(), None);
 
     for ctrl in [0x08, 0x09, 0x0a, 0x0d, 0x1b, 0x7f, 0x00, 0x85] {
@@ -370,7 +371,7 @@ fn event_loop_enforces_singleton_recreation_attempt_and_destroyed_window_rejects
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Threading::GetCurrentThreadId;
 
-    use crate::backend::PlatformWindowHandle;
+    use crate::backend::WindowBackend;
     use crate::event_loop::{EventLoop, EventLoopError};
     use crate::platform::windows::EventLoopBuilderExtWindows;
 
@@ -482,7 +483,7 @@ fn win32_window_creation_with_logical_size_and_reentrant_set_window_pos_never_de
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
     };
 
-    use crate::backend::PlatformWindow;
+    use crate::backend::WindowBackend;
     use crate::event::WindowEvent;
     use crate::window::{Theme, WindowAttributes};
 
@@ -541,7 +542,7 @@ fn windowposchanging_and_dpichanged_reenter_without_holding_window_state_lock() 
         WM_WINDOWPOSCHANGING,
     };
 
-    use crate::backend::PlatformWindow;
+    use crate::backend::WindowBackend;
     use crate::window::{Fullscreen, WindowAttributes};
 
     let mut lp = TestWin32Loop::new();
@@ -598,9 +599,12 @@ fn windowposchanging_and_dpichanged_reenter_without_holding_window_state_lock() 
                 };
                 let nested_lp = LPARAM((&raw mut nested).expose_provenance() as isize);
                 // SAFETY: `nested` remains live on this stack during synchronous `SendMessageW`.
-                super::ignore(unsafe {
-                    SendMessageW(win.hwnd(), WM_WINDOWPOSCHANGING, Some(WPARAM(0)), Some(nested_lp))
-                });
+                super::ignore(SendMessageW(
+                    win.hwnd(),
+                    WM_WINDOWPOSCHANGING,
+                    Some(WPARAM(0)),
+                    Some(nested_lp),
+                ));
             }
         });
     }
@@ -820,7 +824,7 @@ fn cursor_visibility_and_destroyed_window_grab_never_block_background_caller() {
     use std::thread;
     use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
-    use crate::backend::PlatformWindow;
+    use crate::backend::WindowBackend;
     use crate::event_loop::ExternalError;
     use crate::window::{CursorGrabMode, WindowAttributes};
 
@@ -875,7 +879,7 @@ fn concurrent_shutdown_cancels_queued_tasks_before_exit_callbacks_without_hangin
     use std::sync::{Arc, Barrier, mpsc};
     use std::thread;
 
-    use crate::backend::PlatformWindow;
+    use crate::backend::WindowBackend;
     use crate::event_loop::ExternalError;
     use crate::window::{CursorGrabMode, WindowAttributes};
 

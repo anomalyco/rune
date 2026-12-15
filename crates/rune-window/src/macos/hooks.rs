@@ -14,6 +14,7 @@ use objc2_foundation::NSObjectProtocol;
 
 use super::app::RuneApplicationDelegate;
 use super::window_delegate::RuneWindowDelegate;
+use crate::keyboard::SmolStr;
 use crate::platform::macos::OptionAsAlt;
 
 #[link(name = "AppKit", kind = "framework")]
@@ -250,8 +251,8 @@ pub(crate) fn option_as_alt_matches(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ActiveDirectKeyDown {
-    pub(crate) chars: Option<String>,
-    pub(crate) chars_ignoring_mods: Option<String>,
+    pub(crate) chars: Option<SmolStr>,
+    pub(crate) chars_ignoring_mods: Option<SmolStr>,
     pub(crate) ctrl: bool,
     pub(crate) cmd: bool,
     pub(crate) alt: bool,

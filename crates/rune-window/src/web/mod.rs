@@ -1,9 +1,7 @@
 //! Native `wasm32` Web windowing backend for Rune.
 //!
-//! Implements [`PlatformEventLoop`](crate::backend::PlatformEventLoop),
-//! [`PlatformActiveLoop`](crate::backend::PlatformActiveLoop),
-//! [`PlatformEventLoopProxy`](crate::backend::PlatformEventLoopProxy), and
-//! [`PlatformWindow`](crate::backend::PlatformWindow) directly over `web-sys` with
+//! Implements concrete `WebEventLoop`, `WebActiveLoop`, `WebProxy`, and `WebWindow`
+//! handles directly over `web-sys` with
 //! `requestAnimationFrame`, `setTimeout`, and `queueMicrotask` scheduling and zero
 //! `RefCell`-borrowing panic teardown via [`detach_all_web_listeners`].
 
@@ -26,6 +24,7 @@ use web_sys::{Document, Navigator, VisibilityState, Window};
 
 pub use crate::platform::web::WebWindowAttributes;
 pub use detach::detach_all_web_listeners;
+pub(crate) use event_loop::WebDisplayHandleImpl;
 pub use event_loop::{WebActiveLoop, WebEventLoop, WebProxy};
 pub use window::WebWindow;
 

@@ -239,31 +239,34 @@ pub trait WindowExtWindows {
     fn set_win32_resize_modal_hook(&self, _hook: Option<Rc<dyn Win32ResizeModalHook>>) -> bool { false }
 }
 
-#[cfg(all(target_os = "windows", feature = "windows"))]
-#[inline]
-fn as_win32(window: &Window) -> Option<&crate::win32::window::Win32Window> {
-    (window.platform() as &dyn std::any::Any).downcast_ref::<crate::win32::window::Win32Window>()
+macro_rules! on_win32 {
+    ($then:expr, else $fallback:expr) => {{
+        #[cfg(all(target_os = "windows", feature = "windows"))]
+        { $then }
+        #[cfg(not(all(target_os = "windows", feature = "windows")))]
+        { $fallback }
+    }};
 }
 
 impl WindowExtWindows for Window {
-    fn set_enable(&self, enabled: bool) { self.platform().windows_set_enable(enabled); }
-    fn set_taskbar_icon(&self, taskbar_icon: Option<Icon>) { self.platform().windows_set_taskbar_icon(taskbar_icon); }
-    fn set_skip_taskbar(&self, skip: bool) { self.platform().windows_set_skip_taskbar(skip); }
-    fn set_undecorated_shadow(&self, shadow: bool) { self.platform().windows_set_undecorated_shadow(shadow); }
-    fn set_system_backdrop(&self, backdrop_type: BackdropType) { self.platform().windows_set_system_backdrop(backdrop_type); }
-    fn set_border_color(&self, color: Option<Color>) { self.platform().windows_set_border_color(color); }
-    fn set_title_background_color(&self, color: Option<Color>) { self.platform().windows_set_title_background_color(color); }
-    fn set_title_text_color(&self, color: Color) { self.platform().windows_set_title_text_color(color); }
-    fn set_corner_preference(&self, preference: CornerPreference) { self.platform().windows_set_corner_preference(preference); }
+    fn set_enable(&self, enabled: bool) { on_win32!(self.inner.windows_set_enable(enabled), else { let _ = enabled; }) }
+    fn set_taskbar_icon(&self, taskbar_icon: Option<Icon>) { on_win32!(self.inner.windows_set_taskbar_icon(taskbar_icon), else { let _ = taskbar_icon; }) }
+    fn set_skip_taskbar(&self, skip: bool) { on_win32!(self.inner.windows_set_skip_taskbar(skip), else { let _ = skip; }) }
+    fn set_undecorated_shadow(&self, shadow: bool) { on_win32!(self.inner.windows_set_undecorated_shadow(shadow), else { let _ = shadow; }) }
+    fn set_system_backdrop(&self, backdrop_type: BackdropType) { on_win32!(self.inner.windows_set_system_backdrop(backdrop_type), else { let _ = backdrop_type; }) }
+    fn set_border_color(&self, color: Option<Color>) { on_win32!(self.inner.windows_set_border_color(color), else { let _ = color; }) }
+    fn set_title_background_color(&self, color: Option<Color>) { on_win32!(self.inner.windows_set_title_background_color(color), else { let _ = color; }) }
+    fn set_title_text_color(&self, color: Color) { on_win32!(self.inner.windows_set_title_text_color(color), else { let _ = color; }) }
+    fn set_corner_preference(&self, preference: CornerPreference) { on_win32!(self.inner.windows_set_corner_preference(preference), else { let _ = preference; }) }
 
     #[cfg(all(target_os = "windows", feature = "windows"))]
-    fn win32_hwnd(&self) -> Option<HWND> { as_win32(self)?.win32_hwnd() }
+    fn win32_hwnd(&self) -> Option<HWND> { self.inner.win32_hwnd() }
     #[cfg(all(target_os = "windows", feature = "windows"))]
-    fn set_no_activate(&self, no_activate: bool) { if let Some(w) = as_win32(self) { w.set_no_activate(no_activate); } }
+    fn set_no_activate(&self, no_activate: bool) { self.inner.set_no_activate(no_activate); }
     #[cfg(all(target_os = "windows", feature = "windows"))]
-    fn set_tool_window(&self, tool_window: bool) { if let Some(w) = as_win32(self) { w.set_tool_window(tool_window); } }
+    fn set_tool_window(&self, tool_window: bool) { self.inner.set_tool_window(tool_window); }
     #[cfg(all(target_os = "windows", feature = "windows"))]
-    fn set_content_aspect_ratio(&self, ratio: Option<(f32, f32)>) { if let Some(w) = as_win32(self) { w.set_content_aspect_ratio(ratio); } }
+    fn set_content_aspect_ratio(&self, ratio: Option<(f32, f32)>) { self.inner.set_content_aspect_ratio(ratio); }
     #[cfg(all(target_os = "windows", feature = "windows"))]
     fn current_button_press_point(&self) -> Option<(i32, i32)> { current_hwnd_button_press_point(self.win32_hwnd()?) }
     #[cfg(all(target_os = "windows", feature = "windows"))]

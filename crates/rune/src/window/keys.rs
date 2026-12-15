@@ -62,8 +62,24 @@ fn remap_non_ascii_command(ev: &mut KeyEvent, physical: PhysicalKey) {
 /// pastes on every layout.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn map_key_event(event: &winit::event::KeyEvent, m: ModifiersState) -> Option<KeyEvent> {
-    let mut ev = map_parts(cfg!(target_os = "windows"), event.physical_key, &event.logical_key, typed_text(event), m)
-        .or_else(|| unidentified(event, m))?;
+    map_key_event_with_mods(event, m, map_mods(m))
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) fn map_key_event_with_mods(
+    event: &winit::event::KeyEvent,
+    m: ModifiersState,
+    mods: Mods,
+) -> Option<KeyEvent> {
+    let mut ev = map_parts_with_mods(
+        cfg!(target_os = "windows"),
+        event.physical_key,
+        &event.logical_key,
+        typed_text(event),
+        mods,
+        m.super_key(),
+    )
+    .or_else(|| unidentified_with_mods(event, mods))?;
     if !cfg!(target_os = "macos") {
         remap_non_ascii_command(&mut ev, event.physical_key);
     }
@@ -71,16 +87,16 @@ pub(crate) fn map_key_event(event: &winit::event::KeyEvent, m: ModifiersState) -
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-fn unidentified(event: &winit::event::KeyEvent, m: ModifiersState) -> Option<KeyEvent> {
+fn unidentified_with_mods(event: &winit::event::KeyEvent, mods: Mods) -> Option<KeyEvent> {
     let WKey::Unidentified(_) = event.logical_key else { return None };
-    let mods = map_mods(m);
     // Ctrl+Pause is Break, which Windows names `VK_CANCEL` and winit leaves unnamed: it arrives as
     // Ctrl+Pause, so a terminal can send Ctrl+Break.
     if event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Pause) {
         return Some(KeyEvent { key: Key::Pause, mods });
     }
     if !(mods.cmd || mods.ctrl) { return None; }
-    let c = key_base(event, m).filter(|c| !c.is_control() && *c != ' ')?;
+    let c = key_base_from(event, key_without_modifiers_ref(event), mods)
+        .filter(|c| !c.is_control() && *c != ' ')?;
     let key = if mods.cmd { Key::Command(c.to_ascii_lowercase()) } else { Key::Text(c.to_string()) };
     Some(KeyEvent { key, mods })
 }
@@ -112,13 +128,25 @@ pub(crate) fn pick_typed_text<'a>(with_all_mods: Option<&'a str>, text: Option<&
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn typed_text(event: &winit::event::KeyEvent) -> Option<&str> {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    let with_all_mods = {
-        use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-        event.text_with_all_modifiers()
-    };
+    let with_all_mods = event.text_with_all_modifiers.as_deref();
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let with_all_mods = None;
     pick_typed_text(with_all_mods, event.text.as_deref())
+}
+
+/// Borrows `event.key_without_modifiers` on desktop targets without cloning `Key`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[inline]
+pub(crate) fn key_without_modifiers_ref(event: &winit::event::KeyEvent) -> Option<&WKey> {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    {
+        Some(&event.key_without_modifiers)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = event;
+        None
+    }
 }
 
 /// `map_key`, with three text-carrying adjustments:
@@ -131,7 +159,7 @@ pub(crate) fn typed_text(event: &winit::event::KeyEvent) -> Option<&str> {
 ///   different non-control text (such as ZWNJ U+200C for Shift+Space on a Persian layout, or
 ///   NBSP U+00A0 for Option+Space on macOS), keep the typed text instead of the named key's
 ///   default character.
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(test)]
 fn map_parts(windows: bool, physical: PhysicalKey, logical: &WKey, text: Option<&str>, m: ModifiersState) -> Option<KeyEvent> {
     map_parts_with_mods(windows, physical, logical, text, map_mods(m), m.super_key())
 }
@@ -152,6 +180,13 @@ fn map_parts_with_mods(windows: bool, physical: PhysicalKey, logical: &WKey, tex
     {
         let ev = KeyEvent { key: Key::Text(text.to_owned()), mods };
         return (!ev.is_command_chord()).then_some(ev);
+    }
+    if !super_key
+        && !(KeyEvent { key: Key::Text(String::new()), mods }).is_command_chord()
+        && let Some(text) = text
+        && matches!(logical, WKey::Named(winit::keyboard::NamedKey::Space))
+    {
+        return Some(KeyEvent { key: Key::Text(text.to_owned()), mods });
     }
     let mut ev = map_key_with_mods(windows, logical, mods)?;
     if !super_key
@@ -177,10 +212,14 @@ pub(crate) fn platform_text(event: &winit::event::KeyEvent) -> Option<String> {
 }
 
 /// The modifiers the platform spent producing `text` ([`platform_text`]), for
-/// `PhysicalInput::Key::consumed_mods`, measured against the key's unmodified text.
+/// `PhysicalInput::Key::consumed_mods`, measured against a borrowed unmodified key.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-pub(crate) fn consumed_mods(event: &winit::event::KeyEvent, text: Option<&str>, mods: Mods) -> Mods {
-    consumed_from(cfg!(target_os = "windows"), mods, text, unmodified_text(event).as_deref())
+pub(crate) fn consumed_mods_for_key(
+    mods: Mods,
+    text: Option<&str>,
+    key_without_mods: Option<&WKey>,
+) -> Mods {
+    consumed_from(cfg!(target_os = "windows"), mods, text, unmodified_text_ref(key_without_mods))
 }
 
 /// `unmodified` is the key's text with no modifiers held, `None` when the host doesn't know it;
@@ -198,51 +237,54 @@ pub(crate) fn consumed_from(windows: bool, mods: Mods, text: Option<&str>, unmod
     Mods { alt: mods.alt && differs, shift: mods.shift && !mods.ctrl && differs, ..Mods::default() }
 }
 
-/// The text `event`'s key types with no modifiers, as [`key_base`] reads it. A `SmolStr`, so
-/// the key's own text moves through and a short one never touches the heap.
+/// Borrows the unmodified text of `key_without_mods` without cloning `Key` or `SmolStr`.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-fn unmodified_text(event: &winit::event::KeyEvent) -> Option<winit::keyboard::SmolStr> {
+#[inline]
+fn unmodified_text_ref(key_without_mods: Option<&WKey>) -> Option<&str> {
+    match key_without_mods? {
+        WKey::Character(s) => Some(s.as_str()),
+        WKey::Named(winit::keyboard::NamedKey::Space) => Some(" "),
+        _ => None,
+    }
+}
+
+/// The character `event`'s key types under the current layout with no modifiers, for
+/// `Tx::key_base`, borrowing `key_without_mods` directly with zero clones.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) fn key_base_from(
+    event: &winit::event::KeyEvent,
+    key_without_mods: Option<&WKey>,
+    mods: Mods,
+) -> Option<char> {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
-        use winit::keyboard::NamedKey;
-        use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-        match event.key_without_modifiers() {
-            WKey::Character(s) => Some(s),
-            WKey::Named(NamedKey::Space) => Some(winit::keyboard::SmolStr::new_inline(" ")),
+        let _ = (event, mods);
+        match key_without_mods? {
+            WKey::Character(s) => {
+                let mut c = s.chars();
+                c.next().filter(|_| c.next().is_none())
+            }
+            WKey::Named(winit::keyboard::NamedKey::Space) => Some(' '),
             _ => None,
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(target_arch = "wasm32")]
     {
-        let _ = event;
+        let _ = key_without_mods;
+        web_key_base(&event.logical_key, mods)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_arch = "wasm32")))]
+    {
+        let _ = (event, key_without_mods, mods);
         None
     }
 }
 
 /// The character `event`'s key types under the current layout with no modifiers, for
 /// `Tx::key_base`.
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(test)]
 pub(crate) fn key_base(event: &winit::event::KeyEvent, m: ModifiersState) -> Option<char> {
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    {
-        let _ = m;
-        use winit::keyboard::NamedKey;
-        use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-        match event.key_without_modifiers() {
-            WKey::Character(s) => { let mut c = s.chars(); c.next().filter(|_| c.next().is_none()) }
-            WKey::Named(NamedKey::Space) => Some(' '),
-            _ => None,
-        }
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        web_key_base(&event.logical_key, map_mods(m))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_arch = "wasm32")))]
-    {
-        let _ = (event, m);
-        None
-    }
+    key_base_from(event, key_without_modifiers_ref(event), map_mods(m))
 }
 
 /// Derives `Tx::key_base()` from a browser `KeyboardEvent.key` (`WKey`) and its held modifiers.

@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-use crate::backend::PlatformWindow;
+use crate::backend::WindowBackend;
 use crate::dpi::{LogicalSize, PhysicalPosition};
 use crate::event::{Touch, TouchPhase, WindowEvent};
 use crate::window::{Fullscreen, WindowAttributes};
@@ -141,15 +141,13 @@ fn wm_paint_while_buffering_validates_without_rearming_until_handler_exits() {
             InternalEvent::UserEvent => {
                 assert!(lp.active.runner_shared.should_buffer());
                 // SAFETY: dirties `hwnd` and dispatches synchronous `WM_PAINT` while buffering.
-                unsafe {
-                    super::ignore(InvalidateRect(Some(hwnd), None, false));
-                    assert!(GetUpdateRect(hwnd, None, false).as_bool());
-                    super::ignore(SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))));
-                    assert!(
-                        !GetUpdateRect(hwnd, None, false).as_bool(),
-                        "buffered WM_PAINT must validate the update region via DefWindowProcW"
-                    );
-                }
+                super::ignore(InvalidateRect(Some(hwnd), None, false));
+                assert!(GetUpdateRect(hwnd, None, false).as_bool());
+                super::ignore(SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))));
+                assert!(
+                    !GetUpdateRect(hwnd, None, false).as_bool(),
+                    "buffered WM_PAINT must validate the update region via DefWindowProcW"
+                );
                 assert!(
                     !has_pending_paint(hwnd),
                     "buffered WM_PAINT must NOT re-arm RDW_INTERNALPAINT before handler exits"
@@ -158,9 +156,7 @@ fn wm_paint_while_buffering_validates_without_rearming_until_handler_exits() {
                 assert_eq!(redraws.get(), 0);
                 // Second `WM_PAINT` while still buffering deduplicates cleanly without re-arming.
                 // SAFETY: dispatches second synchronous `WM_PAINT` while still inside handler.
-                super::ignore(unsafe {
-                    SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0)))
-                });
+                super::ignore(SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))));
                 assert!(!has_pending_paint(hwnd));
                 saw_buffered_paint.set(true);
             }

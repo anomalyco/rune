@@ -157,7 +157,7 @@ pub(crate) unsafe fn handle_dpichanged(
     let (old_scale, allow_resize, flags) = {
         let mut state = userdata.window_state_lock();
         let old = state.scale_factor;
-        state.scale_factor = new_scale;
+        state.set_scale_factor(new_scale);
         if (new_scale - old).abs() < f64::EPSILON {
             return;
         }

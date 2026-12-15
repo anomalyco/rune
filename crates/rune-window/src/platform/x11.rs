@@ -180,7 +180,7 @@ impl WindowAttributesExtX11 for WindowAttributes {
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "x11"))]
 #[inline]
 fn as_x11_window(window: &Window) -> Option<&X11Window> {
-    (window.platform() as &dyn std::any::Any).downcast_ref::<X11Window>()
+    window.inner.as_x11()
 }
 
 /// X11-specific methods on [`Window`].
@@ -285,8 +285,12 @@ impl WindowExtX11 for Window {
     fn x11_root_geometry(&self) -> Option<(i32, i32, u32, u32)> {
         if_x11!(as_x11_window(self).and_then(|w| x11_ops::root_geometry(&w.inner)), else None)
     }
-    fn take_wm_state_changed(&self) -> bool { self.platform().x11_take_wm_state_changed() }
-    fn ack_sync_request(&self) -> bool { self.platform().x11_ack_sync_request() }
+    fn take_wm_state_changed(&self) -> bool {
+        if_x11!(as_x11_window(self).is_some_and(|w| w.inner.take_wm_state_changed()), else false)
+    }
+    fn ack_sync_request(&self) -> bool {
+        if_x11!(as_x11_window(self).is_some_and(|w| w.inner.ack_sync_request()), else false)
+    }
 }
 
 /// X11-specific methods on [`ActiveEventLoop`].
@@ -295,7 +299,7 @@ pub trait ActiveEventLoopExtX11 {
 }
 
 impl ActiveEventLoopExtX11 for ActiveEventLoop {
-    fn is_x11(&self) -> bool { self.platform().is_x11() }
+    fn is_x11(&self) -> bool { if_x11!(self.inner.is_x11(), else false) }
 }
 
 /// X11-specific methods on [`EventLoop`].
@@ -305,7 +309,7 @@ pub trait EventLoopExtX11 {
 
 impl<T: Send + 'static> EventLoopExtX11 for EventLoop<T> {
     #[inline]
-    fn is_x11(&self) -> bool { self.platform().is_x11() }
+    fn is_x11(&self) -> bool { if_x11!(self.inner.is_x11(), else false) }
 }
 
 /// X11-specific builders on [`EventLoopBuilder`].

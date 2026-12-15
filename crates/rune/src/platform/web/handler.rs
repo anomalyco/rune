@@ -627,7 +627,6 @@ impl ApplicationHandler<Wake> for Browser {
             }
             return;
         }
-        crate::cursor::os::make_pending(event_loop);
         // Channels the app serves with `task::serve` get their turn after the handlers that fed them.
         crate::task::pump();
         let mut earliest: Option<Instant> = None;

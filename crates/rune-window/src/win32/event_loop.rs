@@ -30,10 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCSTR, PCWSTR};
 
 use crate::backend::{
-    PlatformActiveLoop, PlatformDisplayHandle, PlatformEventLoop, PlatformEventLoopProxy,
-    PlatformWindow,
+    ActiveLoopBackend, DisplayBackend, EventLoopBackend, ProxyBackend,
 };
-use crate::cursor::{CustomCursor, CustomCursorSource};
 use crate::event::{InnerSizeWriter, WindowEvent};
 use crate::event_loop::{
     ActiveEventLoop, ApplicationHandler, ControlFlow, DeviceEvents, EventLoop, EventLoopBuilder,
@@ -187,11 +185,11 @@ impl EventLoopThreadExecutor {
     }
 }
 
-/// Win32 [`PlatformDisplayHandle`] implementation.
-#[derive(Clone, Default)]
+/// Win32 display handle implementation.
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Win32DisplayHandle;
 
-impl PlatformDisplayHandle for Win32DisplayHandle {
+impl DisplayBackend for Win32DisplayHandle {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         // SAFETY: `WindowsDisplayHandle` has no OS resource lifetime requirements.
         Ok(unsafe { DisplayHandle::borrow_raw(RawDisplayHandle::Windows(WindowsDisplayHandle::new())) })
@@ -208,7 +206,18 @@ pub(crate) struct Win32EventLoopProxy<T: Send + 'static> {
     closed: Arc<AtomicBool>,
 }
 
-impl<T: Send + 'static> PlatformEventLoopProxy<T> for Win32EventLoopProxy<T> {
+impl<T: Send + 'static> Clone for Win32EventLoopProxy<T> {
+    fn clone(&self) -> Self {
+        Self {
+            target_window: self.target_window,
+            queue: Arc::clone(&self.queue),
+            next_id: Arc::clone(&self.next_id),
+            closed: Arc::clone(&self.closed),
+        }
+    }
+}
+
+impl<T: Send + 'static> ProxyBackend<T> for Win32EventLoopProxy<T> {
     fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
         if self.closed.load(Ordering::Acquire) {
             return Err(EventLoopClosed(event));
@@ -252,11 +261,10 @@ impl Win32ActiveLoop {
     }
 }
 
-impl PlatformActiveLoop for Win32ActiveLoop {
-    fn create_window(&self, attrs: WindowAttributes) -> Result<Box<dyn PlatformWindow>, OsError> {
-        Win32Window::new(self, attrs).map(|w| Box::new(w) as Box<dyn PlatformWindow>)
+impl ActiveLoopBackend for Win32ActiveLoop {
+    fn create_window(&self, attrs: WindowAttributes) -> Result<Win32Window, OsError> {
+        Win32Window::new(self, attrs)
     }
-    fn create_custom_cursor(&self, source: CustomCursorSource) -> CustomCursor { CustomCursor::from_source(source) }
     fn available_monitors(&self) -> Vec<MonitorHandle> { available_monitors() }
     fn primary_monitor(&self) -> Option<MonitorHandle> { Some(primary_monitor()) }
     fn listen_device_events(&self, allowed: DeviceEvents) {
@@ -269,7 +277,7 @@ impl PlatformActiveLoop for Win32ActiveLoop {
     fn control_flow(&self) -> ControlFlow { self.runner_shared.control_flow() }
     fn exit(&self) { self.runner_shared.set_exit_code(0); }
     fn exiting(&self) -> bool { self.runner_shared.exit_code().is_some() }
-    fn owned_display_handle(&self) -> OwnedDisplayHandle { OwnedDisplayHandle::new(Arc::new(Win32DisplayHandle)) }
+    fn owned_display_handle(&self) -> OwnedDisplayHandle { OwnedDisplayHandle::from_inner(Win32DisplayHandle) }
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         // SAFETY: `WindowsDisplayHandle` has no OS resource lifetime requirements.
         Ok(unsafe { DisplayHandle::borrow_raw(RawDisplayHandle::Windows(WindowsDisplayHandle::new())) })
@@ -318,13 +326,13 @@ pub(crate) fn build_event_loop<T: Send + 'static>(
     insert_event_target_window_data(thread_msg_target, Rc::clone(&runner_shared), Arc::clone(&exec_tasks));
     let _ = raw_input::register_all_mice_and_keyboards(thread_msg_target, DeviceEvents::default());
 
-    Ok(EventLoop::from_platform(Box::new(Win32EventLoop {
+    Ok(EventLoop::from_inner(Win32EventLoop {
         user_events: Arc::new(Mutex::new(VecDeque::new())),
         next_event_id: Arc::new(AtomicU64::new(1)),
         closed: Arc::new(AtomicBool::new(false)),
         active: Win32ActiveLoop { thread_id, thread_msg_target, runner_shared, exec_tasks },
         high_resolution_timer: None,
-    })))
+    }))
 }
 
 struct HandlerGuard<'a>(&'a EventLoopRunner);
@@ -332,25 +340,25 @@ impl Drop for HandlerGuard<'_> {
     fn drop(&mut self) { self.0.clear_event_handler(); }
 }
 
-impl<T: Send + 'static> PlatformEventLoop<T> for Win32EventLoop<T> {
+impl<T: Send + 'static> EventLoopBackend<T> for Win32EventLoop<T> {
     fn create_proxy(&self) -> EventLoopProxy<T> {
-        EventLoopProxy::new(Arc::new(Win32EventLoopProxy {
+        EventLoopProxy::from_inner(Win32EventLoopProxy {
             target_window: SendHwnd(self.active.thread_msg_target),
             queue: Arc::clone(&self.user_events),
             next_id: Arc::clone(&self.next_event_id),
             closed: Arc::clone(&self.closed),
-        }))
+        })
     }
-    fn owned_display_handle(&self) -> OwnedDisplayHandle { OwnedDisplayHandle::new(Arc::new(Win32DisplayHandle)) }
+    fn owned_display_handle(&self) -> OwnedDisplayHandle { OwnedDisplayHandle::from_inner(Win32DisplayHandle) }
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> { self.active.display_handle() }
     fn listen_device_events(&self, allowed: DeviceEvents) { self.active.listen_device_events(allowed); }
     fn set_control_flow(&self, cf: ControlFlow) { self.active.set_control_flow(cf); }
 
-    fn run_app_dyn(
-        mut self: Box<Self>,
+    fn run_app(
+        mut self,
         app: &mut dyn ApplicationHandler<T>,
     ) -> Result<(), EventLoopError> {
-        let active_loop = ActiveEventLoop::new(Box::new(self.active.clone()));
+        let active_loop = ActiveEventLoop::from_inner(self.active.clone());
         let runner = Rc::clone(&self.active.runner_shared);
         let queue = Arc::clone(&self.user_events);
         let _guard = HandlerGuard(&runner);
