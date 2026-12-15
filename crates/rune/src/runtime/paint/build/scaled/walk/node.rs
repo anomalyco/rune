@@ -113,7 +113,7 @@ impl RuntimeCore {
                 || d.vis.screen_box()
                 || screen_units.screen_text
                 || d.vis.cold.get().is_some_and(|vc| vc.screen_units != crate::el::ScreenUnitOverride::INHERIT)
-                || d.handlers.get().is_some_and(|h| h.press_scale.is_some() || (unclipped_cull && h.press_offset.is_some()))
+                || d.handlers.get().is_some_and(|h| h.has_press_scale() || (unclipped_cull && h.press_offset.is_some()))
                 || d.cold.get().is_some_and(|c| !c.live.is_empty() || (unclipped_cull && c.rare.get().is_some_and(|r| r.retired_size_frac != 0)))
                 || self.motion.has_retreating_shadows(d.id)
                 || pass.default_ring == Some(j)
