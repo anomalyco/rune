@@ -5,7 +5,7 @@
 
 use rune_core::fx::FxHashSet;
 
-use crate::filter::{FilterResult, common_filter as filter};
+use crate::filter::FilterResult;
 use crate::model::{NodeId, TreeUpdate};
 use crate::roles::{Live, Role};
 use crate::tree::{A11yTree, BridgeChangeHandler, ChangeFlags, NodeRef};
@@ -14,7 +14,8 @@ use super::event::{QueuedEvent, ScrollDimension};
 use super::node::NodeWrapper;
 use super::util::{
     EVENT_VIEW_ACCESSIBILITY_FOCUS_CLEARED, EVENT_VIEW_FOCUSED, EVENT_VIEW_HOVER_EXIT,
-    EVENT_VIEW_SCROLLED, EVENT_VIEW_SELECTED, HOST_VIEW_ID, NodeIdMap,
+    EVENT_VIEW_SCROLLED, EVENT_VIEW_SELECTED, HOST_VIEW_ID, NodeIdMap, android_filter as filter,
+    is_android_exposed,
 };
 
 pub(crate) fn enqueue_window_content_changed(events: &mut Vec<QueuedEvent>) {
@@ -28,7 +29,7 @@ pub(crate) fn enqueue_focus_event_if_applicable(
     node_id_map: &mut NodeIdMap,
     node: &NodeRef<'_>,
 ) {
-    if node.is_root() && node.role() == Role::Window {
+    if !is_android_exposed(node) || (node.is_root() && node.role() == Role::Window) {
         return;
     }
     let id = node_id_map.get_or_create_java_id(node);
@@ -146,7 +147,7 @@ impl AdapterChangeHandler<'_> {
             return;
         };
         let excluded = match tree.node_by_id(node_id) {
-            Some(node) => !node.is_root() && filter(&node) != FilterResult::Include,
+            Some(node) => !is_android_exposed(&node),
             None => true,
         };
         if excluded {

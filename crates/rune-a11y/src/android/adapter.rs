@@ -10,7 +10,6 @@ use core::ptr;
 #[cfg(all(target_os = "android", feature = "android"))]
 use jni_sys::{JNIEnv, jint, jobject, jvalue};
 
-use crate::filter::{FilterResult, common_filter as filter};
 use crate::geometry::Point;
 use crate::long_text::{drawn_state, long_text, long_text_selection};
 use crate::model::{Node, NodeId, TreeId, TreeInfo, TreeUpdate, UpdateKind};
@@ -37,14 +36,14 @@ use super::util::{
     ACTION_SCROLL_BACKWARD, ACTION_SCROLL_FORWARD, EVENT_VIEW_ACCESSIBILITY_FOCUS_CLEARED,
     EVENT_VIEW_ACCESSIBILITY_FOCUSED, EVENT_VIEW_CLICKED, EVENT_VIEW_HOVER_ENTER,
     EVENT_VIEW_HOVER_EXIT, HOST_VIEW_ID, MOTION_ACTION_HOVER_ENTER, MOTION_ACTION_HOVER_EXIT,
-    MOTION_ACTION_HOVER_MOVE, NodeIdMap,
+    MOTION_ACTION_HOVER_MOVE, NodeIdMap, android_filter as filter, is_android_exposed,
 };
 
 const PLACEHOLDER_ROOT_ID: NodeId = NodeId(0);
 
 fn exposed_node<'a>(tree: &'a A11yTree, node_id: NodeId) -> Option<NodeRef<'a>> {
     let node = tree.node_by_id(node_id)?;
-    (node.is_root() || filter(&node) == FilterResult::Include).then_some(node)
+    is_android_exposed(&node).then_some(node)
 }
 
 fn exposed_node_for_virtual_view<'a>(
