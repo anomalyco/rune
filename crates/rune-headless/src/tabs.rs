@@ -49,6 +49,7 @@ pub(crate) fn prepare_tablist(
     tablist: Option<El>,
     key: &str,
     orientation: Orientation,
+    activation: TabActivation,
     label: Option<String>,
 ) -> El {
     let mut list = tablist.unwrap_or_else(|| match orientation {
@@ -59,6 +60,9 @@ pub(crate) fn prepare_tablist(
         list = list.key([key, "-tablist"].concat());
     }
     list = list.role("tablist").orientation(orientation).focus_group();
+    if activation == TabActivation::Manual {
+        list = list.no_focus_follows();
+    }
     apply_opt!(list; label => label);
     list
 }
@@ -141,7 +145,10 @@ fn step_tab_roving_aria(
             true
         }
         RovingOutcome::Activate(idx) => {
-            if !is_aria_disabled(idx) && let Some(cb) = on_select {
+            if is_aria_disabled(idx) {
+                tx.live_only();
+                true
+            } else if let Some(cb) = on_select {
                 cb(s, idx, &meta[idx].id, tx);
                 true
             } else {
@@ -303,10 +310,8 @@ impl Tabs {
             TabSelection::Exact(idx) => idx.filter(|&i| i < count),
         };
 
-        let mut list = prepare_tablist(self.tablist, &self.key, self.orientation, self.label);
-        if self.activation == TabActivation::Manual {
-            list = list.no_focus_follows();
-        }
+        let mut list =
+            prepare_tablist(self.tablist, &self.key, self.orientation, self.activation, self.label);
         let mut meta = Vec::with_capacity(if self.on_select.is_some() { count } else { 0 });
         let mut aria_dis = Vec::with_capacity(if self.on_select.is_some() { count } else { 0 });
         let mut active_panel = None;

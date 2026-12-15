@@ -295,7 +295,10 @@ impl ChoiceGroupMeta {
                     true
                 }
                 RovingOutcome::Activate(idx) => {
-                    if !meta[idx].aria_disabled && let Some(cb) = &on_select {
+                    if meta[idx].aria_disabled {
+                        tx.live_only();
+                        true
+                    } else if let Some(cb) = &on_select {
                         cb(s, idx, &meta[idx].id, tx);
                         true
                     } else {

@@ -209,7 +209,7 @@ impl Checkbox {
             row().center_y()
         };
         if self.wrap != LabelWrap::None {
-            root = root.shrink().min_w(0.0);
+            root = root.shrink();
         }
         root = root.child(k.focus_ring_state(control, fr.width, fr.offset, self.state == State::Focus).a11y_hidden());
         if has_visible_text {

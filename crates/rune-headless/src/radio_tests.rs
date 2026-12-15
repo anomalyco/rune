@@ -390,11 +390,19 @@ fn radio_group_aria_disabled_lands_without_selecting_and_no_focus_follows() {
         sel: Option<usize>,
         manual: Option<usize>,
         group_aria_hits: usize,
+        default_hits: usize,
     }
 
     fn view(s: &App, _: &mut Cx<App>) -> El {
         col()
             .gap(8.0)
+            .child(
+                el().key("def-btn")
+                    .role("button")
+                    .size(40.0, 20.0)
+                    .default_button()
+                    .on_press(|s: &mut App| s.default_hits += 1),
+            )
             .child(
                 RadioGroup::new("rg")
                     .label("Plan")
@@ -432,7 +440,7 @@ fn radio_group_aria_disabled_lands_without_selecting_and_no_focus_follows() {
     }
 
     let mut rt = Runtime::new(
-        App { sel: Some(0), manual: Some(0), group_aria_hits: 0 },
+        App { sel: Some(0), manual: Some(0), group_aria_hits: 0, default_hits: 0 },
         view,
         (240.0, 240.0),
         Env::new(true, 1.0),
@@ -455,6 +463,7 @@ fn radio_group_aria_disabled_lands_without_selecting_and_no_focus_follows() {
     press_key(&mut rt, Key::Enter);
     click_key(&mut rt, "rg-item-1");
     assert_eq!(rt.state.sel, Some(0), "activating aria_disabled must not select");
+    assert_eq!(rt.state.default_hits, 0, "Enter on aria_disabled radio must not fall through to default_button");
     press_key(&mut rt, Key::Down);
     assert_eq!(focused_key(&rt).as_deref(), Some("rg-item-3"));
     assert_eq!(rt.state.sel, Some(3), "hard-disabled item 2 skipped and item 3 selected");

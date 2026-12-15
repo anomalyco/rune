@@ -298,9 +298,18 @@ fn radio_group_and_item_parity_keys_orientation_gap_slots_and_aria_disabled() {
         })
     };
 
-    // Custom keys, hidden group label/description, hidden item label/description, custom slots.
-    assert!(child_under("horiz-rg", "label").is_none());
-    assert!(child_under("horiz-rg", "description").is_none());
+    let direct_child = |root_key: &str, child_key: &str| {
+        let prefix = format!("{}/", by_key(root_key).path);
+        els.iter().find(|e| {
+            e.key.as_deref() == Some(child_key)
+                && e.path.strip_prefix(&prefix).is_some_and(|rest| !rest.contains('/'))
+        })
+    };
+
+    // Custom keys, hidden group label/description (direct children only), hidden item label/description, custom slots.
+    assert!(direct_child("horiz-rg", "label").is_none(), "group label hidden visually");
+    assert!(direct_child("horiz-rg", "description").is_none(), "group description hidden visually");
+    assert!(child_under("opt-first", "label").is_some(), "item label remains visible");
     assert!(child_under("opt-first", "description").is_none());
     assert!(child_under("opt-third", "text").is_none());
     assert!(child_under("opt-rich", "rich-slot").is_some());

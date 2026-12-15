@@ -651,6 +651,13 @@ fn checkbox_metrics_hide_description_wrap_aria_disabled_and_slots() {
             )
             .child(
                 Checkbox::new(false)
+                    .label("A")
+                    .wrap()
+                    .build(&k.with_touch_controls(true))
+                    .key("cb-touch-wrap"),
+            )
+            .child(
+                Checkbox::new(false)
                     .label("Aria off")
                     .aria_disabled(true)
                     .on_toggle(|s: &mut App| s.aria_hits += 1)
@@ -724,9 +731,11 @@ fn checkbox_metrics_hide_description_wrap_aria_disabled_and_slots() {
     assert!(child_under("cb-hide-both", "content").is_none());
     assert!((by_key("cb-hide-both").rect[2] - 16.0).abs() < 0.5);
 
-    // wrap & wrap_anywhere grow taller than one line inside narrow containers.
+    // wrap & wrap_anywhere grow taller than one line inside narrow containers, and keep 44pt touch min_w.
     assert!(child_under("cb-wrap", "label").unwrap().rect[3] > 30.0);
     assert!(child_under("cb-wrap-any", "label").unwrap().rect[3] > 30.0);
+    let touch_wrap = by_key("cb-touch-wrap");
+    assert!(touch_wrap.rect[2] >= 44.0 && touch_wrap.rect[3] >= 44.0, "touch wrap keeps 44pt floor: {:?}", touch_wrap.rect);
 
     // Custom slots render while preserving a11y names.
     assert!(child_under("cb-content", "custom-slot").is_some());

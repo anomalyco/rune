@@ -235,6 +235,7 @@ fn tabs_aria_disabled_lands_without_selecting_and_manual_no_focus_follows() {
     struct App {
         selected: usize,
         manual_picks: Vec<usize>,
+        default_hits: usize,
     }
 
     fn view(s: &App, _: &mut Cx<App>) -> El {
@@ -267,7 +268,17 @@ fn tabs_aria_disabled_lands_without_selecting_and_manual_no_focus_follows() {
             )
             .build_tablist();
 
-        col().gap(8.0).child(auto).child(manual)
+        col()
+            .gap(8.0)
+            .child(
+                el().key("def-btn")
+                    .role("button")
+                    .size(40.0, 20.0)
+                    .default_button()
+                    .on_press(|s: &mut App| s.default_hits += 1),
+            )
+            .child(auto)
+            .child(manual)
     }
 
     let mut rt = Runtime::new(App::default(), view, (240.0, 120.0), Env::new(true, 1.0));
@@ -283,6 +294,7 @@ fn tabs_aria_disabled_lands_without_selecting_and_manual_no_focus_follows() {
     assert_eq!(rt.state.selected, 0, "aria_disabled tab does not auto-select");
     press_key(&mut rt, Key::Enter);
     assert_eq!(rt.state.selected, 0, "aria_disabled tab suppresses Enter");
+    assert_eq!(rt.state.default_hits, 0, "Enter on aria_disabled tab must not fall through to default_button");
     press_key(&mut rt, Key::Right);
     assert_eq!(focused_key(&rt).as_deref(), Some("ad-tab-2"));
     assert_eq!(rt.state.selected, 2);
