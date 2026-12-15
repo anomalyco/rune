@@ -108,6 +108,8 @@ pub(super) fn normalize_base_url(raw: &str) -> String {
 #[derive(Clone, Debug)]
 pub(super) struct AssetMachine {
     base_url: Box<str>,
+    custom_base_url: bool,
+    stamped_urls: [Option<Box<str>>; 2],
     wasm: AssetState,
     fonts: AssetState,
     seq: Seq,
@@ -117,6 +119,8 @@ impl Default for AssetMachine {
     fn default() -> Self {
         Self {
             base_url: Box::from(DEFAULT_BASE_URL),
+            custom_base_url: false,
+            stamped_urls: [None, None],
             wasm: AssetState::Unloaded,
             fonts: AssetState::Unloaded,
             seq: Seq::default(),
@@ -125,11 +129,41 @@ impl Default for AssetMachine {
 }
 
 impl AssetMachine {
+    #[cfg(test)]
     pub(super) fn base_url(&self) -> &str {
         &self.base_url
     }
 
+    pub(super) fn is_same_explicit_base_url(&self, normalized: &str) -> bool {
+        self.custom_base_url && self.base_url.as_ref() == normalized
+    }
+
+    pub(super) fn can_apply_stamped_urls(&self) -> bool {
+        !self.custom_base_url && self.is_unloaded()
+    }
+
+    pub(super) fn apply_stamped_urls(&mut self, wasm: Option<&str>, fonts: Option<&str>) -> bool {
+        if !self.can_apply_stamped_urls() {
+            return false;
+        }
+        let mut changed = false;
+        for (idx, raw) in [(MathAsset::Wasm.index(), wasm), (MathAsset::Fonts.index(), fonts)] {
+            if let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty())
+                && self.stamped_urls[idx].as_deref() != Some(trimmed)
+            {
+                self.stamped_urls[idx] = Some(Box::from(trimmed));
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(super) fn asset_url(&self, asset: MathAsset) -> String {
+        if !self.custom_base_url
+            && let Some(stamped) = &self.stamped_urls[asset.index()]
+        {
+            return stamped.as_ref().to_owned();
+        }
         let file = asset.file_name();
         let mut url = String::with_capacity(self.base_url.len() + file.len());
         url.push_str(&self.base_url);
@@ -215,7 +249,12 @@ impl AssetMachine {
             }
             AssetEvent::SetBaseUrl(raw) => {
                 let normalized = normalize_base_url(&raw);
-                if normalized == self.base_url.as_ref() {
+                let had_stamped = self.stamped_urls.iter().any(Option::is_some);
+                let url_changed =
+                    normalized != self.base_url.as_ref() || (!self.custom_base_url && had_stamped);
+                self.custom_base_url = true;
+                self.stamped_urls = [None, None];
+                if !url_changed {
                     return fx;
                 }
                 let was_waiting_on_load = !self.is_failed()

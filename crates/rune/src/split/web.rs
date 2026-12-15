@@ -22,9 +22,24 @@ use wasm_bindgen::{JsCast, JsValue};
 
 use super::error::SplitError;
 use super::loader::{
-    CallerId, ChunkState, SplitEffect, SplitLoader, is_valid_build_id, validate_chunk_build_id,
+    CallerId, ChunkState, SplitEffect, SplitEvent, SplitLoader, is_valid_build_id,
+    note_stale_build, stale_build, validate_chunk_build_id,
 };
-use super::prefetch::IdlePrefetchQueue;
+use super::prefetch::{
+    IdlePrefetchPolicy, IdlePrefetchQueue, idle_prefetch_policy, should_skip_idle_prefetch,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleTimer {
+    IdleCallback(i32),
+    Timeout(i32),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ConnectionHints {
+    save_data: bool,
+    effective_type: Option<String>,
+}
 
 struct WaiterSlot {
     result: Option<Result<(), SplitError>>,
@@ -40,7 +55,8 @@ struct WebSplitRuntime {
     loader: SplitLoader,
     waiters: HashMap<CallerId, WaiterSlot>,
     idle_queue: IdlePrefetchQueue,
-    idle_scheduled: bool,
+    idle_timer: Option<IdleTimer>,
+    idle_policy: IdlePrefetchPolicy,
 }
 
 impl WebSplitRuntime {
@@ -53,7 +69,8 @@ impl WebSplitRuntime {
             loader,
             waiters: HashMap::new(),
             idle_queue: IdlePrefetchQueue::new(),
-            idle_scheduled: false,
+            idle_timer: None,
+            idle_policy: IdlePrefetchPolicy::RespectSaveData,
         }
     }
 
@@ -146,28 +163,76 @@ pub fn prefetch(chunk: &str) {
     dispatch_effects(effects);
 }
 
-/// Queues every chunk listed by `window.__runeSplitChunks()` for background prefetching, draining
-/// one chunk per browser idle slice via `requestIdleCallback` (with a 50 ms `setTimeout` fallback
-/// on browsers without `requestIdleCallback`).
+/// Queues every chunk listed by `window.__runeSplitChunks()` for background prefetching under
+/// [`idle_prefetch_policy`], draining one chunk per browser idle slice via `requestIdleCallback`
+/// (with a 50 ms `setTimeout` fallback on browsers without `requestIdleCallback`).
 pub fn prefetch_idle() {
-    if !has_js_split_load() {
+    prefetch_idle_with_policy(manifest_chunks(), idle_prefetch_policy());
+}
+
+/// Queues caller-specified `chunks` for background idle prefetching under an explicit
+/// [`IdlePrefetchPolicy`].
+pub fn prefetch_idle_with_policy<I, S>(chunks: I, policy: IdlePrefetchPolicy)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    if !has_js_split_load() || stale_build() {
         return;
     }
-    let chunks = manifest_chunks();
-    if chunks.is_empty() {
+    let hints = read_connection_hints();
+    if should_skip_idle_prefetch(policy, hints.save_data, hints.effective_type.as_deref()) {
         return;
     }
     let should_schedule = with_runtime(|rt| {
-        rt.idle_queue.enqueue_all(chunks, &rt.loader);
-        if !rt.idle_scheduled && !rt.idle_queue.is_empty() {
-            rt.idle_scheduled = true;
-            true
-        } else {
-            false
-        }
+        rt.idle_policy = policy;
+        rt.idle_queue.enqueue_all(
+            chunks.into_iter().map(|chunk| Box::<str>::from(chunk.as_ref())),
+            &rt.loader,
+        );
+        rt.idle_timer.is_none() && !rt.idle_queue.is_empty()
     });
     if should_schedule {
         schedule_next_idle_slice();
+    }
+}
+
+/// Cancels any armed idle prefetch timer (`cancelIdleCallback` / `clearTimeout`) and clears the
+/// pending idle prefetch queue.
+pub fn prefetch_idle_cancel() {
+    let timer = with_runtime(|rt| {
+        rt.idle_queue.clear();
+        rt.idle_timer.take()
+    });
+    if let Some(timer) = timer {
+        cancel_idle_timer(timer);
+    }
+}
+
+fn read_connection_hints() -> ConnectionHints {
+    let Some(window) = web_sys::window() else {
+        return ConnectionHints::default();
+    };
+    let Ok(navigator) = js_sys::Reflect::get(&window, &JsValue::from_str("navigator")) else {
+        return ConnectionHints::default();
+    };
+    if !navigator.is_object() {
+        return ConnectionHints::default();
+    }
+    let Ok(connection) = js_sys::Reflect::get(&navigator, &JsValue::from_str("connection")) else {
+        return ConnectionHints::default();
+    };
+    if !connection.is_object() {
+        return ConnectionHints::default();
+    }
+    let save_data = js_sys::Reflect::get(&connection, &JsValue::from_str("saveData"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let effective_type = read_opt_str_prop(&connection, "effectiveType");
+    ConnectionHints {
+        save_data,
+        effective_type,
     }
 }
 
@@ -181,6 +246,19 @@ fn has_js_split_load() -> bool {
 }
 
 fn drain_one_idle_chunk() {
+    let policy = with_runtime(|rt| {
+        rt.idle_timer = None;
+        rt.idle_policy
+    });
+    if stale_build() {
+        with_runtime(|rt| rt.idle_queue.clear());
+        return;
+    }
+    let hints = read_connection_hints();
+    if should_skip_idle_prefetch(policy, hints.save_data, hints.effective_type.as_deref()) {
+        with_runtime(|rt| rt.idle_queue.clear());
+        return;
+    }
     let (effects, more) = with_runtime(|rt| {
         rt.refresh_main_build_id();
         let effects = if let Some(chunk) = rt.idle_queue.pop_next(&rt.loader) {
@@ -190,37 +268,57 @@ fn drain_one_idle_chunk() {
             rune_core::machine::Effects::none()
         };
         let more = !rt.idle_queue.is_empty();
-        if !more {
-            rt.idle_scheduled = false;
-        }
         (effects, more)
     });
     dispatch_effects(effects);
-    if more {
+    if more && !stale_build() {
         schedule_next_idle_slice();
+    }
+}
+
+fn cancel_idle_timer(timer: IdleTimer) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    match timer {
+        IdleTimer::IdleCallback(id) => {
+            if let Ok(prop) = js_sys::Reflect::get(&window, &JsValue::from_str("cancelIdleCallback"))
+                && let Ok(func) = prop.dyn_into::<js_sys::Function>()
+            {
+                let _ = func.call1(&window, &JsValue::from_f64(f64::from(id)));
+            }
+        }
+        IdleTimer::Timeout(id) => {
+            window.clear_timeout_with_handle(id);
+        }
     }
 }
 
 fn schedule_next_idle_slice() {
     let Some(window) = web_sys::window() else {
-        with_runtime(|rt| rt.idle_scheduled = false);
+        with_runtime(|rt| rt.idle_timer = None);
         return;
     };
     let cb = wasm_bindgen::closure::Closure::once_into_js(drain_one_idle_chunk);
-    let scheduled = js_sys::Reflect::get(&window, &JsValue::from_str("requestIdleCallback"))
+    let ric = js_sys::Reflect::get(&window, &JsValue::from_str("requestIdleCallback"))
         .ok()
         .and_then(|prop| prop.dyn_into::<js_sys::Function>().ok())
-        .and_then(|func| func.call1(&window, &cb).ok())
-        .is_some();
-    if scheduled {
-        return;
-    }
-    if window
-        .set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 50)
-        .is_err()
-    {
-        with_runtime(|rt| rt.idle_scheduled = false);
-    }
+        .and_then(|func| func.call1(&window, &cb).ok());
+    let timer = if let Some(val) = ric {
+        let id = val
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= f64::from(i32::MIN) && *n <= f64::from(i32::MAX))
+            .map_or(0, |n| n as i32);
+        Some(IdleTimer::IdleCallback(id))
+    } else {
+        window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 50)
+            .ok()
+            .map(IdleTimer::Timeout)
+    };
+    with_runtime(|rt| {
+        rt.idle_timer = (!rt.idle_queue.is_empty()).then_some(timer).flatten();
+    });
 }
 
 /// Directly invokes `window.__runeSplitLoad(logical_name)` (emitted by
@@ -231,7 +329,12 @@ fn schedule_next_idle_slice() {
 /// resolved payload omits or returns a malformed/mismatched `buildId` ([`SplitError::Stale`]).
 pub async fn load_chunk(logical_name: &str) -> Result<Box<str>, SplitError> {
     let expected_build = read_main_build_id();
-    invoke_js_load(logical_name, expected_build.as_deref()).await
+    let result = invoke_js_load(logical_name, expected_build.as_deref()).await;
+    if matches!(result, Err(SplitError::Stale { .. })) {
+        prefetch_idle_cancel();
+        note_stale_build();
+    }
+    result
 }
 
 /// Ensures `logical_name` is loaded in the browser, deduplicating concurrent callers through
@@ -301,9 +404,17 @@ impl Drop for ChunkLoadFuture {
 }
 
 fn dispatch_effects(effects: rune_core::machine::Effects<SplitEffect>) {
+    dispatch_effects_with_stale(effects, false);
+}
+
+fn dispatch_effects_with_stale(
+    effects: rune_core::machine::Effects<SplitEffect>,
+    mut saw_stale: bool,
+) {
     let mut to_wake: Vec<Waker> = Vec::new();
     let mut to_fetch: Vec<(Box<str>, Attempt, Option<Box<str>>)> = Vec::new();
     let mut to_arm: Vec<(Box<str>, Attempt, f64)> = Vec::new();
+    let mut cancel_timer = None;
 
     with_runtime(|rt| {
         rt.refresh_main_build_id();
@@ -311,6 +422,9 @@ fn dispatch_effects(effects: rune_core::machine::Effects<SplitEffect>) {
         for effect in effects {
             match effect {
                 SplitEffect::Resolve { caller, result, .. } => {
+                    if matches!(result, Err(SplitError::Stale { .. })) {
+                        saw_stale = true;
+                    }
                     if let Some(slot) = rt.waiters.get_mut(&caller) {
                         slot.result = Some(result);
                         if let Some(waker) = slot.waker.take() {
@@ -330,7 +444,18 @@ fn dispatch_effects(effects: rune_core::machine::Effects<SplitEffect>) {
                 }
             }
         }
+        if saw_stale || stale_build() {
+            rt.idle_queue.clear();
+            cancel_timer = rt.idle_timer.take();
+        }
     });
+
+    if let Some(timer) = cancel_timer {
+        cancel_idle_timer(timer);
+    }
+    if saw_stale {
+        note_stale_build();
+    }
 
     for waker in to_wake {
         waker.wake();
@@ -339,7 +464,7 @@ fn dispatch_effects(effects: rune_core::machine::Effects<SplitEffect>) {
     for (chunk, attempt, expected_build) in to_fetch {
         wasm_bindgen_futures::spawn_local(async move {
             let outcome = invoke_js_load(&chunk, expected_build.as_deref()).await;
-            let (timeout_effects, follow_up) = with_runtime(|rt| {
+            let (timeout_effects, follow_up, saw_stale) = with_runtime(|rt| {
                 // Enforce the deadline against elapsed time BEFORE checking whether this attempt
                 // is still active or settling a late fetch completion.
                 let now = rt.now_secs();
@@ -348,23 +473,33 @@ fn dispatch_effects(effects: rune_core::machine::Effects<SplitEffect>) {
                     rt.loader.state(&chunk),
                     ChunkState::Loading { attempt: active, .. } if active == attempt
                 );
-                let follow_up = match outcome {
+                let (follow_up, saw_stale) = match outcome {
                     Ok(chunk_build) if attempt_still_active => {
                         rt.refresh_main_build_id();
                         if rt.expected_build_id.is_none() && is_valid_build_id(&chunk_build) {
                             rt.expected_build_id = Some(chunk_build.clone());
                             rt.loader.set_build_id(chunk_build.clone());
                         }
-                        rt.loader.complete(chunk, attempt, chunk_build)
+                        rt.loader.step_unlatched(SplitEvent::Fetched {
+                            chunk,
+                            attempt,
+                            build_id: chunk_build,
+                        })
                     }
-                    Ok(_) => rune_core::machine::Effects::none(),
-                    Err(err) if attempt_still_active => rt.loader.fail(chunk, attempt, err),
-                    Err(_) => rune_core::machine::Effects::none(),
+                    Ok(_) => (rune_core::machine::Effects::none(), false),
+                    Err(err) if attempt_still_active => {
+                        rt.loader.step_unlatched(SplitEvent::Failed {
+                            chunk,
+                            attempt,
+                            error: err,
+                        })
+                    }
+                    Err(_) => (rune_core::machine::Effects::none(), false),
                 };
-                (timeout_effects, follow_up)
+                (timeout_effects, follow_up, saw_stale)
             });
             dispatch_effects(timeout_effects);
-            dispatch_effects(follow_up);
+            dispatch_effects_with_stale(follow_up, saw_stale);
         });
     }
 
@@ -480,6 +615,17 @@ fn extract_build_id(
     Err(SplitError::Compile)
 }
 
+fn classify_fetch_status(status: u16) -> SplitError {
+    if matches!(status, 404 | 410) {
+        SplitError::Stale {
+            expected: read_main_build_id().unwrap_or_default(),
+            found: format!("http-{status}").into_boxed_str(),
+        }
+    } else {
+        SplitError::Fetch(status)
+    }
+}
+
 fn classify_js_error(err: &JsValue) -> SplitError {
     if err.is_object() {
         // Align with `#7574`'s `web-chunk-loader.mjs` (`{ code: "stale", expected, found }`)
@@ -487,7 +633,7 @@ fn classify_js_error(err: &JsValue) -> SplitError {
         let tag = read_opt_str_prop(err, "code").or_else(|| read_opt_str_prop(err, "kind"));
         if let Some(tag) = tag {
             match tag.to_ascii_lowercase().as_str() {
-                "fetch" => return SplitError::Fetch(read_u16_prop(err, "status")),
+                "fetch" => return classify_fetch_status(read_u16_prop(err, "status")),
                 "compile" => return SplitError::Compile,
                 "timeout" => return SplitError::Timeout,
                 "stale" => {
@@ -500,7 +646,7 @@ fn classify_js_error(err: &JsValue) -> SplitError {
             }
         }
         if let Some(status) = try_read_u16_prop(err, "status") {
-            return SplitError::Fetch(status);
+            return classify_fetch_status(status);
         }
         if let Some(name) = read_opt_str_prop(err, "name") {
             match name.as_str() {

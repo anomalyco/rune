@@ -6,6 +6,9 @@
 //! and resets failed chunks cleanly so later calls retry.
 
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune_core::machine::{Attempt, Effects, Seq};
@@ -14,6 +17,77 @@ use super::error::SplitError;
 
 /// Default deadline applied to an in-flight split chunk load (15 seconds).
 pub const DEFAULT_SPLIT_DEADLINE: Duration = Duration::from_secs(15);
+
+type StaleBuildWaker = Arc<dyn Fn() + Send + Sync>;
+
+static STALE_BUILD_LATCHED: AtomicBool = AtomicBool::new(false);
+static STALE_BUILD_WAKER: Mutex<Option<StaleBuildWaker>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) static STALE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_stale_waker() -> std::sync::MutexGuard<'static, Option<StaleBuildWaker>> {
+    STALE_BUILD_WAKER
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+}
+
+/// Returns `true` once any split chunk load in this process has failed with
+/// [`SplitError::Stale`] (for example after a deployment replaced hashed chunks on the server).
+///
+/// The latch stays `true` until [`reset_stale_build`] is called so apps can render a persistent
+/// reload banner even after individual [`super::SplitSlot`]s settle.
+#[inline]
+pub fn stale_build() -> bool {
+    STALE_BUILD_LATCHED.load(Ordering::Acquire)
+}
+
+/// Registers a process-wide waker invoked once when [`stale_build`] transitions from `false` to
+/// `true`.
+///
+/// If the stale-build latch is already `true` when this waker is registered, the waker is invoked
+/// immediately (strictly outside the internal mutex lock).
+pub fn set_stale_build_waker(waker: crate::Waker) {
+    let (prev, already_latched) = {
+        let mut guard = lock_stale_waker();
+        let prev = guard.replace(Arc::clone(&waker));
+        let already_latched = STALE_BUILD_LATCHED.load(Ordering::Acquire);
+        (prev, already_latched)
+    };
+    drop(prev);
+    if already_latched {
+        catch_unwind(AssertUnwindSafe(|| waker())).ok();
+    }
+}
+
+/// Resets the process-wide stale-build latch to `false` and clears any registered stale-build
+/// waker.
+pub fn reset_stale_build() {
+    let prev = {
+        let mut guard = lock_stale_waker();
+        STALE_BUILD_LATCHED.store(false, Ordering::Release);
+        guard.take()
+    };
+    drop(prev);
+}
+
+/// Latches the process-wide stale-build flag and invokes any registered waker once on the
+/// `false -> true` transition, strictly outside the internal mutex lock.
+pub(crate) fn note_stale_build() {
+    if STALE_BUILD_LATCHED.load(Ordering::Acquire) {
+        return;
+    }
+    let waker = {
+        let guard = lock_stale_waker();
+        if STALE_BUILD_LATCHED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        guard.clone()
+    };
+    if let Some(wake) = waker {
+        catch_unwind(AssertUnwindSafe(|| wake())).ok();
+    }
+}
 
 /// Required length of a split build identifier (16 lowercase ASCII hex characters).
 pub const BUILD_ID_LEN: usize = 16;
@@ -232,9 +306,24 @@ impl SplitLoader {
 
     /// Advances the state machine by one [`SplitEvent`] and returns all resulting [`SplitEffect`]s.
     pub fn step(&mut self, event: SplitEvent) -> Effects<SplitEffect> {
+        let (effects, saw_stale) = self.step_inner(event);
+        if saw_stale {
+            note_stale_build();
+        }
+        effects
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn step_unlatched(&mut self, event: SplitEvent) -> (Effects<SplitEffect>, bool) {
+        self.step_inner(event)
+    }
+
+    fn step_inner(&mut self, event: SplitEvent) -> (Effects<SplitEffect>, bool) {
         match event {
-            SplitEvent::Request { caller, chunk, now } => self.on_request(caller, chunk, now),
-            SplitEvent::Prefetch { chunk, now } => self.on_prefetch(chunk, now),
+            SplitEvent::Request { caller, chunk, now } => {
+                (self.on_request(caller, chunk, now), false)
+            }
+            SplitEvent::Prefetch { chunk, now } => (self.on_prefetch(chunk, now), false),
             SplitEvent::Fetched {
                 chunk,
                 attempt,
@@ -245,7 +334,7 @@ impl SplitLoader {
                 attempt,
                 error,
             } => self.on_failed(chunk, attempt, error),
-            SplitEvent::Tick { now } => self.on_tick(now),
+            SplitEvent::Tick { now } => (self.on_tick(now), false),
         }
     }
 
@@ -392,13 +481,13 @@ impl SplitLoader {
         chunk: Box<str>,
         attempt: Attempt,
         found_build_id: Box<str>,
-    ) -> Effects<SplitEffect> {
+    ) -> (Effects<SplitEffect>, bool) {
         let matches_attempt = matches!(
             self.chunks.get(chunk.as_ref()),
             Some(ChunkPhase::Loading { attempt: active, .. }) if *active == attempt
         );
         if !matches_attempt {
-            return Effects::none();
+            return (Effects::none(), false);
         }
 
         if is_valid_build_id(&self.build_id)
@@ -408,19 +497,19 @@ impl SplitLoader {
             let Some(ChunkPhase::Loading { waiters, .. }) =
                 self.chunks.insert(chunk.clone(), ChunkPhase::Loaded)
             else {
-                return Effects::none();
+                return (Effects::none(), false);
             };
-            resolve_all(waiters, &chunk, Ok(()))
+            (resolve_all(waiters, &chunk, Ok(())), false)
         } else {
             let Some(ChunkPhase::Loading { waiters, .. }) = self.chunks.remove(chunk.as_ref())
             else {
-                return Effects::none();
+                return (Effects::none(), false);
             };
             let err = SplitError::Stale {
                 expected: self.build_id.clone(),
                 found: found_build_id,
             };
-            resolve_all(waiters, &chunk, Err(err))
+            (resolve_all(waiters, &chunk, Err(err)), true)
         }
     }
 
@@ -429,18 +518,19 @@ impl SplitLoader {
         chunk: Box<str>,
         attempt: Attempt,
         error: SplitError,
-    ) -> Effects<SplitEffect> {
+    ) -> (Effects<SplitEffect>, bool) {
         let matches_attempt = matches!(
             self.chunks.get(chunk.as_ref()),
             Some(ChunkPhase::Loading { attempt: active, .. }) if *active == attempt
         );
         if !matches_attempt {
-            return Effects::none();
+            return (Effects::none(), false);
         }
         let Some(ChunkPhase::Loading { waiters, .. }) = self.chunks.remove(chunk.as_ref()) else {
-            return Effects::none();
+            return (Effects::none(), false);
         };
-        resolve_all(waiters, &chunk, Err(error))
+        let is_stale = matches!(error, SplitError::Stale { .. });
+        (resolve_all(waiters, &chunk, Err(error)), is_stale)
     }
 
     fn on_tick(&mut self, now: f64) -> Effects<SplitEffect> {
@@ -499,7 +589,7 @@ fn resolve_all(
 ///
 /// On `wasm32`, drives [`SplitLoader`] over the browser JS bridge (`window.__runeSplitLoad`).
 /// On native targets, checks any installed scoped test hook and returns immediately.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub async fn ensure_loaded(logical_name: &'static str) -> Result<(), SplitError> {
     super::web::ensure_loaded(logical_name).await
 }
@@ -507,7 +597,7 @@ pub async fn ensure_loaded(logical_name: &'static str) -> Result<(), SplitError>
 /// Ensures `logical_name` is loaded before entering a split boundary.
 ///
 /// On native targets, checks any installed scoped test hook and otherwise returns `Ok(())`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub async fn ensure_loaded(logical_name: &'static str) -> Result<(), SplitError> {
     super::hook::check(logical_name).await
 }
