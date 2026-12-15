@@ -416,6 +416,13 @@ impl ZoomPanGeom {
                 size[0] * scale > room[0] + 0.5 || size[1] * scale > room[1] + 0.5
             }
             CanvasBounds::BoundedToViewport => {
+                if !self.viewport[0].is_finite()
+                    || !self.viewport[1].is_finite()
+                    || self.viewport[0] <= 0.0
+                    || self.viewport[1] <= 0.0
+                {
+                    return false;
+                }
                 let room = self.viewport_room();
                 let size = self.rotated_content(turn);
                 size[0] * scale > room[0] + 0.5 || size[1] * scale > room[1] + 0.5

@@ -291,3 +291,70 @@ fn image_pane_escape_fits_first_then_bubbles_and_on_key_runs_first() {
     rt.frame(0.3);
     assert_eq!(rt.state.parent_escapes, 2, "Escape while fitted must bubble to enclosing container");
 }
+
+#[test]
+fn image_pane_declines_plain_wheel_when_fitted_so_parent_scrolls() {
+    struct App {
+        zoom: ImageZoom,
+        parent_dy: f32,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        el().size(600.0, 400.0)
+            .on_wheel(|a: &mut App, ev: WheelEvent, _| {
+                a.parent_dy += ev.dy;
+                true
+            })
+            .child(
+                Preview::pane(|a: &mut App| &mut a.zoom, [1600.0, 1200.0], el().key("img"))
+                    .build(&s.zoom, &k, [600.0, 400.0], true),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        App { zoom: ImageZoom::new(), parent_dy: 0.0 },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(!rt.state.zoom.zoomed());
+
+    // Plain mouse wheel and Ctrl+Option+wheel bubble to the enclosing scroll container when fitted.
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(300.0, 200.0));
+    rt.frame(0.02);
+    assert!((rt.state.parent_dy - 40.0).abs() < 1e-3, "plain wheel must bubble: {}", rt.state.parent_dy);
+
+    let ctrl_alt = Mods { ctrl: true, alt: true, ..Mods::default() };
+    rt.wheel_event(WheelEvent::new(0.0, 20.0).at(300.0, 200.0).mods(ctrl_alt));
+    rt.frame(0.02);
+    assert!((rt.state.parent_dy - 60.0).abs() < 1e-3);
+
+    // Two-finger touch wheel stays claimed while fitted (matching Stage).
+    rt.wheel_event(WheelEvent::new(0.0, 25.0).at(300.0, 200.0).touch(true));
+    rt.frame(0.02);
+    assert!((rt.state.parent_dy - 60.0).abs() < 1e-3);
+
+    // Cmd+wheel zooms the pane and consumes the event without bubbling.
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    rt.wheel_event(WheelEvent::new(0.0, 20.0).at(300.0, 200.0).mods(cmd));
+    rt.frame(0.02);
+    assert!(rt.state.zoom.zoomed());
+    assert!((rt.state.parent_dy - 60.0).abs() < 1e-3);
+
+    // While zoomed, plain wheel pans the pane and does not scroll the parent.
+    let off_before = rt.state.zoom.offset();
+    rt.wheel_event(WheelEvent::new(25.0, -15.0).at(300.0, 200.0));
+    rt.frame(0.02);
+    assert!((rt.state.parent_dy - 60.0).abs() < 1e-3);
+    assert_ne!(rt.state.zoom.offset(), off_before);
+
+    // Returning to fit restores parent scrolling for plain mouse wheel.
+    rt.update(|s, tx| s.zoom.fit(tx));
+    rt.frame(0.02);
+    assert!(!rt.state.zoom.zoomed());
+    rt.wheel_event(WheelEvent::new(0.0, 30.0).at(300.0, 200.0));
+    rt.frame(0.02);
+    assert!((rt.state.parent_dy - 90.0).abs() < 1e-3);
+}

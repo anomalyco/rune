@@ -35,7 +35,17 @@ impl<S: 'static> PaneBind for PaneHandlers<S> {
         e.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
             drag_lens(s).press_pane(d, &focus_key, tx);
         })
-        .on_wheel(move |s: &mut S, ev, tx| wheel_lens(s).wheel(ev, tx))
+        .on_wheel(move |s: &mut S, ev, tx| {
+            let z = wheel_lens(s);
+            let pinch = (ev.mods.ctrl || ev.mods.cmd) && !ev.mods.alt;
+            if !pinch && !z.zoomed() {
+                if ev.touch {
+                    tx.live_only();
+                }
+                return ev.touch;
+            }
+            z.wheel(ev, tx)
+        })
         .on_magnify(move |s: &mut S, ev, tx| magnify_lens(s).magnify(ev, tx))
         .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
             if first.as_ref().is_some_and(|f| f(s, ev, tx)) {

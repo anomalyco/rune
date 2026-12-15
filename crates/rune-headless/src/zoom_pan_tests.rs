@@ -446,14 +446,21 @@ fn bounded_to_viewport_fits_padded_room_and_clamps_to_unpadded_viewport() {
         }
     }
 
-    // Zero false overflows() on [0, 0] frame 0 with default 1x1 content and positive padding.
+    // Zero false overflows() on [0, 0] frame 0 even with [800, 600] content at min_scale = 0.25.
     let frame0 = ZoomPanGeom {
+        content: [800.0, 600.0],
+        viewport: [0.0, 0.0],
         padding: 16.0,
         bounds: CanvasBounds::BoundedToViewport,
         ..ZoomPanGeom::default()
     };
     assert!(!frame0.overflows(frame0.fit_scale()));
+    for turn in [QuarterTurn::Zero, QuarterTurn::Cw90, QuarterTurn::Cw180, QuarterTurn::Cw270] {
+        assert!(!frame0.overflows_rotated(frame0.fit_scale(), turn));
+    }
     let mut z = ZoomPan::new();
+    z.measure(frame0);
+    assert!(!z.overflows());
     z.measure(base);
     assert!(!z.overflows());
     z.zoom_at(1.0, [200.0, 150.0], &mut tx);
