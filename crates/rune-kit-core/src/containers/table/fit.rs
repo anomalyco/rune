@@ -21,8 +21,10 @@ pub(super) type FitWithFn<S> = Rc<dyn Fn(&mut S, &str, ColumnFit, &mut Tx)>;
 const MAX_MEASURE_BYTES: usize = 8192;
 /// Tables with at most this many rows measure every row; larger tables sample an O(window) slice.
 const FULL_SCAN_LIMIT: usize = 128;
-/// Maximum radial steps searched in each direction from the built-window midpoint.
-const ANCHOR_RADIAL_STEPS: usize = 256;
+/// Probes allocated to each edge band (`first..` and `..=last`) on wide mounted windows.
+const EDGE_ANCHOR_PROBES: usize = 128;
+/// Probes allocated to radial midpoint search on wide mounted windows (`128 + 256 + 128 == 512`).
+const MID_ANCHOR_PROBES: usize = 256;
 /// Hard cap on `row_id` probes while resolving a live virtual-list anchor key back to its index.
 const MAX_ANCHOR_PROBES: usize = 512;
 /// Extra rows sampled above and below the estimated viewport window on large tables.
@@ -199,6 +201,49 @@ fn measure_unwrapped(s: &str, font: TextStyle) -> f32 {
     if w.is_finite() { w.max(0.0).ceil() } else { 0.0 }
 }
 
+fn probe_radial<'a>(
+    anchor_id: &str,
+    lo_bound: usize,
+    hi_bound: usize,
+    budget: usize,
+    row_id: &impl Fn(usize) -> Cow<'a, str>,
+) -> Option<usize> {
+    if budget == 0 || lo_bound > hi_bound {
+        return None;
+    }
+    let mid = lo_bound + (hi_bound - lo_bound) / 2;
+    if row_id(mid).as_ref() == anchor_id {
+        return Some(mid);
+    }
+    let mut probes = 1usize;
+    let max_d = (mid - lo_bound).max(hi_bound - mid);
+    for d in 1..=max_d {
+        if let Some(lo) = mid.checked_sub(d)
+            && lo >= lo_bound
+        {
+            if probes >= budget {
+                break;
+            }
+            probes += 1;
+            if row_id(lo).as_ref() == anchor_id {
+                return Some(lo);
+            }
+        }
+        if let Some(hi) = mid.checked_add(d)
+            && hi <= hi_bound
+        {
+            if probes >= budget {
+                break;
+            }
+            probes += 1;
+            if row_id(hi).as_ref() == anchor_id {
+                return Some(hi);
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn resolve_anchor_index<'a>(
     anchor_id: &str,
     built_window: Option<(usize, usize)>,
@@ -215,37 +260,32 @@ pub(super) fn resolve_anchor_index<'a>(
             return (0..end).find(|&i| row_id(i).as_ref() == anchor_id);
         }
     };
-    let mid = first + (last - first) / 2;
-    let mut probes = 1usize;
-    if row_id(mid).as_ref() == anchor_id {
-        return Some(mid);
+    let top_pinned = first == 0 && last.saturating_add(1) < count;
+    let bottom_pinned = last.saturating_add(1) == count && first > 0;
+    let window_len = last - first + 1;
+    if window_len <= MAX_ANCHOR_PROBES {
+        return if top_pinned {
+            (first..=last).find(|&i| row_id(i).as_ref() == anchor_id)
+        } else if bottom_pinned {
+            (first..=last).rev().find(|&i| row_id(i).as_ref() == anchor_id)
+        } else {
+            probe_radial(anchor_id, first, last, MAX_ANCHOR_PROBES, row_id)
+        };
     }
-    let max_d = (mid - first).max(last - mid).min(ANCHOR_RADIAL_STEPS);
-    for d in 1..=max_d {
-        if let Some(lo) = mid.checked_sub(d)
-            && lo >= first
-        {
-            if probes >= MAX_ANCHOR_PROBES {
-                break;
-            }
-            probes += 1;
-            if row_id(lo).as_ref() == anchor_id {
-                return Some(lo);
-            }
-        }
-        if let Some(hi) = mid.checked_add(d)
-            && hi <= last
-        {
-            if probes >= MAX_ANCHOR_PROBES {
-                break;
-            }
-            probes += 1;
-            if row_id(hi).as_ref() == anchor_id {
-                return Some(hi);
-            }
-        }
+    // Wide window (> 512 rows): partition into three disjoint bands — top edge (128), interior
+    // midpoint radial (256), and bottom edge (128) — totaling <= 512 deduplicated probes.
+    let top_end = first + EDGE_ANCHOR_PROBES;
+    let bot_start = last + 1 - EDGE_ANCHOR_PROBES;
+    let probe_top = || (first..top_end).find(|&i| row_id(i).as_ref() == anchor_id);
+    let probe_bot = || (bot_start..=last).rev().find(|&i| row_id(i).as_ref() == anchor_id);
+    let probe_mid = || probe_radial(anchor_id, top_end, bot_start - 1, MID_ANCHOR_PROBES, row_id);
+    if top_pinned {
+        probe_top().or_else(probe_mid).or_else(probe_bot)
+    } else if bottom_pinned {
+        probe_bot().or_else(probe_mid).or_else(probe_top)
+    } else {
+        probe_mid().or_else(probe_top).or_else(probe_bot)
     }
-    None
 }
 
 pub(super) fn sample_row_range(
@@ -274,8 +314,14 @@ pub(super) fn sample_row_range(
         let before = WINDOW_MARGIN.min(span.saturating_sub(visible));
         anchor.saturating_sub(before).min(count.saturating_sub(span))
     } else if let Some((first, last)) = built_window {
-        let mid = first + (last - first) / 2;
-        mid.saturating_sub(span / 2).min(count.saturating_sub(span))
+        if first == 0 && last.saturating_add(1) < count {
+            0
+        } else if last.saturating_add(1) == count && first > 0 {
+            count.saturating_sub(span)
+        } else {
+            let mid = first + (last - first) / 2;
+            mid.saturating_sub(span / 2).min(count.saturating_sub(span))
+        }
     } else {
         0
     };

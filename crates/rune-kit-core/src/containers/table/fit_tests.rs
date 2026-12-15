@@ -597,10 +597,139 @@ fn anchor_lookup_never_scans_unbounded_and_tiny_row_height_clamps_without_overfl
     assert_eq!(miss_no_window, None);
     assert!(probes.get() <= 512, "unbuilt anchor miss must probe <= 512 rows, got {}", probes.get());
 
+    // Edge-pinned asymmetric overscan windows (top 0..720 and bottom 9280..10000): anchor lookup
+    // hits the pinned edge immediately and fallback sampling covers the visible edge, not midpoint.
+    probes.set(0);
+    assert_eq!(
+        resolve_anchor_index("r-0", Some((0, 719)), 10_000, &|i| {
+            probes.set(probes.get() + 1);
+            Cow::Owned(format!("r-{i}"))
+        }),
+        Some(0)
+    );
+    assert!(probes.get() <= 2, "top-pinned anchor 0 must resolve immediately, got {}", probes.get());
+    let top_fallback = sample_row_range(10_000, None, Some((0, 719)), 80.0 * 28.0, 28.0);
+    assert_eq!(top_fallback.start, 0, "top-pinned fallback must start at row 0: {top_fallback:?}");
+    assert!(top_fallback.contains(&0) && top_fallback.contains(&79));
+
+    probes.set(0);
+    assert_eq!(
+        resolve_anchor_index("r-9920", Some((9_280, 9_999)), 10_000, &|i| {
+            probes.set(probes.get() + 1);
+            Cow::Owned(format!("r-{i}"))
+        }),
+        Some(9_920)
+    );
+    assert!(probes.get() <= 128, "bottom-pinned anchor must resolve in bottom edge band, got {}", probes.get());
+    let bot_fallback = sample_row_range(10_000, None, Some((9_280, 9_999)), 80.0 * 28.0, 28.0);
+    assert_eq!(bot_fallback.end, 10_000, "bottom-pinned fallback must reach end of list: {bot_fallback:?}");
+    assert!(bot_fallback.contains(&9_920) && bot_fallback.contains(&9_999));
+
     // Tiny positive row_height values saturate/clamp cleanly without usize::MAX overflow.
     for tiny in [f32::MIN_POSITIVE, 1e-30, 1e-12] {
         let r = sample_row_range(100_000, None, Some((49_980, 50_024)), 240.0, tiny);
         assert!(r.len() <= 128, "tiny row_height={tiny}: len={}", r.len());
         assert!(r.contains(&50_002), "tiny row_height={tiny}: range {r:?} must center on midpoint 50,002");
     }
+}
+
+#[test]
+fn top_edge_large_asymmetric_overscan_fits_row_zero_for_measure_and_double_click() {
+    const WIDE_ROW0: &str = "row-0-asymmetric-overscan-edge-regression-wide-telemetry-payload";
+
+    struct EdgeApp {
+        table: TableState,
+        row_id_calls: Rc<StdCell<usize>>,
+        hook_row_ids: Option<usize>,
+        fits: Vec<(String, ColumnFit)>,
+    }
+
+    fn build_edge_table(row_id_calls: Rc<StdCell<usize>>) -> Table<EdgeApp> {
+        Table::new(
+            |s: &EdgeApp| &s.table,
+            |s: &mut EdgeApp| &mut s.table,
+            |_: &EdgeApp| 5_000,
+            move |_: &EdgeApp, i| {
+                row_id_calls.set(row_id_calls.get() + 1);
+                Cow::Owned(format!("e-{i}"))
+            },
+        )
+        .virtual_overscan(8.0, 0.25)
+        .column(TableColumn::new("msg", "Message").width(80.0).min(48.0).max(600.0))
+        .column(TableColumn::new("val", "Value").width(80.0))
+        .cell(|_: &EdgeApp, i, col| {
+            if col == "msg" && i == 0 {
+                Cell::text(WIDE_ROW0)
+            } else {
+                Cell::text("x")
+            }
+        })
+        .fit_on_double_click(true)
+        .on_column_fit_with(|s: &mut EdgeApp, col, fit, _| {
+            s.hook_row_ids = Some(s.row_id_calls.get());
+            s.fits.push((col.to_owned(), fit));
+        })
+    }
+
+    let k = Kit::neutral(true);
+    let style = TableStyle::from_kit(&k);
+    // 80 visible rows + header so 8x overscan mounts ~720 rows (0..~720, midpoint ~359).
+    let table_h = style.header_height + 80.0 * style.row_height;
+
+    let mut rt = Runtime::new(
+        EdgeApp {
+            table: TableState::new(),
+            row_id_calls: Rc::new(StdCell::new(0)),
+            hook_row_ids: None,
+            fits: Vec::new(),
+        },
+        move |s: &EdgeApp, _: &mut Cx<EdgeApp>| {
+            let k = Kit::neutral(true);
+            col().size(700.0, table_h).child(
+                build_edge_table(s.row_id_calls.clone())
+                    .build(s, &k)
+                    .h(table_h),
+            )
+        },
+        (700.0, table_h),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let want_min = 2.0 * style.cell_pad + rune::text::measure(WIDE_ROW0, &[], style.font, None).0.ceil();
+
+    // 1. Direct `measure_column_fit` anchors at top edge (row 0), not midpoint (~359).
+    rt.state.row_id_calls.set(0);
+    let direct = build_edge_table(rt.state.row_id_calls.clone())
+        .measure_column_fit(&rt.state, &k, "msg")
+        .expect("direct top-edge fit");
+    assert_eq!(rt.state.row_id_calls.get(), 0);
+    assert!(
+        direct.suggested >= want_min,
+        "direct measure_column_fit ({}) must include row 0 under 8x overscan ({want_min})",
+        direct.suggested
+    );
+
+    // 2. Double-click fit resolves anchor 0 within <= 512 row_id probes and fits row 0 on the same frame.
+    rt.state.row_id_calls.set(0);
+    let h = handle_rect(&rt, "Resize Message");
+    let (x, y) = (h[0] + h[2] * 0.5, h[1] + h[3] * 0.5);
+    for _ in 0..2 {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+    }
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.fits.len(), 1);
+    let hook_probes = rt.state.hook_row_ids.expect("fit hook ran");
+    assert!(hook_probes <= 512, "top-edge anchor lookup must use <= 512 row_id probes, got {hook_probes}");
+    assert!(
+        rt.state.fits[0].1.suggested >= want_min,
+        "double-click fit ({}) must cover row 0 ({want_min})",
+        rt.state.fits[0].1.suggested
+    );
+    let row0 = find_all(&rt, |e| e.text.as_deref() == Some(WIDE_ROW0));
+    assert_eq!(row0.len(), 1, "row 0 mounted in viewport");
+    assert!(!row0[0].text_cut, "row 0 must not truncate after top-edge fit");
 }
