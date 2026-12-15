@@ -23,6 +23,8 @@ pub mod draw;
 #[doc(hidden)]
 pub mod dxbc;
 #[doc(hidden)]
+pub mod effect_backdrop;
+#[doc(hidden)]
 pub mod effect_warm;
 #[doc(hidden)]
 pub mod element_shader;
@@ -117,6 +119,7 @@ pub use draw::{
     GlyphPackRejectReasons, GlyphPackStats, LogicalGlyphStats, MIN_COMPACT_GLYPH_RUN,
     WIDE_INSTANCE_BYTES, classify_logical_instances,
 };
+pub use effect_backdrop::{EffectBackdropDraw, MAX_EFFECT_BACKDROP_BATCH};
 pub use effect_warm::PrewarmEffects;
 #[cfg(feature = "frame-profile")]
 #[doc(hidden)]

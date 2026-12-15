@@ -1,7 +1,7 @@
 //! Paint records that keep a place in the painter stream for pixels Rune doesn't paint itself:
 //! effect slots a compositor fills (`El::effect`) and backdrop blurs (`El::backdrop_blur`).
 use super::intersect;
-use crate::render::{Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, LayerSpec, NO_CLIP};
+use crate::render::{EffectBackdropDraw, Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, LayerSpec, NO_CLIP};
 
 #[inline]
 fn pack_slot_fallback(effect: &crate::el::effect::EffectSlot, s: f32, sc: f32) -> ([f32; 3], f32) {
@@ -16,6 +16,42 @@ fn pack_slot_fallback(effect: &crate::el::effect::EffectSlot, s: f32, sc: f32) -
     Instance::pack_effect_fallback(fb.fill, bw, fb.border_color)
 }
 
+#[inline]
+fn push_effect_backdrop_draw(
+    effect_backdrops: &mut Vec<EffectBackdropDraw>,
+    at: u32,
+    effect: &crate::el::effect::EffectSlot,
+    rect: [f32; 4],
+    k_px: f32,
+) {
+    if !effect.backdrop || !effect.backdrop_bounded {
+        return;
+    }
+    let rect_px = effect.backdrop_rect.map(|[lx, ly, lw, lh]| {
+        let bleed_px = effect.bleed * k_px;
+        let x0 = rect[0] + lx * k_px - bleed_px;
+        let y0 = rect[1] + ly * k_px - bleed_px;
+        let x1 = rect[0] + (lx + lw.max(0.0)) * k_px + bleed_px;
+        let y1 = rect[1] + (ly + lh.max(0.0)) * k_px + bleed_px;
+        [x0, y0, x1, y1]
+    });
+    effect_backdrops.push(EffectBackdropDraw::new(at, rect_px, effect.backdrop_coalesce));
+}
+
+/// Adjusts `EffectBackdropDraw::at` indices after `end_layer` folds a scope at `start` (removing
+/// the opening `Kind::Layer` instance and shifting every instance at `> start` down by 1).
+#[inline]
+pub(in crate::runtime::paint) fn shift_effect_backdrops_folded(
+    draws: &mut [EffectBackdropDraw],
+    start: usize,
+) {
+    for draw in draws {
+        if draw.at as usize > start {
+            draw.at = draw.at.saturating_sub(1);
+        }
+    }
+}
+
 /// Pushes the effect slot `effect` tagged `mark` over `rect` with corner `radii`, clipped by
 /// `clip` and the packed `fade`, at window scale `s`, element scale `sc` (`k_px = sc * s`),
 /// and paint opacity `o`.
@@ -23,8 +59,15 @@ fn pack_slot_fallback(effect: &crate::el::effect::EffectSlot, s: f32, sc: f32) -
 /// that applies the opacity, instead of a factor it could forget. When `effect.applies_opacity`
 /// is set, the slot skips that layer and carries `o` in `fill[3]` (`EffectSite::opacity`).
 /// Returns the index of the slot when wrapped in an isolated layer.
-pub(in crate::runtime) fn push_effect(instances: &mut Vec<Instance>, (effect, mark): (crate::el::effect::EffectSlot, u32),
-    (rect, radii, clip, fade): ([f32; 4], [f32; 4], [f32; 4], [u32; 4]), (s, sc): (f32, f32), o: f32, slant: f32) -> Option<usize> {
+pub(in crate::runtime) fn push_effect(
+    instances: &mut Vec<Instance>,
+    effect_backdrops: &mut Vec<EffectBackdropDraw>,
+    (effect, mark): (crate::el::effect::EffectSlot, u32),
+    (rect, radii, clip, fade): ([f32; 4], [f32; 4], [f32; 4], [u32; 4]),
+    (s, sc): (f32, f32),
+    o: f32,
+    slant: f32,
+) -> Option<usize> {
     let o = o.clamp(0.0, 1.0);
     if effect.applies_opacity && o <= 0.001 {
         return None;
@@ -42,13 +85,17 @@ pub(in crate::runtime) fn push_effect(instances: &mut Vec<Instance>, (effect, ma
         fade,
     };
     if o >= 1.0 || effect.applies_opacity {
+        let slot_at = instances.len() as u32;
         instances.push(slot);
+        push_effect_backdrop_draw(effect_backdrops, slot_at, &effect, rect, k_px);
         return None;
     }
     let mut marker = Instance::begin_layer(rect, clip, LayerSpec { opacity: o, ..Default::default() });
     marker.fade = fade;
     instances.push(marker);
+    let slot_at = instances.len() as u32;
     instances.push(Instance { clip: NO_CLIP, ..slot });
+    push_effect_backdrop_draw(effect_backdrops, slot_at, &effect, rect, k_px);
     instances.push(Instance::end_layer());
     Some(instances.len() - 2)
 }
@@ -59,6 +106,7 @@ pub(in crate::runtime) fn push_effect(instances: &mut Vec<Instance>, (effect, ma
 /// Returns the signed corner radius an outer shadow leaves clear over the slot.
 pub(in crate::runtime) fn push_backdrop_effect(
     instances: &mut Vec<Instance>,
+    effect_backdrops: &mut Vec<EffectBackdropDraw>,
     (effect, mark): (crate::el::effect::EffectSlot, u32),
     (rect, radii, continuous): ([f32; 4], [f32; 4], bool),
     (clip, fade, fade_origin): ([f32; 4], [f32; 4], [f32; 4]),
@@ -80,7 +128,9 @@ pub(in crate::runtime) fn push_backdrop_effect(
     if let Some((_, round_radii)) = rounded {
         slot.round_clip_corners(round_radii);
     }
+    let slot_at = instances.len() as u32;
     instances.push(slot);
+    push_effect_backdrop_draw(effect_backdrops, slot_at, &effect, rect, k_px);
     let radius = crate::system_material::clamp_radius(radii, rect[2], rect[3]);
     if continuous { -radius } else { radius }
 }

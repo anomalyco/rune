@@ -37,6 +37,7 @@ pub(crate) struct PaintCarry<'a> {
     layer_scroll_fade_blurs_len: usize,
     layer_drop_shadows_len: usize,
     backdrop_filters_len: usize,
+    effect_backdrops_len: usize,
     open_sfb_exempt: Vec<(usize, usize, u32, u8)>,
     shader_clocks_active: bool,
     icon_aprons_len: usize,
@@ -113,6 +114,7 @@ impl Drop for PaintCarry<'_> {
             paint.layer_scroll_fade_blurs.truncate(self.layer_scroll_fade_blurs_len);
             paint.layer_drop_shadows.truncate(self.layer_drop_shadows_len);
             paint.backdrop_filters.truncate(self.backdrop_filters_len);
+            paint.effect_backdrops.truncate(self.effect_backdrops_len);
             paint.shader_clocks_active = self.shader_clocks_active;
             paint.icon_aprons.truncate(self.icon_aprons_len);
             paint.scale_frame = self.scale_frame;
@@ -171,6 +173,7 @@ impl RuntimeCore {
             layer_scroll_fade_blurs_len: self.paint.layer_scroll_fade_blurs.len(),
             layer_drop_shadows_len: self.paint.layer_drop_shadows.len(),
             backdrop_filters_len: self.paint.backdrop_filters.len(),
+            effect_backdrops_len: self.paint.effect_backdrops.len(),
             open_sfb_exempt: std::mem::take(&mut self.paint.open_sfb_exempt),
             shader_clocks_active: self.paint.shader_clocks_active,
             icon_aprons_len: self.paint.icon_aprons.len(),
