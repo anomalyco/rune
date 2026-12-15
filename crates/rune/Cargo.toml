@@ -15,7 +15,7 @@ default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fon
 # `tooling::set_tree_hook`, and `PassTimings::to_json_value`). On by default and implied by
 # `devtools`, `tooling`, `hot`, `dbus`, and `text-compare`. Disable with `default-features = false`
 # so lean native apps omit `serde_json`, `serde_core`, `itoa`, and `zmij` completely.
-json = ["dep:serde_json", "rune-core/json", "rune-edit/json", "rune-image/json"]
+json = ["dep:serde", "dep:serde_json", "rune-core/json", "rune-edit/json", "rune-image/json"]
 # Software CPU rasterizer (`render::cpu_boot`, `CpuPainter`): paints CPU-first startup frames
 # before GPU initialization on Windows, Linux, and full-window web pages, provides GPU-less VM
 # and headless fallback, permanent Windows CPU overlays, and synchronous CPU subtree captures.
@@ -326,6 +326,7 @@ winit = { workspace = true, features = ["rwh_06", "wayland", "wayland-dlopen"] }
 taffy = { workspace = true, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
 parley = { workspace = true, features = ["std"] }
 bytemuck = { workspace = true }
+serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 zeroize = { workspace = true }
 png = { workspace = true, optional = true }
@@ -448,7 +449,6 @@ async-executor = { version = "1", optional = true }
 async-io = { version = "2", optional = true }
 futures-lite = { version = "2", default-features = false, features = ["std"], optional = true }
 libc = { workspace = true }
-serde = { workspace = true, optional = true }
 zbus = { version = "5.19", default-features = false, features = ["async-io"], optional = true }
 
 # wgpu's Vulkan backend everywhere but Windows (D3D12 above) and Apple (Metal above).

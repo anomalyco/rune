@@ -519,7 +519,10 @@ pub use native_view::{
 };
 pub use open_path::{OpenPathError, PathAction, PathRequest, open_path, reveal_path};
 pub use open_url::instance::{LaunchArgs, release_instance, single_instance, url_schemes};
-pub use open_url::scheme::{RegisterUrlScheme, UrlSchemeError};
+pub use open_url::scheme::{
+    ClaimUrlScheme, RegisterUrlScheme, RestoreUrlScheme, UrlSchemeError, UrlSchemeHandler,
+    UrlSchemeRestore, UrlSchemeRestoreToken, UrlSchemeStatus, UrlSchemeStatusFuture,
+};
 pub use open_url::{HistoryAction, HistoryRequest, OpenUrlError};
 pub use overlay::options::{
     DisplayId, DisplayTarget, KeyPolicy, NativeDisplayId, OutsideArea, OutsideHoleFrame,
