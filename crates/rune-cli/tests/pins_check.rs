@@ -219,7 +219,7 @@ fn registry_leak_check_allows_other_majors_but_flags_compatible_or_unpatched_cop
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].contains("naga 27.0.2 resolves from crates.io"));
     assert!(
-        problems[0].contains("cargo update -p naga --precise 27.0.1"),
+        problems[0].contains("cargo update -p naga@27.0.2 --precise 27.0.1"),
         "{problems:?}"
     );
 
@@ -231,7 +231,7 @@ fn registry_leak_check_allows_other_majors_but_flags_compatible_or_unpatched_cop
     let problems = leak_problems(&lock_with(&inline_unused));
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(
-        problems[0].contains("cargo update -p naga --precise 27.0.1"),
+        problems[0].contains("cargo update -p naga@27.0.2 --precise 27.0.1"),
         "{problems:?}"
     );
 
@@ -297,7 +297,7 @@ fn registry_leak_check_allows_other_majors_but_flags_compatible_or_unpatched_cop
     let problems = leak_problems(&lock_with(&path_unused));
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(
-        problems[0].contains("cargo update -p naga --precise 27.0.1"),
+        problems[0].contains("cargo update -p naga@27.0.2 --precise 27.0.1"),
         "{problems:?}"
     );
 }

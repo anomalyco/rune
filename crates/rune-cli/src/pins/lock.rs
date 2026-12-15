@@ -85,6 +85,167 @@ fn parse_semver_part(part: &str) -> Option<u64> {
     part.parse::<u64>().ok()
 }
 
+/// A required-patch crate locked from crates.io beside an unused Rune `[patch.crates-io]` entry
+/// at a semver-compatible version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnusedPatchLeak {
+    pub name: String,
+    pub registry_versions: Vec<String>,
+    pub patch_version: String,
+}
+
+/// Locked versions of each required-patch crate, split by where they resolved from.
+struct LockedPatchSources<'a> {
+    registry: BTreeMap<&'a str, Vec<&'a str>>,
+    patched: BTreeMap<&'a str, Vec<&'a str>>,
+    unused: BTreeMap<&'a str, Vec<&'a str>>,
+}
+
+fn collect_locked_patch_sources<'a>(
+    doc: &'a DocumentMut,
+    urls: &BTreeSet<String>,
+    required_patches: &BTreeSet<&str>,
+) -> LockedPatchSources<'a> {
+    let mut registry: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
+    let mut patched: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
+    let mut unused: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
+
+    if let Some(packages) = doc.get("package").and_then(Item::as_array_of_tables) {
+        for pkg in packages.iter() {
+            let name = pkg.get("name").and_then(Item::as_str).unwrap_or("");
+            if name.is_empty() || !required_patches.contains(name) {
+                continue;
+            }
+            let source = pkg.get("source").and_then(Item::as_str).unwrap_or("");
+            let version = pkg.get("version").and_then(Item::as_str).unwrap_or("");
+            if is_crates_io_source(source) {
+                registry.entry(name).or_default().push(version);
+            } else if is_rune_patch_source(source, urls) {
+                patched.entry(name).or_default().push(version);
+            }
+        }
+    }
+
+    collect_unused_patches(doc, urls, required_patches, &mut unused);
+
+    LockedPatchSources {
+        registry,
+        patched,
+        unused,
+    }
+}
+
+fn collect_unused_patches<'a>(
+    doc: &'a DocumentMut,
+    urls: &BTreeSet<String>,
+    required_patches: &BTreeSet<&str>,
+    unused_patch_versions: &mut BTreeMap<&'a str, Vec<&'a str>>,
+) {
+    let Some(unused) = doc
+        .get("patch")
+        .and_then(Item::as_table_like)
+        .and_then(|patch| patch.get("unused"))
+    else {
+        return;
+    };
+    if let Some(tables) = unused.as_array_of_tables() {
+        for entry in tables.iter() {
+            record_unused_patch(
+                entry.get("name").and_then(Item::as_str).unwrap_or(""),
+                entry.get("version").and_then(Item::as_str).unwrap_or(""),
+                entry.get("source").and_then(Item::as_str).unwrap_or(""),
+                urls,
+                required_patches,
+                unused_patch_versions,
+            );
+        }
+    } else if let Some(array) = unused.as_array() {
+        for value in array.iter() {
+            if let Some(entry) = value.as_inline_table() {
+                record_unused_patch(
+                    entry.get("name").and_then(Value::as_str).unwrap_or(""),
+                    entry.get("version").and_then(Value::as_str).unwrap_or(""),
+                    entry.get("source").and_then(Value::as_str).unwrap_or(""),
+                    urls,
+                    required_patches,
+                    unused_patch_versions,
+                );
+            }
+        }
+    }
+}
+
+/// Finds required-patch crates that still resolve from crates.io at a version semver-compatible
+/// with an unused Rune `[patch.crates-io]` entry in `Cargo.lock`.
+///
+/// Disjoint major versions (such as `wgpu 0.20` beside a patched `30.0.1`) are ignored because
+/// Cargo's `[patch.crates-io]` only replaces semver-compatible versions. Returns an error when
+/// a leaked crates.io crate sits beside multiple or unversioned unused patch entries so the
+/// caller surfaces a clear diagnostic instead of guessing a `--precise` target.
+pub(crate) fn find_unused_patch_leaks(
+    lock_text: &str,
+    urls: &BTreeSet<String>,
+    required_patches: &BTreeSet<&str>,
+) -> Result<Vec<UnusedPatchLeak>, String> {
+    if required_patches.is_empty() {
+        return Ok(Vec::new());
+    }
+    let doc = lock_text
+        .parse::<DocumentMut>()
+        .map_err(|err| toml_err("Cargo.lock", &err))?;
+    let sources = collect_locked_patch_sources(&doc, urls, required_patches);
+    let mut leaks = Vec::new();
+
+    for (name, versions) in &sources.registry {
+        let unused = sources.unused.get(name).map_or(&[][..], Vec::as_slice);
+        if unused.is_empty() {
+            continue;
+        }
+        let leaked = registry_leaks(versions, Some(unused));
+        if leaked.is_empty() {
+            continue;
+        }
+        let unique_unused: BTreeSet<&str> =
+            unused.iter().copied().filter(|v| !v.is_empty()).collect();
+        if unique_unused.len() != 1 {
+            if unique_unused.is_empty() {
+                return Err(format!(
+                    "Cargo.lock: {name} {} resolves from crates.io beside an unused \
+                     [patch.crates-io] entry without a version; cannot pick a `--precise` \
+                     target automatically",
+                    Csv(leaked.as_slice())
+                ));
+            }
+            return Err(format!(
+                "Cargo.lock: {name} {} resolves from crates.io beside multiple unused \
+                 [patch.crates-io] versions ({}); run `cargo update -p {name}@<ver> \
+                 --precise <patched>` by hand to pick the intended version",
+                Csv(leaked.as_slice()),
+                CsvSet(&unique_unused)
+            ));
+        }
+        let Some(patch_version) = unique_unused.first().copied() else {
+            continue;
+        };
+        let mut registry_versions: Vec<String> = leaked
+            .into_iter()
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        registry_versions.sort_unstable();
+        registry_versions.dedup();
+        if !registry_versions.is_empty() {
+            leaks.push(UnusedPatchLeak {
+                name: (*name).to_string(),
+                registry_versions,
+                patch_version: patch_version.to_string(),
+            });
+        }
+    }
+
+    Ok(leaks)
+}
+
 pub(super) fn check_lock(
     lock_text: &str,
     urls: &BTreeSet<String>,
@@ -98,10 +259,6 @@ pub(super) fn check_lock(
     let mut problems = Vec::new();
     let mut commits: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut wasm_versions: BTreeSet<&str> = BTreeSet::new();
-    // Locked versions of each required-patch crate, split by where they resolved from.
-    let mut registry_versions: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let mut patched_versions: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let mut unused_patch_versions: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
 
     if let Some(packages) = doc.get("package").and_then(Item::as_array_of_tables) {
         for pkg in packages.iter() {
@@ -112,14 +269,6 @@ pub(super) fn check_lock(
                 wasm_versions.insert(ver);
             }
             let source = pkg.get("source").and_then(Item::as_str).unwrap_or("");
-            if !name.is_empty() && required_patches.contains(name) {
-                let version = pkg.get("version").and_then(Item::as_str).unwrap_or("");
-                if is_crates_io_source(source) {
-                    registry_versions.entry(name).or_default().push(version);
-                } else if is_rune_patch_source(source, urls) {
-                    patched_versions.entry(name).or_default().push(version);
-                }
-            }
             if let Some(rest) = source.strip_prefix("git+")
                 && let Some((url_part, commit)) = rest.split_once('#')
             {
@@ -131,45 +280,10 @@ pub(super) fn check_lock(
         }
     }
 
-    if let Some(unused) = doc
-        .get("patch")
-        .and_then(Item::as_table_like)
-        .and_then(|patch| patch.get("unused"))
-    {
-        if let Some(tables) = unused.as_array_of_tables() {
-            for entry in tables.iter() {
-                record_unused_patch(
-                    entry.get("name").and_then(Item::as_str).unwrap_or(""),
-                    entry.get("version").and_then(Item::as_str).unwrap_or(""),
-                    entry.get("source").and_then(Item::as_str).unwrap_or(""),
-                    urls,
-                    required_patches,
-                    &mut unused_patch_versions,
-                );
-            }
-        } else if let Some(array) = unused.as_array() {
-            for value in array.iter() {
-                if let Some(entry) = value.as_inline_table() {
-                    record_unused_patch(
-                        entry.get("name").and_then(Value::as_str).unwrap_or(""),
-                        entry.get("version").and_then(Value::as_str).unwrap_or(""),
-                        entry.get("source").and_then(Value::as_str).unwrap_or(""),
-                        urls,
-                        required_patches,
-                        &mut unused_patch_versions,
-                    );
-                }
-            }
-        }
-    }
-
-    for (name, versions) in &registry_versions {
-        let patched = patched_versions
-            .get(name)
-            .map_or(&[][..], Vec::as_slice);
-        let unused = unused_patch_versions
-            .get(name)
-            .map_or(&[][..], Vec::as_slice);
+    let sources = collect_locked_patch_sources(&doc, urls, required_patches);
+    for (name, versions) in &sources.registry {
+        let patched = sources.patched.get(name).map_or(&[][..], Vec::as_slice);
+        let unused = sources.unused.get(name).map_or(&[][..], Vec::as_slice);
         let mut known = Vec::with_capacity(patched.len() + unused.len());
         known.extend_from_slice(patched);
         known.extend_from_slice(unused);
@@ -182,13 +296,24 @@ pub(super) fn check_lock(
             } else {
                 None
             };
-            if let Some(ver) = single_unused {
-                problems.push(format!(
-                    "Cargo.lock: {name} {} resolves from crates.io, not its [patch.crates-io] \
-                     entry; run `cargo update -p {name} --precise {ver}` (or `rune pins sync`) \
-                     to pin the lockfile to the patched version",
-                    Csv(leaked.as_slice())
-                ));
+            if let Some(ver_to) = single_unused {
+                if let &[ver_from] = leaked.as_slice()
+                    && !ver_from.is_empty()
+                {
+                    problems.push(format!(
+                        "Cargo.lock: {name} {ver_from} resolves from crates.io, not its \
+                         [patch.crates-io] entry; run `cargo update -p {name}@{ver_from} \
+                         --precise {ver_to}` (or `rune pins sync`) to pin the lockfile to the \
+                         patched version"
+                    ));
+                } else {
+                    problems.push(format!(
+                        "Cargo.lock: {name} {} resolves from crates.io, not its [patch.crates-io] \
+                         entry; run `cargo update -p {name} --precise {ver_to}` (or `rune pins \
+                         sync`) to pin the lockfile to the patched version",
+                        Csv(leaked.as_slice())
+                    ));
+                }
             } else {
                 problems.push(format!(
                     "Cargo.lock: {name} {} resolves from crates.io, not its [patch.crates-io] \

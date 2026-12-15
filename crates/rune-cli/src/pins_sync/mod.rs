@@ -26,7 +26,10 @@ use std::process::{Command, Stdio};
 use crate::args::{SyncArgs, error_fmt, usage_fmt};
 use crate::config::{canonical_or_self, find_manifest, find_workspace_root, parse_toml};
 use crate::git_rev;
-use crate::pins::{RUNE_PIN_FILE, RunePin, is_full_git_sha, required_patches_from_manifest};
+use crate::pins::{
+    RUNE_PIN_FILE, RunePin, UnusedPatchLeak, find_unused_patch_leaks, is_full_git_sha,
+    required_patches_from_manifest,
+};
 use crate::{CliError, DEFAULT_REPO_URL, cargo_program};
 
 mod git;
@@ -241,6 +244,7 @@ pub fn apply_plan_with_cargo(
 
     if !no_lock {
         refresh_lockfile(cargo, &plan.workspace_root)?;
+        reconcile_unused_patches(cargo, &plan.workspace_root, &plan.required_patches)?;
     }
 
     println!(
@@ -286,6 +290,95 @@ pub fn refresh_lockfile(cargo: &OsStr, workspace_root: &Path) -> Result<(), CliE
             code,
         ));
     }
+    Ok(())
+}
+
+/// Pins any required-patch crate that `cargo metadata` left on crates.io beside a compatible
+/// unused Rune `[patch.crates-io]` entry.
+///
+/// Re-reads `Cargo.lock` after each `cargo update` so a pin that also resolves a dependent
+/// patched crate does not fail a subsequent `cargo update` with a stale `name@version` spec,
+/// while tracking attempted updates to guarantee termination.
+fn reconcile_unused_patches(
+    cargo: &OsStr,
+    workspace_root: &Path,
+    required_patches: &[String],
+) -> Result<(), CliError> {
+    if required_patches.is_empty() {
+        return Ok(());
+    }
+    let lock_path = workspace_root.join("Cargo.lock");
+    if !lock_path.is_file() {
+        return Ok(());
+    }
+    let manifest = workspace_root.join("Cargo.toml");
+    let urls = BTreeSet::from([DEFAULT_REPO_URL.to_string()]);
+    let required: BTreeSet<&str> = required_patches.iter().map(String::as_str).collect();
+    let mut attempted: BTreeSet<(String, String, String)> = BTreeSet::new();
+
+    loop {
+        let lock_text = read_text(&lock_path)?;
+        let leaks: Vec<UnusedPatchLeak> =
+            find_unused_patch_leaks(&lock_text, &urls, &required).map_err(CliError::new)?;
+        let mut next = None;
+        'find: for leak in leaks {
+            for registry_ver in leak.registry_versions {
+                let key = (leak.name.clone(), registry_ver, leak.patch_version.clone());
+                if !attempted.contains(&key) {
+                    next = Some(key);
+                    break 'find;
+                }
+            }
+        }
+        let Some((name, registry_ver, patch_version)) = next else {
+            return Ok(());
+        };
+        attempted.insert((name.clone(), registry_ver.clone(), patch_version.clone()));
+        pin_leaked_patch(
+            cargo,
+            workspace_root,
+            &manifest,
+            &name,
+            &registry_ver,
+            &patch_version,
+        )?;
+    }
+}
+
+fn pin_leaked_patch(
+    cargo: &OsStr,
+    workspace_root: &Path,
+    manifest: &Path,
+    name: &str,
+    registry_ver: &str,
+    patch_version: &str,
+) -> Result<(), CliError> {
+    let pkg_spec = format!("{name}@{registry_ver}");
+    let status = Command::new(cargo)
+        .args(["update", "--manifest-path"])
+        .arg(manifest)
+        .args(["-p", &pkg_spec, "--precise", patch_version])
+        .current_dir(workspace_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .map_err(|err| {
+            error_fmt(format_args!(
+                "failed to invoke cargo update for {pkg_spec}: {err}"
+            ))
+        })?;
+    if !status.success() {
+        let code = status.code().unwrap_or(1);
+        return Err(CliError::with_code(
+            format!(
+                "cargo update -p {pkg_spec} --precise {patch_version} failed (status {code}) \
+                 while pinning {name} to its [patch.crates-io] version; fix the error above and \
+                 rerun `rune pins sync`"
+            ),
+            code,
+        ));
+    }
+    println!("  pinned {name} {registry_ver} -> {patch_version}");
     Ok(())
 }
 
