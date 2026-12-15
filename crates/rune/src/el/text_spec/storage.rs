@@ -123,6 +123,7 @@ pub(crate) struct TextRare {
     pub(crate) code_block_style: crate::edit::CodeBlockStyle,
     pub(crate) text_gradient: Option<Box<crate::Gradient>>,
     pub(crate) text_path: Option<Box<super::TextPath>>,
+    pub(crate) copy_edit: Option<Box<super::RichCopySpec>>,
 }
 
 impl TextCold {
@@ -180,7 +181,7 @@ impl Empty for TextRare {
         pills: Vec::new(), isolates: Vec::new(), pill_colors: None,
         rich_style: None, text_stroke: None, text_shadows: Vec::new(),
         code_block_style: crate::edit::CodeBlockStyle::DEFAULT, text_gradient: None,
-        text_path: None,
+        text_path: None, copy_edit: None,
     };
 }
 
@@ -202,7 +203,9 @@ impl TextRare {
             + vec_cap_bytes(&self.blocks) + vec_cap_bytes(&self.soft_breaks) + vec_cap_bytes(&self.pills)
             + vec_cap_bytes(&self.isolates) + vec_cap_bytes(&self.text_shadows) + opt_box_bytes(&self.text_gradient)
             + opt_box_bytes(&self.text_path)
-            + self.text_path.as_deref().map_or(0, super::TextPath::retained_bytes);
+            + self.text_path.as_deref().map_or(0, super::TextPath::retained_bytes)
+            + opt_box_bytes(&self.copy_edit)
+            + self.copy_edit.as_deref().map_or(0, super::RichCopySpec::retained_bytes);
         if let Some(src) = &self.source {
             bytes = bytes.saturating_add(std::mem::size_of_val(src.as_ref())).saturating_add(src.text.capacity());
         }

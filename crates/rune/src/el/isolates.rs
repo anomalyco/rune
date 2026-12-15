@@ -95,13 +95,26 @@ impl TextSpec {
             |at| marked.range(at, at).0,
         );
         let cold = &mut self.cold;
+        if let Some(copy_edit) = cold.copy_edit.as_deref_mut() {
+            for r in &mut copy_edit.isolate_marks {
+                *r = marked.range(r.0, r.1);
+            }
+        }
         for (k, &(a, b, _)) in isolates.iter().enumerate() {
             // Each mark sits after the marks of the isolates before this one.
             let before = 2 * MARK * k as u32;
-            let at = cold.uncopied.partition_point(|r| r.0 < a + before);
-            cold.uncopied.insert(at, (a + before, a + before + MARK));
-            let at = cold.uncopied.partition_point(|r| r.0 < b + before + MARK);
-            cold.uncopied.insert(at, (b + before + MARK, b + before + 2 * MARK));
+            let open = (a + before, a + before + MARK);
+            let close = (b + before + MARK, b + before + 2 * MARK);
+            let at = cold.uncopied.partition_point(|r| r.0 < open.0);
+            cold.uncopied.insert(at, open);
+            let at = cold.uncopied.partition_point(|r| r.0 < close.0);
+            cold.uncopied.insert(at, close);
+            if let Some(copy_edit) = cold.copy_edit.as_deref_mut() {
+                let at = copy_edit.isolate_marks.partition_point(|r| r.0 < open.0);
+                copy_edit.isolate_marks.insert(at, open);
+                let at = copy_edit.isolate_marks.partition_point(|r| r.0 < close.0);
+                copy_edit.isolate_marks.insert(at, close);
+            }
         }
         self.content = content.into();
         self.clear_shape();

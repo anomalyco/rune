@@ -693,7 +693,7 @@ fn collect_offscreen_pin(
     state: crate::states::StatesRef<'_>,
 ) {
     let before = pins.texts().len();
-    selectable::virtual_selection::collect_row_into_pins_with_state(pins, row, path, key, index, list_group, inert, selection_off, state);
+    selectable::virtual_selection::collect_row_into_pins_with_state(pins, row, path, key, index, list_group, inert, selection_off, in_secure, state);
     if let Some(fm) = frozen_texts && let Some((texts, _)) = pins.text_buffers() {
         crate::runtime::hooks::apply_frozen_offscreen(row, path, key, freeze_while_selected, in_secure, fm, &mut texts[before..]);
     }

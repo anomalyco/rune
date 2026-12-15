@@ -415,7 +415,7 @@ impl Measurement<'_> {
                                     i,
                                     plan.list_group.as_deref(),
                                     plan.inert,
-                                    plan.selection_off,
+                                    plan.selection_off, plan.in_secure,
                                     state,
                                 );
                                 if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
@@ -437,7 +437,7 @@ impl Measurement<'_> {
                                 i,
                                 plan.list_group.as_deref(),
                                 plan.inert,
-                                plan.selection_off,
+                                plan.selection_off, plan.in_secure,
                                 state,
                             );
                             if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
