@@ -2,7 +2,7 @@
 //! cells isolate from prose OpenType features while honouring explicit `code_block_font` features.
 
 use rune::text::{BrokenParagraph, PositionedItem};
-use rune::text::{Ink, RichLayoutOptions, TextSystem};
+use rune::text::{RichLayoutOptions, TextSystem};
 use rune::{Cx, Env, PaintCommand, Runtime};
 
 use super::*;
