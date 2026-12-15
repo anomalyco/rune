@@ -139,6 +139,7 @@ pub(in crate::runtime::commit::apply) fn retire_removed_nodes(
     hover_within: &[String],
     hover_delays: &crate::runtime::hover_delay::HoverDelays,
     link_hover_id: Option<NodeId>,
+    text_hover_id: Option<NodeId>,
     pruned: &mut Vec<Node>,
     mut landed: Option<&mut crate::runtime::motion::landed::Landed>,
 ) {
@@ -170,13 +171,14 @@ pub(in crate::runtime::commit::apply) fn retire_removed_nodes(
     } else { HashSet::default() };
     let mut cut_unmounted: HashSet<NodeId> = HashSet::default();
     let has_hover_prune =
-        !hover_within.is_empty() || !hover_delays.is_empty() || link_hover_id.is_some();
+        !hover_within.is_empty() || !hover_delays.is_empty() || link_hover_id.is_some() || text_hover_id.is_some();
     let mut drop_unmounted = |old: Node| {
         if !retreating_shadows.is_empty() {
             retreating_shadows.remove(&old.id);
         }
         if has_hover_prune
             && (link_hover_id == Some(old.id)
+                || text_hover_id == Some(old.id)
                 || hover_within.iter().any(|p| *p == old.path)
                 || hover_delays.paths().any(|p| p == old.path.as_str()))
         {

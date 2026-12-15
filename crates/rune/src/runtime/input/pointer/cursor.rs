@@ -586,6 +586,7 @@ impl RuntimeCore {
         }
         self.refresh_hover_within();
         self.refresh_link_hover(false);
+        self.refresh_text_hover(false);
     }
 
     /// A press on an element is held (the hand drives whatever follows it).

@@ -333,9 +333,11 @@ impl CodeEditor {
         );
         field = spans.apply_to_el(field);
         let line_fills = std::mem::take(&mut self.surface.line_fills);
+        let text_decorations = std::mem::take(&mut self.surface.text_decorations);
         with_some!(field:
             (!fold_conceal.is_empty()).then_some(fold_conceal) => conceal,
             (!line_fills.is_empty()).then_some(line_fills) => line_fills,
+            (!text_decorations.is_empty()).then_some(text_decorations) => text_decorations,
             self.caret_color => caret_color,
             self.caret_blink => caret_blink,
             self.caret_style => caret_style,
@@ -416,6 +418,7 @@ impl CodeEditor {
             } else if let Some(user_key) = user_key {
                 field = field.on_input_key_handler(user_key);
             }
+            let on_hover_offset = self.surface.on_hover_offset.take();
             with_some!(field:
                 self.on_change => on_input_change_handler,
                 self.on_selection => on_input_selection_handler,
@@ -423,6 +426,7 @@ impl CodeEditor {
                 self.on_paste => on_input_paste_handler,
                 self.on_copy => on_input_copy_handler,
                 self.on_secondary => on_secondary_press_local_handler,
+                on_hover_offset => on_hover_offset_handler,
             );
             if let Some((build_menu, pick_menu)) = self.field_menu {
                 field = field.field_menu_handler(build_menu, pick_menu);
