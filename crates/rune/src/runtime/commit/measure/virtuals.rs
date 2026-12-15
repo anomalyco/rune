@@ -374,7 +374,7 @@ impl Measurement<'_> {
                     let pinned = unmounted_pinned_indices(v);
                     if let Some(i) = focused {
                         let row = build(i, v.keys[i].as_str());
-                        collect_virtual_inputs(&row, path, i, inert || disabled, self.virtual_inputs);
+                        collect_virtual_inputs(&row, path, i, inert || disabled, in_secure, self.virtual_inputs);
                         if pinned.contains(&i) {
                             collect_offscreen_pin(&mut v.selection.pins, &row, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off, freeze_while_selected, in_secure, frozen_texts, state);
                         }
@@ -463,7 +463,7 @@ impl Measurement<'_> {
                     remaining: mounted_count,
                     iter: prev_children.drain(..).enumerate().filter_map(|(i, mut child)| {
                         if !v.is_mounted(i) {
-                            collect_virtual_inputs(&child, path, i, inert || disabled, self.virtual_inputs);
+                            collect_virtual_inputs(&child, path, i, inert || disabled, in_secure, self.virtual_inputs);
                             if pinned.contains(&i) {
                                 collect_offscreen_pin(&mut v.selection.pins, &child, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off, freeze_while_selected, in_secure, frozen_texts, state);
                             }
