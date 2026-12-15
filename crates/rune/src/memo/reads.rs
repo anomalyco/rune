@@ -370,7 +370,8 @@ impl Reads {
                 | Read::NetworkStatus(..)
                 | Read::ClockGeneration(..)
                 | Read::WallWake(..)
-                | Read::SystemChrome(..) => {}
+                | Read::SystemChrome(..)
+                | Read::ShortcutsInhibitStatus(..) => {}
             }
         }
     }

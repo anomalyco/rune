@@ -133,15 +133,22 @@ impl WaylandGuard {
     }
 
     /// Dispatches any pending compositor `active` / `inactive` events and returns the latest status.
-    pub(crate) fn poll(&mut self) -> ShortcutsInhibitStatus {
-        if !self.globals.is_dead() {
-            self.queue.dispatch_pending(&mut self.state).ok();
+    /// Returns `Err(())` if the Wayland connection died or dispatch failed so the controller drops
+    /// the dead guard and clears any stale `Active` status.
+    pub(crate) fn poll(&mut self) -> Result<ShortcutsInhibitStatus, ()> {
+        if self.globals.is_dead() {
+            self.state.active = false;
+            return Err(());
         }
-        if self.state.active {
+        if self.queue.dispatch_pending(&mut self.state).is_err() || self.globals.is_dead() {
+            self.state.active = false;
+            return Err(());
+        }
+        Ok(if self.state.active {
             ShortcutsInhibitStatus::Active
         } else {
             ShortcutsInhibitStatus::Inactive
-        }
+        })
     }
 }
 

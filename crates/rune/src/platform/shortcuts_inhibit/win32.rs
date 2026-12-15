@@ -143,8 +143,9 @@ mod native {
             if (flags & LLKHF_INJECTED_MASK) != 0 {
                 return false;
             }
-            let alt_down = (flags & LLKHF_ALTDOWN_MASK) != 0
-                || unsafe { GetAsyncKeyState(VK_MENU as i32) < 0 };
+            // SAFETY: `GetAsyncKeyState` is safe to query on the UI thread inside `WH_KEYBOARD_LL`.
+            let alt_async = unsafe { GetAsyncKeyState(VK_MENU as i32) < 0 };
+            let alt_down = (flags & LLKHF_ALTDOWN_MASK) != 0 || alt_async;
 
             if down {
                 let Some(decoded) = classify_win32_key(vk, alt_down) else {

@@ -536,3 +536,66 @@ fn web_platform_event_parses_and_applies_shortcuts_inhibit_status() {
     assert!(apply_shortcuts_inhibit(rt.core_mut(), &serde_json::json!({ "status": "unsupported" })));
     assert_eq!(rt.shortcuts_inhibit_status(), ShortcutsInhibitStatus::Unsupported);
 }
+
+#[test]
+fn machine_resumes_after_minimize_blur_and_focus_without_resize() {
+    // Regression test for macOS restoration where `Focused(true)` arrives without a `Resized`
+    // event after `Host::minimize` set `minimized = true`.
+    let mut s = State::new(true);
+    assert!(collect(&mut s, Event::SetVisible(true)).is_empty());
+    assert_eq!(collect(&mut s, Event::SetFocused(true)), vec![Effect::Acquire]);
+    assert!(collect(
+        &mut s,
+        Event::AcquireOutcome { held: true, status: ShortcutsInhibitStatus::Active },
+    )
+    .is_empty());
+    assert_eq!(s.status(), ShortcutsInhibitStatus::Active);
+
+    // Minimize releases immediately, followed by blur.
+    assert_eq!(collect(&mut s, Event::SetMinimized(true)), vec![Effect::Release]);
+    assert!(!s.is_held());
+    assert_eq!(s.status(), ShortcutsInhibitStatus::Inactive);
+    assert!(collect(&mut s, Event::SetFocused(false)).is_empty());
+
+    // Restoring on macOS clears minimized on focus gain before setting focused = true.
+    assert!(collect(&mut s, Event::SetMinimized(false)).is_empty());
+    assert_eq!(collect(&mut s, Event::SetFocused(true)), vec![Effect::Acquire]);
+    assert!(s.is_held());
+}
+
+#[test]
+fn terminal_gpu_loss_and_disconnect_release_held_inhibition_immediately() {
+    // Active hold must release immediately on Close (terminal GPU loss / Wayland disconnect)
+    // and never re-acquire while visibility stays false.
+    let mut s = State::new(true);
+    assert!(collect(&mut s, Event::SetVisible(true)).is_empty());
+    assert_eq!(collect(&mut s, Event::SetFocused(true)), vec![Effect::Acquire]);
+    assert!(collect(
+        &mut s,
+        Event::AcquireOutcome { held: true, status: ShortcutsInhibitStatus::Active },
+    )
+    .is_empty());
+    assert_eq!(s.status(), ShortcutsInhibitStatus::Active);
+
+    // Terminal GPU loss / Wayland connection death invokes Close -> immediate Release + Inactive.
+    assert_eq!(collect(&mut s, Event::Close), vec![Effect::Release]);
+    assert!(!s.is_held());
+    assert_eq!(s.status(), ShortcutsInhibitStatus::Inactive);
+
+    // Subsequent toggle requests while latched/unshown must not re-acquire.
+    assert!(collect(&mut s, Event::SetRequested(true)).is_empty());
+    assert!(!s.is_held());
+    assert_eq!(s.status(), ShortcutsInhibitStatus::Inactive);
+
+    // Verify Host::enter_terminal_loss and events/window/mod.rs both release shortcuts_inhibit.
+    let gpu_loss_src = include_str!("../../window/host/gpu_loss.rs");
+    assert!(
+        gpu_loss_src.contains("self.release_shortcuts_inhibit();"),
+        "enter_terminal_loss must release shortcut inhibition immediately"
+    );
+    let win_events_src = include_str!("../../window/host/events/window/mod.rs");
+    assert!(
+        win_events_src.contains("self.release_shortcuts_inhibit();"),
+        "latched GPU-loss window events must defensively release shortcut inhibition on blur/hide/0x0"
+    );
+}

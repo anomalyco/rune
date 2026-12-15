@@ -31,7 +31,10 @@ struct XlibFns {
 
 fn xlib_fns() -> Option<&'static XlibFns> {
     static FNS: OnceLock<Option<XlibFns>> = OnceLock::new();
-    FNS.get_or_init(|| unsafe {
+    FNS.get_or_init(|| {
+        // SAFETY: Looks up standard Xlib symbols already loaded by winit (or loads libX11.so.6)
+        // and transmutes non-null function pointers to their exact C ABI signatures.
+        unsafe {
         let mut grab = libc::dlsym(libc::RTLD_DEFAULT, c"XGrabKeyboard".as_ptr());
         let mut ungrab = libc::dlsym(libc::RTLD_DEFAULT, c"XUngrabKeyboard".as_ptr());
         let mut flush = libc::dlsym(libc::RTLD_DEFAULT, c"XFlush".as_ptr());
@@ -51,6 +54,7 @@ fn xlib_fns() -> Option<&'static XlibFns> {
             ungrab: std::mem::transmute::<*mut c_void, XUngrabKeyboardFn>(ungrab),
             flush: std::mem::transmute::<*mut c_void, XFlushFn>(flush),
         })
+        }
     })
     .as_ref()
 }

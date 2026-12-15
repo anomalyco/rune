@@ -1042,6 +1042,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         reconcileFocus(false);
     };
     listen(document, 'focusin', event => {
+        if (h.inhibitShortcutsWanted) reconcileKeyboardLock(h);
         const target = rawTarget(event);
         if (h.preserveHostFocus && target && !ownsTarget(target) && !isMenuTarget(h, target) && !target?.hasAttribute?.('data-rune-clipboard')) {
             h.priorHostFocus = null;
@@ -1185,6 +1186,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         send({ kind: 'fullscreen', active });
         reconcileKeyboardLock(h);
     };
+    listen(document, 'focusout', () => { if (h.inhibitShortcutsWanted) queueMicrotask(() => { if (!h.disposed) reconcileKeyboardLock(h); }); });
     listen(document, 'fullscreenchange', onFullScreenChange);
     listen(document, 'webkitfullscreenchange', onFullScreenChange);
     if (isHandleFullScreen(h)) {
@@ -3097,6 +3099,23 @@ export function syncKeepAwake(h, enabled) {
     requestWakeLock(h);
 }
 
+let keyboardLockOwner = null;
+let keyboardLockEpoch = 0;
+
+function isHandleKeyboardFocused(h) {
+    if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
+    if (!h.embedded && !h.page) return true;
+    if (h.focused || h.runeFocused || h.domFocused) return true;
+    const active = activeElementIn(h);
+    if (!active) return false;
+    return active === h.canvas
+        || active === h.textarea
+        || active === h.input
+        || active === h.password
+        || !!h.a11y?.contains?.(active)
+        || !!h.focusContainer?.contains?.(active);
+}
+
 function reportShortcutsInhibitStatus(h, status) {
     if (h.shortcutsInhibitStatus === status) return;
     h.shortcutsInhibitStatus = status;
@@ -3110,7 +3129,14 @@ function releaseKeyboardLock(h, reportStatus = 'inactive') {
     h.shortcutsLockPending = false;
     if (h.shortcutsLocked) {
         h.shortcutsLocked = false;
-        try { globalThis.navigator?.keyboard?.unlock?.(); } catch {}
+        if (keyboardLockOwner === h) {
+            keyboardLockOwner = null;
+            keyboardLockEpoch++;
+            try { globalThis.navigator?.keyboard?.unlock?.(); } catch {}
+        }
+    } else if (keyboardLockOwner === h) {
+        keyboardLockOwner = null;
+        keyboardLockEpoch++;
     }
     reportShortcutsInhibitStatus(h, reportStatus);
 }
@@ -3125,29 +3151,35 @@ function reconcileKeyboardLock(h) {
         releaseKeyboardLock(h, 'unsupported');
         return;
     }
-    const focused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
     const visible = typeof document.visibilityState === 'string' ? document.visibilityState === 'visible' : !document.hidden;
-    if (!focused || !visible || !isHandleFullScreen(h)) {
+    if (!isHandleKeyboardFocused(h) || !visible || !isHandleFullScreen(h)) {
         releaseKeyboardLock(h, 'inactive');
         return;
     }
     if (h.shortcutsLocked || h.shortcutsLockPending) return;
     const gen = ++h.shortcutsLockGen;
+    const epoch = ++keyboardLockEpoch;
+    keyboardLockOwner = h;
     h.shortcutsLockPending = true;
     let req;
     try {
         req = Promise.resolve(kb.lock());
     } catch {
         h.shortcutsLockPending = false;
+        if (keyboardLockOwner === h && keyboardLockEpoch === epoch) keyboardLockOwner = null;
         reportShortcutsInhibitStatus(h, 'inactive');
         return;
     }
     req.then(
         () => {
-            const stillFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
             const stillVisible = typeof document.visibilityState === 'string' ? document.visibilityState === 'visible' : !document.hidden;
-            if (h.shortcutsLockGen !== gen || h.disposed || !h.inhibitShortcutsWanted || !stillFocused || !stillVisible || !isHandleFullScreen(h)) {
-                try { globalThis.navigator?.keyboard?.unlock?.(); } catch {}
+            const isCurrentOwner = keyboardLockOwner === h && keyboardLockEpoch === epoch;
+            if (h.shortcutsLockGen !== gen || h.disposed || !h.inhibitShortcutsWanted || !isHandleKeyboardFocused(h) || !stillVisible || !isHandleFullScreen(h) || !isCurrentOwner) {
+                if (isCurrentOwner) {
+                    keyboardLockOwner = null;
+                    keyboardLockEpoch++;
+                    try { globalThis.navigator?.keyboard?.unlock?.(); } catch {}
+                }
                 if (h.shortcutsLockGen === gen) {
                     h.shortcutsLockPending = false;
                     h.shortcutsLocked = false;
@@ -3160,6 +3192,7 @@ function reconcileKeyboardLock(h) {
             reportShortcutsInhibitStatus(h, 'active');
         },
         () => {
+            if (keyboardLockOwner === h && keyboardLockEpoch === epoch) keyboardLockOwner = null;
             if (h.shortcutsLockGen === gen) {
                 h.shortcutsLockPending = false;
                 h.shortcutsLocked = false;

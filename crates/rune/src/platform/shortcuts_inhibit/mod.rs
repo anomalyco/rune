@@ -171,6 +171,8 @@ impl ShortcutsInhibit {
     pub(crate) fn poll(&mut self) -> (ShortcutsInhibitStatus, Vec<InterceptedKey>) {
         #[allow(unused_mut)]
         let mut keys = Vec::new();
+        #[allow(unused_mut)]
+        let mut drop_dead_guard = false;
         let next_status = match &mut self.guard {
             PlatformGuard::None => None,
             #[cfg(target_os = "macos")]
@@ -184,11 +186,20 @@ impl ShortcutsInhibit {
                 None
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            PlatformGuard::Wayland(guard) => Some(guard.poll()),
+            PlatformGuard::Wayland(guard) => match guard.poll() {
+                Ok(status) => Some(status),
+                Err(()) => {
+                    drop_dead_guard = true;
+                    None
+                }
+            },
             #[cfg(x11)]
             PlatformGuard::X11(_) => None,
         };
-        if let Some(status) = next_status {
+        if drop_dead_guard {
+            self.guard = PlatformGuard::None;
+            let _ = machine::step(&mut self.state, machine::Event::Close);
+        } else if let Some(status) = next_status {
             for effect in machine::step(&mut self.state, machine::Event::PlatformStatus(status)) {
                 if effect == machine::Effect::Release {
                     self.guard = PlatformGuard::None;

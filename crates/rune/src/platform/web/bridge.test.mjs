@@ -6337,6 +6337,79 @@ test('syncInhibitShortcuts locks in fullscreen when focused, unlocks on blur/exi
     assert.equal(unlockCalls, 3);
 });
 
+test('syncInhibitShortcuts guards stale lock promises across owners and checks embedded canvas focus', async () => {
+    const { doc, body, canvas: initCanvas, h: initH } = setup();
+    bridge.destroy(initH);
+    initCanvas.remove();
+
+    const containerA = doc.createElement('div');
+    const containerB = doc.createElement('div');
+    const canvasA = doc.createElement('canvas');
+    const canvasB = doc.createElement('canvas');
+    containerA.append(canvasA);
+    containerB.append(canvasB);
+    body.append(containerA, containerB);
+
+    const eventsA = [];
+    const eventsB = [];
+    doc.visibilityState = 'visible';
+    doc.hasFocus = () => true;
+    const prevKeyboard = globalThis.navigator.keyboard;
+    let resolveFirst;
+    let resolveSecond;
+    let lockCalls = 0;
+    let unlockCalls = 0;
+    const hA = bridge.mount(canvasA, msg => eventsA.push(JSON.parse(msg)), true, false, false);
+    const hB = bridge.mount(canvasB, msg => eventsB.push(JSON.parse(msg)), true, false, false);
+    try {
+        globalThis.navigator.keyboard = {
+            lock() {
+                lockCalls++;
+                return new Promise(r => {
+                    if (lockCalls === 1) resolveFirst = r;
+                    else resolveSecond = r;
+                });
+            },
+            unlock() { unlockCalls++; },
+        };
+
+        // Embedded handle with focus elsewhere on the page stays inactive even in fullscreen.
+        doc.fullscreenElement = containerA;
+        doc.activeElement = body;
+        bridge.syncInhibitShortcuts(hA, true);
+        assert.equal(lockCalls, 0, 'unfocused embedded canvas must not call keyboard.lock()');
+
+        // Focusing first canvas acquires pending lock #1.
+        doc.activeElement = canvasA;
+        doc.dispatchEvent({ type: 'focusin', target: canvasA });
+        assert.equal(lockCalls, 1);
+
+        // Before lock #1 resolves, second embedded canvas enters fullscreen, takes focus, and starts lock #2.
+        doc.fullscreenElement = containerB;
+        doc.activeElement = canvasB;
+        bridge.syncInhibitShortcuts(hB, true);
+        assert.equal(lockCalls, 2);
+
+        // Resolve lock #2 (becomes active owner), then resolve stale lock #1 -> must NOT call unlock()!
+        resolveSecond();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.deepEqual(eventsB.filter(e => e.kind === 'shortcuts_inhibit').at(-1), { kind: 'shortcuts_inhibit', status: 'active' });
+
+        resolveFirst();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(unlockCalls, 0, 'stale promise from first handle must not unlock newer owner');
+        assert.deepEqual(eventsA.filter(e => e.kind === 'shortcuts_inhibit'), []);
+    } finally {
+        bridge.destroy(hA);
+        bridge.destroy(hB);
+        if (prevKeyboard === undefined) delete globalThis.navigator.keyboard;
+        else globalThis.navigator.keyboard = prevKeyboard;
+    }
+    assert.equal(unlockCalls, 1, 'destroying active owner unlocks exactly once');
+});
+
 test('syncKeepAwake acquires, stays idempotent, releases on disable, and releases on destroy', async () => {
     const { doc, h } = setup();
     doc.visibilityState = 'visible';

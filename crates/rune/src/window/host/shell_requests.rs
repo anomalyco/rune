@@ -184,7 +184,7 @@ impl Host {
     pub(in crate::window) fn set_inhibit_shortcuts(&mut self, inhibit: bool) {
         self.native_handle.set_inhibit_shortcuts_state(inhibit);
         self.app.rt_mut().set_inhibit_shortcuts(inhibit);
-        let shown = self.life.shown() && !self.life.finished();
+        let shown = self.life.shown() && !self.life.finished() && !self.gpu_loss_failed();
         let window = self.win.as_ref().filter(|_| shown).map(|w| &*w.window);
         let status = self.shortcuts_inhibit.set_requested(inhibit, window, self.wayland);
         self.sync_shortcuts_inhibit_runtime_status(status);
@@ -197,7 +197,7 @@ impl Host {
     }
 
     pub(in crate::window) fn sync_shortcuts_inhibit_visibility(&mut self) {
-        let shown = self.life.shown() && !self.life.finished();
+        let shown = self.life.shown() && !self.life.finished() && !self.gpu_loss_failed();
         let minimized = self.win.as_ref().is_some_and(|w| w.minimized());
         let focused = shown && !minimized && self.win.as_ref().is_some_and(|w| w.window.has_focus());
         let window = self.win.as_ref().filter(|_| shown).map(|w| &*w.window);
@@ -208,15 +208,20 @@ impl Host {
     }
 
     pub(in crate::window) fn on_shortcuts_inhibit_focus(&mut self, focused: bool) {
-        let shown = self.life.shown() && !self.life.finished();
-        let minimized = self.win.as_ref().is_some_and(|w| w.minimized());
+        let shown = self.life.shown() && !self.life.finished() && !self.gpu_loss_failed();
+        let minimized = !focused && self.win.as_ref().is_some_and(|w| w.minimized());
         let window = self.win.as_ref().filter(|_| shown && !minimized).map(|w| &*w.window);
+        if focused && shown {
+            // Restoration on macOS can emit `Focused(true)` without a `Resized` event; clear
+            // any prior minimized latch before re-acquiring on focus.
+            let _ = self.shortcuts_inhibit.set_minimized(false, window, self.wayland);
+        }
         let status = self.shortcuts_inhibit.set_focused(focused && shown && !minimized, window, self.wayland);
         self.sync_shortcuts_inhibit_runtime_status(status);
     }
 
     pub(in crate::window) fn on_shortcuts_inhibit_minimized(&mut self, minimized: bool) {
-        let shown = self.life.shown() && !self.life.finished();
+        let shown = self.life.shown() && !self.life.finished() && !self.gpu_loss_failed();
         let window = self.win.as_ref().filter(|_| shown).map(|w| &*w.window);
         let status = self.shortcuts_inhibit.set_minimized(minimized, window, self.wayland);
         self.sync_shortcuts_inhibit_runtime_status(status);

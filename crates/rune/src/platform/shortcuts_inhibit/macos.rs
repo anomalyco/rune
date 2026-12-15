@@ -405,6 +405,7 @@ mod native {
             };
             if tap.is_null() {
                 // Re-check trust silently in case permission was revoked concurrently.
+                // SAFETY: `AXIsProcessTrusted` is safe and never presents UI.
                 if unsafe { AXIsProcessTrusted() } == 0 {
                     return Err(AcquireError::PermissionRequired);
                 }
