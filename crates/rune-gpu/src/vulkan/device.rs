@@ -3,7 +3,6 @@
 //! extension dependency gating (P1-9), and external dmabuf / AHardwareBuffer raw import.
 
 use core::ffi::{CStr, c_char};
-use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -24,24 +23,15 @@ use super::pipeline::{
 };
 use super::readback::{UploadRing, VulkanBuffer};
 use super::sync::{RetainedObject, VulkanQueue, VulkanSync};
+use crate::error_hub::{DeviceLostCallback, ErrorHub, ErrorScopeGuard, UncapturedErrorHandler};
+pub use crate::types::DeviceKey;
 use crate::types::{
-    BindGroupLayoutEntry, BufferDescriptor, DeviceDescriptor, Extent3d, Label, PollStatus,
-    PollType, SamplerDescriptor, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+    AdapterInfo, BindGroupLayoutEntry, BufferDescriptor, DeviceDescriptor, DeviceLostReason,
+    ErrorFilter, ExternalTextureDescriptor, Extent3d, Features, InternalCounters, Label, Limits,
+    Origin3d, PollStatus, PollType, QuerySetDescriptor, SamplerDescriptor, TexelCopyTextureInfo,
+    TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
     TextureViewDescriptor, TextureViewDimension,
 };
-
-static NEXT_DEVICE_KEY: AtomicU64 = AtomicU64::new(1);
-
-/// Process-unique non-zero device identity replacing `as_hal` pointer hacks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DeviceKey(pub NonZeroU64);
-
-impl DeviceKey {
-    fn next() -> Self {
-        let id = NEXT_DEVICE_KEY.fetch_add(1, Ordering::Relaxed);
-        Self(NonZeroU64::new(id.max(1)).expect("non-zero DeviceKey"))
-    }
-}
 
 /// Tracked layout, stage, and access mask for one `(mip, layer)` image subresource (P1-1, P1-2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,8 +111,15 @@ pub struct VulkanDeviceShared {
     pub has_descriptor_binding_partially_bound: bool,
     pub maintenance1: Maintenance1Source,
     pub swapchain_loader: khr::swapchain::Device,
-    lost: AtomicBool,
+    hardware_lost: AtomicBool,
     error_gen: AtomicU64,
+    pub(crate) adapter_info: AdapterInfo,
+    pub(crate) features: Features,
+    pub(crate) limits: Limits,
+    pub(crate) error_hub: Arc<ErrorHub>,
+    pub(crate) counters: super::query::VulkanCounters,
+    /// Active acquired swapchain frame shared between `Surface`, `Device`, and `Queue` (P1-1).
+    pub(crate) active_surface: Mutex<Option<Arc<Mutex<Option<super::swapchain::VulkanSurfaceTexture>>>>>,
     pub(crate) queue_lock: Mutex<()>,
     pub(crate) submit_lock: Mutex<()>,
     pub(crate) allocator: VulkanAllocator,
@@ -134,9 +131,35 @@ pub struct VulkanDeviceShared {
 }
 
 impl VulkanDeviceShared {
-    #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.lost.load(Ordering::Acquire) }
-    #[inline] pub fn mark_lost(&self) { self.lost.store(true, Ordering::Release); self.record_error(); }
-    #[inline] #[must_use] pub fn error_gen(&self) -> u64 { self.error_gen.load(Ordering::Acquire) }
+    /// API-visible device loss (true on either hardware `VK_ERROR_DEVICE_LOST` or after
+    /// logical `destroy()` + `poll()`).
+    #[inline] #[must_use] pub fn is_lost(&self) -> bool {
+        self.hardware_lost.load(Ordering::Acquire) || self.error_hub.is_lost()
+    }
+    /// True ONLY on actual hardware `VK_ERROR_DEVICE_LOST` (NOT logical `destroy()`), so
+    /// retirement and shutdown continue waiting for in-flight GPU work after `device.destroy()`.
+    #[inline] #[must_use] pub fn is_hardware_lost(&self) -> bool {
+        self.hardware_lost.load(Ordering::Acquire)
+    }
+    /// Marks hardware device loss WITHOUT invoking user callbacks (safe to call while holding
+    /// internal sync/submit locks; follow with `notify_hardware_lost` after releasing all locks).
+    #[inline] pub fn mark_hardware_lost_locked(&self) {
+        self.hardware_lost.store(true, Ordering::Release);
+        self.error_gen.fetch_add(1, Ordering::AcqRel);
+    }
+    /// Delivers the hardware device-lost callback strictly outside internal sync/submit locks.
+    #[inline] pub fn notify_hardware_lost(&self) {
+        self.hardware_lost.store(true, Ordering::Release);
+        self.error_hub.mark_lost_now(DeviceLostReason::Unknown, "Vulkan device lost");
+    }
+    /// Marks hardware device loss and notifies listeners (caller MUST NOT hold internal sync locks).
+    #[inline] pub fn mark_lost(&self) {
+        self.mark_hardware_lost_locked();
+        self.notify_hardware_lost();
+    }
+    #[inline] #[must_use] pub fn error_gen(&self) -> u64 {
+        self.error_gen.load(Ordering::Acquire).saturating_add(self.error_hub.error_gen())
+    }
     #[inline] pub fn record_error(&self) { self.error_gen.fetch_add(1, Ordering::AcqRel); }
 
     pub(crate) fn recycle_command_pool(&self, pool: VulkanCommandPool) {
@@ -308,8 +331,14 @@ impl VulkanDevice {
             enabled_extensions,
             maintenance1,
             swapchain_loader,
-            lost: AtomicBool::new(false),
+            hardware_lost: AtomicBool::new(false),
             error_gen: AtomicU64::new(0),
+            adapter_info: adapter.get_info(),
+            features: adapter.features(),
+            limits: adapter.limits().clone(),
+            error_hub: ErrorHub::new(),
+            counters: super::query::VulkanCounters::default(),
+            active_surface: Mutex::new(None),
             queue_lock: Mutex::new(()),
             submit_lock: Mutex::new(()),
             allocator,
@@ -329,6 +358,27 @@ impl VulkanDevice {
     #[must_use] pub fn error_gen(&self) -> u64 { self.shared.error_gen() }
     #[must_use] pub fn physical_properties(&self) -> &VulkanPhysicalProperties { &self.shared.physical_properties }
     #[must_use] pub fn raw(&self) -> &ash::Device { &self.shared.raw }
+    #[must_use] pub fn raw_vk_instance(&self) -> &ash::Instance { &self.shared.instance.raw }
+    #[must_use] pub fn raw_physical_device(&self) -> vk::PhysicalDevice { self.shared.physical_device }
+    #[must_use] pub fn raw_vk_device(&self) -> &ash::Device { &self.shared.raw }
+    #[must_use] pub fn features(&self) -> Features { self.shared.features }
+    #[must_use] pub fn limits(&self) -> Limits { self.shared.limits.clone() }
+    #[must_use] pub fn adapter_info(&self) -> AdapterInfo { self.shared.adapter_info.clone() }
+    #[must_use] pub fn push_error_scope(&self, filter: ErrorFilter) -> ErrorScopeGuard {
+        self.shared.error_hub.push_error_scope(filter)
+    }
+    pub fn on_uncaptured_error(&self, handler: Arc<dyn UncapturedErrorHandler>) {
+        self.shared.error_hub.on_uncaptured_error(handler);
+    }
+    pub fn set_device_lost_callback(&self, cb: DeviceLostCallback) {
+        self.shared.error_hub.set_device_lost_callback(cb);
+    }
+    pub fn destroy(&self) {
+        self.shared.error_hub.destroy();
+    }
+    #[must_use] pub fn get_internal_counters(&self) -> InternalCounters {
+        self.shared.counters.snapshot()
+    }
     #[must_use] pub fn graphics_queue_family(&self) -> u32 { self.shared.graphics_queue_family }
     #[must_use] pub fn uses_timeline_semaphore(&self) -> bool { self.shared.sync.uses_timeline_semaphore() }
     #[must_use] pub fn allocator_stats(&self) -> AllocatorStats { self.shared.allocator.stats() }
@@ -411,6 +461,7 @@ impl VulkanDevice {
                 view_components: vk::ComponentMapping::default(),
                 subresource_states: Mutex::new(vec![ImageAccessState::UNDEFINED; subresources]),
                 last_used_serial: AtomicU64::new(0),
+                _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),
             }),
         })
     }
@@ -461,6 +512,7 @@ impl VulkanDevice {
                 view_components,
                 subresource_states: Mutex::new(vec![ImageAccessState::GENERAL; subresources]),
                 last_used_serial: AtomicU64::new(0),
+                _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),
             }),
         }
     }
@@ -495,6 +547,32 @@ impl VulkanDevice {
 
     pub fn create_shader_spv_bytes(&self, bytes: &[u8]) -> Result<VulkanShaderModule, ShaderError> {
         VulkanShaderModule::from_spv_bytes(&self.shared, bytes)
+    }
+
+    /// Creates a shader module from WGSL source or `"b3:<64-hex>"` sentinel via offline
+    /// precompiled `builtin_spv` archives.
+    pub fn create_shader_wgsl(&self, wgsl: &str) -> Result<VulkanShaderModule, VulkanError> {
+        let Some(words) = crate::builtin_spv::lookup_builtin_spv(wgsl) else {
+            return Err(VulkanError::Unsupported(
+                "WGSL source not found in precompiled builtin_spv archive",
+            ));
+        };
+        Ok(VulkanShaderModule::from_spv(&self.shared, words)?)
+    }
+
+    pub fn create_query_set(
+        &self,
+        desc: &QuerySetDescriptor<Label<'_>>,
+    ) -> Result<super::query::VulkanQuerySet, VulkanError> {
+        super::query::VulkanQuerySet::new(&self.shared, desc)
+    }
+
+    pub fn create_external_texture(
+        &self,
+        desc: &ExternalTextureDescriptor<Label<'_>>,
+        planes: &[&VulkanTextureView],
+    ) -> Result<super::query::VulkanExternalTexture, VulkanError> {
+        super::query::VulkanExternalTexture::new(&self.shared, desc, planes)
     }
 
     pub fn create_pipeline_cache(&self, initial_data: Option<&[u8]>) -> Result<VulkanPipelineCache, VulkanError> {
@@ -543,6 +621,7 @@ impl VulkanDevice {
     }
 
     pub fn poll(&self, poll_type: PollType<u64>) -> Result<PollStatus, VulkanError> {
+        self.shared.error_hub.fire_pending_destroy_on_poll();
         match poll_type {
             PollType::Poll => {
                 let completed = self.shared.sync.poll_completed(&self.shared)?;
@@ -584,6 +663,7 @@ pub(crate) struct VulkanTextureInner {
     pub(crate) view_components: vk::ComponentMapping,
     pub(crate) subresource_states: Mutex<Vec<ImageAccessState>>,
     pub(crate) last_used_serial: AtomicU64,
+    pub(crate) _live: Option<super::query::VkLive>,
 }
 
 impl VulkanTextureInner {
@@ -634,6 +714,15 @@ impl VulkanTexture {
     #[must_use] pub fn raw(&self) -> vk::Image { self.inner.raw }
     #[must_use] pub fn format(&self) -> TextureFormat { self.inner.format }
     #[must_use] pub fn extent(&self) -> Extent3d { self.inner.extent }
+    #[must_use] pub fn size(&self) -> Extent3d { self.inner.extent }
+    #[must_use] pub fn width(&self) -> u32 { self.inner.extent.width }
+    #[must_use] pub fn height(&self) -> u32 { self.inner.extent.height }
+    #[must_use] pub fn depth_or_array_layers(&self) -> u32 { self.inner.extent.depth_or_array_layers }
+    #[must_use] pub fn dimension(&self) -> TextureDimension { self.inner.dimension }
+    #[must_use] pub fn as_image_copy(&self) -> TexelCopyTextureInfo<&Self> {
+        TexelCopyTextureInfo { texture: self, mip_level: 0, origin: Origin3d::ZERO, aspect: TextureAspect::All }
+    }
+    pub fn destroy(&self) {}
     #[must_use] pub fn mip_level_count(&self) -> u32 { self.inner.mip_level_count }
     #[must_use] pub fn array_layer_count(&self) -> u32 { self.inner.array_layer_count }
     #[must_use] pub fn sample_count(&self) -> u32 { self.inner.sample_count }
@@ -687,6 +776,7 @@ impl VulkanTexture {
                 base_array_layer: desc.base_array_layer,
                 array_layer_count: layer_count,
                 last_used_serial: AtomicU64::new(0),
+                _live: super::query::VkLive::new(&self.inner.shared.counters.texture_views),
             }),
         })
     }

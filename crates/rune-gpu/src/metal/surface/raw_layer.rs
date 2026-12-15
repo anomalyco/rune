@@ -157,7 +157,7 @@ fn from_retained_layer(root_layer: Retained<CALayer>) -> Retained<CAMetalLayer> 
 /// # Safety
 ///
 /// `layer_ptr` must point to a valid, live `CALayer`.
-pub(super) unsafe fn from_ca_layer(layer_ptr: NonNull<c_void>) -> Retained<CAMetalLayer> {
+pub(in crate::metal) unsafe fn from_ca_layer(layer_ptr: NonNull<c_void>) -> Retained<CAMetalLayer> {
     // SAFETY: caller guarantees `layer_ptr` points to a valid live `CALayer`.
     let root_layer: &CALayer = unsafe { layer_ptr.cast().as_ref() };
 
@@ -185,7 +185,7 @@ pub(super) unsafe fn from_ca_layer(layer_ptr: NonNull<c_void>) -> Retained<CAMet
 /// # Safety
 ///
 /// `ns_view_ptr` must point to a valid, live `NSView`.
-pub(super) unsafe fn from_ns_view(ns_view_ptr: NonNull<c_void>) -> Retained<CAMetalLayer> {
+pub(in crate::metal) unsafe fn from_ns_view(ns_view_ptr: NonNull<c_void>) -> Retained<CAMetalLayer> {
     let _mtm = MainThreadMarker::new().expect("can only access NSView on the main thread");
 
     // SAFETY: caller guarantees `ns_view_ptr` points to a valid live `NSView` (`NSObject` subclass).
@@ -216,7 +216,7 @@ pub(super) unsafe fn from_ns_view(ns_view_ptr: NonNull<c_void>) -> Retained<CAMe
 /// # Safety
 ///
 /// `ui_view_ptr` must point to a valid, live `UIView`.
-pub(super) unsafe fn from_ui_view(ui_view_ptr: NonNull<c_void>) -> Retained<CAMetalLayer> {
+pub(in crate::metal) unsafe fn from_ui_view(ui_view_ptr: NonNull<c_void>) -> Retained<CAMetalLayer> {
     let _mtm = MainThreadMarker::new().expect("can only access UIView on the main thread");
 
     // SAFETY: caller guarantees `ui_view_ptr` points to a valid live `UIView` (`NSObject` subclass).

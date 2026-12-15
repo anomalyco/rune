@@ -96,7 +96,7 @@ fn resolve_builtin_fn(shared: &Shared, key: &str) -> Result<Obj<dyn objc2_metal:
 /// Lazily compiles and caches per-slot 4-byte `BGR10_XR` / `BGR10_XR_sRGB` Metal pipeline states
 /// for single-sample pipelines targeting `wgpu::TextureFormat::Rgba16Float` on `Apple3+` devices.
 #[derive(Debug)]
-struct XrSpecializer {
+pub(super) struct XrSpecializer {
     descriptor: Mutex<Retained<MTLRenderPipelineDescriptor>>,
     functions: XrFunctions,
     /// Weak handle to the `MTLBinaryArchive` cache passed at creation so XR specializations hit
@@ -213,7 +213,7 @@ pub(crate) struct PipelineRaw {
     /// `None` when pipeline creation failed inside an active wgpu error scope.
     pub(super) state: Option<Obj<dyn MTLRenderPipelineState>>,
     /// Present only for valid pipelines targeting `Rgba16Float` on `Apple3+` devices.
-    xr: Option<Box<XrSpecializer>>,
+    pub(super) xr: Option<Box<XrSpecializer>>,
     pub(super) depth_stencil: Option<(Obj<dyn MTLDepthStencilState>, wgpu::DepthBiasState)>,
     pub(super) layout: Arc<LayoutRaw>,
     pub(super) primitive: MTLPrimitiveType,
@@ -227,7 +227,7 @@ pub(crate) struct PipelineRaw {
     pub(super) writes_stencil: bool,
     /// Per stage, the `(binding, array_index)` entries whose lengths its sizes buffer holds.
     pub(super) sized: [Vec<(ResourceBinding, u32)>; 2],
-    _live: Option<Live>,
+    pub(super) _live: Option<Live>,
 }
 send_sync!(PipelineRaw);
 

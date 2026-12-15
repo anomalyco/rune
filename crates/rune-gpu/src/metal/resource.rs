@@ -115,7 +115,7 @@ pub(crate) struct ViewRaw {
 
 pub(crate) struct MetalView {
     pub(super) raw: Arc<ViewRaw>,
-    shared: Option<Arc<Shared>>,
+    pub(super) shared: Option<Arc<Shared>>,
 }
 impl Drop for MetalView { fn drop(&mut self) { super::pool::drop_view(&mut self.raw, &mut self.shared); } }
 
@@ -238,7 +238,7 @@ impl BufferRaw {
         };
     }
 
-    fn range(self: Arc<Self>, range: Range<u64>) -> MappedRange {
+    pub(super) fn range(self: Arc<Self>, range: Range<u64>) -> MappedRange {
         assert!(range.start <= range.end && range.end <= self.size, "a mapped range past the end of a buffer");
         // SAFETY: in bounds, checked above.
         let at = unsafe { self.contents.add(range.start as usize) };
@@ -395,7 +395,7 @@ impl TextureRaw {
         shared.wait_texture_idle(uses)
     }
 
-    fn view_dimension(&self) -> wgpu::TextureViewDimension {
+    pub(super) fn view_dimension(&self) -> wgpu::TextureViewDimension {
         match self.dimension {
             wgpu::TextureDimension::D1 => wgpu::TextureViewDimension::D1,
             wgpu::TextureDimension::D2 if self.layers > 1 => wgpu::TextureViewDimension::D2Array,

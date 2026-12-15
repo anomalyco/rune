@@ -260,3 +260,202 @@ impl MetalPass {
         Self::new(rec, Some(raw), context, compact_xr, keep, bindings, occlusion)
     }
 }
+
+pub(in crate::metal) struct DirectColorAttachment<'a> {
+    pub view: &'a MetalView,
+    pub depth_slice: Option<u32>,
+    pub resolve_target: Option<&'a MetalView>,
+    pub ops: wgpu::Operations<wgpu::Color>,
+}
+
+pub(in crate::metal) struct DirectDepthStencilAttachment<'a> {
+    pub view: &'a MetalView,
+    pub depth_ops: Option<wgpu::Operations<f32>>,
+    pub stencil_ops: Option<wgpu::Operations<u32>>,
+}
+
+pub(in crate::metal) struct DirectRenderPassDesc<'a> {
+    pub label: Option<&'a str>,
+    pub color_attachments: &'a [Option<DirectColorAttachment<'a>>],
+    pub depth_stencil_attachment: Option<DirectDepthStencilAttachment<'a>>,
+    pub timestamp_writes: Option<(&'a query::QuerySet, Option<u32>, Option<u32>)>,
+    pub occlusion_query_set: Option<&'a query::QuerySet>,
+    pub multiview_mask: Option<std::num::NonZeroU32>,
+}
+
+fn direct_view_matches_sub(v: &MetalView, tex: &Arc<TextureRaw>, sub: Subresource) -> bool {
+    v.raw.texture.as_ref().is_some_and(|t| Arc::ptr_eq(t, tex))
+        && v.raw.range.base_mip == sub.mip
+        && v.raw.range.base_layer == sub.layer
+}
+
+impl MetalPass {
+    /// Opens a real native `MTLRenderCommandEncoder` directly from concrete `MetalView`
+    /// attachments with zero `wgpu::custom::Dispatch*` vtables.
+    pub(in crate::metal) fn begin_direct(
+        rec: Arc<Mutex<Rec>>,
+        desc: &DirectRenderPassDesc<'_>,
+    ) -> Self {
+        let shared = rec.lock().shared_arc();
+        let max_color_attachments = shared.max_color_attachments;
+        if desc.color_attachments.len() > max_color_attachments {
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                super::super::unsupported_message(format_args!(
+                    "more than {max_color_attachments} color attachments"
+                )),
+            );
+            return Self::invalid(rec);
+        }
+        let valid_colors = desc.color_attachments.iter().flatten().all(|a| {
+            a.view.raw.raw.is_some() && a.resolve_target.is_none_or(|r| r.raw.raw.is_some())
+        });
+        let valid_ds = desc
+            .depth_stencil_attachment
+            .as_ref()
+            .is_none_or(|ds| ds.view.raw.raw.is_some());
+        if !(valid_colors && valid_ds) {
+            return Self::invalid(rec);
+        }
+        let mut d = shared.pool.lease_render_pass_desc();
+        let mut keep = shared.keep_list();
+        let mut drawable = false;
+        if !query::attach_render_timestamps_direct(&shared, d.raw(), &mut keep, desc.timestamp_writes) {
+            shared.recycle(keep);
+            return Self::invalid(rec);
+        }
+        if desc.timestamp_writes.is_some() && shared.counter_caps.timestamp_stage {
+            d.mark_timestamps();
+        }
+        let Ok(occlusion) = query::attach_render_occlusion_direct(&shared, d.raw(), &mut keep, desc.occlusion_query_set) else {
+            shared.recycle(keep);
+            return Self::invalid(rec);
+        };
+        if occlusion.is_some() {
+            d.mark_occlusion();
+        }
+        let is_attached = |tex: &Arc<TextureRaw>, sub: Subresource| {
+            desc.color_attachments.iter().flatten().any(|a| {
+                direct_view_matches_sub(a.view, tex, sub)
+                    || a.resolve_target
+                        .is_some_and(|r| direct_view_matches_sub(r, tex, sub))
+            }) || desc
+                .depth_stencil_attachment
+                .as_ref()
+                .is_some_and(|ds| direct_view_matches_sub(ds.view, tex, sub))
+        };
+        if !flush_pass_pending_discards(&rec, is_attached) {
+            shared.recycle(keep);
+            return Self::invalid(rec);
+        }
+        let mut color_formats = [None; MAX_COLOR_ATTACHMENTS];
+        let mut compact_xr = [None; MAX_COLOR_ATTACHMENTS];
+        let mut sample_count = None;
+        for (i, attachment) in desc.color_attachments.iter().enumerate() {
+            let Some(attachment) = attachment else { continue };
+            let target = attachment.view.raw.clone();
+            if i < MAX_COLOR_ATTACHMENTS {
+                color_formats[i] = Some(target.format);
+                compact_xr[i] = super::super::format::compact_format_of_mtl(target.mtl_format);
+            }
+            sample_count.get_or_insert(target.sample_count.max(1));
+            let resolve = attachment.resolve_target.map(|r| r.raw.clone());
+            d.mark_color(i);
+            // SAFETY: `i < desc.color_attachments.len() <= max_color_attachments <= 8`.
+            let color = unsafe { d.raw().colorAttachments().objectAtIndexedSubscript(i) };
+            color.setTexture(target.raw.as_deref());
+            if let Some(slice) = attachment.depth_slice {
+                color.setDepthPlane(slice as usize);
+            }
+            if let Some(resolve) = &resolve {
+                color.setResolveTexture(resolve.raw.as_deref());
+            }
+            let load_op = resolve_lazy_load_op(
+                &rec,
+                &target,
+                attachment.ops.load,
+                attachment.ops.store,
+                wgpu::Color::TRANSPARENT,
+            );
+            color.setLoadAction(load_action(load_op, |c| {
+                color.setClearColor(MTLClearColor {
+                    red: c.r,
+                    green: c.g,
+                    blue: c.b,
+                    alpha: c.a,
+                });
+            }));
+            color.setStoreAction(store_action(attachment.ops.store, resolve.is_some()));
+            drawable |= target.drawable;
+            retain_view(&mut keep, target);
+            if let Some(resolve) = resolve {
+                drawable |= resolve.drawable;
+                retain_view(&mut keep, resolve);
+            }
+        }
+        let mut ds_format = None;
+        let (mut depth_read_only, mut stencil_read_only) = (false, false);
+        if let Some(ds) = &desc.depth_stencil_attachment {
+            let target = ds.view.raw.clone();
+            ds_format = Some(target.format);
+            sample_count.get_or_insert(target.sample_count.max(1));
+            depth_read_only = !target.format.has_depth_aspect() || ds.depth_ops.is_none();
+            stencil_read_only = !target.format.has_stencil_aspect() || ds.stencil_ops.is_none();
+            let has_depth = target.format.has_depth_aspect()
+                && target.aspect != wgpu::TextureAspect::StencilOnly;
+            let has_stencil = target.format.has_stencil_aspect()
+                && target.aspect != wgpu::TextureAspect::DepthOnly;
+            if has_depth {
+                let (load_op, store_op) = ds
+                    .depth_ops
+                    .map_or((wgpu::LoadOp::Load, wgpu::StoreOp::Store), |o| (o.load, o.store));
+                let load_op = resolve_lazy_load_op(&rec, &target, load_op, store_op, 0.0);
+                d.mark_depth();
+                let depth = d.raw().depthAttachment();
+                depth.setTexture(target.raw.as_deref());
+                depth.setLoadAction(load_action(load_op, |v| depth.setClearDepth(f64::from(v))));
+                depth.setStoreAction(store_action(store_op, false));
+            }
+            if has_stencil {
+                let (mut load_op, store_op) = ds
+                    .stencil_ops
+                    .map_or((wgpu::LoadOp::Load, wgpu::StoreOp::Store), |o| (o.load, o.store));
+                if !has_depth {
+                    load_op = resolve_lazy_load_op(&rec, &target, load_op, store_op, 0);
+                }
+                d.mark_stencil();
+                let stencil = d.raw().stencilAttachment();
+                stencil.setTexture(target.raw.as_deref());
+                stencil.setLoadAction(load_action(load_op, |v| stencil.setClearStencil(v)));
+                stencil.setStoreAction(store_action(store_op, false));
+            }
+            retain_view(&mut keep, target);
+        }
+        let Some((raw, keep)) = open_pass_encoder(
+            &rec,
+            &shared,
+            keep,
+            desc.label,
+            "render",
+            drawable,
+            |cb| shared.render_encoder(cb, d.raw()),
+        ) else {
+            return Self::invalid(rec);
+        };
+        drop(d);
+        let context = PassContext::new(
+            &color_formats[..desc.color_attachments.len().min(MAX_COLOR_ATTACHMENTS)],
+            ds_format,
+            sample_count.unwrap_or(1),
+            desc.multiview_mask,
+            depth_read_only,
+            stencil_read_only,
+        );
+        #[cfg(debug_assertions)]
+        raw.setLabel(Some(&NSString::from_str(
+            desc.label.unwrap_or("rune metal render pass"),
+        )));
+        let bindings = shared.pool.take_pass_bindings();
+        Self::new(rec, Some(raw), context, compact_xr, keep, bindings, occlusion)
+    }
+}
