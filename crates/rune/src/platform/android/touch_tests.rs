@@ -415,6 +415,8 @@ fn android_wheel_scrolls_vertical_horizontal_custom_handler_wheel_line_and_ctrl_
     send(&mut rt, 100.0, 400.0, 0.0, 1.0, 64.0, 64.0, META_CTRL_MASK);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.magnifies.len(), 1, "Ctrl+wheel must reach on_magnify");
+    assert!(rt.state.magnifies[0].wheel && rt.state.magnifies[0].ticks == Some(1.0));
+    assert!((rt.state.magnifies[0].delta - 0.2).abs() < 1e-5);
     assert_eq!(rt.state.wheels.len(), 3, "consumed Ctrl+wheel pinch must not also deliver on_wheel");
 }
 

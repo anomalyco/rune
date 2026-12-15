@@ -16,6 +16,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use rune_update::feed::MAX_MANIFEST_BYTES;
 use rune_update::model::{Checksum, PatchFormat};
+use rune_update::packaging::bundle_receipt::{
+    FromBundleSpec, ingest_bundle_specs, parse_from_bundle_spec,
+};
 use rune_update::packaging::manifest::{
     DeltaArtifactInput, ManifestBuildInput, TargetArtifactInput, build_and_sign_manifest,
     generate_keypair, sha256_reader,
@@ -54,6 +57,8 @@ Required options:
   --sequence <u64>            Monotonic release sequence number
   --target <key>=<file>[@<url>]
                               Target artifact to hash and include (repeatable)
+  --from-bundle <path>[@<url-base>]
+                              Ingest <stem>.bundle.json artifacts (repeatable)
   --key-env <VAR>             Read base64 Ed25519 signing seed from env var
   --key-file <path>           Read base64 Ed25519 signing seed from file
                               (--key-env and --key-file are mutually exclusive)
@@ -213,6 +218,7 @@ fn run_manifest(
     let mut notes_text: Option<String> = None;
     let mut notes_file: Option<PathBuf> = None;
     let mut target_specs: Vec<TargetSpec> = Vec::new();
+    let mut bundle_specs: Vec<FromBundleSpec> = Vec::new();
     let mut patch_specs: Vec<PatchSpec> = Vec::new();
     let mut key_env: Option<String> = None;
     let mut key_file: Option<PathBuf> = None;
@@ -281,6 +287,10 @@ fn run_manifest(
                 let val = next_flag_value(args, &mut i, inline, flag)?;
                 target_specs.push(parse_target_spec(val)?);
             }
+            "--from-bundle" => {
+                let val = next_flag_value(args, &mut i, inline, flag)?;
+                bundle_specs.push(parse_from_bundle_spec(val).map_err(CliError::Usage)?);
+            }
             "--patch" => {
                 let val = next_flag_value(args, &mut i, inline, flag)?;
                 patch_specs.push(parse_patch_spec(val)?);
@@ -309,11 +319,14 @@ fn run_manifest(
     let app = require_opt(app, "--app")?;
     let artifact = require_opt(artifact, "--artifact")?;
     let channel = require_opt(channel, "--channel")?;
-    let version = require_opt(version, "--version")?;
+    if bundle_specs.is_empty() && version.is_none() {
+        return Err(CliError::Usage("missing required --version option".to_owned()));
+    }
     let sequence = require_opt(sequence, "--sequence")?;
-    if target_specs.is_empty() {
+    if target_specs.is_empty() && bundle_specs.is_empty() {
         return Err(CliError::Usage(
-            "at least one --target <key>=<file>[@<url>] is required".to_owned(),
+            "at least one --target <key>=<file>[@<url>] or --from-bundle <path> is required"
+                .to_owned(),
         ));
     }
 
@@ -332,8 +345,22 @@ fn run_manifest(
 
     let signing_seed = load_signing_seed(key_env.as_deref(), key_file.as_deref(), env_lookup)?;
 
-    let mut target_index = HashMap::with_capacity(target_specs.len());
-    let mut targets = Vec::with_capacity(target_specs.len());
+    let (mut targets, bundle_version) =
+        ingest_bundle_specs(&bundle_specs).map_err(|e| CliError::Runtime(e.to_string()))?;
+    let mut target_index: HashMap<String, usize> = targets
+        .iter()
+        .enumerate()
+        .map(|(idx, t)| (t.target_key.clone(), idx))
+        .collect();
+    if let (Some(explicit), Some(from_bundle)) = (version.as_deref(), bundle_version.as_deref())
+        && explicit != from_bundle
+    {
+        return Err(CliError::Usage(format!(
+            "conflicting --version '{explicit}' vs --from-bundle version '{from_bundle}'"
+        )));
+    }
+    let version = require_opt(version.or(bundle_version), "--version")?;
+
     for spec in target_specs {
         if target_index.contains_key(&spec.target_key) {
             return Err(CliError::Usage(format!(
@@ -342,8 +369,7 @@ fn run_manifest(
             )));
         }
         let (size, checksum) = hash_artifact_file(&spec.file)?;
-        let idx = targets.len();
-        target_index.insert(spec.target_key.clone(), idx);
+        target_index.insert(spec.target_key.clone(), targets.len());
         targets.push(TargetArtifactInput {
             target_key: spec.target_key,
             url: spec.url,
@@ -733,61 +759,38 @@ fn write_and_sync(file: &mut File, bytes: &[u8]) -> io::Result<()> {
 fn write_secret_file(dest: &Path, bytes: &[u8], force: bool) -> Result<(), CliError> {
     ensure_parent_dir(dest)?;
     if !force {
-        let mut file = open_create_new_file(dest, true).map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                CliError::Runtime(format!(
-                    "refusing to overwrite existing seed file '{}' (pass --force to overwrite)",
-                    dest.display()
-                ))
-            } else {
-                CliError::Runtime(format!("creating seed file '{}': {e}", dest.display()))
-            }
+        let mut file = open_create_new_file(dest, true).map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => CliError::Runtime(format!(
+                "refusing to overwrite existing seed file '{}' (pass --force to overwrite)",
+                dest.display()
+            )),
+            _ => CliError::Runtime(format!("creating seed file '{}': {e}", dest.display())),
         })?;
         if let Err(e) = write_and_sync(&mut file, bytes) {
             drop(file);
             drop(std::fs::remove_file(dest));
-            return Err(CliError::Runtime(format!(
-                "writing seed file '{}': {e}",
-                dest.display()
-            )));
+            return Err(CliError::Runtime(format!("writing seed file '{}': {e}", dest.display())));
         }
         return Ok(());
     }
     write_atomic_file(dest, bytes, true, "seed file")
 }
 
-fn write_atomic_file(
-    dest: &Path,
-    bytes: &[u8],
-    restricted: bool,
-    label: &str,
-) -> Result<(), CliError> {
+fn write_atomic_file(dest: &Path, bytes: &[u8], restricted: bool, label: &str) -> Result<(), CliError> {
     ensure_parent_dir(dest)?;
     let tmp = sibling_temp_path(dest);
-    let mut file = open_create_new_file(&tmp, restricted).map_err(|e| {
-        CliError::Runtime(format!(
-            "creating temporary {label} '{}': {e}",
-            tmp.display()
-        ))
-    })?;
+    let mut file = open_create_new_file(&tmp, restricted)
+        .map_err(|e| CliError::Runtime(format!("creating temporary {label} '{}': {e}", tmp.display())))?;
     if let Err(e) = write_and_sync(&mut file, bytes) {
         drop(file);
         drop(std::fs::remove_file(&tmp));
-        return Err(CliError::Runtime(format!(
-            "writing temporary {label} '{}': {e}",
-            tmp.display()
-        )));
+        return Err(CliError::Runtime(format!("writing temporary {label} '{}': {e}", tmp.display())));
     }
     drop(file);
-    if let Err(e) = std::fs::rename(&tmp, dest) {
+    std::fs::rename(&tmp, dest).map_err(|e| {
         drop(std::fs::remove_file(&tmp));
-        return Err(CliError::Runtime(format!(
-            "renaming temporary {label} '{}' to '{}': {e}",
-            tmp.display(),
-            dest.display()
-        )));
-    }
-    Ok(())
+        CliError::Runtime(format!("renaming temporary {label} '{}' to '{}': {e}", tmp.display(), dest.display()))
+    })
 }
 
 #[cfg(test)]

@@ -770,6 +770,7 @@ fn ctrl_wheel_line_delta_uses_chrome_notch_step_and_keeps_pixel_delta_scale() {
         rt.state.pinches[4],
     );
     assert!(fwd.wheel && back.wheel && px.wheel && page.wheel && zero_lines.wheel);
+    assert_eq!((fwd.ticks, back.ticks, px.ticks, page.ticks, zero_lines.ticks), (Some(1.0), Some(-1.0), None, Some(1.0), Some(1.0)));
     assert!((fwd.delta - 0.2).abs() < 1e-5, "forward notch delta should be +0.2, got {}", fwd.delta);
     assert!(((1.0 + fwd.delta) * (1.0 + back.delta) - 1.0).abs() < 1e-5, "forward + backward must round-trip: fwd={}, back={}", fwd.delta, back.delta);
     assert!((px.delta - 0.1).abs() < 1e-5, "PixelDelta keeps dy / 200.0, got {}", px.delta);
@@ -781,13 +782,13 @@ fn ctrl_wheel_line_delta_uses_chrome_notch_step_and_keeps_pixel_delta_scale() {
 fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify() {
     #[derive(Default)]
     struct S {
-        magnified: Vec<(f32, bool)>,
+        magnified: Vec<(f32, bool, Option<f32>)>,
     }
     fn view(_: &S, _: &mut Cx<S>) -> El {
         col()
             .size(200.0, 200.0)
             .on_magnify(|s: &mut S, ev, _| {
-                s.magnified.push((ev.delta, ev.wheel));
+                s.magnified.push((ev.delta, ev.wheel, ev.ticks));
                 true
             })
             .child(
@@ -796,7 +797,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
                     .size(200.0, 200.0)
                     .scroll_xy()
                     .child(el().size(2000.0, 2000.0).on_magnify(|s: &mut S, ev, _| {
-                        s.magnified.push((ev.delta, ev.wheel));
+                        s.magnified.push((ev.delta, ev.wheel, ev.ticks));
                         true
                     })),
             )
@@ -906,8 +907,8 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
     } else {
         assert_eq!((native_ctrl_line, native_ctrl_px), (WheelOutcome::Pinched, WheelOutcome::Pinched));
         assert_eq!(rt.state.magnified.len(), 2);
-        assert!((rt.state.magnified[0].0 - 0.2).abs() < 1e-4 && rt.state.magnified[0].1);
-        assert!((rt.state.magnified[1].0 - 0.12).abs() < 1e-4 && rt.state.magnified[1].1);
+        assert!((rt.state.magnified[0].0 - 0.2).abs() < 1e-4 && rt.state.magnified[0].1 && rt.state.magnified[0].2 == Some(1.0));
+        assert!((rt.state.magnified[1].0 - 0.12).abs() < 1e-4 && rt.state.magnified[1].1 && rt.state.magnified[1].2.is_none());
         assert_eq!(scroll_offset(&rt, "board"), (372.0, 0.0));
     }
 
@@ -941,7 +942,8 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
     rt.frame(0.0);
     assert_eq!(scroll_offset(&rt, "board"), offset_before_pinch);
     assert_eq!(rt.state.magnified.len(), 3);
-    assert!(rt.state.magnified.iter().all(|&(d, w)| d > 0.0 && w));
+    assert!(rt.state.magnified.iter().all(|&(d, w, _)| d > 0.0 && w));
+    assert_eq!([rt.state.magnified[0].2, rt.state.magnified[1].2, rt.state.magnified[2].2], [Some(1.0), None, Some(1.0)]);
 
     // 5. True trackpad pinch (PinchGesture -> magnify) still triggers on_magnify even with Option
     //    or Ctrl+Option held.
@@ -954,7 +956,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
         rt.frame(0.0);
     }
     assert_eq!(rt.state.magnified.len(), 6);
-    assert!(rt.state.magnified.iter().all(|&(_, w)| !w));
+    assert!(rt.state.magnified.iter().all(|&(_, w, t)| !w && t.is_none()));
     assert!((rt.state.magnified[1].0 - 0.15).abs() < 1e-5);
     assert!((rt.state.magnified[4].0 - 0.15).abs() < 1e-5);
 }

@@ -17,6 +17,102 @@ pub struct ProductIdentity {
     pub companion_dll: Option<String>,
 }
 
+/// Windows file-type / document association registered under `HKCU\Software\Classes`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "runtime", feature = "win-install"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct WinFileAssoc {
+    /// File extension without leading dot (e.g. `"md"` or `"rune"`).
+    pub ext: String,
+    /// Optional MIME content type (e.g. `"text/markdown"`).
+    #[cfg_attr(any(feature = "runtime", feature = "win-install"), serde(default))]
+    pub mime: String,
+    /// Optional ProgID written under `HKCU\Software\Classes\<prog_id>`.
+    /// Defaults to `<app_id>.<ext>` when empty.
+    #[cfg_attr(any(feature = "runtime", feature = "win-install"), serde(default))]
+    pub prog_id: String,
+    /// Optional human-readable file type description shown in Explorer.
+    #[cfg_attr(any(feature = "runtime", feature = "win-install"), serde(default))]
+    pub description: String,
+    /// Optional document role (e.g. `"Editor"`, `"Viewer"`).
+    #[cfg_attr(any(feature = "runtime", feature = "win-install"), serde(default))]
+    pub role: String,
+}
+
+impl WinFileAssoc {
+    /// Creates a file-type association for `ext` (leading dot optional) with an explicit `prog_id`.
+    pub fn new(ext: impl Into<String>, prog_id: impl Into<String>) -> Self {
+        Self {
+            ext: normalize_ext(&ext.into()),
+            mime: String::new(),
+            prog_id: prog_id.into(),
+            description: String::new(),
+            role: String::new(),
+        }
+    }
+
+    pub fn with_mime(mut self, mime: impl Into<String>) -> Self {
+        self.mime = mime.into();
+        self
+    }
+
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = description.into();
+        self
+    }
+
+    pub fn with_role(mut self, role: impl Into<String>) -> Self {
+        self.role = role.into();
+        self
+    }
+
+    /// Returns the lowercased extension with any leading `.` and surrounding whitespace removed.
+    pub fn normalized_ext(&self) -> String {
+        normalize_ext(&self.ext)
+    }
+
+    /// Returns the effective ProgID (`self.prog_id`, or `<app_id>.<ext>` when blank).
+    pub fn effective_prog_id(&self, app_id: &str) -> String {
+        let trimmed = self.prog_id.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_owned()
+        } else {
+            let ext = self.normalized_ext();
+            if ext.is_empty() {
+                String::new()
+            } else {
+                format!("{app_id}.{ext}")
+            }
+        }
+    }
+
+    /// Returns the human-readable description (`self.description`, or `<app_name> <EXT> File`).
+    pub fn effective_description(&self, app_name: &str) -> String {
+        let trimmed = self.description.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_owned()
+        } else {
+            let ext = self.normalized_ext().to_ascii_uppercase();
+            format!("{app_name} {ext} File")
+        }
+    }
+}
+
+fn normalize_ext(raw: &str) -> String {
+    raw.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
+fn normalize_scheme(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_sep = trimmed
+        .strip_suffix("://")
+        .or_else(|| trimmed.strip_suffix(':'))
+        .unwrap_or(trimmed);
+    without_sep.to_ascii_lowercase()
+}
+
 /// Complete, app-agnostic Windows installation specification.
 ///
 /// Contains zero hardcoded application names, channels, or `option_env!` reads: every executable
@@ -37,8 +133,12 @@ pub struct ProductSpec {
     pub family_prefix: String,
     /// Additional exact uninstall key names belonging to the same application family.
     pub family_ids: Vec<String>,
-    /// URL protocol scheme name (lowercased, without `://`).
+    /// Primary URL protocol scheme name (lowercased, without `://`).
     pub scheme: String,
+    /// Additional URL protocol scheme names registered alongside [`Self::scheme`].
+    pub extra_schemes: Vec<String>,
+    /// File-type / document associations registered under `HKCU\Software\Classes`.
+    pub file_types: Vec<WinFileAssoc>,
     /// Build version string displayed in Apps & features and PE resources.
     pub version: String,
     /// Executable filename in the install root (e.g. `"my-app.exe"`).
@@ -88,6 +188,8 @@ impl ProductSpec {
             family_ids: Vec::new(),
             app_id,
             scheme: slug.clone(),
+            extra_schemes: Vec::new(),
+            file_types: Vec::new(),
             version: version.into(),
             exe: exe.into(),
             companion_dll: None,
@@ -133,8 +235,37 @@ impl ProductSpec {
     }
 
     pub fn with_scheme(mut self, scheme: impl Into<String>) -> Self {
-        self.scheme = scheme.into().to_ascii_lowercase();
+        self.scheme = normalize_scheme(&scheme.into());
         self
+    }
+
+    /// Sets additional URL protocol schemes registered alongside [`Self::scheme`].
+    pub fn with_extra_schemes(mut self, schemes: Vec<String>) -> Self {
+        self.extra_schemes = schemes
+            .into_iter()
+            .map(|s| normalize_scheme(&s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
+    }
+
+    /// Sets file-type / document associations registered under `HKCU\Software\Classes`.
+    pub fn with_file_types(mut self, file_types: Vec<WinFileAssoc>) -> Self {
+        self.file_types = file_types;
+        self
+    }
+
+    /// Returns the deduplicated list of all non-empty URL schemes (`scheme` followed by
+    /// `extra_schemes`, lowercased without `://`).
+    pub fn effective_schemes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in std::iter::once(&self.scheme).chain(self.extra_schemes.iter()) {
+            let norm = normalize_scheme(raw);
+            if !norm.is_empty() && !out.iter().any(|existing: &String| existing == &norm) {
+                out.push(norm);
+            }
+        }
+        out
     }
 
     pub fn with_companion_dll(mut self, dll: impl Into<String>) -> Self {

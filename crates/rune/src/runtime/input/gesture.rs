@@ -372,14 +372,17 @@ impl RuntimeCore {
     /// Positive `ticks` or `dy` moves content down, so the wheel turned away from the user (or the
     /// fingers spread) zooms in, as in a browser.
     pub(crate) fn pinch_wheel(&mut self, x: f32, y: f32, dy: f32, ticks: Option<f32>) -> bool {
-        let delta = match ticks {
-            Some(t) if t != 0.0 => PINCH_WHEEL_STEP.powf(t) - 1.0,
+        if !dy.is_finite() { return false; }
+        let (delta, ticks) = match ticks {
+            Some(t) if t.is_finite() && t != 0.0 => (PINCH_WHEEL_STEP.powf(t) - 1.0, Some(t)),
             Some(_) => return false,
-            None if dy != 0.0 => dy / PINCH_WHEEL,
+            None if dy != 0.0 => (dy / PINCH_WHEEL, None),
             None => return false,
         };
-        if self.gesture_chain(x, y, |g| g.magnify.is_some()).is_empty() { return false; }
-        self.magnify_event(MagnifyEvent::new(delta).at(x, y).wheel(true));
+        if !delta.is_finite() || self.gesture_chain(x, y, |g| g.magnify.is_some()).is_empty() {
+            return false;
+        }
+        self.magnify_event(MagnifyEvent::new(delta).at(x, y).wheel(true).ticks(ticks));
         true
     }
 

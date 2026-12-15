@@ -1,5 +1,6 @@
 //! SVG compilation IR (`CompiledSvg`, `DrawCmd`, `IconPlan`) and top-level entry points.
 
+pub mod canvas;
 pub(crate) mod defs;
 pub(crate) mod elements;
 pub(crate) mod image;
@@ -66,12 +67,13 @@ pub(crate) struct StrokeStyle {
     pub(crate) non_scaling: bool,
 }
 
-/// One shape inside a `<clipPath>`.
+/// One shape inside a `<clipPath>` (optionally intersected with its own nested `clip-path`).
 #[derive(Clone, Debug)]
 pub(crate) struct ClipShape {
     pub(crate) path: PathBuf,
     pub(crate) ctm: Transform,
     pub(crate) rule: Rule,
+    pub(crate) child_clip: Option<Box<ClipPlan>>,
 }
 
 /// Compiled `<clipPath>` (potentially chained to an outer `<clipPath>`).
@@ -85,6 +87,30 @@ pub(crate) struct ClipPlan {
     pub(crate) parent_clip: Option<Box<ClipPlan>>,
 }
 
+impl Drop for ClipPlan {
+    fn drop(&mut self) {
+        let mut stack: Vec<Box<ClipPlan>> = Vec::new();
+        if let Some(p) = self.parent_clip.take() {
+            stack.push(p);
+        }
+        for sh in &mut self.shapes {
+            if let Some(c) = sh.child_clip.take() {
+                stack.push(c);
+            }
+        }
+        while let Some(mut plan) = stack.pop() {
+            if let Some(p) = plan.parent_clip.take() {
+                stack.push(p);
+            }
+            for sh in &mut plan.shapes {
+                if let Some(c) = sh.child_clip.take() {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+}
+
 /// Compiled `<mask>` sub-scene.
 #[derive(Clone, Debug)]
 pub(crate) struct MaskPlan {
@@ -94,6 +120,15 @@ pub(crate) struct MaskPlan {
     pub(crate) owner_ctm: Transform,
     pub(crate) cmds: Vec<DrawCmd>,
     pub(crate) parent_mask: Option<Box<MaskPlan>>,
+}
+
+impl Drop for MaskPlan {
+    fn drop(&mut self) {
+        let mut cur = self.parent_mask.take();
+        while let Some(mut next) = cur {
+            cur = next.parent_mask.take();
+        }
+    }
 }
 
 /// Filter color interpolation space.
@@ -301,7 +336,8 @@ impl CompiledSvg {
             return Err(SvgError::new("invalid icon viewBox"));
         }
         let mut budget = opts.budget.clone();
-        let doc = XmlDoc::parse_fragment(body, &mut budget)?;
+        let mut doc = XmlDoc::parse_fragment(body, &mut budget)?;
+        doc.unwrap_single_svg_root();
         let vb = ViewBox {
             x: vx,
             y: vy,
@@ -342,6 +378,29 @@ impl CompiledSvg {
     #[inline]
     pub fn intrinsic_size(&self) -> [f32; 2] {
         self.intrinsic
+    }
+
+    /// Returns `true` if any stroked path in this document has a device-space stroke width
+    /// `<= 1.0 + 1.0 / 256.0` pixels at uniform render `scale`.
+    pub fn has_hairline(&self, scale: f32) -> bool {
+        self.cmds.iter().any(|cmd| {
+            if let DrawCmd::DrawPath {
+                ctm,
+                stroke: Some(st),
+                ..
+            } = cmd
+            {
+                let device = if st.non_scaling {
+                    st.width
+                } else {
+                    let det = (ctm.xx * ctm.yy - ctm.xy * ctm.yx).abs().sqrt();
+                    st.width * scale * det
+                };
+                device <= 1.0 + 1.0 / 256.0
+            } else {
+                false
+            }
+        })
     }
 
     /// Rasterizes this compiled document using parameterized [`RenderOptions`] into a premultiplied [`Pixmap`].
@@ -450,6 +509,11 @@ impl IconPlan {
             stroke_scale,
         })?;
         Ok(rgba)
+    }
+
+    /// Exports this icon plan as flat Canvas 2D draw operations for browser `Path2D` rendering.
+    pub fn to_canvas_ops(&self) -> Option<canvas::CanvasIconPlan> {
+        canvas::build_canvas_icon_plan(self)
     }
 }
 

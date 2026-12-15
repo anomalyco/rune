@@ -278,6 +278,34 @@ pub(super) fn decode_still_raster_with_limits(
     )))
 }
 
+/// Cross-platform decoder for embedded `data:image/{png,jpeg,gif,webp}` rasters inside SVG
+/// documents (works identically on native and browser `wasm32` when `svg-raster` is enabled).
+#[cfg(feature = "svg-raster")]
+pub(crate) fn decode_svg_embedded_raster(
+    bytes: &[u8],
+    budget: ImageLimits,
+) -> Result<DecodedRgba, ImageError> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return super::png::decode_png_alive(bytes, budget, None, &|| true)
+            .expect("always alive")
+            .map(StillRaster::into_rgba);
+    }
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        return super::jpeg::decode_jpeg_alive(bytes, budget, None, &|| true)
+            .expect("always alive")
+            .map(StillRaster::into_rgba);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return super::webp::decode_webp_alive(bytes, budget, None, &|| true)
+            .expect("always alive")
+            .map(StillRaster::into_rgba);
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return super::gif::decode_gif(bytes, budget, None);
+    }
+    Err(ImageError("unsupported or unrecognized embedded SVG raster format".into()))
+}
+
 #[cfg(any(
     feature = "png",
     all(

@@ -153,6 +153,22 @@ pub(super) enum PrepStep {
     Plain,
 }
 
+/// Returns a stable hash identifying the active memo/region/cached/retained/virtual-row scope
+/// during a view build, or `None` at root scope / outside a view build.
+#[doc(hidden)]
+pub fn current_memo_site_id() -> Option<u64> {
+    SCOPES.with_borrow(|scopes| {
+        let s = scopes.last()?;
+        let scope = current_scope_hash(&s.path, s.retained_region);
+        match (scope, s.virtual_row) {
+            (0, 0) => None,
+            (h, 0) => Some(h),
+            (0, vr) => Some(vr),
+            (h, vr) => Some(hash_of(&(h, vr))),
+        }
+    })
+}
+
 #[inline]
 fn current_scope_hash(path: &[ScopeFrame], retained_region: u64) -> u64 {
     if let Some(frame) = path.last() {

@@ -141,14 +141,14 @@ pub struct ElementInfo {
     pub live_intent: u32,
     /// On the focused text field: its caret line in window points (see [`Cx::caret`]).
     pub caret: Option<[f32; 4]>,
-    /// On the focused text field, unless secure: its selection's anchor and focus, UTF-8 bytes
-    /// of its text (equal for a caret).
+    /// On the focused text field (or a menu-held non-empty selection), unless secure: its
+    /// selection's anchor and focus, UTF-8 bytes of its text (equal for a caret).
     pub edit_range: Option<[usize; 2]>,
     /// On the focused text field, unless secure: active IME composition byte range `[start, end]`
     /// inside the field's display text (`None` when not composing).
     pub preedit_range: Option<[usize; 2]>,
-    /// Horizontal scroll offset in logical points of a focused single-line text field (`0.0`
-    /// when un-scrolled, blurred, secure, or not a single-line field).
+    /// Horizontal scroll offset in logical points of a focused or menu-held single-line text field
+    /// (`0.0` when un-scrolled, blurred outside a field menu, secure, or not single-line).
     pub single_line_scroll: f32,
     /// Dragging it starts an OS drag ([`El::drag_out`]).
     pub drag_out: bool,
@@ -315,6 +315,7 @@ impl RuntimeCore {
             || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || store.is_animating(id, P_ROTATE_Y) || store.is_animating(id, P_ROTATE_X) || paint_pose_springing(store, id)
             || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion);
         let sel_ranges = self.selection_ranges();
+        let menu_held = self.menu_held_input();
         let (sem_view, rels) = (self.semantic_view(), crate::a11y::key_index::Relations::lazy());
         let mut elements: Vec<_> = self.tree.nodes
             .iter()
@@ -526,13 +527,13 @@ impl RuntimeCore {
                     scrolled,
                     live_intent,
                     caret: self.caret_rect(&self.tree.nodes, i),
-                    edit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).map(|inp| [inp.edit.anchor, inp.edit.focus]),
+                    edit_range: n.input.as_ref().filter(|inp| !secure && !inp.edit.is_secure() && (inp.edit.focused || (menu_held == Some(i) && inp.edit.anchor != inp.edit.focus))).map(|inp| [inp.edit.anchor, inp.edit.focus]),
                     preedit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).and_then(|inp| {
                         let (p, _) = inp.edit.preedit()?;
                         let start = inp.edit.display_preedit_start();
                         Some([start, start + p.len()])
                     }),
-                    single_line_scroll: n.input.as_ref().filter(|inp| !secure && inp.single_line && inp.edit.focused && !inp.edit.is_secure()).map_or(0.0, |_| self.edit.single_line_scroll(&n.path)),
+                    single_line_scroll: n.input.as_ref().filter(|inp| !secure && inp.single_line && !inp.edit.is_secure() && (inp.edit.focused || menu_held == Some(i))).map_or(0.0, |_| self.edit.single_line_scroll(&n.path)),
                     drag_out: n.handlers.drag_out.is_some(),
                     help: (!secure).then(|| self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned())).flatten(),
                     description: (!secure).then(|| n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned)).flatten(),

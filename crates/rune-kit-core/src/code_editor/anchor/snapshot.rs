@@ -24,15 +24,16 @@ impl CodeLayoutSnapshot {
         let starts = resolve_line_starts(source, opts.line_starts);
         let line_count = starts.len().max(1);
         let fold_map = FoldMap::new(line_count, folds);
-        Self::build_with_folds(source, starts, fold_map, None, opts)
+        Self::build_with_folds_inner(source, starts, fold_map, None, opts, true)
     }
 
-    pub(in crate::code_editor) fn build_with_folds(
+    pub(in crate::code_editor) fn build_with_folds_inner(
         source: &str,
         starts: Vec<usize>,
         folds: FoldMap,
         byte_map: Option<FoldByteMap>,
         opts: CodeLayoutOptions<'_>,
+        measure_rows: bool,
     ) -> Self {
         let first_line = opts.first_line.max(1);
         let pad_y = if opts.pad_y.is_finite() { opts.pad_y.max(0.0) } else { 0.0 };
@@ -53,25 +54,25 @@ impl CodeLayoutSnapshot {
         let mut visual_rows = Vec::with_capacity(vis_count);
 
         let display = byte_map.display_text(source);
-        let disp_bytes = display.as_bytes();
-        let disp_starts: Vec<usize> = vis_sources
-            .iter()
-            .map(|&src_line| byte_map.source_to_display_byte(starts[src_line]))
-            .collect();
-
         let measurer = SnapshotMeasurer(rune::text::active_measurer());
-        let mut layout_opts = RichLayoutOptions::new().direction(Direction::Ltr);
-        if wrap_width.is_some() && opts.wrap_anywhere {
-            layout_opts = layout_opts.wrap_anywhere();
-        }
-        let measured = if display.is_empty() {
+        let measured = if !measure_rows || display.is_empty() {
             Vec::new()
         } else {
+            let mut layout_opts = RichLayoutOptions::new().direction(Direction::Ltr);
+            if wrap_width.is_some() && opts.wrap_anywhere {
+                layout_opts = layout_opts.wrap_anywhere();
+            }
             rune::text::measure_line_metrics_with(&display, opts.style, wrap_width, layout_opts)
         };
 
-        let mut per_line_rows: Vec<Vec<MeasuredRow>> = vec![Vec::new(); vis_count];
-        if !measured.is_empty() && !disp_starts.is_empty() {
+        let mut per_line_rows: Vec<Vec<MeasuredRow>> = Vec::new();
+        if !measured.is_empty() && vis_count > 0 {
+            let disp_bytes = display.as_bytes();
+            let disp_starts: Vec<usize> = vis_sources
+                .iter()
+                .map(|&src_line| byte_map.source_to_display_byte(starts[src_line]))
+                .collect();
+            per_line_rows = vec![Vec::new(); vis_count];
             let trailing_nl = disp_bytes.last() == Some(&b'\n');
             let last_disp = disp_starts[disp_starts.len() - 1];
             let mut vis_idx = 0usize;
@@ -104,7 +105,7 @@ impl CodeLayoutSnapshot {
         let mut cursor_y = 0.0f32;
         for (vis_idx, &src_line) in vis_sources.iter().enumerate() {
             let first_vr = visual_rows.len();
-            let rows_for_line = &per_line_rows[vis_idx];
+            let rows_for_line = per_line_rows.get(vis_idx).map_or(&[][..], Vec::as_slice);
             if rows_for_line.is_empty() {
                 let y = cursor_y.max(prev_row_y);
                 visual_rows.push(VisualRow {
