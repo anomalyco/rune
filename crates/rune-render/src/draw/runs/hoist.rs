@@ -2,15 +2,16 @@
 //! Bounded-lookahead, 0-LSB disjoint `Rect`/`Glyph` draw-run hoisting within flat depth-0 spans.
 //!
 //! When a barrier-free depth-0 visible span alternates between `Rect` (`RectOpaque` / `RectFast` /
-//! `Rect`) and `Glyph` (`GlyphCompact*` / `GlyphLcdAtlas` / wide `PinnedGlyph*`) draws whose
-//! expanded device-pixel screen bounding boxes (`+1.0 px` AA apron) are strictly pairwise
-//! disjoint, consecutive same-pipeline draws are scheduled back-to-back within a fixed 8-run
-//! stack lookahead window — cutting `SetPipelineState` (and vertex-buffer / style-block) switches
-//! without rewriting any vertex or instance buffer and preserving exact 0-LSB GPU output.
+//! `Rect` / pure `Rect`/`Glyph` uber `General`) and `Glyph` (`GlyphCompact*` / `GlyphLcdAtlas` /
+//! wide `PinnedGlyph*`) draws whose expanded device-pixel screen bounding boxes (`+1.0 px` AA
+//! apron) are strictly pairwise disjoint, consecutive same-pipeline draws are scheduled
+//! back-to-back within a fixed 8-run stack lookahead window and contiguous post-hoist runs are
+//! coalesced — cutting `SetPipelineState`, vertex-buffer, style-block, and `draw` calls without
+//! rewriting any vertex or instance buffer and preserving exact 0-LSB GPU output.
 //!
 //! Any overlapping pair, non-finite coordinate, rotated glyph, slanted rect, negative feather,
-//! non-`Rect`/`Glyph` pipeline (`Shadow`, `Image`, `Triangle`, `General`), or absent bounds fails
-//! closed and preserves exact painter order.
+//! non-`Rect`/`Glyph` primitive (`Shadow`, `Image`, `Triangle`, `Other`, `Unknown`), or absent
+//! bounds fails closed and preserves exact painter order.
 
 use std::ops::Range;
 
@@ -36,6 +37,7 @@ pub enum HoistKey {
     Glyph,
     LcdAtlas,
     LcdUber,
+    General,
     CompactGray,
     CompactGrayUnfaded,
     CompactLcd,
@@ -45,8 +47,8 @@ pub enum HoistKey {
 
 impl HoistKey {
     /// Resolves the hoist key for a wide-buffer draw `(slot, range)` against `kinds`, or `None`
-    /// if the draw is a non-`Rect`/`Glyph` barrier (`Shadow`, `Image`, `Triangle`, `General`, or
-    /// mixed/unknown LCD fallback).
+    /// if the draw is a non-`Rect`/`Glyph` barrier (`Shadow`, `Image`, `Triangle`, `Other`,
+    /// `Unknown`, or mixed/unknown LCD fallback).
     #[inline]
     pub fn for_wide_run(
         slot: RunPipeline,
@@ -74,11 +76,13 @@ impl HoistKey {
                     Some(Self::LcdUber)
                 }
             }
+            RunPipeline::General => {
+                slice.iter().all(|k| k.is_rect() || k.is_glyph()).then_some(Self::General)
+            }
             RunPipeline::PinnedShadow
             | RunPipeline::PinnedImage
             | RunPipeline::PinnedImageFast
-            | RunPipeline::PinnedTriangle
-            | RunPipeline::General => None,
+            | RunPipeline::PinnedTriangle => None,
         }
     }
 
@@ -444,6 +448,104 @@ impl DisjointHoistScheduler {
         self.last_key = chosen.hoist_key;
         self.last_style_block = chosen.style_block();
         emit(chosen.payload);
+    }
+}
+
+/// Merges two adjacent post-hoist [`ScheduledDrawPayload`] items when they share the exact same
+/// GPU pipeline, vertex buffer, and style block with strictly contiguous vertex-instance ranges.
+///
+/// - `Compact`: merges iff `a.compact_end == b.compact_start`, `style_block`, `is_lcd`, and
+///   `unfaded` all match. The merged `wide_start..wide_end` is only the bounding span and may
+///   cross interleaved non-glyph wide indices, so callers must record per-logical-segment
+///   telemetry before coalescing.
+/// - `Wide`: merges iff `a.end == b.start`, `slot == b.slot`, and `slot != RunPipeline::Lcd`
+///   (preventing mismatched `LcdAtlas` vs `LcdUber` pipelines under `RunPipeline::Lcd`).
+#[inline]
+pub fn try_merge_contiguous(
+    a: ScheduledDrawPayload,
+    b: ScheduledDrawPayload,
+) -> Option<ScheduledDrawPayload> {
+    match (a, b) {
+        (
+            ScheduledDrawPayload::Compact {
+                wide_start,
+                compact_start,
+                compact_end,
+                style_block,
+                is_lcd,
+                unfaded,
+                ..
+            },
+            ScheduledDrawPayload::Compact {
+                wide_end,
+                compact_start: next_start,
+                compact_end: next_end,
+                style_block: next_style_block,
+                is_lcd: next_is_lcd,
+                unfaded: next_unfaded,
+                ..
+            },
+        ) if compact_end == next_start
+            && style_block == next_style_block
+            && is_lcd == next_is_lcd
+            && unfaded == next_unfaded =>
+        {
+            Some(ScheduledDrawPayload::Compact {
+                wide_start,
+                wide_end,
+                compact_start,
+                compact_end: next_end,
+                style_block,
+                is_lcd,
+                unfaded,
+            })
+        }
+        (
+            ScheduledDrawPayload::Wide { start, end, slot },
+            ScheduledDrawPayload::Wide { start: next_start, end: next_end, slot: next_slot },
+        ) if end == next_start && slot == next_slot && slot != RunPipeline::Lcd => {
+            Some(ScheduledDrawPayload::Wide { start, end: next_end, slot })
+        }
+        _ => None,
+    }
+}
+
+/// Zero-allocation 1-slot post-hoist coalescer that folds adjacent contiguous same-pipeline draws
+/// into a single GPU `draw` call without rewriting any vertex or instance buffer.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ContiguousDrawCoalescer {
+    pending: Option<ScheduledDrawPayload>,
+}
+
+impl ContiguousDrawCoalescer {
+    #[inline]
+    pub const fn new() -> Self {
+        Self { pending: None }
+    }
+
+    /// Feeds one scheduled draw into the 1-slot coalescer. Returns the previous pending draw when
+    /// `next` cannot merge into it, or `None` when `next` was buffered or folded into `pending`.
+    #[inline]
+    pub fn push(&mut self, next: ScheduledDrawPayload) -> Option<ScheduledDrawPayload> {
+        match self.pending {
+            Some(prev) => match try_merge_contiguous(prev, next) {
+                Some(merged) => {
+                    self.pending = Some(merged);
+                    None
+                }
+                None => self.pending.replace(next),
+            },
+            None => {
+                self.pending = Some(next);
+                None
+            }
+        }
+    }
+
+    /// Drains the final pending draw, if any.
+    #[inline]
+    pub fn finish(&mut self) -> Option<ScheduledDrawPayload> {
+        self.pending.take()
     }
 }
 
