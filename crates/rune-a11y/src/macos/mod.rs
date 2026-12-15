@@ -8,14 +8,10 @@ mod adapter;
 mod context;
 mod event;
 mod node;
-mod patch;
 mod roles;
-mod subclass;
 mod table;
 mod text_change;
 
-pub use adapter::Adapter;
+pub use adapter::{Adapter, DeactivatedContext, QueryContext, in_internal_notification};
 pub use event::QueuedEvents;
 pub use objc2_foundation::{NSArray, NSObject, NSPoint};
-pub use patch::add_focus_forwarder_to_window_class;
-pub use subclass::SubclassingAdapter;

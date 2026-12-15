@@ -403,6 +403,9 @@ struct Running {
     frame_cap: rune_present::pacing::frame_cap::FrameCap,
     rest: crate::window::Rest,
     rest_after: std::time::Duration,
+    idle_surface_after: Option<std::time::Duration>,
+    idle_surface_config: web_math::idle_surface::WebIdleSurfaceConfig,
+    idle_surface: web_math::idle_surface::IdleSurfaceState,
     suspended: bool,
     /// External host activity since the previous frame (`Untouched`, `ScrollOnly`, or `Full`).
     frame_touch: web_math::present::WebFrameTouch,
@@ -474,6 +477,7 @@ impl Running {
             .owns_gpu_device
             .then(|| self.draw.gpu().map(|s| panic_hook::register_gpu_device(s.gpu.device.clone())))
             .flatten();
+        self.sync_idle_surface_config();
     }
 
     fn on_page_hide(&mut self) {

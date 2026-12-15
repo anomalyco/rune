@@ -37,6 +37,37 @@ pub struct MacosImeDocument {
     pub start_offset: usize,
 }
 
+/// Result returned by a [`MacosA11yViewHandler`] callback on `RuneView`.
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub enum MacosA11yQuery<T> {
+    /// The handler answered the query (`Some(value)` or `None` / `nil`).
+    Handled(Option<T>),
+    /// The handler declined (re-entrant borrow or inactive teardown); delegate to `super`.
+    FallbackToSuper,
+}
+
+/// Per-view `NSAccessibility` callback trait installed natively on `RuneView`.
+#[cfg(target_os = "macos")]
+pub trait MacosA11yViewHandler {
+    fn accessibility_children(
+        &self,
+        view: &objc2_app_kit::NSView,
+    ) -> MacosA11yQuery<objc2::rc::Retained<objc2_foundation::NSArray<objc2_foundation::NSObject>>>;
+    fn accessibility_focused_ui_element(
+        &self,
+        view: &objc2_app_kit::NSView,
+    ) -> MacosA11yQuery<objc2::rc::Retained<objc2_foundation::NSObject>>;
+    fn accessibility_hit_test(
+        &self,
+        view: &objc2_app_kit::NSView,
+        point: objc2_foundation::NSPoint,
+    ) -> MacosA11yQuery<objc2::rc::Retained<objc2_foundation::NSObject>>;
+    fn is_accessibility_element(&self, _view: &objc2_app_kit::NSView) -> Option<bool> {
+        None
+    }
+}
+
 /// Per-view `NSDraggingDestination` callback trait installed natively on `RuneView`.
 #[cfg(target_os = "macos")]
 pub trait MacosDragDestination {
@@ -220,6 +251,12 @@ pub trait WindowExtMacOS {
         handler: Option<std::rc::Rc<dyn MacosDragDestination>>,
     ) -> bool;
 
+    #[cfg(target_os = "macos")]
+    fn set_a11y_view_handler(
+        &self,
+        handler: Option<std::rc::Rc<dyn MacosA11yViewHandler>>,
+    ) -> Option<u64>;
+
     fn set_ime_document(&self, doc: Option<MacosImeDocument>);
     fn take_ime_clauses(&self, preedit: &str) -> Vec<(Range<usize>, bool)>;
     fn take_ime_replacement(&self) -> Option<Range<usize>>;
@@ -373,6 +410,22 @@ impl WindowExtMacOS for Window {
         {
             let _ = (dragged_types, handler);
             false
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_a11y_view_handler(
+        &self,
+        handler: Option<std::rc::Rc<dyn MacosA11yViewHandler>>,
+    ) -> Option<u64> {
+        #[cfg(feature = "macos")]
+        {
+            macos_window(self).and_then(|w| w.set_a11y_view_handler(handler))
+        }
+        #[cfg(not(feature = "macos"))]
+        {
+            let _ = handler;
+            None
         }
     }
 
@@ -726,4 +779,14 @@ pub fn set_continue_user_activity_handler(
         let _ = handler;
         false
     }
+}
+
+/// Clears the installed [`MacosA11yViewHandler`] on `view` when it is a `RuneView` whose
+/// current registration matches `token`.
+#[cfg(target_os = "macos")]
+pub fn clear_a11y_view_handler(view: &objc2_app_kit::NSView, token: u64) {
+    #[cfg(feature = "macos")]
+    crate::macos::a11y::clear_view_handler(view, token);
+    #[cfg(not(feature = "macos"))]
+    let _ = (view, token);
 }

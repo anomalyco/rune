@@ -364,3 +364,98 @@ impl Host {
         }
     }
 }
+
+/// Updates the window's settled [`RenderTier`](crate::RenderTier) when GPU surface reattach
+/// fails after the prior surface and device are gone: settles on
+/// [`RenderTier::SoftwareCpu`](crate::RenderTier::SoftwareCpu) when falling back permanently to
+/// `CpuPainter`, otherwise clears any stale prior GPU tier back to `None`.
+pub(in crate::window) fn apply_reattach_failure_render_tier(
+    rt: &mut crate::runtime::RuntimeCore,
+    settled_cpu_fallback: bool,
+) {
+    let next = if settled_cpu_fallback {
+        Some(crate::RenderTier::SoftwareCpu)
+    } else {
+        None
+    };
+    rt.set_render_tier(next);
+}
+
+/// Clears `gpu_pool` if it still upgrades to the evicted `old_gpu` or to any GPU already marked
+/// lost, without dropping a healthy replacement GPU another window already installed.
+pub(in crate::window) fn evict_stale_gpu_pool(
+    gpu_pool: &std::cell::RefCell<std::sync::Weak<crate::render::Gpu>>,
+    old_gpu: Option<&std::sync::Arc<crate::render::Gpu>>,
+) -> bool {
+    let should_clear = {
+        let pool = gpu_pool.borrow();
+        match (old_gpu, pool.upgrade()) {
+            (Some(old), Some(pooled)) => std::sync::Arc::ptr_eq(&pooled, old) || pooled.is_lost(),
+            (None, Some(pooled)) => pooled.is_lost(),
+            (_, None) => false,
+        }
+    };
+    if should_clear {
+        *gpu_pool.borrow_mut() = std::sync::Weak::default();
+    }
+    should_clear
+}
+
+/// Installs a freshly made device as the window's GPU, attaching the window's terminal latch to it
+/// first so a loss on the new device latches (`GpuLossPolicy::Terminal`) and a latch detached by a
+/// clean release re-arms, and registering the one-shot `GpuLossPolicy::Recover` wake when the
+/// window is `active` (shown).
+pub(in crate::window) fn install_gpu(
+    slot: &mut Option<(std::sync::Arc<crate::render::Gpu>, crate::render::Renderer)>,
+    terminal_loss: &super::TerminalLoss,
+    recover_wake: &mut crate::window::host::gpu_loss::RecoverLossWake,
+    active: bool,
+    gpu: std::sync::Arc<crate::render::Gpu>,
+    renderer: crate::render::Renderer,
+) {
+    terminal_loss.attach_gpu(&gpu);
+    recover_wake.bind(active, terminal_loss, &gpu);
+    if !gpu.is_lost() {
+        rune_core::diagnostic::reset_code(rune_core::diagnostic::DiagnosticCode::GpuDeviceLost);
+    }
+    *slot = Some((gpu, renderer));
+}
+
+pub(super) fn report_software_fallback(window: Option<&str>) {
+    let msg = format!(
+        "the GPU device was lost {} times within {} minutes; falling back to the software adapter",
+        crate::window::surface::SURFACE_TRIES,
+        crate::gpu::fallback::FORGIVE_LOSS.as_secs() / 60,
+    );
+    eprintln!("rune: {msg}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::GpuSoftwareFallback,
+        window,
+        &msg,
+    );
+}
+
+pub(super) fn report_surface_replace_retry(window: Option<&str>, error: &str) {
+    let msg = format!("could not replace the window's GPU surface, trying again: {error}");
+    eprintln!("rune: {msg}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Error,
+        rune_core::diagnostic::DiagnosticCode::GpuSurfaceReplaceRetry,
+        window,
+        &msg,
+    );
+}
+
+pub(super) fn report_surface_give_up(window: Option<&str>, reason: &str) {
+    eprintln!("rune: {reason}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Fatal,
+        rune_core::diagnostic::DiagnosticCode::GpuSurfaceGiveUp,
+        window,
+        reason,
+    );
+}

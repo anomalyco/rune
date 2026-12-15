@@ -79,7 +79,7 @@ pub(crate) use hooks::TurnScope;
 pub(crate) use quit_request::{QuitCleanupHook, QuitRequestHook};
 pub(crate) use requests::{window_request_order, Activation, HandleQuitConsent, QuitDecisionCallback, Shared, SharedCore, WindowRequest, WindowRequests};
 pub(crate) use saved_state::SavedStateHooks;
-pub(crate) use web::{DEFAULT_TEST_ID_ATTRIBUTE, OnGpuFallback};
+pub(crate) use web::{DEFAULT_TEST_ID_ATTRIBUTE, DEFAULT_WEB_IDLE_SURFACE_RECONFIGURE, OnGpuFallback};
 #[cfg(test)]
 pub(crate) use web::normalize_test_id_attribute;
 #[cfg(target_arch = "wasm32")]
@@ -108,6 +108,8 @@ pub struct App<S: 'static> {
     argv: Option<Vec<String>>,
     pub(crate) open: bool,
     pub(crate) release_gpu: bool,
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    pub(crate) release_gpu_minimized: Option<std::time::Duration>,
     pub(crate) cpu_first: crate::CpuFirst,
     pub(crate) keyboard_dispatch: crate::KeyboardDispatch,
     pub(crate) pointer_dispatch: crate::PointerDispatch,
@@ -241,6 +243,8 @@ pub struct App<S: 'static> {
     pub(crate) web_automation: bool,
     pub(crate) click_through_empty: bool,
     pub(crate) preserve_host_focus: bool,
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) web_idle_surface_reconfigure: Option<std::time::Duration>,
     /// `App::font_url`'s fonts, which a web app fetches before its first frame.
     #[cfg(target_arch = "wasm32")]
     pub(crate) font_urls: Vec<String>,
@@ -295,6 +299,7 @@ impl<S: 'static> App<S> {
             argv: None,
             open: true,
             release_gpu: false,
+            release_gpu_minimized: None,
             cpu_first: crate::CpuFirst::Auto,
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
             pointer_dispatch: crate::PointerDispatch::Batched,
@@ -393,6 +398,7 @@ impl<S: 'static> App<S> {
             web_automation: false,
             click_through_empty: false,
             preserve_host_focus: false,
+            web_idle_surface_reconfigure: Some(DEFAULT_WEB_IDLE_SURFACE_RECONFIGURE),
             #[cfg(target_arch = "wasm32")]
             font_urls: Vec::new(),
             #[cfg(target_arch = "wasm32")]

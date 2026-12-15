@@ -113,6 +113,7 @@ impl Host {
     /// stops pacing/timers/redraws, and cancels active input state without hiding the window.
     pub(in crate::window) fn enter_terminal_gpu_loss(&mut self) {
         self.assert_no_live_frame_texture();
+        self.reset_minimized_gpu();
         if let Some(reason) = self.terminal_loss.reason() {
             self.shared.set_window_error(Some(reason));
         }

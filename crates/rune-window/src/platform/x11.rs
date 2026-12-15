@@ -554,6 +554,7 @@ mod protocol_state {
     }
 }
 
+#[allow(unused_imports)]
 pub(crate) use self::protocol_state::{
     X11_SEND_EVENT_MASK, X11ConfigureOutcome, X11MapOrVisibleAction, X11NetWmStateAtoms,
     X11NetWmStateTransport, X11Visibility, build_initial_net_wm_state_atoms,

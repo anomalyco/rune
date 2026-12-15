@@ -512,7 +512,10 @@ impl MenuItem {
         let mut e = h_item.build_menu_item(key.clone(), self.checked == Some(true));
         let multiline = has_description || self.wrap;
         e = match (standard, multiline) {
-            (true, _) => e.px(8.0).py(4.0),
+            (true, _) => {
+                let r = e.px(8.0).py(4.0);
+                if k.touch_controls() { r.min_h(crate::tokens::metrics::TOUCH_TARGET_MIN) } else { r }
+            }
             (false, false) => e.h(row_m.height).pl(12.0).pr(6.0),
             (false, true) => e.min_h(row_m.height).py(6.0).pl(12.0).pr(6.0),
         };

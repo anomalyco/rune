@@ -136,32 +136,99 @@ pub(crate) struct ExtractedMeta {
     pub upem: f32,
 }
 
-#[derive(Default)]
+/// Post-call outlier byte caps on thread-local outline extraction scratch buffers so one dense
+/// decorative glyph does not pin peak heap capacity on the layout thread.
+const EXTRACT_COMMANDS_MAX_BYTES: usize = 32 * 1024;
+const EXTRACT_TEXELS_MAX_BYTES: usize = 32 * 1024;
+const EXTRACT_BUILD_MAX_BYTES: usize = 64 * 1024;
+
 struct ExtractScratch {
     commands: Vec<zeno::Command>,
     location: Vec<skrifa::instance::NormalizedCoord>,
     texels: Vec<[u32; 4]>,
+    build: build::BuildScratch,
+    gauge: procwatch::Lease,
+}
+
+impl ExtractScratch {
+    fn new() -> Self {
+        Self {
+            commands: Vec::new(),
+            location: Vec::new(),
+            texels: Vec::new(),
+            build: build::BuildScratch::new(),
+            gauge: procwatch::Lease::empty(&store::OUTLINE_GAUGE),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.commands
+            .capacity()
+            .saturating_mul(std::mem::size_of::<zeno::Command>())
+            .saturating_add(
+                self.location
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<skrifa::instance::NormalizedCoord>()),
+            )
+            .saturating_add(
+                self.texels
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<[u32; 4]>()),
+            )
+            .saturating_add(self.build.heap_bytes())
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        let bytes = self.heap_bytes();
+        self.gauge.set(bytes);
+    }
+
+    fn finish_call(&mut self) {
+        self.commands.clear();
+        self.location.clear();
+        self.texels.clear();
+        self.build.clear_active();
+        if self.commands.capacity().saturating_mul(std::mem::size_of::<zeno::Command>())
+            > EXTRACT_COMMANDS_MAX_BYTES
+        {
+            self.commands = Vec::new();
+        }
+        if self.texels.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>())
+            > EXTRACT_TEXELS_MAX_BYTES
+        {
+            self.texels = Vec::new();
+        }
+        if self.build.heap_bytes() > EXTRACT_BUILD_MAX_BYTES {
+            self.build = build::BuildScratch::new();
+        }
+        self.sync_gauge();
+    }
 }
 
 /// `glyph`'s outline in font units leaning by `skew` degrees, built into a store record: the
 /// design outline, or the one its TrueType hints fit to the pixel grid at `hinted` ppem. `id` is
 /// the font blob's, which names the font for as long as the process runs. Reuses thread-local
-/// `commands` and `location` scratch buffers to avoid per-glyph temporary `Vec` allocations.
-#[allow(clippy::too_many_arguments)]
+/// `commands`, `location`, and `build` scratch buffers to avoid per-glyph temporary allocations.
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn extract(font: &skrifa::FontRef<'_>, id: u64, index: u32, coords: &[i16], glyph: u16, skew: u8, hinting: Hinting) -> Option<build::Built> {
     let upem = font.head().ok()?.units_per_em();
     let lean = if skew == 0 { 0.0 } else { (skew as f64).to_radians().tan() };
     EXTRACT_SCRATCH.with_borrow_mut(|scratch| {
-        let unit = extract_commands_into(font, id, index, coords, glyph, upem, hinting, &mut scratch.commands, &mut scratch.location)?;
-        let mut built = build::build(scratch.commands.iter().copied(), unit, lean)?;
-        built.upem = upem as f32;
-        Some(built)
+        let out = (|| {
+            let unit = extract_commands_into(font, id, index, coords, glyph, upem, hinting, &mut scratch.commands, &mut scratch.location)?;
+            let mut texels = Vec::new();
+            let bbox = build::build_into_with_scratch(scratch.commands.iter().copied(), unit, lean, &mut scratch.build, &mut texels)?;
+            Some(build::Built { texels, bbox, upem: upem as f32 })
+        })();
+        scratch.finish_call();
+        out
     })
 }
 
 /// Like [`extract`], writing the built texels directly into caller-provided `out_texels` via
-/// [`build::build_into`] so repeated glyph re-extractions reuse one `Vec<[u32; 4]>` buffer
-/// without allocating a temporary texel vector or cloning.
+/// [`build::build_into_with_scratch`] so repeated glyph re-extractions reuse one `Vec<[u32; 4]>`
+/// buffer and thread-local build scratch without temporary allocations or clones.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_into(
     font: &skrifa::FontRef<'_>,
@@ -176,22 +243,77 @@ pub(crate) fn extract_into(
     let upem = font.head().ok()?.units_per_em();
     let lean = if skew == 0 { 0.0 } else { (skew as f64).to_radians().tan() };
     EXTRACT_SCRATCH.with_borrow_mut(|scratch| {
-        let unit = extract_commands_into(font, id, index, coords, glyph, upem, hinting, &mut scratch.commands, &mut scratch.location)?;
-        let bbox = build::build_into(scratch.commands.iter().copied(), unit, lean, out_texels)?;
-        Some(ExtractedMeta { bbox, upem: upem as f32 })
+        let out = (|| {
+            let unit = extract_commands_into(font, id, index, coords, glyph, upem, hinting, &mut scratch.commands, &mut scratch.location)?;
+            let bbox = build::build_into_with_scratch(scratch.commands.iter().copied(), unit, lean, &mut scratch.build, out_texels)?;
+            Some(ExtractedMeta { bbox, upem: upem as f32 })
+        })();
+        scratch.finish_call();
+        out
+    })
+}
+
+/// Looks up `key` in `store`, extracting and building directly into `store` on a miss via
+/// thread-local `EXTRACT_SCRATCH` with zero per-glyph heap allocations once warmed.
+///
+/// Cache hits return before touching `EXTRACT_SCRATCH` or invoking `on_miss`. The guard returned
+/// by `on_miss` stays alive across extraction and build.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_into_store<G>(
+    store: &mut OutlineStore,
+    key: Key,
+    font: &skrifa::FontRef<'_>,
+    id: u64,
+    index: u32,
+    coords: &[i16],
+    glyph: u16,
+    skew: u8,
+    hinting: Hinting,
+    on_miss: impl FnOnce() -> G,
+) -> Found {
+    if let Some(found) = store.cached_glyph(&key) {
+        return found;
+    }
+    let _miss_guard = on_miss();
+    let Ok(head) = font.head() else {
+        store.record_empty(key);
+        return Found::Empty;
+    };
+    let upem = head.units_per_em();
+    let lean = if skew == 0 { 0.0 } else { (skew as f64).to_radians().tan() };
+    EXTRACT_SCRATCH.with_borrow_mut(|scratch| {
+        let found = (|| {
+            let unit = extract_commands_into(font, id, index, coords, glyph, upem, hinting, &mut scratch.commands, &mut scratch.location)?;
+            let bbox = build::build_into_with_scratch(scratch.commands.iter().copied(), unit, lean, &mut scratch.build, &mut scratch.texels)?;
+            Some(store.insert_glyph_texels(key, &scratch.texels, bbox, upem as f32))
+        })();
+        scratch.finish_call();
+        match found {
+            Some(found) => found,
+            None => {
+                store.record_empty(key);
+                Found::Empty
+            }
+        }
     })
 }
 
 /// Runs `f` with a thread-local reusable `Vec<[u32; 4]>` scratch buffer for zero-alloc glyph
 /// extraction into [`OutlineStore::glyph_with`].
 pub(crate) fn with_texel_scratch<R>(f: impl FnOnce(&mut Vec<[u32; 4]>) -> R) -> R {
-    let mut buf = EXTRACT_SCRATCH.with_borrow_mut(|s| std::mem::take(&mut s.texels));
+    let mut buf = EXTRACT_SCRATCH.with_borrow_mut(|s| {
+        let buf = std::mem::take(&mut s.texels);
+        s.sync_gauge();
+        buf
+    });
     let out = f(&mut buf);
     buf.clear();
     EXTRACT_SCRATCH.with_borrow_mut(|s| {
-        if buf.capacity() > s.texels.capacity() {
+        let bytes = buf.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>());
+        if bytes <= EXTRACT_TEXELS_MAX_BYTES && buf.capacity() > s.texels.capacity() {
             s.texels = buf;
         }
+        s.sync_gauge();
     });
     out
 }
@@ -282,7 +404,7 @@ thread_local! {
     /// Inter took as long as a dozen glyphs' outlines; a glyph only reads it, so every glyph of a
     /// face at one size draws with the same one.
     static HINTERS: std::cell::RefCell<Vec<(HinterKey, skrifa::outline::HintingInstance)>> = const { std::cell::RefCell::new(Vec::new()) };
-    static EXTRACT_SCRATCH: std::cell::RefCell<ExtractScratch> = const { std::cell::RefCell::new(ExtractScratch { commands: Vec::new(), location: Vec::new(), texels: Vec::new() }) };
+    static EXTRACT_SCRATCH: std::cell::RefCell<ExtractScratch> = std::cell::RefCell::new(ExtractScratch::new());
     /// How many hinting instances this thread has made.
     #[cfg(test)]
     static HINTERS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -458,6 +580,7 @@ pub(crate) fn trim_thread_scratch(idle_rest: bool) {
                     s.commands = Vec::new();
                     s.location = Vec::new();
                     s.texels = Vec::new();
+                    s.build = build::BuildScratch::new();
                 } else {
                     if s.commands.capacity() > 512 {
                         s.commands.clear();
@@ -471,7 +594,9 @@ pub(crate) fn trim_thread_scratch(idle_rest: bool) {
                         s.texels.clear();
                         s.texels.shrink_to(512);
                     }
+                    s.build.trim_soft();
                 }
+                s.sync_gauge();
             }
         })
         .ok();
@@ -505,6 +630,43 @@ fn skrifa_hinted(
 #[cfg(test)]
 pub(super) fn hinters_len_for_test() -> usize {
     HINTERS.with_borrow(Vec::len)
+}
+
+#[cfg(test)]
+fn extract_scratch_caps_for_test() -> ([usize; 3], [usize; 6]) {
+    EXTRACT_SCRATCH.with_borrow(|s| {
+        ([s.commands.capacity(), s.location.capacity(), s.texels.capacity()], s.build.capacities_for_test())
+    })
+}
+
+#[cfg(test)]
+fn extract_scratch_lens_for_test() -> ([usize; 3], [usize; 5]) {
+    EXTRACT_SCRATCH.with_borrow(|s| {
+        ([s.commands.len(), s.location.len(), s.texels.len()], s.build.active_lens_for_test())
+    })
+}
+
+#[cfg(test)]
+fn extract_scratch_bytes_for_test() -> (usize, usize, usize) {
+    EXTRACT_SCRATCH.with_borrow(|s| (s.heap_bytes(), s.build.heap_bytes(), s.gauge.bytes()))
+}
+
+#[cfg(test)]
+fn inflate_extract_scratch_for_test(
+    commands: usize,
+    location: usize,
+    texels: usize,
+    quads: usize,
+    buckets: usize,
+    per_bucket: usize,
+) {
+    EXTRACT_SCRATCH.with_borrow_mut(|s| {
+        s.commands.reserve(commands);
+        s.location.reserve(location);
+        s.texels.reserve(texels);
+        s.build.inflate_for_test(quads, buckets, per_bucket);
+        s.sync_gauge();
+    });
 }
 
 #[cfg(test)]

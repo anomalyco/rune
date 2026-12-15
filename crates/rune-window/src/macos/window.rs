@@ -32,7 +32,9 @@ use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::event_loop::{ExternalError, NotSupportedError, OsError};
 use crate::monitor::{MonitorHandle, MonitorNativeId};
-use crate::platform::macos::{MacosDragDestination, MacosImeDocument, OptionAsAlt};
+use crate::platform::macos::{
+    MacosA11yViewHandler, MacosDragDestination, MacosImeDocument, OptionAsAlt,
+};
 use crate::window::{
     CursorGrabMode, Fullscreen, ImePurpose, ResizeDirection, Theme, UserAttentionType,
     WindowAttributes, WindowButtons, WindowId, WindowLevel,
@@ -329,6 +331,14 @@ impl MacOsWindow {
             return false;
         };
         self.delegate.get(mtm).view().set_drag_destination(dragged_types, handler)
+    }
+
+    pub(crate) fn set_a11y_view_handler(
+        &self,
+        handler: Option<Rc<dyn MacosA11yViewHandler>>,
+    ) -> Option<u64> {
+        let mtm = MainThreadMarker::new()?;
+        self.delegate.get(mtm).view().set_a11y_handler(handler)
     }
 
     pub(crate) fn set_ime_document(&self, doc: Option<MacosImeDocument>) {

@@ -341,9 +341,9 @@ impl Button {
     pub fn build(mut self, k: &Kit) -> El {
         #[allow(deprecated)]
         let (h, px, radius, icon_size, gap, control) = match self.common.size {
-            Size::Legacy(ButtonSize::Small) => (k.text_size(24.0), 9.0, k.radius.sm, k.text_size(16.0), 6.0, None),
-            Size::Legacy(ButtonSize::Normal) => (k.text_size(28.0), 11.0, k.radius.md, k.text_size(16.0), 6.0, None),
-            Size::Legacy(ButtonSize::Large) => (k.text_size(32.0), 15.0, k.radius.md, k.text_size(16.0), 6.0, None),
+            Size::Legacy(ButtonSize::Small) => (k.touch_floor(k.text_size(24.0)), 9.0, k.radius.sm, k.text_size(16.0), 6.0, None),
+            Size::Legacy(ButtonSize::Normal) => (k.touch_floor(k.text_size(28.0)), 11.0, k.radius.md, k.text_size(16.0), 6.0, None),
+            Size::Legacy(ButtonSize::Large) => (k.touch_floor(k.text_size(32.0)), 15.0, k.radius.md, k.text_size(16.0), 6.0, None),
             Size::Control(c) => {
                 let m = k.button_metrics(c);
                 (m.height, m.padding_x, m.radius, m.icon, if c == ControlSize::Mini { 4.0 } else { 6.0 }, Some(c))
@@ -390,7 +390,11 @@ impl Button {
         let interactive = self.variant != ButtonVariant::Loading;
         let enabled = self.common.state != State::Disabled && interactive;
         let paint_interactive = interactive && (!self.common.aria_disabled || self.common.state == State::Focus);
-        let mut e = s.paint(k, row().h(h).px(px).gap(gap).center().radius(radius), self.common.state, paint_interactive);
+        let mut base = row().h(h).px(px).gap(gap).center().radius(radius);
+        if k.touch_controls() {
+            base = base.min_w(crate::tokens::metrics::TOUCH_TARGET_MIN);
+        }
+        let mut e = s.paint(k, base, self.common.state, paint_interactive);
         // The label says what the icon and text inside show: they stay out of the tree.
         let rolling = matches!(self.look, Label::Rolling(_));
         if let Some(lead) = self.leading {
