@@ -426,8 +426,8 @@ fn cluster_leading_half(x: f32, cx: f32, adv: f32) -> bool {
 }
 
 /// Resolves `(byte_index, affinity)` for horizontal coordinate `x` (layout device px) on visual
-/// line `line_ix` in a single fused run walk, skipping `visual_clusters()` on runs strictly left
-/// of `x` via `run.advance()` and avoiding full-layout `Cursor::from_byte_index` rescans.
+/// line `line_ix` in a single fused run walk, avoiding full-layout `Cursor::from_byte_index`
+/// rescans and redundant per-run `visual_offset()` passes on plain layouts.
 fn byte_and_affinity_from_point_on_line(
     layout: &Layout<Ink>,
     line_ix: usize,
@@ -496,18 +496,12 @@ fn byte_and_affinity_from_point_on_line(
         if run.is_rtl() != rtl {
             return mixed_dir();
         }
-        let run_adv = run.advance();
-        let cx_start = if plain {
-            let x0 = m.inline_min_coord + run_offset;
-            run_offset += run_adv;
-            x0
+        let mut cx = if plain {
+            m.inline_min_coord + run_offset
         } else {
             run_start_x(m, &run)
         };
-        if x > cx_start + run_adv + 1e-3 {
-            continue;
-        }
-        let mut cx = cx_start;
+        let mut run_adv = 0.0f32;
         for cl in run.visual_clusters() {
             let adv = cl.advance();
             if x <= cx + adv {
@@ -532,6 +526,10 @@ fn byte_and_affinity_from_point_on_line(
                 return normalize(idx, aff);
             }
             cx += adv;
+            run_adv += adv;
+        }
+        if plain {
+            run_offset += run_adv;
         }
     }
     if rtl {
@@ -776,8 +774,101 @@ mod fast_path_tests {
         let wrapped = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
         let rtl_mixed = "مرحبا Hello 123\nالشحنة world وصلت\nنهاية\n";
         let rtl_pure = "تمام يا أستاذ هذا نص عربي طويل يلتف على أكثر من سطر بدون فواصل صريحة";
+        // Independent pre-optimization reference walking `line.runs()` + `Cursor::from_byte_index`.
+        fn reference_point_on_plain_line(
+            layout: &Layout<Ink>,
+            line_ix: usize,
+            line: &parley::Line<'_, Ink>,
+            x: f32,
+        ) -> (usize, Affinity) {
+            use parley::editing::Cursor;
+            let rtl = layout.is_rtl();
+            let (m, r) = (line.metrics(), line.text_range());
+            if r.start == r.end
+                && line_ix + 1 == layout.len()
+                && line.runs().all(|run| run.visual_clusters().next().is_none())
+            {
+                let c = Cursor::from_point(layout, 0.0, f32::INFINITY);
+                return (c.index(), c.affinity());
+            }
+            if line_has_mixed_dir(line, rtl) {
+                let clusters = line_clusters(line);
+                let stops = line_stops(&clusters, rtl, line);
+                let chosen = if x <= stops[0].1 {
+                    stops[0].0
+                } else if x >= stops.last().unwrap().1 {
+                    stops.last().unwrap().0
+                } else {
+                    stops
+                        .windows(2)
+                        .find_map(|w| {
+                            (x <= w[1].1).then(|| {
+                                if x - w[0].1 <= (w[1].1 - w[0].1) * 0.5 { w[0].0 } else { w[1].0 }
+                            })
+                        })
+                        .unwrap_or_else(|| stops.last().unwrap().0)
+                };
+                let c = Cursor::from_byte_index(layout, chosen, trailing_affinity(layout, line, line_ix, chosen));
+                return (c.index(), c.affinity());
+            }
+            let explicit_start = || {
+                if line.break_reason() == BreakReason::Explicit && r.end > r.start {
+                    parley::Cluster::from_byte_index(layout, r.end - 1).map(|c| c.text_range().start)
+                } else {
+                    None
+                }
+            };
+            if x <= m.inline_min_coord + m.offset {
+                let c = if rtl {
+                    if let Some(s) = explicit_start() {
+                        Cursor::from_byte_index(layout, s, Affinity::Downstream)
+                    } else {
+                        Cursor::from_byte_index(layout, r.end, Affinity::Upstream)
+                    }
+                } else {
+                    Cursor::from_byte_index(layout, r.start, Affinity::Downstream)
+                };
+                return (c.index(), c.affinity());
+            }
+            for run in line.runs() {
+                let mut cx = run_start_x(m, &run);
+                for cl in run.visual_clusters() {
+                    let adv = cl.advance();
+                    if x <= cx + adv {
+                        let leading = cluster_leading_half(x, cx, adv);
+                        let (idx, aff) = if cl.is_rtl() {
+                            if cl.is_hard_line_break() {
+                                (cl.text_range().start, Affinity::Downstream)
+                            } else if leading {
+                                (cl.text_range().end, Affinity::Upstream)
+                            } else {
+                                (cl.text_range().start, Affinity::Downstream)
+                            }
+                        } else if leading || cl.is_hard_line_break() {
+                            (cl.text_range().start, Affinity::Downstream)
+                        } else {
+                            (cl.text_range().end, Affinity::Upstream)
+                        };
+                        let c = Cursor::from_byte_index(layout, idx, aff);
+                        return (c.index(), c.affinity());
+                    }
+                    cx += adv;
+                }
+            }
+            let c = if rtl {
+                Cursor::from_byte_index(layout, r.start, Affinity::Downstream)
+            } else if let Some(s) = explicit_start() {
+                Cursor::from_byte_index(layout, s, Affinity::Downstream)
+            } else {
+                Cursor::from_byte_index(layout, r.end, Affinity::Upstream)
+            };
+            (c.index(), c.affinity())
+        }
+
         let emoji_lig = "fi fl 👨‍👩‍👧‍👦 café 👍🏽\nnext line\n";
         let empty = "";
+        let neg_track_text = "tight tracking across multiple runs\nsecond line";
+        let neg_track_style = TextStyle::new(14.0, 400.0).tracking(-6.0);
 
         let layouts: Vec<(&str, Rc<Layout<Ink>>, usize)> = vec![
             ("ltr_multi", ts.layout_rich(ltr_multi, &[], style, 2.0, Some(600.0)), ltr_multi.len()),
@@ -785,6 +876,7 @@ mod fast_path_tests {
             ("rtl_mixed", ts.layout_rich_with(rtl_mixed, &[], style, 2.0, Some(600.0), RichLayoutOptions::new().direction(Direction::Auto)), rtl_mixed.len()),
             ("rtl_pure", ts.layout_rich_with(rtl_pure, &[], style, 2.0, Some(220.0), RichLayoutOptions::new().direction(Direction::Auto)), rtl_pure.len()),
             ("emoji_lig", ts.layout_rich(emoji_lig, &[], style, 2.0, Some(600.0)), emoji_lig.len()),
+            ("neg_track", ts.layout_rich(neg_track_text, &[], neg_track_style, 2.0, Some(600.0)), neg_track_text.len()),
             ("empty", ts.layout_rich(empty, &[], style, 2.0, Some(300.0)), empty.len()),
             (
                 "inline_box_only_line",
@@ -811,7 +903,7 @@ mod fast_path_tests {
                 }
             }
 
-            // Verify `byte_and_affinity_from_point_on_line` matches `hit_line_middle` across all x.
+            // Verify `byte_and_affinity_from_point_on_line` matches the independent reference across all x.
             if l.inline_boxes().next().is_none() {
                 let max_x = l.full_width().max(l.width()) + 40.0;
                 for li in 0..l.len() {
@@ -819,12 +911,8 @@ mod fast_path_tests {
                     for step in 0..=32 {
                         let x = -20.0 + (max_x + 20.0) * (step as f32 / 32.0);
                         let direct = byte_and_affinity_from_point_on_line(l, li, &line, x);
-                        let ref_cur = hit_line_middle(l, li, x).unwrap();
-                        assert_eq!(
-                            direct,
-                            (ref_cur.index(), ref_cur.affinity()),
-                            "{label}: line={li} x={x:.2} mismatch"
-                        );
+                        let reference = reference_point_on_plain_line(l, li, &line, x);
+                        assert_eq!(direct, reference, "{label}: line={li} x={x:.2} mismatch");
                     }
                 }
             }

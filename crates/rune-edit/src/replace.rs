@@ -309,21 +309,9 @@ impl TextEdit {
     /// caret after the inserted text.
     fn splice_text(&mut self, (a, b): (usize, usize), s: &str) {
         if &self.text[a..b] != s {
-            let (prev_hash, new_hash) = if let Some(prev) = self.content_rev.certified_hash(self.text.len()) {
-                let prefix_aligned = a & !7;
-                let h_prefix = secure::fx_hash_aligned_prefix(&self.text.as_bytes()[..prefix_aligned]);
-                self.text.replace_range(a..b, s);
-                let new_hash = secure::fx_hash_from_prefix(
-                    h_prefix,
-                    &self.text.as_bytes()[prefix_aligned..],
-                    self.text.len(),
-                );
-                (prev, new_hash)
-            } else {
-                let hashes = fx_hash_splice_pair(self.text.as_bytes(), a, b, s.as_bytes());
-                self.text.replace_range(a..b, s);
-                hashes
-            };
+            let (prev_hash, new_hash) =
+                fx_hash_splice_pair(self.text.as_bytes(), a, b, s.as_bytes());
+            self.text.replace_range(a..b, s);
             self.content_rev.bump_splice(prev_hash, new_hash, a, b - a, s.len(), self.text.len());
         }
         self.shift_display_transforms_for_replace(a, b, s.len());
@@ -615,5 +603,21 @@ mod fast_path_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn splice_text_hashes_live_bytes_after_certified_same_length_direct_overwrite() {
+        let mut edit = TextEdit::new("abc");
+        let certified = edit.certify_text_hash();
+        assert_eq!(certified, TextEdit::hash_bytes(b"abc"));
+        assert_eq!(edit.certified_text_hash(), Some(certified));
+
+        // Out-of-band same-length overwrite to `pub TextEdit.text` must not reuse `certified`.
+        edit.text = String::from("xyz");
+        edit.set_caret(3);
+        edit.insert("!");
+        let le = edit.last_edit().expect("last_edit after insert");
+        assert_eq!(le.prev_hash, TextEdit::hash_bytes(b"xyz"));
+        assert_eq!(le.new_hash, TextEdit::hash_bytes(b"xyz!"));
     }
 }

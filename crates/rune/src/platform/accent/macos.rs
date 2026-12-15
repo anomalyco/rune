@@ -52,6 +52,7 @@ pub(super) fn current() -> SystemAccent {
     if MainThreadMarker::new().is_none() {
         return SystemAccent::DEFAULT;
     }
+    ensure_watched();
     let accent = read();
     store(accent);
     accent
@@ -143,15 +144,12 @@ fn resolve_all(appearance: &str, space: *mut AnyObject) -> [Option<Color>; 3] {
     out.get()
 }
 
-pub(super) fn watch() {
+fn ensure_watched() {
     thread_local! {
         static WATCHING: Cell<bool> = const { Cell::new(false) };
     }
-    if !MainThreadMarker::new().is_some() || WATCHING.replace(true) {
+    if MainThreadMarker::new().is_none() || WATCHING.replace(true) {
         return;
-    }
-    if GENERATION.load(Ordering::Acquire) == 0 {
-        store(read());
     }
     let block = block2::RcBlock::new(|_: *mut AnyObject| {
         store(read());
@@ -182,5 +180,15 @@ pub(super) fn watch() {
             usingBlock: &*block
         ];
         std::mem::forget(token);
+    }
+}
+
+pub(super) fn watch() {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    ensure_watched();
+    if GENERATION.load(Ordering::Acquire) == 0 {
+        store(read());
     }
 }

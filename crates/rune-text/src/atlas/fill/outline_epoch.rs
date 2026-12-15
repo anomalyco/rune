@@ -68,10 +68,7 @@ impl Atlas {
     fn can_promote_gpu_outlines(&self) -> bool {
         !cfg!(target_arch = "wasm32")
             && self.backing == AtlasBacking::Gpu
-            && !crate::fill_bench::is_recording()
-            && (self.outlines.support() == crate::outline::Support::Drawn
-                || (self.outlines.backing() == crate::outline::OutlineBacking::Gpu
-                    && self.outlines.support() != crate::outline::Support::MasksOnly))
+            && self.outlines.backing() == crate::outline::OutlineBacking::Gpu
             && !self.has_pending_fills()
             && !self.outlines.has_dirty_texels()
             && self.outlines.diagram_texels_used() == 0
@@ -172,71 +169,5 @@ impl Atlas {
         self.set_outline_fills(any_gpu_only);
         self.outlines.release_keeping_backing();
         true
-    }
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::*;
-    use crate::atlas::GlyphKey;
-    use crate::atlas::fill::Fill;
-    use crate::outline::{OutlineBacking, OutlineStore, Support};
-
-    fn key(glyph: u32) -> GlyphKey {
-        GlyphKey::new(1, 0, glyph, 16f32.to_bits(), 0, 0, 0, 0, 0, 0, false)
-    }
-
-    fn dummy_fill(record: u32) -> Fill {
-        Fill { record, hint: 0, scale: 1.0, radius: 0.0, pen: [0.0, 0.0], coverage: 0 }
-    }
-
-    fn populate_rows(atlas: &mut Atlas, target_rows: u32) {
-        let mut i = 1u32;
-        while atlas.outlines.rows() < target_rows {
-            let at = atlas.outlines.hint([i as f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-            assert_ne!(at, 0);
-            i += 1;
-        }
-    }
-
-    #[test]
-    fn apple_silicon_cpu_backed_drawn_outlines_promote_on_rest_while_masks_only_stays_excluded() {
-        // Apple Silicon Metal: AtlasBacking::Gpu + OutlineBacking::Cpu + Support::Drawn.
-        let mut apple = Atlas::new();
-        apple.set_backing(AtlasBacking::Gpu);
-        apple.outlines.set_support(Support::Drawn);
-        assert_eq!(apple.outlines.backing(), OutlineBacking::Cpu);
-        populate_rows(&mut apple, OutlineStore::MIN_ROWS + 2);
-        apple.outlines.drain_dirty_rects(|_, _, _, _, _| {});
-        let g = apple.reserve(key(1), 16, 16, 0, 12, dummy_fill(1)).expect("reserved");
-        assert_eq!(apple.take_fills().len(), 1);
-        assert!(matches!(apple.map[&key(1)], Residency::Filled(..)));
-
-        apple.rest_outlines();
-        assert_eq!(apple.outlines.rows(), 0, "Apple Silicon rest must release OutlineStore rows");
-        assert!(!apple.outlines.has_records());
-        assert_eq!(apple.outlines.backing(), OutlineBacking::Cpu);
-        assert!(matches!(
-            apple.map[&key(1)],
-            Residency::GpuMask(m) if (m.x, m.y, m.w, m.h, m.page) == (g.x, g.y, g.w, g.h, g.page)
-        ));
-
-        // Software MasksOnly and Untried/Unavailable with OutlineBacking::Cpu stay excluded.
-        for support in [Support::MasksOnly, Support::Untried, Support::Unavailable] {
-            let mut sw = Atlas::new();
-            sw.set_backing(AtlasBacking::Gpu);
-            sw.outlines.set_support(support);
-            assert_eq!(sw.outlines.backing(), OutlineBacking::Cpu);
-            populate_rows(&mut sw, OutlineStore::MIN_ROWS + 2);
-            sw.outlines.drain_dirty_rects(|_, _, _, _, _| {});
-            let _ = sw.reserve(key(2), 16, 16, 0, 12, dummy_fill(1)).expect("reserved");
-            assert_eq!(sw.take_fills().len(), 1);
-            sw.rest_outlines();
-            assert!(
-                sw.outlines.rows() > OutlineStore::MIN_ROWS,
-                "{support:?} with Cpu outlines must not promote or drop OutlineStore"
-            );
-            assert!(matches!(sw.map[&key(2)], Residency::Filled(..)));
-        }
     }
 }
