@@ -110,7 +110,7 @@ impl SlotCpu {
 pub(super) struct WebWindows {
     pub(super) manager: InCanvasManager,
     pub(super) overlay_defaults: WebOverlayDefaults,
-    pub(super) gpu: Vec<Option<SlotGpu>>,
+    gpu: Vec<Option<SlotGpu>>,
     cpu: Vec<Option<SlotCpu>>,
     staged: Vec<Instance>,
     /// True when the last `step_all` reported animating or pending redraw work.
@@ -303,23 +303,26 @@ impl WebWindows {
         self.manager.shutdown();
     }
 
-    pub(super) fn wants_redraw(&self) -> bool {
-        self.last_wants_redraw
-    }
-
-    pub(super) fn has_live_pending(&self) -> bool {
-        self.last_live_pending
-    }
-
-    pub(super) fn earliest_deadline(&self) -> Option<f64> {
-        self.last_deadline
+    pub(super) fn wants_redraw(&self) -> bool { self.last_wants_redraw }
+    pub(super) fn has_live_pending(&self) -> bool { self.last_live_pending }
+    pub(super) fn earliest_deadline(&self) -> Option<f64> { self.last_deadline }
+    pub(super) fn has_live_renderer(&self, idx: usize) -> bool { self.gpu.get(idx).is_some_and(Option::is_some) }
+    pub(super) fn sync_handover_gpu(&mut self, adapter_info: Option<Arc<wgpu::AdapterInfo>>) {
+        if !self.manager.has_visible() { return; }
+        let gpu = &self.gpu;
+        self.manager.for_each_slot_rt_mut(|idx, child| {
+            let live = gpu.get(idx).is_some_and(Option::is_some);
+            if child.renderer_kind() != crate::RendererKind::Gpu {
+                child.invalidate_text_atlas(); child.set_renderer_kind(crate::RendererKind::Gpu);
+            }
+            child.set_gpu_adapter_info(live.then(|| adapter_info.clone()).flatten());
+        });
+        self.manager.sync_window_gpu_adapter_info(adapter_info.as_ref(), |idx| self.has_live_renderer(idx));
     }
 
     pub(super) fn step(&mut self, dt: f64) -> bool {
         if !self.manager.has_visible() {
-            self.last_wants_redraw = false;
-            self.last_live_pending = false;
-            self.last_deadline = None;
+            (self.last_wants_redraw, self.last_live_pending, self.last_deadline) = (false, false, None);
             return false;
         }
         let summary = self.manager.step_all(dt);
@@ -339,9 +342,7 @@ impl WebWindows {
         canvas_px: (u32, u32),
         proxy: &EventLoopProxy<Wake>,
     ) {
-        if !self.manager.has_visible() || canvas_px.0 == 0 || canvas_px.1 == 0 {
-            return;
-        }
+        if !self.manager.has_visible() || canvas_px.0 == 0 || canvas_px.1 == 0 { return; }
         let (format, srgb_blend) = (side.renderer.format(), side.renderer.srgb_blend());
         let adapter_info = Arc::new(side.gpu.adapter.get_info());
         let (gpu_slots, staged) = (&mut self.gpu, &mut self.staged);
@@ -396,9 +397,7 @@ impl WebWindows {
             }
             crate::frame::host_step::watch_element_shaders(&mut slot_gpu.renderer, &side.gpu, rt);
             build_window_instances(&rt.instances, style, staged);
-            if staged.is_empty() {
-                return;
-            }
+            if staged.is_empty() { return; }
             slot_gpu.renderer.set_fade_stops(rt.fade_stops());
             slot_gpu.renderer.set_element_shaders(rt.element_shaders());
             slot_gpu.renderer.set_layer_masks(rt.layer_masks());
@@ -409,7 +408,7 @@ impl WebWindows {
             slot_gpu.renderer.prepare_ui(&side.gpu.device, &side.gpu.queue, &mut rt.text.atlas, staged, canvas_px);
             slot_gpu.renderer.draw_over(encoder, target);
         });
-        self.manager.sync_window_gpu_adapter_info(Some(&adapter_info), |idx| self.gpu.get(idx).is_some_and(Option::is_some));
+        self.manager.sync_window_gpu_adapter_info(Some(&adapter_info), |idx| self.has_live_renderer(idx));
     }
 
     /// Paints every visible in-canvas window and overlay onto `dst` (premultiplied BGRA8) in

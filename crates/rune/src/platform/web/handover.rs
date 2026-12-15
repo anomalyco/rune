@@ -312,16 +312,7 @@ impl Browser {
             self.shared.set_gpu_adapter_info(adapter_info.clone());
             r.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
             r.app.rt_mut().set_gpu_adapter_info(adapter_info.clone());
-            if r.in_canvas.manager.has_visible() {
-                r.in_canvas.manager.for_each_rt_mut(|child| {
-                    if child.renderer_kind() != crate::RendererKind::Gpu {
-                        child.invalidate_text_atlas();
-                        child.set_renderer_kind(crate::RendererKind::Gpu);
-                        child.set_gpu_adapter_info(adapter_info.clone());
-                    }
-                });
-                r.in_canvas.manager.sync_window_gpu_adapter_info(adapter_info.as_ref(), |idx| r.in_canvas.gpu.get(idx).is_some_and(Option::is_some));
-            }
+            r.in_canvas.sync_handover_gpu(adapter_info);
             if let Some(window) = &self.window {
                 let _ = r.sync_surface_scale(window);
             }
