@@ -104,7 +104,6 @@ pub(crate) struct Shared {
     /// `MTLBlitCommandEncoder` instances created on this device.
     pub(super) blit_encoders: AtomicU64,
     /// Per-subresource CPU `zero_shared_subresource` invocations on this device (test hook).
-    #[cfg(test)]
     pub(super) shared_texture_zeros: AtomicU64,
     /// Fast path flag indicating `spare_stores` tracks buffer stores with idle spares to trim.
     pub(super) has_spares: AtomicBool,
@@ -399,18 +398,15 @@ impl Shared {
 
     /// Overrides `shared_textures` in tests so both the Shared (`replaceRegion`) and Private
     /// (staged blit) paths are exercised on every `Apple1`-capable Mac host.
-    #[cfg(test)]
     pub(super) fn set_shared_textures(&self, on: bool) {
         self.shared_textures.store(on, Ordering::Relaxed);
     }
 
     #[inline]
     pub(super) fn note_shared_texture_zero(&self) {
-        #[cfg(test)]
         self.shared_texture_zeros.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn shared_texture_zeros(&self) -> u64 {
         self.shared_texture_zeros.load(Ordering::Relaxed)
     }

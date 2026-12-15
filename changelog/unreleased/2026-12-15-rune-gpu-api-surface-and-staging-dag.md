@@ -1,0 +1,1 @@
+- Invert the `rune-gpu` / `rune-staging` dependency edge (`rune-staging` now depends on `rune-gpu`, which owns `health::{PollFailed, poll, removed}` and the direct CPU-write hook registry) and add `rune-gpu`'s explicit `wgpu_backend` re-export surface plus standalone `wgpu-types`-compatible `types` module with parity tests (no runtime behavior change).

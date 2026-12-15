@@ -50,7 +50,7 @@ pub enum ShortcutsInhibitStatus {
     Unsupported,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 pub(crate) struct InterceptedKey {
     pub(crate) physical: crate::PhysicalKeyCode,
@@ -61,7 +61,7 @@ pub(crate) struct InterceptedKey {
     pub(crate) logical_modifier: Option<crate::Modifier>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) enum AcquireError {
@@ -70,7 +70,7 @@ pub(crate) enum AcquireError {
     Unsupported,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl AcquireError {
     const fn status(self) -> ShortcutsInhibitStatus {
         match self {
@@ -81,7 +81,7 @@ impl AcquireError {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 #[allow(dead_code)]
 enum PlatformGuard {
@@ -101,14 +101,14 @@ enum PlatformGuard {
 ///
 /// Declared before `Host::win` so dropping `Host` always releases any active platform grab,
 /// hook, event tap, or Wayland inhibitor strictly before the native window drops.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) struct ShortcutsInhibit {
     state: machine::State,
     guard: PlatformGuard,
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl ShortcutsInhibit {
     pub(crate) fn new(requested: bool, wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Self {
         Self {
@@ -258,7 +258,7 @@ impl ShortcutsInhibit {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl Drop for ShortcutsInhibit {
     fn drop(&mut self) {
         for effect in machine::step(&mut self.state, machine::Event::Drop) {
@@ -269,7 +269,7 @@ impl Drop for ShortcutsInhibit {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[allow(clippy::needless_return)]
 fn acquire_platform(
     window: &winit::window::Window,

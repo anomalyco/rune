@@ -90,7 +90,7 @@ impl Host {
         }
         let Some(l) = self.win.as_ref() else { return };
         let logical = map_key_event(event, self.mods);
-        let unhandled = crate::native_menu::take_unhandled(logical.as_ref())
+        let unhandled = crate::native_menu::hooks::take_unhandled(logical.as_ref())
             .or_else(|| window_key_fallback(logical.as_ref(), &l.window))
             .filter(|u| u.fires_on(event.repeat));
         match unhandled {
