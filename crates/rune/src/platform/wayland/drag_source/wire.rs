@@ -15,9 +15,11 @@ use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use super::icon::PreparedIcon;
-use super::icon::shm::{DragIconSurface, build_icon_surface};
+use super::icon::shm::{DragIconSurface, build_icon_surface_with_viewport};
 use super::machine::{self, DragId, Effect, Event, FdId};
 use super::mime::OfferedMime;
 use super::report_done;
@@ -104,6 +106,8 @@ impl DragSourceWire {
             + Dispatch<WlShmPool, ()>
             + Dispatch<WlBuffer, ()>
             + Dispatch<WlSurface, ()>
+            + Dispatch<WpViewporter, ()>
+            + Dispatch<WpViewport, ()>
             + 'static,
     {
         let drag_id = self.next_drag_id;
@@ -161,7 +165,7 @@ impl DragSourceWire {
         }
     }
 
-    fn build_icon<D>(
+    pub(super) fn build_icon<D>(
         &mut self,
         globals: Option<&GlobalList>,
         qh: &QueueHandle<D>,
@@ -173,6 +177,8 @@ impl DragSourceWire {
             + Dispatch<WlShmPool, ()>
             + Dispatch<WlBuffer, ()>
             + Dispatch<WlSurface, ()>
+            + Dispatch<WpViewporter, ()>
+            + Dispatch<WpViewport, ()>
             + 'static,
     {
         let globals = globals?;
@@ -185,7 +191,14 @@ impl DragSourceWire {
         let (Some(comp), Some(shm)) = (&self.compositor, &self.shm) else {
             return None;
         };
-        build_icon_surface(comp, shm, qh, icon)
+        let vp_mgr = icon
+            .viewport_size
+            .and_then(|_| globals.bind::<WpViewporter, _, _>(qh, 1..=1, ()).ok());
+        let surface = build_icon_surface_with_viewport(comp, shm, vp_mgr.as_ref(), qh, icon, ());
+        if let Some(vp_mgr) = vp_mgr {
+            vp_mgr.destroy();
+        }
+        surface
     }
 
     /// Handles one `wl_data_source` event dispatched on the shared Wayland event queue.

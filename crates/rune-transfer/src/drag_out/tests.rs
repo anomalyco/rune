@@ -84,6 +84,41 @@ fn the_snapshot_frame_is_its_pixel_aligned_crop() {
     assert_eq!(image.frame([10.2, 5.3, 20.0, 10.0], (0.0, 0.0), (41.0, 21.0)), [10.0, 5.0, 20.5, 10.5]);
 }
 
+#[test]
+fn drag_image_frame_preserves_non_finite_sizes_across_placements() {
+    let rect = [20.0, 40.0, 200.0, 32.0];
+    let press = (50.0, 60.0);
+    let natural = (64.0, 64.0);
+    let base = DragImage::rgba(1, 1, &[0; 4]).unwrap();
+
+    for (w, h) in [
+        (f32::NAN, 10.0),
+        (10.0, f32::NAN),
+        (f32::INFINITY, 10.0),
+        (10.0, f32::NEG_INFINITY),
+    ] {
+        let sized = base.clone().size(w, h);
+        let ptr = sized.frame(rect, press, natural);
+        assert_eq!(ptr[2].is_finite(), w.is_finite(), "Pointer width ({w}, {h})");
+        assert_eq!(ptr[3].is_finite(), h.is_finite(), "Pointer height ({w}, {h})");
+
+        let elem = sized.clone().over_element().frame(rect, press, natural);
+        assert_eq!(elem[2].is_finite(), w.is_finite(), "Element width ({w}, {h})");
+        assert_eq!(elem[3].is_finite(), h.is_finite(), "Element height ({w}, {h})");
+
+        let hot = sized.clone().hotspot(4.0, 6.0).frame(rect, press, natural);
+        assert_eq!(hot[2].is_finite(), w.is_finite(), "Hotspot width ({w}, {h})");
+        assert_eq!(hot[3].is_finite(), h.is_finite(), "Hotspot height ({w}, {h})");
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let at = sized.at_origin(10.0, 5.0).frame(rect, press, natural);
+            assert_eq!(at[2].is_finite(), w.is_finite(), "At width ({w}, {h})");
+            assert_eq!(at[3].is_finite(), h.is_finite(), "At height ({w}, {h})");
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn align_snapshot_to_bounds_shifts_only_after_handoff() {

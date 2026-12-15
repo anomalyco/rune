@@ -7,6 +7,7 @@ use wayland_backend::client::ObjectId;
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, Proxy};
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use winit::platform::wayland::WindowExtWayland;
 
 use super::machine::{SurfaceId, WindowToken};
@@ -43,6 +44,14 @@ pub(in crate::platform::wayland) fn seat_globals(globals: &GlobalList) -> Vec<(u
             .filter(|g| g.interface == WlSeat::interface().name)
             .map(|g| (g.name, g.version))
             .collect()
+    })
+}
+
+/// True when `globals` currently advertises `wp_viewporter` (version `>= 1`).
+pub(in crate::platform::wayland) fn has_viewporter_global(globals: &GlobalList) -> bool {
+    globals.contents().with_list(|list| {
+        list.iter()
+            .any(|g| g.interface == WpViewporter::interface().name && g.version >= 1)
     })
 }
 

@@ -111,12 +111,14 @@ pub(crate) fn begin(
         let offers = crate::platform::wayland::drag_source::mime::offers_from_item(&start.item);
         let actions_mask =
             crate::platform::wayland::drag_source::mime::dnd_action_mask(start.item.operations());
+        let has_viewporter = crate::platform::wayland::drop::has_viewporter(window);
         let icon = picture.as_ref().and_then(|img| {
-            crate::platform::wayland::drag_source::icon::prepare_icon(
+            crate::platform::wayland::drag_source::icon::prepare_icon_with_viewport(
                 img,
                 start.bounds,
                 start.press,
                 scale,
+                has_viewporter,
             )
         });
         crate::platform::wayland::drop::begin_drag(
