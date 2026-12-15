@@ -103,11 +103,16 @@ fn verify_control_ping_pong(kind: ControlKind, size: usize) {
         Env::new(true, 1.0),
     );
 
-    // Frame 0: unedited mount keeps exact-fit capacity (zero slack).
+    // Frame 0: unedited mount keeps exact-fit capacity (zero slack) in the live mounted node.
     rt.frame(0.0);
-    let (_, cap0, len0) = rt.state.probe.get();
+    let (ptr0, cap0, len0) = rt.state.probe.get();
     assert_eq!(len0, initial_len, "{kind:?} size={size}: initial len mismatch");
     assert_eq!(cap0, initial_len, "{kind:?} size={size}: unedited mount must stay exact-fit");
+    assert_eq!(
+        rt.input_snapshot_buffer("field"),
+        Some((ptr0, cap0)),
+        "{kind:?} size={size}: live mounted node must hold exact snapshot buffer",
+    );
 
     // Warm 3 edit frames so both ping-pong buffers hold bounded editing slack.
     rt.update(|s, _| s.edit.insert("w"));
@@ -148,6 +153,11 @@ fn verify_control_ping_pong(kind: ControlKind, size: usize) {
         assert!(
             cap <= len + MAX_BOUNDED_SLACK,
             "{kind:?} size={size} {label} step={step}: unbounded slack (cap={cap}, len={len})",
+        );
+        assert_eq!(
+            rt.input_snapshot_buffer("field"),
+            Some((expected, cap)),
+            "{kind:?} size={size} {label} step={step}: live mounted node diverged from ping-pong buffer",
         );
         *step += 1;
     };
@@ -370,15 +380,24 @@ fn unchanged_memo_and_retained_kit_editors_skip_snapshot_clone_and_pool_insert()
                 Env::new(true, 1.0),
             );
             rt_memo.frame(0.0);
-            let initial_ptr = rt_memo.state.probe.get().0;
+            let (initial_ptr, initial_cap, _) = rt_memo.state.probe.get();
             assert_eq!(rt_memo.state.builds.get(), 1);
+            assert_eq!(
+                rt_memo.input_snapshot_buffer("kit-memo-editor"),
+                Some((initial_ptr, initial_cap)),
+                "initial mounted memo node must hold constructor's exact 1.5 MiB snapshot buffer",
+            );
             assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
 
             for step in 1..=3 {
                 rt_memo.update(|s, _| s.tick += 1);
                 rt_memo.frame(step as f64 / 60.0);
                 assert_eq!(rt_memo.state.builds.get(), 1, "memo editor must not rebuild on sibling tick");
-                assert_eq!(rt_memo.state.probe.get().0, initial_ptr);
+                assert_eq!(
+                    rt_memo.input_snapshot_buffer("kit-memo-editor"),
+                    Some((initial_ptr, initial_cap)),
+                    "memo step {step}: live mounted node must keep original 1.5 MiB buffer with zero CoW clone",
+                );
                 assert_eq!(
                     (InputSpec::pool_len(), InputSpec::pool_leased_bytes()),
                     (0, 0),
@@ -443,8 +462,13 @@ fn unchanged_memo_and_retained_kit_editors_skip_snapshot_clone_and_pool_insert()
                 Env::new(true, 1.0),
             );
             rt_ret.frame(0.0);
-            let ret_ptr = rt_ret.state.probe.get().0;
+            let (ret_ptr, ret_cap, _) = rt_ret.state.probe.get();
             assert_eq!(rt_ret.state.builds.get(), 1);
+            assert_eq!(
+                rt_ret.input_snapshot_buffer("retained-editor"),
+                Some((ret_ptr, ret_cap)),
+                "initial mounted retained node must hold constructor's exact 1.5 MiB snapshot buffer",
+            );
             assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
 
             for step in 1u64..=3 {
@@ -461,7 +485,11 @@ fn unchanged_memo_and_retained_kit_editors_skip_snapshot_clone_and_pool_insert()
                     "only sibling RetainedRegion should splice without root rebuild",
                 );
                 assert_eq!(rt_ret.state.builds.get(), 1, "retained kit editor must stay un-rebuilt");
-                assert_eq!(rt_ret.state.probe.get().0, ret_ptr);
+                assert_eq!(
+                    rt_ret.input_snapshot_buffer("retained-editor"),
+                    Some((ret_ptr, ret_cap)),
+                    "retained step {step}: live mounted node must keep original 1.5 MiB buffer with zero CoW clone",
+                );
                 assert_eq!(
                     (InputSpec::pool_len(), InputSpec::pool_leased_bytes()),
                     (0, 0),
@@ -550,6 +578,11 @@ fn five_small_text_inputs_never_evict_isolated_large_kit_editor_slot() {
                 assert_eq!(
                     cur, expected,
                     "small TextInput {i} churn must never evict isolated large editor slot",
+                );
+                assert_eq!(
+                    rt.input_snapshot_buffer("large").map(|(p, _)| p),
+                    Some(expected),
+                    "small TextInput {i} churn: live mounted large node must match expected ping-pong buffer",
                 );
             }
 

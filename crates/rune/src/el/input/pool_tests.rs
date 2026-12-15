@@ -1,5 +1,5 @@
 use crate::el::InputSpec;
-use crate::tooling::test_alloc::{ReleaseCheck, allocs, watch_release};
+use crate::tooling::test_alloc::{ReleaseCheck, allocs, peak_delta, watch_release};
 use crate::{Cx, El, Env, Key, KeyEvent, Mods, RetainedRegion, Runtime, TextEdit, TextStyle, col, el, memo, text, text_input};
 
 fn editor_node_text<'a, S>(rt: &'a Runtime<S>, key: &str) -> &'a String {
@@ -759,7 +759,11 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
     InputSpec::reset_pool_stats();
     for step in 1..=3 {
         rt_memo.update(|s, _| s.tick += 1);
-        rt_memo.frame(step as f64 / 60.0);
+        let (_, peak) = peak_delta(|| rt_memo.frame(step as f64 / 60.0));
+        assert!(
+            peak < 256 * 1024,
+            "memo step {step}: unchanged memo sibling commit must not CoW-clone 1 MiB InputSpec (peak={peak})",
+        );
         assert_eq!(
             editor_node_text(&rt_memo, "big-memo-doc").as_ptr(),
             memo_ptr,
@@ -799,7 +803,11 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
             tx.instant();
             s.sibling_region.invalidate();
         });
-        rt_ret.frame(step as f64 / 60.0);
+        let (_, peak) = peak_delta(|| rt_ret.frame(step as f64 / 60.0));
+        assert!(
+            peak < 256 * 1024,
+            "retained step {step}: sibling RetainedRegion splice must not CoW-clone 1 MiB InputSpec (peak={peak})",
+        );
         let stats = rt_ret.retained_stats();
         assert_eq!(
             (stats.splices, stats.fallbacks, stats.regions_rebuilt),

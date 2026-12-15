@@ -457,11 +457,14 @@ impl RuntimeCore {
         }
         let synced_gen = self.kbd.synced_inputs_gen;
         let synced_inputs = &mut self.kbd.synced_inputs;
-        let mut sync_one = |p: &str,
-                            input: &mut crate::el::InputSpec,
-                            text_spec: Option<&mut crate::cold::SharedBox<crate::el::TextSpec>>,
-                            focused: bool|
-         -> bool {
+        let plan_sync = |synced_inputs: &mut rune_core::fx::FxHashMap<
+            String,
+            (focus_machine::SyncedInputFlags, u64),
+        >,
+                         p: &str,
+                         input: &crate::el::InputSpec,
+                         focused: bool|
+         -> Option<(focus_machine::SyncedInputFlags, bool, bool)> {
             let endpoint = prev == Some(p) || next == Some(p);
             let desired = focus_machine::SyncedInputFlags::of(input, focused);
             let mut flags_need_sync = false;
@@ -476,16 +479,27 @@ impl RuntimeCore {
                 }
             }
             if !sync_all && !endpoint {
-                return false;
+                return None;
             }
             let select_now = moved && focused && select_all && input.select_all_on_focus;
             let do_sync = (moved && !sync_all && endpoint)
                 || flags_need_sync
                 || select_now
                 || input_needs_sync(input, focused, focused || input.edit.is_secure());
-            if !do_sync {
-                return false;
-            }
+            do_sync.then_some((desired, flags_need_sync, select_now))
+        };
+        let mut apply_sync = |synced_inputs: &mut rune_core::fx::FxHashMap<
+            String,
+            (focus_machine::SyncedInputFlags, u64),
+        >,
+                              p: &str,
+                              input: &mut crate::el::InputSpec,
+                              text_spec: Option<&mut crate::cold::SharedBox<crate::el::TextSpec>>,
+                              focused: bool,
+                              desired: focus_machine::SyncedInputFlags,
+                              flags_need_sync: bool,
+                              select_now: bool|
+         -> bool {
             let Some(did) = sync_input_focus(input, text_spec, app.states(), focused, select_now)
             else {
                 return false;
@@ -509,12 +523,10 @@ impl RuntimeCore {
         let mut visit_node = |n: &mut Node| {
             #[cfg(test)]
             note_focus_input_visit();
-            let Some(input_ref) = n
-                .cold
-                .get()
-                .and_then(|c| c.rare.get())
-                .and_then(|r| r.input.as_deref())
-            else {
+            let Some(cold_ref) = n.cold.get() else {
+                return;
+            };
+            let Some(input_ref) = cold_ref.rare.get().and_then(|r| r.input.as_deref()) else {
                 return;
             };
             let p = n.path.as_str();
@@ -525,41 +537,59 @@ impl RuntimeCore {
                 }
                 return;
             }
+            let focused = next == Some(p);
+            if moved && focused && input_ref.reveal_caret_on_focus {
+                reveal_caret = true;
+            }
             let was_secure = n.in_secure() || n.is_secure();
-            let mut became_secure = false;
-            if let Some(ex) = n.cold.extra_mut() {
-                let mut mark_cold_secure = false;
-                if let Some(input) = ex
-                    .cold
-                    .get_mut_if_some()
-                    .and_then(|c| c.rare.get_mut_if_some())
-                    .and_then(|r| r.input.as_deref_mut())
-                {
-                    let focused = next == Some(n.path.as_str());
-                    if moved && focused && input.reveal_caret_on_focus {
-                        reveal_caret = true;
+            let plan = plan_sync(synced_inputs, p, input_ref, focused);
+            let mut is_secure = input_ref.edit.is_secure();
+            let cold_a11y_secure = cold_ref.a11y.secure;
+            // Read-only fast path: skip `Rc::make_mut` on CoW-shared `NodeCold`/`InputSpec` when
+            // no focus or flag sync is needed (preventing full-document clones on unchanged memo
+            // or retained inputs during sibling commits).
+            if let Some((desired, flags_need_sync, select_now)) = plan {
+                if let Some(ex) = n.cold.extra_mut() {
+                    if let Some(input) = ex
+                        .cold
+                        .get_mut_if_some()
+                        .and_then(|c| c.rare.get_mut_if_some())
+                        .and_then(|r| r.input.as_deref_mut())
+                    {
+                        changed |= apply_sync(
+                            synced_inputs,
+                            n.path.as_str(),
+                            input,
+                            ex.text.as_mut().map(|t| &mut t.spec),
+                            focused,
+                            desired,
+                            flags_need_sync,
+                            select_now,
+                        );
+                        if input.edit.masking() == crate::edit::Masking::Shown {
+                            saw_revealed = true;
+                        }
+                        is_secure = input.edit.is_secure();
                     }
-                    changed |= sync_one(
-                        n.path.as_str(),
-                        input,
-                        ex.text.as_mut().map(|t| &mut t.spec),
-                        focused,
-                    );
-                    if input.edit.masking() == crate::edit::Masking::Shown {
-                        saw_revealed = true;
-                    }
-                    if input.edit.is_secure() {
-                        mark_cold_secure = true;
+                    if is_secure
+                        && !ex.cold.get().is_some_and(|c| c.a11y.secure)
+                        && let Some(c) = ex.cold.get_mut_if_some()
+                    {
+                        c.a11y.secure = true;
                     }
                 }
-                if mark_cold_secure && let Some(c) = ex.cold.get_mut_if_some() {
+            } else {
+                if input_ref.edit.masking() == crate::edit::Masking::Shown {
+                    saw_revealed = true;
+                }
+                if is_secure
+                    && !cold_a11y_secure
+                    && let Some(c) = n.cold.get_mut_if_some()
+                {
                     c.a11y.secure = true;
                 }
-                if mark_cold_secure {
-                    became_secure = true;
-                }
             }
-            if !was_secure && (became_secure || n.is_secure()) {
+            if !was_secure && (is_secure || n.is_secure()) {
                 n.flags.set(types::NodeFlags::IN_SECURE, true);
                 saw_newly_secured = true;
             }
@@ -592,7 +622,20 @@ impl RuntimeCore {
             if moved && focused && input.reveal_caret_on_focus {
                 reveal_caret = true;
             }
-            changed |= sync_one(p.as_str(), input, None, focused);
+            if let Some((desired, flags_need_sync, select_now)) =
+                plan_sync(synced_inputs, p.as_str(), input, focused)
+            {
+                changed |= apply_sync(
+                    synced_inputs,
+                    p.as_str(),
+                    input,
+                    None,
+                    focused,
+                    desired,
+                    flags_need_sync,
+                    select_now,
+                );
+            }
         }
         if sync_all && !synced_inputs.is_empty() {
             synced_inputs.retain(|_, (_, g)| *g == synced_gen);
