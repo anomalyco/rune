@@ -493,6 +493,9 @@ impl LayoutStore {
                     self.grid_infos.remove(&(s as u64));
                 }
                 slot.cache = w.cache;
+                if let Some(cf) = w.cold_final {
+                    slot.cache_overflow = self.cache_overflows.alloc_cold_final(cf);
+                }
                 slot.box_rect = w.box_rect;
                 inset_bits = apply_parked_inset(
                     s,
@@ -531,16 +534,16 @@ impl LayoutStore {
             self.dirty_child_positions.truncate(dirty_start);
             self.child_scratch.truncate(child_mark);
             let track_grids = !self.uniform_grids.is_empty();
-            let (cache, box_rect, dirty) = match warm {
+            let (cache, cold_final, box_rect, dirty) = match warm {
                 Some(w) => {
-                    let c = if children_dirty {
-                        CompactCache::new()
+                    let (c, cf) = if children_dirty || w.cache.is_empty() {
+                        (CompactCache::new(), None)
                     } else {
-                        w.cache
+                        (w.cache, w.cold_final)
                     };
-                    (c, w.box_rect, children_dirty || c.is_empty())
+                    (c, cf, w.box_rect, children_dirty || c.is_empty())
                 }
-                None => (CompactCache::new(), [0.0; 4], true),
+                None => (CompactCache::new(), None, [0.0; 4], true),
             };
             let s = if let Some(free_s) = self.free.pop() {
                 free_s
@@ -560,6 +563,10 @@ impl LayoutStore {
                 }
                 None => INSET_ZERO,
             };
+            let cache_overflow = match cold_final {
+                Some(cf) => self.cache_overflows.alloc_cold_final(cf),
+                None => NO_OVERFLOW,
+            };
             let idx = s as usize;
             self.slots[idx] = RetainedSlot {
                 style,
@@ -572,7 +579,7 @@ impl LayoutStore {
                     | if measure.is_some() { HAS_CTX_BIT } else { 0 }
                     | MUTATED_BIT
                     | if track_grids { COMMIT_DIRTY_BIT } else { 0 },
-                cache_overflow: NO_OVERFLOW,
+                cache_overflow,
                 born_commit: self.commit_gen,
             };
             self.node_idx[idx] = node_idx;

@@ -229,6 +229,7 @@ impl RuntimeCore {
         now: PaintRec,
         was: PaintRec,
         sp: &shift::ShiftPlan,
+        outline_x_rebase: Option<(f32, f32, f32)>,
     ) -> bool {
         let prev_inst = prev_paint_slices(&self.paint, was).instances;
         let resampled = self.resampled_was_instances_for_shift(o, len, was.inst_start, prev_inst);
@@ -245,6 +246,9 @@ impl RuntimeCore {
                 depth = depth.saturating_sub(1);
             } else {
                 if sp.shift_x != 0.0 { exp.translate_geometry(sp.shift_x, 0.0); }
+                if let Some((prev_ox, cur_ox, d_int)) = outline_x_rebase {
+                    super::layout_shift::rebase_outline_glyph_x(&mut exp, q, prev_ox, cur_ox, d_int);
+                }
                 if depth > 0 { shift::layers::shift_open_clip(&mut exp.clip, sp.shift_x, 0.0); }
                 else if sp.clip_changed { super::reclip::patch_instance_clip(&mut exp, sp.old_outer_paint_clip, sp.outer_paint_clip, has_inner, sp.shift_x, 0.0); }
                 else if has_inner { shift::layers::shift_clip_against_outer(&mut exp.clip, sp.outer_paint_clip, sp.shift_x, 0.0); }

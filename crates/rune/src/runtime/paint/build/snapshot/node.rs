@@ -167,7 +167,9 @@ impl RuntimeCore {
                     shape,
                     color: base_c,
                     text_line_index: None,
+                    text_bytes: None,
                     decoration_style: None,
+                    composition_target: false,
                 });
             }
             let grad_keep = (1.0 - fill_replace_w).clamp(0.0, 1.0);
@@ -211,7 +213,9 @@ impl RuntimeCore {
                     shape,
                     color: unpremul_to_color(ov, srgb),
                     text_line_index: None,
+                    text_bytes: None,
                     decoration_style: None,
+                    composition_target: false,
                 });
             }
         } else if has_area {
@@ -231,7 +235,9 @@ impl RuntimeCore {
                     shape,
                     color: final_fill,
                     text_line_index: None,
+                    text_bytes: None,
                     decoration_style: None,
+                    composition_target: false,
                 });
             }
         }
@@ -752,7 +758,9 @@ impl RuntimeCore {
                 shape,
                 color,
                 text_line_index: None,
+                text_bytes: None,
                 decoration_style: None,
+                composition_target: false,
             });
         }
         if needs_content_clip {

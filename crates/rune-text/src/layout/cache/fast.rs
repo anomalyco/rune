@@ -313,7 +313,7 @@ impl ShapeIndex {
     #[inline]
     pub(crate) fn shrink_to_floor(&mut self, floor: usize) {
         let cap = self.map.len().saturating_mul(2).max(floor);
-        if self.map.capacity() > cap {
+        if self.map.capacity() > crate::hash_usable_cap(cap) {
             self.map.shrink_to(cap);
             self.sync_gauge();
         }
