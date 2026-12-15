@@ -81,8 +81,8 @@ fn assert_shaped_rows_match_cold(
     assert_eq!(drained.paragraphs.len(), cold.paragraphs.len());
     assert_eq!(drained.height.to_bits(), cold.height.to_bits());
     for &i in indices {
-        let a = &drained.paragraphs[i];
-        let b = &cold.paragraphs[i];
+        let a = drained.paragraph(i).unwrap();
+        let b = cold.paragraph(i).unwrap();
         assert!(a.is_shaped() && b.is_shaped(), "row {i} must be shaped");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "row {i} y mismatch");
         assert_eq!(a.height.to_bits(), b.height.to_bits(), "row {i} height mismatch");

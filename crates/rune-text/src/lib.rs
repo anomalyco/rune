@@ -438,6 +438,8 @@ pub use paragraphs::Piece;
 #[doc(hidden)]
 pub use paragraphs::Pieces;
 #[doc(hidden)]
+pub use paragraphs::{ResolvedParagraph, ResolvedParagraphs};
+#[doc(hidden)]
 pub use paragraphs::PlacedLineWidget;
 pub use paragraphs::TextFlow;
 #[doc(hidden)]

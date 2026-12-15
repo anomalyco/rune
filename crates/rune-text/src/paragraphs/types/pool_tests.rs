@@ -29,20 +29,7 @@ fn plain_para_input<'a>(content: &'a str, style: TextStyle) -> TextInput<'a> {
 }
 
 fn dummy_paragraph(empty: &Rc<BrokenParagraph>) -> Paragraph {
-    Paragraph {
-        key: 0,
-        layout: Rc::clone(empty),
-        extra: None,
-        start: 0,
-        end: 0,
-        y: 0.0,
-        y_frac: 0.0,
-        height: 0.0,
-        widths: [0.0, 0.0],
-        lines: 1,
-        line_offset: 0,
-        flags: Paragraph::pack_flags(Flow::Ltr, false, false),
-    }
+    Paragraph::waiting_record(0, 0, 0.0, 0.0, 0.0, 0, None, Rc::clone(empty), 1, 0, Flow::Ltr, false)
 }
 
 fn expected_large_cap(len: usize, additional: usize) -> usize {
@@ -97,7 +84,7 @@ fn assert_layouts_bit_exact(inc: &ParagraphLayout, cold: &ParagraphLayout, label
     assert_eq!(inc.height.to_bits(), cold.height.to_bits(), "{label}: height");
     assert_eq!(inc.width.to_bits(), cold.width.to_bits(), "{label}: width");
     assert_eq!(inc.full_width.to_bits(), cold.full_width.to_bits(), "{label}: full_width");
-    for (i, (a, b)) in inc.paragraphs.iter().zip(cold.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in inc.resolved_paragraphs().zip(cold.resolved_paragraphs()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "{label}: para {i} byte range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "{label}: para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "{label}: para {i} y_frac");
@@ -292,11 +279,10 @@ fn owned_splice_caps_large_settled_doc_growth_with_cold_parity() {
     let held_snapshot = Rc::clone(&pl_5001);
     let snap_ptr = held_snapshot.paragraphs.as_ptr();
     let snap_height = held_snapshot.height.to_bits();
-    let snap_mid = (
-        held_snapshot.paragraphs[100].start,
-        held_snapshot.paragraphs[100].end,
-        held_snapshot.paragraphs[100].y.to_bits(),
-    );
+    let snap_mid = {
+        let p100 = held_snapshot.paragraph(100).unwrap();
+        (p100.start, p100.end, p100.y.to_bits())
+    };
 
     let mut cur = pl_5001;
     let mut prev_cap = cur.paragraphs.capacity();
@@ -356,11 +342,10 @@ fn owned_splice_caps_large_settled_doc_growth_with_cold_parity() {
     assert_eq!(held_snapshot.paragraphs.as_ptr(), snap_ptr);
     assert_eq!(held_snapshot.height.to_bits(), snap_height);
     assert_eq!(
-        (
-            held_snapshot.paragraphs[100].start,
-            held_snapshot.paragraphs[100].end,
-            held_snapshot.paragraphs[100].y.to_bits(),
-        ),
+        {
+            let p100 = held_snapshot.paragraph(100).unwrap();
+            (p100.start, p100.end, p100.y.to_bits())
+        },
         snap_mid
     );
 
@@ -386,8 +371,8 @@ fn owned_splice_caps_large_settled_doc_growth_with_cold_parity() {
     for idx in [0, 99, 100, 101, 749, 750, 1_399, 5_650] {
         inc_quads.clear();
         cold_quads.clear();
-        let a = &cur.paragraphs[idx];
-        let b = &cold.paragraphs[idx];
+        let a = cur.paragraph(idx).unwrap();
+        let b = cold.paragraph(idx).unwrap();
         ts.glyphs_for_layout(&a.layout, scale, [0.0, a.y], true, &mut inc_quads);
         cold_ts.glyphs_for_layout(&b.layout, scale, [0.0, b.y], true, &mut cold_quads);
         assert_eq!(inc_quads.len(), cold_quads.len(), "para {idx} glyph count");
@@ -409,8 +394,8 @@ fn owned_splice_caps_large_settled_doc_growth_with_cold_parity() {
         );
     }
 
-    let sel_start = cur.paragraphs[98].start_byte();
-    let sel_end = cur.paragraphs[106].end_byte();
+    let sel_start = cur.paragraph(98).unwrap().start_byte();
+    let sel_end = cur.paragraph(106).unwrap().end_byte();
     let inc_sel = inc_view.range_boxes(sel_start, sel_end, false);
     let cold_sel = cold_view.range_boxes(sel_start, sel_end, false);
     assert_eq!(inc_sel.len(), cold_sel.len(), "selection box count");
@@ -476,8 +461,7 @@ fn fill_paragraphs_in_place_caps_large_lazy_split_run_capacity() {
     assert_eq!(pl_exact.paragraphs.capacity(), len_before);
 
     let run_y = pl_exact
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.is_run())
         .expect("unsplit run must remain")
         .y;

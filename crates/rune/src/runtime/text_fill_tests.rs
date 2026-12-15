@@ -343,8 +343,7 @@ fn budgeted_fill_text_rotates_cursor_so_later_visible_blocks_are_not_starved() {
 
 fn linear_rows_oracle(p: &crate::text::ParagraphLayout, top: f32, bottom: f32) -> bool {
     p.waiting()
-        && p.paragraphs
-            .iter()
+        && p.resolved_paragraphs()
             .any(|q| !q.is_shaped() && q.y + q.height >= top && q.y <= bottom)
 }
 
@@ -399,7 +398,7 @@ fn assert_layout_matches_linear_oracle(p: &crate::text::ParagraphLayout, label: 
     };
 
     let reaches = [0.0_f32, 0.5, 1.0, f32::INFINITY];
-    for q in p.paragraphs.iter() {
+    for q in p.resolved_paragraphs() {
         let y0 = q.y;
         let y1 = q.y + q.height;
         for (top, bottom) in [
@@ -427,7 +426,7 @@ fn assert_layout_matches_linear_oracle(p: &crate::text::ParagraphLayout, label: 
         }
     }
 
-    let last_end = p.paragraphs.last().map_or(0.0, |q| q.y + q.height);
+    let last_end = p.paragraphs.len().checked_sub(1).and_then(|i| p.paragraph(i)).map_or(0.0, |q| q.y + q.height);
     let specials = [
         (-100.0, -0.25),
         (last_end + 0.25, last_end + 100.0),
@@ -473,7 +472,7 @@ fn has_waiting_in_rows_and_reach_match_linear_oracle_across_edges_and_special_fl
         .collect::<Vec<_>>()
         .join("\n\n");
     let separated_base = build_by_line_layout(&mut ts, &separated_src, 1.0, Some(360.0));
-    let mid_sep = &separated_base.paragraphs[separated_base.paragraphs.len() / 2];
+    let mid_sep = separated_base.paragraph(separated_base.paragraphs.len() / 2).unwrap();
     let (separated, _) = ts
         .fill_paragraphs(
             &separated_base,
@@ -503,7 +502,9 @@ fn has_waiting_in_rows_and_reach_match_linear_oracle_across_edges_and_special_fl
     );
     let dense_mid_y = dense_base
         .paragraphs
-        .last()
+        .len()
+        .checked_sub(1)
+        .and_then(|i| dense_base.paragraph(i))
         .map_or(0.0, |q| (q.y + q.height) * 0.5);
     let (dense, _) = ts
         .fill_paragraphs(
@@ -518,8 +519,7 @@ fn has_waiting_in_rows_and_reach_match_linear_oracle_across_edges_and_special_fl
     // Explicit inverted band (`top > bottom`) strictly inside a tall waiting run: both the legacy
     // linear oracle and `has_waiting_in_rows` must return `true`.
     let tall_run = dense
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|q| !q.is_shaped() && q.height > 100.0)
         .expect("dense layout must retain a tall waiting run");
     let inv_top = tall_run.y + tall_run.height * 0.75;
@@ -546,7 +546,9 @@ fn has_waiting_in_rows_and_reach_match_linear_oracle_across_edges_and_special_fl
     let wrapped_base = build_by_line_layout(&mut ts, &wrapped_src, scale, Some(160.0 * scale));
     let wrapped_mid_y = wrapped_base
         .paragraphs
-        .last()
+        .len()
+        .checked_sub(1)
+        .and_then(|i| wrapped_base.paragraph(i))
         .map_or(0.0, |q| (q.y + q.height) * 0.5);
     let (wrapped, _) = ts
         .fill_paragraphs(
@@ -599,18 +601,18 @@ fn has_waiting_in_rows_handles_large_f32_rounding_and_zero_height_neighbors() {
         let paras = Rc::make_mut(&mut p_large.paragraphs);
         assert!(!paras[w_idx].is_shaped());
         assert!(paras[w_idx + 1].is_shaped());
-        paras[w_idx].y = 268_439_072.0;
+        paras[w_idx].set_raw_y_for_test(268_439_072.0);
         paras[w_idx].height = 465.0;
-        paras[w_idx + 1].y = 268_439_520.0;
+        paras[w_idx + 1].set_raw_y_for_test(268_439_520.0);
         paras[w_idx + 1].height = 15.0;
         for (k, q) in paras[w_idx + 2..].iter_mut().enumerate() {
-            q.y = 268_440_000.0 + (k as f32) * 64.0;
+            q.set_raw_y_for_test(268_440_000.0 + (k as f32) * 64.0);
             q.height = 32.0;
         }
     }
     assert!(
-        p_large.paragraphs[w_idx].y + p_large.paragraphs[w_idx].height
-            > p_large.paragraphs[w_idx + 1].y + p_large.paragraphs[w_idx + 1].height,
+        p_large.paragraph(w_idx).unwrap().y + p_large.paragraphs[w_idx].height
+            > p_large.paragraph(w_idx + 1).unwrap().y + p_large.paragraphs[w_idx + 1].height,
         "f32 rounding must make q.y + q.height non-monotonic across w_idx..=w_idx+1",
     );
     assert!(linear_rows_oracle(p_large, 268_439_536.0, 268_439_552.0));
@@ -640,15 +642,15 @@ fn has_waiting_in_rows_handles_large_f32_rounding_and_zero_height_neighbors() {
         assert!(!paras[w_idx].is_shaped());
         assert!(paras[w_idx + 1].is_shaped());
         for (i, q) in paras[..w_idx].iter_mut().enumerate() {
-            q.y = (i as f32) * 16.0;
+            q.set_raw_y_for_test((i as f32) * 16.0);
             q.height = 16.0;
         }
-        paras[w_idx].y = 400.0;
+        paras[w_idx].set_raw_y_for_test(400.0);
         paras[w_idx].height = 16.0;
-        paras[w_idx + 1].y = 415.0;
+        paras[w_idx + 1].set_raw_y_for_test(415.0);
         paras[w_idx + 1].height = 0.0;
         for (k, q) in paras[w_idx + 2..].iter_mut().enumerate() {
-            q.y = 440.0 + (k as f32) * 16.0;
+            q.set_raw_y_for_test(440.0 + (k as f32) * 16.0);
             q.height = 16.0;
         }
     }
@@ -813,7 +815,7 @@ fn settled_separated_by_line_view_stays_idle_and_preserves_offscreen_waiting_acr
 
     // Jump scroll to the middle of the 4,097-record document, shape visible + margin, settle,
     // and verify sibling toggles stay completely idle there too.
-    let total_h = p_top.paragraphs.last().map_or(0.0, |q| q.y + q.height);
+    let total_h = p_top.paragraphs.len().checked_sub(1).and_then(|i| p_top.paragraph(i)).map_or(0.0, |q| q.y + q.height);
     let mid_offset = f64::from(total_h * 0.5).floor();
     let sid = scroll_id(&rt, "scroll");
     rt.core_mut().scroll.scrolls.get_mut(&sid).unwrap().offset = mid_offset;
@@ -947,7 +949,7 @@ fn focused_multiline_input_shapes_visible_rows_on_frame_zero_and_defers_offscree
     let mut rt = Runtime::new(InputState { edit }, view, (320.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let pl0 = doc_layout(&rt, "editor");
-    let visible: Vec<_> = pl0.paragraphs.iter().filter(|q| q.y < 100.0).collect();
+    let visible: Vec<_> = pl0.resolved_paragraphs().filter(|q| q.y < 100.0).collect();
     assert!(
         visible.len() > 4 && visible.iter().all(|q| q.is_shaped()),
         "frame 0 must shape all visible rows inside the viewport beyond the 4 eager leading lines",

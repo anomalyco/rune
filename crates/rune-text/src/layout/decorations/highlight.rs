@@ -111,7 +111,7 @@ impl TextSystem {
                         let base_line = pl.paragraph_line_offset(p.index);
                         let from = out.len();
                         push_highlight_boxes(p.layout, p.index, base_line, cache.as_mut(), boxes, sa..sb, [origin[0] + p.x, origin[1] + p.y], pad, vpad, radius, h.bg, ring, byte, Some(pl.blank_box), out);
-                        let next_start = pl.paragraphs.get(p.index + 1).map(|q| q.start_byte());
+                        let next_start = pl.paragraph_start_byte(p.index + 1);
                         let includes_nl = next_start.is_some() && a <= p.end && p.end < b;
                         let nl_end = next_start.map_or(p.end, |ns| ns.min(b));
                         let last_line = base_line + p.layout.len().saturating_sub(1);

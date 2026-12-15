@@ -166,7 +166,7 @@ fn as_paragraphs(tl: &TextLayout) -> &Rc<ParagraphLayout> {
 
 fn assert_waiting_runs_span_free(pl: &ParagraphLayout, spans: &[Span]) {
     let layout_spans: Vec<&Span> = span::layout_spans(spans).collect();
-    for p in pl.paragraphs.iter() {
+    for p in pl.resolved_paragraphs() {
         if !p.is_shaped() {
             assert!(
                 !layout_spans.iter().any(|s| (s.start as usize) < p.end_byte() && p.start_byte() < s.end as usize && {
@@ -263,12 +263,12 @@ fn interior_disjoint_overlapping_multiline_and_input_spans_keep_waiting_runs_spa
     assert_waiting_runs_span_free(pl, &disjoint);
     for idx in [120usize, 200, 280, 281, 282] {
         let (s, e) = starts[idx];
-        let p = pl.paragraphs.iter().find(|p| p.start_byte() == s && p.end_byte() == e).unwrap_or_else(|| panic!("line {idx} should be its own eager paragraph"));
+        let p = pl.resolved_paragraphs().find(|p| p.start_byte() == s && p.end_byte() == e).unwrap_or_else(|| panic!("line {idx} should be its own eager paragraph"));
         assert!(p.is_shaped(), "spanned line {idx} must shape eagerly");
     }
     // Colour-only line 160 stays inside a waiting run rather than forcing eager shaping.
     let (s160, e160) = starts[160];
-    assert!(pl.paragraphs.iter().any(|p| !p.is_shaped() && p.start_byte() <= s160 && e160 <= p.end_byte()), "colour-only interior line remains deferred");
+    assert!(pl.resolved_paragraphs().any(|p| !p.is_shaped() && p.start_byte() <= s160 && e160 <= p.end_byte()), "colour-only interior line remains deferred");
     let expected_height = pl.height;
     let (filled, moved) = ts
         .fill_paragraphs(pl, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
@@ -290,7 +290,7 @@ fn interior_disjoint_overlapping_multiline_and_input_spans_keep_waiting_runs_spa
     assert_waiting_runs_span_free(pl_ov, &overlapping);
     for idx in [140usize, 250] {
         let (s, e) = starts[idx];
-        let p = pl_ov.paragraphs.iter().find(|p| p.start_byte() == s && p.end_byte() == e).expect("eager paragraph");
+        let p = pl_ov.resolved_paragraphs().find(|p| p.start_byte() == s && p.end_byte() == e).expect("eager paragraph");
         assert!(p.is_shaped());
     }
     let (_, moved_ov) = ts_ov
@@ -702,7 +702,7 @@ fn layout_text_and_fill_paragraphs_share_unified_cache_cost() {
     let cost_after_layout = ts.paragraphs.get(&cache_key).expect("cached after layout").cost;
 
     let expected_cost = |pl: &ParagraphLayout| {
-        let shaped_bytes: usize = pl.paragraphs.iter().filter(|p| p.is_shaped()).map(|p| p.end_byte() - p.start_byte()).sum();
+        let shaped_bytes: usize = pl.paragraphs.iter().filter(|p| p.is_shaped()).map(Paragraph::byte_len).sum();
         let shaped_n = pl.paragraphs.iter().filter(|p| p.is_shaped()).count();
         let extra_bytes: usize = pl.paragraphs.iter().map(Paragraph::extra_bytes).sum();
         let meta_bytes = pl.paragraphs.len() * size_of::<Paragraph>() + extra_bytes;

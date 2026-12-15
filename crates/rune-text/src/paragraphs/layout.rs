@@ -357,8 +357,10 @@ impl TextSystem {
                 (Some(_), Some(b)) => (b.head_len, b.tail_start, b.byte_delta, b.entering),
                 _ => (0, old.len(), 0isize, start_flow),
             };
-            let (head, cand_tail) = (&old[..hl], &old[ts..]);
-            (hl, ts, delta, ent, head.last().map_or(start_flow, Paragraph::flow), head.last().map_or(0, |q| next_line_start(bytes, q.end_byte())), cand_tail.first().map(|q| (q.start_byte() as isize + delta) as usize))
+            let head_flow = if hl > 0 { old[hl - 1].flow() } else { start_flow };
+            let at = if hl > 0 { next_line_start(bytes, source.end_byte(hl - 1)) } else { 0 };
+            let tail_first = (ts < old.len()).then(|| (source.start_byte(ts) as isize + delta) as usize);
+            (hl, ts, delta, ent, head_flow, at, tail_first)
         };
         // A long paste's plain ASCII lines that fit on one line, away from the edit's ends, wait
         // as runs: one record each, at their exact height, for `fill_paragraphs`.
@@ -647,7 +649,7 @@ impl TextSystem {
                     primary_face.is_some_and(|pf| fallback_retain::is_paragraph_base_clean(&layout, words, pf, no_para_overrides))
                 };
                 if !base_clean { unclean_shaped = unclean_shaped.saturating_add(1); }
-                let para = Paragraph { start: Paragraph::sat_u32(a), end: Paragraph::sat_u32(b), y: py, y_frac: want_frac, height, widths, key, extra: Paragraph::pack_extra(isolates, pad), layout, lines: 1, line_offset, flags: Paragraph::pack_flags_clean(flow, true, false, base_clean) };
+                let para = Paragraph::shaped_record(a, b, py, want_frac, height, widths, key, Paragraph::pack_extra(isolates, pad), layout, line_offset, flow, base_clean);
                 line_offset = line_offset.saturating_add(flow::para_visual_lines(&para).min(u32::MAX as usize) as u32);
                 paragraphs.push(para);
                 y += f64::from(height);
@@ -690,18 +692,23 @@ impl TextSystem {
                     last_placed_flow = flow;
                 }
             };
+            let prev_shifts = source.shifts_cloned();
+            let mut head_cur = prev_shifts.cursor_at(0);
             for idx in 0..head_len {
-                let f = { let q = &source.old_slice()[idx]; (q.start_byte(), q.end_byte(), q.flow(), q.key, Box::default(), q.is_run().then_some((q.height, q.widths[0], q.lines))) };
+                let f = { let q = &source.old_slice()[idx]; let (qs, qe) = q.byte_range_shifted(head_cur.delta_at(idx)); (qs, qe, q.flow(), q.key, Box::default(), q.is_run().then_some((q.height, q.widths[0], q.lines))) };
                 process_record(self, &mut ascii, &mut source, idx, f, true);
             }
             let mid_len = mid.len();
             for (j, f) in mid.into_iter().enumerate() {
                 process_record(self, &mut ascii, &mut source, head_len + j, f, false);
             }
+            let mut tail_cur = prev_shifts.cursor_at(old_tail_start);
             for m in 0..tail_len {
+                let oi = old_tail_start + m;
                 let f = {
-                    let q = &source.old_slice()[old_tail_start + m];
-                    ((q.start_byte() as isize + tail_delta) as usize, (q.end_byte() as isize + tail_delta) as usize, q.flow(), q.key, Box::default(), q.is_run().then_some((q.height, q.widths[0], q.lines)))
+                    let q = &source.old_slice()[oi];
+                    let (qs, qe) = q.byte_range_shifted(tail_cur.delta_at(oi));
+                    ((qs as isize + tail_delta) as usize, (qe as isize + tail_delta) as usize, q.flow(), q.key, Box::default(), q.is_run().then_some((q.height, q.widths[0], q.lines)))
                 };
                 process_record(self, &mut ascii, &mut source, head_len + mid_len + m, f, true);
             }
@@ -735,7 +742,7 @@ impl TextSystem {
             {
                 let old_ps = source.old_slice();
                 let t_new = tail_first_start.unwrap_or(content.len());
-                let t_old = if b.tail_start < old_ps.len() { old_ps[b.tail_start].start_byte() } else { pk.doc_len };
+                let t_old = if b.tail_start < old_ps.len() { source.start_byte(b.tail_start) } else { pk.doc_len };
                 if at <= t_old && at <= t_new && t_new - at <= lazy::MAX_SPLICE_INSERT {
                     pl.content
                         .splice_checked(pk.doc_len, at, t_old, &content[at..t_new], content, b.certified)

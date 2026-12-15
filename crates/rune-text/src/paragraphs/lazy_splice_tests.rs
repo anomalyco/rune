@@ -48,7 +48,7 @@ fn assert_layouts_bit_exact(inc: &ParagraphLayout, cold: &ParagraphLayout, label
     assert_eq!(inc.height.to_bits(), cold.height.to_bits(), "{label}: height");
     assert_eq!(inc.width.to_bits(), cold.width.to_bits(), "{label}: width");
     assert_eq!(inc.full_width.to_bits(), cold.full_width.to_bits(), "{label}: full_width");
-    for (i, (a, b)) in inc.paragraphs.iter().zip(cold.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in inc.resolved_paragraphs().zip(cold.resolved_paragraphs()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "{label}: para {i} range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "{label}: para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "{label}: para {i} y_frac");
@@ -687,7 +687,7 @@ fn edit_single_pending(
     let start = doc.find(needle).unwrap_or_else(|| panic!("{label}: missing needle"));
     let (pi, ptr_before, cap_before) = {
         let cur = pl.as_ref().expect("pl");
-        let pi = cur.paragraphs.iter().position(|p| p.start_byte() == start).expect("pending para");
+        let pi = cur.resolved_paragraphs().position(|p| p.start_byte() == start).expect("pending para");
         assert!(!cur.paragraphs[pi].is_shaped() && cur.paragraphs[pi].lines == 1, "{label}: target must be 1-line waiting");
         assert_eq!(cur.paragraphs[pi].is_run(), expect_run, "{label}: FLAG_RUN mismatch");
         (pi, cur.paragraphs.as_ptr(), cur.paragraphs.capacity())
@@ -788,7 +788,7 @@ fn single_pending_line_capacity_rtl_fallback_min_content_and_last_waiting() {
     assert_pending_parity(&pl_cur, &doc, style, scale, max_w, "after-zero-realloc-fill");
 
     let rtl_at = doc.find("rtl-flip target line").unwrap();
-    let rtl_pre = pl_cur.paragraphs.iter().position(|p| p.start_byte() == rtl_at).unwrap();
+    let rtl_pre = pl_cur.resolved_paragraphs().position(|p| p.start_byte() == rtl_at).unwrap();
     assert!(!pl_cur.paragraphs[rtl_pre].is_shaped() && !pl_cur.paragraphs[rtl_pre + 1].is_shaped());
     doc.replace_range(rtl_at..rtl_at, "مرحبا ");
     hash = note_splice_edit(&doc, model, rev, hash, rtl_at, 0, "مرحبا ".len());
@@ -796,7 +796,7 @@ fn single_pending_line_capacity_rtl_fallback_min_content_and_last_waiting() {
     let TextLayout::Paragraphs(pl_rtl) = ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl_cur))) else { panic!("expected rtl pl"); };
     assert_pending_parity(&pl_rtl, &doc, style, scale, max_w, "rtl-flip-fallback");
     let filled_rtl = finish_fill(&mut local_text_system(), pl_rtl);
-    let rtl_pi = filled_rtl.paragraphs.iter().position(|p| p.start_byte() == rtl_at).unwrap();
+    let rtl_pi = filled_rtl.resolved_paragraphs().position(|p| p.start_byte() == rtl_at).unwrap();
     assert_eq!((filled_rtl.paragraphs[rtl_pi].flow(), filled_rtl.paragraphs[rtl_pi + 1].flow()), (Flow::Rtl, Flow::Rtl));
     let _ = (rev, hash);
 
@@ -807,13 +807,13 @@ fn single_pending_line_capacity_rtl_fallback_min_content_and_last_waiting() {
     ParagraphLayout::note_edit_hint(min_doc.as_ptr().addr(), min_doc.len(), 74732, 1, h_min0, None);
     let TextLayout::Paragraphs(pl_min0) = ts_min.layout_text_owned(&editor_input(&min_doc, &[], style), true, scale, Some(0.0), Alignment::Start, None) else { panic!("expected min pl"); };
     let min_at = min_doc.find("min-content target").unwrap();
-    let min_pi = pl_min0.paragraphs.iter().position(|p| p.start_byte() == min_at).unwrap();
+    let min_pi = pl_min0.resolved_paragraphs().position(|p| p.start_byte() == min_at).unwrap();
     assert!(!pl_min0.paragraphs[min_pi].is_shaped() && pl_min0.paragraphs[min_pi].lines == 1);
     min_doc.insert(min_at + 4, 'Z');
     let _ = note_splice_edit(&min_doc, 74732, 1, h_min0, min_at + 4, 0, 1);
     let shaped_min_before = ts_min.shaped;
     let TextLayout::Paragraphs(pl_min1) = ts_min.layout_text_owned(&editor_input(&min_doc, &[], style), true, scale, Some(0.0), Alignment::Start, Some(TextLayout::Paragraphs(pl_min0))) else { panic!("expected min pl1"); };
-    let min_pi1 = pl_min1.paragraphs.iter().position(|p| p.start_byte() == min_at).unwrap();
+    let min_pi1 = pl_min1.resolved_paragraphs().position(|p| p.start_byte() == min_at).unwrap();
     assert_eq!(ts_min.shaped, shaped_min_before, "Some(0.0) must not eagerly shape waiting line");
     assert!(!pl_min1.paragraphs[min_pi1].is_shaped(), "Some(0.0) must keep edited line waiting");
     assert_pending_parity(&pl_min1, &min_doc, style, scale, Some(0.0), "min-content-0.0");

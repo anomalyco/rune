@@ -147,7 +147,7 @@ fn nowrap_multiline_zero_cumulative_y_drift_over_8000_lines_and_matches_single_g
             pl.height,
             expected_total,
         );
-        let last = pl.paragraphs.last().unwrap();
+        let last = pl.paragraph(pl.paragraphs.len() - 1).unwrap();
         let expected_last_y = (7999.0 * line_h).round() as f32;
         assert!(
             (last.y - expected_last_y).abs() <= 1.0,
@@ -246,7 +246,7 @@ fn lazy_paragraph_fill_preserves_element_features() {
         let pl0 = as_paragraphs(&initial);
         assert!(pl0.waiting(), "max_w={max_w:?}: 200-line input should defer interior ASCII lines");
         assert!(
-            !pl0.paragraphs.iter().any(|p| p.is_shaped() && p.start_byte() == line100_start),
+            !pl0.resolved_paragraphs().any(|p| p.is_shaped() && p.start_byte() == line100_start),
             "max_w={max_w:?}: line 100 must begin unshaped so fill_paragraphs shapes it lazily",
         );
 
@@ -310,12 +310,12 @@ fn paragraph_line_offset_and_visual_line_match_cumulative_counts() {
     let flow = tl.view();
 
     let mut expected = 0usize;
-    for (k, q) in pl.paragraphs.iter().enumerate() {
+    for (k, q) in pl.resolved_paragraphs().enumerate() {
         assert_eq!(pl.paragraph_line_offset(k), expected, "paragraph {k} line_offset mismatch");
         let (vl, total) = flow.visual_line(q.start_byte(), Affinity::Downstream);
         assert_eq!(vl, expected, "visual_line at paragraph {k} start");
         assert_eq!(total, pl.paragraph_line_offset(pl.paragraphs.len()));
-        expected += flow::para_visual_lines(q);
+        expected += flow::para_visual_lines(q.raw);
     }
     assert_eq!(pl.paragraph_line_offset(pl.paragraphs.len()), expected);
     assert!(expected > pl.paragraphs.len(), "wrapped fixture must span multiple visual lines");
@@ -358,26 +358,16 @@ fn packed_paragraph_flags_extra_isolates_and_pad_parity() {
     for flow in [Flow::Ltr, Flow::Rtl] {
         for shaped in [false, true] {
             for run in [false, true] {
-                let mut p = Paragraph {
-                    key: 0,
-                    layout: empty_layout.clone(),
-                    extra: Paragraph::pack_extra(Box::default(), [0.0, 0.0]),
-                    start: Paragraph::sat_u32(12),
-                    end: Paragraph::sat_u32(34),
-                    y: 0.0,
-                    y_frac: 0.0,
-                    height: 20.0,
-                    widths: [0.0, 0.0],
-                    lines: 1,
-                    line_offset: 0,
-                    flags: Paragraph::pack_flags(flow, shaped, run),
-                };
+                let mut p = Paragraph::waiting_record(
+                    12, 34, 0.0, 20.0, 0.0, 0, Paragraph::pack_extra(Box::default(), [0.0, 0.0]),
+                    empty_layout.clone(), 1, 0, flow, run,
+                );
+                p.set_shaped(shaped);
                 assert!(p.extra.is_none(), "plain paragraph must not heap-allocate ParagraphExtra");
                 assert_eq!(p.flow(), flow);
                 assert_eq!(p.is_shaped(), shaped);
                 assert_eq!(p.is_run(), run);
-                assert_eq!(p.start_byte(), 12);
-                assert_eq!(p.end_byte(), 34);
+                assert_eq!(p.byte_range_shifted(types::ShiftDelta::ZERO), (12, 34));
                 assert!(p.isolates().is_empty());
                 assert_eq!(p.pad(), [0.0, 0.0]);
 

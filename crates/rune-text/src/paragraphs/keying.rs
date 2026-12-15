@@ -257,7 +257,7 @@ fn plain_paragraph_key(
 /// runs.
 #[allow(clippy::too_many_arguments)]
 fn settled_paragraph_bounds(
-    ps: &[Paragraph],
+    prev: &ParagraphLayout,
     old_len: usize,
     content: &str,
     layout_spans: &[Span],
@@ -266,22 +266,23 @@ fn settled_paragraph_bounds(
     forced: Option<Flow>,
     start_flow: Flow,
 ) -> Option<(usize, usize)> {
+    let ps = &prev.paragraphs;
     let new_bytes = content.as_bytes();
     let new_len = new_bytes.len();
     let mut raw_prefix = 0usize;
     let mut head_matched = 0usize;
     let mut prev_flow = start_flow;
+    let mut fwd_cur = prev.shift_cursor_at(0);
 
     for (i, p) in ps.iter().enumerate() {
         if !p.is_shaped() || p.is_run() {
             break;
         }
-        let (a, b) = (p.start_byte(), p.end_byte());
+        let (a, b) = p.byte_range_shifted(fwd_cur.delta_at(i));
         if b < a || b > new_len || !content.is_char_boundary(a) || !content.is_char_boundary(b) {
             break;
         }
-        let next_prefix = if let Some(next_p) = ps.get(i + 1) {
-            let next_a = next_p.start_byte();
+        let next_prefix = if let Some(next_a) = prev.paragraph_start_byte(i + 1) {
             let Some(sep) = next_a.checked_sub(b) else {
                 break;
             };
@@ -317,7 +318,7 @@ fn settled_paragraph_bounds(
 
     let mut raw_suffix = 0usize;
     for i in (head_matched.max(1)..ps.len()).rev() {
-        let p = &ps[i];
+        let p = prev.paragraph(i).expect("i < len");
         if !p.is_shaped() || p.is_run() {
             break;
         }
@@ -328,7 +329,7 @@ fn settled_paragraph_bounds(
         if i + 1 == ps.len() && old_b != old_len {
             break;
         }
-        let prev_end = ps[i - 1].end_byte();
+        let prev_end = prev.paragraph(i - 1).expect("i > 0").end_byte();
         let Some(sep_before) = old_a.checked_sub(prev_end) else {
             break;
         };
@@ -536,7 +537,7 @@ pub(super) fn reuse_bounds_validated(
     } else if can_diff_lazy
         && prev.lazy.is_none()
         && let Some((p, s)) = settled_paragraph_bounds(
-            &prev.paragraphs,
+            prev,
             old_len,
             content,
             layout_spans,
@@ -578,26 +579,12 @@ pub(super) fn reuse_bounds_validated(
     }
     let ps = &prev.paragraphs;
     // Before the edit: paragraph `i` ends before `prefix` iff its following line starts at `<= prefix`.
-    // `ps[i + 1].start_byte()` equals `next_line_start(old, ps[i].end_byte())` without reading `old`.
-    let h = {
-        let mut lo = 0usize;
-        let mut hi = ps.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let after_mid = ps.get(mid + 1).map_or(old_len + 1, |q| q.start_byte());
-            if after_mid <= prefix {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
-    };
-    let t = ps.partition_point(|p| p.start_byte() + suffix <= old_len);
+    let h = prev.partition_point_start_byte_le(prefix).saturating_sub(1);
+    let t = prev.partition_point_start_byte_le(old_len - suffix);
     let byte_delta = isize::try_from(new_len).ok()?.checked_sub(isize::try_from(old_len).ok()?)?;
     let at = if h > 0 {
-        let prev_end = ps[h - 1].end_byte();
-        let next_start = ps.get(h).map_or(old_len + 1, |q| q.start_byte());
+        let prev_end = prev.paragraph(h - 1)?.end_byte();
+        let next_start = prev.paragraph_start_byte(h).unwrap_or(old_len + 1);
         if prev_end >= new_len
             || next_start > new_len
             || !content.is_char_boundary(prev_end)
@@ -611,8 +598,9 @@ pub(super) fn reuse_bounds_validated(
         0
     };
     let dirty_end = if t < ps.len() {
-        let t_new = usize::try_from(isize::try_from(ps[t].start_byte()).ok()?.checked_add(byte_delta)?).ok()?;
-        let t_end_new = usize::try_from(isize::try_from(ps[t].end_byte()).ok()?.checked_add(byte_delta)?).ok()?;
+        let tp = prev.paragraph(t)?;
+        let t_new = usize::try_from(isize::try_from(tp.start_byte()).ok()?.checked_add(byte_delta)?).ok()?;
+        let t_end_new = usize::try_from(isize::try_from(tp.end_byte()).ok()?.checked_add(byte_delta)?).ok()?;
         if t_new < 1
             || t_new > new_len
             || t_end_new > new_len

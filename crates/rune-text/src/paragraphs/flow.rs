@@ -94,7 +94,7 @@ impl<'a> TextFlow<'a> {
                 let has_content = p.paragraphs.len() > 1
                     || !p.line_widgets.is_empty()
                     || p.paragraphs.first().is_some_and(|q| {
-                        q.end > q.start || crate::layout::line_metrics::layout_has_content(&q.layout)
+                        !q.is_blank() || crate::layout::line_metrics::layout_has_content(&q.layout)
                     });
                 let h = if mode.skips_height_floor() && has_content && p.height > 0.0 {
                     p.height
@@ -109,14 +109,14 @@ impl<'a> TextFlow<'a> {
     /// Its pieces that meet device rows `top..bottom`, top to bottom (or in column order).
     #[doc(hidden)] pub fn pieces_in(self, top: f32, bottom: f32) -> Pieces<'a> {
         match self {
-            TextFlow::Custom(_) => Pieces { whole: None, paragraphs: [].iter().enumerate(), columns: None, disjoint_spans: false, nowrap_width: None, top, bottom },
-            TextFlow::Single(l) => Pieces { whole: Some(Piece::whole(l)), paragraphs: [].iter().enumerate(), columns: None, disjoint_spans: false, nowrap_width: None, top, bottom },
-            TextFlow::Columns(c) => Pieces { whole: None, paragraphs: [].iter().enumerate(), columns: Some((c, c.columns.iter().enumerate())), disjoint_spans: false, nowrap_width: None, top, bottom },
+            TextFlow::Custom(_) => Pieces { whole: None, paragraphs: [].iter().enumerate(), shift_cursor: types::ShiftCursor::empty(), columns: None, disjoint_spans: false, nowrap_width: None, top, bottom },
+            TextFlow::Single(l) => Pieces { whole: Some(Piece::whole(l)), paragraphs: [].iter().enumerate(), shift_cursor: types::ShiftCursor::empty(), columns: None, disjoint_spans: false, nowrap_width: None, top, bottom },
+            TextFlow::Columns(c) => Pieces { whole: None, paragraphs: [].iter().enumerate(), shift_cursor: types::ShiftCursor::empty(), columns: Some((c, c.columns.iter().enumerate())), disjoint_spans: false, nowrap_width: None, top, bottom },
             TextFlow::Paragraphs(p) => {
-                let from = p.paragraphs.partition_point(|q| q.y + q.height < top);
+                let from = p.partition_point_bottom_lt(top);
                 let mut paragraphs = p.paragraphs.iter().enumerate();
                 if from > 0 { paragraphs.nth(from - 1); }
-                Pieces { whole: None, paragraphs, columns: None, disjoint_spans: p.disjoint_spans, nowrap_width: p.nowrap_rtl_width(), top, bottom }
+                Pieces { whole: None, paragraphs, shift_cursor: p.shift_cursor_at(from), columns: None, disjoint_spans: p.disjoint_spans, nowrap_width: p.nowrap_rtl_width(), top, bottom }
             }
         }
     }
@@ -149,14 +149,17 @@ impl<'a> TextFlow<'a> {
             TextFlow::Single(l) => Piece::whole(l),
             TextFlow::Columns(c) => c.columns.first().map_or_else(|| Piece::whole(&c.layout), |col| Piece::of_column(0, c, col)),
             TextFlow::Paragraphs(p) => {
-                let mut k = p.paragraphs.partition_point(|q| q.y + q.height <= y).min(p.paragraphs.len() - 1);
-                if k > 0 && y < p.paragraphs[k].y {
-                    let prev_bot = p.paragraphs[k - 1].y + p.paragraphs[k - 1].height;
-                    if y - prev_bot < p.paragraphs[k].y - y {
-                        k -= 1;
+                let mut k = p.partition_point_bottom_le(y).min(p.paragraphs.len() - 1);
+                if k > 0 {
+                    let cur = p.paragraph(k).expect("k < len");
+                    if y < cur.y {
+                        let prev = p.paragraph(k - 1).expect("k > 0");
+                        if y - (prev.y + prev.height) < cur.y - y {
+                            k -= 1;
+                        }
                     }
                 }
-                Piece::of_paragraph(k, &p.paragraphs[k], p.disjoint_spans, p.nowrap_rtl_width())
+                p.piece_of(k)
             }
         }
     }
@@ -374,7 +377,7 @@ impl<'a> TextFlow<'a> {
             false if p.index > 0 => (p.index - 1, pl.paragraphs[p.index - 1].layout.len().max(1) - 1),
             false => return (!strict).then_some((0, crate::Affinity::Downstream, x)),
         };
-        let t = Piece::of_paragraph(k, &pl.paragraphs[k], pl.disjoint_spans, pl.nowrap_rtl_width());
+        let t = pl.piece_of(k);
         let hit = if t.is_blank() { None } else { cursor::hit_line_middle(t.layout, line, x - t.x) };
         let Some(hit) = hit else {
             return Some((t.start, crate::Affinity::Downstream, x));
@@ -418,7 +421,7 @@ impl<'a> TextFlow<'a> {
             TextFlow::Paragraphs(pl) => {
                 if pl.paragraphs.is_empty() { return (0, crate::Affinity::Downstream); }
                 let k = if first { 0 } else { pl.paragraphs.len() - 1 };
-                let t = Piece::of_paragraph(k, &pl.paragraphs[k], pl.disjoint_spans, pl.nowrap_rtl_width());
+                let t = pl.piece_of(k);
                 if t.is_blank() || t.layout.is_empty() {
                     return (t.start, crate::Affinity::Downstream);
                 }
@@ -470,12 +473,9 @@ fn single_visual_line(
     (line.min(total - 1), total)
 }
 
+#[inline]
 pub(super) fn para_visual_lines(q: &Paragraph) -> usize {
-    if q.is_shaped() {
-        if q.start == q.end { 1 } else { q.layout.len().max(1) }
-    } else {
-        (q.lines as usize).max(1)
-    }
+    q.visual_lines()
 }
 
 fn para_local_line(
@@ -493,8 +493,8 @@ fn para_local_line(
             return 0;
         }
         let Some(lazy) = pl.lazy.as_deref() else { return 0 };
-        let end = at.clamp(q.start_byte(), q.end_byte()).min(lazy.content.len());
-        let start = q.start_byte().min(end);
+        let end = at.clamp(p.start, p.end).min(lazy.content.len());
+        let start = p.start.min(end);
         return lazy
             .content
             .count_newlines_in(start..end)

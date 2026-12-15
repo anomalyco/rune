@@ -36,42 +36,10 @@ fn effective_reach(is_input: bool, rows: (f32, f32), reach: Option<f32>) -> f32 
     }
 }
 
-/// Coordinate ceiling (`2^22`) below which `f32` ULP is at most `0.25`, keeping `q.y + q.height`
-/// monotonic across paragraphs with `height >= 1.0` so `partition_point` cannot skip a waiting
-/// record.
-const SAFE_F32_MONO_LIMIT: f32 = 4_194_304.0;
-
 /// Whether `p` has any unshaped paragraph overlapping the inclusive vertical band `[top, bottom]`.
 #[inline]
 fn has_waiting_in_rows(p: &crate::text::ParagraphLayout, top: f32, bottom: f32) -> bool {
-    if !p.waiting() || top.is_nan() || bottom.is_nan() {
-        return false;
-    }
-    let Some(first) = p.paragraphs.first() else {
-        return false;
-    };
-    let from = if first.y + first.height >= top
-        || TextFlow::Paragraphs(p).height() >= SAFE_F32_MONO_LIMIT
-        || top.abs() >= SAFE_F32_MONO_LIMIT
-        || p.paragraphs
-            .last()
-            .is_some_and(|l| l.y.abs() >= SAFE_F32_MONO_LIMIT)
-    {
-        0
-    } else {
-        let mut from = p.paragraphs.partition_point(|q| q.y + q.height < top);
-        while from > 0
-            && (p.paragraphs[from - 1].height < 1.0
-                || p.paragraphs[from - 1].y + p.paragraphs[from - 1].height >= top)
-        {
-            from -= 1;
-        }
-        from
-    };
-    p.paragraphs[from..]
-        .iter()
-        .take_while(|q| q.y <= bottom)
-        .any(|q| !q.is_shaped() && q.y + q.height >= top)
+    p.has_waiting_in_rows(top, bottom)
 }
 
 #[inline]
