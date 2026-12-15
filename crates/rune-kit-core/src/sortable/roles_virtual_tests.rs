@@ -136,15 +136,20 @@ fn virtual_host_offscreen_end_commit_survives_unmount_without_group_promotion() 
     assert_eq!(rt.state.sortable.phase(), &SortablePhase::Idle);
     assert_eq!(focused_key(&rt).as_deref(), Some("outside-btn"));
 
-    // Focusing an outside control explicitly while lifted cancels cleanly.
-    rt.update(|_, tx| tx.focus("opt-r0", true));
+    // Focusing an outside control immediately after Space -> ArrowDown (step) must cancel cleanly
+    // without any multi-commit blur suppression blocking deliberate focus-out.
+    rt.update(|_, tx| tx.focus("opt-r78", true));
     step_frames(&mut rt, 1);
     rt.key(KeyEvent::from(Key::Text(" ".into())));
     step_frames(&mut rt, 1);
-    assert_eq!(rt.state.sortable.keyboard_lifted_id(), Some("r0"));
+    assert_eq!(rt.state.sortable.keyboard_lifted_id(), Some("r78"));
+    rt.key(KeyEvent::from(Key::Down));
+    step_frames(&mut rt, 1);
+    assert_eq!(rt.state.sortable.keyboard_lifted_id(), Some("r78"));
     rt.update(|_, tx| tx.focus("outside-btn", true));
-    step_frames(&mut rt, 2);
-    assert_eq!(rt.state.sortable.phase(), &SortablePhase::Idle);
+    step_frames(&mut rt, 1);
+    assert_eq!(rt.state.sortable.phase(), &SortablePhase::Idle, "deliberate focus-out right after step must cancel lift");
+    assert_eq!(focused_key(&rt).as_deref(), Some("outside-btn"));
 }
 
 #[test]

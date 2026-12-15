@@ -185,7 +185,6 @@ fn handle_lifted_key<S: 'static>(s: &mut S, ev: &KeyEvent, ctx: &VirtualCtx<S>, 
             current_index.saturating_add(vm.page_step(vr.map(|r| r[3]))).min(max_idx)
         }
         Some(LiftedKey::Cancel) => {
-            vm.clear_suppress_blur_cancel();
             if let Some((item_id, msg)) = ctx.access(s).keyboard_cancel_virtual(ctx.core.labels.as_ref()) {
                 let fk = vm.take_lifted_focus_key(&item_id);
                 reveal_and_focus_item(&ctx.core.list_key, &item_id, fk.as_deref(), tx);
@@ -194,7 +193,6 @@ fn handle_lifted_key<S: 'static>(s: &mut S, ev: &KeyEvent, ctx: &VirtualCtx<S>, 
             return true;
         }
         Some(LiftedKey::Commit) => {
-            vm.clear_suppress_blur_cancel();
             if !ctx.is_move_allowed(s) {
                 if let Some((item_id, msg)) = ctx.access(s).keyboard_cancel_virtual(ctx.core.labels.as_ref()) {
                     let fk = vm.take_lifted_focus_key(&item_id);
@@ -227,10 +225,9 @@ fn handle_lifted_key<S: 'static>(s: &mut S, ev: &KeyEvent, ctx: &VirtualCtx<S>, 
         let reveal_slot_key = item_key(&ctx.core.list_key, &reveal_id);
         tx.scroll_into_view(reveal_slot_key.clone());
         if ctx.omits_container {
-            // Transfer focus onto the revealed target row inside the list as it mounts so offscreen
-            // jumps never lose focus to outside focus rescue, and ignore transient rescue during
-            // the scroll-mount transition frames.
-            vm.set_suppress_blur_cancel_until(rune::runtime_commit_generation().saturating_add(2));
+            // Transfer focus onto the revealed target row inside the list in the same commit that
+            // mounts it so offscreen jumps never drop focus_within or fall back to outside focus
+            // rescue, while keeping deliberate blur to outside controls immediately cancellable.
             tx.focus_when_shown(reveal_slot_key, true);
         }
         tx.announce(msg, LiveRegion::Polite);
@@ -289,10 +286,8 @@ pub(crate) fn wire_virtual_container_handlers<S: 'static>(
                 return false;
             }
             if ev.key == Key::Tab {
-                let vm = ctx_key.core.measure.virtual_measure();
-                vm.clear_suppress_blur_cancel();
                 if let Some((_, msg)) = ctx_key.access(s).keyboard_cancel_virtual(ctx_key.core.labels.as_ref()) {
-                    vm.clear_lifted_focus_key();
+                    ctx_key.core.measure.virtual_measure().clear_lifted_focus_key();
                     tx.announce(msg, LiveRegion::Polite);
                 }
                 return false;
@@ -301,19 +296,11 @@ pub(crate) fn wire_virtual_container_handlers<S: 'static>(
         });
         let ctx_focus = ctx.clone();
         return list.chain_on_focus_within_change(move |s: &mut S, focused_within, tx: &mut Tx| {
-            let vm = ctx_focus.core.measure.virtual_measure();
-            if focused_within {
-                vm.clear_suppress_blur_cancel();
-                return;
-            }
-            if ctx_focus.access(s).keyboard_lifted_id().is_none() {
-                return;
-            }
-            if rune::runtime_commit_generation() <= vm.suppress_blur_cancel_until() {
+            if focused_within || ctx_focus.access(s).keyboard_lifted_id().is_none() {
                 return;
             }
             if let Some((_, msg)) = ctx_focus.access(s).keyboard_cancel_virtual(ctx_focus.core.labels.as_ref()) {
-                vm.clear_lifted_focus_key();
+                ctx_focus.core.measure.virtual_measure().clear_lifted_focus_key();
                 tx.announce(msg, LiveRegion::Polite);
             }
         });
@@ -388,10 +375,8 @@ fn attach_virtual_keyboard_and_a11y<S: 'static>(
         target = target.chain_on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
             if ctx.access(s).keyboard_lifted_id().is_some() {
                 if ev.key == Key::Tab && ctx.omits_container {
-                    let vm = ctx.core.measure.virtual_measure();
-                    vm.clear_suppress_blur_cancel();
                     if let Some((_, msg)) = ctx.access(s).keyboard_cancel_virtual(ctx.core.labels.as_ref()) {
-                        vm.clear_lifted_focus_key();
+                        ctx.core.measure.virtual_measure().clear_lifted_focus_key();
                         tx.announce(msg, LiveRegion::Polite);
                     }
                     return false;
