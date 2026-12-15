@@ -714,3 +714,50 @@ fn virtual_row_heights_none_preserves_section_header_and_divider_default_heights
     assert!((hdr[3] - 24.0).abs() < 0.5, "header must keep default 24pt height when callback returns None: {hdr:?}");
     assert!((div[3] - 9.0).abs() < 0.5, "divider must keep default 9pt height when callback returns None: {div:?}");
 }
+
+#[test]
+fn lazy_from_count_with_offscreen_active_and_reveal_selected_false_never_builds_active_row() {
+    struct S {
+        active: Option<usize>,
+        built_indices: Rc<RefCell<Vec<usize>>>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let built_indices = Rc::clone(&s.built_indices);
+        PopupList::<S>::new("offact", "anc")
+            .side(Side::Bottom)
+            .align(Align::Start)
+            .width(220.0)
+            .max_height(160.0)
+            .reveal_selected(false)
+            .active(s.active)
+            .from_count(1_000, move |i| {
+                built_indices.borrow_mut().push(i);
+                PopupItem::new(format!("r-{i}"), format!("Row {i}"))
+            })
+            .build(&k, &mut layer);
+        root(
+            el().size(400.0, 280.0).child(el().key("anc").absolute(16.0, 16.0).size(80.0, 24.0)),
+            layer,
+        )
+    }
+
+    let built_indices = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::new(
+        S { active: Some(500), built_indices: Rc::clone(&built_indices) },
+        view,
+        (400.0, 280.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    let built = built_indices.borrow();
+    assert!(!built.is_empty() && built.len() < 40, "must stay lazy, built={}", built.len());
+    assert!(
+        !built.contains(&500),
+        "offscreen active row 500 must never be built when reveal_selected(false): {:?}",
+        &*built
+    );
+}

@@ -256,7 +256,7 @@ impl PopupRows for IndexedRows {
             None => Cow::Owned(i.to_string()),
         }
     }
-    fn disabled(&self, i: usize) -> bool { !(self.build)(i).is_selectable() }
+    fn disabled(&self, _i: usize) -> bool { false }
     fn item(&self, i: usize) -> Cow<'_, PopupItem> { Cow::Owned((self.build)(i)) }
     fn index_keyed(&self) -> bool { self.id.is_none() }
     fn lazy_items(&self) -> bool { true }
@@ -395,6 +395,7 @@ pub(super) fn build_row(
         }
         PopupItemKind::Option => {}
     }
+    let active = active && option.is_selectable();
 
     let make_option = |visual: El| match option_pos {
         Some((opt_pos, opt_count)) => {

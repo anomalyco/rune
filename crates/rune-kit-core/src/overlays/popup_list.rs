@@ -643,8 +643,8 @@ impl<S: 'static> PopupList<S> {
     /// avoiding eager materialization of a full `Vec<PopupItem>` for large lists.
     ///
     /// Row elements are keyed by index (`{key}-option-{i}`), so `row_fn` is never called for
-    /// unmounted rows when reconciling keys (at most one extra call checks `disabled` on the
-    /// current [`Self::active`] index). Pair with [`Self::row_is_option`] and
+    /// unmounted rows when reconciling keys or clamping [`Self::active`]. Pair with
+    /// [`Self::row_is_option`] and
     /// [`Self::row_is_composite`] when lazy rows include section headers, dividers, or trailing
     /// actions. [`Self::on_choose`] still receives the [`PopupItem::id`] returned by `row_fn(i)`.
     /// Replaces any rows set by [`Self::items`], [`Self::item`], or [`Self::from_count_keyed`].
