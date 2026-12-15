@@ -62,6 +62,26 @@ impl CbFixupPlan {
     }
 }
 
+/// Resolves a valid Vulkan `srcStageMask` for `access`, never pairing `TOP_OF_PIPE` with a
+/// non-empty access mask.
+#[inline]
+fn resolve_src_stage(
+    stage: vk::PipelineStageFlags,
+    access: vk::AccessFlags,
+) -> vk::PipelineStageFlags {
+    if stage.is_empty() {
+        if access.is_empty() {
+            vk::PipelineStageFlags::TOP_OF_PIPE
+        } else {
+            vk::PipelineStageFlags::ALL_COMMANDS
+        }
+    } else if stage == vk::PipelineStageFlags::TOP_OF_PIPE && !access.is_empty() {
+        vk::PipelineStageFlags::ALL_COMMANDS
+    } else {
+        stage
+    }
+}
+
 /// Plans per-command-buffer layout and memory fixup barriers for an entire submission batch without
 /// mutating global texture subresource state.
 ///
@@ -97,11 +117,7 @@ where
                     || cur.has_write_access()
                     || !cur.access.is_empty()
                 {
-                    let src_stage = if cur.stage.is_empty() {
-                        vk::PipelineStageFlags::TOP_OF_PIPE
-                    } else {
-                        cur.stage
-                    };
+                    let src_stage = resolve_src_stage(cur.stage, cur.access);
                     plan.memory_barriers.push(MemoryFixupBarrier {
                         src_stage,
                         dst_stage: vk::PipelineStageFlags::ALL_COMMANDS,
@@ -113,11 +129,7 @@ where
                     });
                 }
             } else if cur.layout != tr.assumed_initial.layout || cur.has_write_access() {
-                let src_stage = if cur.stage.is_empty() {
-                    vk::PipelineStageFlags::TOP_OF_PIPE
-                } else {
-                    cur.stage
-                };
+                let src_stage = resolve_src_stage(cur.stage, cur.access);
                 let dst_stage = if tr.assumed_initial.stage.is_empty() {
                     vk::PipelineStageFlags::ALL_COMMANDS
                 } else {

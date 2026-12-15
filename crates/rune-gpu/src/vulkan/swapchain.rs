@@ -10,6 +10,7 @@ use ash::vk;
 
 use super::{VulkanError, check_same_device, lock_unpoison};
 use super::device::VulkanDeviceShared;
+use super::surface::VulkanSurfaceHandle;
 use super::sync::{RetainedObject, VulkanQueue};
 use crate::types::{
     CompositeAlphaMode, Extent3d, PresentMode, SurfaceColorSpace, SurfaceConfiguration,
@@ -93,34 +94,44 @@ pub(crate) struct AcquireSemSlot {
 }
 
 /// Cycle-free raw handles detached when a `SwapchainGeneration` retires (P0-6, P1-4).
+///
+/// `surface_handle` is held last and explicitly dropped only after `vkDestroySwapchainKHR` so
+/// `vkDestroySurfaceKHR` can never outrace concurrent swapchain destruction.
 pub struct SwapchainRetired {
-    pub(crate) surface: vk::SurfaceKHR,
     pub(crate) raw: vk::SwapchainKHR,
     pub(crate) views: Vec<vk::ImageView>,
     pub(crate) semaphores: Vec<vk::Semaphore>,
+    pub(crate) surface_handle: Arc<VulkanSurfaceHandle>,
 }
 
 impl SwapchainRetired {
+    #[inline]
+    pub(crate) fn surface_raw(&self) -> vk::SurfaceKHR {
+        self.surface_handle.raw
+    }
+
     pub(crate) fn destroy(self, shared: &VulkanDeviceShared) {
-        for view in self.views {
+        let Self { raw, views, semaphores, surface_handle } = self;
+        for view in views {
             // SAFETY: all submissions referencing this swapchain generation have completed.
             unsafe { shared.raw.destroy_image_view(view, None) };
         }
-        for sem in self.semaphores {
+        for sem in semaphores {
             // SAFETY: all submissions referencing this swapchain generation have completed.
             unsafe { shared.raw.destroy_semaphore(sem, None) };
         }
-        if self.raw != vk::SwapchainKHR::null() {
-            // SAFETY: all acquired textures and submissions referencing `self.raw` have finished.
-            unsafe { shared.swapchain_loader.destroy_swapchain(self.raw, None) };
+        if raw != vk::SwapchainKHR::null() {
+            // SAFETY: all acquired textures and submissions referencing `raw` have finished, and
+            // `surface_handle` keeps the parent `VkSurfaceKHR` alive across this call.
+            unsafe { shared.swapchain_loader.destroy_swapchain(raw, None) };
         }
+        drop(surface_handle);
     }
 }
 
 /// Immutable swapchain generation kept alive via `Arc` by every acquired texture (P0-6).
 pub(crate) struct SwapchainGeneration {
     pub(crate) device: Arc<VulkanDeviceShared>,
-    pub(crate) surface: vk::SurfaceKHR,
     pub(crate) raw: vk::SwapchainKHR,
     pub(crate) format: TextureFormat,
     pub(crate) extent: vk::Extent2D,
@@ -130,6 +141,7 @@ pub(crate) struct SwapchainGeneration {
     pub(crate) present_semaphores: Vec<vk::Semaphore>,
     pub(crate) image_layouts: Mutex<Vec<vk::ImageLayout>>,
     pub(crate) last_used_serial: AtomicU64,
+    pub(crate) surface_handle: Arc<VulkanSurfaceHandle>,
 }
 
 impl SwapchainGeneration {
@@ -160,10 +172,10 @@ impl Drop for SwapchainGeneration {
         }
         sems.append(&mut self.present_semaphores);
         let retired = SwapchainRetired {
-            surface: self.surface,
             raw: core::mem::replace(&mut self.raw, vk::SwapchainKHR::null()),
             views: core::mem::take(&mut self.views),
             semaphores: sems,
+            surface_handle: Arc::clone(&self.surface_handle),
         };
         let used = self.last_used_serial.load(Ordering::Acquire);
         self.device.sync.retire_at(&self.device, used, RetainedObject::SwapchainGen(retired));
@@ -338,10 +350,11 @@ pub struct VulkanSwapchain {
 impl VulkanSwapchain {
     pub(crate) fn create(
         device: &Arc<VulkanDeviceShared>,
-        surface: vk::SurfaceKHR,
+        surface_handle: &Arc<VulkanSurfaceHandle>,
         config: &SurfaceConfiguration,
         old: Option<VulkanSwapchain>,
     ) -> Result<Self, VulkanError> {
+        let surface = surface_handle.raw;
         let surface_loader = device
             .instance
             .surface_loader
@@ -443,7 +456,6 @@ impl VulkanSwapchain {
         Ok(Self {
             generation: Arc::new(SwapchainGeneration {
                 device: Arc::clone(device),
-                surface,
                 raw: final_raw,
                 format: config.format,
                 extent,
@@ -453,6 +465,7 @@ impl VulkanSwapchain {
                 present_semaphores,
                 image_layouts,
                 last_used_serial: AtomicU64::new(0),
+                surface_handle: Arc::clone(surface_handle),
             }),
             next_acquire_index: 0,
             next_acquire_timeout: None,

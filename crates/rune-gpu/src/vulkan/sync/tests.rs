@@ -1,6 +1,6 @@
 use core::time::Duration;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ash::vk::{self, Handle as _};
@@ -9,6 +9,7 @@ use super::fixup::{FixupTransition, plan_batch_layout_fixups};
 use super::{RetainedObject, RetainedResources, SubmitSignal, VulkanSync};
 use crate::types::{DeviceDescriptor, InstanceFlags, PowerPreference};
 use crate::vulkan::device::{ImageAccessState, TimelineSource};
+use crate::vulkan::surface::VulkanSurfaceHandle;
 use crate::vulkan::swapchain::SwapchainRetired;
 use crate::vulkan::{VulkanInstance, lock_unpoison, state_for_layout};
 
@@ -68,16 +69,32 @@ fn fixup_assumed_undefined_handles_empty_stage_and_clean_undefined() {
         stage: vk::PipelineStageFlags::empty(),
         access: vk::AccessFlags::SHADER_READ,
     };
+    let empty_stage_no_access = ImageAccessState {
+        layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        stage: vk::PipelineStageFlags::empty(),
+        access: vk::AccessFlags::empty(),
+    };
     let dst = state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
 
+    // Non-empty access with empty stage must fall back to ALL_COMMANDS (never TOP_OF_PIPE).
     let plans = plan_batch_layout_fixups(
         &[vec![make_transition(1, 0x101, 0, 0, ImageAccessState::UNDEFINED, dst)]],
         |_, _, _| empty_stage_read,
     );
     assert!(plans[0].image_barriers.is_empty());
     assert_eq!(plans[0].memory_barriers.len(), 1);
-    assert_eq!(plans[0].memory_barriers[0].src_stage, vk::PipelineStageFlags::TOP_OF_PIPE);
+    assert_eq!(plans[0].memory_barriers[0].src_stage, vk::PipelineStageFlags::ALL_COMMANDS);
     assert_eq!(plans[0].memory_barriers[0].barrier.src_access_mask, vk::AccessFlags::SHADER_READ);
+
+    // Empty stage with empty access may legitimately use TOP_OF_PIPE.
+    let no_access_plans = plan_batch_layout_fixups(
+        &[vec![make_transition(3, 0x103, 0, 0, ImageAccessState::UNDEFINED, dst)]],
+        |_, _, _| empty_stage_no_access,
+    );
+    assert!(no_access_plans[0].image_barriers.is_empty());
+    assert_eq!(no_access_plans[0].memory_barriers.len(), 1);
+    assert_eq!(no_access_plans[0].memory_barriers[0].src_stage, vk::PipelineStageFlags::TOP_OF_PIPE);
+    assert_eq!(no_access_plans[0].memory_barriers[0].barrier.src_access_mask, vk::AccessFlags::empty());
 
     let clean_plans = plan_batch_layout_fixups(
         &[vec![make_transition(2, 0x102, 0, 0, ImageAccessState::UNDEFINED, dst)]],
@@ -173,13 +190,15 @@ fn retained_resources_take_matching_drains_target_surface_in_order_and_preserves
     let surf_a = vk::SurfaceKHR::from_raw(0x1001);
     let surf_b = vk::SurfaceKHR::from_raw(0x2002);
     let surf_c = vk::SurfaceKHR::from_raw(0x3003);
+    let handle_a = Arc::new(VulkanSurfaceHandle::new_for_test(surf_a, |_| {}));
+    let handle_b = Arc::new(VulkanSurfaceHandle::new_for_test(surf_b, |_| {}));
 
-    let mk_swap = |surface: vk::SurfaceKHR, raw_id: u64| {
+    let mk_swap = |surface_handle: &Arc<VulkanSurfaceHandle>, raw_id: u64| {
         RetainedObject::SwapchainGen(SwapchainRetired {
-            surface,
             raw: vk::SwapchainKHR::from_raw(raw_id),
             views: Vec::new(),
             semaphores: Vec::new(),
+            surface_handle: Arc::clone(surface_handle),
         })
     };
 
@@ -190,23 +209,23 @@ fn retained_resources_take_matching_drains_target_surface_in_order_and_preserves
     queue.push(
         2,
         vec![
-            mk_swap(surf_a, 0xA1),
+            mk_swap(&handle_a, 0xA1),
             RetainedObject::Callback(Box::new(move || cb_flag.store(true, Ordering::SeqCst))),
         ],
     );
-    queue.push(4, vec![mk_swap(surf_b, 0xB1)]);
-    queue.push(7, vec![mk_swap(surf_a, 0xA2), mk_swap(surf_b, 0xB2)]);
+    queue.push(4, vec![mk_swap(&handle_b, 0xB1)]);
+    queue.push(7, vec![mk_swap(&handle_a, 0xA2), mk_swap(&handle_b, 0xB2)]);
 
     assert_eq!(
-        queue.max_serial_matching(|o| matches!(o, RetainedObject::SwapchainGen(r) if r.surface == surf_a)),
+        queue.max_serial_matching(|o| matches!(o, RetainedObject::SwapchainGen(r) if r.surface_raw() == surf_a)),
         Some(7)
     );
     assert_eq!(
-        queue.max_serial_matching(|o| matches!(o, RetainedObject::SwapchainGen(r) if r.surface == surf_c)),
+        queue.max_serial_matching(|o| matches!(o, RetainedObject::SwapchainGen(r) if r.surface_raw() == surf_c)),
         None
     );
 
-    let drained_a = queue.take_matching(|o| matches!(o, RetainedObject::SwapchainGen(r) if r.surface == surf_a));
+    let drained_a = queue.take_matching(|o| matches!(o, RetainedObject::SwapchainGen(r) if r.surface_raw() == surf_a));
     let ids_a: Vec<u64> = drained_a
         .into_iter()
         .map(|o| match o {
@@ -216,12 +235,12 @@ fn retained_resources_take_matching_drains_target_surface_in_order_and_preserves
         .collect();
     assert_eq!(ids_a, vec![0xA1, 0xA2]);
     assert_eq!(
-        queue.max_serial_matching(|o| matches!(o, RetainedObject::SwapchainGen(r) if r.surface == surf_a)),
+        queue.max_serial_matching(|o| matches!(o, RetainedObject::SwapchainGen(r) if r.surface_raw() == surf_a)),
         None
     );
     assert_eq!(queue.pending_batches(), 3, "other surfaces and callbacks remain queued");
 
-    let drained_b = queue.take_matching(|o| matches!(o, RetainedObject::SwapchainGen(r) if r.surface == surf_b));
+    let drained_b = queue.take_matching(|o| matches!(o, RetainedObject::SwapchainGen(r) if r.surface_raw() == surf_b));
     let ids_b: Vec<u64> = drained_b
         .into_iter()
         .map(|o| match o {
@@ -239,6 +258,46 @@ fn retained_resources_take_matching_drains_target_surface_in_order_and_preserves
     }
     assert!(cb_ran.load(Ordering::SeqCst));
     assert_eq!(queue.pending_batches(), 0);
+}
+
+#[test]
+fn surface_handle_destroys_only_after_retired_and_live_swapchain_refs_drop() {
+    let surf_raw = vk::SurfaceKHR::from_raw(0xCAFE);
+    let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev_hook = Arc::clone(&events);
+
+    let surface_owner = Arc::new(VulkanSurfaceHandle::new_for_test(surf_raw, move |raw| {
+        assert_eq!(raw, surf_raw);
+        lock_unpoison(&ev_hook).push("destroy_surface");
+    }));
+
+    // Simulate one SwapchainRetired queued on the device AND one live VulkanSurfaceTexture ref.
+    let live_surface_texture_ref = Arc::clone(&surface_owner);
+    let mut queue = RetainedResources::default();
+    queue.push(
+        3,
+        vec![RetainedObject::SwapchainGen(SwapchainRetired {
+            raw: vk::SwapchainKHR::from_raw(0xBEEF),
+            views: Vec::new(),
+            semaphores: Vec::new(),
+            surface_handle: Arc::clone(&surface_owner),
+        })],
+    );
+
+    // Dropping VulkanSurface while retired/live refs remain must NOT destroy the VkSurfaceKHR yet.
+    drop(surface_owner);
+    assert!(lock_unpoison(&events).is_empty());
+
+    // Draining and destroying the retired swapchain drops its ref strictly after swapchain teardown.
+    let drained = queue.take_matching(|o| matches!(o, RetainedObject::SwapchainGen(r) if r.surface_raw() == surf_raw));
+    assert_eq!(drained.len(), 1);
+    lock_unpoison(&events).push("destroy_swapchain");
+    drop(drained);
+    assert_eq!(*lock_unpoison(&events), vec!["destroy_swapchain"]);
+
+    // Dropping the final live texture ref finally triggers VkSurfaceKHR destruction.
+    drop(live_surface_texture_ref);
+    assert_eq!(*lock_unpoison(&events), vec!["destroy_swapchain", "destroy_surface"]);
 }
 
 #[test]

@@ -19,10 +19,64 @@ use crate::types::{
     SurfaceConfiguration, SurfaceFormatCapabilities, SurfaceStatus, TextureFormat, TextureUsages,
 };
 
+enum SurfaceDestroyer {
+    Live {
+        instance: Arc<VulkanInstanceShared>,
+    },
+    #[cfg(test)]
+    Hook(Option<Box<dyn FnOnce(vk::SurfaceKHR) + Send + Sync>>),
+}
+
+/// Reference-counted owner of a `VkSurfaceKHR` that executes `vkDestroySurfaceKHR` on drop.
+///
+/// Shared via `Arc` by `VulkanSurface`, `SwapchainGeneration`, and `SwapchainRetired` so it is
+/// structurally impossible for `vkDestroySurfaceKHR` to run while any live `VulkanSurfaceTexture`,
+/// `SwapchainGeneration`, or concurrent `release_retained` thread still owns or destroys a
+/// `VkSwapchainKHR` for this surface.
+pub(crate) struct VulkanSurfaceHandle {
+    pub(crate) raw: vk::SurfaceKHR,
+    destroy: SurfaceDestroyer,
+}
+
+impl VulkanSurfaceHandle {
+    pub(crate) fn new(instance: Arc<VulkanInstanceShared>, raw: vk::SurfaceKHR) -> Self {
+        Self { raw, destroy: SurfaceDestroyer::Live { instance } }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        raw: vk::SurfaceKHR,
+        on_drop: impl FnOnce(vk::SurfaceKHR) + Send + Sync + 'static,
+    ) -> Self {
+        Self { raw, destroy: SurfaceDestroyer::Hook(Some(Box::new(on_drop))) }
+    }
+}
+
+impl Drop for VulkanSurfaceHandle {
+    fn drop(&mut self) {
+        match &mut self.destroy {
+            SurfaceDestroyer::Live { instance } => {
+                if let Some(loader) = instance.surface_loader.as_ref() {
+                    // SAFETY: all swapchain generations and retired swapchains referencing this
+                    // surface have already destroyed their `VkSwapchainKHR` and dropped their
+                    // `Arc<VulkanSurfaceHandle>`; `instance` stays alive until after this call.
+                    unsafe { loader.destroy_surface(self.raw, None) };
+                }
+            }
+            #[cfg(test)]
+            SurfaceDestroyer::Hook(hook) => {
+                if let Some(cb) = hook.take() {
+                    cb(self.raw);
+                }
+            }
+        }
+    }
+}
+
 /// Direct Vulkan window surface (`VkSurfaceKHR`) with an optional active `VulkanSwapchain`.
 pub struct VulkanSurface {
     instance: Arc<VulkanInstanceShared>,
-    raw: vk::SurfaceKHR,
+    surface_handle: Arc<VulkanSurfaceHandle>,
     swapchain: Mutex<Option<VulkanSwapchain>>,
     configured_devices: Mutex<Vec<Weak<VulkanDeviceShared>>>,
 }
@@ -145,7 +199,7 @@ impl VulkanInstance {
 
         Ok(VulkanSurface {
             instance: Arc::clone(&self.shared),
-            raw,
+            surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw)),
             swapchain: Mutex::new(None),
             configured_devices: Mutex::new(Vec::new()),
         })
@@ -167,7 +221,7 @@ impl VulkanInstance {
         }
         Ok(VulkanSurface {
             instance: Arc::clone(&self.shared),
-            raw,
+            surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw)),
             swapchain: Mutex::new(None),
             configured_devices: Mutex::new(Vec::new()),
         })
@@ -177,7 +231,7 @@ impl VulkanInstance {
 impl VulkanSurface {
     #[must_use]
     pub fn raw(&self) -> vk::SurfaceKHR {
-        self.raw
+        self.surface_handle.raw
     }
 
     /// Checks whether `adapter`'s graphics queue family supports presenting to this surface.
@@ -186,12 +240,13 @@ impl VulkanSurface {
         let Some(loader) = self.instance.surface_loader.as_ref() else {
             return false;
         };
-        // SAFETY: `adapter.physical_device` and `self.raw` belong to the same `VkInstance`.
+        let raw = self.surface_handle.raw;
+        // SAFETY: `adapter.physical_device` and `raw` belong to the same `VkInstance`.
         unsafe {
             loader.get_physical_device_surface_support(
                 adapter.physical_device,
                 adapter.graphics_queue_family,
-                self.raw,
+                raw,
             )
         }
         .unwrap_or(false)
@@ -207,19 +262,20 @@ impl VulkanSurface {
             .surface_loader
             .as_ref()
             .ok_or(VulkanError::Unsupported("VK_KHR_surface"))?;
-        // SAFETY: `adapter.physical_device` and `self.raw` are live on `self.instance`.
+        let raw = self.surface_handle.raw;
+        // SAFETY: `adapter.physical_device` and `raw` are live on `self.instance`.
         let caps = unsafe {
-            loader.get_physical_device_surface_capabilities(adapter.physical_device, self.raw)
+            loader.get_physical_device_surface_capabilities(adapter.physical_device, raw)
         }
         .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", e))?;
-        // SAFETY: `adapter.physical_device` and `self.raw` are live on `self.instance`.
+        // SAFETY: `adapter.physical_device` and `raw` are live on `self.instance`.
         let vk_formats = unsafe {
-            loader.get_physical_device_surface_formats(adapter.physical_device, self.raw)
+            loader.get_physical_device_surface_formats(adapter.physical_device, raw)
         }
         .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceFormatsKHR", e))?;
-        // SAFETY: `adapter.physical_device` and `self.raw` are live on `self.instance`.
+        // SAFETY: `adapter.physical_device` and `raw` are live on `self.instance`.
         let vk_modes = unsafe {
-            loader.get_physical_device_surface_present_modes(adapter.physical_device, self.raw)
+            loader.get_physical_device_surface_present_modes(adapter.physical_device, raw)
         }
         .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfacePresentModesKHR", e))?;
 
@@ -330,7 +386,7 @@ impl VulkanSurface {
         let old = slot.take();
         drop(slot);
 
-        let created = VulkanSwapchain::create(&device.shared, self.raw, config, old)?;
+        let created = VulkanSwapchain::create(&device.shared, &self.surface_handle, config, old)?;
         let mut slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
         let displaced = slot.replace(created);
         drop(slot);
@@ -417,22 +473,19 @@ impl Drop for VulkanSurface {
         };
         drop(old);
 
-        // Drain and destroy every retired swapchain generation associated with `self.raw` on every
-        // live configured device before calling `vkDestroySurfaceKHR`.
+        // Drain and destroy every retired swapchain generation associated with this surface on
+        // every live configured device. When no live `VulkanSurfaceTexture` or concurrent
+        // `release_retained` thread still retains an `Arc<VulkanSurfaceHandle>`, dropping
+        // `self.surface_handle` immediately afterward synchronously invokes `vkDestroySurfaceKHR`.
         let devices = {
             let mut devs = lock_unpoison(&self.configured_devices);
             core::mem::take(&mut *devs)
         };
+        let raw = self.surface_handle.raw;
         for weak in devices {
             if let Some(dev) = weak.upgrade() {
-                dev.sync.drain_surface_swapchains(&dev, self.raw);
+                dev.sync.drain_surface_swapchains(&dev, raw);
             }
-        }
-
-        if let Some(loader) = self.instance.surface_loader.as_ref() {
-            // SAFETY: all swapchain generations for `self.raw` on every configured device have
-            // been drained and destroyed, and `self.raw` belongs to `self.instance`.
-            unsafe { loader.destroy_surface(self.raw, None) };
         }
     }
 }

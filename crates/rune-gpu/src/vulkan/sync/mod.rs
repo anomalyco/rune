@@ -421,23 +421,27 @@ impl VulkanSync {
         let max_serial = {
             let state = lock_unpoison(&self.state);
             state.retained.max_serial_matching(|obj| {
-                matches!(obj, RetainedObject::SwapchainGen(r) if r.surface == surface)
+                matches!(obj, RetainedObject::SwapchainGen(r) if r.surface_raw() == surface)
             })
         };
         if !shared.is_hardware_lost() {
+            // Drain the graphics queue FIRST so any queued `vkQueuePresentKHR` completes before
+            // `wait_for_serial` -> `poll_completed` can retire/destroy swapchains or present semaphores.
+            {
+                let _guard = lock_unpoison(&shared.queue_lock);
+                // SAFETY: serialized via `queue_lock`; waits for queued presents on `surface`.
+                unsafe { shared.raw.queue_wait_idle(shared.graphics_queue) }.ok();
+            }
             if let Some(serial) = max_serial {
                 if serial > 0 {
                     self.wait_for_serial(shared, serial, Some(Duration::from_secs(5))).ok();
                 }
             }
-            let _guard = lock_unpoison(&shared.queue_lock);
-            // SAFETY: serialized via `queue_lock`; drains queued `vkQueuePresentKHR` on `surface`.
-            unsafe { shared.raw.queue_wait_idle(shared.graphics_queue) }.ok();
         }
         let matching = {
             let mut state = lock_unpoison(&self.state);
             state.retained.take_matching(|obj| {
-                matches!(obj, RetainedObject::SwapchainGen(r) if r.surface == surface)
+                matches!(obj, RetainedObject::SwapchainGen(r) if r.surface_raw() == surface)
             })
         };
         release_retained(shared, matching);
