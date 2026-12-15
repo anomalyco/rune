@@ -116,20 +116,20 @@ fn cold_eq_modulo_layout(cur: &InhCold, old: &InhCold) -> bool {
 #[inline(always)]
 fn glide_by_x(
     rt: &RuntimeCore, n: &Node, p: &rune_motion::Presented, rest_key: rune_motion::Rect,
-    cur_r_x: [f32; 2], prev_r_x: [f32; 2], dx: f32, ddx: f32, in_scroll: bool, s: f32, pow2: bool,
+    cur_r_x: [f32; 2], prev_r_x: [f32; 2], dx: f32, in_scroll: bool, s: f32,
 ) -> Option<([f32; 2], [f32; 2])> {
     if rest_key.y.to_bits() != p.rect.y.to_bits() || rest_key.h.to_bits() != p.rect.h.to_bits() { return None; }
-    if in_scroll {
+    let exact_w = if in_scroll {
         let ((exact, y0_raw, _), (exact_rest, rest_y64)) = (rt.scene.exact_scroll_pose(n.id)?, rt.scene.exact_rest_with_y_f64(n.id)?);
         if exact_rest.h.to_bits() != exact.h.to_bits() || rest_y64.to_bits() != y0_raw.to_bits() { return None; }
-        let (rx0, mut rx1, tx) = (rest_key.x + dx, rest_key.x + rest_key.w + dx, grid(exact_rest.w, s));
-        if ((rx1 - rx0) - tx).abs() * s < 1.0 / 32.0 { rx1 = rx0 + tx; }
-        let rx = [grid(rx0, s) * s, grid(rx1, s) * s];
-        return Some(([cur_r_x[0] - rx[0], cur_r_x[1] - rx[1]], [prev_r_x[0] - rx[0], prev_r_x[1] - rx[1]]));
-    }
-    let (pe, re) = (p.rect.edges(), rest_key.edges());
-    let (px0, px1) = if pow2 { (pe[0] - ddx, pe[2] - ddx) } else { (grid(pe[0] - ddx, s), grid(pe[2] - ddx, s)) };
-    Some(([(pe[0] - re[0]) * s, (pe[2] - re[2]) * s], [(px0 - re[0]) * s, (px1 - re[2]) * s]))
+        exact_rest.w
+    } else {
+        rt.scene.exact_rest(n.id).map_or(rest_key.w, |r| r.w)
+    };
+    let (rx0, mut rx1, tx) = (rest_key.x + dx, rest_key.x + rest_key.w + dx, grid(exact_w, s));
+    if ((rx1 - rx0) - tx).abs() * s < 1.0 / 32.0 { rx1 = rx0 + tx; }
+    let rx = [grid(rx0, s) * s, grid(rx1, s) * s];
+    Some(([cur_r_x[0] - rx[0], cur_r_x[1] - rx[1]], [prev_r_x[0] - rx[0], prev_r_x[1] - rx[1]]))
 }
 
 /// Evaluates one visible node's `(shift_x, out_snap_parent, is_gliding, outline_x_rebase)`.
@@ -137,7 +137,7 @@ fn glide_by_x(
 fn eval_node_snap_x(
     rt: &RuntimeCore, n: &Node, p: &rune_motion::Presented, cur_r_x: [f32; 2], prev_r_x: [f32; 2],
     old_sp: Option<pixel_snap::Parent>, ent_sp: Option<pixel_snap::Parent>, steps: bool, old_flags: u16,
-    (dx, ddx, ddx_px, rigid_x, eff_shift_x): (f32, f32, f32, f32, f32), in_scroll: bool, s: f32, pow2: bool,
+    (dx, ddx_px, rigid_x, eff_shift_x): (f32, f32, f32, f32), in_scroll: bool, s: f32,
 ) -> Option<(f32, Option<pixel_snap::Parent>, bool, Option<(f32, f32, f32)>)> {
     let anim = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
     match if anim && !steps { rt.scene.rest(n.id) } else { None } {
@@ -149,7 +149,7 @@ fn eval_node_snap_x(
             Some((ddx_px, old_sp.map(|sp| sp.translate_rest_x(ddx_px, ddx_px)), false, None))
         }
         Some(rest_key) => {
-            let (by_x, prev_by_x) = glide_by_x(rt, n, p, rest_key, cur_r_x, prev_r_x, dx, ddx, in_scroll, s, pow2)?;
+            let (by_x, prev_by_x) = glide_by_x(rt, n, p, rest_key, cur_r_x, prev_r_x, dx, in_scroll, s)?;
             let pv = rt.paint.pixel_snap.preview_kept_x_glide(n.id, rest_key.edges(), cur_r_x, prev_r_x, by_x, prev_by_x, rigid_x, eff_shift_x, ent_sp, !n.in_flow())?;
             let mut outline_rebase = None;
             if let Some(spec) = n.text() {
@@ -180,15 +180,18 @@ fn visible_safe_bounds_x(
     new_safe = reclip::inset_fade_safe(reclip::inset_fade_safe(new_safe, pcold.paint_fade, pcold.paint_fade_origin), pcold.fade, pcold.fade_origin);
     let (fo, pfo) = if fade_changed { (old_fo, old_pfo) } else { (pcold.fade_origin, pcold.paint_fade_origin) };
     old_safe = reclip::inset_fade_safe(reclip::inset_fade_safe(old_safe, pcold.paint_fade, pfo), pcold.fade, fo);
+    let x_moved = ddx_px != 0.0 || shift_x != 0.0;
+    let (check_x0, check_x1) = (x_moved || (edges & 0b0001) != 0, x_moved || (edges & 0b0100) != 0);
     if let Some((mask, radii)) = pcold.rounded {
         let e = radii.map(crate::render::corner_extent);
         for safe in [&mut old_safe, &mut new_safe] {
-            (safe[0], safe[2]) = (safe[0].max(mask[0] + e[0].max(e[3])), safe[2].min(mask[2] - e[1].max(e[2])));
+            if check_x0 || check_x1 { (safe[0], safe[2]) = (safe[0].max(mask[0] + e[0].max(e[3])), safe[2].min(mask[2] - e[1].max(e[2]))); }
             if (edges & 0b1010) != 0 { (safe[1], safe[3]) = (safe[1].max(mask[1] + e[0].max(e[1])), safe[3].min(mask[3] - e[2].max(e[3]))); }
         }
     }
     let inside = |b: [f32; 4], safe: [f32; 4]| {
-        !(b[0] < safe[0] + 3.0 || b[2] > safe[2] - 3.0
+        !((check_x0 && b[0] < safe[0] + 3.0)
+            || (check_x1 && b[2] > safe[2] - 3.0)
             || ((edges & 0b0010) != 0 && b[1] < safe[1] + 3.0)
             || ((edges & 0b1000) != 0 && b[3] > safe[3] - 3.0))
     };
@@ -197,8 +200,8 @@ fn visible_safe_bounds_x(
             && inside(sw.new_bounds, new_safe)
             && sw.inst_bounds.is_none_or(|ib| inside(ib, old_safe) && inside(ib, new_safe));
     }
-    !(sr.bounds[0] < old_safe[0] + 3.0 || sr.bounds[0] + ddx_px.min(shift_x) < new_safe[0] + 3.0
-        || sr.bounds[2] > old_safe[2] - 3.0 || sr.bounds[2] + ddx_px.max(shift_x) > new_safe[2] - 3.0
+    !((check_x0 && (sr.bounds[0] < old_safe[0] + 3.0 || sr.bounds[0] + ddx_px.min(shift_x) < new_safe[0] + 3.0))
+        || (check_x1 && (sr.bounds[2] > old_safe[2] - 3.0 || sr.bounds[2] + ddx_px.max(shift_x) > new_safe[2] - 3.0))
         || ((edges & 0b0010) != 0 && (sr.bounds[1] < old_safe[1] + 3.0 || sr.bounds[1] < new_safe[1] + 3.0))
         || ((edges & 0b1000) != 0 && (sr.bounds[3] > old_safe[3] - 3.0 || sr.bounds[3] > new_safe[3] - 3.0)))
 }
@@ -350,7 +353,7 @@ fn plan_layout_shift(
                     if (k.prev_shift[old_j].flags & shift::HAS_OUTLINE_GLYPH) != 0
                         && n.vis.cold.get().is_some_and(|c| c.shape.is_some() || c.shape_builder.is_some())
                     { return None; }
-                    let (sx, next_sp, gl, orb) = eval_node_snap_x(rt, n, &p, cur_r_x, drawn_to_rx(old_drawn, s), out_sp, ent_sp, steps, k.prev_shift[old_j].flags, (pinh.dx, ddx, ddx_px, rigid_x, eff_shift_x), pcold.in_scroll, s, pow2)?;
+                    let (sx, next_sp, gl, orb) = eval_node_snap_x(rt, n, &p, cur_r_x, drawn_to_rx(old_drawn, s), out_sp, ent_sp, steps, k.prev_shift[old_j].flags, (pinh.dx, ddx_px, rigid_x, eff_shift_x), pcold.in_scroll, s)?;
                     (out_sp, any_gliding) = (next_sp, any_gliding | gl);
                     if let Some(prev_sx) = common_shift_x { if prev_sx.to_bits() != sx.to_bits() { return None; } } else { common_shift_x = Some(sx); }
                     if let Some(rb) = orb {
@@ -589,7 +592,7 @@ impl RuntimeCore {
             if plan.slack_text.is_none() && sp.mode == shift::ShiftMode::Visible && self.paint.keep.seen.get(old_idx).copied().unwrap_or(false) {
                 let node_id = self.tree.nodes[idx].id;
                 let p = self.scene.presented(node_id).unwrap();
-                let (_, next_sp, gl, _) = eval_node_snap_x(self, &self.tree.nodes[idx], &p, drawn_to_rx(new_drawn, s), drawn_to_rx(old_drawn, s), old_c.snap_parent, ent_sp, steps, self.paint.keep.prev_shift[old_idx].flags, (plan.entering_dx, sp.ddx, sp.ddx_px, rigid_x, eff_shift_x), plan.entering_in_scroll, s, pow2).unwrap();
+                let (_, next_sp, gl, _) = eval_node_snap_x(self, &self.tree.nodes[idx], &p, drawn_to_rx(new_drawn, s), drawn_to_rx(old_drawn, s), old_c.snap_parent, ent_sp, steps, self.paint.keep.prev_shift[old_idx].flags, (plan.entering_dx, sp.ddx_px, rigid_x, eff_shift_x), plan.entering_in_scroll, s).unwrap();
                 if gl { self.paint.pixel_snap.commit_kept_x_glide(node_id, ent_sp); }
                 if old_c.snap_parent.is_some() { (new_sp, sp_changed) = (next_sp, true); }
             }
@@ -729,7 +732,7 @@ pub(super) fn check_layout_shifted(rt: &mut RuntimeCore, r: usize, o: usize, pla
         if shift_round && d < round_end { shift::layers::shift_rounded_mask(&mut exp_cold.rounded, sp.shift_x, 0.0); }
         if sp.mode == shift::ShiftMode::Visible && k.seen.get(old_idx).copied().unwrap_or(false) && exp_cold.snap_parent.is_some() {
             let p = rt.scene.presented(n.id).unwrap();
-            match eval_node_snap_x(rt, n, &p, drawn_to_rx(rt.paint.drawn[idx], s), drawn_to_rx(k.drawn[old_idx], s), exp_cold.snap_parent, ent_sp, steps, k.prev_shift[old_idx].flags, (plan.entering_dx, sp.ddx, sp.ddx_px, rigid_x, eff_shift_x), plan.entering_in_scroll, s, pow2) {
+            match eval_node_snap_x(rt, n, &p, drawn_to_rx(rt.paint.drawn[idx], s), drawn_to_rx(k.drawn[old_idx], s), exp_cold.snap_parent, ent_sp, steps, k.prev_shift[old_idx].flags, (plan.entering_dx, sp.ddx_px, rigid_x, eff_shift_x), plan.entering_in_scroll, s) {
                 Some((_, next_sp, _, _)) => exp_cold.snap_parent = next_sp,
                 None => inh_diff = true,
             }

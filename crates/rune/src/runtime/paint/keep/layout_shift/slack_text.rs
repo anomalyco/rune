@@ -211,13 +211,14 @@ pub(super) fn check_slack_text_leaf(
         .iter()
         .filter_map(|sp| sp.size)
         .fold(spec.style.size.max(spec.style.line_px()), f32::max);
-    let pad = 2.0 * em * s + 2.0 + bleed;
+    let pad_x = 2.0 + bleed;
+    let pad_y = 2.0 * em * s + 2.0 + bleed;
     let full_h = text_height(spec, flow, s);
     let tb = [
-        new_r[0].min(new_r[2] - full_w) - pad,
-        new_r[1].min(new_r[3] - full_h) - pad,
-        new_r[2].max(new_r[0] + full_w) + pad,
-        new_r[3].max(new_r[1] + full_h) + pad,
+        new_r[0].min(new_r[2] - full_w) - pad_x,
+        new_r[1].min(new_r[3] - full_h) - pad_y,
+        new_r[2].max(new_r[0] + full_w) + pad_x,
+        new_r[3].max(new_r[1] + full_h) + pad_y,
     ];
     new_bounds = shift::union_bounds(new_bounds, tb);
 
