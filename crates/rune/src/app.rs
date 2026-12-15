@@ -280,6 +280,9 @@ pub struct App<S: 'static> {
 
 impl<S: 'static> App<S> {
     pub fn new(spec: AppSpec<S>) -> Self {
+        if spec.on_key.is_some() {
+            rune_render::layers::register_layer_effects();
+        }
         let shared: Arc<Shared<S>> = Arc::default();
         shared.shortcuts.named(spec.title);
         App {

@@ -24,6 +24,7 @@ impl ActionHandler {
     /// state type mismatch. Use [`Self::try_new`] to silently decline on mismatch instead.
     #[inline]
     pub fn new<S: 'static>(f: impl Fn(&mut S, &mut Tx) -> bool + 'static) -> Self {
+        rune_render::layers::register_layer_effects();
         Self(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
     }
 
@@ -31,18 +32,21 @@ impl ActionHandler {
     /// reachable state slot holds an `S`.
     #[inline]
     pub fn try_new<S: 'static>(f: impl Fn(&mut S, &mut Tx) -> bool + 'static) -> Self {
+        rune_render::layers::register_layer_effects();
         Self(Rc::new(move |s, tx| s.cast::<S>().is_some_and(|s| f(s, tx))))
     }
 
     /// Creates a state-independent `ActionHandler` that works in any app.
     #[inline]
     pub fn any(f: impl Fn(&mut Tx) -> bool + 'static) -> Self {
+        rune_render::layers::register_layer_effects();
         Self(Rc::new(move |_, tx| f(tx)))
     }
 
     /// Creates an `ActionHandler` operating directly on [`StateAccess`].
     #[inline]
     pub fn from_erased(f: impl Fn(StateAccess<'_>, &mut Tx) -> bool + 'static) -> Self {
+        rune_render::layers::register_layer_effects();
         Self(Rc::new(move |s, tx| f(StateAccess::new(s), tx)))
     }
 
@@ -62,6 +66,7 @@ impl ActionHandler {
 impl From<TxHandler> for ActionHandler {
     #[inline]
     fn from(handler: TxHandler) -> Self {
+        rune_render::layers::register_layer_effects();
         let f = handler.0;
         Self(Rc::new(move |s, tx| {
             f(s, tx);
@@ -209,6 +214,7 @@ impl El {
         if id.is_empty() {
             return self;
         }
+        rune_render::layers::register_layer_effects();
         let handler: ActionFn = Rc::new(move |s, tx| f(downcast::<S>(s), tx));
         self.handlers.keymap.get_or_insert_with(Default::default).set_action(id, handler);
         self
@@ -224,6 +230,7 @@ impl El {
         if id.is_empty() {
             return self;
         }
+        rune_render::layers::register_layer_effects();
         let handler: ActionFn = Rc::new(move |_, tx| f(tx));
         self.handlers.keymap.get_or_insert_with(Default::default).set_action(id, handler);
         self

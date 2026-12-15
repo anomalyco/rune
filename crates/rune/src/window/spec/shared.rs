@@ -113,6 +113,9 @@ macro_rules! spec_setters {
     (@opt $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $f:ident; )*) => {
         $( $(#[$m])* pub fn $fn(mut self, $a: $T) -> Self { self.$f = Some($a); self } )*
     };
+    (@opt_hook $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $f:ident ; $hook:path; )*) => {
+        $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { $hook(); self.$f = Some($a); self } )*
+    };
     (@opt_plain $( $fn:ident : $T:ty ),* $(,)?) => {
         $( pub fn $fn(mut self, value: $T) -> Self { self.$fn = Some(value); self } )*
     };
@@ -249,17 +252,23 @@ impl<S: 'static> SharedWindowSpec<S> {
         /// Optional per-frame poll callback for this window. Returning `true` rebuilds every window
         /// sharing `S`.
         poll(f: fn(&mut S, f64, &mut Tx) -> bool) => poll;
+    }
+
+    spec_setters! { @opt_hook
         /// Handles keys not consumed by the focused control in this window.
-        on_key(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key;
+        on_key(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key; rune_render::layers::register_layer_effects;
         /// Intercepts keys before the focused control in this window.
-        on_key_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_capture;
+        on_key_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_capture; rune_render::layers::register_layer_effects;
         /// Observes or intercepts key releases in this window before element dispatch, regardless of
         /// active modal scope.
-        on_key_up_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_up_capture;
+        on_key_up_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_up_capture; rune_render::layers::register_layer_effects;
         /// Runs on focus transitions of this window.
-        on_focus(f: fn(&mut S, bool, &mut Tx)) => on_focus;
+        on_focus(f: fn(&mut S, bool, &mut Tx)) => on_focus; rune_render::layers::register_layer_effects;
         /// Runs when modifier keys change while this window has focus.
-        on_mods(f: fn(&mut S, Mods, &mut Tx)) => on_mods;
+        on_mods(f: fn(&mut S, Mods, &mut Tx)) => on_mods; rune_render::layers::register_layer_effects;
+    }
+
+    spec_setters! { @opt
         /// Runs when this window becomes visible or hidden/occluded.
         on_visibility(f: fn(&mut S, bool, &mut Tx)) => on_visibility;
         /// Runs when the host's network reachability or path properties change, like [`App::on_network_change`].
@@ -277,11 +286,14 @@ impl<S: 'static> SharedWindowSpec<S> {
         self
     }
 
-    spec_setters! { @opt
+    spec_setters! { @opt_hook
         /// Handles predictive back gesture events in this window, like [`App::on_back_gesture`](crate::App::on_back_gesture).
-        on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => on_back_gesture;
+        on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => on_back_gesture; rune_render::layers::register_layer_effects;
         /// Intercepts user-initiated close requests on this window.
-        on_close_request(f: fn(&mut S, &mut Tx) -> CloseResponse) => on_close_request;
+        on_close_request(f: fn(&mut S, &mut Tx) -> CloseResponse) => on_close_request; rune_render::layers::register_layer_effects;
+    }
+
+    spec_setters! { @opt
         /// Runs once with the failure reason when initial native creation fails and the host finishes,
         /// immediately before [`Self::on_close`]. [`Self::on_ready`] never runs.
         on_open_failed(f: fn(&mut S, &str, &mut Tx)) => on_open_failed;
