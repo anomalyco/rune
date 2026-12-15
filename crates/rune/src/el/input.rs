@@ -623,6 +623,56 @@ impl El {
     }
 }
 
+impl InputSpec {
+    /// Acquires a pooled [`InputSpec`] view snapshot for `edit` (non-secure) or allocates a fresh
+    /// unpooled snapshot (secure or pool miss), capturing [`InputModelFlags`] before any view
+    /// mutation and matching [`text_input`]'s exact pool and eviction invariants.
+    #[doc(hidden)]
+    pub fn acquire_snapshot(edit: &TextEdit) -> Box<Self> {
+        crate::runtime::hooks::register_edit();
+        let model_flags = InputModelFlags::of(edit);
+        let mut spec = if edit.is_secure() {
+            let model_id = edit.model_id();
+            Self::evict_model_from_pool(model_id);
+            crate::text::ParagraphLayout::evict_model_edit_hints(model_id);
+            Box::new(Self::new(edit.view_snapshot(), model_flags))
+        } else if let Some(mut pooled) = Self::take_pooled(edit.model_id()) {
+            edit.refresh_view_snapshot_into(&mut pooled.edit);
+            pooled.model_flags = model_flags;
+            pooled
+        } else {
+            Box::new(Self::new(edit.view_snapshot(), model_flags))
+        };
+        spec.edit.sync_invariants();
+        spec
+    }
+
+    /// Wraps this [`InputSpec`] snapshot into a textbox [`El`], matching [`text_input`]'s
+    /// invariants identically without re-cloning or discarding the pooled buffer.
+    #[doc(hidden)]
+    pub fn into_text_input(mut self: Box<Self>, style: TextStyle) -> El {
+        crate::runtime::hooks::register_edit();
+        self.edit.set_single_line(false);
+        self.edit.sync_invariants();
+        let mut e = text(TextStr::EMPTY).font(style);
+        e.role = RoleTag::TEXTBOX;
+        e.cold_mut().a11y.secure = self.edit.is_secure();
+        if let Some(t) = &mut e.text {
+            t.wrap = true;
+            t.set_wrap_anywhere(self.edit.is_secure());
+            t.redacted = self.edit.is_secure();
+            t.sync_input_content(&mut self.edit);
+            if self.edit.is_byte_order() {
+                t.set_dir(TextDir::ByteOrder);
+            }
+        }
+        e.cold_mut().input = Some(self);
+        e.sync_input_pills();
+        e.sync_input_rich();
+        e
+    }
+}
+
 mod pool;
 
 #[cfg(test)]

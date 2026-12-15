@@ -205,7 +205,8 @@ impl InputSpec {
         drop(evicted);
     }
 
-    pub(crate) fn clear_pool() {
+    #[doc(hidden)]
+    pub fn clear_pool() {
         let drained = INPUT_SPEC_POOL.try_with(|cell| {
             if let Ok(mut pool) = cell.try_borrow_mut() {
                 let small = std::mem::take(&mut pool.small_slots);
@@ -220,8 +221,8 @@ impl InputSpec {
         drop(drained);
     }
 
-    #[cfg(test)]
-    pub(crate) fn pool_len() -> usize {
+    #[doc(hidden)]
+    pub fn pool_len() -> usize {
         INPUT_SPEC_POOL
             .try_with(|cell| {
                 cell.try_borrow().map_or(0, |p| {
@@ -231,8 +232,8 @@ impl InputSpec {
             .unwrap_or(0)
     }
 
-    #[cfg(test)]
-    pub(crate) fn pool_leased_bytes() -> usize {
+    #[doc(hidden)]
+    pub fn pool_leased_bytes() -> usize {
         INPUT_SPEC_POOL
             .try_with(|cell| cell.try_borrow().map_or(0, |p| p.lease.bytes()))
             .unwrap_or(0)

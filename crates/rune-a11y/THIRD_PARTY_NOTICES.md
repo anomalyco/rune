@@ -1,11 +1,11 @@
 # Third-Party Notices (`rune-a11y`)
 
 Portions of `crates/rune-a11y` (including the macOS `NSAccessibility` bridge in `src/macos/`,
-the 2D geometry primitives in `src/geometry.rs`, and the accessibility tree/text semantics)
-derive from or adapt the following open-source projects:
+the Linux AT-SPI2 D-Bus bridge in `src/linux/`, the 2D geometry primitives in `src/geometry.rs`,
+and the accessibility tree/text semantics) derive from or adapt the following open-source projects:
 
-- **AccessKit** (`accesskit`, `accesskit_consumer`, `accesskit_macos`) —
-  Copyright 2022–2023 The AccessKit Authors.
+- **AccessKit** (`accesskit`, `accesskit_consumer`, `accesskit_macos`, `accesskit_atspi_common`, `accesskit_unix`) —
+  Copyright 2022–2026 The AccessKit Authors.
   Licensed under the Apache License, Version 2.0 or the MIT License, at your option.
   <https://github.com/AccessKit/accesskit>
 

@@ -179,6 +179,7 @@ impl RuntimeCore {
     pub(crate) fn stale(&self) -> bool {
         self.needs_commit()
             || self.commit.relayout
+            || self.mounts_pending()
             || !self.frame.queue.is_empty()
             || self.paint.fast.image_resume_pending
     }
