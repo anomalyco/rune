@@ -60,6 +60,7 @@ impl PresentBridge {
             && let Some(dst) = self.base_instances.get_mut(base_slot as usize)
         {
             *dst = inst;
+            self.invalidate_base_fingerprint();
         }
         if chrome.spec.thumb_only && !self.contents.is_empty() {
             let old_rect = prev_eval

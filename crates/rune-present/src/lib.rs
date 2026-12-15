@@ -51,6 +51,8 @@ mod executor_tests;
 #[cfg(test)]
 mod hit_tests;
 #[cfg(test)]
+mod hot_loop_tests;
+#[cfg(test)]
 mod pose_tests;
 #[cfg(test)]
 mod recovery_tests;

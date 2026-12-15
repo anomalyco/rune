@@ -544,16 +544,21 @@ impl PresentBridge {
             &mut self.pose_telemetry,
         ) {
             PoseFastPathEffect::DrawPose(plan) => {
+                // GPU-only pose draws advance on-screen pixels without updating CPU `instances`.
+                self.saved_composited_valid = false;
+                self.saved_composited_lens = None;
                 self.pose_burst_needs_hover_refresh = true;
                 if self.contents[0].scroll_chrome.is_some() {
                     self.chrome_pose_dirty = true;
                 }
                 if !self.contents[0].overlay_local_rects.is_empty() {
-                    crate::composite::splice_presented_overlay_hits(
+                    crate::composite::splice_presented_overlay_hits_with_scratch(
                         &self.base_overlay_hits,
                         &frame,
                         &self.contents,
                         overlay_hits,
+                        &mut self.capture_pool.scratch_composite_plan,
+                        &mut self.capture_pool.scratch_content_index,
                     );
                 }
                 Ok(plan)
@@ -621,6 +626,8 @@ impl PresentBridge {
         match effect {
             PoseFastPathEffect::None => {
                 self.pose_arm_yield = PoseArmYield::Healthy;
+                self.saved_composited_valid = false;
+                self.saved_composited_lens = None;
                 self.last_composited_frame_id = Some(encoded_frame_id);
             }
             PoseFastPathEffect::RetireEncodedPose {
@@ -640,6 +647,8 @@ impl PresentBridge {
     /// Retires `encoded_frame_id` when GPU encoding, acquire, or submission failed so the failed
     /// pose frame is never correlated or settled.
     pub fn note_pose_submit_failed(&mut self, encoded_frame_id: FrameId, reason: PoseRejectReason) {
+        self.saved_composited_valid = false;
+        self.saved_composited_lens = None;
         let was_armed_or_pending = self.pose_state.armed_or_pending().is_some();
         let effect = step_pose_fast_path(
             &mut self.pose_state,

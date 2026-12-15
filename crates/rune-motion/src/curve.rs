@@ -108,6 +108,37 @@ impl Decay {
     pub(crate) fn k(self) -> f32 {
         self.rate.max(1e-3)
     }
+
+    /// Sanitized decay rate `k` in `1/s` (`f64`), falling back to [`Self::IOS_NORMAL`] on
+    /// non-finite rates and clamping at `1e-3`.
+    #[inline]
+    pub fn sanitized_rate(self) -> f64 {
+        if self.rate.is_finite() {
+            f64::from(self.rate.max(1e-3))
+        } else {
+            f64::from(Self::IOS_NORMAL.rate)
+        }
+    }
+
+    /// Seconds until `|v0| · e^{-k t}` decays down to `vel_eps`, clamped to `[0.0, max_secs]`.
+    #[inline]
+    pub fn settling_duration(self, v0: f64, vel_eps: f64, max_secs: f64) -> f64 {
+        if !v0.is_finite() || !vel_eps.is_finite() || vel_eps <= 0.0 || v0.abs() <= vel_eps {
+            return 0.0;
+        }
+        let k = self.sanitized_rate();
+        let dur = (v0.abs() / vel_eps).ln() / k;
+        if dur.is_finite() { dur.clamp(0.0, max_secs.max(0.0)) } else { 0.0 }
+    }
+
+    /// Evaluates `(position, velocity)` at elapsed seconds `dt >= 0` starting from
+    /// `(origin, v0)` under `v(t) = v0 · e^{-k t}`.
+    #[inline]
+    pub fn sample_from(self, origin: f64, v0: f64, dt: f64) -> (f64, f64) {
+        let k = self.sanitized_rate();
+        let factor = (-k * dt.max(0.0)).exp();
+        (origin + (v0 / k) * (1.0 - factor), v0 * factor)
+    }
 }
 
 /// How a new animation combines with what's already moving on the same value.

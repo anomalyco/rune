@@ -14,7 +14,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-mod select;
+pub(crate) mod select;
 
 use super::frame::{FrameStatus, FrameTiming, PresentedFrame, TimestampKind};
 use super::query::HitTimestampTrust;

@@ -462,11 +462,11 @@ fn rejects_stale_removed_recycled_targets_and_generations_and_evicted_history() 
     .with_structural(StructuralOp::ReplaceHitRegions {
         id: RetainedLayerId(1),
         generation: TargetGeneration(1),
-        hit_regions: vec![HitRegion::new(
+        hit_regions: std::sync::Arc::from([HitRegion::new(
             TargetId(10),
             TargetGeneration(2),
             PresentRect::new(0.0, 0.0, 100.0, 80.0),
-        )],
+        )]),
     });
     let f2 = presenter.apply_patch(recycle, 0.020).unwrap().unwrap();
     presenter.confirm_presented(f2.frame_id, 0.020);
