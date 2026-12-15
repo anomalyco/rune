@@ -66,8 +66,8 @@ pub(super) fn paint_handover_cpu(
     cpu_blocked_on_gpu: &mut bool,
 ) {
     restore_cpu_if_flip_deferred(flip_synced_gpu, app, in_canvas);
-    let cap_boot = cpu.boot_cap() && !in_canvas.manager.has_visible();
-    *drawn = cpu.paint(app, size, cap_boot, false, 0.0, 0.0).is_ok();
+    let cap = cpu.cap().effective(!in_canvas.manager.has_visible());
+    *drawn = cpu.paint(app, size, cap, false, 0.0, 0.0).is_ok();
     if *drawn {
         cpu.paint_in_canvas(in_canvas, size);
         *cpu_blocked_on_gpu = false;

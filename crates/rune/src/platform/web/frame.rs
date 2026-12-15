@@ -368,14 +368,15 @@ impl FrameHost for WebFrameHost<'_> {
                     }
                 }
                 let compositor_draws_own = self.r.app.compositor_draws_own();
-                let has_in_canvas = self.r.in_canvas.manager.has_visible();
+                let allow_scaled = !self.r.in_canvas.manager.has_visible() && !(self.r.app.has_compositor() && self.r.app.compositor_supports_cpu());
                 let rt = self.r.app.rt_mut();
                 let gpu = if draw_gpu {
                     if flipping { side.damage.reset(); }
                     match gpu::acquire_texture(side) {
                         Ok(frame) => {
-                            let backing_scale = web_math::cpu_canvas::cpu_backing_scale_for_size(self.r.size, rt.env.scale, cpu.boot_cap() && !has_in_canvas);
-                            let cpu_size = web_math::cpu_canvas::cpu_backing_size(self.r.size, rt.env.scale, backing_scale);
+                            let paint_native = web_math::cpu_canvas::cpu_effective_native_size(self.r.size, rt.viewport, rt.env.scale);
+                            let backing_scale = web_math::cpu_canvas::cpu_backing_scale_for_size(paint_native, rt.env.scale, cpu.cap().effective(allow_scaled));
+                            let cpu_size = web_math::cpu_canvas::cpu_backing_size(paint_native, rt.env.scale, backing_scale);
                             let readback = !flipping && gpu::drift_wanted()
                                 && web_math::cpu_canvas::should_count_handover_drift_for_size(true, false, cpu_size, (side.config.width, side.config.height));
                             Some(gpu::prepare_gpu_frame(side, rt, frame, readback, None, compositor_draws_own, None, |_, _, _, _, _| false))
@@ -413,12 +414,10 @@ impl FrameHost for WebFrameHost<'_> {
             // `CpuCanvas::paint`; non-degradable `NeedsGpu` leaves the last frame up and escalates
             // GPU startup so frame 1 cannot deadlock blank.
             (Draw::Cpu { cpu, reason }, PreparedWeb::Cpu) => {
-                let reason_caps = web_math::cpu_canvas::cpu_reason_caps_boot_dpr(*reason);
-                if !reason_caps {
-                    cpu.set_boot_cap(false);
-                }
-                let cap_boot = reason_caps && !self.r.in_canvas.manager.has_visible();
-                match cpu.paint(&mut *self.r.app, size, cap_boot, true, info.dt, info.update_ms) {
+                let cap = web_math::cpu_canvas::CpuBackingCap::for_reason(*reason);
+                cpu.set_cap(cap);
+                let eff_cap = cap.effective(!self.r.in_canvas.manager.has_visible());
+                match cpu.paint(&mut *self.r.app, size, eff_cap, true, info.dt, info.update_ms) {
                     Ok((_, comp_anim)) => {
                         cpu.paint_in_canvas(&mut self.r.in_canvas, size);
                         self.drawn = true; self.r.cpu_blocked_on_gpu = false;

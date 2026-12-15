@@ -61,9 +61,14 @@ impl Browser {
                     web_sys::console::warn_1(&format!("rune: the page draws on the CPU ({why})").into());
                     crate::marks::mark("web.gpu.failed");
                     let stage = r.draw.on_pending_gpu_failed(restoring);
+                    let (native_scale, paint_native) = {
+                        let rt = r.app.rt();
+                        (rt.env.scale, web_math::cpu_canvas::cpu_effective_native_size(r.size, rt.viewport, rt.env.scale))
+                    };
+                    let allow_scaled = !(r.app.has_compositor() && r.app.compositor_supports_cpu()) && !r.in_canvas.manager.has_visible();
                     if let Some(cpu) = r.draw.cpu_mut() {
-                        cpu.set_boot_cap(false);
-                        upgrade_redraw = web_math::cpu_canvas::cpu_needs_dpr_upgrade_redraw(cpu.size(), r.size);
+                        cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
+                        upgrade_redraw = web_math::cpu_canvas::cpu_needs_backing_resize(cpu.size(), paint_native, native_scale, cpu.cap().effective(allow_scaled));
                     }
                     fallback = Some((stage, why, r.window_key.clone()));
                     false
@@ -352,7 +357,7 @@ impl Browser {
         if let Some(r) = self.running.borrow_mut().as_mut()
             && let Some(cpu) = r.draw.cpu_mut()
         {
-            cpu.set_boot_cap(false);
+            cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
         }
         self.request_primary_redraw();
         self.cancel_webgpu_recovery();
@@ -376,7 +381,7 @@ impl Browser {
         }
         let window_key = self.running.borrow_mut().as_mut().map(|r| {
             if let Some(cpu) = r.draw.cpu_mut() {
-                cpu.set_boot_cap(false);
+                cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
             }
             r.window_key.clone()
         });

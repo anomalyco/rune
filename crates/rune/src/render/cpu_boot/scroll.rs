@@ -263,7 +263,7 @@ impl ScrollBlit {
 /// afterwards, and the conservative full changed footprint (`present_rects`) for non-scroll
 /// presenters, captures, and after-present damage tracking.
 #[cfg_attr(
-    not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
     allow(dead_code)
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,7 +306,7 @@ pub(super) fn blit_for(
 
 /// Whether every rectangle in `rects` is well-formed and clamped strictly inside `size`.
 #[cfg_attr(
-    not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
     allow(dead_code)
 )]
 pub(super) fn rects_within_bounds(rects: &[[u32; 4]], size: (u32, u32)) -> bool {
