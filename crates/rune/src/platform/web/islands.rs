@@ -541,7 +541,16 @@ impl IslandManager {
 
     /// Tears down every remaining island when the shared browser event loop exits.
     pub(super) fn close_all(&mut self) {
-        self.queued.borrow_mut().clear();
+        fn close_pending(pending: PendingIsland) {
+            pending.control.mark_mounted(false);
+            for extra in pending.extra_windows {
+                close_pending(extra);
+            }
+        }
+        let queued = std::mem::take(&mut *self.queued.borrow_mut());
+        for pending in queued {
+            close_pending(pending);
+        }
         for slot in std::mem::take(&mut self.slots) {
             self.registry.borrow_mut().unregister(slot.id);
             slot.close(true);

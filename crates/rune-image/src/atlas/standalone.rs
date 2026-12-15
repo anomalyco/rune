@@ -182,6 +182,7 @@ impl ImageAtlas {
                     relocate: false,
                     gamut,
                     static_rgba: false,
+                    gpu_only_reloadable: false,
                 },
             );
         }

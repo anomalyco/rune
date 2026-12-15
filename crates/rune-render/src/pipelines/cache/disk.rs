@@ -259,3 +259,19 @@ pub fn flush_pipeline_cache_async(device: &wgpu::Device) {
     #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
     let _ = device;
 }
+
+/// Returns `true` when `device` has a persistent `wgpu::PipelineCache` initialized from a
+/// genuinely non-empty loaded disk blob (not a freshly created empty cache).
+pub(crate) fn has_loaded_disk_cache(device: &wgpu::Device) -> bool {
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+    {
+        for_device(device)
+            .and_then(|c| c.read_disk_cache(|dc| dc.is_some_and(DeviceDiskCache::has_loaded_blob)))
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+    {
+        let _ = device;
+        false
+    }
+}

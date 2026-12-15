@@ -20,13 +20,13 @@ use crate::TextSystem;
 mod inter_demand;
 
 #[cfg(any(
-    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
     test,
 ))]
 pub use inter_demand::EmbeddedInterFetcher;
 #[cfg(test)]
 pub(crate) use inter_demand::EmbeddedInterDemand;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"))]
 pub use inter_demand::{FILES, embedded_inter, set_embedded_inter_fetcher};
 
 /// Maximum byte length accepted for a single font blob registered at runtime (64 MiB).

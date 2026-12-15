@@ -25,6 +25,14 @@ pub fn text_static(content: &'static str) -> El {
     text_inner(TextStr::from_static(content))
 }
 
+/// A plain text element formatted directly from `format_args!` via [`TextStr::from_args`],
+/// writing short labels inline on the stack with zero heap allocations and pooling exact buffers
+/// up to 96 UTF-8 bytes.
+#[inline]
+pub fn text_fmt(args: std::fmt::Arguments<'_>) -> El {
+    text_inner(TextStr::from_args(args))
+}
+
 /// Text with shared, reference-counted styled byte ranges; wraps at its width.
 ///
 /// Already-flat `Rc<[Span]>` slices are stored zero-copy as [`SharedSpans::Shared`] and cloned in

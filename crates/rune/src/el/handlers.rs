@@ -5,6 +5,8 @@ mod drag_drop;
 #[cfg(test)]
 mod erased_extra_tests;
 #[cfg(test)]
+mod erased_setters_tests;
+#[cfg(test)]
 mod erased_tests;
 mod handles;
 #[cfg(test)]
