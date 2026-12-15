@@ -158,6 +158,7 @@ impl RuntimeCore {
         k.retained.clear_cur();
         k.clip_remap.fill(0);
         k.cold_remap.fill(0);
+        k.shifted_cold_remap.fill(shift::ShiftedColdEntry::default());
         k.mod_remap.fill(0);
         k.origin_remap.fill(0);
         k.sticky_remap.fill(0);

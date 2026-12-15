@@ -251,6 +251,16 @@ impl super::PaintRec {
     }
 
     #[inline(always)]
+    pub(super) fn sub_err(self) -> bool {
+        (self.flags & super::REC_FLAG_SUB_ERR) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn set_sub_err(&mut self, sub_err: bool) {
+        if sub_err { self.flags |= super::REC_FLAG_SUB_ERR; } else { self.flags &= !super::REC_FLAG_SUB_ERR; }
+    }
+
+    #[inline(always)]
     pub(super) fn fits(self) -> bool {
         (self.flags & super::REC_FLAG_FITS) != 0
     }

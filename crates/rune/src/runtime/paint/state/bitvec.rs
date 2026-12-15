@@ -340,6 +340,7 @@ impl PaintState {
     #[inline]
     pub(in crate::runtime::paint) fn copy_kept_seen(&mut self, i: usize, o: usize, len: usize) {
         self.seen.copy_range_from(i, &self.keep.seen, o, len);
+        self.keep.copy_scene_stamps(i, o, len);
     }
 
     /// Debug self-check: compares `self.drawn_scale[r..r + len]` with `keep.drawn_scale[o..o + len]`,

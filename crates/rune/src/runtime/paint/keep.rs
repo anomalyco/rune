@@ -44,6 +44,7 @@ const REC_FLAG_LAYOUT_VIS: u8 = 1 << 3;
 const REC_FLAG_KEEP: u8 = 1 << 4;
 const REC_FLAG_TEXT_ELIDED: u8 = 1 << 5;
 const REC_FLAG_HAS_MARKER: u8 = 1 << 6;
+const REC_FLAG_SUB_ERR: u8 = 1 << 7;
 
 /// 24-bit `extra_base` sentinel when `range_mask == 0`, packed in `PaintRec::extra_base_and_slot`.
 pub(in crate::runtime::paint) const EXTRA_NONE: u32 = 0x00FF_FFFF;
@@ -188,12 +189,22 @@ pub(in crate::runtime) struct PaintKeep {
     pub(in crate::runtime::paint) scan_flags: Vec<u8>,
     pub(super) fits_stamp: Option<(u64, u32, usize)>,
     pub(super) base_cache: Option<(scan::InhBaseKey, u64)>,
-    /// Per-frame `prev -> cur` side-table handle remaps across sibling `keep_copy` calls.
+    /// Per-frame `prev -> cur` side-table handle remaps across sibling `keep_copy` / `copy_shifted` calls.
     clip_remap: Vec<u16>,
     cold_remap: Vec<u32>,
+    shifted_cold_remap: Vec<shift::ShiftedColdEntry>,
     mod_remap: Vec<u32>,
     origin_remap: Vec<u32>,
     sticky_remap: Vec<u16>,
+    /// Current and previous frame growth-row virtual-list `scene_origin()` pairs (swapped in `keep_swap`).
+    cur_virtual_origins: Vec<(NodeId, f64)>,
+    prev_virtual_origins: Vec<(NodeId, f64)>,
+    /// Virtual lists whose `scene_origin()` stepped by an exact nonzero multiple of `SCENE_ORIGIN_SPAN`:
+    /// `(list_idx, list_end, delta_origin)`.
+    stepped_virtual_origins: Vec<(u32, u32, f64)>,
+    /// Per-node `Scene` presented-rect & state stamps recorded only when growth-row virtual lists exist.
+    cur_scene_stamps: Vec<buffers::SceneStamp>,
+    prev_scene_stamps: Vec<buffers::SceneStamp>,
     /// `nodes_gen` of `recs` / `prev` / `end` for O(1) same-topology `keep_begin` reuse.
     cur_nodes_gen: Option<u64>,
     prev_nodes_gen: Option<u64>,
@@ -430,6 +441,7 @@ impl RuntimeCore {
         };
         let (prev_plain_own, prev_any_screen_box) = (k.prev_plain_own, k.prev_any_screen_box);
         scan::fill_fits(self, clean_spans_ok && preserve_fits);
+        self.prepare_virtual_origins(n);
         if !self.paint.keep.on {
             let first_plain_own = (!has_lifted).then(|| scan::compute_plain_own(self)).flatten();
             let k = &mut self.paint.keep;
@@ -449,6 +461,8 @@ impl RuntimeCore {
         for id in &k.moved {
             if let Some(&i) = self.tree.node_index.get(id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }
         }
+        self.reconcile_virtual_origin_steps(n, same_topo);
+        let k = &mut self.paint.keep;
         let reuse_end = same_topo && k.end_nodes_gen.is_some() && k.end_nodes_gen == k.prev_nodes_gen && k.end.len() == n;
         if !reuse_end {
             k.end.clear(); reserve_twin_headroom(&mut k.end, n, 64); k.end.resize(n, n as u32);
