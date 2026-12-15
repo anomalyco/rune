@@ -103,6 +103,7 @@ impl<S: 'static> App<S> {
         };
         lifecycle.cleanup_wake = Some(std::sync::Arc::clone(&setup_waker));
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, size, env, setup_waker, Some(runtime));
+        rt.core_mut().host.foreground_lease.arm();
         // Keep Live updates on their own `live_pending()` lane (matching desktop hosts) so they do
         // not trip `AppHandle::wake`'s `woken` flag.
         rt.set_live_waker(std::sync::Arc::new(|| {}));

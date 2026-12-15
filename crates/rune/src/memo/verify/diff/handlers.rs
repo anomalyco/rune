@@ -186,6 +186,7 @@ pub(super) fn diff_input(
         || ia.multi_caret_click != ib.multi_caret_click
         || ia.read_only != ib.read_only
         || ia.local_only != ib.local_only
+        || ia.secure != ib.secure
         || ia.selection_style != ib.selection_style
         || ia.input_mode != ib.input_mode
         || ia.enter_key_hint != ib.enter_key_hint

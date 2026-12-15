@@ -192,5 +192,86 @@ class WasmSizeReportPyTests(unittest.TestCase):
             self.assertIn("Unknown WebAssembly import kind 0x7f", err.getvalue())
 
 
+    def test_split_manifest_json_and_text_reports_and_unsafe_path_rejection(self) -> None:
+        main_wasm = mod.strip_name_section(build_synthetic_wasm(include_name=True))
+        shared_wasm = HEADER + encode_section(11, bytes([0x42]) * 96)
+        chunk_wasm = HEADER + encode_section(11, bytes([0x55]) * 240)
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            main_path = tdir / "app_bg.wasm"
+            shared_file = "shared.112233445566.wasm"
+            chunk_file = "settings.aabbccddeeff.wasm"
+            main_path.write_bytes(main_wasm)
+            (tdir / shared_file).write_bytes(shared_wasm)
+            (tdir / chunk_file).write_bytes(chunk_wasm)
+            manifest = {
+                "build_id": "0123456789abcdef",
+                "main": {"file": "app_bg.wasm", "hash": "0" * 64, "raw_bytes": len(main_wasm), "brotli_bytes": 111},
+                "shared": {
+                    "name": "shared",
+                    "file": shared_file,
+                    "hash": "1" * 64,
+                    "raw_bytes": len(shared_wasm),
+                    "brotli_bytes": 44,
+                    "imports": ["main"],
+                    "split_points": [],
+                },
+                "chunks": [
+                    {
+                        "name": "settings",
+                        "file": chunk_file,
+                        "hash": "2" * 64,
+                        "raw_bytes": len(chunk_wasm),
+                        "brotli_bytes": 77,
+                        "imports": ["main", "shared"],
+                        "split_points": ["rune_split_settings"],
+                    }
+                ],
+            }
+            (tdir / "split-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            out_json = io.StringIO()
+            with contextlib.redirect_stdout(out_json):
+                rc = mod.main(["--wasm", str(main_path), "--json", "--no-twiggy"])
+            self.assertEqual(rc, 0)
+            rep = json.loads(out_json.getvalue())
+            self.assertEqual(rep["split"]["build_id"], "0123456789abcdef")
+            self.assertEqual(rep["split"]["main"]["sizes"]["raw"], len(main_wasm))
+            self.assertEqual(rep["split"]["shared"]["file"], shared_file)
+            self.assertEqual(rep["split"]["shared"]["sizes"]["raw"], len(shared_wasm))
+            self.assertEqual(rep["split"]["chunks"][0]["name"], "settings")
+            self.assertEqual(rep["split"]["chunks"][0]["sizes"]["raw"], len(chunk_wasm))
+            self.assertEqual(rep["split"]["totals"]["module_count"], 3)
+            self.assertEqual(rep["split"]["totals"]["raw"], len(main_wasm) + len(shared_wasm) + len(chunk_wasm))
+            self.assertIsNotNone(rep["split"]["totals"]["brotli"])
+
+            out_text = io.StringIO()
+            with contextlib.redirect_stdout(out_text):
+                rc = mod.main(["--wasm", str(main_path), "--no-twiggy"])
+            self.assertEqual(rc, 0)
+            txt = out_text.getvalue()
+            self.assertIn("Split chunks (build 0123456789abcdef):", txt)
+            self.assertIn(shared_file, txt)
+            self.assertIn(chunk_file, txt)
+            self.assertIn("total (3 modules)", txt)
+
+            out_no_manifest = io.StringIO()
+            with contextlib.redirect_stdout(out_no_manifest):
+                rc = mod.main(["--wasm", str(main_path), "--no-manifest", "--json", "--no-twiggy"])
+            self.assertEqual(rc, 0)
+            self.assertNotIn("split", json.loads(out_no_manifest.getvalue()))
+
+            bad_manifest = tdir / "bad.json"
+            bad_manifest.write_text(
+                json.dumps({"build_id": "0123456789abcdef", "main": {"file": "app_bg.wasm"}, "chunks": [{"name": "x", "file": "../escape.wasm"}]}),
+                encoding="utf-8",
+            )
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = mod.main(["--wasm", str(main_path), "--manifest", str(bad_manifest), "--json", "--no-twiggy"])
+            self.assertEqual(rc, 1)
+            self.assertIn("Unsafe filename", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -62,9 +62,9 @@ pub use drag::DraggedSlice;
 #[doc(hidden)]
 pub use history::History;
 pub use html::{HtmlImage, HtmlOptions, HtmlPill, IMAGE_FALLBACK_LABEL};
-pub use ime::{Clause, Ime};
+pub use ime::{Clause, Ime, ImeText};
 #[doc(hidden)]
-pub use ime::{IME_WINDOW_BYTES, ImeText};
+pub use ime::IME_WINDOW_BYTES;
 pub use keys::{Key, KeyEvent, KeyModifierState, KeyPlatform, KeySide, MediaKey, Modifier, Mods};
 #[doc(hidden)]
 pub use keys::{ALT, CTRL, HYPER, PRIMARY, SHIFT, SUPER, fold, held};

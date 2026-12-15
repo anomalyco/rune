@@ -213,7 +213,9 @@ pub(crate) use scroll::x::LINE_POINTS;
 pub(crate) use scroll::trackpad::NATIVE_DEFAULT as NATIVE_TRACKPAD_MOMENTUM;
 #[cfg(test)]
 pub(crate) use scroll::x::wheel_delta;
-pub(crate) use scroll::x::{SHIFT_TURNS_WHEEL, wheel_delta_routed};
+pub(crate) use scroll::x::SHIFT_TURNS_WHEEL;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) use scroll::x::wheel_delta_routed;
 use scroll::{
     bottom as scroll_bottom, edge as scroll_edge, fling as scroll_fling, mode as scroll_mode,
     nudge as scroll_nudge,
@@ -511,6 +513,14 @@ impl<S: 'static> Runtime<S> {
     /// and [`crate::render::OFFSCREEN_FORMAT`]. Call [`Self::set_srgb_blend`] with `false` to
     /// blend in linear light.
     pub fn with_text(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
+        let mut rt = Self::from_core(RuntimeCore::new(viewport, env, text), state, view);
+        rt.core_mut().host.foreground_lease.arm();
+        rt
+    }
+
+    /// Creates a runtime owned by a native window, overlay, popup, or web host without arming
+    /// standalone headless foreground capture.
+    pub(crate) fn with_text_hosted(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
         Self::from_core(RuntimeCore::new(viewport, env, text), state, view)
     }
 

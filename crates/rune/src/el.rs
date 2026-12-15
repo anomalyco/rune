@@ -377,6 +377,7 @@ pub(crate) type FrameDamageReadFn = Box<dyn FnOnce(crate::states::States<'_>, &c
 pub(crate) type LayoutReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<[f32; 4]>, &mut Tx)>;
 pub(crate) type PresentedReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<([f32; 4], f32)>, &mut Tx)>;
 pub(crate) type AnchorReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<(String, f32)>, &mut Tx)>;
+pub(crate) type ScrollOffsetReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::ScrollPos>, &mut Tx)>;
 
 #[derive(Clone)]
 pub(crate) enum PickRead {
@@ -421,6 +422,7 @@ pub(crate) enum PickRead {
     },
     RevealCaret { key: String, f: Rc<std::cell::Cell<Option<LayoutReadFn>>> },
     Anchor { key: String, f: Rc<std::cell::Cell<Option<AnchorReadFn>>> },
+    ScrollOffset { key: String, f: Rc<std::cell::Cell<Option<ScrollOffsetReadFn>>> },
     StaticHtml { opts: crate::StaticHtmlOptions, f: Rc<std::cell::Cell<Option<crate::runtime::web_export::StaticHtmlReadFn>>> },
 }
 impl std::fmt::Debug for PickRead {
@@ -436,6 +438,7 @@ impl std::fmt::Debug for PickRead {
             Self::Presented { .. } => f.write_str("PickRead::Presented"),
             Self::RevealCaret { .. } => f.write_str("PickRead::RevealCaret"),
             Self::Anchor { .. } => f.write_str("PickRead::Anchor"),
+            Self::ScrollOffset { .. } => f.write_str("PickRead::ScrollOffset"),
             Self::StaticHtml { .. } => f.write_str("PickRead::StaticHtml"),
         }
     }

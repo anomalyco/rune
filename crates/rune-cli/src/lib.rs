@@ -26,6 +26,7 @@ pub mod pins;
 pub mod pins_sync;
 pub mod preview;
 pub mod replay;
+pub mod split;
 pub mod watch;
 
 use std::ffi::OsString;
@@ -170,6 +171,7 @@ fn run_command(command: args::Command) -> Result<(), CliError> {
         args::Command::Inspect(cmd) => inspect::run(&cmd),
         args::Command::Android(cmd) => android::run(&cmd),
         args::Command::Bundle(opts) => bundle::run(&opts),
+        args::Command::Split(opts) => split::run(&opts),
         args::Command::External(opts) => external::run(&opts),
     }
 }

@@ -19,6 +19,7 @@ rune-preview = { workspace = true }
 serde_json = { workspace = true }
 syn = { version = "2", features = ["full", "visit", "visit-mut"] }
 toml_edit = "0.25"
+wasmparser = { version = "0.239", default-features = false, features = ["std", "validate", "features", "simd"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

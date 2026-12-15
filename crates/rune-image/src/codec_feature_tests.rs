@@ -281,6 +281,33 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
         manifest.lines().any(|l| l.trim_start().starts_with(r#"svg-text = ["svg", "resvg/text"]"#)),
         "feature `svg-text` must be declared in crates/rune-image/Cargo.toml"
     );
+    assert!(
+        !default_line.contains(r#""jpeg-encode""#),
+        "feature `jpeg-encode` must remain opt-in and off by default: {default_line}"
+    );
+    assert!(
+        manifest.lines().any(|l| l.trim_start().starts_with("jpeg-encode = []")),
+        "feature `jpeg-encode = []` must be declared in crates/rune-image/Cargo.toml"
+    );
+    let jpeg_line = manifest
+        .lines()
+        .find(|l| l.trim_start().starts_with("jpeg = ["))
+        .expect("jpeg feature line");
+    assert!(
+        !jpeg_line.contains("jpeg-encode"),
+        "feature `jpeg` decode must not imply `jpeg-encode`: {jpeg_line}"
+    );
+}
+
+#[cfg(not(feature = "jpeg-encode"))]
+#[test]
+fn disabled_jpeg_encode_reports_feature_name() {
+    let err = crate::encode_jpeg_rgb8(1, 1, &[0, 0, 0], 85)
+        .expect_err("encode_jpeg_rgb8 must fail when `jpeg-encode` is disabled");
+    assert!(
+        err.0.contains("`jpeg-encode`"),
+        "expected `jpeg-encode` in error: {err}"
+    );
 }
 
 #[cfg(all(feature = "svg", not(feature = "svg-text")))]
