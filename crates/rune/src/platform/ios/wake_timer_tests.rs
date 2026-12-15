@@ -436,9 +436,9 @@ fn dispatch_wake_timer_fires_promptly_cancels_on_drop_and_survives_reentrant_rep
 
 #[test]
 fn promotion_120hz_pauses_display_link_for_30hz_and_60hz_wakes_even_after_slow_frames() {
-    let p120 = 1.0 / 120.0;
-    let p60 = 1.0 / 60.0;
-    let p30 = 1.0 / 30.0;
+    let p120: f64 = 1.0 / 120.0;
+    let p60: f64 = 1.0 / 60.0;
+    let p30: f64 = 1.0 / 30.0;
 
     // 30 Hz wakes across 10 ms, 26 ms, and 40 ms slow frames (even when remaining post-frame delay
     // shrinks below the 120 Hz threshold or saturates at 0.0) must pause the 120 Hz display link
@@ -464,7 +464,7 @@ fn promotion_120hz_pauses_display_link_for_30hz_and_60hz_wakes_even_after_slow_f
         );
         assert!((s.refresh_period_secs - p120).abs() < 1e-12);
 
-        let remaining = (cadence - render_secs).max(0.0);
+        let remaining = f64::max(cadence - render_secs, 0.0);
         let fx = collect(
             &mut s,
             Event::FrameDone {
