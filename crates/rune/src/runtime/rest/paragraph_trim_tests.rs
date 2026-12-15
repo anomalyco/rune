@@ -11,15 +11,20 @@ const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
 
 const IDLE_TRIM_FLOOR: usize = 4_096;
 
-fn make_large_note(paragraphs: usize) -> String {
+fn make_large_note_with_heading(heading: &str, paragraphs: usize) -> String {
     assert!(paragraphs >= 10);
-    let mut s = String::with_capacity(paragraphs + 64);
-    s.push_str("Title line\nSecond line\nThird line");
+    let mut s = String::with_capacity(paragraphs + heading.len() + 64);
+    s.push_str(heading);
+    s.push_str("\nSecond line\nThird line");
     for _ in 3..paragraphs - 1 {
         s.push('\n');
     }
     s.push_str("\nTail line");
     s
+}
+
+fn make_large_note(paragraphs: usize) -> String {
+    make_large_note_with_heading("Title line", paragraphs)
 }
 
 fn delete_middle_paragraphs(edit: &mut TextEdit, keep_head: usize, remove_count: usize) {
@@ -192,8 +197,8 @@ fn idle_rest_trims_all_eligible_fields_in_multi_field_view_and_keeps_small_field
     let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let mut rt = Runtime::new(
         MultiState {
-            left: TextEdit::new(make_large_note(20_001)),
-            right: TextEdit::new(make_large_note(22_001)),
+            left: TextEdit::new(make_large_note_with_heading("Alpha field", 20_001)),
+            right: TextEdit::new(make_large_note_with_heading("Beta field", 22_001)),
             small: TextEdit::new("Short note\nLine two\nLine three"),
         },
         view,
@@ -212,6 +217,12 @@ fn idle_rest_trims_all_eligible_fields_in_multi_field_view_and_keeps_small_field
     let (left_before, left_epoch) = field_layout(&rt, "left_note");
     let (right_before, right_epoch) = field_layout(&rt, "right_note");
     let (small_before, small_epoch) = field_layout(&rt, "small_note");
+    assert!(
+        !Rc::ptr_eq(&left_before, &right_before),
+        "distinct multi-field notes must not share one cached ParagraphLayout before rest"
+    );
+    let left_ptr_before = Rc::as_ptr(&left_before);
+    let right_ptr_before = Rc::as_ptr(&right_before);
     let left_cap_before = left_before.paragraphs.capacity();
     let right_cap_before = right_before.paragraphs.capacity();
     let small_cap_before = small_before.paragraphs.capacity();
@@ -231,6 +242,12 @@ fn idle_rest_trims_all_eligible_fields_in_multi_field_view_and_keeps_small_field
         let (l, le) = field_layout(&rt, "left_note");
         let (r, re) = field_layout(&rt, "right_note");
         let (sm, se) = field_layout(&rt, "small_note");
+        assert!(
+            !Rc::ptr_eq(&l, &r),
+            "distinct multi-field notes must keep distinct ParagraphLayout Rcs after rest"
+        );
+        assert_eq!(Rc::as_ptr(&l), left_ptr_before);
+        assert_eq!(Rc::as_ptr(&r), right_ptr_before);
         assert_eq!((l.paragraphs.len(), l.paragraphs.capacity(), le), (1_001, IDLE_TRIM_FLOOR, left_epoch));
         assert_eq!((r.paragraphs.len(), r.paragraphs.capacity(), re), (1_001, IDLE_TRIM_FLOOR, right_epoch));
         assert_eq!((sm.paragraphs.len(), sm.paragraphs.capacity(), se), (3, small_cap_before, small_epoch));

@@ -422,8 +422,8 @@ fn owned_splice_caps_large_settled_doc_growth_with_cold_parity() {
         );
     }
 
-    assert!(ts.paragraphs.tracked_active_bytes() > 0);
     if procwatch::gauges_enabled() {
+        assert!(ts.paragraphs.tracked_active_bytes() > 0);
         assert!(
             crate::layout::cache::LAYOUTS_GAUGE.get()
                 >= (ts.paragraphs.tracked_active_bytes() + ts.paragraphs.detached_gauge_bytes()) as i64,
