@@ -328,6 +328,9 @@ pub(crate) struct Control {
     pub volume: f32,
     pub output_device: Option<String>,
     pub(super) output_generation: u64,
+    /// Preload was requested on a video clip before live playback was enabled.
+    #[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test)), allow(dead_code))]
+    pub(crate) preloaded: bool,
     /// A seek or frame step not yet carried out, by a player, a poster, a decoder or the headless
     /// clock.
     pub(super) pending: Option<Pending>,
@@ -367,6 +370,7 @@ impl Default for Control {
             volume: 1.0,
             output_device: None,
             output_generation: 0,
+            preloaded: false,
             pending: None,
             time: 0.0,
             presented: None,
