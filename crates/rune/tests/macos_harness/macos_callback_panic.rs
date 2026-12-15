@@ -93,7 +93,7 @@ mod mac {
     struct WatchdogGuard(Option<std::sync::mpsc::Sender<()>>);
     impl Drop for WatchdogGuard {
         fn drop(&mut self) {
-            if let Some(tx) = self.0.take() { let _ = tx.send(()).is_ok(); }
+            if let Some(tx) = self.0.take() { let _sent = tx.send(()); }
         }
     }
 

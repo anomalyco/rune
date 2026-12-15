@@ -33,7 +33,7 @@ mod windows_display_step {
                 v.presented_time(),
                 v.is_seeking(),
             );
-            let _ = wake_rx.recv_timeout(Duration::from_millis(10)).is_ok();
+            let _waited = wake_rx.recv_timeout(Duration::from_millis(10));
             while wake_rx.try_recv().is_ok() {}
             pull(v, wake);
         }
@@ -80,10 +80,10 @@ mod windows_display_step {
         let tx_push = wake_tx.clone();
         v.surface().set_waker(Arc::new(move || {
             p.fetch_add(1, Ordering::SeqCst);
-            let _ = tx_push.send(()).is_ok();
+            let _sent = tx_push.send(());
         }));
         let wake = rune_core::live::Wake::new(Arc::new(move || {
-            let _ = wake_tx.send(()).is_ok();
+            let _sent = wake_tx.send(());
         }));
 
         // Open the real Media Foundation decoder off-screen (falls back to CPU when no window
