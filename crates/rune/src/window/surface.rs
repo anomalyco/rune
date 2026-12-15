@@ -8,7 +8,7 @@ use crate::runtime::RuntimeCore;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod backoff;
 pub(in crate::window) mod configure;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod corners;
 pub(crate) mod damage;
 #[cfg(any(test, target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
@@ -19,11 +19,11 @@ pub(in crate::window) mod hidden_drawable;
 pub(in crate::window) mod launch_display;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(in crate::window) mod launch_drawables;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod loop_frame;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(in crate::window) mod metal_alpha;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod native;
 pub(in crate::window) mod pacing;
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,9 +31,9 @@ pub(in crate::window) mod policy;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod poll_pace;
 pub(in crate::window) mod presented;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod redraw;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod retries;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod setup;
@@ -42,7 +42,7 @@ pub(in crate::window) mod slot_wake;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod usage;
 pub(in crate::window) mod wide_color;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod win;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -62,9 +62,9 @@ pub(crate) use launch_display::{
 };
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(crate) use launch_drawables::LaunchDrawables;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) use loop_frame::{FrameDecision, LoopFrame, LoopGate, PoseGate, TouchKind, decide_frame_path};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) use native::Native;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use pacing::{
@@ -137,7 +137,7 @@ pub(crate) use usage::{
 pub(crate) use usage::COPY_SRC_IDLE_FRAMES;
 #[cfg(test)]
 pub(in crate::window) use presented::composing;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) use redraw::{Redraw, RedrawEffect, RedrawEvent};
 pub use wide_color::{WideColorBlend, WideColorDepth};
 #[cfg(not(target_arch = "wasm32"))]
@@ -152,7 +152,7 @@ pub(crate) use wide_color::{
     resolve_wide_color_reblend, select_surface_format, supports_wide_color,
     supports_wide_color_srgb,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) use win::{SurfaceRetries, SurfaceStep, SURFACE_TRIES, Win};
 
 #[cfg(test)]
@@ -245,7 +245,7 @@ pub(crate) fn window_frame_latency_if_known(_window: &winit::window::Window) -> 
 }
 
 /// Resolves `requested` for `window`'s surface on the current platform.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn window_frame_latency(requested: Option<u32>, _window: &winit::window::Window) -> u32 {
     frame_latency(requested)
 }

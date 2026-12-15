@@ -4,6 +4,12 @@
 use super::*;
 use crate::input::canvas_input::WheelRoute;
 
+/// Continuous direct-manipulation wheel updates (`Moved`, precise or two-finger touch, non-notch)
+/// snap layout commits by default.
+fn wheel_snaps(ev: WheelEvent) -> bool {
+    ev.phase == GesturePhase::Moved && (ev.precise || ev.touch) && !ev.notch
+}
+
 /// Outcome of calling a single element's `on_wheel` handler.
 enum WheelCall {
     /// Element unmounted, started exiting, or became inert before dispatch.
@@ -561,8 +567,10 @@ impl RuntimeCore {
         tx.live_only = false;
         tx.local_only = false;
         drop(tx.take_cold(|cold| &mut cold.wheel_route));
+        let prev = begin_gesture_motion(tx);
         let [x, y] = self.to_local(i, ev.x, ev.y);
         let changed = Tx::took(f(app.states(), WheelEvent { x, y, ..ev }, tx), tx);
+        finish_gesture_motion(tx, changed, wheel_snaps(ev), prev);
         if changed && self.is_node_local_only(i) {
             tx.local_only = true;
         }
@@ -587,10 +595,12 @@ impl RuntimeCore {
     ) -> Option<bool> {
         let (i, f) = self.gesture_handler(path, |g| g.wheel.clone())?;
         drop(tx.take_cold(|cold| &mut cold.wheel_route));
+        let prev = begin_gesture_motion(tx);
         let [x, y] = self.to_local(i, ev.x, ev.y);
         let raw = f(app.states(), WheelEvent { x, y, ..ev }, tx);
         let route = tx.take_cold(|cold| &mut cold.wheel_route);
         let took = Tx::took(raw && !matches!(route, Some(WheelRoute::Release)), tx);
+        finish_gesture_motion(tx, took, wheel_snaps(ev), prev);
         if took && self.is_node_local_only(i) {
             tx.local_only = true;
         }

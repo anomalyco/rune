@@ -2,7 +2,7 @@
 //! (such as Android). Allows application code to hold, clone, lay out, and test
 //! `NativeView` without `#[cfg]` clutter.
 
-use winit::raw_window_handle::{DisplayHandle, HandleError, WindowHandle};
+use raw_window_handle::{DisplayHandle, HandleError, WindowHandle};
 
 pub(crate) struct Backend;
 

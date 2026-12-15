@@ -388,6 +388,8 @@ pub struct InputSpec {
     pub(crate) read_only: bool,
     /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.
     pub(crate) local_only: bool,
+    /// `El::secure`: mirrors inherited secure ancestry onto offscreen virtual inputs.
+    pub(crate) secure: bool,
     /// [`El::selection_style`]: the selection's highlight and ink, by window focus, over `selection`.
     pub(crate) selection_style: Option<SelectionStyle>,
     /// [`El::input_mode`]: virtual keyboard / input mode hint (HTML `inputmode`).
@@ -593,6 +595,7 @@ impl InputSpec {
             multi_caret_click: MultiCaretClick::Off,
             read_only: false,
             local_only: false,
+            secure: false,
             selection_style: None,
             input_mode: InputMode::Text,
             enter_key_hint: None,
@@ -609,7 +612,7 @@ impl InputSpec {
     /// and overrides strictly outside any pool borrow while keeping `edit.text`'s heap capacity.
     /// Returns `false` if `self.edit.is_secure()` so secure specs drop and wipe immediately.
     pub(crate) fn reset_for_pool(&mut self) -> bool {
-        if !self.edit.reset_for_non_secure_pool() {
+        if self.secure || !self.edit.reset_for_non_secure_pool() {
             return false;
         }
         self.animate_layout = false;
@@ -672,6 +675,7 @@ impl InputSpec {
         self.multi_caret_click = MultiCaretClick::Off;
         self.read_only = false;
         self.local_only = false;
+        self.secure = false;
         self.selection_style = None;
         self.input_mode = InputMode::Text;
         self.enter_key_hint = None;

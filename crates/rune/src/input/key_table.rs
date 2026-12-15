@@ -4,7 +4,21 @@
 
 use std::borrow::Cow;
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::keyboard::NamedKey;
+
+/// Private mobile-only mirror of the `winit::keyboard::NamedKey` variants listed in
+/// [`NAMED_KEYS`] so the table stays unified without depending on `winit` on iOS or Android.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NamedKey {
+    Enter, Tab, Escape, Backspace, Delete, Insert, Home, End, PageUp, PageDown,
+    ArrowLeft, ArrowRight, ArrowUp, ArrowDown, ContextMenu, PrintScreen,
+    CapsLock, NumLock, ScrollLock, ModeChange, GroupNext, Pause,
+    MediaPlayPause, MediaPlay, MediaPause, MediaTrackNext, MediaTrackPrevious,
+    MediaStop, MediaFastForward, MediaRewind, BrowserBack, BrowserForward,
+}
 
 use super::chord::{ChordKey, ChordMod, KeyPlatform};
 use crate::PhysicalKeyCode;
@@ -38,6 +52,7 @@ pub(crate) const MODS: &[ModSpec] = &[
 pub(crate) struct NamedKeySpec {
     pub chord: ChordKey,
     pub key: Key,
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     pub winit: NamedKey,
     /// DOM `KeyboardEvent.key` name (e.g. `"ArrowLeft"`, `"Enter"`).
     pub dom_name: &'static str,
@@ -120,6 +135,7 @@ pub(crate) const NAMED_KEYS: &[NamedKeySpec] = &[
     NamedKeySpec::new(ChordKey::BrowserForward, Key::BrowserForward, NamedKey::BrowserForward, "BrowserForward", &["browserforward"], "Forward", "Forward"),
 ];
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const WINIT_FUNCTION_KEYS: &[NamedKey] = &[
     NamedKey::F1, NamedKey::F2, NamedKey::F3, NamedKey::F4, NamedKey::F5, NamedKey::F6,
     NamedKey::F7, NamedKey::F8, NamedKey::F9, NamedKey::F10, NamedKey::F11, NamedKey::F12,
@@ -260,6 +276,7 @@ pub(crate) fn parse_function_key(s: &str, prefix: char) -> Option<u8> {
 }
 
 /// Maps a winit `NamedKey` to a Rune `Key`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn key_from_winit(n: NamedKey) -> Option<Key> {
     if n == NamedKey::Space { return Some(Key::Text(" ".into())); }
     if let Some(i) = WINIT_FUNCTION_KEYS.iter().position(|&f| f == n) {
