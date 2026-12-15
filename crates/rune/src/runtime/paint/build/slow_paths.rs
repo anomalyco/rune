@@ -454,10 +454,11 @@ impl RuntimeCore {
         i: usize,
         s: f32,
         pinh: &Inh,
-        pcold: &InhCold,
+        pcold_buf: Option<&InhCold>,
         mq_ok: bool,
         clips: [[f32; 4]; 3],
     ) {
+        let pcold = pcold_buf.copied().unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
         let key_ix = self
             .tree
             .has_above
@@ -475,7 +476,7 @@ impl RuntimeCore {
             s,
             self.viewport,
             pinh,
-            pcold,
+            &pcold,
             i,
             mq_ok,
             clips,

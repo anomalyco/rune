@@ -78,7 +78,7 @@ fn clamp_snapshot_selection_overlap(
 /// separating disjoint BiDi fragments on the same line and preserving CRLF paragraph separators.
 fn flow_box_text_bytes(
     flow: crate::text::TextFlow<'_>,
-    boxes: &[(parley::BoundingBox, f32, usize)],
+    boxes: &[(crate::text::BoundingBox, f32, usize)],
     box_idx: usize,
     a: usize,
     b: usize,
@@ -271,7 +271,7 @@ impl RuntimeCore {
         if empty_for_pl && !is_secure && !departing && pl_alpha > 0.001 {
             enum PlaceholderLayout {
                 Custom(std::rc::Rc<crate::text::CustomTextLayout>),
-                Parley(std::rc::Rc<parley::Layout<Ink>>),
+                Parley(std::rc::Rc<crate::text::BrokenParagraph>),
             }
             let (
                 pl_text,
@@ -330,7 +330,7 @@ impl RuntimeCore {
                     } else {
                         crate::text::PlainWrap::NoWrap
                     };
-                    let align = if pl_wraps { line_alignment(spec) } else { parley::Alignment::Start };
+                    let align = if pl_wraps { line_alignment(spec) } else { crate::text::Alignment::Start };
                     match self.text.try_layout_custom(&pl_input, tw, pw, align, spec_exact, s) {
                         Some(TextLayout::Custom(c)) => Some(c),
                         _ => None,

@@ -1,7 +1,7 @@
 //! Unit tests for in-flow `InlineBox` / `InlineAlign` layout, hashing, measurement,
 //! caret hit testing, and selection ranges.
 
-use parley::{Alignment, PositionedInlineBox, PositionedLayoutItem};
+use crate::{Alignment, PositionedItem};
 use rune_core::tok::TextStyle;
 
 use crate::{
@@ -11,14 +11,23 @@ use crate::{
     text_width,
 };
 
-fn positioned_boxes(layout: &parley::Layout<crate::Ink>) -> Vec<(usize, PositionedInlineBox)> {
+#[derive(Clone, Copy, Debug)]
+struct PlacedBox {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    id: u64,
+}
+
+fn positioned_boxes(layout: &crate::BrokenParagraph) -> Vec<(usize, PlacedBox)> {
     let mut out = Vec::new();
     for (li, line) in layout.lines().enumerate() {
         for item in line.items() {
-            if let PositionedLayoutItem::InlineBox(b) = item
+            if let PositionedItem::InlineBox(b) = item
                 && b.id & INLINE_BOX != 0
             {
-                out.push((li, b));
+                out.push((li, PlacedBox { x: b.x, y: b.y, width: b.width, height: b.height, id: b.id }));
             }
         }
     }
@@ -33,7 +42,7 @@ fn lay(
     scale: f32,
     max_width: Option<f32>,
     options: RichLayoutOptions,
-) -> std::rc::Rc<parley::Layout<crate::Ink>> {
+) -> std::rc::Rc<crate::BrokenParagraph> {
     ts.layout_inline_with(text, &[], boxes, style, scale, max_width, options)
 }
 
@@ -98,10 +107,10 @@ fn all_inline_align_variants_and_custom_baseline_position_correctly() {
         let boxes = [InlineBoxRun { at: 5, slot, child: 0 }];
         let l = lay(ts, body, &boxes, style, scale, None, RichLayoutOptions::default());
         let line = l.get(0).unwrap();
-        let m = *line.metrics();
+        let m = line.metrics();
         let placed = positioned_boxes(&l);
         assert_eq!(placed.len(), 1);
-        (l, m, placed[0].1.clone())
+        (l, m, placed[0].1)
     };
 
     // Baseline (default): bottom of box sits on line baseline.
@@ -276,21 +285,21 @@ fn caret_hit_test_and_selection_pass_over_inline_box_like_inline_block() {
     // Selection range across byte 5 highlights glyphs before and after, skipping the box's interior.
     let sel = range_boxes(&l, 0, body.len(), true);
     assert_eq!(sel.len(), 2, "selection splits cleanly around the atomic inline box: {sel:?}");
-    assert!(sel[0].0.x1 <= f64::from(b.x) + 1.0, "left selection stops at box start: {:?} vs {}", sel[0].0, b.x);
-    assert!(sel[1].0.x0 >= f64::from(b.x + b.width) - 1.0, "right selection starts after box: {:?} vs {}", sel[1].0, b.x + b.width);
+    assert!(sel[0].0.x1 <= (b.x) + 1.0, "left selection stops at box start: {:?} vs {}", sel[0].0, b.x);
+    assert!(sel[1].0.x0 >= (b.x + b.width) - 1.0, "right selection starts after box: {:?} vs {}", sel[1].0, b.x + b.width);
 
     // Link range_boxes(..., false) also excludes the inline box and keeps exact glyph bounds.
     let link_left = range_boxes(&l, 0, 4, false);
     assert_eq!(link_left.len(), 1);
-    assert!(link_left[0].0.x1 <= f64::from(b.x));
+    assert!(link_left[0].0.x1 <= (b.x));
     let link_right = range_boxes(&l, 6, 9, false);
     assert_eq!(link_right.len(), 1);
-    assert!(link_right[0].0.x0 >= f64::from(b.x + b.width));
+    assert!(link_right[0].0.x0 >= (b.x + b.width));
 
     // Caret geometry at byte 5 is finite and sits at the box boundary.
-    let cur = parley::editing::Cursor::from_byte_index(&l, 5, parley::layout::Affinity::Downstream);
+    let cur = crate::Cursor::from_byte_index(&l, 5, parley::layout::Affinity::Downstream);
     let bb = cursor_geometry(&cur, &l, 1.5);
-    assert!(bb.x0.is_finite() && (bb.x0 - f64::from(b.x)).abs() <= 1.5);
+    assert!(bb.x0.is_finite() && (bb.x0 - (b.x)).abs() <= 1.5);
 
     // Box-only empty string: clicking left, inside, or right of the box stays at byte 0 without panicking.
     let l_solo = lay(
@@ -371,8 +380,8 @@ fn replaced_zero_advance_inline_box_included_in_selection_range_boxes_only() {
 
         let sel = range_boxes(&l, at, ph_end, true);
         assert_eq!(sel.len(), 1, "{label}: selection must cover replaced inline box: {sel:?}");
-        assert!((sel[0].0.x0 - f64::from(b.x)).abs() < 0.5 && (sel[0].0.x1 - f64::from(b.x + b.width)).abs() < 0.5, "{label}: {sel:?} vs {b:?}");
-        assert!(sel[0].0.y0 <= f64::from(b.y) + 0.5 && sel[0].0.y1 >= f64::from(b.y + b.height) - 0.5, "{label}: {sel:?} vs {b:?}");
+        assert!((sel[0].0.x0 - (b.x)).abs() < 0.5 && (sel[0].0.x1 - (b.x + b.width)).abs() < 0.5, "{label}: {sel:?} vs {b:?}");
+        assert!(sel[0].0.y0 <= (b.y) + 0.5 && sel[0].0.y1 >= (b.y + b.height) - 0.5, "{label}: {sel:?} vs {b:?}");
 
         let partial = range_boxes(&l, at + 1, ph_end, true);
         assert_eq!(partial.len(), 1, "{label}: partial byte overlap must include replaced inline box");
@@ -391,19 +400,19 @@ fn replaced_zero_advance_inline_box_included_in_selection_range_boxes_only() {
 
     let chip_only = range_boxes(&l, at, ph_end, true);
     assert_eq!(chip_only.len(), 1);
-    assert!((chip_only[0].0.x1 - chip_only[0].0.x0 - f64::from(b.width)).abs() < 0.5);
+    assert!((chip_only[0].0.x1 - chip_only[0].0.x0 - (b.width)).abs() < 0.5);
     assert!(range_boxes(&l, at, ph_end, false).is_empty());
 
     let before = range_boxes(&l, 0, at, true);
-    assert!(before.iter().all(|(r, _)| r.x1 <= f64::from(b.x) + 0.5), "before range must not include box: {before:?}");
+    assert!(before.iter().all(|(r, _)| r.x1 <= (b.x) + 0.5), "before range must not include box: {before:?}");
     let after = range_boxes(&l, ph_end, body.len(), true);
-    assert!(after.iter().all(|(r, _)| r.x0 >= f64::from(b.x + b.width) - 0.5), "after range must not include box: {after:?}");
+    assert!(after.iter().all(|(r, _)| r.x0 >= (b.x + b.width) - 0.5), "after range must not include box: {after:?}");
 
     let all_sel = range_boxes(&l, 0, body.len(), true);
     assert_eq!(all_sel.len(), 1, "full selection merges seamlessly across replaced inline box: {all_sel:?}");
-    assert!(all_sel[0].0.x0 <= f64::from(b.x) && all_sel[0].0.x1 >= f64::from(b.x + b.width));
+    assert!(all_sel[0].0.x0 <= (b.x) && all_sel[0].0.x1 >= (b.x + b.width));
 
     let all_deco = range_boxes(&l, 0, body.len(), false);
     assert_eq!(all_deco.len(), 2, "pill_boxes=false splits around replaced inline box: {all_deco:?}");
-    assert!(all_deco[0].0.x1 <= f64::from(b.x) + 0.5 && all_deco[1].0.x0 >= f64::from(b.x + b.width) - 0.5);
+    assert!(all_deco[0].0.x1 <= (b.x) + 0.5 && all_deco[1].0.x0 >= (b.x + b.width) - 0.5);
 }

@@ -3885,6 +3885,7 @@ dependencies = [
  "quote",
  "rune-core",
  "rune-preview",
+ "rune-update",
  "serde_json",
  "syn 2.0.119",
  "toml_edit",

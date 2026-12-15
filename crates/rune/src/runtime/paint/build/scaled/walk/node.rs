@@ -463,7 +463,7 @@ impl RuntimeCore {
             layer_round,
             ..
         } = self.open_node_layers(layers::NodeLayers {
-            i, s, now: pass.now, p: &p, pinh: &pinh, pinh_clips, pcold: pcold_ref, r, r_exact, radii, w, h, sc,
+            i, s, now: pass.now, p: &p, pinh: &pinh, pinh_clips, pcold_buf: Some(pcold_ref), r, r_exact, radii, w, h, sc,
             scale_target: None,
             m, base_own: 1.0, base_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark, visible, dissolve,
             additive_parent, is_flight, allow_cache: false, own_turn, gpu_presence_k: None, turned_layer_idx,
@@ -493,7 +493,7 @@ impl RuntimeCore {
         };
         let (faded_slot, text_start, border_inset) = if painted {
             self.paint_node_box(primitives::NodePaint {
-                i, s, now: pass.now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold: pcold_ref, r, r_exact, raw_edges,
+                i, s, now: pass.now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold_buf: Some(pcold_ref), r, r_exact, raw_edges,
                 shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size),
                 radii, w, h, sc, scale_ratio: mode.ratio().unwrap_or(1.0), baked_stroke_scale: 1.0,
                 o: o * hairline_alpha,

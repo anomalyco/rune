@@ -170,6 +170,7 @@ impl SharedCollectionState {
     /// Ensures every native bundled Inter face in `needed` is inflated and registered in
     /// `collection`. Fast-paths with a single atomic load once registered.
     #[cfg(all(
+        test,
         not(all(target_arch = "wasm32", target_os = "unknown")),
         any(test, feature = "embedded-sans"),
     ))]
@@ -178,6 +179,20 @@ impl SharedCollectionState {
         &self,
         collection: &mut Collection,
         needed: default_fonts::BundledInterMask,
+    ) -> bool {
+        self.ensure_bundled_inter_with_faces(collection, needed, face_weights::declared_snapshot)
+    }
+
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(test, feature = "embedded-sans"),
+    ))]
+    #[inline]
+    pub(crate) fn ensure_bundled_inter_with_faces(
+        &self,
+        collection: &mut Collection,
+        needed: default_fonts::BundledInterMask,
+        faces: impl FnOnce() -> &'static [FaceWeights],
     ) -> bool {
         if needed.is_empty() {
             return false;
@@ -188,7 +203,7 @@ impl SharedCollectionState {
         if have.contains(needed) {
             return false;
         }
-        self.ensure_bundled_inter_slow(collection, needed)
+        self.ensure_bundled_inter_slow(collection, needed, faces())
     }
 
     #[cfg(all(
@@ -201,6 +216,7 @@ impl SharedCollectionState {
         &self,
         collection: &mut Collection,
         needed: default_fonts::BundledInterMask,
+        faces: &[FaceWeights],
     ) -> bool {
         let missing_before = needed.difference(default_fonts::BundledInterMask::from_bits(
             self.bundled_inter_mask.load(Ordering::Acquire),
@@ -214,7 +230,6 @@ impl SharedCollectionState {
         if missing.is_empty() {
             return false;
         }
-        let faces = face_weights::declared_snapshot();
         default_fonts::register_bundled_inter_mask(collection, missing, faces);
         self.bundled_inter_mask.store(have.union(missing).bits(), Ordering::Release);
         self.bump_mutation_epoch();
@@ -343,6 +358,16 @@ impl SharedDefaultFonts {
     /// Inflates and registers any remaining native bundled Inter weights (`Medium500`,
     /// `SemiBold600`) into this shared store after `Regular400` has already been published.
     #[cfg(all(
+        test,
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(test, feature = "embedded-sans"),
+    ))]
+    pub(crate) fn bundled_inter_mask(&self) -> default_fonts::BundledInterMask {
+        self.state.bundled_inter_mask()
+    }
+
+    #[cfg(all(
+        test,
         not(all(target_arch = "wasm32", target_os = "unknown")),
         any(test, feature = "embedded-sans"),
     ))]

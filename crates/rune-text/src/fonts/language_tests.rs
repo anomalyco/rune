@@ -124,7 +124,7 @@ fn mixed_script_paragraphs_isolate_han_language() {
 #[test]
 fn multi_paragraph_shaping_isolates_japanese_and_traditional_chinese_han() {
 
-    use parley::PositionedLayoutItem;
+    use crate::PositionedItem;
     use crate::fonts::blob::FontBlob as Blob;
     use rune_core::tok::TextStyle;
     use skrifa::MetadataProvider;
@@ -154,11 +154,11 @@ fn multi_paragraph_shaping_isolates_japanese_and_traditional_chinese_han() {
     let mut para2_fam = None;
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let slice = &text[run.text_range()];
             let font = run.font();
-            let fam = skrifa::FontRef::from_index(font.data.as_ref(), font.index)
+            let fam = skrifa::FontRef::from_index(font.blob.as_ref(), font.index)
                 .ok()
                 .and_then(|f| f.localized_strings(StringId::FAMILY_NAME).english_or_first())
                 .map(|s| s.to_string())

@@ -241,6 +241,16 @@ impl super::PaintRec {
     }
 
     #[inline(always)]
+    pub(in crate::runtime::paint) fn has_marker(self) -> bool {
+        (self.flags & super::REC_FLAG_HAS_MARKER) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn set_has_marker(&mut self, has_marker: bool) {
+        if has_marker { self.flags |= super::REC_FLAG_HAS_MARKER; } else { self.flags &= !super::REC_FLAG_HAS_MARKER; }
+    }
+
+    #[inline(always)]
     pub(super) fn fits(self) -> bool {
         (self.flags & super::REC_FLAG_FITS) != 0
     }

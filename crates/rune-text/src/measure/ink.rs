@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
@@ -191,9 +191,9 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
         let mut mask = Vec::new();
         for line in layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(run) = item else { continue };
+                let PositionedItem::GlyphRun(run) = item else { continue };
                 let face = Face::of(&run, &mut coords);
-                let shift_x = crate::layout::mono_cells::center_shift_px(run.style().brush.0, face.size);
+                let shift_x = run.mono_shift_px();
                 let Ok(font) = FontRef::from_index(face.font.data.as_ref(), face.font.index) else { continue };
                 let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
                 let outlines = font.outline_glyphs();

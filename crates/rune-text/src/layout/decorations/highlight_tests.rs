@@ -64,7 +64,7 @@ fn wrapped_rtl_inline_code_and_highlight_suppress_pad_on_interior_break_edges() 
     let (dot_x0, dot_x1) = line1
         .items()
         .find_map(|it| match it {
-            PositionedLayoutItem::GlyphRun(gr) if gr.run().text_range().contains(&dot_byte) => {
+            PositionedItem::GlyphRun(gr) if gr.run().text_range().contains(&dot_byte) => {
                 Some((gr.offset(), gr.offset() + gr.advance()))
             }
             _ => None,
@@ -73,7 +73,7 @@ fn wrapped_rtl_inline_code_and_highlight_suppress_pad_on_interior_break_edges() 
     let (true_x0, true_x1) = line1
         .items()
         .find_map(|it| match it {
-            PositionedLayoutItem::GlyphRun(gr) => {
+            PositionedItem::GlyphRun(gr) => {
                 let r = gr.run().text_range();
                 (r.start >= code_start && r.end <= code_end).then_some((gr.offset(), gr.offset() + gr.advance()))
             }
@@ -96,7 +96,7 @@ fn wrapped_rtl_inline_code_and_highlight_suppress_pad_on_interior_break_edges() 
     let (part0_x0, part0_x1) = line0
         .items()
         .find_map(|it| match it {
-            PositionedLayoutItem::GlyphRun(gr) => {
+            PositionedItem::GlyphRun(gr) => {
                 let r = gr.run().text_range();
                 (r.start >= code_start && r.end <= code_end).then_some((gr.offset(), gr.offset() + gr.advance()))
             }
@@ -144,7 +144,7 @@ fn unwrapped_highlight_and_span_keep_symmetric_pad_on_both_sides() {
     let (ax0, ax1) = line
         .items()
         .find_map(|it| match it {
-            PositionedLayoutItem::GlyphRun(gr) if gr.run().text_range() == (a..b) => {
+            PositionedItem::GlyphRun(gr) if gr.run().text_range() == (a..b) => {
                 Some((gr.offset(), gr.offset() + gr.advance()))
             }
             _ => None,

@@ -316,6 +316,10 @@ impl RuntimeCore {
                 one.pressing = pressing;
                 self.dispatch_link_hover(app, &path, url.as_deref(), rect, one)
             }
+            Action::TextHoverOffset(path, offset, pressing) => {
+                one.pressing = pressing;
+                self.dispatch_text_hover_offset(app, &path, offset, one)
+            }
             Action::SecondaryPress(path, point, clicks) => {
                 let Some(n) = self.node(&path).filter(|n| !self.is_exiting(n.id)) else {
                     return false;

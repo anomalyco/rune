@@ -243,7 +243,7 @@ type VisualCluster = (std::ops::Range<usize>, f32, f32, bool);
 
 pub(super) fn build_visual_line(
     p: &crate::text::Piece<'_>,
-    line: parley::layout::Line<'_, crate::text::Ink>,
+    line: crate::text::LineView<'_>,
     content: DrawnText<'_>,
     s: f32,
     origin: [f32; 2],
@@ -254,7 +254,7 @@ pub(super) fn build_visual_line(
 
 fn build_visual_line_with(
     p: &crate::text::Piece<'_>,
-    line: parley::layout::Line<'_, crate::text::Ink>,
+    line: crate::text::LineView<'_>,
     content: DrawnText<'_>,
     s: f32,
     origin: [f32; 2],
@@ -269,8 +269,7 @@ fn build_visual_line_with(
     let line_start = m.inline_min_coord + m.offset;
     let mut max_right = line_start;
     for run in line.runs() {
-        let mut cx = m.inline_min_coord
-            + run.visual_clusters().next().and_then(|c| c.visual_offset()).unwrap_or(m.offset);
+        let mut cx = run.offset();
         for cl in run.visual_clusters() {
             let adv = cl.advance();
             let r = cl.text_range();

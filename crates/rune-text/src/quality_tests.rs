@@ -10,7 +10,7 @@ fn centred_wrapped_lines_centre_each_line_in_the_wrap_width() {
     let start = text.layout_rich(content, &[], style, 2.0, Some(width));
     let centred = text.layout_aligned(content, &[], style, 2.0, Some(width), Alignment::Center);
     assert!(!Rc::ptr_eq(&start, &centred), "alignment is part of the cache key");
-    let offsets = |l: &Layout<Ink>| {
+    let offsets = |l: &BrokenParagraph| {
         l.lines().map(|line| (line.metrics().offset, line.metrics().advance - line.metrics().hanging_advance)).collect::<Vec<_>>()
     };
     assert!(offsets(&start).iter().all(|(offset, _)| *offset == 0.0));
@@ -67,11 +67,11 @@ fn pill_chips_keep_room_and_never_overlap_at_wraps() {
     let room = (pm.lead(false) + pm.lead(true) + pm.lead(false) + 3.0 * pm.trail()) * scale;
     assert!((one.full_width() - bare.full_width() - room).abs() < 4.0, "{} vs {}", one.full_width(), bare.full_width());
 
-    let glyph_boxes = |layout: &Layout<Ink>| {
+    let glyph_boxes = |layout: &BrokenParagraph| {
         let mut out = Vec::new();
         for (li, line) in layout.lines().enumerate() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 let mut x = gr.offset();
                 for cluster in gr.run().visual_clusters() {
                     let w = cluster.advance();
@@ -120,8 +120,8 @@ fn pill_chips_keep_room_and_never_overlap_at_wraps() {
         }
         for (p, c) in pills.iter().zip(&chips) {
             for (at, before) in [(p.start as usize, true), (p.end as usize, false)] {
-                let cur = parley::editing::Cursor::from_byte_index(&layout, at, parley::Affinity::Downstream);
-                let x = cursor_geometry(&cur, &layout, 1.0).x0 as f32;
+                let cur = crate::Cursor::from_byte_index(&layout, at, parley::Affinity::Downstream);
+                let x = cursor_geometry(&cur, &layout, 1.0).x0;
                 let line = line_of(at.min(content.len() - 1));
                 if line == line_of(p.start as usize) {
                     let outside = if before { x <= c.rect[0] + 0.5 } else { x >= c.rect[0] + c.rect[2] - 0.5 };
@@ -670,7 +670,7 @@ fn inline_icon_stays_on_url_line_with_prefix_and_never_creates_empty_line() {
                         wrap_anywhere,
                         pretty,
                         crate::Keep::Owned,
-                        parley::BaseDirection::Auto,
+                        crate::BaseDirection::Auto,
                     );
                     // No line may ever collapse to a zero-height / empty orphan line.
                     for (li, line) in layout.lines().enumerate() {
@@ -838,13 +838,13 @@ fn pill_chips_respect_custom_pad_x_and_margin_x_across_layout_paint_and_wrap() {
     let chip = |pad_x, margin_x, icon| PillChip {
         start, end, icon, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x, margin_x, bare: None,
     };
-    let label_span = |layout: &Layout<Ink>| -> (f32, f32, f32) {
+    let label_span = |layout: &BrokenParagraph| -> (f32, f32, f32) {
         let mut x0 = f32::INFINITY;
         let mut x1 = f32::NEG_INFINITY;
         let mut next_x = f32::INFINITY;
         for line in layout.lines() {
             for item in line.items() {
-                if let PositionedLayoutItem::GlyphRun(gr) = item {
+                if let PositionedItem::GlyphRun(gr) = item {
                     let r = gr.run().text_range();
                     if r.start < end as usize && (start as usize) < r.end {
                         x0 = x0.min(gr.offset());

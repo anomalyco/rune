@@ -11,7 +11,7 @@ enum Path {
 }
 
 pub(in crate::runtime) struct WrapGlide {
-    target: Rc<Layout<Ink>>,
+    target: Rc<BrokenParagraph>,
     path: Path,
     // A later width retarget must not join a still-clipped suffix to old ink.
     cuts: Vec<u32>,
@@ -28,7 +28,7 @@ pub(in crate::runtime) struct WrapGlide {
 impl Node {
     /// Keep one eligibility check for saving, starting and retaining a glide.
     /// Decorated and interactive runs need their real line boxes at every width.
-    pub(in crate::runtime) fn glide_layout(&self) -> Option<&Rc<Layout<Ink>>> {
+    pub(in crate::runtime) fn glide_layout(&self) -> Option<&Rc<BrokenParagraph>> {
         if !self.vis.reflow_motion || !self.has_text()
             || self.input.is_some() || self.run_layout.is_some() || self.elided.is_some()
         {
@@ -56,7 +56,7 @@ impl Node {
     }
 }
 
-fn clusters(l: &Layout<Ink>, bytes: usize, mut visit: impl FnMut(usize, [f32; 2]) -> bool) -> Option<usize> {
+fn clusters(l: &BrokenParagraph, bytes: usize, mut visit: impl FnMut(usize, [f32; 2]) -> bool) -> Option<usize> {
     let mut count = 0;
     for line in l.lines() {
         let m = line.metrics();
@@ -99,7 +99,7 @@ impl MotionState {
         if a != b { cuts.push(a.len() as u32); }
         let single = source.len() == 1 && target.len() == 1;
         let start = [frame.w, frame.h];
-        let size = |l: &Layout<Ink>| [l.width() / scale, text_layout::clamped_height(l, spec, scale) / scale];
+        let size = |l: &BrokenParagraph| [l.width() / scale, text_layout::clamped_height(l, spec, scale) / scale];
         let from_size = prev.as_ref().map_or_else(|| size(source), WrapGlide::size);
         let from_ink = prev.as_ref().map_or(from_size, WrapGlide::ink_size);
         if single && prev.as_ref().is_none_or(|g| g.line_shift().is_some()) {
@@ -108,7 +108,7 @@ impl MotionState {
                 // A longer value can move its left edge even in an end-aligned
                 // column. Start at the actual prefix, not at the final line
                 // translated backwards by the entire change in column width.
-                let x = |l: &Layout<Ink>| l.get(0).unwrap().metrics().offset;
+                let x = |l: &BrokenParagraph| l.get(0).unwrap().metrics().offset;
                 let dx = x(source) - x(target) + prev.as_ref().and_then(WrapGlide::line_shift).unwrap_or(0.0);
                 self.wrap_glides.insert(n.id, WrapGlide {
                     target: target.clone(), path: Path::Append { dx }, cuts,

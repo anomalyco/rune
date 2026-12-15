@@ -6,7 +6,7 @@ fn glyph_ids(text: &str) -> Vec<u32> {
     let mut ids = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(run) = item {
+            if let PositionedItem::GlyphRun(run) = item {
                 ids.extend(run.glyphs().map(|g| g.id));
             }
         }
@@ -63,9 +63,9 @@ fn han_text_falls_back_to_the_languages_font() {
         let mut fonts = Vec::new();
         for line in layout.lines() {
             for item in line.items() {
-                if let PositionedLayoutItem::GlyphRun(run) = item {
+                if let PositionedItem::GlyphRun(run) = item {
                     let font = run.run().font();
-                    fonts.push((font.data.id(), font.index));
+                    fonts.push((font.blob.id(), font.index));
                 }
             }
         }
@@ -101,11 +101,11 @@ fn mono_tabs_fill_to_four_column_stops() {
     let (a, b) = (width(&mut ts, tabbed, &span(tabbed, 4), sans), width(&mut ts, spaced, &span(spaced, 4), sans));
     assert!((a - b).abs() < 0.01, "{a} vs {b}");
     let layout = ts.layout_rich("x\n\ty", &span("x\n\ty", 0), sans, 2.0, None);
-    let y = parley::Cluster::from_byte_index(&layout, 3).unwrap();
     let spaced = ts.layout_rich("x\n    y", &span("x\n    y", 0), sans, 2.0, None);
-    let y_spaced = parley::Cluster::from_byte_index(&spaced, 6).unwrap();
-    let x = |c: &parley::Cluster<'_, Ink>| c.visual_offset().unwrap_or_default();
-    assert!((x(&y) - x(&y_spaced)).abs() < 0.01, "{} vs {}", x(&y), x(&y_spaced));
+    let x_at = |l: &BrokenParagraph, b: usize| {
+        l.lines().flat_map(|ln| ln.visual_clusters()).find(|vc| vc.cluster.text_range().start == b).unwrap().x0
+    };
+    assert!((x_at(&layout, 3) - x_at(&spaced, 6)).abs() < 0.01, "{} vs {}", x_at(&layout, 3), x_at(&spaced, 6));
     // Proportional text keeps a tab one space wide.
     assert_eq!(ts.measure("\tx", sans, 2.0), ts.measure(" x", sans, 2.0));
 }
@@ -121,7 +121,7 @@ fn mono_text_has_no_ligatures() {
             .lines()
             .flat_map(|line| line.items())
             .filter_map(|item| match item {
-                PositionedLayoutItem::GlyphRun(run) => Some(run.glyphs().map(|g| g.id).collect::<Vec<_>>()),
+                PositionedItem::GlyphRun(run) => Some(run.glyphs().map(|g| g.id).collect::<Vec<_>>()),
                 _ => None,
             })
             .flatten()
@@ -169,7 +169,7 @@ fn ui_monospace_in_the_mono_slot_is_system_mono() {
         let mut ids = Vec::new();
         runs(ts, text, spans, style, |run, _| {
             let f = run.run().font();
-            ids.push((f.data.id(), f.index));
+            ids.push((f.blob.id(), f.index));
         });
         ids
     };
@@ -236,13 +236,13 @@ fn default_mono_slot_is_monospaced_and_lazy() {
 }
 
 /// Each glyph run of `text` with the font it shaped with.
-fn runs(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle, mut f: impl FnMut(&parley::GlyphRun<'_, Ink>, &FontRef<'_>)) {
+fn runs(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle, mut f: impl FnMut(&crate::GlyphRunView<'_>, &FontRef<'_>)) {
     let layout = ts.layout_rich(text, spans, style, 2.0, None);
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(run) = item else { continue };
+            let PositionedItem::GlyphRun(run) = item else { continue };
             let font = run.run().font();
-            f(&run, &FontRef::from_index(font.data.as_ref(), font.index).unwrap());
+            f(&run, &FontRef::from_index(font.blob.as_ref(), font.index).unwrap());
         }
     }
 }
@@ -350,7 +350,7 @@ fn plex_keyboard_symbols_use_real_glyphs() {
                 let mut count = 0;
                 for line in layout.lines() {
                     for item in line.items() {
-                        if let PositionedLayoutItem::GlyphRun(run) = item {
+                        if let PositionedItem::GlyphRun(run) = item {
                             for glyph in run.glyphs() {
                                 assert_ne!(glyph.id, 0, "missing symbol in {text:?}");
                                 count += 1;
@@ -367,7 +367,7 @@ fn plex_keyboard_symbols_use_real_glyphs() {
         .lines()
         .flat_map(|line| line.items())
         .filter_map(|item| match item {
-            PositionedLayoutItem::GlyphRun(run) => Some(run.glyphs().map(|glyph| glyph.id).collect::<Vec<_>>()),
+            PositionedItem::GlyphRun(run) => Some(run.glyphs().map(|glyph| glyph.id).collect::<Vec<_>>()),
             _ => None,
         })
         .flatten()
@@ -468,11 +468,11 @@ fn ink_extents(ts: &mut TextSystem, text: &str, style: TextStyle) -> Vec<(f32, f
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
+            let PositionedItem::GlyphRun(glyph_run) = item else { continue };
             let run = glyph_run.run();
             let font = run.font();
-            let font_ref = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
-            let coords: Vec<NormalizedCoord> = run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(c.to_bits())).collect();
+            let font_ref = FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
+            let coords: Vec<NormalizedCoord> = run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(*c)).collect();
             let outlines = font_ref.outline_glyphs();
             for g in glyph_run.glyphs() {
                 let mut pen = YBounds(f32::NEG_INFINITY, f32::INFINITY);
@@ -546,8 +546,9 @@ fn run_cells_draw_the_run_glyphs_and_marks_stay_with_their_base() {
     // No precomposed x-acute, so the accent is its own zero-advance glyph after "x".
     let run = Run::new("x\u{301}yAV");
     let r = ts.run_layout(&run, style, 2.0);
+    let whole_layout = ts.layout_rich(run.as_str(), &[], style, 2.0, None);
     let mut whole = Vec::new();
-    ts.glyphs_for_layout(&r.layout, 2.0, [0.0, 0.0], false, &mut whole);
+    ts.glyphs_for_layout(&whole_layout, 2.0, [0.0, 0.0], false, &mut whole);
     let mut cells = Vec::new();
     for at in [0, 3, 4, 5] {
         let mut one = Vec::new();
@@ -815,7 +816,7 @@ fn windows_system_font_weight_matches_for_ascii_and_unicode() {
             if found.is_none() && run.run().text_range().contains(&at) {
                 use skrifa::MetadataProvider;
                 let raw = run.run().font();
-                found = Some((raw.data.id(), raw.index, font.attributes().weight.value().round() as u16));
+                found = Some((raw.blob.id(), raw.index, font.attributes().weight.value().round() as u16));
             }
         });
         found.expect("run covering byte offset")

@@ -4,7 +4,7 @@
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
-use parley::{Alignment, PositionedLayoutItem};
+use crate::{Alignment, PositionedItem};
 use rune_core::tok::TextStyle;
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
@@ -15,8 +15,8 @@ use crate::*;
 const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
 
-fn font_name_of(font: &parley::FontData) -> String {
-    FontRef::from_index(font.data.as_ref(), font.index)
+fn font_name_of(font: &crate::engine::ShapedFace) -> String {
+    FontRef::from_index(font.blob.as_ref(), font.index)
         .ok()
         .and_then(|f| {
             f.localized_strings(StringId::TYPOGRAPHIC_FAMILY_NAME)
@@ -27,11 +27,11 @@ fn font_name_of(font: &parley::FontData) -> String {
         .unwrap_or_default()
 }
 
-fn glyph_ids_in(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<u32> {
+fn glyph_ids_in(layout: &crate::BrokenParagraph, range: Range<usize>) -> Vec<u32> {
     let mut ids = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let r = run.text_range();
             if r.start < range.end && range.start < r.end {
@@ -47,11 +47,11 @@ fn glyph_ids_in(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<u32> {
     ids
 }
 
-fn families_covering(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<String> {
+fn families_covering(layout: &crate::BrokenParagraph, range: Range<usize>) -> Vec<String> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let r = run.text_range();
             if r.start < range.end && range.start < r.end {
@@ -392,11 +392,11 @@ fn make_trak_test_font(family: &str, codepoints: &[char]) -> Vec<u8> {
     bytes
 }
 
-fn advance_in(layout: &parley::Layout<Ink>, range: Range<usize>) -> f32 {
+fn advance_in(layout: &crate::BrokenParagraph, range: Range<usize>) -> f32 {
     let mut adv = 0.0f32;
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             for cluster in gr.run().visual_clusters() {
                 let cr = cluster.text_range();
                 if cr.start >= range.start && cr.end <= range.end {
@@ -545,14 +545,14 @@ fn family_defaults_do_not_attach_to_emoji_or_system_fallback_runs() {
             if r.start < emoji_end && emoji_start < r.end {
                 saw_emoji = true;
                 assert!(
-                    ts.face_family_features(&run.font().data, run.font().index).is_none(),
+                    ts.face_family_features(&run.font().blob, run.font().index).is_none(),
                     "emoji fallback face must not match Inter defaults",
                 );
             }
             if r.start < cjk_end && cjk_start < r.end {
                 saw_fallback = true;
                 assert!(
-                    ts.face_family_features(&run.font().data, run.font().index).is_none(),
+                    ts.face_family_features(&run.font().blob, run.font().index).is_none(),
                     "system fallback face must not match Inter defaults",
                 );
             }

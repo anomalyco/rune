@@ -259,3 +259,60 @@ fn format_decimal_preserves_trailing_zeros_and_locale_separators() {
     assert_eq!(invalid.plural_decimal(&dec("1.0")), root.plural_decimal(&dec("1.0")));
     assert_eq!(invalid.format_decimal(&dec("1234.50")), root.format_decimal(&dec("1234.50")));
 }
+
+#[test]
+fn locale_formats_exposes_decimal_date_hour_cycle_and_first_day() {
+    use crate::{DateFieldFormat, DateOrder, DecimalSymbols, HourCycle, Weekday};
+
+    let us = LocaleFormats::new("en-US");
+    assert_eq!(us.decimal_symbols(), DecimalSymbols::new('.', Some(',')));
+    assert_eq!(us.date_field_format(), DateFieldFormat::from_locale("en-US"));
+    assert_eq!(us.date_field_format().order(), DateOrder::Mdy);
+    assert_eq!(us.hour_cycle(), HourCycle::H12);
+    assert_eq!(us.first_day_of_week(), Weekday::Sunday);
+
+    let de = LocaleFormats::new("de-DE");
+    assert_eq!(de.decimal_symbols(), DecimalSymbols::new(',', Some('.')));
+    assert_eq!(de.date_field_format().format_ymd(2026, 3, 9), "09.03.2026");
+    assert_eq!(de.hour_cycle(), HourCycle::H24);
+    assert_eq!(de.first_day_of_week(), Weekday::Monday);
+
+    let fr = LocaleFormats::new("fr-FR");
+    assert_eq!(fr.decimal_symbols(), DecimalSymbols::new(',', Some('\u{202F}')));
+    assert_eq!(fr.hour_cycle(), HourCycle::H24);
+    assert_eq!(fr.first_day_of_week(), Weekday::Monday);
+
+    let ch = LocaleFormats::new("de-CH");
+    assert_eq!(ch.decimal_symbols(), DecimalSymbols::new('.', Some('\'')));
+
+    let overridden = LocaleFormats::new("en-US-u-hc-h23-fw-mon");
+    assert_eq!(overridden.hour_cycle(), HourCycle::H24);
+    assert_eq!(overridden.first_day_of_week(), Weekday::Monday);
+}
+
+#[test]
+fn i18n_locale_accessors_track_active_locale_changes() {
+    use crate::{Catalog, DecimalSymbols, HourCycle, I18n, LocaleInfo, Messages, Weekday};
+
+    static LOCALES: [LocaleInfo; 2] = [
+        LocaleInfo::new("en-US", "en-US", "English (US)", false),
+        LocaleInfo::new("de-DE", "de-DE", "Deutsch", false),
+    ];
+    static MESSAGES: [Messages; 2] = [Messages::new("", &[]), Messages::new("", &[])];
+    static CATALOG: Catalog = Catalog::new(&[], &[], &[], &LOCALES, &MESSAGES);
+    let i18n = I18n::new(&CATALOG);
+
+    let (sym_us, reads_us) = rune_core::tracked_reads(|| i18n.decimal_symbols());
+    assert_eq!(sym_us, DecimalSymbols::new('.', Some(',')));
+    assert!(!reads_us.changed());
+    assert_eq!(i18n.date_field_format().format_ymd(2026, 3, 9), "3/9/2026");
+    assert_eq!(i18n.hour_cycle(), HourCycle::H12);
+    assert_eq!(i18n.first_day_of_week(), Weekday::Sunday);
+
+    assert!(i18n.set_locale(1));
+    assert!(reads_us.changed());
+    assert_eq!(i18n.decimal_symbols(), DecimalSymbols::new(',', Some('.')));
+    assert_eq!(i18n.date_field_format().format_ymd(2026, 3, 9), "09.03.2026");
+    assert_eq!(i18n.hour_cycle(), HourCycle::H24);
+    assert_eq!(i18n.first_day_of_week(), Weekday::Monday);
+}

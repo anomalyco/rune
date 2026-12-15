@@ -12,7 +12,7 @@ use std::num::NonZeroU8;
 use std::ops::Range;
 use std::rc::Rc;
 
-use parley::Alignment;
+use crate::{Alignment, BaseDirection};
 use parley::layout::Affinity;
 use rune_core::tok::TextStyle;
 
@@ -279,7 +279,7 @@ pub(super) fn non_neg_finite(v: f32) -> f32 {
 fn is_plain_measurable(spec: &TextInput<'_>, align: Alignment) -> bool {
     (!spec.redacted || spec.masked_display)
         && align != Alignment::Justify
-        && spec.base() != parley::BaseDirection::Rtl
+        && spec.base() != BaseDirection::Rtl
         && spec.spans.is_empty()
         && spec.pills.is_empty()
         && spec.span_boxes.is_empty()

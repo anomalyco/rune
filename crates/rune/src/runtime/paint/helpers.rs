@@ -138,8 +138,8 @@ pub(in crate::runtime) fn input_caret(n: &Node, inset: [f32; 4], r: [f32; 4], sc
     }
     let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
     let bb = edit.single_line_caret_box(text, laid, input, redacted, caret_index(e, content), crate::text::affinity_to_parley(e.affinity), width_pt * s);
-    let (cx, cy) = (x + bb.x0 as f32 * scale, y + bb.y0 as f32 * scale);
-    let line_h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s };
+    let (cx, cy) = (x + bb.x0 * scale, y + bb.y0 * scale);
+    let line_h = if bb.y1 > bb.y0 { bb.y1 - bb.y0 } else { spec.style.line_px() * s };
     let h = line_h * scale;
     let glide_x = gliding.then(|| pixel_snap::text_glide(r[0]));
     let caret_rect = caret_pixel_rect(x, y, bb.x0 as f32, bb.y0 as f32, line_h, scale, s, glide_x, style);

@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod space;
 mod step_in;
 mod tab;
 pub(in crate::runtime) use tab::FocusKeyOutcome;
@@ -509,11 +510,9 @@ impl RuntimeCore {
             if let Some(handled) = self.virtual_focus_group_key(app, ev, shown, i, g, &items, tx) {
                 if handled { return Handled; }
             } else if !items.is_empty() {
-                let vertical = VERTICAL_ROLES.contains(&self.tree.nodes[g].role());
-                // A right-to-left row's first item is at its right: Left goes on to the next.
-                let (back, ahead) = if self.tree.nodes[g].flow() == crate::el::Flow::Rtl { (Key::Right, Key::Left) } else { (Key::Left, Key::Right) };
-                let backward = matches!(ev.key, Key::Up) || (!vertical && ev.key == back);
-                let forward = matches!(ev.key, Key::Down) || (!vertical && ev.key == ahead);
+                let (backward, forward) = focus_group_arrow_dir(&self.tree.nodes[g], &ev.key);
+                let clamped = focus_group_clamped(&self.tree.nodes[g]);
+                let wrap_disabled = self.tree.nodes[g].focus.group_wrap == Some(false);
                 let pos = items.iter().position(|&j| j == i);
                 let page = matches!(ev.key, Key::PageUp | Key::PageDown) && PAGED_ROLES.contains(&self.tree.nodes[g].role());
                 let next = if backward || forward || page || matches!(ev.key, Key::Home | Key::End) {
@@ -527,10 +526,11 @@ impl RuntimeCore {
                         (None, _) => items.len() - 1,
                         (Some(pos), Key::PageUp | Key::PageDown) => self.page_item(&items, pos, ev.key == Key::PageDown),
                         // A highlight the user cannot see yet appears where it is (a popup's checked
-                        // item, else the first) before arrows move it; Up from nothing is the last.
+                        // item, else the first) before arrows move it; Up from nothing is the last
+                        // unless wrapping is explicitly disabled.
                         (Some(pos), _) if self.tree.nodes[i].focus.highlight.is_some() && !shown =>
-                            if backward && !self.tree.nodes[i].focus.selected { items.len() - 1 } else { pos },
-                        (Some(pos), _) if CLAMPED_ROLES.contains(&self.tree.nodes[g].role()) =>
+                            if backward && !self.tree.nodes[i].focus.selected && !wrap_disabled { items.len() - 1 } else { pos },
+                        (Some(pos), _) if clamped =>
                             if backward { pos.saturating_sub(1) } else { (pos + 1).min(items.len() - 1) },
                         (Some(pos), _) if backward => (pos + items.len() - 1) % items.len(),
                         (Some(pos), _) => (pos + 1) % items.len(),
@@ -541,16 +541,18 @@ impl RuntimeCore {
                 } else { None };
                 if let Some(next) = next {
                     let target = items[next];
-                    let action = (self.roving_follows(g, target) && !self.node_press_disabled(target))
-                        .then(|| self.tree.nodes[target].handlers.on_press.clone())
-                        .flatten();
+                    let moved = target != i;
+                    let move_info = (moved && self.tree.nodes[g].focus.on_group_move.is_some()).then(|| {
+                        self.virtual_focus_group_move_in_group(g, &items, target)
+                            .unwrap_or_else(|| crate::FocusGroupMove {
+                                index: next,
+                                key: self.tree.nodes[target].key.as_deref().map(str::to_owned),
+                            })
+                    });
                     self.focus_and_reveal(app, target, tx);
-                    if let Some(f) = action {
-                        f(app.states(), tx);
-                        if self.is_node_local_only(target) { tx.local_only = true; }
+                    if self.run_focus_group_callbacks(app, g, target, moved, move_info, tx) {
                         return Handled;
                     }
-                    tx.local_only = true;
                     return Local;
                 }
             }
@@ -620,145 +622,86 @@ impl RuntimeCore {
         }
     }
 
-    /// Whether focused non-input control `i` activates on Space key-up rather than key-down.
-    #[inline]
-    pub(in crate::runtime) fn space_activates_on_release(&self, i: usize) -> bool {
-        self.tree.nodes[i]
-            .focus
-            .press_on_space_release
-            .unwrap_or(self.commit.defaults.press_on_space_release)
-    }
-
-    /// Focused inline link index on node `i`, or `None` when no inline link on `i` has focus.
-    #[inline]
-    pub(in crate::runtime) fn focused_link_index_on(&self, i: usize) -> Option<usize> {
-        self.edit.link_focus().filter(|_| self.edit.link_focused(&self.tree.nodes[i]))
-    }
-
-    /// Arms unmodified Space key-down on opted-in focused control `i`, engaging press tracks and
-    /// delivering `on_pressing_change(true)` without firing `on_press`.
-    pub(in crate::runtime) fn arm_space(&mut self, app: &mut dyn AppDriver, i: usize, tx: &mut Tx) -> FocusKeyOutcome {
-        let node = self.tree.nodes[i].id;
-        let link_index = self.focused_link_index_on(i);
-        if self.kbd.armed_space.target() == Some((node, link_index)) {
-            tx.local_only = true;
-            return FocusKeyOutcome::Local;
-        }
-        let mut prev_flags: Option<(bool, bool)> = None;
-        if self.kbd.armed_space.is_held() {
-            let (ran, node_local) = self.disarm_space_in_tx(app, tx);
-            if ran {
-                if node_local { tx.local_only = true; }
-                if tx.live_only { tx.strip_live_only_motion(); }
-                prev_flags = Some(crate::el::take_chain_flags(tx));
+    /// Runs `focus_follows` (`on_press` on `target`, when not press-disabled) and
+    /// `El::on_focus_group_move` on group `g` after roving focus lands on `target`. Returns
+    /// `true` when at least one callback ran (honoring `tx.live_only()` and `tx.local_only()`),
+    /// or `false` for a pure-local focus update.
+    pub(super) fn run_focus_group_callbacks(
+        &mut self,
+        app: &mut dyn AppDriver,
+        g: usize,
+        target: usize,
+        moved: bool,
+        move_info: Option<crate::FocusGroupMove>,
+        tx: &mut Tx,
+    ) -> bool {
+        let action = (self.roving_follows(g, target) && !self.node_press_disabled(target))
+            .then(|| self.tree.nodes[target].handlers.on_press.clone())
+            .flatten();
+        let on_move = if moved {
+            self.tree.nodes[g].focus.on_group_move.clone()
+        } else {
+            None
+        };
+        let mut ran_any = false;
+        if let Some(f) = action {
+            f(app.states(), tx);
+            if self.is_node_local_only(target) {
+                tx.local_only = true;
             }
+            ran_any = true;
         }
-        let pressing_cb = self.tree.nodes[i].handlers.get()
-            .and_then(|h| h.on_pressing_change.clone())
-            .map(|f| (f, self.is_node_local_only(i)));
-        self.kbd.armed_space = focus_machine::ArmedSpace::Held { node, link_index, on_pressing_change: pressing_cb.clone() };
-        let next_ran = if let Some((f, node_local)) = pressing_cb {
-            f(app.states(), true, tx);
-            if node_local { tx.local_only = true; }
-            true
-        } else {
-            false
-        };
-        if let Some(prev) = prev_flags {
-            if next_ran { crate::el::merge_chain_flags(tx, prev); }
-            else { tx.live_only = prev.0; tx.local_only = !prev.0 && prev.1; }
-            FocusKeyOutcome::Handled
-        } else if next_ran {
-            FocusKeyOutcome::Handled
-        } else {
-            tx.local_only = true;
-            FocusKeyOutcome::Local
-        }
-    }
-
-    /// Cancels an armed Space hold on unmodified Escape, consuming Escape before popovers/modals.
-    pub(in crate::runtime) fn cancel_armed_space_on_escape(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx) -> Option<input::KeyOutcome> {
-        let ext_mod = tx.key_modifier_state.hyper() || tx.key_modifier_state.xkb_meta();
-        if ext_mod || ev.key != Key::Escape || ev.mods != crate::Mods::default() || !self.kbd.armed_space.is_held() {
-            return None;
-        }
-        let (ran, node_local) = self.disarm_space_in_tx(app, tx);
-        if ran {
-            if node_local { tx.local_only = true; }
-            Some(input::KeyOutcome::Handled)
-        } else {
-            tx.local_only = true;
-            Some(input::KeyOutcome::Local)
-        }
-    }
-
-    fn take_armed_space_cb(&mut self) -> Option<(crate::el::WindowFocusFn, bool)> {
-        let focus_machine::ArmedSpace::Held { node, on_pressing_change, .. } = std::mem::take(&mut self.kbd.armed_space) else {
-            return None;
-        };
-        self.tree.node_index.get(&node).copied()
-            .filter(|&i| self.tree.nodes.get(i).is_some_and(|n| n.id == node))
-            .and_then(|i| {
-                self.tree.nodes[i].handlers.get()?.on_pressing_change.clone()
-                    .map(|f| (f, self.is_node_local_only(i)))
-            })
-            .or(on_pressing_change)
-    }
-
-    /// Transitions `armed_space` to `Idle` and delivers `on_pressing_change(false)` using `tx`.
-    pub(in crate::runtime) fn disarm_space_in_tx(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> (bool, bool) {
-        let Some((f, node_local)) = self.take_armed_space_cb() else { return (false, true) };
-        f(app.states(), false, tx);
-        (true, node_local)
-    }
-
-    /// Transitions `armed_space` to `Idle` and collects any `on_pressing_change(false)` transaction.
-    pub(in crate::runtime) fn disarm_space_collecting(&mut self, app: &mut dyn AppDriver) -> Option<(bool, bool, Tx)> {
-        let (f, node_local) = self.take_armed_space_cb()?;
-        let mut one = self.transaction(app);
-        f(app.states(), false, &mut one);
-        if node_local { one.local_only = true; }
-        let (dirty, shared) = if std::mem::take(&mut one.live_only) {
-            one.strip_live_only_motion();
-            (false, false)
-        } else {
-            (true, !one.local_only)
-        };
-        Some((dirty, shared, one))
-    }
-
-    /// Transitions `armed_space` to `Idle`, notifying `on_pressing_change(false)` immediately.
-    pub(in crate::runtime) fn disarm_space_notifying(&mut self, app: &mut dyn AppDriver) -> bool {
-        let Some((dirty, shared, mut cb_tx)) = self.disarm_space_collecting(app) else { return false };
-        if dirty { self.commit.dirty = true; }
-        if shared { app.notify_state_changed(); }
-        self.finish_focus_tx(app, &mut cb_tx);
-        dirty
-    }
-
-    /// After a commit, disarms any held Space node that is no longer focused, live, enabled, or opted in.
-    pub(in crate::runtime) fn sync_armed_space(&mut self, app: &mut dyn AppDriver) -> bool {
-        let Some((node, link_index)) = self.kbd.armed_space.target() else { return false };
-        let valid = self.focused_index().filter(|&i| {
-            self.tree.nodes[i].id == node
-                && self.focused_link_index_on(i) == link_index
-                && self.tree.nodes[i].input.is_none()
-                && self.allowed(i)
-                && self.can_focus(i)
-                && !self.node_disabled(i)
-                && !self.subtree_exiting(i)
-                && self.space_activates_on_release(i)
-        });
-        if let Some(i) = valid {
-            let fresh = self.tree.nodes[i].handlers.get()
-                .and_then(|h| h.on_pressing_change.clone())
-                .map(|f| (f, self.is_node_local_only(i)));
-            if let focus_machine::ArmedSpace::Held { on_pressing_change, .. } = &mut self.kbd.armed_space {
-                *on_pressing_change = fresh;
+        if let Some(f) = on_move
+            && let Some(mv) = move_info
+        {
+            if ran_any {
+                let flags = crate::el::take_chain_flags(tx);
+                f(app.states(), mv, tx);
+                if self.is_node_local_only(g) {
+                    tx.local_only = true;
+                }
+                crate::el::merge_chain_flags(tx, flags);
+            } else {
+                f(app.states(), mv, tx);
+                if self.is_node_local_only(g) {
+                    tx.local_only = true;
+                }
             }
-            return false;
+            ran_any = true;
         }
-        self.disarm_space_notifying(app)
+        if !ran_any {
+            tx.local_only = true;
+        }
+        ran_any
+    }
+}
+
+/// Resolves arrow-key direction `(backward, forward)` for roving focus group `group`, honoring
+/// `FocusGroupAxis` (preserving `VERTICAL_ROLES` for `Auto`) and `Flow::Rtl` horizontal mirroring.
+pub(super) fn focus_group_arrow_dir(group: &Node, key: &Key) -> (bool, bool) {
+    // A right-to-left row's first item is at its right: Left goes on to the next.
+    let (back, ahead) = if group.flow() == crate::el::Flow::Rtl {
+        (Key::Right, Key::Left)
+    } else {
+        (Key::Left, Key::Right)
+    };
+    let (use_vertical, use_horizontal) = match group.focus.group_axis {
+        crate::FocusGroupAxis::Auto => (true, !VERTICAL_ROLES.contains(&group.role())),
+        crate::FocusGroupAxis::Horizontal => (false, true),
+        crate::FocusGroupAxis::Vertical => (true, false),
+        crate::FocusGroupAxis::Both => (true, true),
+    };
+    let backward = (use_vertical && *key == Key::Up) || (use_horizontal && *key == back);
+    let forward = (use_vertical && *key == Key::Down) || (use_horizontal && *key == ahead);
+    (backward, forward)
+}
+
+/// Whether roving focus group `group` clamps at its ends instead of wrapping around.
+#[inline]
+pub(super) fn focus_group_clamped(group: &Node) -> bool {
+    match group.focus.group_wrap {
+        Some(wrap) => !wrap,
+        None => CLAMPED_ROLES.contains(&group.role()),
     }
 }
 

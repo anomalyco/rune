@@ -397,7 +397,7 @@ pub(in crate::runtime::paint) fn copy_prev_slices(
             rt.hit.drop_hits.extend(prev.drop.iter().map(|&(id, rect, sq)| (id, sr(rect), seq(sq))));
         }
     }
-    if found_marker {
+    if found_marker || r.has_marker() {
         rt.paint.has_compositor_markers = true;
     }
     if r.capture_slot() != BASE_CAPTURE_SLOT && shift_pt.is_none() {
