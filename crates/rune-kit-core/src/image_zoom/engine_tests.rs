@@ -217,3 +217,113 @@ fn image_zoom_actual_size_and_level_agree_for_tiny_positive_fit_ratio() {
     assert!(z.scale().is_finite() && z.scale() <= z.max_scale());
     assert_eq!(z.level(), 100);
 }
+
+#[test]
+fn image_zoom_measure_in_asymmetric_inset_centres_fit_and_pans_edge_to_edge() {
+    let mut z = ImageZoom::new();
+    let mut tx = Tx::default();
+    z.set_reduced_motion(true);
+
+    // 600x500 pane with asymmetric fit inset [top=12, right=16, bottom=80, left=40].
+    // Available fit rect: x in [40, 584] (w=544, cx=312), y in [12, 420] (h=408, cy=216).
+    let pane = [600.0, 500.0];
+    let inset = [12.0, 16.0, 80.0, 40.0];
+    let (body, fitted) = z.measure_in(pane, inset, [1600.0, 1200.0]);
+    assert_eq!(body, [0.0, 0.0, 600.0, 500.0]);
+    assert!((fitted[0] - 544.0).abs() < 1e-3 && (fitted[1] - 408.0).abs() < 1e-3, "fitted: {fitted:?}");
+
+    let base = z.image_base_rect(body, fitted);
+    let off = z.offset();
+    // fit_bias = [(40 - 16)/2, (12 - 80)/2] = [12, -34].
+    assert!((off[0] - 12.0).abs() < 1e-3 && (off[1] - (-34.0)).abs() < 1e-3, "fit offset: {off:?}");
+    let drawn = [base[0] + off[0], base[1] + off[1], base[2], base[3]];
+    assert!((drawn[0] - 40.0).abs() < 1e-3 && (drawn[1] - 12.0).abs() < 1e-3, "drawn: {drawn:?}");
+    assert!((drawn[0] + drawn[2] - 584.0).abs() < 1e-3 && (drawn[1] + drawn[3] - 420.0).abs() < 1e-3);
+    assert_eq!(z.pan_live().get(), off);
+
+    // hits_image tracks the biased fitted rect (hits biased top-left, misses bottom 80pt inset).
+    assert!(z.hits_image([45.0, 18.0]));
+    assert!(!z.hits_image([300.0, 460.0]));
+
+    // Sweeping scale smoothly from fit (1.0) past the viewport boundary has no jump and never clips
+    // before overflowing.
+    let mut prev_y = z.offset()[1];
+    for step in 1..=30 {
+        let s = 1.0 + step as f32 * 0.02;
+        z.zoom_at(s, [300.0, 250.0], &mut tx);
+        let cur_y = z.offset()[1];
+        assert!(
+            (cur_y - prev_y).abs() < 10.0,
+            "offset jumped at scale {s}: {prev_y} -> {cur_y}",
+        );
+        let h = fitted[1] * s;
+        if h <= pane[1] {
+            let top = (pane[1] - h) / 2.0 + cur_y;
+            let bot = top + h;
+            assert!(top >= -1e-3 && bot <= pane[1] + 1e-3, "clipped while fitting at scale {s}: [{top}, {bot}]");
+        }
+        prev_y = cur_y;
+    }
+
+    // Zoomed past pane: pans edge-to-edge (0..600, 0..500), ignoring the fit-only inset.
+    z.zoom_at(3.0, [300.0, 250.0], &mut tx);
+    let (zw, zh) = (fitted[0] * 3.0, fitted[1] * 3.0);
+    z.pan_by([10_000.0, 10_000.0], &mut tx);
+    let base_z = z.image_base_rect(body, fitted);
+    let off_tl = z.offset();
+    assert!((base_z[0] + off_tl[0]).abs() < 1e-2 && (base_z[1] + off_tl[1]).abs() < 1e-2);
+    z.pan_by([-20_000.0, -20_000.0], &mut tx);
+    let off_br = z.offset();
+    assert!((base_z[0] + off_br[0] + zw - pane[0]).abs() < 1e-2);
+    assert!((base_z[1] + off_br[1] + zh - pane[1]).abs() < 1e-2);
+
+    // Gliding back to fit (reduced_motion = false) settles smoothly at asymmetric fit_bias.
+    z.set_reduced_motion(false);
+    z.fit(&mut tx);
+    assert!(z.gliding());
+    let mut t = 0.0;
+    while z.gliding() && t < 5.0 {
+        t += 1.0 / 60.0;
+        z.poll(t, &mut tx);
+    }
+    assert!(!z.gliding());
+    assert!((z.scale() - 1.0).abs() < 1e-3);
+    assert!((z.offset()[0] - 12.0).abs() < 1e-2 && (z.offset()[1] - (-34.0)).abs() < 1e-2);
+
+    // Non-finite and negative sides clamp cleanly to 0.0 without NaN.
+    let (safe_body, safe_fit) = z.measure_in(
+        [f32::NAN, -10.0],
+        [-5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+        [0.0, f32::NAN],
+    );
+    assert_eq!(safe_body, [0.0, 0.0, 1.0, 1.0]);
+    assert!(safe_fit[0].is_finite() && safe_fit[1].is_finite());
+    assert!(z.offset().iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn image_zoom_pane_key_consumes_escape_only_when_zoomed() {
+    let mut z = ImageZoom::new();
+    let mut tx = Tx::default();
+    z.set_reduced_motion(true);
+    z.measure_in([600.0, 400.0], [12.0; 4], [1600.0, 1200.0]);
+    let cmd = Mods { cmd: true, ..Mods::default() };
+
+    // At fit: Escape is NOT consumed so enclosing dialogs/popovers still receive it.
+    assert!(!z.pane_key(&KeyEvent { key: Key::Escape, mods: Mods::default() }, &mut tx));
+    assert!(!z.pane_key(&KeyEvent { key: Key::Right, mods: Mods::default() }, &mut tx));
+
+    // Cmd+= zooms in and consumes; Escape while zoomed consumes and fits back; next Escape passes.
+    assert!(z.pane_key(&KeyEvent { key: Key::Command('='), mods: cmd }, &mut tx));
+    assert!(z.zoomed() && z.owns_escape());
+    assert!(z.pane_key(&KeyEvent { key: Key::Escape, mods: Mods::default() }, &mut tx));
+    assert!(!z.zoomed() && !z.owns_escape());
+    assert!(!z.pane_key(&KeyEvent { key: Key::Escape, mods: Mods::default() }, &mut tx));
+
+    // Cmd+-, Cmd+0, and bare '0' are consumed cleanly.
+    assert!(z.pane_key(&KeyEvent { key: Key::Command('+'), mods: cmd }, &mut tx));
+    assert!(z.pane_key(&KeyEvent { key: Key::Command('-'), mods: cmd }, &mut tx));
+    assert!(z.pane_key(&KeyEvent { key: Key::Command('+'), mods: cmd }, &mut tx));
+    assert!(z.pane_key(&KeyEvent { key: Key::Text("0".into()), mods: Mods::default() }, &mut tx));
+    assert!(!z.zoomed());
+}

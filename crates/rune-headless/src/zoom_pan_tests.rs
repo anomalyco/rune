@@ -383,3 +383,82 @@ fn discrete_magnify_ticks_reciprocal_stepping_and_wheel_mode_precedence() {
     assert!(close(z.scale(), 1.0));
     assert!(close(z.resolved().1[1], pan0[1] + 40.0));
 }
+
+#[test]
+fn bounded_to_viewport_fits_padded_room_and_clamps_to_unpadded_viewport() {
+    let mut tx = Tx::default();
+    let pad = 24.0;
+    let base = ZoomPanGeom {
+        content: [800.0, 600.0],
+        viewport: [400.0, 300.0],
+        padding: pad,
+        min_scale: 0.1,
+        max_scale: 8.0,
+        grows: false,
+        bounds: CanvasBounds::BoundedToViewport,
+    };
+
+    // Fit & Fill use padded room() = [352, 252].
+    assert!(close(base.fit_scale_with(ZoomFitMode::Fit, QuarterTurn::Zero), 252.0 / 600.0));
+    assert!(close(base.fit_scale_with(ZoomFitMode::Fill, QuarterTurn::Zero), 352.0 / 800.0));
+    assert!(close(base.fit_scale_with(ZoomFitMode::Fit, QuarterTurn::Cw90), 252.0 / 800.0));
+
+    // fit_rect_rotated fits the world rect inside padded room() while clamping pan to viewport_room.
+    let (rect_scale, _) = base.fit_rect_rotated([100.0, 50.0, 352.0, 252.0], QuarterTurn::Zero);
+    assert!(close(rect_scale, 1.0));
+
+    // Between padded room (352x252) and full viewport (400x300), scale = 0.475 -> 380x285:
+    // Bounded overflows and pans, while BoundedToViewport neither overflows nor pans.
+    let mid_scale = 0.475;
+    let bounded = ZoomPanGeom { bounds: CanvasBounds::Bounded, ..base };
+    assert!(bounded.overflows(mid_scale));
+    assert!(!base.overflows(mid_scale));
+    assert_eq!(base.clamp_pan(mid_scale, [200.0, -200.0]), [0.0, 0.0]);
+
+    // Above full viewport across all QuarterTurn rotations, pan clamps edge-to-edge to [400, 300].
+    for turn in [QuarterTurn::Zero, QuarterTurn::Cw90, QuarterTurn::Cw180, QuarterTurn::Cw270] {
+        let rot = base.rotated_content(turn);
+        let scale = 1.0;
+        assert!(base.overflows_rotated(scale, turn));
+        let clamped = base.clamp_pan_rotated(scale, [10_000.0, -10_000.0], turn);
+        let lim_x = ((rot[0] * scale - base.viewport[0]) / 2.0).max(0.0);
+        let lim_y = ((rot[1] * scale - base.viewport[1]) / 2.0).max(0.0);
+        assert!(close(clamped[0], lim_x) && close(clamped[1], -lim_y), "{turn:?}: {clamped:?}");
+
+        let rect = base.content_rect_rotated(scale, clamped, turn);
+        assert!(close(rect[0], 0.0), "{turn:?}: left edge must reach 0.0, got {rect:?}");
+        assert!(close(rect[1] + rect[3], base.viewport[1]), "{turn:?}: bottom edge must reach viewport height, got {rect:?}");
+    }
+
+    // Exact parity with Bounded when padding == 0.0 across all QuarterTurn rotations.
+    let zero_pad_v = ZoomPanGeom { padding: 0.0, bounds: CanvasBounds::BoundedToViewport, ..base };
+    let zero_pad_b = ZoomPanGeom { padding: 0.0, bounds: CanvasBounds::Bounded, ..base };
+    for turn in [QuarterTurn::Zero, QuarterTurn::Cw90, QuarterTurn::Cw180, QuarterTurn::Cw270] {
+        for scale in [0.25, 0.5, 0.75, 1.5] {
+            assert_eq!(
+                zero_pad_v.overflows_rotated(scale, turn),
+                zero_pad_b.overflows_rotated(scale, turn),
+            );
+            assert_eq!(
+                zero_pad_v.clamp_pan_rotated(scale, [500.0, -350.0], turn),
+                zero_pad_b.clamp_pan_rotated(scale, [500.0, -350.0], turn),
+            );
+        }
+    }
+
+    // Zero false overflows() on [0, 0] frame 0 with default 1x1 content and positive padding.
+    let frame0 = ZoomPanGeom {
+        padding: 16.0,
+        bounds: CanvasBounds::BoundedToViewport,
+        ..ZoomPanGeom::default()
+    };
+    assert!(!frame0.overflows(frame0.fit_scale()));
+    let mut z = ZoomPan::new();
+    z.measure(base);
+    assert!(!z.overflows());
+    z.zoom_at(1.0, [200.0, 150.0], &mut tx);
+    assert!(z.overflows());
+    assert!(z.pan_by([10_000.0, 10_000.0], &mut tx));
+    let r = z.content_rect();
+    assert!(close(r[0], 0.0) && close(r[1], 0.0), "edge-to-edge top-left: {r:?}");
+}
