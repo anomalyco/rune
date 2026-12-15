@@ -21,9 +21,8 @@ pub(super) type FitWithFn<S> = Rc<dyn Fn(&mut S, &str, ColumnFit, &mut Tx)>;
 const MAX_MEASURE_BYTES: usize = 8192;
 /// Tables with at most this many rows measure every row; larger tables sample an O(window) slice.
 const FULL_SCAN_LIMIT: usize = 128;
-/// Radial index search radius around [`TableState::built_row_hint`](super::TableState) when
-/// resolving a live virtual-list anchor key back to its row index.
-const ANCHOR_RADIAL_RADIUS: usize = 256;
+/// Hard cap on `row_id` probes while resolving a live virtual-list anchor key back to its index.
+const MAX_ANCHOR_PROBES: usize = 512;
 /// Extra rows sampled above and below the estimated viewport window on large tables.
 const WINDOW_MARGIN: usize = 16;
 
@@ -135,20 +134,20 @@ impl<S: 'static> FitDoubleClick<S> {
         tx: &mut Tx,
     ) {
         let count = (self.len)(s);
-        let (is_sorted, built_hint, viewport, row_h) = {
+        let (is_sorted, built_window, viewport, row_h) = {
             let st = (self.get)(s);
             let rh = if st.row_height > 0.0 { st.row_height } else { target.style.row_height };
             (
                 st.sort().is_some_and(|(id, _)| id == left.id),
-                st.built_row_hint.get(),
+                st.built_row_window(count),
                 st.viewport,
                 rh,
             )
         };
         let s_ref: &S = &*s;
         let anchor_idx = anchor_id
-            .and_then(|id| resolve_anchor_index(id, built_hint, count, &|i| (self.row_id)(s_ref, i)));
-        let range = sample_row_range(count, anchor_idx, built_hint, viewport, row_h);
+            .and_then(|id| resolve_anchor_index(id, built_window, count, &|i| (self.row_id)(s_ref, i)));
+        let range = sample_row_range(count, anchor_idx, built_window, viewport, row_h);
         let fit = measure_column_with_range(
             s,
             left,
@@ -198,40 +197,59 @@ fn measure_unwrapped(s: &str, font: TextStyle) -> f32 {
     if w.is_finite() { w.max(0.0).ceil() } else { 0.0 }
 }
 
-fn resolve_anchor_index<'a>(
+pub(super) fn resolve_anchor_index<'a>(
     anchor_id: &str,
-    hint: usize,
+    built_window: Option<(usize, usize)>,
     count: usize,
     row_id: &impl Fn(usize) -> Cow<'a, str>,
 ) -> Option<usize> {
     if count == 0 {
         return None;
     }
-    if hint < count {
-        if row_id(hint).as_ref() == anchor_id {
-            return Some(hint);
+    let (first, last) = match built_window {
+        Some((f, l)) if f <= l && f < count => (f, l.min(count - 1)),
+        _ => {
+            let end = count.min(MAX_ANCHOR_PROBES);
+            return (0..end).find(|&i| row_id(i).as_ref() == anchor_id);
         }
-        for d in 1..=ANCHOR_RADIAL_RADIUS {
-            if let Some(lo) = hint.checked_sub(d)
-                && row_id(lo).as_ref() == anchor_id
-            {
+    };
+    let mid = first + (last - first) / 2;
+    let mut probes = 1usize;
+    if row_id(mid).as_ref() == anchor_id {
+        return Some(mid);
+    }
+    let max_d = (mid - first).max(last - mid);
+    for d in 1..=max_d {
+        if let Some(lo) = mid.checked_sub(d)
+            && lo >= first
+        {
+            if probes >= MAX_ANCHOR_PROBES {
+                break;
+            }
+            probes += 1;
+            if row_id(lo).as_ref() == anchor_id {
                 return Some(lo);
             }
-            if let Some(hi) = hint.checked_add(d)
-                && hi < count
-                && row_id(hi).as_ref() == anchor_id
-            {
+        }
+        if let Some(hi) = mid.checked_add(d)
+            && hi <= last
+        {
+            if probes >= MAX_ANCHOR_PROBES {
+                break;
+            }
+            probes += 1;
+            if row_id(hi).as_ref() == anchor_id {
                 return Some(hi);
             }
         }
     }
-    (0..count).find(|&i| row_id(i).as_ref() == anchor_id)
+    None
 }
 
-fn sample_row_range(
+pub(super) fn sample_row_range(
     count: usize,
     anchor_idx: Option<usize>,
-    built_hint: usize,
+    built_window: Option<(usize, usize)>,
     viewport_h: f32,
     row_h: f32,
 ) -> Range<usize> {
@@ -240,20 +258,26 @@ fn sample_row_range(
     }
     let row_h = if row_h.is_finite() && row_h > 0.0 { row_h } else { 28.0 };
     let visible = if viewport_h.is_finite() && viewport_h > 0.0 {
-        (viewport_h / row_h).ceil().max(1.0) as usize
+        let raw = (viewport_h / row_h).ceil();
+        if raw.is_finite() {
+            raw.clamp(1.0, FULL_SCAN_LIMIT as f32) as usize
+        } else {
+            FULL_SCAN_LIMIT
+        }
     } else {
         32
     };
-    let span = (visible + 2 * WINDOW_MARGIN).min(FULL_SCAN_LIMIT);
+    let span = visible.saturating_add(2usize.saturating_mul(WINDOW_MARGIN)).min(FULL_SCAN_LIMIT);
     let start = if let Some(anchor) = anchor_idx {
         let before = WINDOW_MARGIN.min(span.saturating_sub(visible));
         anchor.saturating_sub(before).min(count.saturating_sub(span))
-    } else if built_hint < count {
-        built_hint.saturating_sub(span / 2).min(count.saturating_sub(span))
+    } else if let Some((first, last)) = built_window {
+        let mid = first + (last - first) / 2;
+        mid.saturating_sub(span / 2).min(count.saturating_sub(span))
     } else {
         0
     };
-    let end = (start + span).min(count);
+    let end = start.saturating_add(span).min(count);
     start..end
 }
 
@@ -389,7 +413,7 @@ impl<S: 'static> Table<S> {
         };
         let count = (self.handlers.len)(s);
         let row_h = if state.row_height > 0.0 { state.row_height } else { style.row_height };
-        let range = sample_row_range(count, None, state.built_row_hint.get(), state.viewport, row_h);
+        let range = sample_row_range(count, None, state.built_row_window(count), state.viewport, row_h);
         Some(measure_column_with_range(
             s,
             col,

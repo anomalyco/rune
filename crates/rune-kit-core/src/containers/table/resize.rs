@@ -16,12 +16,27 @@ pub(super) struct ResizeDrag {
     moved: bool,
 }
 
-/// Final committed column widths produced when a header-divider resize drag finishes without
-/// cancellation and at least one column's explicit width override changed.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Final committed `(column_id, width)` pairs produced when a header-divider resize drag finishes
+/// without cancellation and at least one column's explicit width override changed.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct ResizeEnd {
-    pub(super) left: Option<f32>,
-    pub(super) right: Option<f32>,
+    pub(super) left: Option<(String, f32)>,
+    pub(super) right: Option<(String, f32)>,
+}
+
+fn drag_matches_columns(
+    drag: &ResizeDrag,
+    left: &TableColumn,
+    right: Option<&TableColumn>,
+) -> bool {
+    if drag.left.id != left.id || !left.resizable {
+        return false;
+    }
+    match (&drag.right, right) {
+        (Some(r_drag), Some(r_col)) => r_drag.id == r_col.id && r_col.resizable,
+        (None, None) => true,
+        (Some(_), None) | (None, Some(_)) => false,
+    }
 }
 
 fn pair_resize_delta(
@@ -91,7 +106,7 @@ fn apply_resize_step(
     dx: f32,
 ) {
     match (&drag.right, right) {
-        (Some(r_drag), Some(r_col)) => {
+        (Some(r_drag), Some(r_col)) if r_drag.id == r_col.id => {
             let delta = pair_resize_delta(
                 drag.left.from,
                 left.min,
@@ -181,6 +196,13 @@ impl TableState {
         restore_width_in_place(&mut self.widths, id, restore);
     }
 
+    fn restore_drag(&mut self, drag: &ResizeDrag) {
+        self.restore_column_width(&drag.left.id, drag.left.restore);
+        if let Some(r) = &drag.right {
+            self.restore_column_width(&r.id, r.restore);
+        }
+    }
+
     pub(super) fn reset_divider_widths(&mut self, left: &str, right: Option<&str>) {
         self.reset_column_width(left);
         if let Some(right) = right {
@@ -216,6 +238,12 @@ impl TableState {
                 let Some(drag) = self.resize.moved(d.window_point()) else {
                     return ResizeEnd::default();
                 };
+                if !drag_matches_columns(drag, left, right) {
+                    if let Some(released) = self.resize.release() {
+                        self.restore_drag(&released);
+                    }
+                    return ResizeEnd::default();
+                }
                 drag.moved = true;
                 apply_resize_step(&mut self.widths, drag, left, right, d.dx);
                 ResizeEnd::default()
@@ -224,11 +252,8 @@ impl TableState {
                 let Some(drag) = self.resize.release() else {
                     return ResizeEnd::default();
                 };
-                if d.cancelled() {
-                    self.restore_column_width(&drag.left.id, drag.left.restore);
-                    if let Some(r) = &drag.right {
-                        self.restore_column_width(&r.id, r.restore);
-                    }
+                if d.cancelled() || !drag_matches_columns(&drag, left, right) {
+                    self.restore_drag(&drag);
                     return ResizeEnd::default();
                 }
                 if drag.moved || (d.dx.is_finite() && d.dx != 0.0) {
@@ -238,9 +263,11 @@ impl TableState {
                     let after = self.column_width(id);
                     if after != restore { after } else { None }
                 };
+                let left_end = changed(&drag.left.id, drag.left.restore);
+                let right_end = drag.right.as_ref().and_then(|r| changed(&r.id, r.restore));
                 ResizeEnd {
-                    left: changed(&drag.left.id, drag.left.restore),
-                    right: drag.right.as_ref().and_then(|r| changed(&r.id, r.restore)),
+                    left: left_end.map(|w| (drag.left.id, w)),
+                    right: drag.right.zip(right_end).map(|(r, w)| (r.id, w)),
                 }
             }
         }

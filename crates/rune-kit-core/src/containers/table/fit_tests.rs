@@ -9,6 +9,7 @@ use std::rc::Rc;
 use rune::runtime::ElementInfo;
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el};
 
+use super::fit::{resolve_anchor_index, sample_row_range};
 use super::{Cell, ColumnFit, SortDir, Table, TableColumn, TableRowNesting, TableState, TableStyle};
 use crate::Kit;
 
@@ -387,44 +388,112 @@ fn tree_indent_spanned_skip_and_explicit_fit_width_hints() {
 }
 
 #[test]
-fn virtual_100k_rows_fits_visible_window_on_same_frame_in_bounded_cell_calls() {
+fn mid_drag_right_neighbor_hide_or_reorder_restores_without_corrupting_or_firing_resize_end() {
+    let mut rt = drag_runtime();
+
+    // 1. Hide original right neighbor ("path") mid-drag so "time" becomes adjacent to "host".
+    let h = handle_rect(&rt, "Resize Host");
+    let (x, y) = (h[0] + h[2] * 0.5, h[1] + h[3] * 0.5);
+    rt.pointer_down(x, y);
+    rt.frame(0.0);
+    rt.pointer_move(x + 40.0, y);
+    rt.frame(0.0);
+    assert!(rt.state.table.is_resizing());
+    assert_eq!(rt.state.table.resizing_columns(), Some(("host", Some("path"))));
+    assert!(rt.state.table.column_width("host").is_some());
+    assert!(rt.state.table.column_width("path").is_some());
+
+    rt.update(|s, _| s.table.hide_column("path"));
+    rt.frame(0.0);
+
+    rt.pointer_move(x + 55.0, y);
+    rt.frame(0.0);
+    rt.pointer_up(x + 55.0, y);
+    rt.frame(0.0);
+    assert!(!rt.state.table.is_resizing());
+    assert_eq!(rt.state.table.resizing_columns(), None);
+    assert_eq!(rt.state.table.column_width("host"), None, "left column width must restore on mismatch");
+    assert_eq!(rt.state.table.column_width("path"), None, "original right width must restore on mismatch");
+    assert_eq!(rt.state.table.column_width("time"), None, "replacement right neighbor must stay untouched");
+    assert!(rt.state.resize_ends.is_empty(), "mid-drag hide mismatch must not fire on_column_resize_end");
+
+    // 2. Reorder original right neighbor ("path") away mid-drag immediately before Phase::Up.
+    rt.update(|s, _| s.table.show_column("path"));
+    rt.frame(0.0);
+    rt.frame(1.0);
+    let h = handle_rect(&rt, "Resize Host");
+    let (x, y) = (h[0] + h[2] * 0.5, h[1] + h[3] * 0.5);
+    rt.pointer_down(x, y);
+    rt.frame(0.0);
+    rt.pointer_move(x + 30.0, y);
+    rt.frame(0.0);
+    assert!(rt.state.table.column_width("host").is_some());
+    assert!(rt.state.table.column_width("path").is_some());
+
+    rt.update(|s, _| s.table.set_column_order(["num", "host", "time", "path"]));
+    rt.frame(0.0);
+    // Release directly without another Phase::Move.
+    rt.pointer_up(x + 30.0, y);
+    rt.frame(0.0);
+    assert!(!rt.state.table.is_resizing());
+    assert_eq!(rt.state.table.resizing_columns(), None);
+    assert_eq!(rt.state.table.column_width("host"), None);
+    assert_eq!(rt.state.table.column_width("path"), None);
+    assert_eq!(rt.state.table.column_width("time"), None);
+    assert!(rt.state.resize_ends.is_empty(), "mid-drag reorder mismatch must not fire on_column_resize_end");
+}
+
+#[test]
+fn virtual_100k_rows_fits_visible_window_on_same_frame_in_bounded_cell_and_row_id_calls() {
     const TARGET_ROW: usize = 50_005;
     const TARGET_TEXT: &str = "row-50005-extraordinarily-wide-virtual-telemetry-payload-value";
 
     struct BigApp {
         table: TableState,
         cell_calls: Rc<StdCell<usize>>,
+        row_id_calls: Rc<StdCell<usize>>,
         fit_calls_at_hook: Option<usize>,
+        row_id_calls_at_hook: Option<usize>,
         fits: Vec<(String, ColumnFit)>,
+    }
+
+    fn build_big_table(
+        cell_calls: Rc<StdCell<usize>>,
+        row_id_calls: Rc<StdCell<usize>>,
+    ) -> Table<BigApp> {
+        Table::new(
+            |s: &BigApp| &s.table,
+            |s: &mut BigApp| &mut s.table,
+            |_: &BigApp| 100_000,
+            move |_: &BigApp, i| {
+                row_id_calls.set(row_id_calls.get() + 1);
+                Cow::Owned(format!("r-{i}"))
+            },
+        )
+        .column(TableColumn::new("msg", "Message").width(80.0).min(48.0).max(600.0))
+        .column(TableColumn::new("val", "Value").width(80.0))
+        .cell(move |_: &BigApp, i, col| {
+            cell_calls.set(cell_calls.get() + 1);
+            if col == "msg" && i == TARGET_ROW {
+                Cell::text(TARGET_TEXT)
+            } else {
+                Cell::text("ok")
+            }
+        })
+        .fit_on_double_click(true)
+        .on_column_fit_with(|s: &mut BigApp, col, fit, _| {
+            s.fit_calls_at_hook = Some(s.cell_calls.get());
+            s.row_id_calls_at_hook = Some(s.row_id_calls.get());
+            s.fits.push((col.to_owned(), fit));
+        })
     }
 
     fn view(s: &BigApp, _: &mut Cx<BigApp>) -> El {
         let k = Kit::neutral(true);
-        let calls = s.cell_calls.clone();
         col().size(700.0, 240.0).child(
-            Table::new(
-                |s: &BigApp| &s.table,
-                |s: &mut BigApp| &mut s.table,
-                |_: &BigApp| 100_000,
-                |_: &BigApp, i| Cow::Owned(format!("r-{i}")),
-            )
-            .column(TableColumn::new("msg", "Message").width(80.0).min(48.0).max(600.0))
-            .column(TableColumn::new("val", "Value").width(80.0))
-            .cell(move |_: &BigApp, i, col| {
-                calls.set(calls.get() + 1);
-                if col == "msg" && i == TARGET_ROW {
-                    Cell::text(TARGET_TEXT)
-                } else {
-                    Cell::text("ok")
-                }
-            })
-            .fit_on_double_click(true)
-            .on_column_fit_with(|s: &mut BigApp, col, fit, _| {
-                s.fit_calls_at_hook = Some(s.cell_calls.get());
-                s.fits.push((col.to_owned(), fit));
-            })
-            .build(s, &k)
-            .h(240.0),
+            build_big_table(s.cell_calls.clone(), s.row_id_calls.clone())
+                .build(s, &k)
+                .h(240.0),
         )
     }
 
@@ -432,7 +501,9 @@ fn virtual_100k_rows_fits_visible_window_on_same_frame_in_bounded_cell_calls() {
         BigApp {
             table: TableState::new(),
             cell_calls: Rc::new(StdCell::new(0)),
+            row_id_calls: Rc::new(StdCell::new(0)),
             fit_calls_at_hook: None,
+            row_id_calls_at_hook: None,
             fits: Vec::new(),
         },
         view,
@@ -442,19 +513,39 @@ fn virtual_100k_rows_fits_visible_window_on_same_frame_in_bounded_cell_calls() {
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
 
-    let row_h = TableStyle::from_kit(&Kit::neutral(true)).row_height;
-    rt.update(move |_, tx| tx.scroll_to_instant("table/viewport", 0.0, 50_000.0 * row_h));
+    let k = Kit::neutral(true);
+    let style = TableStyle::from_kit(&k);
+    let want_min = 2.0 * style.cell_pad + rune::text::measure(TARGET_TEXT, &[], style.font, None).0.ceil();
+
+    rt.update(move |_, tx| tx.scroll_to_instant("table/viewport", 0.0, 50_000.0 * style.row_height));
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
 
+    // 1. Direct `measure_column_fit` on a scrolled 100k-row table centers on the built window
+    //    midpoint (inside the visible viewport) and fits row 50,005 in O(window) work.
     rt.state.cell_calls.set(0);
+    rt.state.row_id_calls.set(0);
+    let direct_fit = build_big_table(rt.state.cell_calls.clone(), rt.state.row_id_calls.clone())
+        .measure_column_fit(&rt.state, &k, "msg")
+        .expect("direct measure_column_fit");
+    assert!(direct_fit.sampled_rows <= 128, "direct sample must stay <= 128, got {}", direct_fit.sampled_rows);
+    assert!(rt.state.cell_calls.get() <= 128, "direct cell calls must stay <= 128");
+    assert_eq!(rt.state.row_id_calls.get(), 0, "direct measure_column_fit needs zero row_id probes");
+    assert!(
+        direct_fit.suggested >= want_min,
+        "direct measure_column_fit ({}) must cover scrolled row 50,005 ({want_min})",
+        direct_fit.suggested
+    );
+
+    // 2. Double-click fit resolves anchor and commits on the same frame with bounded cell & row_id calls.
+    rt.state.cell_calls.set(0);
+    rt.state.row_id_calls.set(0);
     let h = handle_rect(&rt, "Resize Message");
     let (x, y) = (h[0] + h[2] * 0.5, h[1] + h[3] * 0.5);
     for _ in 0..2 {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
     }
-    // Single frame: read_anchor resolves and commits the fitted width on the same frame.
     rt.frame(0.0);
 
     assert_eq!(rt.state.fits.len(), 1, "double-click must fit on the same frame");
@@ -462,14 +553,14 @@ fn virtual_100k_rows_fits_visible_window_on_same_frame_in_bounded_cell_calls() {
     assert_eq!(col_id, "msg");
     assert!(fit.sampled_rows <= 128, "expected O(window) sample, got {}", fit.sampled_rows);
     let hook_calls = rt.state.fit_calls_at_hook.expect("fit hook ran");
+    let hook_row_ids = rt.state.row_id_calls_at_hook.expect("row_id count recorded");
     assert!(hook_calls <= 200, "fit measurement must use <= 200 cell calls, got {hook_calls}");
+    assert!(hook_row_ids <= 512, "anchor lookup must use <= 512 row_id calls, got {hook_row_ids}");
     let total_calls = rt.state.cell_calls.get();
+    let total_row_ids = rt.state.row_id_calls.get();
     assert!(total_calls <= 200, "same-frame fit + render must stay <= 200 cell calls, got {total_calls}");
+    assert!(total_row_ids <= 512, "same-frame fit + render must stay <= 512 row_id calls, got {total_row_ids}");
     assert_eq!(rt.state.table.column_width("msg"), Some(fit.suggested));
-
-    let k = Kit::neutral(true);
-    let style = TableStyle::from_kit(&k);
-    let want_min = 2.0 * style.cell_pad + rune::text::measure(TARGET_TEXT, &[], style.font, None).0.ceil();
     assert!(
         fit.suggested >= want_min,
         "fitted width {} must cover row 50,005 ({want_min})",
@@ -478,4 +569,31 @@ fn virtual_100k_rows_fits_visible_window_on_same_frame_in_bounded_cell_calls() {
     let target_el = find_all(&rt, |e| e.text.as_deref() == Some(TARGET_TEXT));
     assert_eq!(target_el.len(), 1, "row 50,005 mounted in viewport");
     assert!(!target_el[0].text_cut, "row 50,005 must not truncate on the same frame after fit");
+}
+
+#[test]
+fn anchor_lookup_never_scans_unbounded_and_tiny_row_height_clamps_without_overflow() {
+    // Anchor miss inside a 100k-row table stays strictly bounded (<= 512 row_id probes).
+    let probes = StdCell::new(0usize);
+    let miss = resolve_anchor_index("missing", Some((49_980, 50_024)), 100_000, &|i| {
+        probes.set(probes.get() + 1);
+        Cow::Owned(format!("r-{i}"))
+    });
+    assert_eq!(miss, None);
+    assert!(probes.get() <= 512, "windowed anchor miss must probe <= 512 rows, got {}", probes.get());
+
+    probes.set(0);
+    let miss_no_window = resolve_anchor_index("missing", None, 100_000, &|i| {
+        probes.set(probes.get() + 1);
+        Cow::Owned(format!("r-{i}"))
+    });
+    assert_eq!(miss_no_window, None);
+    assert!(probes.get() <= 512, "unbuilt anchor miss must probe <= 512 rows, got {}", probes.get());
+
+    // Tiny positive row_height values saturate/clamp cleanly without usize::MAX overflow.
+    for tiny in [f32::MIN_POSITIVE, 1e-30, 1e-12] {
+        let r = sample_row_range(100_000, None, Some((49_980, 50_024)), 240.0, tiny);
+        assert!(r.len() <= 128, "tiny row_height={tiny}: len={}", r.len());
+        assert!(r.contains(&50_002), "tiny row_height={tiny}: range {r:?} must center on midpoint 50,002");
+    }
 }

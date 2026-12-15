@@ -285,9 +285,12 @@ pub struct TableState {
     pub(super) anchor: Option<String>,
     /// Where the anchor's row was last seen, to extend selections without a scan.
     pub(super) anchor_hint: std::cell::Cell<usize>,
-    /// Most recently built virtual row index, used as a radial search seed when resolving live
-    /// scroll anchors during O(window) column fit without attaching scroll listeners.
-    pub(super) built_row_hint: std::cell::Cell<usize>,
+    /// Monotonic counter bumped per [`Table::build`](super::Table::build) so `built_window` resets
+    /// cleanly on each committed view build without requiring `&mut TableState`.
+    built_gen: std::cell::Cell<u64>,
+    /// `(build_gen, first_row, last_row)` built by `virtual_rows` for the active window, bounded
+    /// in span so anchor lookup and midpoint sampling stay strictly O(1) without scroll listeners.
+    built_window: std::cell::Cell<(u64, usize, usize)>,
     pub(super) viewport: f32,
     pub(super) row_height: f32,
     pub(super) columns: window::ColumnWindow,
@@ -317,7 +320,8 @@ impl TableState {
             cursor_hint: std::cell::Cell::new(0),
             anchor: None,
             anchor_hint: std::cell::Cell::new(0),
-            built_row_hint: std::cell::Cell::new(usize::MAX),
+            built_gen: std::cell::Cell::new(0),
+            built_window: std::cell::Cell::new((0, usize::MAX, 0)),
             viewport: 0.0,
             row_height: 28.0,
             columns: window::ColumnWindow::default(),
@@ -596,5 +600,48 @@ impl TableState {
 
     pub(super) fn set_focused_column(&mut self, id: &str, within: bool, in_base_window: bool, tx: &mut Tx) {
         self.columns.set_focused_column(id, within, in_base_window, tx);
+    }
+
+    pub(super) fn next_built_gen(&self) -> u64 {
+        let next = self.built_gen.get().wrapping_add(1);
+        self.built_gen.set(next);
+        next
+    }
+
+    pub(super) fn note_built_row(&self, build_gen: u64, i: usize) {
+        const MAX_BUILT_SPAN: usize = 255;
+        let (cur_gen, first, last) = self.built_window.get();
+        let next = if cur_gen != build_gen || first == usize::MAX {
+            (build_gen, i, i)
+        } else if i > last {
+            if i - last > MAX_BUILT_SPAN {
+                (build_gen, i, i)
+            } else {
+                let new_first = first.max(i.saturating_sub(MAX_BUILT_SPAN));
+                (build_gen, new_first, i)
+            }
+        } else if i < first {
+            if first - i > MAX_BUILT_SPAN {
+                (build_gen, i, i)
+            } else {
+                let new_last = last.min(i.saturating_add(MAX_BUILT_SPAN));
+                (build_gen, i, new_last)
+            }
+        } else {
+            (build_gen, first, last)
+        };
+        self.built_window.set(next);
+    }
+
+    pub(super) fn built_row_window(&self, count: usize) -> Option<(usize, usize)> {
+        if count == 0 {
+            return None;
+        }
+        let (_, first, last) = self.built_window.get();
+        if first == usize::MAX || first >= count {
+            return None;
+        }
+        let last = last.min(count - 1);
+        (first <= last).then_some((first, last))
     }
 }

@@ -39,6 +39,7 @@ pub(super) struct RowSpec {
     pub(super) hover_motion: Option<(Anim, Anim)>,
     pub(super) tree: Option<TreeVisuals>,
     pub(super) auto_row_height: bool,
+    pub(super) built_gen: u64,
 }
 
 pub(super) trait TableBind {
@@ -144,12 +145,12 @@ impl<S: 'static> TableBind for TableHandlers<S> {
                 if let Some(f) = &on_resize_end {
                     let mut buf: [(&str, f32); 2] = [("", 0.0); 2];
                     let mut n = 0;
-                    if let Some(w) = end.left {
-                        buf[n] = (left_drag.id.as_str(), w);
+                    if let Some((ref id, w)) = end.left {
+                        buf[n] = (id.as_str(), w);
                         n += 1;
                     }
-                    if let (Some(r), Some(w)) = (right_drag.as_ref(), end.right) {
-                        buf[n] = (r.id.as_str(), w);
+                    if let Some((ref id, w)) = end.right {
+                        buf[n] = (id.as_str(), w);
                         n += 1;
                     }
                     if n > 0 {
@@ -187,7 +188,7 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         let auto_row_height = spec.auto_row_height;
         let build_row = move |s: &S, i: usize| -> El {
             let st = get(s);
-            st.built_row_hint.set(i);
+            st.note_built_row(spec.built_gen, i);
             let id = row_id(s, i);
             let resolved_h = resolve_row_height(row_heights_build.as_ref().map(|f| f(s, i)), auto_row_height, row_height);
             let focus_gm = get_mut.clone();
@@ -420,6 +421,7 @@ impl TableCore {
         let header = header_row(k, state, &layout, &plan, &style, bind, tree.as_ref(), rows_path.as_ref(), custom_header);
         let Layout { columns, sizes, .. } = layout;
         let rows_base = col().key("rows").w_full().growth(GrowthSpec::default()).selection_group(selectable_cells);
+        let built_gen = state.next_built_gen();
         let mut rows = bind.bind_virtual_rows(
             rows_base,
             count,
@@ -427,6 +429,7 @@ impl TableCore {
                 cols: columns, sizes, plan: Rc::clone(&plan), style, bg: k.c.bg_base,
                 zebra, cursor_outline, selectable_cells, selection: k.selection(),
                 focus: k.c.border_focus, hover_motion: k.motion.hover, tree, auto_row_height,
+                built_gen,
             },
         );
         if let Some((overscan, edge)) = virtual_overscan {
