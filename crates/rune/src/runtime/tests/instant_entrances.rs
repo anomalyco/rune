@@ -162,7 +162,7 @@ fn mount_whole_route_switch_lands_initial_subtree_and_animates_later_entrances()
         s.later_delayed = true;
         s.stream.push_str(" more words");
     });
-    rt.frame(2.0 / 120.0);
+    rt.frame(1.0 / 120.0);
 
     let lp = info_of(&rt, "later-plain").unwrap();
     assert!(lp.opacity < 0.5, "later plain child must fade in: {}", lp.opacity);
@@ -177,13 +177,13 @@ fn mount_whole_route_switch_lands_initial_subtree_and_animates_later_entrances()
     assert_eq!(phase_of(&rt, "later-delayed"), Some(PresencePhase::Entering));
     assert!(reveal_fading_of(&rt, "stream"), "later appended words must reveal-animate");
 
-    // Removing a child later still plays its exit transition.
+    // Removing a child later still plays its exit transition (`frame` takes elapsed dt).
     rt.frame(0.5);
     rt.update(|s, tx| {
         tx.animated();
         s.later_plain = false;
     });
-    rt.frame(0.5 + 1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
     let gone = info_of(&rt, "later-plain").expect("later-plain still fading out");
     assert!(gone.exiting && gone.opacity < 1.0, "later child exit must still fade");
 }
@@ -206,7 +206,7 @@ fn mount_whole_revives_mid_exit_subtree_whole() {
 
     // Switch B -> A before A finishes exiting: A and its scaled child must revive whole immediately.
     rt.update(|s, tx| { tx.animated(); s.route = 0; });
-    rt.frame(2.0 / 120.0);
+    rt.frame(1.0 / 120.0);
     assert_eq!(phase_of(&rt, "page-a"), Some(PresencePhase::Present));
     assert_eq!(opacity_of(&rt, "page-a"), Some(1.0));
     let card = info_of(&rt, "a-card").unwrap();
@@ -262,14 +262,33 @@ fn mount_whole_memo_reuse_remount_and_nested_mount_whole() {
     assert_eq!(opacity_of(&rt, "page"), Some(1.0));
     assert_eq!(opacity_of(&rt, "base"), Some(1.0));
 
-    // Steady-state memo reuse hit: page stays Present without re-marking whole_mounted.
+    // Both alternating summary mount_whole buffers are pre-warmed on mount so steady-state commits
+    // never reallocate either buffer or whole_mounted.
+    let (p_cap0, p_ptr0, n_cap0, n_ptr0, w_cap0, w_ptr0) = rt.commit.mount_whole_buffer_caps();
+    assert!(p_cap0 >= 1 && n_cap0 >= 1, "both alternating mount_whole summary buffers must be pre-warmed");
+    let (lazy_empty, mark_allocs) = rt.commit.probe_steady_mount_whole(&rt.tree.nodes, &rt.scene);
+    assert!(lazy_empty && mark_allocs == 0, "steady-state mark_mounting_whole_subtrees must not allocate");
+
+    // Steady-state memo reuse hits: alternating buffers swap the same allocations with zero growth.
     rt.update(|s, tx| { tx.animated(); s.unrelated += 1; });
-    rt.frame(2.0 / 120.0);
+    rt.frame(1.0 / 120.0);
     assert_eq!(phase_of(&rt, "page"), Some(PresencePhase::Present));
+    assert_eq!(
+        rt.commit.mount_whole_buffer_caps(),
+        (n_cap0, n_ptr0, p_cap0, p_ptr0, w_cap0, w_ptr0),
+        "first steady-state commit must reuse pre-warmed alternating summary and scratch buffers",
+    );
+    rt.update(|s, tx| { tx.animated(); s.unrelated += 1; });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.commit.mount_whole_buffer_caps(),
+        (p_cap0, p_ptr0, n_cap0, n_ptr0, w_cap0, w_ptr0),
+        "subsequent steady-state commits must keep exact mount_whole buffer capacities and pointers",
+    );
 
     // Later commit adds nested mount_whole subtree + plain outer sibling under the already-mounted page.
     rt.update(|s, tx| { tx.animated(); s.nested = true; s.outer_toast = true; });
-    rt.frame(3.0 / 120.0);
+    rt.frame(1.0 / 120.0);
     assert_eq!(opacity_of(&rt, "inner"), Some(1.0), "nested mount_whole mounts whole");
     let ic = info_of(&rt, "inner-child").unwrap();
     assert_eq!(ic.opacity, 1.0);
@@ -278,11 +297,11 @@ fn mount_whole_memo_reuse_remount_and_nested_mount_whole() {
 
     // Unmount and settle, then remount from memo: must mount whole again.
     rt.update(|s, tx| { tx.settle(); s.mounted = false; });
-    rt.frame(4.0 / 120.0);
+    rt.frame(1.0 / 120.0);
     assert!(info_of(&rt, "page").is_none());
 
     rt.update(|s, tx| { tx.animated(); s.mounted = true; s.nested = false; s.outer_toast = false; });
-    rt.frame(5.0 / 120.0);
+    rt.frame(1.0 / 120.0);
     assert_eq!(opacity_of(&rt, "page"), Some(1.0), "remounted page mounts whole again");
     assert_eq!(opacity_of(&rt, "base"), Some(1.0));
 }
@@ -334,7 +353,7 @@ fn mount_whole_lands_owned_portal_on_mount_and_animates_later_portal() {
 
     // Later commit while page is already mounted: newly opened portal plays its entrance.
     rt.update(|s, tx| { tx.animated(); s.later_portal = true; });
-    rt.frame(2.0 / 120.0);
+    rt.frame(1.0 / 120.0);
     let lp = info_of(&rt, "later-pop").unwrap();
     assert!(lp.opacity < 0.5 && lp.scale < 0.99, "later-opened portal must animate: op={} scale={}", lp.opacity, lp.scale);
     assert_eq!(phase_of(&rt, "later-pop"), Some(PresencePhase::Entering));

@@ -33,7 +33,7 @@ pub(in crate::runtime) struct TreeScanSummary {
     /// Indices where `!n.in_flow() && n.key.is_none()` (superset of unkeyed `Position::Absolute`).
     pub(super) unkeyed_out_of_flow: Vec<usize>,
     /// Indices where `cold.rare.mount_whole` is true (`El::mount_whole`).
-    pub(super) mount_whole: Vec<usize>,
+    pub(in crate::runtime::commit) mount_whole: Vec<usize>,
     /// Sparse node flags, `InputIndices`, `versioned_shape_nodes`, `fade_stops`, and `return_to`
     /// for `0..present_len`, carried across `memo_reused` spans.
     pub(in crate::runtime) flags: super::super::prune::FlagSummary,
@@ -127,6 +127,15 @@ impl TreeScanSummary {
     #[inline]
     pub(in crate::runtime) fn has_any_in_reveal_text(&self, start: usize, end: usize) -> bool {
         has_any_in_range(&self.reveal_text, start, end)
+    }
+
+    /// Pre-warms `mount_whole` capacity on the alternating summary buffer so steady-state commits
+    /// with an already-mounted `El::mount_whole` node never allocate on buffer swap.
+    #[inline]
+    pub(super) fn warm_mount_whole(&mut self, len: usize) {
+        if self.mount_whole.capacity() < len {
+            self.mount_whole.reserve(len);
+        }
     }
 
     pub(in crate::runtime) fn rest(&mut self) {
@@ -323,6 +332,9 @@ pub(super) fn scan_new_tree(
         }
         return;
     };
+    if !prev.mount_whole.is_empty() {
+        next.warm_mount_whole(prev.mount_whole.len());
+    }
 
     debug_assert!(
         reused.windows(2).all(|w| w[0].new_start + w[0].len <= w[1].new_start),

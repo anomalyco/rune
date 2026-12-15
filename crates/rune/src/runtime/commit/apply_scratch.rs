@@ -298,6 +298,29 @@ impl CommitState {
             .prev_summary
             .matches(nodes_gen, present_len, total_len, nodes_ptr)
     }
+
+    #[cfg(test)]
+    pub(crate) fn mount_whole_buffer_caps(&self) -> (usize, usize, usize, usize, usize, usize) {
+        let p = &self.apply_scratch.prev_summary.mount_whole;
+        let n = &self.apply_scratch.next_summary.mount_whole;
+        let w = &self.apply_scratch.whole_mounted;
+        (p.capacity(), p.as_ptr() as usize, n.capacity(), n.as_ptr() as usize, w.capacity(), w.as_ptr() as usize)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_steady_mount_whole(&self, nodes: &[Node], scene: &Scene) -> (bool, u64) {
+        let mut out = Vec::new();
+        let before = procwatch::alloc::thread_allocations();
+        mark_mounting_whole_subtrees(
+            nodes,
+            &self.apply_scratch.prev_summary.mount_whole,
+            &self.apply_scratch.prev_summary.flags.portal_roots,
+            self.apply_scratch.prev_summary.flags.has_non_preorder(),
+            scene,
+            &mut out,
+        );
+        (out.is_empty() && out.capacity() == 0, procwatch::alloc::thread_allocations() - before)
+    }
 }
 
 impl ApplyScratch {
