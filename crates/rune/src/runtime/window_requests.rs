@@ -178,6 +178,8 @@ pub(crate) struct HostState {
     history_requests: Vec<crate::open_url::HistoryRequest>,
     /// Local paths handlers asked to open or reveal that this runtime left unopened (`Runtime::take_path_requests`).
     path_requests: Vec<crate::open_path::PathRequest>,
+    /// Local paths handlers asked to open in a chosen application that this runtime left unopened (`Runtime::take_open_with_requests`).
+    open_with_requests: Vec<crate::open_path::OpenWithRequest>,
     /// System Look Up requests queued by `Tx::look_up` (`Runtime::take_look_up_requests`).
     look_up_requests: Vec<crate::LookUpRequest>,
     /// Schemes `AppHandle::register_url_scheme` asked to claim that this runtime left alone (`Runtime::take_url_scheme_requests`).
@@ -427,6 +429,7 @@ impl HostState {
             url_requests: Vec::new(),
             history_requests: Vec::new(),
             path_requests: Vec::new(),
+            open_with_requests: Vec::new(),
             look_up_requests: Vec::new(),
             url_scheme_requests: Vec::new(),
             open_urls_natively: false,
@@ -595,6 +598,18 @@ impl HostState {
     #[inline]
     pub(crate) fn push_path_request(&mut self, request: crate::open_path::PathRequest) {
         self.path_requests.push(request);
+    }
+
+    /// Takes the open-with requests (`Tx::open_paths_with`) that this runtime didn't execute
+    /// natively: all of them in a headless run or test, none in a window.
+    #[inline]
+    pub(crate) fn take_open_with_requests(&mut self) -> Vec<crate::open_path::OpenWithRequest> {
+        std::mem::take(&mut self.open_with_requests)
+    }
+
+    #[inline]
+    pub(crate) fn push_open_with_request(&mut self, request: crate::open_path::OpenWithRequest) {
+        self.open_with_requests.push(request);
     }
 
     /// Takes queued system Look Up requests (`Tx::look_up`).

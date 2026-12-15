@@ -2,7 +2,7 @@ use std::path::Path;
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 use super::file_uri_from_bytes;
-use super::{OpenPathError, PathAction, PathRequest, resolve_path, reveal_fallback_target, xdg_open_arg};
+use super::{OpenPathError, OpenWithRequest, PathAction, PathRequest, resolve_path, reveal_fallback_target, spawn_application, xdg_open_arg};
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 pub(super) fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
@@ -171,6 +171,31 @@ pub(super) fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError>
         .as_ref()
         .map_err(|e| OpenPathError::Failed(e.clone()))?;
     tx.send(request).map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
+}
+
+pub(super) fn dispatch_open_with_native(request: OpenWithRequest) -> Result<(), OpenPathError> {
+    use std::sync::{OnceLock, mpsc};
+    static WORKER: OnceLock<Result<mpsc::Sender<OpenWithRequest>, String>> = OnceLock::new();
+    let tx = WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<OpenWithRequest>();
+            std::thread::Builder::new()
+                .name("rune-open-with".into())
+                .spawn(move || {
+                    while let Ok(req) = rx.recv() {
+                        let app = req.application.display().to_string();
+                        if let Err(e) = spawn_application(&req) {
+                            eprintln!("rune: open_paths_with({app}): {e}");
+                        }
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(tx)
+        })
+        .as_ref()
+        .map_err(|e| OpenPathError::Failed(e.clone()))?;
+    tx.send(request)
+        .map_err(|_| OpenPathError::Failed("open_paths_with worker stopped".into()))
 }
 
 fn spawn_xdg_open(path: &Path) -> Result<(), OpenPathError> {

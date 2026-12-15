@@ -613,6 +613,14 @@ pub(super) fn report_run_summary(
         for req in w.app.rt_mut().host.take_path_requests() {
             eprintln!("rune: {} {} (headless: not opened)", req.action.verb(), req.path.display());
         }
+        for req in w.app.rt_mut().host.take_open_with_requests() {
+            let paths: Vec<_> = req.paths.iter().map(|p| p.display().to_string()).collect();
+            eprintln!(
+                "rune: open_paths_with {} [{}] (headless: not opened)",
+                req.application.display(),
+                paths.join(", "),
+            );
+        }
     }
     loop_checked
 }

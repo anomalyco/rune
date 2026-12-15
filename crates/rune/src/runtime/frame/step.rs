@@ -780,6 +780,9 @@ impl RuntimeCore {
         if !end_of_frame.open_paths.is_empty() {
             self.open_paths(end_of_frame.open_paths);
         }
+        if !end_of_frame.open_with_paths.is_empty() {
+            self.open_paths_with(end_of_frame.open_with_paths);
+        }
         if !end_of_frame.look_ups.is_empty() {
             self.queue_look_ups(end_of_frame.look_ups);
         }
