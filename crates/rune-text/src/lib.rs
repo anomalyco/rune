@@ -65,6 +65,8 @@ pub use atlas::fill::QueuedFill;
 pub use atlas::fill_bench;
 #[doc(hidden)]
 pub use atlas::glyph_emit::GLIDE_PHASES;
+#[doc(hidden)]
+pub use atlas::glyph_emit::band_glyphs_exceed;
 pub use atlas::mask_cache;
 pub use block::Block;
 #[doc(hidden)]

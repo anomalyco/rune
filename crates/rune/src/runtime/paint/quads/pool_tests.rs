@@ -136,28 +136,28 @@ fn layout_id_lookup_reuses_across_remount_and_piece_shift_without_stale_position
     let lid_b: LayoutId = 102;
 
     // 1. Virtual row remount under a brand-new NodeId sharing the same cached LayoutId.
-    tq.insert_glided_with_pages(NodeId(1), 0, GlideKey::REST, lid_a, m_p0, true, &q_p0, &[(0, 6)], &gens);
+    tq.insert_glided_with_pages(NodeId(1), 0, GlideKey::REST, lid_a, m_p0, UNWINDOWED_CLIP, true, &q_p0, &[(0, 6)], &gens);
     let hit = tq
-        .get_glided_with_pages(NodeId(200), 0, GlideKey::REST, lid_a, 77, [10.0, 68.0], clip, 1.0, 1.0, &gens)
+        .get_glided_with_pages(NodeId(200), 0, GlideKey::REST, lid_a, 77, [10.0, 68.0], clip, 1.0, 1.0, &gens, false)
         .expect("fresh NodeId mounting cached LayoutId must hit secondary index");
     assert_eq!(hit.delta, [0.0, 48.0]);
 
     // Mismatched key, stale atlas page generation, or non-integer shift on non-dyadic entry fail closed.
     assert!(
-        tq.get_glided_with_pages(NodeId(200), 0, GlideKey::REST, lid_a, 78, [10.0, 68.0], clip, 1.0, 1.0, &gens)
+        tq.get_glided_with_pages(NodeId(200), 0, GlideKey::REST, lid_a, 78, [10.0, 68.0], clip, 1.0, 1.0, &gens, false)
             .is_none(),
         "mismatched style/emit key must miss"
     );
     let stale_gens = [2u64; crate::text::MAX_OVERFLOW_PAGES];
     assert!(
-        tq.get_glided_with_pages(NodeId(200), 0, GlideKey::REST, lid_a, 77, [10.0, 68.0], clip, 1.0, 1.0, &stale_gens)
+        tq.get_glided_with_pages(NodeId(200), 0, GlideKey::REST, lid_a, 77, [10.0, 68.0], clip, 1.0, 1.0, &stale_gens, false)
             .is_none(),
         "stale atlas page generation must miss"
     );
     let non_dyadic_meta = meta_for(99, [10.0, 20.0], &q_p0, false);
-    tq.insert_glided_with_pages(NodeId(2), 0, GlideKey::REST, 103, non_dyadic_meta, true, &q_p0, &[(0, 6)], &gens);
+    tq.insert_glided_with_pages(NodeId(2), 0, GlideKey::REST, 103, non_dyadic_meta, UNWINDOWED_CLIP, true, &q_p0, &[(0, 6)], &gens);
     assert!(
-        tq.get_glided_with_pages(NodeId(201), 0, GlideKey::REST, 103, 99, [10.3, 20.0], clip, 1.0, 1.0, &gens)
+        tq.get_glided_with_pages(NodeId(201), 0, GlideKey::REST, 103, 99, [10.3, 20.0], clip, 1.0, 1.0, &gens, false)
             .is_none(),
         "fractional origin shift must fail closed without stale glyph positions"
     );
@@ -169,20 +169,20 @@ fn layout_id_lookup_reuses_across_remount_and_piece_shift_without_stale_position
     let q_x = build_row_quads(5, 20.0);
     let m_x = meta_for(104, [10.0, 20.0], &q_x, true);
     tq.begin_frame();
-    tq.insert_glided_with_pages(NodeId(5), 0, GlideKey::REST, lid_a, m_p0, true, &q_p0, &[(0, 6)], &gens);
-    tq.insert_glided_with_pages(NodeId(5), 1, GlideKey::REST, lid_b, m_p1, true, &q_p1, &[(0, 6)], &gens);
+    tq.insert_glided_with_pages(NodeId(5), 0, GlideKey::REST, lid_a, m_p0, UNWINDOWED_CLIP, true, &q_p0, &[(0, 6)], &gens);
+    tq.insert_glided_with_pages(NodeId(5), 1, GlideKey::REST, lid_b, m_p1, UNWINDOWED_CLIP, true, &q_p1, &[(0, 6)], &gens);
     tq.begin_frame();
     assert!(
-        tq.get_glided_with_pages(NodeId(5), 0, GlideKey::REST, lid_x, 104, [10.0, 20.0], clip, 1.0, 1.0, &gens)
+        tq.get_glided_with_pages(NodeId(5), 0, GlideKey::REST, lid_x, 104, [10.0, 20.0], clip, 1.0, 1.0, &gens, false)
             .is_none()
     );
-    tq.insert_glided_with_pages(NodeId(5), 0, GlideKey::REST, lid_x, m_x, true, &q_x, &[(0, 5)], &gens);
+    tq.insert_glided_with_pages(NodeId(5), 0, GlideKey::REST, lid_x, m_x, UNWINDOWED_CLIP, true, &q_x, &[(0, 5)], &gens);
     let shift1 = tq
-        .get_glided_with_pages(NodeId(5), 1, GlideKey::REST, lid_a, 77, [10.0, 40.0], clip, 1.0, 1.0, &gens)
+        .get_glided_with_pages(NodeId(5), 1, GlideKey::REST, lid_a, 77, [10.0, 40.0], clip, 1.0, 1.0, &gens, false)
         .expect("piece 0 (`A`) displaced by `X` must hit at piece 1 via displaced donor");
     assert_eq!(shift1.delta, [0.0, 20.0]);
     let shift2 = tq
-        .get_glided_with_pages(NodeId(5), 2, GlideKey::REST, lid_b, 88, [10.0, 60.0], clip, 1.0, 1.0, &gens)
+        .get_glided_with_pages(NodeId(5), 2, GlideKey::REST, lid_b, 88, [10.0, 60.0], clip, 1.0, 1.0, &gens, false)
         .expect("piece 1 (`B`) shifted to piece 2 must hit via LayoutId lookup");
     assert_eq!(shift2.delta, [0.0, 20.0]);
     // Next `begin_frame()` recycles transient displaced donors back into `spare_pool`.
@@ -190,9 +190,9 @@ fn layout_id_lookup_reuses_across_remount_and_piece_shift_without_stale_position
     assert!(tq.spare_pool_len() >= 1);
 
     // 3. Exact-slot incomplete entry must NOT fall back to another slot's donor entry.
-    tq.insert_glided_with_pages(NodeId(9), 0, GlideKey::REST, lid_a, m_p0, false, &q_p0, &[(0, 6)], &gens);
+    tq.insert_glided_with_pages(NodeId(9), 0, GlideKey::REST, lid_a, m_p0, UNWINDOWED_CLIP, false, &q_p0, &[(0, 6)], &gens);
     assert!(
-        tq.get_glided_with_pages(NodeId(9), 0, GlideKey::REST, lid_a, 77, [10.0, 20.0], clip, 1.0, 1.0, &gens)
+        tq.get_glided_with_pages(NodeId(9), 0, GlideKey::REST, lid_a, 77, [10.0, 20.0], clip, 1.0, 1.0, &gens, false)
             .is_none(),
         "incomplete exact-slot entry must fail closed"
     );
