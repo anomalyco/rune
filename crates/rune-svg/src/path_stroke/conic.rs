@@ -2,9 +2,8 @@
 // Copyright 2020 Yevhenii Reizner
 //
 // Derived from Skia and `tiny-skia-path` under the BSD-3-Clause license;
-// see `crates/rune-text/LICENSE-BSD-3-CLAUSE`.
+// see `crates/rune-svg/LICENSE-BSD-3-CLAUSE`.
 
-#![forbid(unsafe_code)]
 //! Rational quadratic (conic) curve primitives matching Skia's `SkConic` and `SkAutoConicToQuads`.
 
 use zeno::{Point, Transform};
@@ -16,14 +15,14 @@ use super::geom::{
 
 /// Rational quadratic (conic) curve segment.
 #[derive(Copy, Clone, Default, Debug)]
-pub(crate) struct Conic {
-    pub(crate) points: [Point; 3],
-    pub(crate) weight: f32,
+pub struct Conic {
+    pub points: [Point; 3],
+    pub weight: f32,
 }
 
 impl Conic {
     #[inline]
-    pub(crate) fn new(pt0: Point, pt1: Point, pt2: Point, weight: f32) -> Self {
+    pub fn new(pt0: Point, pt1: Point, pt2: Point, weight: f32) -> Self {
         Self {
             points: [pt0, pt1, pt2],
             weight,
@@ -118,7 +117,7 @@ impl Conic {
         )
     }
 
-    pub(crate) fn build_unit_arc(
+    pub fn build_unit_arc(
         u_start: Point,
         u_stop: Point,
         dir: PathDirection,
@@ -236,13 +235,13 @@ fn between(a: f32, b: f32, c: f32) -> bool {
 
 /// Fixed-capacity quad approximation of a conic section (`1..=16` quads, `3..=33` points).
 #[derive(Debug)]
-pub(crate) struct AutoConicToQuads {
-    pub(crate) points: [Point; 64],
-    pub(crate) len: u8,
+pub struct AutoConicToQuads {
+    pub points: [Point; 64],
+    pub len: u8,
 }
 
 impl AutoConicToQuads {
-    pub(crate) fn compute(
+    pub fn compute(
         pt0: Point,
         pt1: Point,
         pt2: Point,

@@ -1,4 +1,5 @@
-#![forbid(unsafe_code)]
+
+#![allow(clippy::excessive_precision)]
 
 use zeno::{Cap, Join, Point, Transform};
 

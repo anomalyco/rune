@@ -2,9 +2,8 @@
 // Copyright 2020 Yevhenii Reizner
 //
 // Derived from Skia and `tiny-skia-path` under the BSD-3-Clause license;
-// see `crates/rune-text/LICENSE-BSD-3-CLAUSE`.
+// see `crates/rune-svg/LICENSE-BSD-3-CLAUSE`.
 
-#![forbid(unsafe_code)]
 //! Scalar helpers, safe normalized float wrappers, and `zeno::{Point, Transform}` math matching
 //! Skia's conventions.
 
@@ -12,20 +11,20 @@ use std::cmp::Ordering;
 
 use zeno::{Point, Transform};
 
-pub(crate) use super::bezier::{
+pub use super::bezier::{
     chop_cubic_at2, chop_quad_at, eval_cubic_pos_at, eval_cubic_tangent_at, eval_quad_at,
     eval_quad_tangent_at, find_cubic_cusp, find_cubic_inflections, find_cubic_max_curvature,
     find_quad_max_curvature, find_unit_quad_roots, new_t_values, valid_unit_divide,
 };
-pub(crate) use super::conic::AutoConicToQuads;
+pub use super::conic::AutoConicToQuads;
 
-pub(crate) const SCALAR_NEARLY_ZERO: f32 = 1.0 / (1 << 12) as f32;
-pub(crate) const SCALAR_ROOT_2_OVER_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
-pub(crate) const FLOAT_PI: f32 = std::f32::consts::PI;
+pub const SCALAR_NEARLY_ZERO: f32 = 1.0 / (1 << 12) as f32;
+pub const SCALAR_ROOT_2_OVER_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+pub const FLOAT_PI: f32 = std::f32::consts::PI;
 
 /// Closed-contour winding direction for unit arc construction.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum PathDirection {
+pub enum PathDirection {
     Cw,
     Ccw,
 }
@@ -33,15 +32,15 @@ pub(crate) enum PathDirection {
 /// An immutable, finite `f32` in `0.0..=1.0`.
 #[derive(Copy, Clone, Default, Debug)]
 #[repr(transparent)]
-pub(crate) struct NormalizedF32(f32);
+pub struct NormalizedF32(f32);
 
 impl NormalizedF32 {
-    pub(crate) const ZERO: Self = Self(0.0);
-    pub(crate) const HALF: Self = Self(0.5);
-    pub(crate) const ONE: Self = Self(1.0);
+    pub const ZERO: Self = Self(0.0);
+    pub const HALF: Self = Self(0.5);
+    pub const ONE: Self = Self(1.0);
 
     #[inline]
-    pub(crate) fn new(n: f32) -> Option<Self> {
+    pub fn new(n: f32) -> Option<Self> {
         if n.is_finite() && (0.0..=1.0).contains(&n) {
             Some(Self(n))
         } else {
@@ -50,7 +49,7 @@ impl NormalizedF32 {
     }
 
     #[inline]
-    pub(crate) fn new_clamped(n: f32) -> Self {
+    pub fn new_clamped(n: f32) -> Self {
         if n.is_finite() {
             Self(n.clamp(0.0, 1.0))
         } else {
@@ -59,7 +58,7 @@ impl NormalizedF32 {
     }
 
     #[inline]
-    pub(crate) const fn get(self) -> f32 {
+    pub const fn get(self) -> f32 {
         self.0
     }
 }
@@ -96,14 +95,14 @@ impl PartialOrd for NormalizedF32 {
 /// An immutable, finite `f32` strictly in `(0.0, 1.0)`.
 #[derive(Copy, Clone, Debug)]
 #[repr(transparent)]
-pub(crate) struct NormalizedF32Exclusive(f32);
+pub struct NormalizedF32Exclusive(f32);
 
 impl NormalizedF32Exclusive {
-    pub(crate) const HALF: Self = Self(0.5);
-    pub(crate) const ANY: Self = Self::HALF;
+    pub const HALF: Self = Self(0.5);
+    pub const ANY: Self = Self::HALF;
 
     #[inline]
-    pub(crate) fn new(n: f32) -> Option<Self> {
+    pub fn new(n: f32) -> Option<Self> {
         if n > 0.0 && n < 1.0 && n.is_finite() {
             Some(Self(n))
         } else {
@@ -112,19 +111,19 @@ impl NormalizedF32Exclusive {
     }
 
     #[inline]
-    pub(crate) fn new_bounded(n: f32) -> Self {
+    pub fn new_bounded(n: f32) -> Self {
         let n = bound(n, f32::EPSILON, 1.0 - f32::EPSILON);
         debug_assert!(n.is_finite());
         Self(n)
     }
 
     #[inline]
-    pub(crate) const fn get(self) -> f32 {
+    pub const fn get(self) -> f32 {
         self.0
     }
 
     #[inline]
-    pub(crate) const fn to_normalized(self) -> NormalizedF32 {
+    pub const fn to_normalized(self) -> NormalizedF32 {
         NormalizedF32(self.0)
     }
 }
@@ -167,7 +166,7 @@ impl PartialOrd for NormalizedF32Exclusive {
 
 /// Non-panicking clamp matching `SkTPin` (returns `max` for NaN/inf).
 #[inline]
-pub(crate) fn bound(v: f32, min: f32, max: f32) -> f32 {
+pub fn bound(v: f32, min: f32, max: f32) -> f32 {
     if v < min {
         min
     } else if v < max {
@@ -178,76 +177,76 @@ pub(crate) fn bound(v: f32, min: f32, max: f32) -> f32 {
 }
 
 #[inline]
-pub(crate) fn is_nearly_zero(v: f32) -> bool {
+pub fn is_nearly_zero(v: f32) -> bool {
     v.abs() <= SCALAR_NEARLY_ZERO
 }
 
 #[inline]
-pub(crate) fn is_nearly_zero_within(v: f32, tolerance: f32) -> bool {
+pub fn is_nearly_zero_within(v: f32, tolerance: f32) -> bool {
     debug_assert!(tolerance >= 0.0);
     v.abs() <= tolerance
 }
 
 #[inline]
-pub(crate) fn pt_is_zero(p: Point) -> bool {
+pub fn pt_is_zero(p: Point) -> bool {
     p.x == 0.0 && p.y == 0.0
 }
 
 #[inline]
-pub(crate) fn pt_is_finite(p: Point) -> bool {
+pub fn pt_is_finite(p: Point) -> bool {
     p.x.is_finite() && p.y.is_finite()
 }
 
 #[inline]
-pub(crate) fn pt_can_normalize(p: Point) -> bool {
+pub fn pt_can_normalize(p: Point) -> bool {
     p.x.is_finite() && p.y.is_finite() && (p.x != 0.0 || p.y != 0.0)
 }
 
 #[inline]
-pub(crate) fn pt_almost_equal(a: Point, b: Point) -> bool {
+pub fn pt_almost_equal(a: Point, b: Point) -> bool {
     !pt_can_normalize(a - b)
 }
 
 #[inline]
-pub(crate) fn pt_equals_within_tolerance(a: Point, b: Point, tolerance: f32) -> bool {
+pub fn pt_equals_within_tolerance(a: Point, b: Point, tolerance: f32) -> bool {
     is_nearly_zero_within(a.x - b.x, tolerance) && is_nearly_zero_within(a.y - b.y, tolerance)
 }
 
 #[inline]
-pub(crate) fn pt_neg(p: Point) -> Point {
+pub fn pt_neg(p: Point) -> Point {
     Point::new(-p.x, -p.y)
 }
 
 #[inline]
-pub(crate) fn pt_scale(p: Point, s: f32) -> Point {
+pub fn pt_scale(p: Point, s: f32) -> Point {
     Point::new(p.x * s, p.y * s)
 }
 
 #[inline]
-pub(crate) fn pt_rotate_cw(p: Point) -> Point {
+pub fn pt_rotate_cw(p: Point) -> Point {
     Point::new(-p.y, p.x)
 }
 
 #[inline]
-pub(crate) fn pt_rotate_ccw(p: Point) -> Point {
+pub fn pt_rotate_ccw(p: Point) -> Point {
     Point::new(p.y, -p.x)
 }
 
 #[inline]
-pub(crate) fn pt_distance_sqd(a: Point, b: Point) -> f32 {
+pub fn pt_distance_sqd(a: Point, b: Point) -> f32 {
     let dx = a.x - b.x;
     let dy = a.y - b.y;
     dx * dx + dy * dy
 }
 
 #[inline]
-pub(crate) fn pt_length_sqd(p: Point) -> f32 {
+pub fn pt_length_sqd(p: Point) -> f32 {
     p.x * p.x + p.y * p.y
 }
 
 /// Euclidean length with `f64` overflow fallback matching Skia's `SkPoint::Length`.
 #[inline]
-pub(crate) fn pt_length(p: Point) -> f32 {
+pub fn pt_length(p: Point) -> f32 {
     let mag2 = p.x * p.x + p.y * p.y;
     if mag2.is_finite() {
         mag2.sqrt()
@@ -259,13 +258,13 @@ pub(crate) fn pt_length(p: Point) -> f32 {
 }
 
 #[inline]
-pub(crate) fn pt_distance(a: Point, b: Point) -> f32 {
+pub fn pt_distance(a: Point, b: Point) -> f32 {
     pt_length(a - b)
 }
 
 /// Scales `(x, y)` to `length` in double precision with a single round to `f32`, matching
 /// Skia's `set_point_length`. Sets `*pt = Point::ZERO` and returns `false` on zero or non-finite.
-pub(crate) fn set_point_length(pt: &mut Point, x: f32, y: f32, length: f32) -> bool {
+pub fn set_point_length(pt: &mut Point, x: f32, y: f32, length: f32) -> bool {
     let xx = f64::from(x);
     let yy = f64::from(y);
     let dmag = (xx * xx + yy * yy).sqrt();
@@ -282,32 +281,32 @@ pub(crate) fn set_point_length(pt: &mut Point, x: f32, y: f32, length: f32) -> b
 }
 
 #[inline]
-pub(crate) fn pt_set_length(pt: &mut Point, length: f32) -> bool {
+pub fn pt_set_length(pt: &mut Point, length: f32) -> bool {
     set_point_length(pt, pt.x, pt.y, length)
 }
 
 #[inline]
-pub(crate) fn pt_set_normalize(pt: &mut Point, x: f32, y: f32) -> bool {
+pub fn pt_set_normalize(pt: &mut Point, x: f32, y: f32) -> bool {
     set_point_length(pt, x, y, 1.0)
 }
 
 #[inline]
-pub(crate) fn times_2(p: Point) -> Point {
+pub fn times_2(p: Point) -> Point {
     Point::new(p.x + p.x, p.y + p.y)
 }
 
 #[inline]
-pub(crate) fn interp_pt(p0: Point, p1: Point, t: f32) -> Point {
+pub fn interp_pt(p0: Point, p1: Point, t: f32) -> Point {
     Point::new(p0.x + (p1.x - p0.x) * t, p0.y + (p1.y - p0.y) * t)
 }
 
 #[inline]
-pub(crate) fn transform_is_identity(ts: &Transform) -> bool {
+pub fn transform_is_identity(ts: &Transform) -> bool {
     ts.xx == 1.0 && ts.xy == 0.0 && ts.yx == 0.0 && ts.yy == 1.0 && ts.x == 0.0 && ts.y == 0.0
 }
 
 /// Transforms `points` in place using the same fast paths as Skia.
-pub(crate) fn transform_map_points(ts: Transform, points: &mut [Point]) {
+pub fn transform_map_points(ts: Transform, points: &mut [Point]) {
     if points.is_empty() || transform_is_identity(&ts) {
         return;
     }
@@ -334,7 +333,7 @@ pub(crate) fn transform_map_points(ts: Transform, points: &mut [Point]) {
 }
 
 /// Computes the stroke resolution scale for `ts`, matching `SkStroke::computeResolutionScale`.
-pub(crate) fn compute_resolution_scale(ts: &Transform) -> f32 {
+pub fn compute_resolution_scale(ts: &Transform) -> f32 {
     let sx = pt_length(Point::new(ts.xx, ts.yx));
     let sy = pt_length(Point::new(ts.xy, ts.yy));
     if sx.is_finite() && sy.is_finite() {

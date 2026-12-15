@@ -4389,6 +4389,7 @@ dependencies = [
  "rav1d",
  "rune-core",
  "rune-resvg",
+ "rune-svg",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "windows-sys 0.61.2",
@@ -4715,6 +4716,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-svg"
+version = "0.0.1"
+dependencies = [
+ "harfrust",
+ "rune-core",
+ "skrifa",
+ "zeno",
+]
+
+[[package]]
 name = "rune-taffy"
 version = "0.0.1"
 dependencies = [
@@ -4744,6 +4755,7 @@ dependencies = [
  "rune-image",
  "rune-justify",
  "rune-motion",
+ "rune-svg",
  "serde_json",
  "skrifa",
  "unicode-segmentation",

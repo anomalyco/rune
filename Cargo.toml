@@ -16,6 +16,7 @@ members = [
     "crates/rune-speech",
     "crates/rune-spell",
     "crates/rune-split-macro",
+    "crates/rune-svg",
     "crates/rune-text",
     "crates/rune-transfer",
     "crates/rune-update",
@@ -105,6 +106,7 @@ default-members = [
     "crates/rune-preview",
     "crates/rune-render",
     "crates/rune-spell",
+    "crates/rune-svg",
     "crates/rune-text",
     "crates/rune-transfer",
     "crates/rune-justify",
@@ -217,6 +219,7 @@ rune-speech = { path = "crates/rune-speech" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-split-macro = { path = "crates/rune-split-macro" }
 rune-staging = { path = "crates/rune-staging" }
+rune-svg = { path = "crates/rune-svg", default-features = false }
 rune-taffy = { path = "crates/rune-taffy" }
 rune-text = { path = "crates/rune-text", default-features = false }
 rune-transfer = { path = "crates/rune-transfer", default-features = false }
@@ -381,6 +384,8 @@ opt-level = 3
 [profile.release.package.rune-paint]
 opt-level = 3
 [profile.release.package.rune-taffy]
+opt-level = 3
+[profile.release.package.rune-svg]
 opt-level = 3
 [profile.release.package.zeno]
 opt-level = 3

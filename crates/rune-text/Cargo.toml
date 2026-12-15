@@ -70,6 +70,7 @@ rune-core = { workspace = true }
 rune-image = { workspace = true }
 rune-justify = { workspace = true }
 rune-motion = { workspace = true }
+rune-svg = { workspace = true }
 skrifa = { workspace = true }
 zeno = { workspace = true }
 zeroize = { workspace = true }

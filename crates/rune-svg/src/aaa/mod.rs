@@ -20,14 +20,14 @@ use crate::path_stroke::PathBuf as Path;
 use blit::{blit_trapezoid_row, fixed_to_alpha};
 use edge::{ACCURACY, Edge, Fixed, MAX, ONE, build_edges, ceil_to_fixed, ceil_to_int, floor_to_int};
 
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Rule {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Rule {
     NonZero,
     EvenOdd,
 }
 
 /// Covers `out` (`w` × `h`, row-major, cleared first) with `path` in device pixels.
-pub(crate) fn fill(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) {
+pub fn fill(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) {
     out.iter_mut().for_each(|b| *b = 0);
     let b = path.bounds();
     let ir = [b.left().floor() as i32, b.top().floor() as i32, b.right().ceil() as i32, b.bottom().ceil() as i32];
@@ -47,7 +47,7 @@ pub(crate) fn fill(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) 
     // and after the last, as Skia's mask is: a write a pixel past a row's end lands on the next
     // row's first.
     let (iw, ih) = (ir[2].saturating_sub(ir[0]), ir[3].saturating_sub(ir[1]));
-    if iw <= 0 || ih <= 0 || iw > 2048 || ih > 2048 || (iw as u64) * (ih as u64) > 1024 * 1024 {
+    if iw <= 0 || ih <= 0 || iw > 4096 || ih > 4096 || (iw as u64) * (ih as u64) > 4096 * 4096 {
         return;
     }
     let mut mask = Mask { w: iw as usize, left: ir[0], top: ir[1], data: vec![0u8; (iw as usize * ih as usize) + 2] };

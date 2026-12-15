@@ -2,9 +2,8 @@
 // Copyright 2020 Yevhenii Reizner
 //
 // Derived from Skia and `tiny-skia-path` under the BSD-3-Clause license;
-// see `crates/rune-text/LICENSE-BSD-3-CLAUSE`.
+// see `crates/rune-svg/LICENSE-BSD-3-CLAUSE`.
 
-#![forbid(unsafe_code)]
 //! Curve linearity reduction, conic evaluation, and stroke-quad geometric tests for
 //! [`super::PathStroker`].
 
