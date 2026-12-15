@@ -271,18 +271,18 @@ fn gpu_texture_logical_bytes_matches_mip_chain_math() {
     let Some(gpu) = Gpu::test_headless_or_noop() else {
         return;
     };
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("residency-mip-test"),
-        size: wgpu::Extent3d {
+        size: rune_gpu::Extent3d {
             width: 64,
             height: 32,
             depth_or_array_layers: 1,
         },
         mip_level_count: 4,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Rgba8Unorm,
+        usage: rune_gpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     let expected = mip_chain_bytes(64, 32, 4, 1, 4);
@@ -355,18 +355,18 @@ fn renderer_evictable_bytes_drop_to_zero_after_trim_unused_and_rest_release() {
         Env::default(),
     );
 
-    let target = device.create_texture(&wgpu::TextureDescriptor {
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("residency-target"),
-        size: wgpu::Extent3d {
+        size: rune_gpu::Extent3d {
             width: 200,
             height: 200,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
@@ -387,7 +387,7 @@ fn renderer_evictable_bytes_drop_to_zero_after_trim_unused_and_rest_release() {
     let mut enc = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &view, rt.clear_color());
     queue.submit([enc.finish()]);
-    rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).ok();
+    rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).ok();
 
     let active_snap =
         renderer.residency_snapshot(1, Some(&rt.core().text.atlas), Some(&rt.core().images));
@@ -439,7 +439,7 @@ fn renderer_evictable_bytes_drop_to_zero_after_trim_unused_and_rest_release() {
     let mut enc = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &view, rt.clear_color());
     queue.submit([enc.finish()]);
-    rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).ok();
+    rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).ok();
 
     let before_reclaim =
         renderer.residency_snapshot(1, Some(&rt.core().text.atlas), Some(&rt.core().images));
@@ -509,7 +509,7 @@ fn renderer_evictable_bytes_drop_to_zero_after_trim_unused_and_rest_release() {
         let core = rt.core_mut();
         core.rest();
         renderer.give_back(true, &mut core.text.atlas.resident_caches, &core.images);
-        rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).ok();
+        rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).ok();
         renderer.trim_uploads();
     }
     let after_rest =
@@ -537,10 +537,10 @@ fn staging_residency_tracks_pinned_in_flight_evictable_and_trim_to_zero() {
     };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let staging = rune_staging::Staging::new(device, queue);
-    let dst = device.create_buffer(&wgpu::BufferDescriptor {
+    let dst = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("residency-staging-dst"),
         size: 4096,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::VERTEX,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::VERTEX,
         mapped_at_creation: false,
     });
 
@@ -556,7 +556,7 @@ fn staging_residency_tracks_pinned_in_flight_evictable_and_trim_to_zero() {
 
     // 2. Submit and wait for GPU completion => chunk moves to returned/evictable (or 0 if direct writer).
     staging.submit();
-    rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).ok();
+    rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).ok();
     let r_returned = staging.residency();
     assert!(r_returned.used_bytes <= r_returned.allocated_bytes);
     assert_eq!(r_returned.in_flight_bytes, 0);
@@ -589,18 +589,18 @@ fn gpu_backed_atlas_and_outline_shadows_drop_cleanly_without_losing_gpu_usage() 
     rt.frame(0.0);
 
     // Prepare on GPU: switches Atlas/OutlineStore into GPU-backed mode and uploads dirty rows.
-    let target = device.create_texture(&wgpu::TextureDescriptor {
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("residency-gpu-shadow-target"),
-        size: wgpu::Extent3d {
+        size: rune_gpu::Extent3d {
             width: 320,
             height: 120,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
@@ -617,7 +617,7 @@ fn gpu_backed_atlas_and_outline_shadows_drop_cleanly_without_losing_gpu_usage() 
     let mut enc = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &view, rt.clear_color());
     queue.submit([enc.finish()]);
-    rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).ok();
+    rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).ok();
 
     let snap = renderer.residency_snapshot(7, Some(&rt.core().text.atlas), Some(&rt.core().images));
     assert!(snap.check_invariants());

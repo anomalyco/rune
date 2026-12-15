@@ -107,7 +107,7 @@ impl Store {
             containers = containers.saturating_add(list_bytes(&self.pinned));
             for (_, vec) in &self.pinned.entries {
                 containers = containers.saturating_add(
-                    vec.capacity().saturating_mul(size_of::<Option<wgpu::RenderPipeline>>()),
+                    vec.capacity().saturating_mul(size_of::<Option<rune_gpu::RenderPipeline>>()),
                 );
             }
         }

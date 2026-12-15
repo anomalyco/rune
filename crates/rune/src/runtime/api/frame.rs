@@ -157,6 +157,9 @@ impl<S: 'static> Runtime<S> {
     pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
         self.core().backdrop_filters()
     }
+    pub(crate) fn effect_backdrops(&self) -> &[crate::render::EffectBackdropDraw] {
+        self.core().effect_backdrops()
+    }
     #[inline]
     pub(crate) fn presence_blur_cohort(&self) -> &[crate::render::BlurCohortSlot] {
         self.core().presence_blur_cohort()

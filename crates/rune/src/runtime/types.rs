@@ -197,6 +197,8 @@ pub(crate) struct ScrollState {
     pub(super) snap_phase: SnapPhase,
     /// Room freed under a pinned growth stack, held under its last row (see `step_slack`).
     pub(super) slack: scroll_bottom::Slack,
+    /// Presented scroll end during a pinned fold through zero overflow.
+    pub(super) fold_range: Option<scroll_bottom::FoldRange>,
     /// The horizontal axis of `El::scroll_x` and `El::scroll_xy`; all zero on a vertical one.
     pub(crate) x: AxisScroll,
     /// What `El::on_scroll_offset` has been told, and which handler heard it

@@ -8,10 +8,10 @@ description = "First-party windowing foundation for Rune: DPI geometry, cursors,
 [features]
 default = []
 macos = []
-windows = []
-wayland = []
-wayland-dlopen = ["wayland"]
-x11 = []
+windows = ["dep:windows"]
+wayland = ["dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols"]
+wayland-dlopen = ["wayland", "wayland-backend/dlopen"]
+x11 = ["dep:x11rb", "dep:libloading", "xkbcommon-dl/x11"]
 web = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
 
 [dependencies]
@@ -19,6 +19,27 @@ bitflags = "2"
 log = "0.4"
 raw-window-handle = "0.6"
 rune-core = { workspace = true }
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox"))))'.dependencies]
+libc = { workspace = true }
+xkbcommon-dl = "0.4.2"
+wayland-backend = { version = "0.3", optional = true, features = ["client_system"] }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", optional = true, features = ["client", "staging", "unstable"] }
+x11rb = { version = "0.13", optional = true, default-features = false, features = [
+    "allow-unsafe-code",
+    "dl-libxcb",
+    "randr",
+    "render",
+    "resource_manager",
+    "shape",
+    "shm",
+    "sync",
+    "xfixes",
+    "xinput",
+    "xkb",
+] }
+libloading = { version = "0.8", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { workspace = true, optional = true }
@@ -136,6 +157,30 @@ objc2-foundation = { workspace = true, features = [
     "NSThread",
     "NSValue",
     "objc2-core-foundation",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, optional = true, features = [
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_Input_Touch",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [lints]

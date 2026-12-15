@@ -15,10 +15,10 @@ impl Renderer {
     /// active non-skipped strip of `layer_index`.
     pub fn encode_scroll_fade_blur_layer(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut rune_gpu::CommandEncoder,
         layer_index: usize,
         first: &mut bool,
-        timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>,
+        timestamps: Option<&rune_gpu::RenderPassTimestampWrites<'_>>,
     ) {
         let Some(active) = self.layers.scroll_fade_blur.get(layer_index) else { return };
         let Some(pipelines) = self.layers.scroll_fade_blur.pipelines.as_ref() else { return };
@@ -34,21 +34,21 @@ impl Renderer {
             let cap_h = (st.geom.cap_rect[3] - st.geom.cap_rect[1]).max(1.0);
             {
                 self.frame_draw_counters.add_pass();
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                     label: Some("scroll fade blur capture"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                         view: &st.src.view,
                         depth_slice: None,
                         resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
+                        ops: rune_gpu::Operations {
+                            load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                            store: rune_gpu::StoreOp::Store,
                         },
                     })],
                     depth_stencil_attachment: None,
                     timestamp_writes: if *first {
                         timestamps.filter(|t| t.beginning_of_pass_write_index.is_some()).map(|t| {
-                            wgpu::RenderPassTimestampWrites {
+                            rune_gpu::RenderPassTimestampWrites {
                                 query_set: t.query_set,
                                 beginning_of_pass_write_index: t.beginning_of_pass_write_index,
                                 end_of_pass_write_index: None,
@@ -82,15 +82,15 @@ impl Renderer {
             let tmp_h = (st.geom.tmp_rect[3] - st.geom.tmp_rect[1]).max(1.0);
             {
                 self.frame_draw_counters.add_pass();
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                     label: Some("scroll fade blur pass1"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                         view: &st.tmp_view,
                         depth_slice: None,
                         resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
+                        ops: rune_gpu::Operations {
+                            load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                            store: rune_gpu::StoreOp::Store,
                         },
                     })],
                     depth_stencil_attachment: None,
@@ -111,8 +111,8 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn draw_strip_range(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        format: wgpu::TextureFormat,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        format: rune_gpu::TextureFormat,
         range: Range<u32>,
         layer_index: usize,
         st: &StripTarget,
@@ -235,8 +235,8 @@ impl Renderer {
 
     fn draw_strip_instances(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        format: wgpu::TextureFormat,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        format: rune_gpu::TextureFormat,
         range: Range<u32>,
         layer_index: usize,
         target: &Target,
@@ -315,7 +315,7 @@ impl Renderer {
     pub fn draw_scroll_fade_blur_layer(
         &self,
         pass: &mut ActivePass<'_, '_>,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         layer_index: usize,
         target: Option<usize>,
         hook: &mut EffectBackdropHook<'_>,

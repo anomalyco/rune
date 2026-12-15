@@ -10,7 +10,12 @@ compile_error!(
     "web does not support Rune's hot or native-file-dialog features; disable them for wasm32"
 );
 
-#[cfg(any(target_os = "macos", target_arch = "wasm32"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_arch = "wasm32",
+    all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))),
+))]
 extern crate rune_window as winit;
 
 mod app;
@@ -759,7 +764,7 @@ pub use user_presence::{UserPresenceError, UserPresenceOptions, UserPresenceResu
 pub use web_image::{WebImageClip, WebImageDraw};
 /// `wgpu` types for [`Compositor`], [`Frame`] and [`GpuHandle`], so compositors stay on the same
 /// `wgpu` version and features Rune built with.
-pub use wgpu;
+pub use rune_gpu as wgpu;
 pub use window::display_queue::{DisplayQueueWatch, watch_display_queue};
 pub use window::displays::{DisplayEvent, displays, primary_display_scale};
 pub use window::geometry::WindowGeometry;

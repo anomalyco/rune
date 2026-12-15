@@ -59,8 +59,8 @@ use super::{
     allow(dead_code)
 )]
 struct PinnedJob {
-    format: wgpu::TextureFormat,
-    done: mpsc::Receiver<Vec<Option<wgpu::RenderPipeline>>>,
+    format: rune_gpu::TextureFormat,
+    done: mpsc::Receiver<Vec<Option<rune_gpu::RenderPipeline>>>,
     cancel: Arc<AtomicBool>,
     thread: JoinHandle<()>,
 }
@@ -91,9 +91,9 @@ enum ActivePinned {
         allow(dead_code)
     )]
     Shared {
-        format: wgpu::TextureFormat,
-        coord: Arc<PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>>,
-        job: Arc<SharedJob<Vec<Option<wgpu::RenderPipeline>>>>,
+        format: rune_gpu::TextureFormat,
+        coord: Arc<PinnedCoordinator<Vec<Option<rune_gpu::RenderPipeline>>>>,
+        job: Arc<SharedJob<Vec<Option<rune_gpu::RenderPipeline>>>>,
     },
 }
 
@@ -112,7 +112,7 @@ pub struct PinnedState {
     /// Per-device coordinators previously used by this renderer, retained until idle so `Drop` /
     /// `wait_pinned` joins any retired shared worker before GPU teardown.
     #[cfg(not(target_arch = "wasm32"))]
-    shared_draining: Vec<Arc<PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>>>,
+    shared_draining: Vec<Arc<PinnedCoordinator<Vec<Option<rune_gpu::RenderPipeline>>>>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -132,7 +132,7 @@ impl PinnedState {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn track_shared(&mut self, coord: Arc<PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>>) {
+    fn track_shared(&mut self, coord: Arc<PinnedCoordinator<Vec<Option<rune_gpu::RenderPipeline>>>>) {
         if !self.shared_draining.iter().any(|c| Arc::ptr_eq(c, &coord)) {
             self.shared_draining.push(coord);
         }
@@ -215,8 +215,8 @@ impl PinnedState {
     ))]
     pub fn spawn(
         &mut self,
-        format: wgpu::TextureFormat,
-        work: impl FnOnce(Arc<AtomicBool>, mpsc::Sender<Vec<Option<wgpu::RenderPipeline>>>) + Send + 'static,
+        format: rune_gpu::TextureFormat,
+        work: impl FnOnce(Arc<AtomicBool>, mpsc::Sender<Vec<Option<rune_gpu::RenderPipeline>>>) + Send + 'static,
     ) -> bool {
         self.cancel_active();
         let (sent, done) = mpsc::channel();
@@ -240,9 +240,9 @@ impl PinnedState {
     ))]
     pub(crate) fn attach_shared(
         &mut self,
-        format: wgpu::TextureFormat,
-        coord: Arc<PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>>,
-        job: Arc<SharedJob<Vec<Option<wgpu::RenderPipeline>>>>,
+        format: rune_gpu::TextureFormat,
+        coord: Arc<PinnedCoordinator<Vec<Option<rune_gpu::RenderPipeline>>>>,
+        job: Arc<SharedJob<Vec<Option<rune_gpu::RenderPipeline>>>>,
     ) {
         self.cancel_active();
         self.active = Some(ActivePinned::Shared { format, coord, job });
@@ -285,7 +285,7 @@ impl Renderer {
     /// and distinct keys serialize onto one on-demand `rune-pinned-pipelines` worker thread.
     #[cfg_attr(target_os = "windows", allow(unsafe_code))]
     #[cfg_attr(not(any(target_os = "windows", target_os = "android", target_os = "linux")), allow(unused_variables))]
-    pub fn start_pinned(&mut self, device: &wgpu::Device) {
+    pub fn start_pinned(&mut self, device: &rune_gpu::Device) {
         self.pinned = None;
         self.pinned_building.cancel_active();
         // Defer background 10-PSO compilation during Frame 1's `prepare()` so the worker never
@@ -460,9 +460,9 @@ impl Renderer {
         {
             enum PollOutcome {
                 Pending,
-                LocalReady(Vec<Option<wgpu::RenderPipeline>>),
+                LocalReady(Vec<Option<rune_gpu::RenderPipeline>>),
                 LocalDisconnected,
-                SharedReady(Vec<Option<wgpu::RenderPipeline>>),
+                SharedReady(Vec<Option<rune_gpu::RenderPipeline>>),
                 SharedAborted,
             }
 
@@ -596,11 +596,11 @@ pub fn scatter_dxbc_slots<T>(built: Vec<Option<T>>) -> Vec<Option<T>> {
 /// for `RectOpaque` (slot 8), `RectFast` (slot 9), and `ImageFast` (slot 4).
 #[cfg(target_os = "windows")]
 fn make_pinned(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::PipelineLayout,
+    format: rune_gpu::TextureFormat,
     cancel: &AtomicBool,
-) -> Option<Vec<Option<wgpu::RenderPipeline>>> {
+) -> Option<Vec<Option<rune_gpu::RenderPipeline>>> {
     #[cfg(feature = "frame-profile")]
     let started = rune_core::time::now();
     let built = compile_slots(DXBC_PINNED.len(), cancel, |i| {
@@ -678,7 +678,7 @@ fn make_pinned(
 /// Whether `device` gets Vulkan pinned pipelines. `adapter_info()` returns an owned
 /// `AdapterInfo` (several `String`s), so it is read once for both fields.
 #[cfg(any(target_os = "android", target_os = "linux"))]
-fn builds_vulkan_pinned(device: &wgpu::Device) -> bool {
+fn builds_vulkan_pinned(device: &rune_gpu::Device) -> bool {
     let info = device.adapter_info();
     should_build_vulkan_pinned(info.backend, info.device_type)
 }
@@ -688,11 +688,11 @@ fn builds_vulkan_pinned(device: &wgpu::Device) -> bool {
 /// `wgpu::PipelineCache`, aborting immediately between slots if `cancel` is set.
 #[cfg(any(target_os = "android", target_os = "linux"))]
 fn make_pinned_vulkan(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::PipelineLayout,
+    format: rune_gpu::TextureFormat,
     cancel: &AtomicBool,
-) -> Option<Vec<Option<wgpu::RenderPipeline>>> {
+) -> Option<Vec<Option<rune_gpu::RenderPipeline>>> {
     let slot = |wgsl: &str, label: &str| {
         compile(device, wgsl, |s| {
             Renderer::pipeline_with(device, layout, s, format, "vs", label, super::super::blend_state(Blend::SourceOver))

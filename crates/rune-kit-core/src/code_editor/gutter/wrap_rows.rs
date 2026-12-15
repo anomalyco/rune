@@ -1,20 +1,35 @@
 //! Incremental per-logical-line soft-wrap visual-row counting and bounded caching for
 //! [`super::GutterPlan`].
 //!
-//! Caches compact per-logical-line `(hash, byte_len, visual_rows)` entries (16 bytes/line) paired
-//! with sparse height overrides per `(style, exact wrap_width, wrap_anywhere, font_epoch)`
-//! configuration and diffs edits via common prefix/suffix matching so single-line edits re-measure
-//! only the `1..=2` changed logical lines instead of re-shaping the entire document.
+//! Stores compact [`compact::VisualRowCounts`] (`UniformOne` at 0 heap bytes, `Sparse`, or
+//! `Packed`) paired with two-tier [`compact::DocFingerprints`] (Tier 1 per-line at 12 B/line up to
+//! 256 KiB; Tier 2 adaptive power-of-two blocks at 12 B/block above 256 KiB, keeping fingerprint
+//! tables `<= 96 KiB` even at 1M+ lines). Complete entries (including densely wrapped `Packed` row
+//! arrays or dense `height_overrides`) remain capped by `WRAP_ROWS_BUDGET` (512 KiB) and safely
+//! bypass cache admission if an individual entry exceeds 512 KiB.
 
-use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash as _, Hasher as _};
+mod compact;
+mod measure;
+#[cfg(test)]
+#[path = "wrap_rows_large_tests.rs"]
+mod large_tests;
+
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::text::RichLayoutOptions;
-use rune::{Direction, TextStyle};
+use rune::TextStyle;
 
+use self::compact::{
+    DocFingerprints, MAX_BLOCKS_BEFORE_DOUBLE, VisualRowCounts, choose_block_lines, doc_identity_hash,
+    fold_block_tree, fold_per_line_range, hash_line_span_direct, hash_line_starts, scan_grouped_into,
+    scan_per_line_into, text_edges,
+};
+use self::measure::{
+    LineRowMetrics, build_same_len_blocks, build_spliced, full_measure_rows, layout_options,
+};
+#[cfg(test)]
+pub(super) use self::measure::take_measured_logical_lines;
 use super::gutter_caches_slot;
 use crate::syntax::hash_of;
 
@@ -22,124 +37,98 @@ use crate::syntax::hash_of;
 pub(super) const WRAP_ROWS_BUDGET: usize = 512 * 1024;
 /// Maximum distinct documents retained per `(style, width_bits, wrap_anywhere, font_epoch)` bucket.
 const MAX_DOCS_PER_CONFIG: usize = 8;
-/// Above this many changed logical lines, measure the contiguous changed slice in one batched call.
-const BATCH_MEASURE_THRESHOLD: usize = 8;
 const MAX_SCRATCH_CAP: usize = 4096;
+const MAX_FP_SCRATCH_CAP: usize = MAX_BLOCKS_BEFORE_DOUBLE + 1;
 
 #[derive(Default)]
 struct WrapRowsScratch {
+    hashes: Vec<u64>,
+    lens: Vec<u32>,
+    block_byte_starts: Vec<usize>,
     ranges: Vec<Range<usize>>,
-    keys: Vec<LineKey>,
     changed: Vec<LineRowMetrics>,
+    dirty_spans: Vec<(usize, usize)>,
 }
 
-thread_local! {
-    static WRAP_SCRATCH: std::cell::RefCell<WrapRowsScratch> = std::cell::RefCell::new(WrapRowsScratch::default());
-}
-
-fn take_scratch() -> WrapRowsScratch {
-    WRAP_SCRATCH
-        .try_with(|cell| cell.try_borrow_mut().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default())
-        .unwrap_or_default()
-}
-
-fn return_scratch(mut s: WrapRowsScratch) {
-    s.ranges.clear();
-    s.keys.clear();
-    s.changed.clear();
-    if s.ranges.capacity() > MAX_SCRATCH_CAP { s.ranges = Vec::new(); }
-    if s.keys.capacity() > MAX_SCRATCH_CAP { s.keys = Vec::new(); }
-    if s.changed.capacity() > MAX_SCRATCH_CAP { s.changed = Vec::new(); }
-    WRAP_SCRATCH.try_with(|cell| { if let Ok(mut slot) = cell.try_borrow_mut() { *slot = s; } }).ok();
-}
-
-#[cfg(test)]
-thread_local! {
-    static MEASURED_LOGICAL_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-#[inline]
-fn record_measured_lines(n: usize) {
-    MEASURED_LOGICAL_LINES.with(|c| c.set(c.get().saturating_add(n)));
-}
-
-#[cfg(not(test))]
-#[inline]
-fn record_measured_lines(_n: usize) {}
-
-/// Returns and resets the number of logical lines measured by Parley on this thread since the last
-/// call (for incremental-gutter unit tests).
-#[cfg(test)]
-pub(super) fn take_measured_logical_lines() -> usize {
-    MEASURED_LOGICAL_LINES.with(|c| c.replace(0))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct LineKey {
-    hash: u64,
-    byte_len: u32,
-}
-
-/// Measured per-logical-line visual row count and exact unrounded vertical heights.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct LineRowMetrics {
-    visual_rows: u32,
-    line_height: f32,
-    first_subrow_height: f32,
-}
-
-impl LineRowMetrics {
-    #[inline]
-    fn uniform(rows: u32, line_px: f32) -> Self {
-        let r = rows.max(1);
-        Self { visual_rows: r, line_height: (f64::from(r) * f64::from(line_px)) as f32, first_subrow_height: line_px }
+impl WrapRowsScratch {
+    fn clear_and_shrink(&mut self, _commit_gen: u64) {
+        *self = Self::default();
     }
 }
 
-/// Compact per-logical-line cache entry (16 bytes/line) paired with sparse height overrides.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct LineWrapMeta {
-    hash: u64,
-    byte_len: u32,
-    visual_rows: u32,
+fn wrap_rows_scratch_slot() -> Rc<RefCell<WrapRowsScratch>> {
+    rune::runtime_slot_with_trim(
+        WrapRowsScratch::default,
+        Some(WrapRowsScratch::clear_and_shrink),
+        Some(WrapRowsScratch::clear_and_shrink),
+    )
 }
 
-impl LineWrapMeta {
-    #[inline]
-    fn matches(self, key: LineKey) -> bool {
-        self.hash == key.hash && self.byte_len == key.byte_len
+fn take_scratch(slot: &RefCell<WrapRowsScratch>) -> WrapRowsScratch {
+    slot.try_borrow_mut().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default()
+}
+
+fn return_scratch(slot: &RefCell<WrapRowsScratch>, mut s: WrapRowsScratch) {
+    s.hashes.clear();
+    s.lens.clear();
+    s.block_byte_starts.clear();
+    s.ranges.clear();
+    s.changed.clear();
+    s.dirty_spans.clear();
+    if s.hashes.capacity() > MAX_FP_SCRATCH_CAP { s.hashes = Vec::new(); }
+    if s.lens.capacity() > MAX_FP_SCRATCH_CAP { s.lens = Vec::new(); }
+    if s.block_byte_starts.capacity() > MAX_FP_SCRATCH_CAP { s.block_byte_starts = Vec::new(); }
+    if s.ranges.capacity() > MAX_SCRATCH_CAP { s.ranges = Vec::new(); }
+    if s.changed.capacity() > MAX_SCRATCH_CAP { s.changed = Vec::new(); }
+    if s.dirty_spans.capacity() > MAX_SCRATCH_CAP { s.dirty_spans = Vec::new(); }
+    if let Ok(mut guard) = slot.try_borrow_mut() {
+        *guard = s;
     }
 }
 
 /// Shared handle to compact per-line visual row counts and sparse height overrides.
 #[derive(Clone)]
 pub(in crate::code_editor) struct CachedLineMetrics {
-    lines: Rc<[LineWrapMeta]>,
+    rows: VisualRowCounts,
     default_row_height: f32,
     /// Sorted by ascending 0-based logical line index: `(line_idx, line_height, first_subrow_height)`.
     height_overrides: Rc<[(u32, f32, f32)]>,
 }
 
 impl CachedLineMetrics {
+    fn from_parts(
+        rows: VisualRowCounts,
+        default_row_height: f32,
+        height_overrides: Rc<[(u32, f32, f32)]>,
+    ) -> Self {
+        Self { rows, default_row_height, height_overrides }
+    }
+
     fn empty_uniform(line_count: usize, line_px: f32) -> Self {
         Self {
-            lines: std::iter::repeat_n(LineWrapMeta { hash: 0, byte_len: 0, visual_rows: 1 }, line_count).collect(),
+            rows: VisualRowCounts::uniform_one(line_count),
             default_row_height: line_px,
             height_overrides: Rc::from([]),
         }
     }
 
     #[inline]
-    pub(in crate::code_editor) fn line_count(&self) -> usize { self.lines.len() }
+    fn rows_ref(&self) -> &VisualRowCounts { &self.rows }
 
     #[inline]
-    pub(in crate::code_editor) fn visual_rows(&self, idx: usize) -> usize { self.lines[idx].visual_rows.max(1) as usize }
+    fn visual_rows_u32(&self, idx: usize) -> u32 { self.rows.get(idx) }
 
     #[inline]
-    pub(in crate::code_editor) fn total_rows(&self) -> usize {
-        self.lines.iter().map(|m| m.visual_rows.max(1) as usize).sum()
-    }
+    pub(in crate::code_editor) fn line_count(&self) -> usize { self.rows.line_count() }
+
+    #[inline]
+    pub(in crate::code_editor) fn is_uniform_one(&self) -> bool { self.rows.is_uniform_one() }
+
+    #[inline]
+    pub(in crate::code_editor) fn visual_rows(&self, idx: usize) -> usize { self.rows.get(idx) as usize }
+
+    #[inline]
+    pub(in crate::code_editor) fn total_rows(&self) -> usize { self.rows.total_rows() }
 
     #[inline]
     pub(in crate::code_editor) fn default_row_height(&self) -> f32 { self.default_row_height }
@@ -160,9 +149,7 @@ impl CachedLineMetrics {
 
     /// True when two line-metric snapshots share identical per-line visual row counts and heights.
     pub(in crate::code_editor) fn same_layout(&self, other: &Self) -> bool {
-        if self.default_row_height.to_bits() != other.default_row_height.to_bits()
-            || self.lines.len() != other.lines.len()
-        {
+        if self.default_row_height.to_bits() != other.default_row_height.to_bits() {
             return false;
         }
         let ov_same = Rc::ptr_eq(&self.height_overrides, &other.height_overrides)
@@ -170,9 +157,7 @@ impl CachedLineMetrics {
                 && self.height_overrides.iter().zip(other.height_overrides.iter()).all(|(a, b)| {
                     a.0 == b.0 && a.1.to_bits() == b.1.to_bits() && a.2.to_bits() == b.2.to_bits()
                 }));
-        ov_same
-            && (Rc::ptr_eq(&self.lines, &other.lines)
-                || self.lines.iter().zip(other.lines.iter()).all(|(a, b)| a.visual_rows == b.visual_rows))
+        ov_same && self.rows.same_counts(&other.rows)
     }
 
     #[inline]
@@ -183,6 +168,12 @@ impl CachedLineMetrics {
             .ok()
             .map(|p| (self.height_overrides[p].1, self.height_overrides[p].2))
     }
+
+    fn estimated_bytes(&self) -> usize {
+        self.rows
+            .estimated_bytes()
+            .saturating_add(self.height_overrides.len().saturating_mul(size_of::<(u32, f32, f32)>()))
+    }
 }
 
 #[derive(Clone)]
@@ -192,6 +183,7 @@ struct WrapRowsDoc {
     byte_len: usize,
     line_count: usize,
     line_starts_hash: u64,
+    fingerprints: DocFingerprints,
     cached: CachedLineMetrics,
 }
 
@@ -203,10 +195,8 @@ impl WrapRowsDoc {
 
     fn estimated_bytes(&self) -> usize {
         self.cached
-            .lines
-            .len()
-            .saturating_mul(size_of::<LineWrapMeta>())
-            .saturating_add(self.cached.height_overrides.len().saturating_mul(size_of::<(u32, f32, f32)>()))
+            .estimated_bytes()
+            .saturating_add(self.fingerprints.estimated_bytes())
             .saturating_add(96)
     }
 }
@@ -225,29 +215,25 @@ pub(super) struct WrapRowsBucket {
     entries: Vec<WrapRowsDoc>,
 }
 
-#[inline]
-fn layout_options(wrap_width: Option<f32>, wrap_anywhere: bool) -> RichLayoutOptions {
-    let mut opts = RichLayoutOptions::new().direction(Direction::Ltr);
-    if wrap_width.is_some() && wrap_anywhere {
-        opts = opts.wrap_anywhere();
-    }
-    opts
+enum DiffPlan {
+    SameLenBlocks { cand_idx: usize, matched_lines: usize },
+    Splice { cand_idx: usize, prefix: usize, suffix: usize },
 }
 
-#[inline]
-fn push_override_if_needed(
-    idx: usize,
-    vis: u32,
-    lh: f32,
-    fh: f32,
-    default_h: f32,
-    out: &mut Vec<(u32, f32, f32)>,
-) {
-    let expected_lh = (f64::from(vis) * f64::from(default_h)) as f32;
-    if ((lh - expected_lh).abs() > 1e-4 || (fh - default_h).abs() > 1e-4)
-        && let Ok(idx_u32) = u32::try_from(idx)
-    {
-        out.push((idx_u32, lh, fh));
+impl DiffPlan {
+    #[inline]
+    fn matched_lines(&self) -> usize {
+        match *self {
+            Self::SameLenBlocks { matched_lines, .. } => matched_lines,
+            Self::Splice { prefix, suffix, .. } => prefix + suffix,
+        }
+    }
+
+    #[inline]
+    fn cand_idx(&self) -> usize {
+        match *self {
+            Self::SameLenBlocks { cand_idx, .. } | Self::Splice { cand_idx, .. } => cand_idx,
+        }
     }
 }
 
@@ -263,7 +249,7 @@ pub(in crate::code_editor) fn visual_rows_per_logical_line(
 ) -> Rc<[usize]> {
     let cached =
         line_metrics_per_logical_line(display_text, line_count, style, Some(wrap_width), wrap_anywhere, line_starts);
-    cached.lines.iter().map(|m| m.visual_rows.max(1) as usize).collect()
+    (0..cached.line_count()).map(|i| cached.visual_rows(i)).collect()
 }
 
 /// Uncached counterpart of [`line_metrics_per_logical_line`] for `.secure()` editors: measures
@@ -282,11 +268,11 @@ pub(super) fn line_metrics_per_logical_line_uncached(
         return CachedLineMetrics::empty_uniform(line_count, style.line_px());
     }
     let options = layout_options(wrap_width, wrap_anywhere);
-    full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts)
+    full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts, true)
 }
 
 /// Incrementally measures compact per-logical-line visual row counts and sparse exact unrounded
-/// heights at optional `wrap_width` points, reusing unchanged prefix/suffix lines from cache.
+/// heights at optional `wrap_width` points, reusing unchanged lines or blocks from cache.
 pub(in crate::code_editor) fn line_metrics_per_logical_line(
     display_text: &str,
     line_count: usize,
@@ -307,7 +293,7 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
     let line_starts_hash = hash_line_starts(line_starts);
     let config = WrapRowsConfig { style, width_bits, wrap_anywhere, font_epoch };
     let config_key = hash_of((style, width_bits, wrap_anywhere, font_epoch));
-    let doc_hash = hash_of((line_count, line_starts_hash, display_text));
+    let doc_hash = doc_identity_hash(display_text, line_count, line_starts_hash);
     let edges = text_edges(display_text.as_bytes());
     let target_id = (doc_hash, edges, display_text.len(), line_count, line_starts_hash);
 
@@ -325,130 +311,97 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
     };
 
     let options = layout_options(wrap_width, wrap_anywhere);
-    let mut scratch = take_scratch();
-    if !logical_line_ranges_into(display_text, line_count, line_starts, &mut scratch.ranges) {
-        return_scratch(scratch);
-        return full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts);
-    }
-
-    scratch.keys.clear();
-    scratch.keys.reserve(line_count.saturating_sub(scratch.keys.capacity()));
-    for r in &scratch.ranges {
-        scratch.keys.push(line_key(&display_text[r.start..r.end]));
-    }
-
-    let mut best: Option<(usize, usize, usize)> = None;
-    for (idx, cand) in candidates.iter().enumerate() {
-        let old = &cand.cached.lines;
-        if old.is_empty()
-            || (!old[0].matches(scratch.keys[0]) && !old[old.len() - 1].matches(scratch.keys[line_count - 1]))
-        {
-            continue;
-        }
-        let (prefix, suffix) = common_prefix_suffix(old, &scratch.keys);
-        let matched = prefix + suffix;
-        if matched > 0 && best.is_none_or(|(_, bp, bs)| matched > bp + bs) {
-            best = Some((idx, prefix, suffix));
-        }
-    }
-
-    let (prefix, suffix, old_doc, replace_id) = match best {
-        Some((cand_idx, prefix, suffix)) => {
-            let cand = &candidates[cand_idx];
-            let max_lines = cand.cached.lines.len().max(line_count);
-            let len_delta = cand.cached.lines.len().abs_diff(line_count);
-            let replace_id = ((prefix + suffix).saturating_mul(2) >= max_lines && len_delta <= 4)
-                .then(|| cand.identity());
-            (prefix, suffix, Some(&cand.cached), replace_id)
-        }
-        None => (0, 0, None, None),
+    let scratch_slot = wrap_rows_scratch_slot();
+    let mut scratch = take_scratch(&scratch_slot);
+    let new_block_lines = choose_block_lines(line_count);
+    let scan_ok = match new_block_lines {
+        None => scan_per_line_into(
+            display_text,
+            line_count,
+            line_starts,
+            &mut scratch.hashes,
+            &mut scratch.lens,
+            &mut scratch.ranges,
+        ),
+        Some(bs) => scan_grouped_into(
+            display_text,
+            line_count,
+            line_starts,
+            bs,
+            &mut scratch.hashes,
+            &mut scratch.lens,
+            &mut scratch.block_byte_starts,
+        ),
     };
+    if !scan_ok {
+        return_scratch(&scratch_slot, scratch);
+        return full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts, false);
+    }
 
-    let lo = prefix;
-    let hi = line_count - suffix;
-    measure_changed_range_into(display_text, &scratch.ranges, lo, hi, style, wrap_width, options, &mut scratch.changed);
+    let best = select_best_candidate(
+        &candidates,
+        display_text.as_bytes(),
+        line_count,
+        line_starts,
+        new_block_lines,
+        &scratch,
+    );
 
-    let mut default_row_height = if let Some(old) = old_doc {
-        old.default_row_height
-    } else {
-        modal_row_height(scratch.changed.iter().map(|m| m.first_subrow_height), line_px)
-    };
-
-    let overrides_unchanged = old_doc.is_some_and(|old| {
-        old.lines.len() == line_count
-            && scratch.changed.iter().enumerate().all(|(offset, &lm)| {
-                let idx = lo + offset;
-                let vis = lm.visual_rows.max(1);
-                if vis != old.lines[idx].visual_rows {
-                    return false;
-                }
-                let expected_lh = (f64::from(vis) * f64::from(default_row_height)) as f32;
-                let need_ov = (lm.line_height - expected_lh).abs() > 1e-4
-                    || (lm.first_subrow_height - default_row_height).abs() > 1e-4;
-                match (old.override_at(idx), need_ov) {
-                    (None, false) => true,
-                    (Some((olh, ofh)), true) => {
-                        olh.to_bits() == lm.line_height.to_bits() && ofh.to_bits() == lm.first_subrow_height.to_bits()
-                    }
-                    _ => false,
-                }
-            })
+    let replace_id = best.as_ref().and_then(|plan| {
+        let cand = &candidates[plan.cand_idx()];
+        let max_lines = cand.line_count.max(line_count);
+        let len_delta = cand.line_count.abs_diff(line_count);
+        (plan.matched_lines().saturating_mul(2) >= max_lines && len_delta <= 4).then(|| cand.identity())
     });
 
-    let mut new_meta = Vec::with_capacity(line_count);
-    let height_overrides: Rc<[(u32, f32, f32)]> = if let Some(old) = old_doc.filter(|_| overrides_unchanged) {
-        if prefix > 0 {
-            new_meta.extend_from_slice(&old.lines[..prefix]);
-        }
-        for (offset, &lm) in scratch.changed.iter().enumerate() {
-            let key = scratch.keys[lo + offset];
-            new_meta.push(LineWrapMeta { hash: key.hash, byte_len: key.byte_len, visual_rows: lm.visual_rows.max(1) });
-        }
-        if suffix > 0 {
-            new_meta.extend_from_slice(&old.lines[old.lines.len() - suffix..]);
-        }
-        Rc::clone(&old.height_overrides)
-    } else {
-        let mut new_overrides: Vec<(u32, f32, f32)> = Vec::new();
-        if let Some(old) = old_doc
-            && prefix > 0
-        {
-            new_meta.extend_from_slice(&old.lines[..prefix]);
-            for &(oi, lh, fh) in old.height_overrides.iter() {
-                if (oi as usize) < prefix { new_overrides.push((oi, lh, fh)); } else { break; }
-            }
-        }
-        for (offset, &lm) in scratch.changed.iter().enumerate() {
-            let idx = lo + offset;
-            let key = scratch.keys[idx];
-            let vis = lm.visual_rows.max(1);
-            new_meta.push(LineWrapMeta { hash: key.hash, byte_len: key.byte_len, visual_rows: vis });
-            push_override_if_needed(idx, vis, lm.line_height, lm.first_subrow_height, default_row_height, &mut new_overrides);
-        }
-        if let Some(old) = old_doc
-            && suffix > 0
-        {
-            let old_tail_start = old.lines.len() - suffix;
-            new_meta.extend_from_slice(&old.lines[old_tail_start..]);
-            let start_pos = old.height_overrides.partition_point(|&(oi, _, _)| (oi as usize) < old_tail_start);
-            for &(oi, lh, fh) in &old.height_overrides[start_pos..] {
-                if let Ok(idx_u32) = u32::try_from(hi + (oi as usize - old_tail_start)) {
-                    new_overrides.push((idx_u32, lh, fh));
-                }
-            }
-        }
-        rebase_overrides_if_dense(&new_meta, &mut default_row_height, &mut new_overrides, line_px);
-        new_overrides.into()
+    let cached = match best {
+        Some(DiffPlan::SameLenBlocks { cand_idx, .. }) => build_same_len_blocks(
+            &candidates[cand_idx],
+            display_text,
+            line_count,
+            line_starts,
+            new_block_lines.unwrap_or(32),
+            style,
+            wrap_width,
+            options,
+            &mut scratch,
+        ),
+        Some(DiffPlan::Splice { cand_idx, prefix, suffix }) => build_spliced(
+            &candidates[cand_idx].cached,
+            prefix,
+            suffix,
+            display_text,
+            line_count,
+            line_starts,
+            new_block_lines,
+            style,
+            wrap_width,
+            options,
+            &mut scratch,
+        ),
+        None => full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts, false),
     };
-    return_scratch(scratch);
 
-    let cached = CachedLineMetrics { lines: new_meta.into(), default_row_height, height_overrides };
+    let fingerprints = match new_block_lines {
+        None => DocFingerprints::PerLine {
+            hashes: Rc::from(scratch.hashes.as_slice()),
+            byte_lens: Rc::from(scratch.lens.as_slice()),
+        },
+        Some(block_lines) => DocFingerprints::Grouped {
+            block_lines,
+            hashes: Rc::from(scratch.hashes.as_slice()),
+            byte_lens: Rc::from(scratch.lens.as_slice()),
+        },
+    };
+    return_scratch(&scratch_slot, scratch);
+
     let doc = WrapRowsDoc {
         doc_hash,
         edges,
         byte_len: display_text.len(),
         line_count,
         line_starts_hash,
+        fingerprints,
         cached: cached.clone(),
     };
     if doc.estimated_bytes() <= WRAP_ROWS_BUDGET {
@@ -481,315 +434,229 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
     cached
 }
 
-fn hash_line_starts(line_starts: Option<&[usize]>) -> u64 {
-    match line_starts {
-        None => 0,
-        Some(starts) => {
-            let base = starts[0];
-            let mut h = DefaultHasher::new();
-            starts.len().hash(&mut h);
-            for &s in starts {
-                s.saturating_sub(base).hash(&mut h);
+fn select_best_candidate(
+    candidates: &[WrapRowsDoc],
+    bytes: &[u8],
+    line_count: usize,
+    line_starts: Option<&[usize]>,
+    new_block_lines: Option<u32>,
+    scratch: &WrapRowsScratch,
+) -> Option<DiffPlan> {
+    let (nh, nl) = (&scratch.hashes, &scratch.lens);
+    let mut best: Option<DiffPlan> = None;
+    for (cand_idx, cand) in candidates.iter().enumerate() {
+        let plan = match (&cand.fingerprints, new_block_lines) {
+            (DocFingerprints::PerLine { hashes: oh, byte_lens: ol }, None) => {
+                if oh.is_empty()
+                    || ((oh[0], ol[0]) != (nh[0], nl[0])
+                        && (oh[oh.len() - 1], ol[ol.len() - 1]) != (nh[line_count - 1], nl[line_count - 1]))
+                {
+                    None
+                } else {
+                    let (prefix, suffix) = common_prefix_suffix_slices(oh, ol, nh, nl);
+                    (prefix + suffix > 0).then_some(DiffPlan::Splice { cand_idx, prefix, suffix })
+                }
             }
-            h.finish() | 1
+            (DocFingerprints::Grouped { block_lines: obs, hashes: oh, byte_lens: ol }, Some(nbs)) => {
+                if *obs == nbs && cand.line_count == line_count {
+                    let bs = nbs as usize;
+                    let mut matched_lines = 0usize;
+                    for b in 0..oh.len().min(nh.len()) {
+                        if oh[b] == nh[b] && ol[b] == nl[b] {
+                            matched_lines += ((b + 1) * bs).min(line_count) - b * bs;
+                        }
+                    }
+                    (matched_lines > 0).then_some(DiffPlan::SameLenBlocks { cand_idx, matched_lines })
+                } else if *obs == nbs {
+                    let (prefix, suffix) = match_grouped_shifted(
+                        cand.line_count, oh, ol, line_count, nh, nl, nbs, bytes, line_starts, &scratch.block_byte_starts,
+                    );
+                    (prefix + suffix > 0).then_some(DiffPlan::Splice { cand_idx, prefix, suffix })
+                } else {
+                    let (prefix, suffix) = match_grouped_cross_size(
+                        cand.line_count, *obs, oh, ol, line_count, nbs, nh, nl, bytes, line_starts,
+                        &scratch.block_byte_starts,
+                    );
+                    (prefix + suffix > 0).then_some(DiffPlan::Splice { cand_idx, prefix, suffix })
+                }
+            }
+            (DocFingerprints::PerLine { hashes: oh, byte_lens: ol }, Some(nbs)) => {
+                let (prefix, suffix) = match_cross_tier(cand.line_count, oh, ol, line_count, nh, nl, nbs);
+                (prefix + suffix > 0).then_some(DiffPlan::Splice { cand_idx, prefix, suffix })
+            }
+            (DocFingerprints::Grouped { block_lines: obs, hashes: oh, byte_lens: ol }, None) => {
+                let (prefix, suffix) = match_cross_tier(line_count, nh, nl, cand.line_count, oh, ol, *obs);
+                (prefix + suffix > 0).then_some(DiffPlan::Splice { cand_idx, prefix, suffix })
+            }
+        };
+        if let Some(p) = plan
+            && best.as_ref().is_none_or(|b| p.matched_lines() > b.matched_lines())
+        {
+            best = Some(p);
         }
     }
+    best
 }
 
-#[inline]
-fn text_edges(bytes: &[u8]) -> [u64; 2] {
-    let mut head = [0u8; 8];
-    let mut tail = [0u8; 8];
-    let n = bytes.len().min(8);
-    head[..n].copy_from_slice(&bytes[..n]);
-    tail[..n].copy_from_slice(&bytes[bytes.len() - n..]);
-    [u64::from_le_bytes(head), u64::from_le_bytes(tail)]
-}
-
-#[inline]
-fn line_key(line: &str) -> LineKey {
-    let mut h = DefaultHasher::new();
-    line.hash(&mut h);
-    LineKey { hash: h.finish(), byte_len: line.len().min(u32::MAX as usize) as u32 }
-}
-
-fn common_prefix_suffix(old: &[LineWrapMeta], new: &[LineKey]) -> (usize, usize) {
-    let min_len = old.len().min(new.len());
-    let prefix = old.iter().zip(new.iter()).take_while(|(o, n)| o.matches(**n)).count();
+fn common_prefix_suffix_slices(oh: &[u64], ol: &[u32], nh: &[u64], nl: &[u32]) -> (usize, usize) {
+    let min_len = oh.len().min(nh.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && oh[prefix] == nh[prefix] && ol[prefix] == nl[prefix] {
+        prefix += 1;
+    }
     let max_suffix = min_len - prefix;
-    let suffix = old[prefix..]
-        .iter()
-        .rev()
-        .zip(new[prefix..].iter().rev())
-        .take(max_suffix)
-        .take_while(|(o, n)| o.matches(**n))
-        .count();
+    let mut suffix = 0usize;
+    while suffix < max_suffix {
+        let oi = oh.len() - 1 - suffix;
+        let ni = nh.len() - 1 - suffix;
+        if oh[oi] != nh[ni] || ol[oi] != nl[ni] {
+            break;
+        }
+        suffix += 1;
+    }
     (prefix, suffix)
 }
 
-/// Populates `ranges` with each logical line's byte range inside `display_text` with a single
-/// trailing `\n` or `\r\n` stripped. Returns `false` if `line_starts` land mid-UTF-8-codepoint.
-fn logical_line_ranges_into(
-    display_text: &str,
-    line_count: usize,
+fn match_grouped_shifted(
+    old_n: usize,
+    oh: &[u64],
+    ol: &[u32],
+    new_n: usize,
+    nh: &[u64],
+    nl: &[u32],
+    block_lines: u32,
+    bytes: &[u8],
     line_starts: Option<&[usize]>,
-    ranges: &mut Vec<Range<usize>>,
-) -> bool {
-    let bytes = display_text.as_bytes();
-    let len = bytes.len();
-    ranges.clear();
-    ranges.reserve(line_count.saturating_sub(ranges.capacity()));
-    if let Some(starts) = line_starts {
-        let base = starts[0];
-        for i in 0..line_count {
-            let s = starts[i].saturating_sub(base).min(len);
-            let raw_e = if i + 1 < line_count { starts[i + 1].saturating_sub(base).min(len) } else { len };
-            let mut e = raw_e.max(s);
-            if e > s && bytes[e - 1] == b'\n' {
-                e -= 1;
-                if e > s && bytes[e - 1] == b'\r' {
-                    e -= 1;
-                }
-            }
-            if !display_text.is_char_boundary(s) || !display_text.is_char_boundary(e) {
-                return false;
-            }
-            ranges.push(s..e);
+    block_byte_starts: &[usize],
+) -> (usize, usize) {
+    let bs = block_lines as usize;
+    let min_n = old_n.min(new_n);
+    let mut prefix_blocks = 0usize;
+    while (prefix_blocks + 1) * bs <= min_n
+        && oh[prefix_blocks] == nh[prefix_blocks]
+        && ol[prefix_blocks] == nl[prefix_blocks]
+    {
+        prefix_blocks += 1;
+    }
+    let prefix = prefix_blocks * bs;
+    let delta = new_n as isize - old_n as isize;
+    let mut suffix = 0usize;
+    for b in (0..oh.len()).rev() {
+        let (s, e) = (b * bs, ((b + 1) * bs).min(old_n));
+        if s < prefix {
+            break;
         }
-        return true;
-    }
-
-    let mut start = 0usize;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            let end = if idx > start && bytes[idx - 1] == b'\r' { idx - 1 } else { idx };
-            ranges.push(start..end);
-            start = idx + 1;
-            if ranges.len() == line_count {
-                return true;
-            }
+        let s_new_i = s as isize + delta;
+        if s_new_i < prefix as isize {
+            break;
         }
-    }
-    if ranges.len() < line_count {
-        ranges.push(start..len);
-    }
-    while ranges.len() < line_count {
-        ranges.push(len..len);
-    }
-    true
-}
-
-fn pick_modal_bits(counts: HashMap<u32, usize>, fallback: f32) -> f32 {
-    let fb = fallback.to_bits();
-    counts
-        .into_iter()
-        .max_by(|&(ba, ca), &(bb, cb)| ca.cmp(&cb).then_with(|| (ba == fb).cmp(&(bb == fb))).then_with(|| bb.cmp(&ba)))
-        .map_or(fallback, |(bits, _)| f32::from_bits(bits))
-}
-
-fn modal_row_height(heights: impl Iterator<Item = f32>, fallback: f32) -> f32 {
-    let mut counts: HashMap<u32, usize> = HashMap::new();
-    for h in heights {
-        if h.is_finite() && h > 0.0 {
-            *counts.entry(h.to_bits()).or_insert(0) += 1;
-        }
-    }
-    pick_modal_bits(counts, fallback)
-}
-
-/// Rebases dense sparse overrides (`> lines.len() / 2`) onto the dominant row height across all lines.
-fn rebase_overrides_if_dense(
-    lines: &[LineWrapMeta],
-    default_row_height: &mut f32,
-    overrides: &mut Vec<(u32, f32, f32)>,
-    line_px: f32,
-) {
-    if overrides.len() <= lines.len() / 2 {
-        return;
-    }
-    let old_default = *default_row_height;
-    let mut counts: HashMap<u32, usize> = HashMap::new();
-    let non_overridden = lines.len().saturating_sub(overrides.len());
-    if non_overridden > 0 && old_default.is_finite() && old_default > 0.0 {
-        counts.insert(old_default.to_bits(), non_overridden);
-    }
-    for &(_, _, fh) in overrides.iter() {
-        if fh.is_finite() && fh > 0.0 {
-            *counts.entry(fh.to_bits()).or_insert(0) += 1;
-        }
-    }
-    let new_default = pick_modal_bits(counts, line_px);
-    if new_default.to_bits() == old_default.to_bits() {
-        return;
-    }
-    let mut rebased = Vec::new();
-    let mut ov_idx = 0usize;
-    for (idx, meta) in lines.iter().enumerate() {
-        let vis = meta.visual_rows.max(1);
-        let (lh, fh) = if let Some(&(oi, olh, ofh)) = overrides.get(ov_idx)
-            && oi as usize == idx
-        {
-            ov_idx += 1;
-            (olh, ofh)
+        let (s_new, e_new) = (s_new_i as usize, (e as isize + delta) as usize);
+        let (sh, sl) = if s_new % bs == 0 {
+            let nb = s_new / bs;
+            (nh[nb], nl[nb])
         } else {
-            ((f64::from(vis) * f64::from(old_default)) as f32, old_default)
+            hash_line_span_direct(bytes, new_n, line_starts, block_byte_starts, block_lines, s_new, e_new)
         };
-        push_override_if_needed(idx, vis, lh, fh, new_default, &mut rebased);
+        if oh[b] != sh || ol[b] != sl {
+            break;
+        }
+        suffix += e - s;
     }
-    if rebased.len() < overrides.len() {
-        *default_row_height = new_default;
-        *overrides = rebased;
-    }
+    (prefix, suffix)
 }
 
-#[inline]
-fn exact_subrow_height(line: &rune::text::MeasuredLineMetrics, line_px: f32) -> f32 {
-    if line.line_height.is_finite() && line.line_height > 0.0 {
-        line.line_height
-    } else if line.block_min.is_finite() && line.block_max.is_finite() && line.block_max > line.block_min {
-        line.block_max - line.block_min
-    } else {
-        line_px
-    }
-}
-
-fn metrics_from_subrows(subrows: &[f32], line_px: f32) -> LineRowMetrics {
-    if subrows.is_empty() {
-        return LineRowMetrics::uniform(1, line_px);
-    }
-    let mut sum = 0.0f64;
-    let mut first_h = line_px;
-    for (idx, &raw_h) in subrows.iter().enumerate() {
-        let h = if raw_h.is_finite() && raw_h > 0.0 { raw_h } else { line_px };
-        if idx == 0 {
-            first_h = h;
-        }
-        sum += f64::from(h);
-    }
-    let line_height = sum as f32;
-    LineRowMetrics {
-        visual_rows: subrows.len().min(u32::MAX as usize) as u32,
-        line_height: if line_height.is_finite() && line_height > 0.0 { line_height } else { line_px },
-        first_subrow_height: first_h,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn measure_changed_range_into(
-    display_text: &str,
-    ranges: &[Range<usize>],
-    lo: usize,
-    hi: usize,
-    style: TextStyle,
-    wrap_width: Option<f32>,
-    options: RichLayoutOptions,
-    out: &mut Vec<LineRowMetrics>,
-) {
-    out.clear();
-    let count = hi.saturating_sub(lo);
-    if count == 0 {
-        return;
-    }
-    let line_px = style.line_px();
-    if count > BATCH_MEASURE_THRESHOLD && ranges[lo..hi].windows(2).all(|w| w[0].end < w[1].start) {
-        let slice_start = ranges[lo].start;
-        let sub = &display_text[slice_start..ranges[hi - 1].end];
-        if sub.is_empty() {
-            out.resize(count, LineRowMetrics::uniform(1, line_px));
-            return;
-        }
-        record_measured_lines(count);
-        let lines = rune::text::measure_line_metrics_with(sub, style, wrap_width, options);
-        let mut per_line: Vec<Vec<f32>> = vec![Vec::new(); count];
-        let sub_bytes = sub.as_bytes();
-        let trailing_nl = sub_bytes.last() == Some(&b'\n');
-        let last_rel = ranges[hi - 1].start - slice_start;
-        let mut rel_idx = 0usize;
-        for line in lines {
-            let start = line.range.start.min(sub_bytes.len());
-            if line.range.is_empty() && start == sub_bytes.len() && trailing_nl && last_rel < sub_bytes.len() {
-                continue;
-            }
-            while rel_idx + 1 < count && ranges[lo + rel_idx + 1].start - slice_start <= start {
-                rel_idx += 1;
-            }
-            per_line[rel_idx].push(exact_subrow_height(&line, line_px));
-        }
-        out.extend(per_line.iter().map(|s| metrics_from_subrows(s, line_px)));
-        return;
-    }
-
-    out.reserve(count.saturating_sub(out.capacity()));
-    let mut subrows = Vec::new();
-    for r in &ranges[lo..hi] {
-        let slice = &display_text[r.start..r.end];
-        if slice.is_empty() {
-            out.push(LineRowMetrics::uniform(1, line_px));
-        } else {
-            record_measured_lines(1);
-            let measured = rune::text::measure_line_metrics_with(slice, style, wrap_width, options);
-            subrows.clear();
-            subrows.extend(measured.iter().map(|l| exact_subrow_height(l, line_px)));
-            out.push(metrics_from_subrows(&subrows, line_px));
-        }
-    }
-}
-
-/// Full-document fallback used when `line_starts` land mid-UTF-8-codepoint or for `.secure()` editors.
-fn full_measure_rows(
-    display_text: &str,
-    line_count: usize,
-    style: TextStyle,
-    wrap_width: Option<f32>,
-    options: RichLayoutOptions,
+/// Cross-block-size matching between two `Grouped` tiers (e.g. `32 <-> 64` at 262,144 lines).
+fn match_grouped_cross_size(
+    old_n: usize,
+    obs: u32,
+    oh: &[u64],
+    ol: &[u32],
+    new_n: usize,
+    nbs: u32,
+    nh: &[u64],
+    nl: &[u32],
+    bytes: &[u8],
     line_starts: Option<&[usize]>,
-) -> CachedLineMetrics {
-    record_measured_lines(line_count);
-    let line_px = style.line_px();
-    let lines = rune::text::measure_line_metrics_with(display_text, style, wrap_width, options);
-    let mut per_line: Vec<Vec<f32>> = vec![Vec::new(); line_count];
-    if !lines.is_empty() {
-        let bytes = display_text.as_bytes();
-        if let Some(starts) = line_starts {
-            let base = starts[0];
-            let last_rel = starts[starts.len() - 1].saturating_sub(base);
-            let trailing_nl = bytes.last() == Some(&b'\n');
-            let mut logical = 0usize;
-            for line in lines {
-                let start = line.range.start.min(bytes.len());
-                if line.range.is_empty() && start == bytes.len() && trailing_nl && last_rel < bytes.len() {
-                    continue;
-                }
-                while logical + 1 < starts.len() && starts[logical + 1].saturating_sub(base) <= start {
-                    logical += 1;
-                }
-                per_line[logical].push(exact_subrow_height(&line, line_px));
-            }
-        } else {
-            let mut cursor = 0usize;
-            let mut logical = 0usize;
-            for line in lines {
-                let start = line.range.start.min(bytes.len());
-                while cursor < start {
-                    if bytes[cursor] == b'\n' {
-                        logical += 1;
-                    }
-                    cursor += 1;
-                }
-                if let Some(slot) = per_line.get_mut(logical) {
-                    slot.push(exact_subrow_height(&line, line_px));
-                }
-            }
+    block_byte_starts: &[usize],
+) -> (usize, usize) {
+    let (obs_u, nbs_u) = (obs as usize, nbs as usize);
+    let diff_bs = obs_u.max(nbs_u);
+    let min_n = old_n.min(new_n);
+    let mut prefix_blocks = 0usize;
+    if obs_u < nbs_u {
+        let ratio = nbs_u / obs_u;
+        while (prefix_blocks + 1) * nbs_u <= min_n {
+            let (fh, fl) = fold_block_tree(oh, ol, prefix_blocks * ratio, (prefix_blocks + 1) * ratio);
+            if fh != nh[prefix_blocks] || fl != nl[prefix_blocks] { break; }
+            prefix_blocks += 1;
+        }
+    } else {
+        let ratio = obs_u / nbs_u;
+        while (prefix_blocks + 1) * obs_u <= min_n {
+            let (fh, fl) = fold_block_tree(nh, nl, prefix_blocks * ratio, (prefix_blocks + 1) * ratio);
+            if fh != oh[prefix_blocks] || fl != ol[prefix_blocks] { break; }
+            prefix_blocks += 1;
         }
     }
-    let measured: Vec<LineRowMetrics> = per_line.iter().map(|s| metrics_from_subrows(s, line_px)).collect();
-    let default_row_height = modal_row_height(measured.iter().map(|m| m.first_subrow_height), line_px);
-    let mut meta = Vec::with_capacity(line_count);
-    let mut overrides = Vec::new();
-    for (idx, &m) in measured.iter().enumerate() {
-        let vis = m.visual_rows.max(1);
-        meta.push(LineWrapMeta { hash: 0, byte_len: 0, visual_rows: vis });
-        push_override_if_needed(idx, vis, m.line_height, m.first_subrow_height, default_row_height, &mut overrides);
+    let prefix = prefix_blocks * diff_bs;
+    let delta = new_n as isize - old_n as isize;
+    let mut suffix = 0usize;
+    for ob in (0..oh.len()).rev() {
+        let (s, e) = (ob * obs_u, ((ob + 1) * obs_u).min(old_n));
+        if s < prefix { break; }
+        let s_new_i = s as isize + delta;
+        if s_new_i < prefix as isize { break; }
+        let (s_new, e_new) = (s_new_i as usize, (e as isize + delta) as usize);
+        let (sh, sl) = if obs_u > nbs_u && s_new % nbs_u == 0 && (e_new == new_n || e_new % nbs_u == 0) {
+            fold_block_tree(nh, nl, s_new / nbs_u, e_new.div_ceil(nbs_u).min(nh.len()))
+        } else {
+            hash_line_span_direct(bytes, new_n, line_starts, block_byte_starts, nbs, s_new, e_new)
+        };
+        if oh[ob] != sh || ol[ob] != sl { break; }
+        suffix += e - s;
     }
-    CachedLineMetrics { lines: meta.into(), default_row_height, height_overrides: overrides.into() }
+    (prefix, suffix)
+}
+
+/// Cross-tier prefix/suffix matching between one `PerLine` fingerprint set (`pl_*`) and one
+/// `Grouped` fingerprint set (`gr_*`), symmetric in both `PerLine -> Grouped` and `Grouped -> PerLine`.
+fn match_cross_tier(
+    pl_n: usize,
+    pl_h: &[u64],
+    pl_l: &[u32],
+    gr_n: usize,
+    gr_h: &[u64],
+    gr_l: &[u32],
+    block_lines: u32,
+) -> (usize, usize) {
+    let bs = block_lines as usize;
+    let min_n = pl_n.min(gr_n);
+    let mut prefix_blocks = 0usize;
+    while (prefix_blocks + 1) * bs <= min_n {
+        let lo = prefix_blocks * bs;
+        let (fh, fl) = fold_per_line_range(pl_h, pl_l, lo, lo + bs);
+        if fh != gr_h[prefix_blocks] || fl != gr_l[prefix_blocks] {
+            break;
+        }
+        prefix_blocks += 1;
+    }
+    let prefix = prefix_blocks * bs;
+    let delta = gr_n as isize - pl_n as isize;
+    let mut suffix = 0usize;
+    for gb in (0..gr_h.len()).rev() {
+        let (s_gr, e_gr) = (gb * bs, ((gb + 1) * bs).min(gr_n));
+        if s_gr < prefix {
+            break;
+        }
+        let (s_pl_i, e_pl_i) = (s_gr as isize - delta, e_gr as isize - delta);
+        if s_pl_i < prefix as isize || e_pl_i < 0 || e_pl_i as usize > pl_n {
+            break;
+        }
+        let (fh, fl) = fold_per_line_range(pl_h, pl_l, s_pl_i as usize, e_pl_i as usize);
+        if fh != gr_h[gb] || fl != gr_l[gb] {
+            break;
+        }
+        suffix += e_gr - s_gr;
+    }
+    (prefix, suffix)
 }

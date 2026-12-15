@@ -11,6 +11,7 @@ pub mod backend;
 mod binding_array;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod builtin_lib;
+pub mod builtin_spv;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod bundle_check;
 mod compact_wide_color;
@@ -19,6 +20,8 @@ pub mod configure;
 #[doc(hidden)]
 pub mod d3d11_interop;
 pub mod direct;
+#[cfg(direct_dx12)]
+pub mod dx12;
 pub mod dx12_compiler;
 pub mod experimental;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
@@ -57,13 +60,23 @@ mod shared_texture;
 mod surface_hdr;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod texture_clear;
-#[cfg(any(test, direct_metal, apple_stub))]
+#[cfg(any(direct_dx12, direct_vulkan))]
+pub mod types;
+#[cfg(all(not(any(direct_dx12, direct_vulkan)), any(test, direct_metal, direct_webgpu, apple_stub)))]
 pub(crate) mod types;
+#[cfg(direct_vulkan)]
+pub mod vulkan;
+#[cfg(any(direct_webgpu, test))]
+pub mod webgpu;
 #[cfg(wgpu_backend)]
 mod wgpu_backend;
 
 pub use backend::GpuBackend;
 pub use backend::describe as describe_gpu;
+pub use builtin_spv::{
+    AlignedSpv, BuiltinSpvEntry, lookup_builtin_spv, lookup_builtin_spv_with_constants,
+    register_builtin_spv_library, register_effects_spv_library,
+};
 pub use compact_wide_color::{
     CompactWideColorFormat, set_surface_compact_wide_color, surface_compact_wide_color,
     texture_compact_wide_color,
@@ -73,6 +86,12 @@ pub use mipmap::{MipmapError, MipmapGenerator, generate_mipmaps};
 pub use purgeable::{PurgeableState, set_texture_purgeable, supports_purgeable_textures};
 #[cfg(wgpu_backend)]
 pub use wgpu_backend::*;
+#[cfg(direct_webgpu)]
+pub use types::*;
+#[cfg(direct_webgpu)]
+pub use webgpu::exports::TextureDescriptor;
+#[cfg(direct_webgpu)]
+pub use webgpu::exports::*;
 
 /// A precompiled native Metal pipeline entry (`builtin_table.rs` / crate-local `metal_table.rs`):
 /// `(pipeline_key, msl_function, sized_bindings, workgroup_size, workgroup_memory_bytes)`.
@@ -116,6 +135,8 @@ pub fn register_builtin_metal_library(
 pub fn register_effects_metallib() {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     metal::register_effects_metallib();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    builtin_spv::register_effects_spv_library();
 }
 
 /// Registers Rune's native Metal runtime WGSL->MSL compiler hook when compiled on Apple with
@@ -136,7 +157,7 @@ pub fn register_metal_wgsl_compiler() {
 /// in `MTLStorageMode::Shared` (physical Apple Silicon unified memory).
 #[doc(hidden)]
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
-pub fn uses_shared_textures(device: &wgpu::Device) -> bool {
+pub fn uses_shared_textures(device: &crate::Device) -> bool {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     {
         metal::uses_shared_textures(device)
@@ -153,7 +174,7 @@ pub fn uses_shared_textures(device: &wgpu::Device) -> bool {
 #[doc(hidden)]
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
 #[inline]
-pub fn metal_encoder_id(encoder: &wgpu::CommandEncoder) -> Option<u64> {
+pub fn metal_encoder_id(encoder: &crate::CommandEncoder) -> Option<u64> {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     {
         metal::encoder_id(encoder)
@@ -171,12 +192,12 @@ pub fn metal_encoder_id(encoder: &wgpu::CommandEncoder) -> Option<u64> {
 #[doc(hidden)]
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
 pub fn write_shared_texture_disjoint(
-    texture: &wgpu::Texture,
+    texture: &crate::Texture,
     mip_level: u32,
-    origin: wgpu::Origin3d,
+    origin: crate::Origin3d,
     data: &[u8],
-    layout: wgpu::TexelCopyBufferLayout,
-    size: wgpu::Extent3d,
+    layout: crate::TexelCopyBufferLayout,
+    size: crate::Extent3d,
 ) -> bool {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     {
@@ -235,7 +256,7 @@ impl Eq for SharedTextureFence {}
 /// Captures a non-blocking completion fence for `texture`. Non-Shared backends return `Idle`.
 #[doc(hidden)]
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
-pub fn shared_texture_fence(texture: &wgpu::Texture) -> SharedTextureFence {
+pub fn shared_texture_fence(texture: &crate::Texture) -> SharedTextureFence {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     {
         metal::shared_texture_fence(texture)
@@ -251,7 +272,7 @@ pub fn shared_texture_fence(texture: &wgpu::Texture) -> SharedTextureFence {
 #[doc(hidden)]
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
 pub fn is_shared_texture_fence_complete(
-    texture: &wgpu::Texture,
+    texture: &crate::Texture,
     fence: &mut SharedTextureFence,
 ) -> bool {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
@@ -269,7 +290,7 @@ pub fn is_shared_texture_fence_complete(
 /// No-op on non-Metal backends.
 #[doc(hidden)]
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
-pub fn reap_shared_device(device: &wgpu::Device) {
+pub fn reap_shared_device(device: &crate::Device) {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     {
         metal::reap_shared_device(device);
@@ -281,7 +302,7 @@ pub fn reap_shared_device(device: &wgpu::Device) {
 /// No-op on non-Shared backends.
 #[doc(hidden)]
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
-pub fn init_shared_texture_zero(texture: &wgpu::Texture) {
+pub fn init_shared_texture_zero(texture: &crate::Texture) {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     {
         metal::init_shared_texture_zero(texture);
@@ -294,8 +315,8 @@ pub fn init_shared_texture_zero(texture: &wgpu::Texture) {
 #[doc(hidden)]
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
 pub fn copy_shared_texture_rect(
-    src: &wgpu::Texture,
-    dst: &wgpu::Texture,
+    src: &crate::Texture,
+    dst: &crate::Texture,
     x: u32,
     y: u32,
     width: u32,
@@ -315,7 +336,7 @@ pub fn copy_shared_texture_rect(
 /// Always returns `true` on non-Shared backends (where `queue.write_texture` is GPU-ordered).
 #[doc(hidden)]
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
-pub fn is_shared_texture_idle(texture: &wgpu::Texture) -> bool {
+pub fn is_shared_texture_idle(texture: &crate::Texture) -> bool {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     {
         metal::is_shared_texture_idle(texture)
@@ -356,7 +377,7 @@ pub fn metal_blit_encoders_created() -> u64 {
 /// Rune's native Metal backend (0 otherwise).
 #[doc(hidden)]
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
-pub fn metal_device_blit_encoders_created(device: &wgpu::Device) -> u64 {
+pub fn metal_device_blit_encoders_created(device: &crate::Device) -> u64 {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     {
         metal::device_blit_encoders_created(device)
@@ -372,7 +393,7 @@ pub fn metal_device_blit_encoders_created(device: &wgpu::Device) -> u64 {
 /// versions without the selector.
 #[cfg_attr(not(all(target_vendor = "apple", any(feature = "metal-backend", feature = "wgpu-metal-fallback"))), allow(unused_variables))]
 #[allow(unsafe_code)]
-pub fn metal_current_allocated_size(device: &wgpu::Device) -> Option<u64> {
+pub fn metal_current_allocated_size(device: &crate::Device) -> Option<u64> {
     #[cfg(target_vendor = "apple")]
     {
         #[cfg(feature = "metal-backend")]
@@ -462,9 +483,9 @@ use objc2::runtime::AnyObject;
 #[cfg(target_vendor = "apple")]
 #[allow(unsafe_code)]
 pub unsafe fn create_metal_surface_from_layer(
-    instance: &wgpu::Instance,
+    instance: &crate::Instance,
     layer: *mut std::ffi::c_void,
-) -> Result<wgpu::Surface<'static>, String> {
+) -> Result<crate::Surface<'static>, String> {
     if layer.is_null() {
         return Err("null CAMetalLayer pointer".into());
     }
@@ -491,7 +512,7 @@ pub unsafe fn create_metal_surface_from_layer(
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[cfg_attr(not(any(feature = "metal-backend", feature = "wgpu-metal-fallback")), allow(unused_variables))]
 #[allow(unsafe_code)]
-pub fn with_layer<R>(surface: &wgpu::Surface<'_>, f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
+pub fn with_layer<R>(surface: &crate::Surface<'_>, f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
     #[cfg(feature = "wgpu-metal-fallback")]
     // SAFETY: the layer is only borrowed, under wgpu's lock.
     if let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() } {
@@ -522,7 +543,7 @@ pub enum MetalTimeoutReason {
 /// one command buffer, too cheap to hand to a present thread.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
-pub fn native(queue: &wgpu::Queue) -> bool {
+pub fn native(queue: &crate::Queue) -> bool {
     #[cfg(feature = "metal-backend")]
     return metal::owns(queue);
     #[cfg(not(feature = "metal-backend"))]
@@ -538,7 +559,7 @@ pub fn native(queue: &wgpu::Queue) -> bool {
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
 pub fn set_frame_slot_wake(
-    surface: &wgpu::Surface<'_>,
+    surface: &crate::Surface<'_>,
     wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 ) -> bool {
     #[cfg(feature = "metal-backend")]
@@ -557,7 +578,7 @@ pub fn set_frame_slot_wake(
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
 pub fn set_frame_slot_wake_ticketed(
-    surface: &wgpu::Surface<'_>,
+    surface: &crate::Surface<'_>,
     ticket: std::sync::Arc<std::sync::atomic::AtomicU64>,
     wake: std::sync::Arc<dyn Fn(u64) + Send + Sync>,
 ) -> bool {
@@ -580,7 +601,7 @@ pub fn set_frame_slot_wake_ticketed(
 /// Returns `false` on non-native / non-Metal backends or unconfigured surfaces.
 #[doc(hidden)]
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
-pub fn set_metal_surface_frame_latency(surface: &wgpu::Surface<'_>, max_in_flight: u32) -> bool {
+pub fn set_metal_surface_frame_latency(surface: &crate::Surface<'_>, max_in_flight: u32) -> bool {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     {
         metal::set_surface_frame_latency(surface, max_in_flight)
@@ -596,7 +617,7 @@ pub fn set_metal_surface_frame_latency(surface: &wgpu::Surface<'_>, max_in_fligh
 /// (`SlotBusy`) from `CAMetalLayer::nextDrawable()` returning `nil` (`NextDrawableNil`).
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
-pub fn take_frame_timeout_reason(surface: &wgpu::Surface<'_>) -> Option<MetalTimeoutReason> {
+pub fn take_frame_timeout_reason(surface: &crate::Surface<'_>) -> Option<MetalTimeoutReason> {
     #[cfg(feature = "metal-backend")]
     return metal::take_frame_timeout_reason(surface);
     #[cfg(not(feature = "metal-backend"))]

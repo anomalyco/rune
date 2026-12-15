@@ -29,7 +29,7 @@ impl Default for Env {
 
 /// What a view declares for the elements that don't style themselves (`Cx::foreground`,
 /// `Cx::focus_ring`, `Cx::help_look`, `Cx::press_cursor`, `Cx::disabled_cursor`, `Cx::web_focus`,
-/// `Cx::press_on_return`, `Cx::tab_into_view`, `Cx::focus_into_popovers`, `Cx::option_tab`,
+/// `Cx::press_on_return`, `Cx::press_on_space_release`, `Cx::tab_into_view`, `Cx::focus_into_popovers`, `Cx::option_tab`,
 /// `Cx::no_focus_rescue`, `Cx::keyboard_focus_only`, `Cx::force_focus_rings`, `Cx::mark_texts`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ViewDefaults {
@@ -40,6 +40,7 @@ pub(crate) struct ViewDefaults {
     pub(crate) disabled_cursor: Option<crate::el::Cursor>,
     pub(crate) web_focus: bool,
     pub(crate) press_on_return: bool,
+    pub(crate) press_on_space_release: bool,
     pub(crate) tab_into_view: bool,
     pub(crate) focus_into_popovers: bool,
     pub(crate) option_tab: bool,
@@ -100,6 +101,7 @@ pub(crate) struct CxCore {
     pub(super) maximized: bool,
     pub(super) full_screen: bool,
     pub(super) has_native_menubar: bool,
+    pub(super) app_menu_title: Option<Rc<str>>,
     pub(super) keep_awake: bool,
     pub(super) system_chrome: Rc<std::cell::Cell<crate::SystemChrome>>,
     pub(super) window_backdrop: crate::WindowBackdrop,
@@ -279,6 +281,7 @@ impl CxCore {
         self.maximized = false;
         self.full_screen = false;
         self.has_native_menubar = false;
+        self.app_menu_title = None;
         self.window_backdrop = crate::WindowBackdrop::None;
         self.window_backdrop_supported = 0;
         self.renderer_kind = crate::RendererKind::Gpu;
@@ -319,7 +322,7 @@ impl CxCore {
         set_titlebar(crate::Titlebar) => titlebar.titlebar;
     }
     cx_core_methods! { @flag
-        force_focus_rings, web_focus, press_on_return, tab_into_view,
+        force_focus_rings, web_focus, press_on_return, press_on_space_release, tab_into_view,
         focus_into_popovers, option_tab, no_focus_rescue, keyboard_focus_only,
     }
     cx_core_methods! { @wm
@@ -331,12 +334,9 @@ impl CxCore {
 
     pub(crate) fn window_key(&self) -> Option<&str> { self.window_key.as_deref() }
     pub(crate) fn current_url(&self) -> Option<&str> { self.current_url.as_deref() }
-    pub(crate) fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool {
-        backdrop.is_supported_in(self.window_backdrop_supported)
-    }
-    pub(crate) fn focus_ring(&mut self, width: f32, offset: f32, color: Color) {
-        self.defaults.focus_ring = Some(crate::el::Outline { width, offset, color });
-    }
+    pub(crate) fn app_menu_title(&self) -> Option<&str> { self.app_menu_title.as_deref() }
+    pub(crate) fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool { backdrop.is_supported_in(self.window_backdrop_supported) }
+    pub(crate) fn focus_ring(&mut self, width: f32, offset: f32, color: Color) { self.defaults.focus_ring = Some(crate::el::Outline { width, offset, color }); }
     pub(crate) fn titlebar_height(&mut self, points: f32) { self.titlebar.height = Some(points.max(1.0)); }
     pub(crate) fn accent(&self) -> Color { self.system_accent.accent(self.env.system_dark) }
     pub(crate) fn focus_color(&self) -> Color { self.system_accent.focus(self.env.system_dark) }
@@ -525,6 +525,12 @@ impl<S> Cx<S> {
         /// assert_eq!(rt.state.count, 1);
         /// ```
         pub fn press_on_return();
+        /// Hold press state on Space key-down and activate on Space key-up window-wide (matching
+        /// [`El::press_on_space_release`](crate::El::press_on_space_release)). Individual controls
+        /// can override back to Space-down activation with
+        /// [`El::space_activates_on_release`](crate::El::space_activates_on_release). Set it on
+        /// every run of the view.
+        pub fn press_on_space_release();
         /// Tab into a scrolled view from outside it starts at its first stop in view (Shift+Tab: its
         /// last), not its first stop above the visible rows, which Tab would scroll back up to. Off,
         /// Tab follows the order alone. Set it on every run of the view.

@@ -30,6 +30,11 @@ pub fn warm_keyboard_layout(thread_id: u32) {
     let hook = *KEYBOARD_LAYOUT_WARMER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(f) = hook {
         f(thread_id);
+    } else {
+        #[cfg(all(target_os = "windows", feature = "windows"))]
+        crate::win32::keyboard::warm_keyboard_layout(thread_id);
+        #[cfg(not(all(target_os = "windows", feature = "windows")))]
+        let _ = thread_id;
     }
 }
 

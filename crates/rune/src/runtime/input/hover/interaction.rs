@@ -107,6 +107,9 @@ impl RuntimeCore {
             return false;
         }
         let n = &self.tree.nodes[i];
+        if self.kbd.armed_space.node() == Some(n.id) {
+            return true;
+        }
         let capture_inside = if self.pointer.pressing() {
             self.pointer.press_visual_active()
                 && !self.pointer.press_held().is_some_and(|h| h.modified_press.is_some())

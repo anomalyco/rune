@@ -1,0 +1,369 @@
+//! HarfRust-verified per-`ShapePlan` ASCII shaping fast path (`AsciiShapeTable`).
+//!
+//! Single-glyph mappings and base advances are probed directly through `harfrust`, while
+//! `GSUB`, `GPOS`, `GDEF`, and legacy `kern` tables are statically audited fail-closed in
+//! [`audit`] so output matches `harfrust` bit-for-bit (0-ULP). Mixed clean+contextual ASCII
+//! runs split dirty spans via [`segment::SegmentPlan`].
+
+#![forbid(unsafe_code)]
+
+mod audit;
+pub mod segment;
+
+use skrifa::raw::{FontRef, TableProvider as _};
+use skrifa::{GlyphId, GlyphId16, MetadataProvider as _, Tag};
+
+pub use segment::SegmentPlan;
+
+pub(crate) const ASCII_START: u8 = 0x20;
+pub(crate) const ASCII_END: u8 = 0x7E;
+pub(crate) const ASCII_COUNT: usize = 95;
+pub(crate) const SLOT_CR: usize = 95;
+pub(crate) const SLOT_LF: usize = 96;
+pub(crate) const TOTAL_SLOTS: usize = 97;
+pub(crate) const PRINTABLE_MASK: u128 = ((1_u128 << ASCII_COUNT) - 1) << ASCII_START;
+pub(crate) const ALL_AUDITED_MASK: u128 = PRINTABLE_MASK | (1_u128 << b'\r') | (1_u128 << b'\n');
+pub(crate) const MAX_SEGMENT_PAD: u8 = 24;
+
+#[inline]
+pub(crate) const fn slot_to_byte(slot: usize) -> u8 {
+    match slot {
+        SLOT_CR => b'\r',
+        SLOT_LF => b'\n',
+        _ => ASCII_START + slot as u8,
+    }
+}
+
+#[inline]
+pub(crate) const fn has_byte(mask: u128, byte: u8) -> bool {
+    (mask & (1_u128 << byte)) != 0
+}
+
+/// Scans `bytes` in one pass for plain ASCII (`0x20..=0x7E`, `\r`, `\n`), returning its 128-bit
+/// presence mask or `None` if any byte lies outside that set.
+#[inline]
+pub fn scan_plain_ascii(bytes: &[u8]) -> Option<u128> {
+    let mut all = 0_u128;
+    for &b in bytes {
+        if matches!(b, ASCII_START..=ASCII_END | b'\r' | b'\n') {
+            all |= 1_u128 << b;
+        } else {
+            return None;
+        }
+    }
+    Some(all)
+}
+
+/// Verified per-`ShapePlan` lookup table guaranteeing 0-ULP equivalence with `harfrust`.
+pub struct AsciiShapeTable {
+    pub(crate) eligible_mask: u128,
+    pub(crate) non_ascii_context_unsafe_mask: u128,
+    pub(crate) edge_context_unsafe_mask: u128,
+    pub(crate) fallback_first_mask: u128,
+    pub(crate) fallback_second_mask: u128,
+    pub(crate) fallback_next_mask: [u128; ASCII_COUNT],
+    kern_first_mask: u128,
+    kern_second_mask: u128,
+    glyph_id: [u16; ASCII_COUNT],
+    base_x_advance: [i32; ASCII_COUNT],
+    kern_offsets: [u16; ASCII_COUNT + 1],
+    kern_right: Box<[u8]>,
+    kern_delta: Box<[i32]>,
+    normalized_coords: Box<[harfrust::NormalizedCoord]>,
+    pub(crate) segment_pad: u8,
+}
+
+impl AsciiShapeTable {
+    /// Returns whether `bytes` can be shaped bit-for-bit identically to `harfrust` directly.
+    #[inline]
+    pub fn can_shape(
+        &self,
+        bytes: &[u8],
+        used_mask: u128,
+        text_is_plain_ascii: bool,
+        whole_text: bool,
+    ) -> bool {
+        let mut allowed = self.eligible_mask;
+        if !text_is_plain_ascii {
+            allowed &= !self.non_ascii_context_unsafe_mask;
+        }
+        if !whole_text {
+            allowed &= !self.edge_context_unsafe_mask;
+        }
+        if (used_mask & !allowed) != 0 {
+            return false;
+        }
+        if (used_mask & self.fallback_first_mask) == 0
+            || (used_mask & self.fallback_second_mask) == 0
+        {
+            return true;
+        }
+        for pair in bytes.windows(2) {
+            let b0 = pair[0];
+            if b0 >= ASCII_START
+                && has_byte(self.fallback_next_mask[usize::from(b0 - ASCII_START)], pair[1])
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    pub fn glyph_id(&self, byte: u8) -> u16 {
+        self.glyph_id[usize::from(byte - ASCII_START)]
+    }
+
+    #[inline]
+    pub fn base_x_advance(&self, byte: u8) -> i32 {
+        self.base_x_advance[usize::from(byte - ASCII_START)]
+    }
+
+    #[inline]
+    pub fn has_kerning_for(&self, used_mask: u128) -> bool {
+        (used_mask & self.kern_first_mask) != 0 && (used_mask & self.kern_second_mask) != 0
+    }
+
+    #[inline]
+    pub fn pair_delta(&self, b1: u8, b2: u8) -> i32 {
+        if b1 < ASCII_START || b2 < ASCII_START || !has_byte(self.kern_first_mask, b1) {
+            return 0;
+        }
+        let s1 = usize::from(b1 - ASCII_START);
+        let lo = usize::from(self.kern_offsets[s1]);
+        let hi = usize::from(self.kern_offsets[s1 + 1]);
+        match self.kern_right[lo..hi].binary_search(&b2) {
+            Ok(idx) => self.kern_delta[lo + idx],
+            Err(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub fn normalized_coords(&self) -> &[harfrust::NormalizedCoord] {
+        &self.normalized_coords
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + std::mem::size_of_val(&*self.kern_right)
+            + std::mem::size_of_val(&*self.kern_delta)
+            + std::mem::size_of_val(&*self.normalized_coords)
+    }
+
+    /// Probes all 97 ASCII slots through `harfrust` and audits OpenType tables fail-closed.
+    pub fn build(
+        font_data: &[u8],
+        font_index: u32,
+        harf_shaper: &harfrust::Shaper<'_>,
+        shaper_plan: &harfrust::ShapePlan,
+        language: Option<&harfrust::Language>,
+        features: &[harfrust::Feature],
+        mut buffer: harfrust::UnicodeBuffer,
+    ) -> (Option<Box<Self>>, harfrust::UnicodeBuffer) {
+        let built = build_inner(
+            font_data,
+            font_index,
+            harf_shaper,
+            shaper_plan,
+            language,
+            features,
+            &mut buffer,
+        );
+        (built, buffer)
+    }
+}
+
+fn build_inner(
+    font_data: &[u8],
+    font_index: u32,
+    harf_shaper: &harfrust::Shaper<'_>,
+    shaper_plan: &harfrust::ShapePlan,
+    language: Option<&harfrust::Language>,
+    features: &[harfrust::Feature],
+    buffer: &mut harfrust::UnicodeBuffer,
+) -> Option<Box<AsciiShapeTable>> {
+    if features.iter().any(|f| f.start != 0 || f.end != u32::MAX) {
+        return None;
+    }
+    let font = FontRef::from_index(font_data, font_index).ok()?;
+    if [b"morx", b"mort", b"kerx", b"trak"]
+        .iter()
+        .any(|t| font.table_data(Tag::new(t)).is_some())
+    {
+        return None;
+    }
+    let has_legacy_kern = audit::check_legacy_kern(&font)?;
+    let mark_cd = match font.gdef() {
+        Ok(gdef) => gdef.glyph_class_def().transpose().ok()?,
+        Err(_) if font.table_data(Tag::new(b"GDEF")).is_some() => return None,
+        Err(_) => None,
+    };
+    let is_mark = |g: GlyphId16| mark_cd.as_ref().is_some_and(|cd| cd.get(g) == 3);
+
+    let charmap = font.charmap();
+    let mut glyph_id = [0_u16; ASCII_COUNT];
+    let mut base_x_advance = [0_i32; ASCII_COUNT];
+    let mut slot_gid = [GlyphId16::new(0); TOTAL_SLOTS];
+    let mut reachable: Vec<Vec<GlyphId16>> = vec![Vec::new(); TOTAL_SLOTS];
+    let mut st = audit::AuditState::new();
+
+    for slot in 0..TOTAL_SLOTS {
+        let byte = slot_to_byte(slot);
+        let cmap_gid = charmap
+            .map(u32::from(byte))
+            .and_then(|g| u16::try_from(g.to_u32()).ok())
+            .map_or(GlyphId16::new(0), GlyphId16::new);
+        slot_gid[slot] = cmap_gid;
+        reachable[slot].push(cmap_gid);
+
+        let mut probe = std::mem::take(buffer);
+        probe.clear();
+        probe.set_cluster_level(harfrust::BufferClusterLevel::MonotoneCharacters);
+        probe.add(char::from(byte), 0);
+        probe.set_direction(harfrust::Direction::LeftToRight);
+        probe.set_script(harfrust::script::LATIN);
+        if let Some(lang) = language {
+            probe.set_language(lang.clone());
+        }
+        let gbuf = harf_shaper.shape(
+            probe,
+            harfrust::ShapeOptions::new()
+                .plan(Some(shaper_plan))
+                .features(features),
+        );
+        let (infos, positions) = (gbuf.glyph_infos(), gbuf.glyph_positions());
+        if infos.len() == 1
+            && positions.len() == 1
+            && let Ok(gid16) = u16::try_from(infos[0].glyph_id)
+        {
+            let (sg, pos) = (GlyphId16::new(gid16), positions[0]);
+            if pos.x_offset == 0 && pos.y_offset == 0 && pos.y_advance == 0 && !is_mark(cmap_gid) && !is_mark(sg) {
+                st.eligible |= 1_u128 << byte;
+                slot_gid[slot] = sg;
+                if slot < ASCII_COUNT {
+                    glyph_id[slot] = gid16;
+                    base_x_advance[slot] = pos.x_advance;
+                }
+                if sg != cmap_gid {
+                    reachable[slot].push(sg);
+                }
+            }
+        }
+        *buffer = gbuf.clear();
+    }
+    if (st.eligible & PRINTABLE_MASK) == 0 {
+        return None;
+    }
+
+    let active_tags = audit::active_feature_tags(features);
+    let coords = harf_shaper.coords();
+    let has_nonzero_coords = coords.iter().any(|c| c.to_bits() != 0);
+
+    if font.table_data(Tag::new(b"GSUB")).is_some() {
+        audit::audit_gsub(
+            &font.gsub().ok()?,
+            &active_tags,
+            language.is_some(),
+            has_nonzero_coords,
+            &is_mark,
+            &mut reachable,
+            &mut st,
+        )?;
+    }
+    if (st.eligible & PRINTABLE_MASK) == 0 {
+        return None;
+    }
+
+    let (has_opt_gpos_kern, has_any_gpos_kern) = if font.table_data(Tag::new(b"GPOS")).is_some() {
+        audit::audit_gpos(
+            &font.gpos().ok()?,
+            &active_tags,
+            language.is_some(),
+            has_nonzero_coords,
+            &slot_gid,
+            &mut st,
+        )?
+    } else {
+        (false, false)
+    };
+    if has_legacy_kern && has_any_gpos_kern {
+        return None;
+    }
+    if active_tags.contains(&Tag::new(b"kern")) && !has_opt_gpos_kern && has_legacy_kern {
+        audit::audit_legacy_kern_pairs(&font, &slot_gid, &mut st)?;
+    }
+    if (st.eligible & PRINTABLE_MASK) == 0 {
+        return None;
+    }
+
+    let mut fallback_first_mask = 0_u128;
+    let mut fallback_second_mask = 0_u128;
+    for s1 in 0..ASCII_COUNT {
+        let b1 = slot_to_byte(s1);
+        if !has_byte(st.eligible, b1) {
+            st.fallback_next_mask[s1] = 0;
+            continue;
+        }
+        let m = st.fallback_next_mask[s1] & st.eligible;
+        st.fallback_next_mask[s1] = m;
+        if m != 0 {
+            fallback_first_mask |= 1_u128 << b1;
+            fallback_second_mask |= m;
+        }
+    }
+
+    let (mut kern_first_mask, mut kern_second_mask) = (0_u128, 0_u128);
+    let mut kern_offsets = [0_u16; ASCII_COUNT + 1];
+    let mut kern_right = Vec::new();
+    let mut kern_delta = Vec::new();
+    if let Some(deltas) = st.pair_deltas {
+        for s1 in 0..ASCII_COUNT {
+            kern_offsets[s1] = u16::try_from(kern_right.len()).ok()?;
+            let b1 = slot_to_byte(s1);
+            if !has_byte(st.eligible, b1) {
+                continue;
+            }
+            for s2 in 0..ASCII_COUNT {
+                let b2 = slot_to_byte(s2);
+                let d = deltas[s1 * ASCII_COUNT + s2];
+                if d != 0 && has_byte(st.eligible, b2) {
+                    kern_first_mask |= 1_u128 << b1;
+                    kern_second_mask |= 1_u128 << b2;
+                    kern_right.push(b2);
+                    kern_delta.push(d);
+                }
+            }
+        }
+        kern_offsets[ASCII_COUNT] = u16::try_from(kern_right.len()).ok()?;
+    }
+
+    let raw_pad = st.max_back.max(st.max_look).max(st.max_input_tail).max(1);
+    let segment_pad = if st.any_skip_non_marks || st.nested_unsafe || raw_pad > MAX_SEGMENT_PAD {
+        0
+    } else {
+        raw_pad
+    };
+
+    Some(Box::new(AsciiShapeTable {
+        eligible_mask: st.eligible,
+        non_ascii_context_unsafe_mask: st.ctx_unsafe,
+        edge_context_unsafe_mask: st.edge_unsafe,
+        fallback_first_mask,
+        fallback_second_mask,
+        fallback_next_mask: st.fallback_next_mask,
+        kern_first_mask,
+        kern_second_mask,
+        glyph_id,
+        base_x_advance,
+        kern_offsets,
+        kern_right: kern_right.into_boxed_slice(),
+        kern_delta: kern_delta.into_boxed_slice(),
+        normalized_coords: coords.to_vec().into_boxed_slice(),
+        segment_pad,
+    }))
+}
+
+#[allow(dead_code)]
+fn _gid_from_u16(g: GlyphId16) -> GlyphId {
+    GlyphId::from(g)
+}

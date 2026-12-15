@@ -13,14 +13,14 @@ pub enum SplitFailure {
     ParkedPass,
     /// The source texture exposes neither a usable render-pass blit nor `TextureUsages::COPY_SRC`.
     UnsupportedCopyPath {
-        src_format: wgpu::TextureFormat,
-        src_usage: wgpu::TextureUsages,
+        src_format: rune_gpu::TextureFormat,
+        src_usage: rune_gpu::TextureUsages,
         prefer_blit: bool,
     },
     /// Render-pass blit offsets exceeded packable bounds and `TextureUsages::COPY_SRC` was absent.
     UnpackableBlitOffset {
-        src_format: wgpu::TextureFormat,
-        src_usage: wgpu::TextureUsages,
+        src_format: rune_gpu::TextureFormat,
+        src_usage: rune_gpu::TextureUsages,
     },
 }
 
@@ -39,9 +39,9 @@ impl SplitFailure {
     /// Formats a single-line diagnostic summary describing why `ActivePass::split` returned `None`.
     pub fn describe(
         self,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         in_layer: bool,
-        pool_formats: &[wgpu::TextureFormat],
+        pool_formats: &[rune_gpu::TextureFormat],
     ) -> String {
         match self {
             Self::NoPooledBackdrop => format!(
@@ -136,7 +136,7 @@ pub(crate) fn should_emit_diagnostic_for_epoch(fingerprint: u64, epoch: u64) -> 
 pub(crate) fn report_missing_backdrop_copy_usage(
     what: &'static str,
     err: SplitFailure,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     in_layer: bool,
     backdrops: &[Backdrop],
 ) {
@@ -157,7 +157,7 @@ pub(crate) fn report_missing_backdrop_copy_usage(
     if !emit_console && !emit_diag {
         return;
     }
-    let pool: Vec<wgpu::TextureFormat> = backdrops.iter().map(|b| b.format).collect();
+    let pool: Vec<rune_gpu::TextureFormat> = backdrops.iter().map(|b| b.format).collect();
     let detail = err.describe(format, in_layer, &pool);
     let hint = match err {
         SplitFailure::UnsupportedCopyPath { prefer_blit: true, .. } => {
@@ -191,12 +191,12 @@ pub(crate) fn report_missing_backdrop_copy_usage(
 #[inline(never)]
 fn log_split_fallback(
     err: SplitFailure,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     in_layer: bool,
     backdrops: &[Backdrop],
 ) {
     crate::gpu_log_fallback_once(("ActivePass::split", err, format, in_layer), || {
-        let pool: Vec<wgpu::TextureFormat> = backdrops.iter().map(|b| b.format).collect();
+        let pool: Vec<rune_gpu::TextureFormat> = backdrops.iter().map(|b| b.format).collect();
         format!("rune: ActivePass::split skipped: {}", err.describe(format, in_layer, &pool))
     });
 }
@@ -208,32 +208,62 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         renderer: &'r Renderer,
         at: u32,
         instance: &Instance,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         origin: [f32; 2],
         size: [u32; 2],
         in_layer: bool,
         scissor: [u32; 4],
+        copy: Option<&[[f32; 4]]>,
         hook: &mut EffectBackdropHook<'_>,
-    ) -> Option<&'r wgpu::TextureView> {
-        let bd = self.split(renderer, format, origin, size, in_layer, None, |encoder, bd| {
-            let site = EffectSite {
-                index: at,
-                instance,
-                mark: crate::effect_mark(instance),
-                data: instance.uv,
-                scale: instance.params[3],
-                opacity: instance.fill[3],
-                slant: instance.border[2],
-                format,
-                origin,
-                size,
-                scissor,
-                in_layer,
-                srgb_blend: renderer.srgb_blend,
-                backdrop: Some(&bd.view),
-                fade_stops: renderer.fade_stops,
-            };
-            hook(EffectPhase::Backdrop(encoder), &site);
+    ) -> Option<&'r rune_gpu::TextureView> {
+        self.split_for_backdrop_batch(
+            renderer,
+            &[(at, instance, scissor)],
+            format,
+            origin,
+            size,
+            in_layer,
+            copy,
+            hook,
+        )
+    }
+
+    /// Ends the pass once, copies `copy` (or the full target when `None`) into the pooled
+    /// backdrop of `format`, invokes `EffectPhase::Backdrop(encoder)` for every slot in `slots`
+    /// in painter order, and re-opens the pass with `LoadOp::Load`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_for_backdrop_batch<'r>(
+        &mut self,
+        renderer: &'r Renderer,
+        slots: &[(u32, &Instance, [u32; 4])],
+        format: rune_gpu::TextureFormat,
+        origin: [f32; 2],
+        size: [u32; 2],
+        in_layer: bool,
+        copy: Option<&[[f32; 4]]>,
+        hook: &mut EffectBackdropHook<'_>,
+    ) -> Option<&'r rune_gpu::TextureView> {
+        let bd = self.split(renderer, format, origin, size, in_layer, copy, |encoder, bd| {
+            for &(at, instance, scissor) in slots {
+                let site = EffectSite {
+                    index: at,
+                    instance,
+                    mark: crate::effect_mark(instance),
+                    data: instance.uv,
+                    scale: instance.params[3],
+                    opacity: instance.fill[3],
+                    slant: instance.border[2],
+                    format,
+                    origin,
+                    size,
+                    scissor,
+                    in_layer,
+                    srgb_blend: renderer.srgb_blend,
+                    backdrop: Some(&bd.view),
+                    fade_stops: renderer.fade_stops,
+                };
+                hook(EffectPhase::Backdrop(encoder), &site);
+            }
         })?;
         Some(&bd.view)
     }
@@ -251,12 +281,12 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     pub fn split<'r>(
         &mut self,
         renderer: &'r Renderer,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         origin: [f32; 2],
         size: [u32; 2],
         in_layer: bool,
         copy: Option<&[[f32; 4]]>,
-        then: impl FnOnce(&mut wgpu::CommandEncoder, &'r Backdrop),
+        then: impl FnOnce(&mut rune_gpu::CommandEncoder, &'r Backdrop),
     ) -> Option<&'r Backdrop> {
         if let Some(bd) = self.split_raw(renderer, format, origin, size, in_layer, copy, then) {
             return Some(bd);
@@ -282,12 +312,12 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     pub fn split_checked<'r>(
         &mut self,
         renderer: &'r Renderer,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         origin: [f32; 2],
         size: [u32; 2],
         in_layer: bool,
         copy: Option<&[[f32; 4]]>,
-        then: impl FnOnce(&mut wgpu::CommandEncoder, &'r Backdrop),
+        then: impl FnOnce(&mut rune_gpu::CommandEncoder, &'r Backdrop),
     ) -> Result<&'r Backdrop, SplitFailure> {
         if let Some(bd) = self.split_raw(renderer, format, origin, size, in_layer, copy, then) {
             return Ok(bd);
@@ -301,12 +331,12 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     pub(crate) fn split_raw<'r>(
         &mut self,
         renderer: &'r Renderer,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         origin: [f32; 2],
         size: [u32; 2],
         in_layer: bool,
         copy: Option<&[[f32; 4]]>,
-        then: impl FnOnce(&mut wgpu::CommandEncoder, &'r Backdrop),
+        then: impl FnOnce(&mut rune_gpu::CommandEncoder, &'r Backdrop),
     ) -> Option<&'r Backdrop> {
         let split = self.try_plan_split(renderer, format, origin, size, copy)?;
         let open = self.take()?;
@@ -316,7 +346,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     fn try_plan_split<'r, 'c>(
         &self,
         renderer: &'r Renderer,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         origin: [f32; 2],
         size: [u32; 2],
         copy: Option<&'c [[f32; 4]]>,
@@ -331,7 +361,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         if path == blit::BackdropCopyPath::RenderPassBlit
             && !plan.all_offsets_packable(origin, src_size, bd.origin, bd_size)
         {
-            if src_tex.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+            if src_tex.usage().contains(rune_gpu::TextureUsages::COPY_SRC) {
                 path = blit::BackdropCopyPath::CopyTexture;
             } else {
                 return None;
@@ -345,7 +375,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     pub(crate) fn diagnose_split_failure(
         &self,
         renderer: &Renderer,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         origin: [f32; 2],
         size: [u32; 2],
         copy: Option<&[[f32; 4]]>,
@@ -373,7 +403,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         };
         if path == blit::BackdropCopyPath::RenderPassBlit
             && !plan.all_offsets_packable(origin, src_size, bd.origin, bd_size)
-            && !src_tex.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            && !src_tex.usage().contains(rune_gpu::TextureUsages::COPY_SRC)
         {
             return SplitFailure::UnpackableBlitOffset {
                 src_format: src_tex.format(),
@@ -390,7 +420,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         open: OpenPass<'a, 'p>,
         origin: [f32; 2],
         in_layer: bool,
-        then: impl FnOnce(&mut wgpu::CommandEncoder, &'r Backdrop),
+        then: impl FnOnce(&mut rune_gpu::CommandEncoder, &'r Backdrop),
     ) -> &'r Backdrop {
         let SplitPlan { bd, bd_size, src_size, size, plan, path } = split;
         let OpenPass {
@@ -418,13 +448,13 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             }
             blit::BackdropCopyPath::CopyTexture => {
                 if in_layer {
-                    let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    let _clear = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                         label: Some("backdrop clear"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                             view: &bd.view,
                             depth_slice: None,
                             resolve_target: None,
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                            ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
                         })],
                         depth_stencil_attachment: None,
                         timestamp_writes: None,
@@ -434,19 +464,19 @@ impl<'a, 'p> ActivePass<'a, 'p> {
                 }
                 plan.for_each_rect(origin, src_size, bd.origin, bd_size, |c| {
                     encoder.copy_texture_to_texture(
-                        wgpu::TexelCopyTextureInfo {
+                        rune_gpu::TexelCopyTextureInfo {
                             texture: src_tex,
                             mip_level: 0,
-                            origin: wgpu::Origin3d { x: c.src_x, y: c.src_y, z: 0 },
-                            aspect: wgpu::TextureAspect::All,
+                            origin: rune_gpu::Origin3d { x: c.src_x, y: c.src_y, z: 0 },
+                            aspect: rune_gpu::TextureAspect::All,
                         },
-                        wgpu::TexelCopyTextureInfo {
+                        rune_gpu::TexelCopyTextureInfo {
                             texture: &bd.texture,
                             mip_level: 0,
-                            origin: wgpu::Origin3d { x: c.dst_x, y: c.dst_y, z: 0 },
-                            aspect: wgpu::TextureAspect::All,
+                            origin: rune_gpu::Origin3d { x: c.dst_x, y: c.dst_y, z: 0 },
+                            aspect: rune_gpu::TextureAspect::All,
                         },
-                        wgpu::Extent3d { width: c.w, height: c.h, depth_or_array_layers: 1 },
+                        rune_gpu::Extent3d { width: c.w, height: c.h, depth_or_array_layers: 1 },
                     );
                 });
             }
@@ -454,16 +484,16 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         bd.last_copy.record(path);
         then(&mut *encoder, bd);
         renderer.frame_draw_counters.add_pass();
-        let mut next = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut next = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some(if in_layer { "isolated group" } else { "frame" }),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Load, store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: timestamps.as_ref().filter(|t| t.end_of_pass_write_index.is_some()).map(|t| wgpu::RenderPassTimestampWrites {
+            timestamp_writes: timestamps.as_ref().filter(|t| t.end_of_pass_write_index.is_some()).map(|t| rune_gpu::RenderPassTimestampWrites {
                 query_set: t.query_set,
                 beginning_of_pass_write_index: None,
                 end_of_pass_write_index: t.end_of_pass_write_index,

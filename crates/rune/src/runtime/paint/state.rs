@@ -61,7 +61,7 @@ pub(crate) struct PaintState {
     pub(super) layer_masks: Vec<crate::render::LayerMaskDraw>,
     /// Shutter motion-blur draws emitted for this frame's `instances`.
     pub(super) layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
-    pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>, pub(super) layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>, pub(super) backdrop_filters: Vec<crate::render::BackdropFilterDraw>, pub(super) presence_blur_cohort: Vec<crate::render::BlurCohortSlot>,
+    pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>, pub(super) layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>, pub(super) backdrop_filters: Vec<crate::render::BackdropFilterDraw>, pub(super) presence_blur_cohort: Vec<crate::render::BlurCohortSlot>, pub(super) effect_backdrops: Vec<crate::render::EffectBackdropDraw>,
     /// Open nested sticky subtrees inside an active scroll-fade-blur layer: `(sticky_node, draw_idx, inst_start, edge_mask)`.
     pub(super) open_sfb_exempt: Vec<(usize, usize, u32, u8)>,
     /// A drawn animated SVG icon is advancing right now: keep drawing frames.
@@ -138,7 +138,7 @@ pub(crate) struct PaintState {
     pub(super) lifted_anchors: Vec<u32>,
     pub(super) order_first: Vec<u32>,
     pub(super) order_next: Vec<u32>,
-    pub(super) order_ranks: Vec<((i32, u8), u32)>,
+    pub(super) order_ranks: Vec<((i32, u16), u32)>,
     pub(super) order_lifted: Vec<u32>,
     pub(super) order_lifted_pos: Vec<u32>,
     pub(super) order_base_rank: Vec<u32>,
@@ -273,7 +273,7 @@ impl PaintState {
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
-            layer_scroll_fade_blurs: Vec::new(), layer_drop_shadows: Vec::new(), backdrop_filters: Vec::new(), presence_blur_cohort: Vec::new(),
+            layer_scroll_fade_blurs: Vec::new(), layer_drop_shadows: Vec::new(), backdrop_filters: Vec::new(), presence_blur_cohort: Vec::new(), effect_backdrops: Vec::new(),
             open_sfb_exempt: Vec::new(),
             animated_icons: false,
             animated_icons_shown: false,
@@ -668,6 +668,7 @@ impl PaintState {
     #[inline]
     pub(crate) fn layer_drop_shadows(&self) -> &[crate::render::LayerDropShadowDraw] { &self.layer_drop_shadows }
     pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] { &self.backdrop_filters }
+    pub(crate) fn effect_backdrops(&self) -> &[crate::render::EffectBackdropDraw] { &self.effect_backdrops }
     #[inline]
     pub(crate) fn presence_blur_cohort(&self) -> &[crate::render::BlurCohortSlot] { &self.presence_blur_cohort }
 

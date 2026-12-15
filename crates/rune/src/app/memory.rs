@@ -16,11 +16,11 @@ pub struct SurfaceConfigSummary {
     /// Configured physical canvas height in pixels.
     pub height: u32,
     /// Configured surface pixel format.
-    pub format: wgpu::TextureFormat,
+    pub format: rune_gpu::TextureFormat,
     /// Logical bytes per pixel for [`Self::format`].
     pub bytes_per_pixel: u32,
     /// Configured surface texture usages.
-    pub usage: wgpu::TextureUsages,
+    pub usage: rune_gpu::TextureUsages,
 }
 
 impl SurfaceConfigSummary {
@@ -30,8 +30,8 @@ impl SurfaceConfigSummary {
     pub fn new(
         width: u32,
         height: u32,
-        format: wgpu::TextureFormat,
-        usage: wgpu::TextureUsages,
+        format: rune_gpu::TextureFormat,
+        usage: rune_gpu::TextureUsages,
     ) -> Self {
         Self {
             width,
@@ -44,7 +44,7 @@ impl SurfaceConfigSummary {
 
     /// Builds a summary directly from an active [`wgpu::SurfaceConfiguration`].
     #[inline]
-    pub fn from_config(config: &wgpu::SurfaceConfiguration) -> Self {
+    pub fn from_config(config: &rune_gpu::SurfaceConfiguration) -> Self {
         Self::new(config.width, config.height, config.format, config.usage)
     }
 

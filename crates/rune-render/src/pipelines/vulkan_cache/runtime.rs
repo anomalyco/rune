@@ -149,10 +149,10 @@ fn current_shader_fingerprint() -> &'static str {
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
 #[allow(unsafe_code)]
-fn backend_device_props(adapter: &wgpu::Adapter) -> (u32, u32, [u8; 16]) {
+fn backend_device_props(adapter: &rune_gpu::Adapter) -> (u32, u32, [u8; 16]) {
     // SAFETY: borrows the Vulkan HAL adapter only to copy its immutable
     // `VkPhysicalDeviceProperties` value (API version, driver version, pipeline cache UUID).
-    if let Some(hal) = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() } {
+    if let Some(hal) = unsafe { adapter.as_hal::<rune_gpu::hal::api::Vulkan>() } {
         let p = hal.physical_device_capabilities().properties();
         return (p.api_version, p.driver_version, p.pipeline_cache_uuid);
     }
@@ -160,14 +160,14 @@ fn backend_device_props(adapter: &wgpu::Adapter) -> (u32, u32, [u8; 16]) {
 }
 
 #[cfg(target_os = "macos")]
-fn backend_device_props(_adapter: &wgpu::Adapter) -> (u32, u32, [u8; 16]) {
+fn backend_device_props(_adapter: &rune_gpu::Adapter) -> (u32, u32, [u8; 16]) {
     // Rune's native Metal cache header (`RUNEMPC1`) additionally keys the `MTLBinaryArchive`
     // payload on `MTLDevice::name` and `NSProcessInfo::operatingSystemVersionString`.
     (0, 0, [0u8; 16])
 }
 
 #[allow(unsafe_code)]
-fn create_wgpu_pipeline_cache(device: &wgpu::Device, data: Option<&[u8]>) -> wgpu::PipelineCache {
+fn create_wgpu_pipeline_cache(device: &rune_gpu::Device, data: Option<&[u8]>) -> rune_gpu::PipelineCache {
     // SAFETY: `Features::PIPELINE_CACHE` was verified in `DeviceDiskCache::open`. On Vulkan
     // `data` passed `RUNEVPC1` regular-file/`O_NOFOLLOW`/magic/key/length/BLAKE3 checks; on macOS
     // the 80-byte `RUNEMPF1` sidecar passed those checks while the `.metalar` target passed O(1)
@@ -175,7 +175,7 @@ fn create_wgpu_pipeline_cache(device: &wgpu::Device, data: Option<&[u8]>) -> wgp
     // `MTLB`/`MTLA` header checks and `MTLBinaryArchive` validates full binary integrity on open.
     // `fallback: true` recovers cleanly to an empty cache on any driver/archive rejection.
     unsafe {
-        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some(platform_cache_label()), data, fallback: true })
+        device.create_pipeline_cache(&rune_gpu::PipelineCacheDescriptor { label: Some(platform_cache_label()), data, fallback: true })
     }
 }
 
@@ -192,12 +192,12 @@ pub enum AcquireMode {
 pub enum InstallReopenedResult {
     /// Installed (or adopted an already-open handle); drop `discard` (if any) outside the lock.
     Installed {
-        cache: wgpu::PipelineCache,
+        cache: rune_gpu::PipelineCache,
         coordinator: Arc<SaveCoordinator>,
-        discard: Option<wgpu::PipelineCache>,
+        discard: Option<rune_gpu::PipelineCache>,
     },
     /// A newer disk save completed while reopening; drop `discard` outside the lock and re-read.
-    RetryStale { discard: wgpu::PipelineCache, key: [u8; 32], reopen_gen: u64 },
+    RetryStale { discard: rune_gpu::PipelineCache, key: [u8; 32], reopen_gen: u64 },
 }
 
 /// Action returned by [`DeviceDiskCache::request_release`] for the caller to run outside `store`.
@@ -205,7 +205,7 @@ pub enum DiskReleaseAction {
     /// Nothing to drop or flush (already released, pinned, deferred to in-flight save, or shutting down).
     None,
     /// Transitioned `Open -> Released`; drop this `wgpu::PipelineCache` outside the store lock.
-    DropOutsideLock(wgpu::PipelineCache),
+    DropOutsideLock(rune_gpu::PipelineCache),
     /// Unsaved pipelines exist; kick off an async flush that releases the handle for `ticket`.
     FlushThenRelease([u8; 32], Arc<SaveCoordinator>, u64),
 }
@@ -215,11 +215,11 @@ const METALAR_ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_secs
 
 /// Reopened `wgpu::PipelineCache` handle and associated disk-verification metadata.
 pub struct ReopenedHandle {
-    pub cache: wgpu::PipelineCache,
+    pub cache: rune_gpu::PipelineCache,
     pub loaded_hash: Option<[u8; 32]>,
     pub loaded_from_disk: bool,
     #[cfg(target_os = "macos")]
-    pub metal_epoch_probe: Option<wgpu::PipelineCache>,
+    pub metal_epoch_probe: Option<rune_gpu::PipelineCache>,
     #[cfg(target_os = "macos")]
     pub metal_legacy_migrate: bool,
 }
@@ -304,7 +304,7 @@ fn encode_metal_direct_desc(cache_id: u64, target: Option<(&[u8; 32], &Path)>) -
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn create_metal_epoch_probe(device: &wgpu::Device, cache_id: u64) -> Option<wgpu::PipelineCache> {
+fn create_metal_epoch_probe(device: &rune_gpu::Device, cache_id: u64) -> Option<rune_gpu::PipelineCache> {
     if cache_id == 0 {
         return None;
     }
@@ -313,13 +313,13 @@ fn create_metal_epoch_probe(device: &wgpu::Device, cache_id: u64) -> Option<wgpu
     probe[8..16].copy_from_slice(&cache_id.to_le_bytes());
     // SAFETY: `RUNEMPE1` returns a lightweight handle holding only `Arc<AtomicU64>` (zero Metal resources).
     let handle = unsafe {
-        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: None, data: Some(&probe), fallback: true })
+        device.create_pipeline_cache(&rune_gpu::PipelineCacheDescriptor { label: None, data: Some(&probe), fallback: true })
     };
     handle.get_data().filter(|b| b.len() == 8).map(|_| handle)
 }
 
 #[cfg(target_os = "macos")]
-fn read_metal_epoch(probe: &wgpu::PipelineCache) -> Option<u64> {
+fn read_metal_epoch(probe: &rune_gpu::PipelineCache) -> Option<u64> {
     Some(u64::from_le_bytes(probe.get_data()?.try_into().ok()?))
 }
 
@@ -441,12 +441,12 @@ fn sync_metal_cache_payload(
 /// `wgpu::PipelineCache` handle before `wgpu::Device` drops, and `give_back()` / `clear_for_park()`
 /// releases the handle after flushing until another pipeline compiles lazily.
 pub struct DeviceDiskCache {
-    handle: CacheHandleState<wgpu::PipelineCache>,
+    handle: CacheHandleState<rune_gpu::PipelineCache>,
     key: [u8; 32],
     coordinator: Arc<SaveCoordinator>,
     loaded_from_disk: bool,
     #[cfg(target_os = "macos")]
-    metal_epoch_probe: Option<wgpu::PipelineCache>,
+    metal_epoch_probe: Option<rune_gpu::PipelineCache>,
     #[cfg(target_os = "macos")]
     metal_observed_epoch: AtomicU64,
 }
@@ -466,7 +466,7 @@ impl Drop for FlushGuard {
 
 impl DeviceDiskCache {
     /// Opens or initializes the persistent `wgpu::PipelineCache` for `(adapter, device)`.
-    pub fn open(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Option<Self> {
+    pub fn open(adapter: &rune_gpu::Adapter, device: &rune_gpu::Device) -> Option<Self> {
         let env_override = pipeline_cache_env_override();
         let api_enabled = super::pipeline_cache_enabled();
         if matches!(env_override, EnvOverride::ForceOff)
@@ -475,8 +475,8 @@ impl DeviceDiskCache {
             return None;
         }
         let info = adapter.get_info();
-        let expected_backend = if cfg!(target_os = "macos") { wgpu::Backend::Metal } else { wgpu::Backend::Vulkan };
-        if info.backend != expected_backend || !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        let expected_backend = if cfg!(target_os = "macos") { rune_gpu::Backend::Metal } else { rune_gpu::Backend::Vulkan };
+        if info.backend != expected_backend || !device.features().contains(rune_gpu::Features::PIPELINE_CACHE) {
             return None;
         }
         let gl_cache = nvidia_gl_cache_env();
@@ -510,7 +510,7 @@ impl DeviceDiskCache {
 
     /// Loads the persisted cache (direct `.metalar` URL on macOS, `vk-*.bin` on Vulkan) and opens
     /// a fresh `wgpu::PipelineCache` outside all locks.
-    pub fn reopen_handle(device: &wgpu::Device, key: &[u8; 32]) -> ReopenedHandle {
+    pub fn reopen_handle(device: &rune_gpu::Device, key: &[u8; 32]) -> ReopenedHandle {
         #[cfg(target_os = "macos")]
         {
             let cache_id = NEXT_METAL_CACHE_ID.fetch_add(1, Ordering::Relaxed);
@@ -562,7 +562,7 @@ impl DeviceDiskCache {
     pub fn try_acquire(
         &mut self,
         mode: AcquireMode,
-    ) -> Result<(wgpu::PipelineCache, Arc<SaveCoordinator>), ([u8; 32], u64)> {
+    ) -> Result<(rune_gpu::PipelineCache, Arc<SaveCoordinator>), ([u8; 32], u64)> {
         match step_cache_handle(&mut self.handle, CacheHandleEvent::Acquire) {
             CacheHandleEffect::Use { handle, .. } => {
                 match mode {
@@ -624,7 +624,7 @@ impl DeviceDiskCache {
 
     /// Returns a clone of the handle only if currently `Open` (used by the background save worker,
     /// which never reopens a released handle).
-    pub fn snapshot_if_open(&self) -> Option<wgpu::PipelineCache> {
+    pub fn snapshot_if_open(&self) -> Option<rune_gpu::PipelineCache> {
         match &self.handle {
             CacheHandleState::Open(pc) => Some(pc.clone()),
             CacheHandleState::Released => None,
@@ -690,7 +690,7 @@ impl DeviceDiskCache {
 
     /// Releases the `wgpu::PipelineCache` handle after a save drained, only if `ticket` is still
     /// current (no new borrow, external pin, or `mark_dirty` intervened).
-    pub fn release_for_ticket(&mut self, ticket: u64) -> Option<wgpu::PipelineCache> {
+    pub fn release_for_ticket(&mut self, ticket: u64) -> Option<rune_gpu::PipelineCache> {
         self.sync_metal_epoch();
         if !self.coordinator.can_release_for_ticket(ticket) { return None; }
         match step_cache_handle(&mut self.handle, CacheHandleEvent::SaveDrained) {

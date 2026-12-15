@@ -97,7 +97,7 @@ pub(super) struct HostInit {
     pub(super) wide_color_blend: crate::WideColorBlend,
     pub(super) wide_color_depth: crate::WideColorDepth,
     pub(super) vsync: bool,
-    pub(super) present_mode: Option<wgpu::PresentMode>,
+    pub(super) present_mode: Option<rune_gpu::PresentMode>,
     pub(super) native_handle: WindowHandle,
     pub(super) hooks: crate::window::geometry::WindowHooks,
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
@@ -320,7 +320,8 @@ impl Host {
         if let Some(seed) = layout_seed.clone() { rt.core_mut().offer_layout_seed(seed); }
         shared.core.connect(prepared.waker.clone());
         let shortcuts = crate::shortcuts::Guard::attach(&shared, prepared.waker.clone(), false, wayland);
-        let menus = crate::native_menu::hooks::attach(&shared, false);
+        let mut menus = crate::native_menu::hooks::attach(&shared, false);
+        menus.sync_app_menu_title(rt.core_mut());
         let shared_core = shared.core.clone();
         let geometry = SpecGeometry { title: spec.title, size: spec.size, min_size: spec.min_size };
         let mut rt = match shared_state {

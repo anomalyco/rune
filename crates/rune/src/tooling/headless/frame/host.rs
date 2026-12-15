@@ -347,6 +347,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                     ui.set_layer_motion_blurs(ort.layer_motion_blurs());
                     ui.set_layer_drop_shadows(ort.layer_drop_shadows());
                     ui.set_backdrop_filters(ort.backdrop_filters());
+                    ui.set_effect_backdrops(ort.effect_backdrops());
                     ui.prepare_ui(&g.gpu.device, &g.gpu.queue, &mut ort.text.atlas, &ort.instances, (wp, hp));
                     ui.draw_over(&mut prepared.encoder, view);
                 }
@@ -354,7 +355,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             let captures = self.app.rt_mut().take_frame_captures();
             if !captures.is_empty() {
                 let src_texture = g.alpha.as_ref().map_or(out_texture, |a| a.texture());
-                let can_copy = src_texture.usage().contains(wgpu::TextureUsages::COPY_SRC);
+                let can_copy = src_texture.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
                 prepared.capture = crate::frame::capture::encode_gpu_captures(
                     &g.gpu.device,
                     &mut prepared.encoder,
@@ -375,7 +376,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                 prepared.encoder.copy_texture_to_texture(
                     out_texture.as_image_copy(),
                     g.target.texture().as_image_copy(),
-                    wgpu::Extent3d { width: wp, height: hp, depth_or_array_layers: 1 },
+                    rune_gpu::Extent3d { width: wp, height: hp, depth_or_array_layers: 1 },
                 );
             }
             comp_animating
@@ -521,7 +522,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         }
         if s.has_comp && let Some(g) = s.gpu.as_mut() {
             // Pace like a display link so a compositor's async readbacks (GPU timers) land between frames.
-            rune_gpu::health::poll(&g.gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+            rune_gpu::health::poll(&g.gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
             g.in_flight.clear();
         }
         // Cropped traces begin with the captured range so their header has the locked crop.

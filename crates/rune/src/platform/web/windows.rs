@@ -55,7 +55,7 @@ pub(crate) fn notify_opened() {
 
 struct SlotGpu {
     renderer: Renderer,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     srgb_blend: bool,
 }
 
@@ -332,8 +332,8 @@ impl WebWindows {
     pub(super) fn draw_gpu_over(
         &mut self,
         side: &GpuSide,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
+        encoder: &mut rune_gpu::CommandEncoder,
+        target: &rune_gpu::TextureView,
         canvas_px: (u32, u32),
         proxy: &EventLoopProxy<Wake>,
     ) {
@@ -404,6 +404,7 @@ impl WebWindows {
             slot_gpu.renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
             slot_gpu.renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
             slot_gpu.renderer.set_backdrop_filters(rt.backdrop_filters());
+            slot_gpu.renderer.set_effect_backdrops(rt.effect_backdrops());
             slot_gpu.renderer.prepare_ui(&side.gpu.device, &side.gpu.queue, &mut rt.text.atlas, staged, canvas_px);
             slot_gpu.renderer.draw_over(encoder, target);
         });

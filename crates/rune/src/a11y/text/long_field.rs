@@ -156,7 +156,7 @@ pub(crate) fn lines_box_print_impl(view: SemanticView<'_>, i: usize, w: &Walk) -
     (secure, read_only).hash(&mut h);
     if let Some(input) = n.input.as_deref() {
         let e = &input.edit;
-        let upstream = e.focused && e.anchor == e.focus && e.affinity == parley::Affinity::Upstream;
+        let upstream = e.focused && e.anchor == e.focus && e.affinity == rune_core::Affinity::Upstream;
         (e.text.len(), e.anchor, e.focus, e.focused, upstream, e.preedit().map(|p| (p.0.len(), p.1))).hash(&mut h);
         input.spellcheck.hash(&mut h);
         if input.spellcheck && !secure && !read_only && !e.is_secure() {
@@ -193,7 +193,7 @@ pub(crate) fn build_lines_box_impl(view: SemanticView<'_>, i: usize, w: &Walk) -
     let upstream = u8::from(
         input.edit.focused
             && input.edit.anchor == input.edit.focus
-            && input.edit.affinity == parley::Affinity::Upstream,
+            && input.edit.affinity == rune_core::Affinity::Upstream,
     );
     box_node.set_author_id(format!("{content_key:x}:{upstream}"));
 
@@ -454,7 +454,7 @@ fn drawn_lines(
             .elided
             .map_or(raw_caret, |el| el.drawn(raw_caret, false))
             .min(content.len());
-        let upstream = input.edit.anchor == input.edit.focus && input.edit.affinity == parley::Affinity::Upstream;
+        let upstream = input.edit.anchor == input.edit.focus && input.edit.affinity == rune_core::Affinity::Upstream;
         let covered = out.iter().any(|l| line_covers_caret(l, caret, upstream, content));
         if !covered {
             if let crate::text::TextFlow::Custom(custom) = layout {

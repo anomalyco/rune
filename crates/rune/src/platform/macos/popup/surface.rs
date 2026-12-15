@@ -29,9 +29,9 @@ use crate::runtime::RuntimeCore;
 ///   strictly before `view` or its owning `NSPanel` is ordered out, closed, or deallocated.
 #[allow(unsafe_code)]
 unsafe fn create_appkit_wgpu_surface(
-    instance: &wgpu::Instance,
+    instance: &rune_gpu::Instance,
     view: &NSView,
-) -> Option<wgpu::Surface<'static>> {
+) -> Option<rune_gpu::Surface<'static>> {
     let ns_view = NonNull::from(view).cast();
     let raw_display_handle = RawDisplayHandle::AppKit(AppKitDisplayHandle::new());
     let raw_window_handle = RawWindowHandle::AppKit(AppKitWindowHandle::new(ns_view));
@@ -39,7 +39,7 @@ unsafe fn create_appkit_wgpu_surface(
     // `PanelLifecycle` guarantee `MacPopupSurface::teardown` drops the `wgpu::Surface` strictly
     // before `removeChildWindow` / `orderOut` / `close`.
     unsafe {
-        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+        instance.create_surface_unsafe(rune_gpu::SurfaceTargetUnsafe::RawHandle {
             raw_display_handle: Some(raw_display_handle),
             raw_window_handle,
         })

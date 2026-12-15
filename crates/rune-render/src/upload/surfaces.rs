@@ -201,7 +201,7 @@ impl Renderer {
     #[cfg(feature = "media")]
     pub fn build_surfaces(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         draws: &[rune_media::native_surface::SurfaceDraw],
         done: impl FnOnce() + Send + 'static,
     ) {
@@ -298,8 +298,8 @@ impl Renderer {
     #[cfg(feature = "media")]
     pub fn prepare_surfaces(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         draws: &[rune_media::native_surface::SurfaceDraw],
         viewport: (u32, u32),
     ) {
@@ -498,8 +498,8 @@ impl Renderer {
     #[cfg(feature = "media")]
     pub fn surface_texture(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         surface: &rune_media::native_surface::NativeSurface,
     ) -> Result<Option<rune_media::native_surface::ImportedSurface>, String> {
         if let Some(s) = &mut self.surfaces {

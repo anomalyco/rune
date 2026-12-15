@@ -82,7 +82,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     }).transpose().map_err(StartError::Headless)?;
 
     let t0 = crate::time::now();
-    let features = desk.members.iter().fold(wgpu::Features::empty(), |f, m| f | m.features());
+    let features = desk.members.iter().fold(rune_gpu::Features::empty(), |f, m| f | m.features());
     let need_overlay = args.keys.is_some() || args.pointer;
     let initial_gpu = selected.and_then(|i| desk.members[i].take_initial_gpu())
         .or_else(|| desk.members.iter_mut().find_map(|m| m.take_initial_gpu()));
@@ -349,7 +349,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
             let ort = ov.frame(real_t, step, app_dark);
             if !ort.instances.is_empty() {
                 ui.set_fade_stops(ort.fade_stops());
-                ui.set_element_shaders(ort.element_shaders()); ui.set_layer_masks(ort.layer_masks()); ui.set_layer_motion_blurs(ort.layer_motion_blurs()); ui.set_layer_drop_shadows(ort.layer_drop_shadows()); ui.set_backdrop_filters(ort.backdrop_filters());
+                ui.set_element_shaders(ort.element_shaders()); ui.set_layer_masks(ort.layer_masks()); ui.set_layer_motion_blurs(ort.layer_motion_blurs()); ui.set_layer_drop_shadows(ort.layer_drop_shadows()); ui.set_backdrop_filters(ort.backdrop_filters()); ui.set_effect_backdrops(ort.effect_backdrops());
                 ui.prepare_ui(&gpu.device, &gpu.queue, &mut ort.text.atlas, &ort.instances, (wp, hp));
                 ui.draw_over(&mut enc, &target.view);
             }
@@ -421,7 +421,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     if let Some(video) = writer.finish().map_err(StartError::Headless)? {
         eprintln!("rune: wrote {} ({frames_written} frames at {fps} fps)", video.display());
     }
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
     if let Some(p) = &args.strip {
         crate::tooling::write_strip(p, &strip, (wp, hp), &crops_px, gap, args.cols).map_err(StartError::Headless)?;
     }

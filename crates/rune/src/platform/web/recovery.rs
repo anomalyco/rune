@@ -88,7 +88,7 @@ impl Browser {
         if let Some(mark) = mark {
             crate::marks::mark(mark);
         }
-        let matches_shared = side.backend == wgpu::Backend::BrowserWebGpu
+        let matches_shared = side.backend == rune_gpu::Backend::BrowserWebGpu
             && self
                 .shared_webgpu
                 .as_ref()

@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 78c67d68b0..a81b9ca2e1 100644
+index 68a28c1..c09da2b 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -43,6 +43,7 @@ bytemuck = [
@@ -11,7 +11,7 @@ index 78c67d68b0..a81b9ca2e1 100644
  libm = [
      "fontique/libm",
 diff --git a/src/analysis.rs b/src/analysis.rs
-index 278f99b4cb..84b1f938bc 100644
+index 7d871af..0d0a6df 100644
 --- a/src/analysis.rs
 +++ b/src/analysis.rs
 @@ -15,9 +15,7 @@ use icu_normalizer::properties::{
@@ -503,7 +503,7 @@ index 278f99b4cb..84b1f938bc 100644
 +        let is_soft_wrap = if cur_mandatory || prev_mandatory {
 +            false
 +        } else if let Some(prev) = prev_ch {
-+            let forced = lb_override(LineBreakContext {
++            let forced = crate::break_overrides::chromium_override(LineBreakContext {
 +                before_before: prev_prev_ch,
 +                before: prev,
 +                after: ch,
@@ -676,7 +676,7 @@ index 278f99b4cb..84b1f938bc 100644
  /// All characters contribute to shaping except:
  /// - Control characters
  /// - Format characters, unless they use the "Inherited" script
-@@ -886,4 +1219,125 @@ mod test {
+@@ -886,4 +1219,126 @@ mod test {
          let breaks: Vec<_> = segmenter.segment_str("中文文本测试").collect();
          assert_eq!(breaks, &[0, 18]);
      }
@@ -782,9 +782,10 @@ index 278f99b4cb..84b1f938bc 100644
 +        use crate::break_overrides::LineBreakContext;
 +        use crate::{Analysis, AnalysisOptions, Analyzer};
 +
-+        let calls = AtomicUsize::new(0);
++        static CALLS: AtomicUsize = AtomicUsize::new(0);
++        CALLS.store(0, Ordering::Relaxed);
 +        let cb = |cx: LineBreakContext| -> Option<bool> {
-+            calls.fetch_add(1, Ordering::Relaxed);
++            CALLS.fetch_add(1, Ordering::Relaxed);
 +            (cx.before == '/').then_some(true)
 +        };
 +        let mut analyzer = Analyzer::new();
@@ -796,14 +797,14 @@ index 278f99b4cb..84b1f938bc 100644
 +        };
 +        analyzer.analyze(text, &options, &mut analysis);
 +        assert_eq!(
-+            calls.load(Ordering::Relaxed),
++            CALLS.load(Ordering::Relaxed),
 +            text.len() - 1,
 +            "custom override must run exactly once per adjacent pair (never replayed via fallback)"
 +        );
 +    }
  }
 diff --git a/src/analyzer.rs b/src/analyzer.rs
-index effab743b9..6f8a4a5988 100644
+index b9ae430..319c617 100644
 --- a/src/analyzer.rs
 +++ b/src/analyzer.rs
 @@ -3,6 +3,7 @@
@@ -826,7 +827,7 @@ index effab743b9..6f8a4a5988 100644
  
  impl core::fmt::Debug for Analyzer {
 diff --git a/src/bidi.rs b/src/bidi.rs
-index baa74e22a9..633ca6791c 100644
+index 25aa622..fd44780 100644
 --- a/src/bidi.rs
 +++ b/src/bidi.rs
 @@ -142,7 +142,9 @@ impl BidiResolver {
@@ -840,9 +841,31 @@ index baa74e22a9..633ca6791c 100644
              } else {
                  break;
              }
+diff --git a/src/break_overrides.rs b/src/break_overrides.rs
+index 88107b7..dafb1e9 100644
+--- a/src/break_overrides.rs
++++ b/src/break_overrides.rs
+@@ -56,7 +56,8 @@ pub type LineBreakOverrideFn = dyn Fn(LineBreakContext) -> Option<bool> + Send +
+ pub static CHROMIUM_LINE_BREAK_OVERRIDE: &LineBreakOverrideFn =
+     &(chromium_override as fn(LineBreakContext) -> Option<bool>);
+ 
+-fn chromium_override(cx: LineBreakContext) -> Option<bool> {
++#[inline]
++pub(crate) fn chromium_override(cx: LineBreakContext) -> Option<bool> {
+     let LineBreakContext {
+         before_before,
+         before,
+@@ -132,6 +133,7 @@ impl<const N: usize> AsciiLineBreakTable<N> {
+     /// Look up the break override for a `(before, after)` pair.
+     ///
+     /// Return semantics copied from [`LineBreakOverrideFn`].
++    #[inline]
+     pub const fn lookup(&self, before: char, after: char) -> Option<bool> {
+         let (b, a) = (before as u32, after as u32);
+         if b >= 128 || a >= 128 {
 diff --git a/src/dictionary.rs b/src/dictionary.rs
 new file mode 100644
-index 0000000000..3af9ff190d
+index 0000000..5032d35
 --- /dev/null
 +++ b/src/dictionary.rs
 @@ -0,0 +1,134 @@
@@ -981,7 +1004,7 @@ index 0000000000..3af9ff190d
 +    }
 +}
 diff --git a/src/itemize.rs b/src/itemize.rs
-index 9e44fab269..6768942c07 100644
+index 1c51d6a..4ea2e46 100644
 --- a/src/itemize.rs
 +++ b/src/itemize.rs
 @@ -3,13 +3,16 @@
@@ -1454,7 +1477,7 @@ index 9e44fab269..6768942c07 100644
 +    }
  }
 diff --git a/src/lib.rs b/src/lib.rs
-index b22cb4da94..1e4ebb6b1e 100644
+index 647f360..c70c02a 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -110,6 +110,8 @@ mod analysis;
@@ -1561,7 +1584,7 @@ index b22cb4da94..1e4ebb6b1e 100644
 +    shape::shaped_text::trim_font_metrics_memo();
 +}
 diff --git a/src/lru_cache.rs b/src/lru_cache.rs
-index 8a691f0f1b..50fdb2f643 100644
+index 592576b..58d484e 100644
 --- a/src/lru_cache.rs
 +++ b/src/lru_cache.rs
 @@ -29,6 +29,21 @@ impl<ID, T> LruCache<ID, T> {
@@ -1588,7 +1611,7 @@ index 8a691f0f1b..50fdb2f643 100644
      ///
 diff --git a/src/platform.rs b/src/platform.rs
 new file mode 100644
-index 0000000000..4d026fad38
+index 0000000..041b9b9
 --- /dev/null
 +++ b/src/platform.rs
 @@ -0,0 +1,70 @@
@@ -1664,7 +1687,7 @@ index 0000000000..4d026fad38
 +}
 diff --git a/src/shape/ascii_segmented.rs b/src/shape/ascii_segmented.rs
 new file mode 100644
-index 0000000000..3af4b22b76
+index 0000000..21961f2
 --- /dev/null
 +++ b/src/shape/ascii_segmented.rs
 @@ -0,0 +1,765 @@
@@ -2436,7 +2459,7 @@ index 0000000000..3af4b22b76
 \ No newline at end of file
 diff --git a/src/shape/ascii_table.rs b/src/shape/ascii_table.rs
 new file mode 100644
-index 0000000000..2163f94950
+index 0000000..14b8aed
 --- /dev/null
 +++ b/src/shape/ascii_table.rs
 @@ -0,0 +1,1812 @@
@@ -4253,7 +4276,7 @@ index 0000000000..2163f94950
 +    Some(())
 +}
 diff --git a/src/shape/cache.rs b/src/shape/cache.rs
-index 1184813e98..5b001bea7a 100644
+index cb8d3c5..3d9c08b 100644
 --- a/src/shape/cache.rs
 +++ b/src/shape/cache.rs
 @@ -2,9 +2,12 @@
@@ -4465,7 +4488,7 @@ index 1184813e98..5b001bea7a 100644
 +    }
 +}
 diff --git a/src/shape/cluster.rs b/src/shape/cluster.rs
-index da8d5f474d..41c6d25f8e 100644
+index 51856bb..02ac22d 100644
 --- a/src/shape/cluster.rs
 +++ b/src/shape/cluster.rs
 @@ -42,6 +42,11 @@ impl CharCluster {
@@ -4481,7 +4504,7 @@ index da8d5f474d..41c6d25f8e 100644
  
  /// Source range of a cluster in code units.
 diff --git a/src/shape/data.rs b/src/shape/data.rs
-index 947b8909e6..07b62ced0e 100644
+index 6d760b7..89a928a 100644
 --- a/src/shape/data.rs
 +++ b/src/shape/data.rs
 @@ -51,6 +51,9 @@ impl ShapedClusterFlags {
@@ -4766,7 +4789,7 @@ index 947b8909e6..07b62ced0e 100644
 +    }
  }
 diff --git a/src/shape/mod.rs b/src/shape/mod.rs
-index 19120b4f72..941727f089 100644
+index 9ab03ce..39e9185 100644
 --- a/src/shape/mod.rs
 +++ b/src/shape/mod.rs
 @@ -3,6 +3,8 @@
@@ -4779,7 +4802,7 @@ index 19120b4f72..941727f089 100644
  mod cache;
  mod cluster;
 diff --git a/src/shape/shaped_text.rs b/src/shape/shaped_text.rs
-index f443ae8bbe..571a9739f2 100644
+index 63afadd..3aad164 100644
 --- a/src/shape/shaped_text.rs
 +++ b/src/shape/shaped_text.rs
 @@ -15,8 +15,8 @@ use crate::{
@@ -5444,7 +5467,7 @@ index f443ae8bbe..571a9739f2 100644
  
      let mut cluster = Cluster {
 diff --git a/src/shape/shaper.rs b/src/shape/shaper.rs
-index 47eef0d2a3..928d21106c 100644
+index f1ad855..6e777ca 100644
 --- a/src/shape/shaper.rs
 +++ b/src/shape/shaper.rs
 @@ -5,10 +5,13 @@

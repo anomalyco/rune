@@ -390,6 +390,7 @@ impl RuntimeCore {
             layer_scroll_fade_blurs: Vec::new(),
             layer_drop_shadows: Vec::new(),
             backdrop_filters: Vec::new(),
+            effect_backdrops: Vec::new(),
             backdrop_pad: [0; 4],
         }
     }
@@ -426,6 +427,7 @@ impl RuntimeCore {
                 layer_scroll_fade_blurs: self.paint.layer_scroll_fade_blurs.clone(),
                 layer_drop_shadows: self.paint.layer_drop_shadows.clone(),
                 backdrop_filters: self.paint.backdrop_filters.clone(),
+                effect_backdrops: self.paint.effect_backdrops.clone(),
                 ..self.empty_scaled_paint_parts(size, scale)
             }));
         }
@@ -588,6 +590,7 @@ impl RuntimeCore {
             layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
             layer_drop_shadows: out.layer_drop_shadows,
             backdrop_filters: out.backdrop_filters,
+            effect_backdrops: out.effect_backdrops,
             backdrop_pad,
         }))
     }

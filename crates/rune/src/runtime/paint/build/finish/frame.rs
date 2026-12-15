@@ -54,7 +54,7 @@ impl RuntimeCore {
             self.paint.scale_frame = None;
             self.paint.videos_active = false;
             self.paint.shader_clocks_active = false;
-            self.paint.element_shaders.clear(); self.paint.layer_masks.clear(); self.paint.layer_motion_blurs.clear(); self.paint.layer_scroll_fade_blurs.clear(); self.paint.layer_drop_shadows.clear(); self.paint.backdrop_filters.clear(); self.paint.presence_blur_cohort.clear(); self.paint.open_sfb_exempt.clear();
+            self.paint.element_shaders.clear(); self.paint.layer_masks.clear(); self.paint.layer_motion_blurs.clear(); self.paint.layer_scroll_fade_blurs.clear(); self.paint.layer_drop_shadows.clear(); self.paint.backdrop_filters.clear(); self.paint.effect_backdrops.clear(); self.paint.presence_blur_cohort.clear(); self.paint.open_sfb_exempt.clear();
             self.paint.has_compositor_markers = false;
             self.paint.animated_icons = false;
             self.paint.animated_icons_shown = false;
@@ -312,7 +312,7 @@ impl RuntimeCore {
         // commit that moved the indices left keyboard focus hover (`El::hover_group`) to
         // this pass too.
         let interaction = !skip_interaction
-            && (self.pointer.pos.is_some() || self.kbd.focus.keyboard() || !self.pointer.active_tracks_empty() || self.pointer.captured())
+            && (self.pointer.pos.is_some() || self.kbd.focus.keyboard() || self.kbd.armed_space.is_held() || !self.pointer.active_tracks_empty() || self.pointer.captured())
             && self.update_interaction(held);
         let build_changed = self.frame.queue.len() > queued || interaction;
         self.paint.fast.last_build_interaction = build_changed;

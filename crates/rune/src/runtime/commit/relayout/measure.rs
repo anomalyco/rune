@@ -37,7 +37,7 @@ impl Measurement<'_> {
                 copy.clear_run_layout();
                 copy.clear_tabular_layout();
                 nodes.push(copy);
-            } else if slot.has_table_overflow() {
+            } else if slot.has_table_overflow() || slot.glide_layout().is_some() {
                 let mut n = Node::clone_moved(slot);
                 n.set_virtual_mount(false);
                 nodes.push(n);

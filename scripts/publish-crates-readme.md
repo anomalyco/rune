@@ -21,7 +21,6 @@ rune-ui = "={{VERSION}}"
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 ```
 

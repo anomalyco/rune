@@ -37,25 +37,48 @@ pub(super) fn top_rank(name: &str) -> u8 {
     }
 }
 
-/// Groups `Location::Named` descriptions into top-level menus ranked by [`top_rank`], omitting
-/// macOS-only `Location::App` and `Location::Dock` entries.
+/// Groups descriptions into top-level menus ranked by [`top_rank`], omitting `Location::Dock`
+/// entries.
+///
+/// When `app_menu_title` is `Some` (non-empty after trimming), `Location::App` entries are
+/// collected into slot 0 (ahead of `File` = rank 1) under that title; otherwise `Location::App`
+/// entries are omitted to preserve default non-macOS menu bar ordering.
 pub(super) fn group_named_menus<'a>(
     descriptions: &'a [Description],
+    app_menu_title: Option<&'a str>,
 ) -> Vec<(&'a str, Vec<&'a Description>)> {
+    let app_title = super::normalize_app_menu_title(app_menu_title);
+    let mut app_items: Vec<&'a Description> = Vec::new();
     let mut groups: Vec<(&'a str, Vec<&'a Description>)> = Vec::new();
     for d in descriptions {
-        let Location::Named(name) = &d.meta.location else {
-            continue;
-        };
-        if let Some((_, list)) = groups.iter_mut().find(|(n, _)| *n == name.as_str()) {
-            list.push(d);
-        } else {
-            let pos = groups
-                .iter()
-                .position(|(n, _)| top_rank(n) > top_rank(name))
-                .unwrap_or(groups.len());
-            groups.insert(pos, (name.as_str(), vec![d]));
+        match &d.meta.location {
+            Location::App => {
+                if app_title.is_some() {
+                    app_items.push(d);
+                }
+            }
+            Location::Named(name) => {
+                if let Some((_, list)) = groups.iter_mut().find(|(n, _)| *n == name.as_str()) {
+                    list.push(d);
+                } else {
+                    let pos = groups
+                        .iter()
+                        .position(|(n, _)| top_rank(n) > top_rank(name))
+                        .unwrap_or(groups.len());
+                    groups.insert(pos, (name.as_str(), vec![d]));
+                }
+            }
+            Location::Dock => {}
         }
+    }
+    if let Some(title) = app_title
+        && !app_items.is_empty()
+    {
+        if let Some(idx) = groups.iter().position(|(n, _)| *n == title) {
+            let (_, mut named_items) = groups.remove(idx);
+            app_items.append(&mut named_items);
+        }
+        groups.insert(0, (title, app_items));
     }
     groups
 }
@@ -123,4 +146,67 @@ pub(super) fn find_accelerator<'a>(
         .iter()
         .find(|entry| matches_accelerator(&entry.shortcut, physical, logical, mods))
         .map(|entry| (entry.id.as_str(), entry.keys_first))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MenuItem;
+
+    fn split_items(items: Vec<MenuItem<()>>) -> Vec<Description> {
+        let mut actions = Vec::new();
+        items.into_iter().map(|i| i.split(&mut actions)).collect()
+    }
+
+    #[test]
+    fn group_named_menus_places_app_items_at_slot_zero_only_when_titled() {
+        let descriptions = split_items(vec![
+            MenuItem::new("Docs", |_, _| {}).id("help-docs").menu("Help"),
+            MenuItem::new("Undo", |_, _| {}).id("edit-undo").menu("Edit"),
+            MenuItem::new("Dock Action", |_, _| {}).id("dock").dock(),
+            MenuItem::about("About App", |_, _| {}).id("about"),
+            MenuItem::new("Settings", |_, _| {}).id("settings"),
+            MenuItem::new("Open", |_, _| {}).id("file-open").menu("File"),
+            MenuItem::new("Zoom", |_, _| {}).id("win-zoom").menu("Window"),
+            MenuItem::new("Sidebar", |_, _| {}).id("view-sidebar").menu("View"),
+        ]);
+
+        // Default `None` and blank titles omit `Location::App` and preserve standard desktop order.
+        for title in [None, Some(""), Some("   \t\n ")] {
+            let groups = group_named_menus(&descriptions, title);
+            let names: Vec<&str> = groups.iter().map(|(name, _)| *name).collect();
+            assert_eq!(names, ["File", "Edit", "View", "Window", "Help"]);
+        }
+
+        // Non-empty `app_menu_title` collects `Location::App` into slot 0 ahead of File/Edit.
+        for title in [Some("App"), Some("  App  ")] {
+            let groups = group_named_menus(&descriptions, title);
+            let names: Vec<&str> = groups.iter().map(|(name, _)| *name).collect();
+            assert_eq!(names, ["App", "File", "Edit", "View", "Window", "Help"]);
+            let app_ids: Vec<&str> = groups[0].1.iter().map(|d| d.meta.id.as_str()).collect();
+            assert_eq!(app_ids, ["about", "settings"]);
+        }
+    }
+
+    #[test]
+    fn group_named_menus_omits_empty_app_slot_and_merges_matching_named_menu() {
+        let no_app = split_items(vec![
+            MenuItem::new("Undo", |_, _| {}).id("undo").menu("Edit"),
+            MenuItem::new("Open", |_, _| {}).id("open").menu("File"),
+        ]);
+        let groups = group_named_menus(&no_app, Some("App"));
+        let names: Vec<&str> = groups.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["File", "Edit"], "no empty slot-0 menu without Location::App items");
+
+        let colliding = split_items(vec![
+            MenuItem::new("Extra", |_, _| {}).id("extra").menu("App"),
+            MenuItem::new("Open", |_, _| {}).id("open").menu("File"),
+            MenuItem::about("About App", |_, _| {}).id("about"),
+        ]);
+        let groups = group_named_menus(&colliding, Some("App"));
+        let names: Vec<&str> = groups.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["App", "File"]);
+        let app_ids: Vec<&str> = groups[0].1.iter().map(|d| d.meta.id.as_str()).collect();
+        assert_eq!(app_ids, ["about", "extra"]);
+    }
 }

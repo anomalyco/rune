@@ -179,6 +179,7 @@ impl<S: 'static> TypedWindowApp<S> {
         let (spec, state, shared, runtime) = app.into_parts(None);
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, spec.size, crate::runtime::Env::default(), waker.clone(), Some(runtime));
         rt.core_mut().set_window_key(Some(&window_key));
+        shared.menus.sync_app_menu_title(rt.core_mut());
         rt.core_mut().set_trackpad_momentum(shared_defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
         rt.core_mut().set_host_trackpad_momentum(cfg!(target_os = "macos"));
         let mut rt = match shared_state {
@@ -531,7 +532,6 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
                 true
             });
         }
-        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
         super::sync_native_menubar_startup(self.rt.core_mut(), menus);
     }
 
@@ -545,7 +545,6 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
             updated |= changed;
             menus.drain();
         });
-        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
         if super::sync_native_menubar_after_drain(self.rt.core_mut(), menus) {
             updated = true;
         }
@@ -576,8 +575,8 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
 
     fn has_compositor(&self) -> bool { self.comp.is_some() }
 
-    fn compositor_features(&self) -> wgpu::Features {
-        self.comp.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
+    fn compositor_features(&self) -> rune_gpu::Features {
+        self.comp.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features())
     }
 
     fn compositor_animating(&self) -> bool {

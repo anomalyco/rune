@@ -671,7 +671,7 @@ impl WindowFrame<'_> {
         self.host
             .gpu
             .as_ref()
-            .is_some_and(|(gpu, _)| gpu.backend() == wgpu::Backend::Metal)
+            .is_some_and(|(gpu, _)| gpu.backend() == rune_gpu::Backend::Metal)
             && self
                 .host
                 .win

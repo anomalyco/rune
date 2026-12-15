@@ -558,15 +558,48 @@ impl RuntimeCore {
     /// shared layout cache with intermediate widths. Restore the canonical break
     /// on the final sample, including when width converged a tick before `prop::FRAME`.
     pub(in crate::runtime) fn wrap_presented_text(&mut self) -> bool {
-        if self.motion.reflow_widths.is_empty() {
+        if self.motion.reflow_widths.is_empty() && self.motion.wrap_glides.is_empty() {
             return false;
         }
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let scale = self.env.scale;
         let mut wrapped = false;
         let mut inline_placed = false;
+        // A selection, caret or mark needs the same line boxes as hit testing.
+        // Rejoin normal live wrapping even if it appeared between commits.
+        if !self.motion.wrap_glides.is_empty() {
+            let mut marks = paint_state::PooledRanges::take();
+            self.mark_ranges_into(marks.as_mut_vec());
+            for i in self.selection_holder().into_iter()
+                .chain(self.selection_ranges().into_iter().map(|r| r.0))
+                .chain(marks.iter().map(|r| r.0))
+            {
+                let id = self.tree.nodes[i].id;
+                if self.motion.wrap_glides.remove(&id).is_some() {
+                    self.motion.reflow_widths.insert(id, tracks::ReflowState { width: self.tree.nodes[i].local.w, live: false });
+                    self.tree.nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                    self.paint.record_moved([id]);
+                    wrapped = true;
+                }
+            }
+        }
         let Self { motion, tree, scene, text, commit, paint, .. } = self;
+        // Only the glyph origins move. The canonical lines can include
+        // freshly appended words that never had a departing position.
+        motion.wrap_glides.retain(|&id, glide| {
+            let Some(&i) = tree.node_index.get(&id).filter(|&&i| i < present_len) else { return false };
+            let moving = scene.store().is_animating(id, prop::FRAME);
+            if moving && let Some(f) = scene.get(id, prop::FRAME) {
+                let pad = tree.nodes[i].parent().map_or([0.0; 4], |p| tree.tables.node_inset(&tree.nodes[p]));
+                glide.sample(f, pad);
+            }
+            tree.nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+            paint.record_moved([id]);
+            wrapped = true;
+            moving
+        });
         motion.reflow_widths.retain(|&id, last| {
+            if motion.wrap_glides.contains_key(&id) { return true; }
             let Some(&i) = tree.node_index.get(&id).filter(|&&i| i < present_len) else {
                 return false;
             };

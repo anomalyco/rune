@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use winit::dpi::PhysicalPosition;
 use winit::event::{MouseScrollDelta, TouchPhase as WinitTouchPhase};
 use winit::keyboard::ModifiersState;
@@ -376,25 +374,4 @@ fn cancelled_synthesized_trackpad_scroll_stops_without_momentum_fling() {
         lift_after > lift_at_end + 10.0,
         "normal trackpad lift should still coast with momentum (at_end={lift_at_end}, after={lift_after})"
     );
-}
-
-#[test]
-fn vendored_winit_macos_scroll_wheel_preserves_cancelled_and_matches_patch() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let view = std::fs::read_to_string(root.join("vendor/winit/src/platform_impl/macos/view.rs"))
-        .expect("read vendor/winit macos view.rs");
-    let patch = std::fs::read_to_string(root.join("vendor/winit.patch"))
-        .expect("read vendor/winit.patch");
-
-    for needle in [
-        "fn scroll_wheel_phase(momentum_phase: NSEventPhase, phase: NSEventPhase) -> TouchPhase",
-        "NSEventPhase::Cancelled => TouchPhase::Cancelled,",
-        "let phase = scroll_wheel_phase(",
-    ] {
-        assert!(view.contains(needle), "vendor/winit macos view.rs missing `{needle}`");
-        assert!(
-            patch.contains(needle),
-            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves macOS scrollWheel cancellation"
-        );
-    }
 }

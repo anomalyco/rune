@@ -252,7 +252,7 @@ pub(in crate::runtime) fn release_kept_layouts(
                 );
             } else {
                 for o in &mut old[oi..end] {
-                    o.set_text_layout(None);
+                    if o.glide_layout().is_none() { o.set_text_layout(None); }
                 }
             }
             oi = end;
@@ -263,7 +263,13 @@ pub(in crate::runtime) fn release_kept_layouts(
         oi += 1;
         if !o.has_text() { continue; }
         let Some(now_idx) = taffy.mounted_node_index(o.id.0) else { continue };
-        let laid = o.take_text_layout();
+        // A wrapped-label transition needs the actual previous break through
+        // apply, even when the cache could otherwise re-break it in place.
+        let laid = if o.glide_layout().is_some() {
+            None
+        } else {
+            o.take_text_layout()
+        };
         let Some(was) = o.text_spec() else { continue };
         match laid {
             Some(TextLayout::Single(ref l)) => {

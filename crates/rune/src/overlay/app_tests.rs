@@ -304,15 +304,15 @@ fn overlay_compositor_exposes_instance_and_adapter_when_gpu_is_attached() {
     #[derive(Default)]
     struct Seen {
         has_instance: bool,
-        adapter_info: Option<wgpu::AdapterInfo>,
-        device_info: Option<wgpu::AdapterInfo>,
+        adapter_info: Option<rune_gpu::AdapterInfo>,
+        device_info: Option<rune_gpu::AdapterInfo>,
     }
     struct Probe(Arc<Mutex<Seen>>);
     impl Compositor<()> for Probe {
         fn render(&mut self, f: &mut Frame<'_, ()>) {
             let mut seen = self.0.lock().unwrap();
             seen.has_instance = f.instance().is_some();
-            seen.adapter_info = f.adapter().map(wgpu::Adapter::get_info);
+            seen.adapter_info = f.adapter().map(rune_gpu::Adapter::get_info);
             seen.device_info = Some(f.device.adapter_info());
             f.restore_device_callbacks();
             f.draw_ui();
@@ -490,7 +490,7 @@ fn overlay_vsync_defaults_true_and_retains_opt_out() {
 
 #[test]
 fn overlay_present_mode_defaults_none_and_coordinates_with_vsync() {
-    use wgpu::PresentMode::{AutoNoVsync, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoNoVsync, FifoRelaxed, Immediate, Mailbox};
 
     fn view(_: &(), _: &mut Cx<()>) -> El { col().size(120.0, 80.0) }
     let app = AppSpec::new("overlay-pm", (120.0, 80.0), || (), view);

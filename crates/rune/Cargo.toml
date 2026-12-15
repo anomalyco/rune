@@ -42,7 +42,7 @@ embedded-mono = ["rune-text/embedded-mono"]
 # returns `None`, and task work runs in 8 ms timer slices. No effect on native targets.
 jspi = ["rune-core/jspi"]
 # Fall back to WebGL2 on wasm32 when WebGPU is unavailable.
-webgl = ["wgpu/webgl", "rune-render/webgl"]
+webgl = ["rune-gpu/webgl", "rune-render/webgl"]
 # Agent tooling in release builds: `--snap`, `--tree`, `--script`, `--trace`, `--strip`, `--video`,
 # `--html`, `--desktop`, `--native --trace` and the other dev flags `run` takes from the command line
 # (README, "Agent tooling"), plus auto-enabling interaction timing from a loopback
@@ -73,7 +73,7 @@ segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 # Headless benchmark instrumentation; ordinary builds contain no phase clocks.
 frame-profile = ["tooling", "rune-render/frame-profile"]
 # A measuring build's heap dumps (procwatch's `alloc-sites`) also list the GPU device's allocations.
-alloc-sites = ["procwatch/alloc-sites", "wgpu/counters", "rune-render/alloc-sites"]
+alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render/alloc-sites"]
 # Native Open, Save and folder dialogs: rfd / AppKit NSOpenPanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over zbus on Linux.
 native-file-dialog = ["dep:rfd", "dbus"]
 hot = ["dep:subsecond", "dep:dioxus-devtools", "devtools"]
@@ -265,7 +265,7 @@ dbus = ["dep:async-channel", "dep:async-executor", "dep:async-io", "dep:futures-
 # windows and overlays are Wayland only, and the clipboard and primary-selection fallback go
 # through Wayland's data-control protocol (`ext_data_control_v1` / `zwlr_data_control_v1`: text, HTML, files and PNG images).
 # No effect on other platforms.
-x11 = ["winit/x11", "dep:x11rb", "rune-transfer/x11"]
+x11 = ["rune-window/x11", "dep:x11rb", "rune-transfer/x11"]
 # macOS and iOS: Rune's native Metal backend (research/34). Mac apps draw with it by default; an
 # app opts out with `App::gpu_backend(GpuBackend::Wgpu)`, or a launch with `RUNE_GPU_BACKEND=wgpu`,
 # and an app built with `default-features = false` draws with wgpu unless it adds this feature.
@@ -290,22 +290,22 @@ metal-wgsl-compiler = ["rune-gpu/metal-wgsl-compiler", "rune-render/metal-wgsl-c
 # and `wgpu::Instance::new` fallback alongside `metal-backend`. Off (with `metal-backend` on),
 # Apple builds omit `wgpu-hal/metal` and duplicate wgpu metallibs and construct only Rune's native
 # `Dispatch*::Custom` Metal backend so Thin LTO strips `wgpu-core` and `wgpu-hal`.
-wgpu-metal-fallback = ["wgpu/metal", "metal-wgsl-compiler", "rune-gpu/wgpu-metal-fallback", "rune-media?/wgpu-metal-fallback", "rune-render/wgpu-metal-fallback"]
+wgpu-metal-fallback = ["metal-wgsl-compiler", "rune-gpu/wgpu-metal-fallback", "rune-media?/wgpu-metal-fallback", "rune-render/wgpu-metal-fallback"]
 # Every window and overlay exposes its elements to the OS accessibility API through AccessKit:
 # UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, AccessibilityNodeProvider
 # on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
 # assistive client asks. Off, the platform adapters aren't compiled; `Runtime::accessibility_tree`
 # and `--tree` still report the tree.
-accessibility = ["rune-a11y/macos", "dep:accesskit_android", "dep:accesskit_windows", "dep:accesskit_unix"]
+accessibility = ["rune-a11y/macos", "rune-a11y/linux", "rune-a11y/android", "dep:accesskit_windows"]
 # Use upstream `taffy::TaffyTree` instead of `rune_taffy::LayoutStore` for A/B benchmarks and parity checks.
 baseline-taffy = ["rune-taffy/baseline-taffy"]
 # `Tx::at` and `Tx::requested`, for calling an app's `poll` and handlers directly in tests.
 # Enable from `[dev-dependencies]` only.
 test-support = []
 # Live GPU resource counters (`Device::get_internal_counters`) for upload tests and `upload_bench`.
-test-gpu-counters = ["wgpu/counters", "rune-render/test-gpu-counters"]
+test-gpu-counters = ["rune-gpu/test-gpu-counters", "rune-render/test-gpu-counters"]
 # GPU-free wgpu noop backend for Linux surface-failure and device-loss tests.
-test-gpu-noop = ["wgpu/noop", "rune-render/test-gpu-noop"]
+test-gpu-noop = ["rune-gpu/test-gpu-noop", "rune-render/test-gpu-noop"]
 # The CoreText pixel comparison harness (`text::pixel_compare`) and its
 # `--example coretext_compare`: a development tool, off in every app build.
 text-compare = ["png", "json"]
@@ -334,8 +334,6 @@ rune-taffy = { workspace = true }
 rune-text = { workspace = true }
 rune-transfer = { workspace = true }
 raw-window-handle = { workspace = true }
-# Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
-wgpu = { workspace = true, features = ["std", "wgsl"] }
 taffy = { workspace = true, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
 parley = { workspace = true, features = ["std"] }
 bytemuck = { workspace = true }
@@ -348,12 +346,6 @@ png = { workspace = true, optional = true }
 # The thread CPU clock for frame profiles and debug builds' stall warnings.
 libc = { workspace = true }
 
-[target.'cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android", target_arch = "wasm32")))'.dependencies]
-# Rune draws its own GPU Linux/Wayland client-side frame when `zxdg_decoration_manager_v1` is
-# absent, so `winit` never enables its built-in Adwaita CSD features. macOS and Web use
-# first-party `rune-window`; iOS and Android host directly on UIKit/CAMetalLayer and JNI/ANativeWindow.
-winit = { workspace = true, features = ["rwh_06", "wayland", "wayland-dlopen"] }
-
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -363,7 +355,6 @@ wasm-bindgen-futures = { workspace = true }
 js-sys = { workspace = true }
 console_error_panic_hook = "0.1"
 serde_json = { workspace = true }
-wgpu = { workspace = true, features = ["webgpu"] }
 web-sys = { workspace = true, features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "CssStyleDeclaration", "MediaQueryList", "Node", "console"] }
 
 # Metal on macOS and iOS: present timing and system materials on macOS.
@@ -389,6 +380,7 @@ objc2-core-graphics = { workspace = true, features = ["std", "CGColor", "CGColor
 objc2-metal = { workspace = true, features = ["MTLDevice"] }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
+rune-window = { workspace = true, features = ["wayland", "wayland-dlopen"] }
 libloading = "0.8"
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"
@@ -398,22 +390,19 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x11rb = { version = "0.13", optional = true, features = ["shape", "xfixes", "xinput", "randr", "dri3", "shm", "allow-unsafe-code", "dl-libxcb"] }
 xkbcommon-dl = "0.4.2"
 
-# Temporary M4-1..M4-3 compatibility bridge for platforms still using AccessKit adapters;
-# macOS, iOS, and wasm32 omit `accesskit` and `uuid` completely.
-[target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))'.dependencies]
-rune-a11y = { workspace = true, features = ["accesskit-compat"] }
-
 [target.'cfg(target_os = "windows")'.dependencies]
+# First-party Win32 windowing backend replacing vendored `winit` on Windows (all 6 platforms
+# now host directly without `winit`).
+rune-window = { workspace = true, features = ["windows"] }
+# Temporary M4-1..M4-3 compatibility bridge for Windows while it still uses accesskit_windows;
+# macOS, Linux, Android, iOS, and wasm32 omit `accesskit` and `uuid` completely.
+rune-a11y = { workspace = true, features = ["accesskit-compat"] }
 # DirectComposition handover (`platform::win32::dcomp_handover`), OLE drag and drop
 # (`drag_out::windows`, `platform::win32::drop_target`), jump lists and the taskbar button's
 # progress and badge (`platform::win32::{jump_list,taskbar}`).
 windows = { workspace = true, features = ["Foundation", "UI_ViewManagement", "Win32_Foundation", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition", "Win32_Graphics_DirectManipulation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 # `#[windows::core::implement]` (the OLE drop target, `platform::win32::drop_target`) names this crate.
 windows-core = { workspace = true }
-# D3D12 alone: a machine without a hardware D3D12 adapter draws on WARP, D3D12's own software
-# adapter. Vulkan was only that fallback here, and it compiled in `ash`, `libloading` and the
-# Vulkan backend.
-wgpu = { workspace = true, features = ["dx12"] }
 # accesskit_windows as published plus `vendor/accesskit_windows.patch`: headings and landmarks
 # reach UI Automation (HeadingLevel, LandmarkType, LocalizedLandmarkType), which Narrator's and
 # NVDA's heading and landmark navigation read; a field past Rune's 64 KiB text-run limit keeps its
@@ -433,36 +422,17 @@ windows-registry = "0.6"
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-# TalkBack / Android AccessibilityNodeProvider adapter over JNI.
-accesskit_android = { version = "0.10", optional = true }
 # Raw JNI and Android NDK bindings for `platform::android`.
 jni-sys = "0.3"
 ndk-sys = "0.6"
-# Android emulators and older drivers may expose GLES without Vulkan.
-wgpu = { workspace = true, features = ["gles"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# AT-SPI over D-Bus on its own async-io thread and session-bus connection, started when the
-# window's adapter is made: after its first frame, so launch does not carry either.
-# accesskit_unix as published plus `vendor/accesskit_unix.patch`: a table cell with its row and
-# column reaches AT-SPI as a TableCell (its place, span and table), which Orca reads with a merged
-# cell; the published adapter registers none. Renamed to `rune-accesskit-unix` and depended on by
-# path, not patched, so an app that builds Rune patches nothing of
-# AccessKit; on Linux its own manifest points at `vendor/accesskit_atspi_common`
-# (`rune-accesskit-atspi-common`, renamed the same way), whose patch lists the TableCell interface
-# this one serves (without it, Linux readers are told of an interface nobody answers).
-# Re-made by `scripts/vendor-accesskit-unix.sh <version>` when AccessKit is bumped.
-accesskit_unix = { package = "rune-accesskit-unix", path = "../../vendor/accesskit_unix", optional = true }
 async-channel = { version = "2", optional = true }
 async-executor = { version = "1", optional = true }
 async-io = { version = "2", optional = true }
 futures-lite = { version = "2", default-features = false, features = ["std"], optional = true }
 libc = { workspace = true }
 zbus = { version = "5.19", default-features = false, features = ["async-io"], optional = true }
-
-# wgpu's Vulkan backend everywhere but Windows (D3D12 above) and Apple (Metal above).
-[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
-wgpu = { workspace = true, features = ["vulkan"] }
 
 [dev-dependencies]
 # Binary16 assertions in unit tests (production f16 helpers live in `rune-paint`).

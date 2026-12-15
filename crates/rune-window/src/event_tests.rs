@@ -52,6 +52,16 @@ fn event_loop_builder_stub_and_platform_event_loop_contract() {
         let err = EventLoop::<u32>::with_user_event().build().unwrap_err();
         assert!(matches!(err, EventLoopError::NotSupported(_)));
     }
+    #[cfg(all(target_os = "windows", feature = "windows"))]
+    {
+        use crate::platform::windows::EventLoopBuilderExtWindows;
+        let mut builder = EventLoop::<u32>::with_user_event();
+        builder.with_any_thread(true);
+        match builder.build() {
+            Ok(built) => { let _proxy = built.create_proxy(); }
+            Err(err) => assert!(matches!(err, EventLoopError::RecreationAttempt)),
+        }
+    }
     #[cfg(all(target_os = "macos", feature = "macos"))]
     {
         if let Err(err) = EventLoop::<u32>::with_user_event().build() {

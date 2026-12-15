@@ -166,9 +166,7 @@ CRATES=(
   "crates/rune-staging|rune-staging|rune-ui-staging|rune_ui_staging|MIT"
   "crates/procwatch|procwatch|rune-ui-procwatch|rune_ui_procwatch|MIT"
   "crates/rune-taffy|rune-taffy|rune-ui-taffy|rune_ui_taffy|MIT"
-  "vendor/accesskit_atspi_common|rune-accesskit-atspi-common|rune-ui-accesskit-atspi-common|accesskit_atspi_common|MIT OR Apache-2.0"
   "vendor/accesskit_windows|rune-accesskit-windows|rune-ui-accesskit-windows|accesskit_windows|MIT OR Apache-2.0"
-  "vendor/accesskit_unix|rune-accesskit-unix|rune-ui-accesskit-unix|accesskit_unix|MIT OR Apache-2.0"
   "crates/rune-core|rune-core|rune-ui-core|rune_ui_core|MIT"
   "crates/rune-svg|rune-svg|rune-ui-svg|rune_ui_svg|MIT AND BSD-3-Clause"
   "crates/rune-window|rune-window|rune-ui-window|rune_ui_window|MIT"
@@ -198,7 +196,6 @@ CRATE_COUNT="${#CRATES[@]}"
 PATCHED_VENDOR_CRATES=(
   "wgpu-hal"
   "naga"
-  "winit"
   "parley_engine"
 )
 
@@ -429,10 +426,10 @@ CRATES_SPEC="$CRATES_SPEC" awk -v ver="$VERSION" '
       next
     }
     if ($0 ~ /^exclude[ \t]*=[ \t]*\[/) {
-      # Remove only the four path-dep vendor forks that become staged workspace members;
+      # Remove only the remaining path-dep vendor fork that becomes a staged workspace member;
       # the [patch.crates-io] vendor forks stay excluded.
-      gsub(/"vendor\/accesskit_(atspi_common|windows|unix)",[ \t]*/, "")
-      gsub(/,[ \t]*"vendor\/accesskit_(atspi_common|windows|unix)"/, "")
+      gsub(/"vendor\/accesskit_windows",[ \t]*/, "")
+      gsub(/,[ \t]*"vendor\/accesskit_windows"/, "")
       print
       next
     }
@@ -504,10 +501,7 @@ stage_vendor_accesskit_manifest() {
         if ($0 ~ /^repository[ \t]*=/) { print "repository = \"https://github.com/anomalyco/rune\""; next }
         if ($0 ~ /^homepage[ \t]*=/) { print "homepage = \"https://anoma.ly/team/rune\""; added_homepage = 1; next }
       }
-      if (section == "[dependencies.accesskit_atspi_common]") {
-        if ($0 ~ /^package[ \t]*=/) { print "package = \"rune-ui-accesskit-atspi-common\""; next }
-        if ($0 ~ /^version[ \t]*=/) { print "version = \"=" ver "\""; next }
-      }
+
       print
     }
     END { if (section == "[package]") { finish_pkg() } }
@@ -616,7 +610,7 @@ rewrite_crate_manifest() {
       }
       # The AccessKit adapters are path dependencies of crates/rune in the repo; publish them as the
       # staged rune-ui-accesskit-* crates.
-      if (pub_name == "rune-ui" && $0 ~ /^accesskit_(windows|unix)[ \t]*=/) {
+      if (pub_name == "rune-ui" && $0 ~ /^accesskit_windows[ \t]*=/) {
         line = $0
         gsub(/package = "rune-accesskit-/, "package = \"rune-ui-accesskit-", line)
         sub(/path = "/, "version = \"=" ver "\", path = \"", line)

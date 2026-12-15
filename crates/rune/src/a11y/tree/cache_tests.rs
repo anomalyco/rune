@@ -285,14 +285,16 @@ fn focus_only_fast_path_and_readonly_input_focus_invalidation() {
     assert!(update.nodes.is_empty());
     assert_eq!(update.focus, mirror.by_key("btn-7").unwrap().0);
 
-    // Move focus via Tab (commits via KeyOutcome::Handled, so cached walk skips clean nodes).
+    // Move focus via Tab between non-input buttons (stays local via KeyOutcome::Local, taking
+    // the O(1) focus_only fast path with zero commits and zero node visits).
     super::super::tests_support::press_key(&mut rt, Key::Tab);
+    assert_eq!(rt.stats.commits, commits_before);
     let update2 = link.service(&mut rt, "Window").expect("tab focus update");
     mirror.apply(update2.clone());
     mirror.assert_matches_full(&rt, "tab to btn-8");
     let tab_stats = rt.core().a11y_last_walk_stats();
-    assert!(!tab_stats.focus_only);
-    assert!(tab_stats.nodes_skipped >= 20, "tab commit must skip clean nodes: {tab_stats:?}");
+    assert!(tab_stats.focus_only, "non-input Tab should take O(1) focus_only fast path: {tab_stats:?}");
+    assert_eq!(tab_stats.nodes_visited, 0);
     assert_eq!(tab_stats.content_hashed, 0);
     assert!(update2.nodes.is_empty());
     assert_eq!(update2.focus, mirror.by_key("btn-8").unwrap().0);

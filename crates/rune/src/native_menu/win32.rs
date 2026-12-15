@@ -294,19 +294,25 @@ fn plan_entries(
 }
 
 /// Plans a Win32 menu bar from `descriptions`, turning each distinct `Location::Named` group into
-/// a top-level menu titled with `label_menu(name)`. `Location::App` and `Location::Dock` items are
-/// macOS-only and omitted from the Windows menu bar.
+/// a top-level menu titled with `label_menu(name)`. When `app_menu_title` is `Some` (non-empty),
+/// `Location::App` items are placed in slot 0 ahead of `File` under that title; otherwise
+/// `Location::App` is omitted. `Location::Dock` items are always omitted.
 #[inline]
 pub(super) fn plan_menu_bar(
     descriptions: &[Description],
+    app_menu_title: Option<&str>,
     label_menu: impl Fn(&str) -> String,
 ) -> BarPlan {
-    plan_menu_bar_dyn(descriptions, &label_menu)
+    plan_menu_bar_dyn(descriptions, app_menu_title, &label_menu)
 }
 
 /// Non-generic body of [`plan_menu_bar`], compiled once for every `label_menu` closure.
-fn plan_menu_bar_dyn(descriptions: &[Description], label_menu: &dyn Fn(&str) -> String) -> BarPlan {
-    let groups = group_named_menus(descriptions);
+fn plan_menu_bar_dyn(
+    descriptions: &[Description],
+    app_menu_title: Option<&str>,
+    label_menu: &dyn Fn(&str) -> String,
+) -> BarPlan {
+    let groups = group_named_menus(descriptions, app_menu_title);
     let mut commands = CommandTable::default();
     let mut accelerators = Vec::new();
     let tops = groups

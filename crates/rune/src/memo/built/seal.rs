@@ -145,6 +145,7 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             + usize::from(r.on_drawn_layout.is_some())
             + usize::from(r.on_visible.is_some())
             + usize::from(r.on_mount.is_some())
+            + usize::from(r.on_unmount.is_some())
             + usize::from(r.on_scroll_offset.is_some())
             + usize::from(r.selection_copy.is_some())
             + usize::from(r.selection_copy_html.is_some())
@@ -265,7 +266,7 @@ fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
             + usize::from(r.virtual_items.is_some());
         bytes = bytes.saturating_add(cold_closures.saturating_mul(CLOSURE_BOX_BYTES));
         if let Some(sh) = r.virtual_sticky_headers.as_deref() {
-            bytes = bytes.saturating_add(sh.len().saturating_mul(std::mem::size_of::<usize>()));
+            bytes = bytes.saturating_add(sh.len().saturating_mul(std::mem::size_of::<(usize, u8)>()));
         }
         if let Some(fr) = r.virtual_grid_full_rows.as_deref() {
             bytes = bytes.saturating_add(

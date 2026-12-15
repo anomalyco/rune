@@ -358,7 +358,8 @@ impl RuntimeCore {
                         || !self.paint.layer_motion_blurs.is_empty()
                         || !self.paint.layer_scroll_fade_blurs.is_empty()
                         || !self.paint.layer_drop_shadows.is_empty()
-                        || !self.paint.backdrop_filters.is_empty())
+                        || !self.paint.backdrop_filters.is_empty()
+                        || !self.paint.effect_backdrops.is_empty())
                 {
                     ok = false;
                     break;
@@ -483,6 +484,11 @@ impl RuntimeCore {
                     for draw in &mut self.paint.backdrop_filters {
                         if draw.instance as usize >= p.abs_end {
                             draw.instance = shift_u32(draw.instance, delta);
+                        }
+                    }
+                    for draw in &mut self.paint.effect_backdrops {
+                        if draw.at as usize >= p.abs_end {
+                            draw.at = shift_u32(draw.at, delta);
                         }
                     }
                     self.paint

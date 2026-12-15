@@ -249,7 +249,7 @@ fn compact_scroll_faded_and_rounded_clip_gray_glyphs_match_wide_0_lsb() {
 #[test]
 fn compact_lcd_and_pinned_lcd_atlas_match_wide_dual_uber_and_fallbacks_stay_clean() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    if !gpu.device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
+    if !gpu.device.features().contains(rune_gpu::Features::DUAL_SOURCE_BLENDING) {
         return;
     }
     let (w, h) = (256u32, 144u32);
@@ -357,7 +357,7 @@ fn compact_lcd_and_pinned_lcd_atlas_match_wide_dual_uber_and_fallbacks_stay_clea
 
     // `prepare(lcd) -> set_format(Bgra8Unorm) -> draw` without intervening `prepare` must render
     // cleanly via `fs_glyph_compact_lcd_gray` matching wide grayscale 0-LSB.
-    let bgra = wgpu::TextureFormat::Bgra8Unorm;
+    let bgra = rune_gpu::TextureFormat::Bgra8Unorm;
     let target_bgra_c = Offscreen::with_format(&gpu.device, w, h, bgra);
     compact_r.set_format(&gpu.device, bgra);
     {
@@ -394,15 +394,15 @@ fn compact_lcd_and_pinned_lcd_atlas_match_wide_dual_uber_and_fallbacks_stay_clea
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         compact_r.encode_layers(&mut enc);
         {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target_old_c.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.08, g: 0.10, b: 0.14, a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color { r: 0.08, g: 0.10, b: 0.14, a: 1.0 }),
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: None,
@@ -461,15 +461,15 @@ fn compact_lcd_and_pinned_lcd_atlas_match_wide_dual_uber_and_fallbacks_stay_clea
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         pre_add_r.encode_layers(&mut enc);
         {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target_lin_c.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.08, g: 0.10, b: 0.14, a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color { r: 0.08, g: 0.10, b: 0.14, a: 1.0 }),
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: None,

@@ -340,6 +340,9 @@ impl A11yTree {
         &self.tree_info
     }
 
+    #[inline] pub fn toolkit_name(&self) -> &str { self.tree_info.toolkit_name.as_deref().unwrap_or("Rune") }
+    #[inline] pub fn toolkit_version(&self) -> Option<&str> { self.tree_info.toolkit_version.as_deref().filter(|_| self.tree_info.toolkit_name.is_some()) }
+
     #[inline]
     pub fn is_host_focused(&self) -> bool {
         self.is_host_focused
@@ -373,6 +376,19 @@ impl A11yTree {
     }
 
     #[inline]
+    pub fn focus_id_in_tree(&self) -> NodeId {
+        self.focus_id
+    }
+
+    #[inline]
+    pub fn focus_in_tree(&self) -> NodeRef<'_> {
+        TreeView::Live(self)
+            .resolved_focus_id_ignoring_host()
+            .and_then(|id| self.node_by_id(id))
+            .unwrap_or_else(|| self.root())
+    }
+
+    #[inline]
     pub fn locate_node(&self, id: NodeId) -> Option<(NodeId, TreeId)> {
         self.nodes.contains_key(&id).then_some((id, self.tree_id))
     }
@@ -402,12 +418,7 @@ impl A11yTree {
                 focus_id: old_focus_id,
                 is_host_focused: self.is_host_focused,
             };
-            let new_view = TreeView::Live(self);
-            let old_focus = old_view.focus();
-            let new_focus = new_view.focus();
-            if old_focus.as_ref().map(NodeRef::id) != new_focus.as_ref().map(NodeRef::id) {
-                handler.focus_moved(old_focus.as_ref(), new_focus.as_ref());
-            }
+            emit_focus_change(old_view, TreeView::Live(self), |_| false, handler);
             return;
         }
 
@@ -483,10 +494,19 @@ impl A11yTree {
                 if let Some(child_entry) = self.nodes.get_mut(&child_id) {
                     let new_parent = Some((parent_id, idx));
                     if child_entry.parent != new_parent {
+                        let old_parent_id = child_entry.parent.map(|(p, _)| p);
                         if !old_overrides.contains_key(&child_id) {
                             old_parent_overrides.entry(child_id).or_insert(child_entry.parent);
                         }
                         child_entry.parent = new_parent;
+                        if old_parent_id != Some(parent_id) && !matches!(old_overrides.get(&child_id), Some(None)) {
+                            if let Some(&u_idx) = updated_idx.get(&child_id) {
+                                updated[u_idx].1 = updated[u_idx].1.union(ChangeFlags::RELATIONS_OR_META);
+                            } else {
+                                updated_idx.insert(child_id, updated.len());
+                                updated.push((child_id, ChangeFlags::RELATIONS_OR_META));
+                            }
+                        }
                     }
                 }
             }
@@ -601,11 +621,12 @@ impl A11yTree {
                 handler.node_updated(&old_node, &new_node, flags);
             }
         }
-        let old_focus = old_view.focus();
-        let new_focus = new_view.focus();
-        if old_focus.as_ref().map(NodeRef::id) != new_focus.as_ref().map(NodeRef::id) {
-            handler.focus_moved(old_focus.as_ref(), new_focus.as_ref());
-        }
+        emit_focus_change(
+            old_view,
+            new_view,
+            |id| updated_idx.contains_key(&id) || matches!(old_overrides.get(&id), Some(None)) || !self.nodes.contains_key(&id),
+            handler,
+        );
     }
 
     fn apply_full_update(
@@ -636,47 +657,40 @@ impl A11yTree {
 
         let old_view = TreeView::Live(&old_tree);
         let new_view = TreeView::Live(self);
-
+        let mut updated_ids: FxHashSet<NodeId> = FxHashSet::default();
+        let diff_entry = |old_e: &NodeEntry, new_e: &NodeEntry| {
+            let f = diff_node(&old_e.node, &new_e.node);
+            if old_e.parent.map(|(p, _)| p) != new_e.parent.map(|(p, _)| p) { f.union(ChangeFlags::RELATIONS_OR_META) } else { f }
+        };
         for (&id, entry) in &self.nodes {
             if !old_tree.nodes.contains_key(&id) {
-                if let Some(n) = new_view.node_by_id(id) {
-                    handler.node_added(&n);
-                }
+                if let Some(n) = new_view.node_by_id(id) { handler.node_added(&n); }
             } else if entry.node.role() == Role::TextRun {
-                let flags = diff_node(&old_tree.nodes[&id].node, &entry.node);
-                if !flags.is_empty()
-                    && let (Some(old_n), Some(new_n)) =
-                        (old_view.node_by_id(id), new_view.node_by_id(id))
-                {
-                    handler.node_updated(&old_n, &new_n, flags);
+                let flags = diff_entry(&old_tree.nodes[&id], entry);
+                if !flags.is_empty() && let (Some(o), Some(n)) = (old_view.node_by_id(id), new_view.node_by_id(id)) {
+                    updated_ids.insert(id);
+                    handler.node_updated(&o, &n, flags);
                 }
             }
         }
         for &id in old_tree.nodes.keys() {
-            if !self.nodes.contains_key(&id)
-                && let Some(old_n) = old_view.node_by_id(id)
-            {
-                handler.node_removed(&old_n);
-            }
+            if !self.nodes.contains_key(&id) && let Some(o) = old_view.node_by_id(id) { handler.node_removed(&o); }
         }
         for (&id, entry) in &self.nodes {
-            if entry.node.role() != Role::TextRun
-                && let Some(old_entry) = old_tree.nodes.get(&id)
-            {
-                let flags = diff_node(&old_entry.node, &entry.node);
-                if !flags.is_empty()
-                    && let (Some(old_n), Some(new_n)) =
-                        (old_view.node_by_id(id), new_view.node_by_id(id))
-                {
-                    handler.node_updated(&old_n, &new_n, flags);
+            if entry.node.role() != Role::TextRun && let Some(old_entry) = old_tree.nodes.get(&id) {
+                let flags = diff_entry(old_entry, entry);
+                if !flags.is_empty() && let (Some(o), Some(n)) = (old_view.node_by_id(id), new_view.node_by_id(id)) {
+                    updated_ids.insert(id);
+                    handler.node_updated(&o, &n, flags);
                 }
             }
         }
-        let old_focus = old_view.focus();
-        let new_focus = new_view.focus();
-        if old_focus.as_ref().map(NodeRef::id) != new_focus.as_ref().map(NodeRef::id) {
-            handler.focus_moved(old_focus.as_ref(), new_focus.as_ref());
-        }
+        emit_focus_change(
+            old_view,
+            new_view,
+            |id| !old_tree.nodes.contains_key(&id) || !self.nodes.contains_key(&id) || updated_ids.contains(&id),
+            handler,
+        );
     }
 
     /// Updates whether the host window holds keyboard focus and fires `focus_moved` if effective
@@ -697,13 +711,25 @@ impl A11yTree {
             focus_id: self.focus_id,
             is_host_focused: old_host_focused,
         };
-        let new_view = TreeView::Live(self);
-        let old_focus = old_view.focus();
-        let new_focus = new_view.focus();
-        if old_focus.as_ref().map(NodeRef::id) != new_focus.as_ref().map(NodeRef::id) {
-            handler.focus_moved(old_focus.as_ref(), new_focus.as_ref());
+        emit_focus_change(old_view, TreeView::Live(self), |_| false, handler);
+    }
+}
+
+fn emit_focus_change(
+    old_view: TreeView<'_>,
+    new_view: TreeView<'_>,
+    already_emitted: impl Fn(NodeId) -> bool,
+    handler: &mut impl BridgeChangeHandler,
+) {
+    let (old_focus, new_focus) = (old_view.focus(), new_view.focus());
+    let (old_id, new_id) = (old_focus.as_ref().map(NodeRef::id), new_focus.as_ref().map(NodeRef::id));
+    if old_id == new_id { return; }
+    for id in [old_id, new_id].into_iter().flatten() {
+        if !already_emitted(id) && let (Some(o), Some(n)) = (old_view.node_by_id(id), new_view.node_by_id(id)) {
+            handler.node_updated(&o, &n, ChangeFlags::SELECTION_OR_STATE);
         }
     }
+    handler.focus_moved(old_focus.as_ref(), new_focus.as_ref());
 }
 
 fn link_parents(nodes: &mut FxHashMap<NodeId, NodeEntry>, root_id: NodeId) {

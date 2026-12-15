@@ -140,9 +140,9 @@ fn rgba_frame_dimensions_pixels_rows_raw_write_and_linear_decode() {
     let linear_frame = LinearRgbaFrame {
         width: 2,
         height: 2,
-        rgba: decode_raw_to_linear_f32(&bytes, wgpu::TextureFormat::Rgba8Unorm),
+        rgba: decode_raw_to_linear_f32(&bytes, rune_gpu::TextureFormat::Rgba8Unorm),
         raw_bytes: bytes.clone(),
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format: rune_gpu::TextureFormat::Rgba8Unorm,
     };
     assert_eq!(linear_frame.size(), (2, 2));
     assert_eq!(linear_frame.pixel(0, 0), Some([lin[0], lin[1], lin[2], lin[3]]));
@@ -164,16 +164,16 @@ fn stepper_config_validation_rejects_invalid_values() {
     assert!(HeadlessStepperConfig::default().size(100.0, -1.0).validate().is_err());
     assert!(HeadlessStepperConfig::default().size(120.0, 80.0).validate().is_ok());
 
-    assert_eq!(HeadlessPixelFormat::SrgbRgba8.texture_format(), wgpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(HeadlessPixelFormat::SrgbRgba8.texture_format(), rune_gpu::TextureFormat::Rgba8Unorm);
     assert!(HeadlessPixelFormat::SrgbRgba8.srgb_blend());
     assert_eq!(
         HeadlessPixelFormat::LinearBlendSrgbRgba8.texture_format(),
-        wgpu::TextureFormat::Rgba8UnormSrgb
+        rune_gpu::TextureFormat::Rgba8UnormSrgb
     );
     assert!(!HeadlessPixelFormat::LinearBlendSrgbRgba8.srgb_blend());
     assert_eq!(
         HeadlessPixelFormat::LinearRgba16F.texture_format(),
-        wgpu::TextureFormat::Rgba16Float
+        rune_gpu::TextureFormat::Rgba16Float
     );
     assert!(!HeadlessPixelFormat::LinearRgba16F.srgb_blend());
 }
@@ -501,7 +501,7 @@ mod gpu_tests {
             .read_linear_rgba_buffer()
             .expect("read linear f16 buffer");
         assert_eq!(linear.size(), (8, 8));
-        assert_eq!(linear.format, wgpu::TextureFormat::Rgba16Float);
+        assert_eq!(linear.format, rune_gpu::TextureFormat::Rgba16Float);
         assert_eq!(linear.raw_bytes.len(), 8 * 8 * 8);
         let px = linear.pixel(4, 4).expect("center f16 pixel");
         assert!(px[0] > 1.1, "expected extended-range P3 red > 1.1, got {}", px[0]);

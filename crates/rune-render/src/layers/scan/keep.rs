@@ -15,7 +15,7 @@ fn clip_non_empty(c: [f32; 4]) -> bool {
 impl Renderer {
     fn all_active_formats_satisfy(
         &self,
-        mut check: impl FnMut(wgpu::TextureFormat) -> bool,
+        mut check: impl FnMut(rune_gpu::TextureFormat) -> bool,
     ) -> bool {
         check(self.layer_format())
             && check(self.format)

@@ -181,7 +181,128 @@ fn a_burst_keeps_the_faces_the_reel_may_still_be_between() {
     }
     let w = wheel_of(&plan("burst", "8"), "n0d0").clone();
     assert_eq!(w.target, 8, "14 → 8 rolls down six faces, not up four");
-    assert_eq!(w.span(), (4, 15));
+    let (lo, hi) = w.span();
+    assert!(lo <= 1 && hi >= 14, "without an intervening paint the first face must still be present");
+    let p = plan("burst", "7");
+    let w = wheel_of(&p, "n0d0");
+    assert!(w.span().1 >= 14, "another unpainted reversal discarded the high face");
+    paint_wheel(w, 1.0);
+    assert!(wheel_of(&plan("burst", "6"), "n0d0").span().1 < 14, "advanced past the delayed departure");
+}
+
+fn paint_wheel(w: &memory::Wheel, lines: f32) {
+    let t = w.track.as_ref().unwrap();
+    t.slot.set([0.0, 50.0, 10.0, 20.0]);
+    t.reel.set([0.0, 50.0 - 20.0 * lines, 10.0, 20.0]);
+}
+
+#[test]
+fn a_delayed_or_still_reversing_wheel_does_not_start_at_cruising_speed() {
+    let spring = RollingText::SPRING;
+    let opts = Opts { cascade: Cascade::Start, stagger: Some(0.05), ..OPTS };
+    let delayed = |s| memory::plan("delayed", s, FONT, opts);
+    delayed("10");
+    let p = delayed("26");
+    let w = wheel_of(&p, "n0d0");
+    assert!(w.delay > 0.0);
+    paint_wheel(w, 0.0);
+    assert_eq!(wheel_of(&delayed("37"), "n0d0").curve(spring), Curve::Spring(spring));
+
+    // The second downward pull finds both targets below the reel, but its
+    // incoming velocity is still positive as it brakes from the first pull.
+    plan("turn", "10");
+    let p = plan("turn", "19");
+    paint_wheel(wheel_of(&p, "n0d0"), 5.0);
+    let p = plan("turn", "12");
+    paint_wheel(wheel_of(&p, "n0d0"), 5.5);
+    let p = plan("turn", "11");
+    let w = wheel_of(&p, "n0d0");
+    assert_eq!(w.curve(spring), Curve::Spring(spring));
+    paint_wheel(w, 5.0);
+    assert!(matches!(wheel_of(&plan("turn", "10"), "n0d0").curve(spring), Curve::Hermite { .. }));
+}
+
+#[test]
+fn a_running_reel_does_not_wait_for_the_next_cascade() {
+    let spring = wheel::spring(0.36);
+    let opts = Opts { duration: 0.36, cascade: Cascade::Start, stagger: Some(0.05), ..OPTS };
+    let roll = |s| memory::plan("cascade", s, FONT, opts);
+    roll("10");
+    let first = roll("21");
+    let w = wheel_of(&first, "n0d0");
+    assert!(w.delay > 0.0);
+    paint_wheel(w, 0.0);
+    let queued = roll("30");
+    let w = wheel_of(&queued, "n0d0");
+    assert!(w.delay > 0.0, "no departure yet");
+    paint_wheel(w, 0.58);
+    let moving = roll("41");
+    let w = wheel_of(&moving, "n0d0");
+    assert_eq!(w.delay, 0.0);
+    assert!(matches!(w.curve(spring), Curve::Hermite { .. }));
+    assert_eq!(wheel_of(&roll("52"), "n0d0").delay, 0.0, "another update in the same paint");
+    paint_wheel(w, 0.84);
+    let braking = roll("45");
+    let w = wheel_of(&braking, "n0d0");
+    assert!(w.travel() > 0.0 && w.moved < 0, "new target still ahead");
+    assert_eq!(w.delay, 0.0);
+    assert_eq!(w.curve(spring), Curve::Spring(spring));
+    paint_wheel(w, 5.0);
+    assert!(wheel_of(&roll("56"), "n0d0").delay > 0.0, "depart from rest");
+}
+
+#[test]
+fn reversing_a_long_pull_brakes_toward_the_nearer_copy_of_the_face() {
+    for (key, start, pull, back, dir) in [("up", "10", "19", "18", 1.0), ("down", "29", "20", "21", -1.0)] {
+        plan(key, start);
+        let p = plan(key, pull);
+        paint_wheel(wheel_of(&p, "n0d0"), 0.75 * dir);
+        let p = plan(key, back);
+        let w = wheel_of(&p, "n0d0");
+        assert_eq!(w.travel() * dir, -2.75, "the same digit is 7.25 faces ahead");
+        assert_eq!(w.curve(RollingText::SPRING), Curve::Spring(RollingText::SPRING));
+    }
+}
+
+#[test]
+fn smear_tracks_the_cruise_speed_and_stays_sharp_at_a_standing_start() {
+    let smear = |roll| wheel::blur_beats(roll, 0.18).1.unwrap();
+    assert_eq!(smear(wheel::Roll::FromRest(7))[0].opacity, 0.0);
+    let normal = smear(wheel::Roll::Cruise(36));
+    let fast = smear(wheel::Roll::Cruise(100));
+    assert_eq!(normal[0].opacity, 1.0);
+    assert!(normal[40].opacity < fast[40].opacity);
+    assert_eq!(fast[48].opacity, 0.0);
+    assert!(wheel::blur_beats(wheel::Roll::Cruise(2000), 0.003).1.is_none());
+}
+
+#[test]
+fn a_nine_face_spring_at_peak_speed_hands_off_without_overshoot() {
+    for duration in [0.36, 0.25, 0.18] {
+        let spring = wheel::spring(duration);
+        for (start, first, last, sign) in [("10", "19", "20", 1.0), ("29", "20", "19", -1.0)] {
+            let key = format!("peak-{duration}-{start}");
+            plan(&key, start);
+            let p = plan(&key, first);
+            let mut reel = rune_motion::Animated::new(0.0_f32);
+            reel.animate_to(sign * 9.0, spring, 0.0);
+            let peak = 1.0 / f64::from(spring.omega());
+            let speed = reel.velocity(peak);
+            paint_wheel(wheel_of(&p, "n0d0"), reel.sample(peak));
+            let next = plan(&key, last);
+            let curve = wheel_of(&next, "n0d0").curve(spring);
+            assert!(matches!(curve, Curve::Hermite { .. }));
+            reel.animate_to(sign * 10.0, curve, peak);
+            assert!((reel.velocity(peak) - speed).abs() < 1e-3);
+            let mut previous = sign * reel.sample(peak);
+            for frame in 1..=120 {
+                let pos = sign * reel.sample(peak + frame as f64 / 120.0);
+                assert!(pos >= previous - 1e-5 && pos <= 10.00001, "{duration}s, frame {frame}: {previous} → {pos}");
+                previous = pos;
+            }
+            assert!((previous - 10.0).abs() < 1e-5);
+        }
+    }
 }
 
 #[test]
@@ -357,6 +478,81 @@ fn memory_isolates_same_key_across_runtimes_on_one_thread() {
     rt_b.frame(0.0);
     let (_, wb2) = last_b.borrow().clone().unwrap();
     assert_eq!((wb2.base, wb2.target, wb2.moved, wb2.rolls), (5, 6, 1, 1));
+}
+
+#[test]
+fn reducing_motion_does_not_move_the_face_inside_a_settled_reel() {
+    fn view(s: &(&'static str, bool), _: &mut rune::Cx<(&'static str, bool)>) -> El {
+        let k = Kit::neutral(true);
+        rune::row().child(RollingText::new("count", s.0).reduced_motion(s.1).build(&k))
+    }
+    let mut rt = rune::Runtime::new(("15", false), view, (240.0, 80.0), rune::Env::new(true, 2.0));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    rt.update(|s, _| s.0 = "16");
+    for _ in 0..120 {
+        rt.frame(1.0 / 120.0);
+    }
+    rt.update(|s, _| *s = ("26", true));
+    for _ in 0..60 {
+        rt.frame(1.0 / 120.0);
+        let nodes = rt.elements();
+        let y = |key: &str| nodes.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect[1];
+        assert!((y("count.2.t.6") - y("count.2.r")).abs() < 0.01);
+    }
+}
+
+/// Repeatedly retarget faster than a wheel can settle. Every slot must keep
+/// painting digits, even when no recent destination is on screen any more.
+#[test]
+fn bursts_keep_ink_and_carry_speed_until_the_last_digit_lands() {
+    fn view(n: &usize, _: &mut rune::Cx<usize>) -> El {
+        rune::col().size(360.0, 100.0).padding(12.0).child(
+            RollingText::new("burst-counter", n.to_string())
+                .font(TextStyle::new(32.0, 500.0).lh(44.0).features("\"tnum\""))
+                .spring(Spring::new(0.36, 0.0))
+                .trailing()
+                .build(&Kit::neutral(true)),
+        )
+    }
+    let mut rt = rune::Runtime::new(1000, view, (360.0, 100.0), rune::Env::new(true, 1.25));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    let mut last = 0.0;
+    let mut fastest = 0.0_f32;
+    let mut blank = 0;
+    let mut previous_speed = 0.0_f32;
+    let mut ripple = 0.0_f32;
+    for frame in 0..510 {
+        if frame < 240 && frame % 3 == 0 {
+            rt.update(|n, _| *n += 7);
+        } else if (240..360).contains(&frame) && frame % 6 == 0 {
+            rt.update(|n, _| *n -= 1);
+        }
+        rt.frame(1.0 / 120.0);
+        let nodes = rt.elements();
+        let get = |key: &str| nodes.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+        let slot = get("burst-counter.4.r");
+        let reel = get("burst-counter.4.t");
+        let pos = (slot[1] - reel[1]) / slot[3];
+        let speed = (pos - last) * 120.0;
+        fastest = fastest.max(speed.abs());
+        if (50..240).contains(&frame) {
+            ripple = ripple.max((speed - previous_speed).abs());
+        }
+        previous_speed = speed;
+        last = pos;
+        let covered = nodes.iter().any(|e| {
+            e.key.as_deref().is_some_and(|k| k.starts_with("burst-counter.4.t."))
+                && (e.rect[1] - slot[1]).abs() <= slot[3] * 0.501
+        });
+        blank += usize::from(!covered);
+    }
+    assert_eq!(blank, 0, "frames without a face at the centre of the slot");
+    assert!(fastest < 48.0, "peak {fastest} faces/s");
+    assert!(ripple < 6.0, "single-frame speed change {ripple} faces/s");
+    assert!((last - (last / 10.0).round() * 10.0).abs() < 0.001, "1540 must land on 0, got {last}");
+    assert!(!rt.animating(), "settled counters must stop requesting frames");
 }
 
 /// Rolled digits ("9" -> "10" -> "11" -> "12") must land on the exact same device-pixel baseline

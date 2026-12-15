@@ -203,7 +203,7 @@ impl Host {
             ..Default::default()
         };
         let init = CpuWinInit {
-            size, scale, usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            size, scale, usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
             has_alpha, visible, settle_reveal: self.shown && !built, launcher: false,
             render_tier,
         };

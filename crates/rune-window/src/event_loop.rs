@@ -558,10 +558,27 @@ impl<T: Send + 'static> EventLoopBuilder<T> {
         {
             return crate::macos::build_event_loop(&self.macos);
         }
+        #[cfg(all(target_os = "windows", feature = "windows"))]
+        {
+            return crate::win32::event_loop::build_event_loop(self);
+        }
         #[cfg(all(target_arch = "wasm32", feature = "web"))]
         {
             return crate::web::WebEventLoop::new(self.web.clone())
                 .map(|el| EventLoop::from_platform(Box::new(el)));
+        }
+        #[cfg(all(
+            unix,
+            not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "android",
+                target_os = "redox",
+            )),
+            any(feature = "wayland", feature = "x11"),
+        ))]
+        {
+            return crate::unix::build_event_loop(&self.unix);
         }
         #[allow(unreachable_code)]
         Err(EventLoopError::NotSupported(NotSupportedError::with_reason(
