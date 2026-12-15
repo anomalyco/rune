@@ -35,9 +35,9 @@ pub(crate) struct ScrollTables {
     /// bottom, then the node's own content box top and bottom (unscaled points), while
     /// `has_sticky`.
     pub(in crate::runtime) sticky_frame: crate::runtime::paint::inh::StickyFrameTable,
-    /// Sections whose rows fade under their stuck header this frame (`ScrollFade::below_sticky`),
-    /// with the paint clip top the header keeps.
-    pub(in crate::runtime) sticky_bands: Vec<(usize, f32)>,
+    /// Containers whose scrolled children fade beside/below stuck siblings (`ScrollFade::below_sticky`),
+    /// with the pre-band paint clip edges those stuck children keep.
+    pub(in crate::runtime) sticky_bands: Vec<super::edge::StickyBand>,
     /// Actual section height lost when a fold retargets shut, keyed by (fold, section).
     pub(in crate::runtime) fold_sections: HashMap<(NodeId, NodeId), f32>,
     pub(crate) scrolls: HashMap<NodeId, ScrollState>,

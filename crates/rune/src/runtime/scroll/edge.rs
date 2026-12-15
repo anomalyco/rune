@@ -2,6 +2,11 @@
 //! under it, and `El::scroll_margin` stops `Tx::scroll_into_view` clear of that fade.
 use super::*;
 
+mod beside;
+pub(in crate::runtime) use beside::{StickyBand, sticky_band_for, upsert_sticky_band};
+#[cfg(test)]
+mod beside_tests;
+
 /// Hidden extent (points) at which an edge's fade reaches full strength.
 const FADE_IN: f64 = 15.0;
 
@@ -67,6 +72,7 @@ impl requests::ScrollTables {
         k: f32,
         stuck: Option<f64>,
         allow_blur: bool,
+        sticky_x_mask: u8,
     ) -> ([f32; 4], [f32; 4], Option<([crate::render::ScrollFadeBlurEdge; 4], [f32; 4], [f32; 4])>) {
         if !allow_blur || !n.scroll_edges.fade_style.has_blur() {
             let (own, origin) = self.edge_fade(n, f, r, k, stuck);
@@ -93,8 +99,10 @@ impl requests::ScrollTables {
             let (es, ew) = style.edge(width, out > 0.0);
             let (w, o) = edge_ramp(es, ew * k, hidden, k);
             let eff_origin = r[edge] + out * o * paint::soft_edges::fade_extent(w);
-            // `below_sticky` top blur is deferred; keep alpha-only on the top edge when set.
-            let blur_allowed = !(es.below_sticky && edge == 1);
+            // `below_sticky` defers progressive blur on the top edge and on horizontal edges that
+            // have a frozen `sticky_left`/`sticky_right` column in this viewport; edges without
+            // frozen columns keep their normal horizontal progressive blur.
+            let blur_allowed = !(es.below_sticky && (edge == 1 || (sticky_x_mask & (1 << edge)) != 0));
             if blur_allowed && es.blur > 0.0 && w != 0.0 {
                 let (strength, cur_w_pt) = edge_strength(es, ew, hidden);
                 let sigma_px = (es.blur * k * strength).clamp(0.0, crate::render::layer_blur::MAX_SIGMA);
@@ -174,7 +182,57 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let stuck = if n.scroll_edges.fade > 0.0 && n.scroll.is_some() { self.stuck_offset(i, bottom) } else { None };
         let allow_blur = !self.host.system_reduced_transparency;
-        self.scroll.edge_fade_with_blur(n, f, r, k, stuck, allow_blur)
+        let sticky_x_mask = if allow_blur
+            && n.scroll_edges.fade_style.has_blur()
+            && n.scroll_edges.fade_style.below_sticky
+            && n.scroll_axes.x()
+        {
+            self.viewport_sticky_x_mask(i)
+        } else {
+            0
+        };
+        self.scroll.edge_fade_with_blur(n, f, r, k, stuck, allow_blur, sticky_x_mask)
+    }
+
+    /// Bitmask (`1 << 0` = physical Left, `1 << 2` = physical Right) of horizontal sticky edges
+    /// owned by horizontal scroll viewport `vp` (excluding descendants inside nested horizontal
+    /// scroll viewports).
+    fn viewport_sticky_x_mask(&self, vp: usize) -> u8 {
+        if !self.tree.has_sticky || !self.scroll.sticky_frame.is_ancestor(vp) {
+            return 0;
+        }
+        let nodes = &self.tree.nodes;
+        let mut mask = 0u8;
+        let mut j = vp + 1;
+        while j < nodes.len() {
+            let Some(p) = nodes[j].parent() else { break };
+            if p < vp {
+                break;
+            }
+            if nodes[j].scroll.is_some() && nodes[j].scroll_axes.x() {
+                let nested = j;
+                j += 1;
+                while j < nodes.len() && nodes[j].parent().is_some_and(|pr| pr >= nested) {
+                    j += 1;
+                }
+                continue;
+            }
+            if !nodes[j].hidden()
+                && nodes[j].above.is_none()
+                && let Some((edge, _)) = self.scroll.sticky_x_of(nodes, j)
+            {
+                match edge {
+                    crate::el::StickyEdge::Left => mask |= 1 << 0,
+                    crate::el::StickyEdge::Right => mask |= 1 << 2,
+                    _ => {}
+                }
+                if mask == ((1 << 0) | (1 << 2)) {
+                    break;
+                }
+            }
+            j += 1;
+        }
+        mask
     }
 
     /// Under [`crate::ScrollFade::below_sticky`], the fade under the header heading `section`
@@ -232,7 +290,7 @@ impl RuntimeCore {
         if pushed && bottom <= inh_paint_clip[1].max(inh_clip[1]) { return; }
         cold.paint_fade[1] = w;
         cold.paint_fade_origin[1] = if w == 0.0 { NO_CLIP[1] } else { bottom - o * paint::soft_edges::fade_extent(w) };
-        self.scroll.sticky_bands.push((section, inh_paint_clip[1]));
+        upsert_sticky_band(&mut self.scroll.sticky_bands, StickyBand { parent: section, top: Some(inh_paint_clip[1]), left: None, right: None });
         inh_paint_clip[1] = inh_paint_clip[1].max(bottom);
         let new_clip_id = self.paint.store_inh_clips(inh.clip_id, inh_clip, inh_paint_clip, &mut cold);
         let new_cold = self.paint.store_inh_cold(inh.cold, cold);
@@ -261,7 +319,7 @@ fn edge_strength(style: crate::el::FadeStyle, width_pt: f32, hidden: f64) -> (f3
 /// The packed ramp `(width, offset)` (see [`partial`]) for an edge with `hidden` points under
 /// it, `width` device pixels wide at `k` device pixels a point; a negative width ramps linearly,
 /// and a width above [`crate::render::instance::STOP_FADE_BIAS`] uses explicit piecewise-linear stops.
-fn edge_ramp(style: crate::el::FadeStyle, width: f32, hidden: f64, k: f32) -> (f32, f32) {
+pub(super) fn edge_ramp(style: crate::el::FadeStyle, width: f32, hidden: f64, k: f32) -> (f32, f32) {
     let width = width.clamp(0.0, 65504.0);
     if style.feather {
         let w = width.min(hidden.max(0.0) as f32 * k).min(65504.0);
@@ -470,8 +528,8 @@ mod tests {
             rt.frame(0.0);
             let sec_a_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sec-a")).unwrap();
             let sec_b_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sec-b")).unwrap();
-            assert!(!rt.core().scroll.sticky_bands.iter().any(|&(s, _)| s == sec_a_idx), "offscreen sec-a leaves sticky_bands");
-            assert!(rt.core().scroll.sticky_bands.iter().any(|&(s, _)| s == sec_b_idx), "pinned sec-b enters sticky_bands");
+            assert!(!rt.core().scroll.sticky_bands.iter().any(|b| b.parent == sec_a_idx), "offscreen sec-a leaves sticky_bands");
+            assert!(rt.core().scroll.sticky_bands.iter().any(|b| b.parent == sec_b_idx), "pinned sec-b enters sticky_bands");
             assert_eq!(el_rect(&rt, "hdr-b"), [0.0, 0.0, 200.0, 28.0]);
         }
     }

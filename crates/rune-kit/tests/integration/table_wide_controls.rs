@@ -33,6 +33,7 @@ struct App {
     scroll_wide: bool,
     virtual_columns: bool,
     frozen_columns: usize,
+    frozen_trailing_columns: usize,
     selectable_cells: bool,
     bar: BarCfg,
     scroll_fade: Option<ScrollFade>,
@@ -52,6 +53,7 @@ impl App {
             scroll_wide: true,
             virtual_columns: false,
             frozen_columns: 0,
+            frozen_trailing_columns: 0,
             selectable_cells: false,
             bar: BarCfg::Default,
             scroll_fade: None,
@@ -76,6 +78,7 @@ fn view(s: &App, _: &mut Cx<App>) -> El {
     .scroll_wide(s.scroll_wide)
     .virtual_columns(s.virtual_columns)
     .frozen_columns(s.frozen_columns)
+    .frozen_trailing_columns(s.frozen_trailing_columns)
     .selectable_cells(s.selectable_cells)
     .on_select(|s: &mut App, _, _| s.selects += 1);
     t = match s.bar {
@@ -570,5 +573,110 @@ fn table_scroll_fade_wide_below_sticky_and_end_only() {
         let [l, t, r, b] = unpack_fade(g.fade).0;
         assert_eq!((l, t), (0.0, 0.0), "end_only keeps left & top at 0.0: {:?}", unpack_fade(g.fade).0);
         assert!(r > 0.0 && b > 0.0, "end_only fades right & bottom edges: {:?}", unpack_fade(g.fade).0);
+    }
+}
+
+fn right_of_x(rect: [f32; 4], min_x: f32) -> [f32; 4] {
+    let x0 = rect[0].max(min_x);
+    let x1 = (rect[0] + rect[2]).max(x0);
+    [x0, rect[1], x1 - x0, rect[3]]
+}
+
+fn left_of_x(rect: [f32; 4], max_x: f32) -> [f32; 4] {
+    let x1 = (rect[0] + rect[2]).min(max_x);
+    let x0 = rect[0].min(x1);
+    [x0, rect[1], x1 - x0, rect[3]]
+}
+
+#[test]
+fn table_scroll_fade_wide_frozen_leading_and_trailing_bands() {
+    let mut wide = App::wide(10, 40);
+    wide.scroll_wide = true;
+    wide.frozen_columns = 1;
+    wide.frozen_trailing_columns = 1;
+    wide.bar = BarCfg::Kit;
+    wide.scroll_fade = Some(ScrollFade::strength(24.0));
+    let mut rt = Runtime::new(wide, view, (W, H), Env::new(true, 1.0));
+    rt.set_system_scroll_bars(ScrollBars::Always);
+    frames(&mut rt, 4);
+
+    // Scroll to x = 132 so `c2` (108..228) straddles leading frozen `c0`'s right edge (120).
+    rt.update(|_, tx| tx.scroll_to_instant("grid/viewport-scroll-area/viewport", 132.0, 120.0));
+    frames(&mut rt, 3);
+
+    let c0_hdr = header_by_id(&rt, "c0").expect("frozen c0 header").rect;
+    let c9_hdr = header_by_id(&rt, "c9").expect("frozen c9 header").rect;
+    let c0_right = c0_hdr[0] + c0_hdr[2];
+    let c9_left = c9_hdr[0];
+    let c9_right = c9_hdr[0] + c9_hdr[2];
+
+    let r5_c2 = find_suffix(&rt, "/r5/c2").expect("straddling r5/c2").rect;
+    assert!(r5_c2[0] < c0_right - 1.0, "r5/c2 must straddle c0 right edge {c0_right}: {r5_c2:?}");
+    let r5_c2_glyphs = glyphs_in(&rt, right_of_x(r5_c2, c0_right));
+    assert!(!r5_c2_glyphs.is_empty(), "r5/c2 emits glyphs inside leading frozen edge");
+    for g in &r5_c2_glyphs {
+        assert!((g.clip[0] - c0_right).abs() < 0.5, "r5/c2 clip[0] matches c0 right {c0_right}: {:?}", g.clip);
+        let [l, t, r, b] = unpack_fade(g.fade).0;
+        assert!(l > 0.0 && t > 0.0 && r > 0.0 && b > 0.0, "r5/c2 fades all 4 edges: {:?}", unpack_fade(g.fade).0);
+    }
+
+    let c2_hdr = header_by_id(&rt, "c2").expect("straddling c2 header").rect;
+    let c2_hdr_glyphs = glyphs_in(&rt, right_of_x(c2_hdr, c0_right));
+    assert!(!c2_hdr_glyphs.is_empty(), "c2 header emits glyphs inside leading frozen edge");
+    for g in &c2_hdr_glyphs {
+        assert!((g.clip[0] - c0_right).abs() < 0.5, "c2 header clip[0] matches c0 right {c0_right}: {:?}", g.clip);
+        let [l, t, r, _] = unpack_fade(g.fade).0;
+        assert!(l > 0.0 && r > 0.0, "c2 header fades both sides beside frozen groups: {:?}", unpack_fade(g.fade).0);
+        assert_eq!(t, 0.0, "c2 header top fade stays 0.0: {:?}", unpack_fade(g.fade).0);
+    }
+
+    // Frozen leading `c0` and trailing `c9` header & body cells keep outer clips and stay unfaded horizontally.
+    for (label, rect, is_body) in [
+        ("c0 header", c0_hdr, false),
+        ("c9 header", c9_hdr, false),
+        ("r5/c0 body", find_suffix(&rt, "/r5/c0").expect("frozen r5/c0").rect, true),
+        ("r5/c9 body", find_suffix(&rt, "/r5/c9").expect("frozen r5/c9").rect, true),
+    ] {
+        let fill = rt
+            .instances()
+            .iter()
+            .find(|i| i.params[1] == KIND_RECT && rect_close(i.rect, rect) && i.fill[3] >= 0.99)
+            .unwrap_or_else(|| panic!("missing opaque fill for {label}: {rect:?}"));
+        assert!((fill.clip[0] - c0_hdr[0]).abs() < 0.5, "{label} keeps viewport left clip: {:?}", fill.clip);
+        assert!((fill.clip[2] - c9_right).abs() < 0.5, "{label} keeps viewport right clip: {:?}", fill.clip);
+        let [l, t, r, _] = unpack_fade(fill.fade).0;
+        assert_eq!((l, r), (0.0, 0.0), "{label} stays unfaded horizontally: {:?}", unpack_fade(fill.fade).0);
+        if is_body {
+            assert!(t > 0.0, "{label} still fades under sticky header: {:?}", unpack_fade(fill.fade).0);
+        } else {
+            assert_eq!(t, 0.0, "{label} header stays unfaded vertically: {:?}", unpack_fade(fill.fade).0);
+        }
+    }
+
+    assert_eq!(thumb_fade(&rt, "scroll-bar"), [0.0; 4], "vertical thumb stays unfaded");
+    assert_eq!(thumb_fade(&rt, "scroll-bar-x"), [0.0; 4], "horizontal thumb stays unfaded");
+
+    // Scroll to x = 200 so `c4` (280..400) straddles trailing frozen `c9`'s left edge (360).
+    rt.update(|_, tx| tx.scroll_to_instant("grid/viewport-scroll-area/viewport", 200.0, 120.0));
+    frames(&mut rt, 3);
+
+    let r5_c4 = find_suffix(&rt, "/r5/c4").expect("straddling r5/c4").rect;
+    assert!(r5_c4[0] + r5_c4[2] > c9_left + 1.0, "r5/c4 must straddle c9 left edge {c9_left}: {r5_c4:?}");
+    let r5_c4_glyphs = glyphs_in(&rt, left_of_x(r5_c4, c9_left));
+    assert!(!r5_c4_glyphs.is_empty(), "r5/c4 emits glyphs inside trailing frozen edge");
+    for g in &r5_c4_glyphs {
+        assert!((g.clip[2] - c9_left).abs() < 0.5, "r5/c4 clip[2] matches c9 left {c9_left}: {:?}", g.clip);
+        let [l, t, r, b] = unpack_fade(g.fade).0;
+        assert!(l > 0.0 && t > 0.0 && r > 0.0 && b > 0.0, "r5/c4 fades all 4 edges: {:?}", unpack_fade(g.fade).0);
+    }
+
+    let c4_hdr = header_by_id(&rt, "c4").expect("straddling c4 header").rect;
+    let c4_hdr_glyphs = glyphs_in(&rt, left_of_x(c4_hdr, c9_left));
+    assert!(!c4_hdr_glyphs.is_empty(), "c4 header emits glyphs inside trailing frozen edge");
+    for g in &c4_hdr_glyphs {
+        assert!((g.clip[2] - c9_left).abs() < 0.5, "c4 header clip[2] matches c9 left {c9_left}: {:?}", g.clip);
+        let [l, t, r, _] = unpack_fade(g.fade).0;
+        assert!(l > 0.0 && r > 0.0, "c4 header fades both sides beside frozen groups: {:?}", unpack_fade(g.fade).0);
+        assert_eq!(t, 0.0, "c4 header top fade stays 0.0: {:?}", unpack_fade(g.fade).0);
     }
 }

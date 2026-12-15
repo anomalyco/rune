@@ -746,6 +746,9 @@ impl RuntimeCore {
                 pinh.snap_shifted(),
             ),
         };
+        if self.tree.has_sticky {
+            self.fade_beside_sticky_at_scale(i, s, mode.ratio(), false);
+        }
         Ok(None)
     }
 }
