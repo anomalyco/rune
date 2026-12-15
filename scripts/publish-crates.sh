@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Stage, package, verify, and (optionally) publish Rune's 29-crate development build
-# (`rune-ui`, eighteen `rune-ui-*` internal crates, four `rune-ui-*` vendored forks, and six
+# Stage, package, verify, and (optionally) publish Rune's 30-crate development build
+# (`rune-ui`, nineteen `rune-ui-*` internal crates, four `rune-ui-*` vendored forks, and six
 # public `rune-ui-*` companion crates) to crates.io without modifying any committed manifest in the repository.
 #
 # Usage:
@@ -18,9 +18,9 @@ usage() {
 Usage: scripts/publish-crates.sh --version <semver> [options]
 
 Stages a clean git archive of <rev> outside the repository, rewrites only the
-staged manifests for the 29-crate publish closure (rune-ui, eighteen rune-ui-*
+staged manifests for the 30-crate publish closure (rune-ui, nineteen rune-ui-*
 internal crates, four rune-ui-* vendored forks, and six public rune-ui-*
-companion crates), scans for public-repo hygiene and secrets, packages all 29
+companion crates), scans for public-repo hygiene and secrets, packages all 30
 .crate archives in dependency order, verifies an isolated unpacked consumer
 build, and publishes only when --publish is explicitly passed.
 
@@ -158,7 +158,7 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 29-crate publish closure (core + public companion crates) in topological publish order:
+# 30-crate publish closure (core + public companion crates) in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-motion|rune-motion|rune-ui-motion|rune_ui_motion|MIT"
@@ -171,6 +171,7 @@ CRATES=(
   "vendor/accesskit_windows|rune-accesskit-windows|rune-ui-accesskit-windows|accesskit_windows|MIT OR Apache-2.0"
   "vendor/accesskit_unix|rune-accesskit-unix|rune-ui-accesskit-unix|accesskit_unix|MIT OR Apache-2.0"
   "crates/rune-core|rune-core|rune-ui-core|rune_ui_core|MIT"
+  "crates/rune-window|rune-window|rune-ui-window|rune_ui_window|MIT"
   "crates/rune-paint|rune-paint|rune-ui-paint|rune_ui_paint|MIT"
   "crates/rune-present|rune-present|rune-ui-present|rune_ui_present|MIT"
   "crates/rune-gpu|rune-gpu|rune-ui-gpu|rune_ui_gpu|MIT"
