@@ -236,7 +236,7 @@ impl RuntimeCore {
                 };
                 if try_fallback
                     && let Some(d) = text_quads.get_fallback_glided_with_pages(
-                        n.id, piece.index, glide_key, layout_id, key, origin, clip, tk, raster, page_gens_ref,
+                        n.id, piece.index, glide_key, layout_id, key, origin, clip, tk, raster, page_gens_ref, cycles_open,
                     )
                 {
                     *glyph_count += d.emit_into(instances, &mut keep.cycles, clip, packed_fade);
