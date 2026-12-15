@@ -205,6 +205,10 @@ impl TextEdit {
                         self.insert("");
                         return out;
                     }
+                    if !self.secondary.is_empty() {
+                        self.multi_delete_to_end(layout, false);
+                        return out;
+                    }
                     let (a, b) = self.range();
                     let end = if a == b { self.line_edge(layout, true) } else { b };
                     let to = if end > a {
@@ -302,7 +306,7 @@ impl TextEdit {
             Key::Tab => {
                 if !m.cmd && !m.alt && !m.ctrl && !self.secure && !self.is_single_line() {
                     if self.active_block() == Block::Code && !m.shift {
-                        self.replace(self.range(), "\t", EditKind::Text);
+                        self.insert_with("\t", EditKind::Text, EditOrigin::User);
                     } else if m.shift {
                         self.outdent_list();
                     } else {
