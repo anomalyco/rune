@@ -320,10 +320,10 @@ fn populate_virtual_children_reuses_el_pool_and_single_list_measure_matches() {
     assert!(ert.tree.nodes.iter().any(|n| n.key.as_deref() == Some("e-0")));
 
     // 3. Single-list resize updates measured viewport and mounted rows identically to a fresh runtime.
-    ert.set_viewport((800.0, 480.0), 1.0);
+    ert.set_viewport((800.0, 800.0), 1.0);
     ert.frame(2.0 / 60.0);
     ert.frame(3.0 / 60.0);
-    let mut fresh_ert = Runtime::new(S { tick: 1, eager: true }, view, (800.0, 480.0), Env::new(true, 1.0));
+    let mut fresh_ert = Runtime::new(S { tick: 1, eager: true }, view, (800.0, 800.0), Env::new(true, 1.0));
     fresh_ert.frame(0.0);
     fresh_ert.frame(1.0 / 60.0);
     let resized_rows: Vec<_> = ert
@@ -396,6 +396,13 @@ fn unscrolled_virtual_viewport_resize_past_mounted_window_rebuilds() {
     }
     rt.set_viewport((400.0, 420.0), 1.0);
     rt.frame(1.0 / 60.0);
+    let immediate_rows: Vec<_> = rt
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
+        .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
+        .collect();
     while rt.frame(1.0 / 60.0) {}
 
     let mut fresh = Runtime::new((), view, (400.0, 420.0), Env::new(true, 1.0));
@@ -416,6 +423,10 @@ fn unscrolled_virtual_viewport_resize_past_mounted_window_rebuilds() {
         .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
         .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
         .collect();
+    assert_eq!(
+        immediate_rows, fresh_rows,
+        "viewport-resize rebuild must mount full visible + overscan window immediately on the resize frame"
+    );
     assert!(
         resized_rows.len() > before_count,
         "resizing unscrolled virtual viewport must expand mounted rows ({before_count} -> {})",

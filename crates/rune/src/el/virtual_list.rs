@@ -70,11 +70,15 @@ pub(crate) const VIRTUAL_REBASE_THRESHOLD: f64 = 131_072.0;
 pub(crate) const SCENE_ORIGIN_SPAN: f64 = 4_096.0;
 
 /// Unhydrated tail metadata kept while a Frame-0 prefix-bootstrapped uniform virtual list or
-/// grid holds `0..keys.len()` out of `total_items` pending Frame-1 hydration.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// grid holds `0..keys.len()` out of `total_items` pending full hydration.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PrefixBootstrap {
     pub(crate) total_items: usize,
     pub(crate) tail_extent: f64,
+    /// Snapshot of `(total_items / 2, total_items - 1)` keys taken when Frame-0 prefix bootstrap
+    /// activates on an `append_only` list, so broken-promise mutations past `keys.len()` are
+    /// detected with their original key even before full hydration runs.
+    pub(crate) append_probes: Option<Box<[(usize, RowKey); 2]>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -386,12 +390,12 @@ impl VirtualList {
     /// Full logical item count, preserving the true `rows.count` during Frame-0 prefix bootstrap.
     #[inline]
     pub(crate) fn logical_item_count(&self) -> usize {
-        self.prefix_bootstrap.map_or(self.keys.len(), |p| p.total_items)
+        self.prefix_bootstrap.as_ref().map_or(self.keys.len(), |p| p.total_items)
     }
 
     /// The rows' extent, their padding (and any unhydrated Frame-0 uniform tail) included.
     pub(crate) fn extent(&self) -> f64 {
-        let tail = self.prefix_bootstrap.map_or(0.0, |p| p.tail_extent);
+        let tail = self.prefix_bootstrap.as_ref().map_or(0.0, |p| p.tail_extent);
         f64::from(self.pad_start()) + self.prefix(self.row_count()) + tail + f64::from(self.pad_end())
     }
 
