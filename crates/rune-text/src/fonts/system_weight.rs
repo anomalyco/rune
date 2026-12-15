@@ -11,10 +11,12 @@
 
 use std::rc::Rc;
 
-use parley::fontique::{Blob, FamilyId, FontStyle, FontWidth};
-use parley::{FontContext, Layout};
+use parley::Layout;
 
 use crate::Ink;
+use super::blob::BlobBytes;
+use super::collection::{FamilyId, FontCollection};
+use super::locale::{FontStyle, FontWidth};
 use super::system_fonts::LoadedFiles;
 use rune_core::HashMap as FxHashMap;
 
@@ -65,7 +67,7 @@ impl Faces {
 /// (`wanted` at a byte), each with the weight of the face it would.
 pub(crate) fn corrections(
     faces: &mut Faces,
-    fcx: &mut FontContext,
+    fonts: &FontCollection,
     files: &LoadedFiles,
     layout: &Layout<Ink>,
     wanted: impl Fn(usize) -> f32,
@@ -82,7 +84,7 @@ pub(crate) fn corrections(
                 continue;
             }
             let font = run.font();
-            let Some((siblings, face)) = family_of(faces, fcx, files, &font.data, font.index) else { continue };
+            let Some((siblings, face)) = family_of(faces, fonts, files, &font.data, font.index) else { continue };
             let wanted = wanted(range.start);
             let near = nearest(wanted, siblings.iter().filter(|s| s.style == face.style && s.width == face.width).map(|s| s.weight));
             let Some(weight) = near.filter(|&w| w != face.weight) else { continue };
@@ -101,7 +103,7 @@ pub(crate) fn corrections(
 /// with a `wght` axis draws the weight itself.
 pub(crate) fn synthetic_bold(
     faces: &mut Faces,
-    fcx: &mut FontContext,
+    fonts: &FontCollection,
     files: &LoadedFiles,
     layout: &Layout<Ink>,
     wanted: impl Fn(usize) -> f32,
@@ -115,7 +117,7 @@ pub(crate) fn synthetic_bold(
                 continue;
             }
             let font = run.font();
-            let Some((_, face)) = family_of(faces, fcx, files, &font.data, font.index) else { continue };
+            let Some((_, face)) = family_of(faces, fonts, files, &font.data, font.index) else { continue };
             if face.weight >= BOLD {
                 continue;
             }
@@ -137,26 +139,24 @@ fn nearest(wanted: f32, weights: impl Iterator<Item = f32>) -> Option<f32> {
 
 /// The family of the face `index` of `data` among the loaded system families, with that face.
 /// Families with a `wght` axis are left out: the weight asked for sets the axis.
-fn family_of(faces: &mut Faces, fcx: &mut FontContext, files: &LoadedFiles, data: &Blob<u8>, index: u32) -> Option<(Rc<[Sibling]>, Sibling)> {
-    let key = (data.id(), index);
+fn family_of(faces: &mut Faces, fonts: &FontCollection, files: &LoadedFiles, data: &(impl BlobBytes + ?Sized), index: u32) -> Option<(Rc<[Sibling]>, Sibling)> {
+    let key = (data.blob_id(), index);
     if let Some(found) = faces.map.get(&key) {
         return found.clone();
     }
     let ids: Vec<FamilyId> = files.family_ids();
     for id in ids {
-        let Some(family) = fcx.collection.family(id) else { continue };
+        let Some(family) = fonts.family(id) else { continue };
         if family.fonts().iter().any(|f| f.has_weight_axis()) {
             continue;
         }
         let siblings: Rc<[Sibling]> = family.fonts().iter().map(|f| Sibling { weight: f.weight().value(), style: f.style(), width: f.width() }).collect();
-        let keys: Vec<Option<(u64, u32)>> = family.fonts().iter().map(|f| f.load(Some(&mut fcx.source_cache)).map(|b| (b.id(), f.index()))).collect();
-        if !keys.contains(&Some(key)) {
+        let keys: Vec<(u64, u32)> = family.fonts().iter().map(|f| (f.blob().id(), f.index())).collect();
+        if !keys.contains(&key) {
             continue;
         }
         for (k, s) in keys.into_iter().zip(siblings.iter()) {
-            if let Some(k) = k {
-                faces.map.insert(k, Some((siblings.clone(), *s)));
-            }
+            faces.map.insert(k, Some((siblings.clone(), *s)));
         }
         return faces.map.get(&key).cloned().flatten();
     }

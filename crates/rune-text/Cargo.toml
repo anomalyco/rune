@@ -87,12 +87,6 @@ zeroize = { workspace = true }
 # `segmenter/unix.rs`); none of them link `complex-scripts` by default.
 parley = { workspace = true, features = ["std", "complex-scripts"] }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# Installed fonts by family name (`fonts::system_fonts::installed_family_files`): fontique's
-# DirectWrite, CoreText and fontconfig backends, in a collection apart from the app's, which
-# keeps system fonts off. Fontconfig opens at run time, so a build needs no headers for it.
-fontique = { version = "0.12", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
-
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 # Optional on native and WASI targets (enabled by the opt-in `woff2` feature); browser `wasm32`
 # links it unconditionally below for fetched WOFF2 web fonts.
@@ -124,7 +118,7 @@ web-sys = { workspace = true, optional = true, features = [
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFBase", "CFCGTypes", "CFData", "CFDictionary", "CFLocale", "CFNumber", "CFPreferences", "CFString", "CFURL"] }
 # CoreText's font fallback and family lookups (`fonts/system_fonts/core_text.rs`) and iOS colour
-# emoji rasterization (`raster/color_glyph/core_text.rs`); fontique already builds it.
+# emoji rasterization (`raster/color_glyph/core_text.rs`).
 objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "CTFont", "CTFontCollection", "CTFontDescriptor", "CTFontManager", "CTFontTraits", "objc2-core-graphics"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
@@ -136,9 +130,9 @@ objc2 = { workspace = true }
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_DirectWrite", "Win32_Graphics_Gdi"] }
 windows-core = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }
 
-[target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [dev-dependencies]

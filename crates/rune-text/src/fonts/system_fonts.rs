@@ -33,11 +33,14 @@ mod dispatch;
 mod family_names;
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 mod fontconfig;
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+mod fontconfig_ffi;
 mod installed;
 mod keyboard;
 #[cfg(test)]
 mod keyboard_tests;
 mod loaded_files;
+pub(crate) mod mmap;
 mod script_fallbacks;
 mod switch;
 mod warm;
@@ -78,11 +81,9 @@ use script_fallbacks::register_system_cjk;
 #[cfg(test)]
 pub(super) use script_fallbacks::register_system_cjk_ids;
 
-#[cfg_attr(
-    not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))),
-    allow(unused_imports)
-)]
-pub(crate) use color_table::{first_color_emoji_family, reader_has_color_table};
+#[cfg(test)]
+pub(crate) use color_table::first_color_emoji_family;
+pub(crate) use color_table::reader_has_color_table;
 use color_table::family_has_color_table;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use dirs::font_file_name;
@@ -273,16 +274,16 @@ pub(super) enum FontSource { Paths(Vec<std::path::PathBuf>), Preloaded(Vec<async
 
 impl TextSystem {
     pub(super) fn load_font_files(&mut self, paths: impl IntoIterator<Item = std::path::PathBuf>) -> Vec<FamilyId> {
-        load_files(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, paths)
+        load_files(&mut self.fonts, &mut self.family_aliases, &mut self.font_files, paths)
     }
     pub(super) fn load_preloaded_fonts(&mut self, entries: impl IntoIterator<Item = async_load::PreloadedFont>) -> Vec<FamilyId> {
-        load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, entries)
+        load_preloaded(&mut self.fonts, &mut self.family_aliases, &mut self.font_files, entries)
     }
     pub(super) fn load_font_source(&mut self, source: FontSource) -> Vec<FamilyId> {
         match source { FontSource::Paths(p) => self.load_font_files(p), FontSource::Preloaded(e) => self.load_preloaded_fonts(e) }
     }
     pub(super) fn present_font_families(&mut self, names: &[&'static str]) -> Vec<&'static str> {
-        present_families(&mut self.font_cx.collection, &self.family_aliases, names)
+        present_families(&self.fonts, &self.family_aliases, names)
     }
 
     /// Runs `f`, dropping unresolved shaped layouts when `f` reports a change or registers new
@@ -313,10 +314,10 @@ impl TextSystem {
     pub(super) fn finish_fallback_emoji(&mut self, family: &str, added: Vec<FamilyId>) {
         let emoji_id = self
             .family_aliases
-            .resolve_id(&mut self.font_cx.collection, family)
-            .or_else(|| added.iter().copied().find(|&id| family_has_color_table(&mut self.font_cx.collection, id)))
+            .resolve_id(&self.fonts, family)
+            .or_else(|| added.iter().copied().find(|&id| family_has_color_table(&self.fonts, id)))
             .or_else(|| added.into_iter().next());
-        if let Some(name) = emoji_id.and_then(|id| self.font_cx.collection.family_name(id)).map(intern) {
+        if let Some(name) = emoji_id.and_then(|id| self.fonts.family_name(id)).map(|s| intern(&s)) {
             self.push_symbol_family(name, true);
         }
     }
@@ -328,7 +329,7 @@ impl TextSystem {
         if !self.allows_system_fonts() {
             return;
         }
-        let collection = &mut self.font_cx.collection;
+        let collection = &mut self.fonts;
         let aliases = &self.family_aliases;
         if slot_resolves(collection, aliases, &self.sans) && slot_resolves(collection, aliases, &self.mono) {
             return;
@@ -415,11 +416,11 @@ impl TextSystem {
 
     pub(in crate::fonts) fn register_symbol_family_ids(&mut self, ids: Vec<FamilyId>) {
         for id in ids {
-            let Some(name) = self.font_cx.collection.family_name(id).map(intern) else { continue };
+            let Some(name) = self.fonts.family_name(id).map(|s| intern(&s)) else { continue };
             // A family's tables are read only until the colour emoji family is known.
             let is_emoji = self.emoji == Some(name)
                 || name.contains("Emoji")
-                || (self.emoji.is_none() && family_has_color_table(&mut self.font_cx.collection, id));
+                || (self.emoji.is_none() && family_has_color_table(&self.fonts, id));
             self.push_symbol_family(name, is_emoji);
         }
     }
@@ -446,7 +447,7 @@ pub(crate) use loaded_files::LoadedFiles;
 pub(crate) fn register_blob(
     collection: &mut Collection,
     aliases: &mut super::aliases::FamilyAliases,
-    blob: parley::fontique::Blob<u8>,
+    blob: crate::fonts::blob::FontBlob,
 ) -> Vec<FamilyId> {
     let registered = collection.register_fonts(blob.clone(), None);
     aliases.record_faces(collection, blob.as_ref(), &registered);
@@ -472,7 +473,7 @@ pub(super) fn load_preloaded(
     collection: &mut Collection,
     aliases: &mut super::aliases::FamilyAliases,
     loaded: &mut LoadedFiles,
-    entries: impl IntoIterator<Item = (std::path::PathBuf, parley::fontique::Blob<u8>)>,
+    entries: impl IntoIterator<Item = (std::path::PathBuf, crate::fonts::blob::FontBlob)>,
 ) -> Vec<FamilyId> {
     loaded.load_preloaded(collection, aliases, entries)
 }

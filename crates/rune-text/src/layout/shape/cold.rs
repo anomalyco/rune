@@ -3,7 +3,7 @@ use super::*;
 
 #[path = "cold_ascii.rs"]
 mod ascii;
-pub(crate) use ascii::printable_ascii_fully_covered;
+pub(crate) use ascii::printable_ascii_fully_covered_rune;
 
 type Spacings = [(std::ops::Range<usize>, f32)];
 
@@ -547,7 +547,7 @@ impl TextSystem {
         let wanted = |at: usize| weight_map.get(at).unwrap_or(style.weight);
         let (mut weights, pre_bold) = if system {
             predict_windows_weights_and_bold(
-                &mut self.font_cx,
+                &self.fonts,
                 &self.font_files,
                 text,
                 spans,
@@ -583,6 +583,7 @@ impl TextSystem {
         } else {
             self.layouts.take_recycled(text.len())
         };
+        self.sync_parley_fonts();
         let layout = Rc::make_mut(&mut layout_rc);
         let no_quant = crate::layout::mono_cells::MonoQuant::EMPTY;
         build_into(
@@ -628,7 +629,7 @@ impl TextSystem {
             let bolds = system && (style.weight >= 600.0 || spans.iter().any(|s| s.weight.is_some_and(|w| w >= 600.0)));
             let bold = if bolds {
                 synthetic_bold::inks(
-                    &system_weight::synthetic_bold(&mut self.system_faces, &mut self.font_cx, &self.font_files, layout, wanted),
+                    &system_weight::synthetic_bold(&mut self.system_faces, &self.fonts, &self.font_files, layout, wanted),
                     spans,
                 )
             } else {
