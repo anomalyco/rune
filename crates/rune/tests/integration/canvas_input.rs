@@ -249,3 +249,414 @@ fn without_key_up_handlers_a_release_needs_no_frame() {
     assert!(!rt.key_up(KeyEvent { key: Key::Escape, mods: Mods::default() }));
     assert!(!rt.frame(1.0 / 60.0));
 }
+
+mod continuous_gesture_commits {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use rune::{
+        Cx, El, Env, GesturePhase, Key, KeyEvent, MagnifyEvent, Mods, RotateEvent, Runtime,
+        Spring, Tx, WheelEvent, col, el,
+    };
+
+    const DT: f64 = 1.0 / 60.0;
+
+    #[derive(Clone, Copy, Default)]
+    enum MotionAsk {
+        #[default]
+        Default,
+        Animated,
+        AnimatedThenInstant,
+    }
+
+    struct State {
+        shift: f32,
+        take: bool,
+        ask: MotionAsk,
+        gesture_calls: usize,
+        key_calls: usize,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            Self {
+                shift: 0.0,
+                take: true,
+                ask: MotionAsk::Default,
+                gesture_calls: 0,
+                key_calls: 0,
+            }
+        }
+    }
+
+    fn apply(s: &mut State, tx: &mut Tx) -> bool {
+        s.gesture_calls += 1;
+        if !s.take {
+            return false;
+        }
+        s.shift += 100.0;
+        match s.ask {
+            MotionAsk::Default => {}
+            MotionAsk::Animated => tx.animated(),
+            MotionAsk::AnimatedThenInstant => {
+                tx.animated();
+                tx.instant();
+            }
+        }
+        true
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let surface = el()
+            .key("surface")
+            .size(600.0, 200.0)
+            .on_wheel(|s: &mut State, _, tx| apply(s, tx))
+            .on_magnify(|s: &mut State, _, tx| apply(s, tx))
+            .on_rotate(|s: &mut State, _, tx| apply(s, tx));
+        let pane = el()
+            .key("pane")
+            .h(40.0)
+            .w(100.0 + s.shift)
+            .motion(Spring::new(0.3, 0.0));
+        col().size(600.0, 300.0).child(surface).child(pane)
+    }
+
+    fn runtime(state: State) -> Runtime<State> {
+        let mut rt = Runtime::new(state, view, (600.0, 300.0), Env::new(true, 1.0));
+        rt.on_key = Some(|s, _, _| {
+            s.key_calls += 1;
+            s.shift += 100.0;
+            true
+        });
+        rt.frame(0.0);
+        rt
+    }
+
+    fn pane_w<T>(rt: &Runtime<T>) -> f32 {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("pane"))
+            .unwrap()
+            .rect[2]
+    }
+
+    #[test]
+    fn continuous_wheel_magnify_and_rotate_moved_snap_layout_by_default() {
+        // 1. Trackpad precise wheel Moved snaps immediately with zero spring lag.
+        let mut rt = runtime(State::default());
+        rt.wheel_event(
+            WheelEvent::new(0.0, -40.0)
+                .at(100.0, 100.0)
+                .phase(GesturePhase::Moved)
+                .precise(true),
+        );
+        rt.frame(DT);
+        assert_eq!(pane_w(&rt), 200.0, "precise on_wheel Moved must snap layout");
+
+        // 2. Two-finger touch pan Moved snaps immediately.
+        let mut rt = runtime(State::default());
+        rt.wheel_event(
+            WheelEvent::new(40.0, 0.0)
+                .at(100.0, 100.0)
+                .phase(GesturePhase::Moved)
+                .touch(true),
+        );
+        rt.frame(DT);
+        assert_eq!(pane_w(&rt), 200.0, "touch on_wheel Moved must snap layout");
+
+        // 3. Trackpad/touch pinch Moved (`wheel == false`) snaps immediately.
+        let mut rt = runtime(State::default());
+        rt.magnify_event(
+            MagnifyEvent::new(0.5)
+                .at(100.0, 100.0)
+                .phase(GesturePhase::Moved),
+        );
+        rt.frame(DT);
+        assert_eq!(pane_w(&rt), 200.0, "on_magnify Moved must snap layout");
+
+        // 4. Two-finger rotate Moved snaps immediately.
+        let mut rt = runtime(State::default());
+        rt.rotate_event(
+            RotateEvent::new(30.0)
+                .at(100.0, 100.0)
+                .phase(GesturePhase::Moved),
+        );
+        rt.frame(DT);
+        assert_eq!(pane_w(&rt), 200.0, "on_rotate Moved must snap layout");
+
+        // 5. State-free `on_wheel_any` and `on_magnify_any` follow the same snap default.
+        struct AnyState {
+            shift: Rc<Cell<f32>>,
+        }
+        fn any_view(s: &AnyState, _: &mut Cx<AnyState>) -> El {
+            let sw = s.shift.clone();
+            let sm = s.shift.clone();
+            let surface = el()
+                .key("surface")
+                .size(600.0, 200.0)
+                .on_wheel_any(move |_, _| {
+                    sw.set(sw.get() + 100.0);
+                    true
+                })
+                .on_magnify_any(move |_, _| {
+                    sm.set(sm.get() + 100.0);
+                    true
+                });
+            let pane = el()
+                .key("pane")
+                .h(40.0)
+                .w(100.0 + s.shift.get())
+                .motion(Spring::new(0.3, 0.0));
+            col().size(600.0, 300.0).child(surface).child(pane)
+        }
+        let mut any_rt = Runtime::new(
+            AnyState { shift: Rc::new(Cell::new(0.0)) },
+            any_view,
+            (600.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        any_rt.frame(0.0);
+        any_rt.wheel_event(
+            WheelEvent::new(0.0, -40.0)
+                .at(100.0, 100.0)
+                .phase(GesturePhase::Moved)
+                .precise(true),
+        );
+        any_rt.frame(DT);
+        assert_eq!(pane_w(&any_rt), 200.0, "on_wheel_any precise Moved must snap");
+        any_rt.magnify_event(
+            MagnifyEvent::new(0.5)
+                .at(100.0, 100.0)
+                .phase(GesturePhase::Moved),
+        );
+        any_rt.frame(DT);
+        assert_eq!(pane_w(&any_rt), 300.0, "on_magnify_any pinch Moved must snap");
+    }
+
+    #[test]
+    fn explicit_tx_animated_overrides_continuous_gesture_snap() {
+        let cases: [(&str, fn(&mut Runtime<State>)); 4] = [
+            ("precise on_wheel", |rt| {
+                rt.wheel_event(
+                    WheelEvent::new(0.0, -40.0)
+                        .at(100.0, 100.0)
+                        .phase(GesturePhase::Moved)
+                        .precise(true),
+                );
+            }),
+            ("touch on_wheel", |rt| {
+                rt.wheel_event(
+                    WheelEvent::new(40.0, 0.0)
+                        .at(100.0, 100.0)
+                        .phase(GesturePhase::Moved)
+                        .touch(true),
+                );
+            }),
+            ("on_magnify", |rt| {
+                rt.magnify_event(
+                    MagnifyEvent::new(0.5)
+                        .at(100.0, 100.0)
+                        .phase(GesturePhase::Moved),
+                );
+            }),
+            ("on_rotate", |rt| {
+                rt.rotate_event(
+                    RotateEvent::new(30.0)
+                        .at(100.0, 100.0)
+                        .phase(GesturePhase::Moved),
+                );
+            }),
+        ];
+
+        for (label, send) in cases {
+            let mut rt = runtime(State { ask: MotionAsk::Animated, ..State::default() });
+            send(&mut rt);
+            rt.frame(DT);
+            let w = pane_w(&rt);
+            assert!(
+                w > 100.0 && w < 200.0,
+                "{label} with tx.animated() must spring instead of snapping: {w}"
+            );
+            rt.frame(1.0);
+            assert_eq!(pane_w(&rt), 200.0, "{label} settles at target");
+
+            // Last call wins: `tx.animated()` followed by `tx.instant()` still snaps.
+            let mut rt = runtime(State { ask: MotionAsk::AnimatedThenInstant, ..State::default() });
+            send(&mut rt);
+            rt.frame(DT);
+            assert_eq!(
+                pane_w(&rt),
+                200.0,
+                "{label} with tx.animated() then tx.instant() must snap"
+            );
+        }
+    }
+
+    #[test]
+    fn discrete_notches_ctrl_wheel_magnify_and_began_ended_animate_by_default() {
+        // 1. Discrete notched mouse wheel animates by default.
+        let mut rt = runtime(State::default());
+        rt.wheel_event(WheelEvent::new(0.0, -120.0).at(100.0, 100.0).notch(true));
+        rt.frame(DT);
+        let w = pane_w(&rt);
+        assert!(w > 100.0 && w < 200.0, "notched wheel must animate by default: {w}");
+
+        // 2. Non-precise, non-touch wheel animates by default.
+        let mut rt = runtime(State::default());
+        rt.wheel_event(WheelEvent::new(0.0, -40.0).at(100.0, 100.0));
+        rt.frame(DT);
+        let w = pane_w(&rt);
+        assert!(w > 100.0 && w < 200.0, "non-precise wheel must animate by default: {w}");
+
+        // 3. Ctrl + wheel magnify (`wheel: true`) animates by default.
+        let mut rt = runtime(State::default());
+        rt.magnify_event(MagnifyEvent::new(0.2).at(100.0, 100.0).wheel(true));
+        rt.frame(DT);
+        let w = pane_w(&rt);
+        assert!(w > 100.0 && w < 200.0, "MagnifyEvent {{ wheel: true }} must animate by default: {w}");
+
+        // 4. `Began` and `Ended` phases animate by default across wheel, touch-wheel, magnify, rotate.
+        let phased: [(&str, fn(&mut Runtime<State>, GesturePhase)); 4] = [
+            ("precise on_wheel", |rt, phase| {
+                let dy = if phase == GesturePhase::Ended { 0.0 } else { -40.0 };
+                rt.wheel_event(WheelEvent::new(0.0, dy).at(100.0, 100.0).phase(phase).precise(true));
+            }),
+            ("touch on_wheel", |rt, phase| {
+                let dx = if phase == GesturePhase::Ended { 0.0 } else { 40.0 };
+                rt.wheel_event(WheelEvent::new(dx, 0.0).at(100.0, 100.0).phase(phase).touch(true));
+            }),
+            ("on_magnify", |rt, phase| {
+                let d = if phase == GesturePhase::Ended { 0.0 } else { 0.25 };
+                rt.magnify_event(MagnifyEvent::new(d).at(100.0, 100.0).phase(phase));
+            }),
+            ("on_rotate", |rt, phase| {
+                let deg = if phase == GesturePhase::Ended { 0.0 } else { 15.0 };
+                rt.rotate_event(RotateEvent::new(deg).at(100.0, 100.0).phase(phase));
+            }),
+        ];
+
+        for (label, send) in phased {
+            let mut rt = runtime(State::default());
+            send(&mut rt, GesturePhase::Began);
+            rt.frame(DT);
+            let w_began = pane_w(&rt);
+            assert!(
+                w_began > 100.0 && w_began < 200.0,
+                "{label} Began must animate by default: {w_began}"
+            );
+            rt.frame(1.0);
+            assert_eq!(pane_w(&rt), 200.0);
+
+            send(&mut rt, GesturePhase::Moved);
+            rt.frame(DT);
+            assert_eq!(pane_w(&rt), 300.0, "{label} Moved must snap by default");
+
+            send(&mut rt, GesturePhase::Ended);
+            rt.frame(DT);
+            let w_ended = pane_w(&rt);
+            assert!(
+                w_ended > 300.0 && w_ended < 400.0,
+                "{label} Ended must animate by default: {w_ended}"
+            );
+        }
+    }
+
+    #[test]
+    fn unconsumed_continuous_gesture_leaves_commit_motion_untouched() {
+        let cases: [(&str, fn(&mut Runtime<State>)); 4] = [
+            ("precise on_wheel", |rt| {
+                rt.wheel_event(
+                    WheelEvent::new(0.0, -40.0)
+                        .at(100.0, 100.0)
+                        .phase(GesturePhase::Moved)
+                        .precise(true),
+                );
+            }),
+            ("touch on_wheel", |rt| {
+                rt.wheel_event(
+                    WheelEvent::new(40.0, 0.0)
+                        .at(100.0, 100.0)
+                        .phase(GesturePhase::Moved)
+                        .touch(true),
+                );
+            }),
+            ("on_magnify", |rt| {
+                rt.magnify_event(
+                    MagnifyEvent::new(0.5)
+                        .at(100.0, 100.0)
+                        .phase(GesturePhase::Moved),
+                );
+            }),
+            ("on_rotate", |rt| {
+                rt.rotate_event(
+                    RotateEvent::new(30.0)
+                        .at(100.0, 100.0)
+                        .phase(GesturePhase::Moved),
+                );
+            }),
+        ];
+
+        for (label, send) in cases {
+            let mut rt = runtime(State { take: false, ..State::default() });
+            send(&mut rt);
+            rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+            rt.frame(DT);
+            assert_eq!(rt.state.gesture_calls, 1, "{label} handler ran and declined");
+            assert_eq!(rt.state.key_calls, 1, "sibling key handler ran");
+            let w = pane_w(&rt);
+            assert!(
+                w > 100.0 && w < 200.0,
+                "declined {label} must not mutate tx.commit to snap sibling commit: {w}"
+            );
+        }
+
+        // A declined inner handler calling `tx.animated()` must not prevent an outer consuming
+        // continuous wheel handler from snapping by default.
+        #[derive(Default)]
+        struct Bubble {
+            shift: f32,
+            inner: bool,
+            outer: bool,
+        }
+        fn bubble_view(s: &Bubble, _: &mut Cx<Bubble>) -> El {
+            let inner = el()
+                .key("inner")
+                .size(600.0, 200.0)
+                .on_wheel(|s: &mut Bubble, _, tx| {
+                    s.inner = true;
+                    tx.animated();
+                    false
+                });
+            let pane = el()
+                .key("pane")
+                .h(40.0)
+                .w(100.0 + s.shift)
+                .motion(Spring::new(0.3, 0.0));
+            col()
+                .key("outer")
+                .size(600.0, 300.0)
+                .on_wheel(|s: &mut Bubble, _, _| {
+                    s.outer = true;
+                    s.shift += 100.0;
+                    true
+                })
+                .child(inner)
+                .child(pane)
+        }
+        let mut rt = Runtime::new(Bubble::default(), bubble_view, (600.0, 300.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.wheel_event(
+            WheelEvent::new(0.0, -40.0)
+                .at(100.0, 100.0)
+                .phase(GesturePhase::Moved)
+                .precise(true),
+        );
+        rt.frame(DT);
+        assert!(rt.state.inner && rt.state.outer);
+        assert_eq!(
+            pane_w(&rt),
+            200.0,
+            "outer consuming precise on_wheel must still snap after inner declined"
+        );
+    }
+}

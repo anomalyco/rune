@@ -48,6 +48,16 @@ enum QueuedPhased {
     Declined,
 }
 
+/// Continuous direct-manipulation `Moved` gesture updates snap layout commits by default
+/// (matching `on_drag` `Move`) while honouring explicit `Tx::animated()` and leaving `tx.commit`
+/// untouched when a handler declines (`took == false`).
+fn finish_gesture_motion(tx: &mut Tx, took: bool, continuous_move: bool, prev_asked: bool) {
+    if took && continuous_move && !tx.asked_motion {
+        tx.commit = tx.commit.snap(true);
+    }
+    tx.asked_motion |= prev_asked;
+}
+
 /// Points of pixel-precise Ctrl + wheel per unit of magnification, where a pinch arrives that way.
 const PINCH_WHEEL: f32 = 200.0;
 /// Zoom factor per vertical line-delta wheel notch with Ctrl held, matching Chromium's
@@ -370,7 +380,9 @@ impl RuntimeCore {
     fn call_magnify(&mut self, app: &mut dyn AppDriver, path: &str, ev: MagnifyEvent, tx: &mut Tx) -> Option<bool> {
         let (i, f) = self.gesture_handler(path, |g| g.magnify.clone())?;
         let [x, y] = self.to_local(i, ev.x, ev.y);
+        let prev_asked = std::mem::take(&mut tx.asked_motion);
         let took = Tx::took(f(app.states(), MagnifyEvent { x, y, ..ev }, tx), tx);
+        finish_gesture_motion(tx, took, ev.phase == GesturePhase::Moved && !ev.wheel, prev_asked);
         if took && self.is_node_local_only(i) { tx.local_only = true; }
         Some(took)
     }
@@ -378,7 +390,9 @@ impl RuntimeCore {
     fn call_rotate(&mut self, app: &mut dyn AppDriver, path: &str, ev: RotateEvent, tx: &mut Tx) -> Option<bool> {
         let (i, f) = self.gesture_handler(path, |g| g.rotate.clone())?;
         let [x, y] = self.to_local(i, ev.x, ev.y);
+        let prev_asked = std::mem::take(&mut tx.asked_motion);
         let took = Tx::took(f(app.states(), RotateEvent { x, y, ..ev }, tx), tx);
+        finish_gesture_motion(tx, took, ev.phase == GesturePhase::Moved, prev_asked);
         if took && self.is_node_local_only(i) { tx.local_only = true; }
         Some(took)
     }
