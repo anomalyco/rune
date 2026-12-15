@@ -758,6 +758,6 @@ fn lazy_from_count_with_offscreen_active_and_reveal_selected_false_never_builds_
     assert!(
         !built.contains(&500),
         "offscreen active row 500 must never be built when reveal_selected(false): {:?}",
-        &*built
+        *built
     );
 }
