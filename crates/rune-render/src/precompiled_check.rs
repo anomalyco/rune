@@ -109,18 +109,18 @@ pub(crate) fn recorded_list_in(file: &str, name: &str) -> Vec<String> {
 /// from an inline WGSL Rust module.
 pub(crate) fn extract_const<'a>(src: &'a str, name: &str) -> &'a str {
     let pub_needle = format!("pub const {name}: &str = r");
+    let pub_crate_needle = format!("pub(crate) const {name}: &str = r");
     let priv_needle = format!("const {name}: &str = r");
     let mut offset = 0;
     let mut found_rest = None;
     for line in src.split_inclusive('\n') {
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
-        if trimmed.starts_with(&pub_needle) {
-            found_rest = Some(&src[offset + indent + pub_needle.len()..]);
-            break;
-        }
-        if trimmed.starts_with(&priv_needle) {
-            found_rest = Some(&src[offset + indent + priv_needle.len()..]);
+        if let Some(needle) = [&pub_needle, &pub_crate_needle, &priv_needle]
+            .into_iter()
+            .find(|n| trimmed.starts_with(n.as_str()))
+        {
+            found_rest = Some(&src[offset + indent + needle.len()..]);
             break;
         }
         offset += line.len();

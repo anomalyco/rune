@@ -62,7 +62,7 @@ fn canonical_variant_key(short_hash: &str, constants: &[(&str, f64)]) -> String 
         if idx > 0 {
             key.push(',');
         }
-        let _ = write!(&mut key, "{name}={val}");
+        write!(&mut key, "{name}={val}").ok();
     }
     key
 }
@@ -438,14 +438,15 @@ fn pack_bucket(shader_count: usize, mut entries: Vec<CompiledEntry>) -> Result<P
 
 fn format_entries_array(const_name: &str, rows: &[PackedRow], entry_ty: &str) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "#[rustfmt::skip]");
-    let _ = writeln!(out, "pub(crate) const {const_name}: &[{entry_ty}] = &[");
+    writeln!(out, "#[rustfmt::skip]").ok();
+    writeln!(out, "pub(crate) const {const_name}: &[{entry_ty}] = &[").ok();
     for row in rows {
-        let _ = writeln!(
+        writeln!(
             out,
             "    {entry_ty} {{ key: {:?}, word_offset: {}, word_len: {} }},",
             row.key, row.word_offset, row.word_len
-        );
+        )
+        .ok();
     }
     out.push_str("];\n");
     out
