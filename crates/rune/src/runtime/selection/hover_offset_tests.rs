@@ -367,7 +367,7 @@ fn hover_offset_rejects_whitespace_clusters_with_zero_redraws_and_hits_linked_no
                 col()
                     .key("linked-parent")
                     .w(300.0)
-                    .on_press(|s: &mut State, _| s.parent_presses += 1)
+                    .on_press(|s: &mut State, _: &mut Tx| s.parent_presses += 1)
                     .child(
                         text(LINKED)
                             .key("linked")
