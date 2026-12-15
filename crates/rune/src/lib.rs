@@ -307,7 +307,7 @@ pub(crate) use window::titlebar;
 
 /// AccessKit's types, for [`El::on_a11y_action`], [`Runtime::accessibility_tree`] and [`Runtime::accessibility_action`].
 pub use a11y::AccessibilityLink;
-pub use accesskit;
+pub use rune_a11y as accesskit;
 pub use app::{
     App, AppHandle, CloseResponse, FocusExit, GpuFallback, GpuFallbackStage, IslandHandle,
     IslandMemory, IslandMemorySharing, MAX_SAVED_STATE_BYTES, QuitResponse,

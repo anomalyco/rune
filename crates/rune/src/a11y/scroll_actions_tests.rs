@@ -2,7 +2,7 @@
 //! AccessKit scroll actions (`SetScrollOffset`, vertical/horizontal `ScrollUnit::Item`, and
 //! `ScrollUnit::Page`) past `2^24` pt (`16_777_216.0` pt).
 
-use accesskit::{Action as Ak, ActionData, Point, ScrollUnit};
+use rune_a11y::{Action as Ak, ActionData, Point, ScrollUnit};
 
 use super::{A11yAct, clamp_scroll_offset};
 use crate::el::Tx;
@@ -399,7 +399,7 @@ fn multi_viewport_runtime() -> Runtime<()> {
 
 #[test]
 fn scroll_viewports_expose_scroll_bounds_actions_and_non_scrollable_omits_them() {
-    use accesskit::Role;
+    use rune_a11y::Role;
 
     let rt = multi_viewport_runtime();
     let tree = rt.accessibility_tree();
@@ -462,7 +462,7 @@ fn scroll_viewports_expose_scroll_bounds_actions_and_non_scrollable_omits_them()
 
 #[test]
 fn runtime_a11y_scroll_actions_and_set_scroll_offset_clamp_and_emit_deltas() {
-    use accesskit::{ActionRequest, TreeId};
+    use rune_a11y::{ActionRequest, TreeId};
 
     let mut rt = multi_viewport_runtime();
     rt.a11y_activate("Scroll");
@@ -528,7 +528,7 @@ fn runtime_a11y_scroll_actions_and_set_scroll_offset_clamp_and_emit_deltas() {
 
 #[test]
 fn batched_two_axis_scroll_applies_both_axes_in_one_frame() {
-    use accesskit::{ActionRequest, TreeId};
+    use rune_a11y::{ActionRequest, TreeId};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
     let mut rt = multi_viewport_runtime();
@@ -614,7 +614,7 @@ fn batched_two_axis_scroll_applies_both_axes_in_one_frame() {
 
 #[test]
 fn back_to_back_partial_set_scroll_offset_preserves_untouched_axis() {
-    use accesskit::{ActionRequest, TreeId};
+    use rune_a11y::{ActionRequest, TreeId};
 
     let mut rt = multi_viewport_runtime();
     let mut link = crate::a11y::AccessibilityLink::new();
@@ -668,7 +668,7 @@ fn back_to_back_partial_set_scroll_offset_preserves_untouched_axis() {
 
 #[test]
 fn read_only_scroll_proxy_and_zero_range_scroll_view_do_not_accept_scroll_actions() {
-    use accesskit::{ActionRequest, Role, TreeId};
+    use rune_a11y::{ActionRequest, Role, TreeId};
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
         row()
@@ -735,8 +735,9 @@ fn read_only_scroll_proxy_and_zero_range_scroll_view_do_not_accept_scroll_action
 
 #[test]
 fn vendored_macos_and_windows_adapters_expose_scroll_actions_and_pattern_with_patch_parity() {
-    let macos_node = include_str!("../../../../vendor/accesskit_macos/src/node.rs").replace("\r\n", "\n");
-    let macos_patch = include_str!("../../../../vendor/accesskit_macos.patch").replace("\r\n", "\n");
+    let macos_roles = include_str!("../../../rune-a11y/src/macos/roles.rs").replace("\r\n", "\n");
+    let macos_actions = include_str!("../../../rune-a11y/src/macos/node/actions.rs").replace("\r\n", "\n");
+    let macos_text_tests = include_str!("../../../rune-a11y/src/macos/text_tests.rs").replace("\r\n", "\n");
     for needle in [
         "const SCROLL_UP_BY_PAGE_ACTION: &str = \"AXScrollUpByPage\";",
         "const SCROLL_DOWN_BY_PAGE_ACTION: &str = \"AXScrollDownByPage\";",
@@ -745,12 +746,11 @@ fn vendored_macos_and_windows_adapters_expose_scroll_actions_and_pattern_with_pa
         "fn supports_scroll_page_action(",
         "min.is_none_or(f64::is_finite)",
         "max.is_none_or(f64::is_finite)",
-        "scroll_page_actions_reject_single_non_finite_bound",
-        "ActionData::ScrollUnit(ScrollUnit::Page)",
     ] {
-        assert!(macos_node.contains(needle), "vendor/accesskit_macos/src/node.rs missing `{needle}`");
-        assert!(macos_patch.contains(needle), "vendor/accesskit_macos.patch missing `{needle}`");
+        assert!(macos_roles.contains(needle), "crates/rune-a11y/src/macos/roles.rs missing `{needle}`");
     }
+    assert!(macos_actions.contains("ActionData::ScrollUnit(ScrollUnit::Page)"), "crates/rune-a11y/src/macos/node/actions.rs missing page scroll action");
+    assert!(macos_text_tests.contains("scroll_page_actions_reject_single_non_finite_bound"), "crates/rune-a11y/src/macos/text_tests.rs missing non-finite bound test");
 
     let win_node = include_str!("../../../../vendor/accesskit_windows/src/node.rs").replace("\r\n", "\n");
     let win_context = include_str!("../../../../vendor/accesskit_windows/src/context.rs").replace("\r\n", "\n");

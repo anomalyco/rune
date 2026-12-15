@@ -4096,7 +4096,6 @@ dependencies = [
 name = "rune"
 version = "0.0.1"
 dependencies = [
- "accesskit",
  "accesskit_android",
  "async-channel",
  "async-executor",
@@ -4127,7 +4126,7 @@ dependencies = [
  "procwatch",
  "raw-window-handle",
  "rfd",
- "rune-accesskit-macos",
+ "rune-a11y",
  "rune-accesskit-unix",
  "rune-accesskit-windows",
  "rune-core",
@@ -4177,6 +4176,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-a11y"
+version = "0.0.1"
+dependencies = [
+ "accesskit",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "rune-core",
+]
+
+[[package]]
 name = "rune-accesskit-atspi-common"
 version = "0.21.1"
 dependencies = [
@@ -4186,18 +4196,6 @@ dependencies = [
  "phf",
  "serde",
  "zvariant",
-]
-
-[[package]]
-name = "rune-accesskit-macos"
-version = "0.27.2"
-dependencies = [
- "accesskit",
- "accesskit_consumer",
- "hashbrown",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
 ]
 
 [[package]]

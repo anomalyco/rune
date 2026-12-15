@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use accesskit::{Node as AkNode, Role, TextDirection};
+use rune_a11y::{Node as AkNode, Role, TextDirection};
 
 use super::RUN_MAX_BYTES;
 use super::runs;
@@ -133,9 +133,9 @@ fn text_system_with(m: Rc<dyn TextMeasurer>) -> TextSystem {
 }
 
 fn text_runs_for<'a>(
-    tree: &'a accesskit::TreeUpdate,
+    tree: &'a rune_a11y::TreeUpdate,
     key: &str,
-) -> (&'a AkNode, Vec<(accesskit::NodeId, &'a AkNode)>) {
+) -> (&'a AkNode, Vec<(rune_a11y::NodeId, &'a AkNode)>) {
     let (_, node) = ak_node(tree, key);
     let runs = node
         .children()
@@ -502,7 +502,7 @@ fn single_custom_line(
     )
 }
 
-fn drawn_line_ids(tree: &accesskit::TreeUpdate) -> Vec<String> {
+fn drawn_line_ids(tree: &rune_a11y::TreeUpdate) -> Vec<String> {
     let (_, bx) = tree
         .nodes
         .iter()

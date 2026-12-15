@@ -371,7 +371,7 @@ fn a11y_exposes_single_text_node_with_per_column_run_bounds() {
         .children()
         .iter()
         .filter_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
-        .filter(|n| n.role() == accesskit::Role::TextRun)
+        .filter(|n| n.role() == rune_a11y::Role::TextRun)
         .collect();
     let cl = node_by_key(&rt, "editorial").text_layout().unwrap().columns().unwrap();
     assert_eq!(runs.len(), cl.layout.len(), "one TextRun per visual line across columns");

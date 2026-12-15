@@ -400,7 +400,7 @@ fn caption_button_labels_follow_set_labels_across_states_and_edges() {
     let ak_button = |key: &str| {
         ak.nodes.iter().find_map(|(_, n)| (n.author_id() == Some(key)).then_some(n)).expect("caption node")
     };
-    assert_eq!(ak_button("rune-caption-minimize").role(), accesskit::Role::Button);
+    assert_eq!(ak_button("rune-caption-minimize").role(), rune_a11y::Role::Button);
     assert_eq!(ak_button("rune-caption-minimize").label(), Some("Minimaliseren"));
     assert_eq!(ak_button("rune-caption-maximize").label(), Some("Maximaliseren"));
     assert_eq!(ak_button("rune-caption-close").label(), Some("Sluiten"));
