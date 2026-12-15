@@ -1,9 +1,7 @@
-//! Rigid in-place `loop_step` scroll-translation slots (`AnimSource::SCROLL`): while a scroll
-//! viewport coasts (momentum), wheel-eases, or glides with all visible painting descendants inside
-//! the safe clip band and all offscreen descendants clear of the viewport, `loop_step` shifts its
-//! recorded instances, hits, drawn rects, and inherited scratch without walking the full tree.
-//! On non-power-of-two display scales (`1.25x`, `1.5x`, `1.75x`), painted baselines are retained
-//! so multi-tick shifts compute from `painted + total_delta` with zero cumulative rounding drift.
+//! Rigid in-place `loop_step` scroll-translation slots (`AnimSource::SCROLL`): shifts recorded
+//! instances, hits, drawn rects, and inherited scratch without walking the full tree while visible
+//! descendants stay inside `safe` and offscreen ones stay clear. Non-pow2 scales retain painted
+//! baselines so multi-tick shifts compute from `painted + total_delta` without rounding drift.
 
 use std::ops::Range;
 
@@ -21,8 +19,7 @@ use super::*;
 
 const SAFE_PAD: f32 = 3.0;
 
-/// Unshifted painted baselines retained only on non-power-of-two scales so multi-tick shifts stay
-/// free of cumulative `f32` / `grid` rounding drift.
+/// Unshifted painted baselines retained on non-pow2 scales to prevent rounding drift.
 #[derive(Default)]
 struct PaintedScrollBase {
     v_inh: [f32; 4],
@@ -182,8 +179,7 @@ impl ScrollSlot {
 }
 
 impl RuntimeCore {
-    /// Exact horizontal overflow matching `scroll/x.rs::scroll_overflow_x` for viewports without
-    /// `LineLayout { nowrap: true }` descendants (rejected during `record_scroll_slots`).
+    /// Exact horizontal overflow matching `scroll/x.rs::scroll_overflow_x`.
     fn plain_scroll_overflow_x(&self, v: usize) -> f64 {
         let (view, flow, end_pad) = (self.tree.nodes[v].target, self.tree.nodes[v].flow(), f64::from(self.scroll_end_inset_x(v)));
         let content_w = self.scroll_children(v)
@@ -226,8 +222,7 @@ impl RuntimeCore {
         deps
     }
 
-    /// Records rigid-scroll slots for actively scrolling viewports right after `keep_end`.
-    /// No-ops on idle frames and bails early as soon as any visible descendant leaves `safe`.
+    /// Records rigid-scroll slots for active scroll viewports right after `keep_end`.
     pub(in crate::runtime::paint) fn record_scroll_slots(&mut self, vp: [f32; 4]) {
         if !self.paint.keep.recording || self.reduced_motion
             || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty()
@@ -352,7 +347,7 @@ impl RuntimeCore {
                 if m.scroll.is_some() || m.virtual_list() || m.looping.is_some()
                     || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some())
                     || m.sticky.is_some()
-                    || m.above.is_some() || m.matched.is_some() || m.vis_flags.raise() || self.paint.is_lifted_anchor(j) || m.input.is_some()
+                    || m.above.is_some() || m.vis_flags.raise() || self.paint.is_lifted_anchor(j) || m.input.is_some()
                     || !m.live.is_empty() || m.handlers.get().is_some_and(|h| h.drawn_rect.is_some() || h.reveal_caret.is_some())
                     || (axes_x && m.text_spec().is_some_and(|t| t.cold.has_nowrap_line_layout()))
                     || (has_active_tracks && store.is_animating(m.id, rune_motion::prop::OPACITY))
