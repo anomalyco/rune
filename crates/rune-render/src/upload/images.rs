@@ -121,14 +121,7 @@ impl Renderer {
                 }
             }
         }
-        if old_len != new_len {
-            self.images.resize_with(new_len, || None);
-            self.uploads.block_images.mip_levels.resize(new_len, 0);
-            self.uploads.block_images.keys.resize(new_len, None);
-            self.uploads.block_images.page_kinds.resize(new_len, None);
-            self.uploads.block_images.page_rings.resize_with(new_len, || None);
-            self.layers.resize_image_versions(new_len);
-        }
+        super::hooks::sync_image_page_vectors(self, new_len);
 
         let mut to_visit = std::mem::take(&mut self.uploads.block_images.dirty_scratch);
         to_visit.clear();

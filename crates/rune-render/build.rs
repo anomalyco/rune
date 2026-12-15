@@ -180,7 +180,7 @@ fn main() {
     // shaders and emit `"b3:<64-hex>"` sentinels instead (keeping `CLIP` and
     // `BACKDROP_COMPOSITE` raw for external runtime concatenations and `CLIP_WGSL`; Thin LTO
     // strips them whenever unused).
-    const LEAN_APPLE_CFG: &str = r#"all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgpu-metal-fallback"), not(test), not(feature = "test-hooks"))"#;
+    const LEAN_APPLE_CFG: &str = r#"all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgpu-metal-fallback"), not(feature = "gles"), not(feature = "test-gpu-noop"), not(test), not(feature = "test-hooks"))"#;
 
     write(
         "uber_wgsl.rs",
@@ -205,9 +205,11 @@ fn main() {
          pub(crate) const BLUR_ATLAS: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/blur_atlas.wgsl\"));\n\
          #[cfg({LEAN_APPLE_CFG})]\n\
          pub(crate) const BLUR_ATLAS: &str = \"{blur_atlas_b3}\";\n\
-         /// Batched blur atlas composite shader body (`blur_atlas_composite.wgsl`), embedded once when runtime WGSL compilation is enabled.\n\
+         /// Batched blur atlas composite shader (`blur_atlas_composite.wgsl`, or pre-hashed sentinel on lean Apple).\n\
          #[cfg(not({LEAN_APPLE_CFG}))]\n\
          pub(crate) const BLUR_ATLAS_COMPOSITE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/blur_atlas_composite.wgsl\"));\n\
+         #[cfg({LEAN_APPLE_CFG})]\n\
+         pub(crate) const BLUR_ATLAS_COMPOSITE: &str = \"{blur_atlas_composite_b3}\";\n\
          /// Backdrop blur shader (`backdrop_blur.wgsl`), embedded once (or pre-hashed sentinel on lean Apple).\n\
          #[cfg(not({LEAN_APPLE_CFG}))]\n\
          pub(crate) const BACKDROP_BLUR: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/backdrop_blur.wgsl\"));\n\
@@ -221,9 +223,11 @@ fn main() {
          /// Specialized fast-path `Kind::Image` shader (`image_fast.wgsl`), embedded on pinned-pipeline and test targets.\n\
          #[cfg(any(target_os = \"windows\", target_os = \"android\", target_os = \"linux\", test, feature = \"test-hooks\"))]\n\
          pub(crate) const IMAGE_FAST: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/image_fast.wgsl\"));\n\
-         /// Specialized 24 B compact gray-glyph shader body (`glyph_compact.wgsl`).\n\
+         /// Specialized 24 B compact gray-glyph shader (`glyph_compact.wgsl`, or pre-hashed sentinel on lean Apple).\n\
          #[cfg(not({LEAN_APPLE_CFG}))]\n\
          pub(crate) const GLYPH_COMPACT: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact.wgsl\"));\n\
+         #[cfg({LEAN_APPLE_CFG})]\n\
+         pub(crate) const GLYPH_COMPACT: &str = \"{glyph_compact_b3}\";\n\
          /// Standalone SIMD32 unfaded 24 B compact gray-glyph shader (`glyph_compact_unfaded.wgsl`).\n\
          #[cfg(not({LEAN_APPLE_CFG}))]\n\
          pub(crate) const GLYPH_COMPACT_UNFADED: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact_unfaded.wgsl\"));\n\
@@ -235,15 +239,21 @@ fn main() {
          /// Fast solid/circular-rounded `Kind::Rect` shader (`rect_fast.wgsl`), embedded on pinned-pipeline and test targets.\n\
          #[cfg(any(target_os = \"windows\", target_os = \"android\", target_os = \"linux\", test, feature = \"test-hooks\"))]\n\
          pub(crate) const RECT_FAST: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/rect_fast.wgsl\"));\n\
-         /// Specialized 24 B compact LCD-glyph shader body (`glyph_compact_lcd.wgsl`).\n\
+         /// Specialized 24 B compact LCD-glyph shader (`glyph_compact_lcd.wgsl`, or pre-hashed sentinel on lean Apple).\n\
          #[cfg(not({LEAN_APPLE_CFG}))]\n\
          pub(crate) const GLYPH_COMPACT_LCD: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact_lcd.wgsl\"));\n\
-         /// Standalone SIMD32 unfaded 24 B compact LCD-glyph shader body (`glyph_compact_lcd_unfaded.wgsl`).\n\
+         #[cfg({LEAN_APPLE_CFG})]\n\
+         pub(crate) const GLYPH_COMPACT_LCD: &str = \"{glyph_compact_lcd_b3}\";\n\
+         /// Standalone SIMD32 unfaded 24 B compact LCD-glyph shader (`glyph_compact_lcd_unfaded.wgsl`, or pre-hashed sentinel on lean Apple).\n\
          #[cfg(not({LEAN_APPLE_CFG}))]\n\
          pub(crate) const GLYPH_COMPACT_LCD_UNFADED: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact_lcd_unfaded.wgsl\"));\n\
-         /// Specialized outline-free dual-source LCD atlas shader body (`glyph_lcd_atlas.wgsl`).\n\
+         #[cfg({LEAN_APPLE_CFG})]\n\
+         pub(crate) const GLYPH_COMPACT_LCD_UNFADED: &str = \"{glyph_compact_lcd_unfaded_b3}\";\n\
+         /// Specialized outline-free dual-source LCD atlas shader (`glyph_lcd_atlas.wgsl`, or pre-hashed sentinel on lean Apple).\n\
          #[cfg(not({LEAN_APPLE_CFG}))]\n\
          pub(crate) const GLYPH_LCD_ATLAS: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_lcd_atlas.wgsl\"));\n\
+         #[cfg({LEAN_APPLE_CFG})]\n\
+         pub(crate) const GLYPH_LCD_ATLAS: &str = \"{glyph_lcd_atlas_b3}\";\n\
          /// Anchor inside [`SHADER`] replaced by [`OUTLINE_BRANCH`] when assembling Windfoil.\n\
          #[cfg(not({LEAN_APPLE_CFG}))]\n\
          pub(crate) const GLYPH_BRANCH: &str = {glyph_branch:?};\n\
@@ -253,16 +263,6 @@ fn main() {
          pub(crate) const CLASSIC_B3: &str = \"{classic_b3}\";\n\
          #[cfg({LEAN_APPLE_CFG})]\n\
          pub(crate) const WINDFOIL_B3: &str = \"{windfoil_b3}\";\n\
-         #[cfg({LEAN_APPLE_CFG})]\n\
-         pub(crate) const GLYPH_COMPACT_B3: &str = \"{glyph_compact_b3}\";\n\
-         #[cfg({LEAN_APPLE_CFG})]\n\
-         pub(crate) const GLYPH_COMPACT_LCD_B3: &str = \"{glyph_compact_lcd_b3}\";\n\
-         #[cfg({LEAN_APPLE_CFG})]\n\
-         pub(crate) const GLYPH_COMPACT_LCD_UNFADED_B3: &str = \"{glyph_compact_lcd_unfaded_b3}\";\n\
-         #[cfg({LEAN_APPLE_CFG})]\n\
-         pub(crate) const GLYPH_LCD_ATLAS_B3: &str = \"{glyph_lcd_atlas_b3}\";\n\
-         #[cfg({LEAN_APPLE_CFG})]\n\
-         pub(crate) const BLUR_ATLAS_COMPOSITE_B3: &str = \"{blur_atlas_composite_b3}\";\n\
          /// BLAKE3 of raw Classic WGSL, which only macOS ships a library for.\n\
          #[doc(hidden)]\n\
          pub const CLASSIC_BLAKE3: &str = \"{classic_hash}\";\n\

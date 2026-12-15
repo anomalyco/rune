@@ -9,6 +9,8 @@
     feature = "metal-backend",
     not(feature = "metal-wgsl-compiler"),
     not(feature = "wgpu-metal-fallback"),
+    not(feature = "gles"),
+    not(feature = "test-gpu-noop"),
     not(test),
     not(feature = "test-hooks"),
 )))]
@@ -24,6 +26,8 @@ pub fn classic() -> &'static str {
         feature = "metal-backend",
         not(feature = "metal-wgsl-compiler"),
         not(feature = "wgpu-metal-fallback"),
+        not(feature = "gles"),
+        not(feature = "test-gpu-noop"),
         not(test),
         not(feature = "test-hooks"),
     ))]
@@ -35,6 +39,8 @@ pub fn classic() -> &'static str {
         feature = "metal-backend",
         not(feature = "metal-wgsl-compiler"),
         not(feature = "wgpu-metal-fallback"),
+        not(feature = "gles"),
+        not(feature = "test-gpu-noop"),
         not(test),
         not(feature = "test-hooks"),
     )))]
@@ -52,6 +58,8 @@ pub fn windfoil() -> &'static str {
         feature = "metal-backend",
         not(feature = "metal-wgsl-compiler"),
         not(feature = "wgpu-metal-fallback"),
+        not(feature = "gles"),
+        not(feature = "test-gpu-noop"),
         not(test),
         not(feature = "test-hooks"),
     ))]
@@ -63,6 +71,8 @@ pub fn windfoil() -> &'static str {
         feature = "metal-backend",
         not(feature = "metal-wgsl-compiler"),
         not(feature = "wgpu-metal-fallback"),
+        not(feature = "gles"),
+        not(feature = "test-gpu-noop"),
         not(test),
         not(feature = "test-hooks"),
     )))]
@@ -90,17 +100,21 @@ pub fn glyph_compact() -> &'static str {
         feature = "metal-backend",
         not(feature = "metal-wgsl-compiler"),
         not(feature = "wgpu-metal-fallback"),
+        not(feature = "gles"),
+        not(feature = "test-gpu-noop"),
         not(test),
         not(feature = "test-hooks"),
     ))]
     {
-        GLYPH_COMPACT_B3
+        GLYPH_COMPACT
     }
     #[cfg(not(all(
         target_vendor = "apple",
         feature = "metal-backend",
         not(feature = "metal-wgsl-compiler"),
         not(feature = "wgpu-metal-fallback"),
+        not(feature = "gles"),
+        not(feature = "test-gpu-noop"),
         not(test),
         not(feature = "test-hooks"),
     )))]
@@ -123,17 +137,21 @@ pub fn glyph_compact_lcd() -> &'static str {
         feature = "metal-backend",
         not(feature = "metal-wgsl-compiler"),
         not(feature = "wgpu-metal-fallback"),
+        not(feature = "gles"),
+        not(feature = "test-gpu-noop"),
         not(test),
         not(feature = "test-hooks"),
     ))]
     {
-        GLYPH_COMPACT_LCD_B3
+        GLYPH_COMPACT_LCD
     }
     #[cfg(not(all(
         target_vendor = "apple",
         feature = "metal-backend",
         not(feature = "metal-wgsl-compiler"),
         not(feature = "wgpu-metal-fallback"),
+        not(feature = "gles"),
+        not(feature = "test-gpu-noop"),
         not(test),
         not(feature = "test-hooks"),
     )))]
@@ -153,17 +171,21 @@ pub fn glyph_compact_lcd_unfaded() -> &'static str {
         feature = "metal-backend",
         not(feature = "metal-wgsl-compiler"),
         not(feature = "wgpu-metal-fallback"),
+        not(feature = "gles"),
+        not(feature = "test-gpu-noop"),
         not(test),
         not(feature = "test-hooks"),
     ))]
     {
-        GLYPH_COMPACT_LCD_UNFADED_B3
+        GLYPH_COMPACT_LCD_UNFADED
     }
     #[cfg(not(all(
         target_vendor = "apple",
         feature = "metal-backend",
         not(feature = "metal-wgsl-compiler"),
         not(feature = "wgpu-metal-fallback"),
+        not(feature = "gles"),
+        not(feature = "test-gpu-noop"),
         not(test),
         not(feature = "test-hooks"),
     )))]
@@ -183,17 +205,21 @@ pub fn glyph_lcd_atlas() -> &'static str {
         feature = "metal-backend",
         not(feature = "metal-wgsl-compiler"),
         not(feature = "wgpu-metal-fallback"),
+        not(feature = "gles"),
+        not(feature = "test-gpu-noop"),
         not(test),
         not(feature = "test-hooks"),
     ))]
     {
-        GLYPH_LCD_ATLAS_B3
+        GLYPH_LCD_ATLAS
     }
     #[cfg(not(all(
         target_vendor = "apple",
         feature = "metal-backend",
         not(feature = "metal-wgsl-compiler"),
         not(feature = "wgpu-metal-fallback"),
+        not(feature = "gles"),
+        not(feature = "test-gpu-noop"),
         not(test),
         not(feature = "test-hooks"),
     )))]
@@ -217,17 +243,21 @@ pub fn blur_atlas_composite() -> &'static str {
         feature = "metal-backend",
         not(feature = "metal-wgsl-compiler"),
         not(feature = "wgpu-metal-fallback"),
+        not(feature = "gles"),
+        not(feature = "test-gpu-noop"),
         not(test),
         not(feature = "test-hooks"),
     ))]
     {
-        BLUR_ATLAS_COMPOSITE_B3
+        BLUR_ATLAS_COMPOSITE
     }
     #[cfg(not(all(
         target_vendor = "apple",
         feature = "metal-backend",
         not(feature = "metal-wgsl-compiler"),
         not(feature = "wgpu-metal-fallback"),
+        not(feature = "gles"),
+        not(feature = "test-gpu-noop"),
         not(test),
         not(feature = "test-hooks"),
     )))]

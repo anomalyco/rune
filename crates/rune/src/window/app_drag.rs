@@ -28,8 +28,8 @@ pub(crate) fn register_app_drag_hooks() {
 #[cold]
 #[inline(never)]
 fn register_app_drag_hooks_cold() {
-    APP_DRAG_ROUTE_HOOK.set(route_cross_window_app_drag_impl).ok();
     super::host::any_host::register_app_drag_host_hooks();
+    APP_DRAG_ROUTE_HOOK.set(route_cross_window_app_drag_impl).ok();
 }
 
 /// Result of asking the OS which top-level native window is visually frontmost under a screen point.

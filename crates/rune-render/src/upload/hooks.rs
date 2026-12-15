@@ -1,7 +1,7 @@
 //! Lazy `OnceLock` dispatch tables for full image-atlas GPU upload (`IMAGE_UPLOAD_HOOK`) and
 //! block-compressed ASTC/BC7 image upload (`BLOCK_IMAGE_HOOK`).
 //!
-//! Apps with zero `El::pixels*` elements (`hello-lean`, `launch-floor`) never register
+//! Apps with zero image-bearing elements (`hello-lean`, `launch-floor`) never register
 //! `IMAGE_UPLOAD_HOOK` or `BLOCK_IMAGE_HOOK`, so Thin LTO folds both slots to `None` and
 //! dead-strips `upload::page_ring`, `upload::tail_pool`, `upload::head_control`,
 //! `upload::compressed::standalone`, and `upload::compressed::upload_block_page` while a tiny
@@ -137,7 +137,7 @@ pub fn block_image_registered() -> bool {
 
 /// Routes `Renderer::upload_images_inner`: fast-exits when both atlas and renderer hold zero
 /// image pages; otherwise runs `IMAGE_UPLOAD_HOOK` (or the lightweight plain-RGBA shelf fallback
-/// for color emoji / gradient text / color icons in apps without `El::pixels*`).
+/// for color emoji / gradient text / color icons in apps without image-bearing elements).
 pub(super) fn upload_images_dispatch(
     renderer: &mut Renderer,
     device: &wgpu::Device,
@@ -271,8 +271,32 @@ pub(super) fn upload_block_tail_page_dispatch(
     false
 }
 
+/// Synchronizes all parallel per-page vectors on `renderer.uploads.block_images` to `new_len`
+/// so transitioning from [`upload_images_minimal`] to [`Renderer::upload_images_inner_impl`]
+/// never observes ragged vector lengths even when `old_len == new_len`.
+#[inline]
+pub(super) fn sync_image_page_vectors(renderer: &mut Renderer, new_len: usize) {
+    if renderer.images.len() != new_len {
+        renderer.images.resize_with(new_len, || None);
+        renderer.layers.resize_image_versions(new_len);
+    }
+    let bi = &mut renderer.uploads.block_images;
+    if bi.mip_levels.len() != new_len {
+        bi.mip_levels.resize(new_len, 0);
+    }
+    if bi.keys.len() != new_len {
+        bi.keys.resize(new_len, None);
+    }
+    if bi.page_kinds.len() != new_len {
+        bi.page_kinds.resize(new_len, None);
+    }
+    if bi.page_rings.len() != new_len {
+        bi.page_rings.resize_with(new_len, || None);
+    }
+}
+
 /// Lightweight plain-RGBA shelf upload used when `IMAGE_UPLOAD_HOOK` is unregistered (for example
-/// an app that renders color emoji, gradient text, or color icons without any `El::pixels*`).
+/// an app that renders color emoji, gradient text, or color icons without image-bearing elements).
 /// Keeps `upload::worker`, `page_ring`, `tail_pool`, `head_control`, and `compressed` completely
 /// unreferenced so Thin LTO strips them from zero-image binaries.
 #[cfg_attr(any(test, feature = "test-hooks"), allow(dead_code))]
@@ -290,6 +314,10 @@ fn upload_images_minimal(
         renderer.uploads.lost.1 = staging.lost();
         renderer.images.clear();
         renderer.uploads.block_images.mip_levels.clear();
+        renderer.uploads.block_images.keys.clear();
+        renderer.uploads.block_images.page_kinds.clear();
+        renderer.uploads.block_images.page_rings.clear();
+        renderer.uploads.block_images.retry_pages.clear();
         renderer.uploads.block_images.needs_full_sync = true;
         renderer.layers.clear_images();
         renderer.layers.bump_image_structural_gen_only();
@@ -320,6 +348,7 @@ fn upload_images_minimal(
         && !layout_changed
         && old_len == new_len
         && renderer.uploads.block_images.last_dirty_epoch == dirty_epoch
+        && renderer.uploads.block_images.retry_pages.is_empty()
     {
         if !retain_cpu {
             images.release_cpu_pages();
@@ -342,11 +371,7 @@ fn upload_images_minimal(
             }
         }
     }
-    if old_len != new_len {
-        renderer.images.resize_with(new_len, || None);
-        renderer.uploads.block_images.mip_levels.resize(new_len, 0);
-        renderer.layers.resize_image_versions(new_len);
-    }
+    sync_image_page_vectors(renderer, new_len);
 
     let mut to_visit = std::mem::take(&mut renderer.uploads.block_images.dirty_scratch);
     to_visit.clear();
@@ -354,8 +379,12 @@ fn upload_images_minimal(
         images.take_dirty_pages(&mut to_visit);
         to_visit.clear();
         to_visit.extend(0..new_len);
+        renderer.uploads.block_images.retry_pages.clear();
     } else {
         images.take_dirty_pages(&mut to_visit);
+        if !renderer.uploads.block_images.retry_pages.is_empty() {
+            to_visit.append(&mut renderer.uploads.block_images.retry_pages);
+        }
         if new_len > old_len {
             to_visit.extend(old_len..new_len);
         }
@@ -365,6 +394,8 @@ fn upload_images_minimal(
         }
     }
 
+    let shared_textures = rune_gpu::uses_shared_textures(device);
+    let mut next_retry: Vec<usize> = Vec::new();
     let mut shelf_budget = rune_image::pixels::SHELF_UPLOAD_BUDGET_BYTES;
     let mut shelf_deferred_any = false;
     let mut deferred_budgeted = false;
@@ -374,6 +405,13 @@ fn upload_images_minimal(
         }
         let (active, width, height) = {
             let page = &images.pages[index];
+            debug_assert!(
+                page.block_meta().is_none()
+                    && page.standalone_meta().is_none()
+                    && page.tail_meta().is_none()
+                    && page.shared_tail_ref().is_none(),
+                "non-shelf image page reached upload_images_minimal without IMAGE_UPLOAD_HOOK registered"
+            );
             (page.is_active(), page.width, page.height)
         };
         if !active || width.max(height) > renderer.max_texture_dim {
@@ -402,10 +440,13 @@ fn upload_images_minimal(
                     && old.format() == wgpu::TextureFormat::Rgba8UnormSrgb
             }) && images.can_copy_rows_on_grow(index);
             let texture = Renderer::image_texture(device, width, height);
+            if shared_textures {
+                rune_gpu::init_shared_texture_zero(&texture);
+            }
             if let Some((old, _)) = &prev
                 && is_append_only_grow
                 && (staging.try_copy_texture_rows(old, &texture, old.height())
-                    || (rune_gpu::uses_shared_textures(device)
+                    || (shared_textures
                         && rune_gpu::copy_shared_texture_rect(
                             old,
                             &texture,
@@ -430,6 +471,8 @@ fn upload_images_minimal(
             renderer.images[index] = Some((super::ImageSlotTexture::Owned(texture.into()), bind));
             images.retire_all_page_frees(index);
             renderer.uploads.block_images.mip_levels[index] = 0;
+            renderer.uploads.block_images.keys[index] = None;
+            renderer.uploads.block_images.page_kinds[index] = None;
             if is_new_append || is_append_only_grow {
                 renderer.layers.bump_image_version_preserving_uvs(index);
             } else {
@@ -437,6 +480,8 @@ fn upload_images_minimal(
             }
         }
         let texture = &renderer.images[index].as_ref().unwrap().0;
+        let can_disjoint =
+            shared_textures && (recreated || rune_gpu::is_shared_texture_idle(texture));
         let mut uploaded = false;
         deferred_budgeted |= images.drain_page_uploads_budgeted(
             index,
@@ -445,9 +490,32 @@ fn upload_images_minimal(
             &mut shelf_deferred_any,
             |x, y, w, h, bytes| {
                 uploaded = true;
+                if can_disjoint
+                    && rune_gpu::write_shared_texture_disjoint(
+                        texture,
+                        0,
+                        wgpu::Origin3d { x, y, z: 0 },
+                        bytes,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(w * 4),
+                            rows_per_image: Some(h),
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    )
+                {
+                    return;
+                }
                 staging.write_texture_rect(texture, x, y, w, h, bytes);
             },
         );
+        if images.page_needs_upload_retry(index) {
+            next_retry.push(index);
+        }
         if recreated || uploaded {
             renderer.layers.sync_uploaded_image_slots(index, images);
             renderer.layers.invalidate_caches_for_image_page(index);
@@ -459,6 +527,7 @@ fn upload_images_minimal(
     }
     to_visit.clear();
     renderer.uploads.block_images.dirty_scratch = to_visit;
+    renderer.uploads.block_images.retry_pages = next_retry;
     if deferred_budgeted && let Some(wake) = &renderer.frame_wake {
         wake.notify();
     }
@@ -497,6 +566,21 @@ fn prune_images_minimal(renderer: &mut Renderer, images: &ImageAtlas, shrunk: bo
             .block_images
             .mip_levels
             .truncate(images.pages.len());
+        renderer
+            .uploads
+            .block_images
+            .keys
+            .truncate(images.pages.len());
+        renderer
+            .uploads
+            .block_images
+            .page_kinds
+            .truncate(images.pages.len());
+        renderer
+            .uploads
+            .block_images
+            .page_rings
+            .truncate(images.pages.len());
         renderer.layers.resize_image_versions(images.pages.len());
     }
     for index in 0..renderer.images.len() {
@@ -526,4 +610,84 @@ fn prune_images_minimal(renderer: &mut Renderer, images: &ImageAtlas, shrunk: bo
     #[cfg(not(all(feature = "alloc-sites", not(target_arch = "wasm32"))))]
     let _ = shrunk;
     dropped
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    mod native {
+        use super::super::{prune_images_minimal, register_image_upload, upload_images_minimal};
+        use crate::{ImageAtlas, OFFSCREEN_FORMAT, Renderer};
+
+        fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            if let Ok(adapter) = rune_core::task::block_on(
+                instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+            ) && let Ok(pair) = rune_core::task::block_on(
+                adapter.request_device(&wgpu::DeviceDescriptor::default()),
+            ) {
+                return Some(pair);
+            }
+            #[cfg(feature = "test-gpu-noop")]
+            {
+                let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+                descriptor.backends = wgpu::Backends::NOOP;
+                descriptor.backend_options.noop.enable = true;
+                let instance = wgpu::Instance::new(descriptor);
+                let adapter = rune_core::task::block_on(
+                    instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+                )
+                .ok()?;
+                rune_core::task::block_on(
+                    adapter.request_device(&wgpu::DeviceDescriptor::default()),
+                )
+                .ok()
+            }
+            #[cfg(not(feature = "test-gpu-noop"))]
+            {
+                None
+            }
+        }
+
+        #[test]
+        fn emoji_minimal_upload_then_full_hook_on_same_page_count_never_panics() {
+            let Some((device, queue)) = test_device_and_queue() else {
+                return;
+            };
+            let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+            let mut images = ImageAtlas::default();
+
+            // 1. Simulate a color-emoji frame running through `upload_images_minimal` before
+            //    `IMAGE_UPLOAD_HOOK` is registered (creates page 0).
+            let emoji = rune_image::Pixels::from_rgba(32, 32, vec![255u8; 32 * 32 * 4]);
+            assert!(images.place(&emoji, [32.0, 32.0]).is_some());
+            assert_eq!(images.pages.len(), 1);
+            upload_images_minimal(&mut renderer, &device, &queue, &mut images, false);
+            assert!(renderer.has_images());
+
+            // Also simulate ragged pre-existing parallel vectors to exercise `sync_image_page_vectors`
+            // directly inside `upload_images_inner_impl` when `old_len == new_len == 1`.
+            renderer.uploads.block_images.keys.clear();
+            renderer.uploads.block_images.page_kinds.clear();
+            renderer.uploads.block_images.page_rings.clear();
+
+            // 2. Register the full hook and place a second image on the SAME page count (len == 1).
+            register_image_upload();
+            let photo = rune_image::Pixels::from_rgba(48, 48, vec![128u8; 48 * 48 * 4]);
+            assert!(images.place(&photo, [48.0, 48.0]).is_some());
+            assert_eq!(images.pages.len(), 1);
+            renderer.upload_images(&device, &queue, &mut images);
+
+            assert_eq!(renderer.images.len(), 1);
+            assert_eq!(renderer.uploads.block_images.mip_levels.len(), 1);
+            assert_eq!(renderer.uploads.block_images.keys.len(), 1);
+            assert_eq!(renderer.uploads.block_images.page_kinds.len(), 1);
+            assert_eq!(renderer.uploads.block_images.page_rings.len(), 1);
+            assert!(renderer.has_images());
+
+            // 3. Exercise `prune_images_minimal` cleanly on the same renderer/atlas.
+            assert!(!prune_images_minimal(&mut renderer, &images, false));
+        }
+    }
 }
