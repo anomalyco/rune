@@ -136,9 +136,37 @@ impl CachedQuads<'_> {
                 && self.cull[3] + dy <= clip[3]
                 && self.cull[1] + dy >= clip[1];
             if all_in {
-                out.reserve(self.instances.len());
-                for &q in self.instances {
-                    out.push(self.to_inst(q, dx, dy, clip, packed_fade));
+                // `slice::Iter::map` implements `TrustedLen` + `ExactSizeIterator`, so
+                // `Vec::extend` reserves once and writes directly into `out.spare_capacity_mut()`
+                // with zero per-glyph capacity checks and zero `unsafe`.
+                if self.extra_styles.is_empty() && self.extra_uvs.is_empty() {
+                    let fill = self.base_style.fill;
+                    let coverage = self.base_style.coverage;
+                    out.extend(self.instances.iter().map(|&q| {
+                        let [u, v] = q.uv_or_idx;
+                        let lcd = (q.meta & META_LCD_BIT) != 0;
+                        Instance {
+                            rect: [
+                                (q.rect[0] + dx) + 0.0,
+                                (q.rect[1] + dy) + 0.0,
+                                q.rect[2],
+                                q.rect[3],
+                            ],
+                            radii: [lcd as u8 as f32, 0.0, 0.0, 0.0],
+                            fill,
+                            border: [0.0; 4],
+                            params: [0.0, KIND_GLYPH, q.page as f32, coverage],
+                            uv: [u as f32, v as f32, 0.0, 0.0],
+                            clip,
+                            fade: packed_fade,
+                        }
+                    }));
+                } else {
+                    out.extend(
+                        self.instances
+                            .iter()
+                            .map(|&q| self.to_inst(q, dx, dy, clip, packed_fade)),
+                    );
                 }
                 return self.instances.len();
             }
@@ -785,3 +813,7 @@ pub(super) fn translation_delta(
     };
     Some([dx, dy])
 }
+
+#[cfg(test)]
+#[path = "packed_tests.rs"]
+mod emit_fast_path_tests;

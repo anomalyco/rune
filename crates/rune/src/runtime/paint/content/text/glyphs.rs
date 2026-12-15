@@ -168,7 +168,16 @@ impl RuntimeCore {
                 // Relies on every `set_glide` caller resetting glide to `[0.0; 2]` on exit;
                 // quantized atlas glides key by `glide_key.phase` and track `glide_key.carry`.
                 let emit_key = self.text.emit_key_alpha_atlas();
-                let page_gens_before = self.text.atlas.page_gens();
+                let page_stamp = (
+                    self.text.atlas.clock(),
+                    self.text.atlas.resets(),
+                    self.text.atlas.page_count(),
+                    self.text.atlas.page_epoch(0),
+                );
+                if self.paint.cached_page_gens_stamp != page_stamp {
+                    self.paint.cached_page_gens = self.text.atlas.page_gens();
+                    self.paint.cached_page_gens_stamp = page_stamp;
+                }
                 let missed_before = self.text.atlas.missed();
                 let band_key = (emit_lines.start, emit_lines.end);
                 let mut h = rune_motion::Fx::default();
@@ -203,9 +212,17 @@ impl RuntimeCore {
                 let text_sys = &mut self.text;
                 let instances = &mut self.instances;
                 let paint = &mut self.paint;
-                let (text_quads, keep, pages_scratch) = (&mut paint.text_quads, &mut paint.keep, &mut paint.pages_scratch);
-                match text_quads.get_glided_with_pages(n.id, piece.index, glide_key, layout_id, key, origin, clip, tk, raster, &page_gens_before, keep.cycles.open.is_some()) {
-                    Some(d) => {
+                let (text_quads, keep, pages_scratch, page_gens_ref) = (
+                    &mut paint.text_quads,
+                    &mut paint.keep,
+                    &mut paint.pages_scratch,
+                    &paint.cached_page_gens,
+                );
+                let cycles_open = keep.cycles.open.is_some();
+                let try_fallback = match text_quads.get_primary_glided_with_pages(
+                        n.id, piece.index, glide_key, layout_id, key, origin, clip, tk, raster, page_gens_ref, cycles_open,
+                ) {
+                    Ok(Some(d)) => {
                         *glyph_count += d.emit_into(instances, &mut keep.cycles, clip, packed_fade);
                         d.pages.iter().for_each(|&(page, texels)| text_sys.touch_quad(page, texels));
                         #[cfg(test)]
@@ -214,16 +231,30 @@ impl RuntimeCore {
                         }
                         continue;
                     }
-                    None => {
-                        let margin = (2.0 * em * s + 5.0).max(16.0);
-                        let ltr_unindented = spec.cold.text_indent >= 0.0
-                            && !spec.cold.has_negative_line_layout()
-                            && !layout.is_rtl()
-                            && crate::runtime::commit::text_layout::line_alignment(spec) == parley::Alignment::Start;
-                        quads = Some(((n.id, piece.index, glide_key), layout_id, (key, band_key, margin, ltr_unindented, em, emit_key, page_gens_before, missed_before), instances.len()));
-                        pages_scratch.clear();
+                    Ok(None) => false,
+                    Err(()) => true,
+                };
+                if try_fallback
+                    && let Some(d) = text_quads.get_fallback_glided_with_pages(
+                        n.id, piece.index, glide_key, layout_id, key, origin, clip, tk, raster, page_gens_ref,
+                    )
+                {
+                    *glyph_count += d.emit_into(instances, &mut keep.cycles, clip, packed_fade);
+                    d.pages.iter().for_each(|&(page, texels)| text_sys.touch_quad(page, texels));
+                    #[cfg(test)]
+                    {
+                        paint.quads_copied += 1;
                     }
+                    continue;
                 }
+                let page_gens_before = *page_gens_ref;
+                let margin = (2.0 * em * s + 5.0).max(16.0);
+                let ltr_unindented = spec.cold.text_indent >= 0.0
+                    && !spec.cold.has_negative_line_layout()
+                    && !layout.is_rtl()
+                    && crate::runtime::commit::text_layout::line_alignment(spec) == parley::Alignment::Start;
+                quads = Some(((n.id, piece.index, glide_key), layout_id, (key, band_key, margin, ltr_unindented, em, emit_key, page_gens_before, missed_before), instances.len()));
+                pages_scratch.clear();
             }
             let use_scratch = color_spans.is_none() && !piece.is_whole() && !spec.spans.is_empty();
             if use_scratch {
@@ -605,7 +636,17 @@ impl RuntimeCore {
             }
             if let Some(((node, piece_index, glide_key), layout_id, (key, band_key, margin, ltr_unindented, em, emit_key, page_gens_before, missed_before), start)) = quads {
                 if cacheable {
-                    let page_gens_after = self.text.atlas.page_gens();
+                    let after_stamp = (
+                        self.text.atlas.clock(),
+                        self.text.atlas.resets(),
+                        self.text.atlas.page_count(),
+                        self.text.atlas.page_epoch(0),
+                    );
+                    if self.paint.cached_page_gens_stamp != after_stamp {
+                        self.paint.cached_page_gens = self.text.atlas.page_gens();
+                        self.paint.cached_page_gens_stamp = after_stamp;
+                    }
+                    let page_gens_after = &self.paint.cached_page_gens;
                     let pages_intact = self.paint.pages_scratch.iter().all(|&(p, _)| {
                         let idx = usize::from(p);
                         idx < crate::text::MAX_OVERFLOW_PAGES
@@ -634,7 +675,7 @@ impl RuntimeCore {
                     let meta = quads::QuadMeta { key, origin, cull, bounds, margin, lead, min_half_dist, dyadic_pens, ltr_unindented };
                     let window = if x_cull_band.is_some() { cull_clip } else { quads::UNWINDOWED_CLIP };
                     let src = if any_culled { &self.paint.quad_inst_scratch[..] } else { &self.instances[start..] };
-                    self.paint.text_quads.insert_glided_with_pages(node, piece_index, glide_key, layout_id, meta, window, complete, src, &self.paint.pages_scratch, &page_gens_after);
+                    self.paint.text_quads.insert_glided_with_pages(node, piece_index, glide_key, layout_id, meta, window, complete, src, &self.paint.pages_scratch, page_gens_after);
                 } else {
                     if whole_piece {
                         self.paint.text_quads.mark_whole_uncacheable(layout_id);
