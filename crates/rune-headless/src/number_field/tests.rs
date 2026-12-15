@@ -675,9 +675,8 @@ fn headless_number_field_f64_escape_reverts_after_on_key_without_commit() {
     rt.frame(0.0);
     rt.update(|s, _| s.nf.edit_mut().replace_text(""));
     rt.frame(0.0);
-    for ch in "9999".chars() {
-        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
-    }
+    // Single invalid paste replacement keeps committed_text at "1,000".
+    rt.paste("9999");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.nf.is_invalid());
 
@@ -773,12 +772,18 @@ fn headless_number_field_preserve_invalid_draft_f64_codec_and_controlled() {
     rt.frame(0.0);
     rt.update(|s, _| s.nf.edit_mut().replace_text(""));
     rt.frame(0.0);
-    for ch in "999".chars() {
-        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+    // Sequential typing "9" (locally valid in 0..=50), then "9", "9" (out of bounds "999"):
+    // state.value becomes Some(9.0) != ext Some(10.0), yet ext itself never changed.
+    for ch in ["9", "9", "9"] {
+        rt.key(KeyEvent { key: Key::Text(ch.into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
     }
-    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nf.value(), Some(9.0));
+    assert_eq!(rt.state.nf.text(), "999");
+    assert!(rt.state.nf.is_invalid());
 
-    // Blur to another element: invalid draft "999" stays intact across unfocused frames.
+    // Blur to another element: invalid draft "999" stays intact across unfocused frames while
+    // external controlled value stays 10.
     rt.update(|_, tx| tx.focus("other", true));
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
@@ -787,12 +792,12 @@ fn headless_number_field_preserve_invalid_draft_f64_codec_and_controlled() {
     assert!(rt.state.commits.is_empty());
     assert!(has_state(find_a11y(&rt.accessibility_json(), "qty").unwrap(), "invalid"));
 
-    // External controlled value changes -> syncs and clears invalid state.
-    rt.update(|s, _| s.ext = Some(25.0));
+    // External controlled value changes 10 -> 20 -> syncs cleanly and clears invalid state.
+    rt.update(|s, _| s.ext = Some(20.0));
     rt.frame(1.0 / 60.0);
     assert!(!has_state(find_a11y(&rt.accessibility_json(), "qty").unwrap(), "invalid"));
     rt.update(|_, tx| tx.focus("qty", true));
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.nf.text(), "25");
+    assert_eq!(rt.state.nf.text(), "20");
     assert!(!rt.state.nf.is_invalid());
 }

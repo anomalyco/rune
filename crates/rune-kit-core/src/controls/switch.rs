@@ -178,7 +178,11 @@ impl Switch {
     fn raised_switch(&self, k: &Kit, track_box: (f32, f32, f32), thumb_box: (f32, f32, f32, f32, f32)) -> El {
         let c = &k.c;
         let look = k.switch_look();
-        let on_fill = self.track_on_color.unwrap_or(c.bg_accent);
+        let on_fill = if self.state == State::Disabled {
+            c.bg_accent
+        } else {
+            self.track_on_color.unwrap_or(c.bg_accent)
+        };
         let (base, sheen_bottom, elevation, knob, border) = if self.checked {
             (on_fill, k.light_on(0.1, on_fill), &k.elevation.switch_on, c.knob_on, look.track_border_on)
         } else {

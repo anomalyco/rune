@@ -955,6 +955,8 @@ fn text_field_and_edit_acts_forward_physical_input_and_drop_when_disabled() {
     let mut rt = Runtime::new(S::default(), view, (200.0, 140.0), Env::new(true, 1.0));
     rt.frame(0.0);
     for key in ["a", "b", "c", "dis"] {
+        rt.update(|_, tx| tx.blur());
+        rt.frame(0.0);
         rt.update(move |_, tx| tx.focus(key, true));
         rt.frame(0.0);
         rt.physical_input(PhysicalInput::Key { key: PhysicalKeyCode::KeyA, mods: Mods::default(), pressed: true, repeat: false, text: None, consumed_mods: Mods::default() });

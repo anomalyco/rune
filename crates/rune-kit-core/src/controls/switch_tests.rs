@@ -178,6 +178,7 @@ fn track_on_color_overrides_checked_fill_across_appearances_while_preserving_off
             .child(Switch::new(true).track_on_color(CUSTOM).disabled(true).build(&k).key("compact-dis"))
             .child(Switch::new(true).web().track_on_color(CUSTOM).build(&k).key("web-on"))
             .child(Switch::new(false).web().track_on_color(CUSTOM).build(&k).key("web-off"))
+            .child(Switch::new(true).web().track_on_color(CUSTOM).disabled(true).build(&k).key("web-dis"))
             .child(Switch::new(true).standard().track_on_color(CUSTOM).build(&k).key("std-on"))
             .child(Switch::new(false).standard().track_on_color(CUSTOM).build(&k).key("std-off"))
             .child(
@@ -204,9 +205,12 @@ fn track_on_color_overrides_checked_fill_across_appearances_while_preserving_off
 
     assert_eq!(ctrl("compact-on").fill, CUSTOM);
     assert_eq!(ctrl("compact-off").fill, k.c.layer_04);
+    assert_eq!(ctrl("compact-dis").fill, k.c.bg_accent);
     assert!(ctrl("compact-dis").layer_opacity < 0.7);
     assert_eq!(ctrl("web-on").fill, CUSTOM);
     assert_eq!(ctrl("web-off").fill, k.c.layer_04);
+    assert_eq!(ctrl("web-dis").fill, k.c.bg_accent);
+    assert!(ctrl("web-dis").layer_opacity < 0.7);
     assert_eq!(ctrl("std-on").fill, CUSTOM);
     assert_eq!(ctrl("std-on").border_color, Some(CUSTOM));
     assert_eq!(ctrl("std-off").fill, k.c.surface_base);

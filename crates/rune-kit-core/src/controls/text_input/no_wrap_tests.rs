@@ -193,9 +193,10 @@ fn kit_text_controls_forward_physical_input_and_drop_when_disabled() {
     let mut rt = Runtime::new(State::default(), view, (320.0, 320.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    for suffix in ["ti/value/input", "ta/input", "tf/wrapper/input", "dis/value/input"] {
-        let path = find_path(&rt, suffix).path;
-        rt.update(move |_, tx| tx.focus(&path, false));
+    for scope in ["ti", "ta", "tf", "dis"] {
+        rt.update(|_, tx| tx.blur());
+        rt.frame(0.0);
+        rt.update(move |_, tx| tx.focus_in(scope, "input", false));
         rt.frame(0.0);
         rt.physical_input(PhysicalInput::Key {
             key: PhysicalKeyCode::KeyA,

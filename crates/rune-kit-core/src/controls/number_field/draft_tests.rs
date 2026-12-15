@@ -147,7 +147,7 @@ fn kit_number_field_parity_setters_escape_revert_and_preserve_invalid_draft() {
             .child(
                 NumberField::new(&s.nf)
                     .label("Limit")
-                    .range(1.0..=20.0)
+                    .range(10.0..=20.0)
                     .allow_empty(false)
                     .required(true)
                     .preserve_invalid_draft(true)
@@ -170,26 +170,19 @@ fn kit_number_field_parity_setters_escape_revert_and_preserve_invalid_draft() {
     }
 
     let mut rt = Runtime::new(
-        App { nf: NumberFieldState::new(Some(8.0)), ext: Some(8.0), commits: vec![] },
+        App { nf: NumberFieldState::new(Some(15.0)), ext: Some(15.0), commits: vec![] },
         view,
         (240.0, 120.0),
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
 
-    let input_path = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.path.ends_with("limit/value/input"))
-        .expect("limit/value/input")
-        .path;
     let tree = rt.accessibility_json();
     let spin = find_a11y(find_a11y(&tree, "limit").unwrap(), "input").unwrap();
     assert!(spin["states"].as_array().unwrap().iter().any(|s| s == "required"));
 
-    // Focus, type out-of-bounds "999999" (capped at 5 chars by input_budget -> "99999"), press Enter.
-    let p = input_path.clone();
-    rt.update(move |_, tx| tx.focus(&p, false));
+    // Focus via focus_in, type out-of-bounds "999999" (capped at 5 chars -> "99999"), press Enter.
+    rt.update(|_, tx| tx.focus_in("limit", "input", false));
     rt.frame(0.0);
     rt.update(|s, _| s.nf.edit_mut().replace_text(""));
     rt.frame(0.0);
@@ -205,20 +198,19 @@ fn kit_number_field_parity_setters_escape_revert_and_preserve_invalid_draft() {
     assert!(rt.state.nf.is_invalid());
     assert!(rt.state.commits.is_empty());
 
-    // Blur keeps invalid draft across frames while controlled_value still matches 8.0.
+    // Blur keeps invalid draft across frames while controlled_value still matches 15.0.
     rt.update(|_, tx| tx.focus("away", true));
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.nf.text(), "99999");
     assert!(rt.state.nf.is_invalid());
 
-    // Refocus and press Escape -> reverts to "8" without committing.
-    let p = input_path;
-    rt.update(move |_, tx| tx.focus(&p, false));
+    // Refocus and press Escape -> reverts to "15" without committing.
+    rt.update(|_, tx| tx.focus_in("limit", "input", false));
     rt.frame(0.0);
     rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.nf.text(), "8");
+    assert_eq!(rt.state.nf.text(), "15");
     assert!(!rt.state.nf.is_invalid());
     assert!(rt.state.commits.is_empty());
 }
