@@ -14,15 +14,15 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::sync::Arc;
 
 #[cfg(test)]
 use serde_json::json;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::window::Window;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::runtime::Waker;
 #[cfg(test)]
 use crate::{Runtime, Shortcut};
@@ -59,16 +59,16 @@ pub(crate) use win32::{Turns, enter_menu_loop, layout, turns};
 /// Platforms without native menus: nothing opens, so every request answers `None` at once.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod host {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     use super::{Arc, Rc, Session, Show, Waker, Window};
     pub(super) const SUPPORTED: bool = false;
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(super) type Tracking = ();
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(super) fn show(_: &Arc<Window>, _: Show, _: bool, _: Rc<Session>, _: Option<Waker>) -> bool { false }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(super) fn stop(_: Tracking) {}
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(super) fn start(_: Waker) {}
 }
 
@@ -77,7 +77,7 @@ mod host {
 /// instead.
 pub fn popup_menu_supported() -> bool { host::SUPPORTED }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[allow(clippy::type_complexity)]
 struct PopupMenuHooks {
     start: fn(Waker),
@@ -89,19 +89,19 @@ struct PopupMenuHooks {
     will_suppress_left_mouse_down: fn(&objc2_app_kit::NSEvent) -> bool,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 static POPUP_MENU_HOOK: crate::runtime::hooks::HookSlot<PopupMenuHooks> = crate::runtime::hooks::HookSlot::new();
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 static PENDING_TURN: std::sync::Mutex<Option<Waker>> = std::sync::Mutex::new(None);
 
 /// Registers the native pop-up menu host hooks on first `PopupMenu` or `Tx::popup_menu*` use.
 #[inline]
 pub(crate) fn register_popup_menu() {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     if POPUP_MENU_HOOK.get().is_none() { register_popup_menu_cold(); }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cold]
 #[inline(never)]
 fn register_popup_menu_cold() {
@@ -120,7 +120,7 @@ pub(crate) fn popup_menu_hook_registered() -> bool { POPUP_MENU_HOOK.get().is_so
 /// The event loop starts. `turn` runs its idle turn (due timers, overlays), for a platform whose
 /// menus hold the event loop in a modal loop of their own while they track (including Win32
 /// system titlebar menus and native menu bars).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn start(turn: Waker) {
     *crate::sync::lock_unpoisoned(&PENDING_TURN) = Some(turn.clone());
     if let Some(h) = POPUP_MENU_HOOK.get() { (h.start)(turn); }
@@ -301,7 +301,7 @@ impl Show {
 /// menu is `Opening` until the platform puts it up, `Open` while it tracks, and ends
 /// `Resolved` with its answer, or `Cancelled` when its window goes away first. A cancelled
 /// menu never opens (or stops tracking), and its answer is dropped.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub(crate) enum Phase {
@@ -316,14 +316,14 @@ pub(crate) enum Phase {
 }
 
 /// One native menu, from the host handing it over until its answer is read.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 pub(crate) struct Session {
     phase: RefCell<Phase>,
 }
 
 // Only macOS and Windows open menus; elsewhere every request answers `None` before a session.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 impl Session {
     /// `Opening` → `Open`, as the menu comes up. False when it was cancelled first.
@@ -376,7 +376,7 @@ impl Session {
 
 /// One window's native menu: opens what its runtime asks for, and hands the answer back after
 /// `wake` brings the host to its inbox.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 pub(crate) struct Presenter {
     /// Type-erased `Rc<Session>` so dropping an unused `Presenter` never generates drop glue
@@ -385,7 +385,7 @@ pub(crate) struct Presenter {
     wake: Option<Waker>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl Presenter {
     pub(crate) fn new(wake: Waker) -> Self { Self { session: None, wake: Some(wake) } }
 
@@ -532,7 +532,7 @@ impl Presenter {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl Drop for Presenter {
     fn drop(&mut self) { self.stop(); }
 }

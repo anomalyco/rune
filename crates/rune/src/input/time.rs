@@ -20,7 +20,7 @@ pub fn last_input() -> Option<Instant> { LAST.with(Cell::get) }
 /// Records `at` as the latest live input dispatch time for [`last_input`].
 pub(crate) fn record_last(at: Instant) { LAST.with(|c| c.set(Some(at))); }
 
-/// A scope for live host input delivered outside a winit [`WindowEvent`](winit::event::WindowEvent)
+/// A scope for live host input delivered outside a winit `WindowEvent`
 /// (native file drag-and-drop steps, Wayland layer-shell input, browser DOM input), stamped now
 /// and recorded for [`last_input`].
 pub(crate) fn arrived_now() -> Scope {
@@ -56,6 +56,7 @@ impl Drop for Scope {
 }
 
 /// The input events whose handlers see an arrival time.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Key,
@@ -68,6 +69,7 @@ enum Kind {
     Files,
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl Kind {
     fn of(event: &winit::event::WindowEvent) -> Option<Self> {
         use winit::event::WindowEvent as E;
@@ -87,6 +89,7 @@ impl Kind {
 
 /// A scope for dispatching `event` when it is input, holding when it arrived: on macOS the
 /// timestamp of the `NSEvent` AppKit is dispatching, when it is that kind of event; else now.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn arrived(event: &winit::event::WindowEvent) -> Option<Scope> {
     let kind = Kind::of(event)?;
     if let Some(given) = person_input(event) {
@@ -101,6 +104,7 @@ pub(crate) fn arrived(event: &winit::event::WindowEvent) -> Option<Scope> {
 /// pressed, a wheel turned, a touch begun, a gesture or a file dropped. A window that shows under
 /// the pointer gets moves, and modifier syncs as it takes focus, without anyone acting: those
 /// don't count, nor do synthetic key presses or a file dragged over.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn person_input(event: &winit::event::WindowEvent) -> Option<&'static str> {
     use winit::event::{ElementState, TouchPhase, WindowEvent as E};
     Some(match event {

@@ -615,6 +615,7 @@ pub use quit::{
     QuitCleanup, QuitCleanupStatus, QuitReason, fast_exit, fast_exit_hide_after_last, orderly_exit,
     quit_reason, quitting, session_ending, spawn_relaunch,
 };
+pub use raw_window_handle;
 pub use render::gpu_events::{GpuEvent, gpu_ready_instant, on_gpu};
 pub use render::{
     ELEMENT_SHADER_PRELUDE_WGSL, Gpu, GpuLossPolicy, GpuResourceBytes, GpuResourceClass,
@@ -767,7 +768,6 @@ pub use windows::{
     ResizeAnchor, ResizeEdge, ResizeEdges, RunOptions, SharedWindowSpec, TransientOutcome,
     TransientParent, WindowOptions, WindowPlacement, WindowSpec, WindowsWindowOptions, open_window,
 };
-pub use winit::raw_window_handle;
 
 /// Exports the Android JNI entry point (`JNI_OnLoad`) for a Rune app compiled as a `cdylib`.
 ///

@@ -6,11 +6,16 @@
 use std::cell::RefCell;
 #[cfg(any(target_os = "windows", all(target_os = "linux", x11)))]
 use std::sync::Mutex;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use std::sync::{Arc, Weak};
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::event_loop::ActiveEventLoop;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::monitor::MonitorHandle;
-use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::window::Window;
 
 use crate::windows::Display;
@@ -20,11 +25,12 @@ pub(crate) mod edr;
 #[path = "displays/watch.rs"]
 mod watch;
 pub use watch::DisplayEvent;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use watch::DisplayWatch;
 
 thread_local! {
     /// The native windows made on this thread, to read monitors from.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     static WINDOWS: RefCell<Vec<Weak<Window>>> = const { RefCell::new(Vec::new()) };
     /// The displays last read, for calls while no window is open.
     static LAST: RefCell<Vec<Display>> = const { RefCell::new(Vec::new()) };
@@ -87,12 +93,14 @@ pub(crate) fn primary_display_metrics() -> PrimaryDisplayMetrics {
 /// Forgets the previous run's windows and displays, at the start of a run.
 #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
 pub(crate) fn reset() {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     WINDOWS.with(|windows| windows.borrow_mut().clear());
     LAST.with(|last| last.borrow_mut().clear());
     reset_primary_metrics();
 }
 
 /// Lets `displays()` read monitors from `window` while it is open.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn track(window: &Arc<Window>) {
     WINDOWS.with(|windows| {
         let mut windows = windows.borrow_mut();
@@ -153,10 +161,17 @@ impl Drop for DisplaysGuard {
 /// last read: the factory's list, or the headless run's virtual desktop. On another thread it
 /// is empty.
 pub fn displays() -> Vec<Display> {
-    let window = WINDOWS.with(|windows| windows.borrow().iter().find_map(Weak::upgrade));
-    match window {
-        Some(window) => collect(&*window),
-        None => LAST.with(|last| last.borrow().clone()),
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let window = WINDOWS.with(|windows| windows.borrow().iter().find_map(Weak::upgrade));
+        match window {
+            Some(window) => collect(&*window),
+            None => LAST.with(|last| last.borrow().clone()),
+        }
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        LAST.with(|last| last.borrow().clone())
     }
 }
 
@@ -240,6 +255,7 @@ fn platform_primary_display_scale() -> Option<f32> {
 }
 
 /// What monitors are read from: the event loop at launch, a window afterwards.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) trait Monitors: HasDisplayHandle {
     fn monitors(&self) -> Vec<MonitorHandle>;
     fn primary(&self) -> Option<MonitorHandle>;
@@ -248,6 +264,7 @@ pub(crate) trait Monitors: HasDisplayHandle {
     }
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl Monitors for ActiveEventLoop {
     fn monitors(&self) -> Vec<MonitorHandle> { self.available_monitors().collect() }
     fn primary(&self) -> Option<MonitorHandle> { self.primary_monitor() }
@@ -255,12 +272,14 @@ impl Monitors for ActiveEventLoop {
     fn wayland(&self) -> bool { super::is_wayland(self) }
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl Monitors for Window {
     fn monitors(&self) -> Vec<MonitorHandle> { self.available_monitors().collect() }
     fn primary(&self) -> Option<MonitorHandle> { self.primary_monitor() }
 }
 
 /// Reads the displays from `source` and keeps them as the last read.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn collect(source: &impl Monitors) -> Vec<Display> {
     let displays = read(source);
     remember(&displays);
@@ -292,6 +311,7 @@ pub(crate) fn resolve_monitor_geometry(
     }
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn display_from_monitor_id(
     monitor: MonitorHandle,
     id: crate::DisplayId,
@@ -323,6 +343,7 @@ fn display_from_monitor_id(
 ///
 /// Returns `None` when the window is not on any monitor yet (for example on Wayland before the
 /// compositor maps the surface onto an output, or on web).
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(super) fn for_window(window: &Window) -> Option<Display> {
     let monitor = window.current_monitor()?;
     let wayland = window.wayland();
@@ -371,6 +392,7 @@ pub(super) fn read_from_wayland_watch(
         .collect()
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(super) fn read(source: &impl Monitors) -> Vec<Display> {
     let wayland = source.wayland();
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

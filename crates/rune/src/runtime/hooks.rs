@@ -20,7 +20,7 @@ use super::*;
 mod edit;
 mod grid;
 mod icon;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod overlay;
 mod selection;
 mod shader;
@@ -42,10 +42,7 @@ pub(crate) use edit::{
     a11y_long_field_lines_box_print, a11y_split_lines_for_spelling,
     a11y_split_lines_for_spelling_with, a11y_uses_long_field, register_edit, spell_revision,
 };
-#[cfg_attr(
-    any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
-    allow(unused_imports)
-)]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use edit::{
     host_ime, ime_blur_cleanup, ime_take_direct_commit, ime_take_key_commands,
     key_commands_from_macos_selectors, sync_ime,
@@ -67,7 +64,7 @@ pub(in crate::runtime) use icon::{
 };
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use overlay::overlay;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use overlay::{
     connect_overlay_batch, has_pending_overlays, overlay_registered, register_overlay,
     take_pending_overlays,
@@ -91,7 +88,7 @@ pub(in crate::runtime) use selection::selection;
 pub(in crate::runtime) use selection::{apply_frozen_in_flatten, apply_frozen_offscreen};
 #[cfg(target_os = "macos")]
 pub(crate) use shell::share_forget_native;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use shell::share_show_in_window;
 #[cfg(test)]
 pub(crate) use shell::{clipboard_registered, native_menu_registered, shortcuts_registered};

@@ -213,7 +213,9 @@ pub(crate) use scroll::x::LINE_POINTS;
 pub(crate) use scroll::trackpad::NATIVE_DEFAULT as NATIVE_TRACKPAD_MOMENTUM;
 #[cfg(test)]
 pub(crate) use scroll::x::wheel_delta;
-pub(crate) use scroll::x::{SHIFT_TURNS_WHEEL, wheel_delta_routed};
+pub(crate) use scroll::x::SHIFT_TURNS_WHEEL;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) use scroll::x::wheel_delta_routed;
 use scroll::{
     bottom as scroll_bottom, edge as scroll_edge, fling as scroll_fling, mode as scroll_mode,
     nudge as scroll_nudge,

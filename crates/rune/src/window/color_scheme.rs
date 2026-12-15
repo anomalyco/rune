@@ -92,7 +92,7 @@ impl ColorScheme {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl ColorScheme {
     /// Maps this scheme to winit's `Option<Theme>` (`None` follows the system).
     pub(crate) const fn winit_theme(self) -> Option<winit::window::Theme> {
@@ -131,7 +131,7 @@ pub(crate) fn set_app_color_scheme_state(scheme: ColorScheme) {
 }
 
 /// Platform rules for turning a window/app [`ColorScheme`] pair into winit's `Option<Theme>`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ThemePlatform {
@@ -150,7 +150,7 @@ pub(crate) enum ThemePlatform {
 }
 
 /// Resolves the winit `Option<Theme>` to apply to a native window on `platform`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) const fn window_theme_for_platform(
     window: ColorScheme,
     app: ColorScheme,
@@ -171,7 +171,7 @@ pub(crate) const fn window_theme_for_platform(
 
 /// Deduplicating tracker for applying a window's effective winit theme only when it changes.
 /// Used by native hosts and unit-tested behind a fake sink.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn sync_window_theme(
     applied: &mut Option<winit::window::Theme>,
     target: Option<winit::window::Theme>,
@@ -279,7 +279,7 @@ impl MacSystemDarkCache {
 /// Resolves a window's initial `system_dark` value from `--theme`, an authoritative OS
 /// appearance reading (used on Linux, macOS, and Windows so `ColorScheme` overrides never mask
 /// the OS preference), and winit's `Window::theme` fallback when unavailable, defaulting to dark (`true`).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn resolve_window_dark(
     theme_arg: Option<&str>,
     os_dark: Option<bool>,
@@ -297,7 +297,7 @@ pub(crate) fn resolve_window_dark(
 /// `NSApp.effectiveAppearance` / `AppleInterfaceStyle` or Windows `AppsUseLightTheme`), it
 /// takes precedence over `event_theme` so app/window `ColorScheme` overrides never overwrite
 /// `Cx::system_dark()`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) const fn resolve_theme_changed_dark(
     os_dark: Option<bool>,
     event_theme: winit::window::Theme,
