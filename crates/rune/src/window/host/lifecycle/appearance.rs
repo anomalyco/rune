@@ -144,8 +144,8 @@ impl Host {
             );
             let gpu_info = self.gpu.as_ref().map(|(gpu, _)| gpu.adapter.get_info());
             let device_type = gpu_info.as_ref().map(|info| info.device_type);
-            let swapchain = if gpu_info.as_ref().is_some_and(|info| info.backend != wgpu::Backend::Dx12) {
-                wgpu::Dx12SwapchainKind::DxgiFromHwnd
+            let swapchain = if gpu_info.as_ref().is_some_and(|info| info.backend != rune_gpu::Backend::Dx12) {
+                rune_gpu::Dx12SwapchainKind::DxgiFromHwnd
             } else {
                 crate::render::Gpu::dx12_swapchain_kind()
             };
@@ -245,7 +245,7 @@ impl Host {
             let cpu_painter = false;
             let alpha_mode = w.surface.is_some().then_some(w.config.alpha_mode);
             let translucent_gpu = !cpu_painter
-                && matches!(alpha_mode, Some(m) if m != wgpu::CompositeAlphaMode::Opaque);
+                && matches!(alpha_mode, Some(m) if m != rune_gpu::CompositeAlphaMode::Opaque);
             let surface_can_translucent = if transparent {
                 translucent_gpu
             } else if !cpu_painter
@@ -282,7 +282,7 @@ impl Host {
                 return;
             };
             let scale = w.window.scale_factor() as f32;
-            let csd_radius = if !borderless && w.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque {
+            let csd_radius = if !borderless && w.config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque {
                 winit::platform::wayland::WindowExtWayland::content_corner_radius(&*w.window)
             } else {
                 0.0

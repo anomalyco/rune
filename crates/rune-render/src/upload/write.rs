@@ -52,7 +52,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn write_instances(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &Staging,
         instances: &[Instance],
         is_ui: bool,

@@ -42,7 +42,7 @@ embedded-mono = ["rune-text/embedded-mono"]
 # returns `None`, and task work runs in 8 ms timer slices. No effect on native targets.
 jspi = ["rune-core/jspi"]
 # Fall back to WebGL2 on wasm32 when WebGPU is unavailable.
-webgl = ["wgpu/webgl", "rune-render/webgl"]
+webgl = ["rune-gpu/webgl", "rune-render/webgl"]
 # Agent tooling in release builds: `--snap`, `--tree`, `--script`, `--trace`, `--strip`, `--video`,
 # `--html`, `--desktop`, `--native --trace` and the other dev flags `run` takes from the command line
 # (README, "Agent tooling"), plus auto-enabling interaction timing from a loopback
@@ -73,7 +73,7 @@ segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 # Headless benchmark instrumentation; ordinary builds contain no phase clocks.
 frame-profile = ["tooling", "rune-render/frame-profile"]
 # A measuring build's heap dumps (procwatch's `alloc-sites`) also list the GPU device's allocations.
-alloc-sites = ["procwatch/alloc-sites", "wgpu/counters", "rune-render/alloc-sites"]
+alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render/alloc-sites"]
 # Native Open, Save and folder dialogs: rfd / AppKit NSOpenPanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over zbus on Linux.
 native-file-dialog = ["dep:rfd", "dbus"]
 hot = ["dep:subsecond", "dep:dioxus-devtools", "devtools"]
@@ -290,7 +290,7 @@ metal-wgsl-compiler = ["rune-gpu/metal-wgsl-compiler", "rune-render/metal-wgsl-c
 # and `wgpu::Instance::new` fallback alongside `metal-backend`. Off (with `metal-backend` on),
 # Apple builds omit `wgpu-hal/metal` and duplicate wgpu metallibs and construct only Rune's native
 # `Dispatch*::Custom` Metal backend so Thin LTO strips `wgpu-core` and `wgpu-hal`.
-wgpu-metal-fallback = ["wgpu/metal", "metal-wgsl-compiler", "rune-gpu/wgpu-metal-fallback", "rune-media?/wgpu-metal-fallback", "rune-render/wgpu-metal-fallback"]
+wgpu-metal-fallback = ["metal-wgsl-compiler", "rune-gpu/wgpu-metal-fallback", "rune-media?/wgpu-metal-fallback", "rune-render/wgpu-metal-fallback"]
 # Every window and overlay exposes its elements to the OS accessibility API through AccessKit:
 # UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, AccessibilityNodeProvider
 # on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
@@ -303,9 +303,9 @@ baseline-taffy = ["rune-taffy/baseline-taffy"]
 # Enable from `[dev-dependencies]` only.
 test-support = []
 # Live GPU resource counters (`Device::get_internal_counters`) for upload tests and `upload_bench`.
-test-gpu-counters = ["wgpu/counters", "rune-render/test-gpu-counters"]
+test-gpu-counters = ["rune-gpu/test-gpu-counters", "rune-render/test-gpu-counters"]
 # GPU-free wgpu noop backend for Linux surface-failure and device-loss tests.
-test-gpu-noop = ["wgpu/noop", "rune-render/test-gpu-noop"]
+test-gpu-noop = ["rune-gpu/test-gpu-noop", "rune-render/test-gpu-noop"]
 # The CoreText pixel comparison harness (`text::pixel_compare`) and its
 # `--example coretext_compare`: a development tool, off in every app build.
 text-compare = ["png", "json"]
@@ -334,8 +334,6 @@ rune-taffy = { workspace = true }
 rune-text = { workspace = true }
 rune-transfer = { workspace = true }
 raw-window-handle = { workspace = true }
-# Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
-wgpu = { workspace = true, features = ["std", "wgsl"] }
 taffy = { workspace = true, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
 parley = { workspace = true, features = ["std"] }
 bytemuck = { workspace = true }
@@ -357,7 +355,6 @@ wasm-bindgen-futures = { workspace = true }
 js-sys = { workspace = true }
 console_error_panic_hook = "0.1"
 serde_json = { workspace = true }
-wgpu = { workspace = true, features = ["webgpu"] }
 web-sys = { workspace = true, features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "CssStyleDeclaration", "MediaQueryList", "Node", "console"] }
 
 # Metal on macOS and iOS: present timing and system materials on macOS.
@@ -408,10 +405,6 @@ rune-window = { workspace = true, features = ["windows"] }
 windows = { workspace = true, features = ["Foundation", "UI_ViewManagement", "Win32_Foundation", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition", "Win32_Graphics_DirectManipulation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 # `#[windows::core::implement]` (the OLE drop target, `platform::win32::drop_target`) names this crate.
 windows-core = { workspace = true }
-# D3D12 alone: a machine without a hardware D3D12 adapter draws on WARP, D3D12's own software
-# adapter. Vulkan was only that fallback here, and it compiled in `ash`, `libloading` and the
-# Vulkan backend.
-wgpu = { workspace = true, features = ["dx12"] }
 # accesskit_windows as published plus `vendor/accesskit_windows.patch`: headings and landmarks
 # reach UI Automation (HeadingLevel, LandmarkType, LocalizedLandmarkType), which Narrator's and
 # NVDA's heading and landmark navigation read; a field past Rune's 64 KiB text-run limit keeps its
@@ -436,8 +429,6 @@ accesskit_android = { version = "0.10", optional = true }
 # Raw JNI and Android NDK bindings for `platform::android`.
 jni-sys = "0.3"
 ndk-sys = "0.6"
-# Android emulators and older drivers may expose GLES without Vulkan.
-wgpu = { workspace = true, features = ["gles"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 async-channel = { version = "2", optional = true }
@@ -446,10 +437,6 @@ async-io = { version = "2", optional = true }
 futures-lite = { version = "2", default-features = false, features = ["std"], optional = true }
 libc = { workspace = true }
 zbus = { version = "5.19", default-features = false, features = ["async-io"], optional = true }
-
-# wgpu's Vulkan backend everywhere but Windows (D3D12 above) and Apple (Metal above).
-[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
-wgpu = { workspace = true, features = ["vulkan"] }
 
 [dev-dependencies]
 # Binary16 assertions in unit tests (production f16 helpers live in `rune-paint`).

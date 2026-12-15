@@ -317,14 +317,14 @@ fn callback_closing_overlay_hides_immediately_and_requeue_during_close_is_bounde
 }
 
 fn rest_static_overlay(overlay: &mut Overlay<State>, wakes: &AtomicUsize) {
-    let cfg = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+    let cfg = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 40,
         height: 20,
-        present_mode: wgpu::PresentMode::Fifo,
+        present_mode: rune_gpu::PresentMode::Fifo,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
+        alpha_mode: rune_gpu::CompositeAlphaMode::PreMultiplied,
         view_formats: vec![],
         color_space: Default::default(),
     };

@@ -175,7 +175,7 @@ pub(super) fn run_shuttered_frame(
             }
             let opacity = win.app.overlay_opacity();
             let raw = state.cpu.as_mut().unwrap().compose_bgra(win.app.rt(), sub_t, sub_dt, state.dark, opacity);
-            state.shutter_accum.accumulate_raw(&raw, wgpu::TextureFormat::Bgra8Unorm, true, true);
+            state.shutter_accum.accumulate_raw(&raw, rune_gpu::TextureFormat::Bgra8Unorm, true, true);
             continue;
         }
         let (mut encoder, comp_animating, capture_batch) = {
@@ -241,7 +241,7 @@ pub(super) fn run_shuttered_frame(
                 let captures = win.app.rt_mut().take_frame_captures();
                 if !captures.is_empty() {
                     let src_texture = g.alpha.as_ref().map_or(out_texture, |a| a.texture());
-                    let can_copy = src_texture.usage().contains(wgpu::TextureUsages::COPY_SRC);
+                    let can_copy = src_texture.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
                     crate::frame::capture::encode_gpu_captures(
                         &g.gpu.device,
                         &mut encoder,
@@ -378,7 +378,7 @@ pub(super) fn run_shuttered_frame(
             let rgba8 = need_rgba8.then(|| state.shutter_accum.resolve_srgb_rgba8());
             let (target_format, srgb_blend) = match state.gpu.as_ref() {
                 Some(g) => (g.target_format, g.renderer.srgb_blend()),
-                None => (wgpu::TextureFormat::Bgra8Unorm, true),
+                None => (rune_gpu::TextureFormat::Bgra8Unorm, true),
             };
             let color = encode.color_info(target_format, srgb_blend);
             let frame = crate::tooling::record::DecodedFrame { rgba8, rgba16le, color };
@@ -412,12 +412,12 @@ pub(super) fn run_shuttered_frame(
                 g.gpu.queue.write_texture(
                     upload_dst.as_image_copy(),
                     &bytes,
-                    wgpu::TexelCopyBufferLayout {
+                    rune_gpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(wp * bpp),
                         rows_per_image: None,
                     },
-                    wgpu::Extent3d { width: wp, height: hp, depth_or_array_layers: 1 },
+                    rune_gpu::Extent3d { width: wp, height: hp, depth_or_array_layers: 1 },
                 );
                 g.gpu.device.create_command_encoder(&Default::default())
             };

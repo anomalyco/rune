@@ -40,9 +40,9 @@ fn layer_core() -> Option<(Retained<AnyObject>, Box<super::LayerHostCore>, (f32,
 
 /// Polls Metal work to completion before and after presenting so tight test loops retire frames cleanly.
 fn draw_frame<S: 'static>(host: &mut LayerHost<S>) -> super::EmbedFrame {
-    let _ = host.core.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    let _ = host.core.gpu.device.poll(rune_gpu::PollType::wait_indefinitely());
     let frame = host.frame();
-    let _ = host.core.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    let _ = host.core.gpu.device.poll(rune_gpu::PollType::wait_indefinitely());
     frame
 }
 
@@ -119,15 +119,15 @@ fn layer_host_compositor_receives_instance_and_adapter_on_main(_mtm: MainThreadM
     #[derive(Default)]
     struct Seen {
         has_instance: bool,
-        adapter_info: Option<wgpu::AdapterInfo>,
-        device_info: Option<wgpu::AdapterInfo>,
+        adapter_info: Option<rune_gpu::AdapterInfo>,
+        device_info: Option<rune_gpu::AdapterInfo>,
     }
     struct HostProbe(Arc<Mutex<Seen>>);
     impl Compositor<()> for HostProbe {
         fn render(&mut self, f: &mut Frame<'_, ()>) {
             let mut seen = self.0.lock().unwrap();
             seen.has_instance = f.instance().is_some();
-            seen.adapter_info = f.adapter().map(wgpu::Adapter::get_info);
+            seen.adapter_info = f.adapter().map(rune_gpu::Adapter::get_info);
             seen.device_info = Some(f.device.adapter_info());
             f.restore_device_callbacks();
             f.draw_ui();
@@ -259,7 +259,7 @@ fn layer_host_default_enforces_opaque_metal_layer_across_resize_on_main(_mtm: Ma
     assert_eq!(host.runtime().clear_color()[3], 1.0);
     assert_eq!(
         host.core.surface.as_ref().expect("attached").config.alpha_mode,
-        wgpu::CompositeAlphaMode::Opaque,
+        rune_gpu::CompositeAlphaMode::Opaque,
     );
     assert!(is_opaque(), "default LayerHost must configure CAMetalLayer.isOpaque = YES");
     assert!(host.frame().drew);
@@ -269,7 +269,7 @@ fn layer_host_default_enforces_opaque_metal_layer_across_resize_on_main(_mtm: Ma
     assert!(!host.runtime().transparent());
     assert_eq!(
         host.core.surface.as_ref().expect("attached").config.alpha_mode,
-        wgpu::CompositeAlphaMode::Opaque,
+        rune_gpu::CompositeAlphaMode::Opaque,
     );
     assert!(is_opaque(), "resize must preserve CAMetalLayer.isOpaque = YES for default LayerHost");
 
@@ -356,7 +356,7 @@ fn layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_l
         assert!(!host.runtime().core().text.atlas.lcd, "{stage}: transparent surface must not enable LCD text");
         let alpha_mode = host.core.surface.as_ref().expect("attached").config.alpha_mode;
         assert!(
-            matches!(alpha_mode, wgpu::CompositeAlphaMode::PreMultiplied | wgpu::CompositeAlphaMode::PostMultiplied),
+            matches!(alpha_mode, rune_gpu::CompositeAlphaMode::PreMultiplied | rune_gpu::CompositeAlphaMode::PostMultiplied),
             "{stage}: expected transparent alpha mode, got {alpha_mode:?}",
         );
         assert!(!is_opaque(layer), "{stage}: CAMetalLayer.isOpaque must stay NO");
@@ -766,7 +766,7 @@ fn layer_host_prestep_backdrop_blur_and_srgb_blend_switch_present_cleanly_on_mai
     assert!(!host.runtime().srgb_blend() && !host.core.renderer.srgb_blend());
     let attached = host.core.surface.as_ref().expect("attached");
     assert!(attached.config.format.is_srgb(), "linear blend requires an sRGB-encoding surface");
-    assert!(attached.config.usage.contains(wgpu::TextureUsages::COPY_SRC) && !framebuffer_only());
+    assert!(attached.config.usage.contains(rune_gpu::TextureUsages::COPY_SRC) && !framebuffer_only());
 
     drop(host);
     drop(layer);

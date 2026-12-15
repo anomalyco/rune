@@ -77,7 +77,7 @@ fn drop_cancels_in_flight_worker_and_joins_before_returning() {
     let exited_w = Arc::clone(&worker_exited);
 
     let mut state = PinnedState::default();
-    assert!(state.spawn(wgpu::TextureFormat::Bgra8Unorm, move |cancel, sent| {
+    assert!(state.spawn(rune_gpu::TextureFormat::Bgra8Unorm, move |cancel, sent| {
         let _mark = ExitMark(exited_w);
         let built = compile_slots(7, &cancel, |index| {
             slots_w.fetch_add(1, Ordering::AcqRel);
@@ -132,7 +132,7 @@ fn drop_joins_previously_cancelled_draining_workers() {
     let e2 = Arc::clone(&exited2);
 
     let mut state = PinnedState::default();
-    assert!(state.spawn(wgpu::TextureFormat::Bgra8Unorm, move |cancel, _sent| {
+    assert!(state.spawn(rune_gpu::TextureFormat::Bgra8Unorm, move |cancel, _sent| {
         let _mark = ExitMark(e1);
         s1_tx.send(()).ok();
         while !cancel.load(Ordering::Acquire) {
@@ -142,7 +142,7 @@ fn drop_joins_previously_cancelled_draining_workers() {
     s1_rx.recv().expect("worker 1 started");
 
     // Replacing the active worker cancels worker 1 into `draining` without blocking.
-    assert!(state.spawn(wgpu::TextureFormat::Rgba16Float, move |cancel, _sent| {
+    assert!(state.spawn(rune_gpu::TextureFormat::Rgba16Float, move |cancel, _sent| {
         let _mark = ExitMark(e2);
         s2_tx.send(()).ok();
         while !cancel.load(Ordering::Acquire) {
@@ -161,7 +161,7 @@ fn drop_joins_previously_cancelled_draining_workers() {
 fn drop_ignores_worker_panic_without_propagating() {
     let (started_tx, started_rx) = mpsc::channel();
     let mut state = PinnedState::default();
-    assert!(state.spawn(wgpu::TextureFormat::Bgra8Unorm, move |_cancel, _sent| {
+    assert!(state.spawn(rune_gpu::TextureFormat::Bgra8Unorm, move |_cancel, _sent| {
         started_tx.send(()).ok();
         panic!("simulated pinned-pipeline compile panic");
     }));
@@ -281,8 +281,8 @@ fn pinned_state_shared_drop_joins_when_last_and_skips_when_sibling_active() {
         }
     }
 
-    let coord = Arc::new(PinnedCoordinator::<Vec<Option<wgpu::RenderPipeline>>>::new());
-    let key = PinnedKey { format: wgpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
+    let coord = Arc::new(PinnedCoordinator::<Vec<Option<rune_gpu::RenderPipeline>>>::new());
+    let key = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
     let (started_tx, started_rx) = mpsc::channel();
     let exited = Arc::new(AtomicBool::new(false));
     let exited_w = Arc::clone(&exited);
@@ -444,11 +444,11 @@ const MINIMAL_TEST_WGSL: &str = r#"
 fn cloned_shader_handle_keeps_ir_guard_live_after_original_wrapper_drops() {
     use crate::dxbc::{ShaderIrGuard, Shaders, TrackedShader};
 
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())) else {
         return;
     };
-    let Ok((device, _queue)) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+    let Ok((device, _queue)) = rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())) else {
         return;
     };
 
@@ -463,9 +463,9 @@ fn cloned_shader_handle_keeps_ir_guard_live_after_original_wrapper_drops() {
     })))
     .expect("releaser creates guard");
 
-    let raw = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let raw = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("tracked shader share test"),
-        source: wgpu::ShaderSource::Wgsl(MINIMAL_TEST_WGSL.into()),
+        source: rune_gpu::ShaderSource::Wgsl(MINIMAL_TEST_WGSL.into()),
     });
     let tracked = TrackedShader::with_test_guard(raw, Some(guard));
     let shaders = Shaders { vertex: tracked.clone(), fragment: tracked };
@@ -491,29 +491,29 @@ fn cloned_shader_handle_keeps_ir_guard_live_after_original_wrapper_drops() {
 #[cfg(any(target_os = "android", target_os = "linux"))]
 #[test]
 fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds() {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::VULKAN;
-    let instance = wgpu::Instance::new(desc);
-    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+    let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = rune_gpu::Backends::VULKAN;
+    let instance = rune_gpu::Instance::new(desc);
+    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())) else {
         return;
     };
-    if adapter.get_info().backend != wgpu::Backend::Vulkan {
+    if adapter.get_info().backend != rune_gpu::Backend::Vulkan {
         return;
     }
-    let Ok((device, _queue)) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+    let Ok((device, _queue)) = rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())) else {
         return;
     };
 
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: Some("ir test"),
         bind_group_layouts: &[],
         immediate_size: 0,
     });
-    let make_shaders_pipeline = |shaders: &crate::dxbc::Shaders, format: wgpu::TextureFormat| {
-        let targets = [Some(wgpu::ColorTargetState {
+    let make_shaders_pipeline = |shaders: &crate::dxbc::Shaders, format: rune_gpu::TextureFormat| {
+        let targets = [Some(rune_gpu::ColorTargetState {
             format,
             blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
+            write_mask: rune_gpu::ColorWrites::ALL,
         })];
         shaders.create_render_pipeline(
             &device,
@@ -522,7 +522,7 @@ fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds()
                 layout: Some(&layout),
                 vertex_entry: Some("vs"),
                 vertex_buffers: &[],
-                primitive: wgpu::PrimitiveState::default(),
+                primitive: rune_gpu::PrimitiveState::default(),
                 fragment_entry: Some("fs"),
                 fragment_constants: &[],
                 targets: &targets,
@@ -530,11 +530,11 @@ fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds()
             },
         )
     };
-    let make_tracked_pipeline = |shader: &crate::dxbc::TrackedShader, format: wgpu::TextureFormat| {
-        let targets = [Some(wgpu::ColorTargetState {
+    let make_tracked_pipeline = |shader: &crate::dxbc::TrackedShader, format: rune_gpu::TextureFormat| {
+        let targets = [Some(rune_gpu::ColorTargetState {
             format,
             blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
+            write_mask: rune_gpu::ColorWrites::ALL,
         })];
         shader.create_render_pipeline(
             &device,
@@ -543,7 +543,7 @@ fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds()
                 layout: Some(&layout),
                 vertex_entry: Some("vs"),
                 vertex_buffers: &[],
-                primitive: wgpu::PrimitiveState::default(),
+                primitive: rune_gpu::PrimitiveState::default(),
                 fragment_entry: Some("fs"),
                 fragment_constants: &[],
                 targets: &targets,
@@ -555,13 +555,13 @@ fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds()
     // 1. Direct capture check: while `pipeline1` still retains `Arc<ShaderModule>` inside
     // wgpu-core, invoking the captured releaser must free the 1 live NagaShader IR payload.
     let (module, releaser) = crate::dxbc::capture_vulkan_ir(|| {
-        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("ir test"),
-            source: wgpu::ShaderSource::Wgsl(MINIMAL_TEST_WGSL.into()),
+            source: rune_gpu::ShaderSource::Wgsl(MINIMAL_TEST_WGSL.into()),
         })
     });
     let raw = crate::dxbc::TrackedShader::untracked(module);
-    let pipeline1 = make_tracked_pipeline(&raw, wgpu::TextureFormat::Rgba8Unorm);
+    let pipeline1 = make_tracked_pipeline(&raw, rune_gpu::TextureFormat::Rgba8Unorm);
     drop(raw);
     let freed = releaser.expect("Vulkan Intermediate shader must be captured")();
     assert_eq!(freed, 1, "pinned pipeline ShaderModule Naga IR must be freed while pipeline stays alive");
@@ -570,11 +570,11 @@ fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds()
     // cleanly for a second unpinned/uncached format after the first `Shaders` dropped.
     let shaders = crate::dxbc::Shaders::from_wgsl(&device, Some("ir test lazy"), MINIMAL_TEST_WGSL);
     assert!(shaders.has_ir_guard(), "Vulkan Shaders::from_wgsl must attach IR release guard");
-    let pipeline2 = make_shaders_pipeline(&shaders, wgpu::TextureFormat::Bgra8Unorm);
+    let pipeline2 = make_shaders_pipeline(&shaders, rune_gpu::TextureFormat::Bgra8Unorm);
     drop(shaders);
 
     let lazy_shaders = crate::dxbc::Shaders::from_wgsl(&device, Some("ir test unpinned"), MINIMAL_TEST_WGSL);
-    let pipeline3 = make_shaders_pipeline(&lazy_shaders, wgpu::TextureFormat::Rgba16Float);
+    let pipeline3 = make_shaders_pipeline(&lazy_shaders, rune_gpu::TextureFormat::Rgba16Float);
     drop(lazy_shaders);
 
     // 3. Cloned `TrackedShader` stage handles must keep Vulkan Naga IR live after the original
@@ -587,11 +587,11 @@ fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds()
     assert!(cloned_vertex.has_ir_guard(), "cloned TrackedShader must retain IR guard");
     assert!(cloned_shaders.has_ir_guard(), "cloned Shaders must retain IR guard");
 
-    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-    let pipeline4 = make_shaders_pipeline(&cloned_shaders, wgpu::TextureFormat::Bgra8Unorm);
+    let validation = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(rune_gpu::ErrorFilter::Internal);
+    let pipeline4 = make_shaders_pipeline(&cloned_shaders, rune_gpu::TextureFormat::Bgra8Unorm);
     drop(cloned_shaders);
-    let pipeline5 = make_tracked_pipeline(&cloned_vertex, wgpu::TextureFormat::Rgba8Unorm);
+    let pipeline5 = make_tracked_pipeline(&cloned_vertex, rune_gpu::TextureFormat::Rgba8Unorm);
     assert!(
         rune_core::task::block_on(internal.pop()).is_none(),
         "cloned shader handle must keep Vulkan Naga IR live after original wrapper drops",

@@ -55,7 +55,7 @@ impl Host {
     pub(in crate::window) fn corner_radius(&self, window: &Win) -> f32 {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.rounds_corners()
-            && window.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque
+            && window.config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque
             && window.native.own_frame
             && self.titlebar.is_none()
         {
@@ -93,10 +93,10 @@ pub(in crate::window) fn radius_in_device_pixels(radius_points: f32, rt: &crate:
 /// that changed its format) when it must.
 pub(in crate::window) fn prepare(
     pass: &mut Option<crate::render::csd_corners::CsdCorners>,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     size: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     radius: f32,
 ) {
     let stale = pass.as_ref().is_some_and(|pass| pass.format() != format);
@@ -112,8 +112,8 @@ pub(in crate::window) fn prepare(
 #[cfg(test)]
 pub(in crate::window) fn draw(
     pass: Option<&crate::render::csd_corners::CsdCorners>,
-    encoder: &mut wgpu::CommandEncoder,
-    target: &wgpu::TextureView,
+    encoder: &mut rune_gpu::CommandEncoder,
+    target: &rune_gpu::TextureView,
     radius: f32,
 ) {
     draw_timed(pass, encoder, target, radius, None);
@@ -122,10 +122,10 @@ pub(in crate::window) fn draw(
 /// Clears outside a window's rounded bottom corners with optional GPU render-pass timestamps.
 pub(in crate::window) fn draw_timed(
     pass: Option<&crate::render::csd_corners::CsdCorners>,
-    encoder: &mut wgpu::CommandEncoder,
-    target: &wgpu::TextureView,
+    encoder: &mut rune_gpu::CommandEncoder,
+    target: &rune_gpu::TextureView,
     radius: f32,
-    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    timestamp_writes: Option<rune_gpu::RenderPassTimestampWrites<'_>>,
 ) {
     if radius <= 0. {
         return;

@@ -135,7 +135,7 @@ pub(super) fn run_linux_with_arg(arg1: Option<&str>, banner: Option<&str>) {
     let cpu_first = rune_core::env::var_os("RUNE_CPU_FIRST");
     let gpu_rx = if should_warm_linux_gpu(has_drm_render_node(), cpu_first.as_deref()) {
         let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
-        crate::warm_gpu_with(wgpu::Features::empty(), move |_dev| {
+        crate::warm_gpu_with(rune_gpu::Features::empty(), move |_dev| {
             tx.send(()).ok();
         });
         Some(rx)

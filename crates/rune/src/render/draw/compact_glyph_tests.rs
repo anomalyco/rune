@@ -76,19 +76,19 @@ fn compact_glyph_abi_size_alignment_and_vertex_layout() {
 
     let layout = compact_glyph_vertex_layout();
     assert_eq!(layout.array_stride, 24);
-    assert_eq!(layout.step_mode, wgpu::VertexStepMode::Instance);
+    assert_eq!(layout.step_mode, rune_gpu::VertexStepMode::Instance);
     assert_eq!(layout.attributes.len(), COMPACT_GLYPH_VERTEX_ATTRS.len());
     assert_eq!(
         (layout.attributes[0].shader_location, layout.attributes[0].offset, layout.attributes[0].format),
-        (0, 0, wgpu::VertexFormat::Float32x4),
+        (0, 0, rune_gpu::VertexFormat::Float32x4),
     );
     assert_eq!(
         (layout.attributes[1].shader_location, layout.attributes[1].offset, layout.attributes[1].format),
-        (1, 16, wgpu::VertexFormat::Uint16x2),
+        (1, 16, rune_gpu::VertexFormat::Uint16x2),
     );
     assert_eq!(
         (layout.attributes[2].shader_location, layout.attributes[2].offset, layout.attributes[2].format),
-        (2, 20, wgpu::VertexFormat::Uint32),
+        (2, 20, rune_gpu::VertexFormat::Uint32),
     );
 
     let g = Instance {
@@ -874,7 +874,7 @@ fn compact_glyph_async_build_wakes_caches_promotes_and_coalesces_large_spans() {
     // 3a. `prepare -> set_format(uncached Bgra8Unorm) -> draw(Bgra8Unorm)` with non-empty
     //     `wide_skipped` promotes synchronously (never dropping unwritten wide slots) and draws
     //     0-LSB identical to wide without an intervening `prepare`.
-    let bgra_fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let bgra_fmt = rune_gpu::TextureFormat::Bgra8Unorm;
     let target_bgra = Offscreen::with_format(device, size.0, size.1, bgra_fmt);
     r1.set_format(device, bgra_fmt);
     assert!(r1.compact_glyphs.is_active(), "set_format with wide_skipped must keep Active(cg) ready for immediate draw");
@@ -896,7 +896,7 @@ fn compact_glyph_async_build_wakes_caches_promotes_and_coalesces_large_spans() {
     // 3b. Empty `wide_skipped` -> `set_format(uncached Rgba16Float)` builds off-thread in
     //     `Building`, then promotes cleanly back to `Active` once background compile finishes.
     r1.prepare_ui(device, queue, &mut text.atlas, &[], size);
-    r1.set_format(device, wgpu::TextureFormat::Rgba16Float);
+    r1.set_format(device, rune_gpu::TextureFormat::Rgba16Float);
     assert!(r1.compact_glyphs.is_building(), "uncached set_format with empty wide_skipped must build off the UI thread");
     r1.wait_compact_glyphs();
     r1.prepare_ui(device, queue, &mut text.atlas, &small, size);
@@ -917,15 +917,15 @@ fn compact_glyph_async_build_wakes_caches_promotes_and_coalesces_large_spans() {
         let mut enc = device.create_command_encoder(&Default::default());
         r3.encode_layers(&mut enc);
         {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target_lin.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.08, g: 0.10, b: 0.14, a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color { r: 0.08, g: 0.10, b: 0.14, a: 1.0 }),
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: None,

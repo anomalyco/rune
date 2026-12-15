@@ -37,29 +37,29 @@ fn fused_outline_rgb_matches_three_sample_reference_rgb_and_bgr() {
     let used = text.atlas.outlines.used_texels();
     texels[..used.len()].copy_from_slice(used);
 
-    let outline_tex = device.create_texture(&wgpu::TextureDescriptor {
+    let outline_tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("outline_rgb parity outlines"),
-        size: wgpu::Extent3d {
+        size: rune_gpu::Extent3d {
             width: outline::WIDTH,
             height: rows,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba32Uint,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Rgba32Uint,
+        usage: rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     queue.write_texture(
         outline_tex.as_image_copy(),
         bytemuck::cast_slice(&texels),
-        wgpu::TexelCopyBufferLayout {
+        rune_gpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(outline::WIDTH * 16),
             rows_per_image: Some(rows),
         },
-        wgpu::Extent3d {
+        rune_gpu::Extent3d {
             width: outline::WIDTH,
             height: rows,
             depth_or_array_layers: 1,
@@ -120,49 +120,49 @@ fn fs_outline_rgb_ref(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f3
 "#;
 
     let wgsl = format!("{}\n{HARNESS}", variant::windfoil_wgsl());
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("outline_rgb parity"),
-        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
     });
 
-    let bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let bgl0 = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
         label: Some("outline_rgb parity group 0"),
-        entries: &[wgpu::BindGroupLayoutEntry {
+        entries: &[rune_gpu::BindGroupLayoutEntry {
             binding: 5,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Uint,
-                view_dimension: wgpu::TextureViewDimension::D2,
+            visibility: rune_gpu::ShaderStages::FRAGMENT,
+            ty: rune_gpu::BindingType::Texture {
+                sample_type: rune_gpu::TextureSampleType::Uint,
+                view_dimension: rune_gpu::TextureViewDimension::D2,
                 multisampled: false,
             },
             count: None,
         }],
     });
-    let bgl1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let bgl1 = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
         label: Some("outline_rgb parity group 1"),
-        entries: &[wgpu::BindGroupLayoutEntry {
+        entries: &[rune_gpu::BindGroupLayoutEntry {
             binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
+            visibility: rune_gpu::ShaderStages::FRAGMENT,
+            ty: rune_gpu::BindingType::Buffer {
+                ty: rune_gpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
                 min_binding_size: None,
             },
             count: None,
         }],
     });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: Some("outline_rgb parity layout"),
         bind_group_layouts: &[Some(&bgl0), Some(&bgl1)],
         immediate_size: 0,
     });
 
-    let format = wgpu::TextureFormat::Rgba32Float;
+    let format = rune_gpu::TextureFormat::Rgba32Float;
     let make_pipe = |entry: &str| {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
             label: Some(entry),
             layout: Some(&layout),
-            vertex: wgpu::VertexState {
+            vertex: rune_gpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_parity"),
                 compilation_options: Default::default(),
@@ -171,14 +171,14 @@ fn fs_outline_rgb_ref(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f3
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(rune_gpu::FragmentState {
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
+                targets: &[Some(rune_gpu::ColorTargetState {
                     format,
                     blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: rune_gpu::ColorWrites::ALL,
                 })],
             }),
             multiview_mask: None,
@@ -188,24 +188,24 @@ fn fs_outline_rgb_ref(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f3
     let fused_pipe = make_pipe("fs_outline_rgb_fused");
     let ref_pipe = make_pipe("fs_outline_rgb_ref");
 
-    let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let uniform_buf = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("outline_rgb parity uniform"),
         size: std::mem::size_of::<ParityUniform>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let bg0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bg0 = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
         label: Some("outline_rgb parity bg0"),
         layout: &bgl0,
-        entries: &[wgpu::BindGroupEntry {
+        entries: &[rune_gpu::BindGroupEntry {
             binding: 5,
-            resource: wgpu::BindingResource::TextureView(&outline_view),
+            resource: rune_gpu::BindingResource::TextureView(&outline_view),
         }],
     });
-    let bg1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bg1 = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
         label: Some("outline_rgb parity bg1"),
         layout: &bgl1,
-        entries: &[wgpu::BindGroupEntry {
+        entries: &[rune_gpu::BindGroupEntry {
             binding: 0,
             resource: uniform_buf.as_entire_binding(),
         }],
@@ -213,37 +213,37 @@ fn fs_outline_rgb_ref(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f3
 
     const W: u32 = 32;
     const H: u32 = 32;
-    let target = device.create_texture(&wgpu::TextureDescriptor {
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("outline_rgb parity target"),
-        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let target_view = target.create_view(&Default::default());
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+    let readback = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("outline_rgb parity readback"),
         size: u64::from(W * H * 16),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
 
-    let render = |pipe: &wgpu::RenderPipeline, u: ParityUniform| -> Vec<[f32; 4]> {
+    let render = |pipe: &rune_gpu::RenderPipeline, u: ParityUniform| -> Vec<[f32; 4]> {
         queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&u));
         let mut encoder = device.create_command_encoder(&Default::default());
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("outline_rgb parity"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target_view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: None,
@@ -258,20 +258,20 @@ fn fs_outline_rgb_ref(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f3
         }
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
+            rune_gpu::TexelCopyBufferInfo {
                 buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
+                layout: rune_gpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(W * 16),
                     rows_per_image: Some(H),
                 },
             },
-            wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            rune_gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
         );
         queue.submit([encoder.finish()]);
         let slice = readback.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        slice.map_async(rune_gpu::MapMode::Read, |_| {});
+        device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
         let bytes = slice.get_mapped_range().expect("mapped");
         let out: Vec<[f32; 4]> = bytes
             .chunks_exact(16)

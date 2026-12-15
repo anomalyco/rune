@@ -56,7 +56,7 @@ pub(super) fn sync_blend_mode_core(
     renderer: &mut Renderer,
     target: &mut Offscreen,
     alpha: &mut Option<AlphaSurface>,
-    target_format: &mut wgpu::TextureFormat,
+    target_format: &mut rune_gpu::TextureFormat,
     gpu_sink: &mut Option<GpuSinkDriver>,
     has_frame_sink: bool,
     sink_failed: &mut bool,
@@ -141,9 +141,9 @@ pub(super) fn acquire_gpu_sink_frame_core(
         .map_or(crate::tooling::CaptureEncode::Native, GpuSinkDriver::encode);
     let hdr_encode = encode.is_hdr();
     let plan = resolve_stepper_capture_plan(gpu_sink.as_ref(), pixel_format, Some(rt_srgb_blend));
-    let mut required_usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    let mut required_usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT;
     if !hdr_encode && (want_cpu_sink || has_pending_captures) {
-        required_usage |= wgpu::TextureUsages::COPY_SRC;
+        required_usage |= rune_gpu::TextureUsages::COPY_SRC;
     }
     let request = crate::tooling::GpuFrameRequest {
         width: wp,
@@ -173,8 +173,8 @@ pub(super) fn encode_default_ui_pass_core(
     rt_core: &mut RuntimeCore,
     gpu: &Gpu,
     renderer: &mut Renderer,
-    encoder: &mut wgpu::CommandEncoder,
-    view: &wgpu::TextureView,
+    encoder: &mut rune_gpu::CommandEncoder,
+    view: &rune_gpu::TextureView,
     (wp, hp): (u32, u32),
     #[cfg(not(target_arch = "wasm32"))] gpu_timer: Option<&GpuTimer>,
 ) -> bool {
@@ -206,12 +206,12 @@ pub(super) fn encode_default_ui_pass_core(
 pub(super) fn post_draw_encode_core(
     rt_core: &mut RuntimeCore,
     gpu: &Gpu,
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut rune_gpu::CommandEncoder,
     alpha: Option<&AlphaSurface>,
     target: &Offscreen,
-    out_texture: &wgpu::Texture,
-    out_view: &wgpu::TextureView,
-    target_format: wgpu::TextureFormat,
+    out_texture: &rune_gpu::Texture,
+    out_view: &rune_gpu::TextureView,
+    target_format: rune_gpu::TextureFormat,
     (wp, hp): (u32, u32),
     scale: f32,
     has_acquired: bool,
@@ -227,7 +227,7 @@ pub(super) fn post_draw_encode_core(
     let captures = rt_core.take_frame_captures();
     let capture_batch = if !captures.is_empty() {
         let src_texture = alpha.map_or(out_texture, AlphaSurface::texture);
-        let can_copy = src_texture.usage().contains(wgpu::TextureUsages::COPY_SRC);
+        let can_copy = src_texture.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
         let srgb_blend = rt_core.srgb_blend();
         crate::frame::capture::encode_gpu_captures(
             &gpu.device,
@@ -250,7 +250,7 @@ pub(super) fn post_draw_encode_core(
             encoder.copy_texture_to_texture(
                 out_texture.as_image_copy(),
                 target.texture().as_image_copy(),
-                wgpu::Extent3d { width: wp, height: hp, depth_or_array_layers: 1 },
+                rune_gpu::Extent3d { width: wp, height: hp, depth_or_array_layers: 1 },
             );
             target.copy(encoder);
             target.has_readback()
@@ -265,14 +265,14 @@ pub(super) fn post_draw_encode_core(
 }
 
 pub(super) struct SubmitArgs {
-    pub(super) encoder: wgpu::CommandEncoder,
+    pub(super) encoder: rune_gpu::CommandEncoder,
     pub(super) acquired: Option<AcquiredGpuFrame>,
     pub(super) capture_batch: Option<crate::frame::capture::GpuCaptureBatch>,
     pub(super) copied_to_target: bool,
     pub(super) deliver_sinks: bool,
     pub(super) want_cpu_sink: bool,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) target_format: wgpu::TextureFormat,
+    pub(super) target_format: rune_gpu::TextureFormat,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) wp: u32,
     #[cfg(not(target_arch = "wasm32"))]
@@ -541,7 +541,7 @@ pub(super) fn deliver_shuttered_sinks_core(
     renderer: &Renderer,
     target: &Offscreen,
     premultiplied: bool,
-    target_format: wgpu::TextureFormat,
+    target_format: rune_gpu::TextureFormat,
     (wp, hp): (u32, u32),
     config: &HeadlessStepperConfig,
     shutter_accum: &crate::tooling::headless::shutter::ShutterAccumulator,
@@ -586,9 +586,9 @@ pub(super) fn deliver_shuttered_sinks_core(
         );
         let srgb_blend = renderer.srgb_blend();
         let required_usage = if hdr_encode {
-            wgpu::TextureUsages::RENDER_ATTACHMENT
+            rune_gpu::TextureUsages::RENDER_ATTACHMENT
         } else {
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST
+            rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST
         };
         let request = crate::tooling::GpuFrameRequest {
             width: wp,
@@ -616,12 +616,12 @@ pub(super) fn deliver_shuttered_sinks_core(
         gpu.queue.write_texture(
             upload_dst.as_image_copy(),
             &bytes,
-            wgpu::TexelCopyBufferLayout {
+            rune_gpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(wp * bpp),
                 rows_per_image: None,
             },
-            wgpu::Extent3d { width: wp, height: hp, depth_or_array_layers: 1 },
+            rune_gpu::Extent3d { width: wp, height: hp, depth_or_array_layers: 1 },
         );
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         driver.encode_hdr_frame(&gpu.device, &gpu.queue, &mut encoder, &target.view, &acquired);

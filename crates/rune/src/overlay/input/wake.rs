@@ -384,6 +384,6 @@ impl OverlayCore {
             return crate::Pacing::DisplayLink;
         }
         #[cfg(not(target_os = "macos"))]
-        crate::window::pacing_for_present_mode(moving, self.surface.live().map_or(wgpu::PresentMode::AutoVsync, |l| l.config.present_mode))
+        crate::window::pacing_for_present_mode(moving, self.surface.live().map_or(rune_gpu::PresentMode::AutoVsync, |l| l.config.present_mode))
     }
 }

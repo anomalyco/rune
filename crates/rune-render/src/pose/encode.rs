@@ -24,10 +24,10 @@ impl Renderer {
     #[inline]
     pub fn draw_pose_only(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
         clear: [f32; 4],
         plan: PosePlan,
     ) -> bool {
@@ -39,10 +39,10 @@ impl Renderer {
     /// bounded 128-byte chrome write statistics ([`PoseSubmit`]).
     pub fn draw_pose_only_with_stats(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
         clear: [f32; 4],
         plan: PosePlan,
     ) -> Option<PoseSubmit> {
@@ -64,14 +64,14 @@ impl Renderer {
         let chrome_quads_written = self.apply_pose_chrome_writes(device, queue, encoder, &plan);
         self.flush_uploads(encoder);
 
-        let clear_color = wgpu::Color {
+        let clear_color = rune_gpu::Color {
             r: clear[0] as f64,
             g: clear[1] as f64,
             b: clear[2] as f64,
             a: clear[3] as f64,
         };
         let target_size = self.target_frame(None).1;
-        let load = wgpu::LoadOp::Clear(clear_color);
+        let load = rune_gpu::LoadOp::Clear(clear_color);
         let prefix = self.cleared_range(view, &load, self.format, 0..plan.prefix_end);
         {
             let ts = self.claim_active_gpu_timestamp_writes();
@@ -79,15 +79,15 @@ impl Renderer {
                 self.frame_draw_counters.mark_timestamps_written();
             }
             self.frame_draw_counters.add_pass();
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("frame-pose-only"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
+                    ops: rune_gpu::Operations {
                         load,
-                        store: wgpu::StoreOp::Store,
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: None,
@@ -199,10 +199,10 @@ impl Renderer {
     #[inline]
     pub fn try_draw_staged_pose_only(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
         clear: [f32; 4],
         plan: PosePlan,
     ) -> bool {
@@ -214,10 +214,10 @@ impl Renderer {
     #[inline]
     pub fn try_draw_staged_pose_only_with_stats(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
         clear: [f32; 4],
         plan: PosePlan,
     ) -> Option<PoseSubmit> {
@@ -240,10 +240,10 @@ impl Renderer {
     /// `None` for full-frame fallback.
     pub fn arm_and_draw_pose(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
         clear: [f32; 4],
         input: PoseArmInput<'_>,
     ) -> Option<ArmedPoseDraw> {
@@ -295,8 +295,8 @@ impl Renderer {
 
     fn draw_pose_span(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        format: wgpu::TextureFormat,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        format: rune_gpu::TextureFormat,
         range: Range<u32>,
         mode: PoseBindMode,
         opaque_safe: bool,
@@ -336,7 +336,7 @@ impl Renderer {
         let force_split = crate::pinned_forced() == Some(true);
         let pose_state = self.pose.as_deref();
 
-        let mut bound: Option<&wgpu::RenderPipeline> = None;
+        let mut bound: Option<&rune_gpu::RenderPipeline> = None;
         let mut bound_group: Option<BatchBind> = None;
         let mut vertex_bound = false;
         let start = self

@@ -282,24 +282,24 @@ pub struct EffectSite<'a> {
     pub scale: f32,
     pub opacity: f32,
     pub slant: f32,
-    pub format: wgpu::TextureFormat,
+    pub format: rune_gpu::TextureFormat,
     pub origin: [f32; 2],
     pub size: [u32; 2],
     pub scissor: [u32; 4],
     pub in_layer: bool,
     pub srgb_blend: bool,
-    pub backdrop: Option<&'a wgpu::TextureView>,
+    pub backdrop: Option<&'a rune_gpu::TextureView>,
     pub fade_stops: [f32; 2],
 }
 
 /// Called at each effect slot inside an open render pass.
-pub type EffectHook<'h> = dyn FnMut(&mut wgpu::RenderPass<'_>, &EffectSite<'_>) + 'h;
+pub type EffectHook<'h> = dyn FnMut(&mut rune_gpu::RenderPass<'_>, &EffectSite<'_>) + 'h;
 
 /// Phase of an effect slot callback in `Renderer::draw_with_backdrop`,
 /// `Renderer::encode_layers_with_backdrop`, and `Renderer::draw_target_range_with`.
 pub enum EffectPhase<'a, 'p> {
-    Backdrop(&'a mut wgpu::CommandEncoder),
-    Draw(&'a mut wgpu::RenderPass<'p>),
+    Backdrop(&'a mut rune_gpu::CommandEncoder),
+    Draw(&'a mut rune_gpu::RenderPass<'p>),
 }
 
 /// Called at each effect slot across backdrop-copy and draw phases.
@@ -333,29 +333,29 @@ macro_rules! def_renderer {
             $vis surfaces_building: Option<rune_media::native_surface::Building>,
             #[cfg(feature = "media")]
             $vis surface_content_gen: u64,
-            $vis pipeline: wgpu::RenderPipeline,
-            $vis format: wgpu::TextureFormat,
+            $vis pipeline: rune_gpu::RenderPipeline,
+            $vis format: rune_gpu::TextureFormat,
             $vis shader: Option<dxbc::Shaders>,
-            $vis layout: wgpu::PipelineLayout,
+            $vis layout: rune_gpu::PipelineLayout,
             $vis vertex_entry: &'static str,
             $vis uber_key: pipelines::cache::UberKey,
             #[cfg(not(target_arch = "wasm32"))]
             $vis pipeline_cache: Option<pipelines::cache::WeakCache>,
-            $vis extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-            $vis bind_group: wgpu::BindGroup,
-            $vis bind_layout: wgpu::BindGroupLayout,
+            $vis extra: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
+            $vis bind_group: rune_gpu::BindGroup,
+            $vis bind_layout: rune_gpu::BindGroupLayout,
             $vis globals: rune_staging::OwnedBuffer,
             $vis atlas: rune_staging::OwnedTexture,
             $vis uber: variant::Uber,
-            $vis pinned: Option<Vec<Option<wgpu::RenderPipeline>>>,
-            $vis pinned_extra: Vec<(wgpu::TextureFormat, Vec<Option<wgpu::RenderPipeline>>)>,
+            $vis pinned: Option<Vec<Option<rune_gpu::RenderPipeline>>>,
+            $vis pinned_extra: Vec<(rune_gpu::TextureFormat, Vec<Option<rune_gpu::RenderPipeline>>)>,
             $vis kinds: Vec<RunKind>,
             $vis lcd_frame: bool,
             $vis frame_wake: Option<Arc<rune_core::live::Wake>>,
             $vis stand_in: rune_staging::OwnedTexture,
-            $vis image_sampler: wgpu::Sampler,
-            $vis atlas_pages: Vec<(rune_staging::OwnedTexture, wgpu::BindGroup)>,
-            $vis images: Vec<Option<(upload::ImageSlotTexture, wgpu::BindGroup)>>,
+            $vis image_sampler: rune_gpu::Sampler,
+            $vis atlas_pages: Vec<(rune_staging::OwnedTexture, rune_gpu::BindGroup)>,
+            $vis images: Vec<Option<(upload::ImageSlotTexture, rune_gpu::BindGroup)>>,
             $vis image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
             $vis instances: rune_staging::GrowBuffer,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -502,17 +502,17 @@ impl Renderer {
             .is_some_and(|h| h.is_lost_or_terminal_failed())
     }
 
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
+    pub fn new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Renderer {
         Self::try_new(device, format).unwrap_or_else(|error| renderer_init_failed(&error))
     }
 
-    pub fn try_new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<Renderer, String> {
+    pub fn try_new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Result<Renderer, String> {
         Self::try_new_classified(device, format).map_err(Into::into)
     }
 
     pub fn try_new_classified(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
     ) -> Result<Renderer, ShaderError> {
         Self::try_create(device, format, cfg!(target_os = "macos"))
     }
@@ -530,9 +530,9 @@ impl Renderer {
     }
 
     #[inline]
-    pub fn layer_format(&self) -> wgpu::TextureFormat {
+    pub fn layer_format(&self) -> rune_gpu::TextureFormat {
         if self.layers.secondary_hdr {
-            wgpu::TextureFormat::Rgba16Float
+            rune_gpu::TextureFormat::Rgba16Float
         } else {
             layers::format_for(self.format, self.srgb_blend)
         }
@@ -581,21 +581,21 @@ impl Renderer {
     }
 
     #[doc(hidden)]
-    pub fn new_classic(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
+    pub fn new_classic(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Renderer {
         Self::try_new_classic(device, format).unwrap_or_else(|error| renderer_init_failed(&error))
     }
 
     #[doc(hidden)]
     pub fn try_new_classic(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
     ) -> Result<Renderer, String> {
         Self::try_create(device, format, true).map_err(Into::into)
     }
 
     /// Makes and drops the unfaded SIMD32 compact gray-glyph pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
-    pub fn make_compact_glyph_unfaded(&self, device: &wgpu::Device) {
+    pub fn make_compact_glyph_unfaded(&self, device: &rune_gpu::Device) {
         drop(draw::compact_glyph::pipeline::compile_unfaded_wgsl_now(
             device,
             &self.bind_layout,
@@ -605,7 +605,7 @@ impl Renderer {
 
     /// Makes and drops the unfaded SIMD32 compact LCD-glyph pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
-    pub fn make_compact_glyph_lcd_unfaded(&self, device: &wgpu::Device) {
+    pub fn make_compact_glyph_lcd_unfaded(&self, device: &rune_gpu::Device) {
         drop(draw::compact_glyph::pipeline::compile_lcd_unfaded_wgsl_now(
             device,
             &self.bind_layout,
@@ -615,7 +615,7 @@ impl Renderer {
 
     /// Makes and drops the single-source grayscale LCD fallback pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
-    pub fn make_compact_glyph_lcd_gray(&self, device: &wgpu::Device) {
+    pub fn make_compact_glyph_lcd_gray(&self, device: &rune_gpu::Device) {
         drop(draw::compact_glyph::pipeline::compile_lcd_gray_wgsl_now(
             device,
             &self.bind_layout,
@@ -626,7 +626,7 @@ impl Renderer {
     /// Makes and drops the fast clamped premultiplied `Kind::Image` pipeline from WGSL, for `regen_dxbc`.
     #[cfg(target_os = "windows")]
     #[doc(hidden)]
-    pub fn make_image_fast(&self, device: &wgpu::Device) {
+    pub fn make_image_fast(&self, device: &rune_gpu::Device) {
         let shader = dxbc::Shaders::from_wgsl(device, Some("image fast"), uber_wgsl::IMAGE_FAST);
         drop(Self::pipeline_with(
             device,
@@ -641,63 +641,63 @@ impl Renderer {
 
     /// Makes and drops the 5x4 color-matrix filtered backdrop composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
-    pub fn make_backdrop_filter_composite(&self, device: &wgpu::Device) {
+    pub fn make_backdrop_filter_composite(&self, device: &rune_gpu::Device) {
         rune_gpu::register_effects_metallib();
         backdrop_blur::filter::compile_wgsl_now(device, &self.bind_layout, self.format);
     }
 
     /// Makes and drops the affine/perspective layer composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
-    pub fn make_affine_layer(&self, device: &wgpu::Device) {
+    pub fn make_affine_layer(&self, device: &rune_gpu::Device) {
         rune_gpu::register_effects_metallib();
         layers::affine::compile_wgsl_now(device, &self.bind_layout, self.format);
     }
 
     /// Makes and drops the linear-mask layer composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
-    pub fn make_layer_mask(&self, device: &wgpu::Device) {
+    pub fn make_layer_mask(&self, device: &rune_gpu::Device) {
         rune_gpu::register_effects_metallib();
         layers::mask::compile_wgsl_now(device, &self.bind_layout, self.format);
     }
 
     /// Makes and drops the `ScrollFade::blur` Pass 1 pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
-    pub fn make_scroll_fade_blur_pass1(&self, device: &wgpu::Device) {
+    pub fn make_scroll_fade_blur_pass1(&self, device: &rune_gpu::Device) {
         rune_gpu::register_effects_metallib();
         layers::scroll_fade_blur::compile_pass1_wgsl_now(device, self.layer_format());
     }
 
     /// Makes and drops the `ScrollFade::blur` Pass 2 composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
-    pub fn make_scroll_fade_blur_composite(&self, device: &wgpu::Device) {
+    pub fn make_scroll_fade_blur_composite(&self, device: &rune_gpu::Device) {
         rune_gpu::register_effects_metallib();
         layers::scroll_fade_blur::compile_composite_wgsl_now(device, &self.bind_layout, self.format);
     }
 
     /// Makes and drops the drop-shadow `R8Unorm` alpha blur pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
-    pub fn make_drop_shadow_alpha_blur(&self, device: &wgpu::Device) {
+    pub fn make_drop_shadow_alpha_blur(&self, device: &rune_gpu::Device) {
         rune_gpu::register_effects_metallib();
         layers::drop_shadow::compile_blur_wgsl_now(device);
     }
 
     /// Makes and drops the drop-shadow composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
-    pub fn make_drop_shadow_composite(&self, device: &wgpu::Device) {
+    pub fn make_drop_shadow_composite(&self, device: &rune_gpu::Device) {
         rune_gpu::register_effects_metallib();
         layers::drop_shadow::compile_composite_wgsl_now(device, &self.bind_layout, self.format);
     }
 
     /// Makes and drops the inline leaf cutout pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
-    pub fn make_cutout(&self, device: &wgpu::Device) {
+    pub fn make_cutout(&self, device: &rune_gpu::Device) {
         rune_gpu::register_effects_metallib();
         layers::cutout::compile_wgsl_now(device, &self.bind_layout, self.format);
     }
 
     /// Makes and drops the motion-blur layer composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
-    pub fn make_motion_blur(&self, device: &wgpu::Device) {
+    pub fn make_motion_blur(&self, device: &rune_gpu::Device) {
         rune_gpu::register_effects_metallib();
         layers::motion_blur::compile_wgsl_now(device, &self.bind_layout, self.format);
     }

@@ -851,7 +851,7 @@ fn set_pipeline_cache_parked_child() {
     let mode = crate::env::var("RUNE_TEST_PIPELINE_CACHE_MODE").expect("test mode");
     let _prewarm = crate::render::lock_prewarm_for_test();
     let Some(gpu) = crate::render::Gpu::test_headless_or_noop() else { return };
-    let renderer = crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    let renderer = crate::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     crate::render::prewarm::park(gpu, renderer, crate::render::prewarm::PARKED);
 
     // Repeating default `true` keeps parked GPU everywhere.

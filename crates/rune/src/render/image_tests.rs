@@ -10,7 +10,7 @@ fn image_lock() -> std::sync::RwLockReadGuard<'static, ()> { super::image_upload
 #[cfg(target_arch = "wasm32")]
 fn image_lock() {}
 
-fn renderer_for(gpu: &Gpu, format: wgpu::TextureFormat) -> Renderer {
+fn renderer_for(gpu: &Gpu, format: rune_gpu::TextureFormat) -> Renderer {
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.attach_gpu(gpu);
     renderer
@@ -471,7 +471,7 @@ fn gpu_sub_texel_image_crop_samples_own_texel_not_atlas_neighbour() {
     let ox = (placed.rect[0] + 4) as f32;
     let oy = (placed.rect[1] + 4) as f32;
 
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = renderer_for(&gpu, format);
     renderer.set_srgb_blend(true);
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
@@ -657,7 +657,7 @@ fn gpu_pixels_tint_recolors_alpha_mask_in_linear_and_srgb_blend() {
         assert_eq!(imgs[3].params[2] as u32, sc::IMAGE_FLAG_TINT | sc::IMAGE_FLAG_NEAREST);
 
         let Some(gpu) = Gpu::test_headless() else { continue };
-        let format = if srgb_blend { wgpu::TextureFormat::Bgra8Unorm } else { OFFSCREEN_FORMAT_LINEAR };
+        let format = if srgb_blend { rune_gpu::TextureFormat::Bgra8Unorm } else { OFFSCREEN_FORMAT_LINEAR };
         let mut renderer = renderer_for(&gpu, format);
         renderer.set_srgb_blend(srgb_blend);
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (64, 16));

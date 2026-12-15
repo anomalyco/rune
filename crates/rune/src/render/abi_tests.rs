@@ -61,7 +61,7 @@ fn instance_word_indices_match_field_offsets() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn wgsl_uniform_and_storage_layouts_match_rust() {
-    use wgpu::naga::{Module, TypeInner, front::wgsl, proc::Layouter, valid::{Capabilities, ValidationFlags, Validator}};
+    use naga::{Module, TypeInner, front::wgsl, proc::Layouter, valid::{Capabilities, ValidationFlags, Validator}};
 
     let parse = |label: &str, source: &str| -> (Module, Layouter) {
         let module = wgsl::parse_str(source).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(source)));
@@ -111,14 +111,14 @@ fn wgsl_uniform_and_storage_layouts_match_rust() {
 
     // Also confirm Instance's vertex attributes agree with `struct In` locations and `offset_of!`.
     let expected_attrs = [
-        (0u32, offset_of!(Instance, rect) as u64, wgpu::VertexFormat::Float32x4),
-        (1, offset_of!(Instance, radii) as u64, wgpu::VertexFormat::Float32x4),
-        (2, offset_of!(Instance, fill) as u64, wgpu::VertexFormat::Float32x4),
-        (3, offset_of!(Instance, border) as u64, wgpu::VertexFormat::Float32x4),
-        (4, offset_of!(Instance, params) as u64, wgpu::VertexFormat::Float32x4),
-        (5, offset_of!(Instance, uv) as u64, wgpu::VertexFormat::Float32x4),
-        (6, offset_of!(Instance, clip) as u64, wgpu::VertexFormat::Float32x4),
-        (7, offset_of!(Instance, fade) as u64, wgpu::VertexFormat::Uint32x4),
+        (0u32, offset_of!(Instance, rect) as u64, rune_gpu::VertexFormat::Float32x4),
+        (1, offset_of!(Instance, radii) as u64, rune_gpu::VertexFormat::Float32x4),
+        (2, offset_of!(Instance, fill) as u64, rune_gpu::VertexFormat::Float32x4),
+        (3, offset_of!(Instance, border) as u64, rune_gpu::VertexFormat::Float32x4),
+        (4, offset_of!(Instance, params) as u64, rune_gpu::VertexFormat::Float32x4),
+        (5, offset_of!(Instance, uv) as u64, rune_gpu::VertexFormat::Float32x4),
+        (6, offset_of!(Instance, clip) as u64, rune_gpu::VertexFormat::Float32x4),
+        (7, offset_of!(Instance, fade) as u64, rune_gpu::VertexFormat::Uint32x4),
     ];
     let vlayout = metallib::uber_vertex_layout();
     assert_eq!(vlayout.array_stride, size_of::<Instance>() as u64);
@@ -754,7 +754,7 @@ fn opacity_folding_matches_cpu_boot_across_all_kinds() {
             })
             .collect();
 
-        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let format = rune_gpu::TextureFormat::Bgra8Unorm;
         atlas.dirty = Some((0, 16));
         let mut r_cpu = Renderer::new(&gpu.device, format);
         r_cpu.set_srgb_blend(true);
@@ -850,7 +850,7 @@ fn shader_consts_and_clip_radii_invariants() {
 #[test]
 fn wgsl_generated_constants_match_naga_ir() {
     use super::instance::shader_consts as sc;
-    use wgpu::naga::{ArraySize, Binding, Expression, Handle, Literal, Module, TypeInner, UnaryOperator, front::wgsl};
+    use naga::{ArraySize, Binding, Expression, Handle, Literal, Module, TypeInner, UnaryOperator, front::wgsl};
 
     let eval_f32 = |m: &Module, mut h: Handle<Expression>| -> f32 {
         let mut neg = false;

@@ -44,14 +44,14 @@ pub struct Layers {
     /// kept for the next layer of their size: opening a menu or a popover again makes no texture.
     pub spare: Vec<Target>,
     pub stack: Vec<usize>,
-    pub pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>, pub blend_pipelines: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
+    pub pipelines: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>, pub blend_pipelines: Vec<(rune_gpu::TextureFormat, BlendMode, rune_gpu::RenderPipeline)>,
     pub affine: Option<affine::AffinePipelines>, pub mask: Option<mask::MaskPipelines>,
     pub cutout: Option<cutout::InlineCutoutPipelines>,
     pub inline_cutouts: Vec<cutout::InlineCutoutDraw>,
     pub motion_blur: Option<motion_blur::MotionBlurPipelines>,
     pub scroll_fade_blur: scroll_fade_blur::ScrollFadeBlurState,
     pub drop_shadow: drop_shadow::DropShadowState,
-    pub additive: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    pub additive: Option<(rune_gpu::RenderPipeline, rune_gpu::RenderPipeline)>,
     pub blur: Option<layer_blur::Pipeline>,
     /// Shared blur intermediate textures reused sequentially across all blurred layers in a frame.
     pub blur_pool: layer_blur::ScratchPool,
@@ -97,7 +97,7 @@ pub struct Layers {
     /// and cleared once `encode_layers_timed` populates it.
     pub cache_render_pending: std::sync::atomic::AtomicBool,
     /// Formats explicitly registered via `add_format` / `set_format` (separate from internal layers).
-    pub explicit_formats: Vec<wgpu::TextureFormat>,
+    pub explicit_formats: Vec<rune_gpu::TextureFormat>,
     /// True once a non-8-bit (HDR / 10-bit) secondary format was registered via `add_format`.
     pub secondary_hdr: bool,
     /// Prepared non-in-place layer hazards for spatial GPU partial-damage checks.
@@ -200,7 +200,7 @@ impl Layers {
     /// composite with zero offscreen passes on a `PoseOnly` frame.
     pub(crate) fn has_ready_pose_targets(
         &self,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         instance_count: u32,
         require_encoded: bool,
     ) -> bool {
@@ -363,9 +363,9 @@ impl Layers {
         self.bindings
     }
 
-    pub fn note_explicit_format(&mut self, f: wgpu::TextureFormat) { if !self.explicit_formats.contains(&f) { self.explicit_formats.push(f); } }
+    pub fn note_explicit_format(&mut self, f: rune_gpu::TextureFormat) { if !self.explicit_formats.contains(&f) { self.explicit_formats.push(f); } }
     #[inline]
-    pub fn is_explicit_format(&self, f: wgpu::TextureFormat) -> bool { self.explicit_formats.contains(&f) }
+    pub fn is_explicit_format(&self, f: rune_gpu::TextureFormat) -> bool { self.explicit_formats.contains(&f) }
 
     /// Advances `frame_stamp` on loop-only frames that skip `prepare_layers`, so unshown
     /// `El::cache` targets in `retained` and parked targets in `spare` still age out during
@@ -571,17 +571,17 @@ pub struct Target {
     pub composite_globals: Option<(rune_staging::OwnedBuffer, [u32; 8])>,
     pub composite_globals_state: CompositeGlobalsState,
     pub texture: rune_staging::OwnedTexture,
-    pub view: wgpu::TextureView,
+    pub view: rune_gpu::TextureView,
     pub slab_slot: slab::SlabSlot,
     pub slab_gen: u64,
-    pub composite: wgpu::BindGroup,
-    pub base: wgpu::BindGroup,
+    pub composite: rune_gpu::BindGroup,
+    pub base: rune_gpu::BindGroup,
     /// On-demand bind groups for the image pages this target's own instances draw, indexed by page;
     /// pages not drawn by this target stay `None`.
-    pub images: Vec<Option<wgpu::BindGroup>>,
+    pub images: Vec<Option<rune_gpu::BindGroup>>,
     /// On-demand bind groups for secondary glyph atlas pages (`page - 1`) this target's own
     /// instances draw, indexed by secondary page; unused pages stay `None`.
-    pub glyphs: Vec<Option<wgpu::BindGroup>>,
+    pub glyphs: Vec<Option<rune_gpu::BindGroup>>,
     /// Sparse `(page_index, version)` pairs for every currently `Some` slot in `images`.
     pub bound_images: Vec<(usize, u64)>,
     /// Sparse `(page_index, version)` pairs for every currently `Some` slot in `glyphs`.
@@ -656,12 +656,12 @@ impl Renderer {
     }
 
     /// A target of `size`, backed by a slot in the shared projection and quad buffer slabs.
-    fn make_target(&mut self, device: &wgpu::Device, size: [u32; 2]) -> Target {
+    fn make_target(&mut self, device: &rune_gpu::Device, size: [u32; 2]) -> Target {
         let (width, height) = (size[0], size[1]);
-        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("isolated group"), size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-            format: self.layer_format(), usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
+            label: Some("isolated group"), size: rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: rune_gpu::TextureDimension::D2,
+            format: self.layer_format(), usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         }));
         let view = texture.create_view(&Default::default());
@@ -682,7 +682,7 @@ impl Renderer {
             rendered_sig: None, rendered_image_mask: 0, encoded_lost_gen: 0, encoded_error_gen: 0,
             encode_sync: std::sync::Arc::new(encode::TargetEncodeSync::default()), skip_render: false,
             #[cfg(any(test, feature = "test-hooks"))]
-            outline_rows: self.uber.outlines().map_or(0, wgpu::Texture::height) }
+            outline_rows: self.uber.outlines().map_or(0, rune_gpu::Texture::height) }
     }
 
     /// Whether layer `index` needs a target of its own to draw as asked, while planning.
@@ -700,13 +700,13 @@ impl Renderer {
     }
 
     #[inline]
-    pub fn add_layer_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn add_layer_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         if let Some(h) = layers::hooks::get() {
             (h.add_layer_format)(self, device, format);
         }
     }
 
-    pub(crate) fn add_layer_format_impl(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub(crate) fn add_layer_format_impl(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         if self.layers.pipelines.iter().any(|(f, _)| *f == format) { return; }
         // With the standard `"vs"` vertex entry, the layer composite pipeline for `format` is
         // identical to the renderer's own main or `extra` uber pipeline; clone instead of
@@ -779,7 +779,7 @@ impl Renderer {
     }
 
     #[cfg(feature = "media")]
-    pub fn position_layer_surfaces(&self, queue: &wgpu::Queue) {
+    pub fn position_layer_surfaces(&self, queue: &rune_gpu::Queue) {
         let Some(s) = &self.surfaces else { return };
         for index in 0..s.len() {
             let before = s.before_instance(index);

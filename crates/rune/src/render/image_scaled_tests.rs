@@ -157,9 +157,9 @@ fn srgb_blend_bilinear_filters_in_srgb_while_linear_blend_keeps_linear_light() {
                     ren_srgb.kinds.iter().any(|k| matches!(k, RunKind::FastImage | RunKind::FastImageLarge)),
                     "{label}: premultiplied 2x1 step must route to image_fast",
                 );
-                let fast_shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                let fast_shader = dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
                     label: Some("test srgb image_fast"),
-                    source: wgpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
+                    source: rune_gpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
                 }));
                 let fast_pipe = Renderer::pipeline_with(
                     device,
@@ -223,9 +223,9 @@ fn srgb_blend_bilinear_filters_in_srgb_while_linear_blend_keeps_linear_light() {
                 }
 
                 if is_premul {
-                    let fast_shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    let fast_shader = dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
                         label: Some("test linear image_fast"),
-                        source: wgpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
+                        source: rune_gpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
                     }));
                     let fast_pipe = Renderer::pipeline_with(
                         device,
@@ -401,9 +401,9 @@ fn srgb_blend_scaled_image_of_vector_line_matches_vector_coverage() {
                 ren.kinds.iter().any(|k| matches!(k, RunKind::FastImage | RunKind::FastImageLarge)),
                 "premultiplied scaled line must route to image_fast",
             );
-            let fast_shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let fast_shader = dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
                 label: Some("test scaled line image_fast"),
-                source: wgpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
+                source: rune_gpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
             }));
             let fast_pipe = Renderer::pipeline_with(
                 device,

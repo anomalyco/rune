@@ -388,8 +388,8 @@ struct Live {
     ))]
     poll_pace: crate::window::poll_pace::PollPace,
     alpha: Option<crate::render::surface_alpha::AlphaSurface>,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    surface: rune_gpu::Surface<'static>,
+    config: rune_gpu::SurfaceConfiguration,
     /// Rune-owned DirectComposition visual hosting the overlay's DX12 swap chain when
     /// `windows-system-material` is enabled. Declared after `surface` and before `backing` so the
     /// swap chain drops before the visual detaches and the HWND destroys.
@@ -537,7 +537,7 @@ pub(in crate::overlay) struct OverlayCore {
     /// `OverlaySpec::vsync`, read when the surface is made.
     pub(in crate::overlay) vsync: bool,
     /// `OverlaySpec::present_mode`, read when the surface is made.
-    pub(in crate::overlay) present_mode: Option<wgpu::PresentMode>,
+    pub(in crate::overlay) present_mode: Option<rune_gpu::PresentMode>,
     /// `OverlaySpec::keyboard_dispatch`.
     pub(in crate::overlay) keyboard_dispatch: crate::KeyboardDispatch,
     /// `OverlaySpec::pointer_dispatch`.
@@ -647,7 +647,7 @@ pub(in crate::overlay) struct OverlayCore {
     #[cfg(test)]
     pub(in crate::overlay) test_presented_once: bool,
     #[cfg(test)]
-    pub(in crate::overlay) test_present_mode: Option<wgpu::PresentMode>,
+    pub(in crate::overlay) test_present_mode: Option<rune_gpu::PresentMode>,
     #[cfg(test)]
     pub(in crate::overlay) test_layer_can_present: Option<bool>,
     #[cfg(test)]
