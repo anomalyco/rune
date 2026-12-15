@@ -35,6 +35,14 @@ bitflags! {
     }
 }
 
+const STANDARD_BUTTON_BITS: [(ButtonsState, MouseButton); 5] = [
+    (ButtonsState::LEFT, MouseButton::Left),
+    (ButtonsState::RIGHT, MouseButton::Right),
+    (ButtonsState::MIDDLE, MouseButton::Middle),
+    (ButtonsState::BACK, MouseButton::Back),
+    (ButtonsState::FORWARD, MouseButton::Forward),
+];
+
 impl From<MouseButton> for ButtonsState {
     fn from(btn: MouseButton) -> Self {
         match btn {
@@ -228,6 +236,25 @@ fn sync_mods(next: ModifiersState, mods: &Cell<ModifiersState>, emit: &dyn Fn(Wi
     }
 }
 
+fn emit_chorded_button_diff(
+    prev: ButtonsState,
+    next: ButtonsState,
+    skip: Option<MouseButton>,
+    device_id: DeviceId,
+    emit: &dyn Fn(WindowEvent),
+) {
+    let diff = prev ^ next;
+    if diff.is_empty() {
+        return;
+    }
+    for (bit, btn) in STANDARD_BUTTON_BITS {
+        if diff.contains(bit) && skip != Some(btn) {
+            let state = if next.contains(bit) { ElementState::Pressed } else { ElementState::Released };
+            emit(WindowEvent::MouseInput { device_id, state, button: btn });
+        }
+    }
+}
+
 /// Owned DOM input listener handles for a single canvas.
 #[derive(Default)]
 pub(crate) struct CanvasInputListeners {
@@ -249,6 +276,7 @@ impl CanvasInputListeners {
     ) {
         self.handles.clear();
         let mods = Rc::new(Cell::new(ModifiersState::empty()));
+        let active_buttons = Rc::new(Cell::new(ButtonsState::empty()));
         let push_ptr = |h: &mut Vec<Box<dyn Any>>, name: &'static str, cb: Closure<dyn FnMut(PointerEvent)>| {
             h.push(Box::new(EventListenerHandle::new(canvas.clone(), name, cb)));
         };
@@ -268,8 +296,9 @@ impl CanvasInputListeners {
 
         for (name, pressed) in [("pointerdown", true), ("pointerup", false)] {
             push_ptr(&mut self.handles, name, Closure::new({
-                let (window, canvas, prevent, mods, emit) = (
-                    window.clone(), canvas.clone(), Rc::clone(&prevent_default), Rc::clone(&mods), Rc::clone(&emit),
+                let (window, canvas, prevent, mods, active_buttons, emit) = (
+                    window.clone(), canvas.clone(), Rc::clone(&prevent_default),
+                    Rc::clone(&mods), Rc::clone(&active_buttons), Rc::clone(&emit),
                 );
                 move |e: PointerEvent| {
                     if pressed && prevent.get() {
@@ -277,6 +306,7 @@ impl CanvasInputListeners {
                         canvas.focus().ok();
                     }
                     sync_mods(mouse_modifiers(&e), &mods, emit.as_ref());
+                    active_buttons.set(mouse_buttons(&e));
                     let pos = mouse_offset_position(&e).to_physical(scale_factor(&window));
                     let device_id = DeviceId(e.pointer_id() as u64);
                     let ptype = e.pointer_type();
@@ -304,26 +334,33 @@ impl CanvasInputListeners {
         }
 
         push_ptr(&mut self.handles, "pointermove", Closure::new({
-            let (window, canvas, prevent, mods, emit) = (
-                window.clone(), canvas.clone(), Rc::clone(&prevent_default), Rc::clone(&mods), Rc::clone(&emit),
+            let (window, canvas, prevent, mods, active_buttons, emit) = (
+                window.clone(), canvas.clone(), Rc::clone(&prevent_default),
+                Rc::clone(&mods), Rc::clone(&active_buttons), Rc::clone(&emit),
             );
             move |e: PointerEvent| {
                 sync_mods(mouse_modifiers(&e), &mods, emit.as_ref());
                 let scale = scale_factor(&window);
                 let device_id = DeviceId(e.pointer_id() as u64);
+                let next_buttons = mouse_buttons(&e);
+                let prev_buttons = active_buttons.replace(next_buttons);
                 if let Some(button) = mouse_button(&e) {
                     if prevent.get() {
                         e.prevent_default();
                         canvas.focus().ok();
                     }
                     let pos = mouse_offset_position(&e).to_physical(scale);
-                    let state = if mouse_buttons(&e).contains(button.into()) { ElementState::Pressed } else { ElementState::Released };
+                    let state = if next_buttons.contains(button.into()) { ElementState::Pressed } else { ElementState::Released };
                     emit(WindowEvent::CursorMoved { device_id, position: pos });
                     emit(WindowEvent::MouseInput { device_id, state, button });
+                    emit_chorded_button_diff(prev_buttons, next_buttons, Some(button), device_id, emit.as_ref());
                     return;
                 }
-                let origin = canvas_origin(&canvas);
                 let is_touch = e.pointer_type() == "touch";
+                if !is_touch {
+                    emit_chorded_button_diff(prev_buttons, next_buttons, None, device_id, emit.as_ref());
+                }
+                let origin = canvas_origin(&canvas);
                 let id = e.pointer_id() as u64;
                 for sample in pointer_move_events(e) {
                     let pos = mouse_position_in_origin(&sample, origin).to_physical(scale);
@@ -383,15 +420,28 @@ impl CanvasInputListeners {
             )));
         }
 
-        for (name, focused) in [("focus", true), ("blur", false)] {
-            self.handles.push(Box::new(EventListenerHandle::new(
-                canvas.clone(), name,
-                Closure::<dyn FnMut(FocusEvent)>::new({
-                    let (has_focus, emit) = (Rc::clone(&has_focus), Rc::clone(&emit));
-                    move |_: FocusEvent| { has_focus.set(focused); emit(WindowEvent::Focused(focused)); }
-                }),
-            )));
-        }
+        // focus / blur (blur clears tracked modifiers & buttons to match OS focus-loss parity)
+        self.handles.push(Box::new(EventListenerHandle::new(
+            canvas.clone(), "focus",
+            Closure::<dyn FnMut(FocusEvent)>::new({
+                let (has_focus, emit) = (Rc::clone(&has_focus), Rc::clone(&emit));
+                move |_: FocusEvent| { has_focus.set(true); emit(WindowEvent::Focused(true)); }
+            }),
+        )));
+        self.handles.push(Box::new(EventListenerHandle::new(
+            canvas.clone(), "blur",
+            Closure::<dyn FnMut(FocusEvent)>::new({
+                let (has_focus, mods, active_buttons, emit) = (
+                    Rc::clone(&has_focus), Rc::clone(&mods), Rc::clone(&active_buttons), Rc::clone(&emit),
+                );
+                move |_: FocusEvent| {
+                    has_focus.set(false);
+                    active_buttons.set(ButtonsState::empty());
+                    sync_mods(ModifiersState::empty(), &mods, emit.as_ref());
+                    emit(WindowEvent::Focused(false));
+                }
+            }),
+        )));
 
         for name in ["touchstart", "touchend", "contextmenu"] {
             self.handles.push(Box::new(EventListenerHandle::new(
@@ -424,6 +474,12 @@ pub(crate) fn attach_global_device_listeners(
                 let device_id = DeviceId(e.pointer_id() as u64);
                 for sample in pointer_move_events(e) {
                     let d = delta.delta(&sample).to_physical::<f64>(scale);
+                    if d.x != 0.0 {
+                        emit(device_id, DeviceEvent::Motion { axis: 0, value: d.x });
+                    }
+                    if d.y != 0.0 {
+                        emit(device_id, DeviceEvent::Motion { axis: 1, value: d.y });
+                    }
                     emit(device_id, DeviceEvent::MouseMotion { delta: (d.x, d.y) });
                 }
             }

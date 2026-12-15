@@ -24,10 +24,14 @@ use crate::event_loop::{
     EventLoopProxy, NotSupportedError, OsError, OwnedDisplayHandle,
 };
 use crate::monitor::MonitorHandle;
-use crate::platform::web::{PollStrategy, WaitUntilStrategy, WebEventLoopConfig};
+use crate::platform::web::{
+    PollStrategy, WaitUntilStrategy, WebEventLoopConfig, next_web_raw_handle_id,
+    next_web_window_id,
+};
 use crate::window::{Theme, WindowAttributes, WindowId};
 
-use super::canvas::{CanvasState, EventListenerHandle};
+use super::canvas::{CanvasState, EventListenerHandle, dispatch_scale_change};
+use super::detach::{DetachGuard, current_detach_epoch};
 use super::input;
 use super::observers::{IntersectionObserverHandle, ResizeScaleObserver, theme_observer};
 use super::schedule::{AnimationFrameRequest, TimeoutRequest, schedule_microtask};
@@ -37,6 +41,7 @@ use super::{is_dark_mode, is_visible};
 thread_local! {
     static NEXT_LOOP_ID: Cell<u64> = const { Cell::new(1) };
     static LOOP_REGISTRY: RefCell<Vec<(u64, Box<dyn Any>)>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_RUNNERS: RefCell<Vec<(u64, Box<dyn Any>)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn register_loop<T: 'static>(id: u64, runner: Weak<RunnerInner<T>>) {
@@ -51,6 +56,24 @@ fn unregister_loop(id: u64) {
             }
         })
         .ok();
+}
+
+fn pin_active_runner<T: 'static>(id: u64, runner: Rc<RunnerInner<T>>) {
+    ACTIVE_RUNNERS.with(|reg| reg.borrow_mut().push((id, Box::new(runner))));
+}
+
+fn unpin_active_runner(id: u64) {
+    let removed = ACTIVE_RUNNERS
+        .try_with(|reg| {
+            let Ok(mut reg) = reg.try_borrow_mut() else {
+                return None;
+            };
+            let pos = reg.iter().position(|(entry_id, _)| *entry_id == id)?;
+            Some(reg.swap_remove(pos).1)
+        })
+        .ok()
+        .flatten();
+    drop(removed);
 }
 
 fn lookup_loop<T: 'static>(id: u64) -> Option<Rc<RunnerInner<T>>> {
@@ -98,16 +121,17 @@ enum RunnerState {
 
 pub(crate) struct RunnerInner<T: 'static> {
     loop_id: u64,
+    detach_epoch: u64,
     window: Window,
     document: Document,
     control_flow: Cell<ControlFlow>,
     poll_strategy: Cell<PollStrategy>,
     wait_until_strategy: Cell<WaitUntilStrategy>,
     exit: Cell<bool>,
+    stopped: Cell<bool>,
     suspended: Cell<bool>,
     dispatching: Cell<bool>,
     device_events: Cell<DeviceEvents>,
-    next_window_id: Cell<u64>,
     state: RefCell<RunnerState>,
     app: RefCell<Option<Box<dyn ApplicationHandler<T>>>>,
     events: RefCell<VecDeque<QueuedEvent>>,
@@ -117,6 +141,7 @@ pub(crate) struct RunnerInner<T: 'static> {
     redraw_pending: RefCell<Vec<WindowId>>,
     destroy_pending: RefCell<VecDeque<WindowId>>,
     global_listeners: RefCell<Vec<Box<dyn Any>>>,
+    _pin_detach: RefCell<Option<DetachGuard>>,
 }
 
 /// Thread-safe handle waking a [`WebEventLoop`] with custom user events `T` via `queueMicrotask`.
@@ -134,17 +159,7 @@ impl<T: 'static> PlatformEventLoopProxy<T> for WebProxy<T> {
             return Err(EventLoopClosed(event));
         }
         runner.user_events.borrow_mut().push_back(event);
-        if !runner.user_wake_scheduled.replace(true) {
-            let weak = Rc::downgrade(&runner);
-            schedule_microtask(&runner.window, move || {
-                if let Some(runner) = weak.upgrade() {
-                    runner.user_wake_scheduled.set(false);
-                    if !runner.user_events.borrow().is_empty() {
-                        runner.wake_turn();
-                    }
-                }
-            });
-        }
+        runner.schedule_pending_drain();
         Ok(())
     }
 }
@@ -156,10 +171,8 @@ pub struct WebActiveLoop<T: 'static> {
 
 impl<T: 'static> PlatformActiveLoop for WebActiveLoop<T> {
     fn create_window(&self, attrs: WindowAttributes) -> Result<Box<dyn PlatformWindow>, OsError> {
-        let raw_id = self.runner.next_window_id.get();
-        self.runner.next_window_id.set(raw_id.saturating_add(1));
-        let window_id = WindowId(raw_id);
-        let raw_handle_id = u32::try_from(raw_id).unwrap_or(u32::MAX);
+        let window_id = next_web_window_id();
+        let raw_handle_id = next_web_raw_handle_id()?;
 
         let canvas_state = CanvasState::create(
             window_id,
@@ -172,10 +185,15 @@ impl<T: 'static> PlatformActiveLoop for WebActiveLoop<T> {
         let canvas = Rc::new(RefCell::new(canvas_state));
 
         self.runner.attach_canvas(window_id, &canvas);
+        canvas.borrow().sync_initial_focus();
         self.runner.all_canvases.borrow_mut().push((window_id, Rc::downgrade(&canvas)));
 
-        let destroy_runner = Rc::clone(&self.runner);
-        let destroy_fn = Box::new(move || destroy_runner.notify_destroy_window(window_id));
+        let destroy_runner = Rc::downgrade(&self.runner);
+        let destroy_fn = Box::new(move || {
+            if let Some(runner) = destroy_runner.upgrade() {
+                runner.notify_destroy_window(window_id);
+            }
+        });
         Ok(Box::new(WebWindow::new(
             window_id,
             raw_handle_id,
@@ -215,6 +233,15 @@ impl<T: 'static> PlatformActiveLoop for WebActiveLoop<T> {
 /// Top-level Web (`wasm32`) event loop implementing [`PlatformEventLoop`].
 pub struct WebEventLoop<T: 'static> {
     runner: Rc<RunnerInner<T>>,
+    spawned: Cell<bool>,
+}
+
+impl<T: 'static> Drop for WebEventLoop<T> {
+    fn drop(&mut self) {
+        if !self.spawned.get() {
+            unregister_loop(self.runner.loop_id);
+        }
+    }
 }
 
 impl<T: 'static> WebEventLoop<T> {
@@ -232,16 +259,17 @@ impl<T: 'static> WebEventLoop<T> {
         });
         let runner = Rc::new(RunnerInner {
             loop_id,
+            detach_epoch: current_detach_epoch(),
             window,
             document,
             control_flow: Cell::new(ControlFlow::default()),
             poll_strategy: Cell::new(config.poll_strategy),
             wait_until_strategy: Cell::new(config.wait_until_strategy),
             exit: Cell::new(false),
+            stopped: Cell::new(false),
             suspended: Cell::new(false),
             dispatching: Cell::new(false),
             device_events: Cell::new(DeviceEvents::default()),
-            next_window_id: Cell::new(1),
             state: RefCell::new(RunnerState::Pending),
             app: RefCell::new(None),
             events: RefCell::new(VecDeque::new()),
@@ -251,9 +279,10 @@ impl<T: 'static> WebEventLoop<T> {
             redraw_pending: RefCell::new(Vec::new()),
             destroy_pending: RefCell::new(VecDeque::new()),
             global_listeners: RefCell::new(Vec::new()),
+            _pin_detach: RefCell::new(None),
         });
         register_loop(loop_id, Rc::downgrade(&runner));
-        Ok(Self { runner })
+        Ok(Self { runner, spawned: Cell::new(false) })
     }
 }
 
@@ -274,10 +303,18 @@ impl<T: 'static> PlatformEventLoop<T> for WebEventLoop<T> {
     }
 
     fn spawn_app_dyn(self: Box<Self>, app: Box<dyn ApplicationHandler<T>>) {
-        *self.runner.app.borrow_mut() = Some(app);
-        *self.runner.state.borrow_mut() = RunnerState::Running(RunningPhase::Init);
-        self.runner.install_global_listeners();
-        self.runner.run_turn(StartCause::Init, Some(QueuedEvent::Resumed));
+        self.spawned.set(true);
+        let runner = Rc::clone(&self.runner);
+        let loop_id = runner.loop_id;
+        *runner.app.borrow_mut() = Some(app);
+        *runner.state.borrow_mut() = RunnerState::Running(RunningPhase::Init);
+        pin_active_runner(loop_id, Rc::clone(&runner));
+        *runner._pin_detach.borrow_mut() = Some(DetachGuard::new(move || {
+            unregister_loop(loop_id);
+            unpin_active_runner(loop_id);
+        }));
+        runner.install_global_listeners();
+        runner.run_turn(StartCause::Init, Some(QueuedEvent::Resumed));
     }
 
     fn set_web_poll_strategy(&self, strategy: PollStrategy) { self.runner.poll_strategy.set(strategy); }
@@ -288,11 +325,37 @@ impl<T: 'static> PlatformEventLoop<T> for WebEventLoop<T> {
 
 impl<T: 'static> RunnerInner<T> {
     fn is_closed(&self) -> bool {
-        matches!(*self.state.borrow(), RunnerState::Destroyed | RunnerState::Running(RunningPhase::Exiting))
+        self.stopped.get()
+            || self.detach_epoch != current_detach_epoch()
+            || matches!(
+                *self.state.borrow(),
+                RunnerState::Destroyed | RunnerState::Running(RunningPhase::Exiting)
+            )
     }
 
     fn active_loop(self: &Rc<Self>) -> ActiveEventLoop {
         ActiveEventLoop::new(Box::new(WebActiveLoop { runner: Rc::clone(self) }))
+    }
+
+    fn has_pending_work(&self) -> bool {
+        !self.events.borrow().is_empty()
+            || !self.user_events.borrow().is_empty()
+            || !self.destroy_pending.borrow().is_empty()
+            || !self.redraw_pending.borrow().is_empty()
+    }
+
+    fn schedule_pending_drain(self: &Rc<Self>) {
+        if self.is_closed() || self.user_wake_scheduled.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        schedule_microtask(&self.window, move || {
+            let Some(runner) = weak.upgrade() else { return };
+            runner.user_wake_scheduled.set(false);
+            if !runner.is_closed() && runner.has_pending_work() {
+                runner.wake_turn();
+            }
+        });
     }
 
     fn device_events_active(&self) -> bool {
@@ -307,9 +370,14 @@ impl<T: 'static> RunnerInner<T> {
 
     fn attach_canvas(self: &Rc<Self>, window_id: WindowId, canvas: &Rc<RefCell<CanvasState>>) {
         let mut c = canvas.borrow_mut();
+        let weak_runner = Rc::downgrade(self);
         let emit: Rc<dyn Fn(WindowEvent)> = Rc::new({
-            let runner = Rc::clone(self);
-            move |event| runner.push_event(QueuedEvent::Window { window_id, event })
+            let runner = weak_runner.clone();
+            move |event| {
+                if let Some(runner) = runner.upgrade() {
+                    runner.push_event(QueuedEvent::Window { window_id, event });
+                }
+            }
         });
         let raw = c.raw.clone();
         let has_focus = Rc::clone(&c.has_focus);
@@ -320,45 +388,63 @@ impl<T: 'static> RunnerInner<T> {
         c.resize_scale = ResizeScaleObserver::new(
             self.window.clone(), self.document.clone(), c.raw.clone(), c.style.clone(),
             {
-                let (runner, weak_canvas) = (Rc::clone(self), weak_canvas.clone());
-                move |size, scale| runner.push_event(QueuedEvent::ScaleChange { canvas: weak_canvas.clone(), size, scale })
+                let (runner, weak_canvas) = (weak_runner.clone(), weak_canvas.clone());
+                move |size, scale| {
+                    if let Some(runner) = runner.upgrade() {
+                        runner.push_event(QueuedEvent::ScaleChange {
+                            canvas: weak_canvas.clone(), size, scale,
+                        });
+                    }
+                }
             },
             {
-                let (runner, weak_canvas) = (Rc::clone(self), weak_canvas.clone());
+                let (runner, weak_canvas) = (weak_runner.clone(), weak_canvas.clone());
                 move |size| {
                     let changed = weak_canvas.upgrade().is_some_and(|canvas| {
                         let canvas = canvas.borrow();
                         canvas.current_size.set(size);
                         canvas.old_size.replace(size) != size
                     });
-                    if changed {
-                        runner.push_event(QueuedEvent::Window { window_id, event: WindowEvent::Resized(size) });
+                    if changed && let Some(runner) = runner.upgrade() {
+                        runner.push_event(QueuedEvent::Window {
+                            window_id, event: WindowEvent::Resized(size),
+                        });
                     }
                 }
             },
         );
 
         c.intersection = IntersectionObserverHandle::new(c.raw.as_ref(), {
-            let (runner, weak_canvas) = (Rc::clone(self), weak_canvas.clone());
+            let (runner, weak_canvas) = (weak_runner.clone(), weak_canvas.clone());
             move |intersecting| {
+                let Some(runner) = runner.upgrade() else { return };
                 let fire = weak_canvas.upgrade().is_some_and(|canvas| {
                     let prev = canvas.borrow_mut().is_intersecting.replace(intersecting);
                     is_visible(&runner.document) && (prev != Some(intersecting) || (!intersecting && prev.is_none()))
                 });
                 if fire {
-                    runner.push_event(QueuedEvent::Window { window_id, event: WindowEvent::Occluded(!intersecting) });
+                    runner.push_event(QueuedEvent::Window {
+                        window_id, event: WindowEvent::Occluded(!intersecting),
+                    });
                 }
             }
         });
 
         c.dark_mode = theme_observer(&self.window, {
-            let runner = Rc::clone(self);
-            move |theme| runner.push_event(QueuedEvent::Window { window_id, event: WindowEvent::ThemeChanged(theme) })
+            let runner = weak_runner.clone();
+            move |theme| {
+                if let Some(runner) = runner.upgrade() {
+                    runner.push_event(QueuedEvent::Window {
+                        window_id, event: WindowEvent::ThemeChanged(theme),
+                    });
+                }
+            }
         });
 
         c.animation_frame = Some(AnimationFrameRequest::new(self.window.clone(), {
-            let runner = Rc::clone(self);
+            let runner = weak_runner;
             move || {
+                let Some(runner) = runner.upgrade() else { return };
                 let mut pending = runner.redraw_pending.borrow_mut();
                 if !pending.contains(&window_id) { pending.push(window_id); }
                 drop(pending);
@@ -369,13 +455,15 @@ impl<T: 'static> RunnerInner<T> {
 
     fn install_global_listeners(self: &Rc<Self>) {
         let mut list = self.global_listeners.borrow_mut();
+        let weak_runner = Rc::downgrade(self);
 
         // visibilitychange: snapshot `(id, Weak<CanvasState>)` before emitting `Occluded`
         list.push(Box::new(EventListenerHandle::new(
             self.document.clone(), "visibilitychange",
             Closure::<dyn FnMut(web_sys::Event)>::new({
-                let runner = Rc::clone(self);
+                let runner = weak_runner.clone();
                 move |_| {
+                    let Some(runner) = runner.upgrade() else { return };
                     if runner.suspended.get() { return; }
                     let canvases: Vec<_> = runner.all_canvases.borrow().clone();
                     let visible = is_visible(&runner.document);
@@ -387,7 +475,9 @@ impl<T: 'static> RunnerInner<T> {
                         );
                         drop(canvas);
                         if fire {
-                            runner.push_event(QueuedEvent::Window { window_id, event: WindowEvent::Occluded(!visible) });
+                            runner.push_event(QueuedEvent::Window {
+                                window_id, event: WindowEvent::Occluded(!visible),
+                            });
                         }
                     }
                 }
@@ -398,8 +488,9 @@ impl<T: 'static> RunnerInner<T> {
             list.push(Box::new(EventListenerHandle::new(
                 self.window.clone(), name,
                 Closure::<dyn FnMut(PageTransitionEvent)>::new({
-                    let runner = Rc::clone(self);
+                    let runner = weak_runner.clone();
                     move |e: PageTransitionEvent| {
+                        let Some(runner) = runner.upgrade() else { return };
                         if e.persisted() {
                             runner.suspended.set(!is_show);
                             runner.push_event(if is_show { QueuedEvent::Resumed } else { QueuedEvent::Suspended });
@@ -415,10 +506,17 @@ impl<T: 'static> RunnerInner<T> {
         input::attach_global_device_listeners(
             &self.window,
             &mut list,
-            Rc::new({ let runner = Rc::clone(self); move || runner.device_events_active() }),
             Rc::new({
-                let runner = Rc::clone(self);
-                move |device_id, event| runner.push_event(QueuedEvent::Device { device_id, event })
+                let runner = weak_runner.clone();
+                move || runner.upgrade().is_some_and(|r| r.device_events_active())
+            }),
+            Rc::new({
+                let runner = weak_runner;
+                move |device_id, event| {
+                    if let Some(runner) = runner.upgrade() {
+                        runner.push_event(QueuedEvent::Device { device_id, event });
+                    }
+                }
             }),
         );
     }
@@ -436,19 +534,27 @@ impl<T: 'static> RunnerInner<T> {
 
     fn wake_turn(self: &Rc<Self>) {
         if self.is_closed() || self.dispatching.get() { return; }
-        let cause = match &*self.state.borrow() {
-            RunnerState::Running(RunningPhase::Init) => StartCause::Init,
-            RunnerState::Running(RunningPhase::Poll(_)) => return,
-            RunnerState::Running(RunningPhase::Wait { start }) => StartCause::WaitCancelled { start: *start, requested_resume: None },
-            RunnerState::Running(RunningPhase::WaitUntil { start, end, .. }) => StartCause::WaitCancelled { start: *start, requested_resume: Some(*end) },
-            RunnerState::Pending | RunnerState::Destroyed | RunnerState::Running(RunningPhase::Exiting) => return,
+        let cause = {
+            let state = self.state.borrow();
+            match &*state {
+                RunnerState::Running(RunningPhase::Init) => StartCause::Init,
+                RunnerState::Running(RunningPhase::Poll(_)) => return,
+                RunnerState::Running(RunningPhase::Wait { start }) => {
+                    StartCause::WaitCancelled { start: *start, requested_resume: None }
+                }
+                RunnerState::Running(RunningPhase::WaitUntil { start, end, .. }) => {
+                    StartCause::WaitCancelled { start: *start, requested_resume: Some(*end) }
+                }
+                RunnerState::Pending | RunnerState::Destroyed | RunnerState::Running(RunningPhase::Exiting) => return,
+            }
         };
         self.run_turn(cause, None);
     }
 
     fn drain_destroyed_windows(self: &Rc<Self>, app: &mut dyn ApplicationHandler<T>, active: &ActiveEventLoop) {
         loop {
-            let Some(id) = self.destroy_pending.borrow_mut().pop_front() else { break };
+            let next_id = self.destroy_pending.borrow_mut().pop_front();
+            let Some(id) = next_id else { break };
             let mut removed = Vec::new();
             let mut canvases = self.all_canvases.borrow_mut();
             let mut i = 0;
@@ -464,14 +570,17 @@ impl<T: 'static> RunnerInner<T> {
 
     fn drain_queued(self: &Rc<Self>, app: &mut dyn ApplicationHandler<T>, active: &ActiveEventLoop) {
         loop {
-            if let Some(ev) = self.events.borrow_mut().pop_front() {
+            let next_ev = self.events.borrow_mut().pop_front();
+            if let Some(ev) = next_ev {
                 match ev {
                     QueuedEvent::Window { window_id, event } => app.window_event(active, window_id, event),
                     QueuedEvent::Device { device_id, event } => app.device_event(active, device_id, event),
                     QueuedEvent::ScaleChange { canvas, size, scale } => {
                         if let Some(canvas) = canvas.upgrade() {
                             let wid = canvas.borrow().id;
-                            canvas.borrow().handle_scale_change(size, scale, |ev| app.window_event(active, wid, ev));
+                            dispatch_scale_change(&canvas, size, scale, |ev| {
+                                app.window_event(active, wid, ev);
+                            });
                         }
                     }
                     QueuedEvent::Suspended => app.suspended(active),
@@ -479,7 +588,8 @@ impl<T: 'static> RunnerInner<T> {
                 }
                 continue;
             }
-            if let Some(user_ev) = self.user_events.borrow_mut().pop_front() {
+            let next_user = self.user_events.borrow_mut().pop_front();
+            if let Some(user_ev) = next_user {
                 app.user_event(active, user_ev);
                 continue;
             }
@@ -488,13 +598,15 @@ impl<T: 'static> RunnerInner<T> {
     }
 
     fn run_turn(self: &Rc<Self>, cause: StartCause, initial: Option<QueuedEvent>) {
+        if self.is_closed() { return; }
         if self.dispatching.replace(true) {
             if let Some(ev) = initial { self.events.borrow_mut().push_back(ev); }
             return;
         }
         if let Some(ev) = initial { self.events.borrow_mut().push_front(ev); }
         let active = self.active_loop();
-        if let Some(mut app) = self.app.borrow_mut().take() {
+        let taken_app = self.app.borrow_mut().take();
+        if let Some(mut app) = taken_app {
             app.new_events(&active, cause);
             self.drain_queued(app.as_mut(), &active);
             self.drain_destroyed_windows(app.as_mut(), &active);
@@ -520,6 +632,9 @@ impl<T: 'static> RunnerInner<T> {
             }
         }
         self.dispatching.set(false);
+        if !self.is_closed() && self.has_pending_work() {
+            self.schedule_pending_drain();
+        }
     }
 
     fn apply_control_flow(self: &Rc<Self>) {
@@ -552,12 +667,17 @@ impl<T: 'static> RunnerInner<T> {
     }
 
     fn finish_destroyed(&self) {
+        self.stopped.set(true);
         unregister_loop(self.loop_id);
+        unpin_active_runner(self.loop_id);
+        *self._pin_detach.borrow_mut() = None;
         self.global_listeners.borrow_mut().clear();
         let canvases = std::mem::take(&mut *self.all_canvases.borrow_mut());
         *self.state.borrow_mut() = RunnerState::Destroyed;
         for (_, weak) in canvases {
-            if let Some(canvas) = weak.upgrade() && let Ok(mut c) = canvas.try_borrow_mut() {
+            if let Some(canvas) = weak.upgrade()
+                && let Ok(mut c) = canvas.try_borrow_mut()
+            {
                 c.remove_listeners();
             }
         }

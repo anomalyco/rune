@@ -100,6 +100,7 @@ pub(crate) fn theme_observer(
 
 /// Tracks both physical canvas resizes (`ResizeObserver` with `devicePixelContentBoxSize` or CSS
 /// fallback) and `devicePixelRatio` changes via a recursive `(resolution: {dpr}dppx)` media query.
+#[derive(Clone)]
 pub(crate) struct ResizeScaleObserver(Rc<ResizeScaleInner>);
 
 struct ResizeScaleInner {
@@ -176,6 +177,7 @@ impl ResizeScaleObserver {
     }
 
     /// Manually re-reads canvas dimensions after programmatic CSS resizing.
+    /// Must be invoked with no `CanvasState` `RefCell` borrow held.
     pub(crate) fn notify_resize(&self) {
         self.0.notify();
     }

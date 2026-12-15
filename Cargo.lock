@@ -4156,6 +4156,7 @@ dependencies = [
  "rune-taffy",
  "rune-text",
  "rune-transfer",
+ "rune-window",
  "rustc-demangle",
  "serde",
  "serde_json",
@@ -4865,9 +4866,12 @@ name = "rune-window"
 version = "0.0.1"
 dependencies = [
  "bitflags 2.13.2",
+ "js-sys",
  "log",
  "raw-window-handle",
  "rune-core",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 //! Canvas element adoption/creation, CSS geometry helpers, and panic-safe DOM listener handles.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -18,8 +18,8 @@ use super::cursor::WebCursorHandler;
 use super::detach::DetachGuard;
 use super::input::CanvasInputListeners;
 use super::observers::{IntersectionObserverHandle, MediaQueryListHandle, ResizeScaleObserver};
-use super::schedule::AnimationFrameRequest;
 use super::scale_factor;
+use super::schedule::AnimationFrameRequest;
 
 /// RAII DOM event listener registered in [`DetachGuard`] so fatal panic teardown disconnects it
 /// without borrowing any `CanvasState` or `Runner` `RefCell`.
@@ -110,6 +110,8 @@ pub(crate) struct CanvasState {
     pub(crate) intersection: Option<IntersectionObserverHandle>,
     pub(crate) dark_mode: Option<MediaQueryListHandle>,
     pub(crate) animation_frame: Option<AnimationFrameRequest>,
+    owned_tabindex: bool,
+    attrs_cleaned: bool,
 }
 
 impl CanvasState {
@@ -150,12 +152,20 @@ impl CanvasState {
 
         // Leave `tabindex` untouched and skip `.focus()` when `active == false` so apps can
         // style the canvas before focusing without triggering browser scroll-into-view.
+        let mut owned_tabindex = false;
         if attrs.active {
             if attrs.web.focusable && !raw.has_attribute("tabindex") {
-                raw.set_attribute("tabindex", "0").ok();
+                if raw.set_attribute("tabindex", "0").is_ok() {
+                    owned_tabindex = true;
+                }
             }
             raw.focus().ok();
         }
+
+        let initially_focused = document.active_element().is_some_and(|el| {
+            let canvas_el: &web_sys::Element = raw.as_ref();
+            el == *canvas_el
+        });
 
         let style = CanvasStyle::new(&window, &raw);
         let mut cursor = WebCursorHandler::new(raw.clone());
@@ -172,7 +182,7 @@ impl CanvasState {
             document,
             raw,
             style,
-            has_focus: Rc::new(Cell::new(false)),
+            has_focus: Rc::new(Cell::new(initially_focused)),
             prevent_default: Rc::new(Cell::new(attrs.web.prevent_default)),
             is_intersecting: None,
             old_size: Cell::new(initial_size),
@@ -183,10 +193,12 @@ impl CanvasState {
             intersection: None,
             dark_mode: None,
             animation_frame: None,
+            owned_tabindex,
+            attrs_cleaned: false,
         };
 
         if let Some(size) = attrs.inner_size {
-            state.set_size(size.to_logical(scale));
+            let _ = state.apply_css_size(size.to_logical(scale));
         }
         if let Some(min) = attrs.min_inner_size {
             state.set_min_size(Some(min.to_logical(scale)));
@@ -201,12 +213,22 @@ impl CanvasState {
             state.raw.set_attribute("alt", &attrs.title).ok();
         }
         if attrs.fullscreen.is_some() {
-            state.request_fullscreen();
+            state.raw.request_fullscreen().ok();
         }
         Ok(state)
     }
 
-    /// Detaches all DOM listeners, observers, media-query watchers, and pending rAF callbacks.
+    /// Re-synchronizes `has_focus` from `document.activeElement` (called right after listeners attach).
+    pub(crate) fn sync_initial_focus(&self) {
+        let focused = self.document.active_element().is_some_and(|el| {
+            let canvas_el: &web_sys::Element = self.raw.as_ref();
+            el == *canvas_el
+        });
+        self.has_focus.set(focused);
+    }
+
+    /// Detaches all DOM listeners, observers, media-query watchers, pending rAF callbacks,
+    /// and removes owned backend DOM attributes (`data-raw-handle`, backend-added `tabindex`).
     pub(crate) fn remove_listeners(&mut self) {
         self.listeners.clear();
         self.resize_scale = None;
@@ -214,6 +236,13 @@ impl CanvasState {
         self.dark_mode = None;
         if let Some(raf) = self.animation_frame.take() {
             raf.cancel();
+        }
+        if !self.attrs_cleaned {
+            self.attrs_cleaned = true;
+            self.raw.remove_attribute("data-raw-handle").ok();
+            if self.owned_tabindex {
+                self.raw.remove_attribute("tabindex").ok();
+            }
         }
     }
 
@@ -249,16 +278,16 @@ impl CanvasState {
         size
     }
 
-    pub(crate) fn set_size(&self, size: LogicalSize<f64>) {
+    /// Writes CSS `width`/`height` and returns a cloned [`ResizeScaleObserver`] to notify
+    /// **after** the caller drops its `CanvasState` `RefCell` borrow.
+    pub(crate) fn apply_css_size(&self, size: LogicalSize<f64>) -> Option<ResizeScaleObserver> {
         if !self.document.contains(Some(&self.raw)) || self.style.get("display") == "none" {
-            return;
+            return None;
         }
         let s = self.adjust_border_box(size);
         self.style.set("width", &format!("{}px", s.width));
         self.style.set("height", &format!("{}px", s.height));
-        if let Some(rs) = &self.resize_scale {
-            rs.notify_resize();
-        }
+        self.resize_scale.clone()
     }
 
     pub(crate) fn set_min_size(&self, size: Option<LogicalSize<f64>>) {
@@ -305,34 +334,37 @@ impl CanvasState {
         self.style.set("top", &format!("{}px", pos.y));
     }
 
-    pub(crate) fn request_fullscreen(&self) {
-        self.raw.request_fullscreen().ok();
-    }
-
     pub(crate) fn is_fullscreen(&self) -> bool {
         self.document.fullscreen_element().is_some_and(|el| {
             let canvas_el: &web_sys::Element = self.raw.as_ref();
             el == *canvas_el
         })
     }
+}
 
-    /// Dispatches `ScaleFactorChanged` and optional follow-up `Resized` for this canvas.
-    pub(crate) fn handle_scale_change(
-        &self,
-        current_size: PhysicalSize<u32>,
-        scale: f64,
-        mut emit: impl FnMut(WindowEvent),
-    ) {
-        self.current_size.set(current_size);
-        let size_cell = Arc::new(Mutex::new(current_size));
-        emit(WindowEvent::ScaleFactorChanged {
-            scale_factor: scale,
-            inner_size_writer: InnerSizeWriter::new(Arc::downgrade(&size_cell)),
-        });
-        let requested = *size_cell.lock().unwrap_or_else(|e| e.into_inner());
-        if requested != current_size {
-            self.set_size(requested.to_logical(scale));
-        } else if self.old_size.replace(current_size) != current_size {
+/// Dispatches `ScaleFactorChanged` and optional follow-up `Resized` with **no** `CanvasState`
+/// `RefCell` borrow held across user callbacks or observer notifications.
+pub(crate) fn dispatch_scale_change(
+    canvas: &Rc<RefCell<CanvasState>>,
+    current_size: PhysicalSize<u32>,
+    scale: f64,
+    mut emit: impl FnMut(WindowEvent),
+) {
+    canvas.borrow().current_size.set(current_size);
+    let size_cell = Arc::new(Mutex::new(current_size));
+    emit(WindowEvent::ScaleFactorChanged {
+        scale_factor: scale,
+        inner_size_writer: InnerSizeWriter::new(Arc::downgrade(&size_cell)),
+    });
+    let requested = *size_cell.lock().unwrap_or_else(|e| e.into_inner());
+    if requested != current_size {
+        let observer = canvas.borrow().apply_css_size(requested.to_logical(scale));
+        if let Some(obs) = observer {
+            obs.notify_resize();
+        }
+    } else {
+        let changed = canvas.borrow().old_size.replace(current_size) != current_size;
+        if changed {
             emit(WindowEvent::Resized(current_size));
         }
     }

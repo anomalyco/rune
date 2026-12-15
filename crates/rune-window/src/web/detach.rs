@@ -5,7 +5,7 @@
 //! browser callback immediately using cloned JS handles without borrowing any `CanvasState`
 //! or `Runner` `RefCell` that may already be held on the panicking call stack.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 struct Entry {
     id: u64,
@@ -20,6 +20,14 @@ struct Registry {
 
 thread_local! {
     static REGISTRY: RefCell<Registry> = RefCell::default();
+    static DETACH_EPOCH: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Returns the current detach generation; incremented on every [`detach_all_web_listeners`] call
+/// so pending microtasks and timers can abort without touching torn-down runner state.
+#[inline]
+pub(crate) fn current_detach_epoch() -> u64 {
+    DETACH_EPOCH.with(Cell::get)
 }
 
 /// RAII registration guard whose detach closure runs either on explicit drop (no-op removal)
@@ -58,6 +66,7 @@ impl Drop for DetachGuard {
 /// DOM event listener, pending `requestAnimationFrame`, and scheduled `setTimeout` owned by
 /// `rune-window`'s Web backend without borrowing any `CanvasState` or `Runner` `RefCell`.
 pub fn detach_all_web_listeners() {
+    DETACH_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
     let entries = REGISTRY.with(|reg| {
         let Ok(mut reg) = reg.try_borrow_mut() else {
             return Vec::new();

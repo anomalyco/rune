@@ -130,12 +130,14 @@ impl PlatformWindow for WebWindow {
         let Some(i) = self.inner() else {
             return Err(NotSupportedError::new());
         };
-        Ok(i.canvas.borrow().position().to_physical(scale_factor(&i.window)))
+        let pos = i.canvas.borrow().position();
+        Ok(pos.to_physical(scale_factor(&i.window)))
     }
 
     fn set_outer_position(&self, position: Position) {
         if let Some(i) = self.inner() {
-            i.canvas.borrow().set_position(position.to_logical(scale_factor(&i.window)));
+            let logical = position.to_logical(scale_factor(&i.window));
+            i.canvas.borrow().set_position(logical);
         }
     }
 
@@ -146,7 +148,10 @@ impl PlatformWindow for WebWindow {
     fn request_inner_size(&self, size: Size) -> Option<PhysicalSize<u32>> {
         if let Some(i) = self.inner() {
             let logical = size.to_logical::<f64>(scale_factor(&i.window));
-            i.canvas.borrow().set_size(logical);
+            let observer = i.canvas.borrow().apply_css_size(logical);
+            if let Some(obs) = observer {
+                obs.notify_resize();
+            }
         }
         None
     }
@@ -198,18 +203,23 @@ impl PlatformWindow for WebWindow {
 
     fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
         let Some(i) = self.inner() else { return };
-        let canvas = i.canvas.borrow();
         if fullscreen.is_some() {
-            canvas.request_fullscreen();
-        } else if canvas.is_fullscreen() {
-            canvas.document.exit_fullscreen();
+            i.raw.request_fullscreen().ok();
+        } else {
+            let doc = {
+                let canvas = i.canvas.borrow();
+                canvas.is_fullscreen().then(|| canvas.document.clone())
+            };
+            if let Some(document) = doc {
+                document.exit_fullscreen();
+            }
         }
     }
 
     fn fullscreen(&self) -> Option<Fullscreen> {
-        self.inner()
-            .filter(|i| i.canvas.borrow().is_fullscreen())
-            .map(|_| Fullscreen::Borderless(None))
+        let i = self.inner()?;
+        let is_fs = i.canvas.borrow().is_fullscreen();
+        is_fs.then_some(Fullscreen::Borderless(None))
     }
 
     fn set_decorations(&self, _decorations: bool) {}
@@ -250,7 +260,8 @@ impl PlatformWindow for WebWindow {
                 Ok(())
             }
             CursorGrabMode::None => {
-                i.canvas.borrow().document.exit_pointer_lock();
+                let doc = i.canvas.borrow().document.clone();
+                doc.exit_pointer_lock();
                 Ok(())
             }
             CursorGrabMode::Confined => Err(ExternalError::NotSupported(

@@ -8,7 +8,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::Window;
 
-use super::detach::DetachGuard;
+use super::detach::{DetachGuard, current_detach_epoch};
 
 /// Coalesced `requestAnimationFrame` handle whose pending callback is cancelled on drop or
 /// [`detach_all_web_listeners`](super::detach_all_web_listeners).
@@ -23,11 +23,14 @@ impl AnimationFrameRequest {
     /// Creates an unarmed animation-frame request invoking `on_frame` on each fired frame.
     pub(crate) fn new(window: Window, mut on_frame: impl FnMut() + 'static) -> Self {
         let handle = Rc::new(Cell::new(None));
+        let epoch = current_detach_epoch();
         let closure = Closure::new({
             let handle = Rc::clone(&handle);
             move || {
                 handle.set(None);
-                on_frame();
+                if current_detach_epoch() == epoch {
+                    on_frame();
+                }
             }
         });
         let detach_window = window.clone();
@@ -76,12 +79,15 @@ impl TimeoutRequest {
     /// Schedules `on_timeout` after `delay_ms` milliseconds (clamped to `[0, i32::MAX]`).
     pub(crate) fn new(window: Window, delay_ms: i32, on_timeout: impl FnOnce() + 'static) -> Self {
         let handle = Rc::new(Cell::new(None));
+        let epoch = current_detach_epoch();
         let mut cb = Some(on_timeout);
         let closure = Closure::new({
             let handle = Rc::clone(&handle);
             move || {
                 handle.set(None);
-                if let Some(f) = cb.take() {
+                if current_detach_epoch() == epoch
+                    && let Some(f) = cb.take()
+                {
                     f();
                 }
             }
@@ -112,8 +118,14 @@ impl Drop for TimeoutRequest {
     }
 }
 
-/// Schedules a one-shot microtask via `window.queueMicrotask`.
+/// Schedules a one-shot microtask via `window.queueMicrotask`, automatically suppressed if
+/// [`detach_all_web_listeners`](super::detach_all_web_listeners) runs before the microtask fires.
 pub(crate) fn schedule_microtask(window: &Window, callback: impl FnOnce() + 'static) {
-    let js_fn = Closure::once_into_js(callback);
+    let epoch = current_detach_epoch();
+    let js_fn = Closure::once_into_js(move || {
+        if current_detach_epoch() == epoch {
+            callback();
+        }
+    });
     window.queue_microtask(js_fn.unchecked_ref());
 }

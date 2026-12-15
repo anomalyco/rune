@@ -2,11 +2,12 @@
 
 use std::any::Any;
 use std::fmt;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::backend::PlatformSendSync;
-use crate::event_loop::{ActiveEventLoop, ApplicationHandler, EventLoop, EventLoopBuilder};
-use crate::window::{Window, WindowAttributes};
+use crate::event_loop::{ActiveEventLoop, ApplicationHandler, EventLoop, EventLoopBuilder, OsError};
+use crate::window::{Window, WindowAttributes, WindowId};
 
 /// Scheduling strategy used by the Web backend for `ControlFlow::Poll`.
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash)]
@@ -264,6 +265,42 @@ impl<T: 'static> EventLoopBuilderExtWebSys for EventLoopBuilder<T> {
     fn with_wait_until_strategy(&mut self, strategy: WaitUntilStrategy) -> &mut Self {
         self.web.wait_until_strategy = strategy;
         self
+    }
+}
+
+static NEXT_WEB_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_WEB_RAW_HANDLE_ID: AtomicU32 = AtomicU32::new(1);
+
+/// Allocates a process-globally unique, non-zero [`WindowId`] for Web windows across loops.
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", feature = "web"))), allow(dead_code))]
+pub(crate) fn next_web_window_id() -> WindowId {
+    loop {
+        let id = NEXT_WEB_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return WindowId(id);
+        }
+    }
+}
+
+/// Allocates a process-globally unique, non-zero `u32` handle ID for `WebWindowHandle`,
+/// failing cleanly instead of overflowing or colliding on exhaustion.
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", feature = "web"))), allow(dead_code))]
+pub(crate) fn next_web_raw_handle_id() -> Result<u32, OsError> {
+    next_checked_u32_id(&NEXT_WEB_RAW_HANDLE_ID)
+}
+
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", feature = "web"))), allow(dead_code))]
+pub(crate) fn next_checked_u32_id(counter: &AtomicU32) -> Result<u32, OsError> {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        if cur == 0 {
+            return Err(OsError::new("exhausted WebWindowHandle u32 identifiers"));
+        }
+        let next = cur.checked_add(1).unwrap_or(0);
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(cur),
+            Err(observed) => cur = observed,
+        }
     }
 }
 
