@@ -264,7 +264,7 @@ fn inherited_window_args(args: &Args, selected: bool) -> Args {
 pub(super) struct WindowInit {
     pub(super) key: String,
     pub(super) shared_core: Arc<SharedCore>,
-    #[cfg(not(target_arch = "wasm32"))] pub(super) overlay_defaults: Option<crate::overlay::OverlayDefaults>,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] pub(super) overlay_defaults: Option<crate::overlay::OverlayDefaults>,
     pub(super) shortcuts_core: Arc<crate::shortcuts::HubCore>,
     pub(super) shortcuts: crate::shortcuts::Guard,
     pub(super) menus: crate::native_menu::MenuGuard,
@@ -298,7 +298,7 @@ pub(crate) struct Window {
     key: String,
     app: Box<dyn DesktopApp>,
     shared_core: Arc<SharedCore>,
-    #[cfg(not(target_arch = "wasm32"))] overlay_defaults: Option<crate::overlay::OverlayDefaults>,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] overlay_defaults: Option<crate::overlay::OverlayDefaults>,
     shortcuts_core: Arc<crate::shortcuts::HubCore>,
     shortcuts: crate::shortcuts::Guard,
     menus: crate::native_menu::MenuGuard,
@@ -364,7 +364,7 @@ impl Window {
         let (chrome, titlebar) = (app.chrome, app.titlebar);
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
         let shared_defaults = SharedWindowDefaults::from_app(&app);
-        #[cfg(not(target_arch = "wasm32"))] let overlay_defaults = Some(crate::overlay::headless::overlay_defaults_from_app(&app));
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] let overlay_defaults = Some(crate::overlay::headless::overlay_defaults_from_app(&app));
         let shared_state = app.shared_state.take();
         crate::credentials::note_headless_runtime();
         let (spec, state, shared, mut runtime) = app
@@ -398,7 +398,7 @@ impl Window {
         Ok(Self::from_app(typed, WindowInit {
             key,
             shared_core,
-            #[cfg(not(target_arch = "wasm32"))] overlay_defaults,
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] overlay_defaults,
             shortcuts_core,
             shortcuts,
             menus,
@@ -429,7 +429,7 @@ impl Window {
 
     pub(super) fn from_app(mut app: Box<dyn DesktopApp>, init: WindowInit) -> Self {
         let WindowInit {
-            key, shared_core, #[cfg(not(target_arch = "wasm32"))] overlay_defaults, shortcuts_core, shortcuts, menus, handle, options, native,
+            key, shared_core, #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] overlay_defaults, shortcuts_core, shortcuts, menus, handle, options, native,
             chrome, titlebar, fit_height, centered, color_scheme, resize_anchor, aspect_ratio, keep_awake, min_size, initial_gpu, frame_sink, on_ready, on_frame_encoded, on_frame_observation, fps, scroll_bars,
             key_warnings, open, keep_running, main, size,
         } = init;
@@ -458,7 +458,7 @@ impl Window {
             key,
             app,
             shared_core,
-            #[cfg(not(target_arch = "wasm32"))] overlay_defaults,
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] overlay_defaults,
             shortcuts_core,
             shortcuts,
             menus,

@@ -232,7 +232,7 @@ pub(crate) fn classify_web_clock_drift(
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 #[allow(dead_code)] // Variants hold RAII platform watchers for their Drop impls.
 enum PlatformClockWatch {
@@ -252,14 +252,14 @@ enum PlatformClockWatch {
 /// [`App::on_clock_change`](crate::App::on_clock_change), commits a view that reads
 /// [`Cx::clock_generation`](crate::Cx::clock_generation), or arms a wall-clock wake, and tears down
 /// cleanly when no live host watches clock changes or when the event loop exits.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 pub(crate) struct ClockWatch {
     started: bool,
     platform: PlatformClockWatch,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl ClockWatch {
     /// Starts the platform clock and time-zone watcher once any live host wants clock changes, or
     /// tears it down if no live host remains that listens for clock changes.

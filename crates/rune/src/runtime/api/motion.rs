@@ -339,10 +339,19 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// Takes the schemes [`AppHandle::register_url_scheme`](crate::AppHandle::register_url_scheme)
-    /// asked to claim that this runtime didn't claim with the system (lowercased, in order): all
-    /// of them in headless runs and tests, none in a live window.
+    /// and [`AppHandle::claim_url_scheme`](crate::AppHandle::claim_url_scheme) asked to claim
+    /// that this runtime didn't claim with the system (lowercased, in order): all of them in
+    /// headless runs and tests, none in a live window.
     #[inline(always)]
     pub fn take_url_scheme_requests(&mut self) -> Vec<String> { self.core_mut().host.take_url_scheme_requests() }
+
+    /// Takes the schemes [`AppHandle::restore_url_scheme`](crate::AppHandle::restore_url_scheme)
+    /// and [`AppHandle::unregister_url_scheme`](crate::AppHandle::unregister_url_scheme) asked
+    /// to restore or unregister in headless runs and tests (lowercased, in order).
+    #[inline(always)]
+    pub fn take_url_scheme_restore_requests(&mut self) -> Vec<String> {
+        self.core_mut().host.take_url_scheme_restore_requests()
+    }
 
     /// Takes the local path open and reveal requests queued by [`Tx::open_path`] and
     /// [`Tx::reveal_path`] that this runtime didn't execute natively (all of them in headless runs

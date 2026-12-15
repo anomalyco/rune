@@ -277,6 +277,7 @@ pub mod rewind;
 pub(crate) use devtools::rewind;
 pub mod runtime;
 pub mod share;
+pub mod split;
 pub mod spotlight;
 pub mod taskbar;
 pub mod text;
@@ -463,7 +464,7 @@ pub use image::SvgLimits;
 pub use image::SvgRasterOptions;
 pub use image::admit_icon_svg;
 pub use image::downsample_rgba;
-pub use image::encode_webp_lossless;
+pub use image::{encode_jpeg_rgb8, encode_webp_lossless};
 pub use image::heif_available;
 pub use image::heif_release;
 pub use image::probe_raster;
@@ -521,7 +522,10 @@ pub use native_view::{
 };
 pub use open_path::{OpenPathError, PathAction, PathRequest, open_path, reveal_path};
 pub use open_url::instance::{LaunchArgs, release_instance, single_instance, url_schemes};
-pub use open_url::scheme::{RegisterUrlScheme, UrlSchemeError};
+pub use open_url::scheme::{
+    ClaimUrlScheme, RegisterUrlScheme, RestoreUrlScheme, UrlSchemeError, UrlSchemeHandler,
+    UrlSchemeRestore, UrlSchemeRestoreToken, UrlSchemeStatus, UrlSchemeStatusFuture,
+};
 pub use open_url::{HistoryAction, HistoryRequest, OpenUrlError};
 pub use overlay::options::{
     DisplayId, DisplayTarget, KeyPolicy, NativeDisplayId, OutsideArea, OutsideHoleFrame,
@@ -615,6 +619,7 @@ pub use quit::{
     QuitCleanup, QuitCleanupStatus, QuitReason, fast_exit, fast_exit_hide_after_last, orderly_exit,
     quit_reason, quitting, session_ending, spawn_relaunch,
 };
+pub use raw_window_handle;
 pub use render::gpu_events::{GpuEvent, gpu_ready_instant, on_gpu};
 pub use render::{
     ELEMENT_SHADER_PRELUDE_WGSL, Gpu, GpuLossPolicy, GpuResourceBytes, GpuResourceClass,
@@ -668,6 +673,8 @@ pub use rune_speech::{
     SpeechOptions, SpeechState, SpeechVoice, SpeechVoiceQuality, UtteranceId,
 };
 pub use rune_spell as spell;
+#[cfg(feature = "split")]
+pub use rune_split_macro::split;
 pub use runtime::elements::inspect::{
     FlexAlign, FlexDirection, FlexInfo, FlexJustify, FlexWrap, FrameDamage, PresentedDamage,
 };
@@ -695,13 +702,12 @@ pub use runtime::{
     VirtualEdgeScrollStatus, VirtualEndpointGeometry, VirtualEndpointState, VirtualRangeGeometry,
     VirtualSelectionAffinity, VirtualSelectionEndpoint, VirtualSelectionHit, VirtualSelectionQuery,
     VirtualSelectionRange, VirtualSelectionRect, Waker, WheelCurve, commit_generation,
-    gesture_arena, provided, scene_clock, scene_focus, scene_hover, scene_window,
+    gesture_arena, is_live_commit, provided, register_thread_rest_hook, register_thread_trim_hook,
+    runtime_commit_generation, runtime_slot, runtime_slot_with_trim, scene_clock, scene_focus,
+    scene_hover, scene_window,
 };
 #[doc(hidden)]
-pub use runtime::{
-    child_path, is_live_commit, path_segment, register_thread_rest_hook, register_thread_trim_hook,
-    runtime_commit_generation, runtime_slot, runtime_slot_with_trim, scroll_watch_state,
-};
+pub use runtime::{child_path, path_segment, scroll_watch_state};
 pub use session_lock::{SessionLockEvent, SessionLockHandle, session_lock_supported};
 pub use shape::{
     Area, DEFAULT_DIAGRAM_PATH_TOLERANCE, DEFAULT_MITER_LIMIT, DiagramPaintKind, DiagramPathKey,
@@ -767,7 +773,6 @@ pub use windows::{
     ResizeAnchor, ResizeEdge, ResizeEdges, RunOptions, SharedWindowSpec, TransientOutcome,
     TransientParent, WindowOptions, WindowPlacement, WindowSpec, WindowsWindowOptions, open_window,
 };
-pub use winit::raw_window_handle;
 
 /// Exports the Android JNI entry point (`JNI_OnLoad`) for a Rune app compiled as a `cdylib`.
 ///
@@ -794,6 +799,10 @@ macro_rules! android_main {
         };
     };
 }
+
+#[cfg(test)]
+#[cfg(feature = "split")]
+extern crate self as rune;
 
 #[cfg(test)]
 mod color_reexport_tests {

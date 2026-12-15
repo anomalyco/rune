@@ -283,7 +283,7 @@ impl RuntimeCore {
         let look_ups = tx.take_cold(|cold| &mut cold.look_ups);
         if !look_ups.is_empty() { self.queue_look_ups(look_ups); }
         let url_schemes = tx.take_cold(|cold| &mut cold.url_schemes);
-        if !url_schemes.is_empty() { self.host.claim_url_schemes(url_schemes); }
+        if !url_schemes.is_empty() { self.host.handle_url_scheme_requests(url_schemes); }
         if tx.take_cold(|cold| &mut cold.register_remote_notifications) {
             #[cfg(target_os = "ios")]
             if self.host.open_urls_natively {
