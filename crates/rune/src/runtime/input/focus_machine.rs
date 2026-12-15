@@ -471,6 +471,8 @@ pub(in crate::runtime) enum ArmedSpace {
     Idle,
     Held {
         node: rune_motion::NodeId,
+        /// Focused inline link index at arm time (`None` for non-link controls).
+        link_index: Option<usize>,
         /// Captured `on_pressing_change` callback + `local_only` flag so unmount still delivers `false`.
         on_pressing_change: Option<(crate::el::WindowFocusFn, bool)>,
     },
@@ -487,6 +489,14 @@ impl ArmedSpace {
         match self {
             Self::Idle => None,
             Self::Held { node, .. } => Some(*node),
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn target(&self) -> Option<(rune_motion::NodeId, Option<usize>)> {
+        match self {
+            Self::Idle => None,
+            Self::Held { node, link_index, .. } => Some((*node, *link_index)),
         }
     }
 }

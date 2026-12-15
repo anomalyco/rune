@@ -474,8 +474,8 @@ impl RuntimeCore {
             && !app.playground_typing()
             && Tx::took(app.on_key_up_capture(ev, tx), tx)
         {
-            if is_space_release && self.kbd.armed_space.is_held() {
-                let _ = self.disarm_space_in_tx(app, tx);
+            if is_space_release {
+                self.disarm_space_after_key_up(app, tx);
             }
             if secure {
                 log_event!(self, "key-up [redacted]")
@@ -490,8 +490,8 @@ impl RuntimeCore {
             && layer_scope.is_none()
             && self.take_key_layer_up(app, l, ev, tx, secure)
         {
-            if is_space_release && self.kbd.armed_space.is_held() {
-                let _ = self.disarm_space_in_tx(app, tx);
+            if is_space_release {
+                self.disarm_space_after_key_up(app, tx);
             }
             return true;
         }
@@ -584,11 +584,11 @@ impl RuntimeCore {
             if let Some(f) = self.tree.nodes[i].focus.key_up.clone()
                 && Tx::took(f(app.states(), ev, tx), tx)
             {
-                if is_space_release && self.kbd.armed_space.is_held() {
-                    let _ = self.disarm_space_in_tx(app, tx);
-                }
                 if self.is_node_local_only(i) {
                     tx.local_only = true;
+                }
+                if is_space_release {
+                    self.disarm_space_after_key_up(app, tx);
                 }
                 if secure {
                     log_event!(self, "key-up [redacted]")
@@ -604,6 +604,23 @@ impl RuntimeCore {
         layer_scope.is_some_and(|l| self.take_key_layer_up(app, l, ev, tx, secure))
     }
 
+    fn disarm_space_after_key_up(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
+        if !self.kbd.armed_space.is_held() {
+            return;
+        }
+        let prev = crate::el::take_chain_flags(tx);
+        let (ran, node_local) = self.disarm_space_in_tx(app, tx);
+        if ran {
+            if node_local {
+                tx.local_only = true;
+            }
+            crate::el::merge_chain_flags(tx, prev);
+        } else {
+            tx.live_only = prev.0;
+            tx.local_only = !prev.0 && prev.1;
+        }
+    }
+
     fn release_armed_space(
         &mut self,
         app: &mut dyn AppDriver,
@@ -613,6 +630,7 @@ impl RuntimeCore {
     ) -> bool {
         let focus_machine::ArmedSpace::Held {
             node,
+            link_index,
             on_pressing_change,
         } = std::mem::take(&mut self.kbd.armed_space)
         else {
@@ -621,6 +639,7 @@ impl RuntimeCore {
         tx.by_keys = true;
         let target = self.focused_index().filter(|&i| {
             self.tree.nodes[i].id == node
+                && self.focused_link_index_on(i) == link_index
                 && self.tree.nodes[i].input.is_none()
                 && self.allowed(i)
                 && self.can_focus(i)
@@ -628,8 +647,6 @@ impl RuntimeCore {
                 && !self.subtree_exiting(i)
                 && self.space_activates_on_release(i)
         });
-        let mut ran = false;
-        let mut all_local = true;
         let pressing_cb = target
             .and_then(|i| {
                 self.tree.nodes[i]
@@ -639,25 +656,41 @@ impl RuntimeCore {
                     .map(|f| (f, self.is_node_local_only(i)))
             })
             .or(on_pressing_change);
-        if let Some((f, node_local)) = pressing_cb {
+        let saved = pressing_cb.map(|(f, node_local)| {
             f(app.states(), false, tx);
-            ran = true;
-            all_local &= node_local;
-        }
-        if let Some(i) = target {
-            if self.link_key(app, i, tx) {
-                ran = true;
-                all_local &= self.is_node_local_only(i);
-            } else if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
-                f(app.states(), tx);
-                ran = true;
-                all_local &= self.is_node_local_only(i);
-            }
-        }
-        if ran {
-            if all_local {
+            if node_local {
                 tx.local_only = true;
             }
+            if tx.live_only {
+                tx.strip_live_only_motion();
+            }
+            crate::el::take_chain_flags(tx)
+        });
+        let mut press_ran = false;
+        if let Some(i) = target {
+            if self.link_key(app, i, tx) {
+                if self.is_node_local_only(i) {
+                    tx.local_only = true;
+                }
+                press_ran = true;
+            } else if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+                f(app.states(), tx);
+                if self.is_node_local_only(i) {
+                    tx.local_only = true;
+                }
+                press_ran = true;
+            }
+        }
+        if let Some(prev) = saved {
+            if press_ran {
+                crate::el::merge_chain_flags(tx, prev);
+            } else {
+                tx.live_only = prev.0;
+                tx.local_only = !prev.0 && prev.1;
+            }
+        }
+        let ran = saved.is_some() || press_ran;
+        if ran {
             if secure {
                 log_event!(self, "key-up [redacted]");
             } else {
@@ -671,3 +704,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "key_releases_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "space_release_tests.rs"]
+mod space_release_tests;

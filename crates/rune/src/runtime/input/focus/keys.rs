@@ -624,27 +624,46 @@ impl RuntimeCore {
             .unwrap_or(self.commit.defaults.press_on_space_release)
     }
 
+    /// Focused inline link index on node `i`, or `None` when no inline link on `i` has focus.
+    #[inline]
+    pub(in crate::runtime) fn focused_link_index_on(&self, i: usize) -> Option<usize> {
+        self.edit.link_focus().filter(|_| self.edit.link_focused(&self.tree.nodes[i]))
+    }
+
     /// Arms unmodified Space key-down on opted-in focused control `i`, engaging press tracks and
     /// delivering `on_pressing_change(true)` without firing `on_press`.
     pub(in crate::runtime) fn arm_space(&mut self, app: &mut dyn AppDriver, i: usize, tx: &mut Tx) -> FocusKeyOutcome {
         let node = self.tree.nodes[i].id;
-        if self.kbd.armed_space.node() == Some(node) { tx.local_only = true; return FocusKeyOutcome::Local; }
-        let (mut ran_cb, mut all_local) = if self.kbd.armed_space.is_held() {
-            self.disarm_space_in_tx(app, tx)
-        } else {
-            (false, true)
-        };
+        let link_index = self.focused_link_index_on(i);
+        if self.kbd.armed_space.target() == Some((node, link_index)) {
+            tx.local_only = true;
+            return FocusKeyOutcome::Local;
+        }
+        let mut prev_flags: Option<(bool, bool)> = None;
+        if self.kbd.armed_space.is_held() {
+            let (ran, node_local) = self.disarm_space_in_tx(app, tx);
+            if ran {
+                if node_local { tx.local_only = true; }
+                if tx.live_only { tx.strip_live_only_motion(); }
+                prev_flags = Some(crate::el::take_chain_flags(tx));
+            }
+        }
         let pressing_cb = self.tree.nodes[i].handlers.get()
             .and_then(|h| h.on_pressing_change.clone())
             .map(|f| (f, self.is_node_local_only(i)));
-        self.kbd.armed_space = focus_machine::ArmedSpace::Held { node, on_pressing_change: pressing_cb.clone() };
-        if let Some((f, node_local)) = pressing_cb {
+        self.kbd.armed_space = focus_machine::ArmedSpace::Held { node, link_index, on_pressing_change: pressing_cb.clone() };
+        let next_ran = if let Some((f, node_local)) = pressing_cb {
             f(app.states(), true, tx);
-            ran_cb = true;
-            all_local &= node_local;
-        }
-        if ran_cb {
-            if all_local { tx.local_only = true; }
+            if node_local { tx.local_only = true; }
+            true
+        } else {
+            false
+        };
+        if let Some(prev) = prev_flags {
+            if next_ran { crate::el::merge_chain_flags(tx, prev); }
+            else { tx.live_only = prev.0; tx.local_only = !prev.0 && prev.1; }
+            FocusKeyOutcome::Handled
+        } else if next_ran {
             FocusKeyOutcome::Handled
         } else {
             tx.local_only = true;
@@ -669,7 +688,7 @@ impl RuntimeCore {
     }
 
     fn take_armed_space_cb(&mut self) -> Option<(crate::el::WindowFocusFn, bool)> {
-        let focus_machine::ArmedSpace::Held { node, on_pressing_change } = std::mem::take(&mut self.kbd.armed_space) else {
+        let focus_machine::ArmedSpace::Held { node, on_pressing_change, .. } = std::mem::take(&mut self.kbd.armed_space) else {
             return None;
         };
         self.tree.node_index.get(&node).copied()
@@ -714,9 +733,10 @@ impl RuntimeCore {
 
     /// After a commit, disarms any held Space node that is no longer focused, live, enabled, or opted in.
     pub(in crate::runtime) fn sync_armed_space(&mut self, app: &mut dyn AppDriver) -> bool {
-        let Some(node) = self.kbd.armed_space.node() else { return false };
+        let Some((node, link_index)) = self.kbd.armed_space.target() else { return false };
         let valid = self.focused_index().filter(|&i| {
             self.tree.nodes[i].id == node
+                && self.focused_link_index_on(i) == link_index
                 && self.tree.nodes[i].input.is_none()
                 && self.allowed(i)
                 && self.can_focus(i)

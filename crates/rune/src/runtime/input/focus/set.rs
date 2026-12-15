@@ -244,6 +244,7 @@ impl RuntimeCore {
         link_entry: link_focus::LinkFocusEntry,
     ) -> (bool, bool, Option<Tx>) {
         let old_path = self.kbd.focus.owned();
+        let old_link = self.edit.link_focus();
         let moved = old_path.as_deref() != path.as_deref();
         let changed = self.set_focus_entry(
             app,
@@ -268,7 +269,7 @@ impl RuntimeCore {
         } else {
             None
         };
-        let space_cb = if moved && self.kbd.armed_space.is_held() {
+        let space_cb = if (moved || self.edit.link_focus() != old_link) && self.kbd.armed_space.is_held() {
             self.disarm_space_collecting(app)
         } else {
             None
