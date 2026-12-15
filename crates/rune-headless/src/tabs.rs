@@ -8,6 +8,7 @@ use rune::{
     El, Key, KeyEvent, KeyHandler, Mods, Orientation, StateAccess, Tx, TxHandler, col, el, row,
 };
 
+use super::controls::swallow_aria_disabled_activate;
 use super::popover::{apply_opt, builder_setters, handler_pair_setters};
 use super::roving::{RovingAxis, RovingFocus, RovingOutcome};
 use super::tab_strip::{aria_tab, select_tab_index};
@@ -49,6 +50,7 @@ pub(crate) fn prepare_tablist(
     tablist: Option<El>,
     key: &str,
     orientation: Orientation,
+    activation: TabActivation,
     label: Option<String>,
 ) -> El {
     let mut list = tablist.unwrap_or_else(|| match orientation {
@@ -59,6 +61,9 @@ pub(crate) fn prepare_tablist(
         list = list.key([key, "-tablist"].concat());
     }
     list = list.role("tablist").orientation(orientation).focus_group();
+    if activation == TabActivation::Manual {
+        list = list.no_focus_follows();
+    }
     apply_opt!(list; label => label);
     list
 }
@@ -114,10 +119,26 @@ pub(crate) fn step_tab_roving(
     ev: &KeyEvent,
     tx: &mut Tx,
 ) -> bool {
+    step_tab_roving_aria(meta, &[], focused_idx, cfg, on_select, s, ev, tx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_tab_roving_aria(
+    meta: &[NavMeta],
+    aria_disabled: &[bool],
+    focused_idx: Option<usize>,
+    cfg: TabRovingConfig,
+    on_select: Option<&ItemHandler>,
+    s: StateAccess<'_>,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    let is_aria_disabled = |idx: usize| aria_disabled.get(idx).copied().unwrap_or(false);
     match run_roving_key(meta, focused_idx, cfg.axis, cfg.wrap, true, false, ev, tx) {
         RovingOutcome::Moved(idx) => {
             tx.focus(meta[idx].key.clone(), true);
             if cfg.activation == TabActivation::Automatic
+                && !is_aria_disabled(idx)
                 && let Some(cb) = on_select
             {
                 cb(s, idx, &meta[idx].id, tx);
@@ -125,7 +146,10 @@ pub(crate) fn step_tab_roving(
             true
         }
         RovingOutcome::Activate(idx) => {
-            if let Some(cb) = on_select {
+            if is_aria_disabled(idx) {
+                tx.live_only();
+                true
+            } else if let Some(cb) = on_select {
                 cb(s, idx, &meta[idx].id, tx);
                 true
             } else {
@@ -167,6 +191,8 @@ pub struct TabState<'a> {
     pub selected: bool,
     /// Whether this tab is disabled.
     pub disabled: bool,
+    /// Whether this tab is `aria-disabled` (focusable, non-interactive).
+    pub aria_disabled: bool,
 }
 
 /// One tab trigger and its associated panel inside [`Tabs`].
@@ -174,6 +200,7 @@ pub struct TabItem {
     id: String,
     label: String,
     disabled: bool,
+    aria_disabled: bool,
     controls: Option<String>,
     trigger: Option<El>,
     panel: Option<El>,
@@ -191,13 +218,14 @@ impl TabItem {
             id,
             label,
             disabled: false,
+            aria_disabled: false,
             controls: None,
             trigger: None,
             panel: None,
         }
     }
 
-    builder_setters!((set(bool): disabled) (some_into(String): controls) (some(El): trigger, panel));
+    builder_setters!((set(bool): disabled, aria_disabled) (some_into(String): controls) (some(El): trigger, panel));
 }
 
 /// Composable headless tabs builder (`role="tablist"`, `role="tab"`, `role="tabpanel"`) with zero
@@ -283,12 +311,16 @@ impl Tabs {
             TabSelection::Exact(idx) => idx.filter(|&i| i < count),
         };
 
-        let mut list = prepare_tablist(self.tablist, &self.key, self.orientation, self.label);
+        let mut list =
+            prepare_tablist(self.tablist, &self.key, self.orientation, self.activation, self.label);
         let mut meta = Vec::with_capacity(if self.on_select.is_some() { count } else { 0 });
+        let mut aria_dis = Vec::with_capacity(if self.on_select.is_some() { count } else { 0 });
         let mut active_panel = None;
 
         for (i, mut tab) in self.tabs.into_iter().enumerate() {
             let is_selected = selected == Some(i);
+            let is_aria_disabled = !tab.disabled && tab.aria_disabled;
+            let interactive = !tab.disabled && !is_aria_disabled;
             let visual = if let Some(render) = &self.render_tab {
                 render(TabState {
                     index: i,
@@ -296,6 +328,7 @@ impl Tabs {
                     label: &tab.label,
                     selected: is_selected,
                     disabled: tab.disabled,
+                    aria_disabled: is_aria_disabled,
                 })
             } else {
                 tab.trigger.take().unwrap_or_else(el)
@@ -309,15 +342,21 @@ impl Tabs {
                     disabled: tab.disabled,
                     pinned: false,
                 });
+                aria_dis.push(is_aria_disabled);
             }
 
             let panel_key = emit_panels.then(|| format!("{}-panel-{i}", self.key));
-            trigger = aria_tab(trigger, i, count, is_selected, !tab.disabled)
-                .checked(is_selected)
-                .disabled(tab.disabled);
+            trigger = aria_tab(trigger, i, count, is_selected, !tab.disabled).checked(is_selected);
+            trigger = if tab.disabled {
+                trigger.disabled(true)
+            } else if is_aria_disabled {
+                swallow_aria_disabled_activate(trigger.aria_disabled(true), true)
+            } else {
+                trigger.disabled(false)
+            };
             let controls_key = tab.controls.map_or_else(|| panel_key.clone(), nonblank);
             apply_opt!(trigger; (!tab.label.is_empty()).then(|| tab.label.clone()) => label, controls_key => controls);
-            if !tab.disabled {
+            if interactive {
                 trigger = trigger.press_on_return();
                 if let Some(on_select) = &self.on_select {
                     let cb = on_select.clone();
@@ -343,6 +382,7 @@ impl Tabs {
 
         if let Some(on_select) = self.on_select {
             let meta: Rc<[NavMeta]> = meta.into();
+            let aria_dis: Rc<[bool]> = aria_dis.into();
             let cfg = TabRovingConfig {
                 axis: orientation_to_axis(self.orientation),
                 wrap: self.wrap,
@@ -351,7 +391,7 @@ impl Tabs {
             };
             list = list.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
                 let focused = focused_nav_index(&meta, tx).or(selected);
-                step_tab_roving(&meta, focused, cfg, Some(&on_select), s, ev, tx)
+                step_tab_roving_aria(&meta, &aria_dis, focused, cfg, Some(&on_select), s, ev, tx)
             }));
         }
 

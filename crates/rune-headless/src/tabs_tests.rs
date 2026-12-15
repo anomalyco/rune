@@ -228,3 +228,93 @@ fn headless_tabs_selected_opt_none_and_explicit_trigger_keys() {
         "Beta Tab"
     );
 }
+
+#[test]
+fn tabs_aria_disabled_lands_without_selecting_and_manual_no_focus_follows() {
+    #[derive(Default)]
+    struct App {
+        selected: usize,
+        manual_picks: Vec<usize>,
+        default_hits: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let auto = Tabs::new("ad")
+            .label("Auto")
+            .selected(s.selected)
+            .tab(TabItem::new("a", "A"))
+            .tab(TabItem::new("b", "B").aria_disabled(true))
+            .tab(TabItem::new("c", "C"))
+            .render_tab(|st| {
+                let tag = if st.aria_disabled { "aria-off" } else { st.label };
+                row().size(48.0, 24.0).child(text(tag).a11y_hidden())
+            })
+            .on_select(|s: &mut App, i, _| s.selected = i)
+            .build_tablist();
+
+        // Manual tablist without group on_select (per-item on_press, as styled SegmentedControl uses):
+        // prepare_tablist/build_inner applies no_focus_follows() so arrows move without auto-pressing.
+        let manual = Tabs::new("man")
+            .label("Manual")
+            .activation(TabActivation::Manual)
+            .selected(0)
+            .tab(
+                TabItem::new("m0", "M0")
+                    .trigger(row().size(48.0, 24.0).on_press(|s: &mut App| s.manual_picks.push(0))),
+            )
+            .tab(
+                TabItem::new("m1", "M1")
+                    .trigger(row().size(48.0, 24.0).on_press(|s: &mut App| s.manual_picks.push(1))),
+            )
+            .tab(
+                TabItem::new("m2", "M2")
+                    .aria_disabled(true)
+                    .trigger(row().size(48.0, 24.0).on_press(|s: &mut App| s.manual_picks.push(2))),
+            )
+            .build_tablist();
+
+        col()
+            .gap(8.0)
+            .child(
+                el().key("def-btn")
+                    .role("button")
+                    .size(40.0, 20.0)
+                    .default_button()
+                    .on_press(|s: &mut App| s.default_hits += 1),
+            )
+            .child(auto)
+            .child(manual)
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (240.0, 120.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let tree = rt.accessibility_json();
+    assert!(has_state(find_a11y(&tree, "ad-tab-1").unwrap(), "disabled"));
+
+    rt.update(|_, tx| tx.focus("ad-tab-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("ad-tab-1"));
+    assert_eq!(rt.state.selected, 0, "aria_disabled tab does not auto-select");
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.selected, 0, "aria_disabled tab suppresses Enter");
+    assert_eq!(rt.state.default_hits, 0, "Enter on aria_disabled tab must not fall through to default_button");
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("ad-tab-2"));
+    assert_eq!(rt.state.selected, 2);
+
+    rt.update(|_, tx| tx.focus("man-tab-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("man-tab-1"));
+    assert!(rt.state.manual_picks.is_empty(), "manual tablist suppresses focus_follows auto-press");
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.manual_picks, vec![1]);
+    // Without group-level on_select, Enter on aria_disabled tab consumes activation and blocks default_button.
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("man-tab-2"));
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.manual_picks, vec![1]);
+    assert_eq!(rt.state.default_hits, 0, "Enter on aria_disabled tab without group on_select must not fire default_button");
+}
