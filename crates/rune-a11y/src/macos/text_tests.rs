@@ -620,3 +620,200 @@ fn long_and_elided_fields_expose_spelling_attributes_and_preserve_visual_lines()
     let (em1, er1) = attr_bool_at(&eattr, marked_key, 34);
     assert_eq!((em1, er1.location, er1.length), (None, 5, 44));
 }
+
+#[test]
+fn overflowing_ns_range_returns_none_and_dispatches_zero_actions() {
+    use rune_objc::NSRect;
+
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+
+    let mut field = Node::new(Role::TextInput);
+    field.set_children(vec![NodeId(2)]);
+    field.set_text_selection(TextSelection {
+        anchor: TextPosition { node: NodeId(2), character_index: 0 },
+        focus: TextPosition { node: NodeId(2), character_index: 0 },
+    });
+
+    let mut run = Node::new(Role::TextRun);
+    run.set_value("Hello world");
+    run.set_character_lengths(vec![1; "Hello world".len()]);
+
+    let (ctx, actions) = make_context(TreeUpdate {
+        nodes: vec![(NodeId(0), root), (NodeId(1), field), (NodeId(2), run)],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+        kind: UpdateKind::Full,
+    });
+    let el = platform_node(&ctx, NodeId(1));
+
+    for range in [
+        NSRange::new(5, usize::MAX - 2),
+        NSRange::new(5, usize::MAX - 4),
+        NSRange::new(usize::MAX, 1),
+    ] {
+        {
+            let tree = ctx.read_tree();
+            let node = tree.node_by_id(NodeId(1)).unwrap();
+            assert!(super::from_ns_range(&node, range).is_none());
+        }
+        let raw: *mut AnyObject =
+            unsafe { msg_send![&*el, accessibilityStringForRange: range] };
+        assert!(raw.is_null());
+        assert!(ax_attributed_string_for_range(&el, range).is_none());
+        let rect: NSRect = unsafe { msg_send![&*el, accessibilityFrameForRange: range] };
+        assert_eq!(rect, NSRect::default());
+        unsafe {
+            let () = msg_send![&*el, setAccessibilitySelectedTextRange: range];
+        }
+        assert!(actions.borrow().is_empty());
+    }
+
+    let ok_raw: *mut AnyObject =
+        unsafe { msg_send![&*el, accessibilityStringForRange: NSRange::new(0, 5)] };
+    let ok_s = (!ok_raw.is_null()).then(|| unsafe { NSString::read_ptr(ok_raw.cast_const()) });
+    assert_eq!(ok_s.as_deref(), Some("Hello"));
+    unsafe {
+        let () = msg_send![&*el, setAccessibilitySelectedTextRange: NSRange::new(0, 5)];
+    }
+    assert_eq!(actions.borrow().len(), 1);
+}
+
+#[test]
+fn set_selected_text_range_reentrant_action_handler_avoids_borrow_mut_error() {
+    super::super::super::adapter::tests::on_main();
+}
+
+fn set_selected_text_range_reentrant_action_handler_on_main() {
+    use std::cell::Cell;
+    use super::super::super::adapter::Adapter;
+
+    struct ReentrantTextActions {
+        adapter: Rc<RefCell<Option<Adapter>>>,
+        actions: Rc<RefCell<Vec<ActionRequest>>>,
+        reentered: Rc<Cell<usize>>,
+    }
+    impl ActionHandler for ReentrantTextActions {
+        fn do_action(&mut self, request: ActionRequest) {
+            self.actions.borrow_mut().push(request);
+            let mut slot = self.adapter.borrow_mut();
+            let adapter = slot.as_mut().expect("adapter installed");
+            let n = self.reentered.get();
+            let mut root = Node::new(Role::Window);
+            root.set_children(vec![NodeId(1), NodeId(10)]);
+            root.set_label(format!("text-tick-{n}"));
+            let ev_u = adapter.update_if_active(|| TreeUpdate {
+                nodes: vec![(NodeId(0), root)],
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus: NodeId(1),
+                kind: UpdateKind::Delta,
+            });
+            assert!(ev_u.is_some());
+            drop(ev_u);
+            let ev_f = adapter.update_view_focus_state(n % 2 == 0);
+            assert!(ev_f.is_some());
+            drop(ev_f);
+            self.reentered.set(n + 1);
+        }
+    }
+
+    let adapter_slot = Rc::new(RefCell::new(None));
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let reentered = Rc::new(Cell::new(0usize));
+    let mut adapter = Adapter::new_for_test(
+        true,
+        ReentrantTextActions {
+            adapter: Rc::clone(&adapter_slot),
+            actions: Rc::clone(&actions),
+            reentered: Rc::clone(&reentered),
+        },
+    );
+    assert!(adapter.activate_placeholder());
+
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(10)]);
+
+    let mut run_field = Node::new(Role::TextInput);
+    run_field.set_children(vec![NodeId(2)]);
+    run_field.set_text_selection(TextSelection {
+        anchor: TextPosition { node: NodeId(2), character_index: 0 },
+        focus: TextPosition { node: NodeId(2), character_index: 0 },
+    });
+    let mut run = Node::new(Role::TextRun);
+    run.set_value("Hello world");
+    run.set_character_lengths(vec![1; "Hello world".len()]);
+
+    let mut long_field = Node::new(Role::MultilineTextInput);
+    long_field.set_value("Hello world");
+    long_field.set_text_selection(TextSelection {
+        anchor: TextPosition { node: NodeId(10), character_index: 0 },
+        focus: TextPosition { node: NodeId(10), character_index: 0 },
+    });
+    long_field.set_children(vec![NodeId(11)]);
+    let mut long_box = Node::new(Role::GenericContainer);
+    long_box.set_class_name("\x1frune-lines");
+    long_box.set_author_id("99:0");
+    long_box.set_children(vec![NodeId(12)]);
+    let mut seg = Node::new(Role::GenericContainer);
+    seg.set_class_name("\x1frune-line");
+    seg.set_author_id("0:11");
+
+    let init_ev = adapter.update_if_active(|| TreeUpdate {
+        nodes: vec![
+            (NodeId(0), root),
+            (NodeId(1), run_field),
+            (NodeId(2), run),
+            (NodeId(10), long_field),
+            (NodeId(11), long_box),
+            (NodeId(12), seg),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+        kind: UpdateKind::Full,
+    });
+    assert!(init_ev.is_some());
+    drop(init_ev);
+
+    let ctx = adapter.context_for_test().expect("active context");
+    *adapter_slot.borrow_mut() = Some(adapter);
+
+    let run_el = platform_node(&ctx, NodeId(1));
+    let long_el = platform_node(&ctx, NodeId(10));
+    unsafe {
+        let () = msg_send![&*run_el, setAccessibilitySelectedTextRange: NSRange::new(1, 4)];
+        let () = msg_send![&*long_el, setAccessibilitySelectedTextRange: NSRange::new(1, 4)];
+    }
+
+    *adapter_slot.borrow_mut() = None;
+    assert_eq!(reentered.get(), 2);
+    assert_eq!(
+        *actions.borrow(),
+        vec![
+            ActionRequest {
+                action: Action::SetTextSelection,
+                target_tree: TreeId::ROOT,
+                target_node: NodeId(1),
+                data: Some(ActionData::SetTextSelection(TextSelection {
+                    anchor: TextPosition { node: NodeId(2), character_index: 1 },
+                    focus: TextPosition { node: NodeId(2), character_index: 5 },
+                })),
+            },
+            ActionRequest {
+                action: Action::SetTextSelection,
+                target_tree: TreeId::ROOT,
+                target_node: NodeId(10),
+                data: Some(ActionData::SetTextSelection(TextSelection {
+                    anchor: TextPosition { node: NodeId(10), character_index: 1 },
+                    focus: TextPosition { node: NodeId(10), character_index: 5 },
+                })),
+            },
+        ]
+    );
+}
+
+super::super::super::adapter::tests::register_main_thread_tests! {
+    set_selected_text_range_reentrant_action_handler_avoids_borrow_mut_error => set_selected_text_range_reentrant_action_handler_on_main,
+}

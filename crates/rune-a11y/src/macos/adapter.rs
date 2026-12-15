@@ -236,6 +236,36 @@ impl Adapter {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        is_view_focused: bool,
+        action_handler: impl 'static + ActionHandler,
+    ) -> Self {
+        assert!(
+            NSThread::is_main_thread(),
+            "rune_a11y::macos::Adapter::new_for_test must be called on the main thread",
+        );
+        let state = State::Inactive {
+            view: Weak::default(),
+            is_view_focused,
+            action_handler: Rc::new(ActionHandlerWrapper::new(action_handler)),
+        };
+        Self {
+            state,
+            is_view_focused,
+            last_ax_query_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn context_for_test(&self) -> Option<Rc<Context>> {
+        match &self.state {
+            State::Inactive { .. } => None,
+            State::Placeholder { placeholder_context, .. } => Some(Rc::clone(placeholder_context)),
+            State::Active(context) => Some(Rc::clone(context)),
+        }
+    }
+
     /// Returns `true` when the adapter is in `Placeholder` or `Active` state.
     pub fn is_active(&self) -> bool {
         !matches!(self.state, State::Inactive { .. })
@@ -268,7 +298,11 @@ impl Adapter {
                 is_view_focused,
                 action_handler,
             } => {
-                let tree = A11yTree::new(update_factory(), *is_view_focused);
+                let update = update_factory();
+                if update.tree.is_none() {
+                    return None;
+                }
+                let tree = A11yTree::new(update, *is_view_focused);
                 let context = Context::with_ax_query_tracker(
                     placeholder_context.view.clone(),
                     tree,
@@ -590,83 +624,5 @@ impl Drop for Adapter {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn internal_notification_guard_nests_and_suppresses_ax_query_timestamp() {
-        let slot = AtomicU64::new(0);
-        assert!(!in_internal_notification());
-        assert_eq!(last_ax_query_elapsed(&slot), None);
-
-        {
-            let _outer = InternalNotificationGuard::enter();
-            assert!(in_internal_notification());
-            {
-                let _inner = InternalNotificationGuard::enter();
-                assert!(in_internal_notification());
-                note_ax_query(&slot);
-                assert_eq!(slot.load(Ordering::Acquire), 0);
-            }
-            assert!(in_internal_notification());
-            note_ax_query(&slot);
-            assert_eq!(slot.load(Ordering::Acquire), 0);
-        }
-
-        assert!(!in_internal_notification());
-        note_ax_query(&slot);
-        assert_ne!(slot.load(Ordering::Acquire), 0);
-        assert!(last_ax_query_elapsed(&slot).is_some());
-    }
-
-    #[test]
-    fn placeholder_promotion_defers_placeholder_context_teardown() {
-        let last_ax_query_ms = Arc::new(AtomicU64::new(0));
-        let placeholder_ctx = Adapter::make_placeholder_context(
-            Weak::default(),
-            Arc::clone(&last_ax_query_ms),
-        );
-        let placeholder_weak = Rc::downgrade(&placeholder_ctx);
-        let mut adapter = Adapter {
-            state: State::Placeholder {
-                placeholder_context: placeholder_ctx,
-                is_view_focused: false,
-                action_handler: Rc::new(ActionHandlerWrapper::new(PlaceholderActionHandler)),
-            },
-            is_view_focused: false,
-            last_ax_query_ms,
-        };
-
-        let mut shared = SharedA11yTree::empty();
-        let events = adapter
-            .commit_shared_full(
-                &mut shared,
-                &mut |tree| {
-                    *tree = A11yTree::new(
-                        TreeUpdate {
-                            nodes: vec![(NodeId(1), Node::new(Role::Window))],
-                            tree: Some(TreeInfo::new(NodeId(1))),
-                            tree_id: TreeId::ROOT,
-                            focus: NodeId(1),
-                            kind: UpdateKind::Full,
-                        },
-                        false,
-                    );
-                },
-                &mut |_, _| {},
-            )
-            .expect("Placeholder -> Active promotion must always return deferred QueuedEvents");
-
-        assert!(events.has_retired(), "QueuedEvents must carry the retired placeholder context");
-        assert!(
-            placeholder_weak.upgrade().is_some(),
-            "placeholder Context must NOT be dropped inside commit_shared_full before RefCell borrow ends",
-        );
-
-        Adapter::raise_events(events);
-        assert!(
-            placeholder_weak.upgrade().is_none(),
-            "placeholder Context must be dropped when raise_events finishes",
-        );
-    }
-}
+#[path = "adapter_tests.rs"]
+pub(super) mod tests;

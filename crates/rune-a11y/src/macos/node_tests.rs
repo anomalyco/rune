@@ -850,3 +850,136 @@ fn treegrid_virtual_indices_and_nested_table_headers_stay_scoped() {
     );
     assert_eq!(row_ids(&ax_row_header_ui_elements(&inner_c).unwrap(), &ctx), vec![]);
 }
+
+#[test]
+fn action_selectors_drop_tree_borrow_before_reentrant_action_handler() {
+    super::super::adapter::tests::on_main();
+}
+
+fn action_selectors_drop_tree_borrow_before_reentrant_action_handler_on_main() {
+    use std::cell::Cell;
+    use rune_objc::foundation::{NSNumber, NSObject};
+    use rune_objc::{AnyObject, NSString};
+    use super::super::adapter::Adapter;
+    use super::super::ns_string;
+    use super::super::roles::{SCROLL_DOWN_BY_PAGE_ACTION, SCROLL_TO_VISIBLE_ACTION};
+
+    struct Reentrant(Rc<RefCell<Option<Adapter>>>, Rc<RefCell<Vec<Action>>>, Rc<Cell<usize>>);
+    impl ActionHandler for Reentrant {
+        fn do_action(&mut self, req: ActionRequest) {
+            self.1.borrow_mut().push(req.action);
+            let mut slot = self.0.borrow_mut();
+            let adapter = slot.as_mut().expect("adapter");
+            let n = self.2.get();
+            let mut root = Node::new(Role::Window);
+            root.set_children(vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5)]);
+            root.set_label(format!("tick-{n}"));
+            let ev_u = adapter.update_if_active(|| TreeUpdate {
+                nodes: vec![(NodeId(0), root)], tree: None, tree_id: TreeId::ROOT, focus: NodeId(3), kind: UpdateKind::Delta,
+            });
+            assert!(ev_u.is_some());
+            drop(ev_u);
+            let ev_f = adapter.update_view_focus_state(n % 2 == 0);
+            assert!(ev_f.is_some());
+            drop(ev_f);
+            self.2.set(n + 1);
+        }
+    }
+
+    let (slot, actions, reentered) = (Rc::new(RefCell::new(None)), Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new(0)));
+    let mut adapter = Adapter::new_for_test(
+        true,
+        Reentrant(Rc::clone(&slot), Rc::clone(&actions), Rc::clone(&reentered)),
+    );
+    assert!(adapter.activate_placeholder());
+
+    let (mut root, mut slider, mut btn, mut tree, mut item, mut scroll) = (
+        Node::new(Role::Window), Node::new(Role::Slider), Node::new(Role::Button),
+        Node::new(Role::Tree), Node::new(Role::TreeItem), Node::new(Role::ScrollView),
+    );
+    root.set_children(vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5)]);
+    slider.add_action(Action::Increment); slider.add_action(Action::Decrement);
+    btn.add_action(Action::Focus); btn.add_action(Action::Click);
+    tree.set_children(vec![NodeId(6)]);
+    item.set_selected(false); item.set_expanded(false); item.add_action(Action::Click); item.add_action(Action::Expand);
+    scroll.set_scroll_y(0.0); scroll.set_scroll_y_min(0.0); scroll.set_scroll_y_max(400.0);
+    scroll.add_action(Action::ScrollIntoView); scroll.add_action(Action::ScrollDown);
+
+    let init_ev = adapter.update_if_active(|| TreeUpdate {
+        nodes: vec![
+            (NodeId(0), root), (NodeId(1), Node::new(Role::TextInput)), (NodeId(2), slider),
+            (NodeId(3), btn), (NodeId(4), tree), (NodeId(5), scroll), (NodeId(6), item),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))), tree_id: TreeId::ROOT, focus: NodeId(3), kind: UpdateKind::Full,
+    });
+    assert!(init_ev.is_some());
+    drop(init_ev);
+
+    let ctx = adapter.context_for_test().expect("active context");
+    *slot.borrow_mut() = Some(adapter);
+    let (text_el, slider_el, btn_el, item_el, scroll_el) = (
+        platform_node(&ctx, NodeId(1)), platform_node(&ctx, NodeId(2)),
+        platform_node(&ctx, NodeId(3)), platform_node(&ctx, NodeId(6)), platform_node(&ctx, NodeId(5)),
+    );
+    let (s, num) = (NSString::from_str("hello"), NSNumber::new_f64(7.0));
+    let (s_arg, num_arg): (*const AnyObject, *const AnyObject) =
+        (s.as_objc_ptr(), num.as_objc_ptr().cast_const());
+    let unsupported = NSObject::new();
+    let bad_arg: *const AnyObject = unsupported.as_objc_ptr().cast_const();
+    unsafe {
+        let () = msg_send![&*text_el, setAccessibilityValue: s_arg];
+        let () = msg_send![&*slider_el, setAccessibilityValue: num_arg];
+        let () = msg_send![&*text_el, setAccessibilityValue: bad_arg];
+        let () = msg_send![&*btn_el, setAccessibilityFocused: objc_bool(true)];
+        let ok: BOOL = msg_send![&*btn_el, accessibilityPerformPress]; assert!(from_objc_bool(ok));
+        let ok: BOOL = msg_send![&*slider_el, accessibilityPerformIncrement]; assert!(from_objc_bool(ok));
+        let ok: BOOL = msg_send![&*slider_el, accessibilityPerformDecrement]; assert!(from_objc_bool(ok));
+        let () = msg_send![&*item_el, setAccessibilitySelected: objc_bool(true)];
+        let () = msg_send![&*item_el, setAccessibilityDisclosed: objc_bool(true)];
+        let ok: BOOL = msg_send![&*item_el, accessibilityPerformPick]; assert!(from_objc_bool(ok));
+        let () = msg_send![&*scroll_el, accessibilityPerformAction: ns_string!(SCROLL_TO_VISIBLE_ACTION)];
+        let () = msg_send![&*scroll_el, accessibilityPerformAction: ns_string!(SCROLL_DOWN_BY_PAGE_ACTION)];
+    }
+    *slot.borrow_mut() = None;
+    assert_eq!(reentered.get(), 11);
+    assert_eq!(*actions.borrow(), vec![
+        Action::SetValue, Action::SetValue, Action::Focus, Action::Click, Action::Increment,
+        Action::Decrement, Action::Click, Action::Expand, Action::Click,
+        Action::ScrollIntoView, Action::ScrollDown,
+    ]);
+}
+
+#[test]
+fn action_selector_catches_panicking_handler() {
+    struct PanickingActions;
+    impl ActionHandler for PanickingActions {
+        fn do_action(&mut self, _req: ActionRequest) {
+            panic!("handler failure");
+        }
+    }
+    let (mut root, mut btn) = (Node::new(Role::Window), Node::new(Role::Button));
+    root.set_children(vec![NodeId(1)]);
+    btn.add_action(Action::Click);
+    let tree = A11yTree::new(
+        TreeUpdate {
+            nodes: vec![(NodeId(0), root), (NodeId(1), btn)],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Full,
+        },
+        true,
+    );
+    let ctx = Context::new(
+        Weak::default(),
+        tree,
+        Rc::new(ActionHandlerWrapper::new(PanickingActions)),
+    );
+    let btn_el = platform_node(&ctx, NodeId(1));
+    let ok: BOOL = unsafe { msg_send![&*btn_el, accessibilityPerformPress] };
+    assert!(!from_objc_bool(ok));
+}
+
+super::super::adapter::tests::register_main_thread_tests! {
+    action_selectors_drop_tree_borrow_before_reentrant_action_handler => action_selectors_drop_tree_borrow_before_reentrant_action_handler_on_main,
+}
