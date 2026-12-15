@@ -151,7 +151,12 @@ pub fn find_product_by_root_under(
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| app_id.clone());
-        let mut spec = ProductSpec::new(name, app_id, exe, version);
+        let resolved_exe = if !exe.is_empty() {
+            exe.to_owned()
+        } else {
+            extract_exe_name_from_uninstall_entry(&entry).unwrap_or_default()
+        };
+        let mut spec = ProductSpec::new(name, app_id, resolved_exe, version);
         if let Ok(pub_name) = entry.get_string("Publisher")
             && !pub_name.is_empty()
         {
@@ -186,6 +191,34 @@ pub fn find_product_by_root_under(
     None
 }
 
+fn extract_exe_name_from_uninstall_entry(entry: &windows_registry::Key) -> Option<String> {
+    if let Ok(cmd) = entry.get_string("UninstallString") {
+        let trimmed = cmd.trim();
+        let prog = if let Some(rest) = trimmed.strip_prefix('"') {
+            rest.split_once('"').map(|(p, _)| p)
+        } else {
+            trimmed.split_whitespace().next()
+        };
+        if let Some(name) = prog
+            .and_then(|p| Path::new(p).file_name())
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(name.to_owned());
+        }
+    }
+    if let Ok(icon) = entry.get_string("DisplayIcon") {
+        let path_part = icon.rsplit_once(',').map_or(icon.as_str(), |(p, _)| p);
+        if let Some(name) = Path::new(path_part.trim().trim_matches('"'))
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
 /// Reads `InstallLocation` for `id` under `HKCU\...\Uninstall`.
 pub fn entry_root(id: &str) -> Option<PathBuf> {
     entry_root_under(UNINSTALL_KEY, id)

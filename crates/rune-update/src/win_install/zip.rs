@@ -38,11 +38,15 @@ pub fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<(), String> {
         return Err("multi-disk ZIP archives are unsupported".to_owned());
     }
     let entry_count = usize::from(read_u16(data, eocd_pos + 10)?);
-    let cd_size = read_u32(data, eocd_pos + 12)? as usize;
-    let cd_offset = read_u32(data, eocd_pos + 16)? as usize;
-    if entry_count == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
+    let cd_size_u32 = read_u32(data, eocd_pos + 12)?;
+    let cd_offset_u32 = read_u32(data, eocd_pos + 16)?;
+    if entry_count == 0xFFFF || cd_size_u32 == 0xFFFF_FFFF || cd_offset_u32 == 0xFFFF_FFFF {
         return Err("ZIP64 archives are unsupported in overlay extractor".to_owned());
     }
+    let cd_size = usize::try_from(cd_size_u32)
+        .map_err(|_| "ZIP Central Directory size exceeds addressable memory".to_owned())?;
+    let cd_offset = usize::try_from(cd_offset_u32)
+        .map_err(|_| "ZIP Central Directory offset exceeds addressable memory".to_owned())?;
     if entry_count > MAX_ZIP_ENTRIES {
         return Err(format!(
             "ZIP entry count {entry_count} exceeds limit {MAX_ZIP_ENTRIES}"
@@ -57,23 +61,31 @@ pub fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<(), String> {
     let mut total_bytes: u64 = 0;
     let mut pos = cd_offset;
     for _ in 0..entry_count {
-        if pos + 46 > cd_end || read_u32(data, pos)? != ZIP_CDH_SIG {
+        let name_start = pos
+            .checked_add(46)
+            .filter(|&end| end <= cd_end)
+            .ok_or_else(|| "corrupt ZIP Central Directory header".to_owned())?;
+        if read_u32(data, pos)? != ZIP_CDH_SIG {
             return Err("corrupt ZIP Central Directory header".to_owned());
         }
         let version_made_by = read_u16(data, pos + 4)?;
         let flags = read_u16(data, pos + 8)?;
         let method = read_u16(data, pos + 10)?;
         let expected_crc = read_u32(data, pos + 16)?;
-        let comp_size = read_u32(data, pos + 20)? as usize;
+        let comp_size = usize::try_from(read_u32(data, pos + 20)?)
+            .map_err(|_| "ZIP entry compressed size exceeds addressable memory".to_owned())?;
         let uncomp_size = u64::from(read_u32(data, pos + 24)?);
         let name_len = usize::from(read_u16(data, pos + 28)?);
         let extra_len = usize::from(read_u16(data, pos + 30)?);
         let comment_len = usize::from(read_u16(data, pos + 32)?);
         let external_attrs = read_u32(data, pos + 38)?;
-        let lfh_offset = read_u32(data, pos + 42)? as usize;
+        let lfh_offset = usize::try_from(read_u32(data, pos + 42)?)
+            .map_err(|_| "ZIP local header offset exceeds addressable memory".to_owned())?;
 
-        let name_start = pos + 46;
-        let name_end = name_start + name_len;
+        let name_end = name_start
+            .checked_add(name_len)
+            .filter(|&v| v <= cd_end)
+            .ok_or_else(|| "truncated ZIP Central Directory filename".to_owned())?;
         let next_pos = name_end
             .checked_add(extra_len)
             .and_then(|v| v.checked_add(comment_len))
@@ -114,7 +126,9 @@ pub fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<(), String> {
             .filter(|&t| t <= MAX_ZIP_TOTAL_BYTES)
             .ok_or_else(|| "ZIP archive exceeds maximum total extracted size".to_owned())?;
 
-        if lfh_offset + 30 > cd_offset || read_u32(data, lfh_offset)? != ZIP_LFH_SIG {
+        if lfh_offset.checked_add(30).is_none_or(|end| end > cd_offset)
+            || read_u32(data, lfh_offset)? != ZIP_LFH_SIG
+        {
             return Err(format!("corrupt ZIP local file header for {raw_name:?}"));
         }
         let lfh_name_len = usize::from(read_u16(data, lfh_offset + 26)?);
@@ -226,7 +240,7 @@ fn find_zip_eocd(data: &[u8]) -> Option<usize> {
     loop {
         if read_u32(data, pos).ok() == Some(ZIP_EOCD_SIG) {
             let comment_len = usize::from(read_u16(data, pos + 20).ok()?);
-            if pos + 22 + comment_len == data.len() {
+            if pos.checked_add(22).and_then(|v| v.checked_add(comment_len)) == Some(data.len()) {
                 return Some(pos);
             }
         }
@@ -238,15 +252,21 @@ fn find_zip_eocd(data: &[u8]) -> Option<usize> {
 }
 
 fn read_u16(data: &[u8], off: usize) -> Result<u16, String> {
+    let end = off
+        .checked_add(2)
+        .ok_or_else(|| "ZIP header offset overflow".to_owned())?;
     let b = data
-        .get(off..off + 2)
+        .get(off..end)
         .ok_or_else(|| "unexpected EOF in ZIP header".to_owned())?;
     Ok(u16::from_le_bytes([b[0], b[1]]))
 }
 
 fn read_u32(data: &[u8], off: usize) -> Result<u32, String> {
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| "ZIP header offset overflow".to_owned())?;
     let b = data
-        .get(off..off + 4)
+        .get(off..end)
         .ok_or_else(|| "unexpected EOF in ZIP header".to_owned())?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }

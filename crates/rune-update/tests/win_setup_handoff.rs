@@ -614,3 +614,109 @@ fn uninstall_without_explicit_product_spec_hydrates_shortcuts_schemes_and_shared
         );
     }
 }
+
+#[test]
+fn cli_refuses_exe_traversal_cross_channel_uninstall_and_forged_cleanup() {
+    let env = IsolatedEnv::new("security");
+    let exe_name = "acme-app.exe";
+    let install_root = env.sandbox.join("Programs").join("AcmeSec");
+    let zip_path = env.sandbox.join("payload.zip");
+    std::fs::write(&zip_path, build_test_zip(&[(exe_name, b"MZ-stub")])).unwrap();
+
+    // 1. Traversal in spec.exe must be rejected before creating or touching root.
+    let mut bad_exe_spec = make_product_spec(exe_name, "1.0.0");
+    bad_exe_spec.exe = r"..\escape.exe".to_owned();
+    let bad_exe_json = serde_json::to_string(&SetupMeta::from_product(&bad_exe_spec)).unwrap();
+    let mut bad_inst = Command::new(probe_bin());
+    env.apply_env(&mut bad_inst);
+    let bad_inst_out = bad_inst
+        .env("RUNE_UPDATE_TEST_PRODUCT_JSON", &bad_exe_json)
+        .arg("--install-windows")
+        .arg("--root")
+        .arg(&install_root)
+        .arg("--payload")
+        .arg(&zip_path)
+        .arg("--no-launch")
+        .output()
+        .expect("run --install-windows with traversal exe");
+    assert!(!bad_inst_out.status.success(), "traversal exe must fail");
+    assert!(
+        String::from_utf8_lossy(&bad_inst_out.stderr).contains("invalid exe filename"),
+        "got: {}",
+        String::from_utf8_lossy(&bad_inst_out.stderr)
+    );
+    assert!(!install_root.exists());
+
+    // 2. Cross-channel uninstall refusal: install stable channel, then try to uninstall as dev
+    //    channel sharing the same family_prefix — must fail closed and leave root intact!
+    let stable_spec = make_product_spec(exe_name, "1.0.0");
+    let stable_json = serde_json::to_string(&SetupMeta::from_product(&stable_spec)).unwrap();
+    let mut ok_inst = Command::new(probe_bin());
+    env.apply_env(&mut ok_inst);
+    let ok_out = ok_inst
+        .env("RUNE_UPDATE_TEST_PRODUCT_JSON", &stable_json)
+        .arg("--install-windows")
+        .arg("--root")
+        .arg(&install_root)
+        .arg("--payload")
+        .arg(&zip_path)
+        .arg("--no-launch")
+        .arg("--quiet")
+        .output()
+        .expect("install stable");
+    assert!(ok_out.status.success());
+
+    let dev_spec = make_product_spec(exe_name, "1.0.0")
+        .with_app_id("test.acme.winsetup.dev")
+        .with_family("test.acme.winsetup", Vec::new())
+        .with_channels("dev", "dev");
+    let dev_json = serde_json::to_string(&SetupMeta::from_product(&dev_spec)).unwrap();
+    let mut cross_uninst = Command::new(probe_bin());
+    env.apply_env(&mut cross_uninst);
+    let cross_out = cross_uninst
+        .env("RUNE_UPDATE_TEST_PRODUCT_JSON", &dev_json)
+        .arg("--uninstall")
+        .arg("--root")
+        .arg(&install_root)
+        .output()
+        .expect("cross-channel --uninstall");
+    assert!(
+        !cross_out.status.success(),
+        "cross-channel --uninstall must fail closed"
+    );
+    assert!(install_root.join(exe_name).is_file());
+    assert!(registry::entry_root_under(&env.uninstall_key, &stable_spec.app_id).is_some());
+
+    // 3. Forged --uninstall-cleanup targeting an unowned dir must fail closed, and CLI --data-dir
+    //    must be rejected outright.
+    let unowned = env.sandbox.join("VictimDir");
+    std::fs::create_dir_all(&unowned).unwrap();
+    std::fs::write(unowned.join("important.txt"), b"keep").unwrap();
+
+    let mut forged = Command::new(probe_bin());
+    env.apply_env(&mut forged);
+    let forged_out = forged
+        .env("RUNE_UPDATE_TEST_PRODUCT_JSON", &stable_json)
+        .args(["--uninstall-cleanup", "--wait", "0", "--root"])
+        .arg(&unowned)
+        .output()
+        .expect("run forged --uninstall-cleanup");
+    assert!(!forged_out.status.success(), "forged cleanup must fail");
+    assert!(unowned.join("important.txt").is_file());
+
+    let mut bad_flag = Command::new(probe_bin());
+    env.apply_env(&mut bad_flag);
+    let bad_flag_out = bad_flag
+        .env("RUNE_UPDATE_TEST_PRODUCT_JSON", &stable_json)
+        .args(["--uninstall-cleanup", "--wait", "0", "--root"])
+        .arg(&install_root)
+        .arg("--data-dir")
+        .arg(&unowned)
+        .output()
+        .expect("run --uninstall-cleanup with --data-dir");
+    assert!(
+        !bad_flag_out.status.success(),
+        "--uninstall-cleanup must reject arbitrary --data-dir flag"
+    );
+    assert!(unowned.join("important.txt").is_file());
+}

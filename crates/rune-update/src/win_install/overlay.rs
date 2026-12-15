@@ -523,7 +523,7 @@ pub fn read_overlay<R: Read + Seek>(reader: &mut R) -> Result<Option<OverlayInfo
 
     // Check exact `overlay_end - 80`, plus up to 7 zero alignment pad bytes if an external
     // signer inserted 8-byte alignment padding before `WIN_CERTIFICATE`.
-    let max_probe = (OVERLAY_FOOTER_SIZE + 7).min(overlay_end as usize);
+    let max_probe = overlay_end.min((OVERLAY_FOOTER_SIZE + 7) as u64) as usize;
     let probe_start = overlay_end - max_probe as u64;
     reader
         .seek(SeekFrom::Start(probe_start))
@@ -702,11 +702,20 @@ pub fn extract_archive_bytes(bytes: &[u8], dest_dir: &Path) -> Result<(), String
 }
 
 #[cfg(feature = "tar-zst")]
+fn overlay_tar_zst_policy() -> crate::tar_zst::Policy<'static> {
+    crate::tar_zst::Policy {
+        symlinks: false,
+        portable_names: true,
+        ..crate::tar_zst::Policy::default()
+    }
+}
+
+#[cfg(feature = "tar-zst")]
 fn extract_tar_zst_file(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
-    std::std::fs::create_dir_all(dest_dir)
+    std::fs::create_dir_all(dest_dir)
         .map_err(|e| format!("creating extract dir {}: {e}", dest_dir.display()))?;
     reject_reparse_or_symlink(dest_dir)?;
-    crate::tar_zst::unpack_file(archive_path, dest_dir, crate::tar_zst::Policy::default())
+    crate::tar_zst::unpack_file(archive_path, dest_dir, overlay_tar_zst_policy())
         .map(|_| ())
         .map_err(|e| format!("unpacking .tar.zst archive: {e}"))
 }
@@ -718,10 +727,10 @@ fn extract_tar_zst_file(_archive_path: &Path, _dest_dir: &Path) -> Result<(), St
 
 #[cfg(feature = "tar-zst")]
 fn extract_tar_zst_bytes(bytes: &[u8], dest_dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(dest_dir)
+    std::fs::create_dir_all(dest_dir)
         .map_err(|e| format!("creating extract dir {}: {e}", dest_dir.display()))?;
     reject_reparse_or_symlink(dest_dir)?;
-    crate::tar_zst::unpack_slice(bytes, dest_dir, crate::tar_zst::Policy::default())
+    crate::tar_zst::unpack_slice(bytes, dest_dir, overlay_tar_zst_policy())
         .map(|_| ())
         .map_err(|e| format!("unpacking .tar.zst payload: {e}"))
 }

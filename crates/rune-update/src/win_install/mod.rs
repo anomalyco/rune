@@ -76,6 +76,8 @@ pub mod registry;
 pub mod scheme;
 #[cfg(all(windows, feature = "win-install"))]
 pub mod shortcut;
+#[cfg(all(windows, feature = "win-install"))]
+mod uninstall;
 
 pub use product::{
     DEFAULT_NOTIFICATION_ICON, ProductIdentity, ProductSpec, WinFileAssoc, folder_of,
