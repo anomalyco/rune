@@ -3,9 +3,13 @@
 
 use std::rc::Rc;
 
-use rune::{BoolHandler, StateAccess, Tx, TxHandler};
+use rune::{
+    AnyPressHandler, BoolHandler, El, Pick, Picked, PointerButton, PointerEvent, StateAccess, Tx,
+    TxHandler,
+};
 
-use super::wiring::{Closers, close_submenus};
+use super::super::overlay::Modal;
+use super::wiring::{Closers, SetOpen, close_submenus};
 use super::{Menu, MenuEntry, MenuItem};
 use crate::headless::Lens;
 
@@ -114,20 +118,28 @@ impl MenuState {
         }
     }
 
-    /// Opens or closes the submenu at `full_path` (resolved row keys from outermost to leaf).
-    pub(super) fn set_submenu_open(&mut self, full_path: &[String], open: bool) {
+    /// Opens or closes the submenu at `full_path` (resolved row keys from outermost to leaf),
+    /// returning whether `open_submenu` changed.
+    pub(super) fn set_submenu_open(&mut self, full_path: &[String], open: bool) -> bool {
         let Some((leaf, parents)) = full_path.split_last() else {
-            return;
+            return false;
         };
         if open {
+            if self.open_submenu.as_slice() == full_path {
+                return false;
+            }
             self.open_submenu.clear();
             self.open_submenu.extend(parents.iter().cloned());
             self.open_submenu.push(leaf.clone());
+            true
         } else if self.open_submenu.len() > parents.len()
             && self.open_submenu[..parents.len()] == *parents
             && self.open_submenu[parents.len()] == *leaf
         {
             self.open_submenu.truncate(parents.len());
+            true
+        } else {
+            false
         }
     }
 }
@@ -233,6 +245,8 @@ impl MenuItem {
     }
 }
 
+pub(super) type MenuCloser = Rc<dyn Fn(StateAccess<'_>) -> bool>;
+
 pub(super) fn compose_toggle(
     lens: Option<Lens<MenuState>>,
     user: Option<TxHandler>,
@@ -241,9 +255,18 @@ pub(super) fn compose_toggle(
         return user;
     };
     Some(TxHandler::from_erased(move |mut s, tx| {
-        lens(s.reborrow()).step(MenuEvent::Toggle);
+        let changed = {
+            let st = lens(s.reborrow());
+            let before = (st.phase, st.open_submenu.len());
+            st.step(MenuEvent::Toggle);
+            (st.phase, st.open_submenu.len()) != before
+        };
         if let Some(cb) = &user {
-            cb.call(s, tx);
+            if changed {
+                tx.chain_step(|tx| cb.call(s, tx));
+            } else {
+                cb.call(s, tx);
+            }
         }
     }))
 }
@@ -257,22 +280,135 @@ pub(super) fn compose_dismiss(
         return None;
     }
     Some(TxHandler::from_erased(move |mut s, tx| {
-        close_submenus(&tree, s.reborrow(), tx);
+        let will_change = lens.as_ref().is_some_and(|lens| {
+            let st = lens(s.reborrow());
+            st.is_open() || !st.open_submenu.is_empty()
+        });
+        if will_change {
+            tx.chain_step(|tx| close_submenus(&tree, s.reborrow(), tx));
+        } else {
+            close_submenus(&tree, s.reborrow(), tx);
+        }
         if let Some(lens) = &lens {
             lens(s.reborrow()).close();
         }
         if let Some(cb) = &user {
-            cb.call(s, tx);
+            if will_change {
+                tx.chain_step(|tx| cb.call(s, tx));
+            } else {
+                cb.call(s, tx);
+            }
         }
     }))
 }
 
-pub(super) fn state_closer(lens: Option<&Lens<MenuState>>) -> Option<TxHandler> {
-    lens.cloned().map(|lens| {
-        TxHandler::from_erased(move |s, _| {
-            lens(s).close();
+pub(super) fn state_closer(lens: Option<&Lens<MenuState>>) -> Option<MenuCloser> {
+    lens.cloned().map(|lens| -> MenuCloser {
+        Rc::new(move |s| {
+            let st = lens(s);
+            let changed = st.is_open() || !st.open_submenu.is_empty();
+            st.close();
+            changed
         })
     })
+}
+
+/// Runs item selection: closes open submenus, closes an `open_state`-managed [`MenuState`],
+/// clears keyboard cues when appropriate, and invokes user `on_select` callbacks without allowing
+/// a user `tx.live_only()` call to suppress a view rebuild triggered by automatic state changes.
+pub(super) fn run_item_select(
+    mut s: StateAccess<'_>,
+    tx: &mut Tx,
+    closers: &[SetOpen],
+    menu_closer: Option<&MenuCloser>,
+    clear_cues: bool,
+    calls: &[TxHandler],
+) {
+    let changed = if let Some(close_menu) = menu_closer {
+        tx.chain_step(|tx| close_submenus(closers, s.reborrow(), tx));
+        close_menu(s.reborrow())
+    } else {
+        close_submenus(closers, s.reborrow(), tx);
+        false
+    };
+    if clear_cues {
+        tx.set_keyboard_cues(false);
+    }
+    for call in calls {
+        if changed {
+            tx.chain_step(|tx| call.call(s.reborrow(), tx));
+        } else {
+            call.call(s.reborrow(), tx);
+        }
+    }
+}
+
+/// Collects the surface keys (`{key}-menu`, `{sub}-sub-menu`, …) of the root menu and every
+/// currently open submenu so modal middle-click dismissal ignores clicks inside any open surface.
+pub(super) fn open_menu_surface_keys(menu_key: &str, entries: &[MenuEntry]) -> Rc<[String]> {
+    let mut keys = Vec::new();
+    collect_surface_keys(menu_key, entries, &mut keys);
+    keys.into()
+}
+
+fn collect_surface_keys(menu_key: &str, entries: &[MenuEntry], out: &mut Vec<String>) {
+    out.push([menu_key, "-menu"].concat());
+    for (i, entry) in entries.iter().enumerate() {
+        if let MenuEntry::Item(item) = entry
+            && let Some((sub, true)) = &item.sub
+        {
+            let sub_key = [item.resolved_key(menu_key, i).as_str(), "-sub"].concat();
+            collect_surface_keys(&sub_key, sub, out);
+        }
+    }
+}
+
+/// Builds the modal dismiss scrim and modal wrapper for a [`Menu`], including outside middle-click
+/// dismissal (since Rune's modal hit-blocker consumes outside middle clicks before they reach the
+/// sibling scrim).
+pub(super) fn modal_dismissal(
+    scrim: String,
+    close: TxHandler,
+    secondary_repost: Option<bool>,
+    surface_keys: Option<Rc<[String]>>,
+) -> (El, Modal) {
+    let middle = close.clone();
+    let (scrim_el, modal) = crate::headless::dismissal_handler(scrim, close);
+    let modal: Modal = Box::new(move |e| {
+        let mut e = modal(e);
+        if let Some(repost) = secondary_repost {
+            e = e.modal_secondary_repost(repost);
+        }
+        match surface_keys {
+            Some(keys) => e.on_any_press_handler(AnyPressHandler::any(
+                move |button: PointerButton, p: PointerEvent, tx: &mut Tx| {
+                    tx.live_only();
+                    if button != PointerButton::Middle {
+                        return;
+                    }
+                    let keys = keys.clone();
+                    let middle = middle.clone();
+                    tx.elements_at_with_erased(
+                        p.window_x,
+                        p.window_y,
+                        Pick::new().transparent(true),
+                        move |s, stack: Vec<Picked>, tx| {
+                            let inside = stack.iter().any(|picked| {
+                                picked.path().split('/').any(|seg| keys.iter().any(|k| k == seg))
+                            });
+                            if inside {
+                                tx.live_only();
+                            } else {
+                                middle.call(s, tx);
+                            }
+                        },
+                    );
+                },
+            )),
+            None => e,
+        }
+    });
+    (scrim_el, modal)
 }
 
 /// Recursively hydrates [`MenuItem::submenu_entries`] items from `open_path` and wires each one's
@@ -312,9 +448,13 @@ fn hydrate_entries(
             full_path.extend(prefix.iter().cloned());
             full_path.push(row_key.clone());
             item.sub_toggle = Some(BoolHandler::from_erased(move |mut s, next_open, tx| {
-                lens_cb(s.reborrow()).set_submenu_open(&full_path, next_open);
+                let changed = lens_cb(s.reborrow()).set_submenu_open(&full_path, next_open);
                 if let Some(user) = &user_toggle {
-                    user.call(s, next_open, tx);
+                    if changed {
+                        tx.chain_step(|tx| user.call(s, next_open, tx));
+                    } else {
+                        user.call(s, next_open, tx);
+                    }
                 }
             }));
             let sub_menu_key = [row_key.as_str(), "-sub"].concat();

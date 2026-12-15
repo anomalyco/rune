@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, PointerButton, Runtime, WheelEvent, col, el, row};
+use rune::{Cx, El, Env, Key, KeyEvent, Mods, PointerButton, Runtime, Tx, WheelEvent, col, el, row};
 use serde_json::Value;
 
 use crate::{
@@ -112,6 +112,7 @@ fn trigger_toggle_dismiss_and_item_pick_lifecycle() {
         wrap: bool,
         events: Vec<String>,
         closes: usize,
+        bg_middle: usize,
     }
 
     fn view(s: &App, _: &mut Cx<App>) -> El {
@@ -153,7 +154,15 @@ fn trigger_toggle_dismiss_and_item_pick_lifecycle() {
             )
             .item(MenuItem::new("Disabled").key("dis").disabled(true))
             .build(&k, &mut layer);
-        root(col().w_full().h_full().padding(16.0).child(trigger), layer)
+        root(
+            col()
+                .w_full()
+                .h_full()
+                .padding(16.0)
+                .on_middle_press(|a: &mut App| a.bg_middle += 1)
+                .child(trigger),
+            layer,
+        )
     }
 
     let mut rt = Runtime::new(
@@ -197,7 +206,26 @@ fn trigger_toggle_dismiss_and_item_pick_lifecycle() {
     assert!(!rt.state.menu.is_open());
     assert_eq!(rt.state.closes, 3);
 
-    // 5. Non-modal middle click outside dismisses and closes MenuState before on_close.
+    // 5a. Modal middle click inside menu does NOT dismiss; modal middle click outside dismisses
+    // and consumes the click (closing MenuState before on_close).
+    click_el(&mut rt, "file-btn");
+    assert!(rt.state.menu.is_open());
+    let save_rect = find_el(&rt, "save").target;
+    let (sx, sy) = (save_rect[0] + save_rect[2] * 0.5, save_rect[1] + save_rect[3] * 0.5);
+    rt.button_down(sx, sy, PointerButton::Middle);
+    rt.button_up(sx, sy, PointerButton::Middle);
+    settle(&mut rt);
+    assert!(rt.state.menu.is_open(), "modal middle click inside menu must not dismiss");
+    assert_eq!(rt.state.closes, 3);
+    rt.button_down(440.0, 320.0, PointerButton::Middle);
+    rt.button_up(440.0, 320.0, PointerButton::Middle);
+    settle(&mut rt);
+    assert!(!rt.state.menu.is_open(), "modal middle click outside must dismiss");
+    assert!(!has_el(&rt, "file-menu"));
+    assert_eq!(rt.state.closes, 4);
+    assert_eq!(rt.state.bg_middle, 0, "modal middle click outside must be consumed");
+
+    // 5b. Non-modal middle click outside dismisses and closes MenuState before on_close.
     rt.update(|a, _| a.modal = false);
     settle(&mut rt);
     click_el(&mut rt, "file-btn");
@@ -206,7 +234,7 @@ fn trigger_toggle_dismiss_and_item_pick_lifecycle() {
     rt.button_up(440.0, 320.0, PointerButton::Middle);
     settle(&mut rt);
     assert!(!rt.state.menu.is_open());
-    assert_eq!(rt.state.closes, 4);
+    assert_eq!(rt.state.closes, 5);
 
     // 6. close_on_select(false) keeps menu open while running on_select; disabled item is a no-op.
     rt.update(|a, _| a.modal = true);
@@ -476,7 +504,7 @@ fn open_vs_open_state_precedence_lens_call_order_and_disabled_triggers() {
             .item(MenuItem::new("Go").key("b-go"))
             .build(&k, &mut layer);
 
-        // open_state(&closed) followed by open(true) -> open(true) wins and clears state_lens.
+        // open_state(&open) followed by open(true) -> open(true) wins and clears state_lens.
         let m_c = Menu::new("mc")
             .trigger(Button::new("C").build(&k).key("c-btn"))
             .open_state(&s.c, |a: &mut App| &mut a.c)
@@ -512,7 +540,7 @@ fn open_vs_open_state_precedence_lens_call_order_and_disabled_triggers() {
     }
 
     let mut rt = Runtime::new(
-        App { b: MenuState::with_open(true), ..App::default() },
+        App { b: MenuState::with_open(true), c: MenuState::with_open(true), ..App::default() },
         view,
         (600.0, 320.0),
         Env::new(true, 1.0),
@@ -522,11 +550,11 @@ fn open_vs_open_state_precedence_lens_call_order_and_disabled_triggers() {
     // Precedence checks.
     assert!(!has_el(&rt, "ma-menu"), "open_state_lens after open(true) wins");
     assert!(!has_el(&rt, "mb-menu"), "open(false) after open_state(open) wins");
-    assert!(has_el(&rt, "mc-menu"), "open(true) after open_state(closed) wins");
+    assert!(has_el(&rt, "mc-menu"), "open(true) after open_state(open) wins");
 
-    // Clicking item in mc does not mutate s.c because open(true) cleared state_lens.
+    // Clicking item in mc must leave s.c open because open(true) cleared state_lens.
     click_el(&mut rt, "c-item");
-    assert!(!rt.state.c.is_open());
+    assert!(rt.state.c.is_open(), "open(true) must clear state_lens so item pick does not close s.c");
 
     // on_toggle / on_close registered BEFORE open_state_lens still observe post-transition MenuState.
     click_el(&mut rt, "a-btn");
@@ -612,4 +640,100 @@ fn dynamic_list_row_removal_closes_state_before_on_select() {
     assert_eq!(rt.state.deleted, [2]);
     assert_eq!(rt.state.rows.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 3]);
     assert!(!has_el(&rt, "row-2-menu"));
+}
+
+#[test]
+fn live_only_in_user_observers_does_not_suppress_menu_state_rebuilds() {
+    #[derive(Default)]
+    struct App {
+        menu: MenuState,
+        toggles: usize,
+        closes: usize,
+        picks: usize,
+        sub_events: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let sub = vec![MenuEntry::item(
+            MenuItem::new("PDF")
+                .key("live-pdf")
+                .access_key('p')
+                .on_select_tx(|a: &mut App, tx: &mut Tx| {
+                    a.picks += 1;
+                    tx.live_only();
+                }),
+        )];
+        let trigger = Menu::new("live")
+            .trigger(Button::new("Live").build(&k).key("live-btn"))
+            .open_state(&s.menu, |a: &mut App| &mut a.menu)
+            .on_toggle_tx(|a: &mut App, tx: &mut Tx| {
+                a.toggles += 1;
+                tx.live_only();
+            })
+            .on_close_tx(|a: &mut App, tx: &mut Tx| {
+                a.closes += 1;
+                tx.live_only();
+            })
+            .item(
+                MenuItem::new("Save")
+                    .key("live-save")
+                    .access_key('s')
+                    .on_select_tx(|a: &mut App, tx: &mut Tx| {
+                        a.picks += 1;
+                        tx.live_only();
+                    }),
+            )
+            .item(
+                MenuItem::new("Export")
+                    .key("live-export")
+                    .submenu_entries(sub)
+                    .on_submenu_tx(|a: &mut App, _open: bool, tx: &mut Tx| {
+                        a.sub_events += 1;
+                        tx.live_only();
+                    }),
+            )
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().padding(16.0).child(trigger), layer)
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (640.0, 360.0), Env::new(true, 1.0));
+    rt.check_live_only(false);
+    rt.frame(0.0);
+
+    // 1. Trigger toggle with live_only() observer still mounts the menu.
+    click_el(&mut rt, "live-btn");
+    assert!(rt.state.menu.is_open());
+    assert!(has_el(&rt, "live-menu"), "on_toggle_tx calling live_only must not skip mount");
+    assert_eq!(rt.state.toggles, 1);
+
+    // 2. Submenu open with live_only() observer still mounts the submenu.
+    click_el(&mut rt, "live-export");
+    assert_eq!(rt.state.menu.open_submenu_path(), ["live-export"]);
+    assert!(has_el(&rt, "live-export-sub-menu"), "on_submenu_tx calling live_only must not skip mount");
+    assert_eq!(rt.state.sub_events, 1);
+
+    // 3. Item pick with live_only() observer still unmounts the menu and submenu.
+    click_el(&mut rt, "live-pdf");
+    assert!(!rt.state.menu.is_open());
+    assert!(!has_el(&rt, "live-menu"), "on_select_tx calling live_only must not skip unmount");
+    assert!(!has_el(&rt, "live-export-sub-menu"));
+    assert_eq!(rt.state.picks, 1);
+
+    // 4. Mnemonic pick with live_only() observer still unmounts the menu.
+    click_el(&mut rt, "live-btn");
+    assert!(has_el(&rt, "live-menu"));
+    press_key(&mut rt, Key::Text("s".into()));
+    assert!(!rt.state.menu.is_open());
+    assert!(!has_el(&rt, "live-menu"), "mnemonic on_select_tx calling live_only must not skip unmount");
+    assert_eq!(rt.state.picks, 2);
+
+    // 5. Escape dismiss with live_only() observer still unmounts the menu.
+    click_el(&mut rt, "live-btn");
+    assert!(has_el(&rt, "live-menu"));
+    press_key(&mut rt, Key::Escape);
+    assert!(!rt.state.menu.is_open());
+    assert!(!has_el(&rt, "live-menu"), "on_close_tx calling live_only must not skip unmount");
+    assert_eq!(rt.state.closes, 1);
 }

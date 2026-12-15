@@ -11,9 +11,10 @@ use rune::{
 use super::super::overlay::Placement;
 use super::super::popover::anchored;
 use super::access_key::{MnemonicAction, MnemonicTarget, access_key_text, normalize_access_key};
+use super::state::{MenuCloser, run_item_select};
 use super::wiring::{
     Closers, MenuStyle, RowHover, SUBMENU_HOVER_DELAY, SUBMENU_SWITCH_DELAY, SetOpen,
-    close_other_submenus, close_submenus, plain, submenu_arrows,
+    close_other_submenus, plain, submenu_arrows,
 };
 use super::{Menu, MenuEntry};
 use crate::{Kit, State, headless};
@@ -369,7 +370,7 @@ impl MenuItem {
         menu_key: &str,
         index: usize,
         tree: &Closers,
-        menu_closer: Option<&TxHandler>,
+        menu_closer: Option<&MenuCloser>,
     ) -> Option<MnemonicTarget> {
         if !self.is_enabled() {
             return None;
@@ -431,7 +432,7 @@ impl MenuItem {
         index: usize,
         row_hover: Option<RowHover>,
         tree: &Closers,
-        menu_closer: Option<&TxHandler>,
+        menu_closer: Option<&MenuCloser>,
         layer: &mut Vec<El>,
     ) -> El {
         let MenuStyle { standard, look, leading_check, trailing_slots, show_cues } = style;
@@ -692,17 +693,8 @@ impl MenuItem {
                 self.close_on_pick && (closer.is_some() || self.checked.is_none());
             let closers: Closers = if closes_subs_and_cues { tree.clone() } else { Rc::new([]) };
             let calls: Rc<[TxHandler]> = self.selects.into();
-            e = e.on_press(TxHandler::from_erased(move |mut s, tx| {
-                close_submenus(&closers, s.reborrow(), tx);
-                if let Some(close_menu) = &closer {
-                    close_menu.call(s.reborrow(), tx);
-                }
-                if closes_subs_and_cues {
-                    tx.set_keyboard_cues(false);
-                }
-                for call in calls.iter() {
-                    call.call(s.reborrow(), tx);
-                }
+            e = e.on_press(TxHandler::from_erased(move |s, tx| {
+                run_item_select(s, tx, &closers, closer.as_ref(), closes_subs_and_cues, &calls);
             }));
         } else if let Some(set) = toggle {
             let row_key = key;

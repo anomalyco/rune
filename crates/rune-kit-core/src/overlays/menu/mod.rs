@@ -41,7 +41,7 @@ pub use state::{MenuEvent, MenuPhase, MenuState};
 
 use rune::{Color, El, PointerPress, Tx, TxHandler, col, el, row, text};
 
-use super::overlay::{Modal, Placement, anchor_trigger, push_anchored_modal, scrim_key, trigger_key};
+use super::overlay::{Placement, anchor_trigger, push_anchored_modal, scrim_key, trigger_key};
 use super::popover::{anchored, fit_scroll_bar};
 use crate::{Kit, MenuCheckPlacement, headless};
 use wiring::{
@@ -491,7 +491,7 @@ impl Menu {
         tree: &Closers,
         layer: &mut Vec<El>,
         parent_menu_key: Option<&str>,
-        menu_closer: Option<&TxHandler>,
+        menu_closer: Option<&state::MenuCloser>,
     ) -> El {
         let c = &k.c;
         let standard = self.standard;
@@ -730,6 +730,8 @@ impl Menu {
         let secondary_repost = self.secondary_repost;
         let menu_closer = state::state_closer(self.state_lens.as_ref());
         let dismiss = state::compose_dismiss(self.state_lens.take(), self.dismiss.take(), tree.clone());
+        let surface_keys = (is_modal && dismiss.is_some())
+            .then(|| state::open_menu_surface_keys(&self.key, &self.entries));
         let explicit_focus_return = self.focus_return.take();
         let return_to = explicit_focus_return.clone().unwrap_or(anchor_key);
         let wheel_outside = self.modal_wheel_outside;
@@ -741,12 +743,7 @@ impl Menu {
         let shield_subs = !is_modal && dismiss.is_some();
         if is_modal {
             let dismiss = dismiss.map(|close| {
-                let (scrim_el, modal) = headless::dismissal_handler(scrim, close);
-                let modal: Modal = match secondary_repost {
-                    Some(repost) => Box::new(move |e| modal(e).modal_secondary_repost(repost)),
-                    None => modal,
-                };
-                (scrim_el, modal)
+                state::modal_dismissal(scrim, close, secondary_repost, surface_keys)
             });
             push_anchored_modal(k, layer, dismiss, surface, &key, placement, gutter, wheel_outside);
         } else {

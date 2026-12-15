@@ -12,7 +12,8 @@ use rune::{
 
 use super::super::overlay::trigger_key;
 use super::menubar::{MenubarShared, OpenChangeFn, focus_slot_menu};
-use super::{Closers, Menu, MenuEntry, SetOpen, close_submenus};
+use super::state::{MenuCloser, run_item_select};
+use super::{Closers, Menu, MenuEntry, SetOpen};
 
 /// Precomputed keys and focus targets for one enabled [`super::MenubarMenu`] slot.
 #[derive(Clone)]
@@ -55,7 +56,7 @@ pub(super) enum MnemonicAction {
     Select {
         calls: Rc<[TxHandler]>,
         closers: Closers,
-        menu_closer: Option<TxHandler>,
+        menu_closer: Option<MenuCloser>,
         clear_cues: bool,
     },
     Submenu {
@@ -211,7 +212,7 @@ pub(super) fn wire_menu_mnemonics(surface: El, targets: Vec<MnemonicTarget>) -> 
         return surface;
     }
     let targets: Rc<[MnemonicTarget]> = targets.into();
-    surface.chain_on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| -> bool {
+    surface.chain_on_key_handler(KeyHandler::from_erased(move |s, ev, tx| -> bool {
         if !is_plain_mnemonic_key(ev, tx) {
             return false;
         }
@@ -240,16 +241,7 @@ pub(super) fn wire_menu_mnemonics(surface: El, targets: Vec<MnemonicTarget>) -> 
             let target = &targets[first_idx];
             match &target.action {
                 MnemonicAction::Select { calls, closers, menu_closer, clear_cues } => {
-                    close_submenus(closers, s.reborrow(), tx);
-                    if let Some(close_menu) = menu_closer {
-                        close_menu.call(s.reborrow(), tx);
-                    }
-                    if *clear_cues {
-                        tx.set_keyboard_cues(false);
-                    }
-                    for call in calls.iter() {
-                        call.call(s.reborrow(), tx);
-                    }
+                    run_item_select(s, tx, closers, menu_closer.as_ref(), *clear_cues, calls);
                 }
                 MnemonicAction::Submenu { toggle, sub_menu_key, already_open } => {
                     tx.focus_when_shown(sub_menu_key.clone(), true);
