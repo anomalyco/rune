@@ -3,7 +3,7 @@
 use std::num::NonZeroU64;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 pub(crate) mod image;
 pub(crate) mod os;
