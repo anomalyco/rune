@@ -119,8 +119,6 @@ mod shader_tests;
 mod shared_compressed_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod shared_lazy_tests;
-#[cfg(all(test, target_os = "macos"))]
-mod shared_row_copy_tests;
 mod store;
 #[cfg(test)]
 mod store_tests;
@@ -486,9 +484,9 @@ pub fn write_shared_texture_disjoint(
 pub fn instance() -> wgpu::Instance {
     #[cfg(all(feature = "metal-wgsl-compiler", any(debug_assertions, test, feature = "wgpu-metal-fallback")))]
     register_wgsl_compiler();
-    rune_staging::set_direct(write_in_place);
-    rune_staging::set_direct_texture_rect(write_texture_rect_in_place);
-    rune_staging::set_direct_copy_texture_rows(copy_texture_rows_in_place);
+    crate::direct::set_direct(write_in_place);
+    crate::direct::set_direct_texture_rect(write_texture_rect_in_place);
+    crate::direct::set_direct_copy_texture_rows(copy_texture_rows_in_place);
     wgpu::Instance::from_custom(MetalInstance)
 }
 

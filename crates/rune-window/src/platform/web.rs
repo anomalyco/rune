@@ -1,0 +1,249 @@
+//! Web (`wasm32`) window and event-loop configuration, canvas handle, and lifecycle hooks.
+
+use std::any::Any;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use crate::backend::PlatformSendSync;
+use crate::event_loop::{ActiveEventLoop, ApplicationHandler, EventLoop, EventLoopBuilder};
+use crate::window::{Window, WindowAttributes};
+
+/// Scheduling strategy used by the Web backend for `ControlFlow::Poll`.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum PollStrategy {
+    #[default]
+    IdleCallback,
+    Scheduler,
+}
+
+/// Scheduling strategy used by the Web backend for `ControlFlow::WaitUntil`.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum WaitUntilStrategy {
+    Worker,
+    #[default]
+    Scheduler,
+}
+
+/// Type-erased canvas handle carried by [`WebWindowAttributes`] and [`WindowExtWebSys::canvas`].
+///
+/// On `wasm32` (`M1-PR8`), wraps `web_sys::HtmlCanvasElement` directly without requiring `Send`
+/// or `Sync`; on native targets remains `Send + Sync` so [`WindowAttributes`] stays thread-safe.
+#[derive(Clone)]
+pub struct WebCanvasHandle {
+    inner: Arc<dyn PlatformCanvas>,
+}
+
+trait PlatformCanvas: PlatformSendSync + Any {
+    fn as_any(&self) -> &dyn Any;
+}
+
+impl<T: PlatformSendSync + Any + 'static> PlatformCanvas for T {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl WebCanvasHandle {
+    /// Wraps a backend canvas handle (such as `web_sys::HtmlCanvasElement` on `wasm32`).
+    #[inline]
+    pub fn new<C: PlatformSendSync + Any + 'static>(canvas: C) -> Self {
+        Self { inner: Arc::new(canvas) }
+    }
+
+    /// Downcasts the underlying canvas handle to its concrete type `C`.
+    #[inline]
+    pub fn downcast_ref<C: 'static>(&self) -> Option<&C> {
+        (*self.inner).as_any().downcast_ref::<C>()
+    }
+}
+
+impl fmt::Debug for WebCanvasHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebCanvasHandle").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for WebCanvasHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Eq for WebCanvasHandle {}
+
+/// Web-specific window creation options stored in [`WindowAttributes::web`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebWindowAttributes {
+    /// Optional DOM canvas handle (e.g. `web_sys::HtmlCanvasElement` wrapped in [`WebCanvasHandle`]).
+    pub canvas: Option<WebCanvasHandle>,
+    /// Optional DOM element `id` of an existing `<canvas>` to look up if `canvas` is `None`.
+    pub canvas_id: Option<String>,
+    /// Whether default browser actions for keyboard/pointer events are prevented.
+    pub prevent_default: bool,
+    /// Whether the canvas receives `tabindex` so it can take keyboard focus.
+    pub focusable: bool,
+    /// Whether the backend appends a newly created canvas to `document.body`.
+    pub append: bool,
+}
+
+impl Default for WebWindowAttributes {
+    fn default() -> Self {
+        Self {
+            canvas: None,
+            canvas_id: None,
+            prevent_default: true,
+            focusable: true,
+            append: false,
+        }
+    }
+}
+
+/// Web-specific event-loop configuration stored in [`EventLoopBuilder::web`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WebEventLoopConfig {
+    pub poll_strategy: PollStrategy,
+    pub wait_until_strategy: WaitUntilStrategy,
+}
+
+/// Web-specific builders on [`WindowAttributes`].
+pub trait WindowAttributesExtWebSys {
+    fn with_canvas(self, canvas: Option<WebCanvasHandle>) -> Self;
+    fn with_canvas_id(self, canvas_id: Option<String>) -> Self;
+    fn with_prevent_default(self, prevent_default: bool) -> Self;
+    fn with_focusable(self, focusable: bool) -> Self;
+    fn with_append(self, append: bool) -> Self;
+}
+
+impl WindowAttributesExtWebSys for WindowAttributes {
+    fn with_canvas(mut self, canvas: Option<WebCanvasHandle>) -> Self {
+        self.web.canvas = canvas;
+        self
+    }
+    fn with_canvas_id(mut self, canvas_id: Option<String>) -> Self {
+        self.web.canvas_id = canvas_id;
+        self
+    }
+    fn with_prevent_default(mut self, prevent_default: bool) -> Self {
+        self.web.prevent_default = prevent_default;
+        self
+    }
+    fn with_focusable(mut self, focusable: bool) -> Self {
+        self.web.focusable = focusable;
+        self
+    }
+    fn with_append(mut self, append: bool) -> Self {
+        self.web.append = append;
+        self
+    }
+}
+
+/// Web-specific methods on [`Window`].
+pub trait WindowExtWebSys {
+    /// Returns the DOM canvas handle backing this window, if running on the Web backend.
+    fn canvas(&self) -> Option<WebCanvasHandle>;
+    /// Returns the DOM `id` of the backing canvas, if assigned.
+    fn canvas_id(&self) -> Option<String>;
+    /// Returns whether default browser event handling is prevented on this canvas.
+    fn prevent_default(&self) -> bool;
+    /// Sets whether default browser event handling is prevented on this canvas.
+    fn set_prevent_default(&self, prevent_default: bool);
+}
+
+impl WindowExtWebSys for Window {
+    fn canvas(&self) -> Option<WebCanvasHandle> { self.platform().web_canvas() }
+    fn canvas_id(&self) -> Option<String> { self.platform().web_canvas_id() }
+    fn prevent_default(&self) -> bool { self.platform().web_prevent_default() }
+    fn set_prevent_default(&self, prevent_default: bool) {
+        self.platform().web_set_prevent_default(prevent_default);
+    }
+}
+
+/// Web-specific lifecycle and scheduling controls on [`EventLoop`].
+pub trait EventLoopExtWebSys {
+    type UserEvent: 'static;
+
+    /// Spawns `app` asynchronously onto the browser event loop without throwing a JS exception.
+    fn spawn_app<A: ApplicationHandler<Self::UserEvent> + 'static>(self, app: A);
+
+    fn set_poll_strategy(&self, strategy: PollStrategy);
+    fn poll_strategy(&self) -> PollStrategy;
+    fn set_wait_until_strategy(&self, strategy: WaitUntilStrategy);
+    fn wait_until_strategy(&self) -> WaitUntilStrategy;
+}
+
+impl<T: 'static> EventLoopExtWebSys for EventLoop<T> {
+    type UserEvent = T;
+
+    fn spawn_app<A: ApplicationHandler<Self::UserEvent> + 'static>(self, app: A) {
+        self.spawn_app_boxed(Box::new(app));
+    }
+    fn set_poll_strategy(&self, strategy: PollStrategy) {
+        self.platform().set_web_poll_strategy(strategy);
+    }
+    fn poll_strategy(&self) -> PollStrategy {
+        self.platform().web_poll_strategy()
+    }
+    fn set_wait_until_strategy(&self, strategy: WaitUntilStrategy) {
+        self.platform().set_web_wait_until_strategy(strategy);
+    }
+    fn wait_until_strategy(&self) -> WaitUntilStrategy {
+        self.platform().web_wait_until_strategy()
+    }
+}
+
+/// Web-specific scheduling controls on [`ActiveEventLoop`].
+pub trait ActiveEventLoopExtWebSys {
+    fn set_poll_strategy(&self, strategy: PollStrategy);
+    fn poll_strategy(&self) -> PollStrategy;
+    fn set_wait_until_strategy(&self, strategy: WaitUntilStrategy);
+    fn wait_until_strategy(&self) -> WaitUntilStrategy;
+}
+
+impl ActiveEventLoopExtWebSys for ActiveEventLoop {
+    fn set_poll_strategy(&self, strategy: PollStrategy) {
+        self.platform().set_web_poll_strategy(strategy);
+    }
+    fn poll_strategy(&self) -> PollStrategy {
+        self.platform().web_poll_strategy()
+    }
+    fn set_wait_until_strategy(&self, strategy: WaitUntilStrategy) {
+        self.platform().set_web_wait_until_strategy(strategy);
+    }
+    fn wait_until_strategy(&self) -> WaitUntilStrategy {
+        self.platform().web_wait_until_strategy()
+    }
+}
+
+/// Web-specific builders on [`EventLoopBuilder`].
+pub trait EventLoopBuilderExtWebSys {
+    fn with_poll_strategy(&mut self, strategy: PollStrategy) -> &mut Self;
+    fn with_wait_until_strategy(&mut self, strategy: WaitUntilStrategy) -> &mut Self;
+}
+
+impl<T: 'static> EventLoopBuilderExtWebSys for EventLoopBuilder<T> {
+    fn with_poll_strategy(&mut self, strategy: PollStrategy) -> &mut Self {
+        self.web.poll_strategy = strategy;
+        self
+    }
+    fn with_wait_until_strategy(&mut self, strategy: WaitUntilStrategy) -> &mut Self {
+        self.web.wait_until_strategy = strategy;
+        self
+    }
+}
+
+static WEB_LISTENER_DETACHER: Mutex<Option<fn()>> = Mutex::new(None);
+
+/// Registers the Web backend's listener/observer/timer teardown callback invoked by
+/// [`detach_all_web_listeners`].
+pub fn register_web_listener_detacher(hook: fn()) {
+    *WEB_LISTENER_DETACHER.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+}
+
+/// Idempotently detaches all Web DOM listeners, observers, timers, and `requestAnimationFrame`
+/// callbacks registered by the Web windowing backend (no-op off Web).
+pub fn detach_all_web_listeners() {
+    let hook = *WEB_LISTENER_DETACHER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = hook {
+        f();
+    }
+}

@@ -11,13 +11,14 @@
 //! `on_key`, `on_key_up`, or `TextEdit`, while leaving ordinary `Escape`
 //! presses untouched.
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::keyboard::{Key as WKey, NamedKey};
 
 use crate::machine::Effects;
 
 /// Pending dead-key / compose cancellation phase for one host window or overlay.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) enum State {
     /// No dead-key sequence is pending.
     #[default]
@@ -62,7 +63,8 @@ pub(crate) enum Effect {
 
 /// Classifies a winit logical key event (with whether it carried printable text)
 /// into a [`Event`].
-#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), allow(dead_code))]
 pub(crate) fn classify(
     logical: &WKey,
     has_printable_text: bool,
@@ -85,7 +87,8 @@ pub(crate) fn classify(
     }
 }
 
-#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), allow(dead_code))]
 fn is_modifier_named(n: NamedKey) -> bool {
     matches!(
         n,
@@ -112,7 +115,7 @@ fn is_modifier_named(n: NamedKey) -> bool {
 }
 
 /// Advances `state` for `event` and returns any cancellation effect.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
     match (*state, event) {
         (_, Event::Reset) => {
@@ -166,6 +169,7 @@ impl State {
     /// Steps dead-key cancellation for a winit `KeyEvent` on Linux/Unix desktop hosts
     /// (returns `true` when this `Escape` press/repeat/release cancelled a pending dead
     /// key and must be swallowed from logical key routing). No-op on other platforms.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn step_winit(&mut self, event: &winit::event::KeyEvent) -> bool {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -210,7 +214,7 @@ impl State {
     }
 
     /// Clears any pending dead-key or Escape-swallow state (focus change, blur, IME, hide).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) fn reset(&mut self) {
         let _ = step(self, Event::Reset);
     }

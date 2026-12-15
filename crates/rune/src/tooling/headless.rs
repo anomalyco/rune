@@ -35,7 +35,7 @@ pub(super) mod hdr_encode;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", test)))]
 #[path = "headless/inspect.rs"]
 mod inspect;
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", test)))]
+#[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), any(feature = "tooling", feature = "devtools", test)))]
 #[path = "headless/overlay.rs"]
 mod overlay;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
@@ -185,7 +185,7 @@ use chrome::report_traffic_light_overlaps;
 use frame::{HeadlessFrame, HeadlessLoop};
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 pub(crate) use timeline::Timeline;
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", test)))]
+#[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), any(feature = "tooling", feature = "devtools", test)))]
 pub(crate) use overlay::headless_overlay_standalone;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 pub(crate) use windows::{HostedWindow, OpenedGuard};
@@ -235,7 +235,7 @@ impl HostedWindow {
         Self
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) fn from_overlay(
         _: crate::overlay::OverlayHost,
         _: &Args,
@@ -279,7 +279,7 @@ pub(crate) fn headless_window_spec_keyed<S: 'static>(
     Err(StartError::Window(WITHOUT_TOOLING.into()))
 }
 
-#[cfg(all(not(target_arch = "wasm32"), debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test))))]
+#[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test))))]
 #[allow(dead_code)]
 pub(crate) fn headless_overlay_standalone(
     _: crate::overlay::OverlayHost,

@@ -1,0 +1,1 @@
+- Stop depending on `winit` on iOS and Android (which host directly on UIKit/`CAMetalLayer` and JNI/`ANativeWindow`), re-export `raw_window_handle` directly from `raw-window-handle` 0.6, provide a matching W3C `PhysicalKeyCode` enum on mobile targets, and remove the unused `android_main` symbol shim.
