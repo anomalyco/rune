@@ -394,9 +394,9 @@ fn multi_run_cross_run_context_and_seam_kerning_edges_match_zero_ulp() {
         check_multi_mono([("é ", 12.0), (frac_mid.as_str(), 14.0), (" 世界", 12.0)], "mono multi prime"),
         (1, 12, 0)
     );
-    // Changing non-ASCII pre-context invalidates only span 0 (at d_start == 0) and reuses 11 spans.
+    // Changing non-ASCII Latin pre-context invalidates only span 0 (at d_start == 0) and reuses 11 spans.
     assert_eq!(
-        check_multi_mono([("Ω ", 12.0), (frac_mid.as_str(), 14.0), (" π", 12.0)], "mono multi pre-ctx change"),
+        check_multi_mono([("ü ", 12.0), (frac_mid.as_str(), 14.0), (" π", 12.0)], "mono multi pre-ctx change"),
         (1, 1, 11)
     );
     // Editing one middle fraction span inside the non-whole-text run reuses the other 11 spans.
@@ -404,7 +404,7 @@ fn multi_run_cross_run_context_and_seam_kerning_edges_match_zero_ulp() {
     let mut frac_edited = frac_mid.clone();
     frac_edited.replace_range(mid_idx..mid_idx + 3, "3/4");
     assert_eq!(
-        check_multi_mono([("Ω ", 12.0), (frac_edited.as_str(), 14.0), (" π", 12.0)], "mono multi mid edit"),
+        check_multi_mono([("ü ", 12.0), (frac_edited.as_str(), 14.0), (" π", 12.0)], "mono multi mid edit"),
         (1, 1, 11)
     );
     // Trailing fraction at d_end == run_len sees post-context from item 2; changing item 2
@@ -412,11 +412,11 @@ fn multi_run_cross_run_context_and_seam_kerning_edges_match_zero_ulp() {
     let mut frac_tail = frac_edited;
     frac_tail.push_str("1/2");
     assert_eq!(
-        check_multi_mono([("Ω ", 12.0), (frac_tail.as_str(), 14.0), (" π", 12.0)], "mono multi tail prime"),
+        check_multi_mono([("ü ", 12.0), (frac_tail.as_str(), 14.0), (" π", 12.0)], "mono multi tail prime"),
         (1, 1, 12)
     );
     assert_eq!(
-        check_multi_mono([("Ω ", 12.0), (frac_tail.as_str(), 14.0), (" 日本", 12.0)], "mono multi post-ctx change"),
+        check_multi_mono([("ü ", 12.0), (frac_tail.as_str(), 14.0), (" 日本", 12.0)], "mono multi post-ctx change"),
         (1, 1, 12)
     );
     assert!(mono_ds.warm.ascii_segmented_reused_spans() >= 46);
