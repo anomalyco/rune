@@ -353,3 +353,85 @@ fn web_scaled_preflight_and_resize_target_respect_source_and_output_limits() {
     assert!(scaled::web_resize_target(&jpeg, 1600, tight_out).is_err());
     assert_eq!(scaled::web_resize_target(&jpeg, 512, tight_out), Ok(Some((512, 341))));
 }
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn load_resized_jpeg_respects_exif_orientation_and_preserves_upright_intrinsic_size() {
+    use crate::SurfaceFit;
+
+    // 400x200 sensor JPEG with EXIF Rotate90 -> upright dimensions are 200x400.
+    let base_jpg = encode_solid_rgb_jpeg(400, 200, [40, 120, 200]);
+    let rotated_jpg = inject_jpeg_exif_orientation(&base_jpg, 6);
+    let cache = ImageCache::new(Arc::new(|| {}));
+
+    // Fit into 100x100 pt @ 1x -> upright 50x100, intrinsic stays upright 200x400.
+    let fit = cache.load_resized(rotated_jpg.clone(), [100.0, 100.0], 1.0, SurfaceFit::Fit);
+    assert_eq!(fit.wait(), Ok([50, 100]));
+    assert_eq!(fit.intrinsic_size(), Some([200.0, 400.0]));
+
+    // Fill a 100x80 pt @ 1x card -> upright 100x200 (covers width=100 at 1:1), intrinsic 200x400.
+    let fill = cache.load_resized(rotated_jpg, [100.0, 80.0], 1.0, SurfaceFit::Fill);
+    assert_eq!(fill.wait(), Ok([100, 200]));
+    assert_eq!(fill.intrinsic_size(), Some([200.0, 400.0]));
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "icc"))]
+#[test]
+fn linear_rgb_icc_converts_before_downsampling_on_png_and_jpeg() {
+    use image::ImageEncoder;
+
+    let linear_icc = moxcms::ColorProfile::new_from_cicp(moxcms::CicpProfile {
+        color_primaries: moxcms::CicpColorPrimaries::Bt709,
+        transfer_characteristics: moxcms::TransferCharacteristics::Linear,
+        matrix_coefficients: moxcms::MatrixCoefficients::Identity,
+        full_range: true,
+    })
+    .encode()
+    .expect("encode linear RGB ICC profile");
+
+    // 8x8 black/white 2x2 checkerboard (0 or 255 in linear RGB => also 0 or 255 in sRGB).
+    // Averaged in linear light: 0.5 -> sRGB ~188 (deferring Linear->sRGB ICC after sRGB
+    // resampling would wrongly re-apply the sRGB curve to 188 and yield ~223).
+    let mut rgb = Vec::with_capacity(8 * 8 * 3);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let v = if ((x / 2) + (y / 2)) % 2 == 0 { 0u8 } else { 255u8 };
+            rgb.extend_from_slice(&[v, v, v]);
+        }
+    }
+
+    // PNG with Linear RGB iCCP chunk downscaled 4x -> 2x2.
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = image::codecs::png::PngEncoder::new(&mut png_bytes);
+        enc.set_icc_profile(linear_icc.clone()).unwrap();
+        enc.write_image(&rgb, 8, 8, image::ExtendedColorType::Rgb8).unwrap();
+    }
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let png_scaled = cache.load_scaled(png_bytes, 2.0, 1.0);
+    assert_eq!(png_scaled.wait(), Ok([2, 2]));
+    let png_px = png_scaled.to_rgba().unwrap().2;
+    for p in png_px.as_chunks::<4>().0 {
+        assert!(
+            p[0].abs_diff(188) <= 3 && p[1].abs_diff(188) <= 3 && p[2].abs_diff(188) <= 3,
+            "Linear-RGB PNG downscale must average to sRGB ~188 (not ~223): {p:?}",
+        );
+    }
+
+    // JPEG with Linear RGB APP2 ICC downscaled 4x -> 2x2.
+    let mut jpg_bytes = Vec::new();
+    {
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg_bytes, 100);
+        enc.set_icc_profile(linear_icc).unwrap();
+        enc.write_image(&rgb, 8, 8, image::ExtendedColorType::Rgb8).unwrap();
+    }
+    let jpg_scaled = cache.load_scaled(jpg_bytes, 2.0, 1.0);
+    assert_eq!(jpg_scaled.wait(), Ok([2, 2]));
+    let jpg_px = jpg_scaled.to_rgba().unwrap().2;
+    for p in jpg_px.as_chunks::<4>().0 {
+        assert!(
+            p[0].abs_diff(188) <= 5 && p[1].abs_diff(188) <= 5 && p[2].abs_diff(188) <= 5,
+            "Linear-RGB JPEG downscale must average to sRGB ~188 (not ~223): {p:?}",
+        );
+    }
+}

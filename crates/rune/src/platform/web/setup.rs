@@ -474,7 +474,7 @@ impl Browser {
         });
         let _location_watch =
             location::LocationWatch::start(std::rc::Rc::downgrade(&self.running), window.clone());
-        let in_canvas = windows::WebWindows::new(
+        let mut in_canvas = windows::WebWindows::new(
             &window_key,
             (physical.0 as f32 / scale, physical.1 as f32 / scale),
             scale,
@@ -486,6 +486,7 @@ impl Browser {
             initial_in_canvas,
             initial_overlays,
         );
+        in_canvas.manager.set_wall_start(now);
         app.rt_mut().set_gpu_resources_hosted(true);
         let window_handle = crate::WindowHandle::new(&window_key);
         let _memory = super::memory::Registration::register(
@@ -548,6 +549,9 @@ impl Browser {
             _memory,
         };
         run.sync_gpu_panic_state();
+        if run.pinch_zoom_eligible() && run.input.pinch_scale > 1.0 {
+            let _ = run.sync_surface_scale(&window);
+        }
         *self.running.borrow_mut() = Some(run);
         if !queued_shared.is_empty() {
             for island in queued_shared {

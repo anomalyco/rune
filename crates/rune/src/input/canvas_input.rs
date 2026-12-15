@@ -109,6 +109,12 @@ pub struct WheelEvent {
     /// is `true`), holds the raw vertical page count. `None` for point-precise deltas (trackpads,
     /// `DOM_DELTA_PIXEL`, touch pans).
     pub ticks: Option<f32>,
+    /// Raw horizontal wheel line-delta notches (positive moving content right), independent of OS
+    /// scroll-chars scaling (`SPI_GETWHEELSCROLLCHARS`) and distinct from Shift-routed vertical
+    /// deltas (`0.0` for vertical-only wheels). For browser `DOM_DELTA_PAGE` events
+    /// ([`Self::page`] is `true`), holds the raw horizontal page count. `None` for point-precise
+    /// deltas (trackpads, `DOM_DELTA_PIXEL` without a unique notch count, touch pans).
+    pub ticks_x: Option<f32>,
     /// Pre-shift vertical delta in view points when Shift re-routed a vertical wheel delta into
     /// [`Self::dx`]; `None` when no Shift re-routing occurred (fall back to [`Self::dy`]). Always
     /// in view points—never mixed with raw notch counts—and computed along the vertical axis for
@@ -169,6 +175,16 @@ impl WheelEvent {
         /// assert_eq!(WheelEvent::new(0.0, -12.0).ticks, None);
         /// ```
         ticks: Option<f32>;
+        /// Sets raw horizontal line-delta notches (`WheelEvent::ticks_x`).
+        ///
+        /// ```
+        /// use rune::WheelEvent;
+        ///
+        /// let ev = WheelEvent::new(-100.0, 0.0).ticks_x(Some(-1.0));
+        /// assert_eq!(ev.ticks_x, Some(-1.0));
+        /// assert_eq!(WheelEvent::new(-12.0, 0.0).ticks_x, None);
+        /// ```
+        ticks_x: Option<f32>;
         /// Sets the pre-shift vertical delta in view points (`WheelEvent::unrouted_dy`).
         ///
         /// ```

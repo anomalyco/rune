@@ -1,0 +1,1 @@
+- Fix viewport-culled node-graph unmounting and active port handle sizing, prevent view-replaced growth-stack rows (such as Combobox items) from collapsing to zero height while fading out, avoid redundant path-pin allocations on repeated `rest()` calls, and align `rune-text` font-warming `#[cfg]` gates with non-browser WebAssembly targets.

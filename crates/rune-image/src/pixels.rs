@@ -12,7 +12,7 @@ mod update;
 
 pub use convert::*;
 pub(crate) use dirty::{DirtyHistory, clip_rects, copy_subrects, extract_subrect, rect_contains};
-pub(crate) use gpu_only::GpuOnlyRgbaBytes;
+pub(crate) use gpu_only::{GpuOnlyRgbaBytes, LeasedRgba, LeasedSharedRgba};
 pub use crate::atlas::*;
 use crate::ColorGamut;
 #[cfg(test)]
@@ -30,8 +30,8 @@ type ReloadCallback = (Arc<dyn Fn(&Pixels) + Send + Sync>, std::sync::Weak<rune_
 #[derive(Clone)]
 pub(crate) enum FrameData {
     Empty,
-    Rgba(Arc<Vec<u8>>, ColorGamut),
-    SharedRgba(Arc<[u8]>, ColorGamut),
+    Rgba(Arc<LeasedRgba>, ColorGamut),
+    SharedRgba(Arc<LeasedSharedRgba>, ColorGamut),
     RgbaGpuOnly {
         bytes: Option<Arc<GpuOnlyRgbaBytes>>,
         gamut: ColorGamut,
@@ -72,7 +72,7 @@ impl FrameData {
         match self {
             FrameData::Empty => None,
             FrameData::Rgba(rgba, _) => (rgba.len() == need).then_some(rgba.as_slice()),
-            FrameData::SharedRgba(rgba, _) => (rgba.len() == need).then_some(rgba.as_ref()),
+            FrameData::SharedRgba(rgba, _) => (rgba.len() == need).then_some(rgba.as_slice()),
             FrameData::RgbaGpuOnly { bytes, .. } => {
                 if level != 0 || frame != 0 {
                     return None;
@@ -331,7 +331,12 @@ impl Pixels {
         if Some(rgba.len()) != rgba_byte_len(width, height) || rgba.is_empty() {
             return Self::new();
         }
-        Self::with_frame(Frame::new(width, height, 1, FrameData::Rgba(Arc::new(rgba), ColorGamut::Srgb)))
+        Self::with_frame(Frame::new(
+            width,
+            height,
+            1,
+            FrameData::Rgba(Arc::new(LeasedRgba::new(rgba)), ColorGamut::Srgb),
+        ))
     }
 
     /// Creates a GPU-only handle owning straight-alpha sRGB RGBA8 bytes (`width * height * 4`
@@ -388,7 +393,12 @@ impl Pixels {
         if Some(rgba.len()) != rgba_byte_len(width, height) || rgba.is_empty() {
             return Self::new();
         }
-        Self::with_frame(Frame::new(width, height, 1, FrameData::SharedRgba(rgba, ColorGamut::Srgb)))
+        Self::with_frame(Frame::new(
+            width,
+            height,
+            1,
+            FrameData::SharedRgba(Arc::new(LeasedSharedRgba::new(rgba)), ColorGamut::Srgb),
+        ))
     }
 
     /// Registers a callback fired at most once per release/eviction episode when Rune needs a
@@ -637,7 +647,7 @@ impl Pixels {
     pub fn rgba(&self) -> Vec<u8> {
         let data = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data.clone();
         match data {
-            FrameData::Rgba(rgba, _) => (*rgba).clone(),
+            FrameData::Rgba(rgba, _) => rgba.data.clone(),
             FrameData::SharedRgba(rgba, _) => rgba.to_vec(),
             FrameData::RgbaGpuOnly { bytes: Some(rgba), .. } => rgba.as_slice().to_vec(),
             FrameData::Empty
@@ -657,6 +667,17 @@ impl Pixels {
         }
     }
 
+    /// Bytes currently leased on `IMAGE_CACHES_GAUGE` by an owned or shared raw RGBA frame.
+    #[cfg(test)]
+    pub(crate) fn rgba_lease_bytes(&self) -> usize {
+        match &self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data {
+            FrameData::Rgba(rgba, _) => rgba.leased_bytes(),
+            FrameData::SharedRgba(rgba, _) => rgba.leased_bytes(),
+            FrameData::RgbaGpuOnly { bytes: Some(rgba), .. } => rgba.leased_bytes(),
+            _ => 0,
+        }
+    }
+
     /// Holds the frame lock until dropped, so tests can pause a concurrent pixel update.
     #[cfg(test)]
     pub(crate) fn hold_frame(&self) -> impl Drop + '_ {
@@ -665,7 +686,7 @@ impl Pixels {
 
     /// Weak handle to the current streaming RGBA buffer, so tests can verify reference counts.
     #[cfg(test)]
-    fn rgba_weak(&self) -> Option<std::sync::Weak<Vec<u8>>> {
+    fn rgba_weak(&self) -> Option<std::sync::Weak<LeasedRgba>> {
         match &self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data {
             FrameData::Rgba(rgba, _) => Some(Arc::downgrade(rgba)),
             FrameData::Empty
@@ -676,10 +697,10 @@ impl Pixels {
         }
     }
 
-    /// Raw pointer to the current streaming `Arc<Vec<u8>>` without taking a `Weak` count, so
+    /// Raw pointer to the current streaming `Arc<LeasedRgba>` without taking a `Weak` count, so
     /// tests can verify in-place `Arc` reuse.
     #[cfg(test)]
-    fn rgba_arc_ptr(&self) -> Option<*const Vec<u8>> {
+    fn rgba_arc_ptr(&self) -> Option<*const LeasedRgba> {
         match &self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data {
             FrameData::Rgba(rgba, _) => Some(Arc::as_ptr(rgba)),
             FrameData::Empty

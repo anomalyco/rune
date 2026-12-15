@@ -37,9 +37,9 @@ fn fill_projection_alignment_packs_four_heights_at_exact_stride() {
 fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     if let Ok(adapter) =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         && let Ok(pair) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
     {
         return Some(pair);
     }
@@ -50,9 +50,9 @@ fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
         descriptor.backend_options.noop.enable = true;
         let instance = wgpu::Instance::new(descriptor);
         let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
                 .ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
     }
     #[cfg(not(feature = "test-gpu-noop"))]
     {
@@ -75,10 +75,24 @@ fn fill_pass_packs_projections_caches_views_shrinks_and_reports_zero_used_when_i
     let min_align = device.limits().min_uniform_buffer_offset_alignment;
     let page0 = renderer.atlas.clone_handle();
 
+    // 0. Newly adopted Windfoil starts with a lazy FillPass: zero GPU buffers until first fill.
+    {
+        let variant::Uber::Windfoil { fill, .. } = &renderer.uber else {
+            panic!("expected Windfoil uber variant after OutlinesWanted");
+        };
+        assert!(!fill.is_ready(), "FillPass must remain lazy before first pending outline fill");
+        assert_eq!(fill.buffer_breakdown(), (0, 0, 0, 0));
+        assert_eq!(fill.buffer_residency_usage(), (0, 0, 0));
+    }
+
+    // Materialize FillPass lazily (as `fill_atlas` does on first pending outline fill).
+    renderer.ensure_fill_pass(&device);
+
     let (expected_proj_bytes, grown_tex) = {
         let variant::Uber::Windfoil { fill, .. } = &mut renderer.uber else {
             panic!("expected Windfoil uber variant after OutlinesWanted");
         };
+        assert!(fill.is_ready(), "ensure_fill_pass must materialize FillPass");
 
         // 1. Packed single projection uniform buffer (4 -> 1 GPU allocation).
         let (pb, pc, ib, ic) = fill.buffer_breakdown();
@@ -110,9 +124,12 @@ fn fill_pass_packs_projections_caches_views_shrinks_and_reports_zero_used_when_i
 
         // 4. Growing FillPass::instances for a 512-fill burst reports exact logical payload
         //    bytes (64 B projection payload + 512 x 128 B instances), excluding uniform padding.
-        assert!(fill.instances.ensure(&device, 512));
-        fill.last_fill_instances = 512;
-        assert!(fill.instances.capacity() >= 512);
+        {
+            let (instances, last_fill) = fill.instances_mut_for_test();
+            assert!(instances.ensure(&device, 512));
+            *last_fill = 512;
+        }
+        assert!(fill.instances_capacity_for_test() >= 512);
         let (alloc_active, used_active, _) = fill.buffer_residency_usage();
         let expected_proj_payload = (fill_projection_slot_count() as u64) * FILL_PROJECTION_BYTES;
         assert_eq!(expected_proj_payload, 64);
@@ -124,15 +141,18 @@ fn fill_pass_packs_projections_caches_views_shrinks_and_reports_zero_used_when_i
 
         // 5. FillPass::shrink_if_oversized shrinks >= 4x burst back to the 64-instance (8 KiB) floor.
         assert!(fill.shrink_if_oversized(&device));
-        assert_eq!(fill.instances.capacity(), FILL_INSTANCE_FLOOR);
+        assert_eq!(fill.instances_capacity_for_test(), FILL_INSTANCE_FLOOR);
         assert_eq!(fill.buffer_breakdown().2, FILL_INSTANCE_MIN_BYTES);
         assert_eq!(fill.buffer_residency_usage().1, 0);
         assert!(!fill.shrink_if_oversized(&device), "already at 64-instance floor");
 
         // Grow again so we also verify Renderer::reset_drawn_frame_buffers_for_give_back shrinks it.
-        assert!(fill.instances.ensure(&device, 512));
-        fill.last_fill_instances = 512;
-        assert!(fill.instances.capacity() >= 512);
+        {
+            let (instances, last_fill) = fill.instances_mut_for_test();
+            assert!(instances.ensure(&device, 512));
+            *last_fill = 512;
+        }
+        assert!(fill.instances_capacity_for_test() >= 512);
         (pb, grown)
     };
     drop(grown_tex);
@@ -150,7 +170,19 @@ fn fill_pass_packs_projections_caches_views_shrinks_and_reports_zero_used_when_i
     let variant::Uber::Windfoil { fill, .. } = &renderer.uber else {
         panic!("expected Windfoil uber variant");
     };
-    assert_eq!(fill.instances.capacity(), FILL_INSTANCE_FLOOR);
+    assert_eq!(fill.instances_capacity_for_test(), FILL_INSTANCE_FLOOR);
     assert_eq!(fill.buffer_breakdown(), (expected_proj_bytes, 1, FILL_INSTANCE_MIN_BYTES, 1));
     assert_eq!(fill.buffer_residency_usage(), (expected_proj_bytes + FILL_INSTANCE_MIN_BYTES, 0, 2));
+}
+
+#[test]
+fn lazy_fill_pass_reports_zero_resources_until_initialized() {
+    let mut fill = FillPass::lazy();
+    assert!(!fill.is_ready());
+    assert_eq!(fill.buffer_breakdown(), (0, 0, 0, 0));
+    assert_eq!(fill.buffer_residency(), (0, 0));
+    assert_eq!(fill.buffer_residency_usage(), (0, 0, 0));
+    assert_eq!(fill.instances_capacity_for_test(), 0);
+    fill.clear_last_fill_instances();
+    assert!(!fill.is_ready());
 }

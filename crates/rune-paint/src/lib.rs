@@ -7,13 +7,13 @@
 #![forbid(unsafe_code)]
 
 mod bounds;
+mod f16;
 mod homography;
 mod instance;
 mod layer;
 mod place;
 
-/// Constants and ABI parameters parsed directly from `crates/rune/src/shaders/*.wgsl` by
-/// `build.rs`.
+/// Constants and ABI parameters parsed directly from `shaders/*.wgsl` by `build.rs`.
 #[allow(
     clippy::excessive_precision,
     reason = "the generated constants keep the digits the WGSL source wrote"
@@ -26,6 +26,7 @@ pub use bounds::{
     LAYER_AFFINE_PARAM, LayerTransform, affine_bounds, invert_affine_2x3, turned_bounds,
     unturn_point_2x3,
 };
+pub use f16::{f16_bits_to_f32, f32_to_f16_bits};
 pub use homography::{
     LAYER_PERSPECTIVE_PARAM, PERSPECTIVE_W_EPS, homography_bounds_f64, homography_jacobian_2x2,
     invert_homography_3x3, mul_homography_3x3, perspective_approx_affine, perspective_bounds,
@@ -35,9 +36,14 @@ pub use instance::{
     Globals, INSTANCE_WORDS, Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT, KIND_GLYPH,
     KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_LAYER, KIND_LAYER_END, KIND_RADIAL, KIND_RECT,
     KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LAYER_FADE_STOPS_PARAM, NO_CLIP, OpacityFields, STOP_FADE_BIAS,
-    effect_mark, f16_bits_to_f32, pack_clip_radii, pack_fade, pack_u64_f32, unpack_clip_radii,
+    effect_mark, pack_clip_radii, pack_fade, pack_u64_f32, unpack_clip_radii,
     unpack_fade, unpack_u64_f32, word,
 };
 pub use layer::{ClipCurve, LayerSpec, MAX_LAYER_BLUR_SIGMA, layer_blur_sigma};
 pub use place::Points;
 pub use rune_core::{Blend, BlendMode, Color};
+
+#[cfg(test)]
+mod f16_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod shader_sources_tests;

@@ -23,7 +23,7 @@ pub(in crate::runtime::paint) struct BakedRetainedFallback {
 
 impl RuntimeCore {
     /// Fast pre-paint check for static subtree traits that force a retained layer onto fallback.
-    fn subtree_has_static_fallback_trait(&self, root_idx: usize) -> bool {
+    pub(super) fn subtree_has_static_fallback_trait(&self, root_idx: usize) -> bool {
         let root_scroll_axes = self.tree.nodes[root_idx]
             .scroll
             .map(|_| self.tree.nodes[root_idx].scroll_axes);
@@ -50,7 +50,10 @@ impl RuntimeCore {
                     None => true,
                 };
             let blocking_scroll_fade = node.scroll_edges.fade != 0.0
-                && (j == root_idx || node.scroll.is_none() || same_scroll_axis);
+                && (j == root_idx
+                    || node.scroll.is_none()
+                    || same_scroll_axis
+                    || node.scroll_edges.fade_style.has_blur());
             if node.vis.has_surface()
                 || node.vis.slant != 0.0
                 || root_non_rect_clip
@@ -70,7 +73,8 @@ impl RuntimeCore {
                     || vc.web_image.is_some()
                     || vc.affine.is_some()
                     || vc.mask.is_some()
-                    || vc.shader.is_some())
+                    || vc.shader.is_some()
+                    || vc.motion_blur.is_some())
             {
                 return true;
             }
@@ -81,7 +85,14 @@ impl RuntimeCore {
                     || (j > root_idx && (c.above.is_some() || c.retained_layer.is_some()))
                     || c.input
                         .as_deref()
-                        .is_some_and(|inp| inp.edit.preedit().is_some()))
+                        .is_some_and(|inp| inp.edit.preedit().is_some())
+                    || c.live.iter().any(|b| {
+                        matches!(
+                            b.property,
+                            crate::live::Property::MotionBlur
+                                | crate::live::Property::MotionBlurAffine
+                        )
+                    }))
             {
                 return true;
             }

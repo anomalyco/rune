@@ -59,7 +59,7 @@ pub fn choose_emoji_family(family: Option<&str>) {
 /// bundled faces before falling through to browser/system fonts; without `embedded-fonts`, the
 /// caller's family lists pass straight through to browser/system fallback.
 pub(crate) fn slots(sans: &str, mono: &str) -> (String, String) {
-    if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+    if cfg!(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")) {
         super::web_fallback::web_slot_families(sans, mono, cfg!(feature = "embedded-fonts"))
     } else {
         (sans.to_owned(), mono.to_owned())
@@ -238,19 +238,45 @@ impl TextSystem {
         self.follow_family_features();
     }
 
-    /// Drops every layout, run and measurement shaped so far, for new families or a new
-    /// language. Glyphs stay in the atlas under their own font's key until they age out.
-    pub(crate) fn drop_shaped(&mut self) {
-        self.shaped_epoch = self.shaped_epoch.wrapping_add(1);
+    /// Composite single-branch check across all global font/language/feature/fallback epochs,
+    /// collapsing five per-call `follow_*` checks into one predicted-not-taken branch on the warm
+    /// layout path.
+    #[inline(always)]
+    pub(crate) fn follow_global_epochs(&mut self) {
+        if self.isolated {
+            return;
+        }
+        let diff = (super::language::epoch() ^ self.language_epoch)
+            | (super::script_fonts::chosen_epoch() ^ self.script_fonts_epoch)
+            | (super::family_features::chosen_epoch() ^ self.family_features_epoch)
+            | (super::lazy_pua::reg_epoch() ^ self.lazy_pua_reg_epoch)
+            | (super::on_demand::reg_epoch() ^ self.on_demand_reg_epoch)
+            | (super::on_demand::fallback_epoch() ^ self.on_demand_fallback_epoch);
+        if diff != 0 {
+            self.follow_global_epochs_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn follow_global_epochs_cold(&mut self) {
+        self.follow_language();
+        self.follow_script_fonts();
+        self.follow_family_features();
+        self.follow_lazy_pua_registration();
+        self.follow_on_demand();
+    }
+
+    fn clear_non_paragraph_shaped_caches(&mut self) {
         self.has_unresolved_fallback = false;
         self.layouts.clear();
+        self.grid_layouts.clear();
         self.shapes.clear();
         self.superseded.clear();
         self.elisions.clear();
         self.runs.clear();
         self.ascii.clear();
         self.tabular.clear();
-        self.paragraphs.clear();
         self.last_paragraphs = None;
         self.primary_traks.clear();
         self.primary_axes.clear();
@@ -259,11 +285,47 @@ impl TextSystem {
         self.glyph_cache.clear();
     }
 
+    /// Drops every layout, run and measurement shaped so far, for new families or a new
+    /// language. Glyphs stay in the atlas under their own font's key until they age out.
+    pub(crate) fn drop_shaped(&mut self) {
+        self.shaped_epoch = self.shaped_epoch.wrapping_add(1);
+        self.fallback_chain = (self.shaped_epoch, self.shaped_epoch);
+        self.clear_non_paragraph_shaped_caches();
+        self.paragraphs.clear();
+    }
+
+    /// Advances `shaped_epoch` and clears non-paragraph shaped caches after an additive system
+    /// fallback font registration, retaining `self.paragraphs` and extending `fallback_chain` so
+    /// unaffected paragraphs can be promoted or partially refreshed instead of rebuilt.
+    pub(crate) fn invalidate_for_system_fallback(&mut self) {
+        let prev = self.shaped_epoch;
+        let next = prev.wrapping_add(1);
+        self.shaped_epoch = next;
+        if next > prev {
+            if self.fallback_chain.1 == prev {
+                self.fallback_chain.1 = next;
+            } else {
+                self.fallback_chain = (prev, next);
+            }
+        } else {
+            self.fallback_chain = (next, next);
+        }
+        self.clear_non_paragraph_shaped_caches();
+    }
+
+    /// Whether `epoch` is strictly older than `self.shaped_epoch` and separated from it solely by
+    /// consecutive additive system fallback registrations (`invalidate_for_system_fallback`).
+    #[inline]
+    pub(crate) fn is_system_fallback_epoch(&self, epoch: u64) -> bool {
+        let (base, head) = self.fallback_chain;
+        head == self.shaped_epoch && base < head && epoch >= base && epoch < head
+    }
+
     /// Drops shaped caches after synchronous fallback registration only when an earlier layout in
     /// this epoch produced `.notdef` glyphs or deferred an async fallback lookup.
     pub(crate) fn drop_shaped_if_unresolved(&mut self) {
         if self.has_unresolved_fallback {
-            self.drop_shaped();
+            self.invalidate_for_system_fallback();
         }
         self.sync_fonts_gauge();
     }
@@ -338,7 +400,7 @@ impl TextSystem {
                 .chain(family_list(&self.mono, system, &self.sans))
                 .find_map(&mut find),
         };
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         if resolved.is_none() {
             return super::platform_face::FAMILY
                 .iter()

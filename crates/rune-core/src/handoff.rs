@@ -488,9 +488,9 @@ impl ReadyReceipt {
     /// Writes the single-line JSON object (without trailing newline) to `out`.
     pub fn write_json(&self, out: &mut impl Write) -> io::Result<()> {
         write!(out, r#"{{"pid":{},"bundle_id":"#, self.pid)?;
-        serde_json::to_writer(&mut *out, &self.bundle_id).map_err(io::Error::other)?;
+        write_json_str(out, &self.bundle_id)?;
         write!(out, r#","ready_ms":{},"rune":"#, self.ready_ms)?;
-        serde_json::to_writer(&mut *out, &self.rune_version).map_err(io::Error::other)?;
+        write_json_str(out, &self.rune_version)?;
         out.write_all(b"}")
     }
 
@@ -663,6 +663,42 @@ pub fn is_inside_install_dir(candidate: &Path, install_dir: &Path) -> bool {
     }
     let target = normalize_components(candidate);
     target.len() >= base.len() && target[..base.len()] == base[..]
+}
+
+/// Writes `s` as an RFC 8259 JSON string literal without requiring `serde_json`.
+fn write_json_str(out: &mut impl Write, s: &str) -> io::Result<()> {
+    out.write_all(b"\"")?;
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => br#"\""#,
+            b'\\' => br#"\\"#,
+            0x08 => br#"\b"#,
+            0x0c => br#"\f"#,
+            b'\n' => br#"\n"#,
+            b'\r' => br#"\r"#,
+            b'\t' => br#"\t"#,
+            0x00..=0x1f => {
+                if start < i {
+                    out.write_all(&bytes[start..i])?;
+                }
+                write!(out, "\\u{:04x}", b)?;
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            out.write_all(&bytes[start..i])?;
+        }
+        out.write_all(esc)?;
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.write_all(&bytes[start..])?;
+    }
+    out.write_all(b"\"")
 }
 
 #[cfg(test)]

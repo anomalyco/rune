@@ -439,7 +439,7 @@ fn collect_keyed_descendants_includes_leaf_in_non_preorder_tree() {
     );
 
     // Also verify when only `leaf` is keyed (single-match fast path).
-    rt.core_mut().tree.nodes[branch_idx].key = None;
+    rt.core_mut().tree.nodes[branch_idx].key = crate::runtime::NodeKey::NONE;
     paths.clear();
     rt.core().collect_keyed_descendants(root, 20.0, 20.0, &mut paths);
     assert_eq!(

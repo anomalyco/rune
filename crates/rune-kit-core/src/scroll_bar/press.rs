@@ -154,6 +154,7 @@ impl Bar {
         };
         match d.phase {
             Phase::Down => {
+                let mut jump_to = None;
                 let press = if !t.thumb_only && t.arrow > 0.0 && along < t.arrow {
                     BarPress::Arrow { toward: -1 }
                 } else if !t.thumb_only && t.arrow > 0.0 && along > strip_len - t.arrow {
@@ -174,8 +175,20 @@ impl Bar {
                     if !on_thumb && jumps == jump_mod {
                         BarPress::Pages { toward: if y < top { -1 } else { 1 } }
                     } else {
-                        let grab = if on_thumb { y - top } else { h / 2.0 };
-                        let to = offset_along(at, len, y - grab, min_thumb, a, t.pixels);
+                        let (grab, to) = if on_thumb {
+                            let travel = len - h;
+                            let exact_top = if at.max[a] > 0.0 && travel > 0.0 {
+                                travel * (at.offset[a] / at.max[a]).clamp(0.0, 1.0)
+                            } else {
+                                top
+                            };
+                            (y - exact_top, at.offset[a])
+                        } else {
+                            let grab = h / 2.0;
+                            let to = offset_along(at, len, y - grab, min_thumb, a, t.pixels);
+                            jump_to = Some(to);
+                            (grab, to)
+                        };
                         BarPress::Thumb { grab, prev_to: to, prev_at: now, cur_to: to, cur_at: now }
                     }
                 };
@@ -191,7 +204,11 @@ impl Bar {
                         scroll_step(target, at, t.x, toward, tx);
                         tx.drag_repeat_after(PAGE_DELAY);
                     }
-                    BarPress::Thumb { cur_to, .. } => scroll_to(cur_to, tx),
+                    BarPress::Thumb { .. } => {
+                        if let Some(to) = jump_to {
+                            scroll_to(to, tx);
+                        }
+                    }
                 }
             }
             Phase::Up => {

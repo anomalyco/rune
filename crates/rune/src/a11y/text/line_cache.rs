@@ -275,6 +275,37 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
 ///
 /// Returns `0` when `i` cannot reuse sub-nodes (secure nodes, list markers, `long_field`
 /// containers, or non-selectable text with no links or named inline icons).
+/// Hashes a terminal grid's visual sub-node inputs for incremental accessibility reuse.
+pub(crate) fn grid_sub_print(
+    view: SemanticView<'_>,
+    i: usize,
+    g: &crate::el::grid::Grid,
+    w: &Walk,
+) -> u64 {
+    let mut h = FxHasher::default();
+    1u8.hash(&mut h);
+    let d = view.drawn()[i];
+    let base = [
+        round(f64::from(d[0]) + w.shift[0]),
+        round(f64::from(d[1]) + w.shift[1]),
+    ];
+    (
+        base.map(f64::to_bits),
+        d[3].to_bits(),
+        g.cell.map(f32::to_bits),
+        g.cols,
+        g.rows.len(),
+        g.caret,
+    )
+        .hash(&mut h);
+    for row in &g.rows {
+        (std::rc::Rc::as_ptr(row) as usize).hash(&mut h);
+    }
+    w.hash_clip(&mut h);
+    let out = h.finish();
+    if out == 0 { 1 } else { out }
+}
+
 pub(in crate::a11y) fn text_sub_print(
     view: SemanticView<'_>,
     i: usize,
@@ -287,28 +318,7 @@ pub(in crate::a11y) fn text_sub_print(
         return 0;
     }
     if let Some(g) = n.vis.grid.as_deref() {
-        let mut h = FxHasher::default();
-        1u8.hash(&mut h);
-        let d = view.drawn()[i];
-        let base = [
-            round(f64::from(d[0]) + w.shift[0]),
-            round(f64::from(d[1]) + w.shift[1]),
-        ];
-        (
-            base.map(f64::to_bits),
-            d[3].to_bits(),
-            g.cell.map(f32::to_bits),
-            g.cols,
-            g.rows.len(),
-            g.caret,
-        )
-            .hash(&mut h);
-        for row in &g.rows {
-            (std::rc::Rc::as_ptr(row) as usize).hash(&mut h);
-        }
-        w.hash_clip(&mut h);
-        let out = h.finish();
-        return if out == 0 { 1 } else { out };
+        return crate::runtime::hooks::a11y_grid_sub_print(view, i, g, w);
     }
     if long_field {
         return 0;
@@ -401,7 +411,7 @@ pub(in crate::a11y) fn text_sub_print(
         }
         if input.spellcheck && !read_only && !effective_secure {
             input.spellcheck_skip.hash(&mut h);
-            crate::spell::revision().hash(&mut h);
+            crate::runtime::hooks::spell_revision().hash(&mut h);
             if e.focused {
                 view.spell_pause_caret(&n.path, e.range()).hash(&mut h);
             }

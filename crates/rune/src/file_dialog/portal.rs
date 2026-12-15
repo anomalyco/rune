@@ -5,8 +5,7 @@ use super::{DialogAnswer, DialogOutcome, FileDialogError, FileDialogFilesResult,
 use super::portal_format::{Filter, accept_label, filters, filters_indexed, outcome, outcome_many, outcome_save, parent_window, path_bytes};
 use crate::platform::portal::{self, DEST, PATH, RequestError, RequestTimeouts};
 use futures_lite::FutureExt;
-use std::{collections::HashMap, sync::atomic::{AtomicU32, Ordering}, time::Duration};
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{collections::HashMap, time::Duration};
 use zbus::{Connection, Proxy, zvariant::{OwnedValue, Value}};
 
 const INTERFACE: &str = "org.freedesktop.portal.FileChooser";
@@ -14,27 +13,7 @@ const INTERFACE: &str = "org.freedesktop.portal.FileChooser";
 /// has no timeout.
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The focused X11 window, the dialog's parent. 0 is none; a Wayland window's parent is its
-/// xdg-foreign export (`platform/wayland/foreign`).
-static PARENT: AtomicU32 = AtomicU32::new(0);
 
-pub(crate) fn window_focus(window: &winit::window::Window, focused: bool) {
-    crate::platform::wayland::foreign::wire::window_focus(window, focused);
-    let Ok(handle) = window.window_handle() else { return };
-    let id = match handle.as_raw() {
-        RawWindowHandle::Xlib(w) => u32::try_from(w.window).unwrap_or(0),
-        RawWindowHandle::Xcb(w) => w.window.get(),
-        _ => 0,
-    };
-    if id == 0 { return; }
-    if focused { PARENT.store(id, Ordering::Relaxed); }
-    else { PARENT.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed).ok(); }
-}
-
-/// The window is hiding or closing: a Wayland window's export goes with it.
-pub(crate) fn window_hidden(window: &winit::window::Window) {
-    crate::platform::wayland::foreign::wire::window_hidden(window);
-}
 
 #[cold]
 #[inline(never)]
@@ -55,7 +34,7 @@ fn request_options<'a>(kind: FileDialogKind, multiple: bool, options: &'a FileDi
     if let Some(bytes) = options.directory.as_deref().and_then(path_bytes) {
         map.insert("current_folder", Value::from(bytes));
     }
-    if multiple && kind == FileDialogKind::Open { map.insert("multiple", Value::from(true)); }
+    if multiple && matches!(kind, FileDialogKind::Open | FileDialogKind::Folder) { map.insert("multiple", Value::from(true)); }
     if kind == FileDialogKind::Folder { map.insert("directory", Value::from(true)); }
     if kind == FileDialogKind::Save && let Some(name) = options.file_name.as_deref().filter(|s| !s.is_empty()) {
         map.insert("current_name", Value::from(name));
@@ -83,6 +62,10 @@ pub(super) async fn show_files(options: FileDialogOptions) -> FileDialogFilesRes
     show_outcome(FileDialogKind::Open, true, options).await.map(DialogAnswer::into_many)
 }
 
+pub(super) async fn show_folders(options: FileDialogOptions) -> FileDialogFilesResult {
+    show_outcome(FileDialogKind::Folder, true, options).await.map(DialogAnswer::into_many)
+}
+
 pub(super) async fn show_save(options: FileDialogOptions) -> SaveFileDialogResult {
     show_outcome(FileDialogKind::Save, false, options).await.map(DialogAnswer::into_save_choice)
 }
@@ -100,7 +83,7 @@ async fn show_outcome_with_parent(
 
 pub(super) async fn show_outcome(kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> DialogOutcome {
     let wayland = crate::platform::wayland::foreign::wire::parent();
-    let parent = parent_window(PARENT.load(Ordering::Relaxed), wayland.as_deref());
+    let parent = parent_window(super::presenter::focused_x11_parent(), wayland.as_deref());
     show_outcome_with_parent(kind, multiple, options, parent).await
 }
 
@@ -157,7 +140,7 @@ async fn run(kind: FileDialogKind, multiple: bool, options: FileDialogOptions, p
     match response {
         Ok((status, results)) => {
             let reply_uris = uris(&results);
-            let answer = if multiple && kind == FileDialogKind::Open {
+            let answer = if multiple && matches!(kind, FileDialogKind::Open | FileDialogKind::Folder) {
                 outcome_many(status, &reply_uris).map(DialogAnswer::Many)
             } else if kind == FileDialogKind::Save {
                 let selected = current_filter(&results);
@@ -232,11 +215,17 @@ mod tests {
         let allow_dirs = options.clone().allow_directories(true);
         let open_allow_dirs = request_options(FileDialogKind::Open, true, &allow_dirs, "t6");
         assert!(!open_allow_dirs.contains_key("directory"));
-        let folder = request_options(FileDialogKind::Folder, true, &options, "t4");
+        let folder = request_options(FileDialogKind::Folder, false, &options, "t4");
         assert_eq!(folder.get("directory"), Some(&Value::from(true)));
         assert!(!folder.contains_key("filters"));
         assert!(!folder.contains_key("multiple"));
         assert_eq!(folder.get("current_folder"), Some(&Value::from(b"/home/a/Downloads\0".to_vec())));
+        let folder_many = request_options(FileDialogKind::Folder, true, &options, "t4m");
+        assert_eq!(folder_many.get("directory"), Some(&Value::from(true)));
+        assert_eq!(folder_many.get("multiple"), Some(&Value::from(true)));
+        assert!(!folder_many.contains_key("filters"));
+        assert!(!folder_many.contains_key("current_name"));
+        assert_eq!(folder_many.get("current_folder"), Some(&Value::from(b"/home/a/Downloads\0".to_vec())));
         let save = request_options(FileDialogKind::Save, true, &options, "t2");
         assert_eq!(save.get("current_name"), Some(&Value::from("export.csv")));
         assert!(!save.contains_key("multiple"));
@@ -256,6 +245,7 @@ mod tests {
             (FileDialogKind::Open, false),
             (FileDialogKind::Open, true),
             (FileDialogKind::Folder, false),
+            (FileDialogKind::Folder, true),
             (FileDialogKind::Save, false),
         ] {
             let map = request_options(kind, multiple, &labeled, "t7");

@@ -256,9 +256,9 @@ impl Smoothing {
     }
 
     /// Read-only counterpart to [`Self::hint`] for on-demand `Residency::GpuMask` reconstruction
-    /// from `&TextSystem` (`copy_glyph_mask` / `reconstruct_gpu_mask`).
-    pub(crate) fn hint_readonly(&self, font: &FontRef<'_>, key: (u64, u32, u64), coords: &[i16], ppem: f64, radius: f64) -> Option<hint::HintTransform> {
-        let pipeline = self.pipeline();
+    /// from `&TextSystem` (`copy_glyph_mask` / `reconstruct_gpu_mask`), evaluating with the exact
+    /// `pipeline` that originally rasterized the mask.
+    pub(crate) fn hint_readonly(&self, pipeline: ApplePipeline, font: &FontRef<'_>, key: (u64, u32, u64), coords: &[i16], ppem: f64, radius: f64) -> Option<hint::HintTransform> {
         if !pipeline.hint || !hint::eligible(ppem) {
             return None;
         }

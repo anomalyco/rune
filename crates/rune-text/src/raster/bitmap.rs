@@ -92,7 +92,7 @@ pub(crate) fn rasterize_color_rgba(
     let rgba = if (dst_w, dst_h) == (src_w, src_h) {
         rgba
     } else if dst_w <= src_w && dst_h <= src_h {
-        rune_image::downsample_rgba(src_w, src_h, rgba, dst_w, dst_h).ok()?.2
+        rune_image::downsample_rgba(src_w, src_h, &rgba, dst_w, dst_h).ok()?
     } else {
         bilinear_rgba(src_w, src_h, &rgba, dst_w, dst_h)
     };
@@ -134,7 +134,7 @@ pub(crate) fn rasterize_alpha(
 
 #[cfg(feature = "png")]
 fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    rune_image::png_rgba_bytes(bytes)
+    rune_image::png_rgba_bytes_srgb(bytes)
 }
 
 #[cfg(not(feature = "png"))]

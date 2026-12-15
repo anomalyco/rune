@@ -185,15 +185,14 @@ impl RuntimeCore {
     /// Exact horizontal overflow matching `scroll/x.rs::scroll_overflow_x` for viewports without
     /// `LineLayout { nowrap: true }` descendants (rejected during `record_scroll_slots`).
     fn plain_scroll_overflow_x(&self, v: usize) -> f64 {
-        let view = self.tree.nodes[v].target;
-        let flow = self.tree.nodes[v].flow();
+        let (view, flow, end_pad) = (self.tree.nodes[v].target, self.tree.nodes[v].flow(), f64::from(self.scroll_end_inset_x(v)));
         let content_w = self.scroll_children(v)
             .map(|c| {
                 let r = self.tree.nodes[c].target;
                 f64::from(match flow {
                     crate::el::Flow::Ltr => r[2] - view[0],
                     crate::el::Flow::Rtl => view[2] - r[0],
-                })
+                }) + end_pad
             })
             .reduce(f64::max)
             .unwrap_or(0.0);
@@ -478,7 +477,7 @@ impl RuntimeCore {
 
     pub(super) fn plan_scroll_slots(&mut self, step_dt: f32) -> Result<Vec<ScrollStep>, &'static str> {
         if (self.motion.anim_sources() & AnimSource::SCROLL) == 0 { return Ok(Vec::new()); }
-        if self.paint.keep.cycles.scrolls.is_empty() || self.motion.rewind().is_some()
+        if self.paint.keep.cycles.scrolls.is_empty() || self.motion.has_rewind()
             || !self.scroll.requests.is_empty()
             || self.scroll.drag_edge.active() || self.pointer.touch_scroll().is_some()
             || self.pointer.captured() || self.edit.selectable.phase.dragging() || self.autoscroll_cursor().is_some()
@@ -507,7 +506,7 @@ impl RuntimeCore {
             if axes_x && self.plain_scroll_overflow_x(v).max(0.0).to_bits() != st.x.max.to_bits() { return Err("motion: a scroll"); }
             let (mut next_x, mut x_moving, mut moved_hand, mut source_x) = (st.x, false, false, None);
             if axes_x && !matches!(next_x.motion, XMotion::Rest) {
-                let frame = scroll_mode::XFrame { spring: st.spring, dt: step_dt, catch_up: false, scale: scale_f64, land_wheel: land_wheels };
+                let frame = scroll_mode::XFrame { spring: st.spring, dt: step_dt, catch_up: false, scale: scale_f64, land_wheel: land_wheels, settled: self.settled };
                 let stepped = next_x.motion.step(&mut next_x.offset, next_x.max, frame);
                 if !stepped.moving || next_x.offset <= 0.0 || next_x.offset >= next_x.max { return Err("motion: a scroll"); }
                 moved_hand |= stepped.by_hand;
@@ -649,19 +648,15 @@ impl RuntimeCore {
     }
 
     pub(super) fn apply_scroll_steps(&mut self, steps: &[ScrollStep], patched: &mut Vec<u32>) {
-        let (base_clips_len, base_cold_len, base_sticky_len) = {
-            let cyc = &self.paint.keep.cycles;
-            (cyc.scroll_base_inh_clips_len, cyc.scroll_base_inh_cold_len, cyc.scroll_base_sticky_frames_len)
-        };
+        let cyc = &self.paint.keep.cycles;
+        let (base_clips_len, base_cold_len, base_sticky_len) =
+            (cyc.scroll_base_inh_clips_len, cyc.scroll_base_inh_cold_len, cyc.scroll_base_sticky_frames_len);
         for step in steps {
             let (node, node_id, end, inst, hits, wheel, overlay, help, drop_r, vp_clip, vp_pclip, flags, s, need_inval, base, base_clip_ids, base_cold_ids) = {
                 let sl = &mut self.paint.keep.cycles.scrolls[step.slot_idx];
                 sl.applied_drawn = [step.next_drawn_x, step.next_drawn_y];
                 sl.applied_snap = step.target_snap;
-                if let Some((_, _, ref mut rect)) = sl.check_inst {
-                    rect[0] += step.step_x;
-                    rect[1] += step.step_y;
-                }
+                if let Some((_, _, ref mut r)) = sl.check_inst { r[0] += step.step_x; r[1] += step.step_y; }
                 let inval = !sl.invalidated_keep;
                 sl.invalidated_keep = true;
                 (sl.node, sl.node_id, sl.end, sl.inst.clone(), sl.hits.clone(), sl.wheel.clone(),
@@ -678,6 +673,10 @@ impl RuntimeCore {
                 if step.moved_hand { st.moved(); }
                 if let Some(src) = step.source_x { st.note_source(src); }
                 if let Some(src) = step.source_y { st.note_source(src); }
+            }
+            if step.moved_hand && self.tracks_hand_scroll_hover() {
+                self.note_hand_scroll_frame(node_id, self.clock);
+                let due = self.earliest_retained_scroll_hold_due(self.clock); self.wake_for_scroll_hold(due);
             }
             self.paint.pixel_snap.advance_rigid_raw(node_id, step.next_raw);
             let (has_inner, has_layer, has_round, has_hover) =
@@ -777,6 +776,9 @@ impl RuntimeCore {
                         }
                     }
                 }
+                if node + 1 < end {
+                    self.paint.bump_drawn_gen();
+                }
                 let vh = &mut self.paint.inh_scratch[node];
                 if let Some(ref b) = base {
                     vh.dx = shift_offset(b.v_inh[0], step.total_ddx, s, false);
@@ -791,9 +793,7 @@ impl RuntimeCore {
                 }
             }
             let sl = &mut self.paint.keep.cycles.scrolls[step.slot_idx];
-            sl.painted_base = base;
-            sl.base_clip_ids = base_clip_ids;
-            sl.base_cold_ids = base_cold_ids;
+            (sl.painted_base, sl.base_clip_ids, sl.base_cold_ids) = (base, base_clip_ids, base_cold_ids);
             if need_inval { invalidate_keep_chain(&self.tree.nodes, &mut self.paint.keep.recs, node, end); }
         }
     }

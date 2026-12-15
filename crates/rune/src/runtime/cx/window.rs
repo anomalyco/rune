@@ -51,6 +51,13 @@ impl CxCore {
         crate::memo::read_window_height(self.window_size.1);
         self.window_size.1
     }
+
+    #[inline(never)]
+    pub(crate) fn popup_menu_fallback_open(&self) -> bool {
+        let open = self.popup_fallback_open.get();
+        crate::memo::read_popup_open(&self.popup_fallback_open, open);
+        open
+    }
 }
 
 impl<S> Cx<S> {
@@ -491,15 +498,16 @@ impl<S> Cx<S> {
     /// as confirmed by the operating system.
     ///
     /// On Windows 11, this reports that `DWMWA_SYSTEMBACKDROP_TYPE` was accepted by DWM, not that
-    /// the dynamic material is visibly rendered in the current frame: by Microsoft design, Windows
+    /// the dynamic material is visibly rendered in the current frame: for regular windows, Windows
     /// draws Mica, Mica Alt, and Desktop Acrylic only while the window is the foreground window
-    /// and shows its own solid neutral fallback when unfocused. Consequently, a window or
-    /// non-activating overlay (`KeyPolicy::None`) that never takes focus never displays the live
-    /// material even while `cx.window_backdrop().is_active()` is `true`. Pair with
-    /// [`App::on_focus`](crate::App::on_focus),
+    /// and shows its own solid neutral fallback when unfocused (and for any window or overlay
+    /// under system policies such as Battery Saver, High Contrast, or disabled Transparency
+    /// Effects). For overlays, Rune keeps the non-client frame marked active (`WS_ACTIVECAPTION`)
+    /// while a backdrop is active so non-activating overlays (`KeyPolicy::None`) render live
+    /// material without stealing focus. Pair with [`App::on_focus`](crate::App::on_focus),
     /// [`OverlaySpec::on_focus`](crate::OverlaySpec::on_focus), or
-    /// [`El::on_window_focus`](crate::El::on_window_focus) if the view needs to tell "active and
-    /// focused" from "active". On Linux Wayland, [`WindowBackdrop::Blur`](crate::WindowBackdrop::Blur)
+    /// [`El::on_window_focus`](crate::El::on_window_focus) on a regular window if the view needs
+    /// to tell "active and focused" from "active". On Linux Wayland, [`WindowBackdrop::Blur`](crate::WindowBackdrop::Blur)
     /// reports that a blur region is attached to the surface (`ext_background_effect_v1` with
     /// `Capability::Blur` or `org_kde_kwin_blur_manager`); neither Wayland protocol ties blur to
     /// focus, though visual appearance remains subject to compositor policy.
@@ -550,11 +558,7 @@ impl<S> Cx<S> {
     /// assert!(rt.find("closed").is_some());
     /// ```
     #[inline]
-    pub fn popup_menu_fallback_open(&self) -> bool {
-        let open = self.core.popup_fallback_open.get();
-        crate::memo::read_popup_open(&self.core.popup_fallback_open, open);
-        open
-    }
+    pub fn popup_menu_fallback_open(&self) -> bool { self.core.popup_menu_fallback_open() }
     /// Whether the active surface and OS/compositor can currently activate `backdrop`, even while
     /// [`WindowBackdrop::None`](crate::WindowBackdrop::None) is selected.
     ///

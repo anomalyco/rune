@@ -69,7 +69,7 @@ fn unchanged_image_keeps_recolour_eligible_zero_bytes_hashed_and_preserves_gpu_d
     assert!(images.pages[slot.page].content_gen() >= 2);
 
     let img = image_inst(slot.page, [0.0, 0.0, 64.0, 64.0], slot.rect.map(|v| v as f32));
-    let mut instances = vec![img, rect_inst([128.0, 0.0, 16.0, 16.0], [1.0, 1.0, 1.0, 1.0])];
+    let mut instances = vec![img, rect_inst([130.0, 2.0, 16.0, 16.0], [1.0, 1.0, 1.0, 1.0])];
 
     // Frame 1 (cold): hashes the 64x64 image crop once.
     let p1 = painter
@@ -101,7 +101,7 @@ fn unchanged_image_keeps_recolour_eligible_zero_bytes_hashed_and_preserves_gpu_d
 
     // Frame 4 (structural edit: append a new rect -> bails out of recoloured() into general path).
     painter.reset_image_stamp_stats();
-    instances.push(rect_inst([192.0, 0.0, 16.0, 16.0], [0.0, 0.5, 1.0, 1.0]));
+    instances.push(rect_inst([194.0, 2.0, 16.0, 16.0], [0.0, 0.5, 1.0, 1.0]));
     let p4 = painter
         .paint(&Scene::new(&instances, &atlas, &images, (w, h), clear), &mut Target::new(&mut buf, w, h))
         .expect("frame 4 paints");
@@ -405,7 +405,7 @@ fn parallel_damage_hashes_hits_stamps_with_zero_bytes_hashed_on_steady_frame() {
 
     // Append 1 rect to bail out of recoloured() and run parallel damage::hashes again.
     painter.reset_image_stamp_stats();
-    instances.push(rect_inst([200.0, 64.0, 16.0, 16.0], [1.0, 0.0, 0.0, 1.0]));
+    instances.push(rect_inst([200.0, 66.0, 16.0, 16.0], [1.0, 0.0, 0.0, 1.0]));
     let p2 = painter
         .paint(&Scene::new(&instances, &atlas, &images, (w, h), clear), &mut Target::new(&mut buf, w, h))
         .expect("parallel steady frame");

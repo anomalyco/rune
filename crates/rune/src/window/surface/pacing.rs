@@ -437,6 +437,80 @@ pub(crate) fn acquire_with_cause(
     acquire_checked_inner(surface, gpu, config, configured, reconfigures, meter, true, Some(timeout_cause))
 }
 
+/// Bridge into the vendored `wgpu-hal` Vulkan one-shot acquire-timeout cap
+/// (`wgpu_hal::vulkan::Surface::set_next_acquire_timeout`), using the `without_patch` trait
+/// fallback so downstream workspaces without `[patch.crates-io]` fail closed instead of blocking.
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+#[allow(unsafe_code)]
+mod vulkan_acquire_timeout {
+    #[allow(unused_imports)]
+    use without_patch::AcquireTimeout as _;
+
+    mod without_patch {
+        #[allow(dead_code)]
+        pub(super) trait AcquireTimeout {
+            fn set_next_acquire_timeout(&self, _timeout: Option<std::time::Duration>) -> bool {
+                false
+            }
+        }
+
+        impl AcquireTimeout for wgpu::hal::vulkan::Surface {}
+    }
+
+    pub(super) fn set(surface: &wgpu::Surface<'_>, timeout: Option<std::time::Duration>) -> bool {
+        // SAFETY: borrows the Vulkan HAL surface handle only to stage a one-shot acquire timeout cap.
+        unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() }.is_some_and(|hal| {
+            let hal: &wgpu::hal::vulkan::Surface = &hal;
+            hal.set_next_acquire_timeout(timeout)
+        })
+    }
+}
+
+/// Like [`acquire_checked`], capping Vulkan's next `vkAcquireNextImageKHR` timeout to `timeout`
+/// so a covered Wayland `after_committed` draw fails fast with [`Missed::Timeout`] instead of
+/// stalling the UI thread for `wgpu`'s 1-second default when all swapchain images are held (and
+/// fails closed to `Missed::Timeout` if the timeout cap is unavailable).
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn acquire_checked_capped(
+    surface: &wgpu::Surface<'_>,
+    gpu: &Gpu,
+    config: &wgpu::SurfaceConfiguration,
+    configured: bool,
+    reconfigures: u32,
+    meter: &mut SurfaceMeter,
+    _check_occlusion: bool,
+    timeout: std::time::Duration,
+) -> Result<wgpu::SurfaceTexture, Missed> {
+    struct ClearTimeout<'a, 'b>(&'a wgpu::Surface<'b>);
+    impl Drop for ClearTimeout<'_, '_> {
+        fn drop(&mut self) {
+            let _ = vulkan_acquire_timeout::set(self.0, None);
+        }
+    }
+    let _clear = ClearTimeout(surface);
+    acquire_checked_with_timeout_cause(
+        gpu.is_lost(),
+        config,
+        configured,
+        reconfigures,
+        meter,
+        false,
+        false,
+        None,
+        || {
+            if !vulkan_acquire_timeout::set(surface, Some(timeout)) {
+                return Err(Missed::Timeout);
+            }
+            let res = Missed::of(surface.get_current_texture());
+            let _ = vulkan_acquire_timeout::set(surface, None);
+            res
+        },
+        || TimeoutCause::Other,
+        || super::configure(surface, gpu, config),
+    )
+}
+
 /// `acquire`, skipping the occlusion check when the caller has just read the window hosting
 /// the surface as visible (`check_occlusion` false). `configured` is whether the surface's last
 /// configuration took: one that didn't has no presentation, and wgpu panics on its next
@@ -478,7 +552,11 @@ fn acquire_checked_inner(
     // Native Metal checks `occluded(&self.layer)` inside `MetalSurface::get_current_texture`
     // without touching wgpu-core's texture ID table, so a pre-check superlayer walk is redundant.
     let native_metal = crate::gpu::native(&gpu.queue);
-    let occluded = check_occlusion && !native_metal && crate::platform::macos::surface_occluded(surface);
+    #[cfg(test)]
+    let force_precheck = objc2::MainThreadMarker::new().is_none();
+    #[cfg(not(test))]
+    let force_precheck = false;
+    let occluded = check_occlusion && (!native_metal || force_precheck) && crate::platform::macos::surface_occluded(surface);
     let skip_occluded_failure = check_occlusion && native_metal;
     acquire_checked_with_timeout_cause(
         gpu.is_lost(),

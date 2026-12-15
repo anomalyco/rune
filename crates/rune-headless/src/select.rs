@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use rune::{El, HasPopup, Key, KeyHandler, Mods, Tx, TxHandler, col, row, text};
+use rune::{El, HasPopup, Key, KeyHandler, Mods, Transition, Tx, TxHandler, col, row, text};
 
 use crate::popover::{apply_opt, builder_setters, floating_builder_setters, tx_handler_setters};
 use crate::{
@@ -248,6 +248,7 @@ pub struct Select {
     surface: Option<El>,
     rows_container: Option<El>,
     wrap_rows: Option<WrapElFn>,
+    transition: Option<Transition>,
     wrap_anchored: Option<WrapElFn>,
     render_option: Option<RenderOptionFn>,
     render_group: Option<RenderGroupFn>,
@@ -290,6 +291,7 @@ impl Select {
             surface: None,
             rows_container: None,
             wrap_rows: None,
+            transition: None,
             wrap_anchored: None,
             render_option: None,
             render_group: None,
@@ -383,6 +385,7 @@ impl Select {
         (some_into(String): label)
         (into(String): placeholder)
         (some(El): surface, rows_container)
+        (some(Transition): transition)
         (some: on_toggle_handler => toggle: TxHandler, on_choose_handler => choose: StrHandler)
         (boxed:
             wrap_rows: impl FnOnce(El) -> El + 'static,
@@ -627,13 +630,12 @@ impl Select {
             compose_state_tx(self.state_lens, self.close, SelectEvent::Close)
                 .map(|handler| Dismiss::modal_handler(scrim_key(&self.key), handler))
         });
-        apply_opt!(pop; dismiss => dismiss);
+        apply_opt!(pop;
+            dismiss => dismiss,
+            self.transition => transition,
+            self.wrap_anchored => wrap_anchored_boxed,
+        );
         let _anchor = pop.build(layer);
-        if let Some(wrap) = self.wrap_anchored
-            && let Some(anchored) = layer.pop()
-        {
-            layer.push(wrap(anchored));
-        }
     }
 
     /// Builds the keyed trigger in place and, while open and enabled, pushes the anchored modal

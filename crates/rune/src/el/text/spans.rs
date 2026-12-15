@@ -11,7 +11,7 @@ impl El {
     pub fn spans(mut self, spans: impl Into<Vec<Span>>) -> Self {
         let spans = spans.into();
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.decorations = spans;
+            inp.decorations = SharedSpans::from_vec(spans);
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
             t.spans = SharedSpans::from_vec(crate::el::pills::with_pill_colors(&spans, &t.cold.pills));
@@ -22,7 +22,7 @@ impl El {
     /// with no inline pills.
     pub fn spans_shared(mut self, spans: Rc<[Span]>) -> Self {
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.decorations = spans.to_vec();
+            inp.decorations = SharedSpans::from_shared(spans);
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
             if t.cold.pills.is_empty() && spans_already_flat(&spans) {
@@ -72,7 +72,7 @@ impl El {
                 inp.edit.set_concealed(ranges);
                 inp.concealed_override = Some(inp.edit.concealed().to_vec());
                 if let Some(t) = &mut self.text {
-                    t.sync_input_content(&inp.edit);
+                    t.sync_input_content(&mut inp.edit);
                 }
                 self.sync_input_pills();
                 self.sync_input_rich();
@@ -119,7 +119,7 @@ impl El {
                 inp.edit.set_replacements(list);
                 inp.replacements_override = Some(inp.edit.replacements().to_vec());
                 if let Some(t) = &mut self.text {
-                    t.sync_input_content(&inp.edit);
+                    t.sync_input_content(&mut inp.edit);
                 }
                 self.sync_input_pills();
                 self.sync_input_rich();
@@ -183,7 +183,7 @@ impl El {
                 inp.edit.set_replacements(list);
                 inp.replacements_override = Some(inp.edit.replacements().to_vec());
                 if let Some(t) = &mut self.text {
-                    t.sync_input_content(&inp.edit);
+                    t.sync_input_content(&mut inp.edit);
                 }
                 self.sync_input_pills();
                 self.sync_input_rich();
@@ -648,6 +648,7 @@ impl El {
     /// Set the visual palette for rich inline marks (`code`, `link`) and paragraph blocks
     /// (`quote`, `code block`, list markers) on a [`text_input`].
     pub fn rich_style(mut self, style: crate::edit::RichStyle) -> Self {
+        crate::runtime::hooks::register_edit();
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             inp.rich_style = style;
             self.sync_input_rich();

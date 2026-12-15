@@ -488,6 +488,9 @@ impl AnimationStore {
     /// Remember a reflow until this track lands or takes a new target.
     #[doc(hidden)]
     pub fn mark_reflow<T>(&mut self, node: NodeId, prop: Prop<T>) {
+        if self.active.is_empty() {
+            return;
+        }
         if let Some(&t) = self.index.get(&(node.0, prop.id.0))
             && self.t_slot[t as usize] != NONE
         {
@@ -501,6 +504,7 @@ impl AnimationStore {
             .is_some_and(|&t| self.t_meta[t as usize].flags & META_REFLOW != 0)
     }
 
+    #[inline]
     pub fn active_len(&self) -> usize {
         self.active.len()
     }
@@ -513,8 +517,9 @@ impl AnimationStore {
         self.active.iter().any(|&t| !matches!(self.mode(t as usize), Mode::Frozen))
     }
 
+    #[inline]
     pub fn track_len(&self) -> usize {
-        self.t_meta.iter().filter(|m| m.is_alive()).count()
+        self.index.len()
     }
 
     /// Estimates heap bytes retained by this animation store's lane, track, pool, and map tables.

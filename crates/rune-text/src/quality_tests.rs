@@ -180,15 +180,25 @@ fn a_view_shown_again_after_a_while_does_not_reshape() {
     assert_eq!(text.shaped, shaped);
 }
 
+fn stale_budget_entry_count(style: TextStyle, pad: &str) -> usize {
+    let mut probe = TextSystem::default();
+    probe.layout_rich(&format!("label 0000 {pad}"), &[], style, 2.0, None);
+    let entry_bytes = probe.layouts.heap_bytes().max(1);
+    (STALE_BYTES / entry_bytes + 64).max(600)
+}
+
 #[test]
 fn stale_layouts_stay_within_their_budget_newest_kept() {
+    let _lang = ThreadLanguageGuard::new();
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let pad = "x".repeat(440);
-    // Each 451-byte entry costs 451 * 40 + 1280 = 19,320 B; scale count past STALE_BYTES.
-    let count = (STALE_BYTES / 19_000 + 64).max(600);
+    let count = stale_budget_entry_count(style, &pad);
     let labels: Vec<String> = (0..count).map(|i| format!("label {i:04} {pad}")).collect();
     for label in &labels {
+        text.layout_rich(label, &[], style, 2.0, None);
+        text.end_commit();
+        // Second commit hit promotes the entry into the protected SLRU working set.
         text.layout_rich(label, &[], style, 2.0, None);
         text.end_commit();
     }
@@ -205,16 +215,21 @@ fn stale_layouts_stay_within_their_budget_newest_kept() {
 /// A view's labels all share the commit it was last shown in.
 #[test]
 fn a_view_over_the_budget_keeps_a_budget_of_its_layouts() {
+    let _lang = ThreadLanguageGuard::new();
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let pad = "x".repeat(440);
-    let count = (STALE_BYTES / 19_000 + 64).max(600);
+    let count = stale_budget_entry_count(style, &pad);
     let labels: Vec<String> = (0..count).map(|i| format!("label {i:04} {pad}")).collect();
     let show = |text: &mut TextSystem| for label in &labels { text.layout_rich(label, &[], style, 2.0, None); };
     show(&mut text);
     text.end_commit();
     assert_eq!(text.layouts.len(), count, "the current commit is never evicted");
-    // On the next commit (age == 1), the outgoing view enters the STALE_BYTES LRU immediately.
+    // Second commit hit promotes the viewed working set into the protected SLRU segment.
+    show(&mut text);
+    text.end_commit();
+    assert_eq!(text.layouts.len(), count, "the current commit is never evicted");
+    // On the next commit (age == 1), the outgoing view enters the STALE_BYTES SLRU immediately.
     text.end_commit();
     let heap = text.layouts.heap_bytes();
     assert!(heap <= STALE_BYTES, "{heap}");

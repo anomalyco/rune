@@ -10,12 +10,15 @@ fn intern_inh_cold(nodes: &[Node], inh_scratch: &[Inh], inh_cold: &mut Vec<InhCo
     }
     let parent_cold = nodes[idx].parent().map_or(0, |p| inh_scratch[p].cold);
     if parent_cold != 0 && inh_cold.get(parent_cold as usize - 1) == Some(&val) {
-        parent_cold
-    } else {
-        let next_idx = inh_cold.len() as u32 + 1;
-        inh_cold.push(val);
-        next_idx
+        return parent_cold;
     }
+    let start = inh_cold.len().saturating_sub(8);
+    if let Some(off) = inh_cold[start..].iter().rposition(|c| *c == val) {
+        return (start + off) as u32 + 1;
+    }
+    let next_idx = inh_cold.len() as u32 + 1;
+    inh_cold.push(val);
+    next_idx
 }
 
 #[inline(always)]
@@ -47,7 +50,14 @@ pub(in crate::runtime::paint::keep) fn remap_kept_inh_cold_one(
 /// count from the previous frame, applying `plan`'s translation when scroll-shifting.
 pub(in crate::runtime::paint::keep) fn copy_kept_visible(rt: &mut RuntimeCore, r: PaintRec, b: KeepBases, glyph_count: &mut usize, plan: Option<&ShiftPlan>) {
     copy_prev_slices(rt, r, b[0], b[1], plan.map(|p| [p.ddx, p.ddy]));
-    if let Some(plan) = plan { layers::shift_instances(&mut rt.instances[b[0]..], plan); }
+    if let Some(plan) = plan {
+        layers::shift_instances(&mut rt.instances[b[0]..], plan);
+        if plan.edge_clipped {
+            for q in &mut rt.instances[b[0]..] {
+                q.clip = intersect(q.clip, plan.outer_paint_clip);
+            }
+        }
+    }
     let k = &mut rt.paint.keep;
     let r_pages = r.pages(&k.prev_rec_extras);
     if r_pages[1] > r_pages[0] {
@@ -446,6 +456,7 @@ fn recompute_shifted_hit_y(
             (rect[1], rect[3]) = (y0, y1);
         }
     }
+    rt.hit.sync_recorded_packed_hit_rects_from(bases[1]);
     for (id, rect) in &mut rt.hit.wheel_hits[bases[2]..] {
         if let Some([y0, y1]) = node_y(*id, false) {
             (rect[1], rect[3]) = (y0, y1);

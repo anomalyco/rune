@@ -39,16 +39,26 @@ impl El {
     /// Pressing this element moves the window (or a window-backed overlay; pair with `.hit()`
     /// under `OverlayInput::Regions`), and on ordinary non-panel windows a double press zooms or
     /// minimises it as the system's titlebar setting says (overlays and macOS non-activating
-    /// panels ignore the double press). Hit targets inside it keep their presses.
+    /// panels ignore the double press). Use [`El::window_drag_only`] when a double press must not
+    /// zoom or minimise the window. Hit targets inside it keep their presses.
     pub fn window_drag(mut self) -> Self {
         self.flags.set_window_drag(WindowDrag::Drag);
         self
     }
-    /// A part of a `.window_drag()` band that keeps its presses: a press, double press or
-    /// secondary click on it, or on a bare child of it, neither moves, zooms nor opens the menu
-    /// of the window. Controls (`on_press`, `on_drag`, focusable elements, text fields) already
-    /// keep theirs; this is for the parts between them, such as the gaps of a toolbar group.
-    /// Like any hit target, it takes presses from what lies under it.
+    /// Pressing this element moves the window (or a window-backed overlay; pair with `.hit()`
+    /// under `OverlayInput::Regions`), without zooming or minimising it on a double press.
+    /// Secondary-click window menus and hit targets inside it behave just as with
+    /// [`El::window_drag`].
+    pub fn window_drag_only(mut self) -> Self {
+        self.flags.set_window_drag(WindowDrag::DragOnly);
+        self.cold_mut().window_drag_cold = WindowDrag::DragOnly;
+        self
+    }
+    /// A part of a `.window_drag()` or `.window_drag_only()` band that keeps its presses: a press,
+    /// double press or secondary click on it, or on a bare child of it, neither moves, zooms nor
+    /// opens the menu of the window. Controls (`on_press`, `on_drag`, focusable elements, text
+    /// fields) already keep theirs; this is for the parts between them, such as the gaps of a
+    /// toolbar group. Like any hit target, it takes presses from what lies under it.
     pub fn no_window_drag(mut self) -> Self {
         self.flags.set_window_drag(WindowDrag::NoDrag);
         self
@@ -75,7 +85,7 @@ impl El {
     /// ```
     pub fn window_resize(mut self, edge: crate::ResizeEdge) -> Self {
         self.flags.set_window_drag(WindowDrag::Resize(edge));
-        self.cold_mut().window_resize = Some(edge);
+        self.cold_mut().window_drag_cold = WindowDrag::Resize(edge);
         self
     }
     /// The caret of an editor the app draws itself rather than with `text_input`: while this
@@ -85,6 +95,7 @@ impl El {
     /// the caret you draw, only while the editor has the keyboard. A focused field's caret wins,
     /// and a focused secure field keeps the input method off.
     pub fn ime_cursor(mut self) -> Self {
+        crate::runtime::hooks::register_edit();
         self.flags.set(ElFlags::IME_CURSOR, true);
         self
     }
@@ -339,21 +350,17 @@ impl El {
         let mut outer = col().key(area.clone());
         outer.style = self.style.take_box_placement();
         if let Some(c) = self.cold.get_mut_if_some() {
-            let transition = c.transition.take();
-            let (fit, above, above_boundary) = if let Some(r) = c.rare.get_mut_if_some() {
-                (std::mem::take(&mut r.aspect_fit), r.above.take(), r.above_boundary.take())
+            let (transition, fit, above, above_boundary) = if let Some(r) = c.rare.get_mut_if_some() {
+                (r.transition.take(), std::mem::take(&mut r.aspect_fit), r.above.take(), r.above_boundary.take())
             } else {
-                (0.0, None, None)
+                (None, 0.0, None, None)
             };
             if transition.is_some() || fit > 0.0 || above.is_some() || above_boundary.is_some() {
-                let o = outer.cold_mut();
-                o.transition = transition;
-                if fit > 0.0 || above.is_some() || above_boundary.is_some() {
-                    let r = &mut *o.rare;
-                    r.aspect_fit = fit;
-                    r.above = above;
-                    r.above_boundary = above_boundary;
-                }
+                let r = &mut *outer.cold_mut().rare;
+                r.transition = transition;
+                r.aspect_fit = fit;
+                r.above = above;
+                r.above_boundary = above_boundary;
             }
         }
         outer.vis.cold_mut().clip_to_content = true;

@@ -159,8 +159,15 @@ impl RuntimeCore {
             return (false, false, false);
         }
         if was_coasting {
-            if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.snap.set_was_coasting(h, false); }
-            let (a, m) = self.apply_snap_settle(i, id, h, cur, max, SnapStrategy::Nearest { intended: cur }, prev_target, cross, instant, sp.stick_bottom);
+            let keep_reduced = self.scroll.scrolls.get_mut(&id).is_some_and(|st| {
+                st.snap.set_was_coasting(h, false);
+                std::mem::take(&mut st.coast_keep_reduced[usize::from(!h)])
+            });
+            let settle_instant = (self.reduced_motion && !keep_reduced) || self.settled;
+            let (a, m) = self.apply_snap_settle(i, id, h, cur, max, SnapStrategy::Nearest { intended: cur }, prev_target, cross, settle_instant, sp.stick_bottom);
+            if a && let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                st.fling_snap[usize::from(!h)] = true;
+            }
             return (a, m, false);
         }
         if layout_changed && !pinned {

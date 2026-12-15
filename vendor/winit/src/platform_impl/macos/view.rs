@@ -3,17 +3,18 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ptr;
 
-use objc2::rc::{Retained, WeakId};
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
+use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSApplication, NSCursor, NSEvent, NSEventPhase, NSEventType, NSResponder, NSTextInputClient,
-    NSTextInputContext, NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
+    NSTextInputContext, NSTrackingArea, NSTrackingAreaOptions, NSTrackingRectTag, NSView,
+    NSViewFrameDidChangeNotification,
     NSWindowStyleMask,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSCopying,
-    NSMutableAttributedString, NSNotFound, NSNotificationCenter, NSObject, NSObjectProtocol,
+    ns_string, NSArray, NSAttributedString, NSAttributedStringKey, NSCopying,
+    NSMutableAttributedString, NSNotFound, NSNotification, NSNotificationCenter, NSObject,
     NSPoint, NSRange, NSRect, NSSize, NSString, NSUInteger,
 };
 
@@ -125,34 +126,27 @@ pub struct ViewState {
     accepts_first_mouse: bool,
 
     // Weak reference because the window keeps a strong reference to the view
-    _ns_window: WeakId<WinitWindow>,
+    _ns_window: Weak<WinitWindow>,
 
     /// The state of the `Option` as `Alt`.
     option_as_alt: Cell<OptionAsAlt>,
 }
 
-declare_class!(
+define_class!(
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "WinitView"]
+    #[ivars = ViewState]
     pub(super) struct WinitView;
 
-    unsafe impl ClassType for WinitView {
-        #[inherits(NSResponder, NSObject)]
-        type Super = NSView;
-        type Mutability = mutability::MainThreadOnly;
-        const NAME: &'static str = "WinitView";
-    }
-
-    impl DeclaredClass for WinitView {
-        type Ivars = ViewState;
-    }
-
-    unsafe impl WinitView {
-        #[method(isFlipped)]
+    impl WinitView {
+        #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             // `winit` uses the upper-left corner as the origin.
             true
         }
 
-        #[method(viewDidMoveToWindow)]
+        #[unsafe(method(viewDidMoveToWindow))]
         fn view_did_move_to_window(&self) {
             trace_scope!("viewDidMoveToWindow");
             self.ivars().last_mouse_location.set(None);
@@ -168,8 +162,8 @@ declare_class!(
             self.ivars().tracking_rect.set(Some(tracking_rect));
         }
 
-        #[method(frameDidChange:)]
-        fn frame_did_change(&self, _event: &NSEvent) {
+        #[unsafe(method(frameDidChange:))]
+        fn frame_did_change(&self, _notification: Option<&NSNotification>) {
             trace_scope!("frameDidChange:");
             self.ivars().last_mouse_location.set(None);
             if let Some(tracking_rect) = self.ivars().tracking_rect.take() {
@@ -191,7 +185,7 @@ declare_class!(
             self.queue_event(WindowEvent::Resized(size));
         }
 
-        #[method(viewDidChangeBackingProperties)]
+        #[unsafe(method(viewDidChangeBackingProperties))]
         fn view_did_change_backing_properties(&self) {
             trace_scope!("viewDidChangeBackingProperties");
             self.ivars().last_mouse_location.set(None);
@@ -200,7 +194,7 @@ declare_class!(
             let _: () = unsafe { objc2::msg_send![super(self), viewDidChangeBackingProperties] };
         }
 
-        #[method(drawRect:)]
+        #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _rect: NSRect) {
             trace_scope!("drawRect:");
 
@@ -212,7 +206,7 @@ declare_class!(
             // This is a direct subclass of NSView, no need to call superclass' drawRect:
         }
 
-        #[method(acceptsFirstResponder)]
+        #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             trace_scope!("acceptsFirstResponder");
             true
@@ -221,7 +215,7 @@ declare_class!(
         // Rune: return `nil` until IME is allowed (or marked text is active) so AppKit does not
         // eagerly instantiate `NSTextInputContext` / Writing Tools during window creation before
         // any text field has focus.
-        #[method_id(inputContext)]
+        #[unsafe(method_id(inputContext))]
         fn input_context(&self) -> Option<Retained<NSTextInputContext>> {
             trace_scope!("inputContext");
             let has_marked_text = self.ivars().marked_text.borrow().length() > 0;
@@ -240,13 +234,13 @@ declare_class!(
         // This is necessary to prevent a beefy terminal error on MacBook Pros:
         // IMKInputSession [0x7fc573576ff0 presentFunctionRowItemTextInputViewWithEndpoint:completionHandler:] : [self textInputContext]=0x7fc573558e10 *NO* NSRemoteViewController to client, NSError=Error Domain=NSCocoaErrorDomain Code=4099 "The connection from pid 0 was invalidated from this process." UserInfo={NSDebugDescription=The connection from pid 0 was invalidated from this process.}, com.apple.inputmethod.EmojiFunctionRowItem
         // TODO: Add an API extension for using `NSTouchBar`
-        #[method_id(touchBar)]
+        #[unsafe(method_id(touchBar))]
         fn touch_bar(&self) -> Option<Retained<NSObject>> {
             trace_scope!("touchBar");
             None
         }
 
-        #[method(resetCursorRects)]
+        #[unsafe(method(resetCursorRects))]
         fn reset_cursor_rects(&self) {
             trace_scope!("resetCursorRects");
             let bounds = self.bounds();
@@ -282,13 +276,13 @@ declare_class!(
     }
 
     unsafe impl NSTextInputClient for WinitView {
-        #[method(hasMarkedText)]
+        #[unsafe(method(hasMarkedText))]
         fn has_marked_text(&self) -> bool {
             trace_scope!("hasMarkedText");
             self.ivars().marked_text.borrow().length() > 0
         }
 
-        #[method(markedRange)]
+        #[unsafe(method(markedRange))]
         fn marked_range(&self) -> NSRange {
             trace_scope!("markedRange");
             let length = self.ivars().marked_text.borrow().length();
@@ -300,7 +294,7 @@ declare_class!(
             }
         }
 
-        #[method(selectedRange)]
+        #[unsafe(method(selectedRange))]
         fn selected_range(&self) -> NSRange {
             trace_scope!("selectedRange");
             // Rune: the app's selection in the text it published, so the input method can
@@ -317,10 +311,10 @@ declare_class!(
             NSRange::new(NSNotFound as NSUInteger, 0)
         }
 
-        #[method(setMarkedText:selectedRange:replacementRange:)]
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
         fn set_marked_text(
             &self,
-            string: &NSObject,
+            string: &AnyObject,
             selected_range: NSRange,
             replacement_range: NSRange,
         ) {
@@ -335,11 +329,8 @@ declare_class!(
                 });
             }
 
-            // SAFETY: This method is guaranteed to get either a `NSString` or a `NSAttributedString`.
-            let (marked_text, string) = if string.is_kind_of::<NSAttributedString>() {
-                let string: *const NSObject = string;
-                let string: *const NSAttributedString = string.cast();
-                let string = unsafe { &*string };
+            // This method receives either an `NSString` or an `NSAttributedString`.
+            let (marked_text, string) = if let Some(string) = string.downcast_ref::<NSAttributedString>() {
                 // Rune: the clauses, by the input method's clause segments and underlines.
                 let clauses = marked_clauses(string);
                 super::ime_text::CLAUSES.with_borrow_mut(|c| *c = Some((string.string().to_string(), clauses)));
@@ -347,20 +338,19 @@ declare_class!(
                     NSMutableAttributedString::from_attributed_nsstring(string),
                     string.string(),
                 )
-            } else {
-                let string: *const NSObject = string;
-                let string: *const NSString = string.cast();
-                let string = unsafe { &*string };
+            } else if let Some(string) = string.downcast_ref::<NSString>() {
                 (
                     NSMutableAttributedString::from_nsstring(string),
                     string.copy(),
                 )
+            } else {
+                return;
             };
 
             // Update marked text.
             *self.ivars().marked_text.borrow_mut() = marked_text;
 
-            let has_marked_text = unsafe { self.hasMarkedText() };
+            let has_marked_text = self.hasMarkedText();
             // Notify IME is active if application still doesn't know it.
             if self.with_ime(|ime| ime.set_marked_text(has_marked_text)) {
                 *self.ivars().input_source.borrow_mut() = self.current_input_source();
@@ -379,8 +369,8 @@ declare_class!(
                 let location = selected_range.location.min(len);
                 let end = selected_range.end().min(len);
                 // Convert the selected range from UTF-16 indices to UTF-8 indices.
-                let sub_string_a = unsafe { string.substringToIndex(location) };
-                let sub_string_b = unsafe { string.substringToIndex(end) };
+                let sub_string_a = string.substringToIndex(location);
+                let sub_string_b = string.substringToIndex(end);
                 let lowerbound_utf8 = sub_string_a.len();
                 let upperbound_utf8 = sub_string_b.len();
                 Some((lowerbound_utf8, upperbound_utf8))
@@ -390,7 +380,7 @@ declare_class!(
             self.queue_event(WindowEvent::Ime(Ime::Preedit(string.to_string(), cursor_range)));
         }
 
-        #[method(unmarkText)]
+        #[unsafe(method(unmarkText))]
         fn unmark_text(&self) {
             trace_scope!("unmarkText");
             *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
@@ -401,18 +391,18 @@ declare_class!(
 
             self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
             if !self.with_ime(MacosIme::unmark_text) {
-                tracing::warn!("Expected to have IME enabled when receiving unmarkText");
+                crate::tracing::warn!("Expected to have IME enabled when receiving unmarkText");
             }
         }
 
-        #[method_id(validAttributesForMarkedText)]
+        #[unsafe(method_id(validAttributesForMarkedText))]
         fn valid_attributes_for_marked_text(&self) -> Retained<NSArray<NSAttributedStringKey>> {
             trace_scope!("validAttributesForMarkedText");
             // Rune: the underline and clause segments, which carry a composition's clauses.
-            NSArray::from_vec(vec![NSString::from_str("NSUnderline"), NSString::from_str("NSMarkedClauseSegment")])
+            NSArray::from_slice(&[ns_string!("NSUnderline"), ns_string!("NSMarkedClauseSegment")])
         }
 
-        #[method_id(attributedSubstringForProposedRange:actualRange:)]
+        #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
         fn attributed_substring_for_proposed_range(
             &self,
             range: NSRange,
@@ -434,13 +424,13 @@ declare_class!(
             })
         }
 
-        #[method(characterIndexForPoint:)]
+        #[unsafe(method(characterIndexForPoint:))]
         fn character_index_for_point(&self, _point: NSPoint) -> NSUInteger {
             trace_scope!("characterIndexForPoint:");
             0
         }
 
-        #[method(firstRectForCharacterRange:actualRange:)]
+        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
         fn first_rect_for_character_range(
             &self,
             _range: NSRange,
@@ -456,19 +446,17 @@ declare_class!(
                 .convertRectToScreen(self.convertRect_toView(rect, None))
         }
 
-        #[method(insertText:replacementRange:)]
-        fn insert_text(&self, string: &NSObject, replacement_range: NSRange) {
+        #[unsafe(method(insertText:replacementRange:))]
+        fn insert_text(&self, string: &AnyObject, replacement_range: NSRange) {
             trace_scope!("insertText:replacementRange:");
 
-            // SAFETY: This method is guaranteed to get either a `NSString` or a `NSAttributedString`.
-            let string = if string.is_kind_of::<NSAttributedString>() {
-                let string: *const NSObject = string;
-                let string: *const NSAttributedString = string.cast();
-                unsafe { &*string }.string().to_string()
+            // This method receives either an `NSString` or an `NSAttributedString`.
+            let string = if let Some(string) = string.downcast_ref::<NSAttributedString>() {
+                string.string().to_string()
+            } else if let Some(string) = string.downcast_ref::<NSString>() {
+                string.to_string()
             } else {
-                let string: *const NSObject = string;
-                let string: *const NSString = string.cast();
-                unsafe { &*string }.to_string()
+                return;
             };
 
             // Rune: clear marked text immediately on commit as required by `NSTextInputClient`,
@@ -476,7 +464,7 @@ declare_class!(
             // honor `replacement_range` when committing, and let `MacosIme` forward a follow-up
             // `insertText:` (e.g. Space ending a Telex word or punctuation after a Korean syllable)
             // in the same `keyDown:`.
-            let has_marked_text = unsafe { self.hasMarkedText() };
+            let has_marked_text = self.hasMarkedText();
             let action = self.with_ime(|ime| ime.insert_text(has_marked_text, &string));
             if matches!(action, InsertTextAction::CommitMarked | InsertTextAction::CommitDirect)
                 && replacement_range.location != NSNotFound as NSUInteger
@@ -505,18 +493,21 @@ declare_class!(
 
         // Basically, we're sent this message whenever a keyboard event that doesn't generate a "human
         // readable" character happens, i.e. newlines, tabs, and Ctrl+C.
-        #[method(doCommandBySelector:)]
+        #[unsafe(method(doCommandBySelector:))]
         fn do_command_by_selector(&self, command: Sel) {
             trace_scope!("doCommandBySelector:");
-            let has_marked_text = unsafe { self.hasMarkedText() };
+            let has_marked_text = self.hasMarkedText();
             if self.with_ime(|ime| ime.do_command_by_selector(has_marked_text, command == sel!(noop:))) {
-                self.ivars().key_commands.borrow_mut().push(command.name().to_owned());
+                self.ivars()
+                    .key_commands
+                    .borrow_mut()
+                    .push(command.name().to_string_lossy().into_owned());
             }
         }
     }
 
-    unsafe impl WinitView {
-        #[method(keyDown:)]
+    impl WinitView {
+        #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             trace_scope!("keyDown:");
             if self.is_ime_enabled() {
@@ -525,7 +516,7 @@ declare_class!(
                 if *prev_input_source != current_input_source {
                     // Rune: keep active marked text enabled through `interpretKeyEvents:` so a
                     // conversion commit is not dropped when the input source changes mid-preedit.
-                    let has_marked_text = unsafe { self.hasMarkedText() };
+                    let has_marked_text = self.hasMarkedText();
                     if self.with_ime(|ime| ime.on_input_source_changed(has_marked_text)) {
                         *prev_input_source = current_input_source;
                         drop(prev_input_source);
@@ -548,7 +539,7 @@ declare_class!(
             // is not handled by IME and should be handled by the application)
             if self.ivars().ime_allowed.get() {
                 let events_for_nsview = NSArray::from_slice(&[&*event]);
-                unsafe { self.interpretKeyEvents(&events_for_nsview) };
+                self.interpretKeyEvents(&events_for_nsview);
 
                 // If the text was committed we must treat the next keyboard event as IME related.
                 if self.ivars().ime.get().state() == ImeState::Committed {
@@ -566,7 +557,7 @@ declare_class!(
                     super::ime_text::KEY_COMMANDS
                         .with_borrow_mut(|slot| *slot = Some((id, key_commands)));
                 }
-                let key_event = create_key_event(&event, true, unsafe { event.isARepeat() });
+                let key_event = create_key_event(&event, true, event.isARepeat());
                 self.queue_event(WindowEvent::KeyboardInput {
                     device_id: DEVICE_ID,
                     event: key_event,
@@ -575,7 +566,7 @@ declare_class!(
             }
         }
 
-        #[method(keyUp:)]
+        #[unsafe(method(keyUp:))]
         fn key_up(&self, event: &NSEvent) {
             trace_scope!("keyUp:");
 
@@ -592,7 +583,7 @@ declare_class!(
             }
         }
 
-        #[method(flagsChanged:)]
+        #[unsafe(method(flagsChanged:))]
         fn flags_changed(&self, event: &NSEvent) {
             trace_scope!("flagsChanged:");
 
@@ -600,7 +591,7 @@ declare_class!(
             self.update_modifiers(event, true);
         }
 
-        #[method(insertTab:)]
+        #[unsafe(method(insertTab:))]
         fn insert_tab(&self, _sender: Option<&AnyObject>) {
             trace_scope!("insertTab:");
             let window = self.window();
@@ -611,9 +602,9 @@ declare_class!(
             }
         }
 
-        #[method(insertBackTab:)]
+        #[unsafe(method(insertBacktab:))]
         fn insert_back_tab(&self, _sender: Option<&AnyObject>) {
-            trace_scope!("insertBackTab:");
+            trace_scope!("insertBacktab:");
             let window = self.window();
             if let Some(first_responder) = window.firstResponder() {
                 if *first_responder == ***self {
@@ -624,7 +615,7 @@ declare_class!(
 
         // Allows us to receive Cmd-. (the shortcut for closing a dialog)
         // https://bugs.eclipse.org/bugs/show_bug.cgi?id=300620#c6
-        #[method(cancelOperation:)]
+        #[unsafe(method(cancelOperation:))]
         fn cancel_operation(&self, _sender: Option<&AnyObject>) {
             let mtm = MainThreadMarker::from(self);
             trace_scope!("cancelOperation:");
@@ -634,7 +625,7 @@ declare_class!(
                 .expect("could not find current event");
 
             self.update_modifiers(&event, false);
-            let event = create_key_event(&event, true, unsafe { event.isARepeat() });
+            let event = create_key_event(&event, true, event.isARepeat());
 
             self.queue_event(WindowEvent::KeyboardInput {
                 device_id: DEVICE_ID,
@@ -654,7 +645,7 @@ declare_class!(
         //
         // See https://github.com/rust-windowing/winit/pull/1490 for history.
 
-        #[method(mouseDown:)]
+        #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             trace_scope!("mouseDown:");
             self.finish_marked_text_on_mouse_down(event);
@@ -662,14 +653,14 @@ declare_class!(
             self.mouse_click(event, ElementState::Pressed);
         }
 
-        #[method(mouseUp:)]
+        #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
             trace_scope!("mouseUp:");
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Released);
         }
 
-        #[method(rightMouseDown:)]
+        #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
             trace_scope!("rightMouseDown:");
             self.finish_marked_text_on_mouse_down(event);
@@ -677,14 +668,14 @@ declare_class!(
             self.mouse_click(event, ElementState::Pressed);
         }
 
-        #[method(rightMouseUp:)]
+        #[unsafe(method(rightMouseUp:))]
         fn right_mouse_up(&self, event: &NSEvent) {
             trace_scope!("rightMouseUp:");
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Released);
         }
 
-        #[method(otherMouseDown:)]
+        #[unsafe(method(otherMouseDown:))]
         fn other_mouse_down(&self, event: &NSEvent) {
             trace_scope!("otherMouseDown:");
             self.finish_marked_text_on_mouse_down(event);
@@ -692,7 +683,7 @@ declare_class!(
             self.mouse_click(event, ElementState::Pressed);
         }
 
-        #[method(otherMouseUp:)]
+        #[unsafe(method(otherMouseUp:))]
         fn other_mouse_up(&self, event: &NSEvent) {
             trace_scope!("otherMouseUp:");
             self.mouse_motion(event);
@@ -701,27 +692,27 @@ declare_class!(
 
         // No tracing on these because that would be overly verbose
 
-        #[method(mouseMoved:)]
+        #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
             self.mouse_motion(event);
         }
 
-        #[method(mouseDragged:)]
+        #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
             self.mouse_motion(event);
         }
 
-        #[method(rightMouseDragged:)]
+        #[unsafe(method(rightMouseDragged:))]
         fn right_mouse_dragged(&self, event: &NSEvent) {
             self.mouse_motion(event);
         }
 
-        #[method(otherMouseDragged:)]
+        #[unsafe(method(otherMouseDragged:))]
         fn other_mouse_dragged(&self, event: &NSEvent) {
             self.mouse_motion(event);
         }
 
-        #[method(mouseEntered:)]
+        #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, _event: &NSEvent) {
             trace_scope!("mouseEntered:");
             self.ivars().last_mouse_location.set(None);
@@ -730,7 +721,7 @@ declare_class!(
             });
         }
 
-        #[method(mouseExited:)]
+        #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
             trace_scope!("mouseExited:");
             self.ivars().last_mouse_location.set(None);
@@ -740,15 +731,15 @@ declare_class!(
             });
         }
 
-        #[method(scrollWheel:)]
+        #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
             trace_scope!("scrollWheel:");
 
             self.mouse_motion_if_changed(event);
 
             let delta = {
-                let (x, y) = unsafe { (event.scrollingDeltaX(), event.scrollingDeltaY()) };
-                if unsafe { event.hasPreciseScrollingDeltas() } {
+                let (x, y) = (event.scrollingDeltaX(), event.scrollingDeltaY());
+                if event.hasPreciseScrollingDeltas() {
                     let delta = LogicalPosition::new(x, y).to_physical(self.scale_factor());
                     MouseScrollDelta::PixelDelta(delta)
                 } else {
@@ -762,8 +753,8 @@ declare_class!(
             // then we report the touch phase. Rune: preserve `NSEventPhase::Cancelled` as
             // `TouchPhase::Cancelled` instead of folding it into `TouchPhase::Ended`.
             let phase = scroll_wheel_phase(
-                unsafe { event.momentumPhase() },
-                unsafe { event.phase() },
+                event.momentumPhase(),
+                event.phase(),
             );
 
             self.update_modifiers(event, false);
@@ -780,7 +771,7 @@ declare_class!(
             });
         }
 
-        #[method(magnifyWithEvent:)]
+        #[unsafe(method(magnifyWithEvent:))]
         fn magnify_with_event(&self, event: &NSEvent) {
             trace_scope!("magnifyWithEvent:");
 
@@ -788,7 +779,7 @@ declare_class!(
             self.update_modifiers(event, false);
 
             #[allow(non_upper_case_globals)]
-            let phase = match unsafe { event.phase() } {
+            let phase = match event.phase() {
                 NSEventPhase::Began => TouchPhase::Started,
                 NSEventPhase::Changed => TouchPhase::Moved,
                 NSEventPhase::Cancelled => TouchPhase::Cancelled,
@@ -798,12 +789,12 @@ declare_class!(
 
             self.queue_event(WindowEvent::PinchGesture {
                 device_id: DEVICE_ID,
-                delta: unsafe { event.magnification() },
+                delta: event.magnification(),
                 phase,
             });
         }
 
-        #[method(smartMagnifyWithEvent:)]
+        #[unsafe(method(smartMagnifyWithEvent:))]
         fn smart_magnify_with_event(&self, event: &NSEvent) {
             trace_scope!("smartMagnifyWithEvent:");
 
@@ -815,7 +806,7 @@ declare_class!(
             });
         }
 
-        #[method(rotateWithEvent:)]
+        #[unsafe(method(rotateWithEvent:))]
         fn rotate_with_event(&self, event: &NSEvent) {
             trace_scope!("rotateWithEvent:");
 
@@ -823,7 +814,7 @@ declare_class!(
             self.update_modifiers(event, false);
 
             #[allow(non_upper_case_globals)]
-            let phase = match unsafe { event.phase() } {
+            let phase = match event.phase() {
                 NSEventPhase::Began => TouchPhase::Started,
                 NSEventPhase::Changed => TouchPhase::Moved,
                 NSEventPhase::Cancelled => TouchPhase::Cancelled,
@@ -833,12 +824,12 @@ declare_class!(
 
             self.queue_event(WindowEvent::RotationGesture {
                 device_id: DEVICE_ID,
-                delta: unsafe { event.rotation() },
+                delta: event.rotation(),
                 phase,
             });
         }
 
-        #[method(swipeWithEvent:)]
+        #[unsafe(method(swipeWithEvent:))]
         fn swipe_with_event(&self, event: &NSEvent) {
             trace_scope!("swipeWithEvent:");
 
@@ -855,9 +846,9 @@ declare_class!(
                 assert!(super::swipe::PHASE_MAY_BEGIN == NSEventPhase::MayBegin.0 as u64);
             };
             let Some(button) = super::swipe::swipe_button(
-                unsafe { event.deltaX() } as f64,
-                unsafe { event.deltaY() } as f64,
-                unsafe { event.phase() }.0 as u64,
+                event.deltaX() as f64,
+                event.deltaY() as f64,
+                event.phase().0 as u64,
             ) else {
                 return;
             };
@@ -877,27 +868,27 @@ declare_class!(
             });
         }
 
-        #[method(pressureChangeWithEvent:)]
+        #[unsafe(method(pressureChangeWithEvent:))]
         fn pressure_change_with_event(&self, event: &NSEvent) {
             trace_scope!("pressureChangeWithEvent:");
 
             self.queue_event(WindowEvent::TouchpadPressure {
                 device_id: DEVICE_ID,
-                pressure: unsafe { event.pressure() },
-                stage: unsafe { event.stage() } as i64,
+                pressure: event.pressure(),
+                stage: event.stage() as i64,
             });
         }
 
         // Allows us to receive Ctrl-Tab and Ctrl-Esc.
         // Note that this *doesn't* help with any missing Cmd inputs.
         // https://github.com/chromium/chromium/blob/a86a8a6bcfa438fa3ac2eba6f02b3ad1f8e0756f/ui/views/cocoa/bridged_content_view.mm#L816
-        #[method(_wantsKeyDownForEvent:)]
+        #[unsafe(method(_wantsKeyDownForEvent:))]
         fn wants_key_down_for_event(&self, _event: &NSEvent) -> bool {
             trace_scope!("_wantsKeyDownForEvent:");
             true
         }
 
-        #[method(acceptsFirstMouse:)]
+        #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, event: Option<&NSEvent>) -> bool {
             trace_scope!("acceptsFirstMouse:");
             let accepts = self.ivars().accepts_first_mouse;
@@ -905,7 +896,7 @@ declare_class!(
             accepts
         }
 
-        #[method(quickLookWithEvent:)]
+        #[unsafe(method(quickLookWithEvent:))]
         fn quick_look_with_event(&self, event: &NSEvent) {
             trace_scope!("quickLookWithEvent:");
 
@@ -915,12 +906,12 @@ declare_class!(
             // synchronously while this `NSEvent` is current.
             // SAFETY: `event` is a live `NSEvent` on the main thread; for key-triggered Look Up,
             // `locationInWindow` can be `(0, 0)`, so query the hosting `NSWindow`'s live pointer.
-            let window_point: NSPoint = if unsafe { event.r#type() } == NSEventType::KeyDown {
+            let window_point: NSPoint = if event.r#type() == NSEventType::KeyDown {
                 NSView::window(self)
                     .map(|w| unsafe { objc2::msg_send![&*w, mouseLocationOutsideOfEventStream] })
-                    .unwrap_or_else(|| unsafe { event.locationInWindow() })
+                    .unwrap_or_else(|| event.locationInWindow())
             } else {
-                unsafe { event.locationInWindow() }
+                event.locationInWindow()
             };
             let view_point = self.convertPoint_fromView(window_point, None);
             let bounds = self.bounds();
@@ -962,14 +953,14 @@ thread_local! {
 
 fn first_mouse_key(event: &NSEvent) -> Option<(NSEventType, isize, u64)> {
     // SAFETY: `event` is a live `NSEvent` on the main thread.
-    let ty = unsafe { event.r#type() };
+    let ty = event.r#type();
     matches!(
         ty,
         NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
     )
     .then(|| {
         // SAFETY: `windowNumber` and `timestamp` are valid on every `NSEvent`.
-        unsafe { (ty, event.windowNumber(), event.timestamp().to_bits()) }
+        (ty, event.windowNumber(), event.timestamp().to_bits())
     })
 }
 
@@ -1023,13 +1014,13 @@ impl WinitView {
             marked_text: Default::default(),
             key_commands: Default::default(),
             accepts_first_mouse,
-            _ns_window: WeakId::new(&window.retain()),
+            _ns_window: Weak::new(window),
             option_as_alt: Cell::new(option_as_alt),
         });
-        let this: Retained<Self> = unsafe { msg_send_id![super(this), init] };
+        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
 
         this.setPostsFrameChangedNotifications(true);
-        let notification_center = unsafe { NSNotificationCenter::defaultCenter() };
+        let notification_center = NSNotificationCenter::defaultCenter();
         unsafe {
             notification_center.addObserver_selector_name_object(
                 &this,
@@ -1038,6 +1029,20 @@ impl WinitView {
                 Some(&this),
             )
         }
+
+        // Keep delivering `mouseMoved:` to `WinitView` even when a hosted child `NSView`
+        // (for example `WKWebView` or `NSTextField`) becomes the window's first responder and
+        // swallows responder-chain `mouseMoved:` events.
+        let tracking_area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                mouse_moved_tracking_options(),
+                Some(&this),
+                None,
+            )
+        };
+        this.addTrackingArea(&tracking_area);
 
         // The input source is not read here: making the view's input context and asking the
         // keyboard's input source took about 8,500 µs of a first window's creation. It is
@@ -1052,7 +1057,7 @@ impl WinitView {
         // That only returns a window _after_ the view has been attached though!
         // (which is incompatible with `frameDidChange:`)
         //
-        // unsafe { msg_send_id![self, window] }
+        // unsafe { msg_send![self, window] }
         self.ivars()._ns_window.load().expect("view to have a window")
     }
 
@@ -1079,7 +1084,7 @@ impl WinitView {
         // SAFETY: `WinitView` inherits from `NSView`; calling `-[NSView inputContext]` on the
         // main thread lazily creates and returns AppKit's `NSTextInputContext` (or `nil`).
         let context: Option<Retained<NSTextInputContext>> =
-            unsafe { msg_send_id![super(self), inputContext] };
+            unsafe { msg_send![super(self), inputContext] };
         if context.is_some() {
             let mut gate = self.ivars().input_context.get();
             gate.mark_created();
@@ -1093,7 +1098,7 @@ impl WinitView {
             return None;
         }
         // SAFETY: `super_input_context` already created `NSView`'s cached `NSTextInputContext`.
-        unsafe { msg_send_id![super(self), inputContext] }
+        unsafe { msg_send![super(self), inputContext] }
     }
 
     fn is_active_first_responder(&self) -> bool {
@@ -1153,7 +1158,7 @@ impl WinitView {
                     // SAFETY: main thread (`WinitView` is `MainThreadOnly`); `self` is the key
                     // window's active first responder, so activating its newly exposed context
                     // installs it as `NSTextInputContext.currentInputContext`.
-                    unsafe { input_context.activate() };
+                    input_context.activate();
                 }
             }
             return;
@@ -1169,11 +1174,11 @@ impl WinitView {
         if action == InputContextAction::DeactivateIfCurrent {
             if let Some(input_context) = self.existing_input_context() {
                 let mtm = MainThreadMarker::from(self);
-                let is_current = unsafe { NSTextInputContext::currentInputContext(mtm) }
+                let is_current = NSTextInputContext::currentInputContext(mtm)
                     .is_some_and(|current| current == input_context);
                 if is_current {
                     // SAFETY: main thread; `input_context` is active and IME was disallowed.
-                    unsafe { input_context.deactivate() };
+                    input_context.deactivate();
                 }
             }
         }
@@ -1220,8 +1225,8 @@ impl WinitView {
         // later will work though, since the flags are attached to the event and contain valid
         // information.
         'send_event: {
-            if is_flags_changed_event && unsafe { ns_event.keyCode() } != 0 {
-                let scancode = unsafe { ns_event.keyCode() };
+            if is_flags_changed_event && ns_event.keyCode() != 0 {
+                let scancode = ns_event.keyCode();
                 let physical_key = scancode_to_physicalkey(scancode as u32);
 
                 let logical_key = code_to_key(physical_key, scancode);
@@ -1346,8 +1351,7 @@ impl WinitView {
             // SAFETY: main thread (`WinitView` is `MainThreadOnly`); `event` is a live AppKit
             // mouse-down `NSEvent`, and no `RefCell` borrow on `self.ivars()` is held across
             // the synchronous callback into `NSTextInputContext`.
-            let _handled: objc2::runtime::Bool =
-                unsafe { objc2::msg_send![&*input_context, handleEvent: event] };
+            let _handled = input_context.handleEvent(event);
             if self.ivars().marked_text.borrow().length() > 0 {
                 fallback = self.ivars().marked_text.borrow().string().to_string();
                 input_context.discardMarkedText();
@@ -1390,12 +1394,12 @@ impl WinitView {
         self.mouse_motion_inner(event, false);
     }
 
-    fn mouse_motion_if_changed(&self, event: &NSEvent) {
+    pub(super) fn mouse_motion_if_changed(&self, event: &NSEvent) {
         self.mouse_motion_inner(event, true);
     }
 
     fn mouse_motion_inner(&self, event: &NSEvent, dedup: bool) {
-        let window_point = unsafe { event.locationInWindow() };
+        let window_point = event.locationInWindow();
         let view_point = self.convertPoint_fromView(window_point, None);
         let frame = self.frame();
 
@@ -1404,7 +1408,7 @@ impl WinitView {
             || view_point.x > frame.size.width
             || view_point.y > frame.size.height
         {
-            let mouse_buttons_down = unsafe { NSEvent::pressedMouseButtons() };
+            let mouse_buttons_down = NSEvent::pressedMouseButtons();
             if mouse_buttons_down == 0 {
                 // Point is outside of the client area (view) and no buttons are pressed
                 return;
@@ -1439,7 +1443,7 @@ fn mouse_button(event: &NSEvent) -> MouseButton {
     // For the other events, it's always set to 0.
     // MacOS only defines the left, right and middle buttons, 3..=31 are left as generic buttons,
     // but 3 and 4 are very commonly used as Back and Forward by hardware vendors and applications.
-    match unsafe { event.buttonNumber() } {
+    match event.buttonNumber() {
         0 => MouseButton::Left,
         1 => MouseButton::Right,
         2 => MouseButton::Middle,
@@ -1463,25 +1467,22 @@ fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Retained<NSEven
         && !ev_mods.super_key();
 
     if ignore_alt_characters {
-        let ns_chars = unsafe {
-            event.charactersIgnoringModifiers().expect("expected characters to be non-null")
-        };
+        let ns_chars =
+            event.charactersIgnoringModifiers().expect("expected characters to be non-null");
 
-        unsafe {
-            NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-                event.r#type(),
-                event.locationInWindow(),
-                event.modifierFlags(),
-                event.timestamp(),
-                event.windowNumber(),
-                None,
-                &ns_chars,
-                &ns_chars,
-                event.isARepeat(),
-                event.keyCode(),
-            )
-            .unwrap()
-        }
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            event.r#type(),
+            event.locationInWindow(),
+            event.modifierFlags(),
+            event.timestamp(),
+            event.windowNumber(),
+            None,
+            &ns_chars,
+            &ns_chars,
+            event.isARepeat(),
+            event.keyCode(),
+        )
+        .unwrap()
     } else {
         event.copy()
     }
@@ -1497,7 +1498,7 @@ fn marked_clauses(string: &NSAttributedString) -> Vec<(std::ops::Range<usize>, b
     let (segment, underline) = (NSString::from_str("NSMarkedClauseSegment"), NSString::from_str("NSUnderline"));
     let attribute = |key: &NSString, at: NSUInteger, range: &mut NSRange| -> Option<Retained<AnyObject>> {
         // SAFETY: `at` is inside the string; `range` is a valid out-parameter.
-        unsafe { msg_send_id![string, attribute: key, atIndex: at, effectiveRange: range as *mut NSRange] }
+        unsafe { msg_send![string, attribute: key, atIndex: at, effectiveRange: range as *mut NSRange] }
     };
     let mut probe = NSRange::new(0, 0);
     let by = if len > 0 && attribute(&segment, 0, &mut probe).is_some() { &segment } else { &underline };
@@ -1572,6 +1573,12 @@ fn cursor_rect_action(
         bounds
     };
     Some((CursorRectKind::Custom, rect))
+}
+
+fn mouse_moved_tracking_options() -> NSTrackingAreaOptions {
+    NSTrackingAreaOptions::MouseMoved
+        | NSTrackingAreaOptions::ActiveAlways
+        | NSTrackingAreaOptions::InVisibleRect
 }
 
 #[inline]
@@ -1725,5 +1732,14 @@ mod tests {
         assert!(should_emit_synthetic_mouse_motion(cached, p2));
         // Clearing on cursor enter/exit, frame resize, or backing scale change re-enables emit.
         assert!(should_emit_synthetic_mouse_motion(None, p0));
+    }
+
+    #[test]
+    fn mouse_moved_tracking_options_tracks_visible_rect_always() {
+        let opts = mouse_moved_tracking_options();
+        assert!(opts.contains(NSTrackingAreaOptions::MouseMoved));
+        assert!(opts.contains(NSTrackingAreaOptions::ActiveAlways));
+        assert!(opts.contains(NSTrackingAreaOptions::InVisibleRect));
+        assert!(!opts.contains(NSTrackingAreaOptions::ActiveWhenFirstResponder));
     }
 }

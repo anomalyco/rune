@@ -3,7 +3,10 @@
 //! background requests, launch marks, app directories, and preferences, with no GPU or windowing
 //! dependencies. Apps normally reach these modules and types through `rune`, which re-exports them.
 
+#[doc(hidden)]
+pub mod android_jni;
 pub mod back_gesture;
+pub mod blake3;
 pub mod blend_mode;
 #[doc(hidden)]
 pub mod cold;
@@ -90,6 +93,8 @@ pub use tracked::Reads;
 pub use tracked::Tracked;
 pub use tracked::TrackedToken;
 pub use tracked::tracked_reads;
+pub use tracked::shrink_tracked_slab;
+pub use tracked::tracked_slab_bytes;
 pub use vector::{Affine2, DotLottieAnimationInfo, DotLottieArchive, DotLottieLimits, DotLottieManifest, DotLottieVersion, LottieAnimation, LottieControl, LottieError, LottieImageAsset, LottieLimits, LottieMarker, LottiePlayer, LottieStep, LottieWarning, LottieWarningKind, MorphPath, ResolvedPaint, ShapeSink, Track, TrackActivity, TrackEasing, TrackKey, Transform2D, VectorClip, VectorFill, VectorFit, VectorGeometry, VectorGroup, VectorLerp, VectorMatte, VectorMatteMode, VectorNode, VectorPaint, VectorPlayer, VectorScene, VectorShape, VectorSink, VectorStep, VectorStroke, is_dotlottie_bytes};
 
 /// Wakes the shell from another thread (new data arrived); a no-op headless.

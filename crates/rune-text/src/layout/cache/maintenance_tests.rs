@@ -63,7 +63,7 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     let stale_count = 300usize;
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-    let stale_count = 80usize;
+    let stale_count = 56usize;
     let held = text.layout_rich(
         "Mounted memoized label from earlier commit",
         &[],
@@ -437,15 +437,22 @@ fn retain_shapes_is_amortised_below_threshold_and_flushes_at_threshold_or_trim()
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
 
-    // Populate a warm baseline of layouts, then supersede them one per commit below threshold.
+    // Populate and promote a warm baseline of layouts, then supersede them one per commit below threshold.
     let total = SHAPES_RETAIN_DEBT + 8;
-    let shapes: Vec<u64> = (0..total)
-        .map(|i| {
-            let s = format!("streaming line {i} with steady content");
-            drop(text.layout_rich(&s, &[], style, 1.0, Some(300.0)));
-            crate::shape_key(&s, &[], style, 1.0, false, &[])
+    let lines: Vec<String> = (0..total)
+        .map(|i| format!("streaming line {i} with steady content"))
+        .collect();
+    let shapes: Vec<u64> = lines
+        .iter()
+        .map(|s| {
+            drop(text.layout_rich(s, &[], style, 1.0, Some(300.0)));
+            crate::shape_key(s, &[], style, 1.0, false, &[])
         })
         .collect();
+    text.end_commit();
+    for s in &lines {
+        drop(text.layout_rich(s, &[], style, 1.0, Some(300.0)));
+    }
     text.end_commit();
     take_shapes_retains();
 
@@ -827,7 +834,7 @@ fn paragraph_eviction_preserves_shared_ids_keeps_recycled_cap_and_preserves_prom
 
     // (P2 #5a) In-place rebreak must preserve the recycled buffer's retained capacity estimate.
     let mut ts = TextSystem::default();
-    let big = "Long streaming paragraph content ".repeat(60); // ~80 KB est
+    let big = "Long streaming paragraph content ".repeat(80); // > 64 KiB real heap bytes
     let big_shape = crate::shape_key(&big, &[], style, 1.0, false, &[]);
     drop(ts.layout_rich(&big, &[], style, 1.0, Some(400.0)));
     ts.end_commit();

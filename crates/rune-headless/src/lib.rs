@@ -26,7 +26,10 @@ pub mod grip;
 pub mod list_nav;
 mod listbox;
 pub mod markdown;
+pub mod menu_aim;
 pub mod navigation_stack;
+#[cfg(feature = "node-graph")]
+pub mod node_graph;
 pub mod number_field;
 mod overlay;
 mod popover;
@@ -190,6 +193,11 @@ pub use markdown::aria_markdown_heading;
 pub use markdown::aria_markdown_task;
 pub use markdown::find_source_ranges;
 pub use markdown::markdown_highlight_key;
+pub use menu_aim::AimMoveIntent;
+pub use menu_aim::MenuAimConfig;
+pub use menu_aim::MenuAimTracker;
+pub use menu_aim::evaluate_aim_move;
+pub use menu_aim::resolve_submenu_side;
 pub use navigation_stack::DEFAULT_COMMIT_PROGRESS;
 pub use navigation_stack::DEFAULT_COMMIT_VELOCITY;
 pub use navigation_stack::DEFAULT_EDGE_WIDTH;
@@ -207,6 +215,23 @@ pub use navigation_stack::NavigationStackState;
 pub use navigation_stack::NavigationSwipeConfig;
 pub use navigation_stack::decode_navigation_key;
 pub use navigation_stack::page_offsets;
+#[cfg(feature = "node-graph")]
+pub use node_graph::{
+    ArrowKeys, COARSE_NUDGE_MULTIPLIER, ChangePhase, ConnectionError, ConnectionRequest,
+    ConnectionRules, DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_GRID_SPACING, DEFAULT_GROUP_SIZE,
+    DEFAULT_NODE_SIZE, DEFAULT_NUDGE_STEP, DEFAULT_PORT_HIT_SIZE, DEFAULT_PORT_RADIUS,
+    DEFAULT_PORT_SNAP_RADIUS, DEFAULT_REVEAL_MARGIN, EdgeLabelCtx, EdgeRouter, EdgeStroke,
+    EdgeStyle, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GraphPortId, GridStyle,
+    GroupLayout, GroupPadding, HeadlessNodeGraph, HitSpace, NodeGraph, NodeGraphChange,
+    NodeGraphEffect, NodeGraphEvent, NodeGraphKeyAction, NodeGraphLook, NodeGraphPhase,
+    NodeGraphState, NodeMove, NodeRenderCtx, PortDirection, PortEndpoint, PortRenderCtx, PortShape,
+    PortSide, PortSpec, PortStyle, PortTone, ViewportSnapshot, connection_count,
+    cubic_bezier_controls, decode_node_graph_key, decode_node_graph_key_with, distance_to_edge,
+    distance_to_path, distance_to_segment, edge_el_key, edge_label_el_key, edge_midpoint,
+    edge_path, eval_cubic, has_cycle, node_el_key, normalize_rect, path_midpoint, port_el_key,
+    port_local_anchor, rects_intersect, snap_point, snap_point_xy, step_edge_points, step_phase,
+    validate_connection, would_create_cycle,
+};
 pub use number_field::CodecCommitOutcome;
 pub use number_field::CodecDraft;
 pub use number_field::CodecScrubContext;

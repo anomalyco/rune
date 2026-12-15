@@ -172,12 +172,15 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
     fn bind_disabled_item(&self, mut item: El) -> El {
         if let Some(on_hover_change) = &self.on_hover_change {
             let (on_hover_change, gate) = (on_hover_change.clone(), self.gate.clone());
-            item = item.on_hover_handler(TxHandler::new(move |s: &mut S, tx: &mut Tx| {
-                if !gate.take() { tx.live_only(); return; }
+            // Use `on_hover_change` rather than `on_hover_handler` so disabled rows do not
+            // claim `primary_target` and blur outside inputs on press while still reporting
+            // `None` when the pointer enters them.
+            item = item.on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
+                if !inside || !gate.take() { tx.live_only(); return; }
                 on_hover_change(s, None, tx);
-            }));
+            });
         }
-        item.on_press(|_: &mut S| {})
+        item
     }
 
     fn bind_item(&self, mut item: El, index: usize, id: String) -> El {
@@ -328,7 +331,7 @@ impl PopupListCore {
         let viewport = bind.bind_viewport(listbox.build());
         col()
             .key("list")
-            .preserve_focus_on_press(true)
+            .hit().preserve_focus_on_press(true)
             .w_full()
             .shrink()
             .min_h(0.0)
@@ -339,6 +342,7 @@ impl PopupListCore {
                     .px(8.0)
                     .center_y()
                     .clip_soft(0.0)
+                    .pixel_snap(empty)
                     .opacity(if empty { 1.0 } else { 0.0 })
                     .child(text(self.empty).font(k.ty.ui_compact).color(k.c.text_weak)),
             )

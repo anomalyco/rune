@@ -1,0 +1,572 @@
+//! Deterministic unit tests for commit-frame accessibility optimizations (Part of #6839):
+//! - Part A: O(unmounted) direct top-level and owned sub-node pruning (`TextRun`, 2-level
+//!   `Heading` `block_id -> line_id`, `link_id`, `icon_id`, and 2-level `long_field`
+//!   `lines_box_id -> drawn_line_id`) beside a 200-paragraph preview, keeping `kept_boxes` intact.
+//! - Part B.1: Top-down `step1_flags` `can_focus` / `role_without_text_s1` and `scroll::enter_with_exiting`
+//!   parity across deeply nested `disabled`, `aria_disabled`, `inert`, `opacity(0.0)`, `web_focus`,
+//!   and exiting transitions.
+//! - Part B.2: Clean `memo` / `RetainedRegion` subtree skipping, `by_id`-free matching across
+//!   side-panel toggles (`geom_hashed <= 35`, `by_id.capacity() == 0`), multi-commit + `prune_exited`
+//!   span composition, and negative flex-resize invalidation (`1200 -> 600` width).
+
+use super::*;
+use crate::a11y::node;
+use crate::{Color, Icon, InlineIcon, RetainedRegion, RichStyle, TextStyle};
+
+const INLINE_GLOBE: Icon = Icon {
+    name: "globe",
+    view: 16.0,
+    body: "",
+};
+
+#[test]
+fn part_a_direct_unmount_prunes_all_sub_node_kinds_and_keeps_kept_boxes() {
+    struct S {
+        show_panel: bool,
+        rich_edit: TextEdit,
+        panel_long: TextEdit,
+        kept_long: TextEdit,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let body = TextStyle::new(14.0, 400.0);
+        let preview = memo("preview-200", 1u64, || {
+            let mut c = col()
+                .key("preview-200")
+                .role("region")
+                .label("Document preview")
+                .size(500.0, 3600.0);
+            for i in 0..200 {
+                c = c.child(
+                    text(format!("Paragraph {i}: unchanged markdown preview line"))
+                        .key(format!("para-{i}"))
+                        .size(480.0, 16.0),
+                );
+            }
+            c
+        });
+
+        let mut root = col().key("root").size(900.0, 800.0);
+        if s.show_panel {
+            let panel = col()
+                .key("panel")
+                .role("region")
+                .label("Inspector panel")
+                .size(340.0, 420.0)
+                .child(
+                    text("Plain selectable panel row")
+                        .key("panel-plain")
+                        .selectable(true)
+                        .size(300.0, 20.0),
+                )
+                .child(
+                    text_input(&s.rich_edit, body)
+                        .key("panel-heading")
+                        .label("Rich Heading")
+                        .size(300.0, 90.0)
+                        .color(Color::WHITE)
+                        .rich_style(RichStyle::default())
+                        .on_edit(|s: &mut S| &mut s.rich_edit),
+                )
+                .child(
+                    text("Read docs here")
+                        .key("panel-link")
+                        .link(Link::new(5..9, "docs"))
+                        .size(300.0, 20.0),
+                )
+                .child(
+                    text("Status ok")
+                        .key("panel-icon")
+                        .font(body)
+                        .inline_icon(0, InlineIcon::glyph(&INLINE_GLOBE).label("Online"))
+                        .size(300.0, 20.0),
+                )
+                .child(
+                    text_input(&s.panel_long, body)
+                        .key("panel-long")
+                        .label("Panel Long Field")
+                        .size(300.0, 100.0)
+                        .on_edit(|s: &mut S| &mut s.panel_long),
+                );
+            root = root.child(panel);
+        }
+
+        root.child(
+            text_input(&s.kept_long, body)
+                .key("kept-long")
+                .label("Kept Long Field")
+                .size(300.0, 100.0)
+                .on_edit(|s: &mut S| &mut s.kept_long),
+        )
+        .child(preview)
+    }
+
+    let big_panel = "panel long line for direct pruning\n".repeat(2500);
+    let big_kept = "kept long line staying mounted\n".repeat(2500);
+    let mut rt = Runtime::new(
+        S {
+            show_panel: true,
+            rich_edit: TextEdit::from_html("<h1>Panel Heading</h1><p>Body text</p>"),
+            panel_long: TextEdit::new(big_panel),
+            kept_long: TextEdit::new(big_kept),
+        },
+        view,
+        (900.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    // Confirm all 5 panel sub-node kinds and the kept long_field lines_box exist in `tree.sent`.
+    let (panel_ids, kept_lbox_id) = {
+        let view = rt.core().semantic_view();
+        let tree = view.a11y().expect("active tree");
+        let find_nid = |k: &str| {
+            view.nodes()
+                .iter()
+                .find(|n| n.key.as_deref() == Some(k))
+                .unwrap_or_else(|| panic!("missing node {k}"))
+                .id
+        };
+        let plain_nid = find_nid("panel-plain");
+        let heading_nid = find_nid("panel-heading");
+        let link_nid = find_nid("panel-link");
+        let icon_nid = find_nid("panel-icon");
+        let panel_long_nid = find_nid("panel-long");
+        let kept_long_nid = find_nid("kept-long");
+
+        let plain_el = super::super::element_id(plain_nid);
+        let heading_el = super::super::element_id(heading_nid);
+        let panel_lbox = super::super::lines_box_id(panel_long_nid);
+        let kept_lbox = super::super::lines_box_id(kept_long_nid);
+
+        assert!(tree.sent[&plain_el.0].has_sub_nodes(), "plain selectable row owns TextRun");
+        assert!(tree.sent[&heading_el.0].has_sub_nodes(), "rich heading owns block_id -> line_id");
+        assert!(
+            tree.sent.contains_key(&super::super::block_id(heading_nid, 0).0),
+            "expected block_id(0) for rich heading"
+        );
+        assert!(
+            tree.sent.contains_key(&super::super::link_id(link_nid, 0).0),
+            "expected link_id(0)"
+        );
+        assert!(
+            tree.sent.contains_key(&super::super::icon_id(icon_nid, 0).0),
+            "expected icon_id(0)"
+        );
+        assert!(
+            tree.sent.contains_key(&panel_lbox.0) && tree.sent[&panel_lbox.0].has_sub_nodes(),
+            "expected panel lines_box_id -> drawn_line_id"
+        );
+        assert!(
+            tree.sent.contains_key(&kept_lbox.0) && tree.sent[&kept_lbox.0].has_sub_nodes(),
+            "expected kept lines_box_id -> drawn_line_id"
+        );
+        (
+            vec![
+                plain_el,
+                heading_el,
+                super::super::block_id(heading_nid, 0),
+                super::super::link_id(link_nid, 0),
+                super::super::icon_id(icon_nid, 0),
+                panel_lbox,
+            ],
+            kept_lbox,
+        )
+    };
+
+    // Unmount panel beside the 200-paragraph preview and kept long_field: direct pruning removes
+    // every top-level panel slot and all 1- and 2-level owned sub-nodes while preserving kept_boxes.
+    rt.update(|s, tx| {
+        s.show_panel = false;
+        tx.instant();
+    });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "unmount rich panel");
+    {
+        let view = rt.core().semantic_view();
+        let tree = view.a11y().expect("active tree");
+        for id in &panel_ids {
+            assert!(
+                !tree.sent.contains_key(&id.0),
+                "unmounted panel node/sub-node {id:?} leaked in tree.sent"
+            );
+        }
+        assert!(
+            tree.sent.contains_key(&kept_lbox_id.0)
+                && tree.sent[&kept_lbox_id.0].has_sub_nodes(),
+            "kept_long lines_box_id and drawn lines must stay intact after sibling unmount"
+        );
+    }
+
+    // Re-mount and unmount again to verify idempotent direct removal.
+    rt.update(|s, tx| {
+        s.show_panel = true;
+        tx.instant();
+    });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "remount rich panel");
+
+    rt.update(|s, tx| {
+        s.show_panel = false;
+        tx.instant();
+    });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "second unmount rich panel");
+}
+
+#[test]
+fn part_b1_step1_flags_can_focus_and_scroll_enter_parity() {
+    struct S {
+        disabled: bool,
+        aria_disabled: bool,
+        inert: bool,
+        opacity: f32,
+        web_focus: bool,
+        show_exiting: bool,
+    }
+
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        if s.web_focus {
+            cx.web_focus();
+        }
+        let mut lvl1 = col()
+            .key("lvl1")
+            .size(360.0, 260.0)
+            .on_a11y_action(|_: &mut S, _, _, _| true);
+        if s.disabled {
+            lvl1 = lvl1.disabled(true);
+        }
+        let mut lvl2 = col().key("lvl2").size(340.0, 220.0);
+        if s.aria_disabled {
+            lvl2 = lvl2.aria_disabled(true);
+        }
+        let mut lvl3 = col().key("lvl3").size(320.0, 180.0);
+        if s.inert {
+            lvl3 = lvl3.inert();
+        }
+        let lvl4 = col().key("lvl4").size(300.0, 140.0).opacity(s.opacity);
+        let mut lvl5 = col().key("lvl5").size(280.0, 100.0);
+        if s.show_exiting {
+            lvl5 = lvl5.child(
+                col()
+                    .key("exit-branch")
+                    .transition(Transition::opacity())
+                    .size(260.0, 80.0)
+                    .child(
+                        col()
+                            .key("deep-focus-target")
+                            .focusable(true)
+                            .size(180.0, 32.0)
+                            .child(text("Deep Target").size(160.0, 18.0)),
+                    )
+                    .child(
+                        row()
+                            .key("deep-press-btn")
+                            .role("button")
+                            .on_press(|_: &mut S| {})
+                            .size(120.0, 24.0)
+                            .child(text("Press").size(80.0, 16.0)),
+                    ),
+            );
+        }
+        // Also keep a non-exiting sibling deep target to test ancestor flags independent of exits.
+        lvl5 = lvl5.child(
+            col()
+                .key("stay-focus-target")
+                .focusable(true)
+                .size(180.0, 32.0)
+                .child(text("Stay Target").size(160.0, 18.0)),
+        );
+        col()
+            .key("root")
+            .size(400.0, 300.0)
+            .child(lvl1.child(lvl2.child(lvl3.child(lvl4.child(lvl5)))))
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            disabled: false,
+            aria_disabled: false,
+            inert: false,
+            opacity: 1.0,
+            web_focus: false,
+            show_exiting: true,
+        },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    let assert_s1_parity = |rt: &Runtime<S>, label: &str| {
+        let view = rt.core().semantic_view();
+        let nodes = view.nodes();
+        let has_exiting = view.has_exiting();
+        let mut anc_disabled = vec![false; nodes.len()];
+        let mut anc_invisible = vec![false; nodes.len()];
+        let mut anc_exiting = vec![false; nodes.len()];
+        for (i, n) in nodes.iter().enumerate() {
+            let p = n.parent();
+            let a_dis = p.is_some_and(|p| anc_disabled[p]);
+            let a_inv = p.is_some_and(|p| anc_invisible[p]);
+            let a_ext = p.is_some_and(|p| anc_exiting[p]);
+            let is_ex = has_exiting && view.is_exiting(n.id);
+            let can_focus_s1 = !a_dis
+                && !a_inv
+                && !a_ext
+                && !is_ex
+                && !n.inert()
+                && n.vis.opacity > 0.0
+                && n.local.w > 0.0
+                && n.local.h > 0.0
+                && view.allowed(i)
+                && view.locally_focusable(n);
+            assert_eq!(
+                can_focus_s1,
+                view.can_focus(i),
+                "{label}: top-down can_focus diverged at node {i} ({:?})",
+                n.key
+            );
+            assert_eq!(
+                node::role_without_text_s1(view, i, can_focus_s1),
+                node::role_without_text(view, i),
+                "{label}: role_without_text_s1 diverged at node {i} ({:?})",
+                n.key
+            );
+            anc_disabled[i] = a_dis || n.focus.disabled;
+            anc_invisible[i] = a_inv || n.inert() || !matches!(n.vis.opacity.partial_cmp(&0.0), Some(std::cmp::Ordering::Greater));
+            anc_exiting[i] = a_ext || is_ex;
+        }
+    };
+
+    assert_s1_parity(&rt, "initial");
+
+    let steps: Vec<(&str, Box<dyn FnOnce(&mut S)>)> = vec![
+        ("disabled on", Box::new(|s| s.disabled = true)),
+        ("disabled off + aria_disabled on", Box::new(|s| { s.disabled = false; s.aria_disabled = true; })),
+        ("aria_disabled off + inert on", Box::new(|s| { s.aria_disabled = false; s.inert = true; })),
+        ("inert off + opacity 0.0", Box::new(|s| { s.inert = false; s.opacity = 0.0; })),
+        ("opacity 1.0 + web_focus on", Box::new(|s| { s.opacity = 1.0; s.web_focus = true; })),
+        ("start exiting branch", Box::new(|s| s.show_exiting = false)),
+        ("web_focus off", Box::new(|s| s.web_focus = false)),
+    ];
+
+    for (label, mutate) in steps {
+        rt.update(|s, _| mutate(s));
+        let _ = step_and_assert(&mut rt, &mut link, &mut mirror, label);
+        assert_s1_parity(&rt, label);
+    }
+}
+
+#[test]
+fn part_b2_side_panel_toggle_skips_memo_and_retained_region_and_invalidates_on_resize() {
+    struct S {
+        show_panel: bool,
+        show_toast: bool,
+        badge: u32,
+        header: RetainedRegion,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let header = s
+            .header
+            .view("hdr", |s: &S, _| {
+                row()
+                    .key("hdr-body")
+                    .w_full()
+                    .h_full()
+                    .child(
+                        text(format!("Badge {}", s.badge))
+                            .key("hdr-badge")
+                            .size(120.0, 20.0),
+                    )
+            })
+            .size(940.0, 32.0);
+
+        let preview = memo("md-preview", 1u64, || {
+            let mut c = col()
+                .key("md-preview")
+                .role("region")
+                .label("Markdown preview")
+                .size(700.0, 2400.0);
+            for i in 0..120 {
+                c = c.child(
+                    text(format!("Preview paragraph {i}: body copy for memo skip test"))
+                        .key(format!("md-p-{i}"))
+                        .size(680.0, 18.0),
+                );
+            }
+            c
+        });
+
+        let mut body_row = row().key("body-row").size(940.0, 2400.0);
+        if s.show_panel {
+            let mut panel = col()
+                .key("side-panel")
+                .role("navigation")
+                .label("Sidebar")
+                .size(240.0, 400.0);
+            for i in 0..6 {
+                panel = panel.child(
+                    row()
+                        .key(format!("nav-{i}"))
+                        .role("button")
+                        .label(format!("Item {i}"))
+                        .focusable(true)
+                        .size(200.0, 24.0),
+                );
+            }
+            body_row = body_row.child(panel);
+        }
+        body_row = body_row.child(preview);
+
+        let mut root = col()
+            .key("root")
+            .size(1000.0, 2500.0)
+            .child(header)
+            .child(body_row);
+        if s.show_toast {
+            root = root.child(
+                text("Toast exiting")
+                    .key("toast")
+                    .transition(Transition::opacity())
+                    .size(180.0, 24.0),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            show_panel: false,
+            show_toast: false,
+            badge: 0,
+            header: RetainedRegion::new(),
+        },
+        view,
+        (1000.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    // 1. Toggle side panel ON next to 120-paragraph `memo("md-preview")`: skips all 120 paragraphs
+    //    without building `cache.by_id`.
+    rt.update(|s, tx| {
+        s.show_panel = true;
+        tx.instant();
+    });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "side panel ON");
+    let stats_on = rt.core().a11y_last_walk_stats();
+    assert!(
+        stats_on.geom_hashed <= 35,
+        "side panel ON must skip 120-paragraph memo interior: {stats_on:?}"
+    );
+    assert_eq!(
+        super::super::cache_by_id_capacity(rt.core().semantic_view()),
+        0,
+        "side panel ON must not materialize WalkCache::by_id"
+    );
+
+    // 2. Toggle side panel OFF: still skips all 120 paragraphs with `by_id.capacity() == 0`.
+    rt.update(|s, tx| {
+        s.show_panel = false;
+        tx.instant();
+    });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "side panel OFF");
+    let stats_off = rt.core().a11y_last_walk_stats();
+    assert!(
+        stats_off.geom_hashed <= 35,
+        "side panel OFF must skip 120-paragraph memo interior: {stats_off:?}"
+    );
+    assert_eq!(
+        super::super::cache_by_id_capacity(rt.core().semantic_view()),
+        0,
+        "side panel OFF must not materialize WalkCache::by_id"
+    );
+
+    // 3. RetainedRegion splice alongside the 120-paragraph memo skips the preview interior too.
+    rt.update_retained(|s, tx| {
+        s.badge += 1;
+        tx.instant();
+        s.header.invalidate();
+    });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "RetainedRegion splice");
+    let stats_ret = rt.core().a11y_last_walk_stats();
+    assert!(
+        stats_ret.geom_hashed <= 35,
+        "RetainedRegion splice must skip 120-paragraph memo interior: {stats_ret:?}"
+    );
+    assert_eq!(
+        super::super::cache_by_id_capacity(rt.core().semantic_view()),
+        0,
+        "RetainedRegion splice must not materialize WalkCache::by_id"
+    );
+
+    // 4. Multi-commit + `prune_exited` span composition before the next a11y walk:
+    //    Commit 1 mounts toast, Commit 2 unmounts toast into exiting tail, frames prune it out,
+    //    then one a11y walk still reuses the composed span across all 3 nodes_gen steps.
+    rt.update(|s, _| s.show_toast = true);
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.show_toast = false;
+        s.show_panel = true;
+    });
+    rt.frame(0.0);
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+        if rt.core().semantic_view().is_preorder() && !rt.core().semantic_view().has_exiting() {
+            break;
+        }
+    }
+    assert!(
+        rt.core().semantic_view().is_preorder(),
+        "exiting toast should have been compacted by prune_exited"
+    );
+    let _ = step_and_assert(
+        &mut rt,
+        &mut link,
+        &mut mirror,
+        "multi-commit + prune_exited composed span",
+    );
+    let stats_comp = rt.core().a11y_last_walk_stats();
+    assert!(
+        stats_comp.geom_hashed <= 35,
+        "multi-commit + prune_exited must preserve composed A11yReusedSpan skip: {stats_comp:?}"
+    );
+}
+
+#[test]
+fn part_b2_flex_resize_invalidates_box_clean_and_rehashes_memo_paragraphs() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let preview = memo("flex-preview", 1u64, || {
+            let mut c = col()
+                .key("flex-preview")
+                .role("region")
+                .label("Flex preview")
+                .w_full();
+            for i in 0..60 {
+                c = c.child(
+                    text(format!("Flexible paragraph {i} that resizes with the window width"))
+                        .key(format!("fp-{i}"))
+                        .w_full()
+                        .h(20.0),
+                );
+            }
+            c
+        });
+        col().key("root").w_full().h_full().child(preview)
+    }
+
+    let mut rt = Runtime::new((), view, (1200.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    // Resize 1200 -> 600: Taffy rewrites every full-width paragraph box, invalidating `box_clean`.
+    rt.set_viewport((600.0, 800.0), 1.0);
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "flex resize 1200 -> 600");
+    let stats = rt.core().a11y_last_walk_stats();
+    assert!(
+        stats.geom_hashed >= 60,
+        "flex resize 1200 -> 600 must invalidate box_clean and re-hash all 60 paragraphs: {stats:?}"
+    );
+}

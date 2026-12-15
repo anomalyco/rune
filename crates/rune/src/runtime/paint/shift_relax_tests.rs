@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Color, Cx, El, Env, Live, Runtime, ScrollSpec, TextStyle, col, el, row, text};
+use crate::{Color, Cx, El, Env, Live, Runtime, ScrollSpec, TextStyle, WheelEvent, col, el, row, text};
 use crate::render::{KIND_LAYER, KIND_LAYER_END};
 
 fn rgb(r: f32, g: f32, b: f32) -> Color {
@@ -215,9 +215,9 @@ fn shift_reuses_clip_radius_corners_nested_and_dirty_child_bit_exact() {
         for _ in 0..90 { r.frame(1.0 / 120.0); }
     }
     rt.paint.keep.force_copy = true;
-    rt.wheel(200.0, 200.0, -8.0);
+    rt.wheel_event(WheelEvent::new(0.0, -8.0).at(200.0, 200.0).notch(true));
     rt.frame(1.0 / 120.0);
-    fresh.wheel(200.0, 200.0, -8.0);
+    fresh.wheel_event(WheelEvent::new(0.0, -8.0).at(200.0, 200.0).notch(true));
     fresh.paint.keep.off_once = true;
     fresh.frame(1.0 / 120.0);
     assert!(rt.paint.keep.last_kept > 0, "rounded cards must shift-reuse before child mutation");
@@ -302,7 +302,7 @@ fn shift_reclip_with_inner_layer_preserves_no_clip() {
         w_rt.set(next_w);
         w_fresh.set(next_w);
         for r in [&mut strict, &mut rt, &mut fresh] {
-            r.wheel(150.0, 150.0, -3.0);
+            r.wheel_event(WheelEvent::new(0.0, -3.0).at(150.0, 150.0).notch(true));
         }
         strict.frame(1.0 / 120.0);
         rt.frame(1.0 / 120.0);
@@ -594,7 +594,7 @@ fn shift_refuses_stationary_outer_group_rect_with_overflowing_group_hidden_child
         // while hidden-btn scrolls from 70..90 -> 65..85 across outer_group_rect's bottom edge 80.
         for step in 0..3 {
             for r in [&mut strict, &mut copy, &mut fresh] {
-                r.wheel(130.0, 100.0, -5.0);
+                r.wheel_event(WheelEvent::new(0.0, -5.0).at(130.0, 100.0).notch(true));
             }
             strict.frame(1.0 / 120.0);
             copy.frame(1.0 / 120.0);

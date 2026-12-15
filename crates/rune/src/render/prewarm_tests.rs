@@ -94,9 +94,8 @@ mod macos {
     }
 
     fn surface<'w>(instance: &wgpu::Instance, layer: &Retained<AnyObject>) -> Result<wgpu::Surface<'w>, String> {
-        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(layer) as *mut std::ffi::c_void);
         // SAFETY: the layer outlives the surface in each test.
-        unsafe { instance.create_surface_unsafe(target) }.map_err(|e| e.to_string())
+        unsafe { crate::gpu::create_metal_surface_from_layer(instance, Retained::as_ptr(layer).cast_mut().cast()) }
     }
 
     /// The window gets the thread's device and its compiled pipeline, once, in the Mac window format.

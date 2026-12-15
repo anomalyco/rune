@@ -302,6 +302,7 @@ impl RuntimeCore {
             h,
             offset_vel,
             crate::runtime::scroll_touch::DEFAULT_END_COAST_VEL,
+            false,
         )
     }
 
@@ -314,23 +315,49 @@ impl RuntimeCore {
         h: bool,
         offset_vel: f32,
         stop_vel: f32,
+        keep_reduced: bool,
+    ) -> bool {
+        let v = if offset_vel.is_finite() { offset_vel } else { 0.0 };
+        self.start_snap_fling_projected(id, h, v, fling_distance_to(v, stop_vel), keep_reduced)
+    }
+
+    /// Like [`Self::start_snap_fling`], projecting exact natural coast distance under constant
+    /// linear deceleration `decel` (`pt/s²`) to rest (`v * |v| / (2 * decel)`).
+    pub(in crate::runtime) fn start_snap_fling_with_decel(
+        &mut self,
+        id: NodeId,
+        h: bool,
+        offset_vel: f32,
+        decel: f32,
+        keep_reduced: bool,
+    ) -> bool {
+        let v = if offset_vel.is_finite() { offset_vel } else { 0.0 };
+        self.start_snap_fling_projected(id, h, v, fling_distance_decel(v, decel), keep_reduced)
+    }
+
+    fn start_snap_fling_projected(
+        &mut self,
+        id: NodeId,
+        h: bool,
+        v: f32,
+        natural_distance: f64,
+        keep_reduced: bool,
     ) -> bool {
         let Some(&i) = self.tree.node_index.get(&id) else { return false };
         if !self.snap_axis_active(i, h) { return false; }
-        let v = if offset_vel.is_finite() { offset_vel } else { 0.0 };
         let Some((cur, max, preferred, cross)) = self.scroll.scrolls.get(&id).map(|st| {
             let (cur, max) = axis_cur_max(st, h);
             (cur, max, st.snap.target(h), self.cross_axis_state(i, h, st))
         }) else { return false };
         if cur < -1e-4 || cur > max + 1e-4 { return false; }
-        let intended = (cur + fling_distance_to(v, stop_vel)).clamp(0.0, max);
+        let intended = (cur + natural_distance).clamp(0.0, max);
         let strategy = if v.abs() >= MIN_DIRECTIONAL_FLING {
             SnapStrategy::EndAndDirection { start: cur, intended, dir: f64::from(v.signum()) }
         } else {
             SnapStrategy::Nearest { intended }
         };
         let hit = self.resolve_snap_axis(i, h, max, strategy, preferred, cross);
-        let instant = self.reduced_motion || self.settled;
+        let instant = (self.reduced_motion && !keep_reduced) || self.settled;
         let stick = self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom);
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return false };
         st.snap.set_pending(h, PendingSnap::None);

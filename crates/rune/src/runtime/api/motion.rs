@@ -199,6 +199,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn element_path(&self, id: NodeId) -> Option<(&str, Option<&str>)> { self.core().element_path(id) }
 
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     #[inline(always)]
     pub fn rewind(&self) -> Option<&crate::rewind::Rewind> { self.core().rewind() }
 
@@ -226,11 +227,7 @@ impl<S: 'static> Runtime<S> {
     #[doc(hidden)]
     #[inline(always)]
     pub fn rest(&mut self) {
-        let core = self.core_mut();
-        if !core.live_visible() {
-            core.drop_images();
-        }
-        core.rest();
+        self.core_mut().rest_with_visibility();
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -253,14 +250,11 @@ impl<S: 'static> Runtime<S> {
     /// (`(0, 0.0)` when they agree). `Err` is why a step can't draw this frame; the ordinary
     /// frame has run either way. An app's test uses it to hold an indicator to the loop-only path.
     #[doc(hidden)]
+    #[inline]
     pub fn loop_step_checked_headless(&mut self, dt: f64) -> Result<(usize, f32), &'static str> {
         let asked = self.core_mut().loop_step_checked(dt);
         self.frame(dt);
-        match (self.core_mut().loop_checked(), asked) {
-            (Some(found), _) => Ok(found),
-            (None, Err(why)) => Err(why),
-            (None, Ok(_)) => Err("the step ran unchecked"),
-        }
+        self.core_mut().finish_loop_step_checked_headless(asked)
     }
 
     #[inline(always)]
@@ -377,4 +371,26 @@ impl<S: 'static> Runtime<S> {
     #[cfg(feature = "hot")]
     #[inline(always)]
     pub(crate) fn hot_motion(&self) -> Vec<(String, [f32; 4], [f32; 4])> { self.core().tree.hot_motion(&self.core().scene) }
+}
+
+impl RuntimeCore {
+    #[inline(never)]
+    pub(crate) fn rest_with_visibility(&mut self) {
+        if !self.live_visible() {
+            self.drop_images();
+        }
+        self.rest();
+    }
+
+    #[inline(never)]
+    pub(crate) fn finish_loop_step_checked_headless(
+        &mut self,
+        asked: Result<Vec<u32>, &'static str>,
+    ) -> Result<(usize, f32), &'static str> {
+        match (self.loop_checked(), asked) {
+            (Some(found), _) => Ok(found),
+            (None, Err(why)) => Err(why),
+            (None, Ok(_)) => Err("the step ran unchecked"),
+        }
+    }
 }

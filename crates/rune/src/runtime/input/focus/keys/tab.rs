@@ -8,7 +8,12 @@ use super::*;
 pub(in crate::runtime) enum FocusKeyOutcome {
     /// Focus navigation did not handle the key.
     Ignored,
-    /// Focus navigation consumed the key (moved focus, activated a control, or redirected exit).
+    /// Built-in focus navigation handled the key in place without running a state-mutating app
+    /// handler (no view commit is needed unless a focus callback dirtied `commit.dirty` or queued
+    /// frame work).
+    Local,
+    /// Focus navigation consumed the key by running an app handler or redirecting focus exit
+    /// (requires a view commit unless the handler asked for `Tx::live_only`).
     Handled,
     /// Tab reached a boundary under `preserve_host_focus(true)` and released Rune focus back to
     /// the host page: commit the blur/callbacks while leaving the key unconsumed so the browser
@@ -38,6 +43,7 @@ impl RuntimeCore {
         self.kbd.preserve_host_focus
             && ctx.trap_modal_path.is_none()
             && ctx.layer_scope_path.is_none()
+            && ctx.clamp_scope_path.is_none()
     }
 
     /// Releases Rune focus back to the host page for `exit` (`Forward`, `Backward`, or `Escape`):
@@ -86,7 +92,9 @@ impl RuntimeCore {
             if exit_tx.cold().is_some_and(|c| c.focus_to.is_some()) {
                 redirected = true;
             }
-            if !exit_tx.live_only {
+            if std::mem::take(&mut exit_tx.live_only) {
+                exit_tx.strip_live_only_motion();
+            } else {
                 self.commit.dirty = true;
                 if !exit_tx.local_only {
                     ran_callback = true;
@@ -98,8 +106,10 @@ impl RuntimeCore {
             merge(tx, exit_tx);
         }
 
-        if matches!(self.kbd.focus_request, Some(focus_machine::FocusRequest::Focus(..)))
-            || self.kbd.focus.path().is_some()
+        if matches!(
+            self.kbd.focus_request,
+            Some(focus_machine::FocusRequest::Focus(..) | focus_machine::FocusRequest::StepIn { .. })
+        ) || self.kbd.focus.path().is_some()
         {
             redirected = true;
         }
@@ -184,16 +194,19 @@ impl RuntimeCore {
                 merge(tx, cb_tx);
             }
             tx.local_only = true;
-            return FocusKeyOutcome::Handled;
+            return FocusKeyOutcome::Local;
         }
         let trap_modal = self.modal_tab_scope();
         let exit_at_boundary = self.should_exit_focus_at_tab_boundary(trap_modal, layer_scope);
         let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
             trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
             layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+            clamp_scope_path: None,
             option_tab,
+            ring: true,
         };
         match self.caret_row_tab(app, shift, &tab_ctx, tx) {
+            FocusKeyOutcome::Local => return FocusKeyOutcome::Local,
             FocusKeyOutcome::Handled => return FocusKeyOutcome::Handled,
             FocusKeyOutcome::FocusExited => return FocusKeyOutcome::FocusExited,
             FocusKeyOutcome::Ignored => {}
@@ -202,7 +215,7 @@ impl RuntimeCore {
         if order.is_empty() {
             if trap_modal.is_some() {
                 tx.local_only = true;
-                return FocusKeyOutcome::Handled;
+                return FocusKeyOutcome::Local;
             }
             if exit_at_boundary && self.has_focus() {
                 let exit = if shift {
@@ -296,19 +309,26 @@ impl RuntimeCore {
         } else {
             order[next]
         };
-        if let Some(host) = self
+        let local_target = if let Some(host) = self
             .caret_row_stops_host_of(target)
             .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
         {
             self.enter_caret_row_stops_host(app, host, shift, &tab_ctx, tx);
+            true
         } else {
+            let target_local = self.is_node_local_only(target);
             self.kbd
                 .native_view_focus
                 .set_next_entry_dir(crate::native_view::focus::FocusDir::from_back(shift));
             self.focus_and_reveal_links(app, target, shift, tx);
-        }
+            target_local
+        };
         tx.local_only = true;
-        FocusKeyOutcome::Handled
+        if local_target {
+            FocusKeyOutcome::Local
+        } else {
+            FocusKeyOutcome::Handled
+        }
     }
 
     /// Enters Rune keyboard focus from the host page on `Tab` (`backward == false`, landing on
@@ -323,7 +343,9 @@ impl RuntimeCore {
         let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
             trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
             layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+            clamp_scope_path: None,
             option_tab: false,
+            ring: true,
         };
         let order = self.filtered_tab_order(&tab_ctx);
         if order.is_empty() {
@@ -372,7 +394,9 @@ impl RuntimeCore {
         let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
             trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
             layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+            clamp_scope_path: None,
             option_tab: false,
+            ring: true,
         };
         let order = self.filtered_tab_order(&tab_ctx);
         if order.is_empty() {
@@ -479,6 +503,18 @@ impl RuntimeCore {
         true
     }
 
+    /// Resolves a `TabFilterCtx::clamp_scope_path` to its live, non-hidden, non-exiting node
+    /// index regardless of modal blocking (so an enclosing scope still contains an open modal's
+    /// stops while a sibling/unrelated scope behind the modal retains none of them).
+    pub(in crate::runtime) fn clamp_scope_node(&self, path: &str) -> Option<usize> {
+        self.tree.find_path(path, |i| {
+            !self.tree.nodes[i].hidden()
+                && !self.tree.nodes[i].inert()
+                && !self.subtree_exiting(i)
+                && !self.subtree_unmounted(i)
+        })
+    }
+
     /// Tab stops filtered by the active modal trap, key layer, and keyboard navigation policy.
     pub(in crate::runtime) fn filtered_tab_order(
         &self,
@@ -494,6 +530,13 @@ impl RuntimeCore {
             && let Some(layer) = self.live(lp)
         {
             order.retain(|&i| path_inside(&self.tree.nodes, i, layer));
+        }
+        if let Some(sp) = ctx.clamp_scope_path.as_deref() {
+            if let Some(scope) = self.clamp_scope_node(sp) {
+                order.retain(|&i| i != scope && node_in_subtree(&self.tree.nodes, i, scope));
+            } else {
+                order.clear();
+            }
         }
         if !self.kbd.tab_visits_all() && !ctx.option_tab {
             order.retain(|&i| self.tab_mode_admits(i, ctx.option_tab));

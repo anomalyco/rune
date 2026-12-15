@@ -20,6 +20,8 @@ fn hidden_and_shown_overlay_primary_due_serves_without_drawing() {
     assert!(host.core.frameless());
     host.core.dirty = false;
     let commits_before = host.app.rt().stats.commits;
+    crate::runtime::hooks::register_selection();
+    crate::clipboard::register_clipboard();
     host.app.rt_mut().edit.primary.source = Some(7);
     assert!(!host.app.rt_mut().primary_text_wanted(6), "another claim");
     assert!(host.app.rt_mut().primary_text_wanted(7));
@@ -83,6 +85,8 @@ mod linux {
         host.core.dirty = false;
         let commits = host.app.rt().stats.commits;
 
+        crate::runtime::hooks::register_selection();
+        crate::clipboard::register_clipboard();
         host.app.rt_mut().edit.primary.source = Some(7);
         assert!(!host.primary_text_wanted(6), "another claim");
         assert!(host.primary_text_wanted(7));
@@ -116,6 +120,8 @@ mod linux {
         host.core.dirty = false;
         let commits = host.app.rt().stats.commits;
 
+        crate::runtime::hooks::register_selection();
+        crate::clipboard::register_clipboard();
         host.app.rt_mut().edit.primary.source = Some(9);
         host.app.rt_mut().edit.primary.wanted = true;
         host.core.clipboard_due(host.app.as_mut());

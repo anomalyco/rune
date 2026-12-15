@@ -59,7 +59,7 @@ fn render_gpu_rt<S: 'static>(gpu: &Gpu, rt: &mut Runtime<S>, w: u32, h: u32, cle
 fn core_type_sizes_remain_within_budget() {
     assert_eq!(size_of::<El>(), 160, "El must remain strictly 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
+    assert_eq!(size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
     assert!(size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes, got {}", size_of::<Tx>());
 }
 
@@ -425,7 +425,7 @@ fn backdrop_filter_pipelines_cache_in_device_cache_and_survive_idle_shader_drop(
         classic_filter.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
         assert_eq!(classic_filter.composites.len(), 1);
         assert!(
-            pollster::block_on(scope.pop()).is_none(),
+            rune_core::task::block_on(scope.pop()).is_none(),
             "cache-bypassed Classic BackdropFilterGpu must emit zero validation errors",
         );
     });

@@ -1,7 +1,7 @@
 //! Quiet `El::drawn_rect_into` synchronization, `O(1)` IEEE-754 `f64` scroll-threshold interval
 //! computation, and observer report-state verification for [`crate::El::retained_layer`].
 
-use rune_motion::Vec2;
+use rune_motion::{NodeId, Vec2};
 
 use crate::present::{
     OpenRetainedCapture, PosePlan, PoseRejectReason, PresentBridge, PropertyUpdate,
@@ -54,6 +54,54 @@ pub(super) fn far_from_bottom_offset_cut(scroll_max_y: f64, thresh: f64) -> f64 
 }
 
 impl RuntimeCore {
+    /// Returns the baked scroll offset at capture time for node `root_node`: if `root_node` is a
+    /// real scroll viewport, aligns each axis with the actual scroll pose baked into child
+    /// instances at `self.env.scale`; otherwise uses `spec.scroll.initial_offset` (or `Vec2::ZERO`).
+    #[inline]
+    pub(super) fn baked_scroll_offset_for_capture(
+        &self,
+        root_node: NodeId,
+        spec: &crate::present::RetainedLayerSpec,
+    ) -> Vec2 {
+        if let Some(st) = self.scroll.scrolls.get(&root_node) {
+            // Match the exact drawn scroll pose baked into child instances in `finish.rs:249-302`.
+            let raw_y = match st.drawn {
+                crate::runtime::PixelHold::Unseen => st.offset as f32,
+                _ => st.drawn.y() as f32,
+            };
+            let raw_x = if st.drawn_x != 0.0 || st.x.offset == 0.0 {
+                st.drawn_x
+            } else {
+                st.x.offset as f32
+            };
+            let s = self.env.scale;
+            if !(s.is_finite() && s > 0.0) {
+                return Vec2::new(raw_x, raw_y);
+            }
+            let (rigid_corr, rigid_gliding) = self
+                .tree
+                .node_index
+                .get(&root_node)
+                .and_then(|&idx| self.paint.inh_scratch.get(idx))
+                .map_or(([0.0; 2], [false; 2]), |inh| {
+                    let c = self.paint.inh_cold_of(inh);
+                    (c.rigid_corr, c.rigid_gliding)
+                });
+            let rigid = [
+                crate::runtime::paint::pixel_snap::quantize_px(-raw_x * s),
+                crate::runtime::paint::pixel_snap::quantize_px(-raw_y * s),
+            ];
+            let eff_shift = crate::runtime::paint::pixel_snap::rigid_shift_px(
+                rigid,
+                rigid_corr,
+                rigid_gliding,
+            );
+            Vec2::new(-eff_shift[0] / s + 0.0, -eff_shift[1] / s + 0.0)
+        } else {
+            spec.scroll.map_or(Vec2::ZERO, |sc| sc.initial_offset)
+        }
+    }
+
     /// Updates every captured descendant read-only `El::drawn_rect_into` target inside active
     /// retained layers to match `frame` (and optional `plan` projection) at effective device scale
     /// via `Live::store_quiet` (zero `live_pending` wakes).
@@ -79,7 +127,7 @@ impl RuntimeCore {
                 let dy_pt = sample.snapped_translation.y
                     - (sample.snapped_scroll_offset.y - group.base_scroll_offset.y);
                 if !sample.has_active_motion {
-                    ((dx_pt * s).round() / s, (dy_pt * s).round() / s)
+                    ((dx_pt * s + 0.5).floor() / s, (dy_pt * s + 0.5).floor() / s)
                 } else {
                     (dx_pt, dy_pt)
                 }
@@ -127,6 +175,25 @@ impl RuntimeCore {
             return;
         }
         let skip_root = cap.fixed_viewport_box || self.tree.nodes[cap.node_index].scroll.is_some();
+        // `self.paint.drawn[j]` is recorded at the unsnapped `st.drawn`/`st.drawn_x` scroll pose,
+        // while `base_scroll_offset` (and pose projections) use the pixel-snapped baked pose;
+        // rebase captured rects into `base_scroll_offset` coordinates to avoid fractional-DPI bias.
+        let drawn_scroll_offset = if let Some(st) = self.scroll.scrolls.get(&cap.root_node) {
+            let raw_y = match st.drawn {
+                crate::runtime::PixelHold::Unseen => st.offset as f32,
+                _ => st.drawn.y() as f32,
+            };
+            let raw_x = if st.drawn_x != 0.0 || st.x.offset == 0.0 {
+                st.drawn_x
+            } else {
+                st.x.offset as f32
+            };
+            Vec2::new(raw_x, raw_y)
+        } else {
+            base_scroll_offset
+        };
+        let align_x = drawn_scroll_offset.x - base_scroll_offset.x;
+        let align_y = drawn_scroll_offset.y - base_scroll_offset.y;
         let mut entries: Vec<([f32; 4], crate::Live<[f32; 4]>)> = Vec::new();
         for &j in &lists.drawn_rect {
             let in_posed = if j == cap.node_index {
@@ -151,7 +218,15 @@ impl RuntimeCore {
                 continue;
             };
             if !live.source.has_active_subscribers() {
-                entries.push((base_rect, live.clone()));
+                entries.push((
+                    [
+                        base_rect[0] + align_x,
+                        base_rect[1] + align_y,
+                        base_rect[2],
+                        base_rect[3],
+                    ],
+                    live.clone(),
+                ));
             }
         }
         if !entries.is_empty() {
@@ -409,7 +484,6 @@ impl RuntimeCore {
         now_s: f64,
     ) {
         let s = self.env.scale.max(1e-3);
-        let snap = |v: f32| (v * s).round() / s;
         let mut updates: Vec<(crate::present::RetainedLayerId, Vec2)> = Vec::new();
         for content in &bridge.contents {
             let Some(st) = self.scroll.scrolls.get(&content.root_node) else {
@@ -418,12 +492,14 @@ impl RuntimeCore {
             if let Some(sample) = frame.layer(content.layer_id) {
                 let log_x = st.x.offset as f32;
                 let log_y = st.offset as f32;
-                let target_x = if (snap(log_x) - content.base_scroll_offset.x).abs() <= 1e-4 {
+                let snapped = crate::present::SnapPolicy::WholeDevicePixelWhenSettled
+                    .snap_scroll_offset(Vec2::new(log_x, log_y), s, false);
+                let target_x = if (snapped.x - content.base_scroll_offset.x).abs() <= 1e-4 {
                     log_x
                 } else {
                     content.base_scroll_offset.x
                 };
-                let target_y = if (snap(log_y) - content.base_scroll_offset.y).abs() <= 1e-4 {
+                let target_y = if (snapped.y - content.base_scroll_offset.y).abs() <= 1e-4 {
                     log_y
                 } else {
                     content.base_scroll_offset.y

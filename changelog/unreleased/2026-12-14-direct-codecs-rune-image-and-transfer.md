@@ -1,0 +1,1 @@
+- Decouple `rune-image` and `rune-transfer` from `dep:image`, duplicate `jpeg-decoder`, and `arboard/image-data` by wiring `png`, `zune-jpeg`, `image-webp`, `gif`, and pure-Rust BMP/ICO codecs directly while gating `moxcms` strictly behind `icc` with minimal SIMD features.

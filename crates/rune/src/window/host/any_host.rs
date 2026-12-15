@@ -75,9 +75,11 @@ impl AnyHost for Host {
     fn save_dev_state(&mut self) -> Option<Vec<u8>> { self.in_turn(|h| h.app.save_dev_state()) }
     fn as_inspect_host(&mut self) -> Option<&mut Host> { Some(self) }
     fn as_inspect_host_ref(&self) -> Option<&Host> { Some(self) }
-    fn has_pending_overlays(&self) -> bool { self.shared.has_overlays() }
+    fn has_pending_overlays(&self) -> bool {
+        crate::runtime::hooks::has_pending_overlays(&self.shared)
+    }
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> {
-        self.shared.take_overlays().into_iter().filter_map(|build| build(&self.overlay_defaults)).collect()
+        crate::runtime::hooks::take_pending_overlays(&self.shared, &self.overlay_defaults)
     }
     fn has_pending_shared_windows(&self) -> bool { self.app.has_pending_shared_windows() }
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { self.app.take_pending_shared_windows() }
@@ -141,11 +143,21 @@ impl AnyHost for Host {
         let video_opaque = win.and_then(|w| w.native.video_layers.opaque_deadline());
         #[cfg(not(all(target_os = "windows", feature = "media")))]
         let video_opaque = None;
+        #[cfg(target_os = "windows")]
+        let under_opaque = win.and_then(|w| w.native.under_alpha.opaque_deadline());
+        #[cfg(not(target_os = "windows"))]
+        let under_opaque = None;
+        #[cfg(target_os = "macos")]
+        let gesturing = self.app.rt().wheel_gesture_active();
+        #[cfg(not(target_os = "macos"))]
+        let gesturing = false;
+        let settled_idle = self.idle && !gesturing && !self.has_trace_frames();
         runtime.into_iter()
             .chain(handover)
             .chain(covered_draw)
             .chain(resize_sync)
             .chain(video_opaque)
+            .chain(under_opaque)
             .chain(win.and_then(|w| w.first_frame.deadline().map(|(retry, _)| retry)))
             .chain(win.and_then(|w| w.first_frame.ready_deadline()))
             .chain(win.and_then(Win::cloak_deadline))
@@ -155,7 +167,7 @@ impl AnyHost for Host {
             .chain(look_deadline(win, self.life))
             .chain(self.files.pointer.as_ref().filter(|_| shown.is_some()).map(|_| now + DROP_SAMPLE))
             .chain(shown.and_then(|w| w.cursor.reassert_at(now)))
-            .chain(self.rest.wake_deadline(paced, now))
+            .chain(self.rest.wake_deadline(paced, settled_idle, now))
             .chain(self.retire.deadline())
             .chain(self.frame_hold.deadline())
             .chain(wayland_drop_deadline(win))

@@ -1,7 +1,4 @@
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-video"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 mod build;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod build_tests;
@@ -10,27 +7,18 @@ mod byte_ring;
 mod byte_ring_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod completion;
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-video"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 mod damage;
 mod external_texture;
 #[cfg(test)]
 mod external_texture_tests;
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-video"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 mod frame;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod frame_tests;
 mod imported;
 mod importer;
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-video"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 mod submit;
 
 pub use external_texture::{
@@ -41,43 +29,25 @@ pub(super) use imported::copy_slot_bytes;
 pub use importer::{ImportResidency, ImportedSurface, SurfaceImporter};
 
 use super::*;
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-video"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 use importer::Imported;
 use rune_core::Blend;
 
 /// The video pass's shader; on Windows its DX12 bytecode ships precompiled (`dxbc.rs`).
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-video"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 pub(super) const WGSL: &str = include_str!("video.wgsl");
 
-#[cfg(all(
-    target_arch = "wasm32",
-    target_os = "unknown",
-    not(feature = "web-video")
-))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
 #[doc(hidden)]
 pub struct Building(std::convert::Infallible);
 
 /// Standalone pipeline, also used by Rune's renderer. Uninhabited on `wasm32` when the
 /// `web-video` feature is disabled, so `Option<SurfaceRenderer>` is zero-sized and `video.wgsl`
 /// is omitted from size-constrained web builds.
-#[cfg(all(
-    target_arch = "wasm32",
-    target_os = "unknown",
-    not(feature = "web-video")
-))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
 pub struct SurfaceRenderer(std::convert::Infallible);
 
-#[cfg(all(
-    target_arch = "wasm32",
-    target_os = "unknown",
-    not(feature = "web-video")
-))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
 impl SurfaceRenderer {
     pub fn new(_: &wgpu::Device, _: wgpu::TextureFormat) -> Self {
         panic!("native surfaces are unsupported on web")
@@ -249,10 +219,7 @@ type BuiltPipelines = (
 
 /// A renderer whose pipelines compile on a thread of their own (`SurfaceRenderer::build`),
 /// or synchronously on `wasm32` where OS threads are unavailable.
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-video"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 #[doc(hidden)]
 pub struct Building {
     format: wgpu::TextureFormat,
@@ -269,10 +236,7 @@ pub struct Building {
     punch: std::sync::Mutex<Option<std::sync::mpsc::Receiver<wgpu::RenderPipeline>>>,
 }
 
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-video"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 #[derive(Default)]
 struct SurfaceExtras {
     staging: Option<rune_staging::Staging>,
@@ -281,10 +245,7 @@ struct SurfaceExtras {
     quiet_prepares: u32,
 }
 
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-video"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 struct Prepared {
     drawn: std::sync::atomic::AtomicBool,
     #[cfg(target_os = "macos")]
@@ -410,16 +371,13 @@ impl Drop for TimingSlot {
 
 /// Standalone pipeline, also used by Rune's renderer. A frame must be submitted through `submit`
 /// for timing notifications; texture lifetimes are safe even with ordinary wgpu submission.
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-video"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 pub struct SurfaceRenderer {
     /// The queue timestamp resolves go to, held here so their callbacks hold it weakly.
     #[cfg(not(target_arch = "wasm32"))]
     timing_queue: std::sync::OnceLock<Arc<wgpu::Queue>>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) completion: completion::CompletionWorker,
+    pub(super) completion: completion::CompletionSlot,
     /// Timestamp resolves a completion callback couldn't submit yet (`completion::Parked`).
     #[cfg(not(target_arch = "wasm32"))]
     resolves: Arc<completion::Parked<completion::Resolve>>,
@@ -467,10 +425,7 @@ impl Drop for SurfaceRenderer {
     }
 }
 
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-video"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 impl SurfaceRenderer {
     /// Overrides whether video frames are output in sRGB-encoded space for blending (`true` by
     /// default for `Rgba8Unorm` and `Bgra8Unorm`; `false` by default for `*Srgb` and
@@ -556,6 +511,13 @@ impl SurfaceRenderer {
             for p in &mut self.draws {
                 p.binds.retain(|(tex, _, _)| !evicted.contains(&tex[0]));
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.draws.is_empty()
+            && !self.importer.has_pending_submit()
+            && self.resolves.is_empty()
+        {
+            self.completion.retire_when_idle();
         }
     }
 
@@ -655,6 +617,11 @@ impl SurfaceRenderer {
         importer.stop_own_completion();
         if let Some(extras) = self.staging.as_deref_mut() {
             extras.byte_rings.clear();
+        }
+        // Reject cross-device importers so cached textures from another wgpu::Device are never reused.
+        if importer.device() != self.importer.device() {
+            importer.clear();
+            return;
         }
         self.importer = importer;
     }

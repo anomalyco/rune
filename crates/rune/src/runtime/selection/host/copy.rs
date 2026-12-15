@@ -337,6 +337,11 @@ impl RuntimeCore {
                 let a = if k == first_idx { first_byte.min(len) } else { 0 };
                 let b = if k == last_idx { last_byte.min(len) } else { len };
                 if a >= b {
+                    if len == 0 && let Some(spec) = self.tree.nodes[j].text() {
+                        let beside = prev.is_some_and(|p| self.beside(p, j));
+                        out.push_empty(spec, beside);
+                        prev = Some(j);
+                    }
                     continue;
                 }
                 let Some(spec) = self.tree.nodes[j].text() else { continue };
@@ -417,6 +422,11 @@ impl RuntimeCore {
             let a = if k == first_idx { first_byte.min(len) } else { 0 };
             let b = if k == last_idx { last_byte.min(len) } else { len };
             if a >= b {
+                if len == 0 {
+                    let beside = !first_in_row && t.tab_before;
+                    out.push_empty(&t.spec, beside);
+                    first_in_row = false;
+                }
                 continue;
             }
             let piece = offscreen_piece(t, a..b, base_str);

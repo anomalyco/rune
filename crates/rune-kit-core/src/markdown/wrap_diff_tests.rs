@@ -281,6 +281,8 @@ fn wrap_anywhere_toggle_invalidates_whole_doc_and_settled_memo_caches() {
     srt.update(|s, tx| { tx.instant(); s.wrap_anywhere = true; });
     srt.frame(1.0 / 60.0);
     assert!(block_builds() > builds_off, "toggling wrap_anywhere must invalidate settled-block memo");
+    srt.settle_all();
+    srt.frame(0.0);
     let sb0_on = find_by_suffix(&srt, "md/b0").rect[3];
     let sb1_on = find_by_suffix(&srt, "md/b1").rect[3];
     let sb2_on = find_by_suffix(&srt, "md/b2").rect[3];
@@ -562,7 +564,7 @@ fn memoized_code_frame_invalidates_when_earlier_fence_shifts_ordinal() {
     assert_eq!(find_by_suffix(&rt, "md/b0/code-0/card").role, "code");
     assert_eq!(find_by_suffix(&rt, "md/b2/code-1/card").role, "code");
     assert!(
-        !rt.elements().iter().any(|e| e.path.ends_with("md/b2/code-0")),
+        !rt.elements().iter().any(|e| !e.exiting && e.path.ends_with("md/b2/code-0")),
         "stale code-0 key must not survive under b2 after ordinal shifts to 1"
     );
     assert!(rt.duplicate_keys().is_empty());

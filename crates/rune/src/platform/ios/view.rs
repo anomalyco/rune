@@ -54,6 +54,8 @@ mod tint;
 mod top;
 mod uiview;
 
+#[cfg(feature = "accessibility")]
+pub(super) use bridge::active_first_responder_text_input;
 pub(super) use bridge::{
     deliver_ios_drop, dispatch_drop_enter, dispatch_drop_leave, dispatch_drop_move,
     dispatch_edit_action, dispatch_finish_drag_out, dispatch_large_content_activate,

@@ -149,6 +149,105 @@ struct BarState {
     destroyed: bool,
 }
 
+struct ModalTurnsState {
+    hwnd: HWND,
+    subclass_id: usize,
+    modal_turns: Option<crate::popup_menu::Turns>,
+    destroyed: bool,
+}
+
+/// Lightweight Win32 subclass keeping `WM_ENTERMENULOOP` modal-loop idle turns alive for standard
+/// OS-decorated windows when custom native menus (`NATIVE_MENU_HOOK`) are unregistered.
+pub(crate) struct ModalTurnsGuard {
+    state: Rc<RefCell<ModalTurnsState>>,
+}
+
+impl ModalTurnsGuard {
+    pub(crate) fn new(hwnd: HWND) -> Option<Self> {
+        let subclass_id = NEXT_SUBCLASS.fetch_add(1, Ordering::Relaxed);
+        let state = Rc::new(RefCell::new(ModalTurnsState {
+            hwnd,
+            subclass_id,
+            modal_turns: None,
+            destroyed: false,
+        }));
+        let raw = Rc::into_raw(state.clone());
+        // SAFETY: `raw` stays alive until either `Drop` or `WM_NCDESTROY` removes the subclass.
+        if unsafe { SetWindowSubclass(hwnd, Some(modal_turns_proc), subclass_id, raw as usize) } == 0 {
+            drop(unsafe { Rc::from_raw(raw) });
+            return None;
+        }
+        Some(Self { state })
+    }
+
+    pub(crate) fn hwnd(&self) -> HWND {
+        self.state.borrow().hwnd
+    }
+}
+
+impl Drop for ModalTurnsGuard {
+    fn drop(&mut self) {
+        let (hwnd, subclass_id, destroyed) = {
+            let mut s = self.state.borrow_mut();
+            s.modal_turns = None;
+            (s.hwnd, s.subclass_id, s.destroyed)
+        };
+        if !destroyed {
+            // SAFETY: removes this thread's subclass and reclaims the `Rc` owned by it.
+            unsafe {
+                if IsWindow(hwnd) != 0
+                    && RemoveWindowSubclass(hwnd, Some(modal_turns_proc), subclass_id) != 0
+                {
+                    let ptr = Rc::as_ptr(&self.state);
+                    drop(Rc::from_raw(ptr));
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn modal_turns_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    subclass_id: usize,
+    data: usize,
+) -> LRESULT {
+    let ptr = data as *const RefCell<ModalTurnsState>;
+    if message == WM_NCDESTROY {
+        // SAFETY: last message to the window; remove the subclass and release its `Rc`.
+        unsafe {
+            if RemoveWindowSubclass(hwnd, Some(modal_turns_proc), subclass_id) != 0 {
+                let state = Rc::from_raw(ptr);
+                let mut s = state.borrow_mut();
+                s.destroyed = true;
+                s.modal_turns = None;
+            }
+            return DefSubclassProc(hwnd, message, wparam, lparam);
+        }
+    }
+    // SAFETY: `ptr` is live while this subclass is installed.
+    let state: Rc<RefCell<ModalTurnsState>> = unsafe {
+        Rc::increment_strong_count(ptr);
+        Rc::from_raw(ptr)
+    };
+    match message {
+        WM_ENTERMENULOOP if wparam == 0 => {
+            let mut s = state.borrow_mut();
+            if s.modal_turns.is_none() {
+                s.modal_turns = Some(crate::popup_menu::turns(hwnd));
+            }
+        }
+        WM_EXITMENULOOP => {
+            state.borrow_mut().modal_turns = None;
+        }
+        _ => {}
+    }
+    // SAFETY: chains every unhandled message to winit's window procedure.
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
 /// Per-window Win32 menu bar controller attached to one standard OS-decorated `HWND`.
 pub(crate) struct Native {
     state: Rc<RefCell<BarState>>,

@@ -96,7 +96,7 @@ mod native {
     use super::super::writer::spawn_snap_writer;
 
     /// Atomically increments `counter` when strictly below `limit`, returning `true` on success.
-    #[cfg_attr(any(target_os = "android", not(any(unix, windows, feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+    #[cfg_attr(any(target_os = "android", not(any(unix, windows, feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
     pub(crate) fn try_increment_bounded(counter: &AtomicUsize, limit: usize) -> bool {
         let mut cur = counter.load(Ordering::Acquire);
         loop {
@@ -192,7 +192,7 @@ mod native {
         }
 
         /// Whether this handle belongs to a call with an `"id"` (false for notifications).
-        #[cfg_attr(any(target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+        #[cfg_attr(any(target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
         pub(crate) fn expects_reply(&self) -> bool {
             self.id.is_some()
         }
@@ -699,7 +699,7 @@ mod native {
         }
 
         #[inline]
-        #[cfg_attr(any(target_os = "android", target_os = "ios", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+        #[cfg_attr(any(target_os = "android", target_os = "ios", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
         pub(crate) const fn is_stdin(&self) -> bool { self.is_stdin }
 
         #[inline]

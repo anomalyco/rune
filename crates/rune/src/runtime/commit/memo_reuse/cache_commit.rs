@@ -125,7 +125,14 @@ impl crate::memo::MemoCache {
         // already ordered) turns lookup into O(log R) binary search instead of an O(N * R) scan.
         #[cfg(test)]
         {
-            self.last_reused_nodes = reused.iter().map(|s| s.len).sum();
+            self.last_reused_nodes = reused
+                .iter()
+                .map(|s| {
+                    nodes
+                        .get(s.new_start..s.new_start + s.len)
+                        .map_or(0, |slice| slice.iter().filter(|n| !n.rebuilt()).count())
+                })
+                .sum();
         }
         if !self.flattened.is_empty()
             || !self.flattened_lists.is_empty()

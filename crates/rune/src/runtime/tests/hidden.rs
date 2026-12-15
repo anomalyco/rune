@@ -29,7 +29,7 @@ fn size_invariants_hold_with_hidden() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
     }
     assert!(
         std::mem::size_of::<Tx>() <= 400,
@@ -228,6 +228,8 @@ fn hidden_preserves_memo_caches_and_virtual_list_measurements() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
+    // Settle Frame-0 deferred overscan so rows above the target offset are measured before scrolling.
+    while rt.frame(1.0 / 60.0) {}
     assert_eq!(builds.get(), 1, "memo builds once initially");
 
     // Scroll the virtual list and verify real measured viewport and row heights.

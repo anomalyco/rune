@@ -39,7 +39,7 @@ fn default_key_platform_and_size_budgets() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must stay 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 144, "Node must stay 144 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must stay 136 bytes");
     }
     assert!(
         std::mem::size_of::<Tx>() <= 400,
@@ -91,6 +91,8 @@ fn chord_and_keybind_matches_tx_follow_runtime_key_platform_while_matches_stays_
     }
 
     let mut rt = Runtime::new(S::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("box", true));
     rt.frame(0.0);
 
     let ctrl_k = key_ev(Key::Text("k".into()), ctrl_mods());
@@ -755,6 +757,8 @@ fn extended_modifiers_do_not_trigger_tab_focus_traversal_or_list_code_indent() {
         true
     });
     rt.set_key_platform(KeyPlatform::Linux);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("first", true));
     rt.frame(0.0);
     assert_eq!(focused_key(&rt).as_deref(), Some("first"));
 

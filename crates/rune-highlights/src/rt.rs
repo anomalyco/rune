@@ -171,6 +171,11 @@ mod native_rt {
         }
 
         #[inline(always)]
+        pub(crate) fn rust_heap_bytes(&self) -> usize {
+            self.mem.capacity()
+        }
+
+        #[inline(always)]
         pub(crate) fn write_staged(&mut self, ptr: usize, bytes: &[u8]) {
             let end = ptr.checked_add(bytes.len()).unwrap_or_else(|| trap());
             self.mem

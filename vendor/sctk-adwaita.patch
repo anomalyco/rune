@@ -1,3 +1,16 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index fe8e00e..c043619 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -41,7 +41,7 @@ version = "0.19.0"
+ default_features = false
+ 
+ [dependencies.tiny-skia]
+-version = "0.11"
++version = "0.12"
+ features = [
+     "std",
+     "simd",
 diff --git a/src/config.rs b/src/config.rs
 index 3299790..38975da 100644
 --- a/src/config.rs
@@ -454,7 +467,7 @@ index a50e538..5d4f906 100644
  fn get_margin_h_lp(state: &WindowState) -> f32 {
      if state.intersects(WindowState::MAXIMIZED | WindowState::TILED) {
 diff --git a/src/parts.rs b/src/parts.rs
-index 7ae54ed..4d92a72 100644
+index 7ae54ed..b06bdcf 100644
 --- a/src/parts.rs
 +++ b/src/parts.rs
 @@ -9,9 +9,23 @@ use smithay_client_toolkit::{
@@ -1087,64 +1100,6 @@ index 0000000..5163a94
 +    assert!(first.font.is_none());
 +    assert!(crate::config::take(&slot).is_none(), "the early title font must be taken once");
 +}
-diff --git a/src/title/ab_glyph_renderer.rs b/src/title/ab_glyph_renderer.rs
-index d8f817f..badf1d7 100644
---- a/src/title/ab_glyph_renderer.rs
-+++ b/src/title/ab_glyph_renderer.rs
-@@ -11,6 +11,23 @@ use tiny_skia::{Color, Pixmap, PremultipliedColorU8};
- 
- const CANTARELL: &[u8] = include_bytes!("Cantarell-Regular.ttf");
- 
-+/// The resolved titlebar font preference and its memory-mapped font file, if found.
-+pub(crate) struct TitleFont {
-+    pub(crate) font: Option<(memmap2::Mmap, FontPreference)>,
-+    pub(crate) pt_size: f32,
-+}
-+
-+/// Reads the GNOME titlebar font preference (`gsettings`) and maps its matching font file
-+/// (`fc-match`). Safe to run on a background thread before the first frame is created.
-+pub(crate) fn read_title_font() -> TitleFont {
-+    let font_pref = config::titlebar_font().unwrap_or_default();
-+    let pt_size = font_pref.pt_size;
-+    let font = font_file_matching(&font_pref)
-+        .and_then(|f| mmap(&f))
-+        .map(|mmap| (mmap, font_pref));
-+    TitleFont { font, pt_size }
-+}
-+
- #[derive(Debug)]
- pub struct AbGlyphTitleText {
-     title: String,
-@@ -23,11 +40,10 @@ pub struct AbGlyphTitleText {
- 
- impl AbGlyphTitleText {
-     pub fn new(color: Color) -> Self {
--        let font_pref = config::titlebar_font().unwrap_or_default();
--        let font_pref_pt_size = font_pref.pt_size;
--        let font = font_file_matching(&font_pref)
--            .and_then(|f| mmap(&f))
--            .map(|mmap| (mmap, font_pref));
-+        let TitleFont {
-+            font,
-+            pt_size: font_pref_pt_size,
-+        } = crate::config::get_title_font();
- 
-         let size = parse_font(&font)
-             .pt_to_px_scale(font_pref_pt_size)
-diff --git a/src/title.rs b/src/title.rs
-index 1067f65..a7f999d 100644
---- a/src/title.rs
-+++ b/src/title.rs
-@@ -11,6 +11,9 @@ mod crossfont_renderer;
- #[cfg(all(not(feature = "crossfont"), feature = "ab_glyph"))]
- mod ab_glyph_renderer;
- 
-+#[cfg(all(not(feature = "crossfont"), feature = "ab_glyph"))]
-+pub(crate) use ab_glyph_renderer::{read_title_font, TitleFont};
-+
- #[cfg(all(not(feature = "crossfont"), not(feature = "ab_glyph")))]
- mod dumb;
- 
 diff --git a/src/theme.rs b/src/theme.rs
 index 8feeddf..c6615ed 100644
 --- a/src/theme.rs
@@ -1193,3 +1148,61 @@ index 8feeddf..c6615ed 100644
          Paint {
              shader: Shader::SolidColor(self.border_color),
              ..Default::default()
+diff --git a/src/title.rs b/src/title.rs
+index 1067f65..a7f999d 100644
+--- a/src/title.rs
++++ b/src/title.rs
+@@ -11,6 +11,9 @@ mod crossfont_renderer;
+ #[cfg(all(not(feature = "crossfont"), feature = "ab_glyph"))]
+ mod ab_glyph_renderer;
+ 
++#[cfg(all(not(feature = "crossfont"), feature = "ab_glyph"))]
++pub(crate) use ab_glyph_renderer::{read_title_font, TitleFont};
++
+ #[cfg(all(not(feature = "crossfont"), not(feature = "ab_glyph")))]
+ mod dumb;
+ 
+diff --git a/src/title/ab_glyph_renderer.rs b/src/title/ab_glyph_renderer.rs
+index d8f817f..badf1d7 100644
+--- a/src/title/ab_glyph_renderer.rs
++++ b/src/title/ab_glyph_renderer.rs
+@@ -11,6 +11,23 @@ use tiny_skia::{Color, Pixmap, PremultipliedColorU8};
+ 
+ const CANTARELL: &[u8] = include_bytes!("Cantarell-Regular.ttf");
+ 
++/// The resolved titlebar font preference and its memory-mapped font file, if found.
++pub(crate) struct TitleFont {
++    pub(crate) font: Option<(memmap2::Mmap, FontPreference)>,
++    pub(crate) pt_size: f32,
++}
++
++/// Reads the GNOME titlebar font preference (`gsettings`) and maps its matching font file
++/// (`fc-match`). Safe to run on a background thread before the first frame is created.
++pub(crate) fn read_title_font() -> TitleFont {
++    let font_pref = config::titlebar_font().unwrap_or_default();
++    let pt_size = font_pref.pt_size;
++    let font = font_file_matching(&font_pref)
++        .and_then(|f| mmap(&f))
++        .map(|mmap| (mmap, font_pref));
++    TitleFont { font, pt_size }
++}
++
+ #[derive(Debug)]
+ pub struct AbGlyphTitleText {
+     title: String,
+@@ -23,11 +40,10 @@ pub struct AbGlyphTitleText {
+ 
+ impl AbGlyphTitleText {
+     pub fn new(color: Color) -> Self {
+-        let font_pref = config::titlebar_font().unwrap_or_default();
+-        let font_pref_pt_size = font_pref.pt_size;
+-        let font = font_file_matching(&font_pref)
+-            .and_then(|f| mmap(&f))
+-            .map(|mmap| (mmap, font_pref));
++        let TitleFont {
++            font,
++            pt_size: font_pref_pt_size,
++        } = crate::config::get_title_font();
+ 
+         let size = parse_font(&font)
+             .pt_to_px_scale(font_pref_pt_size)

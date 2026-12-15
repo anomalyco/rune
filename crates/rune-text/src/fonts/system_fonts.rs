@@ -246,7 +246,7 @@ impl Fallbacks {
 
 /// Characters no font is looked up for: controls, joiners, bidi marks, variation selectors,
 /// tags and private-use icons (an app's icon font has them or nothing does).
-fn needs_no_font(ch: char) -> bool {
+pub(crate) fn needs_no_font(ch: char) -> bool {
     ch.is_control()
         || matches!(ch as u32,
             0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFE00..=0xFE0F | 0xFEFF | 0xE0000..=0xE0FFF

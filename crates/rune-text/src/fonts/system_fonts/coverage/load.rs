@@ -13,42 +13,50 @@ use super::FamilyCoverage;
 #[cfg(not(windows))]
 use super::non_emoji;
 
-impl TextSystem {
-    /// Moves any characters in `pending` not covered by `families` into `missing` (and into
-    /// `symbol_math` when `symbol_math` is `Some` and `needs_symbols` holds off Windows).
-    fn drain_uncovered(
-        &mut self,
-        pending: &mut Vec<char>,
-        families: &[&str],
-        attributes: Attributes,
-        missing: &mut Vec<char>,
-        mut symbol_math: Option<&mut Vec<char>>,
-    ) {
-        if pending.is_empty() {
-            return;
+/// Moves any characters in `pending` not covered by `families` into `missing` (and into
+/// `symbol_math` when `symbol_math` is `Some` and `needs_symbols` holds off Windows).
+///
+/// Takes disjoint `TextSystem` fields so callers can borrow `self.math` / `self.emoji` directly
+/// without cloning or temporarily moving them out of `self`.
+#[allow(clippy::too_many_arguments)]
+fn drain_uncovered(
+    font_cx: &mut parley::FontContext,
+    family_aliases: &crate::fonts::aliases::FamilyAliases,
+    fallbacks: &super::super::Fallbacks,
+    math_unloaded: bool,
+    pending: &mut Vec<char>,
+    families: &[&str],
+    attributes: Attributes,
+    missing: &mut Vec<char>,
+    mut symbol_math: Option<&mut Vec<char>>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut cov = if families.is_empty() {
+        None
+    } else {
+        Some(FamilyCoverage::from_names(&mut font_cx.collection, family_aliases, families.iter().copied(), attributes))
+    };
+    for ch in pending.drain(..) {
+        if cov.as_mut().is_some_and(|c| c.covers(font_cx, ch)) {
+            continue;
         }
-        let mut cov = if families.is_empty() {
-            None
-        } else {
-            Some(FamilyCoverage::from_names(&mut self.font_cx.collection, &self.family_aliases, families.iter().copied(), attributes))
-        };
-        for ch in pending.drain(..) {
-            if cov.as_mut().is_some_and(|c| c.covers(&mut self.font_cx, ch)) {
-                continue;
-            }
-            if !self.fallbacks.asked.contains(&ch) && !missing.contains(&ch) {
-                missing.push(ch);
-            }
-            if let Some(sm) = symbol_math.as_deref_mut()
-                && !cfg!(windows)
-                && self.math.is_none()
-                && fallback::needs_symbols(ch)
-                && !sm.contains(&ch)
-            {
-                sm.push(ch);
-            }
+        if !fallbacks.asked.contains(&ch) && !missing.contains(&ch) {
+            missing.push(ch);
+        }
+        if let Some(sm) = symbol_math.as_deref_mut()
+            && !cfg!(windows)
+            && math_unloaded
+            && fallback::needs_symbols(ch)
+            && !sm.contains(&ch)
+        {
+            sm.push(ch);
         }
     }
+}
+
+impl TextSystem {
 
     /// Loads the system fonts `text` needs and the active fonts lack, each the first time:
     /// a script's fallback (`fallback::SCRIPT_FONTS`), CJK fonts, math fonts, the colour emoji
@@ -70,17 +78,16 @@ impl TextSystem {
         if text.is_ascii() || !self.allows_system_fonts() {
             return;
         }
-        let locale = language.as_ref().map(|l| l.to_string());
+        let mut locale: Option<Option<String>> = None;
         let font_style = if style.italic { parley::FontStyle::Italic } else { parley::FontStyle::Normal };
         let attributes = Attributes::new(
             parley::fontique::FontWidth::NORMAL,
             font_style,
             parley::FontWeight::new(style.weight),
         );
-        let primary_ids = self.active_family_ids(style.family, false);
-        let mut primary_cov = FamilyCoverage::from_ids(primary_ids, attributes);
-        let mut mono_cov = (!mono_spans.is_empty() && style.family != rune_core::tok::Family::Mono)
-            .then(|| FamilyCoverage::from_ids(self.active_family_ids(style.family, true), attributes));
+        let has_mono_cov = !mono_spans.is_empty() && style.family != rune_core::tok::Family::Mono;
+        let mut primary_cov: Option<FamilyCoverage> = None;
+        let mut mono_cov: Option<FamilyCoverage> = None;
         #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
         let win_fast_enabled = self.windows_fast_path_dir().is_some();
         #[cfg(not(any(windows, all(test, not(target_arch = "wasm32")))))]
@@ -121,7 +128,7 @@ impl TextSystem {
         let (mut cjk_weights, mut msyh_upgrade) = (MsyhWeights::NONE, MsyhWeights::NONE);
         #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
         let (mut missing_segoe, mut segoe_upgrade) = (SegoeStyles::NONE, SegoeStyles::NONE);
-        let cjk_done = self.fallbacks.cjk.contains(&locale);
+        let mut cjk_done: Option<bool> = None;
         let mut route_cursor = 0usize;
         for (idx, ch) in text.char_indices() {
             if ch.is_ascii() {
@@ -132,10 +139,6 @@ impl TextSystem {
             }
             let route = routes.get(route_cursor).filter(|(r, _)| r.start <= idx).map(|(_, r)| *r);
             let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
-            let run_cov = match mono_cov.as_mut() {
-                Some(cov) if in_mono => cov,
-                _ => &mut primary_cov,
-            };
             let mut has_span_family = false;
             if !matches!(route, Some(fallback::Route::Emoji | fallback::Route::Keyboard)) {
                 if let Some((_, cov)) = span_covs.iter_mut().find(|(r, _)| r.start <= idx && idx < r.end) {
@@ -169,8 +172,19 @@ impl TextSystem {
                 continue;
             }
             if is_cjk(ch) {
-                if !has_span_family && run_cov.covers(&mut self.font_cx, ch) {
-                    continue;
+                if !has_span_family {
+                    let run_cov = if in_mono && has_mono_cov {
+                        mono_cov.get_or_insert_with(|| {
+                            FamilyCoverage::from_ids(self.active_family_ids(style.family, true), attributes)
+                        })
+                    } else {
+                        primary_cov.get_or_insert_with(|| {
+                            FamilyCoverage::from_ids(self.active_family_ids(style.family, false), attributes)
+                        })
+                    };
+                    if run_cov.covers(&mut self.font_cx, ch) {
+                        continue;
+                    }
                 }
                 // Check non-system CJK fallbacks actually registered in `cjk_families` (bundled
                 // fallback families and CJK-capable sans families shared with mono).
@@ -187,8 +201,12 @@ impl TextSystem {
                 if app_cov.covers(&mut self.font_cx, ch) {
                     continue;
                 }
+                let is_cjk_done = *cjk_done.get_or_insert_with(|| {
+                    let loc = locale.get_or_insert_with(|| language.as_ref().map(|l| l.to_string()));
+                    self.fallbacks.cjk.contains(&*loc)
+                });
                 // The language's own CJK font, the first time a text in it has CJK.
-                if !cjk_done && !cjk.contains(&ch) && cjk.len() < 64 {
+                if !is_cjk_done && !cjk.contains(&ch) && cjk.len() < 64 {
                     cjk.push(ch);
                     #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
                     if let Some(lookup) = span_lookup.as_mut() {
@@ -219,7 +237,7 @@ impl TextSystem {
                     }
                 } else {
                     #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
-                    if cjk_done
+                    if is_cjk_done
                         && check_msyh_upgrade
                         && let Some(lookup) = span_lookup.as_mut()
                     {
@@ -285,8 +303,19 @@ impl TextSystem {
                     FamilyCoverage::from_ids(self.keyboard_coverage_ids(apple_ui), attributes)
                 });
                 cov.covers(&mut self.font_cx, ch)
+            } else if !has_span_family {
+                let run_cov = if in_mono && has_mono_cov {
+                    mono_cov.get_or_insert_with(|| {
+                        FamilyCoverage::from_ids(self.active_family_ids(style.family, true), attributes)
+                    })
+                } else {
+                    primary_cov.get_or_insert_with(|| {
+                        FamilyCoverage::from_ids(self.active_family_ids(style.family, false), attributes)
+                    })
+                };
+                run_cov.covers(&mut self.font_cx, ch)
             } else {
-                !has_span_family && run_cov.covers(&mut self.font_cx, ch)
+                false
             };
             if covered {
                 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
@@ -333,13 +362,31 @@ impl TextSystem {
             }
         }
         // Check already-loaded emoji/math fonts before deciding whether any fallback work is needed.
-        if !emoji {
-            let loaded_emoji = self.emoji;
-            self.drain_uncovered(&mut emoji_chars, loaded_emoji.as_slice(), attributes, &mut missing, Some(&mut symbol_math_chars));
+        if !emoji && !emoji_chars.is_empty() {
+            drain_uncovered(
+                &mut self.font_cx,
+                &self.family_aliases,
+                &self.fallbacks,
+                self.math.is_none(),
+                &mut emoji_chars,
+                self.emoji.as_slice(),
+                attributes,
+                &mut missing,
+                Some(&mut symbol_math_chars),
+            );
         }
-        if !math {
-            let loaded_math: Vec<&'static str> = self.math.as_deref().unwrap_or(&[]).to_vec();
-            self.drain_uncovered(&mut math_chars, &loaded_math, attributes, &mut missing, None);
+        if !math && !math_chars.is_empty() {
+            drain_uncovered(
+                &mut self.font_cx,
+                &self.family_aliases,
+                &self.fallbacks,
+                false,
+                &mut math_chars,
+                self.math.as_deref().unwrap_or(&[]),
+                attributes,
+                &mut missing,
+                None,
+            );
         }
         #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
         let windows_upgrades_empty = msyh_upgrade.is_empty() && segoe_upgrade.is_empty();
@@ -356,6 +403,8 @@ impl TextSystem {
         {
             return;
         }
+        let locale = locale.unwrap_or_else(|| language.as_ref().map(|l| l.to_string()));
+        let cjk_done = cjk_done.unwrap_or_else(|| self.fallbacks.cjk.contains(&locale));
         // The first system font a launch loads, for its trace (`marks`).
         rune_core::marks::mark("text.fallback.begin");
         let _fallback = crate::profile::TextStageScope::enter(crate::profile::TextStage::SystemFallback);
@@ -389,13 +438,31 @@ impl TextSystem {
                 self.load_msyh_weights_maybe_async(msyh_upgrade);
             }
         }
-        if emoji && self.load_emoji_maybe_async() {
-            let loaded_emoji = self.emoji;
-            self.drain_uncovered(&mut emoji_chars, loaded_emoji.as_slice(), attributes, &mut missing, Some(&mut symbol_math_chars));
+        if emoji && self.load_emoji_maybe_async() && !emoji_chars.is_empty() {
+            drain_uncovered(
+                &mut self.font_cx,
+                &self.family_aliases,
+                &self.fallbacks,
+                self.math.is_none(),
+                &mut emoji_chars,
+                self.emoji.as_slice(),
+                attributes,
+                &mut missing,
+                Some(&mut symbol_math_chars),
+            );
         }
-        if math && self.load_math_maybe_async() {
-            let loaded_math: Vec<&'static str> = self.math.as_deref().unwrap_or(&[]).to_vec();
-            self.drain_uncovered(&mut math_chars, &loaded_math, attributes, &mut missing, None);
+        if math && self.load_math_maybe_async() && !math_chars.is_empty() {
+            drain_uncovered(
+                &mut self.font_cx,
+                &self.family_aliases,
+                &self.fallbacks,
+                false,
+                &mut math_chars,
+                self.math.as_deref().unwrap_or(&[]),
+                attributes,
+                &mut missing,
+                None,
+            );
         }
         #[cfg(windows)]
         self.finish_windows_missing(missing, locale.as_deref(), missing_segoe, segoe_upgrade, style, attributes);

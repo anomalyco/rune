@@ -325,13 +325,16 @@ fn sub_half_point_width_straddling_word_break_never_shares_stale_bucket() {
         }
         fn resize_view(s: &ResizeApp, _: &mut Cx<ResizeApp>) -> El {
             let k = Kit::neutral(true);
-            col().w(s.container_w).child(
-                CodeEditor::new(&s.code)
-                    .plain()
-                    .wrap(true)
-                    .rows(4)
-                    .on_edit(|s: &mut ResizeApp| &mut s.code)
-                    .build(&k),
+            col().child(
+                col().w(s.container_w).child(
+                    CodeEditor::new(&s.code)
+                        .label("Code")
+                        .plain()
+                        .wrap(true)
+                        .rows(4)
+                        .on_edit(|s: &mut ResizeApp| &mut s.code)
+                        .build(&k),
+                ),
             )
         }
         fn settle<S: 'static>(rt: &mut Runtime<S>, t: &mut f64) {

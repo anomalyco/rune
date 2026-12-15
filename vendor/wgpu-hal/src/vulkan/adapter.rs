@@ -2998,6 +2998,13 @@ impl super::Adapter {
                     .limits
                     .max_memory_allocation_count,
             ),
+            dedicated_device_images: core::sync::atomic::AtomicU32::new(0),
+            dedicated_device_image_cap: super::device::dedicated_device_image_cap(
+                self.phd_capabilities
+                    .properties
+                    .limits
+                    .max_memory_allocation_count,
+            ),
 
             texture_identity_factory: super::ResourceIdentityFactory::new(),
             texture_view_identity_factory: super::ResourceIdentityFactory::new(),

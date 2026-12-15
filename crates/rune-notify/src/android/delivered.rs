@@ -134,6 +134,61 @@ pub(crate) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'st
     crate::caught("a delivered-notifications callback", (), || cb(list));
 }
 
+fn remove_group_with_env(env: Env<'_>, group: &str) {
+    let Some((nm, arr)) = active_notifications(env) else {
+        return;
+    };
+    let Some(nm_cls) = env.get_object_class(&nm) else {
+        return;
+    };
+    let Some(cancel_m) = env.get_method_id(&nm_cls, c"cancel", c"(Ljava/lang/String;I)V") else {
+        return;
+    };
+    // SAFETY: `arr` is `StatusBarNotification[]`.
+    let len = unsafe { env.get_array_length(&arr) }.unwrap_or(0);
+    for i in 0..len {
+        // SAFETY: `arr` is `StatusBarNotification[]` and `0 <= i < len`.
+        let Some(sbn) = (unsafe { env.get_object_array_element(&arr, i) }) else {
+            continue;
+        };
+        let Some(sbn_cls) = env.get_object_class(&sbn) else {
+            continue;
+        };
+        let notif = env
+            .get_method_id(&sbn_cls, c"getNotification", c"()Landroid/app/Notification;")
+            // SAFETY: `getNotification` is zero-arg on `StatusBarNotification`.
+            .and_then(|m| unsafe { env.call_object_method(&sbn, m, &[]) });
+        let matches_group = notif
+            .as_ref()
+            .and_then(|n| read_notification_group(env, n))
+            .as_deref()
+            == Some(group);
+        if !matches_group {
+            continue;
+        }
+        let tag_obj = env
+            .get_method_id(&sbn_cls, c"getTag", c"()Ljava/lang/String;")
+            // SAFETY: `getTag` is zero-arg on `StatusBarNotification`.
+            .and_then(|m| unsafe { env.call_object_method(&sbn, m, &[]) });
+        let Some(id_int) = env
+            .get_method_id(&sbn_cls, c"getId", c"()I")
+            // SAFETY: `getId` is zero-arg on `StatusBarNotification`.
+            .and_then(|m| unsafe { env.call_int_method(&sbn, m, &[]) })
+        else {
+            continue;
+        };
+        let tag_raw = tag_obj.as_ref().map_or(ptr::null_mut(), LocalRef::obj);
+        // SAFETY: `cancel_m` takes `(String, int)` on `NotificationManager`; null `String` tag is valid.
+        unsafe {
+            env.call_void_method(
+                &nm,
+                cancel_m,
+                &[jvalue { l: tag_raw }, jvalue { i: id_int }],
+            );
+        }
+    }
+}
+
 pub(crate) fn remove_group(group: &str) {
     if group.is_empty() {
         return;
@@ -143,60 +198,6 @@ pub(crate) fn remove_group(group: &str) {
     };
     // SAFETY: `vm` is live for the process lifetime.
     unsafe {
-        with_env_void(vm, |env| {
-            let Some((nm, arr)) = active_notifications(env) else {
-                return;
-            };
-            let Some(nm_cls) = env.get_object_class(&nm) else {
-                return;
-            };
-            let Some(cancel_m) = env.get_method_id(&nm_cls, c"cancel", c"(Ljava/lang/String;I)V")
-            else {
-                return;
-            };
-            // SAFETY: `arr` is `StatusBarNotification[]`.
-            let len = unsafe { env.get_array_length(&arr) }.unwrap_or(0);
-            for i in 0..len {
-                // SAFETY: `arr` is `StatusBarNotification[]` and `0 <= i < len`.
-                let Some(sbn) = (unsafe { env.get_object_array_element(&arr, i) }) else {
-                    continue;
-                };
-                let Some(sbn_cls) = env.get_object_class(&sbn) else {
-                    continue;
-                };
-                let notif = env
-                    .get_method_id(&sbn_cls, c"getNotification", c"()Landroid/app/Notification;")
-                    // SAFETY: `getNotification` is zero-arg on `StatusBarNotification`.
-                    .and_then(|m| unsafe { env.call_object_method(&sbn, m, &[]) });
-                let matches_group = notif
-                    .as_ref()
-                    .and_then(|n| read_notification_group(env, n))
-                    .as_deref()
-                    == Some(group);
-                if !matches_group {
-                    continue;
-                }
-                let tag_obj = env
-                    .get_method_id(&sbn_cls, c"getTag", c"()Ljava/lang/String;")
-                    // SAFETY: `getTag` is zero-arg on `StatusBarNotification`.
-                    .and_then(|m| unsafe { env.call_object_method(&sbn, m, &[]) });
-                let Some(id_int) = env
-                    .get_method_id(&sbn_cls, c"getId", c"()I")
-                    // SAFETY: `getId` is zero-arg on `StatusBarNotification`.
-                    .and_then(|m| unsafe { env.call_int_method(&sbn, m, &[]) })
-                else {
-                    continue;
-                };
-                let tag_raw = tag_obj.as_ref().map_or(ptr::null_mut(), LocalRef::obj);
-                // SAFETY: `cancel_m` takes `(String, int)` on `NotificationManager`; null `String` tag is valid.
-                unsafe {
-                    env.call_void_method(
-                        &nm,
-                        cancel_m,
-                        &[jvalue { l: tag_raw }, jvalue { i: id_int }],
-                    );
-                }
-            }
-        });
+        with_env_void(vm, |env| remove_group_with_env(env, group));
     }
 }

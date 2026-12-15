@@ -94,7 +94,11 @@ fn probe_media_accepts_all_media_source_conversions() {
     assert_eq!(probe_media(MediaSource::File(PathBuf::from(missing))), via_method);
 }
 
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
+#[cfg(not(any(
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "windows", feature = "windows-media"),
+    target_os = "android"
+)))]
 #[test]
 fn unsupported_platform_returns_clean_error() {
     let err = MediaInfo::probe("clip.mp4").unwrap_err();
@@ -109,10 +113,10 @@ fn unsupported_platform_returns_clean_error() {
     assert!(!req_err.contains("super-secret-token"));
 }
 
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
 struct TempFile(PathBuf);
 
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
 impl TempFile {
     fn new(ext: &str, bytes: &[u8]) -> Self {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -127,7 +131,7 @@ impl TempFile {
     }
 }
 
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
 impl Drop for TempFile {
     fn drop(&mut self) {
         std::fs::remove_file(&self.0).ok();
@@ -135,7 +139,7 @@ impl Drop for TempFile {
 }
 
 /// Builds a valid uncompressed 16-bit PCM mono `RIFF`/`WAVE` buffer of `frames` silent samples.
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
 fn synthetic_pcm_wav(sample_rate: u32, frames: u32) -> Vec<u8> {
     let channels: u16 = 1;
     let bits_per_sample: u16 = 16;
@@ -221,7 +225,7 @@ fn macos_probes_synthetic_wav_concurrently_on_worker_threads() {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
 #[test]
 fn windows_rejects_headers_and_unsafe_or_missing_sources() {
     let header_err = super::Player::request("https://example.com/clip.mp4")
@@ -244,7 +248,7 @@ fn windows_rejects_headers_and_unsafe_or_missing_sources() {
     assert!(MediaInfo::probe(corrupt.path()).is_err());
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
 #[test]
 fn windows_probes_synthetic_wav_concurrently_on_worker_threads() {
     let wav = TempFile::new("wav", &synthetic_pcm_wav(44_100, 4_410));

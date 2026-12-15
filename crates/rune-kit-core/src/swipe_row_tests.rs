@@ -118,7 +118,11 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
 fn settle(rt: &mut Runtime<App>) {
     rt.frame(0.0);
     rt.settle_all();
-    rt.frame(1.0 / 60.0);
+    for _ in 0..30 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
 }
 
 fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
@@ -180,6 +184,7 @@ fn touch_full_swipe_emits_single_haptic_and_commits_first_action() {
 
     // Once the touch drag has claimed (and first-touch modality has switched), further moves and
     // commit-threshold haptics must stay strictly live-only with zero view rebuilds.
+    rt.check_live_only(false);
     SWIPE_VIEW_BUILDS.with(|c| c.set(0));
     rt.touch(1, TouchPhase::Moved, 265.0, 24.0, 0.10);
     rt.frame(1.0 / 60.0);
@@ -190,6 +195,7 @@ fn touch_full_swipe_emits_single_haptic_and_commits_first_action() {
     rt.frame(1.0 / 60.0);
     assert!(rt.take_haptics().is_empty(), "haptic latch must suppress repeats");
     assert_eq!(SWIPE_VIEW_BUILDS.with(Cell::get), 0, "full swipe moves must stay live-only");
+    rt.check_live_only(true);
 
     rt.touch(1, TouchPhase::Ended, 310.0, 24.0, 0.25);
     settle(&mut rt);

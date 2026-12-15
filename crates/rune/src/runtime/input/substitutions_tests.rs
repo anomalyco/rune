@@ -44,7 +44,7 @@ fn el_and_node_size_budgets_stay_untouched() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must stay packed at 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 144, "Node must stay packed at 144 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must stay packed at 136 bytes");
         assert!(std::mem::size_of::<crate::el::ElCold>() <= 160);
         assert!(std::mem::size_of::<crate::runtime::types::NodeCold>() <= 160);
         assert!(std::mem::size_of::<crate::el::Handlers>() <= 128);

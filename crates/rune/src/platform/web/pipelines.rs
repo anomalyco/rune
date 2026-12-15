@@ -68,8 +68,14 @@ pub(super) fn surface_render_format(
     srgb_blend: bool,
 ) -> Option<wgpu::TextureFormat> {
     let caps = surface.get_capabilities(&gpu.adapter);
-    let preferred = *caps.formats.first()?;
+    let default_format = *caps.formats.first()?;
     let backend = gpu.adapter.get_info().backend;
+    let preferred = super::web_math::resolve_preferred_surface_format(
+        default_format,
+        &caps.formats,
+        backend,
+        gpu.web_canvas_profile(),
+    );
     Some(super::web_math::select_surface_formats(preferred, &caps.formats, backend, srgb_blend).render)
 }
 

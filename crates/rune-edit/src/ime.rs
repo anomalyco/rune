@@ -1,6 +1,7 @@
 //! Input method events: what the platform's input method (dead keys, CJK, the emoji picker,
 //! dictation) composes, for the focused `text_input` or an app's own editor (`App::on_ime`);
 //! and a field's [`Composition`], stepped by those events.
+use std::borrow::Cow;
 use std::ops::Range;
 
 use zeroize::Zeroize;
@@ -89,8 +90,9 @@ impl ImeText {
     /// The word (UAX #29) around byte `at` of `text`, for reconversion with no selection.
     #[doc(hidden)]
     pub fn word_at(&self, at: usize) -> Range<usize> {
-        use unicode_segmentation::UnicodeSegmentation;
-        self.text.split_word_bound_indices().map(|(i, w)| i..i + w.len()).find(|r| r.start <= at && at < r.end && !self.text[r.clone()].trim().is_empty())
+        rune_text::segmenter::split_word_bound_indices(&self.text)
+            .map(|(i, w)| i..i + w.len())
+            .find(|r| r.start <= at && at < r.end && !self.text[r.clone()].trim().is_empty())
             .unwrap_or(at..at)
     }
 }
@@ -132,9 +134,9 @@ pub(super) enum Event<'a> {
 
 /// What a composition step asks of its field.
 #[derive(Debug, PartialEq)]
-pub(super) enum Effect {
-    /// Insert the committed text at the caret.
-    Commit(String),
+pub(super) enum Effect<'a> {
+    /// Insert the committed text at the caret (`Borrowed` from `Ime::Commit`, `Owned` on `Finish`).
+    Commit(Cow<'a, str>),
     /// Select this byte range of the text, for the input method to convert again.
     Select(Range<usize>),
 }
@@ -218,7 +220,7 @@ impl Composition {
 }
 
 /// Steps `composition`.
-pub(super) fn step(composition: &mut Composition, event: Event<'_>) -> Effects<Effect> {
+pub(super) fn step<'a>(composition: &mut Composition, event: Event<'a>) -> Effects<Effect<'a>> {
     let previous = std::mem::take(composition);
     match (previous, event) {
         (mut old, Event::Ime(Ime::Preedit(text, cursor, clauses))) => {
@@ -248,7 +250,7 @@ pub(super) fn step(composition: &mut Composition, event: Event<'_>) -> Effects<E
         }
         (mut old, Event::Ime(Ime::Commit(text))) => {
             wipe(&mut old);
-            Effects::one(Effect::Commit(text.clone()))
+            Effects::one(Effect::Commit(Cow::Borrowed(text.as_str())))
         }
         (Composition::Idle, Event::Ime(Ime::Select(range))) => {
             Effects::one(Effect::Select(range.clone()))
@@ -262,7 +264,7 @@ pub(super) fn step(composition: &mut Composition, event: Event<'_>) -> Effects<E
             *composition = old;
             Effects::none()
         }
-        (Composition::Composing(state), Event::Finish) => Effects::one(Effect::Commit(state.text)),
+        (Composition::Composing(state), Event::Finish) => Effects::one(Effect::Commit(Cow::Owned(state.text))),
         (Composition::Idle, Event::Finish) => Effects::none(),
         (mut old, Event::Cancel) => {
             wipe(&mut old);
@@ -404,9 +406,11 @@ impl crate::TextEdit {
         if self.secure { self.cancel_composition(); return false; }
         let mut finished = false;
         for effect in step(&mut self.composition, Event::Finish) {
-            if let Effect::Commit(mut s) = effect {
+            if let Effect::Commit(s) = effect {
                 self.commit_composed(&s);
-                s.zeroize();
+                if let Cow::Owned(mut owned) = s {
+                    owned.zeroize();
+                }
                 finished = true;
             }
         }

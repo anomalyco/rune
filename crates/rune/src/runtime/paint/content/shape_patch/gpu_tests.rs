@@ -121,6 +121,13 @@ fn arm_loop_inline_partial_draw_with_open_layer_and_tree_order_shape_splice() {
     }
 
     let size = (128u32, 80u32);
+    // Warm GPU pipelines before starting `wall_start` so shader compilation cannot trip `MAX_GAP`.
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut fresh_renderers = [
+        Renderer::new(&gpu.device, OFFSCREEN_FORMAT),
+        Renderer::new(&gpu.device, OFFSCREEN_FORMAT),
+    ]
+    .into_iter();
     let rev = Rc::new(Cell::new(0u64));
     let mut rt = Runtime::new(
         GpuState {
@@ -142,7 +149,7 @@ fn arm_loop_inline_partial_draw_with_open_layer_and_tree_order_shape_splice() {
             .any(|q| q.params[1] == KIND_LAYER)
     );
 
-    let render_whole = |rev_val: u64, clocks: &[f64], expected: &[Instance]| -> Vec<u8> {
+    let mut render_whole = |rev_val: u64, steps: &[(f64, f64)], expected: &[Instance]| -> Vec<u8> {
         let mut ref_rt = Runtime::new(
             GpuState {
                 rev: Rc::new(Cell::new(rev_val)),
@@ -153,15 +160,18 @@ fn arm_loop_inline_partial_draw_with_open_layer_and_tree_order_shape_splice() {
         );
         ref_rt.set_system_reduced_motion(false);
         ref_rt.frame(0.0);
-        for &clk in clocks {
+        for &(clk, t) in steps {
             ref_rt.core_mut().set_loop_check_clock(clk);
+            ref_rt.core_mut().paint.keep.cycles.check_t = Some(t);
             ref_rt.frame(DT);
         }
         assert_eq!(
             bytemuck::cast_slice::<Instance, u8>(expected),
             bytemuck::cast_slice::<Instance, u8>(&ref_rt.core().instances),
         );
-        let mut fresh = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let mut fresh = fresh_renderers
+            .next()
+            .unwrap_or_else(|| Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
         let (tex, tv, rb) = make_offscreen_target(&gpu.device, "shape-splice-layer-whole", size);
         let clear = ref_rt.clear_color();
         fresh.set_fade_stops(ref_rt.fade_stops());
@@ -178,8 +188,6 @@ fn arm_loop_inline_partial_draw_with_open_layer_and_tree_order_shape_splice() {
         fresh.submit(&gpu.queue, enc);
         rb.read(&gpu.device)
     };
-
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let draw = |renderer: &mut Renderer,
                 rt: &mut Runtime<GpuState>,
                 looped: Option<&Vec<u32>>|
@@ -227,10 +235,10 @@ fn arm_loop_inline_partial_draw_with_open_layer_and_tree_order_shape_splice() {
     let (_, d1) = draw(&mut renderer, &mut rt, None);
     assert!(d1.is_err());
 
-    let mut clocks = Vec::new();
+    let mut steps = Vec::new();
     for step in 1..=3 {
         let p = rt.core_mut().loop_step(DT).expect("prime loop_step");
-        clocks.push(rt.core().clock);
+        steps.push((rt.core().clock, rt.core().t));
         let (_, d) = draw(&mut renderer, &mut rt, Some(&p));
         if step <= 2 {
             assert_eq!(d, Ok(KeptDraw::Whole));
@@ -245,18 +253,18 @@ fn arm_loop_inline_partial_draw_with_open_layer_and_tree_order_shape_splice() {
         .core_mut()
         .loop_step(DT)
         .expect("rev-1 open-layer splice in loop_step");
-    clocks.push(rt.core().clock);
+    steps.push((rt.core().clock, rt.core().t));
 
     let p6 = rt
         .core_mut()
         .loop_step(DT)
         .expect("clean recovery tick after missed open-layer splice");
-    clocks.push(rt.core().clock);
+    steps.push((rt.core().clock, rt.core().t));
     let (px6, d6) = draw(&mut renderer, &mut rt, Some(&p6));
     assert_eq!(d6, Ok(KeptDraw::Partial));
     assert_eq!(
         px6,
-        render_whole(1, &clocks, &rt.core().instances),
+        render_whole(1, &steps, &rt.core().instances),
         "missed-drawable open-layer rev-1 splice must recover pixel-identically"
     );
 
@@ -266,12 +274,12 @@ fn arm_loop_inline_partial_draw_with_open_layer_and_tree_order_shape_splice() {
         .core_mut()
         .loop_step(DT)
         .expect("live rev-2 open-layer splice in loop_step");
-    clocks.push(rt.core().clock);
+    steps.push((rt.core().clock, rt.core().t));
     let (px7, d7) = draw(&mut renderer, &mut rt, Some(&p7));
     assert_eq!(d7, Ok(KeptDraw::Partial));
     assert_eq!(
         px7,
-        render_whole(2, &clocks, &rt.core().instances),
+        render_whole(2, &steps, &rt.core().instances),
         "live rev-2 open-layer splice must match fresh render pixel-identically"
     );
 }
@@ -331,6 +339,7 @@ fn arm_cycle_recomputes_cull_after_paint_cycle_tick_shape_expands_over_dot() {
     }
 
     let size = (128u32, 64u32);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let rev = Rc::new(Cell::new(0u64));
     let mut rt = Runtime::new(
         CycleGpuState {
@@ -383,8 +392,6 @@ fn arm_cycle_recomputes_cull_after_paint_cycle_tick_shape_expands_over_dot() {
         fresh.submit(&gpu.queue, enc);
         rb.read(&gpu.device)
     };
-
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let draw_step = |renderer: &mut Renderer,
                      rt: &mut Runtime<CycleGpuState>,
                      use_cycle: bool|

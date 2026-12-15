@@ -11,7 +11,9 @@ pub use objc2_io_surface::IOSurfaceRef;
 use super::*;
 use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFString, CFType};
 use objc2_core_video::*;
-use objc2_metal::{MTLPixelFormat, MTLTextureType};
+use objc2_metal::MTLPixelFormat;
+#[cfg(feature = "wgpu-metal-fallback")]
+use objc2_metal::MTLTextureType;
 use std::ptr::{NonNull, null_mut};
 
 /// A retained, immutable CVPixelBuffer, normally supplied by VideoToolbox's output callback.
@@ -545,39 +547,60 @@ impl Drop for PlaneOwner {
 }
 impl Importer {
     pub fn new(device: &wgpu::Device) -> Result<Self, String> {
-        let mut raw = null_mut();
-        let mut create = |metal: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>| {
-            // SAFETY: `metal` is a live `MTLDevice` and `raw` is a valid out-pointer.
-            check(unsafe { CVMetalTextureCache::create(None, None, metal, None, NonNull::from(&mut raw)) }, "CVMetalTextureCacheCreate")
-        };
-        // SAFETY: only borrows the underlying `MTLDevice` to create the `CVMetalTextureCache`; no HAL state is mutated.
-        let native = if let Some(metal) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
-            create(metal.raw_device())?;
-            false
-        } else {
-            #[cfg(feature = "metal-backend")]
-            let Some(metal) = rune_gpu::metal::raw_device(device) else {
-                return Err("NativeSurface needs a Metal device".into());
+        #[cfg(not(any(feature = "metal-backend", feature = "wgpu-metal-fallback")))]
+        {
+            let _ = device;
+            Err("NativeSurface needs Metal (enable `metal-backend` or `wgpu-metal-fallback`)".into())
+        }
+        #[cfg(any(feature = "metal-backend", feature = "wgpu-metal-fallback"))]
+        {
+            let mut raw = null_mut();
+            let mut create = |metal: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>| {
+                // SAFETY: `metal` is a live `MTLDevice` and `raw` is a valid out-pointer.
+                check(unsafe { CVMetalTextureCache::create(None, None, metal, None, NonNull::from(&mut raw)) }, "CVMetalTextureCacheCreate")
             };
-            #[cfg(not(feature = "metal-backend"))]
-            return Err("NativeSurface needs wgpu's Metal backend".into());
-            #[cfg(feature = "metal-backend")]
-            {
-                create(metal)?;
-                true
-            }
-        };
-        // SAFETY: `CVMetalTextureCache::create` returned 0 and transferred ownership of a retained `CVMetalTextureCache` in `raw`.
-        let cache = unsafe { CFRetained::from_raw(NonNull::new(raw).ok_or("null texture cache")?) };
-        Ok(Self {
-            cache,
-            device: device.clone(),
-            native,
-            pending_wake: std::sync::atomic::AtomicBool::new(false),
-            evicted: Vec::new(),
-            #[cfg(test)]
-            live_planes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        })
+            let native = {
+                #[cfg(feature = "wgpu-metal-fallback")]
+                // SAFETY: only borrows the underlying `MTLDevice` to create the `CVMetalTextureCache`; no HAL state is mutated.
+                let wgpu_metal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() };
+                #[cfg(feature = "wgpu-metal-fallback")]
+                if let Some(metal) = wgpu_metal {
+                    create(metal.raw_device())?;
+                    false
+                } else {
+                    #[cfg(feature = "metal-backend")]
+                    let Some(metal) = rune_gpu::metal::raw_device(device) else {
+                        return Err("NativeSurface needs a Metal device".into());
+                    };
+                    #[cfg(not(feature = "metal-backend"))]
+                    return Err("NativeSurface needs wgpu's Metal backend".into());
+                    #[cfg(feature = "metal-backend")]
+                    {
+                        create(metal)?;
+                        true
+                    }
+                }
+                #[cfg(not(feature = "wgpu-metal-fallback"))]
+                {
+                    let Some(metal) = rune_gpu::metal::raw_device(device) else {
+                        return Err("NativeSurface needs a Metal device".into());
+                    };
+                    create(metal)?;
+                    true
+                }
+            };
+            // SAFETY: `CVMetalTextureCache::create` returned 0 and transferred ownership of a retained `CVMetalTextureCache` in `raw`.
+            let cache = unsafe { CFRetained::from_raw(NonNull::new(raw).ok_or("null texture cache")?) };
+            Ok(Self {
+                cache,
+                device: device.clone(),
+                native,
+                pending_wake: std::sync::atomic::AtomicBool::new(false),
+                evicted: Vec::new(),
+                #[cfg(test)]
+                live_planes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            })
+        }
     }
     pub fn mark_wake(&self) {
         self.pending_wake.store(true, Ordering::Release);
@@ -654,23 +677,31 @@ impl Importer {
             if self.native {
                 return Ok(rune_gpu::metal::texture_from_raw(texture, &desc, std::sync::Arc::new(owner)));
             }
-            // SAFETY: `texture` comes from this Metal device's `CVMetalTextureCache` with matching format/dimensions,
-            // and `owner` keeps the `CVMetalTexture` and `PixelBuffer` alive until dropped.
-            let hal = unsafe {
-                wgpu::hal::metal::Device::texture_from_raw(
-                    texture,
-                    format,
-                    MTLTextureType::Type2D,
-                    1,
-                    1,
-                    wgpu::hal::CopyExtent { width, height, depth: 1 },
-                    Some(Box::new(move || drop(owner))),
-                )
-            };
-            // SAFETY: the raw texture comes from this device's CV cache and exactly matches `desc`.
-            Ok(unsafe {
-                self.device.create_texture_from_hal::<wgpu::hal::api::Metal>(hal, &desc, wgpu::TextureUses::RESOURCE)
-            })
+            #[cfg(feature = "wgpu-metal-fallback")]
+            {
+                // SAFETY: `texture` comes from this Metal device's `CVMetalTextureCache` with matching format/dimensions,
+                // and `owner` keeps the `CVMetalTexture` and `PixelBuffer` alive until dropped.
+                let hal = unsafe {
+                    wgpu::hal::metal::Device::texture_from_raw(
+                        texture,
+                        format,
+                        MTLTextureType::Type2D,
+                        1,
+                        1,
+                        wgpu::hal::CopyExtent { width, height, depth: 1 },
+                        Some(Box::new(move || drop(owner))),
+                    )
+                };
+                // SAFETY: the raw texture comes from this device's CV cache and exactly matches `desc`.
+                Ok(unsafe {
+                    self.device.create_texture_from_hal::<wgpu::hal::api::Metal>(hal, &desc, wgpu::TextureUses::RESOURCE)
+                })
+            }
+            #[cfg(not(feature = "wgpu-metal-fallback"))]
+            {
+                let _ = (texture, owner, desc);
+                Err("NativeSurface requires `wgpu-metal-fallback` on non-native wgpu Metal devices".into())
+            }
         };
         let textures = match format {
             Format::Bgra => {

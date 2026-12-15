@@ -412,7 +412,7 @@ fn nested_horizontal_scroll_x_and_per_axis_scroll_xy_and_memo_updates() {
             .key("outer")
             .size(300.0, 100.0)
             .scroll_x()
-            .child(memo("inner-x", b, move || {
+            .child(memo("inner", b, move || {
                 row()
                     .key("inner")
                     .size(900.0, 100.0)

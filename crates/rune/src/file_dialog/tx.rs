@@ -60,6 +60,7 @@ impl Tx {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_many), tx); }
         });
+        register_file_dialog();
         self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind: FileDialogKind::Open,
             multiple: true,
@@ -83,6 +84,7 @@ impl Tx {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_save_choice), tx); }
         });
+        register_file_dialog();
         self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind: FileDialogKind::Save,
             multiple: false,
@@ -97,6 +99,7 @@ impl Tx {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn save_file_any(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(FileDialogResult, &mut Tx) + 'static) {
         let on_answer: AnswerFn = Box::new(move |_, result, tx| on_answer(result.map(DialogAnswer::into_single), tx));
+        register_file_dialog();
         self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind: FileDialogKind::Save,
             multiple: false,
@@ -114,6 +117,46 @@ impl Tx {
         self.file_dialog(FileDialogKind::Folder, options, on_answer);
     }
 
+    /// [`Tx::open_folder`] with multiple selection enabled: the user can pick several existing
+    /// folders in one dialog. `on_answer` receives `Ok(Some(paths))` with every chosen folder,
+    /// `Ok(None)` on cancellation (or when the window or overlay hides or closes), or an error
+    /// when no dialog could show. `options`' title and directory apply; its filters and file name
+    /// don't. In headless `--tree` output `fileDialog` includes `"kind": "folder"` and
+    /// `"multiple": true`, and scripts answer it with `{"type": "file-dialog", "paths": [...]}`
+    /// or `{"type": "file-dialog-cancel"}`.
+    ///
+    /// ```
+    /// # use std::path::PathBuf;
+    /// # use rune::{FileDialogOptions, Tx, el};
+    /// # struct App { error: Option<String> }
+    /// # impl App { fn add_folders(&mut self, _: Vec<PathBuf>) {} }
+    /// # let _ = el()
+    /// .on_press(|_: &mut App, tx: &mut Tx| {
+    ///     let options = FileDialogOptions { title: "Add Folders".into(), ..Default::default() };
+    ///     tx.open_folders(options, |s: &mut App, result, _| match result {
+    ///         Ok(Some(paths)) => s.add_folders(paths),
+    ///         Ok(None) => {}
+    ///         Err(e) => s.error = Some(e.to_string()),
+    ///     });
+    /// })
+    /// # ;
+    /// ```
+    pub fn open_folders<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogFilesResult, &mut Tx) + 'static) {
+        let on_answer: AnswerFn = Box::new(move |s, result, tx| {
+            // None once the playground has dropped the stage that asked.
+            if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_many), tx); }
+        });
+        register_file_dialog();
+        self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
+            kind: FileDialogKind::Folder,
+            multiple: true,
+            handles: false,
+            options,
+            photos: None,
+            on_answer,
+        })))));
+    }
+
     /// Show an Open dialog that delivers a platform-neutral [`FileHandle`] instead of a
     /// `PathBuf`, so the same code works on desktop hosts, web (`<input type="file">`), and
     /// document-provider platforms such as Android SAF without copying into app cache.
@@ -127,6 +170,7 @@ impl Tx {
         let on_answer: AnswerFn = Box::new(move |s, result, tx| {
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_handles), tx); }
         });
+        register_file_dialog();
         self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind: FileDialogKind::Open,
             multiple: true,
@@ -147,6 +191,7 @@ impl Tx {
         let on_answer: AnswerFn = Box::new(move |s, result, tx| {
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_handle), tx); }
         });
+        register_file_dialog();
         self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind,
             multiple: false,
@@ -162,6 +207,7 @@ impl Tx {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_single), tx); }
         });
+        register_file_dialog();
         self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind,
             multiple: false,

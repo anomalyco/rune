@@ -39,7 +39,7 @@ impl NativeDisplayId {
     }
 
     #[inline]
-    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions, test))), allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
     pub(crate) const fn virtual_id(self) -> i64 {
         match self {
             Self::MacOS(n) | Self::X11Crtc(n) | Self::X11Output(n) | Self::Wayland(n) => n as i64,
@@ -107,7 +107,7 @@ impl DisplayId {
     /// Numeric display ID for headless virtual-desktop matching (`VirtualDisplay::id`): matches
     /// either a synthetic ID or a live monitor's native ID.
     #[inline]
-    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions, test))), allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
     pub(crate) fn virtual_id(&self) -> Option<i64> {
         match &self.0 {
             DisplayIdInner::Synthetic(id) => i64::try_from(*id).ok(),
@@ -653,13 +653,6 @@ pub(crate) fn place_at_pointer(
         }
         _ => (max_x / 2.0, max_y / 2.0),
     }
-}
-
-/// Clamps an overlay of logical `size` anchored at `pointer` + `offset` inside logical `area`.
-/// Falls back to centering inside `area` when `pointer` is absent or non-finite.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn clamp_at_pointer(size: (f32, f32), offset: (f32, f32), pointer: Option<(f32, f32)>, area: (f32, f32)) -> (f32, f32) {
-    place_at_pointer(size, offset, pointer, area, PointerEdgePolicy::Clamp)
 }
 
 /// Bounds in logical points, local to a display, using `pointer` (in the same local logical space)

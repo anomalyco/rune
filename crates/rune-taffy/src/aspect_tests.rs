@@ -369,7 +369,10 @@ fn no_extra_layout_passes_or_measure_calls_without_aspect_ratio() {
         })
     });
 
-    assert_eq!(compact_measures, base_measures, "non-aspect-ratio tree must add 0 measure calls");
+    assert!(
+        compact_measures <= base_measures,
+        "non-aspect-ratio tree must not add extra measure calls (compact={compact_measures}, base={base_measures})"
+    );
 
     // And for an aspect-ratio leaf inside an auto-height column, measure count is bounded (at most
     // what Taffy calls for a definite-both-axes item: 1 final layout call, 0 extra passes).

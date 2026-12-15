@@ -16,10 +16,10 @@ fn wgpu_metal() -> (wgpu::Device, wgpu::Queue) {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::METAL;
     let instance = wgpu::Instance::new(descriptor);
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let adapter = rune_core::task::block_on(instance.request_adapter(&Default::default())).unwrap();
     // The iOS simulator passes fewer inter-stage variables than wgpu's defaults ask for.
     let desc = wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() };
-    pollster::block_on(adapter.request_device(&desc)).unwrap()
+    rune_core::task::block_on(adapter.request_device(&desc)).unwrap()
 }
 
 fn texture(device: &wgpu::Device, format: wgpu::TextureFormat, (width, height): (u32, u32), usage: wgpu::TextureUsages) -> wgpu::Texture {
@@ -253,7 +253,7 @@ fn immediate_scene(device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8> {
 
 #[test]
 fn immediates_match_wgpus_pixel_for_pixel() {
-    let adapter = pollster::block_on(instance().request_adapter(&Default::default())).unwrap();
+    let adapter = rune_core::task::block_on(instance().request_adapter(&Default::default())).unwrap();
     assert!(adapter.features().contains(wgpu::Features::IMMEDIATES));
     assert_eq!(adapter.limits().max_immediate_size, 4096, "what setVertexBytes takes");
     assert_eq!(adapter.limits().max_texture_array_layers, 2048, "Metal Apple/Mac 2 family array layer limit");
@@ -261,9 +261,9 @@ fn immediates_match_wgpus_pixel_for_pixel() {
     let pixels = immediate_scene(&device, &queue);
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::METAL;
-    let theirs = pollster::block_on(wgpu::Instance::new(descriptor).request_adapter(&Default::default())).unwrap();
+    let theirs = rune_core::task::block_on(wgpu::Instance::new(descriptor).request_adapter(&Default::default())).unwrap();
     let desc = wgpu::DeviceDescriptor { required_features: wgpu::Features::IMMEDIATES, required_limits: theirs.limits(), ..Default::default() };
-    let (wgpu_device, wgpu_queue) = pollster::block_on(theirs.request_device(&desc)).unwrap();
+    let (wgpu_device, wgpu_queue) = rune_core::task::block_on(theirs.request_device(&desc)).unwrap();
     let want = immediate_scene(&wgpu_device, &wgpu_queue);
     let at = |x: u32, y: u32| (y * 256 + x * 4) as usize;
     assert_ne!(pixels[at(10, 6)..at(10, 6) + 4], [26, 51, 77, 255], "the first quad drew");
@@ -536,16 +536,17 @@ fn adapters_are_the_ones_wgpu_picks() {
     let theirs = wgpu::Instance::new(descriptor);
     for power_preference in [wgpu::PowerPreference::LowPower, wgpu::PowerPreference::HighPerformance] {
         let options = wgpu::RequestAdapterOptions { power_preference, ..Default::default() };
-        let name = |instance: &wgpu::Instance| pollster::block_on(instance.request_adapter(&options)).unwrap().get_info().name;
+        let name = |instance: &wgpu::Instance| rune_core::task::block_on(instance.request_adapter(&options)).unwrap().get_info().name;
         assert_eq!(name(&ours), name(&theirs), "{power_preference:?}");
     }
-    let count = |instance: &wgpu::Instance| pollster::block_on(instance.enumerate_adapters(wgpu::Backends::METAL)).len();
+    let count = |instance: &wgpu::Instance| rune_core::task::block_on(instance.enumerate_adapters(wgpu::Backends::METAL)).len();
     assert_eq!(count(&ours), count(&theirs));
 }
 
 /// Any command buffer of a submission that fails loses a stock wgpu Metal device (the vendored
 /// wgpu-hal), not only the last: here the internal one that waits for an event nothing signals,
 /// which Metal times out after about 5 s, while the submission's own work completes.
+#[cfg(feature = "wgpu-metal-fallback")]
 #[allow(unsafe_code)]
 fn a_failed_command_buffer_loses_a_stock_wgpu_metal_device() {
     use objc2_metal::MTLDevice;
@@ -727,11 +728,10 @@ fn metal_surface_configure_preserves_layer_colorspace() {
     layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
     let tagged = layer.colorspace();
     let instance = super::instance();
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: `layer` outlives `surface`.
-    let surface = unsafe { instance.create_surface_unsafe(target) }.expect("MetalSurface");
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
-    let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
+    let surface = unsafe { crate::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("MetalSurface");
+    let adapter = rune_core::task::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
+    let (device, _queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
     let mut config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format: wgpu::TextureFormat::Bgra8Unorm,
@@ -777,11 +777,10 @@ fn metal_surface_configure_sets_maximum_drawable_count_from_frame_latency() {
     let layer = CAMetalLayer::new();
     assert!(layer.superlayer().is_none(), "off-screen layer is never attached to a window");
     let instance = super::instance();
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: `layer` outlives `surface`.
-    let surface = unsafe { instance.create_surface_unsafe(target) }.expect("MetalSurface");
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
-    let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
+    let surface = unsafe { crate::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("MetalSurface");
+    let adapter = rune_core::task::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
+    let (device, _queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
     let mut config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format: wgpu::TextureFormat::Bgra8Unorm,
@@ -812,10 +811,9 @@ fn metal_surface_configure_supports_extended_srgb_linear() {
     use objc2_quartz_core::CAMetalLayer;
     let layer = CAMetalLayer::new();
     let instance = super::instance();
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: `layer` outlives `surface`.
-    let surface = unsafe { instance.create_surface_unsafe(target) }.expect("MetalSurface");
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
+    let surface = unsafe { crate::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("MetalSurface");
+    let adapter = rune_core::task::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
     let caps = surface.get_capabilities(&adapter);
     let f16_caps = caps
         .format_capabilities
@@ -830,7 +828,7 @@ fn metal_surface_configure_supports_extended_srgb_linear() {
         .expect("Bgra8Unorm capability");
     assert!(!bgra_caps.color_spaces.contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR));
 
-    let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
+    let (device, _queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
     let mut config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format: wgpu::TextureFormat::Rgba16Float,
@@ -869,7 +867,7 @@ fn an_empty_metallib_is_refused() {
 #[test]
 fn record_lost_is_idempotent_and_enqueues_lost_callback_ahead_of_pending_work() {
     let (device, _queue) = gpu();
-    let order = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let order = Arc::new(rune_core::sync::Mutex::new(Vec::<String>::new()));
     let o_lost = order.clone();
     device.set_device_lost_callback(move |reason, msg| {
         o_lost.lock().push(format!("lost:{reason:?}:{msg}"));

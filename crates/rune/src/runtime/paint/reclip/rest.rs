@@ -294,6 +294,7 @@ impl PaintState {
         vb(&self.inh_scratch) + vb(&self.inh_clips) + vb(&self.inh_cold) + vb(&self.drawn)
             + vb(&self.drawn_scale) + self.seen.heap_bytes()
             + vb(&self.row_dy) + vb(&self.row_h) + vb(&self.row_mask)
+            + vb(&self.row_phase_pt) + vb(&self.row_after_phase_pt) + vb(&self.row_dy_exact)
             + vb(&self.element_shaders) + vb(&self.layer_masks) + vb(&self.layer_motion_blurs)
             + vb(&self.layer_scroll_fade_blurs) + vb(&self.layer_drop_shadows) + vb(&self.backdrop_filters) + vb(&self.presence_blur_cohort) + vb(&self.open_sfb_exempt)
             + vb(&self.turn_scratch) + vb(&self.unturned_drawn) + vb(&self.self_origin_delta)
@@ -305,15 +306,22 @@ impl PaintState {
             + vb(&self.piece_spans_scratch) + vb(&self.pill_icons_scratch) + vb(&self.pill_images_scratch)
             + vb(&self.bare_scratch) + vb(&self.bare_all_scratch) + vb(&self.pages_scratch)
             + vb(&self.quad_inst_scratch) + vb(&self.extra_carets_scratch) + vb(&self.selection_rect_indices) + vb(&self.layer_scratch)
+            + vb(&self.isolated_node_scratch) + vb(&self.isolated_layers_scratch)
             + self.cache_live_scratch.heap_bytes() + self.cache_check_scratch.heap_bytes()
             + vb(&self.cache_paint_scratch) + self.cache_inside_scratch.heap_bytes()
             + vb(&self.materials) + vb(&self.web_images) + vb(&self.native_views)
             + vb(&self.ca_dot_candidates) + vb(&self.host_dot_cycles)
             + vb(&self.wayland_material_blurs) + vb(&self.material_fallbacks)
-            + vb(&self.icon_aprons) + vb(&self.pixel_probes)
+            + vb(&self.icon_aprons) + {
+                #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+                { vb(&self.pixel_probes) }
+                #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+                { 0 }
+            }
             + win_mat + self.paint_rank.as_ref().map_or(0, vb)
             + mb(&self.icon_anim_clocks) + mb(&self.edge_top) + mb(&self.static_scales)
             + mb(&self.last_anchor_targets) + mb(&self.node_caches) + mb(&self.text_rows)
+            + self.fast.retained_bytes() + self.gradient_glyphs.retained_bytes()
             + unresolved_tbl + unresolved_str
     }
 
@@ -324,12 +332,14 @@ impl PaintState {
         use crate::runtime::paint::state::BitVec;
         self.keep.release_hidden();
         self.text_quads.clear();
+        self.clear_isolated_caches();
         self.gradient_glyphs.clear();
         self.fast.release_hidden();
         self.inh_scratch = Vec::new();
         self.inh_clips = Vec::new();
         self.inh_cold = Vec::new();
         self.drawn = Vec::new();
+        self.bump_drawn_gen();
         self.element_shaders = Vec::new();
         self.layer_masks = Vec::new();
         self.layer_motion_blurs = Vec::new();
@@ -341,6 +351,9 @@ impl PaintState {
         self.row_dy = Vec::new();
         self.row_h = Vec::new();
         self.row_mask = Vec::new();
+        self.row_phase_pt = Vec::new();
+        self.row_after_phase_pt = Vec::new();
+        self.row_dy_exact = Vec::new();
         self.drawn_scale = Vec::new();
         self.seen = BitVec::new();
         self.turn_scratch = Vec::new();
@@ -395,7 +408,8 @@ impl PaintState {
         self.material_fallbacks = Vec::new();
         self.paint_rank = None;
         self.icon_aprons = Vec::new();
-        self.pixel_probes = Vec::new();
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+        { self.pixel_probes = Vec::new(); }
         self.sync_paint_gauge(0, 0);
     }
 }
@@ -425,6 +439,9 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     shrink_live_vec(&mut ps.presence_blur_cohort, 16, idle_rest);
     shrink_live_vec(&mut ps.open_sfb_exempt, 8, idle_rest);
     for v in [&mut ps.row_dy, &mut ps.row_h, &mut ps.row_mask, &mut ps.drawn_scale] {
+        shrink_live_vec(v, 64, idle_rest);
+    }
+    for v in [&mut ps.row_phase_pt, &mut ps.row_after_phase_pt, &mut ps.row_dy_exact] {
         shrink_live_vec(v, 64, idle_rest);
     }
     ps.edge_top.retain(|id, _| tree.node_index.contains_key(id));
@@ -475,6 +492,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     shrink_live_vec(&mut ps.wayland_material_blurs, 16, idle_rest);
     shrink_live_vec(&mut ps.material_fallbacks, 16, idle_rest);
     shrink_live_vec(&mut ps.icon_aprons, 16, idle_rest);
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     shrink_live_vec(&mut ps.pixel_probes, 16, idle_rest);
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     shrink_live_vec(&mut ps.windows_material_draws, 16, idle_rest);

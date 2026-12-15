@@ -613,8 +613,8 @@ fn repeated_identical_placeholder_images_do_not_misdetect_scroll_shift() {
                 };
                 out.push(image_tile(x, y + 4.0, 252.0, 232.0, 0.0, uv, vp_clip));
                 if is_unique {
-                    let y0 = (y + 4.0).max(0.0).min(1920.0) as u32;
-                    let y1 = (y + 236.0).max(0.0).min(1920.0) as u32;
+                    let y0 = (y + 4.0).clamp(0.0, 1920.0) as u32;
+                    let y1 = (y + 236.0).clamp(0.0, 1920.0) as u32;
                     if y1 > y0 {
                         unique_rects.push([x as u32, y0, (x + 252.0) as u32, y1]);
                     }

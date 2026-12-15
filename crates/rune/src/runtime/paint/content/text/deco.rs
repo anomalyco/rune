@@ -519,12 +519,14 @@ impl RuntimeCore {
             let px_r = (pi.px as f32 * raster).round().max(1.0) as u32;
             let mut rect = [at[0], at[1], drawn, drawn];
             let icon_o = inline(pi.start, &mut rect);
-            IconPaint {
-                text: &mut self.text, paint: &mut self.paint, instances: &mut self.instances,
-                reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
-                t: self.t, time_scale: self.time_scale, node_id, o: icon_o, srgb, clip, fade,
-            }
-            .inline(pi.icon, px_r, drawn, [rect[0], rect[1]], pill_fg, rate, playback, scope_id);
+            crate::runtime::hooks::paint_inline_icon(
+                IconPaint {
+                    text: &mut self.text, paint: &mut self.paint, instances: &mut self.instances,
+                    reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
+                    t: self.t, time_scale: self.time_scale, node_id, o: icon_o, srgb, clip, fade,
+                },
+                pi.icon, px_r, drawn, [rect[0], rect[1]], pill_fg, rate, playback, scope_id,
+            );
         }
         self.paint.pill_icons_scratch.clear();
         let invert_inline = self.host.system_invert_colors
@@ -581,12 +583,14 @@ impl RuntimeCore {
             let px_r = (px[0] * raster).round().max(1.0) as u32;
             let mut rect = [at[0] + glide[0], at[1] + glide[1], drawn[0], drawn[1]];
             let icon_o = inline(pill.start, &mut rect);
-            IconPaint {
-                text: &mut self.text, paint: &mut self.paint, instances: &mut self.instances,
-                reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
-                t: self.t, time_scale: self.time_scale, node_id, o: icon_o, srgb, clip, fade,
-            }
-            .inline(icon, px_r, drawn[0], [rect[0], rect[1]], pill_fg, rate, playback, scope_id);
+            crate::runtime::hooks::paint_inline_icon(
+                IconPaint {
+                    text: &mut self.text, paint: &mut self.paint, instances: &mut self.instances,
+                    reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
+                    t: self.t, time_scale: self.time_scale, node_id, o: icon_o, srgb, clip, fade,
+                },
+                icon, px_r, drawn[0], [rect[0], rect[1]], pill_fg, rate, playback, scope_id,
+            );
         }
         self.paint.bare_all_scratch.clear();
         leaf.inline_image_wake = inline_image_wake;

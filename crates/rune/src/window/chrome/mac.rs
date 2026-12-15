@@ -69,7 +69,7 @@ pub fn style_mask_full_screen(window: &Window) -> bool {
 
 /// Initial full-screen transition state for a freshly attached macOS window. Adopted panels stay
 /// `Windowed`.
-pub fn initial_full_screen_state(window: &Window) -> super::full_screen::State {
+pub(in crate::window) fn initial_full_screen_state(window: &Window) -> super::full_screen::State {
     if is_panel(window) {
         return super::full_screen::State::Windowed;
     }
@@ -346,7 +346,7 @@ fn sync_titlebar_observers_for_window(
 /// `NSWindow.contentLayoutRect`. Marks the watch changed and requests a redraw on each change
 /// so `Cx::is_full_screen()`, `Cx::titlebar_inset()`, `Cx::chrome_insets()`, and
 /// `Cx::full_screen_top_inset()` stay in lockstep with AppKit.
-pub struct FullScreenWatch {
+pub(in crate::window) struct FullScreenWatch {
     observers: Vec<Retained<NSObject>>,
     window: Option<Weak<NSWindow>>,
     titlebar: Rc<RefCell<TitlebarObservers>>,
@@ -357,7 +357,7 @@ pub struct FullScreenWatch {
 }
 
 impl FullScreenWatch {
-    pub fn new(window: &Window) -> Self {
+    pub(in crate::window) fn new(window: &Window) -> Self {
         let initial = initial_full_screen_state(window);
         if is_panel(window) {
             return Self::detached(initial);
@@ -477,19 +477,19 @@ impl FullScreenWatch {
     }
 
     /// Current full-screen transition phase.
-    pub fn state(&self) -> super::full_screen::State {
+    pub(in crate::window) fn state(&self) -> super::full_screen::State {
         self.state.get()
     }
 
     /// Whether the window is entering or in full screen.
     #[cfg(test)]
-    pub fn is_full_screen(&self) -> bool {
+    pub(in crate::window) fn is_full_screen(&self) -> bool {
         self.state.get().is_full_screen()
     }
 
     /// Reconciles the state machine against live winit and AppKit full-screen flags, and keeps
     /// detached full-screen titlebar observers attached while in `State::FullScreen`.
-    pub fn sync(&self, winit_full_screen: bool, style_mask_full_screen: bool) {
+    pub(in crate::window) fn sync(&self, winit_full_screen: bool, style_mask_full_screen: bool) {
         let mut current = self.state.get();
         let _ = super::full_screen::step(
             &mut current,
@@ -505,7 +505,7 @@ impl FullScreenWatch {
 
     /// Whether a full-screen transition or menu bar reveal notification requested a redraw since
     /// the last call.
-    pub fn take(&self) -> bool {
+    pub(in crate::window) fn take(&self) -> bool {
         self.changed.replace(false)
     }
 }
@@ -520,7 +520,7 @@ impl Drop for FullScreenWatch {
 /// Height in window points that AppKit's revealed full-screen menu bar and titlebar currently
 /// cover at the top of `window`'s content. Returns `0.0` outside settled `State::FullScreen`,
 /// for adopted panels, or while the menu bar and titlebar are hidden.
-pub fn full_screen_top_inset(window: &Window, state: super::full_screen::State) -> f32 {
+pub(in crate::window) fn full_screen_top_inset(window: &Window, state: super::full_screen::State) -> f32 {
     if state != super::full_screen::State::FullScreen || is_panel(window) {
         return 0.0;
     }
@@ -601,7 +601,7 @@ pub fn traffic_lights_right(window: &Window) -> bool {
 /// (`traffic_lights_right`); 0 when the buttons don't sit over the content: entering or in full
 /// screen, exiting while buttons are still detached from `window`, a standard titlebar, or
 /// hidden buttons.
-pub fn titlebar_inset(window: &Window, state: super::full_screen::State) -> f32 {
+pub(in crate::window) fn titlebar_inset(window: &Window, state: super::full_screen::State) -> f32 {
     let Some(win) = ns_window(window) else { return 0.0 };
     let mask = win.styleMask();
     let Some(zoom) = win.standardWindowButton(NSWindowButton::ZoomButton) else { return 0.0 };

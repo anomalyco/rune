@@ -290,6 +290,11 @@ impl Host {
         if let Some(w) = &mut self.win && w.native.video_layers.opaque_due(crate::time::now) {
             w.request_redraw();
         }
+        // No `El::native_view_under` has been mounted for `OPAQUE_AFTER`: redraw to restore opaque alpha.
+        #[cfg(target_os = "windows")]
+        if let Some(w) = &mut self.win && w.native.under_alpha.opaque_due(crate::time::now()) {
+            w.request_redraw();
+        }
         if let Some(w) = &mut self.win && let Some((retry, until)) = w.first_frame.deadline() && retry <= crate::time::now() {
             if until <= crate::time::now() {
                 let notified = w.first_frame.notified();
@@ -419,6 +424,8 @@ impl Host {
             self.app.rt_mut().refuse_user_presence();
         }
         self.hidden_input(event_loop);
+        #[cfg(target_os = "macos")]
+        self.run_macos_post_frame_chores();
         self.a11y_turn();
         // After the first frame: its on_ready, hooks, the GPU's start and the accessibility
         // adapter, one a turn, none while input waits; the loop turns again while some are owed.

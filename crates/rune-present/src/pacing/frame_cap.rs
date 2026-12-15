@@ -341,6 +341,12 @@ impl FrameCap {
         }
     }
 
+    /// Whether a one-shot urgent bypass is currently armed on this cap.
+    #[inline]
+    pub fn is_urgent(&self) -> bool {
+        self.urgent
+    }
+
     /// Arms one-shot bypass without releasing a deferred redraw (used when the caller itself is
     /// about to call `request_redraw` or draw synchronously, e.g. inside `resize_surface`).
     pub fn arm_urgent(&mut self) {
@@ -349,13 +355,7 @@ impl FrameCap {
         }
     }
 
-    /// Records a presented visible frame. Preserves target phase when `frame_start` lands within
-    /// `period / 4` past the previous target (absorbing small OS timer jitter) and resets to
-    /// `frame_start` after idle gaps, stalls, or early urgent frames so no catch-up burst fires.
-    pub fn note_presented(&mut self, frame_start: Instant, submitted: Instant) {
-        if !self.enabled() {
-            return;
-        }
+    fn advance_anchor(&mut self, frame_start: Instant) {
         self.urgent = false;
         self.deferred = false;
         let next_anchor = if let (Some(prev), Some(period)) =
@@ -374,10 +374,31 @@ impl FrameCap {
             frame_start
         };
         self.last_frame = Some(next_anchor);
+    }
+
+    /// Records a presented visible frame. Preserves target phase when `frame_start` lands within
+    /// `period / 4` past the previous target (absorbing small OS timer jitter) and resets to
+    /// `frame_start` after idle gaps, stalls, or early urgent frames so no catch-up burst fires.
+    pub fn note_presented(&mut self, frame_start: Instant, submitted: Instant) {
+        if !self.enabled() {
+            return;
+        }
+        self.advance_anchor(frame_start);
         advance_steering(
             &mut self.steering,
             SteeringEvent::Presented { at: submitted },
         );
+    }
+
+    /// Records an active frame that skipped presenting identical pixels (such as offscreen text
+    /// shaping). Clears `urgent`/`deferred` and phase-locks `last_frame` within `period / 4` so
+    /// `ambient_fps`/`unfocused_fps` still pace follow-up ticks, without pushing
+    /// `SteeringEvent::Presented` so recent user steering still expires after [`STEERED_IDLE`].
+    pub fn note_unchanged_active(&mut self, frame_start: Instant) {
+        if !self.enabled() {
+            return;
+        }
+        self.advance_anchor(frame_start);
     }
 
     /// Drops any deferred redraw without forgetting `last_frame` (e.g. an unchanged quiet frame

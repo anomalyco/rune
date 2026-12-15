@@ -8,6 +8,7 @@
 //! with no GPU, windowing, or runtime dependencies.
 
 pub mod assets;
+mod blake3;
 pub mod bundle;
 pub mod codec;
 pub mod diff;

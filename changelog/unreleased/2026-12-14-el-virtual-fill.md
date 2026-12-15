@@ -1,0 +1,1 @@
+- Added `El::virtual_fill(VirtualFill)` (`Eager`, `Budgeted` default, `Lazy`) so index-built virtual lists can either mount their full target window in one frame or stop after the visible viewport plus guard with zero idle fill frames (#7030).

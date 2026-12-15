@@ -42,6 +42,7 @@ thread_local! {
     static TAG: Cell<u8> = const { Cell::new(0) };
     static THREAD_ALLOCS: Cell<u64> = const { Cell::new(0) };
     static THREAD_BYTES: Cell<u64> = const { Cell::new(0) };
+    static THREAD_DEALLOC_BYTES: Cell<u64> = const { Cell::new(0) };
 }
 
 fn counted(size: usize) {
@@ -50,14 +51,55 @@ fn counted(size: usize) {
     THREAD_BYTES.try_with(|c| c.set(c.get().wrapping_add(size as u64))).ok();
 }
 
-/// Allocation requests and requested bytes observed on one thread.
+fn counted_dealloc(size: usize) {
+    THREAD_DEALLOC_BYTES.try_with(|c| c.set(c.get().wrapping_add(size as u64))).ok();
+}
+
+/// Allocation requests, gross allocated bytes, and freed bytes observed on one thread.
 ///
 /// Counts every successful `alloc`, `alloc_zeroed`, and `realloc` (a `realloc` counts as one
-/// request for its full new size); frees are not subtracted. Traffic, not retained memory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// request for its full new size in `bytes` and its previous size in `dealloc_bytes`), plus
+/// every `dealloc` in `dealloc_bytes`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ThreadTraffic {
     pub requests: u64,
     pub bytes: u64,
+    pub dealloc_bytes: u64,
+}
+
+impl ThreadTraffic {
+    /// Gross allocated bytes (`self.bytes`).
+    #[inline]
+    pub const fn alloc_bytes(self) -> u64 {
+        self.bytes
+    }
+
+    /// Signed net retained bytes on this thread (`bytes - dealloc_bytes`), clamped to `i64`.
+    #[inline]
+    pub fn net_bytes(self) -> i64 {
+        (i128::from(self.bytes) - i128::from(self.dealloc_bytes))
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    }
+
+    /// Wrapping delta between two monotonic snapshots taken on the same thread (`self - start`).
+    #[inline]
+    pub const fn delta_since(self, start: Self) -> Self {
+        Self {
+            requests: self.requests.wrapping_sub(start.requests),
+            bytes: self.bytes.wrapping_sub(start.bytes),
+            dealloc_bytes: self.dealloc_bytes.wrapping_sub(start.dealloc_bytes),
+        }
+    }
+
+    /// Saturating sum of two traffic deltas.
+    #[inline]
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self {
+            requests: self.requests.saturating_add(other.requests),
+            bytes: self.bytes.saturating_add(other.bytes),
+            dealloc_bytes: self.dealloc_bytes.saturating_add(other.dealloc_bytes),
+        }
+    }
 }
 
 /// Allocations (and reallocations) made on this thread so far; 0 unless [`Counting`] is the
@@ -76,6 +118,16 @@ pub fn thread_allocated_bytes() -> Option<u64> {
     THREAD_BYTES.try_with(Cell::get).ok()
 }
 
+/// Bytes this thread has freed so far: every `dealloc` and the previous size of every successful
+/// `realloc`. `None` until [`Counting`] has served a request or if thread-local storage is
+/// unavailable. Never allocates.
+pub fn thread_dealloc_bytes() -> Option<u64> {
+    if INSTALLED.load(Relaxed) == 0 {
+        return None;
+    }
+    THREAD_DEALLOC_BYTES.try_with(Cell::get).ok()
+}
+
 /// Non-resetting allocation traffic on this thread so far.
 ///
 /// Returns `None` until [`Counting`] has served a request or if thread-local storage is
@@ -86,7 +138,8 @@ pub fn thread_traffic() -> Option<ThreadTraffic> {
     }
     let requests = THREAD_ALLOCS.try_with(Cell::get).ok()?;
     let bytes = THREAD_BYTES.try_with(Cell::get).ok()?;
-    Some(ThreadTraffic { requests, bytes })
+    let dealloc_bytes = THREAD_DEALLOC_BYTES.try_with(Cell::get).ok()?;
+    Some(ThreadTraffic { requests, bytes, dealloc_bytes })
 }
 
 /// Live heap bytes currently counted by [`Counting`] across the process, or `None` until
@@ -185,6 +238,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
         sites::freed(ptr);
         // SAFETY: caller guarantees `ptr` was allocated by `inner` with `layout` and is no longer used.
         unsafe { self.inner.dealloc(ptr, layout) };
+        counted_dealloc(layout.size());
         shrank(layout.size());
     }
 
@@ -195,6 +249,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
         let p = unsafe { self.inner.realloc(ptr, layout, new_size) };
         if !p.is_null() {
             counted(new_size);
+            counted_dealloc(layout.size());
             shrank(layout.size());
             grew(new_size);
             #[cfg(feature = "alloc-sites")]

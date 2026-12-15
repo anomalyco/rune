@@ -109,7 +109,7 @@ fn screen_box_sizes_zero_alloc_and_same_visual() {
     #[cfg(target_pointer_width = "64")]
     assert_eq!(size_of::<Visual>(), 32);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(size_of::<Node>(), 144);
+    assert_eq!(size_of::<Node>(), 136);
     assert!(size_of::<Tx>() <= 400, "Tx grew past 400 bytes: {}", size_of::<Tx>());
     assert!(size_of::<Inh>() <= 96, "Inh grew past 96 bytes: {}", size_of::<Inh>());
     assert_eq!(size_of::<ScreenUnitOverride>(), 1);
@@ -686,11 +686,18 @@ fn screen_box_preserves_screen_text_strokes_flights_scaled_paint_and_keep() {
     rt_fly.update(|moved, _| *moved = true);
     rt_fly.frame(1.0 / 60.0);
     rt_fly.frame(4.0 / 60.0);
-    let fly_box_scale = rt_fly.core().paint.drawn_scale_at(idx_of(&rt_fly, "chip_b"));
-    let fly_text_scale = rt_fly.core().paint.drawn_scale_at(idx_of(&rt_fly, "lbl_b"));
+    let chip_idx = idx_of(&rt_fly, "chip_b");
+    let lbl_idx = idx_of(&rt_fly, "lbl_b");
+    let fly_box_scale = rt_fly.core().paint.inh_scratch[chip_idx].scale;
+    let fly_text_scale = rt_fly.core().paint.inh_scratch[lbl_idx].scale;
+    let fly_box_w_scale = rt_fly.core().paint.drawn[chip_idx][2] / 60.0;
+    let fly_text_w_scale = rt_fly.core().paint.drawn[lbl_idx][2] / 60.0;
     assert!(
-        (fly_box_scale - fly_text_scale).abs() <= 1e-4 && fly_box_scale < 0.99,
-        "mid-flight screen_box ({fly_box_scale}) must draw scaled like screen_text ({fly_text_scale})",
+        (fly_box_scale - fly_text_scale).abs() <= 1e-4
+            && (fly_box_w_scale - fly_text_w_scale).abs() <= 1e-4
+            && fly_box_scale < 0.99
+            && fly_box_w_scale < 0.99,
+        "mid-flight screen_box ({fly_box_scale}/{fly_box_w_scale}) must draw scaled like screen_text ({fly_text_scale}/{fly_text_w_scale})",
     );
 
     // 3. Paint-keep toggle (screen_box false <-> true) matches a fresh runtime bit-for-bit.

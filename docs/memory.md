@@ -9,7 +9,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
   - `Node == 144 B` (`crates/rune/src/runtime/types.rs`)
   - `Visual == 32 B` (`crates/rune/src/el.rs`)
   - `CompactStyle == 48 B` (`crates/rune-taffy/src/style/mod.rs`)
-  - `RetainedSlot == 144 B` (`crates/rune-taffy/src/store/slot.rs`)
+  - `RetainedSlot == 152 B` (`crates/rune-taffy/src/store/slot.rs`)
   - `NodeCold <= 160 B` (`crates/rune/src/runtime/types/node_cold.rs`)
   - `TextSpec == 112 B` and `TextCold <= 96 B` (`crates/rune/src/el/text_spec.rs`)
   - `Entry<Rc<Layout<Ink>>> == 32 B` (`crates/rune-text/src/layout/cache.rs`)
@@ -104,6 +104,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 ### Vulkan (Linux & Android)
 
 - **Dedicated host buffers:** Dedicate `>= 256 KiB` host-visible buffers (`DEDICATED_HOST_BUFFER_THRESHOLD`) **only when both instance and device support Vulkan 1.1+ or `VK_KHR_dedicated_allocation` is enabled** (otherwise stay suballocated), capped well below `maxMemoryAllocationCount` (`dedicated_host_buffer_cap`, preventing `gpu-allocator` reverse-scan slab pinning).
+- **Dedicated device images:** Dedicate `>= 256 KiB` device-local textures (`DEDICATED_DEVICE_IMAGE_THRESHOLD`) via `AllocationScheme::DedicatedImage` **only when both instance and device support Vulkan 1.1+ or `VK_KHR_dedicated_allocation` is enabled** (otherwise stay suballocated), capped at `(maxMemoryAllocationCount / 4).min(1024)` (`dedicated_device_image_cap`, keeping combined dedicated host-buffer + device-image caps `512 + 1024 = 1536` well below `4096`) with `GpuAllocatorManaged` fallback and allocation + slot cleanup on `bind_image_memory` failure so closed windows release texture VRAM immediately instead of pinning transient suballocation blocks.
 - **Transient command pools:** Recreate bloated `TRANSIENT` command pools on shrink so drivers such as NVIDIA release peak host memory.
 - **`VkPipelineCache` policy:**
   - Default-skip Linux proprietary NVIDIA (`0x10DE`, non-NVK/Mesa) `VkPipelineCache` (avoids a redundant ~12.4 MiB anonymous driver mapping) unless `__GL_SHADER_DISK_CACHE=0` or `RUNE_PIPELINE_CACHE=on`.

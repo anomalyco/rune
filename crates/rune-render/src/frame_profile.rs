@@ -49,7 +49,11 @@ pub fn report_pinned() {
     }
     if pack_env && let Ok(mut guard) = GLYPH_PACK_REPORT.lock() {
         let snap = std::mem::take(&mut *guard);
-        if snap.emitted_draws > 0 || snap.actual_upload_spans > 0 {
+        if snap.emitted_draws > 0
+            || snap.actual_upload_spans > 0
+            || snap.compact_upload_glyphs > 0
+            || snap.compact_style_upload_bytes > 0
+        {
             eprintln!("rune-glyph-pack (frame {frame}): {}", snap.format_summary());
         }
     }

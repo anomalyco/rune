@@ -229,6 +229,7 @@ impl OpacityTrackSlot {
         if next.is_finite() { self.hit_scale = next; }
     }
 
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(super) fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
         if !self.has_rewind_target {
             return;
@@ -571,7 +572,7 @@ impl RuntimeCore {
             }
         }
         if (!plan.track_updates.is_empty() || !plan.live_updates.is_empty())
-            && self.motion.rewind().is_some_and(|r| !r.is_paused())
+            && self.motion.rewind_recording()
         {
             let slots = &self.paint.keep.cycles.track_slots;
             for &(idx, _) in plan.track_updates.iter().chain(&plan.live_updates) {

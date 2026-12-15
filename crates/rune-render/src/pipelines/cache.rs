@@ -370,8 +370,10 @@ pub struct DevicePipelineCache {
     #[cfg(target_os = "windows")]
     shader_builds: std::sync::RwLock<()>,
     pinned_coordinator: Arc<crate::variant::coord::PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>>,
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
     save_coordinator: std::sync::OnceLock<Arc<super::vulkan_cache::SaveCoordinator>>,
+    #[cfg(target_os = "macos")]
+    metal_disk_cache: Mutex<Option<super::vulkan_cache::DeviceDiskCache>>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -418,8 +420,10 @@ impl DevicePipelineCache {
                 #[cfg(target_os = "windows")]
                 shader_builds: std::sync::RwLock::new(()),
                 pinned_coordinator,
-                #[cfg(any(target_os = "android", target_os = "linux"))]
+                #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
                 save_coordinator: std::sync::OnceLock::new(),
+                #[cfg(target_os = "macos")]
+                metal_disk_cache: Mutex::new(None),
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -473,7 +477,7 @@ impl DevicePipelineCache {
         self.evicted.store(true, Ordering::Release);
         #[cfg(not(target_arch = "wasm32"))]
         self.pinned_coordinator.mark_shutdown();
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
         if let Some(coord) = self.save_coordinator.get() {
             coord.mark_shutdown();
         }
@@ -499,6 +503,11 @@ impl DevicePipelineCache {
             }
         };
         drop(dropped);
+        #[cfg(target_os = "macos")]
+        {
+            let dropped_metal = self.metal_disk_cache.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(dropped_metal);
+        }
     }
 
     /// Returns the per-device coordinator that deduplicates and serializes background pinned-
@@ -669,7 +678,7 @@ pub struct DevicePipelineGuard {
 
 impl DevicePipelineGuard {
     pub fn register(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
-        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
         let _ = adapter;
         let Some(id) = DeviceId::of(device) else {
             return Self { cache: CacheHandle::new(DevicePipelineCache::new(None)) };
@@ -687,7 +696,7 @@ impl DevicePipelineGuard {
         }
         // Open the persisted Vulkan `wgpu::PipelineCache` outside `REGISTRY` so disk I/O and
         // `vkCreatePipelineCache` never contend with the global device-cache lock.
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
         let mut disk_cache = super::vulkan_cache::DeviceDiskCache::open(adapter, device);
         let cache = with_registry(|reg| {
             reg.retain(|(_, w)| w.strong_count() > 0);
@@ -699,15 +708,15 @@ impl DevicePipelineGuard {
                 return existing;
             }
             let fresh = CacheHandle::new(DevicePipelineCache::new(Some(id)));
-            #[cfg(any(target_os = "android", target_os = "linux"))]
+            #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
             if let Some(dc) = disk_cache.take() {
                 fresh.save_coordinator.set(dc.coordinator()).ok();
-                drop(fresh.write(|s| s.disk_cache.replace(dc)));
+                fresh.install_disk_cache(dc);
             }
             reg.push((id, CacheHandle::downgrade(&fresh)));
             fresh
         });
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
         drop(disk_cache);
         Self { cache }
     }
@@ -735,7 +744,7 @@ impl Drop for DevicePipelineGuard {
             crate::upload::on_wasm_device_teardown(with_registry(|r| r.iter().any(|(_, w)| w.upgrade().is_some_and(|c| !c.is_evicted()))));
             #[cfg(not(target_arch = "wasm32"))]
             self.cache.pinned_coordinator.shutdown_and_join();
-            #[cfg(any(target_os = "android", target_os = "linux"))]
+            #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
             if let Some(coord) = self.cache.save_coordinator.get() {
                 coord.shutdown_and_join();
             }

@@ -1,0 +1,1 @@
+- Migrated vendored `rune-accesskit-macos` (`vendor/accesskit_macos`) and `vendor/accesskit_macos.patch` from legacy `objc2` 0.5 / `objc2-foundation` 0.2 / `objc2-app-kit` 0.2 to the workspace `objc2` 0.6.5 / `objc2-foundation` 0.3.2 / `objc2-app-kit` 0.3.2 stack with minimal default-disabled feature sets.

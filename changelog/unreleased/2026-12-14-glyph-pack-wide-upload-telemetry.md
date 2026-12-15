@@ -1,0 +1,1 @@
+- `render`: count actual staged wide `128 B` instance writes in `GlyphPackStats::actual_upload_*` (excluding skipped compact runs and including compact-exit repairs and 1:1 image promotion splits), and emit `frame-profile` summaries on compact-only upload frames.

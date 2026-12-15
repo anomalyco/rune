@@ -71,6 +71,18 @@ impl ContentSlides {
         self.0.iter().map(|s| (s.node, s.phase.dy()))
     }
 
+    /// Whether row `row` still has any active content slide.
+    #[inline]
+    pub(in crate::runtime) fn has_row(&self, row: NodeId) -> bool {
+        self.0.iter().any(|s| s.row == row)
+    }
+
+    /// Whether any row other than `row` still has an active content slide.
+    #[inline]
+    pub(in crate::runtime) fn has_other_row(&self, row: NodeId) -> bool {
+        self.0.iter().any(|s| s.row != row)
+    }
+
     /// Slides `node`, drawn `dy` points down from its layout plus any slide it still had, with
     /// row `row`'s growth `g`, if that growth opens toward its layout. Otherwise it stops
     /// following and the whole amount is returned, for the caller to slide some other way.

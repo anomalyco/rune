@@ -17,8 +17,8 @@ use super::surface::MetalOutput;
 use super::write_check::{BufferSide, Span, check_write, check_write_buffer};
 use super::Shared;
 
-#[derive(Debug)]
 pub(crate) struct MetalQueue(pub(super) Arc<Shared>);
+super::shader::debug_stub!(MetalQueue);
 
 impl QueueInterface for MetalQueue {
     #[allow(unsafe_code)]
@@ -166,13 +166,15 @@ impl QueueInterface for MetalQueue {
                 self.0.flush_held(&mut st);
                 let drawable = recorded.drawable;
                 let has_external_wait = recorded.has_external_wait;
-                self.0.prepare_pending_cpu_zeroes(&mut st, recorded.take_pending_cpu_zeroes());
+                if recorded.has_pending_cpu_zeroes() {
+                    self.0.prepare_pending_cpu_zeroes(&mut st, recorded.drain_pending_cpu_zeroes());
+                }
                 recorded.commit_pending_inits();
                 recorded.commit_pending_discards();
                 let (cb, mut keep) = recorded.close();
                 st.last += 1;
                 let value = st.last;
-                keep.stamp_submit(value);
+                keep.stamp_submit_with_pool(value, Some(&self.0.pool));
                 if drawable {
                     st.held = Some(Held { cb, value, keep, has_external_wait });
                 } else {
@@ -187,7 +189,21 @@ impl QueueInterface for MetalQueue {
     }
     fn get_timestamp_period(&self) -> f32 { self.0.timestamp_period }
     fn on_submitted_work_done(&self, callback: BoxSubmittedWorkDoneCallback) { self.0.after(Callback::Done(callback)) }
-    fn compact_blas(&self, blas: &DispatchBlas) -> (Option<u64>, DispatchBlas) { super::ray_query::compact_blas(&self.0, blas) }
+    fn compact_blas(&self, blas: &DispatchBlas) -> (Option<u64>, DispatchBlas) {
+        #[cfg(feature = "metal-ray-query")]
+        {
+            super::ray_query::compact_blas(&self.0, blas)
+        }
+        #[cfg(not(feature = "metal-ray-query"))]
+        {
+            let _ = blas;
+            self.0.report(
+                wgpu::ErrorFilter::Validation,
+                "Queue::compact_blas: requires Features::EXPERIMENTAL_RAY_QUERY (enable the `metal-ray-query` feature)".into(),
+            );
+            (None, super::device::invalid_blas(&self.0, "compacted BLAS"))
+        }
+    }
     fn present(&self, detail: &DispatchSurfaceOutputDetail) {
         let Some(output) = detail.as_custom::<MetalOutput>() else { return };
         let Some(drawable) = &output.drawable else { return };
@@ -214,7 +230,11 @@ impl QueueInterface for MetalQueue {
             }
             let wait_cb = output.transaction.then(|| cb.clone());
             self.0.commit_pending(&mut st, Pending { value, cb, keep, drawable: Some(drawable.clone()), has_external_wait });
-            st.frames.push_back(FrameEntry { surface_id: output.surface_id, value });
+            st.frames.push_back(FrameEntry {
+                surface_id: output.surface_id,
+                value,
+                transaction: output.transaction,
+            });
             wait_cb
         };
         if let Some(cb) = wait_cb {

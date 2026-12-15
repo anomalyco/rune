@@ -368,6 +368,12 @@ fn detailed_grid_info_reports_tracks_items_and_clears_when_stale() {
     assert!(comp.detailed_grid_info(cr).is_none());
     assert!(base.detailed_grid_info(br).is_none());
 
+    // Default mode skips DetailedGridInfo when the grid has no out-of-flow children.
+    comp.compute_layout(cr, room, |inputs, _, style| crate::compute_leaf_layout(inputs, style, |_, _| Size::ZERO));
+    assert!(comp.detailed_grid_info(cr).is_none());
+
+    // Inspector opt-in invalidates warm layouts automatically and retains DetailedGridInfo.
+    comp.set_retain_grid_info(true);
     comp.compute_layout(cr, room, |inputs, _, style| crate::compute_leaf_layout(inputs, style, |_, _| Size::ZERO));
     base.compute_layout(br, room, |inputs, _, style| {
         LayoutOutput::from_outer_size(crate::compute_leaf_layout(inputs, style, |_, _| Size::ZERO).size)
@@ -822,4 +828,162 @@ fn intrinsic_grid_tracks_round_trip_and_match_baseline() {
     assert_eq!((comp.box_layout(ck[0]).y, comp.box_layout(ck[0]).h), (0.0, 40.0));
     assert_eq!((comp.box_layout(ck[1]).y, comp.box_layout(ck[1]).h), (40.0, 130.0));
     assert_eq!((comp.box_layout(ck[2]).y, comp.box_layout(ck[2]).h), (170.0, 30.0));
+}
+#[test]
+fn expand_explicit_axis_fifty_column_repeat_and_mixed_tracks_match_baseline_bit_exact() {
+    let mut comp = LayoutStore::new();
+    let mut base = BaselineLayoutStore::new();
+
+    // 1. 50-column `repeat(50, minmax(12px, 1fr))` with 100 items and gaps.
+    let repeat_grid = CompactStyle::from_style(Style {
+        display: Display::Grid,
+        size: Size { width: length(1200.0), height: auto() },
+        gap: Size { width: length(4.0), height: length(6.0) },
+        grid_template_columns: vec![repeat(RepetitionCount::Count(50), vec![minmax(length(12.0), fr(1.0))])],
+        grid_template_rows: vec![repeat(RepetitionCount::Count(2), vec![length(24.0)])],
+        ..Style::DEFAULT
+    });
+    let mut kids = Vec::with_capacity(100);
+    for i in 0..100 {
+        let mut cell = CompactStyle::rune_base(FlexDirection::Column);
+        cell.set_height(length(18.0 + (i % 5) as f32));
+        kids.push(cell);
+    }
+    let room = Size {
+        width: AvailableSpace::Definite(1200.0),
+        height: AvailableSpace::Definite(400.0),
+    };
+    let (cr, ck) = layout_compact_custom(&mut comp, repeat_grid.clone(), &kids, room);
+    let (br, bk) = layout_baseline_custom(&mut base, repeat_grid, &kids, room);
+    assert!(comp.scratch.heap_bytes() > 0, "50-column repeat grid must use fast scratch path");
+    assert_eq!(comp.box_layout(cr), base.box_layout(br));
+    for i in 0..kids.len() {
+        assert_eq!(comp.box_layout(ck[i]), base.box_layout(bk[i]), "repeat50 cell {i}");
+    }
+
+    // 2. Mixed explicit columns and rows combining single tracks and multi-track repeats.
+    let mixed_grid = CompactStyle::from_style(Style {
+        display: Display::Grid,
+        size: Size { width: length(900.0), height: auto() },
+        gap: Size { width: length(5.0), height: length(3.0) },
+        grid_template_columns: vec![
+            length(20.0),
+            repeat(RepetitionCount::Count(10), vec![fr(1.0), length(16.0)]),
+            length(40.0),
+            repeat(RepetitionCount::Count(5), vec![auto()]),
+        ],
+        grid_template_rows: vec![
+            length(18.0),
+            repeat(RepetitionCount::Count(2), vec![length(22.0), auto()]),
+        ],
+        ..Style::DEFAULT
+    });
+    let mut mkids = Vec::with_capacity(54);
+    for i in 0..54 {
+        let mut cell = CompactStyle::rune_base(FlexDirection::Row);
+        cell.set_width(length(14.0 + (i % 7) as f32 * 3.0));
+        cell.set_height(length(12.0 + (i % 4) as f32 * 2.0));
+        mkids.push(cell);
+    }
+    let mroom = Size {
+        width: AvailableSpace::Definite(900.0),
+        height: AvailableSpace::Definite(400.0),
+    };
+    let (cr2, ck2) = layout_compact_custom(&mut comp, mixed_grid.clone(), &mkids, mroom);
+    let (br2, bk2) = layout_baseline_custom(&mut base, mixed_grid, &mkids, mroom);
+    assert_eq!(comp.box_layout(cr2), base.box_layout(br2));
+    for i in 0..mkids.len() {
+        assert_eq!(comp.box_layout(ck2[i]), base.box_layout(bk2[i]), "mixed cell {i}");
+    }
+}
+
+#[test]
+fn css_grid_hook_registers_from_setters_and_matches_baseline_with_oof() {
+    let mut grid = CompactStyle::rune_base(FlexDirection::Row);
+    grid.set_width(length(320.0));
+    grid.set_height(length(140.0));
+    grid.set_grid_columns(&[(80.0, 0.0), (0.0, 1.0)]);
+    grid.set_grid_rows(&[(40.0, 0.0), (0.0, 1.0)]);
+    assert!(
+        crate::view::css_grid_hook_registered(),
+        "CSS Grid setters must register CSS_GRID_HOOK"
+    );
+
+    let mut c0 = CompactStyle::rune_base(FlexDirection::Column);
+    c0.set_height(length(40.0));
+    let mut c1 = CompactStyle::rune_base(FlexDirection::Column);
+    c1.set_height(length(40.0));
+    let mut c2 = CompactStyle::rune_base(FlexDirection::Column);
+    c2.set_height(length(60.0));
+    let mut oof = CompactStyle::rune_base(FlexDirection::Row);
+    oof.set_absolute_inset(taffy::geometry::Rect {
+        left: length(10.0),
+        top: length(12.0),
+        right: auto(),
+        bottom: auto(),
+    });
+    oof.set_width(length(50.0));
+    oof.set_height(length(20.0));
+    let kids = [c0, c1, c2, oof];
+
+    let room = Size {
+        width: AvailableSpace::Definite(320.0),
+        height: AvailableSpace::Definite(140.0),
+    };
+    let mut comp = LayoutStore::new();
+    let mut base = BaselineLayoutStore::new();
+    let (cr, ck) = layout_compact_custom(&mut comp, grid.clone(), &kids, room);
+    let (br, bk) = layout_baseline_custom(&mut base, grid, &kids, room);
+
+    assert_eq!(comp.box_layout(cr), base.box_layout(br));
+    for i in 0..kids.len() {
+        assert_eq!(comp.box_layout(ck[i]), base.box_layout(bk[i]), "hooked grid child {i}");
+    }
+    assert!(
+        comp.last_computed_nodes() > kids.len(),
+        "CSS_GRID_HOOK must propagate computed_nodes back to LayoutStore (got {})",
+        comp.last_computed_nodes()
+    );
+}
+
+#[test]
+fn block_layout_hook_registers_from_set_display_and_matches_baseline() {
+    for mode in [Display::Block, Display::FlowRoot] {
+        let mut container = CompactStyle::rune_base(FlexDirection::Row);
+        container.set_width(length(240.0));
+        container.set_display(mode);
+        assert_eq!(container.display(), mode);
+        assert!(
+            crate::view::block_layout_hook_registered(),
+            "CompactStyle::set_display({mode:?}) must register BLOCK_LAYOUT_HOOK"
+        );
+
+        let mut c0 = CompactStyle::rune_base(FlexDirection::Column);
+        c0.set_display(Display::Block);
+        c0.set_height(length(28.0));
+        c0.set_margin_bottom(10.0);
+        let mut c1 = CompactStyle::rune_base(FlexDirection::Column);
+        c1.set_display(Display::Block);
+        c1.set_height(length(36.0));
+        c1.set_margin_top(14.0);
+        let kids = [c0, c1];
+        let room = Size {
+            width: AvailableSpace::Definite(240.0),
+            height: AvailableSpace::Definite(200.0),
+        };
+        let mut comp = LayoutStore::new();
+        let mut base = BaselineLayoutStore::new();
+        let (cr, ck) = layout_compact_custom(&mut comp, container.clone(), &kids, room);
+        let (br, bk) = layout_baseline_custom(&mut base, container, &kids, room);
+
+        assert_eq!(comp.box_layout(cr), base.box_layout(br), "{mode:?} root");
+        for i in 0..kids.len() {
+            assert_eq!(comp.box_layout(ck[i]), base.box_layout(bk[i]), "{mode:?} child {i}");
+        }
+        assert!(
+            comp.last_computed_nodes() > kids.len(),
+            "BLOCK_LAYOUT_HOOK must propagate computed_nodes (got {})",
+            comp.last_computed_nodes()
+        );
+    }
 }

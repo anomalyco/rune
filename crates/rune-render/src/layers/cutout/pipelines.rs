@@ -1,0 +1,336 @@
+//! Lazily compiled GPU pipelines (and DX12 precompiled `.dxbc` loading + ABI hashing) and
+//! dynamic-offset uniform slab for inline leaf circular cutouts.
+
+use std::mem::size_of;
+use std::num::NonZeroU64;
+
+use super::{InlineCutoutDraw, InlineCutoutUniforms, source};
+use crate::{Blend, blend_state, metallib, pipelines::cache};
+
+/// Group 1 bind-group layout entries for inline leaf cutouts.
+pub const fn bind_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
+    [wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: NonZeroU64::new(size_of::<InlineCutoutUniforms>() as u64),
+        },
+        count: None,
+    }]
+}
+
+/// Pipeline ABI hash for inline leaf cutouts under Windfoil (group 0 Windfoil bindings + group 1
+/// `bind_entries` + `uber_vertex_layout` + `uber_primitive`).
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+pub const fn cutout_abi_hash() -> u64 {
+    let group0 = crate::variant::windfoil_bind_entries();
+    let group1 = bind_entries();
+    metallib::multi_group_descriptor_hash(
+        &[group0.as_slice(), group1.as_slice()],
+        &metallib::uber_vertex_layout(),
+        metallib::uber_primitive(),
+        0,
+    )
+}
+
+/// Compiles the inline cutout leaf pipeline directly from WGSL (bypassing DXBC), for `regen_dxbc`.
+pub(crate) fn compile_wgsl_now(
+    device: &wgpu::Device,
+    bind_layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+) {
+    let cutout_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("inline cutout bind layout"),
+        entries: &bind_entries(),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("inline cutout leaf"),
+        bind_group_layouts: &[Some(bind_layout), Some(&cutout_layout)],
+        immediate_size: 0,
+    });
+    let wgsl = source();
+    let shaders = crate::dxbc::Shaders::from_wgsl(device, Some("inline cutout leaf"), &wgsl);
+    let _ = shaders.create_render_pipeline(
+        device,
+        &crate::dxbc::RenderPipelineSpec {
+            label: Some("inline cutout leaf"),
+            layout: Some(&layout),
+            vertex_entry: Some("vs"),
+            vertex_buffers: &[Some(metallib::uber_vertex_layout())],
+            primitive: metallib::uber_primitive(),
+            fragment_entry: Some("fs"),
+            fragment_constants: &[],
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(blend_state(Blend::SourceOver)),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            cache: None,
+        },
+    );
+}
+
+fn make_uniform_slab(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    stride: u32,
+    capacity: usize,
+) -> (rune_staging::OwnedBuffer, wgpu::BindGroup) {
+    let size =
+        (u64::from(stride) * capacity.max(1) as u64).max(size_of::<InlineCutoutUniforms>() as u64);
+    let buffer = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("inline cutout uniforms"),
+        size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    }));
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("inline cutout bind group"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &buffer,
+                offset: 0,
+                size: NonZeroU64::new(size_of::<InlineCutoutUniforms>() as u64),
+            }),
+        }],
+    });
+    (buffer, bind_group)
+}
+
+/// Lazily compiled per-format pipelines and dynamic-offset uniform slab for inline leaf cutouts.
+pub struct InlineCutoutPipelines {
+    uber_key: Option<cache::UberKey>,
+    layout: wgpu::PipelineLayout,
+    cutout_layout: wgpu::BindGroupLayout,
+    shader: Option<crate::dxbc::Shaders>,
+    #[cfg(target_os = "windows")]
+    shaders_precompiled: bool,
+    #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+    last_built_precompiled: bool,
+    entries: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    stride: u32,
+    capacity: usize,
+    uniforms: rune_staging::OwnedBuffer,
+    pub bind_group: wgpu::BindGroup,
+    upload_meta: crate::layers::descriptor::SlotMeta,
+}
+
+impl InlineCutoutPipelines {
+    #[inline]
+    pub fn uniform_bytes(&self) -> u64 {
+        self.uniforms.size()
+    }
+
+    pub fn new(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout) -> Self {
+        Self::new_with_key(device, bind_layout, None)
+    }
+
+    pub fn new_with_key(
+        device: &wgpu::Device,
+        bind_layout: &wgpu::BindGroupLayout,
+        uber_key: Option<cache::UberKey>,
+    ) -> Self {
+        let cutout_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("inline cutout bind layout"),
+            entries: &bind_entries(),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("inline cutout leaf"),
+            bind_group_layouts: &[Some(bind_layout), Some(&cutout_layout)],
+            immediate_size: 0,
+        });
+        let align = device.limits().min_uniform_buffer_offset_alignment.max(1);
+        let stride = (size_of::<InlineCutoutUniforms>() as u32).next_multiple_of(align);
+        let capacity = 32;
+        let (uniforms, bind_group) = make_uniform_slab(device, &cutout_layout, stride, capacity);
+        Self {
+            uber_key,
+            layout,
+            cutout_layout,
+            shader: None,
+            #[cfg(target_os = "windows")]
+            shaders_precompiled: false,
+            #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+            last_built_precompiled: false,
+            entries: Vec::new(),
+            stride,
+            capacity,
+            uniforms,
+            bind_group,
+            upload_meta: crate::layers::descriptor::SlotMeta::new(),
+        }
+    }
+
+    #[inline]
+    pub fn forget_descriptors(&mut self) {
+        self.upload_meta.invalidate();
+    }
+
+    #[inline]
+    pub fn is_confirmed_for(&self, ctx: crate::layers::descriptor::DescriptorCtx) -> bool {
+        self.upload_meta.is_confirmed_for(ctx)
+    }
+
+    pub fn drop_shader_module(&mut self) {
+        self.shader = None;
+        #[cfg(target_os = "windows")]
+        {
+            self.shaders_precompiled = false;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn has_shader_module(&self) -> bool {
+        self.shader.is_some()
+    }
+
+    #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+    pub fn used_precompiled_dxbc(&self) -> bool {
+        self.last_built_precompiled
+    }
+
+    fn ensure_shaders(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.shader.is_some() {
+            return;
+        }
+        let wgsl = source();
+        #[cfg(target_os = "windows")]
+        let precompiled = if format != wgpu::TextureFormat::Rgba8Snorm
+            && matches!(
+                self.uber_key,
+                Some(cache::UberKey::Windfoil { precompiled: true })
+            ) {
+            crate::dxbc::cutout(device, &wgsl)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (precompiled, _, _) = (None::<crate::dxbc::Shaders>, format, self.uber_key);
+        #[cfg(target_os = "windows")]
+        {
+            self.shaders_precompiled = precompiled.is_some();
+        }
+        #[allow(
+            clippy::unnecessary_literal_unwrap,
+            reason = "off Windows there is no precompiled bytecode, so the option is a literal None"
+        )]
+        let shaders = precompiled.unwrap_or_else(|| {
+            crate::dxbc::Shaders::from_wgsl(device, Some("inline cutout leaf"), &wgsl)
+        });
+        self.shader = Some(shaders);
+    }
+
+    pub fn ensure(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.entries.iter().any(|(f, _)| *f == format) {
+            return;
+        }
+        self.ensure_shaders(device, format);
+        let pipeline_cache = cache::borrow_pipeline_cache(device);
+        let make = |shaders: &crate::dxbc::Shaders| {
+            shaders.create_render_pipeline(
+                device,
+                &crate::dxbc::RenderPipelineSpec {
+                    label: Some("inline cutout leaf"),
+                    layout: Some(&self.layout),
+                    vertex_entry: Some("vs"),
+                    vertex_buffers: &[Some(metallib::uber_vertex_layout())],
+                    primitive: metallib::uber_primitive(),
+                    fragment_entry: Some("fs"),
+                    fragment_constants: &[],
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(blend_state(Blend::SourceOver)),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    cache: pipeline_cache.as_deref(),
+                },
+            )
+        };
+        #[cfg(target_os = "windows")]
+        if self.shaders_precompiled {
+            let shaders = self.shader.as_ref().expect("inline cutout shaders ensured");
+            if let Some(pipeline) =
+                crate::dxbc::checked(device, "inline cutout leaf", "compiling WGSL", || {
+                    make(shaders)
+                })
+            {
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    self.last_built_precompiled = true;
+                }
+                cache::note_pipeline_compiled(device);
+                self.entries.push((format, pipeline));
+                return;
+            }
+            let wgsl = source();
+            self.shader = Some(crate::dxbc::Shaders::from_wgsl(
+                device,
+                Some("inline cutout leaf"),
+                &wgsl,
+            ));
+            self.shaders_precompiled = false;
+        }
+        #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+        {
+            self.last_built_precompiled = false;
+        }
+        let pipeline = make(self.shader.as_ref().expect("inline cutout shaders ensured"));
+        cache::note_pipeline_compiled(device);
+        self.entries.push((format, pipeline));
+    }
+
+    pub fn ensure_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        self.ensure(device, format);
+    }
+
+    pub fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        staging: &rune_staging::Staging,
+        draws: &[InlineCutoutDraw],
+        ctx: crate::layers::descriptor::DescriptorCtx,
+        commit: &mut crate::layers::descriptor::DescriptorCommit,
+    ) {
+        if draws.is_empty() {
+            return;
+        }
+        if draws.len() > self.capacity {
+            let new_cap = draws.len().next_power_of_two().max(32);
+            let (uniforms, bind_group) =
+                make_uniform_slab(device, &self.cutout_layout, self.stride, new_cap);
+            self.uniforms = uniforms;
+            self.bind_group = bind_group;
+            self.capacity = new_cap;
+            self.upload_meta.on_new_buffer();
+            self.upload_meta.reset();
+        }
+        for (idx, draw) in draws.iter().enumerate() {
+            let u = draw.to_uniforms();
+            let offset = u64::from(self.stride) * (idx as u64);
+            staging.write_buffer(&self.uniforms, offset, bytemuck::bytes_of(&u));
+        }
+        if !ctx.device_lost {
+            self.upload_meta.stage_new_value(ctx);
+            self.upload_meta.record_flushed_write(ctx, commit);
+        } else {
+            self.upload_meta.invalidate();
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
+        self.entries
+            .iter()
+            .find(|(f, _)| *f == format)
+            .map(|(_, p)| p)
+    }
+
+    #[inline]
+    pub fn dynamic_offset(&self, idx: usize) -> u32 {
+        (idx as u32) * self.stride
+    }
+}

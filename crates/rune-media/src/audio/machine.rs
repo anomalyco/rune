@@ -206,10 +206,17 @@ impl Phase {
 
     /// Monotonic heard frame count evaluated at `now` without mutating state.
     pub(crate) fn heard_at(&self, now: Instant, sample_rate: u32) -> u64 {
-        let Some((heard, written, segment_base, _, anchor_at, anchor_heard)) = self.active_clock()
+        let Some((heard, written, segment_base, latency, anchor_at, anchor_heard)) =
+            self.active_clock()
         else {
             return self.heard_floor();
         };
+        // Before the device has confirmed any playback progress in the current segment (for
+        // example while staging or pre-buffering initial frames ahead of hardware start), keep
+        // `heard` pinned so pause/rebind rollbacks never skip unheard staged frames.
+        if anchor_heard <= segment_base && latency >= written {
+            return heard;
+        }
         let elapsed = duration_to_frames(now.saturating_duration_since(anchor_at), sample_rate);
         let cap = segment_base.saturating_add(written);
         anchor_heard.saturating_add(elapsed).min(cap).max(heard)

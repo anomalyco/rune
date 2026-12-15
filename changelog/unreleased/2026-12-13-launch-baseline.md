@@ -1,0 +1,1 @@
+- Keep centred text from jumping a pixel as a launched bubble moves through a scrolling list.

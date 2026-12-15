@@ -1,0 +1,19 @@
+[package]
+name = "rune-dylib"
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Opt-in native desktop dev dylib facade over rune and rune-engine-dylib for sub-250ms cdylib hot-reload linking with shared TLS, allocator, and ABI stamping."
+
+[lib]
+crate-type = ["dylib"]
+
+[features]
+default = []
+kit = ["dep:rune-kit"]
+
+[dependencies]
+rune = { path = "../rune", features = ["hot"] }
+rune-engine-dylib = { path = "../rune-engine-dylib" }
+rune-kit = { path = "../rune-kit", optional = true }

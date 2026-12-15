@@ -6,8 +6,8 @@ use super::*;
 mod place;
 mod pointer;
 mod spacing;
-
 pub use place::{AlignContent, GridAutoFlow, JustifyItems, JustifySelf};
+pub use spacing::{col_reverse, row_reverse};
 
 macro_rules! el_setter_pairs {
     (@fn [$(#[$meta:meta])*] [] $name:ident / $set_name:ident ($($arg:ident : $ty:ty),*) $e:ident $body:expr) => {
@@ -654,3 +654,6 @@ impl PathBind {
         self
     }
 }
+
+#[cfg(test)]
+mod reverse_tests;

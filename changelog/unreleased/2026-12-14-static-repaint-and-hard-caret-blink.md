@@ -1,0 +1,1 @@
+- Cached isolated grayscale glyph quads across repeated `paint_at_scale` / `paint_rect_at_scale` / `paint_subtree_at_scale` repaints, removed per-call walk/scratch allocations, and moved default hard caret blinking (`BlinkMode::Hard`) onto the O(1) in-place `loop_step` and quiet-frame patch fast paths with constant instance-buffer length and zero full-tree rebuilds.

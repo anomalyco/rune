@@ -6,6 +6,53 @@ use crate::frame::host_step::{Acquire, FrameHost, Gate, PostStepCheck, Reacquire
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 use super::warm::layer_resize_scale;
 
+/// Whether `mode` allows acquiring and presenting a Wayland swapchain image without blocking on
+/// an unreturned `wl_surface.frame` callback while the layer surface is covered. `AutoNoVsync`
+/// is intentionally excluded because `wgpu` may fall back to FIFO.
+#[cfg_attr(
+    not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))),
+    allow(dead_code)
+)]
+#[inline]
+pub(in crate::overlay) const fn present_mode_commits_without_frame_callback(
+    mode: wgpu::PresentMode,
+) -> bool {
+    matches!(mode, wgpu::PresentMode::Mailbox | wgpu::PresentMode::Immediate)
+}
+
+/// Gate decision for a shown overlay's `WaitingCommit` batch while a Wayland layer surface
+/// awaits an unreturned `wl_surface.frame` callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::overlay) enum CoveredCommitGate {
+    Normal,
+    CommitPastFrame,
+    FailNotCommitted,
+}
+
+#[inline]
+pub(in crate::overlay) const fn covered_commit_gate(
+    prewarm: bool,
+    has_waiting_commit: bool,
+    pending_layer: bool,
+    wayland_resize_pending: bool,
+    awaiting_layer_frame: bool,
+    can_commit_past_layer_frame: bool,
+) -> CoveredCommitGate {
+    if prewarm
+        || !has_waiting_commit
+        || pending_layer
+        || wayland_resize_pending
+        || !awaiting_layer_frame
+    {
+        return CoveredCommitGate::Normal;
+    }
+    if can_commit_past_layer_frame {
+        CoveredCommitGate::CommitPastFrame
+    } else {
+        CoveredCommitGate::FailNotCommitted
+    }
+}
+
 impl OverlayFrame<'_> {
     pub(in crate::overlay) fn reblend_surface(&mut self) -> bool {
         let (Some(live), Some(renderer), Some(gpu)) = (
@@ -253,6 +300,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     overlay.core.poll_wayland_backdrop(overlay.app.rt_mut());
     overlay.core.poll_after_presented(overlay.app);
+    overlay.core.poll_after_committed(overlay.app);
     if !overlay.prewarm && !overlay.core.presence.drawing() { return Gate::Skip; }
     #[cfg(x11)]
     if let Some(Live { backing: Backing::Xwayland(surface), .. }) = overlay.core.surface.live_mut() {
@@ -274,11 +322,53 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     #[cfg(target_os = "macos")]
     if !overlay.prewarm { overlay.core.sync_occlusion(overlay.app); }
     overlay.core.tick_frame_hold(crate::time::now());
+    let mut bypass_layer_frame = false;
+    if !overlay.prewarm && overlay.core.after_committed.has_waiting_commit() {
+        if cfg!(target_os = "macos") && overlay.core.presence.occluded() {
+            overlay.core.fail_waiting_after_committed(overlay.app);
+            if !overlay.core.presence.drawing() { return Gate::Skip; }
+        } else {
+            match covered_commit_gate(
+                overlay.prewarm,
+                true,
+                overlay.core.has_pending_layer(),
+                overlay.core.wayland_resize.is_pending(),
+                overlay.core.awaiting_layer_frame(),
+                overlay.core.can_commit_past_layer_frame(),
+            ) {
+                CoveredCommitGate::Normal => {}
+                CoveredCommitGate::CommitPastFrame => {
+                    bypass_layer_frame = true;
+                    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+                    {
+                        overlay.covered_commit_bypass = true;
+                    }
+                }
+                CoveredCommitGate::FailNotCommitted => {
+                    if overlay.app.rt().has_pending_input() {
+                        overlay.core.commit_at(overlay.app, crate::time::now());
+                    }
+                    overlay.core.fail_waiting_after_committed(overlay.app);
+                    overlay.core.meter.skipped();
+                    overlay.core.meter.set_pacing(overlay.core.pacing_state(true));
+                    return Gate::Skip;
+                }
+            }
+        }
+    }
+    let waiting_commit = !overlay.prewarm && overlay.core.after_committed.has_waiting_commit();
     let gate = frame::Gate {
         prewarm: overlay.prewarm,
         occluded: cfg!(target_os = "macos") && overlay.core.presence.occluded(),
-        awaiting_frame: overlay.core.awaiting_layer_frame() || overlay.core.wayland_resize.is_pending(),
-        dirty: overlay.core.dirty || overlay.app.rt().has_input_waiting() || (!overlay.prewarm && overlay.app.rt().has_pending_after_presented()),
+        awaiting_frame: if bypass_layer_frame {
+            false
+        } else {
+            overlay.core.awaiting_layer_frame() || overlay.core.wayland_resize.is_pending()
+        },
+        dirty: overlay.core.dirty
+            || overlay.app.rt().has_input_waiting()
+            || (!overlay.prewarm && overlay.app.rt().has_pending_after_presented())
+            || waiting_commit,
         idle: overlay.core.idle,
         retry: overlay.core.backoff.deadline(),
         missed_this_turn: overlay.core.turn_frame.missed(),
@@ -499,6 +589,9 @@ fn on_unchanged(overlay: &mut OverlayFrame<'_>, _info: &StepInfo) {
         live.compositor_pace.unclaim_frame();
     }
     overlay.more = overlay.core.unchanged_frame(overlay.app);
+    if !overlay.prewarm && overlay.core.surface.live().is_some_and(|live| live.presented_once) {
+        overlay.core.note_overlay_committed(overlay.app, false, true);
+    }
     #[cfg(target_os = "windows")]
     if !overlay.more
         && let Some(live) = overlay.core.surface.live_mut()
@@ -584,7 +677,31 @@ fn acquire(overlay: &mut OverlayFrame<'_>) -> Acquire<wgpu::SurfaceTexture> {
     // wgpu checks the panel's occlusion itself before it hands out a drawable.
     #[cfg(target_os = "macos")]
     let _shown = if overlay.presume { crate::platform::macos::PresumeShown::new(&live.surface) } else { None };
-    match crate::window::acquire_checked(
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    let acquired = if overlay.covered_commit_bypass {
+        crate::window::acquire_checked_capped(
+            &live.surface,
+            gpu,
+            &live.config,
+            true,
+            1,
+            &mut overlay.core.meter,
+            !overlay.read_occlusion,
+            Duration::ZERO,
+        )
+    } else {
+        crate::window::acquire_checked(
+            &live.surface,
+            gpu,
+            &live.config,
+            true,
+            if overlay.prewarm { 2 } else { 1 },
+            &mut overlay.core.meter,
+            !overlay.read_occlusion,
+        )
+    };
+    #[cfg(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
+    let acquired = crate::window::acquire_checked(
         &live.surface,
         gpu,
         &live.config,
@@ -592,7 +709,8 @@ fn acquire(overlay: &mut OverlayFrame<'_>) -> Acquire<wgpu::SurfaceTexture> {
         if overlay.prewarm { 2 } else { 1 },
         &mut overlay.core.meter,
         !overlay.read_occlusion,
-    ) {
+    );
+    match acquired {
         Ok(frame) => {
             overlay.core.note_frame_texture_acquired();
             Acquire::Ready(frame)

@@ -164,24 +164,6 @@ pub(crate) struct HeadlessOverlayChanges {
     pub(crate) release_keys: bool,
 }
 
-impl OverlayHost {
-    /// This overlay's key (`OverlaySpec::name`).
-    #[inline]
-    pub(crate) fn name(&self) -> &'static str { self.core.name }
-
-    /// Permanently rejects an unstarted headless overlay (for example on a duplicate key).
-    pub(crate) fn reject_headless(mut self, reason: String) {
-        *crate::sync::lock_unpoisoned(&self.core.shared.failure) = Some(reason);
-        self.core.set_availability(Availability::Unavailable);
-        self.core.closed = true;
-        self.core.close_tokens();
-        self.core.drop_injected_pointers();
-        self.app.close_updates();
-        self.app.close_after_hidden();
-        let _closed = self.app.close_after_presented();
-    }
-}
-
 /// Live headless wrapper around [`OverlayHost`].
 pub(crate) struct HeadlessOverlay {
     host: OverlayHost,
@@ -297,6 +279,14 @@ impl HeadlessOverlay {
     #[inline] pub(crate) fn drawing(&self) -> bool { !self.host.core.closed && self.presence.drawing() }
     #[inline] pub(crate) fn finished(&self) -> bool { self.host.core.closed }
     #[inline] pub(crate) fn fading(&self) -> bool { !self.host.core.closed && self.presence.fading() }
+    #[inline] pub(crate) fn has_waiting_after_committed(&self) -> bool {
+        self.host.core.after_committed.has_waiting_commit()
+    }
+    pub(crate) fn deliver_committed_headless(&mut self) {
+        for id in self.host.core.after_committed.take_waiting_ids() {
+            let _ = self.host.app.deliver_after_committed(id, super::CommittedOutcome::Committed);
+        }
+    }
     #[inline] pub(crate) fn opacity(&self) -> f32 { if self.host.core.closed { 0.0 } else { self.presence.alpha(self.virtual_t) } }
 
     /// Stacking level above all ordinary and `always_on_top` windows (`0` and `1`).
@@ -352,8 +342,11 @@ impl HeadlessOverlay {
     #[inline] pub(crate) fn compositor_features(&self) -> wgpu::Features { self.host.app.compositor_features() }
     pub(crate) fn render_compositor(&mut self, args: crate::frame::compositor::CompositorArgs<'_>) -> bool { self.host.app.render_compositor(args) }
     pub(crate) fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> { self.host.app.compositor_summary(device) }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler { self.host.app.new_gate(hz) }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) { self.host.app.gate_before(gate); }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) { self.host.app.gate_frame(gate, awake); }
 
     fn notify_created_once(&mut self) {
@@ -459,6 +452,9 @@ impl HeadlessOverlay {
                     self.host.core.presence = Presence::Hidden { release_at: None };
                     app_ref.driver(|rt, app| rt.set_live_visible(app, false));
                     let _ran = app_ref.run_after_hidden();
+                    for id in self.host.core.after_committed.take_waiting_ids() {
+                        let _ = app_ref.deliver_after_committed(id, super::CommittedOutcome::NotCommitted);
+                    }
                 }
             }
         }
@@ -479,6 +475,7 @@ impl HeadlessOverlay {
         self.host.app.close_updates();
         self.host.app.close_after_hidden();
         let _closed = self.host.app.close_after_presented();
+        self.host.core.close_after_committed(&mut *self.host.app);
         let app_ref: &mut dyn OverlayApp = &mut *self.host.app;
         app_ref.driver(|rt, app| rt.cancel_file_dialogs(app));
         if was_drawing {
@@ -633,6 +630,21 @@ impl HeadlessOverlay {
             let eff = self.presence.step(PresenceEvent::Hide { fade: 0.0, t });
             self.apply_presence_effects(eff);
             changes.release_keys = true;
+        }
+        let new_committed = self.host.app.take_after_committed();
+        if !new_committed.is_empty() {
+            if self.presence.drawing() {
+                let evicted = self.host.core.after_committed.push(
+                    super::committed::Batch::WaitingCommit { ids: new_committed },
+                );
+                for id in evicted {
+                    let _ = self.host.app.deliver_after_committed(id, super::CommittedOutcome::NotCommitted);
+                }
+            } else {
+                for id in new_committed {
+                    let _ = self.host.app.deliver_after_committed(id, super::CommittedOutcome::NotCommitted);
+                }
+            }
         }
         let follows = self.host.core.options.follow_pointer
             || self.host.core.options.placement.is_some_and(OverlayPlacement::is_follow_pointer);

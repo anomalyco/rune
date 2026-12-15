@@ -60,10 +60,16 @@ fn line_breaks_respect_span_and_no_wrap_ranges() {
 
 #[cfg(any(
     feature = "segmenter-dictionaries",
-    not(any(all(target_arch = "wasm32", target_os = "unknown"), target_os = "macos")),
+    not(all(target_arch = "wasm32", target_os = "unknown")),
 ))]
 #[test]
 fn southeast_asian_line_breaks_match_parley_dictionaries() {
+    #[cfg(all(
+        any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
+        not(feature = "segmenter-dictionaries"),
+    ))]
+    crate::segmenter::install();
+
     fn parley_soft_breaks(text: &str) -> Vec<usize> {
         let mut analyzer = parley_engine::Analyzer::new();
         let mut analysis = parley_engine::Analysis::new();
@@ -82,19 +88,36 @@ fn southeast_asian_line_breaks_match_parley_dictionaries() {
     ] {
         let pretty_breaks = line_breaks(sample, 0..sample.len(), &[]);
         let parley_breaks = parley_soft_breaks(sample);
-        assert!(
-            !pretty_breaks.is_empty(),
-            "{script}: expected dictionary line-break opportunities in {sample:?}",
-        );
+        if cfg!(feature = "segmenter-dictionaries")
+            || cfg!(not(any(target_os = "windows", target_os = "linux")))
+            || !parley_breaks.is_empty()
+        {
+            assert!(
+                !pretty_breaks.is_empty(),
+                "{script}: expected dictionary line-break opportunities in {sample:?}",
+            );
+        }
         assert_eq!(
             pretty_breaks, parley_breaks,
             "{script}: pretty line breaks must match Parley's line-dictionary opportunities",
         );
     }
+
+    // Verify `no_wrap_ranges` suppresses interior SEA break opportunities as well.
+    let thai = "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย";
+    let all_thai = line_breaks(thai, 0..thai.len(), &[]);
+    if let Some(&first_break) = all_thai.first() {
+        let suppressed = line_breaks(thai, 0..thai.len(), &[(0, first_break + 3)]);
+        assert!(
+            !suppressed.contains(&first_break),
+            "no_wrap_ranges must suppress SEA break at {first_break}: {suppressed:?}",
+        );
+    }
 }
 
 #[cfg(all(
-    any(all(target_arch = "wasm32", target_os = "unknown"), target_os = "macos"),
+    target_arch = "wasm32",
+    target_os = "unknown",
     not(feature = "segmenter-dictionaries"),
 ))]
 #[test]
@@ -102,7 +125,7 @@ fn non_complex_targets_keep_rule_based_line_segmenter() {
     let thai = "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย";
     assert!(
         line_breaks(thai, 0..thai.len(), &[]).is_empty(),
-        "builds without compiled ICU4X line dictionaries must stay on the non-complex segmenter",
+        "browser wasm32 without compiled ICU4X line dictionaries stays on the non-complex segmenter",
     );
     let latin = "one two three";
     assert_eq!(line_breaks(latin, 0..latin.len(), &[]), vec![4, 8]);

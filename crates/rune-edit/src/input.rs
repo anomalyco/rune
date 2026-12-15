@@ -257,6 +257,11 @@ impl TextEdit {
         } else {
             m.cmd && !m.ctrl && !m.logo
         };
+        let paragraph = if macos {
+            m.alt && !m.ctrl && !m.cmd && !m.logo
+        } else {
+            m.ctrl && !m.alt && !m.logo
+        };
         match &ev.key {
             Key::Text(_) | Key::Enter | Key::Tab | Key::Backspace | Key::Delete if read_only => {}
             // A composition's Return and Escape are the input method's.
@@ -412,6 +417,9 @@ impl TextEdit {
                 let mut kept = None;
                 let i = if line || self.is_masked() {
                     if down { n } else { 0 }
+                } else if paragraph {
+                    let j = self.paragraph_jump(self.focus, down, macos);
+                    self.out_of_display_transform(self.out_of_pill(j, down), down)
                 } else if let Some(l) = layout {
                     match l.move_line(self.display_index(self.focus), down, column.goal()) {
                         Some((j, x)) => {
@@ -469,9 +477,11 @@ impl TextEdit {
         self.sync_invariants();
         for effect in ime::step(&mut self.composition, ime::Event::Ime(ev)) {
             match effect {
-                ime::Effect::Commit(mut s) => {
+                ime::Effect::Commit(s) => {
                     self.commit_composed(&s);
-                    s.zeroize();
+                    if let std::borrow::Cow::Owned(mut owned) = s {
+                        owned.zeroize();
+                    }
                 }
                 // Reconversion: the composition that follows replaces the selection.
                 ime::Effect::Select(range) => {
@@ -488,7 +498,7 @@ impl TextEdit {
     /// as each Hangul syllable or kana phrase a person commits is part of what they type, the
     /// way a browser's field groups them.
     pub(super) fn commit_composed(&mut self, s: &str) {
-        let clean = self.sanitize(s);
+        let clean = self.sanitize_borrowed(s);
         if clean.is_empty() { return; }
         let prev_rev = self.content_rev.get();
         let kind = if clean.contains(['\r', '\n']) { EditKind::LineBreak } else { EditKind::Text };

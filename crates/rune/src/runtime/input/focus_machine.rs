@@ -300,6 +300,7 @@ impl FocusState {
 
     /// Sets focus aside for a key the playground's stage presses, without a transition: nothing
     /// moves, and [`Self::put_back`] restores it if nothing took focus meanwhile.
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn set_aside(&mut self) -> Option<Focus> {
         let Focus::On { path, from, .. } = &self.focus else {
             return None;
@@ -312,6 +313,7 @@ impl FocusState {
         Some(std::mem::replace(&mut self.focus, rest))
     }
 
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn put_back(&mut self, aside: Focus) {
         if matches!(self.focus, Focus::None { .. }) {
             self.focus = aside;
@@ -328,6 +330,11 @@ pub(crate) const TYPE_SELECT_PAUSE: f64 = 1.0;
 pub(in crate::runtime) enum FocusRequest {
     Blur,
     Focus(Option<String>, String, bool, crate::el::FocusAsk),
+    StepIn {
+        scope: String,
+        backward: bool,
+        ring: bool,
+    },
 }
 
 /// Deferred focus transfer to an unmounted virtual list row being scrolled into view by
@@ -497,6 +504,10 @@ pub(crate) struct KeyboardState {
     pub(in crate::runtime) focus_owed: Option<(Option<String>, String, bool)>,
     /// Deferred focus transfer into an unmounted virtual list row scrolled in by `focus_group` nav.
     pub(in crate::runtime) pending_virtual_focus: Option<PendingVirtualFocus>,
+    /// Pending `Tx::focus_next_in` / `Tx::focus_previous_in` deferred to `finalize_apply`:
+    /// `(scope, backward, ring, lost_from_path, lost_layer_path, lost_modal_path)`.
+    pub(in crate::runtime) pending_focus_step:
+        Option<(String, bool, bool, Option<String>, Option<String>, Option<String>)>,
     /// Focused text fields that unmounted without being blurred: while another field holds focus,
     /// remounting one with its old `focused = true` flag does not steal focus back.
     pub(super) unmounted_focused: Vec<std::sync::Weak<crate::edit::History>>,
@@ -577,6 +588,7 @@ impl KeyboardState {
             focus_request: None,
             focus_owed: None,
             pending_virtual_focus: None,
+            pending_focus_step: None,
             focus_returned: false,
             preserve_host_focus: false,
             last_tab_exit: None,
@@ -694,6 +706,11 @@ impl KeyboardState {
         if let TypeSelect::Typing { at, .. } = &mut self.type_select {
             *at -= delta;
         }
+    }
+
+    #[inline]
+    pub(super) fn focus_returned(&self) -> bool {
+        self.focus_returned
     }
 
     #[inline]

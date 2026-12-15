@@ -963,6 +963,11 @@ export function systemHourCycle() {
 
 const activeViewportDisposers = new Set();
 
+export function visualViewportScale() {
+    const s = globalThis.window?.visualViewport?.scale;
+    return typeof s === 'number' && Number.isFinite(s) && s > 0 ? s : 1;
+}
+
 export function disposeAllViewports() {
     for (const dispose of Array.from(activeViewportDisposers)) {
         try {
@@ -1019,15 +1024,17 @@ export function viewport(canvas, callback, embedded) {
         const scale = v && typeof v.scale === 'number' && Number.isFinite(v.scale) && v.scale > 0 ? v.scale : 1;
         let visual = null;
         if (!embedded && v && layoutH > 0) {
-            const top = typeof v.offsetTop === 'number' && Number.isFinite(v.offsetTop) ? Math.max(0, v.offsetTop) : 0;
+            const rawTop = typeof v.offsetTop === 'number' && Number.isFinite(v.offsetTop) ? v.offsetTop : 0;
             const vh = typeof v.height === 'number' && Number.isFinite(v.height) && v.height > 0 ? v.height : layoutH;
             if (scale > 1.01) {
                 // Report unclamped `top + vh` so `(bottom - top) * scale == vh * scale` stays exact
                 // even during iOS bottom rubber-band overscroll where `top + vh > layoutH`.
+                const top = Math.max(0, rawTop);
                 visual = [top, top + vh, layoutH, scale];
-            } else {
-                const bottom = Math.min(layoutH, top + vh);
-                if (bottom > top) visual = [top, bottom, layoutH];
+            } else if (vh > 0) {
+                // Emit signed `rawTop` and unclamped `rawTop + vh` so Rust reads exact
+                // `vh = bottom - top` and distinguishes stuck closed-keyboard pan from an open keyboard.
+                visual = [rawTop, rawTop + vh, layoutH];
             }
         }
         return {

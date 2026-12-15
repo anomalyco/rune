@@ -170,14 +170,24 @@ impl TextSystem {
             own.extend(resolved);
         }
         let extra: &[&'static str] = if is_mono { self.mono_scripts.as_deref().unwrap_or(&[]) } else { &[] };
+        let lazy_pua = self.active_lazy_pua_families();
         let math = self.math.as_deref().unwrap_or(&[]);
         let on_demand = self.on_demand_fallback_families();
         own.extend(
             extra
                 .iter()
-                .chain(self.symbol_families.iter())
-                .chain(math)
                 .map(|&name| FontFamilyName::Named(Cow::Borrowed(name)))
+                .chain(
+                    lazy_pua
+                        .iter()
+                        .map(|name| FontFamilyName::Named(Cow::Owned(name.clone()))),
+                )
+                .chain(
+                    self.symbol_families
+                        .iter()
+                        .chain(math)
+                        .map(|&name| FontFamilyName::Named(Cow::Borrowed(name))),
+                )
                 .chain(
                     on_demand
                         .iter()

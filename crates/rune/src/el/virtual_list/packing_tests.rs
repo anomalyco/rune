@@ -339,3 +339,118 @@ fn virtual_list_estimated_bytes_accounts_exactly_for_inline_spilled_opt_extent_a
         + v.extents.estimated_bytes();
     assert_eq!(v.estimated_bytes(), expected_after_append);
 }
+
+#[test]
+fn row_key_eq_str_exhaustive_lengths_utf8_and_single_byte_diffs() {
+    use std::borrow::Cow;
+
+    // Cover every length 0..=40 (0..=3 direct bytes, 4..=7 u32 chunks, 8..=16 u64 chunks,
+    // 17..=22 inline slice eq, 23..=40 spilled Box<str> slice eq).
+    let base = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    assert_eq!(base.len(), 40);
+    for len in 0..=40 {
+        let s = &base[..len];
+        let rk = RowKey::new(s);
+        assert_eq!(rk.is_inline(), len <= INLINE_CAP);
+        assert!(rk.eq_str(s), "exact match failed at len={len}");
+        assert!(rk == *s);
+        assert_eq!(rk, s);
+        assert_eq!(rk, s.to_owned());
+        assert_eq!(rk, Cow::Borrowed(s));
+        assert_eq!(rk, Cow::Owned(s.to_owned()));
+        assert!(*s == rk);
+        assert_eq!(s, rk);
+        assert_eq!(s.to_owned(), rk);
+        assert_eq!(Cow::Borrowed(s), rk);
+        assert_eq!(Cow::Owned(s.to_owned()), rk);
+        assert_eq!(rk, RowKey::new(s));
+
+        // Length +- 1 mismatches.
+        let longer = format!("{s}!");
+        assert!(!rk.eq_str(&longer), "longer mismatch failed at len={len}");
+        if len > 0 {
+            assert!(!rk.eq_str(&s[..len - 1]), "shorter mismatch failed at len={len}");
+            // Single-byte diff at start, middle, and end positions.
+            for pos in [0, len / 2, len - 1] {
+                let mut mutated = s.as_bytes().to_vec();
+                mutated[pos] ^= 0x01;
+                let diff = std::str::from_utf8(&mutated).unwrap();
+                assert!(
+                    !rk.eq_str(diff),
+                    "single-byte diff at len={len} pos={pos} must not match"
+                );
+                assert_ne!(rk, RowKey::new(diff));
+            }
+        }
+    }
+
+    // Multi-byte UTF-8 keys spanning 2-, 3-, and 4-byte code points across all chunk sizes.
+    let utf8_samples = [
+        "é",
+        "€€",
+        "🦀",
+        "row-é-1",
+        "row-🦀-42",
+        "αβγδεζηθ",
+        "prefix-🦀-suffix",
+        "long-utf8-key-🦀-exceeding-inline-cap-22",
+    ];
+    for &sample in &utf8_samples {
+        let rk = RowKey::new(sample);
+        assert!(rk.eq_str(sample), "utf8 exact match failed for {sample:?}");
+        let mut alt = sample.to_owned();
+        alt.pop();
+        alt.push('Z');
+        assert!(!rk.eq_str(&alt), "utf8 diff match failed for {sample:?}");
+    }
+}
+
+#[test]
+fn set_row_height_o1_unchanged_short_circuit_and_invalidation() {
+    let mut v = VirtualList::default();
+    let keys: Vec<RowKey> = (0..64).map(|i| RowKey::from(format!("r-{i}"))).collect();
+    v.set_keys_deduping(keys, 1, None, false);
+
+    // First measurement sets slot and bumps extents_gen.
+    let gen0 = v.extents.extents_gen();
+    v.set_row_height(10, 34.0);
+    let gen1 = v.extents.extents_gen();
+    assert!(gen1 > gen0, "initial set_row_height must update RowExtentIndex");
+    assert_eq!(v.measured_height(10), Some(34.0));
+
+    // Bit-exact repeat while clean & non-stale must short-circuit in O(1) without bumping gen.
+    v.set_row_height(10, 34.0);
+    assert_eq!(
+        v.extents.extents_gen(),
+        gen1,
+        "unchanged bit-exact set_row_height must not descend RowExtentIndex or bump mutation_gen"
+    );
+
+    // Distinct value updates extent and bumps gen.
+    v.set_row_height(10, 48.0);
+    let gen2 = v.extents.extents_gen();
+    assert!(gen2 > gen1);
+    assert_eq!(v.measured_height(10), Some(48.0));
+
+    // +0.0 vs -0.0 have different bit patterns so bit-exact check must not conflate them.
+    v.set_row_height(11, 0.0);
+    let gen3 = v.extents.extents_gen();
+    v.set_row_height(11, 0.0);
+    assert_eq!(v.extents.extents_gen(), gen3);
+    v.set_row_height(11, -0.0);
+    assert_eq!(v.measured_height(11).unwrap().to_bits(), (-0.0f32).to_bits());
+
+    // When RowExtentIndex has stale runs, set_row_height must NOT skip refreshing the row's gen.
+    v.extents.invalidate_generation();
+    assert!(v.extents.has_stale());
+    let gen_stale = v.extents.extents_gen();
+    v.set_row_height(10, 48.0);
+    assert!(
+        v.extents.extents_gen() > gen_stale,
+        "stale RowExtentIndex must bypass unchanged short-circuit"
+    );
+
+    // Non-finite input must fall through to sync_row_extent and clear the measured slot.
+    v.set_row_height(10, f32::NAN);
+    assert_eq!(v.measured_height(10), None);
+}

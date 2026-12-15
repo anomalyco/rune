@@ -1,0 +1,1 @@
+- Text & Core: classify `Hiragino Sans GB` case-insensitively as Simplified Chinese (never Japanese), preserve UAX #29 WB4 attachment for complex-script combining marks in non-complex word runs, fix `NativeView` doctests, and isolate macOS/parallel test races across `rune-text`, `rune-core`, `rune-spell`, and `rune-image`.

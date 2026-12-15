@@ -8,7 +8,7 @@
 mod build;
 
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
@@ -27,7 +27,7 @@ use objc2_metal::{
     MTLRenderCommandEncoder, MTLRenderStages, MTLResidencySet, MTLResidencySetDescriptor,
     MTLResource, MTLResourceUsage,
 };
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 use wgpu::custom::*;
 
 use crate::ray_query::{
@@ -40,7 +40,7 @@ use super::resource::BufferRaw;
 use super::submit::Keep;
 use super::{Obj, Shared, send_sync};
 
-pub(super) use build::{encode_build, mark_built, validate_stage_ray_query};
+pub(super) use build::{encode_build, mark_built};
 
 const _: () = assert!(
     std::mem::size_of::<MTLIndirectAccelerationStructureInstanceDescriptor>()
@@ -65,11 +65,11 @@ pub(super) struct BlasState {
     pub(super) compact: CompactState,
 }
 
-#[derive(Debug)]
 pub(super) struct BlasRaw {
     pub(super) raw: Option<Obj<dyn MTLAccelerationStructure>>,
     pub(super) device_id: usize,
-    pub(super) shared: Arc<Shared>,
+    /// Weak back-reference so `Keep -> Arc<BlasRaw>` never forms a `Shared` ownership cycle.
+    pub(super) shared: Weak<Shared>,
     pub(super) sizes: wgpu::BlasGeometrySizeDescriptors,
     pub(super) flags: wgpu::AccelerationStructureFlags,
     pub(super) update_mode: wgpu::AccelerationStructureUpdateMode,
@@ -88,7 +88,6 @@ impl BlasRaw {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalBlas {
     pub(super) raw: Arc<BlasRaw>,
 }
@@ -100,7 +99,6 @@ pub(super) struct TlasState {
     pub(super) dependencies: Vec<Arc<BlasRaw>>,
 }
 
-#[derive(Debug)]
 pub(super) struct TlasRaw {
     pub(super) raw: Option<Obj<dyn MTLAccelerationStructure>>,
     pub(super) device_id: usize,
@@ -122,7 +120,6 @@ impl TlasRaw {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalTlas {
     pub(super) raw: Arc<TlasRaw>,
 }
@@ -135,10 +132,14 @@ struct KeptResidencySet(
 );
 
 send_sync!(BlasRaw, TlasRaw, KeptResidencySet);
+super::shader::debug_stub!(BlasRaw, MetalBlas, TlasRaw, MetalTlas);
 
 impl BlasInterface for MetalBlas {
     fn prepare_compact_async(&self, callback: BlasCompactCallback) {
-        let shared = &self.raw.shared;
+        let Some(shared) = self.raw.shared.upgrade() else {
+            callback(Err(wgpu::BlasAsyncError));
+            return;
+        };
         let result = (|| -> Result<u64, String> {
             if !self.raw.is_valid() {
                 return Err(format!("{}: cannot prepare invalid BLAS for compaction", self.raw.label));
@@ -257,7 +258,7 @@ fn make_blas(
     scratch: (u64, u64), compaction_buffer: Option<Arc<BufferRaw>>, state: BlasState, label: &str,
 ) -> Arc<BlasRaw> {
     Arc::new(BlasRaw {
-        raw, device_id: shared.device_id(), shared: shared.clone(), sizes, flags, update_mode,
+        raw, device_id: shared.device_id(), shared: Arc::downgrade(shared), sizes, flags, update_mode,
         build_scratch_size: scratch.0, refit_scratch_size: scratch.1, compaction_buffer,
         state: Mutex::new(state), label: Box::from(label),
     })
@@ -471,14 +472,17 @@ pub(super) fn compact_blas(shared: &Arc<Shared>, blas: &DispatchBlas) -> (Option
 }
 
 /// Attaches a committed `MTLResidencySet` containing `deps` to `cb` on macOS 15+ / iOS 18+.
+///
+/// Returns `false` after reporting `OutOfMemory` when Metal refuses to allocate the residency set
+/// so the caller rejects the command buffer instead of submitting one missing residency declarations.
 pub(super) fn attach_residency_set(
     shared: &Shared,
     cb: &ProtocolObject<dyn MTLCommandBuffer>,
     deps: &mut Vec<Arc<BlasRaw>>,
     keep: &mut Keep,
-) {
+) -> bool {
     if deps.is_empty() {
-        return;
+        return true;
     }
     let built = autoreleasepool(|_| {
         let desc = MTLResidencySetDescriptor::new();
@@ -499,6 +503,7 @@ pub(super) fn attach_residency_set(
             cb.useResidencySet(&set);
             keep.push(Arc::new(KeptResidencySet(set)));
             keep.extend(deps.drain(..).map(|d| d as Arc<dyn Any + Send + Sync>));
+            true
         }
         Err(err) => {
             deps.clear();
@@ -506,6 +511,7 @@ pub(super) fn attach_residency_set(
                 wgpu::ErrorFilter::OutOfMemory,
                 format!("Metal could not create MTLResidencySet: {}", err.localizedDescription()),
             );
+            false
         }
     }
 }

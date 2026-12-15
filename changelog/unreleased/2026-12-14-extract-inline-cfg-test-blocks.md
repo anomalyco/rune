@@ -1,0 +1,1 @@
+- Internal: extract inline `#[cfg(test)]` test modules from 14 workspace modules across `rune`, `rune-render`, `rune-text`, `rune-kit-core`, and `rune-staging` into sibling `*_tests.rs` files with zero behavior change.

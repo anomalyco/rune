@@ -27,12 +27,12 @@ pub(crate) const STATE_FILE_ENV: &str = "RUNE_DEV_STATE_FILE";
 pub(crate) const STATE_CONTROL_ENV: &str = "RUNE_DEV_STATE_CONTROL";
 
 /// Maximum encoded base64 payload stored in `sessionStorage` (4 MiB).
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "hot"))]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) const MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum raw snapshot size whose base64 encoding stays within [`MAX_ENCODED_BYTES`] (3 MiB).
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "hot"))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) const MAX_RAW_BYTES: usize = (MAX_ENCODED_BYTES / 4) * 3;
 
@@ -66,19 +66,19 @@ pub(crate) const DESKTOP_MAX_BODY_BYTES: usize = MAX_RAW_BYTES + 4096;
 #[cfg_attr(all(any(target_arch = "wasm32", target_os = "android"), not(test)), allow(dead_code))]
 pub(crate) const DESKTOP_MAX_FILE_BYTES: usize = DESKTOP_HEADER_LEN + DESKTOP_MAX_BODY_BYTES;
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "hot"))]
 type SaveFn<S> = Box<dyn Fn(&S) -> Vec<u8>>;
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "hot"))]
 type RestoreFn<S> = Box<dyn Fn(&mut S, Vec<u8>)>;
 
 /// Save and restore callbacks registered by [`App::dev_state`](crate::App::dev_state).
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "hot"))]
 pub(crate) struct DevState<S> {
     save: SaveFn<S>,
     restore: RestoreFn<S>,
 }
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "hot"))]
 impl<S> DevState<S> {
     pub(crate) fn new(
         save: impl Fn(&S) -> Vec<u8> + 'static,
@@ -196,7 +196,7 @@ pub(crate) fn encode_desktop_bundle(entries: &[(&str, &[u8])]) -> Option<Vec<u8>
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(payload);
     }
-    let digest = blake3::hash(&out[body_start..]);
+    let digest = rune_core::blake3::hash(&out[body_start..]);
     out[12..44].copy_from_slice(digest.as_bytes());
     Some(out)
 }
@@ -218,7 +218,7 @@ pub(crate) fn decode_desktop_bundle(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>
     if declared_body_len != body.len() || declared_body_len > DESKTOP_MAX_BODY_BYTES {
         return None;
     }
-    let expected_hash = blake3::hash(body);
+    let expected_hash = rune_core::blake3::hash(body);
     if expected_hash.as_bytes() != &bytes[12..44] {
         return None;
     }
@@ -274,7 +274,7 @@ fn read_slice<'a>(buf: &'a [u8], cursor: &mut usize, len: usize) -> Option<&'a [
 #[cfg(any(debug_assertions, test))]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn storage_key(title: &str, canvas_id: Option<&str>, pathname: &str) -> String {
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = rune_core::blake3::Hasher::new();
     hasher.update(b"rune.dev_state.v1\0");
     update_len_prefixed(&mut hasher, pathname.as_bytes());
     update_len_prefixed(&mut hasher, title.as_bytes());
@@ -294,7 +294,7 @@ pub(crate) fn storage_key(title: &str, canvas_id: Option<&str>, pathname: &str) 
 
 #[cfg(any(debug_assertions, test))]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+fn update_len_prefixed(hasher: &mut rune_core::blake3::Hasher, bytes: &[u8]) {
     hasher.update(&(bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
 }

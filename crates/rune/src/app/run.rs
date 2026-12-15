@@ -148,15 +148,17 @@ impl<S: 'static> App<S> {
         #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
         rune_text::segmenter::install();
         if args.headless() {
-            #[cfg(any(feature = "tooling", debug_assertions))]
+            #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
             {
                 let headless = crate::tooling::enter_headless_scope(scope);
-                crate::render::discard_prewarm();
+                if !args.first_pixels {
+                    crate::render::discard_prewarm();
+                }
                 crate::tooling::try_headless(self, args)?;
                 crate::tooling::signal_process_headless_ready();
                 Ok(headless.as_ref().and_then(crate::tooling::HeadlessScopeGuard::report))
             }
-            #[cfg(not(any(feature = "tooling", debug_assertions)))]
+            #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)))]
             Err(crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into()))
         } else {
             if self.open && let Some(name) = args.scene.as_deref() {

@@ -117,7 +117,12 @@ impl RuntimeCore {
                         let ins = self.tree.tables.node_inset(n);
                         let cw = pw - ins[0] - ins[2];
                         let ch = ph - ins[1] - ins[3];
-                        if cw <= 0.0 || ch <= 0.0 {
+                        let empty_auto_width = cw <= 0.0
+                            && ch > 0.0
+                            && n.vis.clip_radius.is_none()
+                            && !n.collapsing()
+                            && n.text().is_some_and(|t| t.content_str().is_empty());
+                        if ch <= 0.0 || (cw <= 0.0 && !empty_auto_width) {
                             return true;
                         }
                     }

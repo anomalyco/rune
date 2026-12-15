@@ -155,22 +155,65 @@ pub(crate) fn select_surface_alpha(
     SurfaceAlpha { mode: default_mode, transparent: false }
 }
 
-/// Surface texture usages for a web canvas.
+/// Negotiated WebGPU canvas swapchain format/usage profile from the detached-canvas probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebGpuCanvasProfile {
+    pub format_override: Option<wgpu::TextureFormat>,
+    pub allow_copy_usage: bool,
+}
+
+impl Default for WebGpuCanvasProfile {
+    fn default() -> Self {
+        Self { format_override: None, allow_copy_usage: true }
+    }
+}
+
+/// Resolves the base surface format for `backend`, honoring `profile.format_override` on
+/// `BrowserWebGpu` when supported by the surface capabilities.
+pub(crate) fn resolve_preferred_surface_format(
+    default_format: wgpu::TextureFormat,
+    supported: &[wgpu::TextureFormat],
+    backend: wgpu::Backend,
+    profile: WebGpuCanvasProfile,
+) -> wgpu::TextureFormat {
+    if backend == wgpu::Backend::BrowserWebGpu
+        && let Some(override_fmt) = profile.format_override
+        && supported.contains(&override_fmt)
+    {
+        return override_fmt;
+    }
+    default_format
+}
+
+/// Surface texture usages for a web canvas, honoring `profile.allow_copy_usage` on WebGPU.
 ///
-/// WebGPU canvases accept `COPY_DST` (for retained loop-only frames) and `COPY_SRC` (for backdrop
-/// copies in `ActivePass::split` and drift readback) even though wgpu's capabilities report only
-/// `RENDER_ATTACHMENT`. WebGL2 runs through `wgpu-core`, which rejects any usage absent from
-/// `caps_usages`.
+/// WebGPU canvases normally accept `COPY_DST` (retained loop-only frames) and `COPY_SRC`
+/// (backdrop copies and drift readback) even though wgpu's capabilities report only
+/// `RENDER_ATTACHMENT`. When the detached-canvas probe only passed without copy usages,
+/// `allow_copy_usage == false` restricts WebGPU to `RENDER_ATTACHMENT`. WebGL2 runs through
+/// `wgpu-core`, which rejects any usage absent from `caps_usages`.
+pub(crate) fn surface_usage_with_profile(
+    caps_usages: wgpu::TextureUsages,
+    backend: wgpu::Backend,
+    profile: WebGpuCanvasProfile,
+) -> wgpu::TextureUsages {
+    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    if backend == wgpu::Backend::BrowserWebGpu {
+        if profile.allow_copy_usage {
+            usage |= wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
+        }
+    } else {
+        usage |= caps_usages & wgpu::TextureUsages::COPY_SRC;
+    }
+    usage
+}
+
+/// Default surface texture usages for a web canvas (full WebGPU copy usages enabled).
 pub(crate) fn surface_usage(
     caps_usages: wgpu::TextureUsages,
     backend: wgpu::Backend,
 ) -> wgpu::TextureUsages {
-    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-        | (caps_usages & wgpu::TextureUsages::COPY_SRC);
-    if backend == wgpu::Backend::BrowserWebGpu {
-        usage |= wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
-    }
-    usage
+    surface_usage_with_profile(caps_usages, backend, WebGpuCanvasProfile::default())
 }
 
 /// Whether `backend` requires explicit `Device::poll` calls to deliver `on_submitted_work_done`

@@ -145,9 +145,9 @@ impl TextSystem {
             let face = Face::of(&glyph_run, &mut coords);
             let shift_x =
                 crate::layout::mono_cells::center_shift_px(glyph_run.style().brush.0, face.size);
-            let mark_ys = crate::layout::symbol_spacing::run_mark_y_offsets(&glyph_run);
+            let mut mark_y = crate::layout::symbol_spacing::RunMarkY::new(&glyph_run);
             let mut rel = glyph_run.offset() - line_start;
-            for (run_gi, g) in glyph_run.glyphs().enumerate() {
+            for g in glyph_run.glyphs() {
                 let (cluster_byte, cl_mid) = clusters
                     .get(gi)
                     .copied()
@@ -158,10 +158,7 @@ impl TextSystem {
                 } else {
                     self.ink_at(cluster_byte, &mut cursor)
                 };
-                let gy = mark_ys
-                    .as_ref()
-                    .and_then(|ys| ys.get(run_gi).copied())
-                    .unwrap_or(g.y);
+                let gy = mark_y.next_y(&glyph_run, g);
                 let pen_x = rel + g.x + shift_x;
                 let pen_offset = [(pen_x - cl_mid) * k, gy * k];
                 scratch.clear();

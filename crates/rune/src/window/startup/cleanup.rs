@@ -10,11 +10,18 @@ impl Windows {
         }
         if !event_loop.exiting() {
             self.session_lock.poll(event_loop);
-            if !self.quit_cleanup.is_active() {
+            if !self.quit_cleanup.is_active()
+                && !crate::quit::quitting()
+                && !crate::quit::cleanup::has_pending_quit()
+            {
                 self.open_requested(event_loop);
                 self.connect_requested_overlays(event_loop);
+            } else {
+                self.reject_requested_opens();
             }
             self.focus_requested(event_loop);
+        } else {
+            self.reject_requested_opens();
         }
         let _ = collect_startup_errors(&mut self.hosts, &mut self.any_shown, &mut self.startup_error);
         let ok = self.startup_error.is_none();

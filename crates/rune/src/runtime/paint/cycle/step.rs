@@ -117,13 +117,29 @@ impl RuntimeCore {
     /// ordinary frame: anything else is due (input, a wake, a timer, a commit, other motion), a
     /// loop on screen is one a step can't draw, or a step would show or hide anything.
     pub(crate) fn loop_step(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
-        self.loop_step_with_check(dt, checking())
+        let mut patched = Vec::new();
+        self.loop_step_with_check_into(dt, checking(), &mut patched)?;
+        Ok(patched)
+    }
+
+    /// Zero-allocation steady-state variant of [`Self::loop_step`] that clears and writes the
+    /// ascending patched instance indices into caller-owned `out`, retaining its capacity across
+    /// frames.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn loop_step_into(
+        &mut self,
+        dt: f64,
+        out: &mut Vec<u32>,
+    ) -> Result<(), &'static str> {
+        self.loop_step_with_check_into(dt, checking(), out)
     }
 
     /// A loop-only step that only says what it would draw, for the ordinary frame that runs
     /// instead to be compared with (`loop_checked`), whether or not `RUNE_LOOP_CHECK` is set.
     pub(crate) fn loop_step_checked(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
-        self.loop_step_with_check(dt, true)
+        let mut patched = Vec::new();
+        self.loop_step_with_check_into(dt, true, &mut patched)?;
+        Ok(patched)
     }
 
     #[cfg(test)]
@@ -141,7 +157,20 @@ impl RuntimeCore {
         self.paint.keep.force_copy = on;
     }
 
+    #[cfg(test)]
     pub(super) fn loop_step_with_check(&mut self, dt: f64, check: bool) -> Result<Vec<u32>, &'static str> {
+        let mut patched = Vec::new();
+        self.loop_step_with_check_into(dt, check, &mut patched)?;
+        Ok(patched)
+    }
+
+    pub(super) fn loop_step_with_check_into(
+        &mut self,
+        dt: f64,
+        check: bool,
+        patched: &mut Vec<u32>,
+    ) -> Result<(), &'static str> {
+        patched.clear();
         if self.paint.has_busy_retained_layers() || self.paint.keep.cycles.retained_conflict {
             return Err("retained present");
         }
@@ -159,13 +188,16 @@ impl RuntimeCore {
         let has_track_slots = !keep.track_slots.is_empty();
         let has_live_slots = self.has_live_opacity_slots();
         let has_scroll_slots = !keep.scrolls.is_empty();
-        let has_caret_pulse_slot = keep.caret_pulse.is_some();
+        let has_caret_pulse_slot = keep.caret_pulse.as_ref().is_some_and(CaretPulseSlot::is_pulse);
+        let has_caret_hard_slot = keep.caret_pulse.as_ref().is_some_and(CaretPulseSlot::is_hard);
         let has_tracks = (self.motion.anim_sources & AnimSource::TRACKS) != 0 || self.scene.store().running();
         let external_live_wake = self.frame.live.waker().visible_pending();
         let live_src = (self.motion.anim_sources & AnimSource::LIVE) != 0;
         let has_live = !external_live_wake && self.frame.live.dirty() && live_src;
         let has_scroll = (self.motion.anim_sources & AnimSource::SCROLL) != 0;
         let has_caret_pulse = (self.motion.anim_sources & AnimSource::CARET_PULSE) != 0;
+        let caret_hard_due = self.edit.caret_blink.due().is_some_and(|(_, d)| wall + 1e-9 >= d || (!self.animating && self.loop_wake_due(d, wall)));
+        let has_hard_caret_step = caret_hard_due && has_caret_hard_slot;
         let has_dirty_shapes = self.has_dirty_shape_for_mode();
         if has_scroll && self.paint.has_active_retained_layers() {
             return Err("retained present");
@@ -178,21 +210,23 @@ impl RuntimeCore {
         let waiting = self.waiting_work_for_loop_step(has_live && has_live_slots);
         debug_assert!(keep.generation != self.commit.commits || (loops <= drawn_loops && keep.dot_cycles.len() <= keep.dot_cycle_count));
         let why = if keep.generation != self.commit.commits { "other motion or a commit" }
-            else if !has_loops && !has_dot_cycles && !has_icons && !has_tracks && !live_src && !has_scroll && !has_caret_pulse { "no loop" }
+            else if !has_loops && !has_dot_cycles && !has_icons && !has_tracks && !live_src && !has_scroll && !has_caret_pulse && !has_hard_caret_step { "no loop" }
             else if drawn_loops > 0 && loops != drawn_loops { self.loop_refusal() }
             else if has_dot_cycles && keep.dot_cycles.len() != keep.dot_cycle_count { "a dot cycle it can't step" }
             else if keep.mixed { "other motion or a commit" }
             // Reduced motion steps only for an essential loop or dot cycle, and not beside a
             // recorded animated icon: a window without one keeps ordinary frames.
             else if (self.wall_start.is_none() && !virtual_check) || (self.reduced_motion && (has_icons || !has_running_loops)) || self.time_scale <= 0.0 || !self.live_visible() || self.tracing() { "not live" }
-            else if !dt.is_finite() || dt < 0.0 || ((self.animating || !has_icons) && dt > max_dt) { "late" }
+            else if !dt.is_finite() || dt < 0.0 || ((self.animating || (!has_icons && !has_hard_caret_step)) && dt > max_dt) { "late" }
             else if self.poll_wake_deadline().is_some_and(|d| d <= wall) { "timer due" }
-            else if self.edit.caret_blink.due().is_some_and(|(_, d)| wall + 1e-9 >= d || (!self.animating && self.loop_wake_due(d, wall))) { "caret blink due" }
+            else if self.motion.scroll_hold_wake().is_some_and(|(d, _)| wall >= d || (!self.animating && self.loop_wake_due(d, wall))) { "scroll hold wake" }
+            else if caret_hard_due && !has_caret_hard_slot { "caret blink due" }
             else if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { "a list filling" }
             else { waiting.unwrap_or_default() };
         if !why.is_empty() { return Err(why); }
         // Running, only loops / icons / recorded opacity tracks / linear live opacity tweens /
-        // rigid scrolls / pulsing carets move; resting, a stepped cycle's or animated icon's wake is due.
+        // rigid scrolls / pulsing or hard-blinking carets move; resting, a stepped cycle's,
+        // animated icon's, or hard-blinking caret's wake is due.
         let due = self.motion.loop_wake().is_some_and(|(due, _)| self.loop_wake_due(due, wall));
         let mut allowed = AnimSource::LOOP;
         if has_icons { allowed |= AnimSource::ICON_ANIM; }
@@ -210,8 +244,9 @@ impl RuntimeCore {
             return Err(other.iter().find(|(bit, _)| disallowed & bit != 0).map_or("motion: unknown", |o| o.1));
         }
         if !self.animating && !due { return Err("no loop due"); }
-        if !self.slots_hold() || (due && !has_icons && !has_tracks && !has_live && !has_scroll && !has_caret_pulse && self.ambient.is_none()) { return Err("a slot moved"); }
+        if !self.slots_hold() || (due && !has_icons && !has_tracks && !has_live && !has_scroll && !has_caret_pulse && !has_hard_caret_step && self.ambient.is_none()) { return Err("a slot moved"); }
         if has_icons && !self.icon_slots_ready() { return Err("an animated icon needs an atlas slot"); }
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         let rewind_active = if let Some(rewind) = self.motion.rewind() {
             if !rewind.can_record_unchanged(self.motion.rewind_writer_id(), self.viewport) {
                 return Err("rewind: needs sync");
@@ -227,6 +262,8 @@ impl RuntimeCore {
         } else {
             false
         };
+        #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+        let rewind_active = false;
         let mut t = self.t + dt * f64::from(self.time_scale);
         if !self.animating && let Some((deadline, animation_time)) = self.motion.loop_wake() {
             let elapsed = animation_time - (deadline - wall).max(0.0) * f64::from(self.time_scale);
@@ -276,20 +313,20 @@ impl RuntimeCore {
             || !opacity_plan.live_updates.is_empty();
         self.clock = wall;
         self.t = t;
+        self.motion.note_loop_clock_step(wall, t);
         self.scene.set_time(t);
         let _ = self.text.mask_cache_frame(false);
-        let mut patched = Vec::new();
-        self.sample_cycle_slots(&mut patched);
-        self.apply_rotations(&turns, &mut patched);
-        self.paint.apply_slides(&self.tree.nodes, &self.scene, &mut self.instances, &mut patched, false);
-        let icon_wake = if has_icons { self.sample_icon_slots(&mut patched) } else { None };
-        self.apply_opacity_plan(&opacity_plan, wall, &mut patched);
+        self.sample_cycle_slots(patched);
+        self.apply_rotations(&turns, patched);
+        self.paint.apply_slides(&self.tree.nodes, &self.scene, &mut self.instances, patched, false);
+        let icon_wake = if has_icons { self.sample_icon_slots(patched) } else { None };
+        self.apply_opacity_plan(&opacity_plan, wall, patched);
         if !scroll_steps.is_empty() {
-            self.apply_scroll_steps(&scroll_steps, &mut patched);
+            self.apply_scroll_steps(&scroll_steps, patched);
         }
         let applied_caret_pulse = caret_plan.is_some();
         if let Some(cp) = caret_plan {
-            self.apply_caret_pulse(cp, wall, &mut patched);
+            self.apply_caret_pulse(cp, wall, patched);
         }
         let spliced_shape = shape_plan.is_some();
         if let Some(sp) = shape_plan {
@@ -302,6 +339,7 @@ impl RuntimeCore {
             self.paint.icon_anim_wake = icon_wake;
         }
         self.rearm_loop_wake(icon_wake);
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if rewind_active {
             self.record_loop_rewind(&opacity_plan);
         }
@@ -310,13 +348,30 @@ impl RuntimeCore {
         if !patched.is_empty() {
             self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
         }
-        self.sync_loop_step_upload_prefix(&patched, None);
+        self.sync_loop_step_upload_prefix(patched, None);
         if non_quiet_slots {
-            self.paint.fast.clear_idle_stamp();
+            if !self.animating {
+                if !opacity_plan.track_updates.is_empty() || !opacity_plan.live_updates.is_empty() {
+                    let slots = &self.paint.keep.cycles.track_slots;
+                    // Updated opacity slots already invalidated their `PaintRec` keep chain in
+                    // `apply_single_opacity_slot`, so drop only their IDs from `keep.moved` to
+                    // allow `record_idle_paint_stamp` to restore `idle_stamp` when nothing else moved.
+                    self.paint.keep.moved.retain(|id| {
+                        !opacity_plan
+                            .track_updates
+                            .iter()
+                            .chain(&opacity_plan.live_updates)
+                            .any(|&(idx, _)| slots[idx].node_id == *id)
+                    });
+                }
+                self.record_idle_paint_stamp(false, false, false);
+            } else {
+                self.paint.fast.clear_idle_stamp();
+            }
         } else {
             self.sync_idle_stamp_after_loop_step(stamp_snap, applied_caret_pulse, spliced_shape);
         }
-        Ok(patched)
+        Ok(())
     }
 
     /// `RUNE_LOOP_CHECK=1` is set (`checking`).
@@ -426,17 +481,44 @@ impl RuntimeCore {
         Ok(turns)
     }
 
-    /// Writes each rotation slot's sampled angle into its `KIND_GLYPH` instance.
+    /// Writes each rotation slot's sampled angle into its `KIND_GLYPH` instance, preserving
+    /// missed-drawable re-reporting for `loop_step` (`include_prior_dirty = true`).
     pub(super) fn apply_rotations(&mut self, turns: &[f32], patched: &mut Vec<u32>) {
-        for (s, &turn) in self.paint.keep.cycles.rotations.iter().zip(turns) {
-            self.instances[s.at].params[0] = turn;
-            patched.push(s.at as u32);
+        self.apply_rotations_with(turns, patched, true);
+    }
+
+    /// Writes each rotation slot's sampled angle into its `KIND_GLYPH` instance, reporting a slot
+    /// in `patched` only when its `params[0]` bits changed (or when `include_prior_dirty` is true
+    /// and the slot already mutated since the last full build).
+    pub(super) fn apply_rotations_with(
+        &mut self,
+        turns: &[f32],
+        patched: &mut Vec<u32>,
+        include_prior_dirty: bool,
+    ) {
+        for (s, &turn) in self.paint.keep.cycles.rotations.iter_mut().zip(turns) {
+            let dst = &mut self.instances[s.at].params[0];
+            let changed = dst.to_bits() != turn.to_bits();
+            if changed {
+                *dst = turn;
+                s.dirty_since_build = true;
+            }
+            if changed || (include_prior_dirty && s.dirty_since_build) {
+                patched.push(s.at as u32);
+            }
         }
     }
 
     /// True when every recorded animated icon already has both double-buffered atlas slots on
     /// live (non-evicted) pages so `loop_step` never allocates or evicts a glyph page.
     pub(super) fn icon_slots_ready(&self) -> bool {
+        if self.paint.keep.cycles.icons.is_empty() {
+            return true;
+        }
+        crate::runtime::hooks::icon_slots_ready(self)
+    }
+
+    pub(in crate::runtime) fn icon_slots_ready_impl(&self) -> bool {
         self.paint.keep.cycles.icons.iter().all(|s| {
             self.text.icon_anim_slots_ready_with_playback_source(&s.ic, s.sized, s.facing, s.stroke_scale, s.rate, s.playback, s.scope_id)
         })
@@ -446,6 +528,13 @@ impl RuntimeCore {
     /// Updates the in-place double-buffered atlas tiles without mutating stored playback clocks so
     /// the ordinary frame running immediately after advances identically and reuses the tile slot.
     fn predict_icon_slots(&mut self, t: f64, predicted: &mut [Instance]) {
+        if self.paint.keep.cycles.icons.is_empty() {
+            return;
+        }
+        crate::runtime::hooks::predict_icon_slots(self, t, predicted);
+    }
+
+    pub(in crate::runtime) fn predict_icon_slots_impl(&mut self, t: f64, predicted: &mut [Instance]) {
         let count = self.paint.keep.cycles.icons.len();
         for idx in 0..count {
             let s = self.paint.keep.cycles.icons[idx].clone();
@@ -469,6 +558,13 @@ impl RuntimeCore {
     /// patching only the `uv` and atlas page of instances whose quantized pixels actually changed
     /// and returning the earliest next animated-icon sample timestamp (in animation time).
     pub(super) fn sample_icon_slots(&mut self, patched: &mut Vec<u32>) -> Option<f64> {
+        if self.paint.keep.cycles.icons.is_empty() {
+            return None;
+        }
+        crate::runtime::hooks::sample_icon_slots(self, patched)
+    }
+
+    pub(in crate::runtime) fn sample_icon_slots_impl(&mut self, patched: &mut Vec<u32>) -> Option<f64> {
         if self.paint.keep.cycles.icons.is_empty() {
             return None;
         }
@@ -523,11 +619,43 @@ impl RuntimeCore {
         next_wake
     }
 
-    /// Re-arms `loop_wake` to the earlier of any stepped ambient loop wake and `icon_wake`.
+    /// Re-arms `loop_wake` to the earlier of any quantized GPU `DotCycle` boundary, any stepped
+    /// ambient loop wake, and `icon_wake`.
     pub(super) fn rearm_loop_wake(&mut self, icon_wake: Option<f64>) {
+        let prev_scroll_hold = self.motion.scroll_hold_wake();
         self.motion.clear_loop_wake();
-        if let Some(dt) = self.ambient.map(f64::from) {
-            self.motion.arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
+        let c = &self.paint.keep.cycles;
+        let has_other_loops = !c.slots.is_empty() || !c.rotations.is_empty() || !c.slides.is_empty();
+        let store = self.scene.store();
+        for s in &c.dot_cycles {
+            let node_time_scale = self
+                .tree
+                .nodes
+                .get(s.node)
+                .map_or(0.0, |n| store.node_time_scale(n.id));
+            if node_time_scale > 0.0
+                && !s.spec.held(self.reduced_motion)
+                && s.spec.has_animated_dots()
+                && let Some(dt) = s.spec.frame_interval()
+            {
+                let hz = f64::from(s.spec.effective_fps());
+                let next_clock = if self.clock >= 0.0 {
+                    (((self.clock * hz) + 1e-9).floor() + 1.0) / hz
+                } else {
+                    self.clock + dt
+                };
+                let wait = (next_clock - self.clock).max(1e-9);
+                self.motion
+                    .arm_loop_wake(next_clock, self.t + wait * f64::from(self.time_scale));
+            }
+        }
+        if (has_other_loops || c.dot_cycles.is_empty())
+            && let Some(dt) = self
+                .ambient
+                .map(|a| c.ambient_period.unwrap_or_else(|| f64::from(a)))
+        {
+            self.motion
+                .arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
         }
         if let Some(at) = icon_wake && self.time_scale > 0.0 {
             let wake = self.clock + (at - self.t).max(0.0) / f64::from(self.time_scale);
@@ -536,13 +664,34 @@ impl RuntimeCore {
         if let Some((_, blink_due)) = self.edit.caret_blink.due() {
             self.wake_for_caret_blink(blink_due);
         }
+        self.motion.set_scroll_hold_wake(prev_scroll_hold);
     }
 
-    /// Samples each cycle at the clock into its slot.
+    /// Samples each cycle at the clock into its slot, re-reporting previously-mutated slots for
+    /// missed-drawable safety (`loop_step` / `paint_cycle_tick`).
     pub(super) fn sample_cycle_slots(&mut self, patched: &mut Vec<u32>) {
-        for s in &self.paint.keep.cycles.slots {
-            let v = s.curve.sample(self.clock);
-            s.apply(v, &mut self.instances);
+        self.sample_cycle_slots_with(patched, true);
+    }
+
+    /// Samples each opacity cycle and GPU `DotCycle` at `self.clock`.
+    ///
+    /// When `include_prior_dirty` is `false` (`try_patch_quiet_loops`), only slots whose written
+    /// instance bits actually changed on this frame are pushed into `patched`, keeping
+    /// `loop_steps`, `Presented::digest_cache`, and `UploadPrefixTracker` intact on unchanged
+    /// quiet polls between stepped ticks. When `include_prior_dirty` is `true` (`loop_step` /
+    /// `paint_cycle_tick`), any slot already mutated since the last full build is also re-reported
+    /// so a renderer that missed an earlier drawable redraws every diverged slot.
+    pub(super) fn sample_cycle_slots_with(
+        &mut self,
+        patched: &mut Vec<u32>,
+        include_prior_dirty: bool,
+    ) {
+        let clock = self.clock;
+        let reduced_motion = self.reduced_motion;
+        let cyc = &mut self.paint.keep.cycles;
+        for (idx, s) in cyc.slots.iter().enumerate() {
+            let v = s.curve.sample(clock);
+            let changed = s.apply_changed(v, &mut self.instances);
             let inh = &mut self.paint.inh_scratch[s.node];
             inh.opacity = v * s.opacity_scale;
             if let Some(ps) = s.paint_scale {
@@ -554,19 +703,65 @@ impl RuntimeCore {
                 c_inh.opacity = v * op_scale;
                 c_inh.hit_opacity = v * hit_scale;
             }
-            // Every slot, moved or not: what the screen shows is the renderer's to know (a frame
-            // that missed its drawable drew nothing), and `arm_loop` redraws only those that
-            // differ from what it holds.
-            s.push_indices(patched);
+            if changed {
+                if idx < 64 {
+                    cyc.slots_dirty |= 1u64 << idx;
+                } else {
+                    cyc.slots_dirty_overflow = true;
+                }
+            }
+            let was_dirty = if idx < 64 {
+                (cyc.slots_dirty & (1u64 << idx)) != 0
+            } else {
+                cyc.slots_dirty_overflow
+            };
+            if changed || (include_prior_dirty && was_dirty) {
+                s.push_indices(patched);
+            }
         }
-        for s in &self.paint.keep.cycles.dot_cycles {
-            s.apply(self.clock, self.reduced_motion, &mut self.instances);
-            s.push_indices(patched);
+        for (idx, s) in cyc.dot_cycles.iter_mut().enumerate() {
+            let mut changed = false;
+            if !s.matches_sample(clock, reduced_motion) {
+                let held = s.spec.held(reduced_motion);
+                let sampled_clock = s.spec.sample_clock(clock);
+                let slice = &mut self.instances[s.first_inst..s.first_inst + s.count];
+                for (inst, dot) in slice.iter_mut().zip(s.spec.dots.iter()) {
+                    let v = dot_cycle::sample_dot_opacity(dot, sampled_clock, held);
+                    let dot_o = s.scale * v;
+                    let base = blend::flat_base(s.color, s.srgb, s.color.a * dot_o < 1.0);
+                    let fill = base.map(|c| c * dot_o);
+                    if inst.fill.map(f32::to_bits) != fill.map(f32::to_bits)
+                        || inst.params[3].to_bits() != dot_o.to_bits()
+                    {
+                        inst.fill = fill;
+                        inst.params[3] = dot_o;
+                        changed = true;
+                    }
+                }
+                s.sampled_clock_bits = sampled_clock.to_bits();
+                s.reduced_motion = reduced_motion;
+            }
+            if changed {
+                if idx < 64 {
+                    cyc.dot_cycles_dirty |= 1u64 << idx;
+                } else {
+                    cyc.dot_cycles_dirty_overflow = true;
+                }
+            }
+            let was_dirty = if idx < 64 {
+                (cyc.dot_cycles_dirty & (1u64 << idx)) != 0
+            } else {
+                cyc.dot_cycles_dirty_overflow
+            };
+            if changed || (include_prior_dirty && was_dirty) {
+                s.push_indices(patched);
+            }
         }
     }
 
 
 
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(super) fn record_loop_rewind(&mut self, opacity_plan: &fast::OpacityPlan) {
         let c = &self.paint.keep.cycles;
         let any_slide = c.slides.iter().any(|sl| sl.has_rewind_target);

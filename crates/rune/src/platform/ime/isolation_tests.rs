@@ -222,7 +222,7 @@ fn vendored_winit_macos_mouse_down_flushes_marked_text_and_patch_matches() {
         let body = view
             .split(handler)
             .nth(1)
-            .and_then(|s| s.split("#[method(").next())
+            .and_then(|s| s.split("#[unsafe(method(").next())
             .unwrap_or_else(|| panic!("missing {handler}"));
         let finish_pos = body
             .find("self.finish_marked_text_on_mouse_down(event);")
@@ -243,7 +243,7 @@ fn vendored_winit_macos_mouse_down_flushes_marked_text_and_patch_matches() {
     for needle in [
         "ime.begin_mouse_down(has_marked)",
         "self.existing_input_context()",
-        "handleEvent: event",
+        "input_context.handleEvent(event)",
         "input_context.discardMarkedText()",
         "ime.finish_mouse_down(still_marked, &fallback)",
         "MouseDownAction::CommitUnmarked",

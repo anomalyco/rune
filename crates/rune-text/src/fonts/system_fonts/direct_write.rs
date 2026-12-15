@@ -12,9 +12,15 @@ use std::path::PathBuf;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, implement};
 
-/// The factory's system collection and fallback, made the first time a text needs a system font.
+/// The factory's system collections and fallback, made the first time a text needs a system font.
 struct DirectWrite {
-    collection: IDWriteFontCollection1,
+    /// Typographic family collection (`IDWriteFactory6`, Windows 10 1803+), unifying multi-axis
+    /// variable and optical-size families such as `"Segoe UI Variable"` and `"Sitka"`.
+    typographic: Option<IDWriteFontCollection1>,
+    /// Legacy Weight-Stretch-Style (WSS) collection (`IDWriteFactory3`), kept as fallback for
+    /// pre-1803 Windows 10 and legacy WSS optical-size sub-family names such as
+    /// `"Segoe UI Variable Display"` and `"Sitka Banner"`.
+    wss: IDWriteFontCollection1,
     fallback: IDWriteFontFallback,
 }
 
@@ -26,9 +32,22 @@ fn make() -> Option<DirectWrite> {
     // SAFETY: the shared factory and what it hands out, used on this thread only.
     unsafe {
         let factory: IDWriteFactory3 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-        let mut collection = None;
-        factory.GetSystemFontCollection(false, &mut collection, false).ok()?;
-        Some(DirectWrite { collection: collection?, fallback: factory.GetSystemFontFallback().ok()? })
+        let mut wss = None;
+        factory.GetSystemFontCollection(false, &mut wss, false).ok()?;
+        let typographic = factory
+            .cast::<IDWriteFactory6>()
+            .ok()
+            .and_then(|f6| {
+                // `f6` is a live `IDWriteFactory6` queried from the shared factory on this thread;
+                // the returned typographic collection stays on this thread only.
+                f6.GetSystemFontCollection(false, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC).ok()
+            })
+            .and_then(|c2| c2.cast::<IDWriteFontCollection1>().ok());
+        Some(DirectWrite {
+            typographic,
+            wss: wss?,
+            fallback: factory.GetSystemFontFallback().ok()?,
+        })
     }
 }
 
@@ -45,6 +64,38 @@ pub(super) fn try_cached_fallback_family_files(chars: &[char], _: Option<&str>) 
     chars.is_empty().then(Vec::new)
 }
 
+/// Single primary regular upright font file for the first installed family in `names` (used by
+/// `ui-monospace` so Frame 1 maps one primary monospace face instead of up to 12 fallback files).
+pub(super) fn primary_mono_file(names: &[&str]) -> Option<PathBuf> {
+    for &name in names {
+        if let Some((path, _)) = default_face_path_and_index(name) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Looks up `name` in the typographic collection first (resolving unified multi-axis families such
+/// as `"Segoe UI Variable"` and `"Sitka"`), falling back to the legacy WSS collection when absent
+/// so WSS sub-family names (such as `"Segoe UI Variable Display"` or `"Sitka Banner"`) continue
+/// resolving.
+unsafe fn find_family(dw: &DirectWrite, name: &HSTRING) -> Option<IDWriteFontFamily1> {
+    for collection in [dw.typographic.as_ref(), Some(&dw.wss)].into_iter().flatten() {
+        let (mut index, mut exists) = (0u32, BOOL(0));
+        // SAFETY: `collection` is a live thread-local `IDWriteFontCollection1`; `FindFamilyName`
+        // and `GetFontFamily` read immutable system font metadata without retaining raw pointers.
+        unsafe {
+            if collection.FindFamilyName(name, &mut index, &mut exists).is_ok()
+                && exists.as_bool()
+                && let Ok(family) = collection.GetFontFamily(index)
+            {
+                return Some(family);
+            }
+        }
+    }
+    None
+}
+
 /// The files of the installed families `names` (any of their names, case aside), in order, each
 /// file once. Nothing is opened: the paths come from the font cache.
 pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {
@@ -52,13 +103,10 @@ pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {
         let Some(dw) = dw else { return Vec::new() };
         let mut out: Vec<PathBuf> = Vec::new();
         for name in names {
-            let (mut index, mut exists) = (0u32, BOOL(0));
-            // SAFETY: the system collection, asked by name; the family's face references read only.
+            let query = HSTRING::from(*name);
+            // SAFETY: `dw`'s collections are live on this thread; family face references are read only.
             unsafe {
-                if dw.collection.FindFamilyName(&HSTRING::from(*name), &mut index, &mut exists).is_err() || !exists.as_bool() {
-                    continue;
-                }
-                let Ok(family) = dw.collection.GetFontFamily(index) else { continue };
+                let Some(family) = find_family(dw, &query) else { continue };
                 for i in 0..family.GetFontCount() {
                     if let Some(path) = family.GetFontFaceReference(i).ok().and_then(|r| path_of(&r))
                         && !out.contains(&path)
@@ -72,27 +120,27 @@ pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {
     })
 }
 
-/// The default (regular upright, or first available) local face `(path, index)` of `name` in
-/// DirectWrite's system font collection, read from Windows' font cache without opening font files.
-pub(super) fn default_face(name: &str) -> Option<super::installed::FamilyFace> {
+fn default_face_path_and_index(name: &str) -> Option<(PathBuf, u32)> {
     DW.with(|dw| {
         let dw = dw.as_ref()?;
-        let (mut index, mut exists) = (0u32, BOOL(0));
-        // SAFETY: `dw.collection` is a live thread-local `IDWriteFontCollection1`; all calls read
-        // immutable system font metadata without retaining raw pointers beyond the call.
+        let query = HSTRING::from(name);
+        // SAFETY: `dw`'s collections are live thread-local `IDWriteFontCollection1`s; all calls
+        // read immutable system font metadata without retaining raw pointers beyond the call.
         unsafe {
-            if dw.collection.FindFamilyName(&HSTRING::from(name), &mut index, &mut exists).is_err()
-                || !exists.as_bool()
-            {
-                return None;
-            }
-            let family = dw.collection.GetFontFamily(index).ok()?;
+            let family = find_family(dw, &query)?;
             let font = pick_default_font(&family)?;
             let face_ref = font.GetFontFaceReference().ok()?;
             let path = path_of(&face_ref)?;
-            Some(super::installed::FamilyFace::from_path(path, face_ref.GetFontFaceIndex()))
+            Some((path, face_ref.GetFontFaceIndex()))
         }
     })
+}
+
+/// The default (regular upright, or first available) local face `(path, index)` of `name` in
+/// DirectWrite's system font collection, read from Windows' font cache without opening font files.
+pub(super) fn default_face(name: &str) -> Option<super::installed::FamilyFace> {
+    let (path, index) = default_face_path_and_index(name)?;
+    Some(super::installed::FamilyFace::from_path(path, index))
 }
 
 /// Picks the family's regular upright normal-stretch face, preferring non-simulated faces over
@@ -143,12 +191,13 @@ unsafe fn pick_default_font(family: &IDWriteFontFamily1) -> Option<IDWriteFont3>
 pub(super) fn installed_families() -> Vec<super::installed::RawFamily> {
     DW.with(|dw| {
         let Some(dw) = dw else { return Vec::new() };
+        let collection = dw.typographic.as_ref().unwrap_or(&dw.wss);
         let mut out = Vec::new();
-        // SAFETY: `dw.collection` is a live `IDWriteFontCollection1` queried for read-only metadata.
+        // SAFETY: `collection` is a live `IDWriteFontCollection1` queried for read-only metadata.
         unsafe {
-            let count = dw.collection.GetFontFamilyCount();
+            let count = collection.GetFontFamilyCount();
             for i in 0..count {
-                let Ok(family) = dw.collection.GetFontFamily(i) else { continue };
+                let Ok(family) = collection.GetFontFamily(i) else { continue };
                 let Some(name) = localized_family_name(&family) else { continue };
                 if name.is_empty() || name.starts_with('.') {
                     continue;
@@ -440,9 +489,13 @@ impl IDWriteTextAnalysisSource_Impl for Source_Impl {
 mod tests {
     use parley::PositionedLayoutItem;
     use parley::fontique::Language;
-    use rune_core::tok::TextStyle;
+    use rune_core::tok::{Family, TextStyle};
+    use windows::core::{BOOL, HSTRING};
 
-    use super::{fallback_family_files, locale_name};
+    use super::{
+        DW, default_face, default_face_path_and_index, fallback_family_files, family_files,
+        locale_name,
+    };
     use crate::TextSystem;
 
     #[test]
@@ -531,5 +584,144 @@ mod tests {
             }
         }
         assert!(saw_explicit, "expected shaped explicit Microsoft Himalaya run");
+    }
+
+    fn windows_font_installed(file: &str) -> bool {
+        let windir =
+            std::env::var_os("WINDIR").unwrap_or_else(|| std::ffi::OsString::from("C:\\Windows"));
+        std::path::PathBuf::from(windir).join("Fonts").join(file).is_file()
+    }
+
+    fn assert_typographic_family_resolves_and_shapes(
+        family_name: &'static str,
+        expected_file_fragment: &str,
+        expected_weights: &[u16],
+    ) {
+        let families = crate::installed_families();
+        let entry = families
+            .iter()
+            .find(|f| f.name().eq_ignore_ascii_case(family_name))
+            .unwrap_or_else(|| {
+                panic!("installed_families() must include typographic family {family_name:?}")
+            });
+        for &w in expected_weights {
+            assert!(
+                entry.weights().contains(&w),
+                "expected {family_name:?} to report variable weight {w}, got {:?}",
+                entry.weights()
+            );
+        }
+
+        let files = family_files(&[family_name]);
+        assert!(!files.is_empty(), "family_files(&[{family_name:?}]) must resolve local paths");
+        assert!(
+            files.iter().any(|p| p.to_string_lossy().to_ascii_lowercase().contains(expected_file_fragment)),
+            "expected {family_name:?} files to include {expected_file_fragment:?}, got {files:?}"
+        );
+
+        assert!(default_face(family_name).is_some(), "default_face({family_name:?}) must resolve");
+        let (face_path, _) = default_face_path_and_index(family_name)
+            .unwrap_or_else(|| panic!("default_face_path_and_index({family_name:?}) must resolve"));
+        assert!(
+            face_path.to_string_lossy().to_ascii_lowercase().contains(expected_file_fragment),
+            "expected {family_name:?} default face path to include {expected_file_fragment:?}, got {face_path:?}"
+        );
+
+        let mut ts = TextSystem::new_local(&[], ("Inter", "Inter"));
+        let sample = "Hello typographic variable font 0123";
+        let style = TextStyle::new(14.0, 400.0).family(Family::Named(family_name));
+        let layout = ts.layout_rich(sample, &[], style, 1.0, None);
+        let mut shaped_glyphs = 0usize;
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let font = gr.run().font();
+                let resolved_family = skrifa::FontRef::from_index(font.data.as_ref(), font.index)
+                    .ok()
+                    .and_then(|f| {
+                        use skrifa::MetadataProvider;
+                        f.localized_strings(skrifa::string::StringId::TYPOGRAPHIC_FAMILY_NAME)
+                            .english_or_first()
+                            .or_else(|| {
+                                f.localized_strings(skrifa::string::StringId::FAMILY_NAME)
+                                    .english_or_first()
+                            })
+                            .map(|n| n.to_string())
+                    })
+                    .unwrap_or_default();
+                assert!(
+                    resolved_family.eq_ignore_ascii_case(family_name),
+                    "Family::Named({family_name:?}) must shape without fallback, got {resolved_family:?}"
+                );
+                for g in gr.glyphs() {
+                    assert_ne!(g.id, 0, "unexpected .notdef glyph while shaping {family_name:?}");
+                    shaped_glyphs += 1;
+                }
+            }
+        }
+        assert!(shaped_glyphs > 0, "expected shaped glyphs for {family_name:?}");
+    }
+
+    #[test]
+    fn typographic_variable_families_enumerate_resolve_and_shape() {
+        if windows_font_installed("SegUIVar.ttf") {
+            assert_typographic_family_resolves_and_shapes(
+                "Segoe UI Variable",
+                "seguivar",
+                &[300, 400, 500, 600, 700],
+            );
+        }
+        if windows_font_installed("SitkaVF.ttf") {
+            assert_typographic_family_resolves_and_shapes(
+                "Sitka",
+                "sitkavf",
+                &[400, 500, 600, 700],
+            );
+        }
+    }
+
+    fn assert_wss_only_subfamily_falls_back(wss_name: &str, expected_file_fragment: &str) {
+        DW.with(|dw| {
+            let dw = dw.as_ref().expect("DirectWrite must initialize on Windows");
+            if let Some(ref typographic) = dw.typographic {
+                let (mut index, mut exists) = (0u32, BOOL(0));
+                // SAFETY: `typographic` is a live thread-local `IDWriteFontCollection1`;
+                // `FindFamilyName` reads immutable system font metadata only.
+                let ok = unsafe {
+                    typographic.FindFamilyName(&HSTRING::from(wss_name), &mut index, &mut exists)
+                };
+                assert!(
+                    ok.is_err() || !exists.as_bool(),
+                    "expected {wss_name:?} to be absent from the typographic collection"
+                );
+            }
+        });
+
+        let files = family_files(&[wss_name]);
+        assert!(!files.is_empty(), "legacy WSS sub-family {wss_name:?} must resolve files");
+        assert!(
+            files.iter().any(|p| p.to_string_lossy().to_ascii_lowercase().contains(expected_file_fragment)),
+            "expected {expected_file_fragment:?} for {wss_name:?} via WSS fallback, got {files:?}"
+        );
+        assert!(
+            default_face(wss_name).is_some(),
+            "default_face({wss_name:?}) must resolve via WSS fallback"
+        );
+        let (path, _) = default_face_path_and_index(wss_name)
+            .unwrap_or_else(|| panic!("default_face_path_and_index({wss_name:?}) must resolve"));
+        assert!(
+            path.to_string_lossy().to_ascii_lowercase().contains(expected_file_fragment),
+            "expected {expected_file_fragment:?} default face for {wss_name:?}, got {path:?}"
+        );
+    }
+
+    #[test]
+    fn legacy_wss_subfamily_resolves_via_wss_fallback() {
+        if windows_font_installed("SegUIVar.ttf") {
+            assert_wss_only_subfamily_falls_back("Segoe UI Variable Display", "seguivar");
+        }
+        if windows_font_installed("SitkaVF.ttf") {
+            assert_wss_only_subfamily_falls_back("Sitka Banner", "sitkavf");
+        }
     }
 }

@@ -162,17 +162,24 @@ impl LayerScrollFadeBlurDraw {
         self.refresh_hash();
     }
 
-    /// Shifts `layer_instance` and every exempt range by signed/unsigned insertion delta.
+    /// Shifts `layer_instance` and every half-open `[start, end)` exempt range by `delta` for
+    /// insertions at `at`, preserving exclusive-end semantics so insertions at `== r.end` do not
+    /// absorb a following sibling.
     pub fn shift_instances_from(&mut self, at: u32, delta: u32) {
         if self.layer_instance >= at {
             self.layer_instance = self.layer_instance.saturating_add(delta);
         }
         for r in &mut self.exempt_ranges {
-            if r.start >= at {
+            if r.start < r.end {
+                if r.start >= at {
+                    r.start = r.start.saturating_add(delta);
+                }
+                if r.end > at {
+                    r.end = r.end.saturating_add(delta);
+                }
+            } else if r.start >= at {
                 r.start = r.start.saturating_add(delta);
-            }
-            if r.end >= at {
-                r.end = r.end.saturating_add(delta);
+                r.end = r.start;
             }
         }
         self.refresh_hash();

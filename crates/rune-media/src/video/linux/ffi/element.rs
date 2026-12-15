@@ -192,6 +192,17 @@ impl GstElementRef {
         (!ptr.is_null()).then_some(GstSampleRef { api: self.api, ptr })
     }
 
+    pub(in crate::video::linux) fn appsink_downgrade_to_system_memory(&self) {
+        super::dmabuf::appsink_downgrade_to_system_memory(self.api, self.ptr);
+    }
+
+    pub(in crate::video::linux) fn connect_gpu_decoder_sort(
+        &self,
+        gpu: crate::native_surface::linux::RenderGpuInfo,
+    ) {
+        super::dmabuf::connect_gpu_decoder_sort(self.api, self.ptr, gpu);
+    }
+
     /// Connects `playbin3`/`playbin`'s `source-setup` signal to attach custom HTTP headers to any
     /// source element exposing an `extra-headers` property (such as `souphttpsrc`).
     pub(in crate::video::linux) fn connect_source_setup_headers(&self, headers: Vec<(String, String)>) {

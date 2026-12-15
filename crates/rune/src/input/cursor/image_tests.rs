@@ -249,6 +249,100 @@ fn macos_wait_and_all_scroll_cursors_resolve_nscursors() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn pure_rust_cursor_nearest_preserves_crisp_pixels_across_scales() {
+    // 2x2 pixel-art checkerboard doubled to 4x4: downscaling to 2x2 must recover exact 1-bit edges.
+    let mut src = Vec::with_capacity(4 * 4 * 4);
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let p = if ((x / 2) + (y / 2)).is_multiple_of(2) {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 0]
+            };
+            src.extend_from_slice(&p);
+        }
+    }
+    let down = resize_nearest(&src, 4, 4, 2, 2);
+    assert_eq!(
+        down,
+        [255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 0, 255, 0, 0, 255],
+    );
+    let up = resize_nearest(&down, 2, 2, 4, 4);
+    assert_eq!(up, src);
+    assert_eq!(resize_nearest(&down, 2, 2, 2, 2), down);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pure_rust_cursor_triangle_matches_image_crate_and_prevents_transparent_bleed() {
+    // Solid opaque and transparent colors stay exact; translucent colors stay within 1 LSB of u8 premul round-trip.
+    for (color, tol) in [([40u8, 120, 220, 255], 0u8), ([200, 80, 30, 128], 1), ([0, 0, 0, 0], 0)] {
+        for ((sw, sh), (dw, dh)) in [((32, 20), (16, 10)), ((16, 10), (48, 30)), ((33, 17), (24, 13)), ((1, 1), (4, 4))] {
+            let src = color.repeat((sw * sh) as usize);
+            let got = resample_triangle_premul(&src, sw, sh, dw, dh);
+            let want = if color[3] == 0 { [0, 0, 0, 0] } else { color };
+            assert!(
+                got.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|&p| p[3] == want[3] && (0..3).all(|c| p[c].abs_diff(want[c]) <= tol)),
+                "solid {color:?} {sw}x{sh}->{dw}x{dh} drifted",
+            );
+        }
+    }
+
+    // Transparent blue neighbor must never bleed blue into opaque red across upscale or downscale.
+    for ((sw, sh), (dw, dh)) in [((32, 20), (16, 10)), ((16, 10), (48, 30)), ((16, 16), (24, 24))] {
+        let mut src = Vec::with_capacity((sw * sh * 4) as usize);
+        for _y in 0..sh {
+            for x in 0..sw {
+                let p = if x < sw / 2 { [0, 0, 255, 0] } else { [255, 0, 0, 255] };
+                src.extend_from_slice(&p);
+            }
+        }
+        let got = resample_triangle_premul(&src, sw, sh, dw, dh);
+        for p in got.as_chunks::<4>().0 {
+            if p[3] == 0 {
+                assert_eq!(*p, [0, 0, 0, 0], "{sw}x{sh}->{dw}x{dh}: clear pixel leaked {p:?}");
+            } else {
+                assert_eq!([p[0], p[1], p[2]], [255, 0, 0], "{sw}x{sh}->{dw}x{dh}: color bleed {p:?}");
+            }
+        }
+    }
+
+    // Parity against `image::imageops::resize(..., FilterType::Triangle)` on a synthetic cursor.
+    let (sw, sh) = (32u32, 20u32);
+    let mut raw = Vec::with_capacity((sw * sh * 4) as usize);
+    for y in 0..sh {
+        for x in 0..sw {
+            let a = if x < 4 { 0 } else if x < 12 { 128 } else { 255 };
+            raw.extend_from_slice(&[(x * 8) as u8, (y * 12) as u8, ((x + y) * 5) as u8, a]);
+        }
+    }
+    let mut premul_ref = ::image::RgbaImage::from_raw(sw, sh, raw.clone()).unwrap();
+    for p in premul_ref.pixels_mut() {
+        let a = u32::from(p[3]);
+        for c in &mut p.0[..3] {
+            *c = ((u32::from(*c) * a + 127) / 255) as u8;
+        }
+    }
+    for (dw, dh) in [(16, 10), (24, 15), (48, 30)] {
+        let got = resample_triangle_premul(&raw, sw, sh, dw, dh);
+        let mut ref_img = ::image::imageops::resize(&premul_ref, dw, dh, ::image::imageops::FilterType::Triangle);
+        for p in ref_img.pixels_mut() {
+            let a = u32::from(p[3]);
+            for c in &mut p.0[..3] {
+                *c = ((u32::from(*c) * 255 + a / 2).checked_div(a).unwrap_or(0)).min(255) as u8;
+            }
+        }
+        let want = ref_img.into_raw();
+        let worst = got.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 2, "{sw}x{sh}->{dw}x{dh}: worst diff {worst} vs image::FilterType::Triangle");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn rejected_cursor_image_emits_image_cursor_rejected_diagnostic() {
     use std::sync::{Arc, Mutex};
     use crate::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};

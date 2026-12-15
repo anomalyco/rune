@@ -154,12 +154,15 @@ impl MetalFence {
     /// Enables strict relay-event sync lazily on a `wgpu` Metal queue before encoding starts.
     #[allow(unsafe_code)]
     pub(crate) fn ensure_wgpu_strict_sync(queue: &wgpu::Queue) -> Result<(), String> {
+        #[cfg(feature = "wgpu-metal-fallback")]
         // SAFETY: borrows the underlying wgpu Metal queue only to call the idempotent
         // `enable_strict_event_sync` helper.
         if let Some(hal) = unsafe { queue.as_hal::<wgpu::hal::api::Metal>() } {
             hal.enable_strict_event_sync()
                 .map_err(|e| format!("enable Metal strict event sync: {e}"))?;
         }
+        #[cfg(not(feature = "wgpu-metal-fallback"))]
+        let _ = queue;
         Ok(())
     }
 
@@ -169,11 +172,14 @@ impl MetalFence {
         if !self.needs_gpu_wait() {
             return false;
         }
+        #[cfg(feature = "wgpu-metal-fallback")]
         // SAFETY: borrows the underlying wgpu Metal queue to stage a wait on the next submit.
         if let Some(hal) = unsafe { queue.as_hal::<wgpu::hal::api::Metal>() } {
             hal.add_wait_event(self.event.clone(), self.value);
             return true;
         }
+        #[cfg(not(feature = "wgpu-metal-fallback"))]
+        let _ = queue;
         false
     }
 

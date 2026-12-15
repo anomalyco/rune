@@ -1,53 +1,111 @@
 //! Offscreen deterministic frame loop, timeline resolution and `--chrome` traffic-light checks.
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 use std::sync::Arc;
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 use crate::time::Instant;
 
 use super::*;
 
-#[path = "headless/app.rs"] mod app;
-#[path = "headless/capture.rs"] mod capture;
-#[path = "headless/clip.rs"] mod clip;
-#[path = "headless/chrome.rs"] mod chrome;
-#[path = "headless/frame.rs"] mod frame;
-#[path = "headless/gpu_sink.rs"] mod gpu_sink;
-#[path = "headless/hdr_encode.rs"] pub(super) mod hdr_encode;
-#[cfg(not(target_arch = "wasm32"))] #[path = "headless/inspect.rs"] mod inspect;
-#[cfg(not(target_arch = "wasm32"))] #[path = "headless/overlay.rs"] mod overlay;
-#[path = "headless/plan.rs"] mod plan;
-#[path = "headless/rgba.rs"] mod rgba;
-#[path = "headless/run_pool.rs"] mod run_pool;
-#[path = "headless/shared.rs"] mod shared;
-#[path = "headless/shutter.rs"] mod shutter;
-#[path = "headless/stepper.rs"] mod stepper;
-#[path = "headless/timeline.rs"] mod timeline;
-#[path = "headless/timings.rs"] mod timings;
-#[path = "headless/windows.rs"] mod windows;
+/// Bound on extra zero-dt layout-callback passes `--settle` runs at the capture frame.
+pub(in crate::tooling) const SETTLE_PASSES: usize = 3;
+
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[path = "headless/app.rs"]
+mod app;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[path = "headless/capture.rs"]
+mod capture;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[path = "headless/clip.rs"]
+mod clip;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[path = "headless/chrome.rs"]
+mod chrome;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[path = "headless/frame.rs"]
+mod frame;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[path = "headless/gpu_sink.rs"]
+mod gpu_sink;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[path = "headless/hdr_encode.rs"]
+pub(super) mod hdr_encode;
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+#[path = "headless/inspect.rs"]
+mod inspect;
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+#[path = "headless/overlay.rs"]
+mod overlay;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[path = "headless/plan.rs"]
+mod plan;
+#[path = "headless/rgba.rs"]
+mod rgba;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[path = "headless/run_pool.rs"]
+mod run_pool;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[path = "headless/shared.rs"]
+mod shared;
+#[path = "headless/shutter.rs"]
+mod shutter;
+#[path = "headless/stepper.rs"]
+mod stepper;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[path = "headless/timeline.rs"]
+mod timeline;
+#[path = "headless/timings.rs"]
+mod timings;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[path = "headless/windows.rs"]
+mod windows;
+
 pub use rgba::{HeadlessPixelFormat, HeadlessStepperConfig, LinearRgbaFrame, RgbaFrame};
 pub use shutter::{DEFAULT_SHUTTER_ANGLE, MAX_SHUTTER_SAMPLES, Shutter};
 pub use stepper::HeadlessStepper;
 pub use timings::{PassTimings, RenderPassTiming};
+
 #[cfg(test)]
 use app::HeadlessApp;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 use capture::{OutputSink, rebind_capture_target, report_run_summary, resize_capture_target};
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(super) use chrome::paint_traffic_lights;
 #[cfg(test)]
 pub(super) use chrome::traffic_light_overlaps;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 use chrome::report_traffic_light_overlaps;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 use frame::{HeadlessFrame, HeadlessLoop};
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) use timeline::Timeline;
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))] pub(crate) use overlay::headless_overlay_standalone;
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
+pub(crate) use overlay::headless_overlay_standalone;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) use windows::{HostedWindow, OpenedGuard};
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 use windows::{WindowPool, await_key_in_pool, fire_in_pool};
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 use run_pool::run_headless_pool;
 
 #[cfg(test)]
 pub(crate) use crate::render::surface_alpha::straight_alpha;
 
+#[cfg(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+#[derive(Clone, Default)]
+pub(crate) struct HeadlessWake;
+
+#[cfg(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+#[allow(dead_code)]
+pub(crate) struct HostedWindow(std::convert::Infallible);
+
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[derive(Clone, Default)]
 pub(crate) struct HeadlessWake(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 impl HeadlessWake {
     pub(super) fn waker(&self) -> crate::runtime::Waker {
         let inner = self.0.clone();
@@ -92,7 +150,7 @@ impl HeadlessWake {
 /// Enters headless mode for `scope`, engaging process-level lazy handoff entry
 /// (`enter_if_not_yet()` + `ready_signal::run_starts`) strictly before any app factory or
 /// headless session runs so user code never touches storage before Linux `'G'`.
-#[cfg(any(feature = "tooling", debug_assertions))]
+#[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
 pub(crate) fn enter_headless_scope(scope: RunScope) -> Option<HeadlessScopeGuard> {
     match scope {
         RunScope::Scoped => Some(HeadlessScopeGuard::enter()),
@@ -114,7 +172,7 @@ pub(crate) fn enter_headless_scope(scope: RunScope) -> Option<HeadlessScopeGuard
 
 /// Lazy handoff pipe entry and startup clock anchor for process-level headless runs (both
 /// single-window `App::run` and multi-window `run_windows*` / `--desktop` / `--inspect-socket`).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 pub(crate) fn enter_process_headless_handoff() {
     #[cfg(not(test))]
     if !crate::tooling::headless_run::is_scoped() {
@@ -125,7 +183,7 @@ pub(crate) fn enter_process_headless_handoff() {
 
 /// Signals process-level headless readiness (`'R'` + optional `$RUNE_READY_DIR`, without triggering
 /// `image_pages::first_frame`) as soon as Frame 1 / initial headless setup completes.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 pub(crate) fn signal_process_headless_ready() {
     #[cfg(not(test))]
     if !crate::tooling::headless_run::is_scoped() {
@@ -135,6 +193,7 @@ pub(crate) fn signal_process_headless_ready() {
     }
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 fn wait_for_profiler() -> Instant {
     // RUNE_HEADLESS_WAIT=SECS holds the run before it starts, so a sampling profiler can attach.
     #[cfg(not(target_arch = "wasm32"))]
@@ -144,6 +203,7 @@ fn wait_for_profiler() -> Instant {
     crate::time::now()
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 fn try_headless_multi(main: crate::AnyWindowSpec, windows: Vec<crate::AnyWindowSpec>, args: Args, accessory: bool) -> Result<(), StartError> {
     let script = try_read_script(&args).map_err(StartError::Headless)?;
     let displays = try_desktop(&args, script.as_ref()).map_err(StartError::Headless)?.displays();
@@ -157,14 +217,31 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
     if let Err(error) = try_headless(app, args) {
         panic!("{}", error.message());
     }
-    #[cfg(not(test))]
+    #[cfg(all(not(test), any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"))))]
     finish_start(try_headless(app, args));
+    #[cfg(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+    {
+        let _ = (app, args);
+        finish_start(Err(StartError::Window(WITHOUT_TOOLING.into())));
+    }
 }
 
 /// `headless`, returning the error when argument/script/scene parsing or GPU/renderer setup fails,
 /// when a window whose own arguments aren't headless can't open, or when `--html` fails to write.
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) fn try_headless<S: 'static>(mut app: crate::app::App<S>, args: Args) -> Result<(), StartError> {
-    crate::render::discard_prewarm();
+    struct DiscardPrewarmOnExit(bool);
+    impl Drop for DiscardPrewarmOnExit {
+        fn drop(&mut self) {
+            if self.0 {
+                crate::render::discard_prewarm();
+            }
+        }
+    }
+    if !args.first_pixels {
+        crate::render::discard_prewarm();
+    }
+    let _discard_unclaimed_prewarm = DiscardPrewarmOnExit(args.first_pixels);
     let _opened = OpenedGuard::new();
     let primary_key = app.primary_window_key().to_owned();
     if app.windows.is_empty() && !app.has_pending_headless_overlays() && args.desktop.is_none() {
@@ -193,6 +270,7 @@ pub(crate) fn try_headless<S: 'static>(mut app: crate::app::App<S>, args: Args) 
     try_headless_multi(main, windows, args, accessory)
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) fn headless_window_spec_keyed<S: 'static>(
     key: String,
     mut app: crate::app::App<S>,
@@ -243,6 +321,7 @@ pub(crate) fn headless_window_spec_keyed<S: 'static>(
 
 /// Runs a headless session with one or more initial windows when `--window KEY` is waiting for
 /// a window opened dynamically via `rune::open_window`.
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) fn run_headless_windows(windows: Vec<crate::AnyWindowSpec>, args: Args, scale: f32) -> Result<(), StartError> {
     let _opened = OpenedGuard::new();
     if args.html.is_some() || args.list_scenes || args.list_stories.is_some() || args.plan.is_some() {
@@ -260,6 +339,7 @@ pub(crate) fn run_headless_windows(windows: Vec<crate::AnyWindowSpec>, args: Arg
 
 /// Runs a headless session hosting all initial windows together when one or more windows share
 /// app state `S`, selecting `selected_index` as the capture target.
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) fn run_headless_windows_selected(
     windows: Vec<crate::AnyWindowSpec>,
     selected_index: usize,
@@ -285,6 +365,7 @@ pub(crate) fn run_headless_windows_selected(
 }
 
 /// Lists static window keys plus any windows opened by `--scene` on window 0.
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) fn list_windows_with_scene(windows: Vec<crate::AnyWindowSpec>, args: &Args, scale: f32) -> Result<(), StartError> {
     let _opened = OpenedGuard::new();
     let source = try_read_script(args).map_err(StartError::Headless)?;
@@ -313,6 +394,7 @@ pub(crate) fn headless_configured<S: 'static>(app: crate::app::App<S>, args: Arg
     }
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 fn publish_run(args: &Args, script: &[Ev], timeline: &Timeline, scale: f32, size: (f32, f32)) {
     crate::tooling::headless_run::publish(crate::tooling::headless_run::HeadlessRun {
         script: args.script.clone(),
@@ -328,11 +410,13 @@ fn publish_run(args: &Args, script: &[Ev], timeline: &Timeline, scale: f32, size
     });
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 fn dims_px(size: (f32, f32), scale: f32) -> (u32, u32) {
     (((size.0 * scale).round() as u32).max(1), ((size.1 * scale).round() as u32).max(1))
 }
 
 /// A frame whose pixels are being read back, and where they go.
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Shot {
     pub k: usize,
@@ -343,6 +427,7 @@ pub(crate) struct Shot {
 }
 
 /// Maximum sleep interval between element checks while a keyed script event waits (`wait_s`).
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 const AWAIT_KEY_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Waits up to `wait_s` wall seconds for an element with `key` to exist, pumping zero-dt frames

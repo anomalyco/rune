@@ -318,6 +318,7 @@ pub(crate) fn pack_hdrop(paths: &[PathBuf]) -> Option<Vec<u8>> {
 }
 
 /// Unpacks a Win32 `CF_HDROP` buffer (`fWide != 0` UTF-16LE or ANSI) into [`PathBuf`]s.
+#[cfg(test)]
 pub(crate) fn unpack_hdrop(raw: &[u8]) -> Vec<PathBuf> {
     if raw.len() < 20 {
         return Vec::new();
@@ -335,7 +336,15 @@ pub(crate) fn unpack_hdrop(raw: &[u8]) -> Vec<PathBuf> {
             if slice.is_empty() {
                 break;
             }
-            out.push(PathBuf::from(String::from_utf16_lossy(slice)));
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStringExt;
+                out.push(PathBuf::from(std::ffi::OsString::from_wide(slice)));
+            }
+            #[cfg(not(windows))]
+            {
+                out.push(PathBuf::from(String::from_utf16_lossy(slice)));
+            }
         }
     } else {
         for slice in body.split(|&b| b == 0) {
@@ -555,6 +564,10 @@ pub(crate) fn dib_allows_fallback(raw: &[u8]) -> bool {
     !matches!(read_u16_le(raw, 14), 16 | 24 | 32)
         || !matches!(read_u32_le(raw, 16), BI_RGB | BI_BITFIELDS | BI_ALPHABITFIELDS)
 }
+
+mod legacy;
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+pub(crate) use legacy::unpack_legacy_dib;
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]

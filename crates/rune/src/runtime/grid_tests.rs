@@ -563,3 +563,291 @@ fn grid_row_byte_order_bypasses_bidi_while_default_matches_rich_ltr() {
     assert_eq!(placed_full(&rt_bo), placed_full(&rt_rich_bo), "byte_order(true) GridRow must match El::text_byte_order(true)");
     assert_ne!(placed_full(&rt_bo), placed_full(&rt_def), "byte_order(true) must suppress U+202E reversal");
 }
+
+#[test]
+fn grid_row_cell_build_allocates_no_per_cell_specs_or_text_cold() {
+    let style = TextStyle { family: crate::Family::Named("Menlo"), ..TextStyle::new(14.0, 400.0).lh(18.0) };
+    let bold = TextStyle { weight: 700.0, ..style };
+    let color = Color { r: 0.9, g: 0.8, b: 0.7, a: 1.0 };
+    // Pre-warm the thread-local StyleRef interner and keep both styles live across the measured build.
+    let _warm_base = GridRow::new("", Vec::new(), style);
+    let _warm_bold = GridRow::new("", Vec::new(), bold);
+
+    let before = crate::tooling::test_alloc::allocs();
+    let mut row = GridRow::new("   ", Vec::new(), style);
+    for col in 0..170u16 {
+        row = row.cell(col, 1, "ש", style, color);
+    }
+    let used = crate::tooling::test_alloc::allocs() - before;
+
+    assert!(row.line.cold.get().is_none(), "GridRow::new must keep TextSpec::cold unallocated");
+    assert_eq!(row.cells.len(), 170);
+    for cell in &row.cells {
+        assert!(crate::el::StyleRef::ptr_eq(&row.line.style_ref, &cell.style_ref), "pinned cell must reuse row line StyleRef");
+    }
+    assert!(used <= 8, "building 170 pinned cells must only allocate Vec<GridCell> growths (got {used})");
+
+    // With pre-reserved Vec<GridCell>, 170 alternating bold/base .cell() calls must allocate 0 times
+    // and reuse both interned StyleRefs via the 2-cell + base-line fast path.
+    let mut alt = GridRow::new("   ", Vec::new(), style);
+    alt.cells.reserve(170);
+    let before_zero = crate::tooling::test_alloc::allocs();
+    for col in 0..170u16 {
+        let cell_style = if col % 2 == 0 { bold } else { style };
+        alt = alt.cell(col, 1, "ש", cell_style, color);
+    }
+    let used_zero = crate::tooling::test_alloc::allocs() - before_zero;
+    assert_eq!(used_zero, 0, "170 alternating base/bold .cell() calls with pre-reserved Vec must allocate 0 times");
+    for (i, cell) in alt.cells.iter().enumerate() {
+        let expected = if i % 2 == 0 { &_warm_bold.line.style_ref } else { &alt.line.style_ref };
+        assert!(crate::el::StyleRef::ptr_eq(expected, &cell.style_ref));
+    }
+    drop((_warm_base, _warm_bold));
+}
+
+#[test]
+fn grid_cell_footprint_and_retained_bytes_account_for_owned_and_dedup_shared_cells() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<crate::el::grid::GridCell>(), 56);
+    #[cfg(target_pointer_width = "32")]
+    assert_eq!(std::mem::size_of::<crate::el::grid::GridCell>(), 36);
+
+    let style = TextStyle::new(14.0, 400.0).lh(18.0);
+    let rc_hdr = 2 * std::mem::size_of::<usize>();
+    let make_grid = |row: Rc<GridRow>| crate::el::grid::Grid {
+        cols: 80,
+        cell: [8.0, 18.0],
+        rows: vec![row],
+        caret: None,
+    };
+
+    // Inline/static line with no cells must not double-count inline TextSpec bytes.
+    let bare = Rc::new(GridRow::new("abc", Vec::new(), style));
+    let bare_grid = make_grid(bare);
+    let expected_bare = std::mem::size_of::<crate::el::grid::Grid>()
+        + bare_grid.rows.capacity() * std::mem::size_of::<Rc<GridRow>>()
+        + rc_hdr
+        + std::mem::size_of::<GridRow>();
+    assert_eq!(
+        bare_grid.retained_bytes(),
+        expected_bare,
+        "bare GridRow must not double-count inline TextSpec bytes",
+    );
+
+    // Owned >22-byte cell string must be counted in addition to Vec<GridCell> capacity.
+    let owned_str = "x".repeat(64);
+    let owned_row = Rc::new(GridRow::new("abc", Vec::new(), style).cell(0, 1, owned_str, style, Color::WHITE));
+    let owned_cap = owned_row.cells.capacity() * std::mem::size_of::<crate::el::grid::GridCell>();
+    let owned_grid = make_grid(owned_row);
+    assert_eq!(
+        owned_grid.retained_bytes(),
+        expected_bare + owned_cap + 64,
+        "Owned >22-byte cell string must contribute its exact heap length",
+    );
+
+    // Shared Rc<str> cell strings must be deduplicated through `seen` across cells in the grid.
+    let shared: Rc<str> = Rc::from("y".repeat(80));
+    let shared_one = Rc::new(GridRow::new("abc", Vec::new(), style).cell(0, 1, Rc::clone(&shared), style, Color::WHITE));
+    let cap_one = shared_one.cells.capacity() * std::mem::size_of::<crate::el::grid::GridCell>();
+    let grid_one = make_grid(shared_one);
+
+    let shared_two = Rc::new(
+        GridRow::new("abc", Vec::new(), style)
+            .cell(0, 1, Rc::clone(&shared), style, Color::WHITE)
+            .cell(2, 1, Rc::clone(&shared), style, Color::WHITE),
+    );
+    let cap_two = shared_two.cells.capacity() * std::mem::size_of::<crate::el::grid::GridCell>();
+    let grid_two = make_grid(shared_two);
+
+    assert_eq!(grid_one.retained_bytes(), expected_bare + cap_one + rc_hdr + 80);
+    assert_eq!(
+        grid_two.retained_bytes() - cap_two,
+        grid_one.retained_bytes() - cap_one,
+        "shared Rc<str> cell content must be counted once across cells",
+    );
+}
+
+/// Rasterizes one `Runtime` frame through Rune's CPU renderer with glyph atlas masks filled,
+/// returning the BGRA8 pixel buffer alongside per-glyph geometry and atlas mask texel signatures.
+#[allow(clippy::type_complexity)]
+fn render_grid_pixels_and_masks<S: 'static>(
+    rt: &mut Runtime<S>,
+    vp: (f32, f32),
+    scale: f32,
+) -> (Vec<u8>, Vec<([u32; 4], [u32; 4], [u32; 4], [u32; 4], bool, u32, Vec<u8>)>) {
+    use crate::render::cpu_boot::{self, CpuPainter, Scene, Target};
+    cpu_boot::attach_text(&mut rt.core_mut().text.atlas);
+    rt.frame(0.0);
+    let _ = cpu_boot::fill_masks(&mut rt.core_mut().text.atlas, 1);
+    let (dw, dh) = ((vp.0 * scale).round() as u32, (vp.1 * scale).round() as u32);
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (dw, dh), rt.clear_color());
+    assert_eq!(scene.needs_gpu(), None, "grid/El text scene must be CPU-paintable");
+    let mut buf = vec![0u8; (dw * dh * 4) as usize];
+    let mut painter = CpuPainter::new(1);
+    painter.paint(&scene, &mut Target::new(&mut buf, dw, dh)).expect("CPU paint succeeds");
+
+    let stride = crate::text::ATLAS_SIZE as usize;
+    let mut masks = Vec::new();
+    for inst in &rt.instances {
+        if inst.params[1] != crate::render::KIND_GLYPH || inst.radii[3] > 0.0 {
+            continue;
+        }
+        let page = inst.params[2].round() as usize;
+        let ux = inst.uv[0].round() as usize;
+        let uy = inst.uv[1].round() as usize;
+        let is_lcd = inst.radii[0] > 0.5;
+        let w = inst.rect[2].round() as usize * if is_lcd { 3 } else { 1 };
+        let h = inst.rect[3].round() as usize;
+        let data: std::borrow::Cow<'_, [u8]> = match rt.text.atlas.page_data(page) {
+            Some(p) if !p.is_empty() => std::borrow::Cow::Borrowed(p),
+            _ if rt.text.atlas.has_sparse_masks(page) => std::borrow::Cow::Owned(rt.text.atlas.read_page_alpha(page)),
+            _ => std::borrow::Cow::Borrowed(&[][..]),
+        };
+        let mut texels = Vec::with_capacity(w * h);
+        if w > 0 && h > 0 {
+            for row in 0..h {
+                let start = (uy + row) * stride + ux;
+                texels.extend_from_slice(&data[start..start + w]);
+            }
+        }
+        masks.push((
+            inst.rect.map(f32::to_bits),
+            inst.fill.map(f32::to_bits),
+            inst.clip.map(f32::to_bits),
+            inst.fade,
+            is_lcd,
+            inst.params[3].to_bits(),
+            texels,
+        ));
+    }
+    (buf, masks)
+}
+
+#[test]
+fn grid_row_pinned_cells_match_el_in_ltr_and_rtl_and_byte_order_is_order_independent() {
+    let style = TextStyle::new(14.0, 400.0).lh(18.0);
+    let accent = TextStyle::new(14.0, 700.0).lh(18.0);
+    let line_text = "ab  cd  ef";
+    let cells: [(u16, u16, &'static str, TextStyle, Color); 5] = [
+        (2, 1, "Q", style, Color { r: 0.9, g: 0.3, b: 0.2, a: 1.0 }),
+        (5, 2, "漢", style, Color { r: 0.2, g: 0.8, b: 0.4, a: 1.0 }),
+        (9, 1, "e\u{0301}", accent, Color { r: 0.3, g: 0.5, b: 0.95, a: 1.0 }),
+        (12, 2, "אב", style, Color { r: 0.95, g: 0.85, b: 0.25, a: 1.0 }),
+        (16, 2, "aא", accent, Color { r: 0.8, g: 0.4, b: 0.95, a: 1.0 }),
+    ];
+
+    let build_row = |bo: bool, bo_first: bool| -> Rc<GridRow> {
+        let mut row = GridRow::new(line_text, Vec::new(), style);
+        if bo && bo_first {
+            row = row.byte_order(true);
+        }
+        for &(c, w, txt, st, col_c) in &cells {
+            row = row.cell(c, w, txt, st, col_c);
+        }
+        if bo && !bo_first {
+            row = row.byte_order(true);
+        }
+        Rc::new(row)
+    };
+
+    fn grid_view((dir, row): &(crate::Direction, Rc<GridRow>), _: &mut Cx<(crate::Direction, Rc<GridRow>)>) -> El {
+        col().w(192.0).h(18.0).dir(*dir).child(grid(24, 8.0, 18.0, vec![row.clone()]).w(192.0).h(18.0))
+    }
+
+    struct ElRef {
+        dir: crate::Direction,
+        bo: bool,
+        line_text: &'static str,
+        style: TextStyle,
+        cells: [(u16, u16, &'static str, TextStyle, Color); 5],
+    }
+
+    fn el_view(s: &ElRef, _: &mut Cx<ElRef>) -> El {
+        let mut line = crate::rich(s.line_text, Vec::new()).font(s.style).truncate_fade_width(0.0).w(192.0).h(18.0);
+        if s.bo {
+            line = line.text_byte_order(true);
+        }
+        let mut row_box = crate::el().w(192.0).h(18.0).child(line);
+        for &(col_idx, _, txt, st, col_c) in &s.cells {
+            let mut cell_el = crate::text(txt)
+                .font(st)
+                .color(col_c)
+                .absolute(f32::from(col_idx) * 8.0, 0.0)
+                .unmirrored();
+            if s.bo {
+                cell_el = cell_el.text_byte_order(true);
+            } else if s.dir == crate::Direction::Rtl {
+                cell_el = cell_el.align(crate::Align::End);
+            }
+            row_box = row_box.child(cell_el);
+        }
+        col().w(192.0).h(18.0).dir(s.dir).child(row_box)
+    }
+
+    let vp = (240.0, 40.0);
+    let mut pixels_by_dir = Vec::new();
+    for dir in [crate::Direction::Ltr, crate::Direction::Rtl] {
+        for bo in [false, true] {
+            let mut rt_grid = Runtime::new((dir, build_row(bo, false)), grid_view, vp, Env::new(true, 1.0));
+            let (px_grid, masks_grid) = render_grid_pixels_and_masks(&mut rt_grid, vp, 1.0);
+
+            let mut rt_el = Runtime::new(
+                ElRef { dir, bo, line_text, style, cells },
+                el_view,
+                vp,
+                Env::new(true, 1.0),
+            );
+            let (px_el, masks_el) = render_grid_pixels_and_masks(&mut rt_el, vp, 1.0);
+
+            assert!(!masks_grid.is_empty(), "test row must emit glyph masks (dir={dir:?}, byte_order={bo})");
+            assert!(
+                px_grid.chunks_exact(4).any(|px| px != &px_grid[px_grid.len() - 4..]),
+                "rasterized frame must contain non-background glyph pixels (dir={dir:?}, byte_order={bo})",
+            );
+            assert_eq!(
+                placed_full(&rt_grid),
+                placed_full(&rt_el),
+                "GridRow pinned cells must match El instance geometry (dir={dir:?}, byte_order={bo})",
+            );
+            assert_eq!(
+                masks_grid,
+                masks_el,
+                "GridRow pinned cells must match El glyph atlas masks (dir={dir:?}, byte_order={bo})",
+            );
+            assert_eq!(
+                px_grid,
+                px_el,
+                "GridRow pinned cells must match El rasterized pixels bit-for-bit (dir={dir:?}, byte_order={bo})",
+            );
+            if !bo {
+                pixels_by_dir.push(px_grid);
+            }
+        }
+
+        // Calling `.byte_order(true)` before or after `.cell(...)` must render identically.
+        let mut rt_after = Runtime::new((dir, build_row(true, false)), grid_view, vp, Env::new(true, 1.0));
+        let (px_after, masks_after) = render_grid_pixels_and_masks(&mut rt_after, vp, 1.0);
+        let mut rt_before = Runtime::new((dir, build_row(true, true)), grid_view, vp, Env::new(true, 1.0));
+        let (px_before, masks_before) = render_grid_pixels_and_masks(&mut rt_before, vp, 1.0);
+        assert_eq!(
+            placed_full(&rt_after),
+            placed_full(&rt_before),
+            ".cell(...).byte_order(true) must match .byte_order(true).cell(...) geometry (dir={dir:?})",
+        );
+        assert_eq!(
+            masks_after,
+            masks_before,
+            ".cell(...).byte_order(true) must match .byte_order(true).cell(...) glyph masks (dir={dir:?})",
+        );
+        assert_eq!(
+            px_after,
+            px_before,
+            ".cell(...).byte_order(true) must match .byte_order(true).cell(...) pixels (dir={dir:?})",
+        );
+    }
+    assert_ne!(
+        pixels_by_dir[0],
+        pixels_by_dir[1],
+        "LTR and RTL container renders with bidi-sensitive cells must produce distinct pixels",
+    );
+}

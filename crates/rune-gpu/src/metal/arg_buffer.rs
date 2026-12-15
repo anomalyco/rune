@@ -17,11 +17,9 @@ use objc2_metal::{
     MTLBuffer, MTLComputeCommandEncoder, MTLDevice, MTLRenderCommandEncoder, MTLRenderStages,
     MTLResource, MTLResourceID, MTLResourceOptions, MTLResourceUsage, MTLSamplerState, MTLTexture,
 };
-use parking_lot::Mutex;
-use wgpu::naga::{
-    self,
-    valid::{Capabilities, ValidationFlags, Validator},
-};
+use rune_core::sync::Mutex;
+#[cfg(feature = "metal-wgsl-compiler")]
+use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 use crate::binding_array::{
     ARGUMENT_ENTRY_BYTES, TextureArrayElemInfo, argument_buffer_byte_len,
@@ -30,7 +28,10 @@ use crate::binding_array::{
 };
 use super::binding::{BoundGroup, SmallU32};
 use super::encode::Rec;
-use super::layout::{Counts, GroupRaw, LayoutRaw, STAGES, track_view};
+use super::layout::{Counts, GroupRaw, STAGES, track_view};
+#[cfg(feature = "metal-wgsl-compiler")]
+use super::layout::LayoutRaw;
+use super::shader::ResourceBinding;
 use super::pass::note_vertex_slot_clobber;
 use super::resource::{BufferRaw, MetalBuffer, MetalSampler, MetalView, ViewRaw};
 use super::submit::Keep;
@@ -411,7 +412,7 @@ enum SizesPayload<'a> { Inline(&'a [u32]), Buffer(&'a ProtocolObject<dyn MTLBuff
 /// Populates `_mslBufferSizes` into `scratch` and invokes `bind` with either inline bytes
 /// (`<= 4 KB`) or a transient shared `MTLBuffer` retained in `keep`.
 fn upload_sizes(
-    rec: &Mutex<Rec>, slot: u8, groups: &[BoundGroup], sized: &[(naga::ResourceBinding, u32)],
+    rec: &Mutex<Rec>, slot: u8, groups: &[BoundGroup], sized: &[(ResourceBinding, u32)],
     scratch: &mut SmallU32, keep: &mut Keep, bind: impl FnOnce(SizesPayload<'_>, usize),
 ) -> bool {
     scratch.clear();
@@ -441,7 +442,7 @@ fn upload_sizes(
 /// Uploads `_mslBufferSizes` for render stage `stage` (inline bytes up to 4 KB, else transient buffer).
 pub(super) fn upload_render_sizes(
     rec: &Mutex<Rec>, enc: &Obj<dyn MTLRenderCommandEncoder>, stage: usize, slot: u8, groups: &[BoundGroup],
-    sized: &[(naga::ResourceBinding, u32)], scratch: &mut SmallU32, keep: &mut Keep, vertex_clobbered: &mut u8,
+    sized: &[(ResourceBinding, u32)], scratch: &mut SmallU32, keep: &mut Keep, vertex_clobbered: &mut u8,
 ) -> bool {
     upload_sizes(rec, slot, groups, sized, scratch, keep, |payload, at| match payload {
         SizesPayload::Inline(data) => set_render_bytes(enc, stage, bytemuck::cast_slice(data), at, vertex_clobbered),
@@ -453,7 +454,7 @@ pub(super) fn upload_render_sizes(
 #[allow(unsafe_code)]
 pub(super) fn upload_compute_sizes(
     rec: &Mutex<Rec>, enc: &Obj<dyn MTLComputeCommandEncoder>, slot: u8, groups: &[BoundGroup],
-    sized: &[(naga::ResourceBinding, u32)], scratch: &mut SmallU32, keep: &mut Keep,
+    sized: &[(ResourceBinding, u32)], scratch: &mut SmallU32, keep: &mut Keep,
 ) -> bool {
     upload_sizes(rec, slot, groups, sized, scratch, keep, |payload, at| match payload {
         SizesPayload::Inline(data) => set_compute_bytes(enc, bytemuck::cast_slice(data), at),
@@ -466,6 +467,7 @@ pub(super) fn upload_compute_sizes(
 
 /// Returns Naga validation capabilities with the 9 binding-array bits gated strictly on
 /// `features` (`wgpu-naga-bridge` 30.0.1 parity) while leaving non-array capability bits enabled.
+#[cfg(feature = "metal-wgsl-compiler")]
 fn binding_array_naga_caps(features: wgpu::Features) -> Capabilities {
     let mut caps = Capabilities::all();
     let has_tex = features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY);
@@ -487,6 +489,7 @@ fn binding_array_naga_caps(features: wgpu::Features) -> Capabilities {
 /// Validates binding-array Naga capabilities (including non-uniform indexing) against
 /// `device_features` and verifies that every global used by `ep_index` matches `layout`'s
 /// `count.is_some()`.
+#[cfg(feature = "metal-wgsl-compiler")]
 pub(super) fn validate_stage_binding_arrays(
     module: &naga::Module,
     info: &naga::valid::ModuleInfo,

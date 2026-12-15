@@ -97,6 +97,16 @@ impl GradientGlyphCache {
         crate::runtime::rest::shrink_clear(&mut self.mask_scratch, 1024);
     }
 
+    /// Retained heap bytes of the gradient glyph cache map table and mask scratch buffer
+    /// (individual `Pixels` RGBA frames lease their own bytes directly on `rune.image.caches`).
+    #[inline]
+    pub(in crate::runtime) fn retained_bytes(&self) -> usize {
+        self.entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(GradientGlyphKey, CacheEntry)>() + 1)
+            .saturating_add(self.mask_scratch.capacity())
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()

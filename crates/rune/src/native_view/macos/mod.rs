@@ -22,7 +22,10 @@
 mod backend;
 mod focus;
 #[cfg(test)]
+mod hover_tests;
+#[cfg(test)]
 mod key_equiv_tests;
+mod shell;
 mod views;
 mod watch;
 
@@ -43,6 +46,9 @@ use super::{
     dedup_last_indices, shown_matches_draws,
 };
 pub(crate) use self::backend::Backend;
+pub(crate) use self::shell::{NativeViews, register_native_views};
+#[cfg(test)]
+pub(crate) use self::shell::native_views_hook_registered;
 use self::views::{AUTORESIZE_WIDTH_HEIGHT, HostIvars, HostView, Transaction};
 use self::watch::{DispatchState, FirstResponderWatch};
 
@@ -57,9 +63,8 @@ struct Tracked {
     applied: Option<AppliedState>,
 }
 
-/// Per-window macOS coordinator for hosted [`El::native_view`](crate::El::native_view) and
-/// [`El::native_view_under`](crate::El::native_view_under) containers.
-pub(crate) struct NativeViews {
+/// Concrete per-window macOS coordinator stored behind [`NativeViews`]'s lazy hook shell.
+pub(super) struct NativeViewsInner {
     active: bool,
     view: Option<Retained<NSView>>,
     host: Option<Retained<HostView>>,
@@ -74,7 +79,7 @@ pub(crate) struct NativeViews {
     watch: Rc<RefCell<Option<FirstResponderWatch>>>,
 }
 
-impl NativeViews {
+impl NativeViewsInner {
     pub(crate) fn new(flag: Rc<Cell<PresentFlag>>) -> Self {
         let inbox = Rc::new(FocusInbox::default());
         let dispatch = DispatchState::new(Rc::clone(&inbox));
@@ -609,7 +614,7 @@ fn subview_order_matches(host: &NSView, wanted: &[Retained<NSView>]) -> bool {
     cursor == wanted.len()
 }
 
-impl Drop for NativeViews {
+impl Drop for NativeViewsInner {
     fn drop(&mut self) {
         self.detach_all();
     }

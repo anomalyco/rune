@@ -454,17 +454,23 @@ impl CyclePaint {
 }
 
 impl RuntimeCore {
-    pub(in crate::runtime::paint) fn arm_dot_cycle_wake(&mut self, spec: &crate::DotCycle, wakes: bool, node_time_scale: f32, ambient_slot: Option<&mut Option<f32>>) {
+    pub(in crate::runtime::paint) fn arm_dot_cycle_wake(&mut self, spec: &crate::DotCycle, wakes: bool, node_time_scale: f32, ambient_slot: Option<&mut Option<f64>>) {
         if !wakes || spec.held(self.reduced_motion) || !self.frame.live.visible() || !spec.has_animated_dots() { return; }
         self.paint.fast.had_painted_loop = true;
         if let Some(dt) = spec.frame_interval() {
             if node_time_scale > 0.0 {
-                let dt32 = dt as f32;
                 match ambient_slot {
-                    Some(amb) => *amb = Some(amb.map_or(dt32, |a| a.min(dt32))),
-                    None => self.paint.dot_cycle_ambient = Some(self.paint.dot_cycle_ambient.map_or(dt32, |a| a.min(dt32))),
+                    Some(amb) => *amb = Some(amb.map_or(dt, |a| a.min(dt))),
+                    None => self.paint.dot_cycle_ambient = Some(self.paint.dot_cycle_ambient.map_or(dt, |a| a.min(dt))),
                 }
-                self.motion.arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
+                let hz = f64::from(spec.effective_fps());
+                let next_clock = if self.clock >= 0.0 {
+                    (((self.clock * hz) + 1e-9).floor() + 1.0) / hz
+                } else {
+                    self.clock + dt
+                };
+                let wait = (next_clock - self.clock).max(1e-9);
+                self.motion.arm_loop_wake(next_clock, self.t + wait * f64::from(self.time_scale));
             }
         } else if self.time_scale > 0.0 && node_time_scale > 0.0 {
             self.motion.mark_loops_active(true);
@@ -678,7 +684,7 @@ impl RuntimeCore {
 
     /// Resolves pending macOS Core Animation dot-cycle candidates after all normal nodes, modals,
     /// popups, sticky headers, tooltips, and drag previews have emitted their instances.
-    pub(in crate::runtime::paint) fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f32>) {
+    pub(in crate::runtime::paint) fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>) {
         if let Some(dt) = self.paint.dot_cycle_ambient.take() {
             *ambient = Some(ambient.map_or(dt, |a| a.min(dt)));
         }

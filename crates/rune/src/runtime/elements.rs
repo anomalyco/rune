@@ -290,6 +290,7 @@ impl RuntimeCore {
     }
 
     /// Per-viewport vertical scroll snapshots for `motion_gate` recording.
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     #[inline]
     pub(crate) fn scroll_samples(&self) -> Vec<crate::motion_gate::check::ScrollSample> {
         self.rich_scroll_samples()
@@ -614,7 +615,7 @@ impl RuntimeCore {
                     P::Presented { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.presented(&key); f(app.states(), v, out); },
                     P::RevealCaret { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.reveal_caret(&key); f(app.states(), v, out); },
                     P::Anchor { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.virtual_anchor(&key); f(app.states(), v, out); },
-                    P::StaticHtml { opts, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.snapshot_static_html(opts); f(app.states(), v, out); },
+                    P::StaticHtml { opts, f } => if let Some(f) = f.take() { ran_cb = true; let v = crate::runtime::web_export::dispatch_static_html_snapshot(this, opts); f(app.states(), v, out); },
                 }
             });
             let (cb_live, stayed_local) = (tx.live_only, tx.stays_local());

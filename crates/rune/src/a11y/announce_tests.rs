@@ -432,3 +432,169 @@ fn active_scroll_pacing_flushes_queued_follow_up_announcement_immediately() {
         Some(("Retrying".to_owned(), Live::Polite))
     );
 }
+
+#[test]
+fn runtime_window_title_lifecycle_and_panic_rollback() {
+    // 1. Standalone Runtime::new starts with no title (before and after frame) until Tx::set_title latches.
+    let mut standalone = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| col().size(200.0, 100.0).child(text("Body").key("body")),
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    assert_eq!(standalone.window_title(), None);
+    standalone.frame(0.0);
+    assert_eq!(standalone.window_title(), None);
+    assert!(!standalone.update_if(|_, tx| {
+        tx.set_title("Standalone");
+        false
+    }));
+    assert_eq!(standalone.window_title(), Some("Standalone"));
+    standalone.frame(1.0 / 60.0);
+    assert_eq!(standalone.window_title(), Some("Standalone"));
+
+    // 2. App::headless_runtime seeds window_title from AppSpec::title, updates immediately on
+    //    Tx::set_title, persists across frames, and never latches partial titles from panicking
+    //    handlers under recover_panics(true).
+    let spec = crate::AppSpec::new(
+        "Draft",
+        (240.0, 120.0),
+        || (),
+        |_: &(), _: &mut Cx<()>| {
+            col().size(240.0, 120.0).child(
+                el().key("panic-btn")
+                    .size(100.0, 40.0)
+                    .on_press(|_: &mut (), tx: &mut Tx| {
+                        tx.set_title("Partial Panic Title");
+                        tx.announce("Partial Panic Alert", LiveRegion::Assertive);
+                        panic!("handler boom");
+                    }),
+            )
+        },
+    );
+    let mut rt = crate::App::new(spec)
+        .recover_panics(true)
+        .headless_runtime((240.0, 120.0), Env::default());
+    assert_eq!(rt.window_title(), Some("Draft"));
+    rt.frame(0.0);
+    assert_eq!(rt.window_title(), Some("Draft"));
+
+    assert!(!rt.update_if(|_, tx| {
+        tx.set_title("Draft — Edited");
+        false
+    }));
+    assert_eq!(
+        rt.window_title(),
+        Some("Draft — Edited"),
+        "Tx::set_title must be visible on Runtime::window_title immediately on latch"
+    );
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.window_title(), Some("Draft — Edited"));
+
+    // Panicking pointer handler must not latch partial title or announcements.
+    rt.pointer_move(20.0, 20.0);
+    rt.pointer_down(20.0, 20.0);
+    rt.pointer_up(20.0, 20.0);
+    assert!(rt.panic_report().is_some(), "panic caught by recover_panics");
+    assert_eq!(
+        rt.window_title(),
+        Some("Draft — Edited"),
+        "panicking handler must not latch partial Tx::set_title"
+    );
+    assert!(
+        rt.take_announcements().is_empty(),
+        "panicking handler must not latch partial Tx::announce"
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.window_title(), Some("Draft — Edited"));
+
+    // Panicking update closure after recovery also rolls back partial Tx::set_title.
+    rt.recover_panic();
+    rt.frame(1.0 / 60.0);
+    rt.update(|_, tx| {
+        tx.set_title("Dropped Update Title");
+        panic!("update boom");
+    });
+    assert!(rt.panic_report().is_some());
+    assert_eq!(rt.window_title(), Some("Draft — Edited"));
+}
+
+#[test]
+fn runtime_take_announcements_orders_cleans_and_drains() {
+    let mut rt = plain_runtime();
+    assert!(rt.take_announcements().is_empty());
+
+    // Blank strings and LiveRegion::Off are ignored.
+    assert!(!rt.update_if(|_, tx| {
+        tx.announce("Ignored off", LiveRegion::Off);
+        tx.announce("", LiveRegion::Assertive);
+        tx.announce("   \t\n ", LiveRegion::Polite);
+        false
+    }));
+    assert!(rt.take_announcements().is_empty());
+
+    // Assertive strictly precedes Polite with FIFO order preserved within each lane.
+    assert!(!rt.update_if(|_, tx| {
+        tx.announce("p1", LiveRegion::Polite);
+        tx.announce("a1", LiveRegion::Assertive);
+        tx.announce("p2", LiveRegion::Polite);
+        tx.announce("a2", LiveRegion::Assertive);
+        false
+    }));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.take_announcements(),
+        vec![
+            ("a1".to_owned(), LiveRegion::Assertive),
+            ("a2".to_owned(), LiveRegion::Assertive),
+            ("p1".to_owned(), LiveRegion::Polite),
+            ("p2".to_owned(), LiveRegion::Polite),
+        ]
+    );
+    assert!(
+        rt.take_announcements().is_empty(),
+        "immediate second drain must return empty Vec"
+    );
+
+    // Identical repeats across parities and within a single batch never include `\u{200B}`.
+    for _ in 0..4 {
+        assert!(!rt.update_if(|_, tx| {
+            tx.announce("Saved", LiveRegion::Polite);
+            false
+        }));
+        let drained = rt.take_announcements();
+        assert_eq!(drained, vec![("Saved".to_owned(), LiveRegion::Polite)]);
+        assert!(!drained[0].0.contains('\u{200B}'));
+    }
+    assert!(!rt.update_if(|_, tx| {
+        tx.announce("Alert", LiveRegion::Assertive);
+        tx.announce("Alert", LiveRegion::Assertive);
+        false
+    }));
+    let repeated = rt.take_announcements();
+    assert_eq!(
+        repeated,
+        vec![
+            ("Alert".to_owned(), LiveRegion::Assertive),
+            ("Alert".to_owned(), LiveRegion::Assertive),
+        ]
+    );
+    assert!(repeated.iter().all(|(msg, _)| !msg.contains('\u{200B}')));
+    assert!(rt.take_announcements().is_empty());
+
+    // After AccessKit delivers the active slot, take_announcements drains only remaining queued items.
+    let mut active = active_runtime();
+    assert!(!active.update_if(|_, tx| {
+        tx.announce("Active delivered", LiveRegion::Assertive);
+        tx.announce("Queued follow-up", LiveRegion::Polite);
+        false
+    }));
+    active.frame(1.0 / 60.0);
+    assert!(active.a11y_update().is_some(), "delivers active slot");
+    assert_eq!(
+        active.take_announcements(),
+        vec![("Queued follow-up".to_owned(), LiveRegion::Polite)]
+    );
+    assert!(active.take_announcements().is_empty());
+}

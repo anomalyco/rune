@@ -2,20 +2,23 @@
 //! [`SinkDevice`](super::SinkDevice).
 //!
 //! Uses a fixed 3-buffer pre-allocated pool (zero heap allocations inside steady-state writes or
-//! `output_callback`), supports optional native mix format negotiation via CoreAudio properties,
-//! and registers a lock-free `kAudioHardwarePropertyDefaultOutputDevice` property listener to
-//! trigger transparent default-device handoff via [`SinkError::Rebind`].
+//! `output_callback`) sized to at least one HAL I/O cycle per buffer, stages sub-slice pull quanta
+//! until a full buffer is ready, tracks downstream hardware tail latency across drains, supports
+//! optional native mix format negotiation via CoreAudio properties, and registers a lock-free
+//! `kAudioHardwarePropertyDefaultOutputDevice` property listener to trigger transparent
+//! default-device handoff via [`SinkError::Rebind`].
 
 #![allow(unsafe_code)]
 
 use super::coreaudio::{
     AudioObjectAddPropertyListener, AudioObjectPropertyAddress, AudioObjectRemovePropertyListener,
     AudioQueueAllocateBuffer, AudioQueueBuffer, AudioQueueDispose, AudioQueueEnqueueBuffer,
-    AudioQueueNewOutput, AudioQueueReset, AudioQueueStart, AudioQueueStop,
-    AudioStreamBasicDescription, K_AUDIO_FORMAT_FLAG_IS_FLOAT, K_AUDIO_FORMAT_FLAG_IS_PACKED,
-    K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER, K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
-    K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT, K_AUDIO_OBJECT_SYSTEM_OBJECT, NUM_AUDIO_QUEUE_BUFFERS,
-    default_device_id, read_nominal_sample_rate, read_stream_channels,
+    AudioQueueNewOutput, AudioQueuePrime, AudioQueueReset, AudioQueueStart, AudioQueueStop,
+    AudioStreamBasicDescription, CoreAudioTail, K_AUDIO_FORMAT_FLAG_IS_FLOAT,
+    K_AUDIO_FORMAT_FLAG_IS_PACKED, K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER,
+    K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE, K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+    K_AUDIO_OBJECT_SYSTEM_OBJECT, NUM_AUDIO_QUEUE_BUFFERS, compute_hardware_tail_frames,
+    default_device_id, plan_coreaudio_pool, read_output_device_timing, read_stream_channels,
 };
 use super::{
     AudioBackend, AudioOutputError, MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE,
@@ -28,7 +31,7 @@ use std::time::Duration;
 
 const K_AUDIO_HARDWARE_BAD_DEVICE_ERROR: i32 = i32::from_be_bytes(*b"!dev");
 const K_AUDIO_HARDWARE_BAD_OBJECT_ERROR: i32 = i32::from_be_bytes(*b"!obj");
-const K_AUDIO_QUEUE_ERR_INVALID_DEVICE: i32 = -66673;
+const K_AUDIO_QUEUE_ERR_INVALID_DEVICE: i32 = -66680;
 
 /// Default total queue buffer duration in push mode (ms; split across 3 buffers).
 const DEFAULT_PUSH_BUFFER_MS: u64 = 36;
@@ -45,18 +48,25 @@ struct SendBuf(*mut AudioQueueBuffer);
 // exclusively between the worker thread (before enqueue) and `output_callback` (after drain).
 unsafe impl Send for SendBuf {}
 
+struct StagedBuffer {
+    buf: SendBuf,
+    frames: usize,
+}
+
 struct PoolState {
     free: [SendBuf; NUM_AUDIO_QUEUE_BUFFERS],
     free_len: usize,
-    in_flight_frames: u64,
+    enqueued_buffers: usize,
+    tail: CoreAudioTail,
 }
 
 impl PoolState {
-    fn new() -> Self {
+    fn new(sample_rate: u32, hw_tail_frames: u64) -> Self {
         Self {
             free: [SendBuf(std::ptr::null_mut()); NUM_AUDIO_QUEUE_BUFFERS],
             free_len: 0,
-            in_flight_frames: 0,
+            enqueued_buffers: 0,
+            tail: CoreAudioTail::new(sample_rate, hw_tail_frames),
         }
     }
 
@@ -110,8 +120,10 @@ unsafe extern "C" fn output_callback(
             (&raw mut (*in_buffer).user_data).write(std::ptr::null_mut());
             frames
         };
+        let now = rune_core::time::now();
         let mut g = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
-        g.in_flight_frames = g.in_flight_frames.saturating_sub(played_frames);
+        g.enqueued_buffers = g.enqueued_buffers.saturating_sub(1);
+        g.tail.on_callback_drain(played_frames, now);
         g.push_unique(SendBuf(in_buffer));
         drop(g);
         pool.ready.notify_one();
@@ -135,13 +147,17 @@ unsafe extern "C" fn default_device_listener(
     0
 }
 
-fn classify_osstatus(status: i32, op: &str) -> SinkError {
-    if matches!(
+fn is_rebind_osstatus(status: i32) -> bool {
+    matches!(
         status,
         K_AUDIO_HARDWARE_BAD_DEVICE_ERROR
             | K_AUDIO_HARDWARE_BAD_OBJECT_ERROR
             | K_AUDIO_QUEUE_ERR_INVALID_DEVICE
-    ) {
+    )
+}
+
+fn classify_osstatus(status: i32, op: &str) -> SinkError {
+    if is_rebind_osstatus(status) {
         SinkError::Rebind(format!("{op} invalidated device (OSStatus {status})"))
     } else {
         SinkError::Lost(format!("{op} failed (OSStatus {status})"))
@@ -156,8 +172,9 @@ struct CoreAudioSink {
     listener_ctx: Option<*const Pool>,
     frame_bytes: usize,
     frames_per_buf: usize,
+    start_enqueued_buffers: usize,
     started: bool,
-    last_full: bool,
+    staging: Option<StagedBuffer>,
 }
 
 // SAFETY: `CoreAudioSink` owns its `AudioQueue` handle exclusively and is driven only by the
@@ -168,6 +185,7 @@ impl Drop for CoreAudioSink {
     fn drop(&mut self) {
         self.pool.stopping.store(true, Ordering::Release);
         self.pool.ready.notify_all();
+        self.staging = None;
         if let Some(listener_ptr) = self.listener_ctx.take() {
             let address = AudioObjectPropertyAddress::global(
                 K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
@@ -210,32 +228,37 @@ impl CoreAudioSink {
         if g.free_len > 0 {
             return Ok(true);
         }
-        let (g, _) = self.pool.ready.wait_timeout(g, WAIT_TIMEOUT).unwrap_or_else(PoisonError::into_inner);
+        let (g, _) = self
+            .pool
+            .ready
+            .wait_timeout(g, WAIT_TIMEOUT)
+            .unwrap_or_else(PoisonError::into_inner);
         let has_free = g.free_len > 0;
         drop(g);
         self.check_default_changed()?;
         Ok(has_free)
     }
-}
 
-impl SinkDevice for CoreAudioSink {
-    fn backend(&self) -> AudioBackend {
-        AudioBackend::CoreAudio
+    fn return_unused_buffer(&self, buf: SendBuf) {
+        // SAFETY: `buf.0` is exclusively owned by the worker (never enqueued or enqueue failed).
+        unsafe { (&raw mut (*buf.0).user_data).write(std::ptr::null_mut()) };
+        self.pool
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_unique(buf);
     }
 
-    fn available_frames(&mut self) -> Result<Option<usize>, SinkError> {
-        let has_free = self.wait_for_free_buffer()?;
-        self.last_full = !has_free;
-        Ok(Some(if has_free { self.frames_per_buf } else { 0 }))
-    }
-
-    fn write(&mut self, pcm: &[u8]) -> Result<usize, SinkError> {
-        let want_frames = pcm.len() / self.frame_bytes;
-        if want_frames == 0 {
-            self.check_default_changed()?;
-            return Ok(0);
+    fn acquire_staging(&mut self) -> Result<Option<StagedBuffer>, SinkError> {
+        if let Some(staged) = self.staging.take() {
+            if let Err(err) = self.check_default_changed() {
+                self.return_unused_buffer(staged.buf);
+                return Err(err);
+            }
+            return Ok(Some(staged));
         }
-        let buf = {
+        self.check_default_changed()?;
+        let popped = {
             let mut g = self.pool.state.lock().unwrap_or_else(PoisonError::into_inner);
             if g.free_len == 0 {
                 let (waited, _) = self
@@ -245,72 +268,185 @@ impl SinkDevice for CoreAudioSink {
                     .unwrap_or_else(PoisonError::into_inner);
                 g = waited;
             }
-            let popped = g.pop();
-            self.last_full = g.free_len == 0;
-            popped
+            g.pop()
         };
         if let Err(err) = self.check_default_changed() {
-            if let Some(send_buf) = buf {
-                self.pool.state.lock().unwrap_or_else(PoisonError::into_inner).push_unique(send_buf);
+            if let Some(buf) = popped {
+                self.return_unused_buffer(buf);
             }
             return Err(err);
         }
-        let Some(send_buf) = buf else {
-            self.last_full = true;
-            return Ok(0);
-        };
-        let to_write = want_frames.min(self.frames_per_buf);
-        let byte_len = to_write * self.frame_bytes;
-        // SAFETY: `send_buf.0` was popped exclusively from `pool.free` and has capacity for at
-        // least `self.frames_per_buf * self.frame_bytes` bytes; raw field projections avoid
-        // forming `&mut AudioQueueBuffer` over AudioToolbox's C allocation, and `user_data`
-        // stores an integer frame count via `without_provenance_mut` (never dereferenced).
+        Ok(popped.map(|buf| StagedBuffer { buf, frames: 0 }))
+    }
+
+    fn enqueue_buffer(&mut self, staged: StagedBuffer) -> Result<usize, SinkError> {
+        if staged.frames == 0 {
+            self.return_unused_buffer(staged.buf);
+            return Ok(self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .enqueued_buffers);
+        }
+        let byte_len = staged.frames * self.frame_bytes;
+        // SAFETY: `staged.buf.0` is exclusively owned by the worker until `AudioQueueEnqueueBuffer`
+        // hands it to AudioToolbox; `user_data` stores an integer frame count via
+        // `without_provenance_mut` (never dereferenced).
         unsafe {
-            let audio_data = (&raw const (*send_buf.0).audio_data).read();
-            let capacity = (&raw const (*send_buf.0).audio_data_bytes_capacity).read() as usize;
-            if audio_data.is_null() || capacity < byte_len {
-                let mut g = self.pool.state.lock().unwrap_or_else(PoisonError::into_inner);
-                g.push_unique(send_buf);
-                return Err(SinkError::Lost("AudioQueue buffer capacity too small".to_owned()));
-            }
-            std::ptr::copy_nonoverlapping(pcm.as_ptr(), audio_data.cast::<u8>(), byte_len);
-            (&raw mut (*send_buf.0).audio_data_byte_size).write(byte_len as u32);
-            (&raw mut (*send_buf.0).user_data).write(std::ptr::without_provenance_mut(to_write));
+            (&raw mut (*staged.buf.0).audio_data_byte_size).write(byte_len as u32);
+            (&raw mut (*staged.buf.0).user_data).write(std::ptr::without_provenance_mut(staged.frames));
         }
-        {
+        let enqueued_after = {
             let mut g = self.pool.state.lock().unwrap_or_else(PoisonError::into_inner);
-            g.in_flight_frames = g.in_flight_frames.saturating_add(to_write as u64);
-        }
-        // SAFETY: Transfers `send_buf.0` back to the live `AudioQueue` until `output_callback`.
+            g.enqueued_buffers = g.enqueued_buffers.saturating_add(1);
+            g.tail.on_enqueue(staged.frames as u64);
+            g.enqueued_buffers
+        };
+        // SAFETY: Transfers `staged.buf.0` to the live `AudioQueue` until `output_callback`.
         let enq_status = unsafe {
-            AudioQueueEnqueueBuffer(self.queue, send_buf.0, 0, std::ptr::null())
+            AudioQueueEnqueueBuffer(self.queue, staged.buf.0, 0, std::ptr::null())
         };
         if enq_status != 0 {
+            // SAFETY: Enqueue failed so the worker still retains exclusive ownership of `staged.buf.0`.
+            unsafe { (&raw mut (*staged.buf.0).user_data).write(std::ptr::null_mut()) };
             let mut g = self.pool.state.lock().unwrap_or_else(PoisonError::into_inner);
-            g.in_flight_frames = g.in_flight_frames.saturating_sub(to_write as u64);
-            // SAFETY: Enqueue failed so we still retain exclusive ownership of `send_buf.0`.
-            unsafe { (&raw mut (*send_buf.0).user_data).write(std::ptr::null_mut()) };
-            g.push_unique(send_buf);
+            g.enqueued_buffers = g.enqueued_buffers.saturating_sub(1);
+            g.tail.on_enqueue_failed(staged.frames as u64);
+            g.push_unique(staged.buf);
             return Err(classify_osstatus(enq_status, "AudioQueueEnqueueBuffer"));
         }
-        if !self.started {
-            // SAFETY: Starts playback on the live `AudioQueue`.
-            let start_status = unsafe { AudioQueueStart(self.queue, std::ptr::null()) };
-            if start_status != 0 {
-                return Err(classify_osstatus(start_status, "AudioQueueStart"));
-            }
-            self.started = true;
+        Ok(enqueued_after)
+    }
+
+    fn prime_and_start(&mut self) -> Result<(), SinkError> {
+        if self.started {
+            return Ok(());
         }
-        Ok(to_write)
+        // SAFETY: Primes queued PCM buffers into AudioToolbox before starting hardware I/O.
+        let prime_status = unsafe { AudioQueuePrime(self.queue, 0, std::ptr::null_mut()) };
+        if prime_status != 0 {
+            return Err(classify_osstatus(prime_status, "AudioQueuePrime"));
+        }
+        // SAFETY: Starts playback on the live `AudioQueue`.
+        let start_status = unsafe { AudioQueueStart(self.queue, std::ptr::null()) };
+        if start_status != 0 {
+            return Err(classify_osstatus(start_status, "AudioQueueStart"));
+        }
+        self.started = true;
+        Ok(())
+    }
+}
+
+impl SinkDevice for CoreAudioSink {
+    fn backend(&self) -> AudioBackend {
+        AudioBackend::CoreAudio
+    }
+
+    fn available_frames(&mut self) -> Result<Option<usize>, SinkError> {
+        self.check_default_changed()?;
+        if let Some(staged) = &self.staging {
+            let remaining = self.frames_per_buf.saturating_sub(staged.frames);
+            if remaining > 0 {
+                return Ok(Some(remaining));
+            }
+        }
+        let has_free = self.wait_for_free_buffer()?;
+        Ok(Some(if has_free { self.frames_per_buf } else { 0 }))
+    }
+
+    fn write(&mut self, pcm: &[u8]) -> Result<usize, SinkError> {
+        let want_frames = pcm.len() / self.frame_bytes;
+        if want_frames == 0 {
+            self.check_default_changed()?;
+            return Ok(0);
+        }
+        let Some(mut staged) = self.acquire_staging()? else {
+            return Ok(0);
+        };
+        let remaining = self.frames_per_buf.saturating_sub(staged.frames);
+        if remaining == 0 {
+            let enqueued = self.enqueue_buffer(staged)?;
+            if !self.started && enqueued >= self.start_enqueued_buffers {
+                self.prime_and_start()?;
+            }
+            return Ok(0);
+        }
+        let to_copy = want_frames.min(remaining);
+        let byte_offset = staged.frames * self.frame_bytes;
+        let copy_bytes = to_copy * self.frame_bytes;
+        let end_bytes = byte_offset + copy_bytes;
+        // SAFETY: `staged.buf.0` is exclusively owned by the worker and was allocated for
+        // `self.frames_per_buf * self.frame_bytes` bytes; raw field projections verify `audio_data`
+        // and `capacity` before writing `[byte_offset..end_bytes]`.
+        unsafe {
+            let audio_data = (&raw const (*staged.buf.0).audio_data).read();
+            let capacity = (&raw const (*staged.buf.0).audio_data_bytes_capacity).read() as usize;
+            if audio_data.is_null() || capacity < end_bytes {
+                self.return_unused_buffer(staged.buf);
+                return Err(SinkError::Lost("AudioQueue buffer capacity too small".to_owned()));
+            }
+            std::ptr::copy_nonoverlapping(
+                pcm.as_ptr(),
+                audio_data.cast::<u8>().add(byte_offset),
+                copy_bytes,
+            );
+        }
+        staged.frames += to_copy;
+        if staged.frames >= self.frames_per_buf {
+            let enqueued = self.enqueue_buffer(staged)?;
+            if !self.started && enqueued >= self.start_enqueued_buffers {
+                self.prime_and_start()?;
+            }
+        } else {
+            self.staging = Some(staged);
+        }
+        Ok(to_copy)
+    }
+
+    fn flush_pending(&mut self) -> Result<(), SinkError> {
+        self.check_default_changed()?;
+        if let Some(staged) = self.staging.take() {
+            if staged.frames > 0 {
+                let _enqueued = self.enqueue_buffer(staged)?;
+            } else {
+                self.return_unused_buffer(staged.buf);
+            }
+        }
+        if !self.started {
+            let has_in_flight = self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .tail
+                .in_flight_frames()
+                > 0;
+            if has_in_flight {
+                self.prime_and_start()?;
+            }
+        }
+        Ok(())
     }
 
     fn latency_frames(&mut self) -> Result<u64, SinkError> {
         self.check_default_changed()?;
-        Ok(self.pool.state.lock().unwrap_or_else(PoisonError::into_inner).in_flight_frames)
+        let staged = self.staging.as_ref().map_or(0, |s| s.frames);
+        let now = rune_core::time::now();
+        Ok(self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .tail
+            .latency_frames_at(staged, now))
     }
 
     fn flush(&mut self) -> Result<(), SinkError> {
         self.check_default_changed()?;
+        if let Some(staged) = self.staging.take() {
+            self.return_unused_buffer(staged.buf);
+        }
         // SAFETY: Synchronously resets and stops `self.queue`, returning queued buffers through
         // `output_callback` (deduplicated by `push_unique`).
         unsafe {
@@ -327,17 +463,13 @@ impl SinkDevice for CoreAudioSink {
             }
         }
         let mut g = self.pool.state.lock().unwrap_or_else(PoisonError::into_inner);
-        g.in_flight_frames = 0;
-        self.last_full = false;
+        g.enqueued_buffers = 0;
+        g.tail.reset();
         Ok(())
     }
 
     fn pace(&self) -> Duration {
-        if self.last_full {
-            Duration::from_millis(1)
-        } else {
-            Duration::ZERO
-        }
+        Duration::ZERO
     }
 }
 
@@ -345,12 +477,12 @@ impl SinkDevice for CoreAudioSink {
 pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
     let device_id = default_device_id(K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE)
         .ok_or_else(|| AudioOutputError::OpenFailed("no default audio output device".to_owned()))?;
+    let timing = read_output_device_timing(device_id);
 
     let (mut rate, mut channels) = (spec.sample_rate, spec.channels);
     if spec.negotiate_format {
-        let native_rate = read_nominal_sample_rate(device_id);
-        if (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&native_rate) {
-            rate = native_rate;
+        if (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&timing.nominal_sample_rate) {
+            rate = timing.nominal_sample_rate;
         }
         let native_channels = read_stream_channels(device_id, K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT);
         if (MIN_CHANNELS..=MAX_CHANNELS).contains(&native_channels) {
@@ -374,12 +506,13 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
     );
 
     let total_ms = spec.target_latency_ms(DEFAULT_PUSH_BUFFER_MS);
-    let total_frames = ((u64::from(rate) * total_ms) / 1_000) as usize;
-    let frames_per_buf = (total_frames / NUM_AUDIO_QUEUE_BUFFERS).clamp(64, 2_048);
-    let buffer_bytes = (frames_per_buf.saturating_mul(frame_bytes)) as u32;
+    let plan = plan_coreaudio_pool(rate, total_ms, timing);
+    let hw_tail_frames = compute_hardware_tail_frames(rate, timing);
+    let buffer_bytes =
+        u32::try_from(plan.frames_per_buf.saturating_mul(frame_bytes)).unwrap_or(u32::MAX);
 
     let pool = Arc::new(Pool {
-        state: Mutex::new(PoolState::new()),
+        state: Mutex::new(PoolState::new(rate, hw_tail_frames)),
         ready: Condvar::new(),
         stopping: AtomicBool::new(false),
         default_changed: AtomicBool::new(false),
@@ -413,9 +546,10 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
         callback_ctx,
         listener_ctx: None,
         frame_bytes,
-        frames_per_buf,
+        frames_per_buf: plan.frames_per_buf,
+        start_enqueued_buffers: plan.start_enqueued_buffers,
         started: false,
-        last_full: false,
+        staging: None,
     };
 
     for _ in 0..NUM_AUDIO_QUEUE_BUFFERS {

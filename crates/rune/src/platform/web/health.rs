@@ -4,7 +4,7 @@
 //! its lazily built pipelines in (`render::breaker`) are the JS device's on WebGPU (avoiding
 //! wgpu's panic on a `GPUInternalError`) and `wgpu-core`'s synchronous scopes on WebGL2.
 
-use std::{cell::RefCell, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}};
+use std::{cell::RefCell, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}};
 use wasm_bindgen::{JsCast, prelude::*};
 use crate::gpu::health::{ErrorLog, Note};
 
@@ -34,7 +34,12 @@ extern "C" {
     #[wasm_bindgen(js_name = unconfigureWebGpuCanvas)]
     fn unconfigure_webgpu_canvas_js(canvas: &web_sys::HtmlCanvasElement) -> bool;
     #[wasm_bindgen(js_name = watchGpu)]
-    fn watch_gpu(device: &JsValue, on_error: &js_sys::Function, on_lost: &js_sys::Function, terminal: bool);
+    fn watch_gpu(
+        device: &JsValue,
+        on_error: &js_sys::Function,
+        on_lost: &js_sys::Function,
+        terminal: bool,
+    ) -> js_sys::Function;
     #[wasm_bindgen(js_name = restoreGpu)]
     fn restore_gpu(device: &JsValue);
     #[wasm_bindgen(js_name = pushScopes)]
@@ -42,6 +47,15 @@ extern "C" {
     /// Resolves to the first error the scopes caught, as `kind: message`, or null.
     #[wasm_bindgen(js_name = popScopes)]
     fn pop_scopes(device: &JsValue) -> js_sys::Promise;
+    #[wasm_bindgen(js_name = probeWebGpuCanvas)]
+    fn probe_webgpu_canvas_js(
+        device: &JsValue,
+        source_canvas: &web_sys::HtmlCanvasElement,
+        probe_width: u32,
+        probe_height: u32,
+        srgb_blend: bool,
+        transparent: bool,
+    ) -> js_sys::Promise;
     #[wasm_bindgen(js_name = watchWebglContext)]
     fn watch_webgl_context(canvas: &web_sys::HtmlCanvasElement, prevent_default: bool, on_lost: &js_sys::Function, on_restored: &js_sys::Function) -> JsValue;
     #[wasm_bindgen(js_name = webglWatchLost)]
@@ -104,6 +118,55 @@ pub(super) fn canvas_hidden_or_detached(canvas: &web_sys::HtmlCanvasElement) -> 
 /// pool. Must only be called when the canvas's active backend is `wgpu::Backend::BrowserWebGpu`.
 pub(super) fn unconfigure_webgpu_canvas(canvas: &web_sys::HtmlCanvasElement) {
     let _ = unconfigure_webgpu_canvas_js(canvas);
+}
+
+/// Probes WebGPU swapchain presentation on fresh detached canvases sized to `probe_size` before
+/// locking `source_canvas` to `"webgpu"`, returning the first passing
+/// [`super::web_math::WebGpuCanvasProfile`].
+pub(super) async fn probe_webgpu_canvas(
+    device: &wgpu::Device,
+    source_canvas: &web_sys::HtmlCanvasElement,
+    probe_size: (u32, u32),
+    srgb_blend: bool,
+    transparent: bool,
+) -> Result<super::web_math::WebGpuCanvasProfile, String> {
+    let Some(js) = js_device(device) else {
+        return Err("WebGPU device handle unavailable for swapchain probe".into());
+    };
+    let res = wasm_bindgen_futures::JsFuture::from(probe_webgpu_canvas_js(
+        js,
+        source_canvas,
+        probe_size.0,
+        probe_size.1,
+        srgb_blend,
+        transparent,
+    ))
+    .await
+    .map_err(|e| format!("{e:?}"))?;
+    let ok = js_sys::Reflect::get(&res, &JsValue::from_str("ok"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !ok {
+        let err = js_sys::Reflect::get(&res, &JsValue::from_str("error"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_else(|| "swapchain probe failed".into());
+        return Err(err);
+    }
+    let format_override = js_sys::Reflect::get(&res, &JsValue::from_str("formatOverride"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .and_then(|name| match name.as_str() {
+            "bgra8unorm" => Some(wgpu::TextureFormat::Bgra8Unorm),
+            "rgba8unorm" => Some(wgpu::TextureFormat::Rgba8Unorm),
+            _ => None,
+        });
+    let allow_copy_usage = js_sys::Reflect::get(&res, &JsValue::from_str("allowCopyUsage"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    Ok(super::web_math::WebGpuCanvasProfile { format_override, allow_copy_usage })
 }
 
 /// Validation, out-of-memory and internal error scopes on the JS device.
@@ -188,6 +251,7 @@ enum WebRestoreKind {
     WebGl2 {
         log: Arc<Mutex<ErrorLog>>,
         gpu_lost: Arc<AtomicBool>,
+        error_gen: Arc<AtomicU64>,
         on_lost: WebGlLostSlot,
         terminal: bool,
     },
@@ -197,8 +261,15 @@ impl WebRestore {
     pub(crate) fn restore(&self, device: &wgpu::Device) {
         match &self.0 {
             WebRestoreKind::WebGpu => restore_webgpu(device),
-            WebRestoreKind::WebGl2 { log, gpu_lost, on_lost, terminal } => {
-                install_webgl2_callbacks(device, Arc::clone(log), Arc::clone(gpu_lost), Arc::clone(on_lost), *terminal);
+            WebRestoreKind::WebGl2 { log, gpu_lost, error_gen, on_lost, terminal } => {
+                install_webgl2_callbacks(
+                    device,
+                    Arc::clone(log),
+                    Arc::clone(gpu_lost),
+                    Arc::clone(error_gen),
+                    Arc::clone(on_lost),
+                    *terminal,
+                );
             }
         }
     }
@@ -216,12 +287,14 @@ fn install_webgl2_callbacks(
     device: &wgpu::Device,
     log: Arc<Mutex<ErrorLog>>,
     gpu_lost: Arc<AtomicBool>,
+    error_gen: Arc<AtomicU64>,
     on_lost: WebGlLostSlot,
     terminal: bool,
 ) {
     let on_lost_err = Arc::clone(&on_lost);
     let gpu_lost_err = Arc::clone(&gpu_lost);
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+        error_gen.fetch_add(1, Ordering::Release);
         let kind = match &error {
             wgpu::Error::Validation { .. } => "GPUValidationError",
             wgpu::Error::OutOfMemory { .. } => "GPUOutOfMemoryError",
@@ -253,15 +326,34 @@ fn install_webgl2_callbacks(
     });
 }
 
+struct WebGpuWatch {
+    dispose: js_sys::Function,
+    _on_error: Closure<dyn FnMut(String, String)>,
+    _on_lost: Closure<dyn FnMut(String, String)>,
+}
+
+/// Active per-canvas/island WebGPU `uncapturederror` and `device.lost` watch; disposed on drop.
+pub(super) struct GpuWatch(Option<WebGpuWatch>);
+
+impl Drop for GpuWatch {
+    fn drop(&mut self) {
+        if let Some(watch) = &self.0 {
+            let _ = watch.dispose.call0(&JsValue::NULL);
+        }
+    }
+}
+
 /// Logs `device`'s uncaptured errors, and calls `lost` with why and on what adapter if the
 /// browser loses it. Handles both WebGPU (through `health.js`) and WebGL2 (through `wgpu-core`
-/// callbacks logged to `console.error`), returning the state needed to restore them later.
+/// callbacks logged to `console.error`), returning the state needed to restore them later and an
+/// RAII [`GpuWatch`] that detaches this canvas's JS listeners on drop.
 pub(super) fn watch(
     device: &wgpu::Device,
     gpu_lost: Arc<AtomicBool>,
+    error_gen: Arc<AtomicU64>,
     terminal: bool,
     lost: impl FnOnce(String, bool) + 'static,
-) -> WebRestore {
+) -> (WebRestore, GpuWatch) {
     if let Some(js) = js_device(device) {
         let adapter = gpu_summary(js);
         let log = RefCell::new(ErrorLog::default());
@@ -271,6 +363,7 @@ pub(super) fn watch(
             let lost_slot = std::rc::Rc::clone(&lost_slot);
             let gpu_lost = Arc::clone(&gpu_lost);
             Closure::<dyn FnMut(String, String)>::new(move |kind: String, message: String| {
+                error_gen.fetch_add(1, Ordering::Release);
                 let line = log_error_line(&mut log.borrow_mut(), &adapter, &kind, &message);
                 if let Some(line) = line {
                     web_sys::console::error_1(&line.into());
@@ -285,23 +378,30 @@ pub(super) fn watch(
                 }
             })
         };
-        let lost_slot = std::panic::AssertUnwindSafe(lost_slot);
-        let on_lost = Closure::once_into_js(move |reason: String, message: String| {
-            let std::panic::AssertUnwindSafe(lost_slot) = lost_slot;
+        let on_lost = Closure::<dyn FnMut(String, String)>::new(move |reason: String, message: String| {
             gpu_lost.store(true, Ordering::Release);
             let taken = lost_slot.borrow_mut().take();
             if let Some(lost) = taken {
                 lost(format!("{reason}: {message}, on {adapter}"), true);
             }
         });
-        watch_gpu(js, on_error.as_ref().unchecked_ref(), on_lost.unchecked_ref(), terminal);
-        on_error.forget();
-        return WebRestore(WebRestoreKind::WebGpu);
+        let dispose = watch_gpu(
+            js,
+            on_error.as_ref().unchecked_ref(),
+            on_lost.as_ref().unchecked_ref(),
+            terminal,
+        );
+        let watch = GpuWatch(Some(WebGpuWatch {
+            dispose,
+            _on_error: on_error,
+            _on_lost: on_lost,
+        }));
+        return (WebRestore(WebRestoreKind::WebGpu), watch);
     }
     let log = Arc::new(Mutex::new(ErrorLog::default()));
     let on_lost: WebGlLostSlot = Arc::new(PageOnly(RefCell::new(Some(Box::new(lost)))));
-    install_webgl2_callbacks(device, Arc::clone(&log), Arc::clone(&gpu_lost), Arc::clone(&on_lost), terminal);
-    WebRestore(WebRestoreKind::WebGl2 { log, gpu_lost, on_lost, terminal })
+    install_webgl2_callbacks(device, Arc::clone(&log), Arc::clone(&gpu_lost), Arc::clone(&error_gen), Arc::clone(&on_lost), terminal);
+    (WebRestore(WebRestoreKind::WebGl2 { log, gpu_lost, error_gen, on_lost, terminal }), GpuWatch(None))
 }
 
 /// Active `webglcontextlost` / `webglcontextrestored` DOM listeners on a canvas; removed on drop.

@@ -402,8 +402,7 @@ impl RuntimeCore {
                 TouchEffect::Halt(id) => {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                         st.halt();
-                        st.coast_elastic[1] = false;
-                        st.fling_snap[1] = false;
+                        st.clear_fling_axis(1);
                     }
                     self.cancel_glide_reveal_for(id);
                 }
@@ -414,8 +413,7 @@ impl RuntimeCore {
                             || st.fling_snap[0])
                     {
                         st.x.motion = XMotion::Rest;
-                        st.coast_elastic[0] = false;
-                        st.fling_snap[0] = false;
+                        st.clear_fling_axis(0);
                     }
                 }
                 TouchEffect::Fling { id, horizontal, velocity, touch_origin } => {
@@ -444,7 +442,7 @@ impl RuntimeCore {
                         self.snap_at_rest(id, horizontal);
                         continue;
                     }
-                    if self.start_snap_fling_with_stop(id, horizontal, offset_vel, coast_stop_vel(touch_origin)) {
+                    if self.start_snap_fling_with_stop(id, horizontal, offset_vel, coast_stop_vel(touch_origin), false) {
                         *self.pointer.touch_scroll_mut() = None;
                         continue;
                     }
@@ -465,8 +463,7 @@ impl RuntimeCore {
                     *offset = if allow_rubber { rubber_band(raw, max) } else { clamped };
                     let moved = (*offset - before).abs() > 1e-6;
                     let axis = if horizontal { 0 } else { 1 };
-                    st.coast_elastic[axis] = false;
-                    st.fling_snap[axis] = false;
+                    st.clear_fling_axis(axis);
                     if !horizontal { st.mode = st.mode.to_rest(); }
                     st.moved();
                     if moved {

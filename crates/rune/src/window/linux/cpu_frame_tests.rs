@@ -128,3 +128,58 @@ fn minimized_or_hidden_x11_expose_skips_and_does_not_emit_rest_drew() {
         }
     );
 }
+
+#[test]
+fn hidden_x11_cpu_open_stays_unopened_with_zero_redraw_until_reveal() {
+    use super::CpuOpen;
+    use crate::window::CpuFirst;
+    use crate::window::state::{Found, Reveal, RevealEffect, found_for_window};
+
+    assert!(CpuFirst::linux_can_open_on_cpu(false, false));
+    assert!(!CpuFirst::linux_can_open_on_cpu(false, true));
+
+    let open = CpuOpen { built: false, visible: false, own_frame: false };
+    assert!(!open.visible);
+
+    // Hidden X11 CPU-first startup leaves `host.life` at `Life::Unopened` and emits no redraw.
+    let mut life = Life::Unopened;
+    let mut rest = Rest::default();
+    let t0 = crate::time::now();
+    assert!(!life.shown());
+    assert!(linux_cpu_frame_covered(life, false, false));
+    assert!(linux_cpu_frame_covered(life, false, true));
+    assert!(!note_cpu_frame_rest(&mut rest, false, false, t0, false));
+    assert_eq!(rest, Rest::Rested);
+
+    // Existing hidden X11 CPU window resolves as `Found::Hidden`, never `Found::Missing`.
+    let found = found_for_window(life, false, false);
+    assert_eq!(found, Found::Hidden { minimized: false });
+
+    // `Reveal::Show` orders the window in, marks it shown/live, and schedules a redraw without focus.
+    let show_effects: Vec<_> = Reveal::Show.effects(found).into_iter().collect();
+    assert!(show_effects.contains(&RevealEffect::OrderIn { focus: false }));
+    assert!(show_effects.contains(&RevealEffect::Shown { live: true }));
+    assert!(show_effects.contains(&RevealEffect::Redraw));
+    assert!(!show_effects.contains(&RevealEffect::Focus));
+    assert!(!show_effects.contains(&RevealEffect::Create));
+
+    // `Reveal::Open` also orders in, marks shown/live, focuses, and schedules a redraw.
+    let open_effects: Vec<_> = Reveal::Open.effects(found).into_iter().collect();
+    assert!(open_effects.contains(&RevealEffect::OrderIn { focus: false }));
+    assert!(open_effects.contains(&RevealEffect::Shown { live: true }));
+    assert!(open_effects.contains(&RevealEffect::Focus));
+    assert!(open_effects.contains(&RevealEffect::Redraw));
+    assert!(!open_effects.contains(&RevealEffect::Create));
+
+    // Once `Shown { live: true }` transitions `life.show()`, CPU frames paint and arm Rest.
+    assert!(life.show());
+    assert!(!linux_cpu_frame_covered(life, false, false));
+    assert!(note_cpu_frame_rest(&mut rest, false, true, t0, false));
+    assert_eq!(
+        rest,
+        Rest::Drawing {
+            due: t0 + REST_AFTER,
+            soft_due: t0 + SUSTAINED_TRIM_AFTER,
+        }
+    );
+}

@@ -253,9 +253,11 @@ fn aria_sortable_helpers_expose_list_and_grabbed_listitem() {
     let list = find_a11y(&tree, "sort-list").expect("list");
     assert_eq!(list["role"], "list");
     assert_eq!(list["orientation"], "vertical");
+    assert_eq!(list["setSize"], 2);
     let i0 = find_a11y(&tree, "i0").expect("i0");
     assert_eq!(i0["role"], "list-item");
     assert_eq!(i0["position"], 1);
-    assert_eq!(i0["setSize"], 2);
     assert_eq!(i0["roleDescription"], "reorderable item, grabbed");
+    let i1 = find_a11y(&tree, "i1").expect("i1");
+    assert_eq!(i1["position"], 2);
 }

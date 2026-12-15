@@ -44,9 +44,10 @@ impl paint_state::PaintState {
         (*clip, *fade, *fade_origin, *rounded) = (NO_CLIP, [0.0; 4], NO_CLIP, None);
     }
 
-    /// Pushes a children-only rectangular clip introduced in `finish_node_paint` (e.g.
-    /// `El::scroll`, `El::clip`, collapsing container, fold lift, or flight cover), plus a
-    /// `"soft_clip"` diagnostic when scroll/clip edge fades are non-zero.
+    /// Pushes a children-only clip introduced in `finish_node_paint` (e.g. padding-box inset
+    /// for a bordered `clip_rounded`/`clip_corners`, `El::scroll`, `El::clip`, collapsing
+    /// container, fold lift, or flight cover), plus a `"soft_clip"` diagnostic when scroll/clip
+    /// edge fades are non-zero.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::paint::build) fn snapshot_push_child_clip(
         &mut self,
@@ -54,6 +55,7 @@ impl paint_state::PaintState {
         key: Option<&str>,
         prev_clip: [f32; 4],
         next_clip: [f32; 4],
+        child_round: Option<([f32; 4], [f32; 4])>,
         own_fade: [f32; 4],
         skip_paint: bool,
         effective_opacity: f32,
@@ -64,20 +66,35 @@ impl paint_state::PaintState {
         if own_fade.iter().any(|&f| f != 0.0) && effective_opacity > 0.001 && !skip_paint {
             rec.warn("soft_clip", key);
         }
-        if skip_paint || effective_opacity <= 0.001 || next_clip == prev_clip || !is_finite_clip(next_clip) {
+        if skip_paint || effective_opacity <= 0.001 {
             return;
+        }
+        let mut pushed: u8 = 0;
+        let mut after_round = prev_clip;
+        if let Some((mr, cr)) = child_round {
+            let cmd = PaintCommand::PushClip(rounded_box_pt(
+                [mr[0], mr[1], (mr[2] - mr[0]).max(0.0), (mr[3] - mr[1]).max(0.0)],
+                cr,
+                inv_s,
+            ));
+            rec.record_ancestor_op(i, cmd.clone());
+            rec.push(cmd);
+            pushed = pushed.saturating_add(1);
+            after_round = intersect(prev_clip, mr);
         }
         // Skip pushing a duplicate rectangular clip identical to the node's own `clip_rounded`.
-        if rec.node_round_mask == Some((i, next_clip)) {
-            return;
+        if next_clip != after_round && is_finite_clip(next_clip) && rec.node_round_mask != Some((i, next_clip)) {
+            let cmd = PaintCommand::PushClip(RoundedBox {
+                rect: clip_edges_to_xywh_pt(next_clip, rec.node_open_bounds_px, inv_s),
+                radii: [0.0; 4],
+            });
+            rec.record_ancestor_op(i, cmd.clone());
+            rec.push(cmd);
+            pushed = pushed.saturating_add(1);
         }
-        let cmd = PaintCommand::PushClip(RoundedBox {
-            rect: clip_edges_to_xywh_pt(next_clip, rec.node_open_bounds_px, inv_s),
-            radii: [0.0; 4],
-        });
-        rec.record_ancestor_op(i, cmd.clone());
-        rec.push(cmd);
-        rec.push_scope(i, 1);
+        if pushed > 0 {
+            rec.push_scope(i, pushed);
+        }
     }
 }
 
@@ -352,6 +369,7 @@ impl RuntimeCore {
             hit_origin,
             primitive_start: 0,
             surface_start: 0,
+            own_round,
             layer_round: None,
         }
     }

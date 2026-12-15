@@ -146,6 +146,11 @@ impl Host {
                     let native = &mut w.native;
                     native.materials.on_device_loss(native.mode.handover_mut());
                 }
+                {
+                    let native = &mut w.native;
+                    native.native_views.clear_under_visuals(native.mode.handover());
+                    native.under_alpha.reset();
+                }
                 #[cfg(feature = "media")]
                 w.native.video_layers.release(w.native.mode.handover());
                 w.native.slot.reset();
@@ -244,6 +249,11 @@ impl Host {
             if invalid {
                 #[cfg(feature = "windows-system-material")]
                 { let native = &mut w.native; native.materials.on_device_loss(native.mode.handover_mut()); }
+                {
+                    let native = &mut w.native;
+                    native.native_views.clear_under_visuals(native.mode.handover());
+                    native.under_alpha.reset();
+                }
                 #[cfg(feature = "media")]
                 { let native = &mut w.native; native.video_layers.release(native.mode.handover()); }
             }
@@ -253,6 +263,15 @@ impl Host {
         #[cfg(target_os = "macos")]
         w.native.slot_wake.detach_surface(w.surface.as_ref());
         drop(w.surface.take());
+        self.frame_presented.reset();
+        let mut discarded_after_presented = Vec::new();
+        self.after_presented.on_surface_replaced(&mut discarded_after_presented);
+        #[cfg(target_os = "macos")]
+        if !self.app.rt().has_pending_present_confirmations()
+            && let Some(log) = w.native.present_log.as_ref()
+        {
+            log.set_after_presented_active(false);
+        }
         #[cfg(target_os = "windows")]
         let visual_res: Result<Option<*mut std::ffi::c_void>, String> = if let Some(topmost) = lost_topmost {
             drop(w.native.mode.take_handover());
@@ -284,6 +303,9 @@ impl Host {
                 return false;
             }
         };
+        if !discarded_after_presented.is_empty() {
+            self.deliver_window_after_presented(discarded_after_presented);
+        }
         let raw_size = window.inner_size();
         let prev = self.win.as_ref().map(|w| (w.config.width, w.config.height));
         let srgb_blend = self.app.rt().srgb_blend();
@@ -371,6 +393,7 @@ impl Host {
                     crate::window::win32::handover::hold_premultiplied(transparent, vendor, w.config.alpha_mode),
                 );
             }
+            w.native.under_alpha.reset();
             w.native.slot.reset();
             w.native.dxgi_present.reset();
             if let Some((gpu, _)) = self.gpu.as_ref() {

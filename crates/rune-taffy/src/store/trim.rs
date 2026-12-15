@@ -3,76 +3,11 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
+use std::hash::BuildHasherDefault;
 
+use super::slot::reserve_quarter_octave;
+use super::tables::{FxU64, detailed_grid_info_bytes, key_map_bytes, remap_key_map, shrink_key_map};
 use super::*;
-
-#[inline]
-fn key_map_bytes<V>(map: &KeyMap<V>) -> usize {
-    let cap = map.capacity();
-    if cap == 0 {
-        0
-    } else {
-        // hashbrown allocates power-of-two bucket tables with a 7/8 max load factor.
-        let buckets = cap.saturating_mul(8).div_ceil(7).next_power_of_two().max(4);
-        buckets * (core::mem::size_of::<(u64, V)>() + 1)
-    }
-}
-
-#[inline]
-fn detailed_grid_info_bytes(info: &DetailedGridInfo) -> usize {
-    let tracks_bytes = |t: &taffy::DetailedGridTracksInfo| {
-        t.positions.capacity() * core::mem::size_of::<taffy::geometry::Line<f32>>()
-            + t.collapsed_tracks.capacity() * core::mem::size_of::<core::ops::Range<usize>>()
-    };
-    core::mem::size_of::<DetailedGridInfo>()
-        + tracks_bytes(&info.rows)
-        + tracks_bytes(&info.columns)
-        + info.items.capacity() * core::mem::size_of::<taffy::DetailedGridItemsInfo>()
-}
-
-#[inline]
-fn shrink_key_map<V>(map: &mut KeyMap<V>, idle_rest: bool, active_floor: usize) {
-    if map.is_empty() {
-        if idle_rest || map.capacity() > active_floor {
-            *map = KeyMap::default();
-        }
-        return;
-    }
-    if idle_rest {
-        if map.capacity() > map.len() {
-            map.shrink_to(map.len());
-        }
-    } else {
-        let cap = map.len().saturating_mul(2).max(active_floor);
-        if map.capacity() > cap {
-            map.shrink_to(cap);
-        }
-    }
-}
-
-#[inline]
-fn remap_key_map<V>(map: &mut KeyMap<V>, remap_table: &[u32], idle_rest: bool, active_floor: usize) {
-    if map.is_empty() {
-        if map.capacity() > 0 {
-            *map = KeyMap::default();
-        }
-        return;
-    }
-    let cap = if idle_rest {
-        map.len()
-    } else {
-        map.len().saturating_mul(2).max(active_floor)
-    };
-    let mut next = KeyMap::with_capacity_and_hasher(cap, Default::default());
-    for (old_s, val) in map.drain() {
-        if let Some(&new_s) = remap_table.get(old_s as usize)
-            && new_s != UNMOUNTED
-        {
-            next.insert(new_s as u64, val);
-        }
-    }
-    *map = next;
-}
 
 impl LayoutStore {
     fn drain_mutated_slots(&mut self) {
@@ -90,7 +25,12 @@ impl LayoutStore {
     /// (excluding any trailing `UNMOUNTED` suffix, with at least `256` interior dead slots).
     #[inline]
     fn has_interior_holes(&self, live: usize) -> bool {
-        let trailing_dead = self.node_idx.iter().rev().take_while(|&&n| n == UNMOUNTED).count();
+        let trailing_dead = self
+            .node_idx
+            .iter()
+            .rev()
+            .take_while(|&&n| n == UNMOUNTED)
+            .count();
         let effective_len = self.slots.len().saturating_sub(trailing_dead);
         let interior_dead = effective_len.saturating_sub(live);
         interior_dead >= Self::INTERIOR_COMPACT_MIN_DEAD
@@ -105,7 +45,7 @@ impl LayoutStore {
         if self.phase != CommitPhase::BetweenCommits {
             return false;
         }
-        let live = self.by_key.len();
+        let live = self.live_count();
         self.slots.capacity() > live.saturating_mul(2).max(64) || self.has_interior_holes(live)
     }
 
@@ -121,15 +61,18 @@ impl LayoutStore {
             node_idx,
             slot_keys,
             zero_key_slot,
-            by_key,
+            dense_by_key,
+            dense_live,
+            sparse_by_key,
             free,
             curr_children,
             mutated_slots,
+            curr_live_slots,
+            prev_live_slots,
             box_written_slots,
             boxes_clean_since_apply,
             cache_overflows,
             grid_infos,
-            measures,
             resolved_insets,
             ..
         } = self;
@@ -137,24 +80,51 @@ impl LayoutStore {
         let mut new_slots = Vec::with_capacity(cap);
         let mut new_node_idx = Vec::with_capacity(cap);
         let mut new_slot_keys = Vec::with_capacity(cap);
+        let mut new_live_slots = Vec::with_capacity(cap);
         let mut new_zero_key_slot = None;
-        for (&key, s_mut) in by_key.iter_mut() {
-            let old_s = *s_mut as usize;
+        let new_dense_cap = new_slots.capacity().saturating_mul(2).max(256);
+        let mut new_dense: Vec<u32> = Vec::new();
+        let mut new_dense_live = 0usize;
+        let mut new_sparse: KeyMap<u32> = KeyMap::default();
+        let mut push_live = |key: u64, old_s: u32| {
+            let old_idx = old_s as usize;
             let new_s = new_slots.len() as u32;
-            remap_table[old_s] = new_s;
-            let mut slot = core::mem::replace(&mut slots[old_s], RetainedSlot::empty());
+            remap_table[old_idx] = new_s;
+            let mut slot = core::mem::replace(&mut slots[old_idx], RetainedSlot::empty());
             if idle_rest {
-                slot.cache.strip_overflow_measures(&mut slot.cache_overflow, cache_overflows);
+                slot.cache
+                    .strip_overflow_measures(&mut slot.cache_overflow, cache_overflows);
             }
-            let me = node_idx[old_s];
+            let me = node_idx[old_idx];
             remap(me, SlotId(new_s));
-            *s_mut = new_s;
             new_slots.push(slot);
             new_node_idx.push(me);
             new_slot_keys.push(key);
+            new_live_slots.push(new_s);
             if key == 0 {
                 new_zero_key_slot = Some(new_s);
             }
+            if let Ok(k) = usize::try_from(key)
+                && k < new_dense_cap
+            {
+                if k >= new_dense.len() {
+                    let extra = (k + 1) - new_dense.len();
+                    reserve_quarter_octave(&mut new_dense, extra);
+                    new_dense.resize(k + 1, UNMOUNTED);
+                }
+                new_dense[k] = new_s;
+                new_dense_live += 1;
+            } else {
+                new_sparse.insert(key, new_s);
+            }
+        };
+        for (k, &old_s) in dense_by_key.iter().enumerate() {
+            if old_s != UNMOUNTED {
+                push_live(k as u64, old_s);
+            }
+        }
+        for (key, old_s) in sparse_by_key.drain() {
+            push_live(key, old_s);
         }
         if let Some(root) = root
             && let Some(&new_root) = remap_table.get(root.0 as usize)
@@ -176,7 +146,6 @@ impl LayoutStore {
             }
         });
         remap_key_map(grid_infos, &remap_table, idle_rest, 8);
-        remap_key_map(measures, &remap_table, idle_rest, 16);
         remap_key_map(resolved_insets, &remap_table, idle_rest, 8);
         for slot in &mut new_slots {
             if slot.cache_overflow != NO_OVERFLOW {
@@ -188,40 +157,88 @@ impl LayoutStore {
                 );
             }
         }
-        cache_overflows.compact_handles(idle_rest, new_slots.iter_mut().map(|s| &mut s.cache_overflow));
+        cache_overflows
+            .compact_handles(idle_rest, new_slots.iter_mut().map(|s| &mut s.cache_overflow));
         *slots = new_slots;
         *node_idx = new_node_idx;
         *slot_keys = new_slot_keys;
+        *curr_live_slots = new_live_slots;
+        prev_live_slots.clear();
         *zero_key_slot = new_zero_key_slot;
+        *dense_by_key = new_dense;
+        *dense_live = new_dense_live;
+        *sparse_by_key = new_sparse;
+        if idle_rest || box_written_slots.iter().any(|&w| w != 0) {
+            *boxes_clean_since_apply = false;
+        }
         box_written_slots.clear();
-        *boxes_clean_since_apply = false;
         *free = Vec::new();
     }
 
     fn trim_auxiliary_buffers(&mut self, idle_rest: bool, already_remapped_aux: bool) {
-        shrink_key_map(&mut self.by_key, idle_rest, 64);
+        let dense_cap = self.dense_key_cap();
+        if self.dense_by_key.len() > dense_cap {
+            for (offset, &s) in self.dense_by_key[dense_cap..].iter().enumerate() {
+                if s != UNMOUNTED {
+                    self.sparse_by_key.insert((dense_cap + offset) as u64, s);
+                    self.dense_live -= 1;
+                }
+            }
+            self.dense_by_key.truncate(dense_cap);
+        }
+        shrink_key_map(&mut self.sparse_by_key, idle_rest, 64);
+        while self.dense_by_key.last() == Some(&UNMOUNTED) {
+            self.dense_by_key.pop();
+        }
+        if idle_rest {
+            if self.dense_by_key.is_empty() {
+                self.dense_by_key = Vec::new();
+            } else if self.dense_by_key.capacity() > self.dense_by_key.len() {
+                self.dense_by_key.shrink_to_fit();
+            }
+        } else {
+            let dense_limit = self.dense_by_key.len().saturating_mul(2).max(256);
+            if self.dense_by_key.capacity() > dense_limit {
+                self.dense_by_key.shrink_to(dense_limit);
+            }
+        }
         if !already_remapped_aux {
             shrink_key_map(&mut self.grid_infos, idle_rest, 8);
-            shrink_key_map(&mut self.measures, idle_rest, 16);
             shrink_key_map(&mut self.resolved_insets, idle_rest, 8);
             let Self {
                 slots,
-                by_key,
+                dense_by_key,
+                sparse_by_key,
                 cache_overflows,
                 ..
             } = self;
             if idle_rest {
-                for &s in by_key.values() {
+                for &s in dense_by_key.iter() {
+                    if s != UNMOUNTED {
+                        let slot = &mut slots[s as usize];
+                        slot.cache
+                            .strip_overflow_measures(&mut slot.cache_overflow, cache_overflows);
+                    }
+                }
+                for &s in sparse_by_key.values() {
                     let slot = &mut slots[s as usize];
-                    slot.cache.strip_overflow_measures(&mut slot.cache_overflow, cache_overflows);
+                    slot.cache
+                        .strip_overflow_measures(&mut slot.cache_overflow, cache_overflows);
                 }
             }
-            cache_overflows.compact_handles(idle_rest, slots.iter_mut().map(|s| &mut s.cache_overflow));
+            cache_overflows
+                .compact_handles(idle_rest, slots.iter_mut().map(|s| &mut s.cache_overflow));
         }
         self.child_scratch.clear();
         if idle_rest {
             self.prev_children = Vec::new();
+            self.prev_live_slots = Vec::new();
             self.child_scratch = Vec::new();
+            if self.curr_live_slots.is_empty() {
+                self.curr_live_slots = Vec::new();
+            } else if self.curr_live_slots.capacity() > self.curr_live_slots.len() {
+                self.curr_live_slots.shrink_to_fit();
+            }
             if self.mutated_slots.is_empty() {
                 self.mutated_slots = Vec::new();
             } else if self.mutated_slots.capacity() > self.mutated_slots.len() {
@@ -244,6 +261,14 @@ impl LayoutStore {
             let prev_cap = self.curr_children.len().max(64);
             if self.prev_children.capacity() > prev_cap.saturating_mul(2) {
                 self.prev_children.shrink_to(prev_cap);
+            }
+            self.prev_live_slots.clear();
+            let live_cap = self.curr_live_slots.len().saturating_mul(2).max(64);
+            if self.prev_live_slots.capacity() > live_cap {
+                self.prev_live_slots.shrink_to(live_cap);
+            }
+            if self.curr_live_slots.capacity() > live_cap {
+                self.curr_live_slots.shrink_to(live_cap);
             }
             let curr_cap = self.curr_children.len().saturating_mul(2).max(64);
             if self.curr_children.capacity() > curr_cap {
@@ -269,6 +294,7 @@ impl LayoutStore {
                 self.box_written_slots.shrink_to(bits_cap);
             }
         }
+        self.scratch.trim(idle_rest);
     }
 
     /// Shrinks storage when live occupancy drops below 25% of capacity.
@@ -280,27 +306,21 @@ impl LayoutStore {
 
     pub(super) fn compact_with_root(&mut self, root: &mut SlotId, remap: impl FnMut(u32, SlotId)) {
         self.drain_mutated_slots();
-        let live = self.by_key.len();
+        let live = self.live_count();
         if self.slots.capacity() <= 64 || live.saturating_mul(4) > self.slots.capacity() {
             return;
         }
         let cap = live.saturating_mul(2).max(32);
         self.compact_slots_inner(false, cap, Some(root), remap);
-        self.by_key.shrink_to(cap);
+        self.sparse_by_key.shrink_to(cap);
         self.curr_children.shrink_to(cap);
         self.prev_children = Vec::with_capacity(cap);
+        self.prev_live_slots = Vec::with_capacity(cap);
         self.child_scratch.shrink_to(64);
     }
 
-    /// Trims oversized slot, hash-table, child-arena, and overflow-slab capacity between commits.
-    ///
-    /// Compacts slots whenever `slots.capacity() > (live * 2).max(64)` or interior dead holes
-    /// exceed 25% of `slots.len()` (with at least `256` dead slots), remapping every live
-    /// `SlotId` across `by_key`, `curr_children`, `mutated_slots`, `grid_infos`, `measures`,
-    /// `resolved_insets`, `cache_overflows` (including cached `OofCandidates`), `root`, and `remap`.
-    /// When `!idle_rest`, warm `CompactCache` entries are preserved; when `idle_rest`,
-    /// measure-only overflow slots (`1..9`), `prev_children`, and scratch buffers are released
-    /// while preserving `cold_final` entries so ancestor dirty propagation remains sound.
+    /// Trims oversized slot, hash-table, child-arena, solver-scratch, and overflow-slab capacity
+    /// between commits.
     pub fn trim(
         &mut self,
         idle_rest: bool,
@@ -315,19 +335,24 @@ impl LayoutStore {
         if self.phase != CommitPhase::BetweenCommits {
             return;
         }
-        let live = self.by_key.len();
+        let live = self.live_count();
         if live == 0 {
             self.mutated_slots.clear();
+            self.curr_live_slots.clear();
+            self.prev_live_slots.clear();
             self.zero_key_slot = None;
+            self.dense_live = 0;
             if idle_rest {
                 self.slots = Vec::new();
                 self.node_idx = Vec::new();
                 self.slot_keys = Vec::new();
+                self.dense_by_key = Vec::new();
                 self.free = Vec::new();
             } else {
                 self.slots.clear();
                 self.node_idx.clear();
                 self.slot_keys.clear();
+                self.dense_by_key.clear();
                 self.free.clear();
                 if self.slots.capacity() > 64 {
                     self.slots.shrink_to(64);
@@ -337,6 +362,9 @@ impl LayoutStore {
                 }
                 if self.slot_keys.capacity() > 64 {
                     self.slot_keys.shrink_to(64);
+                }
+                if self.dense_by_key.capacity() > 256 {
+                    self.dense_by_key.shrink_to(256);
                 }
             }
             self.curr_children.clear();
@@ -361,10 +389,16 @@ impl LayoutStore {
 
     fn trim_slots_in_place(&mut self, idle_rest: bool) {
         let prev_len = self.slots.len();
-        let dead = self.node_idx.iter().rev().take_while(|&&n| n == UNMOUNTED).count();
+        let dead = self
+            .node_idx
+            .iter()
+            .rev()
+            .take_while(|&&n| n == UNMOUNTED)
+            .count();
         if dead > 0 {
             self.node_idx.truncate(self.node_idx.len() - dead);
-            self.slot_keys.truncate(self.slot_keys.len().saturating_sub(dead));
+            self.slot_keys
+                .truncate(self.slot_keys.len().saturating_sub(dead));
             self.slots.truncate(prev_len.saturating_sub(dead));
         }
         let new_len = self.slots.len();
@@ -396,9 +430,9 @@ impl LayoutStore {
         }
     }
 
-    /// Trims auxiliary tables, trailing dead slots, and (when `idle_rest`) measure-only overflow
-    /// entries and double-buffered child arenas between commits without renumbering any live
-    /// `SlotId` or clearing live `MUTATED_BIT` flags.
+    /// Trims auxiliary tables, trailing dead slots, solver scratch arenas, and (when `idle_rest`)
+    /// measure-only overflow entries and double-buffered child arenas between commits without
+    /// renumbering any live `SlotId` or clearing live `MUTATED_BIT` flags.
     pub fn trim_in_place(&mut self, idle_rest: bool) {
         debug_assert_eq!(
             self.phase,
@@ -408,7 +442,7 @@ impl LayoutStore {
         if self.phase != CommitPhase::BetweenCommits {
             return;
         }
-        if self.by_key.is_empty() {
+        if self.live_count() == 0 {
             self.trim(idle_rest, None, |_, _| {});
             return;
         }
@@ -429,12 +463,21 @@ impl LayoutStore {
                 + self.curr_children.capacity()
                 + self.child_scratch.capacity()
                 + self.mutated_slots.capacity()
-                + self.free.capacity())
+                + self.curr_live_slots.capacity()
+                + self.prev_live_slots.capacity()
+                + self.free.capacity()
+                + self.dense_by_key.capacity())
                 * core::mem::size_of::<u32>()
-            + key_map_bytes(&self.by_key);
+            + key_map_bytes(&self.sparse_by_key);
         let mut cold_style_bytes = 0usize;
         let mut seen_styles: HashSet<usize, BuildHasherDefault<FxU64>> = HashSet::default();
-        for &s in self.by_key.values() {
+        for &s in self.dense_by_key.iter() {
+            if s != UNMOUNTED {
+                let slot = &self.slots[s as usize];
+                cold_style_bytes += slot.style.heap_bytes_dedup(&mut seen_styles);
+            }
+        }
+        for &s in self.sparse_by_key.values() {
             let slot = &self.slots[s as usize];
             cold_style_bytes += slot.style.heap_bytes_dedup(&mut seen_styles);
         }
@@ -449,19 +492,21 @@ impl LayoutStore {
             .sum();
         let cold_aux_bytes = key_map_bytes(&self.grid_infos)
             + grid_payload_bytes
-            + key_map_bytes(&self.measures)
             + key_map_bytes(&self.resolved_insets);
         StorageStats {
-            live_nodes: self.by_key.len(),
+            live_nodes: self.live_count(),
             slot_capacity,
-            sparse_capacity: self.by_key.capacity(),
+            sparse_capacity: self.sparse_by_key.capacity(),
             bytes_per_slot,
             inline_buffer_bytes,
             child_heap_bytes: 0,
             cold_style_bytes,
             cold_cache_bytes,
             cold_aux_bytes,
-            total_retained_bytes: inline_buffer_bytes + cold_style_bytes + cold_cache_bytes + cold_aux_bytes,
+            total_retained_bytes: inline_buffer_bytes
+                + cold_style_bytes
+                + cold_cache_bytes
+                + cold_aux_bytes,
         }
     }
 }

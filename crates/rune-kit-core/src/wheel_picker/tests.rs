@@ -363,7 +363,7 @@ fn runtime_accesskit_spinbutton_and_listbox_roles() {
 
     let tree = rt.accessibility_json();
     let node = find_a11y(&tree, "w").expect("spinbutton node");
-    assert_eq!(node["role"], "spinbutton");
+    assert_eq!(node["role"], "spin-button");
     assert_eq!(node["name"], "Duration");
     assert_eq!(node["value"], "Alpha");
     assert_eq!(node["orientation"], "vertical");
@@ -395,11 +395,11 @@ fn runtime_accesskit_spinbutton_and_listbox_roles() {
     rt.frame(1.0 / 60.0);
     let tree = rt.accessibility_json();
     let lb = find_a11y(&tree, "w").expect("listbox node");
-    assert_eq!(lb["role"], "listbox");
+    assert_eq!(lb["role"], "list-box");
     assert_eq!(lb["name"], "Duration");
     assert_eq!(lb["value"], "Beta");
     let opt = find_a11y(&tree, "w-row-1").expect("selected option node");
-    assert_eq!(opt["role"], "option");
+    assert_eq!(opt["role"], "list-box-option");
     assert_eq!(opt["name"], "Beta");
 }
 

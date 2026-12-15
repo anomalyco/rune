@@ -243,7 +243,16 @@ impl TransitionTable {
 
     /// Rebuilds the table around transitions still referenced by live nodes and rewrites each live
     /// node's [`TransitionId`]. Idempotent when called twice in a row.
+    #[cfg(test)]
     pub(super) fn compact(&mut self, nodes: &mut [super::Node]) {
+        self.compact_with_resting(nodes, &mut []);
+    }
+
+    pub(super) fn compact_with_resting(
+        &mut self,
+        nodes: &mut [super::Node],
+        resting: &mut [super::resting::RestingNode],
+    ) {
         if !self.is_sparse() {
             return;
         }
@@ -254,6 +263,13 @@ impl TransitionTable {
             }
             let transition = self.get(node.transition, node.id);
             node.transition = fresh.intern(node.id, transition);
+        }
+        for rn in resting.iter_mut() {
+            if !rn.is_alive() {
+                continue;
+            }
+            let transition = self.get(rn.transition, rn.id);
+            rn.transition = fresh.intern(rn.id, transition);
         }
         *self = fresh;
     }
@@ -493,7 +509,16 @@ impl VisualTable {
 
     /// Rebuilds the table around base visuals still referenced by live nodes and rewrites each
     /// live node's [`VisualId`]. Idempotent when called twice in a row.
+    #[cfg(test)]
     pub(super) fn compact(&mut self, nodes: &mut [super::Node]) {
+        self.compact_with_resting(nodes, &mut []);
+    }
+
+    pub(super) fn compact_with_resting(
+        &mut self,
+        nodes: &mut [super::Node],
+        resting: &mut [super::resting::RestingNode],
+    ) {
         if !self.is_sparse() {
             return;
         }
@@ -504,6 +529,13 @@ impl VisualTable {
             }
             let (radius, fill) = self.get(node.visual, node.id);
             node.visual = fresh.intern(node.id, radius, fill);
+        }
+        for rn in resting.iter_mut() {
+            if !rn.is_alive() || rn.visual == VisualId::DEFAULT {
+                continue;
+            }
+            let (radius, fill) = self.get(rn.visual, rn.id);
+            rn.visual = fresh.intern(rn.id, radius, fill);
         }
         *self = fresh;
     }

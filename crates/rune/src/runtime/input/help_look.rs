@@ -162,6 +162,7 @@ impl HelpLook {
     /// [`HelpKey::modifier_icon`](crate::HelpKey::modifier_icon) to draw `⌘`, `⇧`, `⌥`, and `⌃`
     /// with Rune's built-in vector icons.
     pub fn keycap_icon(mut self, f: fn(&str) -> Option<&'static crate::Icon>) -> Self {
+        crate::runtime::hooks::register_icon();
         self.key.icon = Some(KeyIconFn(f));
         self
     }

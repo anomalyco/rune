@@ -1,0 +1,1 @@
+- Expose `Runtime::physical_key_input_with_modifier` and `Runtime::held_mods` so custom and headless hosts can deliver standalone modifier events, layout-level logical modifier overrides (such as `Modifier::AltGraph`), paired logical key events with `key_base`, and frame-needed observation results directly through the public runtime API.

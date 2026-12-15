@@ -1,6 +1,6 @@
 //! Retained GPU upload staging, shadow/hash baseline state, and maintenance helpers (`Uploads`).
 
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use rune_staging::Staging;
 
@@ -54,6 +54,8 @@ pub struct Uploads {
     pub prepare_seq: u64,
     /// Set when `flush_uploads` records copies into an encoder; cleared when `submit_uploads` runs.
     pub unsubmitted_flush: AtomicBool,
+    /// Live drawn encoders not yet submitted or dropped, used to rotate GPU instance/glyph buffers.
+    pub outstanding_encoders: std::sync::Arc<AtomicUsize>,
     /// Whether `image_batches`, `effects` and `has_layers` were made from the current instances:
     /// false once the list's length or an instance's batch-relevant fields change.
     pub batched: bool,
@@ -70,8 +72,8 @@ pub struct Uploads {
     /// `Atlas::resets` as last seen by `prepare`, so page resets invalidate layer render reuse
     /// even when zero new glyphs upload on the same frame.
     pub atlas_resets: u64,
-    /// `Atlas::clock` as last seen by `prepare`, so per-page evictions or overflow additions
-    /// advance `atlas_structural_gen` and fail closed on prefix proofs.
+    /// `Atlas::global_clock` as last seen by `prepare`, so real atlas evictions/resets
+    /// advance `atlas_structural_gen` while pure overflow-page appends stay non-evicting.
     pub atlas_clock: u64,
     /// `(paint, patched, (ptr, len))` of the next live UI frame (`Renderer::next_instances`).
     pub next: Option<(u64, Option<Vec<u32>>, (usize, usize))>,
@@ -152,6 +154,7 @@ impl Default for Uploads {
             buffer_gen: 1,
             prepare_seq: 0,
             unsubmitted_flush: AtomicBool::new(false),
+            outstanding_encoders: std::sync::Arc::new(AtomicUsize::new(0)),
             batched: false,
             has_layers: false,
             first_layer: None,
@@ -410,13 +413,15 @@ impl Uploads {
         }
     }
 
-    /// Frees retained oversized staging chunks and trims idle normal chunks to the warm floor.
+    /// Frees retained oversized staging chunks and trims idle normal chunks (dropping the final
+    /// `128 KiB` idle chunk on devices with `uses_shared_textures`).
     pub fn trim_oversized(&self) {
+        let shared = self.device.as_ref().is_some_and(rune_gpu::uses_shared_textures);
         if let Some(staging) = &self.staging {
-            staging.trim_oversized();
+            staging.trim_oversized_for(shared);
         }
         if let Some(frame_writes) = &self.frame_writes {
-            frame_writes.trim_oversized();
+            frame_writes.trim_oversized_for(shared);
         }
     }
 

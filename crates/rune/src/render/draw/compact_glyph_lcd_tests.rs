@@ -84,6 +84,45 @@ fn render_frame(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn assert_dual_lcd_pixels_match(got: &[u8], want: &[u8], width: u32, instances: &[Instance], label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: buffer length mismatch");
+    if !cfg!(target_vendor = "apple") {
+        assert_eq!(got, want, "{label}");
+        return;
+    }
+    // On Apple Metal, default fast-math lowers `pow(x, 1.0)` in monolithic `uber.fs-dual` to
+    // `exp2(log2(x))`, which can drift by 1-2 ULP from `x` in compact/pinned LCD shaders and flip
+    // half-LSB rounding boundaries (e.g. `0.5 * 255 = 127.5`) by 1 LSB inside unit-gamma
+    // (`gamma == 1.0`) LCD glyph rects. Non-unit gamma glyphs, background pixels (even on the same
+    // rows between glyphs), and separator rects stay strictly 0-LSB even on Apple Metal.
+    let stride = (width * 4) as usize;
+    for (idx, (&a, &b)) in got.iter().zip(want).enumerate() {
+        let d = a.abs_diff(b);
+        if d == 0 {
+            continue;
+        }
+        let y = idx / stride;
+        let x = (idx % stride) / 4;
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let in_unit_gamma_lcd = instances.iter().any(|inst| {
+            inst.params[1] == KIND_GLYPH
+                && inst.radii[0] > 0.5
+                && inst.params[3] == 1.0
+                && px >= inst.rect[0]
+                && px < inst.rect[0] + inst.rect[2]
+                && py >= inst.rect[1]
+                && py < inst.rect[1] + inst.rect[3]
+        });
+        let limit = u8::from(in_unit_gamma_lcd);
+        assert!(
+            d <= limit,
+            "{label}: channel delta {d} > {limit} at ({x}, {y}) ch {} (got={a}, want={b})",
+            idx % 4,
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn pack_explicit_stops(s0: (f32, f32), s1: (f32, f32), s2: (f32, f32)) -> [f32; 2] {
     let q = |v: f32| (v.clamp(0.0, 1.0) * 200.0).round() as u32;
     let lo = q(s0.0) | (q(s0.1) << 8) | (q(s1.0) << 16);
@@ -186,8 +225,13 @@ fn compact_scroll_faded_and_rounded_clip_gray_glyphs_match_wide_0_lsb() {
 
         let wide_px = render_frame(&gpu, &mut wide_r, &mut text_w.atlas, &target_w, &instances, use_ui_prepare);
         let mut compact_px = render_frame(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &instances, use_ui_prepare);
-        if compact_r.compact_glyphs.is_building() {
-            compact_r.wait_compact_glyphs();
+        if !compact_r.compact_glyphs.is_active() {
+            if !compact_r.compact_glyphs.is_building() {
+                let _ = render_frame(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &instances, use_ui_prepare);
+            }
+            if compact_r.compact_glyphs.is_building() {
+                compact_r.wait_compact_glyphs();
+            }
             let _ = compact_r.take_glyph_pack_stats();
             compact_px = render_frame(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &instances, use_ui_prepare);
         }
@@ -303,9 +347,12 @@ fn compact_lcd_and_pinned_lcd_atlas_match_wide_dual_uber_and_fallbacks_stay_clea
     );
     assert_eq!(stats.compact_drawn_runs, 1, "14-glyph LCD run must draw via 24 B compact LCD");
     assert_eq!(stats.compact_drawn_glyphs, 14);
-    assert_eq!(
-        compact_px, wide_px,
-        "compact LCD + pinned glyph_lcd_atlas must match monolithic uber.fs-dual 0-LSB",
+    assert_dual_lcd_pixels_match(
+        &compact_px,
+        &wide_px,
+        w,
+        &instances,
+        "compact LCD + pinned glyph_lcd_atlas must match monolithic uber.fs-dual",
     );
 
     // `prepare(lcd) -> set_format(Bgra8Unorm) -> draw` without intervening `prepare` must render
@@ -395,7 +442,8 @@ fn compact_lcd_and_pinned_lcd_atlas_match_wide_dual_uber_and_fallbacks_stay_clea
     let _ = seed_mask(&mut text_pre);
     text_pre.atlas.lcd = true;
     text_pre.atlas.lcd_wanted = true;
-    pre_add_r.prepare(&gpu.device, &gpu.queue, &mut text_pre.atlas, &instances, (w, h));
+    let target_pre = Offscreen::with_format(&gpu.device, w, h, OFFSCREEN_FORMAT);
+    let _ = render_frame(&gpu, &mut pre_add_r, &mut text_pre.atlas, &target_pre, &instances, false);
     pre_add_r.wait_lcd();
     pre_add_r.prepare(&gpu.device, &gpu.queue, &mut text_pre.atlas, &instances, (w, h));
     if pre_add_r.compact_glyphs.is_building() {
@@ -456,12 +504,13 @@ fn compact_lcd_and_pinned_lcd_atlas_match_wide_dual_uber_and_fallbacks_stay_clea
     let mut steady_r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let _ = steady_r.select(&gpu.device, crate::render::variant::Event::OutlinesWanted);
     steady_r.set_glyph_pack_telemetry(true);
-    steady_r.prepare_ui(&gpu.device, &gpu.queue, &mut text_pre.atlas, &gray_only, (w, h));
+    let _ = render_frame(&gpu, &mut steady_r, &mut text_pre.atlas, &target_pre, &gray_only, true);
     steady_r.wait_lcd();
+    steady_r.prepare_ui(&gpu.device, &gpu.queue, &mut text_pre.atlas, &gray_only, (w, h));
     if steady_r.compact_glyphs.is_building() {
         steady_r.wait_compact_glyphs();
+        steady_r.prepare_ui(&gpu.device, &gpu.queue, &mut text_pre.atlas, &gray_only, (w, h));
     }
-    steady_r.prepare_ui(&gpu.device, &gpu.queue, &mut text_pre.atlas, &gray_only, (w, h));
     assert!(steady_r.lcd_frame, "gray-only scene on LCD atlas must have lcd_frame == true");
     assert!(
         steady_r.compact_glyphs.active().is_some_and(|cg| {

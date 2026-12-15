@@ -198,8 +198,11 @@ impl<S: 'static> Runtime<S> {
         core pub(crate) fn popup_waits_for_layout(&self) -> bool;
         driver pub(crate) fn cancel_popups(&mut self);
         driver pub(crate) fn open_popup_headless(&mut self);
+        /// The file dialog showing, or about to show, from [`Tx::open_file`], [`Tx::open_files`],
+        /// [`Tx::save_file`], [`Tx::open_folder`] or [`Tx::open_folders`].
         core pub fn file_dialog(&self) -> Option<(FileDialogKind, &FileDialogOptions)>;
-        /// True when the pending file dialog allows selecting multiple files ([`Tx::open_files`]).
+        /// True when the pending file dialog allows selecting multiple files or folders
+        /// ([`Tx::open_files`], [`Tx::open_folders`]).
         ///
         /// ```no_run
         /// # fn check(rt: &rune::Runtime<()>) {
@@ -265,9 +268,9 @@ impl<S: 'static> Runtime<S> {
         split pub(crate) fn copy_text(&self) -> Option<String>;
         #[cfg(test)]
         split pub(crate) fn copy_content(&self) -> Option<(String, Option<String>)>;
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "windows", test))]
         driver pub(crate) fn can_perform_edit_action(&mut self, action: super::super::super::field_menu::EditAction) -> bool;
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "windows", test))]
         driver pub(crate) fn perform_edit_action(&mut self, action: super::field_menu::EditAction) -> bool;
     }
 }

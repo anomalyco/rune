@@ -115,22 +115,36 @@ impl Traks {
     pub(crate) fn new() -> Self {
         Self::default()
     }
+
+    #[inline]
+    fn resolve(&mut self, data: &Blob<u8>, index: u32) -> &Option<Rc<Trak>> {
+        let key = (data.id(), index);
+        if self.last.as_ref().is_some_and(|(k, _)| *k == key) {
+            return &self.last.as_ref().unwrap().1;
+        }
+        let resolved = self
+            .map
+            .entry(key)
+            .or_insert_with(|| {
+                FontRef::from_index(data.as_ref(), index)
+                    .ok()
+                    .and_then(|f| Trak::of(&f))
+                    .map(Rc::new)
+            })
+            .clone();
+        self.last = Some((key, resolved));
+        &self.last.as_ref().unwrap().1
+    }
+
+    /// Returns whether `(data, index)` has an AAT `trak` table without cloning `Rc<Trak>`.
+    #[inline]
+    pub(crate) fn has_trak(&mut self, data: &Blob<u8>, index: u32) -> bool {
+        self.resolve(data, index).is_some()
+    }
 }
 
 pub(crate) fn font_trak(traks: &mut Traks, data: &Blob<u8>, index: u32) -> Option<Rc<Trak>> {
-    let key = (data.id(), index);
-    if let Some((last_key, ref val)) = traks.last
-        && last_key == key
-    {
-        return val.clone();
-    }
-    let resolved = traks
-        .map
-        .entry(key)
-        .or_insert_with(|| FontRef::from_index(data.as_ref(), index).ok().and_then(|f| Trak::of(&f)).map(Rc::new))
-        .clone();
-    traks.last = Some((key, resolved.clone()));
-    resolved
+    traks.resolve(data, index).clone()
 }
 
 pub(crate) fn traks_heap_bytes(traks: &Traks) -> usize {

@@ -100,10 +100,10 @@ fn hot_struct_sizes_unchanged() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert_eq!(std::mem::size_of::<crate::runtime::types::Node>(), 144);
+        assert_eq!(std::mem::size_of::<crate::runtime::types::Node>(), 136);
     }
     assert!(std::mem::size_of::<El>() <= 160);
-    assert!(std::mem::size_of::<crate::runtime::types::Node>() <= 144);
+    assert!(std::mem::size_of::<crate::runtime::types::Node>() <= 136);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

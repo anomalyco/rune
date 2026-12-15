@@ -3,6 +3,10 @@
 use std::ops::ControlFlow;
 
 use super::grid::conservative_turned_bbox;
+use super::packed::{
+    HIT_CHECK_CURSOR, HIT_EXPLICIT_CURSOR, HIT_HAS_SLANT, HIT_HAS_TURN, HIT_HOVER_BELOW,
+    HIT_LIVE_ALLOWED, HIT_MAY_BE_SELECTABLE, HIT_PRIMARY_TARGET, HitEntry,
+};
 use super::*;
 
 mod occlusion;
@@ -70,6 +74,57 @@ impl RuntimeCore {
     fn slant_contains_node(&self, i: usize, x: f32, y: f32) -> bool {
         let Some(cold) = self.tree.nodes[i].vis.cold.get() else { return true };
         cold.slant == 0.0 || slant_contains(self.drawn_edges(i), cold.slant, x, y)
+    }
+
+    /// Fast point containment over a packed `24 B` [`HitEntry`]: on the upright unslanted fast
+    /// path, executes 4 float comparisons with zero `NodeIndex`, `Node`, or `Cold` dereferences.
+    #[inline(always)]
+    pub(super) fn hit_entry_contains(&self, e: HitEntry, x: f32, y: f32) -> bool {
+        if (e.flags & (HIT_HAS_TURN | HIT_HAS_SLANT)) == 0 {
+            return contains(e.rect, x, y);
+        }
+        self.hit_entry_contains_slow(e, x, y)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn hit_entry_contains_slow(&self, e: HitEntry, x: f32, y: f32) -> bool {
+        let i = e.node_idx as usize;
+        if (e.flags & HIT_HAS_TURN) != 0 {
+            let turn = if e.turn_plus_one < u16::MAX {
+                self.paint
+                    .turn_scratch
+                    .get(e.turn_plus_one as usize - 1)
+                    .copied()
+            } else {
+                self.turn_of(i)
+            };
+            let Some(t) = turn else {
+                return contains(e.rect, x, y)
+                    && ((e.flags & HIT_HAS_SLANT) == 0 || self.slant_contains_node(i, x, y));
+            };
+            let s = self.env.scale;
+            if !contains(t.outer_clip.map(|v| v / s), x, y) {
+                return false;
+            }
+            let Some([ux, uy]) = t.unturn([x * s, y * s]).map(|p| p.map(|v| v / s)) else {
+                return false;
+            };
+            if !contains(e.rect, ux, uy) {
+                return false;
+            }
+            if (e.flags & HIT_HAS_SLANT) == 0 {
+                return true;
+            }
+            let slant = self.tree.nodes[i].vis.slant;
+            let b = self
+                .paint
+                .unturned_drawn
+                .get(i)
+                .map_or_else(|| self.drawn_edges(i), |&(b, _)| b);
+            return slant_contains(b, slant, ux, uy);
+        }
+        contains(e.rect, x, y) && self.slant_contains_node(i, x, y)
     }
 
     #[inline]
@@ -230,7 +285,9 @@ impl RuntimeCore {
     /// occluded by an active modal's isolation backdrop.
     #[inline]
     pub(in crate::runtime) fn top_hit(&self, x: f32, y: f32) -> Option<usize> {
-        if self.modal_blocking_point(x, y).is_some() { return None; }
+        if self.kbd.modal_scope.is_some() && self.modal_blocking_point(x, y).is_some() {
+            return None;
+        }
         self.top_hit_where(x, y, |_| true)
     }
 
@@ -254,14 +311,63 @@ impl RuntimeCore {
     /// doesn't count, so what lies under it hovers as with no layer there.
     #[inline]
     pub(in crate::runtime) fn top_hover_hit(&self, x: f32, y: f32) -> Option<usize> {
-        if self.modal_blocking_point(x, y).is_some() { return None; }
+        if self.kbd.modal_scope.is_some() && self.modal_blocking_point(x, y).is_some() {
+            return None;
+        }
+        if !self.paint.has_active_retained_layers() {
+            return self.find_packed_flags_hit_at(x, y, HIT_LIVE_ALLOWED | HIT_HOVER_BELOW, HIT_LIVE_ALLOWED);
+        }
         self.top_hit_where(x, y, |i| !self.tree.nodes[i].focus.hover_below)
+    }
+
+    /// Fast packed-hit query matching `(entry.flags & mask) == want` with zero `NodeIndex` or
+    /// `Node` reads on the upright unslanted non-modal non-exiting fast path.
+    #[inline]
+    fn find_packed_flags_hit_at(&self, x: f32, y: f32, mask: u16, want: u16) -> Option<usize> {
+        let check_exit = !self.scene.exiting().is_empty();
+        let check_modal = self.kbd.modal_scope.is_some();
+        self.find_packed_hit_at(x, y, |e| {
+            if (e.flags & mask) != want
+                || e.node_idx == u32::MAX
+                || !self.hit_entry_contains(e, x, y)
+            {
+                return None;
+            }
+            let i = e.node_idx as usize;
+            if check_exit && self.subtree_exiting(i) {
+                return None;
+            }
+            if check_modal && !self.kbd.modal_member(i) {
+                return None;
+            }
+            Some(i)
+        })
     }
 
     /// [`Self::top_hit`] taking only elements `accept` allows (without checking modal backdrop
     /// occlusion; used internally by modal point queries).
     #[inline]
     fn top_hit_where(&self, x: f32, y: f32, accept: impl Fn(usize) -> bool) -> Option<usize> {
+        if !self.paint.has_active_retained_layers() {
+            let check_exit = !self.scene.exiting().is_empty();
+            let check_modal = self.kbd.modal_scope.is_some();
+            return self.find_packed_hit_at(x, y, |e| {
+                if (e.flags & HIT_LIVE_ALLOWED) == 0
+                    || e.node_idx == u32::MAX
+                    || !self.hit_entry_contains(e, x, y)
+                {
+                    return None;
+                }
+                let i = e.node_idx as usize;
+                if check_exit && self.subtree_exiting(i) {
+                    return None;
+                }
+                if check_modal && !self.kbd.modal_member(i) {
+                    return None;
+                }
+                accept(i).then_some(i)
+            });
+        }
         self.find_hit_at(x, y, |id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
@@ -284,19 +390,62 @@ impl RuntimeCore {
         })
     }
 
-    /// Whether node `i` is a live, allowed primary input target (selectable text included).
-    fn is_primary_target(&self, i: usize) -> bool {
+    /// Unconditional primary-target predicate for node `i` excluding dynamic `is_selectable(i)`,
+    /// baked into [`HIT_PRIMARY_TARGET`].
+    #[inline]
+    pub(super) fn is_primary_target_without_selectable(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
         // A secondary-only child must not obscure primary input or background blur.
-        !self.subtree_exiting(i) && self.allowed(i) && (n.has_primary_handler() || n.input.is_some() || n.role() == "textbox"
+        n.has_primary_handler() || n.input.is_some() || n.role() == "textbox"
             || (n.role() == "button" && n.vis_flags.hit()) || n.window_drag() != crate::el::WindowDrag::None || n.focus.enabled || n.handlers.modal.is_some()
-            || self.is_selectable(i)
             || self.is_line_widget_child(i)
-            || (n.text().is_some_and(|t| !t.cold.links.is_empty()) && !self.node_disabled(i)))
+            || (n.text().is_some_and(|t| !t.cold.links.is_empty()) && !self.node_disabled(i))
+    }
+
+    /// Whether node `i` is a live, allowed primary input target (selectable text included).
+    #[inline]
+    fn is_primary_target(&self, i: usize) -> bool {
+        !self.subtree_exiting(i)
+            && self.allowed(i)
+            && (self.is_primary_target_without_selectable(i) || self.is_selectable(i))
+    }
+
+    /// Fast packed primary-target query: skips `is_selectable` completely on non-selectable nodes
+    /// and rechecks dynamic `is_selectable(i)` live whenever only [`HIT_MAY_BE_SELECTABLE`] is set.
+    #[inline]
+    fn find_packed_primary_hit_at(&self, x: f32, y: f32, reject_hover_below: bool) -> Option<usize> {
+        let check_exit = !self.scene.exiting().is_empty();
+        let check_modal = self.kbd.modal_scope.is_some();
+        let forbid = if reject_hover_below { HIT_HOVER_BELOW } else { 0 };
+        const PRIMARY_OR_SEL: u16 = HIT_PRIMARY_TARGET | HIT_MAY_BE_SELECTABLE;
+        self.find_packed_hit_at(x, y, |e| {
+            if (e.flags & HIT_LIVE_ALLOWED) == 0
+                || (e.flags & forbid) != 0
+                || (e.flags & PRIMARY_OR_SEL) == 0
+                || e.node_idx == u32::MAX
+                || !self.hit_entry_contains(e, x, y)
+            {
+                return None;
+            }
+            let i = e.node_idx as usize;
+            if check_exit && self.subtree_exiting(i) {
+                return None;
+            }
+            if check_modal && !self.kbd.modal_member(i) {
+                return None;
+            }
+            if (e.flags & HIT_PRIMARY_TARGET) == 0 && !self.is_selectable(i) {
+                return None;
+            }
+            Some(i)
+        })
     }
 
     #[inline]
     fn top_target_unblocked(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.paint.has_active_retained_layers() {
+            return self.find_packed_primary_hit_at(x, y, false);
+        }
         self.find_hit_at(x, y, |id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
@@ -306,7 +455,9 @@ impl RuntimeCore {
 
     /// The topmost element under (x, y) that takes primary input, selectable text included.
     pub(in crate::runtime) fn top_target(&self, x: f32, y: f32) -> Option<usize> {
-        if self.modal_blocking_point(x, y).is_some() { return None; }
+        if self.kbd.modal_scope.is_some() && self.modal_blocking_point(x, y).is_some() {
+            return None;
+        }
         self.top_target_unblocked(x, y)
     }
 
@@ -317,29 +468,66 @@ impl RuntimeCore {
     /// control sets an explicit [`El::cursor`]) or, when a hit target lies beneath `(x, y)`, by an
     /// enabled handler-less element with an explicit [`El::cursor`] painted above it.
     pub(in crate::runtime) fn cursor_target(&self, x: f32, y: f32) -> Option<usize> {
-        if self.modal_blocking_point(x, y).is_some() { return None; }
+        if self.kbd.modal_scope.is_some() && self.modal_blocking_point(x, y).is_some() {
+            return None;
+        }
         let primary = self.top_target_unblocked(x, y);
         let shared_ancestor = |a: usize| primary.is_some_and(|p| self.node_holds(a, p));
         let mut hit_target = primary;
         let mut base_hit: Option<usize> = None;
-        self.for_each_hit_rev_at(x, y, |id, r| {
-            if !self.hit_contains(id, r, x, y) { return ControlFlow::Continue(()); }
-            let Some(&i) = self.tree.node_index.get(&id) else { return ControlFlow::Continue(()); };
-            if self.subtree_exiting(i) || !self.allowed(i) { return ControlFlow::Continue(()); }
-            if Some(i) == primary {
-                hit_target = primary;
-                return ControlFlow::Break(());
-            }
-            if std::iter::successors(Some(i), |&k| self.tree.nodes[k].parent())
-                .take_while(|&k| !shared_ancestor(k))
-                .any(|k| self.explicit_cursor(k).is_some())
-            {
-                hit_target = Some(i);
-                return ControlFlow::Break(());
-            }
-            base_hit = Some(i);
-            ControlFlow::Continue(())
-        });
+        if !self.paint.has_active_retained_layers() {
+            let check_exit = !self.scene.exiting().is_empty();
+            let check_modal = self.kbd.modal_scope.is_some();
+            self.for_each_packed_hit_rev_at(x, y, |e| {
+                if (e.flags & HIT_LIVE_ALLOWED) == 0
+                    || e.node_idx == u32::MAX
+                    || !self.hit_entry_contains(e, x, y)
+                {
+                    return ControlFlow::Continue(());
+                }
+                let i = e.node_idx as usize;
+                if (check_exit && self.subtree_exiting(i))
+                    || (check_modal && !self.kbd.modal_member(i))
+                {
+                    return ControlFlow::Continue(());
+                }
+                if Some(i) == primary {
+                    hit_target = primary;
+                    return ControlFlow::Break(());
+                }
+                if !shared_ancestor(i)
+                    && ((e.flags & HIT_EXPLICIT_CURSOR) != 0
+                        || ((e.flags & HIT_CHECK_CURSOR) != 0 && self.explicit_cursor(i).is_some())
+                        || std::iter::successors(self.tree.nodes[i].parent(), |&k| self.tree.nodes[k].parent())
+                            .take_while(|&k| !shared_ancestor(k))
+                            .any(|k| self.explicit_cursor(k).is_some()))
+                {
+                    hit_target = Some(i);
+                    return ControlFlow::Break(());
+                }
+                base_hit = Some(i);
+                ControlFlow::Continue(())
+            });
+        } else {
+            self.for_each_hit_rev_at(x, y, |id, r| {
+                if !self.hit_contains(id, r, x, y) { return ControlFlow::Continue(()); }
+                let Some(&i) = self.tree.node_index.get(&id) else { return ControlFlow::Continue(()); };
+                if self.subtree_exiting(i) || !self.allowed(i) { return ControlFlow::Continue(()); }
+                if Some(i) == primary {
+                    hit_target = primary;
+                    return ControlFlow::Break(());
+                }
+                if std::iter::successors(Some(i), |&k| self.tree.nodes[k].parent())
+                    .take_while(|&k| !shared_ancestor(k))
+                    .any(|k| self.explicit_cursor(k).is_some())
+                {
+                    hit_target = Some(i);
+                    return ControlFlow::Break(());
+                }
+                base_hit = Some(i);
+                ControlFlow::Continue(())
+            });
+        }
         let min_hit = hit_target.or(base_hit);
         if (!self.tree.has_disabled && (!self.tree.has_explicit_cursor || min_hit.is_none()))
             || !self.tree.built
@@ -543,6 +731,8 @@ impl RuntimeCore {
         let top = top?;
         let i = if !self.tree.nodes[top].focus.hover_below && self.is_primary_target(top) {
             top
+        } else if !self.paint.has_active_retained_layers() {
+            self.find_packed_primary_hit_at(x, y, true)?
         } else {
             self.find_hit_at(x, y, |id, r| {
                 if !self.hit_contains(id, r, x, y) { return None; }
@@ -567,11 +757,7 @@ impl RuntimeCore {
     /// region holding it.
     pub(in crate::runtime) fn scroll_region_below(&self, layer: usize, x: f32, y: f32) -> Option<usize> {
         let in_layer = |i: usize| std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|p| p == layer);
-        let under = self.find_hit_at(x, y, |id, r| {
-            if !self.hit_contains(id, r, x, y) { return None; }
-            let i = *self.tree.node_index.get(&id)?;
-            (!in_layer(i) && !self.subtree_exiting(i) && self.allowed(i)).then_some(i)
-        })?;
+        let under = self.top_hit_where(x, y, |i| !in_layer(i))?;
         std::iter::successors(Some(under), |&p| self.tree.nodes[p].parent()).find(|&p| self.focuses_on_click(p) && self.can_focus(p))
     }
 
