@@ -390,7 +390,7 @@ fn odirty_uniform_grid_descendant_mutation_and_two_pass_compute_size_perform_lay
     let outer_style = CompactStyle::from_style(Style {
         display: Display::Flex,
         flex_direction: FlexDirection::Column,
-        align_items: Some(AlignItems::Start),
+        align_items: AlignItems::START,
         ..Style::DEFAULT
     });
     let mut grid_style = CompactStyle::rune_base(FlexDirection::Column);
