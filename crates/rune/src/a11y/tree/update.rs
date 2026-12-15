@@ -23,6 +23,7 @@ use crate::runtime::semantic::SemanticView;
 /// (zero heap allocations).
 pub(in crate::a11y) fn update_with_revision(
     host: &mut SemanticHost<'_>,
+    flush_bounds: bool,
 ) -> Option<(TreeUpdate, SemanticRevision)> {
     {
         let view = host.view();
@@ -46,7 +47,7 @@ pub(in crate::a11y) fn update_with_revision(
                 if tree.drawn_gen == drawn_gen {
                     return None;
                 }
-                if tree.drawn_gen != 0 && tree.cache.live_geom_clean(view) {
+                if !flush_bounds && tree.drawn_gen != 0 && tree.cache.live_geom_clean(view) {
                     live_clean_drawn_gen = Some(drawn_gen);
                 }
             } else if tree
@@ -64,13 +65,14 @@ pub(in crate::a11y) fn update_with_revision(
             // Only scrolled or lazily shaped waiting paragraphs: regular rows keep their bounds in
             // their viewport's content space, so only scroll viewports, sticky subtrees, and long
             // fields' drawn-line containers update, with zero work proportional to tree size.
-            let scrolled_only = !tree.full && !tree.held && tree.drawn_gen != 0
+            let scrolled_only = !flush_bounds && !tree.full && !tree.held && tree.drawn_gen != 0
                 && tree.cache.live_geom_clean(view)
                 && tree.stamp.as_ref().is_some_and(|s| Stamp { scrolls: stamp.scrolls, text_fills: stamp.text_fills, ..s.clone() } == stamp);
             // Pure focus move when no watched input, descendant-targeted truncation tooltip, live
             // geometry binding, or queued announcement changed: return the new focus id and skip
             // the full walk.
-            let focus_only = !scrolled_only
+            let focus_only = !flush_bounds
+                && !scrolled_only
                 && !tree.full
                 && !tree.held
                 && tree.drawn_gen != 0
@@ -253,7 +255,7 @@ pub(in crate::a11y) fn update_with_revision(
                     keep
                 });
             }
-            let defer_bounds = !full && !held && view.non_streaming_motion_active();
+            let defer_bounds = !full && !held && !flush_bounds && view.non_streaming_motion_active();
             let defer_ok: Vec<bool> = if defer_bounds {
                 built
                     .iter()

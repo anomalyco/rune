@@ -521,7 +521,7 @@ impl<'a> TabStripCore<'a> {
         let shown = (count > BAND_PAST).then(|| {
             let along = if vertical { (row_height + gap) * 6.0 } else { (representative_w + gap) * 4.0 };
             let fallback = if vertical { 1200.0 } else { self.viewport.unwrap_or(2000.0) };
-            let (lo, hi) = band(&st.list_key, &st.scroll_key, vertical, along.max(64.0), fallback);
+            let (lo, hi) = band(&st.list_key, &st.scroll_key, vertical, auto_scroll::is_rtl(&st.auto), along.max(64.0), fallback);
             let mut start = 0.0;
             let mut built: Vec<bool> = pitches
                 .iter()

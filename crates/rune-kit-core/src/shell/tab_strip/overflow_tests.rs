@@ -207,7 +207,12 @@ fn nested_full_height_vertical_tab_strip_mounts_bounded_band_and_zero_fade_layer
     let mounted_tabs = |rt: &Runtime<Nested>| -> usize {
         rt.elements()
             .into_iter()
-            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("t-s")))
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .and_then(|k| k.strip_prefix("t-s"))
+                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            })
             .count()
     };
     let fade_layers = |rt: &Runtime<Nested>| -> usize {
@@ -318,4 +323,73 @@ fn opaque_vertical_tab_strip_drives_stationary_scrims_without_kind_layer() {
     }
     assert!(translucent.presented("vstrip-scroll-fade-top").is_none());
     assert!(translucent.presented("vstrip-scroll-fade-bottom").is_none());
+}
+
+#[test]
+fn rtl_horizontal_tab_strip_virtualizes_from_right_edge_across_scroll() {
+    struct RtlStrip;
+
+    fn rtl_view(_: &RtlStrip, _: &mut Cx<RtlStrip>) -> El {
+        let k = Kit::neutral(true);
+        let tabs = (0..120).map(|i| TabItem::new(format!("r{i}"), format!("Tab {i}")));
+        let strip = TabStrip::<RtlStrip>::new("rstrip", TabOrientation::Horizontal)
+            .tabs(tabs)
+            .viewport_width(Some(320.0))
+            .active(Some("r0"));
+        col().size(320.0, 60.0).dir(rune::Direction::Rtl).child(strip.build(&k))
+    }
+
+    let mut rt = Runtime::new(RtlStrip, rtl_view, (320.0, 60.0), Env::new(true, 1.0));
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let mounted_rtl_tabs = |rt: &Runtime<RtlStrip>| -> usize {
+        rt.elements()
+            .into_iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .and_then(|k| k.strip_prefix("t-r"))
+                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .count()
+    };
+
+    let count_start = mounted_rtl_tabs(&rt);
+    assert!(count_start > 0 && count_start <= 40, "RTL strip must mount bounded start band, got {count_start}");
+    assert!(
+        rt.elements().iter().any(|e| e.key.as_deref() == Some("t-r1")),
+        "RTL strip at scroll 0 must mount leading tabs near the right edge"
+    );
+    assert!(
+        !rt.elements().iter().any(|e| e.key.as_deref() == Some("t-r60")),
+        "RTL strip at scroll 0 must not mount far mid-list tab t-r60"
+    );
+
+    // Reveal a far mid-list tab in RTL: band advances from the right edge so t-r60 mounts while
+    // total mounted tabs remain bounded.
+    rt.update(|_, tx| {
+        tx.instant();
+        tx.scroll_to("rstrip-scroll", 2400.0, 0.0);
+    });
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    let count_mid = mounted_rtl_tabs(&rt);
+    assert!(count_mid > 0 && count_mid <= 40, "scrolled RTL strip must stay bounded, got {count_mid}");
+    assert!(
+        !rt.elements().iter().any(|e| e.key.as_deref() == Some("t-r5")),
+        "early non-pinned tab t-r5 must unmount after scrolling far into RTL strip"
+    );
+    assert!(
+        rt.elements().iter().any(|e| {
+            e.key
+                .as_deref()
+                .and_then(|k| k.strip_prefix("t-r"))
+                .and_then(|rest| rest.parse::<usize>().ok())
+                .is_some_and(|idx| (20..=90).contains(&idx))
+        }),
+        "scrolled RTL strip must mount mid-list tabs visible from the right edge"
+    );
 }

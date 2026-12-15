@@ -696,7 +696,7 @@ pub(crate) fn current_revision(view: SemanticView<'_>) -> SemanticRevision {
 /// The AccessKit [`TreeUpdate`] to send the adapter, when active and something it shows changed.
 #[cfg(test)]
 pub(crate) fn update(host: &mut SemanticHost<'_>) -> Option<TreeUpdate> {
-    update_with_revision(host).map(|(upd, _)| upd)
+    update_with_revision(host, false).map(|(upd, _)| upd)
 }
 
 /// The accessibility focus in the sent tree.

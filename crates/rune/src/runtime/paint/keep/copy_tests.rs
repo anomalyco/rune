@@ -670,61 +670,99 @@ fn passive_matched_hits_paint_keep_layout_shift_and_subsequent_flight_takeoff() 
     }
 
     let env = Env::new(true, 1.0);
-    let init = S { tick: 0, spacer_w: 20.0, active_b: false };
-    let mut rt = Runtime::new(init.clone(), view, (360.0, 140.0), env);
-    let mut fresh = Runtime::new(init, view, (360.0, 140.0), env);
-    rt.set_paint_keep_strict(true);
-    rt.frame(0.0);
-    fresh.core_mut().paint.keep.off_once = true;
-    fresh.frame(0.0);
+    for (mode, force_copy) in [("strict-verify", false), ("force-copy", true)] {
+        let init = S { tick: 0, spacer_w: 20.0, active_b: false };
+        let mut rt = Runtime::new(init.clone(), view, (360.0, 140.0), env);
+        let mut fresh = Runtime::new(init, view, (360.0, 140.0), env);
+        rt.set_paint_keep_strict(true);
+        rt.set_paint_keep_copies(force_copy);
+        rt.frame(0.0);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(0.0);
 
-    // 1. Passive El::matched subtree hits whole-subtree PaintKeep when only an unrelated sibling ticks.
-    for r in [&mut rt, &mut fresh] {
-        r.update(|s, tx| {
-            tx.instant();
-            s.tick = 1;
-        });
-    }
-    rt.frame(1.0 / 60.0);
-    fresh.core_mut().paint.keep.off_once = true;
-    fresh.frame(1.0 / 60.0);
-    assert_eq!(rt.paint_keep_mismatches(), 0);
-    assert!(
-        rt.core().paint.keep.unshifted_kept > 0,
-        "passive El::matched subtree must hit PaintKeep"
-    );
-    assert_paint_parity(&rt, &fresh, "passive matched PaintKeep");
+        let pill_idx = rt
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some("pill-a"))
+            .expect("pill-a node");
+        let nav_idx = rt
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some("nav"))
+            .expect("nav node");
 
-    // 2. Horizontal layout shift of the passive El::matched subtree preserves drawn/seen/inh parity.
-    for r in [&mut rt, &mut fresh] {
-        r.update(|s, tx| {
-            tx.instant();
-            s.spacer_w = 84.0;
-        });
-    }
-    rt.frame(1.0 / 60.0);
-    fresh.core_mut().paint.keep.off_once = true;
-    fresh.frame(1.0 / 60.0);
-    assert_eq!(rt.paint_keep_mismatches(), 0);
-    assert_paint_parity(&rt, &fresh, "passive matched LayoutShift");
-
-    // 3. Subsequent matched flight takeoff from the kept/shifted source matches fresh paint mid-flight.
-    for r in [&mut rt, &mut fresh] {
-        r.update(|s, _| {
-            s.active_b = true;
-        });
-    }
-    for step in 0..8 {
+        // 1. Passive El::matched subtree itself fits PaintKeep and reuses on sibling tick.
+        for r in [&mut rt, &mut fresh] {
+            r.update(|s, tx| {
+                tx.instant();
+                s.tick = 1;
+            });
+        }
         rt.frame(1.0 / 60.0);
         fresh.core_mut().paint.keep.off_once = true;
         fresh.frame(1.0 / 60.0);
-        if step == 0 {
+        assert_eq!(rt.paint_keep_mismatches(), 0, "{mode}: tick mismatches");
+        assert!(
+            (rt.core().paint.keep.scan_flags[pill_idx] & SCAN_FITS) != 0,
+            "{mode}: passive El::matched node must pass static_ok / SCAN_FITS"
+        );
+        assert!(
+            rt.core().paint.keep.recs[nav_idx].keep() && rt.core().paint.keep.recs[pill_idx].keep(),
+            "{mode}: nav subtree and passive El::matched pill-a must remain keep-eligible"
+        );
+        if force_copy {
             assert!(
-                !rt.core().motion.flying.is_empty(),
-                "matched flight must take off from kept/shifted source"
+                rt.core().paint.keep.unshifted_kept >= (rt.core().paint.keep.recs[nav_idx].end as usize - nav_idx),
+                "{mode}: passive El::matched nav subtree must be copied via PaintKeep"
             );
         }
-        assert_eq!(rt.paint_keep_mismatches(), 0);
-        assert_paint_parity(&rt, &fresh, &format!("passive matched flight step={step}"));
+        assert_paint_parity(&rt, &fresh, &format!("{mode}: passive matched PaintKeep"));
+
+        // 2. Horizontal layout shift of the passive El::matched subtree reuses via LayoutShift.
+        for r in [&mut rt, &mut fresh] {
+            r.update(|s, tx| {
+                tx.instant();
+                s.spacer_w = 84.0;
+            });
+        }
+        rt.frame(1.0 / 60.0);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+        assert_eq!(rt.paint_keep_mismatches(), 0, "{mode}: layout shift mismatches");
+        assert!(
+            rt.core().paint.keep.recs[pill_idx].keep(),
+            "{mode}: passive El::matched pill-a must stay keep-eligible across LayoutShift"
+        );
+        if force_copy {
+            assert!(
+                rt.core().paint.keep.stats.shifted_hits > 0,
+                "{mode}: passive El::matched nav subtree must reuse via LayoutShift (shifted_hits > 0)"
+            );
+        }
+        assert_paint_parity(&rt, &fresh, &format!("{mode}: passive matched LayoutShift"));
+
+        // 3. Subsequent matched flight takeoff from the kept/shifted source matches fresh paint.
+        for r in [&mut rt, &mut fresh] {
+            r.update(|s, _| {
+                s.active_b = true;
+            });
+        }
+        for step in 0..8 {
+            rt.frame(1.0 / 60.0);
+            fresh.core_mut().paint.keep.off_once = true;
+            fresh.frame(1.0 / 60.0);
+            if step == 0 {
+                assert!(
+                    !rt.core().motion.flying.is_empty(),
+                    "{mode}: matched flight must take off from kept/shifted source"
+                );
+            }
+            assert_eq!(rt.paint_keep_mismatches(), 0, "{mode}: flight step={step} mismatches");
+            assert_paint_parity(&rt, &fresh, &format!("{mode}: passive matched flight step={step}"));
+        }
     }
 }

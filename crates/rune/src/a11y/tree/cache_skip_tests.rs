@@ -736,3 +736,91 @@ fn mid_motion_suppresses_bounds_only_churn_and_flushes_settled_bounds_on_rest() 
         "settled btn-0 bounds should reflect full +160pt shift: initial={initial_x0}, final={final_x0}"
     );
 }
+
+#[test]
+fn deadline_flush_emits_updated_bounds_during_perpetual_motion() {
+    use std::time::Duration;
+
+    use crate::Spring;
+    use crate::a11y::throttle::{MOTION_MAX_DEFER, State as ThrottleState};
+
+    struct S {
+        sidebar_w: f32,
+        clicks: usize,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        row()
+            .key("root")
+            .size(800.0, 200.0)
+            .child(el().key("sidebar").size(s.sidebar_w, 200.0))
+            .child(
+                col()
+                    .key("main")
+                    .size(500.0, 200.0)
+                    .child(
+                        el().key("action")
+                            .role("button")
+                            .label(format!("Clicks {}", s.clicks))
+                            .size(120.0, 24.0),
+                    )
+                    .child(
+                        el().key("moved-btn")
+                            .role("button")
+                            .label("Moved")
+                            .size(160.0, 24.0),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new(S { sidebar_w: 80.0, clicks: 0 }, view, (800.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut link = AccessibilityLink::new();
+    let mut throttle = ThrottleState::default();
+    let mut mirror = TreeMirror::default();
+    let t0 = crate::time::now();
+    link.activate();
+    let _ = link.receive_core(rt.core_mut(), "Deadline");
+    let init = link.update_paced(rt.core_mut(), &mut throttle, t0).expect("initial tree");
+    mirror.apply(init);
+    let (moved_id, moved_init) = mirror.by_key("moved-btn").expect("moved-btn");
+    let x0_init = moved_init.bounds().expect("initial bounds").x0;
+
+    // Start a layout spring and fire an urgent label edit mid-motion: bounds-only sibling is suppressed.
+    rt.update(|s, tx| {
+        s.sidebar_w = 240.0;
+        tx.motion(Spring::new(0.45, 0.0));
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.clicks = 1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().a11y_non_streaming_motion_active());
+
+    let t_urg = t0 + Duration::from_millis(50);
+    let mid = link.update_paced(rt.core_mut(), &mut throttle, t_urg).expect("urgent mid-motion sync");
+    assert!(
+        !mid.nodes.iter().any(|(id, _)| *id == moved_id),
+        "urgent mid-motion sync must suppress bounds-only sibling"
+    );
+    mirror.apply(mid);
+    assert_eq!(mirror.by_key("moved-btn").unwrap().1.bounds().unwrap().x0, x0_init);
+
+    // Advance while motion stays perpetually active until the 1,000 ms safety deadline expires.
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().a11y_non_streaming_motion_active());
+    let t_cap = t_urg + MOTION_MAX_DEFER;
+    let deadline_upd = link
+        .update_paced(rt.core_mut(), &mut throttle, t_cap)
+        .expect("1000 ms safety deadline must force a bounds flush during active motion");
+    assert!(
+        deadline_upd.nodes.iter().any(|(id, _)| *id == moved_id),
+        "deadline flush must emit updated bounds for moved-btn even while motion stays active"
+    );
+    mirror.apply(deadline_upd);
+    let x0_after = mirror.by_key("moved-btn").unwrap().1.bounds().unwrap().x0;
+    assert!(
+        x0_after > x0_init + 1.0,
+        "deadline flush must advance moved-btn bounds: init={x0_init}, after={x0_after}"
+    );
+}

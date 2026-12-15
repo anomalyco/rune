@@ -38,8 +38,16 @@ fn scrim_fracs(scroll_key: &str) -> Rc<[Live<f32>; 2]> {
 /// `list_key`'s window-space origin, quantized to whole steps of `step` with one step of overscan
 /// on each side. Quantizing inside `window_layout_with` ensures scrolling re-runs the view once
 /// per step rather than every frame; before first layout it falls back to `fallback`.
-pub(super) fn band(list_key: &str, scroll_key: &str, vertical: bool, step: f32, fallback: f32) -> (f32, f32) {
+pub(super) fn band(
+    list_key: &str,
+    scroll_key: &str,
+    vertical: bool,
+    rtl: bool,
+    step: f32,
+    fallback: f32,
+) -> (f32, f32) {
     let a = usize::from(vertical);
+    let rtl_x = !vertical && rtl;
     let win_axis = if vertical { rune::memo::window_height() } else { rune::memo::window_width() }
         .filter(|&v| v > 0.0);
     let scroll_span = rune::memo::window_layout_with(scroll_key, move |w| {
@@ -51,10 +59,15 @@ pub(super) fn band(list_key: &str, scroll_key: &str, vertical: bool, step: f32, 
             Some(((lo / step).floor() as i32, (hi / step).ceil() as i32))
         }
     });
-    let list_origin = rune::memo::window_layout_with(list_key, move |w| (w[a] / step).floor() as i32);
-    match (scroll_span, list_origin) {
-        (Some(Some((lo_q, hi_q))), Some(origin_q)) => {
-            ((lo_q - origin_q - 1) as f32 * step, (hi_q - origin_q + 1) as f32 * step)
+    let list_edge = rune::memo::window_layout_with(list_key, move |w| {
+        if rtl_x { ((w[0] + w[2]) / step).ceil() as i32 } else { (w[a] / step).floor() as i32 }
+    });
+    match (scroll_span, list_edge) {
+        (Some(Some((lo_q, hi_q))), Some(edge_q)) if rtl_x => {
+            ((edge_q - hi_q - 1) as f32 * step, (edge_q - lo_q + 1) as f32 * step)
+        }
+        (Some(Some((lo_q, hi_q))), Some(edge_q)) => {
+            ((lo_q - edge_q - 1) as f32 * step, (hi_q - edge_q + 1) as f32 * step)
         }
         (Some(None), Some(_)) => (0.0, 0.0),
         _ => {

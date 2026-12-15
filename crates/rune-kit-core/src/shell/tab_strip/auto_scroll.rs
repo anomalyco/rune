@@ -95,6 +95,11 @@ pub(super) fn offset(v: &View, vertical: bool) -> f32 {
     v.pos.get().offset[usize::from(vertical)]
 }
 
+/// Whether the strip's scroll viewport last reported right-to-left layout direction.
+pub(super) fn is_rtl(v: &View) -> bool {
+    v.pos.get().direction == rune::Direction::Rtl
+}
+
 /// Publishes the latest strip drop-onto snapshot for held drag handlers.
 pub(super) fn set_drop_onto_snapshot(v: &View, snap: DropOntoSnapshot) {
     *v.drop_onto.borrow_mut() = snap;
