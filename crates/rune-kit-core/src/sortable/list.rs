@@ -2,30 +2,23 @@
 
 use std::rc::Rc;
 
-use rune::{El, LayoutHandler, Live, ScrollSpec, Spring, Tx, col, el};
+use rune::{El, LayoutHandler, ScrollSpec, Spring, Tx, col};
 
+use super::confinement::CanMoveFn;
+use super::eager::{EagerBuildArgs, EagerContent, build_eager_list};
+use super::ghost::{GhostOptions, ScrollWrapOptions, build_detached_ghost, wrap_with_scroll};
 use super::handlers::{
-    CanDropOntoFn, DragHandlers, DragStartHandler, DropOntoHandler, ItemBindCtx, MoveHandler, MultiMoveHandler,
-    StateAccess, build_item_handle, wire_handle_slot_guard, wire_item_handlers, wire_scroll_resync_handler,
+    CanDropOntoFn, DragStartHandler, DropOntoHandler, MoveHandler, MultiMoveHandler, StateAccess,
 };
 pub use super::items::{
     DEFAULT_GHOST_OPACITY, DEFAULT_GHOST_SOURCE_OPACITY, SortableDragPresentation, SortableGroup, SortableHandle,
     SortableItem, drag_count_badge_key, drag_ghost_key, group_header_key, group_key, item_handle_key, item_key,
     scroll_viewport_key,
 };
-use super::ghost::{
-    GhostOptions, GhostPayload, ScrollWrapOptions, build_detached_ghost, finalize_eager_ghost, wrap_with_scroll,
-};
-use super::items::{
-    ItemStyleCtx, apply_item_slot_a11y, attach_drop_indicator, attach_item_press_handlers, build_empty_group_el,
-    build_group_header_el, collect_selected_ids_from, flat_static_layout, grouped_static_layout, style_item_inner,
-};
 use super::labels::{LabelsFn, SortableLabel};
-use super::layout::SortableLayout;
-use super::machine::{
-    SortableDropOnto, SortableKeyboardMode, SortableMove, SortableMultiMove, SortablePhase, SortableState,
-};
-use super::measure::{MeasuredGroup, MeasuredItem, SortableMeasure, for_list};
+use super::machine::{SortableDropOnto, SortableKeyboardMode, SortableMove, SortableMultiMove, SortableState};
+use super::measure::for_list;
+use super::roles::{SortableItemRole, apply_container_a11y};
 use super::virtual_rows::{VirtualBuildArgs, VirtualOptions, VirtualSpec, build_virtual_list};
 use crate::Kit;
 use crate::overlays::combobox::builder_setters;
@@ -46,16 +39,6 @@ pub(super) enum ListContent<S: 'static> {
     Virtual(VirtualSpec<S>),
 }
 
-#[derive(Clone, Copy)]
-struct BuildCtx<'a> {
-    measure: &'a Rc<SortableMeasure>,
-    scroll_key: &'a Option<String>,
-    static_layout: &'a SortableLayout,
-    selected_ids: &'a Option<Rc<[String]>>,
-    list_spring: Spring,
-    k: &'a Kit,
-}
-
 /// A general-purpose sortable list supporting mixed item heights, flat virtualized rows
 /// ([`Self::virtual_rows`]), pointer drag with lifted or ghost visual presentation and
 /// display-frame-paced edge auto-scroll, accessible keyboard reordering with live ARIA
@@ -63,7 +46,8 @@ struct BuildCtx<'a> {
 pub struct SortableList<S: 'static> {
     key: String,
     label: Option<String>,
-    tree: bool,
+    item_role: SortableItemRole,
+    cross_group: bool,
     pub(super) content: ListContent<S>,
     pub(super) virtual_opts: VirtualOptions<S>,
     gap: f32,
@@ -87,6 +71,7 @@ pub struct SortableList<S: 'static> {
     on_move_multi: Option<MultiMoveHandler<S>>,
     on_drop_onto: Option<DropOntoHandler<S>>,
     can_drop_onto: Option<CanDropOntoFn<S>>,
+    can_move: Option<CanMoveFn<S>>,
     on_drag_start: Option<DragStartHandler<S>>,
     labels: Option<LabelsFn>,
 }
@@ -97,7 +82,8 @@ impl<S: 'static> SortableList<S> {
         Self {
             key: key.into(),
             label: None,
-            tree: false,
+            item_role: SortableItemRole::List,
+            cross_group: true,
             content: ListContent::Flat(Vec::new()),
             virtual_opts: VirtualOptions::default(),
             gap: 4.0,
@@ -121,6 +107,7 @@ impl<S: 'static> SortableList<S> {
             on_move_multi: None,
             on_drop_onto: None,
             can_drop_onto: None,
+            can_move: None,
             on_drag_start: None,
             labels: None,
         }
@@ -129,14 +116,35 @@ impl<S: 'static> SortableList<S> {
     builder_setters! {
         /// Accessible label for the list container.
         [some_into] label(label: impl Into<String>) => label;
-        /// Switches container and item roles together between `"list"`/`"listitem"` (default `false`)
-        /// and `"tree"`/`"treeitem"` (`true`). Pair with [`SortableItem::level`],
-        /// [`SortableItem::expanded`], and optional [`SortableItem::position_in_set`].
-        [set] tree(tree: bool) => tree;
+        /// Configures the accessibility roles emitted for the list container and item slots
+        /// (default [`SortableItemRole::List`]).
+        ///
+        /// Use [`SortableItemRole::Host`] when embedding a sortable list inside a host widget
+        /// such as a `menu`, `listbox`, `grid`, or `tablist` so rows keep their own ARIA role
+        /// (`menuitemcheckbox`, `option`, `row`, `tab`) directly under the host container.
+        [set] item_role(role: SortableItemRole) => item_role;
+        /// Controls whether items may move across groups (default `true`).
+        ///
+        /// When `false`, pointer drags, keyboard lift/move/drop, `Alt+Arrow` direct moves,
+        /// AccessKit move actions, and multi-select peer drags stay confined to each item's
+        /// originating group. Combine with [`SortableGroup::locked`] or [`Self::can_move`] for
+        /// per-group or dynamic rules.
+        [set] cross_group(allow: bool) => cross_group;
         /// Disables automatic scroll anchoring on the virtual rows body (when using
         /// [`Self::virtual_rows`]) and on the built-in vertical scroll viewport (when enabled),
         /// forwarding [`El::no_scroll_anchor`].
         [flag] no_scroll_anchor() => no_scroll_anchor;
+    }
+
+    /// Switches container and item roles together between `"list"`/`"listitem"` (default `false`)
+    /// and `"tree"`/`"treeitem"` (`true`). Pair with [`SortableItem::level`],
+    /// [`SortableItem::expanded`], and optional [`SortableItem::position_in_set`].
+    ///
+    /// Equivalent to calling [`Self::item_role`] with [`SortableItemRole::Tree`] or
+    /// [`SortableItemRole::List`].
+    pub fn tree(mut self, tree: bool) -> Self {
+        self.item_role = if tree { SortableItemRole::Tree } else { SortableItemRole::List };
+        self
     }
 
     /// Populates a flat (ungrouped) sortable list.
@@ -253,6 +261,11 @@ impl<S: 'static> SortableList<S> {
         /// `target_id`. Enables drop-onto checks automatically while honoring per-item
         /// `SortableItem::allow_drop_onto(false)` opt-outs.
         [rc] can_drop_onto(f: impl Fn(&S, &[String], &str) -> bool + 'static) => can_drop_onto;
+        /// Evaluates `f(state, dragged_ids, to_group)` live during pointer drag, scroll resync,
+        /// keyboard lift/step, `Alt+Arrow`, and AccessKit move resolution to allow or reject
+        /// landing in `to_group` (`None` in flat lists). Intersects with [`Self::cross_group`] and
+        /// [`SortableGroup::locked`].
+        [rc] can_move(f: impl Fn(&S, &[String], Option<&str>) -> bool + 'static) => can_move;
         /// Overrides the spring used for sibling displacement and drop settling in
         /// [`SortableDragPresentation::Lift`] (defaults to `kit.motion.control`).
         [some] motion(spring: Spring) => motion;
@@ -294,7 +307,8 @@ impl<S: 'static> SortableList<S> {
     }
 
     /// Called once when a pointer press crosses drag slop and enters
-    /// [`SortablePhase::PointerDragging`] (e.g. to dismiss open popovers or context menus).
+    /// [`SortablePhase::PointerDragging`](super::SortablePhase::PointerDragging) (e.g. to dismiss
+    /// open popovers or context menus).
     ///
     /// When invoked, [`SortableState::dragging_id`] and [`SortableState::dragging_ids`] already
     /// reflect the active drag.
@@ -326,19 +340,6 @@ impl<S: 'static> SortableList<S> {
             ScrollConfig::Enabled(spec) => Some(spec),
             ScrollConfig::Disabled => None,
             ScrollConfig::Auto => (is_virtual && self.external_scroll_key.is_none()).then(ScrollSpec::default),
-        }
-    }
-
-    fn build_list_container(&self, list_spring: Spring) -> El {
-        let list = col()
-            .key(self.key.clone())
-            .role(if self.tree { "tree" } else { "list" })
-            .w_full()
-            .gap(self.group_gap)
-            .motion(list_spring);
-        match &self.label {
-            Some(label) => list.label(label.clone()),
-            None => list,
         }
     }
 
@@ -392,6 +393,7 @@ impl<S: 'static> SortableList<S> {
         let active_scroll_key =
             effective_scroll.map(|_| scroll_viewport_key(&self.key)).or_else(|| self.external_scroll_key.clone());
         measure.configure_host_mode(inline_ghost, effective_scroll.is_some(), self.external_scroll_key.is_some());
+        measure.set_cross_group(self.cross_group);
         measure.set_ghost_options(GhostOptions {
             lock_x: self.ghost_lock_x.unwrap_or(false),
             clamp_to_viewport: self.ghost_clamp_to_viewport.unwrap_or(false),
@@ -400,19 +402,58 @@ impl<S: 'static> SortableList<S> {
         let scroll_opts = ScrollWrapOptions {
             inline_ghost,
             no_scroll_anchor: self.no_scroll_anchor,
+            transparent_wrappers: self.item_role.transparent_scroll_wrappers(),
             on_viewport_layout: self.on_viewport_layout.take(),
             decorate_viewport: self.decorate_viewport.take(),
         };
         let content = std::mem::replace(&mut self.content, ListContent::Flat(Vec::new()));
-        if let ListContent::Virtual(spec) = content {
-            let list_base = self.build_list_container(list_spring);
-            self.virtual_opts.no_scroll_anchor = self.no_scroll_anchor;
-            self.virtual_opts.on_layout = self.on_layout.take();
-            let built = build_virtual_list(
-                VirtualBuildArgs {
+        let (list, ghost_el) = match content {
+            ListContent::Virtual(spec) => {
+                let list_base = apply_container_a11y(
+                    col().key(self.key.clone()).w_full().gap(self.group_gap).motion(list_spring),
+                    self.item_role,
+                    self.label.as_deref(),
+                );
+                self.virtual_opts.no_scroll_anchor = self.no_scroll_anchor;
+                self.virtual_opts.on_layout = self.on_layout.take();
+                let built = build_virtual_list(
+                    VirtualBuildArgs {
+                        list_key: self.key.clone(),
+                        item_role: self.item_role,
+                        gap: self.gap,
+                        keyboard_mode: self.keyboard_mode,
+                        presentation: self.presentation,
+                        allow_drop_onto: self.allow_drop_onto,
+                        list_spring,
+                        snapshot: self.snapshot,
+                        access: self.access,
+                        on_move: self.on_move,
+                        on_move_multi: self.on_move_multi,
+                        on_drop_onto: self.on_drop_onto,
+                        can_drop_onto: self.can_drop_onto,
+                        can_move: self.can_move,
+                        on_drag_start: self.on_drag_start,
+                        labels: self.labels,
+                        measure: measure.clone(),
+                        active_scroll_key,
+                        cache_detached,
+                        spec,
+                        opts: self.virtual_opts,
+                    },
+                    k,
+                );
+                measure.set_detached_ghost(built.pending_ghost);
+                ((built.wire_container)(list_base.child(built.body)), built.ghost)
+            }
+            ListContent::Flat(items) => build_eager_list(
+                EagerBuildArgs {
                     list_key: self.key.clone(),
-                    tree: self.tree,
+                    label: self.label,
+                    item_role: self.item_role,
+                    cross_group: self.cross_group,
                     gap: self.gap,
+                    group_gap: self.group_gap,
+                    on_layout: self.on_layout.take(),
                     keyboard_mode: self.keyboard_mode,
                     presentation: self.presentation,
                     allow_drop_onto: self.allow_drop_onto,
@@ -423,363 +464,47 @@ impl<S: 'static> SortableList<S> {
                     on_move_multi: self.on_move_multi,
                     on_drop_onto: self.on_drop_onto,
                     can_drop_onto: self.can_drop_onto,
+                    can_move: self.can_move,
                     on_drag_start: self.on_drag_start,
                     labels: self.labels,
                     measure: measure.clone(),
                     active_scroll_key,
                     cache_detached,
-                    spec,
-                    opts: self.virtual_opts,
+                    content: EagerContent::Flat(items),
                 },
                 k,
-            );
-            measure.set_detached_ghost(built.pending_ghost);
-            let (inline_el, detached_el) = if inline_ghost { (built.ghost, None) } else { (None, built.ghost) };
-            let list = (built.wire_container)(list_base.child(built.body));
-            return (wrap_with_scroll(&self.key, list, inline_el, effective_scroll, scroll_opts, &measure), detached_el);
-        }
-
-        let (group_cap, static_layout, selected_ids) = match &content {
-            ListContent::Flat(items) => (1, flat_static_layout(items), collect_selected_ids_from(items.iter())),
-            ListContent::Grouped(groups) => (
-                groups.len(),
-                grouped_static_layout(groups),
-                collect_selected_ids_from(groups.iter().flat_map(|g| g.items.iter())),
             ),
-            ListContent::Virtual(_) => unreachable!("handled above"),
-        };
-        let ctx = BuildCtx {
-            measure: &measure,
-            scroll_key: &active_scroll_key,
-            static_layout: &static_layout,
-            selected_ids: &selected_ids,
-            list_spring,
-            k,
-        };
-        let mut measured_groups = Vec::with_capacity(group_cap);
-        let mut body_children = Vec::with_capacity(group_cap);
-        let mut ghost_payload: Option<GhostPayload> = None;
-
-        match content {
-            ListContent::Flat(items) => {
-                let body_rect = Live::new([0.0; 4]);
-                let (group_el, measured_items) =
-                    self.build_items_column(None, items, &body_rect, &ctx, &mut ghost_payload);
-                measured_groups.push(MeasuredGroup {
-                    id: None,
-                    label: String::new(),
-                    collapsed: false,
-                    header_rect: None,
-                    body_rect,
-                    items: measured_items,
-                });
-                body_children.push(group_el);
-            }
-            ListContent::Grouped(groups) => {
-                for group in groups {
-                    let (group_el, mg) = self.build_group(group, &ctx, &mut ghost_payload);
-                    measured_groups.push(mg);
-                    body_children.push(group_el);
-                }
-            }
-            ListContent::Virtual(_) => unreachable!("handled above"),
-        }
-
-        measure.sync_groups(measured_groups);
-        let (ghost_el, pending_ghost) = finalize_eager_ghost(
-            &self.key,
-            self.presentation,
-            ghost_payload,
-            &self.snapshot,
-            &measure,
-            cache_detached,
-            k,
-        );
-        measure.set_detached_ghost(pending_ghost);
-
-        let mut list = self.build_list_container(list_spring).children(body_children);
-        if let Some(on_layout) = self.on_layout.take() {
-            list = list.chain_on_layout_handler(on_layout);
-        }
-        if matches!(self.snapshot.phase(), SortablePhase::PointerDragging { .. })
-            && let Some(access) = self.access.take()
-        {
-            measure.set_pointer_dragging(true);
-            list = wire_scroll_resync_handler(
-                list,
-                DragHandlers {
+            ListContent::Grouped(groups) => build_eager_list(
+                EagerBuildArgs {
                     list_key: self.key.clone(),
-                    state: access,
-                    on_move: self.on_move.take(),
-                    on_move_multi: self.on_move_multi.take(),
-                    on_drop_onto: self.on_drop_onto.take(),
-                    can_drop_onto: self.can_drop_onto.take(),
-                    on_drag_start: self.on_drag_start.take(),
-                    labels: self.labels.take(),
-                    measure: measure.clone(),
-                    scroll_key: active_scroll_key,
-                    presentation: self.presentation,
+                    label: self.label,
+                    item_role: self.item_role,
+                    cross_group: self.cross_group,
+                    gap: self.gap,
+                    group_gap: self.group_gap,
+                    on_layout: self.on_layout.take(),
                     keyboard_mode: self.keyboard_mode,
+                    presentation: self.presentation,
+                    allow_drop_onto: self.allow_drop_onto,
+                    list_spring,
+                    snapshot: self.snapshot,
+                    access: self.access,
+                    on_move: self.on_move,
+                    on_move_multi: self.on_move_multi,
+                    on_drop_onto: self.on_drop_onto,
+                    can_drop_onto: self.can_drop_onto,
+                    can_move: self.can_move,
+                    on_drag_start: self.on_drag_start,
+                    labels: self.labels,
+                    measure: measure.clone(),
+                    active_scroll_key,
+                    cache_detached,
+                    content: EagerContent::Grouped(groups),
                 },
-            );
-        } else {
-            measure.reset_scroll_resync();
-        }
-
+                k,
+            ),
+        };
         let (inline_el, detached_el) = if inline_ghost { (ghost_el, None) } else { (None, ghost_el) };
         (wrap_with_scroll(&self.key, list, inline_el, effective_scroll, scroll_opts, &measure), detached_el)
-    }
-
-    fn build_group(
-        &self,
-        group: SortableGroup,
-        ctx: &BuildCtx<'_>,
-        ghost_payload: &mut Option<GhostPayload>,
-    ) -> (El, MeasuredGroup) {
-        let (k, gid, glabel, collapsed) = (ctx.k, group.id, group.label, group.collapsed);
-        let (header_rect, body_rect) = (Live::new([0.0; 4]), Live::new([0.0; 4]));
-
-        let target_on_header = !self.snapshot.is_target_noop()
-            && self.snapshot.target().is_some_and(|t| t.on_header && t.group.as_deref() == Some(gid.as_str()));
-        let header_el =
-            build_group_header_el(&self.key, &gid, &glabel, group.header, &header_rect, target_on_header, k);
-
-        let (items_el, measured_items) = if collapsed {
-            let m_items = group
-                .items
-                .into_iter()
-                .map(|it| MeasuredItem {
-                    id: it.id,
-                    label: it.label,
-                    rect: Live::new([0.0; 4]),
-                    allow_drop_onto: false,
-                })
-                .collect();
-            (None, m_items)
-        } else if group.items.is_empty() {
-            let targeted =
-                self.snapshot.target().is_some_and(|t| !t.on_header && t.group.as_deref() == Some(gid.as_str()));
-            let empty_wrap = build_empty_group_el(
-                &self.key,
-                &gid,
-                group.empty_placeholder,
-                self.labels.as_ref(),
-                &body_rect,
-                targeted,
-                k,
-            );
-            (Some(empty_wrap), Vec::new())
-        } else {
-            let (items_col, m_items) =
-                self.build_items_column(Some(gid.as_str()), group.items, &body_rect, ctx, ghost_payload);
-            (Some(items_col), m_items)
-        };
-
-        let mg = MeasuredGroup {
-            id: Some(gid.clone()),
-            label: glabel.clone(),
-            collapsed,
-            header_rect: Some(header_rect),
-            body_rect,
-            items: measured_items,
-        };
-
-        let mut group_col =
-            col().key(group_key(&self.key, &gid)).role("group").label(glabel).w_full().gap(self.gap).child(header_el);
-        if let Some(desc) = group.description {
-            group_col = group_col.description(desc);
-        }
-        if let Some(items_el) = items_el {
-            group_col = group_col.child(items_el);
-        }
-        (group_col, mg)
-    }
-
-    fn build_items_column(
-        &self,
-        group_id: Option<&str>,
-        items: Vec<SortableItem>,
-        body_rect: &Live<[f32; 4]>,
-        ctx: &BuildCtx<'_>,
-        ghost_payload: &mut Option<GhostPayload>,
-    ) -> (El, Vec<MeasuredItem>) {
-        let BuildCtx { measure, scroll_key, static_layout, selected_ids, list_spring, k } = *ctx;
-        let count = items.len();
-        let mut measured_items = Vec::with_capacity(count);
-        let mut children = Vec::with_capacity(count);
-
-        let active_target = self
-            .snapshot
-            .target()
-            .filter(|t| !t.on_header && t.group.as_deref() == group_id && !self.snapshot.is_target_noop());
-        let held = self.snapshot.is_held();
-        let lifted_kbd_id = self.snapshot.keyboard_lifted_id();
-        let pointer_drag_id = match self.snapshot.phase() {
-            SortablePhase::PointerDragging { item_id, .. } => Some(item_id.as_str()),
-            _ => None,
-        };
-        let drag_count = if pointer_drag_id.is_some() { self.snapshot.dragging_ids().len() } else { 0 };
-        let show_drop_bar = match self.presentation {
-            SortableDragPresentation::Lift => lifted_kbd_id.is_some() || drag_count > 1,
-            SortableDragPresentation::Ghost { .. } | SortableDragPresentation::Indicator => true,
-        };
-
-        let default_drop_onto = self.allow_drop_onto || self.can_drop_onto.is_some();
-        for (index, item) in items.into_iter().enumerate() {
-            let allow_drop_onto = item.allow_drop_onto.unwrap_or(default_drop_onto);
-            let rect = Live::new([0.0; 4]);
-            measured_items.push(MeasuredItem {
-                id: item.id.clone(),
-                label: item.label.clone(),
-                rect: rect.clone(),
-                allow_drop_onto,
-            });
-
-            let is_pointer_dragged = pointer_drag_id == Some(item.id.as_str());
-            let is_in_drag_group = pointer_drag_id.is_some() && self.snapshot.is_dragging(&item.id);
-            let is_drop_onto_target = allow_drop_onto
-                && !is_in_drag_group
-                && pointer_drag_id.is_some()
-                && self.snapshot.is_drop_onto_target(group_id, &item.id);
-            let is_kbd_lifted = lifted_kbd_id == Some(item.id.as_str());
-
-            let has_handle = item.content.has_handle();
-            let handle = if has_handle {
-                if let Some(ref access) = self.access {
-                    let drag_ids = if item.selected { selected_ids.clone() } else { None };
-                    build_item_handle(
-                        ItemBindCtx {
-                            list_key: &self.key,
-                            group_id: group_id.map(str::to_owned),
-                            index,
-                            item_id: item.id.clone(),
-                            item_label: item.label.clone(),
-                            drag_ids,
-                            draggable: item.draggable,
-                            held,
-                            is_kbd_lifted,
-                            keyboard_mode: self.keyboard_mode,
-                            presentation: self.presentation,
-                            access,
-                            on_move: &self.on_move,
-                            on_move_multi: &self.on_move_multi,
-                            on_drop_onto: &self.on_drop_onto,
-                            can_drop_onto: &self.can_drop_onto,
-                            on_drag_start: &self.on_drag_start,
-                            labels: &self.labels,
-                            measure,
-                            scroll_key,
-                            static_layout,
-                        },
-                        k.c.border_focus,
-                    )
-                } else {
-                    SortableHandle::inert()
-                }
-            } else {
-                SortableHandle::inert()
-            };
-            let content = item.content.into_el(handle);
-
-            if is_pointer_dragged && matches!(self.presentation, SortableDragPresentation::Ghost { .. }) {
-                *ghost_payload = Some(match item.ghost {
-                    Some(custom) => GhostPayload { content: custom.into_el(), is_custom: true },
-                    None => GhostPayload { content: content.clone(), is_custom: false },
-                });
-            }
-
-            let inner = style_item_inner(
-                content,
-                ItemStyleCtx {
-                    list_key: &self.key,
-                    item_id: &item.id,
-                    group_id,
-                    index,
-                    gap: self.gap,
-                    drag_count,
-                    presentation: self.presentation,
-                    list_spring,
-                    snapshot: &self.snapshot,
-                    is_pointer_dragged,
-                    is_in_drag_group,
-                    is_drop_onto_target,
-                    is_kbd_lifted,
-                    hide_inline_lift: false,
-                },
-                k,
-            );
-
-            let mut slot = apply_item_slot_a11y(
-                el().key(item_key(&self.key, &item.id)),
-                self.tree,
-                item.label.clone(),
-                item.description,
-                item.selected,
-                item.level,
-                item.expanded,
-                item.position_in_set,
-                (index + 1, count),
-            )
-            .w_full()
-            .drawn_rect_into(&rect)
-            .child(inner);
-
-            slot = attach_item_press_handlers(
-                slot,
-                item.on_press,
-                item.on_double_press,
-                !has_handle && self.access.is_some() && self.keyboard_mode != SortableKeyboardMode::Disabled,
-                k,
-            );
-
-            if show_drop_bar {
-                slot = attach_drop_indicator(slot, &self.key, self.gap, index, count, active_target, k);
-            }
-
-            if let Some(ref access) = self.access {
-                if has_handle {
-                    if held {
-                        slot = wire_handle_slot_guard(slot, access, measure);
-                    }
-                } else {
-                    let drag_ids = if item.selected { selected_ids.clone() } else { None };
-                    slot = wire_item_handlers(
-                        slot,
-                        ItemBindCtx {
-                            list_key: &self.key,
-                            group_id: group_id.map(str::to_owned),
-                            index,
-                            item_id: item.id,
-                            item_label: item.label,
-                            drag_ids,
-                            draggable: item.draggable,
-                            held,
-                            is_kbd_lifted,
-                            keyboard_mode: self.keyboard_mode,
-                            presentation: self.presentation,
-                            access,
-                            on_move: &self.on_move,
-                            on_move_multi: &self.on_move_multi,
-                            on_drop_onto: &self.on_drop_onto,
-                            can_drop_onto: &self.can_drop_onto,
-                            on_drag_start: &self.on_drag_start,
-                            labels: &self.labels,
-                            measure,
-                            scroll_key,
-                            static_layout,
-                        },
-                    );
-                }
-            }
-
-            children.push(slot);
-        }
-
-        let body_key = match group_id {
-            Some(gid) => format!("{}-body-{gid}", self.key),
-            None => format!("{}-body", self.key),
-        };
-        let body = col().key(body_key).w_full().gap(self.gap).drawn_rect_into(body_rect).children(children);
-        (body, measured_items)
     }
 }

@@ -37,12 +37,15 @@ struct SnapshotCache {
     layout: SortableLayout,
     /// Per-group, per-item effective `allow_drop_onto` flags aligned with `layout.groups`.
     drop_onto: Vec<Vec<bool>>,
+    /// Per-group `SortableGroup::locked` flags aligned with `layout.groups`.
+    group_locked: Vec<bool>,
 }
 
 pub(crate) struct MeasuredGroup {
     pub id: Option<String>,
     pub label: String,
     pub collapsed: bool,
+    pub locked: bool,
     pub header_rect: Option<Live<[f32; 4]>>,
     pub body_rect: Live<[f32; 4]>,
     pub items: Vec<MeasuredItem>,
@@ -73,6 +76,7 @@ pub(crate) struct SortableMeasure {
     builtin_host_attached: Cell<bool>,
     host_uses_list_rect: Cell<bool>,
     host_is_scrolled: Cell<bool>,
+    cross_group: Cell<bool>,
     groups: RefCell<Vec<MeasuredGroup>>,
     /// Plain-data mirror of `groups` and per-item drop-onto flags kept between pointer events.
     /// Its `id`/`label` strings and `Vec` capacities are built once per view build, then only the
@@ -144,6 +148,7 @@ pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
         builtin_host_attached: Cell::new(false),
         host_uses_list_rect: Cell::new(false),
         host_is_scrolled: Cell::new(false),
+        cross_group: Cell::new(true),
         groups: RefCell::new(Vec::new()),
         cache: RefCell::new(SnapshotCache::default()),
         virtual_state: VirtualMeasure::new(),
@@ -219,6 +224,11 @@ impl SortableMeasure {
     pub(crate) fn list_rect_snapshot(&self) -> Option<[f32; 4]> {
         let r = self.list_rect.get();
         rect_has_size(r).then_some(r)
+    }
+
+    /// Configures whether items may move across groups in this list.
+    pub(crate) fn set_cross_group(&self, allow: bool) {
+        self.cross_group.set(allow);
     }
 
     /// Configures ghost positioning options (horizontal axis lock and viewport clamping).
@@ -528,8 +538,8 @@ impl SortableMeasure {
             }
         }
 
-        let SnapshotCache { layout, drop_onto } = &mut *cache;
-        rebuild_layout(&mut layout.groups, drop_onto, &next);
+        let SnapshotCache { layout, drop_onto, group_locked } = &mut *cache;
+        rebuild_layout(&mut layout.groups, drop_onto, group_locked, &next);
         *self.groups.borrow_mut() = next;
     }
 
@@ -557,6 +567,15 @@ impl SortableMeasure {
         &self,
         f: impl FnOnce(&SortableLayout, &[Vec<bool>]) -> R,
     ) -> R {
+        self.with_confinement_snapshot(|layout, drop_onto, _, _| f(layout, drop_onto))
+    }
+
+    /// Like [`Self::with_drag_snapshot`], also lending the list's `cross_group` flag and per-group
+    /// `SortableGroup::locked` flags from the latest view build.
+    pub(crate) fn with_confinement_snapshot<R>(
+        &self,
+        f: impl FnOnce(&SortableLayout, &[Vec<bool>], bool, &[bool]) -> R,
+    ) -> R {
         let mut cache = self.cache.borrow_mut();
         self.refresh_rects(&mut cache.layout);
 
@@ -565,7 +584,7 @@ impl SortableMeasure {
         cache.layout.viewport_rect = (self.has_viewport.get() && vr[3] > 0.0).then_some(vr);
         cache.layout.scroll_offset = pos.offset[1];
         cache.layout.max_scroll = pos.max[1];
-        f(&cache.layout, &cache.drop_onto)
+        f(&cache.layout, &cache.drop_onto, self.cross_group.get(), &cache.group_locked)
     }
 
     /// Updates the cached vertical scroll offset immediately after an auto-scroll step, before
@@ -614,8 +633,11 @@ impl SortableMeasure {
 fn rebuild_layout(
     out: &mut Vec<SortableGroupLayout>,
     drop_onto: &mut Vec<Vec<bool>>,
+    group_locked: &mut Vec<bool>,
     next: &[MeasuredGroup],
 ) {
+    group_locked.clear();
+    group_locked.extend(next.iter().map(|g| g.locked));
     for (idx, measured) in next.iter().enumerate() {
         if idx >= drop_onto.len() {
             drop_onto.push(measured.items.iter().map(|it| it.allow_drop_onto).collect());

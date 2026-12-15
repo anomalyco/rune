@@ -368,7 +368,8 @@ pub use shell::WindowTitlebar;
 pub use sortable::{
     AutoScrollConfig, AutoScrollStep, KeyboardStep, SortableCancelXPolicy, SortableDragPresentation, SortableDropOnto,
     SortableEffect, SortableEvent, SortableGroup, SortableGroupLayout, SortableHandle, SortableHitPolicy, SortableItem,
-    SortableItemLayout, SortableKeyboardMode, SortableLabel, SortableLayout, SortableList, SortableMove,
+    SortableItemLayout, SortableItemRole, SortableKeyboardMode, SortableLabel, SortableLayout, SortableList,
+    SortableMove,
     SortableMultiMove, SortablePhase, SortableReveal, SortableState, SortableTarget, watch_ghost_host,
     watch_scroll_viewport,
 };

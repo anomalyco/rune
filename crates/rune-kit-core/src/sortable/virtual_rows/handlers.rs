@@ -18,6 +18,7 @@ use super::super::items::{
 use super::super::labels::{SortableLabel, resolve as resolve_label};
 use super::super::layout::KeyboardStep;
 use super::super::machine::{PointerCommit, SLOP, SortableKeyboardMode, SortablePhase, SortableState};
+use super::super::roles::host_item_key;
 use super::measure::{VirtualDragSnapshot, multi_move_from_ids};
 use super::step::VirtualDragSource;
 use super::{RowBuildFn, RowDraggableFn, RowIdFn, RowSelectedFn};
@@ -43,6 +44,16 @@ impl<S: 'static> VirtualCtx<S> {
         let list_rect = self.core.measure.list_rect_snapshot();
         let dragged_rect = self.core.measure.virtual_measure().item_rect(index, item_id);
         VirtualDragSnapshot { viewport_rect, list_rect, scroll_offset, max_scroll, dragged_rect }
+    }
+
+    fn is_move_allowed(&self, s: &mut S) -> bool {
+        let Some(pred) = &self.core.can_move else {
+            return true;
+        };
+        let Some((_, ids)) = self.access(s).held_source_and_ids() else {
+            return true;
+        };
+        pred(s, &ids, None)
     }
 }
 
@@ -131,6 +142,9 @@ fn exec_virtual_direct<S: 'static>(
     focus_key: Option<&str>,
     tx: &mut Tx,
 ) {
+    if ctx.core.can_move.as_ref().is_some_and(|pred| !pred(s, std::slice::from_ref(&item.item_id), None)) {
+        return;
+    }
     let next_index = if up { live_index.saturating_sub(1) } else { (live_index + 1).min(count.saturating_sub(1)) };
     if let Some((mv, msg)) = ctx.access(s).keyboard_direct_virtual(
         item.item_id.clone(),
@@ -193,7 +207,7 @@ fn handle_lifted_key<S: 'static>(s: &mut S, ev: &KeyEvent, ctx: &VirtualCtx<S>, 
         None => return false,
     };
 
-    if count == 0 {
+    if count == 0 || !ctx.is_move_allowed(s) {
         return true;
     }
     if let Some((next_target, msg)) = ctx.access(s).keyboard_step_virtual(next_index, count, ctx.core.labels.as_ref()) {
@@ -215,7 +229,8 @@ fn resync_virtual_drag_on_scroll<S: 'static>(s: &mut S, tx: &mut Tx, ctx: &Virtu
         return;
     };
     let vm = ctx.core.measure.virtual_measure();
-    let src = VirtualDragSource { snap: ctx.snapshot(from_index, &item_id), vm };
+    let allowed = ctx.is_move_allowed(s);
+    let src = VirtualDragSource { snap: ctx.snapshot(from_index, &item_id), vm, allowed };
     ctx.core.resync_pointer_drag_on_scroll(s, tx, &src, true);
 }
 
@@ -311,7 +326,7 @@ fn attach_virtual_keyboard_and_a11y<S: 'static>(
         let ctx = ctx.clone();
         let item = item.clone();
         let focus_key = focus_key.clone();
-        target = target.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+        target = target.chain_on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
             if ctx.access(s).keyboard_lifted_id() == Some(item.item_id.as_str()) {
                 return handle_lifted_key(s, ev, &ctx, tx);
             }
@@ -424,6 +439,49 @@ pub(crate) fn build_virtual_item_handle<S: 'static>(
     })
 }
 
+/// Attaches pointer-drag, idle per-row keyboard lift / `Alt+Arrow` direct moves, and AccessKit
+/// custom actions directly onto a handle-less host-role virtual row's content element.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wire_virtual_host_content_handlers<S: 'static>(
+    mut content: El,
+    ctx: &Rc<VirtualCtx<S>>,
+    index: usize,
+    count: usize,
+    item_id: String,
+    item_label: String,
+    selected: bool,
+    draggable: bool,
+) -> El {
+    let item = Rc::new(VirtualItemRef { index, item_id, item_label, selected });
+    let focus_key = match content.key_ref() {
+        Some(existing) if !existing.is_empty() => existing.to_owned(),
+        _ => {
+            let default_key = host_item_key(&ctx.core.list_key, &item.item_id);
+            content = content.key(default_key.clone());
+            default_key
+        }
+    };
+    if !draggable {
+        if ctx.core.keyboard_mode != SortableKeyboardMode::Disabled {
+            content = content.focusable(true);
+        }
+        return content;
+    }
+    {
+        let ctx = ctx.clone();
+        let item = item.clone();
+        content = content.claims_drag_axis(false).drag_threshold(SLOP).on_drag(
+            move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+                handle_virtual_drag(s, d, tx, &ctx, &item, true);
+            },
+        );
+    }
+    if ctx.core.keyboard_mode == SortableKeyboardMode::Disabled {
+        return content;
+    }
+    attach_virtual_keyboard_and_a11y(content, ctx, &item, index, count, Some(focus_key))
+}
+
 /// Attaches pointer-drag, lost-release guard, idle per-row keyboard lift / `Alt+Arrow` direct
 /// moves, and AccessKit custom actions to one mounted virtual row slot.
 #[allow(clippy::too_many_arguments)]
@@ -529,11 +587,13 @@ fn handle_virtual_drag<S: 'static>(
             }
         }
         Phase::Move => {
-            let src = VirtualDragSource { snap: ctx.snapshot(item.index, &item.item_id), vm };
+            let allowed = ctx.is_move_allowed(s);
+            let src = VirtualDragSource { snap: ctx.snapshot(item.index, &item.item_id), vm, allowed };
             ctx.core.step_drag_move(s, d.window_point(), tx, &src)
         }
         Phase::Up => {
-            let src = VirtualDragSource { snap: ctx.snapshot(item.index, &item.item_id), vm };
+            let allowed = ctx.is_move_allowed(s);
+            let src = VirtualDragSource { snap: ctx.snapshot(item.index, &item.item_id), vm, allowed };
             ctx.core.refresh_before_up(s, d.cancelled(), d.window_point(), &src);
             let multi_query = {
                 let st = ctx.access(s);

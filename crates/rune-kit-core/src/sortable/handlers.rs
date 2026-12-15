@@ -7,6 +7,7 @@ use rune::machine::Effects;
 use rune::{Color, Drag, El, Key, KeyEvent, LiveRegion, Phase, Tx};
 
 use super::auto_scroll::{can_auto_scroll, can_auto_scroll_axis, compute_auto_scroll_axis};
+use super::confinement::{CanMoveFn, allowed_groups_for};
 use super::items::{SortableHandle, apply_slot_focus_ring_color, item_handle_key};
 use super::labels::{LabelsFn, SortableLabel, resolve as resolve_label};
 use super::layout::{KeyboardStep, SortableLayout, can_step_from, find_item_rect};
@@ -16,6 +17,7 @@ use super::machine::{
     SortableKeyboardMode, SortableMove, SortableMultiMove, SortablePhase, SortableReveal, SortableState,
 };
 use super::measure::SortableMeasure;
+use super::roles::host_item_key;
 
 pub(crate) type StateAccess<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut SortableState>;
 pub(crate) type MoveHandler<S> = Rc<dyn Fn(&mut S, SortableMove, &mut Tx)>;
@@ -41,11 +43,13 @@ pub(crate) struct ItemBindCtx<'a, S: 'static> {
     pub on_move_multi: &'a Option<MultiMoveHandler<S>>,
     pub on_drop_onto: &'a Option<DropOntoHandler<S>>,
     pub can_drop_onto: &'a Option<CanDropOntoFn<S>>,
+    pub can_move: &'a Option<CanMoveFn<S>>,
     pub on_drag_start: &'a Option<DragStartHandler<S>>,
     pub labels: &'a Option<LabelsFn>,
     pub measure: &'a Rc<SortableMeasure>,
     pub scroll_key: &'a Option<String>,
     pub static_layout: &'a SortableLayout,
+    pub static_allowed: Option<&'a [bool]>,
 }
 
 /// Handles shared by every handler on one item slot or virtual list build.
@@ -56,6 +60,7 @@ pub(crate) struct DragHandlers<S: 'static> {
     pub on_move_multi: Option<MultiMoveHandler<S>>,
     pub on_drop_onto: Option<DropOntoHandler<S>>,
     pub can_drop_onto: Option<CanDropOntoFn<S>>,
+    pub can_move: Option<CanMoveFn<S>>,
     pub on_drag_start: Option<DragStartHandler<S>>,
     pub labels: Option<LabelsFn>,
     pub measure: Rc<SortableMeasure>,
@@ -83,6 +88,25 @@ impl<S: 'static> DragHandlers<S> {
     #[inline]
     pub(crate) fn access<'a>(&self, s: &'a mut S) -> &'a mut SortableState {
         (self.state)(s)
+    }
+
+    pub(crate) fn compute_allowed_groups(
+        &self,
+        s: &mut S,
+        layout: &SortableLayout,
+        cross_group: bool,
+        group_locked: &[bool],
+    ) -> Option<Vec<bool>> {
+        let held = self.access(s).held_source_and_ids()?;
+        allowed_groups_for(
+            s,
+            layout,
+            held.0.as_deref(),
+            &held.1,
+            cross_group,
+            group_locked,
+            self.can_move.as_ref(),
+        )
     }
 
     pub(crate) fn emit_move(&self, s: &mut S, mv: SortableMove, tx: &mut Tx) {
@@ -425,8 +449,9 @@ pub(crate) fn wire_scroll_resync_handler<S: 'static>(list: El, handlers: DragHan
             tx.live_only();
             return;
         }
-        ctx.measure.with_drag_snapshot(|layout, drop_onto_flags| {
-            let src = LayoutDragSource { layout, drop_onto_flags };
+        ctx.measure.with_confinement_snapshot(|layout, drop_onto_flags, cross_group, group_locked| {
+            let allowed = ctx.compute_allowed_groups(s, layout, cross_group, group_locked);
+            let src = LayoutDragSource { layout, drop_onto_flags, allowed_groups: allowed.as_deref() };
             ctx.resync_pointer_drag_on_scroll(s, tx, &src, false);
         });
     })
@@ -440,6 +465,7 @@ fn build_drag_handlers<S: 'static>(bind: &ItemBindCtx<'_, S>) -> Rc<DragHandlers
         on_move_multi: bind.on_move_multi.clone(),
         on_drop_onto: bind.on_drop_onto.clone(),
         can_drop_onto: bind.can_drop_onto.clone(),
+        can_move: bind.can_move.clone(),
         on_drag_start: bind.on_drag_start.clone(),
         labels: bind.labels.clone(),
         measure: bind.measure.clone(),
@@ -472,8 +498,7 @@ fn attach_drag_handler<S: 'static>(
     let ctx = ctx.clone();
     let item = item.clone();
     target.claims_drag_axis(false).drag_threshold(SLOP).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-        let turn = ctx.measure.with_drag_snapshot(|layout, drop_onto_flags| {
-            let src = LayoutDragSource { layout, drop_onto_flags };
+        let turn = ctx.measure.with_confinement_snapshot(|layout, drop_onto_flags, cross_group, group_locked| {
             match d.phase {
                 Phase::Down => {
                     ctx.measure.reset_scroll_resync();
@@ -504,8 +529,14 @@ fn attach_drag_handler<S: 'static>(
                     }
                     DragTurnOutcome::settled(Effects::none(), PointerCommit::None, !was_held)
                 }
-                Phase::Move => ctx.step_drag_move(s, d.window_point(), tx, &src),
+                Phase::Move => {
+                    let allowed = ctx.compute_allowed_groups(s, layout, cross_group, group_locked);
+                    let src = LayoutDragSource { layout, drop_onto_flags, allowed_groups: allowed.as_deref() };
+                    ctx.step_drag_move(s, d.window_point(), tx, &src)
+                }
                 Phase::Up => {
+                    let allowed = ctx.compute_allowed_groups(s, layout, cross_group, group_locked);
+                    let src = LayoutDragSource { layout, drop_onto_flags, allowed_groups: allowed.as_deref() };
                     ctx.refresh_before_up(s, d.cancelled(), d.window_point(), &src);
                     let (effects, commit) = ctx.access(s).commit_pointer_up(d.cancelled(), layout);
                     DragTurnOutcome::settled(effects, commit, true)
@@ -532,10 +563,9 @@ fn attach_keyboard_and_a11y<S: 'static>(
         let ctx = ctx.clone();
         let item = item.clone();
         let focus_key = focus_key.clone();
-        target = target.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-            let effects = ctx.measure.with_snapshot(|layout| {
-                let st = ctx.access(s);
-                let lifted_here = st.keyboard_lifted_id() == Some(item.item_id.as_str());
+        target = target.chain_on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            let effects = ctx.measure.with_confinement_snapshot(|layout, _, cross_group, group_locked| {
+                let lifted_here = ctx.access(s).keyboard_lifted_id() == Some(item.item_id.as_str());
                 let event = if lifted_here {
                     match decode_lifted_key(ev, tx.key_repeat()) {
                         Some(LiftedKey::Step(step)) => Some(SortableEvent::KeyboardStep(step)),
@@ -554,8 +584,21 @@ fn attach_keyboard_and_a11y<S: 'static>(
                     })
                 } else {
                     None
+                }?;
+                let allowed = match &event {
+                    SortableEvent::KeyboardStep(_) => ctx.compute_allowed_groups(s, layout, cross_group, group_locked),
+                    SortableEvent::KeyboardDirectMove { .. } => allowed_groups_for(
+                        s,
+                        layout,
+                        item.group_id.as_deref(),
+                        std::slice::from_ref(&item.item_id),
+                        cross_group,
+                        group_locked,
+                        ctx.can_move.as_ref(),
+                    ),
+                    _ => None,
                 };
-                event.map(|event| st.step_with_labels(event, layout, ctx.labels.as_ref()))
+                Some(ctx.access(s).step_with_confinement(event, layout, ctx.labels.as_ref(), allowed.as_deref()))
             });
             let Some(effects) = effects else { return false };
             let override_pair = focus_key.as_deref().map(|fk| (item.item_id.as_str(), fk));
@@ -580,8 +623,22 @@ fn attach_keyboard_and_a11y<S: 'static>(
         let item = item.clone();
         let focus_key = focus_key.clone();
         target = target.a11y_action(action, label, move |s: &mut S, tx: &mut Tx| {
-            let effects = ctx.measure.with_snapshot(|layout| {
-                ctx.access(s).step_with_labels(item.direct_move(step), layout, ctx.labels.as_ref())
+            let effects = ctx.measure.with_confinement_snapshot(|layout, _, cross_group, group_locked| {
+                let allowed = allowed_groups_for(
+                    s,
+                    layout,
+                    item.group_id.as_deref(),
+                    std::slice::from_ref(&item.item_id),
+                    cross_group,
+                    group_locked,
+                    ctx.can_move.as_ref(),
+                );
+                ctx.access(s).step_with_confinement(
+                    item.direct_move(step),
+                    layout,
+                    ctx.labels.as_ref(),
+                    allowed.as_deref(),
+                )
             });
             let override_pair = focus_key.as_deref().map(|fk| (item.item_id.as_str(), fk));
             ctx.apply_effects_with_focus(s, effects, tx, false, override_pair);
@@ -617,8 +674,15 @@ pub(crate) fn wire_handle_slot_guard<S: 'static>(
 /// AccessKit custom actions strictly onto the bound handle element.
 pub(crate) fn build_item_handle<S: 'static>(bind: ItemBindCtx<'_, S>, border_focus: Color) -> SortableHandle {
     let ctx = build_drag_handlers(&bind);
-    let can_move_up = can_step_from(bind.static_layout, bind.group_id.as_deref(), bind.index, KeyboardStep::Up);
-    let can_move_down = can_step_from(bind.static_layout, bind.group_id.as_deref(), bind.index, KeyboardStep::Down);
+    let can_move_up =
+        can_step_from(bind.static_layout, bind.group_id.as_deref(), bind.index, KeyboardStep::Up, bind.static_allowed);
+    let can_move_down = can_step_from(
+        bind.static_layout,
+        bind.group_id.as_deref(),
+        bind.index,
+        KeyboardStep::Down,
+        bind.static_allowed,
+    );
     let draggable = bind.draggable;
     let is_kbd_lifted = bind.is_kbd_lifted;
     let keyboard_mode = bind.keyboard_mode;
@@ -657,43 +721,60 @@ pub(crate) fn build_item_handle<S: 'static>(bind: ItemBindCtx<'_, S>, border_foc
     })
 }
 
-/// Attaches pointer-drag, lost-release guard, keyboard lift/move/drop, direct `Alt+Arrow`,
-/// blur-cancel, and AccessKit custom-action handlers to one item slot.
-pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_, S>) -> El {
+fn wire_reorder_target<S: 'static>(mut target: El, bind: ItemBindCtx<'_, S>, host_content: bool) -> El {
     let ctx = build_drag_handlers(&bind);
-    let can_move_up = can_step_from(bind.static_layout, bind.group_id.as_deref(), bind.index, KeyboardStep::Up);
-    let can_move_down = can_step_from(bind.static_layout, bind.group_id.as_deref(), bind.index, KeyboardStep::Down);
-    let draggable = bind.draggable;
-    let held = bind.held;
-    let is_kbd_lifted = bind.is_kbd_lifted;
-    let keyboard_mode = bind.keyboard_mode;
+    let (group_id, index, static_allowed) = (bind.group_id.as_deref(), bind.index, bind.static_allowed);
+    let can_move_up = can_step_from(bind.static_layout, group_id, index, KeyboardStep::Up, static_allowed);
+    let can_move_down = can_step_from(bind.static_layout, group_id, index, KeyboardStep::Down, static_allowed);
+    let (draggable, held, is_kbd_lifted, keyboard_mode) =
+        (bind.draggable, bind.held, bind.is_kbd_lifted, bind.keyboard_mode);
     let item = Rc::new(ItemRef {
         group_id: bind.group_id,
-        index: bind.index,
+        index,
         item_id: bind.item_id,
         item_label: bind.item_label,
         drag_ids: bind.drag_ids,
     });
-
-    if held {
-        slot = wire_handle_slot_guard(slot, &ctx.state, &ctx.measure);
-    }
-
+    let focus_key = if host_content {
+        Some(match target.key_ref() {
+            Some(existing) if !existing.is_empty() => existing.to_owned(),
+            _ => {
+                let default_key = host_item_key(&ctx.list_key, &item.item_id);
+                target = target.key(default_key.clone());
+                default_key
+            }
+        })
+    } else {
+        if held {
+            target = wire_handle_slot_guard(target, &ctx.state, &ctx.measure);
+        }
+        None
+    };
     if !draggable {
         if keyboard_mode != SortableKeyboardMode::Disabled {
-            slot = slot.focusable(true);
+            target = target.focusable(true);
             if is_kbd_lifted {
-                slot = attach_blur_cancel(slot, &ctx, &item);
+                target = attach_blur_cancel(target, &ctx, &item);
             }
         }
-        return slot;
+        return target;
     }
-
-    slot = attach_drag_handler(slot, &ctx, &item, false);
-
+    target = attach_drag_handler(target, &ctx, &item, host_content);
     if keyboard_mode == SortableKeyboardMode::Disabled {
-        return slot;
+        return target;
     }
+    attach_keyboard_and_a11y(target, &ctx, &item, is_kbd_lifted, can_move_up, can_move_down, focus_key)
+}
 
-    attach_keyboard_and_a11y(slot, &ctx, &item, is_kbd_lifted, can_move_up, can_move_down, None)
+/// Attaches pointer-drag, keyboard lift/move/drop, direct `Alt+Arrow`, blur-cancel, and AccessKit
+/// custom-action handlers directly onto a handle-less host-role row's content element so the outer
+/// `role("none")` slot stays unfocusable and is never promoted to `Role::Group`.
+pub(crate) fn wire_host_content_handlers<S: 'static>(content: El, bind: ItemBindCtx<'_, S>) -> El {
+    wire_reorder_target(content, bind, true)
+}
+
+/// Attaches pointer-drag, lost-release guard, keyboard lift/move/drop, direct `Alt+Arrow`,
+/// blur-cancel, and AccessKit custom-action handlers to one item slot.
+pub(crate) fn wire_item_handlers<S: 'static>(slot: El, bind: ItemBindCtx<'_, S>) -> El {
+    wire_reorder_target(slot, bind, false)
 }

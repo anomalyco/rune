@@ -7,7 +7,7 @@ use super::announce::{
     format_move_preview_announcement,
 };
 use super::labels::LabelsFn;
-use super::layout::{KeyboardStep, SortableLayout, reveal_for_target, step_keyboard_target};
+use super::layout::{KeyboardStep, SortableLayout, reveal_for_target, step_keyboard_target_allowed};
 use super::machine::SortableState;
 use super::types::{ReleaseGuard, SortableEffect, SortableMove, SortablePhase, SortableReveal, SortableTarget};
 
@@ -17,11 +17,14 @@ impl SortableState {
         step: KeyboardStep,
         layout: &SortableLayout,
         labels: Option<&LabelsFn>,
+        allowed_groups: Option<&[bool]>,
     ) -> Effects<SortableEffect> {
         let SortablePhase::KeyboardLifted { item_label, from_group, from_index, target, .. } = &mut self.phase else {
             return Effects::none();
         };
-        let Some(next) = step_keyboard_target(layout, from_group.as_deref(), *from_index, target, step) else {
+        let Some(next) =
+            step_keyboard_target_allowed(layout, from_group.as_deref(), *from_index, target, step, allowed_groups)
+        else {
             return Effects::none();
         };
         if next == *target {
@@ -48,9 +51,12 @@ impl SortableState {
         step: KeyboardStep,
         layout: &SortableLayout,
         labels: Option<&LabelsFn>,
+        allowed_groups: Option<&[bool]>,
     ) -> Effects<SortableEffect> {
         let current = SortableTarget { group: group.clone(), index, gap: index, on_header: false };
-        let Some(next) = step_keyboard_target(layout, group.as_deref(), index, &current, step) else {
+        let Some(next) =
+            step_keyboard_target_allowed(layout, group.as_deref(), index, &current, step, allowed_groups)
+        else {
             return Effects::none();
         };
         let mv = SortableMove {
