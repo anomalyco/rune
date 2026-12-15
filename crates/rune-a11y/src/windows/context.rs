@@ -1,19 +1,49 @@
-// Copyright 2023 The AccessKit Authors. All rights reserved.
-// Licensed under the Apache License, Version 2.0 (found in
-// the LICENSE-APACHE file) or the MIT license (found in
-// the LICENSE-MIT file), at your option.
+//! Shared Windows UIA adapter context, COM provider cache, and MTA-safe refcount checks.
 
-use accesskit::{ActionHandler, ActionRequest, NodeId, Point, TreeId};
-use accesskit_consumer::{FullNodeId, Tree};
-use hashbrown::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::sync::{
     Arc, Mutex, RwLock, RwLockReadGuard, Weak,
     atomic::{AtomicBool, Ordering},
 };
+
+use rune_core::fx::FxHashMap;
+use windows::Win32::Foundation::HWND;
 use windows::core::{ComObject, IUnknownImpl, Result};
 
-use crate::{node::PlatformNode, util::*, window_handle::WindowHandle};
+use crate::{A11yTree, ActionHandler, ActionRequest, NodeId, Point, TreeId};
+
+use super::node::PlatformNode;
+use super::util::{client_top_left, element_not_available, upgrade};
+
+/// Send + Sync wrapper around a Win32 `HWND` owned by a host window.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowHandle(pub(crate) HWND);
+
+// SAFETY: Win32 `HWND` values are kernel handles safe to pass across threads when used with
+// thread-safe Win32/UIA APIs (`ClientToScreen`, `DefWindowProcW`, `UiaReturnRawElementProvider`).
+unsafe impl Send for WindowHandle {}
+// SAFETY: `HWND` is a copyable handle with no unsynchronized interior mutability.
+unsafe impl Sync for WindowHandle {}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<WindowHandle>();
+};
+
+impl From<HWND> for WindowHandle {
+    #[inline]
+    fn from(value: HWND) -> Self {
+        Self(value)
+    }
+}
+
+impl From<WindowHandle> for HWND {
+    #[inline]
+    fn from(value: WindowHandle) -> Self {
+        value.0
+    }
+}
 
 pub(crate) trait ActionHandlerNoMut {
     fn do_action(&self, request: ActionRequest);
@@ -29,14 +59,16 @@ impl<H: 'static + ActionHandler + Send> ActionHandlerWrapper<H> {
 
 impl<H: ActionHandler + Send> ActionHandlerNoMut for ActionHandlerWrapper<H> {
     fn do_action(&self, request: ActionRequest) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).do_action(request)
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .do_action(request);
     }
 }
 
-/// Rune (vendor/accesskit_windows.patch): per-axis scroll offset emitted by
-/// `IScrollProvider::SetScrollPercent` when one axis carries `UIA_ScrollPatternNoScroll`
-/// (`-1.0`), allowing the host runtime to leave the untouched axis at its live offset instead
-/// of writing back a stale AccessKit snapshot coordinate.
+/// Per-axis scroll offset emitted by `IScrollProvider::SetScrollPercent` when one axis carries
+/// `UIA_ScrollPatternNoScroll` (`-1.0`), allowing the host runtime to leave the untouched axis at
+/// its live offset instead of writing back a stale snapshot coordinate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PartialScrollOffset {
     pub target_tree: TreeId,
@@ -83,18 +115,33 @@ impl ActionBatchHandler {
     }
 }
 
+struct PlatformNodesCache {
+    nodes: FxHashMap<NodeId, ComObject<PlatformNode>>,
+    placeholder_root: Option<ComObject<PlatformNode>>,
+    disconnected: bool,
+}
+
+impl PlatformNodesCache {
+    fn new() -> Self {
+        Self {
+            nodes: FxHashMap::default(),
+            placeholder_root: None,
+            disconnected: false,
+        }
+    }
+}
+
 pub(crate) struct Context {
     pub(crate) hwnd: WindowHandle,
-    pub(crate) tree: RwLock<Tree>,
+    pub(crate) tree: RwLock<A11yTree>,
     pub(crate) action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
     pub(crate) scroll_offset_handler: Option<ScrollOffsetHandler>,
     pub(crate) action_batch_handler: Option<ActionBatchHandler>,
-    pending_scroll_offsets: Mutex<HashMap<FullNodeId, (Option<f64>, Option<f64>)>>,
+    pending_scroll_offsets: Mutex<FxHashMap<NodeId, (Option<f64>, Option<f64>)>>,
     pub(crate) is_placeholder: AtomicBool,
     disconnected: AtomicBool,
     tree_traversed: AtomicBool,
-    platform_nodes: Mutex<HashMap<FullNodeId, ComObject<PlatformNode>>>,
-    placeholder_root: Mutex<Option<ComObject<PlatformNode>>>,
+    platform_nodes: Mutex<PlatformNodesCache>,
 }
 
 impl Debug for Context {
@@ -109,10 +156,10 @@ impl Debug for Context {
 }
 
 impl Context {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn new(
         hwnd: WindowHandle,
-        tree: Tree,
+        tree: A11yTree,
         action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
         is_placeholder: bool,
     ) -> Arc<Self> {
@@ -121,7 +168,7 @@ impl Context {
 
     pub(crate) fn new_with_handlers(
         hwnd: WindowHandle,
-        tree: Tree,
+        tree: A11yTree,
         action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
         scroll_offset_handler: Option<ScrollOffsetHandler>,
         action_batch_handler: Option<ActionBatchHandler>,
@@ -133,12 +180,11 @@ impl Context {
             action_handler,
             scroll_offset_handler,
             action_batch_handler,
-            pending_scroll_offsets: Mutex::new(HashMap::new()),
+            pending_scroll_offsets: Mutex::new(FxHashMap::default()),
             is_placeholder: AtomicBool::new(is_placeholder),
             disconnected: AtomicBool::new(false),
             tree_traversed: AtomicBool::new(false),
-            platform_nodes: Mutex::new(HashMap::new()),
-            placeholder_root: Mutex::new(None),
+            platform_nodes: Mutex::new(PlatformNodesCache::new()),
         })
     }
 
@@ -151,7 +197,7 @@ impl Context {
 
     pub(crate) fn resolve_pending_scroll_offset(
         &self,
-        id: FullNodeId,
+        id: NodeId,
         x: Option<f64>,
         y: Option<f64>,
         snapshot_x: f64,
@@ -183,9 +229,9 @@ impl Context {
         self.disconnected.store(true, Ordering::Release);
     }
 
-    /// Rune (vendor/accesskit_windows.patch): records that a UIA client navigated or interacted
-    /// beyond bare root-only shell probes (`WM_GETOBJECT` + root `ProviderOptions` /
-    /// `HostRawElementProvider` / root `GetPropertyValue` / `GetFocus`).
+    /// Records that a UIA client navigated or interacted beyond bare root-only shell probes
+    /// (`WM_GETOBJECT` + root `ProviderOptions` / `HostRawElementProvider` / root
+    /// `GetPropertyValue` / `GetFocus`).
     #[inline]
     pub(crate) fn mark_tree_traversed(&self) {
         self.tree_traversed.store(true, Ordering::Release);
@@ -196,7 +242,7 @@ impl Context {
         self.tree_traversed.load(Ordering::Acquire)
     }
 
-    pub(crate) fn read_tree(&self) -> RwLockReadGuard<'_, Tree> {
+    pub(crate) fn read_tree(&self) -> RwLockReadGuard<'_, A11yTree> {
         self.tree.read().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -226,41 +272,46 @@ impl Context {
 
     pub(crate) fn get_or_create_platform_node(
         self: &Arc<Self>,
-        id: FullNodeId,
-    ) -> ComObject<PlatformNode> {
-        let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(result) = platform_nodes.get(&id) {
-            return result.clone();
+        id: NodeId,
+    ) -> Result<ComObject<PlatformNode>> {
+        let mut cache = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.disconnected {
+            return Err(element_not_available());
+        }
+        if let Some(result) = cache.nodes.get(&id) {
+            return Ok(result.clone());
         }
 
         let result = PlatformNode::new(self, id);
-        platform_nodes.insert(id, result.clone());
-        result
+        cache.nodes.insert(id, result.clone());
+        Ok(result)
     }
 
-    pub(crate) fn get_or_create_placeholder_root(self: &Arc<Self>) -> ComObject<PlatformNode> {
-        let mut placeholder_root = self
-            .placeholder_root
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(result) = placeholder_root.as_ref() {
-            return result.clone();
+    pub(crate) fn get_or_create_placeholder_root(
+        self: &Arc<Self>,
+    ) -> Result<ComObject<PlatformNode>> {
+        let mut cache = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.disconnected {
+            return Err(element_not_available());
+        }
+        if let Some(result) = cache.placeholder_root.as_ref() {
+            return Ok(result.clone());
         }
 
         let result = PlatformNode::unspecified_root(self);
-        *placeholder_root = Some(result.clone());
-        result
+        cache.placeholder_root = Some(result.clone());
+        Ok(result)
     }
 
-    pub(crate) fn remove_platform_node(&self, id: FullNodeId) {
+    pub(crate) fn remove_platform_node(&self, id: NodeId) {
         const SHRINK_MIN_CAP: usize = 64;
         {
-            let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
-            if platform_nodes.remove(&id).is_some() {
-                let cap = platform_nodes.capacity();
-                let target = platform_nodes.len().saturating_mul(2).max(SHRINK_MIN_CAP);
+            let mut cache = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.nodes.remove(&id).is_some() {
+                let cap = cache.nodes.capacity();
+                let target = cache.nodes.len().saturating_mul(2).max(SHRINK_MIN_CAP);
                 if cap > target {
-                    platform_nodes.shrink_to(target);
+                    cache.nodes.shrink_to(target);
                 }
             }
         }
@@ -270,32 +321,34 @@ impl Context {
             .remove(&id);
     }
 
-    pub(crate) fn take_placeholder_root(&self) -> Option<ComObject<PlatformNode>> {
-        let mut placeholder_root = self
-            .placeholder_root
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        placeholder_root.take()
-    }
-
     pub(crate) fn platform_node_count(&self) -> usize {
         self.platform_nodes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .nodes
             .len()
     }
 
-    pub(crate) fn take_platform_nodes(&self) -> Vec<ComObject<PlatformNode>> {
-        let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
-        if platform_nodes.is_empty() {
-            return Vec::new();
+    /// Atomically marks the provider cache disconnected under its lock and drains the cached
+    /// placeholder root and all cached `PlatformNode`s so no concurrent MTA thread can insert a
+    /// new provider after teardown begins.
+    pub(crate) fn disconnect_and_take_all_providers(&self) -> Vec<ComObject<PlatformNode>> {
+        self.mark_disconnected();
+        let mut cache = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
+        cache.disconnected = true;
+        let mut out = Vec::with_capacity(
+            cache.nodes.len() + usize::from(cache.placeholder_root.is_some()),
+        );
+        if let Some(root) = cache.placeholder_root.take() {
+            out.push(root);
         }
-        platform_nodes.drain().map(|(_, node)| node).collect()
+        out.extend(cache.nodes.drain().map(|(_, node)| node));
+        out
     }
 
     /// If no UIA client or COM caller holds any external reference to this context or its cached
     /// providers (no in-flight `Context::upgrade`, no external COM ref on `placeholder_root` or any
-    /// cached `PlatformNode`, and no uncached `PlatformNode` / `PlatformTextRange` holding a
+    /// cached `PlatformNode`, and no uncached `PlatformNode` / `PlatformRange` holding a
     /// `Weak<Context>`), marks the context disconnected and drains all cached providers so the
     /// caller can call `UiaDisconnectProvider` outside all locks.
     pub(crate) fn try_take_if_unreferenced(
@@ -312,33 +365,27 @@ impl Context {
         self: &Arc<Self>,
         allow_traversed: bool,
     ) -> Option<Vec<ComObject<PlatformNode>>> {
-        let mut placeholder_root = self
-            .placeholder_root
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
-        if Arc::strong_count(self) != 1 {
+        let mut cache = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.disconnected || Arc::strong_count(self) != 1 {
             return None;
         }
-        if placeholder_root
+        if cache
+            .placeholder_root
             .as_ref()
             .is_some_and(|root| !root.is_reference_count_one())
         {
             return None;
         }
-        if !platform_nodes
-            .values()
-            .all(|node| node.is_reference_count_one())
-        {
+        if !cache.nodes.values().all(|node| node.is_reference_count_one()) {
             return None;
         }
-        let cached_weak = platform_nodes.len() + usize::from(placeholder_root.is_some());
+        let cached_weak = cache.nodes.len() + usize::from(cache.placeholder_root.is_some());
         if Arc::weak_count(self) != cached_weak {
             return None;
         }
         // Re-check strong_count AFTER proving zero external COM refs and zero external
         // Weak<Context> handles exist, closing the MTA TOCTOU window where another thread
-        // upgraded Weak<Context> and then dropped its PlatformNode/PlatformTextRange before
+        // upgraded Weak<Context> and then dropped its PlatformNode/PlatformRange before
         // our weak_count check ran.
         if Arc::strong_count(self) != 1 {
             return None;
@@ -349,12 +396,13 @@ impl Context {
         if !allow_traversed && self.has_tree_traversed() {
             return None;
         }
+        cache.disconnected = true;
         self.mark_disconnected();
         let mut nodes = Vec::with_capacity(cached_weak);
-        if let Some(root) = placeholder_root.take() {
+        if let Some(root) = cache.placeholder_root.take() {
             nodes.push(root);
         }
-        nodes.extend(platform_nodes.drain().map(|(_, node)| node));
+        nodes.extend(cache.nodes.drain().map(|(_, node)| node));
         Some(nodes)
     }
 
@@ -363,6 +411,7 @@ impl Context {
         self.platform_nodes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .nodes
             .capacity()
     }
 }
