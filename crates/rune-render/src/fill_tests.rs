@@ -329,13 +329,10 @@ mod fill_coord_tests {
         started_rx.recv().expect("worker must enter build");
 
         let join_done = Arc::new(AtomicUsize::new(0));
-        let (w1_entered_tx, w1_entered_rx) = mpsc::channel();
-        let (w2_entered_tx, w2_entered_rx) = mpsc::channel();
 
         let coord1 = Arc::clone(&coord);
         let done1 = Arc::clone(&join_done);
         let waiter1 = std::thread::spawn(move || {
-            w1_entered_tx.send(()).ok();
             let got = coord1.join_or_take(key);
             done1.fetch_add(1, Ordering::AcqRel);
             got
@@ -344,14 +341,14 @@ mod fill_coord_tests {
         let coord2 = Arc::clone(&coord);
         let done2 = Arc::clone(&join_done);
         let waiter2 = std::thread::spawn(move || {
-            w2_entered_tx.send(()).ok();
             let got = coord2.join_or_take(key);
             done2.fetch_add(1, Ordering::AcqRel);
             got
         });
 
-        w1_entered_rx.recv().ok();
-        w2_entered_rx.recv().ok();
+        // Wait until both threads have registered on the in-flight slot inside join_or_take
+        // before unblocking the worker, eliminating any scheduler race.
+        coord.wait_for_waiters_for_test(key, 2);
         assert_eq!(
             join_done.load(Ordering::Acquire),
             0,
@@ -382,6 +379,29 @@ mod fill_coord_tests {
         ));
         assert_eq!(coord.join_or_take(rejected_key), None);
         assert_eq!(rejected_flushes.load(Ordering::Acquire), 0);
+
+        // Once shut down/evicted, join_or_take must never return a previously completed warmup.
+        let completed_key = UberKey::Classic { precompiled: true };
+        let (done_tx, done_rx) = mpsc::channel();
+        assert!(coord.submit(
+            completed_key,
+            || None,
+            move || FillWork {
+                build: Box::new(|_| Some(555)),
+                publish: Box::new(|_| FillPublishOutcome::Published(None)),
+                post_publish: Box::new(move || {
+                    done_tx.send(()).ok();
+                }),
+            },
+        ));
+        done_rx.recv().expect("completed warmup published");
+        coord.mark_shutdown();
+        assert!(coord.is_shutdown());
+        assert_eq!(
+            coord.join_or_take(completed_key),
+            None,
+            "join_or_take must discard completed results after shutdown/eviction",
+        );
     }
 
     #[test]

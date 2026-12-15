@@ -24,6 +24,10 @@ impl super::DevicePipelineCache {
     ) -> Option<wgpu::RenderPipeline> {
         None
     }
+
+    pub(crate) fn is_fill_coordinator_shutdown(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -78,6 +82,8 @@ mod native {
 
     struct InFlightFill<T> {
         cancel: AtomicBool,
+        #[cfg(test)]
+        waiters: std::sync::atomic::AtomicUsize,
         outcome: Mutex<FillOutcome<T>>,
         ready: Condvar,
     }
@@ -90,6 +96,8 @@ mod native {
         fn new() -> Self {
             Self {
                 cancel: AtomicBool::new(false),
+                #[cfg(test)]
+                waiters: std::sync::atomic::AtomicUsize::new(0),
                 outcome: Mutex::new(FillOutcome::Running),
                 ready: Condvar::new(),
             }
@@ -163,6 +171,20 @@ mod native {
                 retired: Vec::new(),
                 joining_count: 0,
                 shutdown: false,
+            }
+        }
+    }
+
+    impl<T> CoordState<T> {
+        fn remove_matching_entry(
+            &mut self,
+            key: UberKey,
+            slot: &Arc<InFlightFill<T>>,
+        ) -> Option<Arc<InFlightFill<T>>> {
+            if self.entries.get(&key).is_some_and(|e| Arc::ptr_eq(e, slot)) {
+                self.entries.remove(&key)
+            } else {
+                None
             }
         }
     }
@@ -346,13 +368,7 @@ mod native {
                             }
                             while let Some(mut q) = st.queue.pop_front() {
                                 q.slot.cancel.store(true, Ordering::Release);
-                                if st
-                                    .entries
-                                    .get(&q.key)
-                                    .is_some_and(|e| Arc::ptr_eq(e, &q.slot))
-                                {
-                                    st.entries.remove(&q.key);
-                                }
+                                st.remove_matching_entry(q.key, &q.slot);
                                 failed_slots.push(q.slot);
                                 if let Some(w) = q.work.take() {
                                     dropped_works.push(w);
@@ -399,29 +415,19 @@ mod native {
                     {
                         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some((key, slot)) = active_taken {
-                            if st.entries.get(&key).is_some_and(|e| Arc::ptr_eq(e, &slot)) {
-                                removed_entries.extend(st.entries.remove(&key));
-                            }
+                            removed_entries.extend(st.remove_matching_entry(key, &slot));
                             aborted_slots.push(slot);
                         }
                         if let Some((key, slot)) = st.active.take() {
                             slot.cancel.store(true, Ordering::Release);
-                            if st.entries.get(&key).is_some_and(|e| Arc::ptr_eq(e, &slot)) {
-                                removed_entries.extend(st.entries.remove(&key));
-                            }
+                            removed_entries.extend(st.remove_matching_entry(key, &slot));
                             if !aborted_slots.iter().any(|s| Arc::ptr_eq(s, &slot)) {
                                 aborted_slots.push(slot);
                             }
                         }
                         while let Some(mut q) = st.queue.pop_front() {
                             q.slot.cancel.store(true, Ordering::Release);
-                            if st
-                                .entries
-                                .get(&q.key)
-                                .is_some_and(|e| Arc::ptr_eq(e, &q.slot))
-                            {
-                                removed_entries.extend(st.entries.remove(&q.key));
-                            }
+                            removed_entries.extend(st.remove_matching_entry(q.key, &q.slot));
                             aborted_slots.push(q.slot);
                             if let Some(w) = q.work.take() {
                                 dropped_works.push(w);
@@ -467,13 +473,7 @@ mod native {
                                 break;
                             }
                             q.slot.cancel.store(true, Ordering::Release);
-                            if st
-                                .entries
-                                .get(&q.key)
-                                .is_some_and(|e| Arc::ptr_eq(e, &q.slot))
-                            {
-                                removed_entries.extend(st.entries.remove(&q.key));
-                            }
+                            removed_entries.extend(st.remove_matching_entry(q.key, &q.slot));
                             skipped_slots.push(q.slot);
                             if let Some(work) = q.work.take() {
                                 skipped_works.push(work);
@@ -520,42 +520,12 @@ mod native {
                             }
                             FillPublishOutcome::Rejected(uninserted) => {
                                 slot.cancel.store(true, Ordering::Release);
-                                let entry = if st
-                                    .entries
-                                    .get(&key)
-                                    .is_some_and(|e| Arc::ptr_eq(e, &slot))
-                                {
-                                    st.entries.remove(&key)
-                                } else {
-                                    None
-                                };
+                                let entry = st.remove_matching_entry(key, &slot);
                                 (None, Some(v), Some(uninserted), entry)
                             }
                         },
-                        Some(v) => {
-                            let entry = if st
-                                .entries
-                                .get(&key)
-                                .is_some_and(|e| Arc::ptr_eq(e, &slot))
-                            {
-                                st.entries.remove(&key)
-                            } else {
-                                None
-                            };
-                            (None, Some(v), None, entry)
-                        }
-                        None => {
-                            let entry = if st
-                                .entries
-                                .get(&key)
-                                .is_some_and(|e| Arc::ptr_eq(e, &slot))
-                            {
-                                st.entries.remove(&key)
-                            } else {
-                                None
-                            };
-                            (None, None, None, entry)
-                        }
+                        Some(v) => (None, Some(v), None, st.remove_matching_entry(key, &slot)),
+                        None => (None, None, None, st.remove_matching_entry(key, &slot)),
                     };
                     st.active = None;
                     (res, drop_a, drop_b, drop_entry)
@@ -605,10 +575,37 @@ mod native {
             self.inner.mark_shutdown();
         }
 
+        /// Whether this coordinator has been marked shut down (eviction or teardown).
+        pub(crate) fn is_shutdown(&self) -> bool {
+            self.inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shutdown
+        }
+
         /// Cancels active/queued work and joins any live/retired worker thread before device
         /// teardown.
         pub(crate) fn shutdown_and_join(&self) {
             self.inner.shutdown_and_join();
+        }
+
+        #[cfg(test)]
+        pub(crate) fn wait_for_waiters_for_test(&self, key: UberKey, expected: usize) {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !st.shutdown
+                && st
+                    .entries
+                    .get(&key)
+                    .map_or(0, |s| s.waiters.load(Ordering::Acquire))
+                    < expected
+            {
+                st = self
+                    .inner
+                    .worker_cv
+                    .wait(st)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
         }
     }
 
@@ -630,24 +627,34 @@ mod native {
         }
 
         /// Waits on an in-flight warmup for `key` (or takes its completed result if already
-        /// finished) and removes the tracking slot. Returns `None` immediately when no warmup is
-        /// tracked for `key`, or if the build was cancelled/aborted.
+        /// finished) and removes the tracking slot. Rechecks cancellation/shutdown state under the
+        /// coordinator lock before returning so evicted/torn-down pipelines are never handed out.
         pub(crate) fn join_or_take(&self, key: UberKey) -> Option<T> {
             let slot = {
                 let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.entries.get(&key).cloned()
-            }?;
+                if st.shutdown {
+                    return None;
+                }
+                let slot = st.entries.get(&key).cloned()?;
+                #[cfg(test)]
+                {
+                    slot.waiters.fetch_add(1, Ordering::AcqRel);
+                    self.inner.worker_cv.notify_all();
+                }
+                slot
+            };
             let result = slot.wait();
-            let removed = {
+            let (out, removed, discarded) = {
                 let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.entries.get(&key).is_some_and(|e| Arc::ptr_eq(e, &slot)) {
-                    st.entries.remove(&key)
+                let removed = st.remove_matching_entry(key, &slot);
+                if st.shutdown || slot.cancel.load(Ordering::Acquire) {
+                    (None, removed, result)
                 } else {
-                    None
+                    (result, removed, None)
                 }
             };
-            drop(removed);
-            result
+            drop((removed, discarded));
+            out
         }
     }
 
@@ -697,9 +704,10 @@ mod native {
                             if cancel.load(Ordering::Acquire) {
                                 return None;
                             }
-                            Some(crate::fill::FillPass::build_pipeline(
-                                &device, &layout, &shader,
-                            ))
+                            crate::shader_check::checked_sync(&device, || {
+                                crate::fill::FillPass::build_pipeline(&device, &layout, &shader)
+                            })
+                            .ok()
                         }),
                         publish: Box::new(move |pipeline| match weak_cache.upgrade() {
                             Some(c) => c.put_fill_pipeline_returning_displaced(key, pipeline),
@@ -714,11 +722,22 @@ mod native {
         }
 
         /// Awaits any in-flight background fill-pipeline warmup for `key`, re-checking the cache
-        /// if the worker published just before this call.
+        /// if the worker published just before this call. Returns `None` if evicted or shut down.
         pub(crate) fn join_fill_pipeline(&self, key: UberKey) -> Option<wgpu::RenderPipeline> {
-            self.fill_coordinator
-                .join_or_take(key)
-                .or_else(|| self.get_fill_pipeline(key))
+            if self.is_evicted() {
+                return None;
+            }
+            let joined = self.fill_coordinator.join_or_take(key);
+            if self.is_evicted() {
+                drop(joined);
+                return None;
+            }
+            joined.or_else(|| self.get_fill_pipeline(key))
+        }
+
+        /// Whether this device's fill-pipeline coordinator has been shut down.
+        pub(crate) fn is_fill_coordinator_shutdown(&self) -> bool {
+            self.fill_coordinator.is_shutdown()
         }
     }
 }
