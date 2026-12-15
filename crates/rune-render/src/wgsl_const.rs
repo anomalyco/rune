@@ -18,8 +18,11 @@ fn is_valid_vis_restriction(inner: &str) -> bool {
     if path.len() == rest.len() || path.is_empty() {
         return false;
     }
-    let path = path.strip_prefix("::").unwrap_or(path);
-    !path.is_empty() && path.split("::").all(|seg| is_rust_ident(seg.trim()))
+    let mut segs = path.split("::").map(str::trim);
+    let Some(first) = segs.next() else {
+        return false;
+    };
+    matches!(first, "crate" | "self" | "super") && segs.all(is_rust_ident)
 }
 
 /// Validates and strips an optional Rust visibility prefix (`""`, `"pub "`, `"pub(crate) "`,
