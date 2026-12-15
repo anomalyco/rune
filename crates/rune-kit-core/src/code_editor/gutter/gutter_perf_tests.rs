@@ -242,6 +242,40 @@ fn superblock_scan_bit_for_bit_parity_across_endings_replacements_and_boundaries
     assert_eq!(take_shifted_superblock_hits(), 0, "shifted-suffix must reject moved-newline superblock");
     assert_eq!(matched_suffix, 40 + 14 * 32, "only tail + 14 unchanged trailing blocks in sb 1 may match");
 
+    // 5c. Zero-factor convergence regression: single-byte change ("A" -> "B") right after an 8-byte
+    // prefix must never be suppressed by a zero multiplier in forward scan or shifted-suffix match.
+    let zf_a = format!("Zh-{{J;:NA{}\n{}", "x".repeat(1370), "x\n".repeat(511));
+    let zf_b = format!("Zh-{{J;:NB{}\n{}", "x".repeat(1370), "x\n".repeat(511));
+    assert_eq!(zf_a.len(), zf_b.len());
+    assert_ne!(
+        superblock_digest_bytes(zf_a.as_bytes()),
+        superblock_digest_bytes(zf_b.as_bytes()),
+        "single-byte change must never suffer zero-factor digest convergence",
+    );
+    let (zfa_h, zfa_l, _, zfa_sbs) =
+        assert_superblock_scan_matches_cold(&zf_a, 512, bs, None, "zero-factor regression a");
+    assert!(zfa_sbs[0].is_valid());
+    let cand_zf = SuperblockCandidate { block_hashes: &zfa_h, block_lens: &zfa_l, superblocks: &zfa_sbs };
+    take_superblock_hits();
+    let (zfb_h, zfb_l, _, _) =
+        assert_superblock_scan_matches_cold(&zf_b, 512, bs, Some(cand_zf), "zero-factor regression b");
+    assert_eq!(take_superblock_hits(), 0, "single-byte change must reject stale superblock");
+    assert_ne!(zfa_h[0], zfb_h[0]);
+    assert_eq!(zfa_l[0], zfb_l[0]);
+
+    let zf_shift_old = format!("{head_512}{zf_a}{tail_40}");
+    let zf_shift_new = format!("inserted\n{head_512}{zf_b}{tail_40}");
+    let (zso_h, zso_l, _, zso_sbs) =
+        assert_superblock_scan_matches_cold(&zf_shift_old, 1_064, bs, None, "zero-factor shift old");
+    let (_, _, zsn_starts, _) =
+        assert_superblock_scan_matches_cold(&zf_shift_new, 1_065, bs, None, "zero-factor shift new");
+    take_shifted_superblock_hits();
+    let zf_matched_suffix = match_grouped_shifted_suffix(
+        1_064, &zso_h, &zso_l, &zso_sbs, 1_065, bs, zf_shift_new.as_bytes(), &zsn_starts, 0,
+    );
+    assert_eq!(take_shifted_superblock_hits(), 0, "shifted-suffix must reject single-byte zero-factor edit");
+    assert_eq!(zf_matched_suffix, 40 + 15 * 32, "only tail + 15 unchanged trailing blocks in sb 1 may match");
+
     // 6. Unrelated 170,300-line doc probes <= 12 superblocks via exponential backoff (1,1,1,2,4,8...).
     let big_n = 170_300usize;
     let doc_a = make_lines(big_n, "\n", false);

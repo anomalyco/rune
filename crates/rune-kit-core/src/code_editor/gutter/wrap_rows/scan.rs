@@ -78,72 +78,82 @@ pub(super) fn take_shifted_superblock_hits() -> usize {
 }
 
 #[inline]
-fn rapid_mix(a: u64, b: u64) -> u64 {
-    let r = u128::from(a).wrapping_mul(u128::from(b));
-    (r as u64) ^ ((r >> 64) as u64)
-}
-
-#[inline]
 fn read_u64_le(s: &[u8]) -> u64 {
     u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
 }
 
-/// Safe nonlinear 3-lane 48-byte-chunked 96-bit content digest using 64x64->128-bit `rapid_mix`.
+#[inline]
+fn sipround(s0: &mut u64, s1: &mut u64, s2: &mut u64, s3: &mut u64) {
+    *s0 = s0.wrapping_add(*s1);
+    *s1 = s1.rotate_left(13) ^ *s0;
+    *s0 = s0.rotate_left(32);
+    *s2 = s2.wrapping_add(*s3);
+    *s3 = s3.rotate_left(16) ^ *s2;
+    *s0 = s0.wrapping_add(*s3);
+    *s3 = s3.rotate_left(21) ^ *s0;
+    *s2 = s2.wrapping_add(*s1);
+    *s1 = s1.rotate_left(17) ^ *s2;
+    *s2 = s2.rotate_left(32);
+}
+
+/// Safe 4-lane 256-bit bijective + nonlinear 64x64->128-bit content digest with SipHash
+/// finalization. Every input word has an isolated bijective addition lane so no zero factor
+/// in `u128` multiplication can ever suppress an input byte.
 #[inline]
 pub(super) fn superblock_digest_bytes(bytes: &[u8]) -> (u64, u32) {
     let len = bytes.len() as u64;
-    let mut s0 = rapid_mix(len ^ SB_SECRET_0, SB_SECRET_1);
-    let mut s1 = rapid_mix(len ^ SB_SECRET_2, SB_SECRET_3);
-    let mut s2 = rapid_mix(len ^ SB_SECRET_4, SB_SECRET_5);
+    let mut s0 = SB_SECRET_0 ^ len;
+    let mut s1 = SB_SECRET_1 ^ len.rotate_left(17);
+    let mut s2 = SB_SECRET_2 ^ len.rotate_left(33);
+    let mut s3 = SB_SECRET_3 ^ len.rotate_left(49);
 
-    let mut chunks = bytes.chunks_exact(48);
+    let mut chunks = bytes.chunks_exact(32);
     for c in &mut chunks {
         let w0 = read_u64_le(&c[0..8]);
         let w1 = read_u64_le(&c[8..16]);
         let w2 = read_u64_le(&c[16..24]);
         let w3 = read_u64_le(&c[24..32]);
-        let w4 = read_u64_le(&c[32..40]);
-        let w5 = read_u64_le(&c[40..48]);
 
-        let n0 = rapid_mix(w0 ^ s0, w1 ^ SB_SECRET_0 ^ s1);
-        let n1 = rapid_mix(w2 ^ s1, w3 ^ SB_SECRET_1 ^ s2);
-        let n2 = rapid_mix(w4 ^ s2, w5 ^ SB_SECRET_2 ^ s0);
-        s0 = n0 ^ n1.rotate_left(23);
-        s1 = n1 ^ n2.rotate_left(37);
-        s2 = n2 ^ n0.rotate_left(17);
+        let p0 = u128::from(w0 ^ SB_SECRET_0).wrapping_mul(u128::from(w1 ^ s0));
+        let p1 = u128::from(w2 ^ SB_SECRET_1).wrapping_mul(u128::from(w3 ^ s1));
+        let m0 = (p0 as u64) ^ ((p0 >> 64) as u64);
+        let m1 = (p1 as u64) ^ ((p1 >> 64) as u64);
+
+        let prev2 = s2;
+        let prev3 = s3;
+        s0 = s0.rotate_left(13).wrapping_add(w2 ^ SB_SECRET_2).wrapping_add(m0) ^ prev3;
+        s1 = s1.rotate_left(17).wrapping_add(w0 ^ SB_SECRET_3).wrapping_add(m1) ^ prev2;
+        s2 = prev2.rotate_left(23).wrapping_add(w3 ^ SB_SECRET_4) ^ s0;
+        s3 = prev3.rotate_left(29).wrapping_add(w1 ^ SB_SECRET_5) ^ s1;
     }
 
     let mut rem = chunks.remainder();
-    while rem.len() >= 16 {
-        let a = read_u64_le(&rem[0..8]);
-        let b = read_u64_le(&rem[8..16]);
-        s0 = rapid_mix(a ^ s0, b ^ SB_SECRET_3 ^ s1);
-        s1 = rapid_mix(b ^ s1, a ^ SB_SECRET_4 ^ s2);
-        s2 = s2.rotate_left(19) ^ s0;
-        rem = &rem[16..];
-    }
-    if rem.len() >= 8 {
-        let a = read_u64_le(&rem[0..8]);
-        s0 = rapid_mix(a ^ s0, SB_SECRET_5 ^ s2);
-        s2 = rapid_mix(s2 ^ a, SB_SECRET_0 ^ s1);
+    while rem.len() >= 8 {
+        let w = read_u64_le(&rem[0..8]);
+        s3 ^= w;
+        sipround(&mut s0, &mut s1, &mut s2, &mut s3);
+        sipround(&mut s0, &mut s1, &mut s2, &mut s3);
+        s0 ^= w;
         rem = &rem[8..];
     }
-    if !rem.is_empty() {
-        let mut tail = [0u8; 8];
-        tail[..rem.len()].copy_from_slice(rem);
-        let t = u64::from_le_bytes(tail) ^ ((rem.len() as u64) << 56);
-        s1 = rapid_mix(t ^ s1, SB_SECRET_1 ^ s0);
-        s2 = rapid_mix(s2 ^ t, SB_SECRET_2 ^ s1);
-    }
+    let mut tail = [0u8; 8];
+    tail[..rem.len()].copy_from_slice(rem);
+    let last = u64::from_le_bytes(tail) ^ ((rem.len() as u64) << 56);
+    s3 ^= last;
+    sipround(&mut s0, &mut s1, &mut s2, &mut s3);
+    sipround(&mut s0, &mut s1, &mut s2, &mut s3);
+    s0 ^= last;
 
-    let lo = rapid_mix(
-        rapid_mix(s0 ^ SB_SECRET_0, s1 ^ len ^ SB_SECRET_1),
-        rapid_mix(s2 ^ SB_SECRET_2, s0.rotate_left(31) ^ SB_SECRET_3),
-    );
-    let hi_full = rapid_mix(
-        rapid_mix(s1 ^ SB_SECRET_4, s2 ^ len.rotate_left(13) ^ SB_SECRET_5),
-        rapid_mix(s0 ^ SB_SECRET_3, s2.rotate_left(29) ^ SB_SECRET_0),
-    );
+    s3 ^= len;
+    for _ in 0..4 {
+        sipround(&mut s0, &mut s1, &mut s2, &mut s3);
+    }
+    let lo = s0 ^ s1 ^ s2 ^ s3;
+
+    s2 ^= 0xff;
+    sipround(&mut s0, &mut s1, &mut s2, &mut s3);
+    sipround(&mut s0, &mut s1, &mut s2, &mut s3);
+    let hi_full = s0 ^ s1 ^ s2 ^ s3;
     let hi = (hi_full ^ (hi_full >> 32)) as u32;
     (lo, hi)
 }
