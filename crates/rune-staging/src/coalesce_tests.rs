@@ -7,10 +7,10 @@ use super::*;
 #[test]
 fn contiguous_buffer_writes_coalesce_into_single_pending_copy() {
     let Some((device, queue)) = crate::tests::gpu() else { return };
-    let dst = device.create_buffer(&wgpu::BufferDescriptor {
+    let dst = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("coalesce dst"),
         size: 512,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
     let staging = Staging::new(&device, &queue);
@@ -38,18 +38,18 @@ fn contiguous_buffer_writes_coalesce_into_single_pending_copy() {
         }
     }
 
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+    let readback = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("coalesce readback"),
         size: 256,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut enc = device.create_command_encoder(&Default::default());
     staging.flush(&mut enc);
     enc.copy_buffer_to_buffer(&dst, 0, &readback, 0, 256);
     queue.submit([enc.finish()]);
-    readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    readback.slice(..).map_async(rune_gpu::MapMode::Read, |_| {});
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     let got = readback.slice(..).get_mapped_range().expect("mapped").to_vec();
     readback.unmap();
 
@@ -62,16 +62,16 @@ fn contiguous_buffer_writes_coalesce_into_single_pending_copy() {
 #[test]
 fn non_contiguous_or_interleaved_writes_do_not_coalesce() {
     let Some((device, queue)) = crate::tests::gpu() else { return };
-    let dst_a = device.create_buffer(&wgpu::BufferDescriptor {
+    let dst_a = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("coalesce dst a"),
         size: CHUNK + 1024,
-        usage: wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let dst_b = device.create_buffer(&wgpu::BufferDescriptor {
+    let dst_b = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("coalesce dst b"),
         size: 1024,
-        usage: wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let tex = crate::tests::texture(&device, 64, 1);
@@ -114,17 +114,17 @@ fn non_contiguous_or_interleaved_writes_do_not_coalesce() {
     assert_eq!(staging.lock().pending.len(), 1);
     staging.flush(&mut enc);
     queue.submit([enc.finish()]);
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
 }
 
 #[test]
 fn write_batch_matches_individual_write_buffer_pending_and_readback_bit_for_bit() {
     let Some((device, queue)) = crate::tests::gpu() else { return };
     let make_dst = |label| {
-        device.create_buffer(&wgpu::BufferDescriptor {
+        device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some(label),
             size: 1024,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         })
     };
@@ -180,19 +180,19 @@ fn write_batch_matches_individual_write_buffer_pending_and_readback_bit_for_bit(
     // 0..192 coalesces (1), 256..384 coalesces (2), 512..640 (3), 192..256 (4).
     assert_eq!(shape_batch.len(), 4);
 
-    let read_back = |staging: &Staging, dst: &wgpu::Buffer| -> Vec<u8> {
-        let rb = device.create_buffer(&wgpu::BufferDescriptor {
+    let read_back = |staging: &Staging, dst: &rune_gpu::Buffer| -> Vec<u8> {
+        let rb = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("batch parity readback"),
             size: 640,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         let mut enc = device.create_command_encoder(&Default::default());
         staging.flush(&mut enc);
         enc.copy_buffer_to_buffer(dst, 0, &rb, 0, 640);
         queue.submit([enc.finish()]);
-        rb.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        rb.slice(..).map_async(rune_gpu::MapMode::Read, |_| {});
+        device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
         let out = rb.slice(..).get_mapped_range().expect("mapped").to_vec();
         rb.unmap();
         out
@@ -205,10 +205,10 @@ fn write_batch_matches_individual_write_buffer_pending_and_readback_bit_for_bit(
 #[test]
 fn write_batch_handles_chunk_rollover_identically_to_write_buffer() {
     let Some((device, queue)) = crate::tests::gpu() else { return };
-    let dst = device.create_buffer(&wgpu::BufferDescriptor {
+    let dst = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("batch rollover dst"),
         size: CHUNK + 1024,
-        usage: wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let staging = Staging::new(&device, &queue);

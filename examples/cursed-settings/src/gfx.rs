@@ -64,8 +64,8 @@ fn prim(ins: &Instance, material: u8, s: f32) -> Option<Prim> {
 }
 
 impl Compositor<Cursed> for Gfx {
-    fn features(&self) -> wgpu::Features {
-        wgpu::Features::TIMESTAMP_QUERY
+    fn features(&self) -> rune_gpu::Features {
+        rune_gpu::Features::TIMESTAMP_QUERY
     }
 
     fn animating(&self) -> bool {
@@ -76,7 +76,7 @@ impl Compositor<Cursed> for Gfx {
         self.res = None;
     }
 
-    fn summary(&mut self, _device: &wgpu::Device) -> Option<String> {
+    fn summary(&mut self, _device: &rune_gpu::Device) -> Option<String> {
         let (sum, n) = self.total_gpu;
         let gpu = if n > 0 { format!("gpu frame mean {:.3} ms over {n} timed frames", sum / n as f64) } else { "no GPU timestamps".to_owned() };
         Some(format!("cursed-settings: {gpu}; {} frames, {} lit, at most {} effect layers", self.frames, self.lit_frames, self.max_layers))
@@ -89,7 +89,7 @@ impl Compositor<Cursed> for Gfx {
             self.res = Some(Res::new(f.device, f.queue, device_key, f.size, f.format, f.ui));
         }
         self.view_pending = false;
-        f.device.poll(wgpu::PollType::Poll).ok();
+        f.device.poll(rune_gpu::PollType::Poll).ok();
         let res = self.res.as_mut().unwrap();
         let gpu_ms = res.timer.as_mut().and_then(|t| t.begin(f.encoder));
         let rt = &mut *f.rt;
@@ -266,7 +266,7 @@ impl Compositor<Cursed> for Gfx {
         let mut began = false;
         let mut stamp = |end: bool| {
             let first = !std::mem::replace(&mut began, true);
-            tq.as_ref().filter(|_| first || end).map(|q| wgpu::RenderPassTimestampWrites {
+            tq.as_ref().filter(|_| first || end).map(|q| rune_gpu::RenderPassTimestampWrites {
                 query_set: q,
                 beginning_of_pass_write_index: first.then_some(0),
                 end_of_pass_write_index: end.then_some(1),
@@ -319,9 +319,9 @@ impl Compositor<Cursed> for Gfx {
                     if needs_bd[i] {
                         drop(rp);
                         enc.copy_texture_to_texture(
-                            wgpu::TexelCopyTextureInfo { texture: &res.scene.tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                            wgpu::TexelCopyTextureInfo { texture: &res.backdrop.tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                            rune_gpu::TexelCopyTextureInfo { texture: &res.scene.tex, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
+                            rune_gpu::TexelCopyTextureInfo { texture: &res.backdrop.tex, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
+                            rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                         );
                         rp = pass(enc, &res.scene.view, None, None).forget_lifetime();
                     }

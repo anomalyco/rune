@@ -332,7 +332,7 @@ fn wgsl_uniform_and_storage_layouts_match_rust() {
     use crate::pack::InstRaw;
     use crate::renderer::Globals;
     use crate::sim::SimUniform;
-    use wgpu::naga::{TypeInner, front::wgsl, proc::Layouter, valid::{Capabilities, ValidationFlags, Validator}};
+    use rune_gpu::naga::{TypeInner, front::wgsl, proc::Layouter, valid::{Capabilities, ValidationFlags, Validator}};
 
     let check = |label: &str, source: &str, structs: &[StructLayout<'_>]| {
         let module = wgsl::parse_str(source).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(source)));
@@ -453,7 +453,7 @@ fn blur_weight_pool_shares_constant_and_repeated_weights_and_bounds_at_256() {
 #[test]
 fn blur_attachments_clear_at_their_first_pass_of_a_frame_and_load_after() {
     use crate::renderer::blur_load;
-    let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+    let clear = rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT);
     let mut cleared = 0;
     // One layer's passes: down mips 0..=2, then up mips 1, 0.
     for a in [0, 1, 2, 17, 16] {
@@ -461,7 +461,7 @@ fn blur_attachments_clear_at_their_first_pass_of_a_frame_and_load_after() {
     }
     // A second layer blurred before the first is drawn keeps what the first wrote.
     for a in [0, 1, 2, 3, 18, 17, 16] {
-        let want = if matches!(a, 3 | 18) { clear } else { wgpu::LoadOp::Load };
+        let want = if matches!(a, 3 | 18) { clear } else { rune_gpu::LoadOp::Load };
         assert_eq!(blur_load(&mut cleared, a), want, "attachment {a}");
     }
     // `prepare` resets the mask for the next frame.
@@ -471,29 +471,29 @@ fn blur_attachments_clear_at_their_first_pass_of_a_frame_and_load_after() {
 
 #[test]
 fn support_needs_vertex_and_fragment_storage_and_two_buffers() {
-    let full = wgpu::DownlevelCapabilities::default();
-    assert_eq!(fx_support(&full, &wgpu::Limits::default()), Ok(()));
-    assert_eq!(fx_support(&full, &wgpu::Limits::downlevel_defaults()), Ok(()));
+    let full = rune_gpu::DownlevelCapabilities::default();
+    assert_eq!(fx_support(&full, &rune_gpu::Limits::default()), Ok(()));
+    assert_eq!(fx_support(&full, &rune_gpu::Limits::downlevel_defaults()), Ok(()));
     // WebGL2 (matches wgpu-hal's GLES 3.0 adapter flags): no storage buffers in any stage.
-    let webgl2 = wgpu::DownlevelCapabilities {
-        flags: wgpu::DownlevelFlags::NON_POWER_OF_TWO_MIPMAPPED_TEXTURES
-            | wgpu::DownlevelFlags::COMPARISON_SAMPLERS
-            | wgpu::DownlevelFlags::SHADER_F16_IN_F32
-            | wgpu::DownlevelFlags::MSL2_1,
-        ..wgpu::DownlevelCapabilities::default()
+    let webgl2 = rune_gpu::DownlevelCapabilities {
+        flags: rune_gpu::DownlevelFlags::NON_POWER_OF_TWO_MIPMAPPED_TEXTURES
+            | rune_gpu::DownlevelFlags::COMPARISON_SAMPLERS
+            | rune_gpu::DownlevelFlags::SHADER_F16_IN_F32
+            | rune_gpu::DownlevelFlags::MSL2_1,
+        ..rune_gpu::DownlevelCapabilities::default()
     };
-    assert_eq!(fx_support(&webgl2, &wgpu::Limits::downlevel_webgl2_defaults()), Err(FxUnsupported::VertexStorage));
-    let empty = wgpu::DownlevelCapabilities { flags: wgpu::DownlevelFlags::empty(), ..full.clone() };
-    assert_eq!(fx_support(&empty, &wgpu::Limits::downlevel_webgl2_defaults()), Err(FxUnsupported::VertexStorage));
+    assert_eq!(fx_support(&webgl2, &rune_gpu::Limits::downlevel_webgl2_defaults()), Err(FxUnsupported::VertexStorage));
+    let empty = rune_gpu::DownlevelCapabilities { flags: rune_gpu::DownlevelFlags::empty(), ..full.clone() };
+    assert_eq!(fx_support(&empty, &rune_gpu::Limits::downlevel_webgl2_defaults()), Err(FxUnsupported::VertexStorage));
     assert_eq!(
-        fx_support(&full, &wgpu::Limits::downlevel_webgl2_defaults()),
+        fx_support(&full, &rune_gpu::Limits::downlevel_webgl2_defaults()),
         Err(FxUnsupported::StorageBuffers { needed: 2, allowed: 0 })
     );
-    let fragment_only = wgpu::DownlevelCapabilities { flags: wgpu::DownlevelFlags::all() - wgpu::DownlevelFlags::VERTEX_STORAGE, ..full.clone() };
-    assert_eq!(fx_support(&fragment_only, &wgpu::Limits::default()), Err(FxUnsupported::VertexStorage));
-    let vertex_only = wgpu::DownlevelCapabilities { flags: wgpu::DownlevelFlags::all() - wgpu::DownlevelFlags::FRAGMENT_STORAGE, ..full.clone() };
-    assert_eq!(fx_support(&vertex_only, &wgpu::Limits::default()), Err(FxUnsupported::FragmentStorage));
-    let one = wgpu::Limits { max_storage_buffers_per_shader_stage: 1, ..wgpu::Limits::default() };
+    let fragment_only = rune_gpu::DownlevelCapabilities { flags: rune_gpu::DownlevelFlags::all() - rune_gpu::DownlevelFlags::VERTEX_STORAGE, ..full.clone() };
+    assert_eq!(fx_support(&fragment_only, &rune_gpu::Limits::default()), Err(FxUnsupported::VertexStorage));
+    let vertex_only = rune_gpu::DownlevelCapabilities { flags: rune_gpu::DownlevelFlags::all() - rune_gpu::DownlevelFlags::FRAGMENT_STORAGE, ..full.clone() };
+    assert_eq!(fx_support(&vertex_only, &rune_gpu::Limits::default()), Err(FxUnsupported::FragmentStorage));
+    let one = rune_gpu::Limits { max_storage_buffers_per_shader_stage: 1, ..rune_gpu::Limits::default() };
     assert_eq!(fx_support(&full, &one), Err(FxUnsupported::StorageBuffers { needed: 2, allowed: 1 }));
 }
 

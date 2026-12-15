@@ -7,29 +7,29 @@ use std::sync::Arc;
 /// Clears a video's place by its coverage, colour and alpha alike: the window's pixels there go
 /// transparent and the clip's own layer underneath shows (`video::windows::layer`).
 #[cfg(target_os = "windows")]
-const PUNCH: wgpu::BlendState = wgpu::BlendState { color: CLEAR, alpha: CLEAR };
+const PUNCH: rune_gpu::BlendState = rune_gpu::BlendState { color: CLEAR, alpha: CLEAR };
 #[cfg(target_os = "windows")]
-const CLEAR: wgpu::BlendComponent = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+const CLEAR: rune_gpu::BlendComponent = rune_gpu::BlendComponent { src_factor: rune_gpu::BlendFactor::Zero, dst_factor: rune_gpu::BlendFactor::OneMinusSrcAlpha, operation: rune_gpu::BlendOperation::Add };
 
-fn blend_state(blend: Blend) -> wgpu::BlendState {
+fn blend_state(blend: Blend) -> rune_gpu::BlendState {
     match blend {
-        Blend::SourceOver => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        Blend::SourceOver => rune_gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         Blend::PlusLighter => {
-            let add = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
+            let add = rune_gpu::BlendComponent {
+                src_factor: rune_gpu::BlendFactor::One,
+                dst_factor: rune_gpu::BlendFactor::One,
+                operation: rune_gpu::BlendOperation::Add,
             };
-            wgpu::BlendState { color: add, alpha: add }
+            rune_gpu::BlendState { color: add, alpha: add }
         }
     }
 }
 
 /// Returns secondary target formats in input order, excluding `primary` and duplicates.
 pub(super) fn dedup_extra_formats(
-    primary: wgpu::TextureFormat,
-    extra: &[wgpu::TextureFormat],
-) -> Vec<wgpu::TextureFormat> {
+    primary: rune_gpu::TextureFormat,
+    extra: &[rune_gpu::TextureFormat],
+) -> Vec<rune_gpu::TextureFormat> {
     let mut out = Vec::new();
     for &format in extra {
         if format != primary && !out.contains(&format) {
@@ -39,13 +39,13 @@ pub(super) fn dedup_extra_formats(
     out
 }
 
-fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
+fn texture_entry(binding: u32) -> rune_gpu::BindGroupLayoutEntry {
+    rune_gpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
+        visibility: rune_gpu::ShaderStages::FRAGMENT,
+        ty: rune_gpu::BindingType::Texture {
+            sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+            view_dimension: rune_gpu::TextureViewDimension::D2,
             multisampled: false,
         },
         count: None,
@@ -61,16 +61,16 @@ impl SurfaceRenderer {
     /// targets. Override with [`Self::set_srgb_blend`].
     ///
     /// ```no_run
-    /// # fn demo(device: &wgpu::Device) {
+    /// # fn demo(device: &rune_gpu::Device) {
     /// use rune_media::native_surface::SurfaceRenderer;
     ///
-    /// let srgb = SurfaceRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+    /// let srgb = SurfaceRenderer::new(device, rune_gpu::TextureFormat::Rgba8Unorm);
     /// assert!(srgb.srgb_blend());
-    /// let linear = SurfaceRenderer::new(device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    /// let linear = SurfaceRenderer::new(device, rune_gpu::TextureFormat::Rgba8UnormSrgb);
     /// assert!(!linear.srgb_blend());
     /// # }
     /// ```
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Self {
         let layout = Self::bind_layout(device);
         let pipeline = Self::pipeline(device, &layout, format, Blend::SourceOver);
         Self::with_pipeline(device, format, layout, pipeline, Vec::new())
@@ -82,9 +82,9 @@ impl SurfaceRenderer {
     /// Windows), which on the UI thread froze a window's input and held the first picture back.
     #[doc(hidden)]
     pub fn build(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        extra: &[wgpu::TextureFormat],
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+        extra: &[rune_gpu::TextureFormat],
         done: Box<dyn FnOnce() + Send>,
     ) -> Building {
         let extra_formats = dedup_extra_formats(format, extra);
@@ -129,7 +129,7 @@ impl SurfaceRenderer {
     /// The renderer `building` made, once its pipelines are ready; a build whose thread couldn't
     /// start or exited before sending compiles here.
     #[doc(hidden)]
-    pub fn finish(device: &wgpu::Device, building: &Building) -> Option<Self> {
+    pub fn finish(device: &rune_gpu::Device, building: &Building) -> Option<Self> {
         #[cfg(target_arch = "wasm32")]
         {
             let mut renderer = Self::new(device, building.format);
@@ -174,18 +174,18 @@ impl SurfaceRenderer {
     }
 
     fn with_pipeline(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        layout: wgpu::BindGroupLayout,
-        pipeline: wgpu::RenderPipeline,
-        extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+        layout: rune_gpu::BindGroupLayout,
+        pipeline: rune_gpu::RenderPipeline,
+        extra: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     ) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
-        let timing_pool = device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| {
+        let timing_pool = device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY).then(|| {
             Arc::new(TimingPool {
-                queries: device.create_query_set(&wgpu::QuerySetDescriptor {
+                queries: device.create_query_set(&rune_gpu::QuerySetDescriptor {
                     label: Some("video frame timestamps"),
-                    ty: wgpu::QueryType::Timestamp,
+                    ty: rune_gpu::QueryType::Timestamp,
                     count: TIMING_SLOTS * 2,
                 }),
                 free: std::sync::Mutex::new((0..TIMING_SLOTS).map(|i| i * 2).collect()),
@@ -198,20 +198,20 @@ impl SurfaceRenderer {
         let resolves = Arc::new(completion::Parked::default());
         #[cfg(not(target_arch = "wasm32"))]
         let completion = completion::CompletionSlot::new(device.clone(), resolves.clone());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("video linear"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: rune_gpu::FilterMode::Linear,
+            min_filter: rune_gpu::FilterMode::Linear,
             ..Default::default()
         });
-        let sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+        let sampler_nearest = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("video nearest"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            address_mode_u: rune_gpu::AddressMode::ClampToEdge,
+            address_mode_v: rune_gpu::AddressMode::ClampToEdge,
+            address_mode_w: rune_gpu::AddressMode::ClampToEdge,
+            mag_filter: rune_gpu::FilterMode::Nearest,
+            min_filter: rune_gpu::FilterMode::Nearest,
+            mipmap_filter: rune_gpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
         Self {
@@ -242,7 +242,7 @@ impl SurfaceRenderer {
             punch: None,
             #[cfg(not(target_arch = "wasm32"))]
             punch_building: None,
-            srgb_blend: matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm),
+            srgb_blend: matches!(format, rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm),
             edr_headroom: 1.0,
             staging: None,
             #[cfg(test)]
@@ -250,15 +250,15 @@ impl SurfaceRenderer {
         }
     }
 
-    pub(super) fn bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    pub(super) fn bind_layout(device: &rune_gpu::Device) -> rune_gpu::BindGroupLayout {
+        device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("video"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
+                rune_gpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
+                    visibility: rune_gpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: rune_gpu::BindingType::Buffer {
+                        ty: rune_gpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
@@ -266,21 +266,21 @@ impl SurfaceRenderer {
                 },
                 texture_entry(1),
                 texture_entry(2),
-                wgpu::BindGroupLayoutEntry {
+                rune_gpu::BindGroupLayoutEntry {
                     binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    visibility: rune_gpu::ShaderStages::FRAGMENT,
+                    ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
         })
     }
 
-    fn pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, blend: Blend) -> wgpu::RenderPipeline {
+    fn pipeline(device: &rune_gpu::Device, layout: &rune_gpu::BindGroupLayout, format: rune_gpu::TextureFormat, blend: Blend) -> rune_gpu::RenderPipeline {
         Self::pipeline_with(device, layout, format, blend_state(blend))
     }
 
-    fn pipeline_with(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, blend: wgpu::BlendState) -> wgpu::RenderPipeline {
+    fn pipeline_with(device: &rune_gpu::Device, layout: &rune_gpu::BindGroupLayout, format: rune_gpu::TextureFormat, blend: rune_gpu::BlendState) -> rune_gpu::RenderPipeline {
         #[cfg(target_os = "windows")]
         if let Some(pipeline) = crate::native_surface::dxbc::pipeline(device, |vertex, fragment| Self::make_pipeline(device, layout, format, blend, vertex, fragment)) {
             return pipeline;
@@ -288,11 +288,11 @@ impl SurfaceRenderer {
         Self::wgsl_pipeline(device, layout, format, blend)
     }
 
-    fn wgsl_pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, blend: wgpu::BlendState) -> wgpu::RenderPipeline {
+    fn wgsl_pipeline(device: &rune_gpu::Device, layout: &rune_gpu::BindGroupLayout, format: rune_gpu::TextureFormat, blend: rune_gpu::BlendState) -> rune_gpu::RenderPipeline {
         crate::native_surface::metal::register_builtin_library();
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("video"),
-            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
+            source: rune_gpu::ShaderSource::Wgsl(WGSL.into()),
         });
         Self::make_pipeline(device, layout, format, blend, &shader, &shader)
     }
@@ -301,44 +301,44 @@ impl SurfaceRenderer {
     /// freshness test, which take the HLSL wgpu logs while it compiles.
     #[cfg(target_os = "windows")]
     #[doc(hidden)]
-    pub fn compile_wgsl_now(device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn compile_wgsl_now(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         let layout = Self::bind_layout(device);
         drop(Self::wgsl_pipeline(device, &layout, format, blend_state(Blend::SourceOver)));
     }
 
     fn make_pipeline(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        format: wgpu::TextureFormat,
-        blend: wgpu::BlendState,
-        vertex: &wgpu::ShaderModule,
-        fragment: &wgpu::ShaderModule,
-    ) -> wgpu::RenderPipeline {
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::BindGroupLayout,
+        format: rune_gpu::TextureFormat,
+        blend: rune_gpu::BlendState,
+        vertex: &rune_gpu::ShaderModule,
+        fragment: &rune_gpu::ShaderModule,
+    ) -> rune_gpu::RenderPipeline {
+        let pl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
             label: Some("video"),
             bind_group_layouts: &[Some(layout)],
             immediate_size: 0,
         });
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
             label: Some("video"),
             layout: Some(&pl),
-            vertex: wgpu::VertexState {
+            vertex: rune_gpu::VertexState {
                 module: vertex,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            primitive: rune_gpu::PrimitiveState { topology: rune_gpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
             depth_stencil: None,
             multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(rune_gpu::FragmentState {
                 module: fragment,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
+                targets: &[Some(rune_gpu::ColorTargetState {
                     format,
                     blend: Some(blend),
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: rune_gpu::ColorWrites::ALL,
                 })],
             }),
             multiview_mask: None,
@@ -347,19 +347,19 @@ impl SurfaceRenderer {
     }
 
     #[doc(hidden)]
-    pub fn has_format(&self, format: wgpu::TextureFormat) -> bool {
+    pub fn has_format(&self, format: rune_gpu::TextureFormat) -> bool {
         format == self.format || self.extra.iter().any(|(f, _)| *f == format)
     }
 
     #[doc(hidden)]
-    pub fn ensure_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn ensure_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         if !self.has_format(format) {
             self.extra.push((format, Self::pipeline(device, &self.layout, format, Blend::SourceOver)));
         }
     }
 
     #[doc(hidden)]
-    pub fn add_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) -> bool {
+    pub fn add_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> bool {
         if self.has_format(format) {
             return false;
         }
@@ -368,7 +368,7 @@ impl SurfaceRenderer {
     }
 
     #[doc(hidden)]
-    pub fn add_plus_lighter(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn add_plus_lighter(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         if self.additive.as_ref().is_none_or(|(f, _)| *f != format) {
             self.additive = Some((format, Self::pipeline(device, &self.layout, format, Blend::PlusLighter)));
         }

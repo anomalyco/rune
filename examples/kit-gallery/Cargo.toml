@@ -18,7 +18,7 @@ rune-theme-opencode = { workspace = true }
 wasm-bindgen = { workspace = true }
 
 [dev-dependencies]
-wgpu = { workspace = true }
+rune-gpu = { workspace = true }
 
 [lints]
 workspace = true

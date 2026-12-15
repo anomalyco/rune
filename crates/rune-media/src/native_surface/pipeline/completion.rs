@@ -152,7 +152,7 @@ impl<T> Parked<T> {
 
 /// A frame's timestamp resolve and the queue it goes to, held weakly: a renderer that is gone
 /// resolves nothing.
-pub(crate) type Resolve = (std::sync::Weak<wgpu::Queue>, wgpu::CommandBuffer);
+pub(crate) type Resolve = (std::sync::Weak<rune_gpu::Queue>, rune_gpu::CommandBuffer);
 
 impl Parked<Resolve> {
     /// Submits the parked resolves unless a surface is being configured; true when none is left.
@@ -179,7 +179,7 @@ impl Drop for ExitGuard {
     }
 }
 
-/// Background thread that polls a `wgpu::Device` after video submissions so completion callbacks
+/// Background thread that polls a `rune_gpu::Device` after video submissions so completion callbacks
 /// fire even after the window goes idle, and stops cleanly before the device is torn down.
 pub(crate) struct CompletionWorker {
     wake: CompletionWake,
@@ -190,20 +190,20 @@ impl CompletionWorker {
     /// Polls `device` after each wakeup, and submits the resolves a surface configure kept
     /// back (`Parked`) once it may: while one is still parked the device counts as busy, so the
     /// worker comes back for it instead of going idle.
-    pub(crate) fn spawn(device: wgpu::Device, resolves: Arc<Parked<Resolve>>) -> Self {
+    pub(crate) fn spawn(device: rune_gpu::Device, resolves: Arc<Parked<Resolve>>) -> Self {
         Self::spawn_with(move || {
             let submitted = resolves.submit();
-            let status = rune_gpu::health::poll(&device, wgpu::PollType::Poll)?;
+            let status = rune_gpu::health::poll(&device, rune_gpu::PollType::Poll)?;
             Ok(if submitted {
                 status
             } else {
-                wgpu::PollStatus::Poll
+                rune_gpu::PollStatus::Poll
             })
         })
     }
 
     pub(crate) fn spawn_with(
-        mut poll: impl FnMut() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>
+        mut poll: impl FnMut() -> Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>
         + Send
         + 'static,
     ) -> Self {
@@ -218,7 +218,7 @@ impl CompletionWorker {
         let spawned = std::thread::Builder::new()
             .name("rune-video-completion".into())
             .spawn(move || {
-                // Declared first so `poll` (and the `wgpu::Device` it owns) drops before
+                // Declared first so `poll` (and the `rune_gpu::Device` it owns) drops before
                 // `ExitGuard::drop` transitions to `Stopped` and notifies waiters.
                 let _exit = ExitGuard(worker_shared.clone());
                 run_loop(&worker_shared, &mut poll);
@@ -383,13 +383,13 @@ impl Drop for CompletionWorker {
 /// [`Self::wake`] or [`Self::waker`] call, and stops/joins the idle worker on
 /// [`Self::retire_when_idle`], [`Self::stop`], or [`Drop`].
 pub(crate) struct CompletionSlot {
-    device: wgpu::Device,
+    device: rune_gpu::Device,
     resolves: Arc<Parked<Resolve>>,
     worker: Mutex<Option<CompletionWorker>>,
 }
 
 impl CompletionSlot {
-    pub(crate) fn new(device: wgpu::Device, resolves: Arc<Parked<Resolve>>) -> Self {
+    pub(crate) fn new(device: rune_gpu::Device, resolves: Arc<Parked<Resolve>>) -> Self {
         Self {
             device,
             resolves,
@@ -539,7 +539,7 @@ pub(crate) fn step_backoff(state: &mut BackoffState, event: BackoffEvent) -> Bac
 
 fn run_loop(
     shared: &Shared,
-    poll: &mut impl FnMut() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
+    poll: &mut impl FnMut() -> Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>,
 ) {
     // Nonblocking poll releases wgpu's snatch lock before sleeping. A fence wait here
     // would keep that read lock and serialize queue.present's write lock behind GPU work.
@@ -567,7 +567,7 @@ fn run_loop(
         let _ = step_backoff(&mut backoff, BackoffEvent::Reset);
         loop {
             match poll() {
-                Ok(wgpu::PollStatus::QueueEmpty) => {
+                Ok(rune_gpu::PollStatus::QueueEmpty) => {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                     match state.signal {
                         Signal::Stopped => return,
