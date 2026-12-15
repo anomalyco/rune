@@ -14,7 +14,8 @@ use crate::bundle::config::{
     resolve_bundle_config_with_env, validate_bundle_id, validate_url_scheme, validate_xml_text,
 };
 use crate::bundle::linux::{
-    build_appimagetool_command, render_deb_control, render_desktop_entry, semver_to_debian_version,
+    DEFAULT_APPIMAGE_ICON_PNG, build_appimagetool_command, render_deb_control,
+    render_desktop_entry, semver_to_debian_version, stage_appdir,
 };
 use crate::bundle::macos::{
     MacSignMode, NotaryAuth, assemble_app_bundle_for_host, build_actool_command,
@@ -846,19 +847,57 @@ fn icon_composer_bundle_is_safely_ignored_on_windows_and_linux_targets() {
     assert!(manifest.contains("<Logo>Assets\\AppIcon.png</Logo>"));
     assert!(!manifest.contains("AppIcon.icon"));
 
-    // Linux FHS skips `.icon` directories without copying them into hicolor icons.
+    // Linux FHS & AppDir treat `.icon` identically to `icon: None`.
     let lin_out = td.path().join("out-linux");
     let lin_cfg = resolve(BundleArgs {
         target: Some("x86_64-unknown-linux-gnu".to_string()),
-        bin_path: Some(fake_bin),
+        bin_path: Some(fake_bin.clone()),
         out_dir: Some(lin_out.clone()),
         id: Some("com.example.prism".to_string()),
         icon: Some(icon_dir),
         formats: vec![BundleFormat::LinuxDir],
         ..BundleArgs::default()
     });
+    let iconless_lin = resolve(BundleArgs {
+        target: Some("x86_64-unknown-linux-gnu".to_string()),
+        bin_path: Some(fake_bin),
+        out_dir: Some(td.path().join("out-linux-none")),
+        id: Some("com.example.prism".to_string()),
+        formats: vec![BundleFormat::LinuxDir],
+        ..BundleArgs::default()
+    });
+    let fhs_desktop = render_desktop_entry(&lin_cfg).unwrap();
+    assert_eq!(fhs_desktop, render_desktop_entry(&iconless_lin).unwrap());
+    assert!(!fhs_desktop.contains("Icon="));
     execute_bundle_for_host(&lin_cfg, BundleTargetOs::Linux).unwrap();
-    assert!(!lin_out.join("prism-linux-x86_64/usr/share/icons").exists());
+    let linux_dir = lin_out.join("prism-linux-x86_64");
+    assert!(!linux_dir.join("usr/share/icons").exists());
+
+    let appdir = td.path().join("prism.AppDir");
+    stage_appdir(&lin_cfg, &linux_dir, &appdir).unwrap();
+    assert!(!appdir.join("com.example.prism.icon").exists());
+    assert_eq!(fs::read(appdir.join("com.example.prism.png")).unwrap(), DEFAULT_APPIMAGE_ICON_PNG);
+    assert!(
+        fs::read_to_string(appdir.join("com.example.prism.desktop"))
+            .unwrap()
+            .contains("Icon=com.example.prism\n")
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn parse_actool_major_version(stdout: &str) -> Option<u32> {
+    stdout
+        .split("<key>short-bundle-version</key>")
+        .nth(1)?
+        .split("<string>")
+        .nth(1)?
+        .split("</string>")
+        .next()?
+        .trim()
+        .split('.')
+        .next()?
+        .parse::<u32>()
+        .ok()
 }
 
 #[cfg(target_os = "macos")]
@@ -870,14 +909,10 @@ fn actool_supports_icon_composer() -> bool {
         return false;
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout
-        .split("<key>short-bundle-version</key>")
-        .nth(1)
-        .and_then(|s| s.split("<string>").nth(1))
-        .and_then(|s| s.split("</string>").next())
-        .and_then(|v| v.trim().split('.').next())
-        .and_then(|major| major.parse::<u32>().ok())
-        .is_some_and(|major| major >= 26)
+    let major = parse_actool_major_version(&stdout).unwrap_or_else(|| {
+        panic!("xcrun actool --version exited 0 with unrecognized output format:\n{stdout}")
+    });
+    major >= 26
 }
 
 #[cfg(target_os = "macos")]
