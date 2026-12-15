@@ -416,11 +416,9 @@ impl VirtualList {
             let effective_offset = (!(skip_anchor_on_reorder && all_existed))
                 .then_some(offset)
                 .flatten();
-            let anchor = if !self.no_anchor {
-                effective_offset.and_then(|o| self.first_visible_in_viewport(o, &survives))
-            } else {
-                None
-            };
+            let anchor = effective_offset
+                .filter(|&o| self.anchors_at(o))
+                .and_then(|o| self.first_visible_in_viewport(o, &survives));
             let held = if !same_order {
                 if let Some(o) = effective_offset {
                     anchor.is_some() || self.any_visible_in_viewport(o, &survives)

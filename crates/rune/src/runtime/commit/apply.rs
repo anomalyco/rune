@@ -195,6 +195,7 @@ impl RuntimeCore {
         let mut skip_spans = std::mem::take(&mut self.commit.memo.skip_scratch);
         self.commit.clean_apply_spans_with_summary(
             &self.tree, &self.scene, &self.motion, &live_by_id, Some(&next_summary), &scratch.entering_ids, assume_old_present, old_present_len,
+            eager_scroll_culls.as_deref().unwrap_or(&[]),
             &nodes, &memo_reused, can_skip_apply && fit_ride == 0.0, |i| self.reorder_jump(&nodes, i), &mut skip_spans,
         );
         let unseen_needed = tracing || !instant || !live_by_id.is_empty() || !next_summary.instant_animated.is_empty()
@@ -331,7 +332,14 @@ impl RuntimeCore {
             }).copied();
             let lands = instant || nodes[i].instant_changes() || hidden_snap;
             let layout_instant = lands || row_like || tx.relayout || is_virtual
-                || old.is_some_and(|o| self.tree.nodes[o].deferred_offscreen())
+                || old.is_some_and(|o| {
+                    self.tree.nodes[o].deferred_offscreen()
+                        || self
+                            .tree
+                            .nodes
+                            .get(o + 1)
+                            .is_some_and(|c| c.parent() == Some(o) && c.deferred_offscreen())
+                })
                 || (!self.tree.aspect_snap.is_empty() && self.tree.aspect_snap.contains(&id));
 
             let existing_slot = self.scene.slot_of(id);

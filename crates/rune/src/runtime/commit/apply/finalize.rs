@@ -173,14 +173,15 @@ impl RuntimeCore {
             && is_same_id_topo(&old_nodes, &nodes, &memo_reused);
         if same_id_topo {
             let clean_epochs_proven = self.paint.keep.matches_cur_nodes_gen(prev_nodes_gen)
-                && kind == relayout::CommitKind::Rebuild
+                && matches!(
+                    kind,
+                    relayout::CommitKind::Rebuild | relayout::CommitKind::Relayout
+                )
                 && !self.tree.node_index.last_solve_bumped_reused_epoch()
                 && prev_summary_valid
                 && scratch.prev_summary.node_lists.live.is_empty()
                 && next_summary.node_lists.live.is_empty()
-                && self.motion.reflow_widths.is_empty()
-                && self.commit.eager_scroll_cull.is_empty()
-                && eager_scroll_culls.as_ref().is_none_or(Vec::is_empty);
+                && self.motion.reflow_widths.is_empty();
             self.paint.keep.note_same_id_topo(
                 prev_nodes_gen,
                 self.tree.nodes_gen(),
@@ -347,10 +348,11 @@ impl RuntimeCore {
         self.commit.commit_gen = self.commit.commit_gen.wrapping_add(1);
         match eager_scroll_culls {
             Some(culls) => self.commit.eager_scroll_cull.set(culls),
-            None => self
-                .commit
-                .eager_scroll_cull
-                .prune_for_nodes(&self.tree.node_index, present_len),
+            None => self.commit.eager_scroll_cull.prune_for_nodes(
+                &self.tree.node_index,
+                &self.tree.nodes,
+                present_len,
+            ),
         }
         self.sync_virtual_scroll_owners(present_len);
         let scroll_indices = std::mem::take(&mut self.commit.apply_scratch.prev_summary.scroll);

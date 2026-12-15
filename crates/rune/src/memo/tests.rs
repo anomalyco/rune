@@ -524,6 +524,62 @@ fn digest_hashes_input_in_a_single_pass_with_distinct_lanes() {
     assert_ne!((h1, h2), digest(&"other-memo-digest"));
 }
 
+#[test]
+fn track_generation_invalidates_memo_without_arming_clock_generation_watch() {
+    struct App {
+        gen_cell: Rc<Cell<u64>>,
+        builds: Rc<Cell<usize>>,
+        tick: u32,
+    }
+    fn app_view(s: &App, _: &mut Cx<App>) -> El {
+        col().size(200.0, 120.0).children([
+            memo("ext", 0u32, || {
+                s.builds.set(s.builds.get() + 1);
+                track_generation(&s.gen_cell);
+                text(format!("gen {}", s.gen_cell.get())).key("ext-text")
+            }),
+            text(format!("tick {}", s.tick)).key("tick"),
+        ])
+    }
+
+    let gen_cell = Rc::new(Cell::new(0));
+    let builds = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(
+        App { gen_cell: Rc::clone(&gen_cell), builds: Rc::clone(&builds), tick: 0 },
+        app_view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(builds.get(), 1);
+    assert!(!rt.core().clock_generation_read(), "track_generation must not set clock_generation_read");
+    assert!(!rt.core().wants_clock_watch(), "track_generation must not arm OS clock watch");
+
+    // Reusing the memo must replay Read::ExternalGeneration without marking replayed.clock_generation.
+    rt.state.tick += 1;
+    commit(&mut rt);
+    assert_eq!(builds.get(), 1, "unchanged generation cell must reuse memo");
+    assert!(!rt.core().clock_generation_read(), "reused memo must not mark replayed.clock_generation");
+    assert!(!rt.core().wants_clock_watch(), "reused memo must not arm OS clock watch");
+
+    // Advancing the external generation cell must invalidate the memo cleanly.
+    gen_cell.set(1);
+    rt.state.tick += 1;
+    commit(&mut rt);
+    assert_eq!(builds.get(), 2, "advancing generation cell must rebuild memo");
+    assert!(!rt.core().clock_generation_read(), "rebuilt memo must not mark clock_generation_read");
+    assert!(!rt.core().wants_clock_watch(), "rebuilt memo must not arm OS clock watch");
+
+    // Directly confirm replay_cx leaves replayed.clock_generation == false.
+    let mut replayed = Replayed::default();
+    let reads = Reads {
+        cx: vec![reads::Read::ExternalGeneration(Rc::clone(&gen_cell), 1)],
+        ..Reads::default()
+    };
+    reads.replay_cx(&mut replayed);
+    assert!(!replayed.clock_generation, "ExternalGeneration replay must not set replayed.clock_generation");
+}
+
 /// `cargo test -p rune --profile perf --lib memo_build_time -- --ignored --nocapture`
 #[test]
 #[ignore]

@@ -311,3 +311,94 @@ fn legacy_scroll_bar_impl_without_xy_methods_compiles_and_falls_back_to_vertical
     assert!((find_thumb(&rt, "scroll-bar").rect[2] - 9.0).abs() < 0.5);
     assert!(rt.elements().into_iter().all(|e| e.key.as_deref() != Some("scroll-bar-x")));
 }
+
+#[test]
+fn top_and_start_edge_scroll_bars_anchor_hit_test_and_skip_pose_chrome() {
+    fn top_view(_: &(), _: &mut rune::Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let style = ScrollBarStyle::from_kit(&k).top();
+        col().size(200.0, 60.0).child(
+            col()
+                .key("scroll")
+                .w_full()
+                .h(60.0)
+                .scroll_x()
+                .child(el().key("wide").size(800.0, 40.0))
+                .scroll_bar_styled(style),
+        )
+    }
+
+    let mut rt = rune::Runtime::new((), top_view, (200.0, 60.0), rune::Env::new(true, 1.0));
+    rt.set_system_scroll_bars(ScrollBars::Always);
+    frames(&mut rt, 2);
+    let track = find_track(&rt, "scroll-bar");
+    let thumb = find_thumb(&rt, "scroll-bar");
+    assert_eq!(track.rect, [INSET, 0.0, 200.0 - 2.0 * INSET, TRACK]);
+    assert!((thumb.rect[1] - EDGE).abs() < 0.5, "top() thumb sits EDGE from top: {:?}", thumb.rect);
+
+    // Dragging the top-edge thumb right scrolls horizontally.
+    let (tx, ty) = (thumb.rect[0] + thumb.rect[2] * 0.5, thumb.rect[1] + thumb.rect[3] * 0.5);
+    rt.pointer_move(tx, ty);
+    rt.pointer_down(tx, ty);
+    rt.pointer_move(tx + 80.0, ty);
+    rt.pointer_up(tx + 80.0, ty);
+    frames(&mut rt, 2);
+    assert!(find_thumb(&rt, "scroll-bar").rect[0] > thumb.rect[0] + 10.0);
+
+    // Start-edge vertical bar anchors at x = 0 in LTR and opts out of PoseOnly vertical fast path.
+    let k = Kit::neutral(true);
+    let native_start = ScrollBarStyle::native(k.c.border_muted, k.c.border_strong).start_edge();
+    assert!(!native_start.is_certified_vertical_native());
+
+    fn start_vert_view(_: &(), _: &mut rune::Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let style = ScrollBarStyle::from_kit(&k).start_edge().always_visible();
+        col().size(200.0, 120.0).child(
+            col()
+                .key("scroll")
+                .w_full()
+                .h(120.0)
+                .scroll(rune::ScrollSpec::default())
+                .child(el().key("tall").size(180.0, 600.0))
+                .scroll_bar_styled(style),
+        )
+    }
+    let mut vrt = rune::Runtime::new((), start_vert_view, (200.0, 120.0), rune::Env::new(true, 1.0));
+    frames(&mut vrt, 2);
+    assert_eq!(find_track(&vrt, "scroll-bar").rect, [0.0, INSET, TRACK, 120.0 - 2.0 * INSET]);
+
+    // Two-axis corner clearance when horizontal uses top() and/or vertical uses start_edge():
+    // tracks never overlap in the shared corner.
+    fn xy_start_edges(v_start: &bool, _: &mut rune::Cx<bool>) -> El {
+        let k = Kit::neutral(true);
+        let v = if *v_start { ScrollBarStyle::from_kit(&k).start_edge() } else { ScrollBarStyle::from_kit(&k) };
+        let h = ScrollBarStyle::from_kit(&k).top();
+        col().size(200.0, 120.0).child(
+            col()
+                .key("scroll")
+                .w_full()
+                .h(120.0)
+                .scroll_xy()
+                .child(el().key("canvas").size(800.0, 600.0))
+                .scroll_bars_xy_styled(v, h),
+        )
+    }
+
+    // Top + right: vertical shifts down past top bar, horizontal stops left of right bar.
+    let mut tr = rune::Runtime::new(false, xy_start_edges, (200.0, 120.0), rune::Env::new(true, 1.0));
+    tr.set_system_scroll_bars(ScrollBars::Always);
+    frames(&mut tr, 2);
+    let vt = find_track(&tr, "scroll-bar").rect;
+    let ht = find_track(&tr, "scroll-bar-x").rect;
+    assert!(vt[1] >= ht[1] + ht[3], "vertical track starts below top bar: vt={vt:?}, ht={ht:?}");
+    assert!(ht[0] + ht[2] <= vt[0], "top bar stops before right bar: vt={vt:?}, ht={ht:?}");
+
+    // Top + left: vertical shifts down past top bar, horizontal shifts right past left bar.
+    let mut tl = rune::Runtime::new(true, xy_start_edges, (200.0, 120.0), rune::Env::new(true, 1.0));
+    tl.set_system_scroll_bars(ScrollBars::Always);
+    frames(&mut tl, 2);
+    let vt = find_track(&tl, "scroll-bar").rect;
+    let ht = find_track(&tl, "scroll-bar-x").rect;
+    assert!(vt[1] >= ht[1] + ht[3], "left bar starts below top bar: vt={vt:?}, ht={ht:?}");
+    assert!(ht[0] >= vt[0] + vt[2], "top bar starts right of left bar: vt={vt:?}, ht={ht:?}");
+}

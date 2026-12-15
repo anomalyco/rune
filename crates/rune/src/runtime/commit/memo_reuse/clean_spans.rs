@@ -123,6 +123,38 @@ fn push_clean_span(out: &mut Vec<CleanApplySpan>, new_start: usize, old_start: u
 }
 
 impl CommitState {
+    /// Whether `ni` (mapped from `oi`) is an unpinned offscreen `DEFERRED_OFFSCREEN` row root
+    /// whose vertical geometry `(x, y, h)` stayed bit-identical while only width changed.
+    /// `materialize_row_in_place` lands the row's exact `Scene` frame when it enters view, so
+    /// skipping width-only offscreen row updates keeps `apply` and `PaintKeep` `O(visible)`.
+    #[inline]
+    fn deferred_offscreen_width_only_row(
+        offscreen_run: Option<(usize, usize)>,
+        nodes: &[Node],
+        old_nodes: &[Node],
+        ni: usize,
+        oi: usize,
+    ) -> bool {
+        let Some((rs, re)) = offscreen_run else {
+            return false;
+        };
+        if ni < rs || ni >= re {
+            return false;
+        }
+        let (new_n, old_n) = (&nodes[ni], &old_nodes[oi]);
+        !new_n.deferred_offscreen()
+            && !old_n.deferred_offscreen()
+            && new_n.local.x.to_bits() == old_n.local.x.to_bits()
+            && new_n.local.y.to_bits() == old_n.local.y.to_bits()
+            && new_n.local.h.to_bits() == old_n.local.h.to_bits()
+            && nodes
+                .get(ni + 1)
+                .is_some_and(|c| c.parent() == Some(ni) && c.deferred_offscreen())
+            && old_nodes
+                .get(oi + 1)
+                .is_some_and(|c| c.parent() == Some(oi) && c.deferred_offscreen())
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline]
     fn node_clean_for_apply(
@@ -131,8 +163,10 @@ impl CommitState {
         motion: &tracks::MotionState,
         live_rows: &HashMap<NodeId, row_reorder::LiveRow>,
         entering_ids: &HashSet<NodeId>,
-        new_n: &Node,
-        old_n: &Node,
+        nodes: &[Node],
+        ni: usize,
+        oi: usize,
+        allow_width_diff: bool,
         any_animating: bool,
         assume_present: bool,
         has_entering: bool,
@@ -142,12 +176,28 @@ impl CommitState {
         span_has_matched_or_loop: bool,
         span_has_reveal_text: bool,
     ) -> bool {
+        let (new_n, old_n) = (&nodes[ni], &tree.nodes[oi]);
         if new_n.id != old_n.id
-            || new_n.local != old_n.local
+            || (!allow_width_diff && new_n.local != old_n.local)
             || new_n.hidden() != old_n.hidden()
             || new_n.deferred_offscreen() != old_n.deferred_offscreen()
             || old_n.group_fade()
             || new_n.vis_flags.ride_trailing()
+        {
+            return false;
+        }
+        // A deferred-offscreen row root may have deferred its width update in `Scene` while
+        // offscreen; if its children wake up (even inside an ancestor `ReusedSpan` where this
+        // row root is not a top-level `is_sib_root`), never skip it so `apply` lands its exact
+        // `Scene` frame (`layout_instant = true`).
+        if !old_n.deferred_offscreen()
+            && tree
+                .nodes
+                .get(oi + 1)
+                .is_some_and(|c| c.deferred_offscreen() && c.parent() == Some(oi))
+            && !nodes
+                .get(ni + 1)
+                .is_some_and(|c| c.deferred_offscreen() && c.parent() == Some(ni))
         {
             return false;
         }
@@ -228,6 +278,7 @@ impl CommitState {
             &empty_entering,
             false,
             0,
+            &[],
             nodes,
             reused,
             can_skip,
@@ -247,6 +298,7 @@ impl CommitState {
         entering_ids: &HashSet<NodeId>,
         assume_old_present: bool,
         prev_present_len: usize,
+        eager_culls: &[super::super::eager_scroll_cull::EagerCullViewport],
         nodes: &[Node],
         reused: &[ReusedSpan],
         can_skip: bool,
@@ -263,6 +315,8 @@ impl CommitState {
         let has_live_rows = !live_rows.is_empty();
         let has_flights = !motion.flying.is_empty();
         let has_aspect_snap = !tree.aspect_snap.is_empty();
+        let has_culls = !eager_culls.is_empty();
+        let mut offscreen_run: Option<(usize, usize)> = None;
         for span in reused {
             if !span.same_path
                 || span.len == 0
@@ -309,6 +363,35 @@ impl CommitState {
                     .filter(|&p| nodes[p].virtual_list())
                     .and_then(|p| self.virtuals.get(nodes[p].path.as_str()))
                     .is_some_and(crate::el::virtual_list::VirtualList::replaced_view);
+            if has_culls
+                && offscreen_run.is_none_or(|(rs, re)| span.new_start < rs || span.new_start >= re)
+            {
+                offscreen_run = eager_culls
+                    .iter()
+                    .find_map(|c| c.unpinned_offscreen_run_at(nodes, span.new_start));
+            }
+            let root_deferred_width_only = Self::deferred_offscreen_width_only_row(
+                offscreen_run,
+                nodes,
+                &tree.nodes,
+                span.new_start,
+                span.old_start,
+            );
+            let root_resting = if root_deferred_width_only {
+                if !any_animating && span_assume_present && !has_entering {
+                    debug_assert!(scene.get(r_new.id, prop::FRAME).is_some_and(|r| {
+                        r.x == scene_rect.x && r.y == scene_rect.y && r.h == scene_rect.h
+                    }));
+                    true
+                } else {
+                    !scene.store().is_animating(r_new.id, prop::FRAME)
+                        && scene.get(r_new.id, prop::FRAME).is_some_and(|r| {
+                            r.x == scene_rect.x && r.y == scene_rect.y && r.h == scene_rect.h
+                        })
+                }
+            } else {
+                scene.is_resting_at(r_new.id, scene_rect)
+            };
             let root_clean = !parent_replaced_view
                 && parent_top_clean
                 && root_parent_same
@@ -318,8 +401,10 @@ impl CommitState {
                     motion,
                     live_rows,
                     entering_ids,
-                    r_new,
-                    r_old,
+                    nodes,
+                    span.new_start,
+                    span.old_start,
+                    root_deferred_width_only,
                     any_animating,
                     span_assume_present,
                     has_entering,
@@ -332,7 +417,7 @@ impl CommitState {
                 && (self.virtuals.is_empty()
                     || !r_new.virtual_list()
                     || !self.virtuals.contains_key(r_new.path.as_str()))
-                && scene.is_resting_at(r_new.id, scene_rect)
+                && root_resting
                 && (motion.stacks.is_empty() || reorder_jump(span.new_start) == 0.0);
             // While any matched flight is active, avoid skipping ancestors of a flying node so
             // `slid[parent] -> slid[child]` propagation in `apply` stays intact.
@@ -355,9 +440,26 @@ impl CommitState {
             for k in 1..span.len {
                 let ni = span.new_start + k;
                 let oi = span.old_start + k;
+                let is_sib_root = nodes[ni].parent() == span_parent;
+                if has_culls
+                    && is_sib_root
+                    && offscreen_run.is_none_or(|(rs, re)| ni < rs || ni >= re)
+                {
+                    offscreen_run = eager_culls
+                        .iter()
+                        .find_map(|c| c.unpinned_offscreen_run_at(nodes, ni));
+                }
+                let sib_deferred_width_only = is_sib_root
+                    && Self::deferred_offscreen_width_only_row(
+                        offscreen_run,
+                        nodes,
+                        &tree.nodes,
+                        ni,
+                        oi,
+                    );
                 // Coalesced multi-sibling spans have additional top-level sibling roots sharing
                 // `span_parent`; validate them with the same resting/replaced_view root guards.
-                let sib_root_ok = if nodes[ni].parent() == span_parent {
+                let sib_root_ok = if is_sib_root {
                     !parent_replaced_view
                         && parent_top_clean
                         && root_parent_same
@@ -369,7 +471,23 @@ impl CommitState {
                             let sib_rect = span_parent.map_or(nodes[ni].local, |p| {
                                 self.growth_scene_rect(nodes, p, nodes[ni].local)
                             });
-                            scene.is_resting_at(nodes[ni].id, sib_rect)
+                            if sib_deferred_width_only {
+                                if !any_animating && span_assume_present && !has_entering {
+                                    debug_assert!(scene.get(nodes[ni].id, prop::FRAME).is_some_and(
+                                        |r| r.x == sib_rect.x && r.y == sib_rect.y && r.h == sib_rect.h
+                                    ));
+                                    true
+                                } else {
+                                    !scene.store().is_animating(nodes[ni].id, prop::FRAME)
+                                        && scene.get(nodes[ni].id, prop::FRAME).is_some_and(|r| {
+                                            r.x == sib_rect.x
+                                                && r.y == sib_rect.y
+                                                && r.h == sib_rect.h
+                                        })
+                                }
+                            } else {
+                                scene.is_resting_at(nodes[ni].id, sib_rect)
+                            }
                         }
                         && (motion.stacks.is_empty() || reorder_jump(ni) == 0.0)
                 } else {
@@ -382,8 +500,10 @@ impl CommitState {
                         motion,
                         live_rows,
                         entering_ids,
-                        &nodes[ni],
-                        &tree.nodes[oi],
+                        nodes,
+                        ni,
+                        oi,
+                        sib_deferred_width_only,
                         any_animating,
                         span_assume_present,
                         has_entering,

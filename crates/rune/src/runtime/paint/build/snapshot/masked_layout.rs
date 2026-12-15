@@ -132,7 +132,7 @@ struct MaskedSnapshotGuard<'a> {
     saved_text_rows: HashMap<NodeId, (f32, f32)>,
     saved_stuck: Vec<[f32; 2]>,
     saved_sticky_frame: inh::StickyFrameTable,
-    saved_sticky_bands: Vec<(usize, f32)>,
+    saved_sticky_bands: Vec<crate::runtime::scroll::edge::StickyBand>,
     saved_ime: (Option<[f32; 4]>, crate::OptionAsAlt, crate::ImePurpose),
     saved_input_scroll: HashMap<String, f32>,
 }

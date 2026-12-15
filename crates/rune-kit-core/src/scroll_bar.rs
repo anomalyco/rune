@@ -212,6 +212,19 @@ fn bars_for_hover(slot: &RefCell<BarMap>, scope: &str, area_seg: &str) -> [Optio
 }
 
 impl ScrollBarStyle {
+    /// Places the bar along the viewport's start edge instead of its end edge: the top edge for
+    /// a horizontal bar, or the inline-start edge (left in LTR, right in RTL) for a vertical bar.
+    pub fn start_edge(mut self) -> Self {
+        self.track.start_edge = true;
+        self
+    }
+
+    /// Places a horizontal scroll bar along the viewport's top edge
+    /// (`self.horizontal().start_edge()`).
+    pub fn top(self) -> Self {
+        self.horizontal().start_edge()
+    }
+
     /// Wraps a viewport whose parent determines its width and height independently of its rows.
     /// For an inside track, the viewport is pinned to all four wrapper edges. For a gutter
     /// track, the viewport stays in flex flow so wrapper padding can reserve space beside it.
@@ -311,7 +324,12 @@ fn build_track(
         track = track.live_fill(bar.track_fill.smooth(style.track.tint));
     }
     if let Some((width, color)) = style.track_border {
-        let sides = if style.track.x { [width, 0.0, 0.0, 0.0] } else { [0.0, 0.0, 0.0, width] };
+        let sides = match (style.track.x, style.track.start_edge) {
+            (true, false) => [width, 0.0, 0.0, 0.0],
+            (true, true) => [0.0, 0.0, width, 0.0],
+            (false, false) => [0.0, 0.0, 0.0, width],
+            (false, true) => [0.0, width, 0.0, 0.0],
+        };
         track = track.border_sides(sides, color).live_border(&bar.track_border);
     }
     if style.track.arrow > 0.0 {
@@ -358,7 +376,14 @@ fn build_track(
     }
 }
 
-fn attach(style: ScrollBarStyle, key: &str, outer: El, viewport: El) -> El {
+/// Attaches a scroll bar to `viewport` inside a caller-supplied wrapper returned by
+/// `wrap_outer(viewport)` (where `viewport` remains a direct child of the wrapper keyed `key`).
+pub(crate) fn attach_in_wrapper(
+    style: ScrollBarStyle,
+    key: &str,
+    viewport: El,
+    wrap_outer: impl FnOnce(El) -> El,
+) -> El {
     let overlay = show_overlay(style.track.show);
     let jumps = rune::system_scroller_jumps();
     let key = key.to_owned();
@@ -367,27 +392,29 @@ fn attach(style: ScrollBarStyle, key: &str, outer: El, viewport: El) -> El {
         let watch = kept(area_path);
         patch.native_scroll_chrome(pose_chrome::driver(watch, overlay));
     });
-    outer
-        .bind_path(move |area_path, patch| {
-            let bar = kept(area_path);
-            bar.restyle_with_corner(style, 0.0);
-            let target = rune::child_path(area_path, &key);
-            let track = build_track(&bar, style, overlay, "scroll-bar", target, jumps);
-            let (moved, left) = (bar.clone(), bar);
-            patch
-                .on_pointer_move_any(move |p, tx| {
-                    tx.live_only();
-                    moved.note_now(tx.clock());
-                    moved.pointer(p);
-                })
-                .on_hover_change_any(move |inside, tx| {
-                    tx.live_only();
-                    left.note_now(tx.clock());
-                    left.area_hover(inside);
-                })
-                .child(track);
-        })
-        .child(viewport)
+    wrap_outer(viewport).bind_path(move |area_path, patch| {
+        let bar = kept(area_path);
+        bar.restyle_with_corner(style, 0.0);
+        let target = rune::child_path(area_path, &key);
+        let track = build_track(&bar, style, overlay, "scroll-bar", target, jumps);
+        let (moved, left) = (bar.clone(), bar);
+        patch
+            .on_pointer_move_any(move |p, tx| {
+                tx.live_only();
+                moved.note_now(tx.clock());
+                moved.pointer(p);
+            })
+            .on_hover_change_any(move |inside, tx| {
+                tx.live_only();
+                left.note_now(tx.clock());
+                left.area_hover(inside);
+            })
+            .child(track);
+    })
+}
+
+fn attach(style: ScrollBarStyle, key: &str, outer: El, viewport: El) -> El {
+    attach_in_wrapper(style, key, viewport, |v| outer.child(v))
 }
 
 fn attach_xy(vertical: ScrollBarStyle, horizontal: ScrollBarStyle, key: &str, outer: El, viewport: El) -> El {

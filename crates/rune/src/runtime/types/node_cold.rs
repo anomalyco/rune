@@ -206,7 +206,7 @@ impl crate::cold::Empty for NodeRare {
             fade: 0.0,
             fade_style: crate::el::FadeStyle::SMOOTH,
             margin: 0.0,
-            anchor: false,
+            anchor: 0,
             no_anchor: false,
             resize_proportion: false,
             x_wheel: false,

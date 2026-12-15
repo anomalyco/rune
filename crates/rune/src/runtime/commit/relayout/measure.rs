@@ -50,7 +50,7 @@ impl Measurement<'_> {
         self.mark_quiet_rows(&mut nodes);
         let mut reused = std::mem::take(&mut self.memo.reused_scratch);
         let mut split = std::mem::take(&mut self.memo.split_scratch);
-        build_relayout_spans(self.nodes, &nodes, self.virtuals, self.path_ids, self.node_index, &mut split, &mut reused);
+        build_relayout_spans(self.nodes, &nodes, self.virtuals, self.path_ids, self.node_index, self.prev_eager_culls, &mut split, &mut reused);
         self.memo.split_scratch = split;
         let root = nodes[0].taffy;
         let mut style = taffy.style(root).clone();
@@ -374,7 +374,7 @@ impl Measurement<'_> {
                 }
             }
         }
-        let cull_plan = eager_scroll_cull::prepare_cull_plan(self, &mut taffy, &mut nodes);
+        let cull_plan = eager_scroll_cull::prepare_cull_plan(self, &mut taffy, &mut nodes, reused);
         let mut applied_culls = Vec::new();
         let orig_root_style = self.content_sizing.fits_width().then(|| taffy.style(root_id).clone());
         let mut above_fit_styles = Vec::new();

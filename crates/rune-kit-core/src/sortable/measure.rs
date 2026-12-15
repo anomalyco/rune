@@ -12,7 +12,7 @@ use std::rc::Rc;
 use rune::{El, LayoutHandler, Live, ScrollPos};
 
 use super::confinement::ActionMask;
-use super::ghost::{GhostOptions, PendingGhost, clamp_ghost_window_pos};
+use super::ghost::{GhostAnchor, GhostOptions, PendingGhost, clamp_ghost_window_pos_with_grab};
 use super::layout::{SortableGroupLayout, SortableItemLayout, SortableLayout};
 use super::virtual_rows::VirtualMeasure;
 
@@ -60,6 +60,7 @@ pub(crate) struct SortableMeasure {
     ghost_rect: Live<[f32; 4]>,
     ghost_offset: Live<[f32; 2]>,
     ghost_raw_pos: Cell<Option<[f32; 2]>>,
+    ghost_drag_geom: Cell<Option<([f32; 2], [f32; 2])>>,
     ghost_locked_x: Cell<Option<f32>>,
     ghost_fallback_size: Cell<[f32; 2]>,
     ghost_last_clamped_size: Cell<[f32; 2]>,
@@ -136,6 +137,7 @@ pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
         ghost_rect: Live::new([0.0; 4]),
         ghost_offset: Live::new([0.0; 2]),
         ghost_raw_pos: Cell::new(None),
+        ghost_drag_geom: Cell::new(None),
         ghost_locked_x: Cell::new(None),
         ghost_fallback_size: Cell::new([0.0; 2]),
         ghost_last_clamped_size: Cell::new([0.0; 2]),
@@ -337,7 +339,7 @@ impl SortableMeasure {
         }
     }
 
-    fn clamp_bounds_rect(&self) -> Option<[f32; 4]> {
+    pub(crate) fn clamp_bounds_rect(&self) -> Option<[f32; 4]> {
         if self.has_viewport.get() {
             let vr = self.viewport_rect.get();
             if rect_has_size(vr) {
@@ -381,7 +383,11 @@ impl SortableMeasure {
             self.ghost_last_clamp_bounds.set(None);
             [0.0, 0.0]
         };
-        let [gx, gy] = clamp_ghost_window_pos(raw, locked_x, clamp_bounds, ghost_size, opts);
+        let (ptr, grab) = match self.ghost_drag_geom.get() {
+            Some((p, g)) => (Some(p), Some(g)),
+            None => (None, None),
+        };
+        let [gx, gy] = clamp_ghost_window_pos_with_grab(raw, ptr, grab, locked_x, clamp_bounds, ghost_size, opts);
         let host = self.effective_host_rect();
         self.ghost_offset.set([gx - host[0] + adj_x, gy - host[1] + adj_y]);
     }
@@ -484,6 +490,7 @@ impl SortableMeasure {
         self.scroll_resync_pending.set(false);
         self.last_list_drawn_rect.set(None);
         self.ghost_raw_pos.set(None);
+        self.ghost_drag_geom.set(None);
         self.ghost_locked_x.set(None);
         self.ghost_rect.set([0.0; 4]);
         self.ghost_fallback_size.set([0.0; 2]);
@@ -505,19 +512,23 @@ impl SortableMeasure {
     /// Updates [`Self::ghost_offset`] from a window-space `[x, y]` top-left position (and optional
     /// column-locked `x` origin), keeping the floating ghost glued to the pointer even during
     /// same-frame auto-scroll steps while honouring opt-in axis lock and viewport clamping.
-    pub(crate) fn update_ghost_offset(&self, ghost_window_pos: Option<[f32; 2]>, locked_x: Option<f32>) {
-        let Some([gx, gy]) = ghost_window_pos else {
+    pub(crate) fn update_ghost_offset(&self, anchor: Option<GhostAnchor>) {
+        let Some(anchor) = anchor else {
             self.ghost_raw_pos.set(None);
+            self.ghost_drag_geom.set(None);
             self.ghost_locked_x.set(None);
             return;
         };
+        let [gx, gy] = anchor.raw;
         if !gx.is_finite() || !gy.is_finite() {
             self.ghost_raw_pos.set(None);
+            self.ghost_drag_geom.set(None);
             self.ghost_locked_x.set(None);
             return;
         }
-        let lx = locked_x.filter(|x| x.is_finite());
+        let lx = anchor.locked_x.filter(|x| x.is_finite());
         self.ghost_raw_pos.set(Some([gx, gy]));
+        self.ghost_drag_geom.set(Some((anchor.pointer, anchor.grab_offset)));
         self.ghost_locked_x.set(lx);
         let (adj_x, adj_y) = self.scroll_compensation();
         self.apply_ghost_offset([gx, gy], lx, adj_x, adj_y);

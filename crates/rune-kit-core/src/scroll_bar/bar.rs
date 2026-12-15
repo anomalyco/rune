@@ -201,38 +201,28 @@ pub(super) fn offset_along(at: ScrollPos, track: f32, top: f32, min: f32, a: usi
     rune_headless::scroll_bar::offset_along(at, track, top, min, a, px)
 }
 
-/// The thumb track's length for a viewport at `at` leaving `corner` points clear at its far end
-/// (excluding any end arrow buttons), and whether a bar shows on it at all.
+/// The thumb track's length for a viewport at `at` leaving `|corner|` points clear at its far
+/// (`corner > 0`) or start (`corner < 0`) end, and whether a bar shows on it at all.
 pub(super) fn track_len_with(at: ScrollPos, t: &Track, corner: f32) -> (f32, bool) {
-    let a = t.along();
-    let len = at.viewport[a] - t.top - 2.0 * t.inset - corner - 2.0 * t.arrow;
-    rune_headless::scroll_bar::track_length(
-        at.viewport[a],
-        at.max[a],
-        t.top,
-        t.inset,
-        corner,
-        t.arrow,
-        t.min_thumb_for(len),
-    )
+    let (a, c) = (t.along(), corner.abs());
+    let len = at.viewport[a] - t.top - 2.0 * t.inset - c - 2.0 * t.arrow;
+    rune_headless::scroll_bar::track_length(at.viewport[a], at.max[a], t.top, t.inset, c, t.arrow, t.min_thumb_for(len))
 }
 
-/// Corner clearance `(vertical, horizontal)` when both bars on an [`El::scroll_xy`] viewport
-/// sit inside the viewport and overflow at the same time, so the tracks leave the bottom-end
-/// corner clear as browser and macOS scroll bars do.
+/// Signed corner clearance `(vertical, horizontal)` when both bars on an [`El::scroll_xy`]
+/// viewport sit inside and overflow: positive shortens the far end; negative shortens the start
+/// end when the perpendicular bar sits on its start edge.
 pub(super) fn resolve_corners(at: ScrollPos, v: &ScrollBarStyle, h: &ScrollBarStyle) -> (f32, f32) {
-    if v.track.gutter || h.track.gutter {
+    if v.track.gutter || h.track.gutter || !(track_len_with(at, &v.track, 0.0).1 && track_len_with(at, &h.track, 0.0).1) {
         return (0.0, 0.0);
     }
-    if !(track_len_with(at, &v.track, 0.0).1 && track_len_with(at, &h.track, 0.0).1) {
-        return (0.0, 0.0);
-    }
-    let cv = (h.strip() + h.track.end).max(0.0);
+    let cv = (h.strip() + h.track.end - if h.track.start_edge { v.track.top } else { 0.0 }).max(0.0);
     let ch = (v.strip() + v.track.end).max(0.0);
-    match (track_len_with(at, &v.track, cv).1, track_len_with(at, &h.track, ch).1) {
-        (true, true) => (cv, ch),
-        (false, true) => (cv, 0.0),
-        (true, false) | (false, false) => (0.0, ch),
+    let (sv, sh) = (if h.track.start_edge { -cv } else { cv }, if v.track.start_edge { -ch } else { ch });
+    match (track_len_with(at, &v.track, sv).1, track_len_with(at, &h.track, sh).1) {
+        (true, true) => (sv, sh),
+        (false, true) => (sv, 0.0),
+        (true, false) | (false, false) => (0.0, sh),
     }
 }
 
@@ -266,9 +256,11 @@ impl Bar {
         let style = self.style();
         let w = if self.wide() { style.hover_width } else { style.width };
         let (slot, across) = if style.track.thumb_only {
-            (style.strip(), style.strip() - style.track.edge - w)
+            (style.strip(), if style.track.start_edge { style.track.edge } else { style.strip() - style.track.edge - w })
         } else if style.track.centered {
             (style.widest(), (style.widest() - w) * 0.5)
+        } else if style.track.start_edge {
+            (style.widest(), 0.0)
         } else {
             (style.widest(), style.widest() - w)
         };
@@ -298,9 +290,14 @@ impl Bar {
         let style = self.style();
         let t = style.track;
         let a = t.along();
-        let across = at.viewport[1 - a] - t.end;
-        let from = if t.gutter { across } else { across - style.strip() };
-        self.flowed(turned(&t, [from, t.top + t.inset, style.strip(), len]), at.viewport[0])
+        let from = if t.start_edge {
+            if t.gutter { t.end - style.strip() } else { t.end }
+        } else {
+            let across = at.viewport[1 - a] - t.end;
+            if t.gutter { across } else { across - style.strip() }
+        };
+        let along = t.top + t.inset + (-self.corner.get()).max(0.0);
+        self.flowed(turned(&t, [from, along, style.strip(), len]), at.viewport[0])
     }
 
     pub(super) fn thumb_pressed(&self) -> bool {
@@ -426,6 +423,8 @@ impl Bar {
             (0.0, style.strip())
         } else if t.centered {
             ((style.strip() - style.widest()) * 0.5, style.widest())
+        } else if t.start_edge {
+            (t.edge, style.widest())
         } else {
             (style.strip() - t.edge - style.widest(), style.widest())
         };
@@ -582,16 +581,22 @@ impl Bar {
         let (w, h_all) = (at.viewport[1 - a], at.viewport[a]);
         let gutter = if t.gutter { style.strip() } else { 0.0 };
         let track = style.strip();
-        let bar_end = w + gutter - t.end;
+        let (strip_lo, strip_hi) = if t.start_edge {
+            let lo_a = if t.gutter { t.end - track } else { t.end };
+            (lo_a, lo_a + track)
+        } else {
+            let hi_a = w + gutter - t.end;
+            (hi_a - track, hi_a)
+        };
         // Where the strip starts down the viewport.
-        let lo = t.top + t.inset;
+        let lo = t.top + t.inset + (-self.corner.get()).max(0.0);
         // Measured from the viewport's start edge, its right when it runs right to left.
         let p = p.map(|p| (if self.rtl() { at.viewport[0] - p.x } else { p.x }, p.y));
         let p = p.map(|(x, y)| if t.x { (y, x) } else { (x, y) });
         let track_len = len.max(0.0);
         let (top, h) = thumb_along(at, track_len, t.min_thumb_for(track_len), a, t.pixels);
         let in_strip = |across: f32, along: f32| {
-            (bar_end - track..=bar_end).contains(&across) && (lo..=lo + strip_len).contains(&along)
+            (strip_lo..=strip_hi).contains(&across) && (lo..=lo + strip_len).contains(&along)
         };
         let hit_arrow = |(across, along): (f32, f32)| -> ArrowHit {
             if t.arrow <= 0.0 || !shows || !in_strip(across, along) {
@@ -620,9 +625,17 @@ impl Bar {
                 // A scroll-only thumb holds while the pointer is on it as it shows.
                 _ if t.scroll_only => on_thumb((across, along)) && (self.reach.get().near() || seen),
                 (true, _) => on_thumb((across, along)),
-                (false, true) => (0.0..=w + gutter).contains(&across) && (0.0..=h_all).contains(&along),
+                (false, true) => {
+                    let (a_lo, a_hi) = if t.start_edge && t.gutter { (-gutter, w) } else { (0.0, w + gutter) };
+                    (a_lo..=a_hi).contains(&across) && (0.0..=h_all).contains(&along)
+                }
                 (false, false) => {
-                    across >= bar_end - REVEAL.max(track) && across <= bar_end && (lo..=lo + strip_len).contains(&along)
+                    let near_edge = if t.start_edge {
+                        across >= strip_lo && across <= strip_lo + REVEAL.max(track)
+                    } else {
+                        across >= strip_hi - REVEAL.max(track) && across <= strip_hi
+                    };
+                    near_edge && (lo..=lo + strip_len).contains(&along)
                 }
             });
         let arrow_hover = if near || seen { p.map_or(ArrowHit::None, hit_arrow) } else { ArrowHit::None };

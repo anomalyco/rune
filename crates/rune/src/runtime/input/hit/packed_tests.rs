@@ -732,3 +732,79 @@ fn paint_keep_scroll_shift_preserves_packed_hits_without_rebuilding() {
         "PaintKeep scroll-shift frames must preserve PackedHits with zero fallback rebuilds"
     );
 }
+#[test]
+fn packed_interactive_and_pick_grid_fast_picked_parity() {
+    struct Tag(&'static str);
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _| {
+            col()
+                .key("root")
+                .size(400.0, 400.0)
+                .child(
+                    col()
+                        .key("list")
+                        .size(400.0, 200.0)
+                        .scroll(crate::ScrollSpec::default())
+                        .children((0..40).map(|i| {
+                            let mut r = crate::row()
+                                .key(format!("row-{i}"))
+                                .size(380.0, 20.0)
+                                .on_press(|_: &mut ()| {});
+                            if i == 2 {
+                                r = r.data(Tag("special"));
+                            }
+                            if i == 3 {
+                                r = r.scale(1.5);
+                            }
+                            r
+                        })),
+                )
+                .child(
+                    el().key("turned")
+                        .size(80.0, 40.0)
+                        .rotate(15.0)
+                        .on_press(|_: &mut ()| {}),
+                )
+        },
+        (400.0, 400.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+
+    // Unclipped unit-scale row (HIT_UNIT_AXIS_ALIGNED | HIT_RECT_IS_DRAWN).
+    let p0 = rt
+        .element_at_with(50.0, 10.0, crate::Pick::new().interactive(true))
+        .expect("row-0 hit");
+    assert_eq!(p0.key(), Some("row-0"));
+    assert_eq!(p0.rect(), [0.0, 0.0, 380.0, 20.0]);
+    assert_eq!(p0.local(), [50.0, 10.0]);
+    assert!(p0.data::<Tag>().is_none());
+
+    // Row carrying El::data preserves data payload through packed fast pick.
+    let p2 = rt
+        .element_at_with(50.0, 50.0, crate::Pick::new().interactive(true))
+        .expect("row-2 hit");
+    assert_eq!(p2.key(), Some("row-2"));
+    assert_eq!(p2.data::<Tag>().map(|t| t.0), Some("special"));
+
+    // Scaled row falls back to full `to_local` division by 1.5.
+    let p3 = rt
+        .element_at_with(190.0, 70.0, crate::Pick::new().interactive(true))
+        .expect("row-3 hit");
+    assert_eq!(p3.key(), Some("row-3"));
+    let p3_all = rt.element_at(190.0, 70.0).expect("row-3 full pick");
+    assert_eq!(p3.rect(), p3_all.rect());
+    assert_eq!(p3.local(), p3_all.local());
+
+    // Rotated element preserves exact unturned local coordinates.
+    let pt = rt
+        .element_at_with(40.0, 220.0, crate::Pick::new().interactive(true))
+        .expect("turned hit");
+    assert_eq!(pt.key(), Some("turned"));
+    let pt_all = rt.element_at(40.0, 220.0).expect("turned full pick");
+    assert_eq!(pt.rect(), pt_all.rect());
+    assert_eq!(pt.local(), pt_all.local());
+
+    assert_eq!(rt.core().hit.packed_hits_rebuilds(), 0);
+}

@@ -164,6 +164,7 @@ impl VirtualList {
         if new.is_empty() {
             return Some(
                 offset
+                    .filter(|&o| self.anchors_at(o))
                     .and_then(|o| self.first_visible(o, |_| true))
                     .filter(|(_, top)| offset.is_some_and(|o| *top < o + vp)),
             );
@@ -181,6 +182,7 @@ impl VirtualList {
             }
         }
         let anchor = offset
+            .filter(|&o| self.anchors_at(o))
             .and_then(|o| self.first_visible(o, |_| true))
             .filter(|(_, top)| offset.is_some_and(|o| *top < o + vp));
         let held = offset.is_none_or(|o| anchor.is_some() || self.any_visible_in_viewport(o, |_| true));

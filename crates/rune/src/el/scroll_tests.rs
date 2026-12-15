@@ -13,17 +13,76 @@ fn scroll_spec_default_and_stick_bottom() {
 
 #[test]
 fn scroll_anchor_and_no_scroll_anchor_override_each_other() {
+    use super::ScrollEdges;
+
     let plain = crate::el();
-    assert!(!plain.cold.scroll_edges.anchor && !plain.cold.scroll_edges.no_anchor);
+    assert_eq!(plain.cold.scroll_edges.anchor, 0);
+    assert!(!plain.cold.scroll_edges.viewport_anchor());
+    assert!(!plain.cold.scroll_edges.anchor_off_top());
+    assert!(!plain.cold.scroll_edges.no_anchor);
 
     let anchored = crate::el().scroll_anchor();
-    assert!(anchored.cold.scroll_edges.anchor && !anchored.cold.scroll_edges.no_anchor);
+    assert!(anchored.cold.scroll_edges.viewport_anchor());
+    assert!(!anchored.cold.scroll_edges.anchor_off_top());
+    assert!(!anchored.cold.scroll_edges.no_anchor);
 
     let opted_out = anchored.no_scroll_anchor();
-    assert!(!opted_out.cold.scroll_edges.anchor && opted_out.cold.scroll_edges.no_anchor);
+    assert_eq!(opted_out.cold.scroll_edges.anchor, 0);
+    assert!(!opted_out.cold.scroll_edges.viewport_anchor());
+    assert!(!opted_out.cold.scroll_edges.anchor_off_top());
+    assert!(opted_out.cold.scroll_edges.no_anchor);
 
     let re_enabled = opted_out.scroll_anchor();
-    assert!(re_enabled.cold.scroll_edges.anchor && !re_enabled.cold.scroll_edges.no_anchor);
+    assert!(re_enabled.cold.scroll_edges.viewport_anchor());
+    assert!(!re_enabled.cold.scroll_edges.anchor_off_top());
+    assert!(!re_enabled.cold.scroll_edges.no_anchor);
+
+    // scroll_anchor_off_top sets its own bit and composes with scroll_anchor in either order.
+    let off_top = crate::el().scroll_anchor_off_top();
+    assert!(!off_top.cold.scroll_edges.viewport_anchor());
+    assert!(off_top.cold.scroll_edges.anchor_off_top());
+    assert!(!off_top.cold.scroll_edges.no_anchor);
+
+    let both_a = crate::el().scroll_anchor().scroll_anchor_off_top();
+    let both_b = crate::el().scroll_anchor_off_top().scroll_anchor();
+    for both in [&both_a, &both_b] {
+        assert!(both.cold.scroll_edges.viewport_anchor());
+        assert!(both.cold.scroll_edges.anchor_off_top());
+        assert!(!both.cold.scroll_edges.no_anchor);
+        assert_eq!(
+            both.cold.scroll_edges.anchor,
+            ScrollEdges::ANCHOR_VIEWPORT | ScrollEdges::ANCHOR_OFF_TOP
+        );
+    }
+
+    // no_scroll_anchor clears both bits; re-enabling scroll_anchor_off_top restores only its bit.
+    let cleared = both_a.no_scroll_anchor();
+    assert_eq!(cleared.cold.scroll_edges.anchor, 0);
+    assert!(!cleared.cold.scroll_edges.viewport_anchor());
+    assert!(!cleared.cold.scroll_edges.anchor_off_top());
+    assert!(cleared.cold.scroll_edges.no_anchor);
+
+    let restored = cleared.scroll_anchor_off_top();
+    assert!(!restored.cold.scroll_edges.viewport_anchor());
+    assert!(restored.cold.scroll_edges.anchor_off_top());
+    assert!(!restored.cold.scroll_edges.no_anchor);
+
+    // ScrollEdges equality reflects anchor bitmask changes (used by memo diffing).
+    let mut a = ScrollEdges::default();
+    let b = ScrollEdges::default();
+    assert_eq!(a, b);
+    a.anchor = ScrollEdges::ANCHOR_OFF_TOP;
+    assert_ne!(a, b);
+    a.anchor = ScrollEdges::ANCHOR_VIEWPORT;
+    assert_ne!(a, b);
+
+    // 0-byte size lock on ScrollEdges, El, Node, and ElCold (NodeCold is locked in node_cold.rs).
+    assert_eq!(std::mem::size_of::<ScrollEdges>(), 120);
+    assert_eq!(std::mem::size_of::<crate::El>(), 160);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+    assert!(std::mem::size_of::<crate::el::ElCold>() <= 160);
+    assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
 
 #[test]

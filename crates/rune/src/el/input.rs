@@ -271,7 +271,8 @@ impl El {
         [input(i)] multi_caret_click(mode: impl Into<MultiCaretClick>) => i.multi_caret_click = mode.into();
         /// Called after a focused field's text changes, with the updated model available.
         /// Use [`TextEdit::amend_text`](crate::TextEdit::amend_text) here to shape or filter the
-        /// edited text while keeping the field's undo history, active IME composition, and caret.
+        /// edited text while keeping the field's undo history, active IME composition, and caret,
+        /// and read [`Tx::input_cause`](crate::Tx::input_cause) to inspect what edit triggered it.
         [input_cb0(change)] on_input_change<S>(f: impl Fn(&mut S, &mut Tx) + 'static);
         /// Called after a focused text field's caret or selection (`anchor`, `focus`) changes from
         /// runtime input (arrow keys, `Home`/`End`, `Shift` navigation, `Cmd/Ctrl+A`, clicks,

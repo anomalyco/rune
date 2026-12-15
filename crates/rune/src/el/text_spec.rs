@@ -168,6 +168,15 @@ impl TextSpec {
         self.shape_key = 0;
     }
 
+    /// Marks shape hashing as deferred for an offscreen row while retaining `scale_bits` so
+    /// subsequent unchanged rebuilds at the same display scale still prove `plain_reuse` parity.
+    #[inline(always)]
+    pub(crate) fn defer_shape_at_scale(&mut self, scale_bits: u32) {
+        self.flags.set(TextFlags::SHAPE_KEYED, false);
+        self.shape_scale = scale_bits;
+        self.shape_key = 0;
+    }
+
     #[inline(always)]
     pub(crate) const fn inked(&self) -> bool { self.flags.has(TextFlags::INKED) }
     #[inline(always)]

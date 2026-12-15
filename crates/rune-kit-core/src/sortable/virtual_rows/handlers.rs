@@ -9,7 +9,7 @@ use rune::machine::Effects;
 use rune::{Color, Drag, El, Key, KeyEvent, LiveRegion, Phase, Tx};
 
 use super::super::handlers::{
-    DragHandlers, DragTurnOutcome, LiftedKey, alt_arrow_step, decode_lifted_key, is_lift_trigger,
+    DragHandlers, DragTurnOutcome, LiftedKey, decode_lifted_key, direct_arrow_step, is_lift_trigger,
 };
 use super::super::items::{
     SortableDragPresentation, SortableHandle, apply_slot_focus_ring, apply_slot_focus_ring_color, item_handle_key,
@@ -390,7 +390,9 @@ fn attach_virtual_keyboard_and_a11y<S: 'static>(
             if ctx.draggable.as_ref().is_some_and(|p| !p(s, live_index)) {
                 return false;
             }
-            if let Some(step) = alt_arrow_step(ev) {
+            let self_focused =
+                tx.focused() == Some(focus_key.as_deref().unwrap_or(&item_key(&ctx.core.list_key, &item.item_id)));
+            if let Some(step) = direct_arrow_step(ev, ctx.core.keyboard_mode, self_focused) {
                 exec_virtual_direct(
                     s,
                     &ctx,
