@@ -5,6 +5,7 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(test)]
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{HWND as ComHwnd, RPC_E_CHANGED_MODE};
@@ -14,15 +15,14 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongPtrW, RegisterWindowMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_NCDESTROY, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
-
-const SKIP_TASKBAR_SUBCLASS: usize = 0x5255_4e53; // "RUNS"
+#[cfg(test)]
+use windows_sys::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, WM_NCDESTROY};
+use winit::platform::windows::{WindowExtWindows, set_hwnd_skip_taskbar_reapply};
 
 /// Computes the updated `GWL_EXSTYLE` mask for `no_activate` and `tool_window`.
 ///
@@ -75,6 +75,12 @@ pub(crate) fn apply_window_styles(
 ) {
     if !options.no_activate && !options.tool_window && !options.skip_taskbar {
         return;
+    }
+    if options.no_activate {
+        window.set_no_activate(true);
+    }
+    if options.tool_window {
+        window.set_tool_window(true);
     }
     if let Some(hwnd) = super::hwnd(window) {
         apply_hwnd_styles(hwnd, options.no_activate, options.tool_window);
@@ -209,18 +215,15 @@ pub(crate) fn set_hwnd_skip_taskbar(hwnd: HWND, skip: bool) -> bool {
     apply_taskbar_list_with(hwnd, skip, &mut RealTaskbarListSeam)
 }
 
-/// Action taken by the `skip_taskbar` window subclass for an incoming Win32 message.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SubclassAction {
-    /// Forward unchanged.
     PassThrough,
-    /// Remove the subclass on `WM_NCDESTROY`, then forward.
     RemoveOnDestroy,
-    /// Forward first (so winit's `WndProc` runs before us), then re-apply `DeleteTab(hwnd)`.
     ReapplyAfterDefault,
 }
 
-/// Classifies a Win32 message for the `skip_taskbar` subclass.
+#[cfg(test)]
 pub(crate) fn classify_skip_taskbar_message(
     msg: u32,
     taskbar_created: u32,
@@ -235,67 +238,28 @@ pub(crate) fn classify_skip_taskbar_message(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn taskbar_created_msg() -> u32 {
     static MSG: OnceLock<u32> = OnceLock::new();
     // SAFETY: `w!` produces a static NUL-terminated UTF-16 string.
     *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(windows_sys::core::w!("TaskbarCreated")) })
 }
 
+#[cfg(test)]
 pub(crate) fn taskbar_button_created_msg() -> u32 {
     static MSG: OnceLock<u32> = OnceLock::new();
     // SAFETY: `w!` produces a static NUL-terminated UTF-16 string.
     *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(windows_sys::core::w!("TaskbarButtonCreated")) })
 }
 
-unsafe extern "system" fn skip_taskbar_subclass(
-    hwnd: HWND,
-    msg: u32,
-    wparam: usize,
-    lparam: isize,
-    _: usize,
-    _: usize,
-) -> isize {
-    match classify_skip_taskbar_message(msg, taskbar_created_msg(), taskbar_button_created_msg()) {
-        SubclassAction::RemoveOnDestroy => {
-            // SAFETY: removes this subclass from `hwnd` before it finishes destroying.
-            unsafe { RemoveWindowSubclass(hwnd, Some(skip_taskbar_subclass), SKIP_TASKBAR_SUBCLASS) };
-            // SAFETY: forwards `WM_NCDESTROY` down the subclass chain.
-            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
-        }
-        SubclassAction::ReapplyAfterDefault => {
-            // Forward first so winit's own `TaskbarCreated` handler runs before us; our
-            // `DeleteTab` runs last and always wins.
-            // SAFETY: forwards the message down the subclass chain.
-            let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = set_hwnd_skip_taskbar(hwnd, true);
-            }))
-            .ok();
-            result
-        }
-        SubclassAction::PassThrough => {
-            // SAFETY: forwards every other message unchanged.
-            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
-        }
-    }
-}
-
 /// Applies `skip_taskbar` to `hwnd` via COM `ITaskbarList::DeleteTab` (`true`) or `AddTab`
-/// (`false`) without touching `GWL_EXSTYLE` / `WS_EX_TOOLWINDOW`, and installs (`true`) or
-/// removes (`false`) the `TaskbarCreated` / `TaskbarButtonCreated` re-apply subclass.
+/// (`false`) without touching `GWL_EXSTYLE` / `WS_EX_TOOLWINDOW`, and updates `RuneWndProc`'s
+/// `TaskbarCreated` / `TaskbarButtonCreated` re-apply flag.
 pub(crate) fn apply_hwnd_skip_taskbar(hwnd: HWND, skip: bool) -> bool {
     if hwnd.is_null() {
         return false;
     }
-    // SAFETY: `hwnd` is a live top-level window owned by this thread; the subclass holds no
-    // heap pointer and removes itself on `WM_NCDESTROY` (or when `skip` is cleared).
-    unsafe {
-        if skip {
-            SetWindowSubclass(hwnd, Some(skip_taskbar_subclass), SKIP_TASKBAR_SUBCLASS, 1);
-        } else {
-            RemoveWindowSubclass(hwnd, Some(skip_taskbar_subclass), SKIP_TASKBAR_SUBCLASS);
-        }
-    }
+    let _ = set_hwnd_skip_taskbar_reapply(hwnd as isize, skip);
     set_hwnd_skip_taskbar(hwnd, skip)
 }
 
@@ -359,6 +323,12 @@ pub(crate) fn configure_window(
         && effective_exclude.is_none()
     {
         return;
+    }
+    if options.no_activate {
+        window.set_no_activate(true);
+    }
+    if options.tool_window {
+        window.set_tool_window(true);
     }
     if let Some(hwnd) = super::hwnd(window) {
         configure_hwnd(hwnd, options, exclude_from_capture);

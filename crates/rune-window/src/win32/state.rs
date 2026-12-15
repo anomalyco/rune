@@ -16,7 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
     WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
     WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_LAYERED,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_STATICEDGE, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT,
     WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX,
     WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX, WS_SYSMENU, WS_VISIBLE,
 };
@@ -135,6 +136,8 @@ bitflags! {
         const MARKER_UNDECORATED_SHADOW    = 1 << 20;
         const MARKER_ACTIVATE              = 1 << 21;
         const CLIP_CHILDREN                = 1 << 22;
+        const NO_ACTIVATE                  = 1 << 23;
+        const TOOL_WINDOW                  = 1 << 24;
 
         const EXCLUSIVE_FULLSCREEN_OR_MASK = Self::ALWAYS_ON_TOP.bits();
     }
@@ -146,6 +149,7 @@ pub(crate) struct WindowState {
     pub(crate) min_size: Option<Size>,
     pub(crate) max_size: Option<Size>,
     pub(crate) resize_increments: Option<Size>,
+    pub(crate) content_aspect_ratio: Option<(f32, f32)>,
     pub(crate) window_icon: Option<WinIcon>,
     pub(crate) taskbar_icon: Option<WinIcon>,
     pub(crate) saved_window: Option<SavedWindow>,
@@ -181,6 +185,7 @@ impl WindowState {
             min_size: attributes.min_inner_size,
             max_size: attributes.max_inner_size,
             resize_increments: attributes.resize_increments,
+            content_aspect_ratio: None,
             window_icon: None,
             taskbar_icon: None,
             saved_window: None,
@@ -283,6 +288,11 @@ impl WindowFlags {
         if self.contains(Self::MINIMIZED) { style |= WS_MINIMIZE; }
         if self.contains(Self::IGNORE_CURSOR_EVENT) { style_ex |= WS_EX_TRANSPARENT | WS_EX_LAYERED; }
         if self.contains(Self::CLIP_CHILDREN) { style |= WS_CLIPCHILDREN; }
+        if self.contains(Self::NO_ACTIVATE) { style_ex |= WS_EX_NOACTIVATE; }
+        if self.contains(Self::TOOL_WINDOW) {
+            style_ex |= WS_EX_TOOLWINDOW;
+            style_ex &= !WS_EX_APPWINDOW;
+        }
         if !self.contains(Self::MARKER_DECORATIONS) {
             style &= !(WS_CAPTION | WS_BORDER);
             style_ex &= !WS_EX_WINDOWEDGE;

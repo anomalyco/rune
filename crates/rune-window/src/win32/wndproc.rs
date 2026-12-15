@@ -22,14 +22,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, DestroyWindow, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_USERDATA,
     GetMenu, HTCAPTION, HTCLIENT, LoadCursorW, MNC_CLOSE, NCCALCSIZE_PARAMS,
     PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MAXIMIZED, SIZE_MINIMIZED,
-    SIZE_RESTORED, SWP_NOMOVE, SetCursor, WINDOWPOS,
-    WM_CHAR, WM_CLOSE, WM_CREATE, WM_DEADCHAR, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+    SIZE_RESTORED, SWP_NOMOVE, SetCursor, WINDOWPOS, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_DEADCHAR, WM_DESTROY, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP,
     WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY,
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
-    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONUP, WM_MENUCHAR, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SIZING, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSDEADCHAR,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONUP, WM_MENUCHAR, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_PASTE,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SIZING, WM_SYSCHAR, WM_SYSCOMMAND,
+    WM_SYSCOLORCHANGE, WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED,
+    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WM_WTSSESSION_CHANGE,
 };
 
 use crate::dpi::{PhysicalPosition, PhysicalSize};
@@ -37,14 +38,14 @@ use crate::event::{DeviceEvent, DeviceId, Ime, WindowEvent};
 use crate::keyboard::ModifiersState;
 use crate::window::WindowId;
 
-use super::dark_mode::try_theme;
 use super::dpi::{handle_dpichanged, handle_getminmaxinfo, handle_sizing};
 use super::event_loop::{
-    DESTROY_MSG_ID, EXEC_MSG_ID, EventLoopRunnerShared, InternalEvent,
-    SET_RETAIN_STATE_ON_SIZE_MSG_ID, TASKBAR_CREATED_MSG_ID, ThreadExecQueue, USER_EVENT_MSG_ID,
-    drain_exec_queue,
+    DEFERRED_ACTION_MSG_ID, DESTROY_MSG_ID, EXEC_MSG_ID, EventLoopRunnerShared, InternalEvent,
+    SET_RETAIN_STATE_ON_SIZE_MSG_ID, TASKBAR_BUTTON_CREATED_MSG_ID, TASKBAR_CREATED_MSG_ID,
+    ThreadExecQueue, USER_EVENT_MSG_ID, drain_exec_queue,
 };
 use super::fullscreen::{handle_windowposchanging, set_skip_taskbar};
+use super::hooks::{self, RecurseDepthGuard, WindowHooks};
 use super::icon::SelectedCursor;
 use super::ime::{ImeContext, handle_ime_composition};
 use super::keyboard::KeyEventBuilder;
@@ -72,6 +73,7 @@ pub(crate) struct WindowData {
     pub(crate) destroyed: Arc<AtomicBool>,
     pub(crate) event_loop_runner: EventLoopRunnerShared,
     pub(crate) key_event_builder: KeyEventBuilder,
+    pub(crate) hooks: WindowHooks,
     pub(crate) userdata_removed: Cell<bool>,
     pub(crate) recurse_depth: Cell<u32>,
 }
@@ -147,9 +149,16 @@ pub(crate) unsafe extern "system" fn public_window_callback(
         (0, WM_NCCREATE) => {
             let cs_ptr = std::ptr::with_exposed_provenance::<CREATESTRUCTW>(lparam.0 as usize);
             // SAFETY: Win32 guarantees `lparam` addresses a valid `CREATESTRUCTW` in `WM_NCCREATE`.
-            let init_ptr = unsafe { (&raw const (*cs_ptr).lpCreateParams).read() }.cast::<InitData<'_>>();
-            // SAFETY: `CreateWindowExW` passed `&mut initdata` synchronously on this stack.
-            return match unsafe { (*init_ptr).on_nccreate(window) } {
+            let create_param = unsafe { (&raw const (*cs_ptr).lpCreateParams).read() };
+            let userdata = if create_param.is_null() {
+                hooks::take_standalone_init_flags()
+                    .map(|flags| hooks::make_standalone_window_data(window, flags))
+            } else {
+                let init_ptr = create_param.cast::<InitData<'_>>();
+                // SAFETY: `CreateWindowExW` passed `&mut initdata` synchronously on this stack.
+                unsafe { (*init_ptr).on_nccreate(window) }
+            };
+            return match userdata {
                 Some(userdata) => {
                     // SAFETY: installs owned `WindowData` pointer and forwards `WM_NCCREATE`.
                     unsafe {
@@ -165,7 +174,12 @@ pub(crate) unsafe extern "system" fn public_window_callback(
         (_, WM_CREATE) => {
             let cs_ptr = std::ptr::with_exposed_provenance::<CREATESTRUCTW>(lparam.0 as usize);
             // SAFETY: Win32 guarantees `lparam` addresses a valid `CREATESTRUCTW` in `WM_CREATE`.
-            let init_ptr = unsafe { (&raw const (*cs_ptr).lpCreateParams).read() }.cast::<InitData<'_>>();
+            let create_param = unsafe { (&raw const (*cs_ptr).lpCreateParams).read() };
+            if create_param.is_null() {
+                // SAFETY: standalone window has no `InitData`; forward `WM_CREATE` cleanly.
+                return unsafe { DefWindowProcW(window, msg, wparam, lparam) };
+            }
+            let init_ptr = create_param.cast::<InitData<'_>>();
             // SAFETY: `initdata` stays live on the `CreateWindowExW` stack frame.
             let runner = unsafe { (*init_ptr).event_loop.runner_shared.clone() };
             let ok = runner
@@ -188,19 +202,35 @@ pub(crate) unsafe extern "system" fn public_window_callback(
     }
 
     let userdata_ptr = std::ptr::with_exposed_provenance_mut::<WindowData>(raw_userdata as usize);
-    // SAFETY: `userdata_ptr` remains allocated until `recurse_depth == 0` after `WM_NCDESTROY`.
+    // SAFETY: `_depth_guard` pins `userdata_ptr` alive across dispatch and unwind until depth 0.
+    let _depth_guard = unsafe { RecurseDepthGuard::enter(userdata_ptr) };
+    // SAFETY: `userdata_ptr` remains live for this entire frame via `_depth_guard`.
     let userdata = unsafe { &*userdata_ptr };
-    userdata.recurse_depth.set(userdata.recurse_depth.get() + 1);
 
-    // SAFETY: `window` and `userdata` are live for this dispatch frame.
-    let result = unsafe { public_window_callback_inner(window, msg, wparam, lparam, userdata) };
-
-    let depth = userdata.recurse_depth.get() - 1;
-    userdata.recurse_depth.set(depth);
-    if userdata.userdata_removed.get() && depth == 0 {
-        // SAFETY: last active frame after `WM_NCDESTROY` cleared `GWL_USERDATA`.
-        drop(unsafe { Box::from_raw(userdata_ptr) });
-    }
+    let result = if msg == WM_NCDESTROY {
+        // Unregister and detach FIRST so any re-entrant hook teardown never re-borrows `WindowHooks`.
+        hooks::unregister_live_window(window);
+        userdata.destroyed.store(true, Ordering::Release);
+        // SAFETY: detaches `WindowData` before teardown callbacks run.
+        unsafe { set_window_long(window, GWL_USERDATA, 0) };
+        userdata.userdata_removed.set(true);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            userdata.hooks.on_ncdestroy(window);
+            ImeContext::remove_window_state(window);
+            0
+        }))
+        .unwrap_or(-1)
+    } else {
+        userdata
+            .event_loop_runner
+            .catch_unwind(|| {
+                userdata.hooks.dispatch(window, msg, wparam.0, lparam.0, &mut |eff_lparam| {
+                    // SAFETY: `window` and `userdata` stay pinned for this dispatch frame.
+                    unsafe { public_window_callback_inner(window, msg, wparam, LPARAM(eff_lparam), userdata) }
+                })
+            })
+            .unwrap_or(-1)
+    };
     LRESULT(result)
 }
 
@@ -309,14 +339,7 @@ pub(crate) unsafe fn public_window_callback_inner(
                 userdata.send_window_event(window_id, WindowEvent::Destroyed);
                 result = ProcResult::Value(0);
             }
-            WM_NCDESTROY => {
-                userdata.destroyed.store(true, Ordering::Release);
-                ImeContext::remove_window_state(window);
-                // SAFETY: detaches `WindowData` before `public_window_callback` drops it.
-                unsafe { set_window_long(window, GWL_USERDATA, 0) };
-                userdata.userdata_removed.set(true);
-                result = ProcResult::Value(0);
-            }
+            WM_NCDESTROY => result = ProcResult::Value(0),
             WM_PAINT => {
                 if userdata.event_loop_runner.should_buffer() {
                     userdata.window_state_lock().redraw_requested = true;
@@ -514,11 +537,24 @@ pub(crate) unsafe fn public_window_callback_inner(
                 result = ProcResult::Value(0);
             }
             WM_KILLFOCUS => {
+                userdata.hooks.clear_mouse_activate();
                 let changed = userdata.window_state_lock().set_focused(false);
                 if changed {
                     lose_active_focus(window_id, userdata);
                 }
                 result = ProcResult::Value(0);
+            }
+            WM_MOUSEACTIVATE => {
+                // SAFETY: queries default activation verdict before noting client button activation.
+                let res = unsafe { DefWindowProcW(window, msg, wparam, lparam) }.0;
+                userdata.hooks.note_mouse_activate(lparam.0, res);
+                result = ProcResult::Value(res);
+            }
+            WM_PASTE | WM_COMMAND | WM_ENTERMENULOOP | WM_EXITMENULOOP | WM_WTSSESSION_CHANGE => {
+                result = match userdata.hooks.handle_core_hook_message(window.0 as isize, msg, wparam.0, lparam.0) {
+                    Some(v) => ProcResult::Value(v),
+                    None => ProcResult::DefWindowProc(wparam),
+                };
             }
             WM_SETCURSOR => {
                 let selected = {
@@ -553,20 +589,9 @@ pub(crate) unsafe fn public_window_callback_inner(
                 unsafe { handle_dpichanged(window, window_id, wparam, lparam, userdata) };
                 result = ProcResult::Value(0);
             }
-            WM_SETTINGCHANGE => {
-                let follow_system_theme = userdata.window_state_lock().preferred_theme.is_none();
-                if follow_system_theme {
-                    let new_theme = try_theme(window, None);
-                    let changed = {
-                        let mut state = userdata.window_state_lock();
-                        let diff = state.current_theme != new_theme;
-                        state.current_theme = new_theme;
-                        diff
-                    };
-                    if changed {
-                        userdata.send_window_event(window_id, WindowEvent::ThemeChanged(new_theme));
-                    }
-                }
+            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+                // SAFETY: on `WM_SETTINGCHANGE`, `lparam` is null or NUL-terminated UTF-16.
+                unsafe { hooks::handle_system_settings_change(window, window_id, msg, wparam, lparam, userdata) };
                 result = ProcResult::DefWindowProc(wparam);
             }
             _ => {
@@ -579,13 +604,21 @@ pub(crate) unsafe fn public_window_callback_inner(
                         f.set(WindowFlags::MARKER_RETAIN_STATE_ON_SIZE, wparam.0 != 0);
                     });
                     result = ProcResult::Value(0);
-                } else if msg == TASKBAR_CREATED_MSG_ID.get() {
+                } else if msg == DEFERRED_ACTION_MSG_ID.get() {
+                    userdata.hooks.run_deferred_action(wparam.0 as u64);
+                    result = ProcResult::Value(0);
+                } else if msg == TASKBAR_CREATED_MSG_ID.get() || msg == TASKBAR_BUTTON_CREATED_MSG_ID.get() {
+                    // SAFETY: run default handling first so our `DeleteTab` / replay always runs last.
+                    let res = unsafe { DefWindowProcW(window, msg, wparam, lparam) }.0;
                     let skip_taskbar = userdata.window_state_lock().skip_taskbar;
                     if skip_taskbar {
                         // SAFETY: re-applies `skip_taskbar` after Explorer restarts.
                         unsafe { set_skip_taskbar(window, true) };
                     }
-                    result = ProcResult::DefWindowProc(wparam);
+                    if msg == TASKBAR_BUTTON_CREATED_MSG_ID.get() {
+                        userdata.hooks.notify_taskbar_button_created(window.0 as isize);
+                    }
+                    result = ProcResult::Value(res);
                 } else {
                     result = ProcResult::DefWindowProc(wparam);
                 }

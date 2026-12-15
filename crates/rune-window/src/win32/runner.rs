@@ -15,10 +15,12 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{RDW_INTERNALPAINT, RedrawWindow};
 
 use crate::dpi::PhysicalSize;
-use crate::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
+use crate::event::{DeviceEvent, DeviceId, StartCause, Touch, WindowEvent};
 use crate::event_loop::ControlFlow;
+use crate::platform::windows::Win32PointerSample;
 use crate::window::WindowId;
 
+use super::hooks::PointerSampleScope;
 use super::ignore;
 use super::state::WindowState;
 
@@ -52,6 +54,11 @@ enum RunnerState {
 
 enum BufferedEvent {
     Immediate(InternalEvent),
+    Touch {
+        window_id: WindowId,
+        touch: Touch,
+        sample: Option<(Option<u32>, Win32PointerSample)>,
+    },
     ScaleFactorChanged {
         window_id: WindowId,
         scale_factor: f64,
@@ -172,6 +179,33 @@ impl EventLoopRunner {
     pub(crate) fn wakeup(&self) { self.move_state_to(RunnerState::HandlingMainEvents); }
     pub(crate) fn loop_destroyed(&self) { self.move_state_to(RunnerState::Destroyed); }
 
+    /// Dispatches or buffers a `WindowEvent::Touch` alongside its captured Win32 pointer sample
+    /// so buffered events (e.g. a pen cancel arriving during a finger event) retain their own
+    /// `pointer_id` and telemetry instead of inheriting an outer thread-local slot.
+    pub(crate) fn send_touch_event(
+        &self,
+        window_id: WindowId,
+        touch: Touch,
+        sample: Option<(Option<u32>, Win32PointerSample)>,
+    ) {
+        if self.should_buffer() {
+            self.event_buffer.borrow_mut().push_back(BufferedEvent::Touch {
+                window_id,
+                touch,
+                sample,
+            });
+        } else {
+            {
+                let _scope = PointerSampleScope::enter(sample);
+                self.call_event_handler(InternalEvent::WindowEvent {
+                    window_id,
+                    event: WindowEvent::Touch(touch),
+                });
+            }
+            self.dispatch_buffered_events();
+        }
+    }
+
     pub(crate) fn send_event(&self, event: InternalEvent) {
         if matches!(event, InternalEvent::WindowEvent { event: WindowEvent::RedrawRequested, .. }) {
             if !self.should_buffer() {
@@ -225,6 +259,13 @@ impl EventLoopRunner {
             let Some(buffered) = next else { break };
             match buffered {
                 BufferedEvent::Immediate(ev) => self.call_event_handler(ev),
+                BufferedEvent::Touch { window_id, touch, sample } => {
+                    let _scope = PointerSampleScope::enter(sample);
+                    self.call_event_handler(InternalEvent::WindowEvent {
+                        window_id,
+                        event: WindowEvent::Touch(touch),
+                    });
+                }
                 BufferedEvent::ScaleFactorChanged {
                     window_id,
                     scale_factor,

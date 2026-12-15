@@ -4,7 +4,7 @@
 //!
 //! The pure-Rust state machine ([`State`], [`Event`], [`Effect`], [`step`]) compiles and is
 //! unit-tested on all targets. On Windows, `native` initializes COM STA (`MANUALUPDATE` mode),
-//! hooks `DM_POINTERHITTEST` via `SetWindowSubclass` (`PT_TOUCHPAD` only—leaving touchscreen
+//! hooks `DM_POINTERHITTEST` via `RuneWndProc`'s `Win32DirectManipulationHook` (`PT_TOUCHPAD` only—leaving touchscreen
 //! `PT_TOUCH`, pen `PT_PEN`, and mouse `PT_MOUSE` untouched), and polls `Update(None)` on frame
 //! ticks only while armed, running, or coasting. Any COM/init failure cleans up before balancing
 //! `CoUninitialize` and returns `None`, falling back cleanly to legacy `WM_MOUSEWHEEL`.
