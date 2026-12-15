@@ -594,8 +594,7 @@ impl NumberField {
             self.fixed_decimals,
             self.allow_empty,
         )
-        .decimal_separator(self.decimal_separator)
-        .grouping_separator(self.grouping_separator);
+        .decimal_separator(self.decimal_separator);
         if let Some(alt) = self.alternate_decimal_separator {
             spec = spec.alternate_decimal_separator(alt);
         }
@@ -606,11 +605,12 @@ impl NumberField {
     /// layouts.
     pub fn wiring(self) -> NumberFieldWiring {
         let spec = self.spec();
+        let grouping = self.grouping_separator;
         let mut state = self.state;
         if let Some(ctrl) = &self.controlled {
-            self::controlled::sync_if_idle(&mut state, ctrl, spec, self.codec.as_deref());
+            self::controlled::sync_if_idle(&mut state, ctrl, spec, grouping, self.codec.as_deref());
         } else if self.codec.is_none() && !state.is_focused() && !state.is_scrubbing() {
-            spec.sync_pristine(&mut state);
+            spec.sync_pristine_with_grouping(&mut state, grouping);
         }
         let (value, at_min, at_max, a11y_bounds, a11y_step) = match &self.codec {
             Some(codec) => {
@@ -632,8 +632,8 @@ impl NumberField {
             }
             None => (
                 state.value,
-                spec.at_min(&state),
-                spec.at_max(&state),
+                spec.at_min_with_grouping(&state, grouping),
+                spec.at_max_with_grouping(&state, grouping),
                 spec.finite_bounds(),
                 Some(spec.step),
             ),
@@ -641,6 +641,7 @@ impl NumberField {
         let invalid = (self.invalid || state.is_invalid()) && !self.disabled;
         NumberFieldWiring {
             spec,
+            grouping_separator: grouping,
             codec: self.codec,
             display_edit: state.edit,
             controlled: self.controlled,

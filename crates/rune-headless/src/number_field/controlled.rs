@@ -22,6 +22,7 @@ pub(super) fn sync_if_idle(
     state: &mut NumberFieldState,
     controlled: &Controlled,
     spec: NumberFieldSpec,
+    grouping: Option<char>,
     codec: Option<&dyn NumberFieldCodec>,
 ) {
     if state.is_focused() || state.is_scrubbing() {
@@ -31,17 +32,18 @@ pub(super) fn sync_if_idle(
     match (codec, controlled) {
         (None, Controlled::Value(val)) => {
             let norm = finite(val);
-            let text = norm.map(|v| spec.format(v)).unwrap_or_default();
+            let text = norm.map(|v| spec.format_with_grouping(v, grouping)).unwrap_or_default();
             if !in_sync(state, &text, norm.map(|_| text.as_str()), norm) {
                 state.set_value_formatted(norm, text);
             }
         }
         (None, Controlled::Text(text)) => commit_text(state, text.as_deref(), |t| {
-            t.and_then(|t| spec.effective_number_raw(t, None))
+            t.and_then(|t| spec.effective_number_raw_with_grouping(t, None, grouping))
         }),
         (Some(c), Controlled::Text(t)) => commit_text(state, t.as_deref(), |t| project_f64(c, t)),
         (Some(c), Controlled::Value(val)) => {
-            let canonical = finite(val).map(|v| c.from_f64(v).unwrap_or_else(|| spec.format(v)));
+            let canonical = finite(val)
+                .map(|v| c.from_f64(v).unwrap_or_else(|| spec.format_with_grouping(v, grouping)));
             commit_text(state, canonical.as_deref(), |t| project_f64(c, t));
         }
     }
@@ -74,9 +76,10 @@ pub(super) fn synced_lens(
     lens: &NumberFieldLens,
     controlled: Option<&Controlled>,
     spec: NumberFieldSpec,
+    grouping: Option<char>,
     codec: Option<&Rc<dyn NumberFieldCodec>>,
 ) -> NumberFieldLens {
-    if controlled.is_none() && (codec.is_some() || !spec.needs_pristine_sync()) {
+    if controlled.is_none() && (codec.is_some() || !spec.needs_pristine_sync(grouping)) {
         return lens.clone();
     }
     let ctrl = controlled.cloned();
@@ -86,9 +89,9 @@ pub(super) fn synced_lens(
     NumberFieldLens::from_erased_opt(move |s| {
         let nf = lens.try_call(s)?;
         if let Some(c) = &ctrl {
-            sync_if_idle(nf, c, spec, codec.as_deref());
+            sync_if_idle(nf, c, spec, grouping, codec.as_deref());
         } else if codec.is_none() {
-            spec.sync_pristine(nf);
+            spec.sync_pristine_with_grouping(nf, grouping);
         }
         Some(nf)
     })

@@ -301,3 +301,58 @@ fn async_paste_revalidates_read_only_and_partial_dt_paste_settles_typing() {
     let tree = rt.accessibility_json();
     assert_eq!(find_a11y(&tree, "dtf-day").unwrap()["value"], "09");
 }
+
+#[test]
+fn async_paste_uses_latest_tightened_bounds_and_disabled_predicate() {
+    struct App {
+        date: DateFieldState,
+        max: Option<DateValue>,
+        block_mar9: bool,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let mut f = DateField::new(&s.date)
+            .key("df")
+            .locale("de-DE")
+            .render_segment(|seg| row().size(28.0, 20.0).child(text(seg.display.to_owned())))
+            .on_edit(|s: &mut App| &mut s.date);
+        if let Some(max) = s.max {
+            f = f.max(max);
+        }
+        if s.block_mar9 {
+            let blocked = DateValue::new(2026, 3, 9).unwrap();
+            f = f.is_date_disabled(move |d| d == blocked);
+        }
+        root(col().padding(8.0).child(f.build(&mut layer)), layer)
+    }
+
+    let initial = DateValue::new(2026, 1, 1);
+    let mut rt = Runtime::new(
+        App {
+            date: DateFieldState::new(initial),
+            max: DateValue::new(2026, 12, 31),
+            block_mar9: false,
+        },
+        view,
+        (360.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Queue paste while max is Dec 31, tighten max to Mar 5 before completion -> clamps to Mar 5!
+    click_key(&mut rt, "df-day");
+    send_key(&mut rt, Key::Command('v'), Mods::default());
+    rt.state.max = DateValue::new(2026, 3, 5);
+    rt.frame(1.0 / 60.0);
+    deliver_paste(&mut rt, "09.03.2026");
+    assert_eq!(rt.state.date.value(), DateValue::new(2026, 3, 5));
+
+    // Queue paste while Mar 9 is allowed, then disable Mar 9 before completion -> rejected!
+    rt.state.max = DateValue::new(2026, 12, 31);
+    rt.frame(1.0 / 60.0);
+    send_key(&mut rt, Key::Command('v'), Mods::default());
+    rt.state.block_mar9 = true;
+    rt.frame(1.0 / 60.0);
+    deliver_paste(&mut rt, "09.03.2026");
+    assert_eq!(rt.state.date.value(), DateValue::new(2026, 3, 5));
+}

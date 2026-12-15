@@ -2,6 +2,7 @@
 //! [`TimeField`](super::TimeField), [`DateField`](super::DateField), and
 //! [`DateTimeField`](super::DateTimeField).
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -12,20 +13,22 @@ use rune::{
 };
 
 thread_local! {
-    static FIELD_WRITABLE: RefCell<HashMap<u64, bool>> = RefCell::new(HashMap::default());
+    static LIVE_WIRING: RefCell<HashMap<u64, Option<Rc<dyn Any>>>> =
+        RefCell::new(HashMap::default());
 }
 
-fn record_field_writable(id: u64, writable: bool) {
-    FIELD_WRITABLE.with_borrow_mut(|map| {
+fn record_live_wiring(id: u64, wiring: Option<Rc<dyn Any>>) {
+    LIVE_WIRING.with_borrow_mut(|map| {
         if map.len() >= 4096 && !map.contains_key(&id) {
             map.clear();
         }
-        map.insert(id, writable);
+        map.insert(id, wiring);
     });
 }
 
-fn is_field_writable(id: u64) -> bool {
-    FIELD_WRITABLE.with_borrow(|map| map.get(&id).copied().unwrap_or(false))
+fn latest_live_wiring<B: FieldBackend>(id: u64) -> Option<Rc<WiringInner<B>>> {
+    let any = LIVE_WIRING.with_borrow(|map| map.get(&id).and_then(|v| v.as_ref().map(Rc::clone)))?;
+    Rc::downcast::<WiringInner<B>>(any).ok()
 }
 
 use super::bind::{ValueFn, notify, notify_change};
@@ -150,7 +153,10 @@ impl<State, Value, Seg: FieldSegment> FieldCommon<State, Value, Seg> {
         trailing: Option<El>,
         wire: Option<&SegmentFieldWiring<B>>,
     ) -> El {
-        record_field_writable(B::state_id(&self.state), !self.disabled && !self.read_only);
+        let live = (!self.disabled && !self.read_only)
+            .then(|| wire.map(|w| Rc::clone(&w.0) as Rc<dyn Any>))
+            .flatten();
+        record_live_wiring(B::state_id(&self.state), live);
         let (container, off) = (self.container.take().unwrap_or_else(row), self.disabled);
         let mut box_el = container.role("group").invalid(show_invalid).disabled(off);
         if let Some(key) = self.key.take()
@@ -435,23 +441,33 @@ impl<B: FieldBackend> SegmentFieldWiring<B> {
                 if !w.read_only {
                     let w_paste = Rc::clone(&w);
                     tx.read_clipboard_erased(move |mut s, content, tx| {
-                        let state = (w_paste.lens)(s.reborrow());
-                        // Revalidate live focus/mount and writability in case the field blurred,
-                        // unmounted, or became disabled/read-only while the clipboard read was in
-                        // flight.
-                        if !B::phase(state).is_focused() || !is_field_writable(B::state_id(state)) {
+                        let state_id = {
+                            let state = (w_paste.lens)(s.reborrow());
+                            if !B::phase(state).is_focused() {
+                                return;
+                            }
+                            B::state_id(state)
+                        };
+                        // Revalidate against the latest rendered wiring so tightened min/max/
+                        // disabled constraints, format changes, read-only/disabled transitions,
+                        // or unmounts during the async clipboard read are always respected.
+                        let Some(latest) = latest_live_wiring::<B>(state_id) else {
+                            return;
+                        };
+                        let state = (latest.lens)(s.reborrow());
+                        if !B::phase(state).is_focused() {
                             return;
                         }
                         if let Some((changed, committed)) =
-                            w_paste.backend.apply_paste(state, content.text())
+                            latest.backend.apply_paste(state, content.text())
                         {
                             notify(
                                 s,
                                 tx,
                                 changed,
                                 committed,
-                                &w_paste.on_change,
-                                &w_paste.on_commit,
+                                &latest.on_change,
+                                &latest.on_commit,
                             );
                         }
                     });

@@ -74,20 +74,6 @@ fn query_decimal_symbols(tag: &str) -> Option<DecimalSymbols> {
 
 fn query_date_field_format(tag: &str) -> Option<DateFieldFormat> {
     let ctor = intl_ctor_for("DateTimeFormat", tag)?;
-    // Prefer `dateStyle: "short"` so locales like `de-DE` (`"09.03.26"`) and `ja-JP`
-    // (`"2026/03/09"`) preserve their CLDR two-digit month/day padding; fall back to explicit
-    // numeric fields on older hosts.
-    let short_opts = Object::new();
-    let short_instance = set_str_opt(&short_opts, "dateStyle", "short")
-        .and_then(|()| set_str_opt(&short_opts, "timeZone", "UTC"))
-        .and_then(|()| construct_intl(&ctor, tag, &short_opts));
-    if let Some(instance) = short_instance
-        && let Some(parts) = call_format_to_parts(&instance, &JsValue::from_f64(PROBE_DATE_MS))
-        && let Some(fmt) = parse_date_parts(&parts)
-    {
-        return Some(fmt);
-    }
-
     let num_opts = Object::new();
     set_str_opt(&num_opts, "year", "numeric")?;
     set_str_opt(&num_opts, "month", "numeric")?;
@@ -96,11 +82,16 @@ fn query_date_field_format(tag: &str) -> Option<DateFieldFormat> {
     let instance = construct_intl(&ctor, tag, &num_opts)?;
     let parts = call_format_to_parts(&instance, &JsValue::from_f64(PROBE_DATE_MS))?;
     let parsed = parse_date_parts(&parts)?;
-    let fallback = DateFieldFormat::from_locale(tag);
-    Some(parsed.with_padding(
-        parsed.pad_month() || fallback.pad_month(),
-        parsed.pad_day() || fallback.pad_day(),
-    ))
+    // Explicit `month: "numeric", day: "numeric"` preserves exact CLDR separators for locales
+    // like `cs-CZ` (`"9. 3. 2026"`) and `nl-NL` (`"9-3-2026"`), while omitting two-digit
+    // padding on locales like `de-DE` (`"09.03.2026"`) and `ja-JP` (`"2026/03/09"`). Preserve
+    // the canonical CLDR padding for known locales so native and WASM outputs agree verbatim.
+    if let Some(cldr) = DateFieldFormat::try_from_locale(tag)
+        && cldr.order() == parsed.order()
+    {
+        return Some(parsed.with_padding(cldr.pad_month(), cldr.pad_day()));
+    }
+    Some(parsed)
 }
 
 fn parse_date_parts(parts: &Array) -> Option<DateFieldFormat> {

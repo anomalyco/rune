@@ -241,13 +241,10 @@ impl DateFieldFormat {
         self.pad_day
     }
 
-    /// Derives a CLDR short numeric [`DateFieldFormat`] from a BCP 47 or POSIX locale tag.
-    ///
-    /// Empty, `"C"`, `"POSIX"`, or unrecognized tags fall back to [`Self::iso`].
-    pub fn from_locale(locale: &str) -> Self {
-        let Some(tag) = parse_tag(locale) else {
-            return Self::iso();
-        };
+    /// Derives a CLDR short numeric [`DateFieldFormat`] from a BCP 47 or POSIX locale tag,
+    /// returning `None` for empty, `"C"`, `"POSIX"`, or unrecognized tags.
+    pub fn try_from_locale(locale: &str) -> Option<Self> {
+        let tag = parse_tag(locale)?;
         let lang = lower2(tag.lang);
         let region_str = tag.region.or_else(|| likely_region(tag.lang, tag.script));
         let region = region_str.and_then(upper2);
@@ -256,42 +253,41 @@ impl DateFieldFormat {
             // Language-specific overrides where language governs separator/padding within a region.
             match (&l, region.as_ref()) {
                 (b"cs" | b"sk" | b"sl", _) => {
-                    return Self::custom(DateOrder::Dmy, ". ", ". ", "", false, false);
+                    return Some(Self::custom(DateOrder::Dmy, ". ", ". ", "", false, false));
                 }
-                (b"hr", _) => return Self::custom(DateOrder::Dmy, ". ", ". ", ".", true, true),
+                (b"hr", _) => return Some(Self::custom(DateOrder::Dmy, ". ", ". ", ".", true, true)),
                 (b"sr" | b"bs", _) => {
-                    return Self::custom(DateOrder::Dmy, ". ", ". ", ".", false, false);
+                    return Some(Self::custom(DateOrder::Dmy, ". ", ". ", ".", false, false));
                 }
-                (b"hu", _) => return Self::custom(DateOrder::Ymd, ". ", ". ", ".", true, true),
-                (b"ko", _) => return Self::custom(DateOrder::Ymd, ". ", ". ", ".", false, false),
-                (b"fi", _) => return Self::custom(DateOrder::Dmy, ".", ".", "", false, false),
+                (b"hu", _) => return Some(Self::custom(DateOrder::Ymd, ". ", ". ", ".", true, true)),
+                (b"ko", _) => {
+                    return Some(Self::custom(DateOrder::Ymd, ". ", ". ", ".", false, false));
+                }
+                (b"fi", _) => return Some(Self::custom(DateOrder::Dmy, ".", ".", "", false, false)),
                 (b"nl", Some(b"NL")) | (b"nl", None) => {
-                    return Self::custom(DateOrder::Dmy, "-", "-", "", false, false);
+                    return Some(Self::custom(DateOrder::Dmy, "-", "-", "", false, false));
                 }
-                (b"de", _) => return Self::custom(DateOrder::Dmy, ".", ".", "", true, true),
-                (b"sv" | b"lt" | b"mn", _) => return Self::iso(),
-                (b"fr", Some(b"CA")) => return Self::iso(),
+                (b"de", _) => return Some(Self::custom(DateOrder::Dmy, ".", ".", "", true, true)),
+                (b"sv" | b"lt" | b"mn", _) => return Some(Self::iso()),
+                (b"fr", Some(b"CA")) => return Some(Self::iso()),
                 (b"fr", Some(b"CH")) => {
-                    return Self::custom(DateOrder::Dmy, ".", ".", "", true, true);
+                    return Some(Self::custom(DateOrder::Dmy, ".", ".", "", true, true));
                 }
                 (b"it", Some(b"CH")) => {
-                    return Self::custom(DateOrder::Dmy, ".", ".", "", true, true);
+                    return Some(Self::custom(DateOrder::Dmy, ".", ".", "", true, true));
                 }
-                (b"ja", _) => return Self::custom(DateOrder::Ymd, "/", "/", "", true, true),
+                (b"ja", _) => return Some(Self::custom(DateOrder::Ymd, "/", "/", "", true, true)),
                 (b"zh", Some(b"HK" | b"MO")) => {
-                    return Self::custom(DateOrder::Dmy, "/", "/", "", false, false);
+                    return Some(Self::custom(DateOrder::Dmy, "/", "/", "", false, false));
                 }
-                (b"zh", _) => return Self::custom(DateOrder::Ymd, "/", "/", "", false, false),
-                (b"eu", _) => return Self::custom(DateOrder::Ymd, "/", "/", "", false, false),
+                (b"zh", _) => return Some(Self::custom(DateOrder::Ymd, "/", "/", "", false, false)),
+                (b"eu", _) => return Some(Self::custom(DateOrder::Ymd, "/", "/", "", false, false)),
                 _ => {}
             }
         }
 
-        let Some(reg) = region else {
-            return Self::iso();
-        };
-
-        match &reg {
+        let reg = region?;
+        Some(match &reg {
             b"US" | b"PH" | b"FM" | b"MH" | b"PW" => {
                 Self::custom(DateOrder::Mdy, "/", "/", "", false, false)
             }
@@ -312,7 +308,14 @@ impl DateFieldFormat {
                 Self::custom(DateOrder::Dmy, "/", "/", "", false, false)
             }
             _ => Self::custom(DateOrder::Dmy, "/", "/", "", true, true),
-        }
+        })
+    }
+
+    /// Derives a CLDR short numeric [`DateFieldFormat`] from a BCP 47 or POSIX locale tag.
+    ///
+    /// Empty, `"C"`, `"POSIX"`, or unrecognized tags fall back to [`Self::iso`].
+    pub fn from_locale(locale: &str) -> Self {
+        Self::try_from_locale(locale).unwrap_or_else(Self::iso)
     }
 
     /// Formats a civil `(year, month, day)` triple according to this format.
