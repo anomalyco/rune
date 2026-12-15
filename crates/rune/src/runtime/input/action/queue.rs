@@ -298,11 +298,37 @@ impl ActionQueue {
             mods_snapshot: None,
         });
     }
-    /// Marks every already-queued action as superseded by a subsequent pointer or touch press, so
-    /// an earlier queued Space key-down cannot arm `ArmedSpace` after a same-frame pointer click.
+    /// Marks only an outstanding (not yet followed by Space key-up) queued Space key-down as
+    /// superseded by a subsequent pointer or touch press, preserving any already-completed
+    /// `Space-down -> Space-up` pair queued ahead of an independent click in the same frame.
     pub(in crate::runtime) fn suppress_queued_space(&mut self) {
-        for q in &mut self.items {
-            q.space_suppressed = true;
+        for q in self.items.iter_mut().rev() {
+            let is_space_up = match &q.action {
+                Action::KeyUp(ev) => matches!(&ev.key, crate::Key::Text(t) if t == " "),
+                Action::Physical(crate::PhysicalInput::Key { key, pressed: false, .. }, fb, _) => {
+                    *key == crate::PhysicalKeyCode::Space
+                        || fb.as_ref().and_then(|f| f.key()).is_some_and(|ev| matches!(&ev.key, crate::Key::Text(t) if t == " "))
+                }
+                Action::Physical(crate::PhysicalInput::FocusLost, _, _) => true,
+                _ => false,
+            };
+            if is_space_up {
+                break;
+            }
+            let is_space_down = match &q.action {
+                Action::Key { ev, repeat: false, .. } => {
+                    ev.mods == crate::Mods::default() && matches!(&ev.key, crate::Key::Text(t) if t == " ")
+                }
+                Action::Physical(crate::PhysicalInput::Key { pressed: true, repeat: false, .. }, fb, _) => {
+                    fb.as_ref().and_then(|f| f.key()).is_some_and(|ev| {
+                        ev.mods == crate::Mods::default() && matches!(&ev.key, crate::Key::Text(t) if t == " ")
+                    })
+                }
+                _ => false,
+            };
+            if is_space_down {
+                q.space_suppressed = true;
+            }
         }
     }
     /// Captures `(mods, key_modifier_state)` on every queued action that has not yet been

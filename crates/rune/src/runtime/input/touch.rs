@@ -181,7 +181,7 @@ impl RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn touch_with_pointer(&mut self, app: &mut dyn AppDriver, id: u64, phase: TouchPhase, x: f32, y: f32, time: f64, pointer: cx::PrimaryPointer) {
         if phase != TouchPhase::Cancelled { self.sync_primary_pointer(pointer); }
-        if self.enqueue_raw_touch(id, phase, x, y, time, pointer) { if phase == TouchPhase::Started { let _ = self.disarm_space_for_pointer(None); } return; }
+        if self.enqueue_raw_touch(id, phase, x, y, time, pointer) { return; }
         match phase {
             TouchPhase::Started => self.touch_down(app, id, x, y, time),
             TouchPhase::Moved => self.touch_move(app, id, x, y, time),
