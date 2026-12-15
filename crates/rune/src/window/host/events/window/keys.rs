@@ -195,7 +195,7 @@ impl Host {
         #[cfg(target_os = "macos")]
         if (matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape))
             || matches!(event.logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)))
-            && rune_transfer::drag_out::macos::consume_escape(
+            && crate::drag_out::consume_macos_escape(
                 event.state == ElementState::Pressed,
                 event.repeat,
             )

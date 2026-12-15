@@ -99,7 +99,7 @@ pub(crate) fn build_renderer(
     }
     renderer.attach_gpu(gpu);
     renderer.set_srgb_blend(effective_srgb_blend);
-    renderer.set_prewarm_effects(host_prewarm_effects(
+    renderer.core.set_prewarm_effects_if_hooked(host_prewarm_effects(
         params.prewarm_effects,
         gpu.adapter.get_info().device_type,
     ));

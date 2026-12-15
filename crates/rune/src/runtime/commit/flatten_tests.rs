@@ -531,7 +531,7 @@ fn prepare_text_sanitizes_secure_decorations_and_rejects_live_text_with_span_sty
 #[test]
 fn node_extra_pool_recycles_across_rebuilds_and_releases_on_rest() {
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
+    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
 
     types::NodeColdSlot::clear_extra_pool();
     fn view(tick: &u32, _: &mut Cx<u32>) -> El {
@@ -725,7 +725,17 @@ fn assert_instances_bit_identical(
         assert_eq!(ia.fill.map(f32::to_bits), ib.fill.map(f32::to_bits), "{label}[{idx}].fill");
         assert_eq!(ia.border.map(f32::to_bits), ib.border.map(f32::to_bits), "{label}[{idx}].border");
         assert_eq!(ia.params.map(f32::to_bits), ib.params.map(f32::to_bits), "{label}[{idx}].params");
-        assert_eq!(ia.uv.map(f32::to_bits), ib.uv.map(f32::to_bits), "{label}[{idx}].uv");
+        if ia.params[1] == crate::render::KIND_GLYPH && ia.radii[3] == 0.0 {
+            // Independent `TextSystem` glyph atlases can pack subpixel glyphs at different shelf
+            // origins (`uv[0..2]`) across frames; compare the glyph mask extent (`uv[2..4]`).
+            assert_eq!(
+                [ia.uv[2], ia.uv[3]].map(f32::to_bits),
+                [ib.uv[2], ib.uv[3]].map(f32::to_bits),
+                "{label}[{idx}].uv[2..4]"
+            );
+        } else {
+            assert_eq!(ia.uv.map(f32::to_bits), ib.uv.map(f32::to_bits), "{label}[{idx}].uv");
+        }
         assert_eq!(ia.clip.map(f32::to_bits), ib.clip.map(f32::to_bits), "{label}[{idx}].clip");
         assert_eq!(ia.fade, ib.fade, "{label}[{idx}].fade");
     }

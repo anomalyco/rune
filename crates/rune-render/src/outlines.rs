@@ -255,10 +255,12 @@ impl Renderer {
     }
 
     /// Transitions `OutlineStore` to `OutlineBacking::Gpu` after `fill_atlas` has
-    /// finished consuming CPU texels (e.g. `RUNE_FILL_RECORD`), dropping the CPU shadow to `0 B`.
+    /// finished consuming CPU texels (e.g. `RUNE_FILL_RECORD` / `RUNE_FILL_DRIFT`), dropping the
+    /// CPU shadow to `0 B`.
     pub fn release_cpu_outlines(atlas: &mut Atlas, retain_cpu: bool) {
         if GPU_OUTLINE_BACKING
             && !retain_cpu
+            && !fill::fill_drift_enabled()
             && !rune_text::fill_bench::is_recording()
             && atlas.outlines.backing() == rune_text::OutlineBacking::Cpu
             && atlas.outlines.has_records()

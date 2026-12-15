@@ -67,7 +67,7 @@ pub(super) struct NodePaint<'a> {
 }
 
 impl RuntimeCore {
-    pub(super) fn paint_node_box(&mut self, node: NodePaint<'_>) -> (Option<usize>, Option<usize>) {
+    pub(super) fn paint_node_box(&mut self, node: NodePaint<'_>) -> (Option<usize>, Option<usize>, [f32; 4]) {
         let NodePaint {
             i, s, now, pinh, pinh_clip, pcold, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
             radii, w, h, sc, scale_ratio, baked_stroke_scale, o, base_own, hairline_alpha, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin, rounded,
@@ -108,8 +108,9 @@ impl RuntimeCore {
         };
         let (group_fill, group_border, group_radius, hover_radius) =
             n.vis.cold.get().map_or((None, None, None, None), |c| (c.group_fill, c.group_border, c.group_radius, c.hover_radius));
+        let pmod = *self.paint.inh_mod_of(pinh);
         let grp_v = if group_fill.is_some() || group_border.is_some() || group_radius.is_some() {
-            group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, pinh.group)
+            group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, pmod.group)
         } else { 0.0 };
         let radii = paint_tracks::resolve_radius(
             radii,
@@ -467,7 +468,7 @@ impl RuntimeCore {
                     && !self.motion.loop_held(n.id, self.reduced_motion) && n.a11y.hidden && !next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i))
                     && !isolate && !in_cache && !skip_paint && loop_vis && base_opacity > 0.0
                     && self.paint.keep.cycles.open.is_none() && !self.paint.keep.cycles.has_open_cycle()
-                    && pinh.paint_opacity > 0.0 && loop_value.is_some_and(|v| v > 0.0) && n.vis.layer_opacity == 1.0
+                    && pmod.paint_opacity > 0.0 && loop_value.is_some_and(|v| v > 0.0) && n.vis.layer_opacity == 1.0
                     && n.vis.paint_alpha == 1.0 && bw == 0.0 && raw_border_a == 0.0 && overlay == [0.0; 4]
                     && !n.vis.tracks_hover_paint() && !n.vis.tracks_press() && group_fill.is_none() && group_border.is_none() && group_radius.is_none()
                     && self.instances.len() == primitive_start && n.text().is_none() && n.vis.icon.is_none()
@@ -480,10 +481,10 @@ impl RuntimeCore {
                     && n.sticky.is_none() && n.scroll.is_none()
                     && let Some((min_stop, _)) = paint_keep::cycle::valid_stops(curve)
                     && base_opacity * min_stop > 0.001
-                    && base_own * pinh.paint_opacity * min_stop > 0.001
-                    && base[3] * (base_own * pinh.paint_opacity * hairline_alpha) * min_stop > 0.0005
+                    && base_own * pmod.paint_opacity * min_stop > 0.001
+                    && base[3] * (base_own * pmod.paint_opacity * hairline_alpha) * min_stop > 0.0005
                 {
-                    let paint_scale = base_own * pinh.paint_opacity;
+                    let paint_scale = base_own * pmod.paint_opacity;
                     let ink = blend::flat_base(resolved_fill, srgb, true);
                     let ink_opaque = blend::flat_base(resolved_fill, srgb, false);
                     self.paint.keep.cycles.record(i, self.instances.len(), curve, (ink, ink_opaque, paint_scale * hairline_alpha, base_opacity, paint_scale), ring.rect, n.key.is_some() || n.trace_name.is_some());
@@ -539,7 +540,7 @@ impl RuntimeCore {
             }
         }
         let has_web_image = n.vis.cold.get().is_some_and(|c| c.web_image.is_some());
-        let web_border_inset = if border_a > 0.0005 || dashed.is_some() { padding } else { [0.0; 4] };
+        let border_inset = if has_area && (border_a > 0.0005 || dashed.is_some()) { padding } else { [0.0; 4] };
         let rot_has_children = next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i));
         let rot_in_layer = !rot_has_children && (isolate || in_cache || skip_paint || turned);
         let rot_eligible = !rot_has_children
@@ -701,7 +702,7 @@ impl RuntimeCore {
                 draw,
                 clip: content_clip,
                 fade,
-                group: pinh.group,
+                group: pmod.group,
                 pressed,
                 press_to,
                 loop_value,
@@ -733,7 +734,7 @@ impl RuntimeCore {
                 o,
                 base_own,
                 base_opacity,
-                pinh_paint_opacity: pinh.paint_opacity,
+                pinh_paint_opacity: pmod.paint_opacity,
                 hairline_alpha,
                 loop_value,
                 has_area,
@@ -746,11 +747,11 @@ impl RuntimeCore {
             self.paint_dot_cycle(paint_keep::cycle::dot_cycle::DotCyclePaint { i, r, w, h, sc, o, hairline_alpha, effective_opacity, base_opacity, pinh, pcold, content_clip, fade, vp, mark, isolate, in_cache, skip_paint, in_open_layer, loop_vis, turn_index, direct_shape_turn, cover });
         }
         if has_web_image {
-            self.record_web_image(i, r, radii, web_border_inset, effective_opacity, pinh_clip, content_clip, turn_index);
+            self.record_web_image(i, r, radii, border_inset, effective_opacity, pinh_clip, content_clip, turn_index);
         }
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if self.paint.paint_rank.is_some() && !in_cache && !skip_paint && unscaled && (scale_motion == ScaleMotion::Still || moving_to_one) && !turned && cover.is_none() && self.tree.nodes[i].vis.cold.get().is_none_or(|c| c.growth_card.is_none()) { self.record_pixel_probe(i, raw_edges.map(|v| v * s), r, content_start); }
-        (faded_slot, text_start)
+        (faded_slot, text_start, border_inset)
     }
 }
 

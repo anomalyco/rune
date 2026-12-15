@@ -44,7 +44,7 @@ fn assert_layouts_bit_exact(inc: &ParagraphLayout, cold: &ParagraphLayout, label
     assert_eq!(inc.height.to_bits(), cold.height.to_bits(), "{label}: height");
     assert_eq!(inc.width.to_bits(), cold.width.to_bits(), "{label}: width");
     assert_eq!(inc.full_width.to_bits(), cold.full_width.to_bits(), "{label}: full_width");
-    for (i, (a, b)) in inc.paragraphs.iter().zip(&cold.paragraphs).enumerate() {
+    for (i, (a, b)) in inc.paragraphs.iter().zip(cold.paragraphs.iter()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "{label}: para {i} range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "{label}: para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "{label}: para {i} y_frac");
@@ -810,4 +810,180 @@ fn single_owner_inplace_reuse_snapshot_immutability_competing_widths_epoch_and_t
     ts_clean.layouts.clear();
     assert_eq!(ts_clean.paragraphs.tracked_active_bytes(), 0, "active tracked bytes must return to 0 after clear()");
     assert_eq!(ts_clean.paragraphs.detached_bytes(), 0, "detached tracked bytes must return to 0 after clear()");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Group 5: Single-line pending-record splicing (FLAG_RUN and !FLAG_RUN, owned & snapshot,
+// wrapping growth, Enter split, RTL fallback, Some(0.0) exclusion, last-waiting transition,
+// and in-place Vec<Paragraph> capacity preservation across fill_paragraphs_in_place)
+// ---------------------------------------------------------------------------------------------
+
+fn assert_pending_parity(next: &Rc<ParagraphLayout>, doc: &str, style: TextStyle, scale: f32, max_w: Option<f32>, label: &str) {
+    assert_eq!(next.cache_cost_fast(), next.cache_cost(), "{label}: cache_cost_fast == cache_cost");
+    let filled_inc = finish_fill(&mut local_text_system(), next.clone());
+    let mut v_cold = local_text_system();
+    let TextLayout::Paragraphs(cold_raw) = v_cold.layout_text(&editor_input(doc, &[], style), true, scale, max_w, Alignment::Start, None) else {
+        panic!("{label}: expected cold ParagraphLayout");
+    };
+    let filled_cold = finish_fill(&mut v_cold, cold_raw);
+    assert_layouts_bit_exact(&filled_inc, &filled_cold, label);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edit_single_pending(
+    ts: &mut TextSystem, pl: &mut Option<Rc<ParagraphLayout>>, doc: &mut String,
+    model: u64, rev: &mut u64, hash: &mut u64, style: TextStyle, scale: f32, max_w: Option<f32>,
+    needle: &str, expect_run: bool, owned: bool, at_off: usize, rem: usize, ins: &str, max_shaped: u32, label: &str,
+) -> usize {
+    let start = doc.find(needle).unwrap_or_else(|| panic!("{label}: missing needle"));
+    let (pi, ptr_before, cap_before) = {
+        let cur = pl.as_ref().expect("pl");
+        let pi = cur.paragraphs.iter().position(|p| p.start_byte() == start).expect("pending para");
+        assert!(!cur.paragraphs[pi].is_shaped() && cur.paragraphs[pi].lines == 1, "{label}: target must be 1-line waiting");
+        assert_eq!(cur.paragraphs[pi].is_run(), expect_run, "{label}: FLAG_RUN mismatch");
+        (pi, cur.paragraphs.as_ptr(), cur.paragraphs.capacity())
+    };
+    let at = start + at_off;
+    doc.replace_range(at..at + rem, ins);
+    *hash = note_splice_edit(doc, model, *rev, *hash, at, rem, ins.len());
+    *rev += 1;
+    let shaped_before = ts.shaped;
+    let same_count = !ins.contains('\n') && rem <= needle.len();
+    let next = if owned {
+        let prev = pl.take().expect("pl");
+        let TextLayout::Paragraphs(n) = ts.layout_text_owned(&editor_input(doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(prev))) else { panic!("{label}: expected pl"); };
+        if same_count {
+            assert_eq!((n.paragraphs.as_ptr(), n.paragraphs.capacity()), (ptr_before, cap_before), "{label}: owned edit must keep Vec ptr/cap");
+        }
+        n
+    } else {
+        let snap = pl.as_ref().expect("pl").clone();
+        let prev_tl = TextLayout::Paragraphs(snap.clone());
+        let TextLayout::Paragraphs(n) = ts.layout_text(&editor_input(doc, &[], style), true, scale, max_w, Alignment::Start, Some(&prev_tl)) else { panic!("{label}: expected pl"); };
+        assert!(!snap.paragraphs[pi].is_shaped() && !Rc::ptr_eq(&n, &snap), "{label}: snapshot must stay immutable & waiting");
+        n
+    };
+    assert!(ts.shaped - shaped_before <= max_shaped, "{label}: shaped {} > {max_shaped}", ts.shaped - shaped_before);
+    assert!(next.paragraphs[pi].is_shaped() && next.waiting(), "{label}: target shaped & others deferred");
+    assert_pending_parity(&next, doc, style, scale, max_w, label);
+    *pl = Some(next);
+    pi
+}
+
+#[test]
+fn single_pending_line_splice_both_kinds_owned_and_snapshot_across_scales() {
+    let style = TextStyle::new(14.0, 400.0);
+    let wrap_ins = " wrapped text repeating to force multiple visual lines across the box";
+    for (scale, tag) in [(1.0f32, "s1"), (1.25f32, "s125"), (1.3333334f32, "s133")] {
+        let (max_w, model) = (Some(320.0 * scale), 74730 + scale.to_bits() as u64);
+        let (mut doc, _) = build_doc_with_sep(260, "\n", |i| match i {
+            19 | 21 | 23 | 25 | 27 | 29 | 31 => String::new(),
+            20 => "run-char target line".into(), 22 => "run-utf8 target line".into(), 24 => "run-del target line".into(),
+            26 => "run-wrap target line".into(), 28 => "run-enter target line".into(), 30 => "run-snap target line".into(),
+            115 => "split-char target line".into(), 117 => "split-utf8 target line".into(), 119 => "split-del target line".into(),
+            121 => "split-wrap target line".into(), 123 => "split-enter target line".into(), 125 => "split-snap target line".into(),
+            _ => format!("bulk waiting line {i:03} payload"),
+        });
+        let mut ts = local_text_system();
+        let (mut rev, mut hash) = (1u64, keying::fx_hash_bytes(doc.as_bytes()));
+        ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, rev, hash, None);
+        let TextLayout::Paragraphs(mut pl0) = ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None) else { panic!("{tag}: expected pl"); };
+        let lh = pl0.waiting_ascii().expect("ascii").height;
+        assert!(!ts.fill_paragraphs_in_place(&mut pl0, std::time::Duration::MAX, (140.0 * lh, 140.0 * lh), 0.0).expect("split_run"));
+        let mut pl = Some(pl0);
+        for (expect_run, pfx) in [(true, "run"), (false, "split")] {
+            edit_single_pending(&mut ts, &mut pl, &mut doc, model, &mut rev, &mut hash, style, scale, max_w, &format!("{pfx}-char target line"), expect_run, true, 8, 0, "X", 1, &format!("{tag}-{pfx}-char"));
+            edit_single_pending(&mut ts, &mut pl, &mut doc, model, &mut rev, &mut hash, style, scale, max_w, &format!("{pfx}-utf8 target line"), expect_run, true, 8, 0, " café—naïve", 1, &format!("{tag}-{pfx}-utf8"));
+            edit_single_pending(&mut ts, &mut pl, &mut doc, model, &mut rev, &mut hash, style, scale, max_w, &format!("{pfx}-del target line"), expect_run, true, 8, 7, "", 1, &format!("{tag}-{pfx}-del"));
+            let h_before = pl.as_ref().unwrap().height;
+            let pi_w = edit_single_pending(&mut ts, &mut pl, &mut doc, model, &mut rev, &mut hash, style, scale, max_w, &format!("{pfx}-wrap target line"), expect_run, true, 8, 0, wrap_ins, 1, &format!("{tag}-{pfx}-wrap"));
+            assert!(pl.as_ref().unwrap().paragraphs[pi_w].layout.len() > 1 && pl.as_ref().unwrap().height > h_before, "{tag}-{pfx}-wrap: must grow");
+            let len_before = pl.as_ref().unwrap().paragraphs.len();
+            edit_single_pending(&mut ts, &mut pl, &mut doc, model, &mut rev, &mut hash, style, scale, max_w, &format!("{pfx}-enter target line"), expect_run, true, 9, 0, "\n", 2, &format!("{tag}-{pfx}-enter"));
+            assert_eq!(pl.as_ref().unwrap().paragraphs.len(), len_before + 1, "{tag}-{pfx}-enter: must split into 2 paras");
+            edit_single_pending(&mut ts, &mut pl, &mut doc, model, &mut rev, &mut hash, style, scale, max_w, &format!("{pfx}-snap target line"), expect_run, false, 8, 0, "S", 1, &format!("{tag}-{pfx}-snap"));
+        }
+    }
+}
+
+#[test]
+fn single_pending_line_capacity_rtl_fallback_min_content_and_last_waiting() {
+    let style = TextStyle::new(14.0, 400.0);
+    let (scale, max_w) = (1.0f32, Some(360.0));
+
+    // 1. In-place Vec<Paragraph> capacity preservation (zero realloc on next fill_paragraphs_in_place),
+    //    O(1) cost_stats parity, and RTL direction flip into an unshaped neutral neighbor.
+    types::clear_paragraph_vec_pool();
+    let (mut doc, _) = build_doc_with_sep(260, "\n", |i| match i {
+        14 | 120 => format!("café separator {i}"),
+        155 => "cap-preserve target line".into(),
+        160 => "rtl-flip target line".into(),
+        161 => "12345 67890".into(),
+        _ => format!("cap line {i:03} payload"),
+    });
+    let mut ts = local_text_system();
+    let (model, mut rev, mut hash) = (74731u64, 1u64, keying::fx_hash_bytes(doc.as_bytes()));
+    ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, rev, hash, None);
+    let TextLayout::Paragraphs(mut pl0) = ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None) else { panic!("expected pl"); };
+    let lh = pl0.waiting_ascii().expect("ascii").height;
+    let _ = ts.fill_paragraphs_in_place(&mut pl0, std::time::Duration::MAX, (70.0 * lh, 70.0 * lh), 0.0);
+    let _ = ts.fill_paragraphs_in_place(&mut pl0, std::time::Duration::MAX, (180.0 * lh, 180.0 * lh), 0.0);
+    assert!(pl0.paragraphs.capacity() >= pl0.paragraphs.len() + 12 && pl0.lazy.as_ref().unwrap().cost_stats.0 == pl0.id);
+    let ptr0 = pl0.paragraphs.as_ptr();
+    let mut pl = Some(pl0);
+    edit_single_pending(&mut ts, &mut pl, &mut doc, model, &mut rev, &mut hash, style, scale, max_w, "cap-preserve target line", false, true, 12, 0, "!", 1, "cap-preserve");
+    let mut pl_cur = pl.take().unwrap();
+    assert_eq!((pl_cur.paragraphs.as_ptr(), pl_cur.lazy.as_ref().unwrap().cost_stats.0), (ptr0, pl_cur.id));
+    let moved = ts.fill_paragraphs_in_place(&mut pl_cur, std::time::Duration::MAX, (8.0 * lh, 8.0 * lh), 0.0).expect("fill small run");
+    assert!(!moved && pl_cur.paragraphs.as_ptr() == ptr0, "next fill_paragraphs_in_place must not reallocate");
+    assert_pending_parity(&pl_cur, &doc, style, scale, max_w, "after-zero-realloc-fill");
+
+    let rtl_at = doc.find("rtl-flip target line").unwrap();
+    let rtl_pre = pl_cur.paragraphs.iter().position(|p| p.start_byte() == rtl_at).unwrap();
+    assert!(!pl_cur.paragraphs[rtl_pre].is_shaped() && !pl_cur.paragraphs[rtl_pre + 1].is_shaped());
+    doc.replace_range(rtl_at..rtl_at, "مرحبا ");
+    hash = note_splice_edit(&doc, model, rev, hash, rtl_at, 0, "مرحبا ".len());
+    rev += 1;
+    let TextLayout::Paragraphs(pl_rtl) = ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl_cur))) else { panic!("expected rtl pl"); };
+    assert_pending_parity(&pl_rtl, &doc, style, scale, max_w, "rtl-flip-fallback");
+    let filled_rtl = finish_fill(&mut local_text_system(), pl_rtl);
+    let rtl_pi = filled_rtl.paragraphs.iter().position(|p| p.start_byte() == rtl_at).unwrap();
+    assert_eq!((filled_rtl.paragraphs[rtl_pi].flow(), filled_rtl.paragraphs[rtl_pi + 1].flow()), (Flow::Rtl, Flow::Rtl));
+    let _ = (rev, hash);
+
+    // 2. Min-content probe Some(0.0) excludes 1-line waiting splice and keeps the line deferred.
+    let (mut min_doc, _) = build_doc_with_sep(80, "\n", |i| match i { 19 | 21 => String::new(), 20 => "min-content target".into(), _ => format!("min line {i:02} body") });
+    let mut ts_min = local_text_system();
+    let h_min0 = keying::fx_hash_bytes(min_doc.as_bytes());
+    ParagraphLayout::note_edit_hint(min_doc.as_ptr().addr(), min_doc.len(), 74732, 1, h_min0, None);
+    let TextLayout::Paragraphs(pl_min0) = ts_min.layout_text_owned(&editor_input(&min_doc, &[], style), true, scale, Some(0.0), Alignment::Start, None) else { panic!("expected min pl"); };
+    let min_at = min_doc.find("min-content target").unwrap();
+    let min_pi = pl_min0.paragraphs.iter().position(|p| p.start_byte() == min_at).unwrap();
+    assert!(!pl_min0.paragraphs[min_pi].is_shaped() && pl_min0.paragraphs[min_pi].lines == 1);
+    min_doc.insert(min_at + 4, 'Z');
+    let _ = note_splice_edit(&min_doc, 74732, 1, h_min0, min_at + 4, 0, 1);
+    let shaped_min_before = ts_min.shaped;
+    let TextLayout::Paragraphs(pl_min1) = ts_min.layout_text_owned(&editor_input(&min_doc, &[], style), true, scale, Some(0.0), Alignment::Start, Some(TextLayout::Paragraphs(pl_min0))) else { panic!("expected min pl1"); };
+    let min_pi1 = pl_min1.paragraphs.iter().position(|p| p.start_byte() == min_at).unwrap();
+    assert_eq!(ts_min.shaped, shaped_min_before, "Some(0.0) must not eagerly shape waiting line");
+    assert!(!pl_min1.paragraphs[min_pi1].is_shaped(), "Some(0.0) must keep edited line waiting");
+    assert_pending_parity(&pl_min1, &min_doc, style, scale, Some(0.0), "min-content-0.0");
+
+    // 3. Last-waiting-record transition clears `lazy` (`!next.waiting()`) for both <=512 and >512 docs.
+    for (count, target_idx, expect_inplace) in [(60usize, 20usize, true), (580usize, 280usize, false)] {
+        let (mut last_doc, _) = build_doc_with_sep(count, "\n", |i| if i == target_idx { "sole pending line".into() } else { format!("café shaped {i:03}") });
+        let mut ts_last = local_text_system();
+        let (m, h_last0) = (74733 + count as u64, keying::fx_hash_bytes(last_doc.as_bytes()));
+        ParagraphLayout::note_edit_hint(last_doc.as_ptr().addr(), last_doc.len(), m, 1, h_last0, None);
+        let TextLayout::Paragraphs(pl_last0) = ts_last.layout_text_owned(&editor_input(&last_doc, &[], style), true, scale, max_w, Alignment::Start, None) else { panic!("expected last pl"); };
+        assert!(pl_last0.waiting() && pl_last0.paragraphs.iter().filter(|p| !p.is_shaped()).count() == 1);
+        let (ptr_last, at_last) = (pl_last0.paragraphs.as_ptr(), last_doc.find("sole pending line").unwrap() + 4);
+        last_doc.insert(at_last, '!');
+        let _ = note_splice_edit(&last_doc, m, 1, h_last0, at_last, 0, 1);
+        let shaped_last_before = ts_last.shaped;
+        let TextLayout::Paragraphs(pl_last1) = ts_last.layout_text_owned(&editor_input(&last_doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl_last0))) else { panic!("expected last pl1"); };
+        assert!(!pl_last1.waiting() && pl_last1.lazy.is_none() && ts_last.shaped - shaped_last_before == 1);
+        if expect_inplace { assert_eq!(pl_last1.paragraphs.as_ptr(), ptr_last, "<=512 last waiting must splice in place"); }
+        assert_pending_parity(&pl_last1, &last_doc, style, scale, max_w, &format!("last-waiting-{count}"));
+    }
 }

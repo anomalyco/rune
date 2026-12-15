@@ -3,6 +3,7 @@
 //! implementation (`EXPERIMENTAL_RAY_QUERY`, `wgpu-hal` 30.0.1 parity).
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend", feature = "metal-ray-query"))), allow(dead_code))]
 
 use crate::features::MetalCapabilities;
 

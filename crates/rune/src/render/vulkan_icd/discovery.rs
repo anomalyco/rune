@@ -186,36 +186,362 @@ pub(crate) fn parse_manifest_json(
     manifest_dir: &Path,
     target_pointer_width: &str,
 ) -> ParsedManifest {
-    let Ok(root) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+    let Ok(text) = std::str::from_utf8(bytes) else {
         return ParsedManifest::Invalid;
     };
-    let Some(icd) = root.get("ICD").and_then(serde_json::Value::as_object) else {
+    let mut scan = JsonScan { bytes: text.as_bytes(), pos: 0 };
+    let Some(icd) = scan.parse_manifest_root() else {
         return ParsedManifest::Invalid;
     };
-    if let Some(portability) = icd.get("is_portability_driver") {
-        let Some(is_portability) = portability.as_bool() else {
-            return ParsedManifest::Invalid;
-        };
-        if is_portability {
-            return ParsedManifest::Skip;
+    match icd.is_portability_driver {
+        Field::WrongType => return ParsedManifest::Invalid,
+        Field::Valid(true) => return ParsedManifest::Skip,
+        Field::Missing | Field::Valid(false) => {}
+    }
+    match icd.library_arch {
+        Field::WrongType => return ParsedManifest::Invalid,
+        Field::Valid(ref arch) if arch != target_pointer_width => return ParsedManifest::Skip,
+        Field::Missing | Field::Valid(_) => {}
+    }
+    match icd.library_path {
+        Field::Valid(ref p) if !p.is_empty() => {
+            ParsedManifest::Library(resolve_library_path(p, manifest_dir))
+        }
+        Field::Missing | Field::Valid(_) | Field::WrongType => ParsedManifest::Invalid,
+    }
+}
+
+enum Field<T> {
+    Missing,
+    Valid(T),
+    WrongType,
+}
+
+struct IcdFields {
+    is_portability_driver: Field<bool>,
+    library_arch: Field<String>,
+    library_path: Field<String>,
+}
+
+const MAX_JSON_DEPTH: usize = 64;
+
+/// Zero-DOM RFC 8259 scanner extracting `ICD.{library_path, library_arch, is_portability_driver}`
+/// while validating the full manifest syntax.
+struct JsonScan<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonScan<'a> {
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos += 1;
+            } else {
+                break;
+            }
         }
     }
-    if let Some(arch) = icd.get("library_arch") {
-        let Some(arch) = arch.as_str() else {
-            return ParsedManifest::Invalid;
-        };
-        if arch != target_pointer_width {
-            return ParsedManifest::Skip;
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn eat(&mut self, expected: u8) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
         }
     }
-    let Some(library_path) = icd
-        .get("library_path")
-        .and_then(serde_json::Value::as_str)
-        .filter(|p| !p.is_empty())
-    else {
-        return ParsedManifest::Invalid;
-    };
-    ParsedManifest::Library(resolve_library_path(library_path, manifest_dir))
+
+    fn parse_manifest_root(&mut self) -> Option<IcdFields> {
+        self.skip_ws();
+        if !self.eat(b'{') {
+            return None;
+        }
+        let mut icd: Option<Option<IcdFields>> = None;
+        self.skip_ws();
+        if !self.eat(b'}') {
+            loop {
+                self.skip_ws();
+                let key = self.parse_string()?;
+                self.skip_ws();
+                if !self.eat(b':') {
+                    return None;
+                }
+                self.skip_ws();
+                if key == "ICD" {
+                    if self.peek() == Some(b'{') {
+                        icd = Some(Some(self.parse_icd_object()?));
+                    } else {
+                        self.skip_value(1)?;
+                        icd = Some(None);
+                    }
+                } else {
+                    self.skip_value(1)?;
+                }
+                self.skip_ws();
+                if self.eat(b',') {
+                    continue;
+                }
+                if self.eat(b'}') {
+                    break;
+                }
+                return None;
+            }
+        }
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return None;
+        }
+        icd.flatten()
+    }
+
+    fn parse_icd_object(&mut self) -> Option<IcdFields> {
+        self.pos += 1; // '{'
+        let mut out = IcdFields {
+            is_portability_driver: Field::Missing,
+            library_arch: Field::Missing,
+            library_path: Field::Missing,
+        };
+        self.skip_ws();
+        if self.eat(b'}') {
+            return Some(out);
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if !self.eat(b':') {
+                return None;
+            }
+            self.skip_ws();
+            match key.as_str() {
+                "is_portability_driver" => {
+                    out.is_portability_driver = match self.peek() {
+                        Some(b't') if self.eat_literal(b"true") => Field::Valid(true),
+                        Some(b'f') if self.eat_literal(b"false") => Field::Valid(false),
+                        _ => {
+                            self.skip_value(2)?;
+                            Field::WrongType
+                        }
+                    };
+                }
+                "library_arch" => {
+                    out.library_arch = if self.peek() == Some(b'"') {
+                        Field::Valid(self.parse_string()?)
+                    } else {
+                        self.skip_value(2)?;
+                        Field::WrongType
+                    };
+                }
+                "library_path" => {
+                    out.library_path = if self.peek() == Some(b'"') {
+                        Field::Valid(self.parse_string()?)
+                    } else {
+                        self.skip_value(2)?;
+                        Field::WrongType
+                    };
+                }
+                _ => self.skip_value(2)?,
+            }
+            self.skip_ws();
+            if self.eat(b',') {
+                continue;
+            }
+            if self.eat(b'}') {
+                return Some(out);
+            }
+            return None;
+        }
+    }
+
+    fn eat_literal(&mut self, lit: &[u8]) -> bool {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let slice = self.bytes.get(self.pos..self.pos + 4)?;
+        let mut val = 0u16;
+        for &b in slice {
+            let d = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => return None,
+            };
+            val = (val << 4) | u16::from(d);
+        }
+        self.pos += 4;
+        Some(val)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if !self.eat(b'"') {
+            return None;
+        }
+        let start = self.pos;
+        let mut out: Option<String> = None;
+        let mut chunk_start = start;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            match b {
+                b'"' => {
+                    let tail = std::str::from_utf8(&self.bytes[chunk_start..self.pos]).ok()?;
+                    self.pos += 1;
+                    return Some(match out {
+                        Some(mut s) => {
+                            s.push_str(tail);
+                            s
+                        }
+                        None => tail.to_owned(),
+                    });
+                }
+                0x00..=0x1f => return None,
+                b'\\' => {
+                    let prefix = std::str::from_utf8(&self.bytes[chunk_start..self.pos]).ok()?;
+                    let buf = out.get_or_insert_with(|| String::with_capacity(self.pos - start + 16));
+                    buf.push_str(prefix);
+                    self.pos += 1;
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => buf.push('"'),
+                        b'\\' => buf.push('\\'),
+                        b'/' => buf.push('/'),
+                        b'b' => buf.push('\u{08}'),
+                        b'f' => buf.push('\u{0c}'),
+                        b'n' => buf.push('\n'),
+                        b'r' => buf.push('\r'),
+                        b't' => buf.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            let ch = if (0xD800..=0xDBFF).contains(&code) {
+                                if !self.eat_literal(b"\\u") {
+                                    return None;
+                                }
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                                let cp = 0x10000
+                                    + ((u32::from(code - 0xD800) << 10) | u32::from(low - 0xDC00));
+                                char::from_u32(cp)?
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return None;
+                            } else {
+                                char::from_u32(u32::from(code))?
+                            };
+                            buf.push(ch);
+                        }
+                        _ => return None,
+                    }
+                    chunk_start = self.pos;
+                }
+                _ => self.pos += 1,
+            }
+        }
+        None
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > MAX_JSON_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => {
+                let _ = self.parse_string()?;
+                Some(())
+            }
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.eat(b'}') {
+                    return Some(());
+                }
+                loop {
+                    self.skip_ws();
+                    let _ = self.parse_string()?;
+                    self.skip_ws();
+                    if !self.eat(b':') {
+                        return None;
+                    }
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    return self.eat(b'}').then_some(());
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.eat(b']') {
+                    return Some(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    return self.eat(b']').then_some(());
+                }
+            }
+            b't' => self.eat_literal(b"true").then_some(()),
+            b'f' => self.eat_literal(b"false").then_some(()),
+            b'n' => self.eat_literal(b"null").then_some(()),
+            b'-' | b'0'..=b'9' => self.skip_number(),
+            _ => None,
+        }
+    }
+
+    fn skip_number(&mut self) -> Option<()> {
+        let start = self.pos;
+        self.eat(b'-');
+        match self.peek()? {
+            b'0' => {
+                self.pos += 1;
+            }
+            b'1'..=b'9' => {
+                self.pos += 1;
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.eat(b'.') {
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        let num_str = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        num_str.parse::<f64>().ok().is_some_and(f64::is_finite).then_some(())
+    }
 }
 
 /// Resolves an ICD manifest's `library_path` following Vulkan-Loader rules:

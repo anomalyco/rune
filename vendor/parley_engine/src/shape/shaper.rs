@@ -88,6 +88,31 @@ impl From<FontInstanceRef<'_>> for FontInstance {
 
 static TOTAL_SHAPER_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+/// Retained-capacity ceiling for segmented ASCII dirty-glyph scratch once oversized work subsides
+/// (Rune: `vendor/parley_engine.patch`).
+const SEG_SCRATCH_SHRINK_CAP: usize = 4_096;
+/// Consecutive `<= SEG_SCRATCH_SHRINK_CAP`-char `shape_text` calls before shrinking oversized
+/// segmented ASCII scratch buffers back to [`SEG_SCRATCH_SHRINK_CAP`].
+const SEG_OVERSIZED_QUIET_LIMIT: u8 = 32;
+
+fn shrink_oversized_seg_scratch(
+    seg_glyph_infos: &mut Vec<harfrust::GlyphInfo>,
+    seg_glyph_positions: &mut Vec<harfrust::GlyphPosition>,
+    seg_oversized_quiet_runs: &mut u8,
+) -> bool {
+    if seg_glyph_infos.capacity() <= SEG_SCRATCH_SHRINK_CAP
+        && seg_glyph_positions.capacity() <= SEG_SCRATCH_SHRINK_CAP
+    {
+        return false;
+    }
+    seg_glyph_infos.clear();
+    seg_glyph_positions.clear();
+    seg_glyph_infos.shrink_to(SEG_SCRATCH_SHRINK_CAP);
+    seg_glyph_positions.shrink_to(SEG_SCRATCH_SHRINK_CAP);
+    *seg_oversized_quiet_runs = 0;
+    true
+}
+
 #[cfg(feature = "std")]
 struct AsciiFontHint {
     font: FontInstance,
@@ -142,6 +167,8 @@ pub struct Shaper {
     unicode_buffer: Option<harfrust::UnicodeBuffer>,
     seg_glyph_infos: Vec<harfrust::GlyphInfo>,
     seg_glyph_positions: Vec<harfrust::GlyphPosition>,
+    seg_span_glyphs: Vec<(u32, u32, u32)>,
+    seg_oversized_quiet_runs: u8,
     features: Vec<harfrust::Feature>,
     char_cluster: CharCluster,
     peak_buffer_chars: usize,
@@ -166,6 +193,8 @@ impl Default for Shaper {
             unicode_buffer: Some(harfrust::UnicodeBuffer::new()),
             seg_glyph_infos: Vec::new(),
             seg_glyph_positions: Vec::new(),
+            seg_span_glyphs: Vec::new(),
+            seg_oversized_quiet_runs: 0,
             features: Vec::new(),
             char_cluster: CharCluster::default(),
             peak_buffer_chars: 0,
@@ -224,7 +253,8 @@ impl Shaper {
                 .sum::<usize>();
         let ascii_caches = self.ascii_table_cache.retained_bytes();
         let seg_scratch = self.seg_glyph_infos.capacity() * size_of::<harfrust::GlyphInfo>()
-            + self.seg_glyph_positions.capacity() * size_of::<harfrust::GlyphPosition>();
+            + self.seg_glyph_positions.capacity() * size_of::<harfrust::GlyphPosition>()
+            + self.seg_span_glyphs.capacity() * size_of::<(u32, u32, u32)>();
         let features = self.features.capacity() * size_of::<harfrust::Feature>();
         let char_cluster = self.char_cluster.retained_bytes();
         let unicode_buffer = self.peak_buffer_chars
@@ -344,6 +374,9 @@ impl Shaper {
         shaped_text: &mut ShapedText,
     ) {
         let char_count = analysis.char_info().len();
+        if char_count > SEG_SCRATCH_SHRINK_CAP {
+            self.seg_oversized_quiet_runs = 0;
+        }
         shaped_text.clear();
         shaped_text.reserve(char_count);
 
@@ -412,6 +445,22 @@ impl Shaper {
             }
 
             previous_item_end = item.char_end;
+        }
+
+        if char_count <= SEG_SCRATCH_SHRINK_CAP
+            && (self.seg_glyph_infos.capacity() > SEG_SCRATCH_SHRINK_CAP
+                || self.seg_glyph_positions.capacity() > SEG_SCRATCH_SHRINK_CAP)
+        {
+            self.seg_oversized_quiet_runs = self.seg_oversized_quiet_runs.saturating_add(1);
+            if self.seg_oversized_quiet_runs >= SEG_OVERSIZED_QUIET_LIMIT
+                && shrink_oversized_seg_scratch(
+                    &mut self.seg_glyph_infos,
+                    &mut self.seg_glyph_positions,
+                    &mut self.seg_oversized_quiet_runs,
+                )
+            {
+                shaper_grew = true;
+            }
         }
 
         if shaper_grew
@@ -530,6 +579,7 @@ fn shape_run(
             &scx.features,
             Some(options.variations),
         );
+        let large_ascii_run = run_text.len() >= cache::ASCII_TABLE_WARMUP_BYTES;
         let mut need_insert_cold = false;
         match scx.ascii_table_cache.get_mut(&plan_key) {
             Some(cache::AsciiTableState::Ready(table)) => {
@@ -569,13 +619,16 @@ fn shape_run(
             }
             Some(cache::AsciiTableState::Cold(runs)) => {
                 *runs = runs.saturating_add(1);
-                if *runs >= cache::ASCII_TABLE_WARMUP_RUNS {
+                if *runs >= cache::ASCII_TABLE_WARMUP_RUNS || large_ascii_run {
                     build_ascii_table = true;
                 }
             }
             Some(cache::AsciiTableState::Ineligible) => {}
             None => {
                 need_insert_cold = true;
+                if large_ascii_run {
+                    build_ascii_table = true;
+                }
             }
         }
         if need_insert_cold {
@@ -720,6 +773,9 @@ fn shape_run(
         );
         if let Some(cache::AsciiTableState::Ready(table)) = scx.ascii_table_cache.get_mut(&plan_key)
         {
+            if plan.dirty_bytes() > SEG_SCRATCH_SHRINK_CAP {
+                scx.seg_oversized_quiet_runs = 0;
+            }
             let (ok, returned_buf) = try_shape_ascii_segmented(
                 text,
                 &range,
@@ -736,6 +792,7 @@ fn shape_run(
                 &mut scx.peak_buffer_chars,
                 &mut scx.seg_glyph_infos,
                 &mut scx.seg_glyph_positions,
+                &mut scx.seg_span_glyphs,
                 shaper_grew,
             );
             buffer = returned_buf;
@@ -744,10 +801,10 @@ fn shape_run(
                     &mut scx.run_metrics_cache,
                     font,
                     options,
-                    harf_shaper.coords(),
+                    table.normalized_coords(),
                     shaper_grew,
                 );
-                shaped_text.push_run(
+                shaped_text.push_segmented_ascii_run(
                     text,
                     range,
                     segment,
@@ -755,14 +812,22 @@ fn shape_run(
                     char_info,
                     char_style_indices,
                     font,
+                    table,
+                    &scx.seg_span_glyphs,
                     &scx.seg_glyph_infos,
                     &scx.seg_glyph_positions,
-                    harf_shaper.coords(),
                     metrics,
                 );
                 scx.ascii_table_hits += 1;
                 scx.unicode_buffer = Some(buffer);
                 return;
+            }
+            if shrink_oversized_seg_scratch(
+                &mut scx.seg_glyph_infos,
+                &mut scx.seg_glyph_positions,
+                &mut scx.seg_oversized_quiet_runs,
+            ) {
+                *shaper_grew = true;
             }
         }
     }
@@ -832,9 +897,9 @@ fn shape_run(
     scx.unicode_buffer = Some(glyph_buffer.clear());
 }
 
-/// Shapes a plain-ASCII run via `table` for clean spans and `harf_shaper` only for the padded
-/// contextual/ligature dirty spans in `plan`, verifying boundary guards for 0-ULP parity with
-/// full-run `harfrust` shaping.
+/// Shapes only the padded contextual/ligature dirty spans in `plan` via `harf_shaper` with
+/// relative cluster indices, verifying boundary guards for 0-ULP parity with full-run `harfrust`
+/// shaping before any clean bytes are emitted.
 fn try_shape_ascii_segmented(
     text: &str,
     range: &TextRange,
@@ -851,6 +916,7 @@ fn try_shape_ascii_segmented(
     peak_buffer_chars: &mut usize,
     seg_glyph_infos: &mut Vec<harfrust::GlyphInfo>,
     seg_glyph_positions: &mut Vec<harfrust::GlyphPosition>,
+    seg_span_glyphs: &mut Vec<(u32, u32, u32)>,
     shaper_grew: &mut bool,
 ) -> (bool, harfrust::UnicodeBuffer) {
     let run_bytes = &text.as_bytes()[range.byte_range.clone()];
@@ -860,52 +926,26 @@ fn try_shape_ascii_segmented(
         return (false, buffer);
     }
 
+    let dirty_spans = plan.dirty_spans();
     let infos_cap_before = seg_glyph_infos.capacity();
     let pos_cap_before = seg_glyph_positions.capacity();
+    let spans_cap_before = seg_span_glyphs.capacity();
     seg_glyph_infos.clear();
     seg_glyph_positions.clear();
-    seg_glyph_infos.reserve(n);
-    seg_glyph_positions.reserve(n);
+    seg_span_glyphs.clear();
+    seg_glyph_infos.reserve(plan.dirty_bytes());
+    seg_glyph_positions.reserve(plan.dirty_bytes());
+    seg_span_glyphs.reserve(dirty_spans.len());
     if seg_glyph_infos.capacity() != infos_cap_before
         || seg_glyph_positions.capacity() != pos_cap_before
+        || seg_span_glyphs.capacity() != spans_cap_before
     {
         *shaper_grew = true;
     }
 
-    let emit_clean = |c_start: usize,
-                      c_end: usize,
-                      infos: &mut Vec<harfrust::GlyphInfo>,
-                      positions: &mut Vec<harfrust::GlyphPosition>| {
-        for pos in c_start..c_end {
-            let b = run_bytes[pos];
-            let mut info = harfrust::GlyphInfo::default();
-            #[expect(clippy::cast_possible_truncation, reason = "run length fits in u32")]
-            {
-                info.cluster = pos as u32;
-            }
-            let mut gp = harfrust::GlyphPosition::default();
-            if b >= 0x20 {
-                let idx = usize::from(b - 0x20);
-                info.glyph_id = u32::from(table.glyph_id(idx));
-                let mut adv = table.base_x_advance(idx);
-                if pos + 1 < n {
-                    let next_b = run_bytes[pos + 1];
-                    if next_b >= 0x20 {
-                        adv = adv.saturating_add(table.pair_delta(b, next_b));
-                    }
-                }
-                gp.x_advance = adv;
-            }
-            infos.push(info);
-            positions.push(gp);
-        }
-    };
-
-    let mut cursor = 0_usize;
-    for &(d_start, d_end) in plan.dirty_spans() {
-        if cursor < d_start {
-            emit_clean(cursor, d_start, seg_glyph_infos, seg_glyph_positions);
-        }
+    for &(d_start_u32, d_end_u32) in dirty_spans {
+        let d_start = d_start_u32 as usize;
+        let d_end = d_end_u32 as usize;
         let d_len = d_end - d_start;
         buffer.clear();
         buffer.set_cluster_level(harfrust::BufferClusterLevel::MonotoneCharacters);
@@ -916,7 +956,7 @@ fn try_shape_ascii_segmented(
         }
         #[expect(clippy::cast_possible_truncation, reason = "run length fits in u32")]
         for (i, &b) in run_bytes[d_start..d_end].iter().enumerate() {
-            buffer.add(char::from(b), (d_start + i) as u32);
+            buffer.add(char::from(b), i as u32);
         }
         let abs_start = range.byte_range.start + d_start;
         let abs_end = range.byte_range.start + d_end;
@@ -957,8 +997,8 @@ fn try_shape_ascii_segmented(
                 });
                 let info = &infos[k];
                 let gp = &positions[k];
-                #[expect(clippy::cast_possible_truncation, reason = "run length fits in u32")]
-                let expected_cluster = pos as u32;
+                #[expect(clippy::cast_possible_truncation, reason = "guard fits in u32")]
+                let expected_cluster = k as u32;
                 if info.cluster != expected_cluster
                     || info.glyph_id != u32::from(table.glyph_id(idx))
                     || gp.x_offset != 0
@@ -992,7 +1032,7 @@ fn try_shape_ascii_segmented(
                 let info = &infos[tail_start + k];
                 let gp = &positions[tail_start + k];
                 #[expect(clippy::cast_possible_truncation, reason = "run length fits in u32")]
-                let expected_cluster = pos as u32;
+                let expected_cluster = (d_len - guard + k) as u32;
                 if info.cluster != expected_cluster
                     || info.glyph_id != u32::from(table.glyph_id(idx))
                     || gp.x_offset != 0
@@ -1018,16 +1058,23 @@ fn try_shape_ascii_segmented(
                     .saturating_add(table.pair_delta(last_b, next_b));
             }
         }
+        let Ok(glyph_end_u32) = u32::try_from(seg_glyph_infos.len()) else {
+            if seg_glyph_infos.capacity() != infos_cap_before
+                || seg_glyph_positions.capacity() != pos_cap_before
+                || seg_span_glyphs.capacity() != spans_cap_before
+            {
+                *shaper_grew = true;
+            }
+            return (false, gbuf.clear());
+        };
+        seg_span_glyphs.push((d_start_u32, d_end_u32, glyph_end_u32));
+        if seg_glyph_infos.capacity() != infos_cap_before
+            || seg_glyph_positions.capacity() != pos_cap_before
+            || seg_span_glyphs.capacity() != spans_cap_before
+        {
+            *shaper_grew = true;
+        }
         buffer = gbuf.clear();
-        cursor = d_end;
-    }
-    if cursor < n {
-        emit_clean(cursor, n, seg_glyph_infos, seg_glyph_positions);
-    }
-    if seg_glyph_infos.capacity() != infos_cap_before
-        || seg_glyph_positions.capacity() != pos_cap_before
-    {
-        *shaper_grew = true;
     }
     (true, buffer)
 }

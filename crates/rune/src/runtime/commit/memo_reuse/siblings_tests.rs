@@ -159,7 +159,7 @@ fn stub_node(id: u64) -> Node {
         flags,
         parent_idx: types::ParentIdx::NONE,
         role_tag: crate::el::RoleTag::GROUP,
-        vis_flags: crate::el::VisualFlags::default(),
+        vis_flags: crate::el::VisualFlags::default(), layout_flags: Default::default(),
         hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
         motion_idx: types::NodeTables::DEFAULT_MOTION,
         inset_idx: types::NodeTables::ZERO_INSET,
@@ -171,7 +171,7 @@ fn hot_struct_sizes_stay_locked() {
     assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 144);
+    assert_eq!(std::mem::size_of::<Node>(), 136);
 }
 
 #[test]

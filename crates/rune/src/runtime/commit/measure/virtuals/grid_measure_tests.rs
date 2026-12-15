@@ -271,10 +271,16 @@ fn populate_virtual_children_reuses_el_pool_and_single_list_measure_matches() {
             break;
         }
     }
-    crate::el::pool::reset_pool_stats();
+    // Run one warm Rebuild after overscan settles so EL_POOL parks the steady-state 600-cell capacity.
     rt.update(|s, tx| {
         tx.instant();
         s.tick = 1;
+    });
+    rt.frame(1.0);
+    crate::el::pool::reset_pool_stats();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tick = 2;
     });
     rt.frame(1.0);
     let stats_grid = crate::el::pool::pool_stats();

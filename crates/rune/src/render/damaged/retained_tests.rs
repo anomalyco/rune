@@ -63,8 +63,8 @@ fn retained_state_machine_requires_two_consecutive_matching_frames_before_alloca
 }
 
 #[test]
-fn apple_tbdr_bypasses_retained_damage_above_24_mib_and_keeps_small_overlays_fast() {
-    assert_eq!(APPLE_TBDR_RETAINED_MAX_BYTES, 24 << 20);
+fn apple_tbdr_bypasses_retained_damage_above_8_mib_and_keeps_small_overlays_fast() {
+    assert_eq!(APPLE_TBDR_RETAINED_MAX_BYTES, 8 << 20);
     assert_eq!(APPLE_TBDR_GATE_MIN_BYTES, 8 << 20);
     assert_eq!(APPLE_TBDR_SMALL_AREA_FRAMES, 8);
     assert_eq!(APPLE_TBDR_BEHIND_RELEASE_FRAMES, 16);
@@ -82,15 +82,15 @@ fn apple_tbdr_bypasses_retained_damage_above_24_mib_and_keeps_small_overlays_fas
     assert!(!exact_gate.exceeds_apple_tbdr_gate());
     assert!(!exact_gate.exceeds_apple_tbdr_cap());
     assert!(macbook_air.exceeds_apple_tbdr_gate());
-    assert!(!macbook_air.exceeds_apple_tbdr_cap());
-    assert!(!macbook_pro_14.exceeds_apple_tbdr_cap());
+    assert!(macbook_air.exceeds_apple_tbdr_cap());
+    assert!(macbook_pro_14.exceeds_apple_tbdr_cap());
     assert!(uhd_4k_sdr.exceeds_apple_tbdr_cap());
     assert!(retina_5k.exceeds_apple_tbdr_cap());
     assert!(uhd_4k_hdr.exceeds_apple_tbdr_cap());
 
-    // Apple Silicon TBDR bypasses retained allocation on > 24 MiB 4K/5K/HDR targets.
+    // Apple Silicon TBDR bypasses retained allocation on > 8 MiB Retina/4K/5K/HDR targets.
     let mut st = RetainedState::Cold;
-    for target in [uhd_4k_sdr, retina_5k, uhd_4k_hdr] {
+    for target in [macbook_air, macbook_pro_14, uhd_4k_sdr, retina_5k, uhd_4k_hdr] {
         for _ in 0..3 {
             let (effect, retired) = st.step_with_apple_tbdr(arm(target), true);
             assert_eq!(effect, RetainedEffect::None);

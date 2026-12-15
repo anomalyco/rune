@@ -100,7 +100,7 @@ impl VirtualList {
             OverscanFill::Deferred { .. } => true,
             OverscanFill::Verifying { offset_bits, pinned } => {
                 let offset = if pinned {
-                    self.max_offset()
+                    self.camera_max_offset()
                 } else {
                     f64::from_bits(offset_bits)
                 };
@@ -225,7 +225,7 @@ impl VirtualList {
     /// `committing` is true so non-committing probes (`content_height`) cannot swallow a pending
     /// pinned overscan fill.
     pub(crate) fn select_with(&mut self, offset: f64, pinned: bool, budget: SelectBudget<'_>, committing: bool) {
-        let max = self.max_offset();
+        let max = self.camera_max_offset();
         let offset = if pinned { max } else if self.passed { offset } else { offset.min(max) };
         let (pad, gap, vp, est) = (self.pad_start_f64(), f64::from(self.gap), f64::from(self.viewport), f64::from(self.estimate));
         let (mut full_start, full_end) = self.overscan(offset);
@@ -585,7 +585,7 @@ impl VirtualList {
         let next_mounted = self.indexed.then(|| Mounted::of(self));
         let geom = (
             norm_f32_bits(self.viewport),
-            norm_f32_bits(self.top),
+            norm_f64_bits(self.top),
             norm_f32_bits(self.pad_top),
             norm_f32_bits(self.pad_bottom),
         );
@@ -599,7 +599,7 @@ impl VirtualList {
         }
         if let OverscanFill::Verifying { offset_bits, pinned } = self.overscan_fill {
             let check_offset = if pinned {
-                self.max_offset()
+                self.camera_max_offset()
             } else {
                 f64::from_bits(offset_bits)
             };
@@ -645,6 +645,7 @@ impl VirtualList {
             self.last_measured_viewport = self.viewport;
         }
         self.viewport = 0.0;
+        self.viewport_end_inset = 0.0;
         self.top = 0.0;
         self.tail = 0.0;
         self.passed = false;

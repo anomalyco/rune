@@ -246,7 +246,7 @@ impl RuntimeCore {
         if !self.animating && !due { return Err("no loop due"); }
         if !self.slots_hold() || (due && !has_icons && !has_tracks && !has_live && !has_scroll && !has_caret_pulse && !has_hard_caret_step && self.ambient.is_none()) { return Err("a slot moved"); }
         if has_icons && !self.icon_slots_ready() { return Err("an animated icon needs an atlas slot"); }
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         let rewind_active = if let Some(rewind) = self.motion.rewind() {
             if !rewind.can_record_unchanged(self.motion.rewind_writer_id(), self.viewport) {
                 return Err("rewind: needs sync");
@@ -262,7 +262,7 @@ impl RuntimeCore {
         } else {
             false
         };
-        #[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+        #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
         let rewind_active = false;
         let mut t = self.t + dt * f64::from(self.time_scale);
         if !self.animating && let Some((deadline, animation_time)) = self.motion.loop_wake() {
@@ -339,7 +339,7 @@ impl RuntimeCore {
             self.paint.icon_anim_wake = icon_wake;
         }
         self.rearm_loop_wake(icon_wake);
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if rewind_active {
             self.record_loop_rewind(&opacity_plan);
         }
@@ -395,8 +395,8 @@ impl RuntimeCore {
                 Some(rune_motion::LoopKind::OpacityCycle(_)) => {
                     let inh = self.paint.inh_scratch.get(i).copied().unwrap_or_default();
                     let parent = n.parent().map_or_else(|| self.root_inh(), |p| self.paint.inh_scratch[p]);
-                    return if inh.in_cache() || inh.skip_paint() || inh.turn != 0 || self.paint.inh_cold_of(&inh).blur != 0.0
-                            || parent.in_cache() || parent.skip_paint() || parent.turn != 0 { "a cycle in a layer" }
+                    return if inh.in_cache() || inh.skip_paint() || self.paint.inh_mod_of(&inh).turn != 0 || self.paint.inh_cold_of(&inh).blur != 0.0
+                            || parent.in_cache() || parent.skip_paint() || self.paint.inh_mod_of(&parent).turn != 0 { "a cycle in a layer" }
                         else if !self.paint.seen.get(i).copied().unwrap_or(false) { "a cycle out of sight" }
                         else if !n.a11y.hidden { "a cycle screen readers see" }
                         else if n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 { "a cycle that fades itself" }
@@ -406,7 +406,7 @@ impl RuntimeCore {
                 Some(rune_motion::LoopKind::Rotation | rune_motion::LoopKind::RotationPaced { .. }) => {
                     let inh = self.paint.inh_scratch.get(i).copied().unwrap_or_default();
                     let parent = n.parent().map_or_else(|| self.root_inh(), |p| self.paint.inh_scratch[p]);
-                    return if inh.in_cache() || inh.skip_paint() || inh.turn != 0 || parent.in_cache() || parent.skip_paint() || parent.turn != 0 { "a rotation in a layer" }
+                    return if inh.in_cache() || inh.skip_paint() || self.paint.inh_mod_of(&inh).turn != 0 || parent.in_cache() || parent.skip_paint() || self.paint.inh_mod_of(&parent).turn != 0 { "a rotation in a layer" }
                         else if !self.paint.seen.get(i).copied().unwrap_or(false) { "a rotation out of sight" }
                         else if self.tree.nodes.get(i + 1).is_some_and(|m| m.parent() == Some(i)) { "a rotation with children" }
                         else if n.handlers.get().is_some() || n.focus.get().is_some() || n.vis_flags.hit() { "a rotation that takes input" }
@@ -688,21 +688,25 @@ impl RuntimeCore {
     ) {
         let clock = self.clock;
         let reduced_motion = self.reduced_motion;
-        let cyc = &mut self.paint.keep.cycles;
-        for (idx, s) in cyc.slots.iter().enumerate() {
-            let v = s.curve.sample(clock);
-            let changed = s.apply_changed(v, &mut self.instances);
-            let inh = &mut self.paint.inh_scratch[s.node];
-            inh.opacity = v * s.opacity_scale;
-            if let Some(ps) = s.paint_scale {
-                inh.paint_opacity = v * ps;
+        let slot_count = self.paint.keep.cycles.slots.len();
+        for idx in 0..slot_count {
+            let (node, op_sc, paint_sc, hit_sc, v, changed, desc_len) = {
+                let s = &self.paint.keep.cycles.slots[idx];
+                let v = s.curve.sample(clock);
+                let changed = s.apply_changed(v, &mut self.instances);
+                (s.node, s.opacity_scale, s.paint_scale, s.hit_scale, v, changed, s.descendants.len())
+            };
+            self.paint.inh_scratch[node].opacity = v * op_sc;
+            self.paint.update_inh_mod_at_anim(node, |m| {
+                if let Some(ps) = paint_sc { m.paint_opacity = v * ps; }
+                m.hit_opacity = v * hit_sc;
+            });
+            for di in 0..desc_len {
+                let (child, op_scale, hit_scale) = self.paint.keep.cycles.slots[idx].descendants[di];
+                self.paint.inh_scratch[child].opacity = v * op_scale;
+                self.paint.update_inh_mod_at_anim(child, |m| m.hit_opacity = v * hit_scale);
             }
-            inh.hit_opacity = v * s.hit_scale;
-            for &(child, op_scale, hit_scale) in &s.descendants {
-                let c_inh = &mut self.paint.inh_scratch[child];
-                c_inh.opacity = v * op_scale;
-                c_inh.hit_opacity = v * hit_scale;
-            }
+            let cyc = &mut self.paint.keep.cycles;
             if changed {
                 if idx < 64 {
                     cyc.slots_dirty |= 1u64 << idx;
@@ -716,9 +720,10 @@ impl RuntimeCore {
                 cyc.slots_dirty_overflow
             };
             if changed || (include_prior_dirty && was_dirty) {
-                s.push_indices(patched);
+                cyc.slots[idx].push_indices(patched);
             }
         }
+        let cyc = &mut self.paint.keep.cycles;
         for (idx, s) in cyc.dot_cycles.iter_mut().enumerate() {
             let mut changed = false;
             if !s.matches_sample(clock, reduced_motion) {
@@ -761,7 +766,7 @@ impl RuntimeCore {
 
 
 
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(super) fn record_loop_rewind(&mut self, opacity_plan: &fast::OpacityPlan) {
         let c = &self.paint.keep.cycles;
         let any_slide = c.slides.iter().any(|sl| sl.has_rewind_target);

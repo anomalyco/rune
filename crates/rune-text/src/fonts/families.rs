@@ -267,10 +267,7 @@ impl TextSystem {
         self.follow_on_demand();
     }
 
-    /// Drops every layout, run and measurement shaped so far, for new families or a new
-    /// language. Glyphs stay in the atlas under their own font's key until they age out.
-    pub(crate) fn drop_shaped(&mut self) {
-        self.shaped_epoch = self.shaped_epoch.wrapping_add(1);
+    fn clear_non_paragraph_shaped_caches(&mut self) {
         self.has_unresolved_fallback = false;
         self.layouts.clear();
         self.grid_layouts.clear();
@@ -280,7 +277,6 @@ impl TextSystem {
         self.runs.clear();
         self.ascii.clear();
         self.tabular.clear();
-        self.paragraphs.clear();
         self.last_paragraphs = None;
         self.primary_traks.clear();
         self.primary_axes.clear();
@@ -289,11 +285,47 @@ impl TextSystem {
         self.glyph_cache.clear();
     }
 
+    /// Drops every layout, run and measurement shaped so far, for new families or a new
+    /// language. Glyphs stay in the atlas under their own font's key until they age out.
+    pub(crate) fn drop_shaped(&mut self) {
+        self.shaped_epoch = self.shaped_epoch.wrapping_add(1);
+        self.fallback_chain = (self.shaped_epoch, self.shaped_epoch);
+        self.clear_non_paragraph_shaped_caches();
+        self.paragraphs.clear();
+    }
+
+    /// Advances `shaped_epoch` and clears non-paragraph shaped caches after an additive system
+    /// fallback font registration, retaining `self.paragraphs` and extending `fallback_chain` so
+    /// unaffected paragraphs can be promoted or partially refreshed instead of rebuilt.
+    pub(crate) fn invalidate_for_system_fallback(&mut self) {
+        let prev = self.shaped_epoch;
+        let next = prev.wrapping_add(1);
+        self.shaped_epoch = next;
+        if next > prev {
+            if self.fallback_chain.1 == prev {
+                self.fallback_chain.1 = next;
+            } else {
+                self.fallback_chain = (prev, next);
+            }
+        } else {
+            self.fallback_chain = (next, next);
+        }
+        self.clear_non_paragraph_shaped_caches();
+    }
+
+    /// Whether `epoch` is strictly older than `self.shaped_epoch` and separated from it solely by
+    /// consecutive additive system fallback registrations (`invalidate_for_system_fallback`).
+    #[inline]
+    pub(crate) fn is_system_fallback_epoch(&self, epoch: u64) -> bool {
+        let (base, head) = self.fallback_chain;
+        head == self.shaped_epoch && base < head && epoch >= base && epoch < head
+    }
+
     /// Drops shaped caches after synchronous fallback registration only when an earlier layout in
     /// this epoch produced `.notdef` glyphs or deferred an async fallback lookup.
     pub(crate) fn drop_shaped_if_unresolved(&mut self) {
         if self.has_unresolved_fallback {
-            self.drop_shaped();
+            self.invalidate_for_system_fallback();
         }
         self.sync_fonts_gauge();
     }

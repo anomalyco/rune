@@ -562,7 +562,15 @@ fn disjoint_offscreen_image_upload_preserves_pose_only_while_recreate_or_visible
     assert!(matches!(rt.core().images.dirty_images(), DirtyImages::Rects(_)));
     assert!(!rt.core().dirty_images_safe_for_pose_only());
     assert!(rt.core().can_pose_only_frame().is_err());
+    let _ = rt.frame(1.0 / 120.0);
     drain_all_atlas_uploads(&mut rt);
+    arm_bridge_direct(&mut rt, [260, 220]);
+    rt.wheel_event(
+        WheelEvent::new(0.0, -5.0)
+            .at(100.0, 100.0)
+            .phase(GesturePhase::Moved)
+            .precise(true),
+    );
     assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
 
     // 4. Whole-atlas invalidation (DirtyImages::Whole) -> fail closed!

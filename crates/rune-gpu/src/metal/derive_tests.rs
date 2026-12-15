@@ -6,8 +6,8 @@ fn wgpu_metal() -> (wgpu::Device, wgpu::Queue) {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::METAL;
     let instance = wgpu::Instance::new(descriptor);
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-    pollster::block_on(adapter.request_device(&Default::default())).unwrap()
+    let adapter = rune_core::task::block_on(instance.request_adapter(&Default::default())).unwrap();
+    rune_core::task::block_on(adapter.request_device(&Default::default())).unwrap()
 }
 
 /// Group 0 is unused; group 1 holds a uniform both stages read, a texture and a sampler.
@@ -146,7 +146,7 @@ fn an_error_scope_captures_a_pipeline_that_cannot_derive_a_layout() {
             label: Some("unparsed"),
             source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() { missing_symbol }".into()),
         });
-        drop(pollster::block_on(scope.pop()));
+        drop(rune_core::task::block_on(scope.pop()));
         module
     };
     let good = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -158,7 +158,7 @@ fn an_error_scope_captures_a_pipeline_that_cannot_derive_a_layout() {
         let _pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label), layout: None, module, entry_point: Some(entry), compilation_options: Default::default(), cache: None,
         });
-        pollster::block_on(scope.pop())
+        rune_core::task::block_on(scope.pop())
     };
     let captured = |result: Option<wgpu::Error>, label: &str| {
         assert!(matches!(&result, Some(wgpu::Error::Validation { description, .. }) if description.contains(label)), "{label}: got {result:?}");
@@ -180,7 +180,7 @@ fn an_error_scope_captures_a_pipeline_that_cannot_derive_a_layout() {
         multiview_mask: None,
         cache: None,
     });
-    let result = pollster::block_on(scope.pop());
+    let result = rune_core::task::block_on(scope.pop());
     assert!(matches!(&result, Some(wgpu::Error::Validation { description, .. }) if description.contains("unparsed render")), "got {result:?}");
 }
 
@@ -214,7 +214,7 @@ fn derived_layout_rejects_excess_bind_groups_and_conflicting_stage_binding_types
         label: Some("group7"), layout: None, module: &ok_group7, entry_point: Some("main"),
         compilation_options: Default::default(), cache: None,
     });
-    assert!(pollster::block_on(scope.pop()).is_none(), "@group(7) is valid");
+    assert!(rune_core::task::block_on(scope.pop()).is_none(), "@group(7) is valid");
 
     // @group(8) and @group(u32::MAX) must report validation errors instead of allocating or overflowing.
     for (label, group) in [("group8", 8u32), ("group_max", u32::MAX)] {
@@ -230,7 +230,7 @@ fn derived_layout_rejects_excess_bind_groups_and_conflicting_stage_binding_types
             label: Some(label), layout: None, module: &module, entry_point: Some("main"),
             compilation_options: Default::default(), cache: None,
         });
-        let err = pollster::block_on(scope.pop());
+        let err = rune_core::task::block_on(scope.pop());
         assert!(
             matches!(&err, Some(wgpu::Error::Validation { description, .. }) if description.contains(label)),
             "{label} (@group({group})) must fail validation, got {err:?}"
@@ -276,7 +276,7 @@ fn derived_layout_rejects_excess_bind_groups_and_conflicting_stage_binding_types
             multiview_mask: None,
             cache: None,
         });
-        let err = pollster::block_on(scope.pop());
+        let err = rune_core::task::block_on(scope.pop());
         assert!(
             matches!(&err, Some(wgpu::Error::Validation { description, .. }) if description.contains(label)),
             "{label} must fail validation, got {err:?}"

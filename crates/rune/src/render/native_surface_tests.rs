@@ -594,8 +594,8 @@ fn native_surface_preserves_el_and_node_size_and_wakes_on_push() {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
         assert_eq!(
             std::mem::size_of::<crate::runtime::Node>(),
-            144,
-            "Node must remain 144 bytes"
+            136,
+            "Node must remain 136 bytes"
         );
     }
 

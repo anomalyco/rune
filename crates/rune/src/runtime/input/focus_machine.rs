@@ -300,7 +300,7 @@ impl FocusState {
 
     /// Sets focus aside for a key the playground's stage presses, without a transition: nothing
     /// moves, and [`Self::put_back`] restores it if nothing took focus meanwhile.
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn set_aside(&mut self) -> Option<Focus> {
         let Focus::On { path, from, .. } = &self.focus else {
             return None;
@@ -313,7 +313,7 @@ impl FocusState {
         Some(std::mem::replace(&mut self.focus, rest))
     }
 
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn put_back(&mut self, aside: Focus) {
         if matches!(self.focus, Focus::None { .. }) {
             self.focus = aside;
@@ -706,6 +706,11 @@ impl KeyboardState {
         if let TypeSelect::Typing { at, .. } = &mut self.type_select {
             *at -= delta;
         }
+    }
+
+    #[inline]
+    pub(super) fn focus_returned(&self) -> bool {
+        self.focus_returned
     }
 
     #[inline]

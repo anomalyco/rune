@@ -232,7 +232,7 @@ fn plain_text_input_borrows_edit_text_without_second_copy() {
 
     // Struct size guardrails.
     assert_eq!(std::mem::size_of::<El>(), 160);
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144);
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
     assert!(std::mem::size_of::<Tx>() <= 400);
     assert_eq!(std::mem::size_of::<TextSpec>(), 112);
     assert!(std::mem::size_of::<TextCold>() <= 96);
@@ -624,4 +624,193 @@ fn multiline_direct_input_key_shape_uses_certified_hash_and_survives_plain_conte
     let mut spec2 = el2.text.as_deref().expect("text spec").clone();
     spec2.key_shape_with(Some(inp2), 2.0);
     assert_ne!(spec2.shape(), keyed);
+}
+
+#[test]
+fn settled_multiline_text_input_ime_lifecycle_retains_shaped_paragraphs_and_secure_chaining_evicts_hints() {
+    use std::rc::Rc;
+    use crate::edit::Ime;
+    use crate::text::{ParagraphLayout, TextLayout};
+    use crate::{Cx, El, Env, Runtime, TextEdit, TextStyle, text_input};
+
+    struct App {
+        edit: TextEdit,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        crate::el().size(420.0, 1200.0).child(
+            text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                .key("ed")
+                .size(400.0, 1100.0)
+                .on_edit(|a: &mut App| &mut a.edit),
+        )
+    }
+
+    fn ed_layout(rt: &Runtime<App>) -> Rc<ParagraphLayout> {
+        let node = rt
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("ed"))
+            .expect("ed node");
+        let Some(TextLayout::Paragraphs(pl)) = node.text_layout() else {
+            panic!("expected ParagraphLayout for multi-line text_input");
+        };
+        pl.clone()
+    }
+
+    let mut doc = String::new();
+    let mut line20_start = 0usize;
+    for i in 0..48 {
+        if i > 0 {
+            doc.push('\n');
+        }
+        if i == 20 {
+            line20_start = doc.len();
+        }
+        doc.push_str(&format!("editor line {i:02} settled ime test"));
+    }
+
+    let mut edit = TextEdit::new(doc);
+    edit.set_caret(line20_start + 6);
+    let mut rt = Runtime::new(App { edit }, view, (420.0, 1200.0), Env::new(true, 1.0));
+    let mut t = 0.0;
+    for _ in 0..64 {
+        rt.frame(t);
+        t += 1.0 / 60.0;
+        if !ed_layout(&rt).waiting() {
+            break;
+        }
+    }
+    let pl0 = ed_layout(&rt);
+    assert!(!pl0.waiting(), "initial 48-line editor must settle before IME starts");
+    let head_rc = pl0.paragraphs[2].layout.clone();
+    let tail_rc = pl0.paragraphs[40].layout.clone();
+
+    // 1. Start IME preedit "n" -> stays settled and keeps untouched shaped paragraphs.
+    rt.update(|s, _| {
+        let _ = s.edit.ime(&Ime::Preedit("n".into(), Some((0, 1)), Vec::new()));
+    });
+    rt.frame(t);
+    t += 1.0 / 60.0;
+    let pl_pre1 = ed_layout(&rt);
+    assert!(!pl_pre1.waiting(), "starting IME preedit must not requeue settled paragraphs");
+    assert!(Rc::ptr_eq(&pl_pre1.paragraphs[2].layout, &head_rc));
+    assert!(Rc::ptr_eq(&pl_pre1.paragraphs[40].layout, &tail_rc));
+
+    // 2. Update IME preedit "n" -> "に".
+    rt.update(|s, _| {
+        let _ = s.edit.ime(&Ime::Preedit("に".into(), Some((0, 3)), Vec::new()));
+    });
+    rt.frame(t);
+    t += 1.0 / 60.0;
+    let pl_pre2 = ed_layout(&rt);
+    assert!(!pl_pre2.waiting(), "updating IME preedit must stay settled");
+    assert!(Rc::ptr_eq(&pl_pre2.paragraphs[2].layout, &head_rc));
+    assert!(Rc::ptr_eq(&pl_pre2.paragraphs[40].layout, &tail_rc));
+
+    // 3. Commit "日" -> returns to direct display while keeping untouched paragraphs.
+    rt.update(|s, _| {
+        let _ = s.edit.ime(&Ime::Commit("日".into()));
+    });
+    rt.frame(t);
+    t += 1.0 / 60.0;
+    let pl_commit = ed_layout(&rt);
+    assert!(!pl_commit.waiting(), "committing IME preedit must stay settled");
+    assert!(Rc::ptr_eq(&pl_commit.paragraphs[2].layout, &head_rc));
+    assert!(Rc::ptr_eq(&pl_commit.paragraphs[40].layout, &tail_rc));
+
+    // 4. Owned `El::text_input_owned` preedit registers hint & certifies shape cleanly.
+    let style = TextStyle::new(14.0, 400.0);
+    let mut owned_edit = TextEdit::new("line zero\nline one\nline two");
+    owned_edit.set_caret(10);
+    let _ = owned_edit.ime(&Ime::Preedit("に".into(), Some((0, 3)), Vec::new()));
+    let mut owned_el = El::text_input_owned(owned_edit, style);
+    let owned_text = owned_el.text.as_deref_mut().expect("owned input text");
+    let owned_inp = owned_el.cold.input.as_deref().expect("owned input spec");
+    assert!(!owned_text.is_input_plain_content());
+    let pre_hash = ParagraphLayout::hint_content_hash(owned_text.content.as_str())
+        .expect("owned preedit input must register a preedit hint");
+    assert_eq!(pre_hash, TextEdit::hash_bytes(owned_text.content.as_bytes()));
+    owned_text.key_shape_with(Some(owned_inp), 1.0);
+    assert!(owned_text.shape().is_some());
+
+    // 5. Chaining `.secure()` on a plain or composing `text_input` evicts model hints immediately.
+    let sec_direct = TextEdit::new("top secret\nsecond line");
+    let direct_plain = text_input(&sec_direct, style);
+    assert!(
+        ParagraphLayout::hint_content_hash(direct_plain.cold.input.as_deref().unwrap().edit.text.as_str()).is_some(),
+        "plain direct text_input must register a direct hint before .secure()"
+    );
+    let secured_direct = direct_plain.secure();
+    assert!(secured_direct.text.as_deref().unwrap().redacted);
+    assert_eq!(
+        ParagraphLayout::hint_content_hash(secured_direct.cold.input.as_deref().unwrap().edit.text.as_str()),
+        None,
+        "chaining .secure() must evict direct edit hints for that model"
+    );
+
+    let mut sec_base = TextEdit::new("top secret\nsecond line");
+    sec_base.set_caret(4);
+    let _ = sec_base.ime(&Ime::Preedit("x".into(), Some((0, 1)), Vec::new()));
+    let composing_plain = text_input(&sec_base, style);
+    assert!(
+        ParagraphLayout::hint_content_hash(composing_plain.text.as_deref().unwrap().content.as_str()).is_some(),
+        "plain composing text_input must register a preedit hint before .secure()"
+    );
+    let secured = composing_plain.secure();
+    assert!(secured.text.as_deref().unwrap().redacted);
+    assert_eq!(
+        ParagraphLayout::hint_content_hash(secured.text.as_deref().unwrap().content.as_str()),
+        None,
+        "chaining .secure() must evict preedit hints for that model"
+    );
+
+    // 6. Inherited ancestor `.secure()` container also evicts direct & preedit hints on descendants.
+    struct InheritedSecureApp {
+        direct: TextEdit,
+        composing: TextEdit,
+    }
+    fn inherited_secure_view(s: &InheritedSecureApp, _: &mut Cx<InheritedSecureApp>) -> El {
+        crate::col()
+            .size(300.0, 120.0)
+            .secure()
+            .child(text_input(&s.direct, TextStyle::new(14.0, 400.0)).key("inh-direct").size(260.0, 40.0))
+            .child(text_input(&s.composing, TextStyle::new(14.0, 400.0)).key("inh-pre").size(260.0, 40.0))
+    }
+    let mut inh_comp = TextEdit::new("secret line 1\nsecret line 2");
+    inh_comp.set_caret(6);
+    let _ = inh_comp.ime(&Ime::Preedit("に".into(), Some((0, 3)), Vec::new()));
+    let mut inh_rt = Runtime::new(
+        InheritedSecureApp {
+            direct: TextEdit::new("direct secret\nsecond line"),
+            composing: inh_comp,
+        },
+        inherited_secure_view,
+        (300.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    inh_rt.frame(0.0);
+    for k in ["inh-direct", "inh-pre"] {
+        let node = inh_rt
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(k))
+            .expect("inherited secure descendant node");
+        let ts = node.text_spec().expect("descendant text spec");
+        let inp = node.input.as_deref().expect("descendant input spec");
+        assert!(ts.redacted, "{k}: inherited secure descendant must be redacted");
+        assert!(!ts.is_input_plain_content(), "{k}: inherited secure descendant must not borrow plain edit text");
+        assert_eq!(
+            ParagraphLayout::hint_content_hash(inp.edit.text.as_str()),
+            None,
+            "{k}: inherited secure container must evict direct edit hints"
+        );
+        assert_eq!(
+            ParagraphLayout::hint_content_hash(ts.content.as_str()),
+            None,
+            "{k}: inherited secure container must evict preedit hints"
+        );
+    }
 }

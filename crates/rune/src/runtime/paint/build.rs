@@ -11,7 +11,7 @@ mod motion_cold;
 pub(in crate::runtime) mod pose;
 mod primitives;
 pub(in crate::runtime) mod scaled;
-mod scroll_pose;
+pub(super) mod scroll_pose;
 mod slow_paths;
 pub(super) mod snapshot;
 pub(in crate::runtime) mod subtree;
@@ -78,6 +78,7 @@ impl RuntimeCore {
                 self.skip_hidden_paint_node(i, pinh);
                 continue;
             }
+            let sticky_reveal = n.sticky.as_ref().and_then(|s| s.reveal);
             let mut pinh_clips = self.paint.inh_clips_of(&pinh);
             let mut pcold_buf: Option<InhCold> = None;
             // A stuck header's title (its first child) fades as the next header comes up.
@@ -85,7 +86,7 @@ impl RuntimeCore {
                 self.apply_sticky_first_fade_cold(i, node_parent, &mut pinh, &mut pcold_buf);
             }
             // `El::stuck_reveal`: shown as far as its sticky parent has held.
-            if let Some(span) = n.sticky.as_ref().and_then(|s| s.reveal)
+            if let Some(span) = sticky_reveal
                 && let Some(pr) = node_parent
             {
                 self.apply_sticky_reveal_cold(pr, span, &mut pinh);
@@ -103,7 +104,7 @@ impl RuntimeCore {
             };
             let fallback_baked = self.tree.has_retained_layer.then(|| self.maybe_prepare_retained_fallback_paint(i, s, &mut pinh, &mut pcold_buf)).flatten();
             if fallback_baked.is_none()
-                && let Some(len) = self.keep_or_paint(i, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count)
+                && let Some(len) = self.keep_or_paint(i, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count, tree_order)
                     .or_else(|| self.try_skip_offscreen_subtree(i, &pinh, pinh_clips, pcold_buf.as_ref(), parent_cold, parent_clip_id, vp, s, tree_order))
             {
                 skip_to = paint_index + len;
@@ -118,8 +119,9 @@ impl RuntimeCore {
                 None
             };
             let mut pcold = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
+            let pmod = *self.paint.inh_mod_of(&pinh);
             let n = &self.tree.nodes[i];
-            let mark = if n.vis.mark != 0 { n.vis.mark } else { pinh.mark };
+            let mark = if n.vis.mark != 0 { n.vis.mark } else { pmod.mark };
             let mut own = p.opacity;
             // An actively running presence entrance (not delayed or frozen) takes hits at its
             // pre-entrance opacity from frame 0, while visual paint still fades from 0.
@@ -129,7 +131,7 @@ impl RuntimeCore {
                 own
             };
             let g_hov = group_factor(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, 1.0);
-            let g_now = group_factor(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, group_lit(&self.scene, n, pinh.group));
+            let g_now = group_factor(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, group_lit(&self.scene, n, pmod.group));
             let mut hit_own = entering_own * g_hov;
             own *= g_now;
             let group_hidden = pcold.group_hidden || g_now < g_hov;
@@ -138,7 +140,7 @@ impl RuntimeCore {
             let group = if hover_owner {
                 self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
             } else {
-                pinh.group
+                pmod.group
             };
             let (pressed, press_to) = match n.vis.cold.get().and_then(|c| c.press_color) {
                 Some(c) => (self.scene.get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0), Some(c)),
@@ -162,7 +164,7 @@ impl RuntimeCore {
                 motion_cold::NodeLoopSample::none(self.t, self.reduced_motion)
             };
             let effective_opacity = (own * pinh.opacity).clamp(0.0, 1.0);
-            let hit_opacity = (hit_own * pinh.hit_opacity).clamp(0.0, 1.0);
+            let hit_opacity = (hit_own * pmod.hit_opacity).clamp(0.0, 1.0);
             let next = if tree_order { self.paint.layer_paint_order.get(paint_index + 1).map(|&idx| idx as usize) } else { (i + 1 < n_nodes).then_some(i + 1) };
             let dissolve = self.tree.has_dissolve && self.paint.dissolve_scratch[i];
             let additive_parent = self.tree.has_dissolve && n.parent().is_some_and(|p| self.paint.dissolve_scratch[p]);
@@ -250,7 +252,7 @@ impl RuntimeCore {
                 ScaleMotion::Still
             };
             let (screen_fit, own_sc, sc, scale_motion) = pose::resolve_screen_scale(
-                n, n.vis.resolve_screen_units(pcold.screen_units), is_flight, pinh.scale, own_sc, pinh.scale_motion.max(own_motion), own_motion,
+                n, n.vis.resolve_screen_units(pcold.screen_units), is_flight, pmod.scale, own_sc, pinh.scale_motion.max(own_motion), own_motion,
             );
             let (screen_box, screen_text, screen_cancel) = (screen_fit == pose::ScreenFit::Box, screen_fit == pose::ScreenFit::Text, screen_fit != pose::ScreenFit::Scaled);
             let scale_lands_at_one = match screen_fit {
@@ -277,7 +279,7 @@ impl RuntimeCore {
                 [0.0; 2]
             };
             let press_off_by = [pcold.press_off_by[0] + own_press_by[0], pcold.press_off_by[1] + own_press_by[1]];
-            let hit_press_off = [press_off[0] * pinh.scale, press_off[1] * pinh.scale];
+            let hit_press_off = [press_off[0] * pmod.scale, press_off[1] * pmod.scale];
             if press_off != [0.0; 2] {
                 pinh.dx += press_off[0];
                 pinh.dy += press_off[1];
@@ -290,10 +292,10 @@ impl RuntimeCore {
                 None => [p.anchor.x, p.anchor.y],
             };
             let centre = [pivot[0] + pinh.dx, pivot[1] + pinh.dy];
-            let centre_to = [pcold.anchor_to[0] + (centre[0] - pcold.anchor[0]) * pinh.scale,
-                pcold.anchor_to[1] + (centre[1] - pcold.anchor[1]) * pinh.scale];
+            let centre_to = [pcold.anchor_to[0] + (centre[0] - pcold.anchor[0]) * pmod.scale,
+                pcold.anchor_to[1] + (centre[1] - pcold.anchor[1]) * pmod.scale];
             let (anchor, anchor_to) = if screen_box {
-                pose::rebase_screen_box(&mut pinh, &mut pcold, centre, centre_to, sc, 1.0)
+                pose::rebase_screen_box(&mut self.paint.inh_mods, &mut pinh, &mut pcold, centre, centre_to, sc, 1.0)
             } else if (own_sc - 1.0).abs() > 1e-5 { (centre, centre_to) } else { (pcold.anchor, pcold.anchor_to) };
             // A pressed element still hits at its resting size, so a press near its edge stays inside.
             let press_anchor = centre_to;
@@ -322,7 +324,8 @@ impl RuntimeCore {
             let base_edges = raw_edges;
             raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
             let cohort_ok = !self.paint.is_snapshot() && !self.host.renderer_kind.is_cpu();
-            layers::record_presence_blur_cohort_node(&mut self.paint.presence_blur_cohort, &self.tree.nodes, &self.scene, self.commit.memo.present_len, cohort_ok, i, raw_edges, pinh.scale, pcold.anchor, pcold.anchor_to, clip, vp, s, p.blur);
+            let cohort_pinh_scale = self.paint.inh_mod_of(&pinh).scale;
+            layers::record_presence_blur_cohort_node(&mut self.paint.presence_blur_cohort, &self.tree.nodes, &self.scene, self.commit.memo.present_len, cohort_ok, i, raw_edges, cohort_pinh_scale, pcold.anchor, pcold.anchor_to, clip, vp, s, p.blur);
             // A product of 1 (0.5 inside 2.0) can still move the box.
             let mut rect_pt = if let Some(dest) = flight_dest {
                 motion_cold::flight_frame_cold(&self.scene, n, &p, own_sc, row_h, dest, Some(self.pointer.flight_rests_mut()))
@@ -396,7 +399,7 @@ impl RuntimeCore {
                 && !is_flight
                 && n.above.is_none()
                 && pcold.snap_layer == 0
-                && (pinh.scale - 1.0).abs() <= 1e-5
+                && (self.paint.inh_mod_of(&pinh).scale - 1.0).abs() <= 1e-5
                 && pcold.anchor == pcold.anchor_to
                 && n.vis.cold.get().and_then(|c| c.paint_contain) == Some(crate::el::PaintContain::SelfOrigin)
                 && cold::apply_self_origin_contain_cold(
@@ -408,13 +411,14 @@ impl RuntimeCore {
                 (parent_off_shift, parent_off_travel) = ([0.0; 2], [0.0; 2]);
                 (own_offset_snapped, self_contained) = (true, true);
             }
+            let cur_pinh_scale = self.paint.inh_mod_of(&pinh).scale;
             let no_off_snap = n.vis.cold.get().is_some_and(|c| c.no_offset_snap)
-                && can_snap && !is_flight && unscaled && pcold.snap_layer == 0 && (pinh.scale - 1.0).abs() <= 1e-5 && pcold.anchor == pcold.anchor_to;
+                && can_snap && !is_flight && unscaled && pcold.snap_layer == 0 && (cur_pinh_scale - 1.0).abs() <= 1e-5 && pcold.anchor == pcold.anchor_to;
             let marquee_snap = n.looping.is_some() && paint_state::PaintState::marquee_snaps(&self.tree.nodes, &self.motion, self.reduced_motion, i);
             if !self_contained && !no_off_snap && can_snap && !is_flight
                 && unscaled
                 && pcold.snap_layer == 0
-                && (pinh.scale - 1.0).abs() <= 1e-5
+                && (cur_pinh_scale - 1.0).abs() <= 1e-5
                 && pcold.anchor == pcold.anchor_to
                 && (n.looping.is_none() || marquee_snap)
                 && let Some(off_now) = self.scene.get(n.id, prop::OFFSET)
@@ -434,7 +438,7 @@ impl RuntimeCore {
             let sz = [n.local.w * size_frac[0].unwrap_or(1.0), n.local.h * size_frac[1].unwrap_or(1.0)];
             let sp = scroll_pose::resolve_scroll_pose_y(
                 &self.scene, n.id, masked_pose.map(|mp| mp.exact), r_exact, raw_edges.map(snap_px), [pinh.dx, pinh.dy], row_h,
-                n.vis.origin, size_frac, sz, off_d_rest, &pinh, &pcold, rigid[1],
+                n.vis.origin, size_frac, sz, off_d_rest, &pinh, cur_pinh_scale, &pcold, rigid[1],
                 self.paint.pixel_snap.layer_rigid_y(pcold.snap_layer), if screen_box { sc } else { own_sc }, sc, unscaled, snap_disabled, is_flight, s,
             );
             let r_paint_exact = sp.r_paint_exact;
@@ -490,7 +494,7 @@ impl RuntimeCore {
                 turn_index,
                 direct_shape_turn,
                 turned_layer_idx,
-            } = if pinh.turn == 0 && own_turn.is_none() {
+            } = if self.paint.inh_mod_of(&pinh).turn == 0 && own_turn.is_none() {
                 slow_paths::TurnBuildResult::NONE
             } else {
                 self.apply_node_turn_cold(
@@ -555,7 +559,7 @@ impl RuntimeCore {
             }
             let layers::LayerScope {
                 o, skip_paint, in_cache, open_cache, blur_hole, effect_emitted, glyphs_clear,
-                hit_clip, hit_fade, hit_origin, primitive_start, surface_start, layer_round,
+                hit_clip, hit_fade, hit_origin, primitive_start, surface_start, own_round, layer_round,
             } = self.open_node_layers(layers::NodeLayers {
                 i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold: &pcold, r, r_exact: r_paint_exact, radii, w, h, sc,
                 scale_target: p_scale_tracked.then_some(scale_target),
@@ -600,7 +604,7 @@ impl RuntimeCore {
                 let mq_ok = can_snap && !snap_disabled && !gliding && !isolate && !skip_paint && !in_cache && unscaled && own_offset_snapped && node_turn.is_none();
                 self.note_marquee_for_build_cold(i, s, &pinh, &pcold, mq_ok, [clip, fade, fade_origin]);
             }
-            let (faded_slot, text_start) = if painted {
+            let (faded_slot, text_start, border_inset) = if painted {
                 let leaf_vp = self.paint.retained_leaf_vp_px(vp, self.instances.len());
                 self.paint_or_snapshot_node_box(primitives::NodePaint {
                     i, s, now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold: &pcold, r, r_exact: r_paint_exact, raw_edges,
@@ -620,14 +624,14 @@ impl RuntimeCore {
                     video_clock, sel_ranges: &sel_ranges, mark_ranges: &mark_ranges, video_signature: &mut video_signature, glyph_count: &mut glyph_count,
                 })
             } else {
-                (None, None)
+                (None, None, [0.0; 4])
             };
             self.finish_node_paint(finish::NodeFinish {
                 i, n_nodes, s, p: &p, pinh: &pinh, pinh_clip: pinh_clips.0, pcold: &pcold, parent_cold, parent_clip_id, first_instance,
-                primitive_start, surface_start, faded_slot, text_start, glyphs_clear, r, r_exact,
+                primitive_start, surface_start, faded_slot, text_start, border_inset, glyphs_clear, r, r_exact,
                 r_paint_exact, rect_pt, screen_r, sc, scale_target, scale_lands_at_one, p_scale_tracked, unscaled,
                 can_snap, gliding, pos_gliding, steps, snap_disabled, opens_snap_layer, snap_layer, snap_rest,
-                off_d_rest, un_snapped_offset, direct_shape_turn, clip, fade, fade_origin, rounded, layer_round,
+                off_d_rest, un_snapped_offset, direct_shape_turn, clip, fade, fade_origin, rounded, own_round, layer_round,
                 hit_clip, hit_fade, hit_origin, mark, o, effective_opacity, hit_opacity, kids_fade,
                 group, hover_owner, group_hidden, pressed, press_to, press_k: if screen_text { 1.0 } else { press_k }, press_anchor,
                 hit_press_off, press_off_by, anchor, anchor_to,

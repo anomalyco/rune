@@ -302,10 +302,14 @@ impl<S: 'static> HostRuntime<S> {
         let from_tx = std::mem::take(&mut self.core_mut().host.pending_shared_windows);
         let mut specs: Vec<(SharedWindowSpec<S>, crate::WindowHandle)> = from_handle;
         for req in from_tx {
-            let Some(boxed) = req.take() else { continue };
-            match boxed.downcast::<(SharedWindowSpec<S>, crate::WindowHandle)>() {
-                Ok(pair) => specs.push(*pair),
+            let Some((boxed, handle)) = req.take() else { continue };
+            match boxed.downcast::<SharedWindowSpec<S>>() {
+                Ok(spec) => specs.push((*spec, handle)),
                 Err(_) => {
+                    handle.mark_closed(Some(format!(
+                        "Tx::open_shared_window state type mismatch (expected {})",
+                        std::any::type_name::<S>()
+                    )));
                     #[cfg(debug_assertions)]
                     log_shared_window_type_mismatch(std::any::type_name::<S>());
                 }

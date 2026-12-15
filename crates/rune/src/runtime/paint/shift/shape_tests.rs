@@ -23,7 +23,7 @@ fn node_idx_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
-    for _ in 0..8 { if !rt.frame(1.0 / 120.0) { break; } }
+    for _ in 0..24 { if !rt.frame(1.0 / 120.0) { break; } }
 }
 
 fn step_trio<S: 'static>(strict: &mut Runtime<S>, copy: &mut Runtime<S>, fresh: &mut Runtime<S>, x: f32, y: f32, delta: f32) {

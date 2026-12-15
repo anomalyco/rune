@@ -84,9 +84,9 @@ fn unfocused_arm_scroll_primes_allocates_and_expires_after_2s_idle() {
 #[test]
 fn unfocused_arm_scroll_reuses_allocated_retained_across_sustained_scroll_and_reclaims_idle() {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
     let Some(device) = adapter.and_then(|a| {
-        pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default()))
+        rune_core::task::block_on(a.request_device(&wgpu::DeviceDescriptor::default()))
             .ok()
             .map(|(d, _)| d)
     }) else {
@@ -189,9 +189,9 @@ fn unfocused_suppression_reports_unfocused_reason_and_skips_surface_forces_whole
 #[test]
 fn unfocused_renderer_short_circuits_arm_damage_culled_and_arm_loop_with_unfocused_reason() {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
     let Some((device, queue)) = adapter.and_then(|a| {
-        pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        rune_core::task::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
     }) else {
         return;
     };
@@ -240,9 +240,9 @@ fn unfocused_renderer_short_circuits_arm_damage_culled_and_arm_loop_with_unfocus
 #[test]
 fn finish_draw_on_current_updates_partial_frame_counter_and_timestamp() {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
     let Some(device) = adapter.and_then(|a| {
-        pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default()))
+        rune_core::task::block_on(a.request_device(&wgpu::DeviceDescriptor::default()))
             .ok()
             .map(|(d, _)| d)
     }) else {

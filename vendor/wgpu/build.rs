@@ -1,68 +1,105 @@
-fn main() {
-    cfg_aliases::cfg_aliases! {
-        native: { not(target_arch = "wasm32") },
-        Emscripten: { all(target_arch = "wasm32", target_os = "emscripten") },
-        web: { all(target_arch = "wasm32", not(Emscripten), feature = "web") },
+use std::env;
 
-        send_sync: { any(
-            native,
-            all(feature = "fragile-send-sync-non-atomic-wasm", not(target_feature = "atomics"))
-        ) },
+fn cfg_eq(var: &str, expected: &str) -> bool {
+    env::var(var).ok().as_deref() == Some(expected)
+}
 
-        // Backends - keep this in sync with `wgpu-core/Cargo.toml` & docs in `wgpu/Cargo.toml`
-        webgpu: { all(not(native), not(Emscripten), feature = "webgpu") },
-        webgl: { all(not(native), not(Emscripten), feature = "webgl") },
-        dx12: { all(target_os = "windows", feature = "dx12") },
-        metal: { all(target_vendor = "apple", feature = "metal") },
-        vulkan: { any(
-            // The `vulkan` feature enables the Vulkan backend only on "native Vulkan" platforms, i.e. Windows/Linux/Android
-            all(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"), feature = "vulkan"),
-            // On Apple platforms, however, we require the `vulkan-portability` feature
-            // to explicitly opt-in to Vulkan since it's meant to be used with MoltenVK.
-            all(target_vendor = "apple", feature = "vulkan-portability")
-        ) },
-        drm: { all(
-            feature = "drm",
-            any(target_os = "linux", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")
-        ) },
-        gles: { any(
-            // The `gles` feature enables the OpenGL/GLES backend only on "native OpenGL" platforms, i.e. Windows, Linux, Android, and Emscripten.
-            // (Note that WebGL is also not included here!)
-            all(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd", Emscripten), feature = "gles"),
-            // On Apple platforms, however, we require the `angle` feature to explicitly opt-in to OpenGL
-            // since its meant to be used with ANGLE.
-            all(target_vendor = "apple", feature = "angle")
-        ) },
-        noop: { feature = "noop" },
-
-        wgpu_core: {
-            any(
-                // On non-Apple native targets (and Emscripten), wgpu_core is always enabled.
-                // On Apple targets, wgpu_core is only enabled when a wgpu-core backend is enabled,
-                // so `custom`-only Apple Metal builds can omit wgpu-core, wgpu-hal, and naga.
-                all(native, not(target_vendor = "apple")),
-                Emscripten,
-                // `wgpu_core` is implied if any backend other than WebGPU is enabled.
-                webgl, dx12, metal, vulkan, gles, noop
-            )
-        },
-
-        // This alias is _only_ if _we_ need naga in the wrapper. wgpu-core provides
-        // its own re-export of naga, which can be used in other situations
-        naga: { any(feature = "naga-ir", feature = "spirv", feature = "glsl") },
-        // ⚠️ Keep in sync with target.cfg() definition in wgpu-hal/Cargo.toml and cfg_alias in `wgpu-hal` crate ⚠️
-        static_dxc: { all(target_os = "windows", feature = "static-dxc", not(target_arch = "aarch64"), target_env = "msvc") },
-        supports_64bit_atomics: { target_has_atomic = "64" },
-        custom: {any(feature = "custom")},
-        std: { any(
-            feature = "std",
-            // TODO: Remove this when an alternative Mutex implementation is available for `no_std`.
-            // send_sync requires an appropriate Mutex implementation, which is only currently
-            // possible with `std` enabled.
-            send_sync,
-            // Unwinding panics necessitate access to `std` to determine if a thread is panicking
-            panic = "unwind"
-        ) },
-        no_std: { not(std) }
+fn cfg_list_has(var: &str, expected: &str) -> bool {
+    match env::var(var) {
+        Ok(list) => list.split(',').any(|item| item == expected),
+        Err(_) => false,
     }
+}
+
+fn feature(name: &str) -> bool {
+    env::var_os(name).is_some()
+}
+
+fn emit(alias: &str, enabled: bool) {
+    println!("cargo:rustc-check-cfg=cfg({alias})");
+    if enabled {
+        println!("cargo:rustc-cfg={alias}");
+    }
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_vendor = env::var("CARGO_CFG_TARGET_VENDOR").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let windows = env::var_os("CARGO_CFG_WINDOWS").is_some();
+
+    let native = target_arch != "wasm32";
+    let emscripten = target_arch == "wasm32" && target_os == "emscripten";
+    let web = target_arch == "wasm32" && !emscripten && feature("CARGO_FEATURE_WEB");
+
+    let send_sync = native
+        || (feature("CARGO_FEATURE_FRAGILE_SEND_SYNC_NON_ATOMIC_WASM")
+            && !cfg_list_has("CARGO_CFG_TARGET_FEATURE", "atomics"));
+
+    // Backends - keep this in sync with `wgpu-core/Cargo.toml` & docs in `wgpu/Cargo.toml`
+    let webgpu = !native && !emscripten && feature("CARGO_FEATURE_WEBGPU");
+    let webgl = !native && !emscripten && feature("CARGO_FEATURE_WEBGL");
+    let dx12 = target_os == "windows" && feature("CARGO_FEATURE_DX12");
+    let metal = target_vendor == "apple" && feature("CARGO_FEATURE_METAL");
+    let vulkan = ((windows || matches!(target_os.as_str(), "linux" | "android" | "freebsd"))
+        && feature("CARGO_FEATURE_VULKAN"))
+        || (target_vendor == "apple" && feature("CARGO_FEATURE_VULKAN_PORTABILITY"));
+    let drm = feature("CARGO_FEATURE_DRM")
+        && matches!(target_os.as_str(), "linux" | "freebsd" | "netbsd" | "openbsd");
+    let gles = ((windows
+        || matches!(target_os.as_str(), "linux" | "android" | "freebsd")
+        || emscripten)
+        && feature("CARGO_FEATURE_GLES"))
+        || (target_vendor == "apple" && feature("CARGO_FEATURE_ANGLE"));
+    let noop = feature("CARGO_FEATURE_NOOP");
+
+    // On non-Apple native targets (and Emscripten), wgpu_core is always enabled.
+    // On Apple targets, wgpu_core is only enabled when a wgpu-core backend is enabled,
+    // so `custom`-only Apple Metal builds can omit wgpu-core, wgpu-hal, and naga.
+    let wgpu_core = (native && target_vendor != "apple")
+        || emscripten
+        || webgl
+        || dx12
+        || metal
+        || vulkan
+        || gles
+        || noop;
+
+    // This alias is _only_ if _we_ need naga in the wrapper. wgpu-core provides
+    // its own re-export of naga, which can be used in other situations
+    let naga = feature("CARGO_FEATURE_NAGA_IR")
+        || feature("CARGO_FEATURE_SPIRV")
+        || feature("CARGO_FEATURE_GLSL");
+    // Keep in sync with target.cfg() definition in wgpu-hal/Cargo.toml and cfg_alias in `wgpu-hal` crate
+    let static_dxc = target_os == "windows"
+        && feature("CARGO_FEATURE_STATIC_DXC")
+        && target_arch != "aarch64"
+        && target_env == "msvc";
+    let supports_64bit_atomics = cfg_list_has("CARGO_CFG_TARGET_HAS_ATOMIC", "64");
+    let custom = feature("CARGO_FEATURE_CUSTOM");
+    let std = feature("CARGO_FEATURE_STD") || send_sync || cfg_eq("CARGO_CFG_PANIC", "unwind");
+    let no_std = !std;
+
+    emit("native", native);
+    emit("Emscripten", emscripten);
+    emit("web", web);
+    emit("send_sync", send_sync);
+    emit("webgpu", webgpu);
+    emit("webgl", webgl);
+    emit("dx12", dx12);
+    emit("metal", metal);
+    emit("vulkan", vulkan);
+    emit("drm", drm);
+    emit("gles", gles);
+    emit("noop", noop);
+    emit("wgpu_core", wgpu_core);
+    emit("naga", naga);
+    emit("static_dxc", static_dxc);
+    emit("supports_64bit_atomics", supports_64bit_atomics);
+    emit("custom", custom);
+    emit("std", std);
+    emit("no_std", no_std);
 }

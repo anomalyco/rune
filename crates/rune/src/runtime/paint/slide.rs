@@ -130,7 +130,7 @@ impl Slide {
     }
 
     /// Appends node indices in this slide whose `paint.drawn` moved and that carry a `Rewind` tag.
-    #[cfg_attr(not(any(feature = "devtools", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(super) fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
         if !self.has_rewind_target {
             return;
@@ -513,7 +513,7 @@ impl paint_state::PaintState {
         if n.scroll.is_some() || self.row_h_at(i) >= 0.0 || self.row_mask_at(i) >= 0.0 { return Err("a slide that scrolls or folds"); }
         let parent = n.parent().map_or(root_inh, |p| self.inh_scratch[p]);
         let pcold = self.inh_cold_of(&parent);
-        if parent.in_cache() || parent.skip_paint() || parent.turn != 0 || pcold.rounded.is_some() || pcold.blur != 0.0 { return Err("a slide in a layer"); }
+        if parent.in_cache() || parent.skip_paint() || self.inh_mod_of(&parent).turn != 0 || pcold.rounded.is_some() || pcold.blur != 0.0 { return Err("a slide in a layer"); }
         let plain = (i..end).all(|j| {
             let m = &nodes[j];
             m.handlers.get().is_none() && m.focus.get().is_none() && !m.vis_flags.hit() && m.input.is_none() && m.sticky.is_none()

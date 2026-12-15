@@ -59,6 +59,10 @@ pub mod pipelines;
 pub mod pixel_check;
 #[doc(hidden)]
 pub mod pose;
+#[cfg(test)]
+mod precompiled_check;
+#[cfg(test)]
+mod precompiled_check_tests;
 #[doc(hidden)]
 pub mod renderer_kind;
 pub mod residency;
@@ -244,7 +248,7 @@ pub fn pinned_wgsl_blake3(kind: u32) -> Option<String> {
     variant::pinned_wgsl(kind).map(|wgsl| {
         // `wgsl` is owned: copy it only when it has a `\r` to normalize, else hash it as it is.
         let lf = if wgsl.contains('\r') { wgsl.replace("\r\n", "\n") } else { wgsl };
-        blake3::hash(lf.as_bytes()).to_hex().to_string()
+        rune_core::blake3::hash(lf.as_bytes()).to_hex().to_string()
     })
 }
 

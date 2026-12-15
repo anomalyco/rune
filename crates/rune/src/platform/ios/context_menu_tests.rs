@@ -447,8 +447,8 @@ fn system_context_menu_preserves_erased_rc_memo_keep_epoch_and_hot_sizes() {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must stay 160 bytes");
         assert_eq!(
             std::mem::size_of::<crate::runtime::Node>(),
-            144,
-            "Node must stay 144 bytes"
+            136,
+            "Node must stay 136 bytes"
         );
         assert!(
             std::mem::size_of::<crate::el::Handlers>() <= 128,

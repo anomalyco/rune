@@ -15,10 +15,10 @@ use taffy::tree::{
 
 #[test]
 fn retained_slot_and_compact_cache_size_locks() {
-    assert!(size_of::<RetainedSlot>() <= 160);
+    assert!(size_of::<RetainedSlot>() <= 144);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(size_of::<RetainedSlot>(), 152);
-    assert_eq!(size_of::<CompactCache>(), 64);
+    assert_eq!(size_of::<RetainedSlot>(), 144);
+    assert_eq!(size_of::<CompactCache>(), 56);
     assert_eq!(size_of::<BoxLayout>(), 32);
 }
 
@@ -461,7 +461,7 @@ fn storage_stats_accounts_for_by_key_side_tables_and_overflow_pool() {
         size_of::<RetainedSlot>() + size_of::<u32>() + size_of::<u64>()
     );
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(stats.bytes_per_slot, 164);
+    assert_eq!(stats.bytes_per_slot, 156);
 
     let min_inline = stats.slot_capacity * size_of::<RetainedSlot>()
         + stats.sparse_capacity * (size_of::<(u64, u32)>() + 1);

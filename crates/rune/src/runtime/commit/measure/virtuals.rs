@@ -3,6 +3,7 @@
 use super::*;
 
 mod keeps;
+pub(in crate::runtime::commit) mod nested_anchor;
 pub(in crate::runtime) mod resize_proportion;
 mod scroll_ctx;
 mod window;
@@ -37,6 +38,7 @@ impl Measurement<'_> {
             park_env,
             path_ids: self.path_ids,
             node_index: self.node_index,
+            tables: self.tables,
             splice_undo: &mut self.splice_undo,
             scroll_requests: self.scroll_requests,
             scrolls: self.scrolls,
@@ -48,17 +50,15 @@ impl Measurement<'_> {
             commits: self.commits,
             reduced_motion: self.reduced_motion,
             viewport: self.viewport,
+            scrollport_ends: HashMap::default(),
         };
         if virtuals.len() == 1 {
-            let Some((path, v)) = virtuals.iter_mut().next() else { return false };
-            let path = path.as_str();
-            if !include(path) {
-                return false;
-            }
-            let Some(ci) = node_at(ctx.path_ids, ctx.node_index, nodes, path, |n| n.virtual_list()) else {
-                return false;
-            };
-            return !nodes[ci].hidden() && measure_one_virtual(&mut ctx, v, path, ci);
+            let Some(path) = virtuals.keys().next() else { return false };
+            if !include(path.as_str()) { return false; }
+            let Some(ci) = node_at(ctx.path_ids, ctx.node_index, nodes, path.as_str(), |n| n.virtual_list()) else { return false };
+            if nodes[ci].hidden() { return false; }
+            let path = path.clone();
+            return measure_one_virtual(&mut ctx, virtuals, path.as_str(), ci);
         }
         let mut retry = false;
         // Measure outer lists before inner ones in ascending `ci` pre-order so an outer list
@@ -75,8 +75,7 @@ impl Measurement<'_> {
             ordered.sort_unstable_by_key(|(ci, _)| *ci);
         }
         for (ci, path) in ordered {
-            let Some(v) = virtuals.get_mut(path.as_str()) else { continue };
-            retry |= measure_one_virtual(&mut ctx, v, path.as_str(), ci);
+            retry |= measure_one_virtual(&mut ctx, virtuals, path.as_str(), ci);
         }
         retry
     }
@@ -85,6 +84,7 @@ impl Measurement<'_> {
     /// is the scroll viewport `el` is the content of.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn window_tree_impl(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool) {
+        self.node_index.clear_same_grid();
         let mut ctx = AxisScrollCtx::from_single(scroll);
         ctx.in_whole_rows = !parent.is_empty() && self.committed_node(parent).is_some_and(|p| self.nodes[p].in_whole_rows());
         self.window_tree_axis(el, parent, index, ctx, tx, force_all, bounds_xy, inert, disabled, selection_off, freeze_while_selected, in_secure, group, parent_sx, keep_windows, in_region, crate::el::Flow::Ltr);
@@ -92,6 +92,7 @@ impl Measurement<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn window_tree_inner_impl(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool, parent_flow: crate::el::Flow) {
+        self.node_index.clear_same_grid();
         let mut ctx = AxisScrollCtx::from_single(scroll);
         ctx.in_whole_rows = !parent.is_empty() && self.committed_node(parent).is_some_and(|p| self.nodes[p].in_whole_rows());
         self.window_tree_axis(el, parent, index, ctx, tx, force_all, bounds_xy, inert, disabled, selection_off, freeze_while_selected, in_secure, group, parent_sx, keep_windows, in_region, parent_flow);
@@ -158,6 +159,10 @@ impl Measurement<'_> {
             if let Some((cols, cell_w)) = w.grid_columns {
                 let v = self.virtuals.get_mut(&path).expect("windowed");
                 v.apply_grid_style(&mut el.style, cols, cell_w, w.pad_start, w.pad_end);
+                let same_grid = (w.same && !v.keys.is_empty() && !v.shown.is_empty())
+                    .then(|| self.path_ids.get(path.as_str()).copied())
+                    .flatten();
+                self.node_index.record_same_grid(same_grid);
             } else if w.horizontal {
                 el.style.set_pad_left(w.pad_start);
                 el.style.set_pad_right(w.pad_end);
@@ -344,6 +349,7 @@ impl Measurement<'_> {
                 let full_rows = v.grid_full_rows.clone();
                 let full_row_w = v.grid_full_row_width();
                 let key_diagnostics = &mut *self.key_diagnostics;
+                let splice_undo = &mut self.splice_undo;
                 let mut repair_path = String::new();
                 let mut build = |i: usize, key: &str| {
                     let tag = crate::memo::virtual_row_tag(path, key);
@@ -356,7 +362,13 @@ impl Measurement<'_> {
                     // with the source; the source still wins over any different builder key.
                     if row.key.as_deref() != Some(key) { row.set_key(key); }
                     // The view's key repair ran before these rows existed.
-                    if crate::input::key_diagnostics::clean(&row) { return row; }
+                    let plain_clean = !row.cold.has_memo()
+                        && match row.children.as_slice() {
+                            [] => true,
+                            [only] => only.children.is_empty() && !only.cold.has_memo(),
+                            _ => false,
+                        };
+                    if plain_clean || crate::input::key_diagnostics::clean(&row) { return row; }
                     repair_path.clear();
                     repair_path.reserve(path.len() + 1 + key.len());
                     repair_path.push_str(path);
@@ -410,17 +422,16 @@ impl Measurement<'_> {
                             is_full_row.then_some(full_row_w),
                             quiet,
                         );
+                        let no_anchor = row.cold.get().is_some_and(|c| c.scroll_edges.no_anchor);
+                        if let Some(undo) = splice_undo.as_mut() {
+                            undo.record_no_anchor(path, v, i, no_anchor);
+                        }
+                        v.set_row_no_anchor(i, no_anchor);
                         row
                     }),
                 );
                 el.flags.propagate_from(row_flags);
             });
-            for (i, row) in v.mounted_indices().zip(&el.children) {
-                if let Some(undo) = self.splice_undo.as_mut() {
-                    undo.record_no_anchor(path, v, i, row.cold.scroll_edges.no_anchor);
-                }
-                v.set_row_no_anchor(i, row.cold.scroll_edges.no_anchor);
-            }
             v.reanchor_if_excluded();
             v.row_reads = reads;
             // Rows a pass that doesn't commit built aren't the nodes a memo would keep.
@@ -489,6 +500,7 @@ struct MeasureVirtualCtx<'a, 'b> {
     park_env: Option<crate::el::virtual_list::VirtualParkEnv>,
     path_ids: &'a HashMap<types::NodePath, NodeId>,
     node_index: &'a NodeIndex,
+    tables: &'a types::NodeTables,
     splice_undo: &'a mut Option<retained::VirtualSpliceCheckpoint>,
     scroll_requests: &'a scroll::requests::Requests,
     scrolls: &'a mut HashMap<NodeId, ScrollState>,
@@ -500,32 +512,41 @@ struct MeasureVirtualCtx<'a, 'b> {
     commits: u64,
     reduced_motion: bool,
     viewport: (f32, f32),
+    scrollport_ends: HashMap<(usize, bool), f64>,
 }
 
 fn measure_one_virtual(
     ctx: &mut MeasureVirtualCtx<'_, '_>,
-    v: &mut crate::el::virtual_list::VirtualList,
+    virtuals: &mut HashMap<String, crate::el::virtual_list::VirtualList>,
     path: &str,
     ci: usize,
 ) -> bool {
     let nodes = ctx.nodes;
     let mut retry = false;
+    let (horizontal, sole_scroll_child, nested, si) = {
+        let Some(v) = virtuals.get_mut(path) else { return false };
     if v.is_grid() {
-        let items = children(nodes, ci).map(|c| {
-            let n = &nodes[c];
-            (n.key.as_deref(), n.local.h, n.scroll_edges.no_anchor)
-        });
-        let splice_undo = &mut *ctx.splice_undo;
-        measure_grid_children(v, items, |v, ev| {
-            if let Some(undo) = splice_undo.as_mut() {
-                match ev {
-                    GridMeasureUndo::Row(r) => undo.record_measured_row(path, v, r),
-                    GridMeasureUndo::NoAnchor(idx, no_anchor) => {
-                        undo.record_no_anchor(path, v, idx, no_anchor);
+        let skip_grid_measure = ctx.splice_undo.is_none()
+            && !v.keys.is_empty()
+            && ctx.node_index.last_solve_taffy_visits() == Some(0)
+            && ctx.node_index.is_same_grid(nodes[ci].id);
+        if !skip_grid_measure {
+            let items = children(nodes, ci).map(|c| {
+                let n = &nodes[c];
+                (n.key.as_deref(), n.local.h, n.scroll_edges.no_anchor)
+            });
+            let splice_undo = &mut *ctx.splice_undo;
+            measure_grid_children(v, items, |v, ev| {
+                if let Some(undo) = splice_undo.as_mut() {
+                    match ev {
+                        GridMeasureUndo::Row(r) => undo.record_measured_row(path, v, r),
+                        GridMeasureUndo::NoAnchor(idx, no_anchor) => {
+                            undo.record_no_anchor(path, v, idx, no_anchor);
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
         let actual_w = nodes[ci].local.w;
         let spec = crate::el::virtual_list::VirtualGridSpec {
             cell_w: v.grid_cell_w,
@@ -567,32 +588,41 @@ fn measure_one_virtual(
             }
         }
     }
-    if let Some(env) = ctx.park_env {
-        v.note_measured_layout(if v.horizontal { nodes[ci].local.h } else { nodes[ci].local.w }, env);
-    }
-    let Some(si) = node_at(ctx.path_ids, ctx.node_index, nodes, &v.scroll_path, |_| true) else {
-        return retry;
+        if let Some(env) = ctx.park_env {
+            v.note_measured_layout(if v.horizontal { nodes[ci].local.h } else { nodes[ci].local.w }, env);
+        }
+        let Some(si) = node_at(ctx.path_ids, ctx.node_index, nodes, &v.scroll_path, |_| true) else { return retry };
+        if nodes[si].hidden() { return retry; }
+        (v.horizontal, v.sole_scroll_child, v.nested, si)
     };
-    if nodes[si].hidden() {
-        return retry;
-    }
     let scroll = &nodes[si];
     let Some(scroll_spec) = scroll.scroll else { return retry };
-    let (vp_ext, c_pos, s_pos, c_ext) = if v.horizontal {
+    let (vp_ext, c_pos, s_pos, c_ext) = if horizontal {
         (scroll.local.w, nodes[ci].target[0], scroll.target[0], nodes[ci].local.w)
     } else {
         (scroll.local.h, nodes[ci].target[1], scroll.target[1], nodes[ci].local.h)
     };
-    v.viewport = vp_ext;
-    v.top = (c_pos - s_pos).max(0.0);
-    v.tail = if !v.sole_scroll_child {
-        let end = children(nodes, si)
-            .map(|c| if v.horizontal { nodes[c].target[0] + nodes[c].local.w } else { nodes[c].target[1] + nodes[c].local.h })
-            .fold(0.0f32, f32::max);
-        (end - c_pos - c_ext).max(0.0)
+    let origin_above = if horizontal { 0.0 } else { virtual_layout_origin_between_in(nodes, virtuals, ci, Some(si)) };
+    let top = (f64::from(c_pos - s_pos) + origin_above).max(0.0);
+    let tail = if !sole_scroll_child {
+        let end = nested_anchor::scrollport_logical_end(&mut ctx.scrollport_ends, nodes, virtuals, si, horizontal);
+        let self_omitted = if horizontal { 0.0 } else { virtual_omitted_under_in(nodes, virtuals, ci, &scroll.path) };
+        (end - (f64::from(c_pos) + origin_above + f64::from(c_ext) + self_omitted)).max(0.0)
+    } else { 0.0 };
+    let raw_off = ctx.scrolls.get(&scroll.id).map_or(0.0, |s| if horizontal { s.x.offset } else { s.offset });
+    let can_anchor = !nested || nested_anchor::may_own_anchor(virtuals, path, true, &scroll.path, horizontal, top, true, raw_off);
+    let scroll_ins = ctx.tables.node_inset(scroll);
+    let vp_end_inset = if horizontal {
+        match scroll.flow() { crate::el::Flow::Ltr => scroll_ins[2], crate::el::Flow::Rtl => scroll_ins[0] }
     } else {
-        0.0
-    };
+        scroll_ins[3]
+    }.max(0.0);
+    let v = virtuals.get_mut(path).expect("virtual list");
+    v.viewport = vp_ext;
+    v.viewport_end_inset = vp_end_inset;
+    v.top = top;
+    v.tail = tail;
+    if !can_anchor { v.anchor = None; v.anchor_offset = None; }
     let sticky = !v.horizontal && scroll_spec.stick_bottom;
     let kept = ctx.scroll_requests.keeps().any(|k| k.viewport == v.scroll_path);
     let held = !v.horizontal && sticky && (ctx.pin_bottom || (!kept && ctx.scrolls.get(&scroll.id).is_none_or(|s| s.pinned())));
@@ -760,7 +790,7 @@ fn measure_grid_children_fallback<'a>(
 
 /// The direct children of `nodes[p]`, in order, found inside its subtree: the nodes after it
 /// whose parent is it or comes after it. A measured tree is in tree order, exits not yet added.
-fn children(nodes: &[Node], p: usize) -> impl Iterator<Item = usize> + Clone + '_ {
+pub(super) fn children(nodes: &[Node], p: usize) -> impl Iterator<Item = usize> + Clone + '_ {
     let found = (p + 1..nodes.len()).take_while(move |&j| nodes[j].parent() >= Some(p)).filter(move |&j| nodes[j].parent() == Some(p));
     #[cfg(test)]
     assert!(found.clone().eq((0..nodes.len()).filter(|&j| nodes[j].parent() == Some(p))), "node {p}'s children lie outside its subtree");

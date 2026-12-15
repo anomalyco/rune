@@ -11,7 +11,7 @@ compile_error!(
 );
 
 mod app;
-#[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 #[path = "tooling/devtools.rs"]
 mod devtools;
 mod flight;
@@ -56,24 +56,24 @@ pub mod lazy;
 pub mod login_item;
 pub mod memo;
 pub mod message_dialog;
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub mod motion_gate;
-#[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 #[doc(hidden)]
 pub use devtools::motion_gate;
 pub mod native_view;
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub mod playground;
-#[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 pub(crate) use devtools::playground;
 pub mod popup;
 pub mod power;
 pub mod present;
 pub mod print;
 pub mod render;
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub mod rewind;
-#[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 pub(crate) use devtools::rewind;
 pub mod runtime;
 pub mod share;
@@ -170,9 +170,10 @@ pub use el::{
     VisibleRows,
     VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
     anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
-    canvas_with_live, col, edit_access, edit_access_opt, effect, el, grid, hairline, icon, lottie,
-    lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, rule, secret_edit_access,
-    secret_edit_access_opt, secret_input, spacer, text, text_input, text_static,
+    canvas_with_live, col, col_reverse, edit_access, edit_access_opt, effect, el, grid, hairline,
+    icon, lottie, lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, row_reverse,
+    rule, secret_edit_access, secret_edit_access_opt, secret_input, spacer, text, text_input,
+    text_static,
 };
 #[cfg(feature = "test-support")]
 pub use el::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
@@ -258,6 +259,7 @@ pub use image::SvgDiagnosticKind;
 pub use image::SvgLimits;
 pub use image::SvgRasterOptions;
 pub use image::admit_icon_svg;
+pub use image::downsample_rgba;
 pub use image::encode_webp_lossless;
 pub use image::heif_available;
 pub use image::heif_release;
@@ -367,9 +369,9 @@ pub use platform::web;
 /// only this process's threads.
 #[cfg(target_os = "windows")]
 pub use platform::win32::raise_threads;
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub use playground::{Play, Playground, Stage, Step, Story};
-#[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 pub(crate) use devtools::playground::Playground;
 pub use popup::{
     CommitOrigin, DismissPhase, FrameRetryState, PopupAction, PopupActionSender, PopupAnchorEdge,
@@ -443,10 +445,11 @@ pub use rune_media::{
 };
 pub use rune_motion::{
     Anim, AnimExt, AnimLoop, AnimPlayback, AnimRate, Beat, Blend, Clock, CubicBezier, Curve, Decay,
-    Easing, Edge, Effect, LayoutAnim, LoopKind, LoopSpec, ManualClock, MotionEvent, NodeId,
-    Phase as PresencePhase, PlaybackClock, PlaybackSample, Presented, PropId, Reveal, Sequence,
-    ShadowBeat, ShadowSequence, Spring, SpringPair, Stagger, StaggerFrom, StepPosition, TrackId,
-    Transition, Travel, Vec2, Velocity,
+    Easing, Edge, Effect, Keyframe, Keyframes, LayoutAnim, LoopKind, LoopSpec, ManualClock,
+    MotionEvent, NodeId, Phase as PresencePhase, PlaybackClock, PlaybackSample, Presented, PropId,
+    Reveal, Sequence, ShadowBeat, ShadowSequence, Spring, SpringPair, Stagger, StaggerFrom,
+    StepPosition, TrackId, Transition, Travel, Vec2, Velocity, VelocityTracker, rubber_band,
+    rubber_band_clamp, rubber_band_with,
 };
 #[cfg(feature = "speech")]
 pub mod speech {

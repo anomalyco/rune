@@ -2,7 +2,7 @@
 //!
 //! Instead of maintaining a general-purpose `TaffyTree` (`SlotMap`s / `SparseSet`, parent links,
 //! per-node child `Vec`s, dual 92-byte `Layout`s, and `Option<NodeContext>`), `LayoutStore` holds:
-//! - Dense 152-byte `RetainedSlot`s indexed directly by `SlotId(u32)` (`NodeId`) with inline
+//! - Dense 144-byte `RetainedSlot`s indexed directly by `SlotId(u32)` (`NodeId`) with inline
 //!   leaf `measure_hash`, sparse side tables for rare `grid_infos` and border/percent
 //!   `resolved_insets`, a recycled `CacheOverflowPool` slab for multi-measure / cold-final cache
 //!   overflows, and reusable `SolverScratch` arenas for zero-allocation Flexbox/Grid solves.
@@ -31,7 +31,7 @@ use crate::cache::{CacheOverflowPool, NO_OVERFLOW};
 use crate::scratch::SolverScratch;
 use crate::style::CompactStyle;
 use crate::view::LayoutStoreView;
-use slot::{INSET_INLINE_PAD, INSET_SIDE, INSET_ZERO, MUTATED_BIT};
+use slot::{INSET_INLINE_PAD, INSET_SIDE, INSET_ZERO, MUTATED_BIT, reserve_quarter_octave};
 use tables::{KeyMap, preserve_inline_inset};
 
 /// Self-contained detached layout snapshot for one node in a parked subtree (`CompactCache`
@@ -154,7 +154,7 @@ impl LayoutStore {
 
     #[inline(always)]
     pub(super) fn dense_key_cap(&self) -> usize {
-        self.slots.capacity().saturating_mul(4).max(256)
+        self.slots.capacity().saturating_mul(2).max(256)
     }
 
     #[inline(always)]
@@ -181,6 +181,8 @@ impl LayoutStore {
                 self.sparse_by_key.remove(&key);
             }
             if k >= self.dense_by_key.len() {
+                let extra = (k + 1) - self.dense_by_key.len();
+                reserve_quarter_octave(&mut self.dense_by_key, extra);
                 self.dense_by_key.resize(k + 1, UNMOUNTED);
             }
             let prev = core::mem::replace(&mut self.dense_by_key[k], slot);

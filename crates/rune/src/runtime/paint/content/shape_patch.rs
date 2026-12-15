@@ -611,7 +611,7 @@ impl RuntimeCore {
                 || slot.srgb != srgb || slot.in_open_cycle
                 || slot.in_retained_capture || slot.isolate_sensitive
                 || slot.emit.direct_turn.is_some() || !slot.emit.cover_is_none
-                || inh.turn != 0 || inh.in_cache() || inh.skip_paint() || inh.anchor_hidden()
+                || self.paint.inh_mod_of(&inh).turn != 0 || inh.in_cache() || inh.skip_paint() || inh.anchor_hidden()
                 || self.paint.inh_cold_of(&inh).blur != 0.0 || in_cached_subtree
                 || !self.scene.presented(n.id).is_some_and(|p| p.draw.to_bits() == slot.emit.draw.to_bits())
                 || self.scene.get(n.id, P_TRIM) != slot.emit.trim

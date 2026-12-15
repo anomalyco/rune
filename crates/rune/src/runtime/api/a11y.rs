@@ -68,12 +68,37 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(crate) fn a11y_revision(&self) -> crate::a11y::SemanticRevision { self.core().a11y_revision() }
 
+    /// Current window title for custom hosts and headless harnesses: seeded from
+    /// [`AppSpec`](crate::AppSpec) when constructed via
+    /// [`App::headless_runtime`](crate::App::headless_runtime) (`None` on a standalone
+    /// [`Runtime::new`](Self::new) until set), and updated immediately when a handler calls
+    /// [`Tx::set_title`](crate::Tx::set_title).
+    #[inline(always)]
+    pub fn window_title(&self) -> Option<&str> {
+        self.core().host.window_title.current()
+    }
+
+    /// Drains all undelivered live-region announcements queued by
+    /// [`Tx::announce`](crate::Tx::announce) in priority-FIFO order
+    /// ([`LiveRegion::Assertive`](crate::LiveRegion::Assertive) strictly ahead of
+    /// [`LiveRegion::Polite`](crate::LiveRegion::Polite), FIFO within each lane).
+    ///
+    /// Returns clean authored strings without the zero-width space (`\u{200B}`) parity suffix
+    /// used internally for AccessKit/DOM diffing. Calling this again before another announcement
+    /// is queued returns an empty [`Vec`].
+    #[inline(always)]
+    pub fn take_announcements(&mut self) -> Vec<(String, crate::LiveRegion)> {
+        self.core_mut().host.announcement.take_all()
+    }
+
     #[inline(always)]
     pub fn accessibility_tree(&self) -> accesskit::TreeUpdate { self.core().accessibility_tree() }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     #[inline(always)]
     pub fn accessibility_json(&self) -> serde_json::Value { self.core().accessibility_json() }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     #[inline(always)]
     pub fn a11y_json(&self) -> String { self.core().a11y_json() }
 

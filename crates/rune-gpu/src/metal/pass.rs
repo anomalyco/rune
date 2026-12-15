@@ -12,7 +12,7 @@ use objc2_metal::{
     MTLCommandEncoder, MTLCullMode, MTLDepthClipMode, MTLIndexType, MTLRenderCommandEncoder,
     MTLTriangleFillMode, MTLWinding,
 };
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 
 use crate::bundle_check::PassContext;
 use crate::query_check::OcclusionTracker;
@@ -386,6 +386,7 @@ fn apply(
             }
             super::arg_buffer::apply_render(raw, s, base.buffers, &binds.arg_buffers, &mut state.vertex_clobbered);
         }
+        #[cfg(feature = "metal-ray-query")]
         for (slot, _) in &binds.acceleration_structures {
             stage_slots.invalidate_buffer(usize::from(base.buffers + slot));
         }
@@ -393,7 +394,15 @@ fn apply(
     if !group.indirect_resources.is_empty() {
         super::arg_buffer::use_render_resources(raw, &group.indirect_resources);
     }
-    super::ray_query::apply_render(rec, raw, group, bases, keep, &mut state.vertex_clobbered)
+    #[cfg(feature = "metal-ray-query")]
+    {
+        super::ray_query::apply_render(rec, raw, group, bases, keep, &mut state.vertex_clobbered)
+    }
+    #[cfg(not(feature = "metal-ray-query"))]
+    {
+        let _ = (rec, keep);
+        true
+    }
 }
 
 

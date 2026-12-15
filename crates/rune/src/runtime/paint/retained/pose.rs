@@ -48,7 +48,7 @@ impl RuntimeCore {
             .map_or((f64::from(new_offset.x), f64::from(new_offset.y)), |s| {
                 (s.x.offset, s.offset)
             });
-        let Some(armed) = bridge.armed_pose_layer().copied() else {
+        let Some(armed) = bridge.armed_pose_layer().cloned() else {
             if !bridge.contents.iter().any(|c| c.root_node == viewport_id)
                 && !self.node_declares_retained_layer(viewport_id)
             {
@@ -83,7 +83,7 @@ impl RuntimeCore {
             return Err(PoseRejectReason::ScrollChainHandoff);
         }
 
-        if let Err(reason) = self.verify_armed_virtual_window_live(&armed, Some(scroll_f64)) {
+        if let Err(reason) = self.verify_armed_virtual_window_live_for_slide(&armed, Some(scroll_f64)) {
             let coverage = reason == PoseRejectReason::OutsidePaintedCoverage;
             self.invalidate_pose_on_route(
                 reason,
@@ -194,7 +194,7 @@ impl RuntimeCore {
         moved: bool,
         no_structural_mutation: bool,
     ) -> bool {
-        if let Some(armed) = self.paint.present.as_deref().and_then(PresentBridge::armed_pose_layer).copied() {
+        if let Some(armed) = self.paint.present.as_deref().and_then(PresentBridge::armed_pose_layer).cloned() {
             if !no_structural_mutation {
                 let rearm = armed.root_node == viewport_id && !self.needs_commit();
                 let reason = if rearm {
@@ -206,7 +206,7 @@ impl RuntimeCore {
                 return false;
             }
             if armed.root_node == viewport_id {
-                let Some(cert) = armed.virtual_window else {
+                let Some(cert) = &armed.virtual_window else {
                     self.invalidate_pose_on_route(PoseRejectReason::UnsupportedSubtree, Some(new_offset), Vec2::ZERO, false);
                     return false;
                 };
@@ -248,8 +248,10 @@ impl RuntimeCore {
     /// Schedules a trailing full-frame hover refresh (and passive HUD shape flush when any
     /// passive versioned shape was deferred across `PoseOnly`) when a pose-only scroll burst ends.
     pub(in crate::runtime) fn finish_retained_pose_wheel_burst(&mut self) {
+        let gesture_done = !self.has_active_pose_scroll_gesture();
         let needs_hover = self.paint.present.as_deref_mut().is_some_and(|b| {
             b.set_pending_pose_wheel(false);
+            if gesture_done { b.clear_lazy_pose_arm(); }
             b.take_pose_burst_hover_refresh()
         });
         if needs_hover {
@@ -419,7 +421,7 @@ impl RuntimeCore {
             return Err(PoseRejectReason::NoArmedLayer);
         }
         if let Some(armed) = bridge.armed_pose_layer() {
-            self.verify_armed_virtual_window_live(armed, None)?;
+            self.verify_armed_virtual_window_live_for_slide(armed, None)?;
         }
         let capture_blocks = if self.touch_pan_active() {
             self.pointer.has_non_pan_capture()
@@ -516,6 +518,17 @@ impl RuntimeCore {
         atlas_epoch: u64,
         binding_epoch: u64,
     ) -> Result<PosePlan, PoseRejectReason> {
+        self.step_retained_pose_only_inner(None, explicit_dt_s, target_size_px, atlas_epoch, binding_epoch)
+    }
+
+    pub(super) fn step_retained_pose_only_inner(
+        &mut self,
+        app: Option<&mut dyn crate::runtime::AppDriver>,
+        explicit_dt_s: Option<f64>,
+        target_size_px: [u32; 2],
+        atlas_epoch: u64,
+        binding_epoch: u64,
+    ) -> Result<PosePlan, PoseRejectReason> {
         if !self.captured_drawn_rects_unsubscribed() {
             if let Some(bridge) = self.paint.present.as_deref_mut() {
                 bridge.clear_lazy_pose_arm();
@@ -536,27 +549,15 @@ impl RuntimeCore {
         } else {
             None
         };
-        if let Some(armed) = self
-            .paint
-            .present
-            .as_deref()
-            .and_then(PresentBridge::armed_pose_layer)
-            .copied()
+        if let Some(drv) = app
+            && let Err((reason, ran)) = self.try_slide_armed_visible_rows_for_pose(drv)
+        {
+            return Err(self.finish_pose_slide_reject(wheel_step, reason, ran));
+        }
+        if let Some(armed) = self.paint.present.as_deref().and_then(PresentBridge::armed_pose_layer).cloned()
             && let Err(reason) = self.verify_armed_virtual_window_live(&armed, None)
         {
-            if let Some(ws) = wheel_step {
-                self.rollback_wheel_ease_pose(ws.rollback, reason, true, true);
-                return Err(reason);
-            }
-            if let Some(bridge) = self.paint.present.as_deref_mut() {
-                if reason == PoseRejectReason::OutsidePaintedCoverage {
-                    bridge.request_same_gesture_rearm();
-                } else {
-                    bridge.clear_lazy_pose_arm();
-                }
-                let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
-            }
-            return Err(reason);
+            return Err(self.finish_pose_slide_reject(wheel_step, reason, false));
         }
         let vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
         let scale = self.env.scale;
@@ -588,6 +589,7 @@ impl RuntimeCore {
         self.paint.present = Some(bridge);
         match res {
             Ok(plan) => {
+                self.cancel_timer_frame();
                 self.motion.mark_rewind_needs_resync();
                 if let Some(ws) = wheel_step {
                     if let Some((id, next_clock)) = ws.deferred_hand {
@@ -689,8 +691,7 @@ impl RuntimeCore {
                 && Some(frame.frame_id) != bridge.last_composited_frame_id()
             {
                 let needs_build = self.has_post_composite_overlays()
-                    || !self.paint.host_dot_cycles.is_empty()
-                    || !self.paint.layer_drop_shadows.is_empty()
+                    || self.paint.has_untracked_recomposite_effects()
                     || self.paint.pixel_snap.easing();
                 if !needs_build && self.recomposite_retained_frame_into_instances(&mut bridge, &frame) {
                     let pos = self.pointer.pos;
@@ -726,7 +727,7 @@ impl RuntimeCore {
             && let Some(frame) = bridge.sample_or_latest(now_s)
             && Some(frame.frame_id) != bridge.last_composited_frame_id()
         {
-            let host_effects = !self.paint.host_dot_cycles.is_empty() || !self.paint.layer_drop_shadows.is_empty();
+            let host_effects = self.paint.has_untracked_recomposite_effects();
             if !host_effects && self.recomposite_retained_frame_into_instances(&mut bridge, &frame) {
                 self.paint.present = Some(bridge);
                 self.sync_captured_drawn_rects_for_frame(&frame, None);
@@ -786,7 +787,7 @@ impl RuntimeCore {
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn retained_present_animating(&self) -> bool {
-        self.paint.present.as_deref().is_some_and(PresentBridge::is_animating) || self.wheel_ease_pose_active()
+        self.paint.present.as_deref().is_some_and(PresentBridge::is_animating) || self.wheel_ease_pose_active() || self.only_armed_chrome_opacity_tracks_active()
     }
 
     /// Next host wake deadline requested by `InlinePresenter`, or `None` when unused/idle.

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use super::ImageRefMut;
-use rgb::RGBA8;
+use super::RGBA8;
 use usvg::filter::MorphologyOperator;
 
 /// Applies a morphology filter.

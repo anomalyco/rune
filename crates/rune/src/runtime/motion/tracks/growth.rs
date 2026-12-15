@@ -296,6 +296,7 @@ impl RuntimeCore {
                     {
                         crate::runtime::commit::apply::compute_nested_growth_deficit(
                             &self.tree.nodes,
+                            self.commit.memo.present_len,
                             &self.commit.layout,
                             &self.commit.virtuals,
                             &self.motion,

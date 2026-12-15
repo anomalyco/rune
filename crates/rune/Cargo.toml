@@ -7,14 +7,15 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "gles", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgpu-metal-fallback", "windows-media", "x11", "rune-core/default", "rune-edit/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
-# JSON serialization and parsing in `rune-core` and `rune-edit` (`prefs::Prefs`, `Theme::from_json` /
-# `Theme::from_value`, `Tracked<T>` serde impls, Bodymovin/dotLottie JSON parsing, and
-# `TextEdit::history_json` / `restore_history_json`). On by default and implied by `devtools`,
-# `tooling`, `hot`, and `dbus`. Disable with `default-features = false` so lower-level crates
-# (`rune-core`, `rune-edit`, `rune-gpu`, `rune-image`, `rune-paint`, `rune-present`, `rune-render`,
-# `rune-spell`, `rune-text`) omit `serde` / `serde_json`.
-json = ["rune-core/json", "rune-edit/json", "rune-image/json"]
+default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "gles", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "media", "metal-backend", "metal-ray-query", "metal-wgsl-compiler", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgpu-metal-fallback", "windows-media", "x11", "rune-core/default", "rune-edit/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+# JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
+# (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
+# Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
+# `serde_json::Value` inspection APIs such as `Runtime::accessibility_json`, `Runtime::a11y_json`,
+# `tooling::set_tree_hook`, and `PassTimings::to_json_value`). On by default and implied by
+# `devtools`, `tooling`, `hot`, `dbus`, and `text-compare`. Disable with `default-features = false`
+# so lean native apps omit `serde_json`, `serde_core`, `itoa`, and `zmij` completely.
+json = ["dep:serde_json", "rune-core/json", "rune-edit/json", "rune-image/json"]
 # Software CPU rasterizer (`render::cpu_boot`, `CpuPainter`): paints CPU-first startup frames
 # before GPU initialization on Windows, Linux, and full-window web pages, provides GPU-less VM
 # and headless fallback, permanent Windows CPU overlays, and synchronous CPU subtree captures.
@@ -39,7 +40,7 @@ webgl = ["wgpu/webgl", "rune-render/webgl"]
 # Agent tooling in release builds: `--snap`, `--tree`, `--script`, `--trace`, `--strip`, `--video`,
 # `--html`, `--desktop`, `--native --trace` and the other dev flags `run` takes from the command line
 # (README, "Agent tooling"), plus auto-enabling interaction timing from a loopback
-# `OTEL_EXPORTER_OTLP_ENDPOINT`. Debug builds always have it. Off, a release app links only its
+# `OTEL_EXPORTER_OTLP_ENDPOINT`. Debug builds include it when the default `json` feature is on. Off, a release app links only its
 # window (examples/hello: 3,480,576 B less), parses no Rune flags from the process command line
 # (every argument goes to `extra_args`), and ignores `OTEL_EXPORTER_OTLP_ENDPOINT` unless
 # `RUNE_PERF=1` is set; an explicit `App::args` headless run still fails saying so, and
@@ -49,8 +50,8 @@ webgl = ["wgpu/webgl", "rune-render/webgl"]
 # Enabled by `default` and implied by `tooling` and `hot`. Lean release apps opt out with
 # `default-features = false` (without enabling `devtools`, `tooling`, or `hot`) to drop
 # `rune-preview` from the dependency graph and compile out `playground`, `rewind`, `motion_gate`,
-# `tooling::inspect_socket`, and `tooling::preview`; debug and test builds always compile
-# `playground`, `rewind`, and `motion_gate`.
+# `tooling::inspect_socket`, and `tooling::preview`; debug builds with the default `json` feature
+# and test builds always compile `playground`, `rewind`, and `motion_gate`.
 devtools = ["dep:rune-preview", "dep:rustc-demangle", "json"]
 tooling = ["devtools"]
 # `--keys` and `--pointer` (keycaps and click ripples over headless frames and videos).
@@ -262,6 +263,7 @@ metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend", "rune-re
 # Off (with `metal-backend` on), Apple builds omit `naga/msl-out` and `wgpu-naga-bridge` from
 # `rune-gpu` and serve all 46 built-in shaders from precompiled `.metallib` archives so Thin LTO
 # strips `naga` from native-Metal-only binaries.
+metal-ray-query = ["rune-gpu/metal-ray-query"]
 metal-wgsl-compiler = ["rune-gpu/metal-wgsl-compiler", "rune-render/metal-wgsl-compiler"]
 # macOS and iOS: compile `wgpu/metal` (`wgpu-hal/metal`), its wgpu-only precompiled metallibs,
 # and `wgpu::Instance::new` fallback alongside `metal-backend`. Off (with `metal-backend` on),
@@ -285,7 +287,7 @@ test-gpu-counters = ["wgpu/counters", "rune-render/test-gpu-counters"]
 test-gpu-noop = ["wgpu/noop", "rune-render/test-gpu-noop"]
 # The CoreText pixel comparison harness (`text::pixel_compare`) and its
 # `--example coretext_compare`: a development tool, off in every app build.
-text-compare = ["png"]
+text-compare = ["png", "json"]
 
 [dependencies]
 # The accessibility tree's types; the platform adapters below come with `accessibility`.
@@ -310,7 +312,7 @@ rune-taffy = { workspace = true }
 rune-text = { workspace = true }
 rune-transfer = { workspace = true }
 # Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+wgpu = { workspace = true, features = ["std", "wgsl"] }
 # Wayland client-side decorations are gated behind the default `wayland-csd-frame` and
 # `wayland-csd-title` features so custom-chrome Linux builds with `default-features = false`
 # omit `sctk-adwaita`.
@@ -318,8 +320,7 @@ winit = { workspace = true, features = ["rwh_06", "wayland", "wayland-dlopen"] }
 taffy = { workspace = true, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
 parley = { workspace = true, features = ["std"] }
 bytemuck = { workspace = true }
-serde_json = { workspace = true }
-blake3 = { workspace = true }
+serde_json = { workspace = true, optional = true }
 rustc-hash = { workspace = true }
 zeroize = { workspace = true }
 png = { workspace = true, optional = true }
@@ -329,13 +330,13 @@ png = { workspace = true, optional = true }
 libc = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-pollster = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 js-sys = { workspace = true }
 console_error_panic_hook = "0.1"
+serde_json = { workspace = true }
 wgpu = { workspace = true, features = ["webgpu"] }
 web-sys = { workspace = true, features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "CssStyleDeclaration", "MediaQueryList", "Node", "console"] }
 
@@ -457,6 +458,7 @@ log = "0.4"
 # WGSL validation in mask/motion-blur/transform unit tests.
 naga = { version = "~30.0.1", default-features = false, features = ["wgsl-in", "glsl-out"] }
 rune-render = { workspace = true, features = ["test-hooks"] }
+serde_json = { workspace = true }
 # Experimental skrifa/zeno oracle in `examples/text_quality.rs`.
 skrifa = { workspace = true }
 # Differential UAX #29 grapheme oracle in `line_clamp_tests.rs` and `truncate_tests.rs`.
@@ -545,6 +547,12 @@ name = "stationary_fold_paint_stability"
 
 [[test]]
 name = "pinned_fold_upper_stability"
+
+[[test]]
+name = "transcript_wheel_fold_tests"
+
+[[test]]
+name = "transcript_reading_virtual_tests"
 
 [[test]]
 name = "motion_gate_ci"

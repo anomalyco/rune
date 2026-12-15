@@ -22,6 +22,8 @@ mod decode;
 mod decoded;
 #[cfg(all(test, feature = "png", feature = "gif"))]
 mod decode_tests;
+#[cfg(test)]
+mod downsample_tests;
 mod exr;
 mod freedesktop;
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "png"))]
@@ -120,8 +122,7 @@ pub use heif::heif_release;
 pub use image::Image;
 pub use limits::ImageLimits;
 pub use lottie::{Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus, LottieUrlPolicy};
-#[doc(hidden)]
-pub use mips::downsample_rgba_to as downsample_rgba;
+pub use mips::downsample_rgba;
 #[doc(hidden)]
 pub use mips::scaled_dimensions;
 #[cfg(any(test, feature = "test-hooks"))]

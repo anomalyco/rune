@@ -253,9 +253,10 @@ impl TextSpec {
     }
 
     /// Syncs a text field's display storage from `edit`: drops `self.content` and borrows
-    /// `edit.text` directly when `edit.is_direct_display()`, else stores owned `edit.display().0`
-    /// (always used for secure/revealed, transformed, and IME-composing fields).
-    pub(crate) fn sync_input_content(&mut self, edit: &crate::edit::TextEdit) {
+    /// `edit.text` directly when `edit.is_direct_display()`, registers a certified preedit hint
+    /// for non-secure untransformed IME composition, and otherwise stores owned `edit.display().0`
+    /// (always used for secure/revealed and display-transformed fields).
+    pub(crate) fn sync_input_content(&mut self, edit: &mut crate::edit::TextEdit) {
         if edit.is_direct_display() {
             if !self.content.is_empty() || self.content.capacity() > 0 {
                 if self.redacted { self.content.wipe(); }
@@ -263,6 +264,34 @@ impl TextSpec {
             }
             self.set_input_plain_content(true);
             self.clear_shape();
+            if !self.redacted && !edit.text.is_empty() {
+                let text_hash = edit.certify_text_hash();
+                let last = edit_last_tuple(edit);
+                crate::text::ParagraphLayout::note_edit_hint(
+                    edit.text.as_ptr().addr(),
+                    edit.text.len(),
+                    edit.model_id(),
+                    edit.content_revision(),
+                    text_hash,
+                    last,
+                );
+            }
+        } else if !self.redacted && let Some(pre) = edit.certified_preedit_display() {
+            let last = edit_last_tuple(edit);
+            let model_id = edit.model_id();
+            let rev = edit.content_revision();
+            self.replace_content(TextStr::from(pre.text));
+            if !self.content.is_empty() {
+                crate::text::ParagraphLayout::note_preedit_hint(
+                    self.content.as_ptr().addr(),
+                    self.content.len(),
+                    model_id,
+                    rev,
+                    pre.base_hash,
+                    (pre.display_hash, pre.at, pre.removed, pre.inserted),
+                    last,
+                );
+            }
         } else {
             self.replace_content(edit.display().0.into());
         }
@@ -367,36 +396,36 @@ impl TextSpec {
             return;
         }
         let content = self.display_str(input);
-        let key = if self.is_input_plain_content()
-            && let Some(inp) = input
+        let certified_hash = if self.is_input_plain_content() {
+            input.and_then(|inp| inp.edit.certified_text_hash())
+        } else if let Some(inp) = input
+            && !inp.edit.is_secure()
+            && !inp.edit.has_display_transforms()
+            && inp.edit.preedit().is_some()
+            && inp.edit.certified_text_hash().is_some()
+        {
+            crate::text::ParagraphLayout::hint_content_hash(content)
+        } else {
+            None
+        };
+        let key = if let Some(inp) = input
             && !inp.single_line
-            && let Some(text_hash) = inp.edit.certified_text_hash()
+            && let Some(content_hash) = certified_hash
             && self.by_paragraph_for(content, true)
             && content.contains('\n')
         {
-            let key = self.para_input_shape_key(content, text_hash, scale);
+            self.para_input_shape_key(content, content_hash, scale)
+        } else {
+            self.fresh_shape_key_for(content, scale)
+        };
+        if let Some(content_hash) = certified_hash {
             crate::text::ParagraphLayout::certify_edit_hint_shape(
-                inp.edit.text.as_ptr().addr(),
-                inp.edit.text.len(),
-                text_hash,
+                content.as_ptr().addr(),
+                content.len(),
+                content_hash,
                 key,
             );
-            key
-        } else {
-            let key = self.fresh_shape_key_for(content, scale);
-            if self.is_input_plain_content()
-                && let Some(inp) = input
-                && let Some(text_hash) = inp.edit.certified_text_hash()
-            {
-                crate::text::ParagraphLayout::certify_edit_hint_shape(
-                    inp.edit.text.as_ptr().addr(),
-                    inp.edit.text.len(),
-                    text_hash,
-                    key,
-                );
-            }
-            key
-        };
+        }
         self.set_shape(Some((scale.to_bits(), key)));
     }
 
@@ -570,6 +599,12 @@ impl std::fmt::Debug for TextSpec {
             .field("selectable", &self.selectable)
             .finish_non_exhaustive()
     }
+}
+
+#[inline]
+fn edit_last_tuple(edit: &crate::edit::TextEdit) -> Option<(u64, u64, u64, u64, u32, u32, u32)> {
+    edit.last_edit()
+        .map(|le| (le.prev_rev, le.new_rev, le.prev_hash, le.new_hash, le.at, le.removed, le.inserted))
 }
 
 #[cfg(test)]

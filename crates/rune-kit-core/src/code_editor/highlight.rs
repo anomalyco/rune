@@ -2,11 +2,16 @@
 //! the built-in `rune-highlights` lexers (via [`crate::syntax::Highlighter`]) and custom
 //! `Fn(&str) -> Vec<Span>` span highlighters.
 
+#[cfg(feature = "syntax")]
+pub(super) mod session_cache;
+#[cfg(feature = "syntax")]
+mod splice;
+
 use std::any::TypeId;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune::Span;
+use rune::{SharedSpans, Span};
 
 use crate::budget::Budget;
 use crate::syntax::{Highlighter, SharedSource, SyntaxTheme, hash_of};
@@ -116,6 +121,73 @@ pub(super) fn resolve_spans(
         };
         (src, theme.spans(&highlights, 0).into(), provisional)
     })
+}
+
+/// Resolves syntax spans for a read-only `&str` buffer (`CodeView`), returning compact 24-byte
+/// `ColorShared` spans when unweighted and built-in/syntax-backed.
+pub(super) fn resolve_shared_spans(
+    source: Option<&HighlightSource>,
+    extra_key: Option<u64>,
+    lang: Option<&str>,
+    theme: &SyntaxTheme,
+    code: &str,
+) -> SharedSpans {
+    if code.is_empty() {
+        return SharedSpans::EMPTY;
+    }
+    if !theme.has_weights() {
+        match source {
+            None => {
+                if let Some(cs) = Highlighter::builtin().shared_color_spans(lang, code, theme, 0) {
+                    return SharedSpans::from_color_shared(cs);
+                }
+            }
+            Some(HighlightSource::Syntax(h)) => {
+                let cs = match extra_key {
+                    Some(ek) => h.clone().key(ek).shared_color_spans(lang, code, theme, 0),
+                    None => h.shared_color_spans(lang, code, theme, 0),
+                };
+                if let Some(cs) = cs {
+                    return SharedSpans::from_color_shared(cs);
+                }
+            }
+            Some(HighlightSource::Spans { .. }) => {}
+        }
+    }
+    SharedSpans::from_shared(resolve_spans(source, extra_key, lang, theme, code))
+}
+
+/// Resolves syntax spans for an editable [`CodeEditor`](super::CodeEditor): routes built-in
+/// `.language(lang)` buffers through the incremental [`SyntaxSessionPool`](crate::syntax::SyntaxSessionPool)
+/// cache (no 128 KiB cutoff) and custom highlighters through `SPAN_CACHE`.
+pub(super) fn resolve_editor_shared_spans(
+    source: Option<&HighlightSource>,
+    extra_key: Option<u64>,
+    lang: Option<&str>,
+    theme: &SyntaxTheme,
+    edit: &rune::TextEdit,
+    active_line: usize,
+) -> (SharedSpans, Option<(u64, u64)>) {
+    let is_builtin = match source {
+        None => true,
+        Some(HighlightSource::Syntax(h)) => h.is_builtin(),
+        Some(HighlightSource::Spans { .. }) => false,
+    };
+    if is_builtin {
+        let Some(lang) = lang.filter(|l| crate::syntax::known(l)) else {
+            return (SharedSpans::EMPTY, None);
+        };
+        #[cfg(feature = "syntax")]
+        {
+            return session_cache::resolve_editor_spans(edit, lang, theme, active_line);
+        }
+        #[cfg(not(feature = "syntax"))]
+        {
+            let _ = (lang, active_line);
+            return (SharedSpans::EMPTY, None);
+        }
+    }
+    (SharedSpans::from_shared(resolve_spans(source, extra_key, lang, theme, &edit.text)), None)
 }
 
 /// The spans cached under `key` for exactly this highlighter `id`, `lang`, `theme_hash` and

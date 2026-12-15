@@ -23,6 +23,7 @@ pub(super) struct LayerScope {
     pub(super) hit_origin: [f32; 4],
     pub(super) primitive_start: usize,
     pub(super) surface_start: usize,
+    pub(super) own_round: Option<([f32; 4], [f32; 4])>,
     pub(super) layer_round: Option<([f32; 4], [f32; 4])>,
 }
 
@@ -155,7 +156,7 @@ impl paint_state::PaintState {
 
 impl RuntimeCore {
     #[inline]
-    pub(super) fn clamp_to_scroll_viewport(&self, node_idx: usize, mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4] {
+    pub(in crate::runtime::paint) fn clamp_to_scroll_viewport(&self, node_idx: usize, mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4] {
         if !self.tree.nodes[node_idx].vis.cold.get().is_some_and(|c| c.clip_in_scroll) {
             return mask;
         }
@@ -173,10 +174,13 @@ impl RuntimeCore {
         for index in 0..if self.tree.has_dissolve { n_nodes } else { 0 } {
             let i = self.paint.layer_paint_order.get(index).map_or(index, |&idx| idx as usize);
             let n = &self.tree.nodes[i];
-            let inherited_group = n.parent().map_or(0.0, |p| self.paint.inh_scratch[p].group);
-            self.paint.inh_scratch[i].group = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
+            let inherited_group = n.parent().map_or(0.0, |p| self.paint.inh_mod_of(&self.paint.inh_scratch[p]).group);
+            let next_group = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
                 self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
             } else { inherited_group };
+            if next_group != 0.0 || self.paint.inh_scratch[i].mod_id != 0 {
+                self.paint.update_inh_mod_at(i, |m| m.group = next_group);
+            }
             let Some(parent) = n.parent().filter(|&p| self.tree.nodes[p].vis_flags.blend() == crate::render::Blend::PlusLighter) else { continue };
             let Some(p) = self.scene.presented(n.id) else { continue };
             let mut opacity = p.opacity * n.vis.layer_opacity;
@@ -326,6 +330,7 @@ impl RuntimeCore {
             });
             (mask_r, radii)
         });
+        let own_round_raw = own_round;
         let mut hit_clip = intersect(pinh_clips.0, *clip);
         if let Some((rect, _)) = own_round { hit_clip = intersect(hit_clip, rect); }
         let (mut hit_fade, mut hit_origin) = (pcold.fade, pcold.fade_origin);
@@ -339,12 +344,13 @@ impl RuntimeCore {
         // A backdrop blur samples what is drawn before it, so it goes ahead of any layer this
         // element opens (a fade still blurs the window) and of its shadows, which skip it.
         // Under Reduce Transparency, skip the blur record so the element draws only its fill.
+        let pmod = *self.paint.inh_mod_of(pinh);
         let mut blur_hole = (n.vis.backdrop_blur > 0.0 && !self.host.system_reduced_transparency
             && !skip_paint && visible && clip[2] > clip[0] && clip[3] > clip[1]
-            && effective_opacity > 0.001 && paint_own * pinh.paint_opacity * n.vis.paint_alpha > 0.001)
+            && effective_opacity > 0.001 && paint_own * pmod.paint_opacity * n.vis.paint_alpha > 0.001)
             .then(|| paint_slots::push_backdrop_blur(&mut self.instances, &mut self.paint.backdrop_filters, n.vis.backdrop_blur, n.vis.backdrop_color_matrix.as_deref().copied(), ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),
-                (*clip, *fade, *fade_origin), *rounded, sc * s, (paint_own * pinh.paint_opacity * n.vis.paint_alpha).clamp(0.0, 1.0)));
-        let paint_visible_alpha = (paint_own * pinh.paint_opacity) > 0.001;
+                (*clip, *fade, *fade_origin), *rounded, sc * s, (paint_own * pmod.paint_opacity * n.vis.paint_alpha).clamp(0.0, 1.0)));
+        let paint_visible_alpha = (paint_own * pmod.paint_opacity) > 0.001;
         if mixed_mask_fade.is_some() || is_flight {
             let frame_stops = if is_flight { self.fade_stops() } else { [0.0; 2] };
             scroll_fade_blur::isolate_mixed_and_flight_fade(
@@ -391,7 +397,7 @@ impl RuntimeCore {
             self.instances.push(marker);
             *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP;
         }
-        self.maybe_open_drop_shadow_layer(i, [r[0], r[1], w, h], sc * s, skip_paint, paint_visible_alpha, clip, fade, fade_origin, rounded, layers);
+        let drop_shadow_layer_idx = self.maybe_open_drop_shadow_layer(i, pcold, [r[0], r[1], w, h], sc * s, skip_paint, paint_visible_alpha, clip, fade, fade_origin, rounded, layers);
         let n = &self.tree.nodes[i];
         let had_outer_round = rounded.is_some();
         if let Some(mask) = own_round { *rounded = Some(mask); }
@@ -502,7 +508,7 @@ impl RuntimeCore {
         let soft_fade_isolate = visible && effective_opacity > 0.001 && fade.iter().any(|&f| f != 0.0)
             && in_fade([r[0], r[1], r[0] + w, r[1] + h], *clip, *fade, *fade_origin)
             && {
-                let paints = self.live_own_paints(i, pinh.group) + usize::from(n.vis.shadows.is_empty() && self.motion.has_retreating_shadows(n.id));
+                let paints = self.live_own_paints(i, pmod.group) + usize::from(n.vis.shadows.is_empty() && self.motion.has_retreating_shadows(n.id));
                 let parent = next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i));
                 paints >= 2 || (paints == 1 && parent)
             };
@@ -523,7 +529,7 @@ impl RuntimeCore {
             && effect.applies_opacity
         {
             effect_emitted = true;
-            let slot_o = (paint_own * pinh.paint_opacity * n.vis.paint_alpha * hairline_alpha).clamp(0.0, 1.0);
+            let slot_o = (paint_own * pmod.paint_opacity * n.vis.paint_alpha * hairline_alpha).clamp(0.0, 1.0);
             if !skip_paint && visible && clip_non_empty && effective_opacity > 0.001 && slot_o > 0.001 {
                 let hole = paint_slots::push_backdrop_effect(
                     &mut self.instances,
@@ -540,19 +546,25 @@ impl RuntimeCore {
             }
         }
         if !paint_visible_alpha || !clip_non_empty { *isolate = false; open_cache = false; }
-        let o = if *isolate { 1.0 } else { (paint_own * pinh.paint_opacity).clamp(0.0, 1.0) };
+        let mut o = if *isolate { 1.0 } else { (paint_own * pmod.paint_opacity).clamp(0.0, 1.0) };
         let non_opacity_except_blur = dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || text_fade_isolate || shader_isolate || blend_mode_isolate;
-        if presence_blur::try_fold_turn_layer(
+        let folded_turn = presence_blur::try_fold_turn_layer(
             &mut self.instances, layers, i, skip_paint, *isolate, gpu_presence_k, p.blur, p.blur * sc * s,
-            paint_own * pinh.paint_opacity, non_opacity_except_blur, effect_emitted, blur_hole,
+            paint_own * pmod.paint_opacity, non_opacity_except_blur, effect_emitted, blur_hole,
             rounded.is_some(), *fade != [0.0; 4], turned_layer_idx,
-        ) {
-            // Folded opacity (and presence blur when gpu_presence_k is active) onto turned_layer_idx.
-        } else if !skip_paint && *isolate {
+        );
+        let ds_absorbs_opacity = !folded_turn && !skip_paint && paint_visible_alpha && clip_non_empty
+            && !effect_emitted && drop_shadow_layer_idx.is_some();
+        if ds_absorbs_opacity && let Some(ds_idx) = drop_shadow_layer_idx {
+            self.instances[ds_idx].fill[3] = (paint_own * pmod.paint_opacity).clamp(0.0, 1.0);
+            *isolate = true;
+            o = 1.0;
+        }
+        if !folded_turn && !skip_paint && if ds_absorbs_opacity { p.blur > 0.0 || non_opacity_except_blur } else { *isolate } {
             let start_idx = self.instances.len();
             layers.push((i, start_idx, self.surfaces.len()));
             let mut marker = Instance::begin_layer([r[0], r[1], w, h], *clip,
-                crate::render::LayerSpec { opacity: paint_own * pinh.paint_opacity,
+                crate::render::LayerSpec { opacity: if ds_absorbs_opacity { 1.0 } else { paint_own * pmod.paint_opacity },
                     blend: if dissolve { crate::render::Blend::PlusLighter } else { crate::render::Blend::SourceOver },
                     blur: p.blur * sc * s, clip_radius: 0.0, clip_curve: crate::render::ClipCurve::Circular });
             if blend_mode_isolate { marker = marker.with_blend_mode(own_blend_mode); }
@@ -596,13 +608,13 @@ impl RuntimeCore {
                 base_own,
                 base_opacity,
                 pinh_opacity: pinh.opacity,
-                pinh_paint_opacity: pinh.paint_opacity,
+                pinh_paint_opacity: pmod.paint_opacity,
                 loop_value,
                 visible,
                 loop_vis,
                 blocked_layer: open_cache || in_cache || pinh.in_cache() || pinh.skip_paint()
-                    || pinh.turn != 0 || own_turn.is_some() || p.blur > 0.0 || dissolve
-                    || additive_parent || shader_isolate || blend_mode_isolate || is_flight,
+                    || pmod.turn != 0 || own_turn.is_some() || p.blur > 0.0 || dissolve
+                    || additive_parent || shader_isolate || blend_mode_isolate || is_flight || ds_absorbs_opacity,
             });
             // Clip the completed layer, never its inputs (including off-wall blur taps).
             (*fade, *fade_origin) = ([0.0; 4], NO_CLIP);
@@ -615,7 +627,7 @@ impl RuntimeCore {
                     let mut h = rune_motion::Fx::default();
                     h.write_u64(paint_state_hash);
                     h.write_u64(self.paint.cache_paint_scratch[i]);
-                    h.write_u32(pinh.group.to_bits());
+                    h.write_u32(pmod.group.to_bits());
                     h.write_u32(pcold.brightness.to_bits());
                     match pcold.color_matrix {
                         Some(cm) => { h.write_u8(1); std::hash::Hash::hash(&cm, &mut h); }
@@ -639,6 +651,12 @@ impl RuntimeCore {
                     (hit_clip[2] + m).min(vp[2] + m).ceil(),
                     (hit_clip[3] + m).min(vp[3] + m).ceil(),
                 ];
+                let in_scroll_fade_blur = layers.iter().any(|&(_, idx, _)| {
+                    self.instances
+                        .get(idx)
+                        .is_some_and(|inst| inst.params[3] == crate::render::LAYER_SCROLL_FADE_BLUR_PARAM)
+                });
+                let allow_tiled = !self.host.renderer_kind.is_cpu() && !in_scroll_fade_blur;
                 let (scale, pass, frame) =
                     if let Some(entry) = self.paint.node_caches.get(&node_id) {
                         let est_edges = [
@@ -651,8 +669,8 @@ impl RuntimeCore {
                             || (est_edges[3] - est_edges[1]) > crate::render::MAX_CACHE_DIM as f32;
                         let is_tiled = oversized || self.text.atlas.resident_cache_tiles.contains_key(&node_id.0);
                         let is_resident = self.text.atlas.resident_caches.get(&node_id.0) == Some(&entry.signature)
-                            && (!is_tiled || crate::render::tiled_cache_resident(
-                                &self.text.atlas.resident_cache_tiles, node_id.0, entry.signature, est_edges, outer_vis));
+                            && (!is_tiled || (allow_tiled && crate::render::tiled_cache_resident(
+                                &self.text.atlas.resident_cache_tiles, node_id.0, entry.signature, est_edges, outer_vis)));
                         let allow_scale_elide = !is_tiled && !entry.has_screen_units && !has_screen_units;
                         entry.open(eff_scale, s, self.settled, now, self.commit.commit_gen(), is_resident,
                             scale_motion, allow_scale_elide, paint_hash, || self.paint.cache_check_scratch[i], glyph_count)
@@ -671,7 +689,7 @@ impl RuntimeCore {
                     size: [w, h],
                     outer_clip: hit_clip,
                     outer_vis,
-                    allow_tiled: !self.host.renderer_kind.is_cpu(),
+                    allow_tiled,
                     vp,
                     outer_turn: node_turn.copied(),
                     cur_scale: eff_scale,
@@ -712,6 +730,7 @@ impl RuntimeCore {
             hit_origin,
             primitive_start,
             surface_start,
+            own_round: own_round.or_else(|| own_round_raw.map(|(mr, _)| (mr, [0.0; 4]))),
             layer_round,
         }
     }

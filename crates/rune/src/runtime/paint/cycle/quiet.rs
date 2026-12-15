@@ -133,8 +133,10 @@ impl RuntimeCore {
             }
             // In DFS pre-order, the highest-index node whose base-stream instance span contains
             // `layer_idx` is the exact innermost owner that emitted that layer marker.
+            let extras = &self.paint.keep.rec_extras;
             let Some(owner) = recs.iter().enumerate().rev().find_map(|(i, rec)| {
-                (rec.capture_slot == 0 && rec.inst[0] <= layer_idx && layer_idx < rec.inst[1])
+                let inst = rec.inst(extras);
+                (rec.capture_slot() == 0 && inst[0] <= layer_idx && layer_idx < inst[1])
                     .then_some(i)
             }) else {
                 return true;
@@ -239,7 +241,7 @@ impl RuntimeCore {
         if !self.slots_hold() || (has_icons && !self.icon_slots_ready()) {
             return false;
         }
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if let Some(rewind) = self.motion.rewind() {
             if !rewind.can_record_unchanged(self.motion.rewind_writer_id(), self.viewport) {
                 return false;
@@ -332,7 +334,7 @@ impl RuntimeCore {
         }
         self.paint.icon_anim_wake = icon_wake;
         self.rearm_loop_wake(icon_wake);
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if rewind_active {
             let empty_opacity = fast::OpacityPlan {
                 track_updates: Vec::new(),

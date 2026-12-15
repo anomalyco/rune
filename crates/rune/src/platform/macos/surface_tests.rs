@@ -112,12 +112,12 @@ fn native_metal_surface_reconfigure_preserves_srgb_and_unmanaged_tags() {
     let instance = crate::gpu::metal::instance();
     // SAFETY: `layer` outlives `surface`.
     let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("native Metal surface");
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         compatible_surface: Some(&surface),
         ..Default::default()
     }))
     .expect("native Metal adapter");
-    let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("native Metal device");
+    let (device, _queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).expect("native Metal device");
     let mut config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format: wgpu::TextureFormat::Bgra8Unorm,
@@ -289,12 +289,12 @@ fn metal_layer_maximum_drawable_count_follows_frame_latency_and_launch_drawables
         assert!(superlayer.is_null(), "{label}: off-screen layer must stay detached");
         // SAFETY: `layer` outlives `surface`.
         let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("Metal surface");
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()
         }))
         .expect("Metal adapter");
-        let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("Metal device");
+        let (device, _queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).expect("Metal device");
         let mut config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: wgpu::TextureFormat::Bgra8Unorm,
@@ -390,12 +390,12 @@ fn detached_metal_layer_retires_presented_drawables_on_idle_poll_and_bounds_resi
         assert!(superlayer.is_null(), "off-screen layer must never attach to a window");
         // SAFETY: `layer` outlives `surface`.
         let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("Metal surface");
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()
         }))
         .expect("Metal adapter");
-        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("Metal device");
+        let (device, queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).expect("Metal device");
         let mut config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             format: wgpu::TextureFormat::Bgra8Unorm,
@@ -530,12 +530,12 @@ fn metal_layer_shrinks_drawable_size_while_hidden_and_restores_before_draw() {
             let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
             // SAFETY: `layer` outlives `surface`.
             let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("Metal surface");
-            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 compatible_surface: Some(&surface),
                 ..Default::default()
             }))
             .expect("Metal adapter");
-            let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("Metal device");
+            let (device, queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).expect("Metal device");
             let config = wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format: wgpu::TextureFormat::Bgra8Unorm,
@@ -607,12 +607,12 @@ fn metal_layer_display_sync_follows_vsync_setting() {
         let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
         // SAFETY: `layer` outlives `surface`.
         let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("Metal surface");
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()
         }))
         .expect("Metal adapter");
-        let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("Metal device");
+        let (device, _queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).expect("Metal device");
         let display_sync = || -> bool {
             // SAFETY: `layer` is a live `CAMetalLayer`; `displaySyncEnabled` returns `BOOL`.
             let on: Bool = unsafe { msg_send![&*layer, displaySyncEnabled] };
@@ -714,12 +714,12 @@ fn metal_layer_starts_framebuffer_only_and_upgrades_copy_src_lazily() {
         let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
         // SAFETY: `layer` outlives `surface`.
         let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("Metal surface");
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()
         }))
         .expect("Metal adapter");
-        let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("Metal device");
+        let (device, _queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).expect("Metal device");
         let framebuffer_only = || -> bool {
             // SAFETY: `layer` is a live `CAMetalLayer`; `framebufferOnly` returns `BOOL`.
             let on: Bool = unsafe { msg_send![&*layer, framebufferOnly] };

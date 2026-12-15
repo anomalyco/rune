@@ -117,6 +117,7 @@ default-features = false
 
 [dependencies.strict-num]
 version = "0.1.1"
+default-features = false
 
 [dependencies.svgtypes]
 version = "0.16.2"

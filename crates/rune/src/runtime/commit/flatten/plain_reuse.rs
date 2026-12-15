@@ -15,6 +15,7 @@ const MAX_PLAIN_REUSE_CHILDREN: usize = 4;
 #[cfg(test)]
 thread_local! {
     static PLAIN_SLOT_REUSE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PLAIN_SLOT_COALESCED_MERGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -23,8 +24,14 @@ pub(super) fn plain_slot_reuse_hits() -> u64 {
 }
 
 #[cfg(test)]
+pub(super) fn plain_slot_coalesced_merges() -> u64 {
+    PLAIN_SLOT_COALESCED_MERGES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
 pub(super) fn reset_plain_slot_reuse_hits() {
     PLAIN_SLOT_REUSE_HITS.with(|c| c.set(0));
+    PLAIN_SLOT_COALESCED_MERGES.with(|c| c.set(0));
 }
 
 #[inline]
@@ -285,6 +292,8 @@ pub(super) fn try_reuse_plain_same_slot(
         types::NodeFlags::FREEZE_WHILE_SELECTED,
         parent_node.freeze_while_selected(),
     );
+    let root_in_whole_rows = parent_node.in_whole_rows() || el.style.whole_rows_column();
+    root_flags.set(types::NodeFlags::IN_WHOLE_ROWS, root_in_whole_rows);
     let scale_bits = t.scale.to_bits();
     let fg = t.memo_ctx.foreground;
     let hw_idx = parent_node.hover_within_idx;
@@ -313,6 +322,10 @@ pub(super) fn try_reuse_plain_same_slot(
             if !child.children.is_empty() {
                 return None;
             }
+            child_flags.set(
+                types::NodeFlags::IN_WHOLE_ROWS,
+                root_in_whole_rows || child.style.whole_rows_column(),
+            );
             let old_child = &old_nodes[oi + 1 + k];
             if old_child.parent() != Some(oi)
                 || old_child.key.as_deref() != child.key.as_deref()
@@ -337,6 +350,23 @@ pub(super) fn try_reuse_plain_same_slot(
             );
         }
     }
+    let new_vm = el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT);
+    let old_root_parent = old_root.parent();
+    // Coalesce contiguous plain siblings under non-growth, non-virtual-mount parents (and 2D
+    // grids / horizontal virtual lists where `VirtualList::uses_growth_rows()` is false) so
+    // downstream `TreeScanSummary::carry_range`, `place_with_reused`, and `apply` run in O(spans)
+    // instead of O(cells).
+    let can_coalesce_parent = !parent_node.virtual_mount()
+        && parent_node.growth.is_none()
+        && at.in_row == RowLayout::Free
+        && (!parent_node.virtual_list() || {
+            let pst = t.taffy.style(parent_node.taffy);
+            pst.display() == taffy::style::Display::Grid
+                || matches!(
+                    pst.flex_direction(),
+                    FlexDirection::Row | FlexDirection::RowReverse
+                )
+        });
     let new_start = t.nodes.len();
     let root_taffy = t.memo_ctx.old_nodes[oi].taffy;
     for k in 0..span_len {
@@ -344,13 +374,11 @@ pub(super) fn try_reuse_plain_same_slot(
         let slot = &mut t.memo_ctx.old_nodes[oi + k];
         t.taffy.reuse_slot(slot.taffy, new_idx as u32);
         let mut n = Node::take_moved(slot);
+        n.flags.set(types::NodeFlags::REBUILT, true);
+        n.flags.set(types::NodeFlags::REPAINTED, false);
         n.set_scale_track(false);
         n.set_group_fade(false);
-        n.set_virtual_mount(if k == 0 {
-            el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT)
-        } else {
-            false
-        });
+        n.set_virtual_mount(if k == 0 { new_vm } else { false });
         n.set_parent(if k == 0 {
             Some(parent_idx)
         } else {
@@ -358,18 +386,43 @@ pub(super) fn try_reuse_plain_same_slot(
         });
         n.target = [0.0; 4];
         n.local = MRect::ZERO;
-        n.clear_inset();
+        // Preserve `n.inset_idx` from the moved `old` node (`plain_node_matches` guarantees
+        // identical style and `!old.has_table_overflow()`).
         t.nodes.push(n);
     }
     t.memo_ctx.old_cursor = end;
-    t.memo_ctx.reused.push(memo_reuse::ReusedSpan {
-        new_start,
-        old_start: oi,
-        len: span_len,
-        same_path: true,
-        moved: true,
-    });
+    if can_coalesce_parent
+        && let Some(last) = t.memo_ctx.reused.last_mut()
+        && last.same_path
+        && last.moved
+        && last.new_start + last.len == new_start
+        && last.old_start + last.len == oi
+        && t.nodes[last.new_start].parent() == Some(parent_idx)
+        && t.memo_ctx.old_nodes[last.old_start].parent() == old_root_parent
+        && t.nodes[last.new_start].virtual_mount() == new_vm
+        && t.nodes[last.new_start].key.as_deref().is_some()
+        && t.nodes[last.new_start].cold.get().is_none()
+        && t.nodes[last.new_start].handlers.is_empty()
+        && t.nodes[last.new_start].flow() == crate::el::Flow::Ltr
+        && !t.nodes[last.new_start].virtual_list()
+    {
+        last.len += span_len;
+        #[cfg(test)]
+        PLAIN_SLOT_COALESCED_MERGES.with(|c| c.set(c.get().wrapping_add(1)));
+    } else {
+        t.memo_ctx.reused.push(memo_reuse::ReusedSpan {
+            new_start,
+            old_start: oi,
+            len: span_len,
+            same_path: true,
+            moved: true,
+        });
+    }
     #[cfg(test)]
     PLAIN_SLOT_REUSE_HITS.with(|c| c.set(c.get().wrapping_add(1)));
     Some((root_taffy, false))
 }
+
+#[cfg(test)]
+#[path = "plain_reuse_tests.rs"]
+mod plain_reuse_tests;

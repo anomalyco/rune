@@ -68,6 +68,7 @@ fn make_long_note(lines: usize) -> String {
 
 fn make_note_runtime(start: Instant, lines: usize, blink: bool) -> Runtime<NoteState> {
     let mut edit = TextEdit::new(make_long_note(lines));
+    edit.set_selection(0, 0);
     edit.focused = true;
     let state = NoteState {
         edit,

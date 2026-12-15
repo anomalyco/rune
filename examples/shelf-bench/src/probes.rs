@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use procwatch::alloc::ThreadTraffic;
 use rune::time::Instant;
-use rune::{FrameEncoded, FrameOutcome, FrameStage, FrameStageEvent, StageBoundary, ThreadCpuMark};
+use rune::{
+    FrameEncoded, FrameOutcome, FrameStage, FrameStageEvent, PresentedOutcome, StageBoundary,
+    ThreadCpuMark,
+};
 
 use crate::layout::LayoutMode;
 
@@ -56,8 +59,12 @@ pub struct CliConfig {
 /// Parses plain `std::env::args().skip(1)` flags without external CLI crates.
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliConfig, String> {
     let raw: Vec<String> = args.into_iter().collect();
-    let (mut mode, mut probe, mut passthrough, mut i) =
-        (LayoutMode::Masonry, ProbeKind::Interactive, Vec::new(), 0usize);
+    let (mut mode, mut probe, mut passthrough, mut i) = (
+        LayoutMode::Masonry,
+        ProbeKind::Interactive,
+        Vec::new(),
+        0usize,
+    );
 
     while i < raw.len() {
         let arg = raw[i].as_str();
@@ -65,14 +72,18 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliConfig, S
             mode = LayoutMode::parse(val)
                 .ok_or_else(|| format!("invalid --mode `{val}` (expected masonry or uniform)"))?;
         } else if arg == "--mode" {
-            let val = raw.get(i + 1).ok_or_else(|| "--mode requires masonry or uniform".to_owned())?;
+            let val = raw
+                .get(i + 1)
+                .ok_or_else(|| "--mode requires masonry or uniform".to_owned())?;
             mode = LayoutMode::parse(val)
                 .ok_or_else(|| format!("invalid --mode `{val}` (expected masonry or uniform)"))?;
             i += 1;
         } else if arg == "--first-pixels" {
             probe = ProbeKind::FirstPixels;
         } else if let Some(val) = arg.strip_prefix("--idle-ram=") {
-            probe = ProbeKind::IdleRam { secs: parse_secs(val)? };
+            probe = ProbeKind::IdleRam {
+                secs: parse_secs(val)?,
+            };
         } else if arg == "--idle-ram" {
             let secs = match raw.get(i + 1) {
                 Some(next) if !next.starts_with("--") => {
@@ -92,11 +103,18 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliConfig, S
         i += 1;
     }
 
-    Ok(CliConfig { mode, probe, passthrough })
+    Ok(CliConfig {
+        mode,
+        probe,
+        passthrough,
+    })
 }
 
 fn parse_secs(raw: &str) -> Result<f64, String> {
-    let secs: f64 = raw.trim().parse().map_err(|_| format!("invalid --idle-ram `{raw}`"))?;
+    let secs: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --idle-ram `{raw}`"))?;
     if !secs.is_finite() || secs < 0.0 {
         return Err(format!("--idle-ram must be finite and >= 0 (got `{raw}`)"));
     }
@@ -156,20 +174,27 @@ impl ProbeRecorder {
                 });
             }
             StageBoundary::End => {
-                let Some(start) = self.in_flight.take() else { return };
+                let Some(start) = self.in_flight.take() else {
+                    return;
+                };
                 let cpu_us = start
                     .cpu_mark
                     .and_then(rune::thread_cpu_since)
                     .map(|ns| ns / 1_000.0)
                     .unwrap_or_else(|| start.wall_start.elapsed().as_secs_f64() * 1e6);
-                let (allocs, alloc_bytes) = match (start.traffic_start, procwatch::alloc::thread_traffic()) {
-                    (Some(a), Some(b)) => {
-                        let d = b.delta_since(a);
-                        (d.requests, d.bytes)
-                    }
-                    _ => (0, 0),
-                };
-                self.pending_redraw = Some(FrameSample { cpu_us, allocs, alloc_bytes });
+                let (allocs, alloc_bytes) =
+                    match (start.traffic_start, procwatch::alloc::thread_traffic()) {
+                        (Some(a), Some(b)) => {
+                            let d = b.delta_since(a);
+                            (d.requests, d.bytes)
+                        }
+                        _ => (0, 0),
+                    };
+                self.pending_redraw = Some(FrameSample {
+                    cpu_us,
+                    allocs,
+                    alloc_bytes,
+                });
             }
         }
     }
@@ -181,13 +206,19 @@ impl ProbeRecorder {
         }
         let sample = sample.unwrap_or_else(|| {
             let ms = frame.update_ms().unwrap_or(0.0) + frame.encode_ms().unwrap_or(0.0);
-            FrameSample { cpu_us: ms * 1_000.0, allocs: 0, alloc_bytes: 0 }
+            FrameSample {
+                cpu_us: ms * 1_000.0,
+                allocs: 0,
+                alloc_bytes: 0,
+            }
         });
         self.last_drawn = Some((self.current_kind, sample));
     }
 
     pub fn commit_presented(&mut self) {
-        let Some((kind, sample)) = self.last_drawn.take() else { return };
+        let Some((kind, sample)) = self.last_drawn.take() else {
+            return;
+        };
         match kind {
             FrameKind::Ignore => return,
             FrameKind::Hot => self.hot_us.push(sample.cpu_us),
@@ -299,7 +330,11 @@ impl Default for ScrollMachine {
 
 impl ScrollMachine {
     pub const fn new() -> Self {
-        Self { phase: ScrollPhase::Init, scroll_y: 0.0, discards: 0 }
+        Self {
+            phase: ScrollPhase::Init,
+            scroll_y: 0.0,
+            discards: 0,
+        }
     }
 
     pub fn begin(&mut self) -> bool {
@@ -320,7 +355,10 @@ impl ScrollMachine {
                 } else {
                     ScrollPhase::Hot { frame: 0 }
                 };
-                ScrollStep::MoveTo { y: self.scroll_y, kind: FrameKind::Ignore }
+                ScrollStep::MoveTo {
+                    y: self.scroll_y,
+                    kind: FrameKind::Ignore,
+                }
             }
             ScrollPhase::Hot { frame } => {
                 self.scroll_y = if frame < SCROLL_HOT_DOWN_FRAMES {
@@ -333,19 +371,31 @@ impl ScrollMachine {
                 } else {
                     ScrollPhase::Stepped { burst: 0, step: 0 }
                 };
-                ScrollStep::MoveTo { y: self.scroll_y, kind: FrameKind::Hot }
+                ScrollStep::MoveTo {
+                    y: self.scroll_y,
+                    kind: FrameKind::Hot,
+                }
             }
             ScrollPhase::Stepped { burst, step } => {
                 let out = if step < SCROLL_BURST_MOVE_STEPS {
                     self.scroll_y += 720.0;
-                    ScrollStep::MoveTo { y: self.scroll_y, kind: FrameKind::Hot }
+                    ScrollStep::MoveTo {
+                        y: self.scroll_y,
+                        kind: FrameKind::Hot,
+                    }
                 } else {
                     ScrollStep::HoldQuiet
                 };
                 self.phase = if step + 1 < SCROLL_BURST_LEN {
-                    ScrollPhase::Stepped { burst, step: step + 1 }
+                    ScrollPhase::Stepped {
+                        burst,
+                        step: step + 1,
+                    }
                 } else if burst + 1 < SCROLL_STEP_BURSTS {
-                    ScrollPhase::Stepped { burst: burst + 1, step: 0 }
+                    ScrollPhase::Stepped {
+                        burst: burst + 1,
+                        step: 0,
+                    }
                 } else {
                     ScrollPhase::Finishing
                 };
@@ -381,29 +431,40 @@ impl Default for StaticMachine {
 
 impl StaticMachine {
     pub const fn new() -> Self {
-        Self { phase: StaticPhase::Init, discards: 0 }
+        Self {
+            phase: StaticPhase::Init,
+            discards: 0,
+        }
     }
 
     pub fn begin(&mut self) -> bool {
         if self.phase != StaticPhase::Init {
             return false;
         }
-        self.phase = StaticPhase::Warmup { remaining: STATIC_WARMUP_FRAMES };
+        self.phase = StaticPhase::Warmup {
+            remaining: STATIC_WARMUP_FRAMES,
+        };
         true
     }
 
     pub fn on_presented(&mut self) -> Option<FrameKind> {
         match self.phase {
             StaticPhase::Warmup { remaining } if remaining > 1 => {
-                self.phase = StaticPhase::Warmup { remaining: remaining - 1 };
+                self.phase = StaticPhase::Warmup {
+                    remaining: remaining - 1,
+                };
                 Some(FrameKind::Ignore)
             }
             StaticPhase::Warmup { .. } => {
-                self.phase = StaticPhase::Measuring { remaining: STATIC_MEASURE_FRAMES };
+                self.phase = StaticPhase::Measuring {
+                    remaining: STATIC_MEASURE_FRAMES,
+                };
                 Some(FrameKind::Static)
             }
             StaticPhase::Measuring { remaining } if remaining > 1 => {
-                self.phase = StaticPhase::Measuring { remaining: remaining - 1 };
+                self.phase = StaticPhase::Measuring {
+                    remaining: remaining - 1,
+                };
                 Some(FrameKind::Static)
             }
             StaticPhase::Measuring { .. } => {
@@ -480,6 +541,36 @@ fn opt_mb_json(v: Option<u64>) -> String {
     }
 }
 
+/// Computes total elapsed time from process start to first presented pixels at callback time
+/// `now`, preferring a platform-reported presentation timestamp
+/// (`PresentedOutcome::Presented(Some(at))`) when it lies in `[boot_instant, now]` and falling
+/// back to `now.saturating_duration_since(boot_instant)` otherwise so pre-boot clock offsets or
+/// future timestamps cannot skew the metric.
+pub fn first_pixels_elapsed_at(
+    boot_age: Duration,
+    boot_instant: Instant,
+    outcome: PresentedOutcome,
+    now: Instant,
+) -> Duration {
+    let post_main = match outcome {
+        PresentedOutcome::Presented(Some(at)) if at >= boot_instant && at <= now => {
+            at.saturating_duration_since(boot_instant)
+        }
+        _ => now.saturating_duration_since(boot_instant),
+    };
+    boot_age + post_main
+}
+
+/// Computes total elapsed time from process start to first presented pixels using
+/// `rune::time::now()` as the upper validation bound for platform-reported presentation timestamps.
+pub fn first_pixels_elapsed(
+    boot_age: Duration,
+    boot_instant: Instant,
+    outcome: PresentedOutcome,
+) -> Duration {
+    first_pixels_elapsed_at(boot_age, boot_instant, outcome, rune::time::now())
+}
+
 pub fn first_pixels_json(mode: LayoutMode, elapsed: Duration) -> String {
     let mem = sample_memory();
     format!(
@@ -533,15 +624,40 @@ mod tests {
     #[test]
     fn parses_optional_idle_ram_and_probe_flags() {
         let cfg = parse_args(["--idle-ram"].map(String::from)).unwrap();
-        assert_eq!(cfg.probe, ProbeKind::IdleRam { secs: DEFAULT_IDLE_RAM_SECS });
+        assert_eq!(
+            cfg.probe,
+            ProbeKind::IdleRam {
+                secs: DEFAULT_IDLE_RAM_SECS
+            }
+        );
         let cfg = parse_args(["--idle-ram", "--mode", "uniform"].map(String::from)).unwrap();
-        assert_eq!((cfg.mode, cfg.probe), (LayoutMode::Uniform, ProbeKind::IdleRam { secs: DEFAULT_IDLE_RAM_SECS }));
+        assert_eq!(
+            (cfg.mode, cfg.probe),
+            (
+                LayoutMode::Uniform,
+                ProbeKind::IdleRam {
+                    secs: DEFAULT_IDLE_RAM_SECS
+                }
+            )
+        );
         let cfg = parse_args(["--mode=masonry", "--idle-ram=5"].map(String::from)).unwrap();
-        assert_eq!((cfg.mode, cfg.probe), (LayoutMode::Masonry, ProbeKind::IdleRam { secs: 5.0 }));
+        assert_eq!(
+            (cfg.mode, cfg.probe),
+            (LayoutMode::Masonry, ProbeKind::IdleRam { secs: 5.0 })
+        );
         assert!(parse_args(["--idle-ram", "-1"].map(String::from)).is_err());
-        assert_eq!(parse_args(["--first-pixels".into()]).unwrap().probe, ProbeKind::FirstPixels);
-        assert_eq!(parse_args(["--scroll-bench".into()]).unwrap().probe, ProbeKind::ScrollBench);
-        assert_eq!(parse_args(["--static-repaint".into()]).unwrap().probe, ProbeKind::StaticRepaint);
+        assert_eq!(
+            parse_args(["--first-pixels".into()]).unwrap().probe,
+            ProbeKind::FirstPixels
+        );
+        assert_eq!(
+            parse_args(["--scroll-bench".into()]).unwrap().probe,
+            ProbeKind::ScrollBench
+        );
+        assert_eq!(
+            parse_args(["--static-repaint".into()]).unwrap().probe,
+            ProbeKind::StaticRepaint
+        );
     }
 
     #[test]
@@ -551,26 +667,127 @@ mod tests {
         let (mut warm, mut hot, mut quiet, mut peak_y) = (0usize, 0usize, 0usize, 0.0_f32);
         loop {
             match m.next_step() {
-                ScrollStep::MoveTo { y, kind: FrameKind::Ignore } => { warm += 1; peak_y = peak_y.max(y); }
-                ScrollStep::MoveTo { y, kind: FrameKind::Hot } => { hot += 1; peak_y = peak_y.max(y); }
+                ScrollStep::MoveTo {
+                    y,
+                    kind: FrameKind::Ignore,
+                } => {
+                    warm += 1;
+                    peak_y = peak_y.max(y);
+                }
+                ScrollStep::MoveTo {
+                    y,
+                    kind: FrameKind::Hot,
+                } => {
+                    hot += 1;
+                    peak_y = peak_y.max(y);
+                }
                 ScrollStep::MoveTo { .. } => {}
                 ScrollStep::HoldQuiet => quiet += 1,
                 ScrollStep::Finish => break,
             }
         }
-        assert_eq!((warm, hot, quiet), (SCROLL_WARMUP_FRAMES as usize, SCROLL_EXPECTED_HOT, SCROLL_EXPECTED_QUIET));
+        assert_eq!(
+            (warm, hot, quiet),
+            (
+                SCROLL_WARMUP_FRAMES as usize,
+                SCROLL_EXPECTED_HOT,
+                SCROLL_EXPECTED_QUIET
+            )
+        );
         assert!((peak_y - 35_520.0).abs() < 1.0);
 
         let mut st = StaticMachine::new();
         assert!(st.begin());
         let (mut sw, mut sm) = (0, 0);
         while let Some(k) = st.on_presented() {
-            if k == FrameKind::Static { sm += 1; } else { sw += 1; }
+            if k == FrameKind::Static {
+                sm += 1;
+            } else {
+                sw += 1;
+            }
         }
         assert_eq!((sw, sm), (STATIC_WARMUP_FRAMES - 1, STATIC_MEASURE_FRAMES));
 
         let empty = ProbeRecorder::default();
         assert!(empty.scroll_json(LayoutMode::Masonry).is_err());
         assert!(empty.static_json(LayoutMode::Uniform).is_err());
+    }
+
+    #[test]
+    fn first_pixels_elapsed_validates_presentation_timestamp_bounds() {
+        let boot_age = Duration::from_millis(42);
+        let pre_boot = rune::time::now();
+        let boot_instant = pre_boot + Duration::from_millis(20);
+        let now = boot_instant + Duration::from_millis(100);
+        let fallback_expected = boot_age + Duration::from_millis(100);
+
+        // Valid timestamp inside [boot_instant, now] is used directly.
+        let valid = first_pixels_elapsed_at(
+            boot_age,
+            boot_instant,
+            PresentedOutcome::Presented(Some(boot_instant + Duration::from_millis(63))),
+            now,
+        );
+        assert_eq!(valid, Duration::from_millis(105));
+
+        // Exact endpoints remain valid.
+        assert_eq!(
+            first_pixels_elapsed_at(
+                boot_age,
+                boot_instant,
+                PresentedOutcome::Presented(Some(boot_instant)),
+                now,
+            ),
+            boot_age,
+        );
+        assert_eq!(
+            first_pixels_elapsed_at(
+                boot_age,
+                boot_instant,
+                PresentedOutcome::Presented(Some(now)),
+                now,
+            ),
+            fallback_expected,
+        );
+
+        // Pre-boot timestamp (e.g. Wayland clock offset) must fall back instead of saturating to 0.
+        assert_eq!(
+            first_pixels_elapsed_at(
+                boot_age,
+                boot_instant,
+                PresentedOutcome::Presented(Some(pre_boot)),
+                now,
+            ),
+            fallback_expected,
+        );
+
+        // Future timestamp past callback time must fall back to callback elapsed time.
+        assert_eq!(
+            first_pixels_elapsed_at(
+                boot_age,
+                boot_instant,
+                PresentedOutcome::Presented(Some(now + Duration::from_millis(25))),
+                now,
+            ),
+            fallback_expected,
+        );
+
+        // Missing timestamp and discarded outcomes fall back cleanly.
+        assert_eq!(
+            first_pixels_elapsed_at(
+                boot_age,
+                boot_instant,
+                PresentedOutcome::Presented(None),
+                now,
+            ),
+            fallback_expected,
+        );
+        assert_eq!(
+            first_pixels_elapsed_at(boot_age, boot_instant, PresentedOutcome::Discarded, now),
+            fallback_expected,
+        );
+
+        let live = first_pixels_elapsed(boot_age, pre_boot, PresentedOutcome::Presented(None));
+        assert!(live >= boot_age);
     }
 }

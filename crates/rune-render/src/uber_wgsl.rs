@@ -86,7 +86,7 @@ pub fn blur_atlas_composite() -> &'static str {
 /// rotate automatically when any built-in shader changes.
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub fn vulkan_shader_fingerprint() -> String {
-    let mut h = blake3::Hasher::new();
+    let mut h = rune_core::blake3::Hasher::new();
     for part in [
         WINDFOIL_BLAKE3,
         CLASSIC_BLAKE3,

@@ -33,13 +33,14 @@ impl RuntimeCore {
             if let Some(pinh) = self.paint.inh_scratch.get(p_idx) {
                 let (clip, pclip) = self.paint.inh_clips_of(pinh);
                 let cold = self.paint.inh_cold_of(pinh);
+                let pmod = self.paint.inh_mod_of(pinh);
                 for v in [
                     pinh.opacity.to_bits(),
-                    pinh.paint_opacity.to_bits(),
-                    pinh.scale.to_bits(),
+                    pmod.paint_opacity.to_bits(),
+                    pmod.scale.to_bits(),
                     pinh.dx.to_bits(),
                     pinh.dy.to_bits(),
-                    pinh.turn,
+                    pmod.turn,
                     pinh.rigid[0].to_bits(),
                     pinh.rigid[1].to_bits(),
                     u32::from(pinh.flags),
@@ -181,12 +182,26 @@ impl RuntimeCore {
                         .iter()
                         .any(|n| n.cold.get().is_some_and(|c| c.retained_layer.is_some()))));
         let clear = |this: &mut Self, reset_tree: bool| {
-            if reset_tree { this.tree.has_retained_layer = false; }
+            let mut clear_lazy = false;
+            if reset_tree {
+                this.tree.has_retained_layer = false;
+                match this.paint.present.as_deref_mut() {
+                    Some(b) if b.armed_pose_layer().is_none() => {
+                        b.clear_lazy_pose_arm();
+                        clear_lazy = true;
+                    }
+                    None => clear_lazy = true,
+                    Some(_) => {}
+                }
+            }
             this.update_retained_hints(|x| {
                 x.auto_pose_viewport = None;
                 x.auto_pose_set_tree_flag = false;
                 x.auto_pose_commit_gen = cg;
                 x.auto_pose_nodes_gen = ng;
+                if clear_lazy {
+                    x.lazy_arm_viewport = None;
+                }
             });
         };
         if has_explicit {
@@ -222,7 +237,6 @@ impl RuntimeCore {
                 && (st_active
                     || self.paint.present.as_deref().is_some_and(|b| {
                         b.armed_pose_layer().is_some_and(|a| a.root_node == vp_id)
-                            || (b.wants_lazy_pose_arm() && h.lazy_arm_viewport == Some(vp_id))
                     }));
             if !(st_active || keep) { continue; }
             if chosen.is_some() { chosen = None; break; }

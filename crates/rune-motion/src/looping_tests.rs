@@ -910,3 +910,36 @@ fn finite_follow_clock_advances_and_retime_with_times_at_uses_start() {
     assert!((track.phase(2.0) - 0.2).abs() < 1e-9);
     assert!(!track.active(4.0), "finishes cleanly at start + 2.5 = 4.0");
 }
+
+#[test]
+fn rotation_method_samples_continuous_paced_reduced_essential_and_disabled_tracks() {
+    use core::f32::consts::{FRAC_PI_2, PI};
+
+    // Continuous rotation: quarter turn and half turn.
+    let mut continuous = LoopTrack::new(LoopSpec::rotation(2.0), 0.0);
+    assert_eq!(continuous.rotation(0.0, false), Some(0.0));
+    assert!((continuous.rotation(0.5, false).unwrap() - FRAC_PI_2).abs() < 1e-6);
+    assert!((continuous.rotation(1.0, false).unwrap() - PI).abs() < 1e-6);
+    assert_eq!(continuous.rotation(0.5, true), Some(0.0), "reduced motion holds 0.0 rad");
+
+    // Paced (.fps(24.0)) rotation samples identically via rotation() and honors .essential(true).
+    let paced_spec = LoopSpec::rotation(2.0).fps(24.0);
+    let paced = LoopTrack::new(paced_spec, 0.0);
+    assert!((paced.rotation(0.5, false).unwrap() - FRAC_PI_2).abs() < 1e-6);
+    assert_eq!(paced.rotation(0.5, true), Some(0.0));
+
+    let essential = LoopTrack::new(paced_spec.essential(true), 0.0);
+    assert!((essential.rotation(0.5, true).unwrap() - FRAC_PI_2).abs() < 1e-6);
+    assert!((essential.rotation(1.0, true).unwrap() - PI).abs() < 1e-6);
+
+    // Dropping the loop (amplitude target <= 0.0) returns None immediately so commit can spring home.
+    continuous.set_enabled(false, 0.5, false);
+    assert_eq!(continuous.rotation(0.5, false), None);
+
+    // Non-rotation loop kinds return None.
+    assert_eq!(LoopTrack::new(LoopSpec::opacity(1.0, 0.0, 0.2, 1.0), 0.0).rotation(0.25, false), None);
+    assert_eq!(LoopTrack::new(LoopSpec::scale(1.0, 0.0, 0.8, 1.2), 0.0).rotation(0.25, false), None);
+    assert_eq!(LoopTrack::new(LoopSpec::slide(1.0, [0.0, 0.0], [1.0, 0.0]), 0.0).rotation(0.25, false), None);
+    assert_eq!(LoopTrack::new(LoopSpec::conic_angle(1.0), 0.0).rotation(0.25, false), None);
+    assert_eq!(LoopTrack::new(LoopSpec::dash_phase(1.0), 0.0).rotation(0.25, false), None);
+}

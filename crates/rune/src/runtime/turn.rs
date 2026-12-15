@@ -374,6 +374,7 @@ pub(super) fn open_turned_layer(
 pub(super) fn screen_clip_of(
     parent: Option<usize>,
     inh: &[Inh],
+    mods: &[paint::inh::InhMod],
     clips: &[([f32; 4], [f32; 4])],
     cold: &[InhCold],
     turns: &[Turn],
@@ -381,7 +382,7 @@ pub(super) fn screen_clip_of(
     let Some(pi) = parent else { return NO_CLIP };
     let Some(h) = inh.get(pi) else { return NO_CLIP };
     let clip = paint::inh::resolve_inh_clips(h, clips, cold).0;
-    if let Some(&t) = h.turn.checked_sub(1).and_then(|k| turns.get(k as usize)) {
+    if let Some(&t) = paint::inh::resolve_inh_mod(h, mods).turn.checked_sub(1).and_then(|k| turns.get(k as usize)) {
         if t.is_singular() {
             return [0.0; 4];
         }
@@ -399,12 +400,13 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn effective_element_scale(&self, i: usize, fallback: f32) -> f32 {
         self.paint.inh_scratch.get(i).map_or(fallback, |h| {
-            let turn_scale = h
+            let m = self.paint.inh_mod_of(h);
+            let turn_scale = m
                 .turn
                 .checked_sub(1)
                 .and_then(|k| self.paint.turn_scratch.get(k as usize))
                 .map_or(1.0, |t| t.presence_scale);
-            h.scale * turn_scale
+            m.scale * turn_scale
         })
     }
 }
@@ -477,6 +479,31 @@ impl Turn {
             return affine_bounds(r, m);
         }
         perspective_bounds(r, self.hom)
+    }
+
+    /// Swept local bounding box and `(pivot, radius)` for an element rotating a full turn about
+    /// its normalized `origin` (defaulting to centre `[0.5, 0.5]`) inside `r`.
+    #[inline]
+    pub(super) fn swept_rotation(r: [f32; 4], origin: Option<[f32; 2]>) -> ([f32; 4], ([f32; 2], f32)) {
+        let [ox, oy] = origin.unwrap_or([0.5, 0.5]);
+        let (px, py) = (r[0] + (r[2] - r[0]) * ox, r[1] + (r[3] - r[1]) * oy);
+        let rad = (px - r[0]).abs().max((r[2] - px).abs()).hypot((py - r[1]).abs().max((r[3] - py).abs()));
+        ([px - rad, py - rad, px + rad, py + rad], ([px, py], rad))
+    }
+
+    /// The upright bounding box of a disk centred at `c` with radius `rad` once transformed.
+    /// Exact for affine transforms (rotation-invariant, avoiding corner-box `sqrt(2)` bloat);
+    /// falls back to [`Self::bbox`] of the circumscribed square under perspective.
+    pub(super) fn disk_bbox(self, c: [f32; 2], rad: f32) -> [f32; 4] {
+        if let Some([a, b, c0, d, tx, ty]) = self.as_affine() {
+            let (qx, qy) = (a * c[0] + b * c[1] + tx, c0 * c[0] + d * c[1] + ty);
+            let (rx, ry) = (rad * a.hypot(b), rad * c0.hypot(d));
+            if qx.is_finite() && qy.is_finite() && rx.is_finite() && ry.is_finite() {
+                return [qx - rx, qy - ry, qx + rx, qy + ry];
+            }
+            return [0.0; 4];
+        }
+        self.bbox([c[0] - rad, c[1] - rad, c[0] + rad, c[1] + rad])
     }
 
     /// Maps screen-space edges `r` back into this layer's upright device-pixel bounds.

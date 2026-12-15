@@ -31,8 +31,14 @@ const SLOT_LF: usize = 96;
 const TOTAL_SLOTS: usize = 97;
 const PRINTABLE_MASK: u128 = ((1_u128 << ASCII_COUNT) - 1) << ASCII_START;
 const ALL_AUDITED_MASK: u128 = PRINTABLE_MASK | (1_u128 << b'\r') | (1_u128 << b'\n');
-/// Maximum disjoint contextual/ligature dirty spans shaped separately in one run.
-const MAX_DIRTY_SPANS: usize = 8;
+/// Number of disjoint contextual/ligature dirty spans stored inline in [`SegmentPlan`].
+const INLINE_DIRTY_SPANS: usize = 8;
+/// Upper bound on disjoint contextual/ligature dirty spans shaped separately in one run.
+const MAX_DIRTY_SPANS: usize = 512;
+/// Upper bound on raw disjoint dirty spans collected before coalescing to [`MAX_DIRTY_SPANS`].
+const MAX_RAW_DIRTY_SPANS: usize = 8_192;
+/// Plain-ASCII bytes required per additional dirty-span slot above [`INLINE_DIRTY_SPANS`].
+const BYTES_PER_DIRTY_SPAN_BUDGET: usize = 64;
 /// Minimum clean ASCII bytes required for segmented shaping to beat one full `harfrust` call.
 const MIN_SEGMENT_CLEAN_BYTES: usize = 16;
 /// Maximum boundary padding per dirty-span side; deeper contextual tables stay whole-run only.
@@ -41,14 +47,25 @@ const MAX_SEGMENT_PAD: u8 = 24;
 /// Non-overlapping padded dirty spans inside a plain-ASCII run that require `harfrust` shaping,
 /// leaving all remaining bytes to direct [`AsciiShapeTable`] emission.
 pub(crate) struct SegmentPlan {
-    dirty: [(usize, usize); MAX_DIRTY_SPANS],
+    inline: [(u32, u32); INLINE_DIRTY_SPANS],
+    overflow: Vec<(u32, u32)>,
     len: usize,
+    dirty_bytes: usize,
 }
 
 impl SegmentPlan {
     #[inline]
-    pub(crate) fn dirty_spans(&self) -> &[(usize, usize)] {
-        &self.dirty[..self.len]
+    pub(crate) fn dirty_spans(&self) -> &[(u32, u32)] {
+        if self.overflow.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.overflow
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn dirty_bytes(&self) -> usize {
+        self.dirty_bytes
     }
 }
 
@@ -89,6 +106,90 @@ const fn slot_to_byte(slot: usize) -> u8 {
 #[inline]
 const fn has_byte(mask: u128, byte: u8) -> bool {
     (mask & (1_u128 << byte)) != 0
+}
+
+/// Retains the `MAX_DIRTY_SPANS - 1` largest interior clean gaps in `spans`, merging the
+/// remaining spans in place without altering any outer padded boundary.
+///
+/// Returns the exact post-merge dirty byte count, or `None` if coalescing pushes dirty coverage
+/// above `n / 2` or leaves fewer than `MIN_SEGMENT_CLEAN_BYTES` clean bytes.
+#[cold]
+#[inline(never)]
+fn coalesce_dirty_spans(spans: &mut Vec<(u32, u32)>, n: usize) -> Option<usize> {
+    const KEEP_GAPS: usize = MAX_DIRTY_SPANS - 1;
+
+    let len = spans.len();
+    debug_assert!(
+        len > MAX_DIRTY_SPANS,
+        "coalesce_dirty_spans only runs above MAX_DIRTY_SPANS"
+    );
+
+    #[inline]
+    fn sift_down(heap: &mut [u64], mut pos: usize) {
+        let heap_len = heap.len();
+        loop {
+            let left = pos * 2 + 1;
+            if left >= heap_len {
+                break;
+            }
+            let right = left + 1;
+            let smallest = if right < heap_len && heap[right] < heap[left] {
+                right
+            } else {
+                left
+            };
+            if heap[pos] <= heap[smallest] {
+                break;
+            }
+            heap.swap(pos, smallest);
+            pos = smallest;
+        }
+    }
+
+    let mut heap = [0_u64; KEEP_GAPS];
+    for (i, slot) in heap.iter_mut().enumerate() {
+        let gap = spans[i + 1].0 - spans[i].1;
+        *slot = (u64::from(gap) << 32) | (i as u64);
+    }
+    for i in (0..KEEP_GAPS / 2).rev() {
+        sift_down(&mut heap, i);
+    }
+
+    for i in KEEP_GAPS..(len - 1) {
+        let gap = spans[i + 1].0 - spans[i].1;
+        let key = (u64::from(gap) << 32) | (i as u64);
+        if key > heap[0] {
+            heap[0] = key;
+            sift_down(&mut heap, 0);
+        }
+    }
+
+    let mut kept_clean_bytes = 0_usize;
+    for &key in &heap {
+        kept_clean_bytes += u32::try_from(key >> 32).unwrap_or(0) as usize;
+    }
+    let merged_dirty = (spans[len - 1].1 - spans[0].0) as usize - kept_clean_bytes;
+    if merged_dirty > n / 2 || n.saturating_sub(merged_dirty) < MIN_SEGMENT_CLEAN_BYTES {
+        return None;
+    }
+
+    for key in &mut heap {
+        *key &= u64::from(u32::MAX);
+    }
+    heap.sort_unstable();
+
+    let mut write_idx = 0_usize;
+    let mut cur_start = spans[0].0;
+    for key in heap {
+        let split_after = u32::try_from(key).unwrap_or(0) as usize;
+        spans[write_idx] = (cur_start, spans[split_after].1);
+        write_idx += 1;
+        cur_start = spans[split_after + 1].0;
+    }
+    spans[write_idx] = (cur_start, spans[len - 1].1);
+    spans.truncate(MAX_DIRTY_SPANS);
+
+    Some(merged_dirty)
 }
 
 /// Verified per-`ShapePlan` lookup table for 0-ULP ASCII shaping.
@@ -155,8 +256,11 @@ impl AsciiShapeTable {
     /// solely due to contextual/ligature pairs in `fallback_next_mask`.
     ///
     /// Returns `None` if any byte is outside `allowed`, if active lookups disable segmentation
-    /// (`segment_pad == 0`), if more than `MAX_DIRTY_SPANS` disjoint dirty spans occur, or if
-    /// fewer than `MIN_SEGMENT_CLEAN_BYTES` clean bytes remain after padding.
+    /// (`segment_pad == 0`), if `bytes.len()` exceeds `u32::MAX`, if raw disjoint dirty spans
+    /// exceed `(bytes.len() / BYTES_PER_DIRTY_SPAN_BUDGET).clamp(INLINE_DIRTY_SPANS, MAX_RAW_DIRTY_SPANS)`,
+    /// if a multi-span run exceeding `INLINE_DIRTY_SPANS` has more than half its bytes dirty
+    /// (including after coalescing runs above `MAX_DIRTY_SPANS` down to `MAX_DIRTY_SPANS`), or
+    /// if fewer than `MIN_SEGMENT_CLEAN_BYTES` clean bytes remain after padding.
     pub(crate) fn plan_segments(
         &self,
         bytes: &[u8],
@@ -164,7 +268,11 @@ impl AsciiShapeTable {
         text_is_plain_ascii: bool,
         whole_text: bool,
     ) -> Option<SegmentPlan> {
-        if self.segment_pad == 0 || bytes.len() < MIN_SEGMENT_CLEAN_BYTES + 2 {
+        let n = bytes.len();
+        if self.segment_pad == 0
+            || n < MIN_SEGMENT_CLEAN_BYTES + 2
+            || u32::try_from(n).is_err()
+        {
             return None;
         }
         let mut allowed = self.eligible_mask;
@@ -183,10 +291,13 @@ impl AsciiShapeTable {
             return None;
         }
 
+        let raw_max_spans =
+            (n / BYTES_PER_DIRTY_SPAN_BUDGET).clamp(INLINE_DIRTY_SPANS, MAX_RAW_DIRTY_SPANS);
         let pad = usize::from(self.segment_pad);
-        let n = bytes.len();
-        let mut dirty = [(0_usize, 0_usize); MAX_DIRTY_SPANS];
+        let mut inline = [(0_u32, 0_u32); INLINE_DIRTY_SPANS];
+        let mut overflow = Vec::new();
         let mut len = 0_usize;
+        let mut dirty_bytes = 0_usize;
         let mut i = 0_usize;
         while i + 1 < n {
             let b0 = bytes[i];
@@ -198,28 +309,64 @@ impl AsciiShapeTable {
             {
                 let start = i.saturating_sub(pad);
                 let end = (i + 2).saturating_add(pad).min(n);
-                if len > 0 && start <= dirty[len - 1].1 {
-                    if end > dirty[len - 1].1 {
-                        dirty[len - 1].1 = end;
+                #[expect(clippy::cast_possible_truncation, reason = "n verified <= u32::MAX above")]
+                let (start_u32, end_u32) = (start as u32, end as u32);
+                if len > 0 {
+                    let last = if overflow.is_empty() {
+                        &mut inline[len - 1]
+                    } else {
+                        &mut overflow[len - 1]
+                    };
+                    if start <= last.1 as usize {
+                        if end > last.1 as usize {
+                            dirty_bytes += end - last.1 as usize;
+                            last.1 = end_u32;
+                            if len > INLINE_DIRTY_SPANS && dirty_bytes > n / 2 {
+                                return None;
+                            }
+                        }
+                        i += 1;
+                        continue;
                     }
-                } else {
-                    if len == MAX_DIRTY_SPANS {
-                        return None;
-                    }
-                    dirty[len] = (start, end);
-                    len += 1;
                 }
+                if len == raw_max_spans {
+                    return None;
+                }
+                let next_dirty_bytes = dirty_bytes + (end - start);
+                if len >= INLINE_DIRTY_SPANS && next_dirty_bytes > n / 2 {
+                    return None;
+                }
+                if len < INLINE_DIRTY_SPANS {
+                    inline[len] = (start_u32, end_u32);
+                } else {
+                    if overflow.is_empty() {
+                        overflow.reserve(INLINE_DIRTY_SPANS * 2);
+                        overflow.extend_from_slice(&inline);
+                    }
+                    overflow.push((start_u32, end_u32));
+                }
+                len += 1;
+                dirty_bytes = next_dirty_bytes;
             }
             i += 1;
         }
         if len == 0 {
             return None;
         }
-        let dirty_bytes: usize = dirty[..len].iter().map(|&(s, e)| e - s).sum();
-        if n.saturating_sub(dirty_bytes) < MIN_SEGMENT_CLEAN_BYTES {
+        if len > MAX_DIRTY_SPANS {
+            dirty_bytes = coalesce_dirty_spans(&mut overflow, n)?;
+            len = overflow.len();
+        } else if n.saturating_sub(dirty_bytes) < MIN_SEGMENT_CLEAN_BYTES
+            || (len > INLINE_DIRTY_SPANS && dirty_bytes > n / 2)
+        {
             return None;
         }
-        Some(SegmentPlan { dirty, len })
+        Some(SegmentPlan {
+            inline,
+            overflow,
+            len,
+            dirty_bytes,
+        })
     }
 
     #[inline(always)]

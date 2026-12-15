@@ -36,23 +36,29 @@ pub(in crate::a11y) fn update_with_revision(
     }
     let stamp = stamp::compute(host);
     let mut animating_only_unchanged = false;
+    let mut live_clean_drawn_gen = None;
     let (scrolled_only, focus_only) = {
         let view = host.view();
         let tree = view.a11y()?;
         if !tree.full && !tree.held {
-            if tree.stamp.as_ref() == Some(&stamp) && tree.drawn_gen == view.drawn_gen() {
-                return None;
-            }
-            if tree
+            let drawn_gen = view.drawn_gen();
+            if tree.stamp.as_ref() == Some(&stamp) {
+                if tree.drawn_gen == drawn_gen {
+                    return None;
+                }
+                if tree.cache.live_geom_clean(view) {
+                    live_clean_drawn_gen = Some(drawn_gen);
+                }
+            } else if tree
                 .stamp
                 .as_ref()
                 .is_some_and(|s| s.matches_ignoring_animating(&stamp))
-                && tree.drawn_gen == view.drawn_gen()
+                && tree.drawn_gen == drawn_gen
             {
                 animating_only_unchanged = true;
             }
         }
-        if animating_only_unchanged {
+        if animating_only_unchanged || live_clean_drawn_gen.is_some() {
             (false, false)
         } else {
             // Only scrolled or lazily shaped waiting paragraphs: regular rows keep their bounds in
@@ -78,6 +84,12 @@ pub(in crate::a11y) fn update_with_revision(
             (scrolled_only, focus_only)
         }
     };
+    if let Some(drawn_gen) = live_clean_drawn_gen {
+        if let Some(tree) = host.a11y_mut() {
+            tree.drawn_gen = drawn_gen;
+        }
+        return None;
+    }
     if animating_only_unchanged {
         if let Some(tree) = host.a11y_mut() {
             tree.stamp = Some(stamp);

@@ -217,7 +217,10 @@ impl RuntimeCore {
             if h.just_finished_give || self.fold_header_giving(&h.path) {
                 return Some(st.laid().unwrap_or(st.max));
             }
-            if !(h.just_finished_shut_frames > 0 || self.fold_header_shut(&h.path)) {
+            if !(h.just_finished_shut_frames > 0
+                || self.fold_header_shut(&h.path)
+                || self.fold_hold_spine_moving(&h.path, vp))
+            {
                 continue;
             }
             let Some(hi) = self.live_index(&h.path) else { continue };
@@ -325,7 +328,7 @@ impl RuntimeCore {
             })
             .reduce(f32::max)
             .unwrap_or(nodes[c].target[1] + stack_h);
-        (nodes[s].target[3] - content_bottom).max(0.0)
+        (nodes[s].target[3] - self.tree.tables.node_inset(&nodes[s])[3].max(0.0) - content_bottom).max(0.0)
     }
 
     /// Row `j` of the commit's `nodes`, a fold opening from rest or again while its contents

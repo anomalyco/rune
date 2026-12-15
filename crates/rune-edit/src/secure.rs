@@ -44,6 +44,31 @@ pub(crate) fn fx_hash_from_prefix(mut h: u64, tail_bytes: &[u8], total_len: usiz
     fx_hash_step(h, total_len as u64)
 }
 
+/// Finishes two FxHashes from a shared aligned-prefix state `h` by interleaving their 8-byte
+/// chunk streams so both serial dependency chains execute in parallel on out-of-order CPUs.
+/// Bit-for-bit identical to calling [`fx_hash_from_prefix`] independently on each tail.
+#[inline]
+pub(crate) fn fx_hash_pair_from_prefix(
+    h: u64,
+    tail_a: &[u8],
+    total_len_a: usize,
+    tail_b: &[u8],
+    total_len_b: usize,
+) -> (u64, u64) {
+    let (chunks_a, _) = tail_a.as_chunks::<8>();
+    let (chunks_b, _) = tail_b.as_chunks::<8>();
+    let (mut ha, mut hb) = (h, h);
+    for (&ca, &cb) in chunks_a.iter().zip(chunks_b) {
+        ha = fx_hash_step(ha, u64::from_le_bytes(ca));
+        hb = fx_hash_step(hb, u64::from_le_bytes(cb));
+    }
+    let done = chunks_a.len().min(chunks_b.len()) * 8;
+    (
+        fx_hash_from_prefix(ha, &tail_a[done..], total_len_a),
+        fx_hash_from_prefix(hb, &tail_b[done..], total_len_b),
+    )
+}
+
 /// Fast, zero-allocation 64-bit FxHash over raw UTF-8 bytes for content fingerprinting.
 #[inline]
 pub(crate) fn fx_hash_bytes(bytes: &[u8]) -> u64 {

@@ -116,17 +116,17 @@ fn unregistered_hook_reports_errors_without_panicking() {
     const CUSTOM_WGSL: &str = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }";
 
     let instance = super::instance();
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
         return;
     };
-    let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    let (device, _queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
         .expect("native Metal device");
     let shared = device.as_custom::<MetalDevice>().expect("native MetalDevice").shared.clone();
 
     // 1. Creating an Ir for a non-builtin WGSL shader without hooks reports a validation error and never panics.
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let ir = Ir::new_with_hooks(&shared, "custom_no_hook", CUSTOM_WGSL, wgpu::ShaderRuntimeChecks::checked(), None);
-    let validation_err = pollster::block_on(scope.pop());
+    let validation_err = rune_core::task::block_on(scope.pop());
     assert!(validation_err.is_some(), "expected validation error when WGSL compiler hook is absent");
     assert!(!ir.ready(), "uncompiled custom shader must not report ready");
 
@@ -152,7 +152,7 @@ fn unregistered_hook_reports_errors_without_panicking() {
         label: Some("custom_module"),
         source: wgpu::ShaderSource::Wgsl(CUSTOM_WGSL.into()),
     });
-    let _ = pollster::block_on(create_scope.pop());
+    let _ = rune_core::task::block_on(create_scope.pop());
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("empty"),
         bind_group_layouts: &[],
@@ -198,10 +198,10 @@ fn builtin_shader_resolves_from_metallib_with_no_wgsl_compiler_hook() {
     }
 
     let instance = super::instance();
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
         return;
     };
-    let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    let (device, _queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
         .expect("native Metal device");
     let shared = device.as_custom::<MetalDevice>().expect("native MetalDevice").shared.clone();
     if !shared.builtin_usable() {
@@ -217,7 +217,7 @@ fn builtin_shader_resolves_from_metallib_with_no_wgsl_compiler_hook() {
         wgpu::ShaderRuntimeChecks::checked(),
         None,
     );
-    assert!(pollster::block_on(scope.pop()).is_none(), "built-in shader must not emit validation errors");
+    assert!(rune_core::task::block_on(scope.pop()).is_none(), "built-in shader must not emit validation errors");
     assert!(builtin::known(&ir.hash), "DOWNSAMPLE_WGSL must be recognized as a built-in shader");
     assert!(!ir.was_parsed(), "built-in shader must not invoke the WGSL parser");
     assert!(ir.ready());

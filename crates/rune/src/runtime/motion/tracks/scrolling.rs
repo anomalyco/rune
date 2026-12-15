@@ -189,11 +189,18 @@ impl RuntimeCore {
         Some(self.motion.stack_extent(&self.tree.nodes, c)? + self.virtual_omitted_extent(c))
     }
 
+    /// Bottom padding + laid-out bottom border inset of scroll viewport `i` (points), clamped at 0.
+    #[inline]
+    pub(in crate::runtime) fn scroll_end_inset_y(&self, i: usize) -> f32 {
+        self.tree.tables.node_inset(&self.tree.nodes[i])[3].max(0.0)
+    }
+
     /// Layout overflow of scroll viewport `i` using Taffy `target` extents rather than presented
     /// `GrowTrack` heights (negative while content fits).
     pub(in crate::runtime) fn scroll_layout_overflow(&self, i: usize) -> f64 {
         let view = self.tree.nodes[i].target;
         let vp_path = &self.tree.nodes[i].path;
+        let end_pad = f64::from(self.scroll_end_inset_y(i));
         let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
         let content_h = self
             .scroll_children(i)
@@ -204,7 +211,7 @@ impl RuntimeCore {
                 } else {
                     0.0
                 };
-                f64::from(n.target[3] - view[1]) + extra
+                f64::from(n.target[3] - view[1]) + extra + end_pad
             })
             .reduce(f64::max)
             .unwrap_or(0.0);
@@ -215,6 +222,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn scroll_overflow(&self, i: usize) -> f64 {
         let view = self.tree.nodes[i].target;
         let vp_path = &self.tree.nodes[i].path;
+        let end_pad = f64::from(self.scroll_end_inset_y(i));
         let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
         let content_h = self
             .scroll_children(i)
@@ -236,6 +244,7 @@ impl RuntimeCore {
                     } else {
                         crate::runtime::commit::apply::compute_nested_growth_deficit(
                             &self.tree.nodes,
+                            self.commit.memo.present_len,
                             &self.commit.layout,
                             &self.commit.virtuals,
                             &self.motion,
@@ -246,7 +255,7 @@ impl RuntimeCore {
                     };
                     (f64::from(n.target[3] - n.target[1]) + extra - nested_deficit).max(0.0)
                 });
-                f64::from(n.target[1] - view[1]) + ext
+                f64::from(n.target[1] - view[1]) + ext + end_pad
             })
             .reduce(f64::max)
             .unwrap_or(0.0);
@@ -488,14 +497,14 @@ impl RuntimeCore {
                     ScrollMode::Wheel { mut curve, .. } => {
                         let before = st.offset;
                         curve.follow(st.offset);
-                        // An end that shrank under the ease takes its target with it; one that grew does
-                        // too when the wheel was sent to the end of a viewport that follows its bottom
-                        // (a reply streaming in), so it lands there and pins.
-                        if curve.target() > st.max
-                            || (sp.stick_bottom && curve.ends_at_end() && curve.target() < st.max)
-                        {
+                        // An end that grew under an end-aimed wheel ease takes its target with it
+                        // in a bottom-following viewport (a reply streaming in), so it lands there
+                        // and pins; shrinking bounds clamp both target and active value so an
+                        // overtaken ease never keeps a stale `from > st.max` origin.
+                        if sp.stick_bottom && curve.ends_at_end() && curve.target() < st.max {
                             curve.retarget(st.max, scale);
                         }
+                        curve.clamp_bounds(0.0, st.max, scale);
                         if land_wheels {
                             curve.advance(f64::INFINITY, false);
                         } else {
@@ -526,9 +535,10 @@ impl RuntimeCore {
                         if curve.done() || pins {
                             if sp.stick_bottom
                                 && !pins
-                                && !curve.ends_at_end()
-                                && st.offset <= before
-                                && st.offset >= st.max - 0.5
+                                && (curve.was_released()
+                                    || (!curve.ends_at_end()
+                                        && st.offset <= before
+                                        && st.offset >= st.max - 0.5))
                             {
                                 st.land(false);
                                 st.let_down = true;
@@ -571,7 +581,8 @@ impl RuntimeCore {
                     st.let_down = true;
                 }
             }
-            if !matches!(st.mode, ScrollMode::Rest(_)) || st.offset < st.max - 0.5 {
+            let wheel_released = st.mode.wheel().is_some_and(|c| c.was_released());
+            if !wheel_released && (!matches!(st.mode, ScrollMode::Rest(_)) || st.offset < st.max - 0.5) {
                 st.let_down = false;
             }
             // Landed on a shrinking stack's new end: stick once its rows are within half a point

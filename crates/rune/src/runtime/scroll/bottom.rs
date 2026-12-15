@@ -19,7 +19,7 @@ const SLACK_WAIT: f64 = 0.12;
 #[derive(Clone, Copy, Debug)]
 pub(in crate::runtime) struct FoldRange {
     row: NodeId,
-    height: f32,
+    span: f32,
     start: f64,
 }
 
@@ -28,7 +28,10 @@ impl ScrollState {
         let crosses = self.pinned() && self.max > 0.0 && self.slack.height() == 0.0
             && f64::from(g.h - g.target) > self.max;
         if crosses || self.fold_range.is_some_and(|range| range.row == row) {
-            self.fold_range = Some(FoldRange { row, height: g.h, start: self.max });
+            // An inner stack can shift both h and target between ticks. It
+            // changes neither this fold's span nor its progress.
+            let span = g.h - g.target;
+            self.fold_range = (span.abs() > 1e-4).then_some(FoldRange { row, span, start: self.max });
         }
     }
 
@@ -46,11 +49,11 @@ impl ScrollState {
 
 impl FoldRange {
     fn sample(self, overflow: f64, grows: &HashMap<NodeId, GrowTrack>) -> Option<f64> {
-        let g = grows.get(&self.row).filter(|g| g.glide().is_some() && g.moving() && g.target != self.height)?;
+        let g = grows.get(&self.row).filter(|g| g.glide().is_some() && g.moving())?;
         // Project only this row to rest: replies can still grow during a fold.
         let left = f64::from(g.h - g.target);
         let end = (overflow - left).max(0.0);
-        let fraction = (left / f64::from(self.height - g.target)).clamp(0.0, 1.0);
+        let fraction = (left / f64::from(self.span)).clamp(0.0, 1.0);
         Some(overflow.max(end + (self.start - end) * fraction))
     }
 }
@@ -491,7 +494,7 @@ impl RuntimeCore {
                     + self.virtual_omitted_under(k, vp_path)
             })
             .reduce(f64::max)?;
-        let short = f64::from(n.target[3]) - content_bottom;
+        let short = f64::from(n.target[3] - self.scroll_end_inset_y(i)) - content_bottom;
         // Stuck on a shrinking stack's end: the rows' last fraction collapses under it (see `step_scroll`).
         let stack_growing = st.laid().is_some() && self.viewport_growing(i);
         let end = st
@@ -698,12 +701,13 @@ impl RuntimeCore {
         let grown = std::mem::take(&mut stack.grown);
         let growing = stack.growing;
         let pad = (stack.pad_bottom - self.tree.tables.node_inset(&self.tree.nodes[c])[3]).max(0.0);
-        let short = self.tree.nodes[i].target[3] - (self.tree.nodes[c].target[3] - pad);
+        let vp_pad = self.scroll_end_inset_y(i);
+        let short = self.tree.nodes[i].target[3] - vp_pad - (self.tree.nodes[c].target[3] - pad);
         let top_c = self
             .scene
             .presented(self.tree.nodes[c].id)
             .map_or(view[1], |p| p.rect.edges()[1]);
-        let limit = top_c + (self.tree.nodes[c].target[3] - self.tree.nodes[c].target[1] - pad);
+        let limit = top_c + (self.tree.nodes[c].target[3] - self.tree.nodes[c].target[1] - pad) + vp_pad;
         let now = self.t;
         let target = self.tree.nodes[i].target;
         let Some(st) = self.scroll.scrolls.get_mut(&id) else {

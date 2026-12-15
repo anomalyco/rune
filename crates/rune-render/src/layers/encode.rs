@@ -41,7 +41,15 @@ pub fn plan_indices_in_range(plan: &[Layer], range: Range<u32>) -> Vec<usize> {
 impl Layers {
     /// Summarizes how the `Kind::Layer` starting at instance index `begin` writes into its
     /// enclosing pass, for `backdrop_blur` batch dependency planning.
+    #[inline]
     pub fn layer_step_at(&self, begin: u32) -> Option<backdrop_blur::LayerStep> {
+        if self.plan.is_empty() {
+            return None;
+        }
+        super::hooks::get().and_then(|h| (h.layer_step_at)(self, begin))
+    }
+
+    pub(crate) fn layer_step_at_impl(&self, begin: u32) -> Option<backdrop_blur::LayerStep> {
         let index = self.plan.binary_search_by_key(&begin, |l| l.begin).ok()?;
         let l = self.plan[index];
         if l.end < begin { return None; }
@@ -98,6 +106,9 @@ impl Renderer {
     /// `draw`/`draw_timed` do this automatically. Contents are redrawn each presentation so newly
     /// latched native surfaces stay live; textures, not content, are pooled.
     pub fn encode_layers(&self, encoder: &mut wgpu::CommandEncoder) {
+        if !self.layers.plan.is_empty() {
+            super::hooks::register_layer_effects();
+        }
         self.encode_layers_timed(encoder, None, &mut |_, _| {});
     }
 
@@ -184,7 +195,21 @@ impl Renderer {
         self.encode_layers_timed_for_rects(encoder, timestamps, hook, None)
     }
 
+    #[inline]
     pub(crate) fn encode_layers_timed_for_rects(&self, encoder: &mut wgpu::CommandEncoder, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>, damage_rects: Option<&[[u32; 4]]>) -> bool {
+        if let Some(h) = super::hooks::get() {
+            (h.encode_layers_timed_for_rects)(self, encoder, timestamps, hook, damage_rects)
+        } else {
+            debug_assert!(
+                self.layers.plan.is_empty(),
+                "non-empty layer plan encoded without LAYER_EFFECTS_HOOK registered"
+            );
+            self.flush_uploads(encoder);
+            false
+        }
+    }
+
+    pub(crate) fn encode_layers_timed_for_rects_impl(&self, encoder: &mut wgpu::CommandEncoder, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>, damage_rects: Option<&[[u32; 4]]>) -> bool {
         self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
         #[cfg(any(test, feature = "test-hooks"))]
         self.layers.tiled.drawn_instances.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -328,8 +353,15 @@ impl Renderer {
             let mut active = ActivePass::owned(pass, encoder, draw_view).with_unscaled_viewport(unscaled);
             self.draw_layer_range(&mut active, self.layer_format(), l.begin + 1..l.end, Some(index), hook);
             drop(active);
-            if let Some(shader) = target.shader.as_ref().filter(|s| s.active()) {
-                self.layers.element_shaders.as_ref().unwrap().encode(encoder, shader, &target.view);
+            if let Some(shader) = target.shader.as_ref().filter(|s| s.active())
+                && let Some(sh) = element_shader::hooks::get()
+            {
+                (sh.encode_layer_shader)(
+                    self.layers.element_shaders.as_ref().unwrap(),
+                    encoder,
+                    shader,
+                    &target.view,
+                );
             }
             if let Some(blur) = &target.blur {
                 for _ in 0..blur.passes() {
@@ -366,7 +398,26 @@ impl Renderer {
         &self.layers.pipelines.iter().find(|(f, _)| *f == format).expect("Renderer::add_format first").1
     }
 
+    #[inline]
     pub fn draw_layer_range(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
+        if self.layers.plan.is_empty() {
+            let include_end = range.end == self.count;
+            self.draw_plain(pass, format, range, target, include_end, hook);
+            return;
+        }
+        if let Some(h) = super::hooks::get() {
+            (h.draw_layer_range)(self, pass, format, range, target, hook);
+        } else {
+            debug_assert!(
+                false,
+                "non-empty layer plan drawn without LAYER_EFFECTS_HOOK registered"
+            );
+            let include_end = range.end == self.count;
+            self.draw_plain(pass, format, range, target, include_end, hook);
+        }
+    }
+
+    pub(crate) fn draw_layer_range_impl(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
         let plan = &self.layers.plan;
         let mut cursor = range.start;
         let mut index = plan.partition_point(|l| l.begin < cursor);
@@ -619,40 +670,31 @@ impl Renderer {
         }
     }
 
-    fn draw_plain(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: Range<u32>, target: Option<usize>, include_end: bool, hook: &mut EffectBackdropHook<'_>) {
-        #[cfg(feature = "media")]
-        {
-            let mut cursor = range.start;
-            if let Some(s) = &self.surfaces {
-                for index in 0..s.len() {
-                    let before = s.before_instance(index);
-                    if before < range.start || before > range.end || (before == range.end && !include_end) { continue; }
-                    self.draw_with_effects(pass, format, cursor..before, target, hook);
-                    // Only the window's own pass can punch a video's place out for its layer.
-                    match target {
-                        None => s.draw_main(pass, index, format, self.layer_blend(target)),
-                        Some(_) => s.draw_isolated(pass, index, format, self.layer_blend(target)),
-                    }
-                    cursor = before;
-                }
+    /// Draws ascending culled instance runs for one partial-damage rectangle, restoring enclosing
+    /// `Disposition::Inline` clips around interior runs and skipping runs clipped empty.
+    #[inline]
+    pub(crate) fn draw_culled_layer_runs(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, runs: &[Range<u32>], hook: &mut EffectBackdropHook<'_>, open: &mut Vec<usize>) {
+        if self.layers.plan.is_empty() {
+            for run in runs {
+                self.draw_plain(pass, format, run.clone(), None, run.end == self.count, hook);
             }
-            self.draw_with_effects(pass, format, cursor..range.end, target, hook);
+            return;
         }
-        #[cfg(not(feature = "media"))]
-        {
-            let _ = include_end;
-            self.draw_with_effects(pass, format, range, target, hook);
+        if let Some(h) = super::hooks::get() {
+            (h.draw_culled_layer_runs)(self, pass, format, runs, hook, open);
+        } else {
+            debug_assert!(
+                false,
+                "non-empty layer plan culled-drawn without LAYER_EFFECTS_HOOK registered"
+            );
+            for run in runs {
+                self.draw_plain(pass, format, run.clone(), None, run.end == self.count, hook);
+            }
         }
     }
 
-    /// Draws ascending culled instance runs for one partial-damage rectangle, restoring enclosing
-    /// `Disposition::Inline` clips around interior runs and skipping runs clipped empty.
-    pub(crate) fn draw_culled_layer_runs(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, runs: &[Range<u32>], hook: &mut EffectBackdropHook<'_>, open: &mut Vec<usize>) {
+    pub(crate) fn draw_culled_layer_runs_impl(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, runs: &[Range<u32>], hook: &mut EffectBackdropHook<'_>, open: &mut Vec<usize>) {
         let plan = &self.layers.plan;
-        if plan.is_empty() {
-            for run in runs { self.draw_layer_range(pass, format, run.clone(), None, hook); }
-            return;
-        }
         let ((origin, size), bound) = (self.target_frame(None), pass.bound());
         open.clear();
         let (mut plan_idx, mut skip_until) = (0usize, 0u32);

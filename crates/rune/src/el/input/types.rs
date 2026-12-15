@@ -228,6 +228,23 @@ impl TextGeometryLine {
         }
     }
 
+    /// Resolves `(visual_line_index, [x, y, h])` for display byte `at` with `side` affinity in
+    /// field-local logical points, using the visual line chosen by [`Self::visual_line`] so a
+    /// shared soft-wrap boundary returns the preceding line's end X for `Affinity::Upstream` and
+    /// the following line's start X for `Affinity::Downstream`.
+    pub(crate) fn caret_with_affinity(
+        lines: &[TextGeometryLine],
+        content: &str,
+        at: usize,
+        side: crate::text::parley::Affinity,
+    ) -> Option<(usize, [f32; 3])> {
+        let (li, _) = Self::visual_line(lines, content, at, side)?;
+        let l = lines.get(li)?;
+        let clamped = at.clamp(l.range.start, l.range.end).min(content.len());
+        let caret = l.line_caret(content, clamped)?;
+        Some((li, caret))
+    }
+
     /// 0-based visual line `(line, total)` holding display byte `at` with `side` affinity.
     /// At a soft-wrap boundary (preceding line does not end with `\n`), `Affinity::Upstream`
     /// resolves to the preceding line and `Affinity::Downstream` to the following line.
@@ -307,7 +324,7 @@ pub struct InputSpec {
     pub(crate) concealed_override: Option<Vec<std::ops::Range<usize>>>,
     pub(crate) replacements_override: Option<Vec<(std::ops::Range<usize>, String)>>,
     pub(crate) byte_order_override: Option<bool>,
-    pub(crate) decorations: Vec<Span>,
+    pub(crate) decorations: SharedSpans,
     /// [`El::strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) decoration_strikes: Vec<(u32, u32, Option<Color>)>,
     /// [`El::double_strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
@@ -536,7 +553,7 @@ impl InputSpec {
             concealed_override: None,
             replacements_override: None,
             byte_order_override: None,
-            decorations: Vec::new(),
+            decorations: SharedSpans::EMPTY,
             decoration_strikes: Vec::new(),
             decoration_double_strikes: Vec::new(),
             decoration_double_underlines: Vec::new(),
@@ -615,7 +632,7 @@ impl InputSpec {
         self.concealed_override = None;
         self.replacements_override = None;
         self.byte_order_override = None;
-        self.decorations = Vec::new();
+        self.decorations = SharedSpans::EMPTY;
         self.decoration_strikes = Vec::new();
         self.decoration_double_strikes = Vec::new();
         self.decoration_double_underlines = Vec::new();

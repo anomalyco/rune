@@ -39,7 +39,7 @@ impl RuntimeCore {
             }
             self.marks.clear();
             self.paint.icon_aprons.clear();
-            #[cfg(any(feature = "devtools", debug_assertions, test))]
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
             if !self.paint.pixel_probes.is_empty() { self.paint.pixel_probes.clear(); }
             self.surfaces.clear();
             self.paint.clear_materials();
@@ -84,6 +84,8 @@ impl RuntimeCore {
         self.paint.inh_scratch.clear();
         self.paint.inh_clips.clear();
         self.paint.inh_cold.clear();
+        self.paint.inh_mods.clear();
+        self.paint.inh_mods_anim_base = None;
         self.paint.turn_scratch.clear();
         self.paint.unturned_drawn.clear();
         self.paint.self_origin_delta.clear();

@@ -92,8 +92,16 @@ impl Scene {
             self.mark_dirty(i);
             return;
         }
-        if old == frame && !had_path && !pending_store_diff {
-            return;
+        if old == frame && !had_path {
+            let store_target_diff = has_store_frame
+                && self.store.track_id(id, prop::FRAME).is_some_and(|tid| {
+                    let t = tid.index_usize();
+                    !(self.store.is_scene_owned(tid) && self.store.is_active_decay(t))
+                        && self.store.lane_targets_4(t) != frame.edges()
+                });
+            if !store_target_diff {
+                return;
+            }
         }
         if anim == LayoutAnim::INSTANT
             && !has_store_frame
@@ -159,7 +167,7 @@ impl Scene {
             // Give the lanes their velocity, then retarget per axis.
             let tid = t.index_usize();
             self.store.animate_raw(tid, &local.edges(), Anim::new(Curve::Spring(Spring::SMOOTH)), Some(&lv));
-        } else if self.node_track(i, prop::FRAME.id).is_none() {
+        } else if self.node_track(i, prop::FRAME.id).is_none_or(|tid| !self.store.contains(tid)) {
             if let Some(tid) = self.store.track_id(id, prop::FRAME) {
                 self.set_node_track(i, prop::FRAME.id, tid);
             } else {
@@ -168,7 +176,9 @@ impl Scene {
         }
         self.nodes[i].frame = frame;
         self.nodes[i].set_edge_frame(false);
-        let t = self.node_track(i, prop::FRAME.id).unwrap().index_usize();
+        let tid = self.node_track(i, prop::FRAME.id).unwrap();
+        self.store.set_scene_owned(tid, true);
+        let t = tid.index_usize();
         let mut cur = self.store.lane_targets_4(t);
         let e = frame.edges();
         let token = if anim.y.token != 0 { anim.y.token } else { anim.x.token };

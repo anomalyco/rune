@@ -66,7 +66,7 @@ fn el_key_and_node_key_inline_boundaries_utf8_and_rc_sharing() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert_eq!(std::mem::size_of::<Node>(), 144);
+        assert_eq!(std::mem::size_of::<Node>(), 136);
         assert_eq!(std::mem::size_of::<TextSpec>(), 112);
         assert_eq!(std::mem::size_of::<TextStr>(), 24);
         assert_eq!(std::mem::size_of::<ElKey>(), 24);

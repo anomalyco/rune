@@ -145,14 +145,6 @@ pub(crate) mod playground {
         None
     }
 
-    #[inline(always)]
-    pub(crate) fn manifest<S: 'static>(
-        pg: Playground<S>,
-        _: &crate::AppSpec<S>,
-    ) -> serde_json::Value {
-        match pg.0 {}
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn arg(argv: &[String], i: &mut usize) -> Option<String> {
         let name = argv.get(*i + 1).filter(|v| !v.starts_with("--")).cloned();
@@ -166,7 +158,7 @@ pub(crate) mod playground {
 #[allow(dead_code)]
 pub(crate) mod inspect_socket {
     pub(crate) const TOOLING_DISABLED_ERROR: &str =
-        "--inspect-socket requires a debug build or the rune/tooling feature (run with --features rune/tooling)";
+        "--inspect-socket requires a debug build with the default rune/json feature or the rune/tooling feature (run with --features rune/tooling)";
     pub(crate) const UNSUPPORTED_PLATFORM_ERROR: &str =
         "--inspect-socket is only supported on Unix (domain socket) and Windows (local named pipe)";
 

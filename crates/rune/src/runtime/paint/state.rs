@@ -22,6 +22,10 @@ pub(crate) struct PaintState {
     pub(in crate::runtime) inh_clips: Vec<([f32; 4], [f32; 4])>,
     /// Cold inherited paint fields indexed by `Inh::cold` (1-based; 0 = `InhCold::DEFAULT`).
     pub(in crate::runtime) inh_cold: Vec<InhCold>,
+    /// Non-default inherited modifier tuples indexed by `Inh::mod_id` (1-based; 0 = `InhMod::DEFAULT`).
+    pub(in crate::runtime) inh_mods: Vec<inh::InhMod>,
+    /// Start index of per-node unshared animation-only modifier slots allocated after `build()`.
+    pub(in crate::runtime::paint) inh_mods_anim_base: Option<usize>,
     /// Drawn rect per node (points, root space), for tools and hit tests.
     pub(crate) drawn: Vec<[f32; 4]>,
     /// Gamma-space (sRGB) blending for translucent fills, shadows and blurs (on by default).
@@ -227,7 +231,7 @@ pub(crate) struct PaintState {
     pub(super) icon_aprons: Vec<[u32; 3]>,
     /// While `paint_rank` is kept: per-node unsnapped exact rect, snapped box rect, and emitted
     /// glyph bounds in device pixels, for `motion_gate`'s `pixel-jitter` check.
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(in crate::runtime) pixel_probes: Vec<Option<crate::runtime::paint_probe::PixelProbe>>,
     /// Retained state for in-place `El::shape_with_rev` splicing and quiet idle-paint skipping.
     pub(in crate::runtime) fast: super::content::shape_patch::PaintFastState,
@@ -253,6 +257,8 @@ impl PaintState {
             inh_scratch: Vec::new(),
             inh_clips: Vec::new(),
             inh_cold: Vec::new(),
+            inh_mods: Vec::new(),
+            inh_mods_anim_base: None,
             drawn: Vec::new(),
             srgb_blend: true, wide_color_depth: crate::WideColorDepth::Float16,
             native_materials: false,
@@ -353,7 +359,7 @@ impl PaintState {
             material_fallback_warned: false,
             paint_rank: None,
             icon_aprons: Vec::new(),
-            #[cfg(any(feature = "devtools", debug_assertions, test))]
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
             pixel_probes: Vec::new(),
             fast: super::content::shape_patch::PaintFastState::default(),
             paint_gauge: procwatch::Lease::empty(&PAINT_GAUGE),
@@ -671,6 +677,123 @@ impl PaintState {
         self.has_compositor_markers
     }
 
+}
+
+impl PaintState {
+    /// Resolves `h.cold` to its `InhCold` entry, or `&InhCold::DEFAULT` when `0`.
+    #[inline(always)]
+    pub(in crate::runtime) fn inh_cold_of(&self, h: &Inh) -> &InhCold {
+        match h.cold.checked_sub(1).and_then(|k| self.inh_cold.get(k as usize)) {
+            Some(c) => c,
+            None => &InhCold::DEFAULT,
+        }
+    }
+
+    /// Resolves `h.clip_id` to `(clip, paint_clip)` against `self.inh_clips` / `self.inh_cold`.
+    #[inline(always)]
+    pub(in crate::runtime) fn inh_clips_of(&self, h: &Inh) -> ([f32; 4], [f32; 4]) {
+        inh::resolve_inh_clips(h, &self.inh_clips, &self.inh_cold)
+    }
+
+    /// Resolves `h.clip_id` to its logical `clip` rect.
+    #[inline(always)]
+    pub(in crate::runtime) fn inh_clip_of(&self, h: &Inh) -> [f32; 4] {
+        self.inh_clips_of(h).0
+    }
+
+    /// Resolves `h.clip_id` to its `paint_clip` rect.
+    #[inline(always)]
+    pub(in crate::runtime) fn inh_paint_clip_of(&self, h: &Inh) -> [f32; 4] {
+        self.inh_clips_of(h).1
+    }
+
+    /// Interns `(clip, paint_clip)` into `self.inh_clips`, spilling into `cold.clip_spill` on
+    /// overflow (`>= 65,535` distinct clip pairs).
+    #[inline]
+    pub(in crate::runtime) fn store_inh_clips(
+        &mut self,
+        parent_clip_id: u16,
+        clip: [f32; 4],
+        paint_clip: [f32; 4],
+        cold: &mut InhCold,
+    ) -> u16 {
+        inh::store_inh_clips_into(&mut self.inh_clips, parent_clip_id, clip, paint_clip, cold)
+    }
+
+    /// Updates `inh`'s `clip_id` (and `cold` if spilling) to store `(clip, paint_clip)`.
+    #[inline]
+    pub(in crate::runtime) fn set_inh_clips(
+        &mut self,
+        inh: &mut Inh,
+        parent_clip_id: u16,
+        clip: [f32; 4],
+        paint_clip: [f32; 4],
+    ) {
+        if (inh.cold == 0 || self.inh_cold_of(inh).clip_spill.is_none())
+            && let Some(cid) = inh::store_inh_clips_inline(&mut self.inh_clips, parent_clip_id, clip, paint_clip)
+        {
+            inh.clip_id = cid;
+            return;
+        }
+        let mut cold = *self.inh_cold_of(inh);
+        let had_spill = cold.clip_spill.is_some();
+        let cid = self.store_inh_clips(parent_clip_id, clip, paint_clip, &mut cold);
+        inh.clip_id = cid;
+        if had_spill || cid == inh::CLIP_OVERFLOW {
+            inh.cold = self.store_inh_cold(inh.cold, cold);
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn inh_mod_of(&self, h: &Inh) -> &inh::InhMod { inh::resolve_inh_mod(h, &self.inh_mods) }
+    #[inline]
+    pub(in crate::runtime) fn store_inh_mod(&mut self, parent_mod_id: u32, m: inh::InhMod) -> u32 {
+        inh::store_inh_mod_in(&mut self.inh_mods, parent_mod_id, m)
+    }
+    #[inline]
+    pub(in crate::runtime) fn update_inh_mod(&mut self, inh: &mut Inh, f: impl FnOnce(&mut inh::InhMod)) {
+        let mut m = *self.inh_mod_of(inh);
+        f(&mut m);
+        inh.mod_id = self.store_inh_mod(inh.mod_id, m);
+    }
+    #[inline]
+    pub(in crate::runtime) fn update_inh_mod_at(&mut self, idx: usize, f: impl FnOnce(&mut inh::InhMod)) {
+        let cur = self.inh_scratch[idx].mod_id;
+        let mut m = *self.inh_mod_of(&self.inh_scratch[idx]);
+        f(&mut m);
+        self.inh_scratch[idx].mod_id = self.store_inh_mod(cur, m);
+    }
+    /// Mutates `inh_scratch[idx]`'s modifier during post-build animation-only ticks using one
+    /// dedicated unshared slot per animated node so continuous ticks stay O(active nodes) bounded.
+    #[inline]
+    pub(in crate::runtime) fn update_inh_mod_at_anim(&mut self, idx: usize, f: impl FnOnce(&mut inh::InhMod)) {
+        let base = *self.inh_mods_anim_base.get_or_insert(self.inh_mods.len());
+        let cur = self.inh_scratch[idx].mod_id;
+        let orig = *self.inh_mod_of(&self.inh_scratch[idx]);
+        let mut m = orig;
+        f(&mut m);
+        if cur as usize > base {
+            self.inh_mods[cur as usize - 1] = m;
+        } else if !m.eq_bits(&orig) {
+            self.inh_mods.push(m);
+            self.inh_scratch[idx].mod_id = self.inh_mods.len() as u32;
+        }
+    }
+
+    /// Stores `cold` in `self.inh_cold` (1-based), returning `0` for `DEFAULT` and reusing
+    /// `parent_cold` or a recent matching tail entry.
+    #[inline]
+    pub(in crate::runtime) fn store_inh_cold(&mut self, parent_cold: u32, cold: InhCold) -> u32 {
+        if cold == InhCold::DEFAULT { return 0; }
+        if parent_cold != 0 && self.inh_cold.get(parent_cold as usize - 1) == Some(&cold) { return parent_cold; }
+        let start = self.inh_cold.len().saturating_sub(8);
+        if let Some(off) = self.inh_cold[start..].iter().rposition(|c| *c == cold) {
+            return (start + off) as u32 + 1;
+        }
+        let idx = self.inh_cold.len() as u32 + 1;
+        self.inh_cold.push(cold);
+        idx
+    }
 }
 
 #[cfg(test)]

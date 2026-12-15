@@ -1,13 +1,15 @@
 //! Unit tests for `PaintTextRun::link_url`, `PaintTextRun::marker` (rich-text bullets, numbered
-//! lists, and code-block line numbers), and `PaintCommand::Caret` `CaretStyle` / `CaretKind`
-//! metadata in [`Runtime::frame_snapshot`].
+//! lists, and code-block line numbers), and `PaintCommand::Caret` `CaretStyle` / `CaretKind` /
+//! text-cell anchor metadata (`line_index`, `byte_offset`, `anchor_x`) in
+//! [`Runtime::frame_snapshot`].
 
 use std::time::Duration;
 
+use crate::text::parley::Affinity;
 use crate::{
     Block, CaretKind, CaretStyle, CodeBlockStyle, Color, Cx, El, Env, Family, FrameSnapshot, Link,
-    PaintCommand, PaintTextRun, RichStyle, Runtime, TextEdit, TextStyle, Tx, col, el, row, text,
-    text_input,
+    PaintCommand, PaintTextRun, RichStyle, Runtime, TextEdit, TextGeometryLine, TextStyle, Tx, col,
+    el, row, text, text_input,
 };
 
 fn assert_balanced(snap: &FrameSnapshot) {
@@ -46,8 +48,8 @@ fn hot_struct_sizes_stay_within_budget() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert_eq!(
         std::mem::size_of::<crate::runtime::types::Node>(),
-        144,
-        "Node must remain 144 bytes"
+        136,
+        "Node must remain 136 bytes"
     );
     assert!(
         std::mem::size_of::<Tx>() <= 400,
@@ -535,4 +537,360 @@ fn carets_report_style_kind_and_element_index_for_primary_secondary_and_browse()
         })
         .collect();
     assert_eq!(carets4, vec![(Some(browse_idx), BROWSE_STYLE, CaretKind::Browse)]);
+}
+
+#[test]
+fn carets_report_anchor_metadata_for_wrap_affinity_wide_style_multi_drop_geometry_and_browse() {
+    const CARET_COLOR: Color = Color { r: 1.0, g: 0.2, b: 0.2, a: 1.0 };
+    const SEL_COLOR: Color = Color { r: 0.2, g: 0.4, b: 0.9, a: 0.3 };
+    const WIDE_STYLE: CaretStyle = CaretStyle::new().width(8.0);
+
+    type CaretRec = (
+        Option<usize>,
+        CaretKind,
+        [f32; 4],
+        Option<usize>,
+        Option<usize>,
+        Option<f32>,
+    );
+    let collect_carets = |snap: &FrameSnapshot| -> Vec<CaretRec> {
+        snap.commands
+            .iter()
+            .filter_map(|c| match *c {
+                PaintCommand::Caret {
+                    element_index,
+                    kind,
+                    rect,
+                    line_index,
+                    byte_offset,
+                    anchor_x,
+                    ..
+                } => Some((element_index, kind, rect, line_index, byte_offset, anchor_x)),
+                _ => None,
+            })
+            .collect()
+    };
+    let cluster_edge_x = |snap: &FrameSnapshot, key: &str, line: usize, byte: usize| -> f32 {
+        for run in runs_for(snap, key) {
+            if run.line_index != line {
+                continue;
+            }
+            for cl in &run.clusters {
+                if cl.bytes.start == byte {
+                    return run.baseline_origin[0] + cl.x;
+                }
+            }
+        }
+        panic!("missing cluster starting at byte {byte} on line {line} for {key}");
+    };
+    let line_start_x = |snap: &FrameSnapshot, key: &str, line: usize| -> f32 {
+        runs_for(snap, key)
+            .into_iter()
+            .find(|run| run.line_index == line && !run.clusters.is_empty())
+            .map(|run| run.baseline_origin[0] + run.clusters[0].x)
+            .unwrap_or_else(|| panic!("missing visual line {line} for {key}"))
+    };
+
+    struct State {
+        wrap: TextEdit,
+        wide: TextEdit,
+        multi: TextEdit,
+        geom: TextEdit,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let geom_lines = vec![
+            TextGeometryLine {
+                range: 0..3,
+                rect: [0.0, 0.0, 60.0, 20.0],
+                carets: vec![0.0, 20.0, 40.0, 60.0],
+            },
+            TextGeometryLine {
+                range: 3..6,
+                rect: [0.0, 20.0, 60.0, 20.0],
+                carets: vec![0.0, 20.0, 40.0, 60.0],
+            },
+        ];
+        col()
+            .size(280.0, 360.0)
+            .child(
+                text_input(&s.wrap, style)
+                    .key("wrap")
+                    .size(110.0, 80.0)
+                    .color(Color::WHITE)
+                    .caret(CARET_COLOR, SEL_COLOR)
+                    .on_edit(|st: &mut State| &mut st.wrap),
+            )
+            .child(
+                text_input(&s.wide, style)
+                    .key("wide")
+                    .single_line()
+                    .size(240.0, 32.0)
+                    .color(Color::WHITE)
+                    .caret(CARET_COLOR, SEL_COLOR)
+                    .caret_style(WIDE_STYLE)
+                    .on_edit(|st: &mut State| &mut st.wide),
+            )
+            .child(
+                text_input(&s.multi, style)
+                    .key("multi")
+                    .size(240.0, 56.0)
+                    .color(Color::WHITE)
+                    .caret(CARET_COLOR, SEL_COLOR)
+                    .on_edit(|st: &mut State| &mut st.multi),
+            )
+            .child(
+                text_input(&s.geom, style)
+                    .key("geom")
+                    .size(240.0, 56.0)
+                    .color(Color::WHITE)
+                    .caret(CARET_COLOR, SEL_COLOR)
+                    .caret_style(WIDE_STYLE)
+                    .text_geometry(geom_lines)
+                    .on_edit(|st: &mut State| &mut st.geom),
+            )
+            .child(
+                text("browse me")
+                    .key("browse")
+                    .font(style)
+                    .color(Color::WHITE)
+                    .selectable(true)
+                    .caret_browsing(true)
+                    .caret(CARET_COLOR, SEL_COLOR),
+            )
+    }
+
+    let mut wrap = TextEdit::new("alpha beta gamma delta");
+    wrap.focused = true;
+    let wide = TextEdit::new("hello world");
+    let mut multi = TextEdit::new("alpha\nbeta");
+    multi.set_selection(2, 2);
+    assert!(multi.add_caret(8));
+    let geom = TextEdit::new("abcdef");
+
+    let mut rt = Runtime::new(
+        State { wrap, wide, multi, geom },
+        view,
+        (280.0, 360.0),
+        Env::new(true, 1.0),
+    );
+    rt.window_focus(true);
+    let init = rt.frame_snapshot(0.0).snapshot;
+    assert_balanced(&init);
+
+    // 1. Soft-wrap Upstream vs Downstream affinity: same byte_offset, line_index 0 vs 1.
+    let wrap_byte = rt
+        .text_line("wrap", 0)
+        .expect("wrap line 0")
+        .next
+        .expect("wrap field must soft-wrap");
+    let line1_x = line_start_x(&init, "wrap", 1);
+
+    rt.update(|s, _| {
+        s.wrap.set_selection(wrap_byte, wrap_byte);
+        s.wrap.affinity = Affinity::Upstream;
+    });
+    let snap_up = rt.frame_snapshot(0.0).snapshot;
+    let up_carets = collect_carets(&snap_up);
+    assert_eq!(up_carets.len(), 1);
+    assert_eq!(up_carets[0].1, CaretKind::Primary);
+    assert_eq!(up_carets[0].3, Some(0));
+    assert_eq!(up_carets[0].4, Some(wrap_byte));
+    let up_ax = up_carets[0].5.expect("upstream anchor_x");
+
+    rt.update(|s, _| {
+        s.wrap.set_selection(wrap_byte, wrap_byte);
+        s.wrap.affinity = Affinity::Downstream;
+    });
+    let snap_down = rt.frame_snapshot(0.0).snapshot;
+    let down_carets = collect_carets(&snap_down);
+    assert_eq!(down_carets.len(), 1);
+    assert_eq!(down_carets[0].1, CaretKind::Primary);
+    assert_eq!(down_carets[0].3, Some(1));
+    assert_eq!(down_carets[0].4, Some(wrap_byte));
+    let down_ax = down_carets[0].5.expect("downstream anchor_x");
+    assert!(
+        (down_ax - line1_x).abs() < 1e-2,
+        "downstream anchor_x ({down_ax}) should match line 1 start ({line1_x})"
+    );
+    assert!(
+        up_ax > down_ax + 10.0,
+        "upstream anchor_x ({up_ax}) should sit at line 0 right edge past line 1 start ({down_ax})"
+    );
+
+    // 2. Wide CaretStyle::width(8.0): anchor_x stays uncentered while rect[0] is centered left.
+    rt.update(|s, _| {
+        s.wrap.focused = false;
+        s.wide.focused = true;
+        s.wide.set_selection(5, 5);
+        s.wide.affinity = Affinity::Downstream;
+    });
+    let snap_wide = rt.frame_snapshot(0.0).snapshot;
+    let wide_carets = collect_carets(&snap_wide);
+    assert_eq!(wide_carets.len(), 1);
+    assert_eq!(wide_carets[0].1, CaretKind::Primary);
+    assert_eq!(wide_carets[0].3, Some(0));
+    assert_eq!(wide_carets[0].4, Some(5));
+    let wide_ax = wide_carets[0].5.expect("wide anchor_x");
+    let wide_rect = wide_carets[0].2;
+    let wide_cluster_x = cluster_edge_x(&snap_wide, "wide", 0, 5);
+    assert!(
+        (wide_ax - wide_cluster_x).abs() < 1e-2,
+        "wide caret anchor_x ({wide_ax}) must match uncentered cluster edge ({wide_cluster_x})"
+    );
+    assert!((wide_rect[2] - 8.0).abs() < 1e-3);
+    assert!(
+        (wide_ax - wide_rect[0] - 4.0).abs() <= 0.51,
+        "wide caret rect[0] ({}) should center left by 4 pt from anchor_x ({wide_ax})",
+        wide_rect[0]
+    );
+
+    // 3. Multi-cursor field: primary on line 0 (byte 2) and secondary on line 1 (byte 8).
+    rt.update(|s, _| {
+        s.wide.focused = false;
+        s.multi.focused = true;
+    });
+    let snap_multi = rt.frame_snapshot(0.0).snapshot;
+    let multi_carets = collect_carets(&snap_multi);
+    assert_eq!(multi_carets.len(), 2);
+    assert_eq!(multi_carets[0].1, CaretKind::Primary);
+    assert_eq!(multi_carets[0].3, Some(0));
+    assert_eq!(multi_carets[0].4, Some(2));
+    let multi_p_ax = multi_carets[0].5.expect("primary anchor_x");
+    let multi_p_expected = cluster_edge_x(&snap_multi, "multi", 0, 2);
+    assert!((multi_p_ax - multi_p_expected).abs() < 1e-2);
+    assert_eq!(multi_carets[1].1, CaretKind::Secondary);
+    assert_eq!(multi_carets[1].3, Some(1));
+    assert_eq!(multi_carets[1].4, Some(8));
+    let multi_s_ax = multi_carets[1].5.expect("secondary anchor_x");
+    let multi_line1_cluster2_x = runs_for(&snap_multi, "multi")
+        .into_iter()
+        .find(|r| r.line_index == 1 && r.clusters.len() > 2)
+        .map(|r| r.baseline_origin[0] + r.clusters[2].x)
+        .expect("line 1 cluster 2");
+    assert!((multi_s_ax - multi_line1_cluster2_x).abs() < 1e-2);
+
+    // 4. Drag-and-drop insertion caret on "wide" at byte 6 ('w' in "hello world").
+    rt.update(|s, _| s.multi.focused = false);
+    let _ = rt.frame_snapshot(0.0);
+    let wide_el = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("wide"))
+        .unwrap();
+    let drop_cluster_x = cluster_edge_x(&snap_wide, "wide", 0, 6);
+    rt.drag_text(Some((drop_cluster_x + 0.1, wide_el.rect[1] + wide_el.rect[3] * 0.5)));
+    let snap_drop = rt.frame_snapshot(1.0 / 60.0).snapshot;
+    let drop_carets = collect_carets(&snap_drop);
+    assert_eq!(drop_carets.len(), 1);
+    assert_eq!(drop_carets[0].1, CaretKind::Primary);
+    assert_eq!(drop_carets[0].3, Some(0));
+    assert_eq!(drop_carets[0].4, Some(6));
+    assert!((drop_carets[0].5.expect("drop anchor_x") - drop_cluster_x).abs() < 1e-2);
+    rt.drag_text(None);
+
+    // 5. El::text_geometry: soft-wrap Upstream vs Downstream + wide uncentered anchor_x.
+    let geom_el = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("geom"))
+        .unwrap();
+    rt.update(|s, _| {
+        s.geom.focused = true;
+        s.geom.set_selection(4, 4);
+        s.geom.affinity = Affinity::Downstream;
+    });
+    let snap_geom = rt.frame_snapshot(0.0).snapshot;
+    let geom_carets = collect_carets(&snap_geom);
+    assert_eq!(geom_carets.len(), 1);
+    assert_eq!(geom_carets[0].1, CaretKind::Primary);
+    assert_eq!(geom_carets[0].3, Some(1));
+    assert_eq!(geom_carets[0].4, Some(4));
+    let geom_ax = geom_carets[0].5.expect("geometry anchor_x");
+    assert!((geom_ax - (geom_el.rect[0] + 20.0)).abs() < 1e-3);
+    assert!((geom_carets[0].2[0] - (geom_el.rect[0] + 16.0)).abs() < 1e-3);
+
+    rt.update(|s, _| {
+        s.geom.set_selection(3, 3);
+        s.geom.affinity = Affinity::Upstream;
+    });
+    let snap_geom_up = rt.frame_snapshot(0.0).snapshot;
+    let geom_up = collect_carets(&snap_geom_up);
+    assert_eq!(geom_up.len(), 1);
+    assert_eq!(geom_up[0].3, Some(0));
+    assert_eq!(geom_up[0].4, Some(3));
+    assert!((geom_up[0].5.expect("geom upstream anchor_x") - (geom_el.rect[0] + 60.0)).abs() < 1e-3);
+    assert!((geom_up[0].2[0] - (geom_el.rect[0] + 56.0)).abs() < 1e-3);
+
+    rt.update(|s, _| {
+        s.geom.set_selection(3, 3);
+        s.geom.affinity = Affinity::Downstream;
+    });
+    let snap_geom_down = rt.frame_snapshot(0.0).snapshot;
+    let geom_down = collect_carets(&snap_geom_down);
+    assert_eq!(geom_down.len(), 1);
+    assert_eq!(geom_down[0].3, Some(1));
+    assert_eq!(geom_down[0].4, Some(3));
+    assert!((geom_down[0].5.expect("geom downstream anchor_x") - geom_el.rect[0]).abs() < 1e-3);
+    assert!((geom_down[0].2[0] - geom_el.rect[0]).abs() < 1e-3);
+
+    // Secondary multi-caret on El::text_geometry uses geometry (20 pt step), not shaped flow.
+    rt.update(|s, _| {
+        s.geom.set_selection(4, 4);
+        s.geom.affinity = Affinity::Downstream;
+        assert!(s.geom.add_caret(1));
+    });
+    let snap_geom_multi = rt.frame_snapshot(0.0).snapshot;
+    let geom_multi = collect_carets(&snap_geom_multi);
+    assert_eq!(geom_multi.len(), 2);
+    assert_eq!(geom_multi[1].1, CaretKind::Secondary);
+    assert_eq!(geom_multi[1].3, Some(0));
+    assert_eq!(geom_multi[1].4, Some(1));
+    assert!((geom_multi[1].5.expect("geom secondary anchor_x") - (geom_el.rect[0] + 20.0)).abs() < 1e-3);
+    assert!((geom_multi[1].2[0] - (geom_el.rect[0] + 16.0)).abs() < 1e-3);
+
+    // Drag-and-drop insertion caret on El::text_geometry honors geometry + Upstream/Downstream.
+    rt.update(|s, _| {
+        s.geom.clear_extra_carets();
+        s.geom.focused = false;
+    });
+    let _ = rt.frame_snapshot(0.0);
+    rt.core_mut().edit.text_drag.set_external_caret(Some(
+        crate::runtime::selection::drag::DropCaret {
+            path: geom_el.path.clone(),
+            byte: 3,
+            side: Affinity::Upstream,
+        },
+    ));
+    let snap_geom_drop = rt.frame_snapshot(1.0 / 60.0).snapshot;
+    let geom_drop = collect_carets(&snap_geom_drop);
+    assert_eq!(geom_drop.len(), 1);
+    assert_eq!(geom_drop[0].1, CaretKind::Primary);
+    assert_eq!(geom_drop[0].3, Some(0));
+    assert_eq!(geom_drop[0].4, Some(3));
+    assert!((geom_drop[0].5.expect("geom drop anchor_x") - (geom_el.rect[0] + 60.0)).abs() < 1e-3);
+    assert!((geom_drop[0].2[0] - (geom_el.rect[0] + 56.0)).abs() < 1e-3);
+    rt.core_mut().edit.text_drag.set_external_caret(None);
+
+    // 6. Read-only selectable caret-browsing cursor emits matching line_index/byte_offset/anchor_x.
+    rt.update(|s, _| s.geom.focused = false);
+    let pre_browse = rt.frame_snapshot(0.0).snapshot;
+    let browse_el = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("browse"))
+        .unwrap();
+    let target_x = cluster_edge_x(&pre_browse, "browse", 0, 3);
+    rt.pointer_down(target_x + 0.1, browse_el.rect[1] + browse_el.rect[3] * 0.5);
+    rt.pointer_up(target_x + 0.1, browse_el.rect[1] + browse_el.rect[3] * 0.5);
+    let snap_browse = rt.frame_snapshot(0.0).snapshot;
+    let browse_carets = collect_carets(&snap_browse);
+    assert_eq!(browse_carets.len(), 1);
+    assert_eq!(browse_carets[0].1, CaretKind::Browse);
+    assert_eq!(browse_carets[0].3, Some(0));
+    let browse_byte = browse_carets[0].4.expect("browse byte_offset");
+    assert_eq!(browse_byte, 3);
+    let browse_ax = browse_carets[0].5.expect("browse anchor_x");
+    assert!((browse_ax - target_x).abs() < 1e-2);
 }

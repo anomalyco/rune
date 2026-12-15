@@ -211,13 +211,13 @@ pub(super) trait AndroidPage {
     #[cfg(target_os = "android")]
     fn receive_frame_captures(&mut self) -> bool;
     fn cancel_frame_captures(&mut self, error: crate::CaptureError);
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn inspect_deny_input(&self) -> bool;
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn presented_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64>;
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn inspect_rt(&self) -> Option<&crate::runtime::RuntimeCore>;
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn inspect_with_driver(&mut self, env: StackEnv, wake: &Waker, f: &mut dyn FnMut(&mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver));
     #[cfg(test)]
     fn step_headless_frame(&mut self, dt: f64, env: StackEnv, wake: &Waker, target: Option<crate::time::Instant>, refresh_hz: Option<f64>) -> bool;
@@ -729,13 +729,13 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     #[cfg(target_os = "android")]
     fn receive_frame_captures(&mut self) -> bool { self.receive_frame_captures_inner() }
     fn cancel_frame_captures(&mut self, error: crate::CaptureError) { self.cancel_frame_captures_inner(error); }
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn inspect_deny_input(&self) -> bool { self.inspect_deny_input }
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn presented_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> { std::sync::Arc::clone(&self.presented_frames) }
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn inspect_rt(&self) -> Option<&crate::runtime::RuntimeCore> { self.rt.as_ref().map(crate::runtime::HostRuntime::core) }
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn inspect_with_driver(&mut self, env: StackEnv, wake: &Waker, f: &mut dyn FnMut(&mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver)) { self.inspect_with_driver_inner(env, wake, f); }
 
     #[cfg(test)]

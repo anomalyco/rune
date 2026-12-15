@@ -185,15 +185,14 @@ impl RuntimeCore {
     /// Exact horizontal overflow matching `scroll/x.rs::scroll_overflow_x` for viewports without
     /// `LineLayout { nowrap: true }` descendants (rejected during `record_scroll_slots`).
     fn plain_scroll_overflow_x(&self, v: usize) -> f64 {
-        let view = self.tree.nodes[v].target;
-        let flow = self.tree.nodes[v].flow();
+        let (view, flow, end_pad) = (self.tree.nodes[v].target, self.tree.nodes[v].flow(), f64::from(self.scroll_end_inset_x(v)));
         let content_w = self.scroll_children(v)
             .map(|c| {
                 let r = self.tree.nodes[c].target;
                 f64::from(match flow {
                     crate::el::Flow::Ltr => r[2] - view[0],
                     crate::el::Flow::Rtl => view[2] - r[0],
-                })
+                }) + end_pad
             })
             .reduce(f64::max)
             .unwrap_or(0.0);
@@ -282,7 +281,8 @@ impl RuntimeCore {
             let vinh = self.paint.inh_scratch[v];
             let (vinh_clip, vinh_paint_clip) = self.paint.inh_clips_of(&vinh);
             let vcold = self.paint.inh_cold_of(&vinh);
-            if vinh.scale != 1.0 || vinh.turn != 0 || vinh.in_cache() || vinh.skip_paint() || vinh.anchor_hidden()
+            let vmod = self.paint.inh_mod_of(&vinh);
+            if vmod.scale != 1.0 || vmod.turn != 0 || vinh.in_cache() || vinh.skip_paint() || vinh.anchor_hidden()
                 || vcold.anchor != vcold.anchor_to || vcold.rounded.is_some() || vcold.blur != 0.0
                 || vcold.snap_layer != 0 || vcold.cover != [0.0; 2] || vcold.press_off_by != [0.0; 2]
                 || vcold.scroll_dy_err != 0.0 || vcold.scroll_rigid_err != 0.0 || vcold.snap_phase_err != 0.0
@@ -310,12 +310,13 @@ impl RuntimeCore {
                 }
             };
             let first = k.recs[v + 1];
-            let mut ie = first.inst[0];
+            let mut ie = first.inst_start;
             let (mut hs, mut ws, mut os, mut hls, mut ds) = (None, None, None, None, None);
             let (mut c, mut contiguous) = (v + 1, true);
             while c < end {
                 let cr = k.recs[c];
-                if !cr.keep || cr.capture_slot != 0 || cr.inst[0] != ie || cr.end as usize <= c
+                let cr_inst = cr.inst(&k.rec_extras);
+                if !cr.keep() || cr.capture_slot() != 0 || cr_inst[0] != ie || cr.end as usize <= c
                     || !extend_span(&mut hs, cr.hits(&k.rec_extras))
                     || !extend_span(&mut ws, cr.wheel(&k.rec_extras))
                     || !extend_span(&mut os, cr.overlay(&k.rec_extras))
@@ -325,7 +326,7 @@ impl RuntimeCore {
                     contiguous = false;
                     break;
                 }
-                ie = cr.inst[1];
+                ie = cr_inst[1];
                 c = cr.end as usize;
             }
             if !contiguous || c != end { continue; }
@@ -355,7 +356,7 @@ impl RuntimeCore {
                     || !m.live.is_empty() || m.handlers.get().is_some_and(|h| h.drawn_rect.is_some() || h.reveal_caret.is_some())
                     || (axes_x && m.text_spec().is_some_and(|t| t.cold.has_nowrap_line_layout()))
                     || (has_active_tracks && store.is_animating(m.id, rune_motion::prop::OPACITY))
-                    || self.paint.inh_scratch[j].snap_off() || !rec.keep || sr.contain != 0
+                    || self.paint.inh_scratch[j].snap_off() || !rec.keep() || sr.contain != 0
                 {
                     ok = false; break;
                 }
@@ -374,7 +375,7 @@ impl RuntimeCore {
                 } else {
                     if (sr.flags & SHIFT_VIS) == 0 { ok = false; break; }
                     let has_kids = j + 1 < rec.end as usize;
-                    let own_inst = if has_kids { rec.inst[0] != k.recs[j + 1].inst[0] } else { rec.inst[1] > rec.inst[0] };
+                    let own_inst = if has_kids { rec.inst_start != k.recs[j + 1].inst_start } else { rec.inst_end(&k.rec_extras) > rec.inst_start };
                     let own_hit = rec.own_hit();
                     let transparent = !own_inst && !own_hit && m.text().is_none()
                         && m.vis.clip.is_none() && m.vis.clip_radius.is_none() && m.vis.clip_corners.is_none()
@@ -395,7 +396,7 @@ impl RuntimeCore {
                 }
             }
             if !ok || ((agg_flags & INNER_ROUND) != 0 && (agg_flags & HAS_TEXT_FADE) != 0) { continue; }
-            let inst_range = first.inst[0] as usize..ie as usize;
+            let inst_range = first.inst_start as usize..ie as usize;
             for q in &self.instances[inst_range.clone()] {
                 if q.params[1] != KIND_LAYER_END {
                     vis_bounds = shift::union_bounds(vis_bounds, shift::reach(q));

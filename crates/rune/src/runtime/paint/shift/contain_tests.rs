@@ -845,8 +845,9 @@ fn flat_rect_edge_straddling_card_reuses_shift_while_rounded_layered_and_shadow_
             let expected_clip = [0.0, 80.0 * scale, 480.0 * scale, 240.0 * scale];
             let bottom_copy_idx = node_idx_by_key(&copy, "bottom-reentry-card");
             let rec = copy.paint.keep.recs[bottom_copy_idx];
-            assert!(rec.inst[1] > rec.inst[0]);
-            for q in &copy.instances[rec.inst[0] as usize..rec.inst[1] as usize] {
+            let rec_inst = rec.inst(&copy.paint.keep.rec_extras);
+            assert!(rec_inst[1] > rec_inst[0]);
+            for q in &copy.instances[rec_inst[0] as usize..rec_inst[1] as usize] {
                 assert_eq!(
                     q.clip, expected_clip,
                     "scale={scale} y={y}: shifted bottom-reentry card must keep exact scrollport clip"

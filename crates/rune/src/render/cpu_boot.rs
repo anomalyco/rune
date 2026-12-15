@@ -60,7 +60,16 @@ pub mod record;
 mod shade;
 #[cfg(feature = "cpu-boot")]
 pub(crate) mod subtree;
-#[cfg(feature = "cpu-boot")]
+#[cfg(all(
+    feature = "cpu-boot",
+    any(
+        feature = "tooling",
+        feature = "devtools",
+        feature = "hot",
+        all(debug_assertions, feature = "json"),
+        test
+    )
+))]
 pub(crate) mod tool;
 
 #[cfg(not(feature = "cpu-boot"))]

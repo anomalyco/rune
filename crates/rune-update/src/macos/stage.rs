@@ -56,7 +56,8 @@ impl MacPlatform {
                         self.check_gatekeeper(),
                     )
                     .is_ok()
-                    && bundle::bundle_info(app).is_ok_and(|info| info.version == r.version)
+                    && bundle::bundle_info_with_key(app, &self.mac_config.version_key)
+                        .is_ok_and(|info| info.version == r.version)
             });
         match verified_app {
             Some(app) if r.version == version && r.sha256 == sha256 => {

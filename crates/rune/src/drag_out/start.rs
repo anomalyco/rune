@@ -22,6 +22,12 @@ struct DragOutHooks {
         Option<SnapshotSource<'_>>,
         std::sync::Arc<dyn Fn() + Send + Sync>,
     ),
+    #[cfg(target_os = "macos")]
+    consume_macos_escape: fn(bool, bool) -> bool,
+    #[cfg(x11)]
+    x11_pump: fn(),
+    #[cfg(x11)]
+    x11_shutdown: fn(),
 }
 
 static DRAG_OUT_HOOK: crate::runtime::hooks::HookSlot<DragOutHooks> =
@@ -41,12 +47,46 @@ fn register_drag_out_cold() {
     DRAG_OUT_HOOK.register(DragOutHooks {
         capture_and_notify: capture_and_notify_impl,
         begin_from: begin_from_impl,
+        #[cfg(target_os = "macos")]
+        consume_macos_escape: rune_transfer::drag_out::macos::consume_escape,
+        #[cfg(x11)]
+        x11_pump: crate::platform::x11::drag_source::pump,
+        #[cfg(x11)]
+        x11_shutdown: crate::platform::x11::drag_source::shutdown,
     });
 }
 
 #[cfg(test)]
 pub(super) fn drag_out_hook_registered() -> bool {
     DRAG_OUT_HOOK.get().is_some()
+}
+
+/// Consumes a macOS Escape press/release belonging to an active OS drag-out session.
+/// No-op returning `false` when no drag-out entrypoint was registered.
+#[cfg(target_os = "macos")]
+#[inline]
+pub(crate) fn consume_macos_escape(pressed: bool, repeat: bool) -> bool {
+    DRAG_OUT_HOOK
+        .get()
+        .is_some_and(|h| (h.consume_macos_escape)(pressed, repeat))
+}
+
+/// Pumps any active X11 XDND drag-out source session; no-op when drag-out is unregistered.
+#[cfg(x11)]
+#[inline]
+pub(crate) fn pump_x11() {
+    if let Some(h) = DRAG_OUT_HOOK.get() {
+        (h.x11_pump)();
+    }
+}
+
+/// Tears down any X11 XDND drag-out source helper on event-loop exit; no-op when unregistered.
+#[cfg(x11)]
+#[inline]
+pub(crate) fn shutdown_x11() {
+    if let Some(h) = DRAG_OUT_HOOK.get() {
+        (h.x11_shutdown)();
+    }
 }
 
 /// Captures an element snapshot from `source` when `item` carries no custom image, then notifies

@@ -2,17 +2,26 @@
 //! vertical growth-row virtual lists (`VirtualList::uses_growth_rows`).
 use super::*;
 
+/// Returns whether `node` stacks children vertically, reading its live mounted Taffy style when
+/// still mounted and falling back to the flatten-time `NodeLayoutFlags` snapshot for retired,
+/// compacted, recycled, or released nodes.
 #[inline]
-fn stacks_vertically(taffy: &LayoutEngine, node: &Node) -> bool {
-    let style = taffy.style(node.taffy);
-    match style.display() {
-        taffy::style::Display::Flex => matches!(
-            style.flex_direction(),
-            taffy::style::FlexDirection::Column | taffy::style::FlexDirection::ColumnReverse
-        ),
-        taffy::style::Display::Block => true,
-        _ => false,
-    }
+pub(in crate::runtime) fn node_stacks_vertically(taffy: &LayoutEngine, node: &Node) -> bool {
+    taffy.mounted_style(node.id.0, node.taffy).map_or_else(
+        || node.stacks_vertically(),
+        |style| types::NodeLayoutFlags::from_style(style).stacks_vertically(),
+    )
+}
+
+/// Returns whether `node` stacks children top-to-bottom in tree order (`FlexDirection::Column`
+/// or `Display::Block`, excluding `ColumnReverse`), reading its live mounted Taffy style when
+/// mounted and falling back to `NodeLayoutFlags` otherwise.
+#[inline]
+pub(in crate::runtime) fn node_stacks_forward_vertically(taffy: &LayoutEngine, node: &Node) -> bool {
+    taffy.mounted_style(node.id.0, node.taffy).map_or_else(
+        || node.stacks_forward_vertically(),
+        |style| types::NodeLayoutFlags::from_style(style).stacks_forward_vertically(),
+    )
 }
 
 #[inline]
@@ -33,7 +42,7 @@ fn combine_children<F: Fn(NodeId) -> bool + Copy>(
     parent_idx: usize,
     limit: usize,
 ) -> ((f64, bool, bool), usize) {
-    let vertical = stacks_vertically(taffy, &nodes[parent_idx]);
+    let vertical = node_stacks_vertically(taffy, &nodes[parent_idx]);
     let mut sum = 0.0f64;
     let mut max_layout_h = 0.0f64;
     let mut max_presented_h = 0.0f64;
@@ -106,6 +115,7 @@ fn visit<F: Fn(NodeId) -> bool + Copy>(
 /// non-growth virtual lists/grids, and exiting subtrees.
 pub(in crate::runtime) fn compute_nested_growth_deficit(
     nodes: &[Node],
+    present_len: usize,
     taffy: &LayoutEngine,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     motion: &tracks::MotionState,
@@ -115,5 +125,86 @@ pub(in crate::runtime) fn compute_nested_growth_deficit(
     if motion.stacks.is_empty() || root_idx >= nodes.len() {
         return (0.0, false, false);
     }
-    visit(nodes, taffy, virtuals, motion, is_exiting, root_idx, nodes.len()).0
+    let live_end = present_len.min(nodes.len());
+    let limit = if root_idx < live_end { live_end } else { nodes.len() };
+    visit(nodes, taffy, virtuals, motion, is_exiting, root_idx, limit).0
+}
+
+/// Marks direct in-flow children of forward-vertical non-growth, non-scroll, non-virtual containers
+/// whose preceding in-flow sibling subtrees carry a non-zero cumulative nested growth deficit
+/// (`cum_deficit.abs() > 1e-6`), matching `place_growth_rows`'s `cum_dy = -deficit` shift so
+/// `apply` keeps `prop::FRAME.y` instant only when `row_dy` actually drives those siblings.
+pub(in crate::runtime) fn mark_growth_shifted_siblings(
+    growth_indices: &[usize],
+    nodes: &[Node],
+    taffy: &LayoutEngine,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    motion: &tracks::MotionState,
+    is_exiting: impl Fn(NodeId) -> bool + Copy,
+) -> Vec<bool> {
+    if growth_indices.is_empty() || motion.stacks.is_empty() {
+        return Vec::new();
+    }
+    let mut ancestors: Vec<usize> = Vec::new();
+    for &gi in growth_indices {
+        if !nodes[gi].in_flow() || !motion.stacks.contains_key(&nodes[gi].id) {
+            continue;
+        }
+        let mut cur = nodes[gi].parent();
+        while let Some(p) = cur {
+            let pn = &nodes[p];
+            if pn.scroll.is_some() || pn.growth.is_some() {
+                break;
+            }
+            if !pn.virtual_list()
+                && node_stacks_forward_vertically(taffy, pn)
+                && !ancestors.contains(&p)
+            {
+                ancestors.push(p);
+            }
+            let non_growth_virtual = pn.virtual_list()
+                && !virtuals
+                    .get(pn.path.as_str())
+                    .is_some_and(crate::el::virtual_list::VirtualList::uses_growth_rows);
+            if !pn.in_flow() || non_growth_virtual {
+                break;
+            }
+            cur = pn.parent();
+        }
+    }
+    if ancestors.is_empty() {
+        return Vec::new();
+    }
+    let mut shifted = Vec::new();
+    for p in ancestors {
+        let mut cum_deficit = 0.0f64;
+        let mut ch = p + 1;
+        while ch < nodes.len() && nodes[ch].parent().is_some_and(|par| par >= p) {
+            if nodes[ch].parent() == Some(p) {
+                let cn = &nodes[ch];
+                if cn.in_flow() && !is_exiting(cn.id) {
+                    if cum_deficit.abs() > 1e-6 {
+                        if shifted.is_empty() {
+                            shifted.resize(nodes.len(), false);
+                        }
+                        shifted[ch] = true;
+                    }
+                    cum_deficit += compute_nested_growth_deficit(
+                        nodes,
+                        nodes.len(),
+                        taffy,
+                        virtuals,
+                        motion,
+                        is_exiting,
+                        ch,
+                    )
+                    .0;
+                }
+                ch = skip_subtree(nodes, ch, nodes.len());
+            } else {
+                ch += 1;
+            }
+        }
+    }
+    shifted
 }

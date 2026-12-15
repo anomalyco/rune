@@ -21,7 +21,7 @@ fn el_and_node_sizes_unchanged_on_64bit() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
         assert!(
             std::mem::size_of::<crate::el::Handlers>() <= 128,
             "Handlers must stay compact (<= 128 bytes)"

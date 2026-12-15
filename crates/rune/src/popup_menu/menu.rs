@@ -1,3 +1,4 @@
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use serde_json::{Value, json};
 
 use super::PopupMenuStyle;
@@ -229,12 +230,14 @@ impl PopupMenu {
 
     /// The menu as the web bridge and `--tree` read it. Only the top menu carries its `style`,
     /// the one the page draws every level with.
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub(crate) fn to_json(&self) -> Value {
         let mut v = self.entries_json();
         if let Some(style) = &self.style { v["style"] = style.to_json(); }
         v
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     fn entries_json(&self) -> Value {
         let entries: Vec<Value> = self.entries.iter().map(|entry| match entry {
             PopupEntry::Item(item) => {

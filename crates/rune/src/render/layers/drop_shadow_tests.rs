@@ -114,7 +114,7 @@ fn size_invariants_and_uniform_abi_preserved() {
     #[cfg(target_pointer_width = "64")]
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
+    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
     assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
     assert_eq!(std::mem::size_of::<LayerSpec>(), 16, "LayerSpec must remain 16 bytes");
@@ -776,4 +776,112 @@ fn gpu_nested_drop_shadow_pan_reuses_blur_cache_and_bounds_preserve_halo() {
     assert!(parent_halo[0] < 15 && parent_halo[1] < 15 && parent_halo[2] > 240, "parent blue shadow of child halo uncropped: {parent_halo:?}");
     let grand_halo = pixel_at(&rgba, 360, 190, 210);
     assert!(grand_halo[0] < 15 && grand_halo[1] > 240 && grand_halo[2] < 15, "grandparent green shadow of nested halo uncropped: {grand_halo:?}");
+}
+
+#[test]
+fn gpu_drop_shadow_absorbs_opacity_without_bleed_or_double_fade() {
+    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+
+    // 1. Single opaque white card with opacity(0.5) + zero-offset red drop_shadow: opacity folds
+    //    onto the drop-shadow layer so the card draws opaque inside and composites cleanly at 50%
+    //    white over black with zero red bleed-through.
+    let mut rt = Runtime::new(
+        (),
+        |(), _: &mut Cx<()>| {
+            el().size(120.0, 120.0).fill(Color::BLACK).child(
+                el().key("card")
+                    .absolute(20.0, 20.0)
+                    .size(80.0, 80.0)
+                    .fill(Color::WHITE)
+                    .opacity(0.5)
+                    .drop_shadow(0.0, 0.0, 0.0, RED),
+            )
+        },
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let layers: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(Kind::Layer)).collect();
+    assert_eq!(layers.len(), 1, "opacity folds onto the single drop-shadow layer");
+    assert_eq!(layers[0].params[3], LAYER_DROP_SHADOW_PARAM);
+    assert!(approx(layers[0].fill[3], 0.5, 1e-4), "drop-shadow layer carries 0.5 opacity");
+    let card_rect = rt.instances.iter().find(|i| i.kind() == Some(Kind::Rect) && approx(i.rect[2], 80.0, 1.0)).expect("card rect");
+    assert!(approx(card_rect.fill[3], 1.0, 1e-4), "card paints at full alpha inside drop-shadow layer");
+
+    if let Some(gpu) = Gpu::test_headless() {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let target = Offscreen::new(&gpu.device, 120, 120);
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+        let rgba = target.read(&gpu.device);
+        let center = pixel_at(&rgba, 120, 60, 60);
+        assert!(
+            center[0].abs_diff(128) <= 2 && center[1].abs_diff(128) <= 2 && center[2].abs_diff(128) <= 2
+                && center[0].abs_diff(center[1]) <= 1 && center[1].abs_diff(center[2]) <= 1,
+            "50% white card with zero-offset red drop_shadow must sample pure 50% white (zero red bleed), got {center:?}",
+        );
+    }
+
+    // 2. Multi-child fading container with drop_shadow emits a single Kind::Layer (no redundant
+    //    nested opacity layer) and paints children at full alpha inside it.
+    let mut rt_multi = Runtime::new(
+        (),
+        |(), _: &mut Cx<()>| {
+            el().size(160.0, 120.0).child(
+                el().key("group")
+                    .absolute(20.0, 20.0)
+                    .size(100.0, 80.0)
+                    .opacity(0.5)
+                    .drop_shadow(0.0, 6.0, 12.0, Color::BLACK.alpha(0.5))
+                    .child(el().absolute(0.0, 0.0).size(40.0, 40.0).fill(Color::WHITE))
+                    .child(el().absolute(50.0, 0.0).size(40.0, 40.0).fill(Color::WHITE)),
+            )
+        },
+        (160.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt_multi.frame(0.0);
+    let multi_layers: Vec<_> = rt_multi.instances.iter().filter(|i| i.kind() == Some(Kind::Layer)).collect();
+    assert_eq!(multi_layers.len(), 1, "fading multi-child drop_shadow uses one Kind::Layer");
+    assert_eq!(multi_layers[0].params[3], LAYER_DROP_SHADOW_PARAM);
+    assert!(approx(multi_layers[0].fill[3], 0.5, 1e-4));
+    let child_rects: Vec<_> = rt_multi.instances.iter().filter(|i| i.kind() == Some(Kind::Rect)).collect();
+    assert_eq!(child_rects.len(), 2);
+    assert!(child_rects.iter().all(|r| approx(r.fill[3], 1.0, 1e-4)));
+
+    // 3. Presence BlurAtlas turn folding keeps opacity on the outer turned layer and leaves the
+    //    inner drop-shadow layer at opacity 1.0 (no double-fade).
+    let mut rt_pres = Runtime::new(
+        false,
+        |show: &bool, _: &mut Cx<bool>| {
+            let tr = rune_motion::Transition::scale(0.92)
+                .combined(rune_motion::Transition::opacity())
+                .combined(rune_motion::Transition::blur(2.0));
+            let mut root = el().size(160.0, 160.0);
+            if *show {
+                root = root.child(
+                    el().key("card")
+                        .absolute(20.0, 20.0)
+                        .size(80.0, 80.0)
+                        .fill(Color::WHITE)
+                        .drop_shadow(0.0, 6.0, 12.0, Color::BLACK.alpha(0.5))
+                        .transition(tr)
+                        .child(el().absolute(10.0, 10.0).size(40.0, 40.0).fill(Color::BLACK)),
+                );
+            }
+            root
+        },
+        (160.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt_pres.frame(0.0);
+    rt_pres.update(|show, _| *show = true);
+    rt_pres.frame(0.0);
+    rt_pres.frame(0.05);
+    let pres_layers: Vec<_> = rt_pres.instances.iter().filter(|i| i.kind() == Some(Kind::Layer)).collect();
+    assert_eq!(pres_layers.len(), 2, "presence turn + drop_shadow emit exactly 2 layers");
+    assert!(pres_layers[0].layer_transform().is_some(), "outer layer is hoisted presence turn");
+    assert!(pres_layers[0].params[2] > 0.0, "outer presence layer carries folded blur");
+    assert!(pres_layers[0].fill[3] > 0.0 && pres_layers[0].fill[3] < 1.0, "outer presence layer carries folded opacity");
+    assert_eq!(pres_layers[1].params[3], LAYER_DROP_SHADOW_PARAM);
+    assert!(approx(pres_layers[1].fill[3], 1.0, 1e-4), "inner drop_shadow layer stays 1.0 (no double-fade)");
 }

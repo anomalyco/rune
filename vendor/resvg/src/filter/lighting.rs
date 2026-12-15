@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use super::{ImageRef, ImageRefMut, f32_bound};
-use rgb::RGBA8;
+use super::RGBA8;
 use usvg::filter::{DiffuseLighting, LightSource, SpecularLighting};
 use usvg::{ApproxEqUlps, ApproxZeroUlps, Color};
 

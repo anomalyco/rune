@@ -450,3 +450,56 @@ fn a_new_runtime_starts_the_headless_clock_again() {
     rt.frame(0.1);
     assert!((a.time() - 0.1).abs() < 1e-6, "{}", a.time());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "invoked in a fresh child process by enable_video_playback_enables_live_playback_without_registering_video_hook"]
+fn enable_video_playback_decoupled_from_video_hook_child() {
+    assert!(!crate::video::playback_enabled(), "fresh process must start headless");
+    assert!(crate::runtime::hooks::video().is_none(), "VIDEO_HOOK must start unregistered");
+
+    crate::runtime::hooks::enable_video_playback();
+    assert!(
+        crate::video::playback_enabled(),
+        "enable_video_playback must enable live playback immediately without waiting for El::video",
+    );
+    assert!(
+        crate::runtime::hooks::video().is_none(),
+        "enable_video_playback must not register VIDEO_HOOK",
+    );
+
+    let clip = crate::Player::url("https://example.com/deferred.mp4");
+    clip.play();
+    assert!(crate::video::playback_enabled());
+    assert!(
+        crate::runtime::hooks::video().is_none(),
+        "constructing and playing a Player without rendering a surface must keep VIDEO_HOOK unregistered",
+    );
+
+    drop(crate::el().size(32.0, 18.0).video(&clip, crate::SurfaceFit::Fit));
+    assert!(
+        crate::runtime::hooks::video().is_some(),
+        "El::video must register VIDEO_HOOK once the surface is rendered",
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn enable_video_playback_enables_live_playback_without_registering_video_hook() {
+    let exe = std::env::current_exe().expect("test binary path");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "runtime::video_tests::enable_video_playback_decoupled_from_video_hook_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn isolated video-playback hook probe");
+    assert!(
+        out.status.success(),
+        "isolated video-playback hook check failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}

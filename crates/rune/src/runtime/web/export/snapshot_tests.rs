@@ -622,5 +622,5 @@ fn runtime_snapshot_aborts_early_inside_single_large_rich_text_node() {
 #[test]
 fn static_html_snapshot_preserves_el_and_node_size_invariants() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144, "Node must remain 144 bytes");
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136, "Node must remain 136 bytes");
 }

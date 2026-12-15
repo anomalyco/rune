@@ -41,9 +41,17 @@ const REC_FLAG_FITS: u8 = 1 << 0;
 const REC_FLAG_OWN_HIT: u8 = 1 << 1;
 const REC_FLAG_KEPT_COPY: u8 = 1 << 2;
 const REC_FLAG_LAYOUT_VIS: u8 = 1 << 3;
+const REC_FLAG_KEEP: u8 = 1 << 4;
+const REC_FLAG_TEXT_ELIDED: u8 = 1 << 5;
 
-/// `PaintRec::range_mask` bits for non-empty secondary `[u32; 2]` ranges stored contiguously in
-/// `PaintKeep::rec_extras` (or `prev_rec_extras`) starting at `PaintRec::extra_base`.
+/// 24-bit `extra_base` sentinel when `range_mask == 0`, packed in `PaintRec::extra_base_and_slot`.
+pub(in crate::runtime::paint) const EXTRA_NONE: u32 = 0x00FF_FFFF;
+const EXTRA_BASE_MASK: u32 = 0x00FF_FFFF;
+const CAPTURE_SLOT_SHIFT: u32 = 24;
+/// `PaintRec::inst_len` sentinel when `inst_end - inst_start >= u16::MAX` (`inst_end` in `RANGE_GLYPHS`).
+pub(in crate::runtime::paint) const INST_LEN_OVERFLOW: u16 = u16::MAX;
+
+/// `PaintRec::range_mask` bits for secondary `[u32; 2]` entries in `rec_extras` / `prev_rec_extras`.
 pub(in crate::runtime::paint) const RANGE_HITS: u8 = 1 << 0;
 pub(in crate::runtime::paint) const RANGE_WHEEL: u8 = 1 << 1;
 pub(in crate::runtime::paint) const RANGE_OVERLAY: u8 = 1 << 2;
@@ -51,6 +59,9 @@ pub(in crate::runtime::paint) const RANGE_HELP: u8 = 1 << 3;
 pub(in crate::runtime::paint) const RANGE_DROP: u8 = 1 << 4;
 pub(in crate::runtime::paint) const RANGE_PAGES: u8 = 1 << 5;
 pub(in crate::runtime::paint) const RANGE_IMAGES: u8 = 1 << 6;
+/// Stores `[glyphs, inst_end]` when `glyphs > 0` or `inst_len == INST_LEN_OVERFLOW`.
+pub(in crate::runtime::paint) const RANGE_GLYPHS: u8 = 1 << 7;
+pub(in crate::runtime::paint) const RANGE_STD_MASK: u8 = !RANGE_GLYPHS;
 pub(in crate::runtime::paint) const RANGE_HIT_ANY: u8 =
     RANGE_HITS | RANGE_WHEEL | RANGE_OVERLAY | RANGE_HELP | RANGE_DROP;
 
@@ -60,24 +71,17 @@ pub(in crate::runtime) struct PaintRec {
     own: u64,
     pub(in crate::runtime::paint) inh: u64,
     epoch: u32,
-    /// Its index less its parent's (0 for a root).
     up: u32,
-    /// One past its subtree's last node.
     pub(in crate::runtime::paint) end: u32,
-    pub(in crate::runtime::paint) inst: [u32; 2],
-    /// Total glyphs emitted inside this subtree.
-    glyphs: u32,
-    /// Start index in `PaintKeep::rec_extras` / `prev_rec_extras` (`NONE` when `range_mask == 0`).
-    extra_base: u32,
-    /// Bitmask of secondary ranges present at `extra_base` in ascending `RANGE_*` bit order.
+    pub(in crate::runtime::paint) inst_start: u32,
+    /// Low 24 bits: `extra_base` (`EXTRA_NONE` when absent); high 8 bits: `capture_slot`.
+    extra_base_and_slot: u32,
+    /// Instance count (`inst_end - inst_start`), or `INST_LEN_OVERFLOW` when spilled to `RANGE_GLYPHS`.
+    inst_len: u16,
     pub(in crate::runtime::paint) range_mask: u8,
-    /// Bit 0: `fits` (`static_ok`), bit 1: `own_hit`, bit 2: `kept_copy` (unshifted `keep_copy`).
     flags: u8,
-    pub(in crate::runtime::paint) keep: bool,
-    /// 0 = base stream, 1..=254 = rebased retained capture slot, 255 = open eligible capture.
-    pub(in crate::runtime::paint) capture_slot: u8,
 }
-const _: () = assert!(std::mem::size_of::<PaintRec>() == 56);
+const _: () = assert!(std::mem::size_of::<PaintRec>() == 48);
 
 /// Output buffer start indices `[inst, hits, wheel, overlay, help, drop, pages, images]`
 /// captured before copying a kept subtree.
@@ -99,8 +103,8 @@ struct OpenRanges {
 impl Default for PaintRec {
     fn default() -> Self {
         PaintRec {
-            id: NodeId(u64::MAX), own: 0, inh: 0, epoch: 0, up: 0, end: 0, inst: [0; 2],
-            glyphs: 0, extra_base: NONE, range_mask: 0, flags: 0, keep: false, capture_slot: 0,
+            id: NodeId(u64::MAX), own: 0, inh: 0, epoch: 0, up: 0, end: 0, inst_start: 0,
+            extra_base_and_slot: EXTRA_NONE, inst_len: 0, range_mask: 0, flags: 0,
         }
     }
 }
@@ -114,6 +118,8 @@ pub(in crate::runtime) struct PaintKeep {
     pub(in crate::runtime::paint) prev_rec_extras: Vec<[u32; 2]>,
     shift: Vec<shift::ShiftRec>,
     prev_shift: Vec<shift::ShiftRec>,
+    pub(in crate::runtime::paint) shift_origins: Vec<[f32; 4]>,
+    pub(in crate::runtime::paint) prev_shift_origins: Vec<[f32; 4]>,
     pub(in crate::runtime::paint) instances: Vec<Instance>,
     pub(in crate::runtime::paint) marks: Vec<u32>,
     /// Whether the swapped-in `marks` buffer may contain any non-zero entry (O(1) skip when false).
@@ -130,6 +136,7 @@ pub(in crate::runtime) struct PaintKeep {
     inh: Vec<Inh>,
     inh_clips: Vec<([f32; 4], [f32; 4])>,
     inh_cold: Vec<InhCold>,
+    pub(in crate::runtime::paint) inh_mods: Vec<inh::InhMod>,
     sticky_frame: inh::StickyFrameTable,
     pages: Vec<(u16, u32)>,
     prev_pages: Vec<(u16, u32)>,
@@ -183,12 +190,17 @@ pub(in crate::runtime) struct PaintKeep {
     /// Per-frame `prev -> cur` side-table handle remaps across sibling `keep_copy` calls.
     clip_remap: Vec<u16>,
     cold_remap: Vec<u32>,
+    mod_remap: Vec<u32>,
+    origin_remap: Vec<u32>,
     sticky_remap: Vec<u16>,
     /// `nodes_gen` of `recs` / `prev` / `end` for O(1) same-topology `keep_begin` reuse.
     cur_nodes_gen: Option<u64>,
     prev_nodes_gen: Option<u64>,
     old_identity_len: Option<usize>,
     end_nodes_gen: Option<u64>,
+    same_topo: scan::SameTopoState,
+    prev_plain_own: Option<u64>,
+    prev_any_screen_box: bool,
     /// What `keep_begin` found for each node while copying is on: its own key, so `keep_open`
     /// doesn't ask again.
     own_at: Vec<u64>,
@@ -214,6 +226,13 @@ pub(in crate::runtime) struct PaintKeep {
     /// Tests: nodes copied (or verified as copyable) in the last paint.
     #[cfg(test)]
     pub(in crate::runtime) last_kept: usize,
+    /// Tests: whether the last `keep_begin` hit `same_topo_known` and `fast_clean_own`.
+    #[cfg(test)]
+    pub(in crate::runtime) last_same_topo_fast: bool,
+    #[cfg(test)]
+    pub(in crate::runtime) last_clean_span_fast: bool,
+    #[cfg(test)]
+    pub(in crate::runtime::paint) last_slack_text_hits: usize,
     /// Tests: suppress strict-mode panic in `record_mismatch` when intentionally probing a mismatch.
     #[cfg(test)]
     pub(in crate::runtime) allow_check_mismatch: bool,
@@ -265,9 +284,14 @@ pub(super) struct PrevHitGeom<'a> {
     pub(super) inh: &'a [Inh],
     pub(super) inh_clips: &'a [([f32; 4], [f32; 4])],
     pub(super) inh_cold: &'a [InhCold],
+    pub(super) inh_mods: &'a [inh::InhMod],
 }
 
 impl PrevHitGeom<'_> {
+    #[inline(always)]
+    pub(super) fn inh_turn_at(&self, i: usize) -> u32 {
+        inh::resolve_inh_mod(&self.inh[i], self.inh_mods).turn
+    }
     #[inline(always)]
     pub(super) fn drawn_scale_at(&self, i: usize) -> f32 {
         self.drawn_scale.get(i).copied().unwrap_or(1.0)
@@ -367,6 +391,18 @@ impl PaintKeep {
     pub(in crate::runtime::paint) fn prev_inh_clips_of(&self, h: &Inh) -> ([f32; 4], [f32; 4]) {
         inh::resolve_inh_clips(h, &self.inh_clips, &self.inh_cold)
     }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn prev_inh_mod_of(&self, h: &Inh) -> &inh::InhMod {
+        inh::resolve_inh_mod(h, &self.inh_mods)
+    }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn origin_of(&self, sr: shift::ShiftRec) -> [f32; 4] {
+        shift::resolve_shift_origin(&self.shift_origins, sr.origin_id)
+    }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn prev_origin_of(&self, sr: shift::ShiftRec) -> [f32; 4] {
+        shift::resolve_shift_origin(&self.prev_shift_origins, sr.origin_id)
+    }
 
     /// Read-only view of the previous paint frame's swapped hit/help/drawn/inherited buffers.
     #[inline]
@@ -380,6 +416,7 @@ impl PaintKeep {
             inh: &self.inh,
             inh_clips: &self.inh_clips,
             inh_cold: &self.inh_cold,
+            inh_mods: &self.inh_mods,
         }
     }
 
@@ -465,6 +502,9 @@ impl RuntimeCore {
         swap_twin(&mut self.hit.drop_hits, &mut k.drop, false, 32);
         swap_twin(&mut self.paint.inh_clips, &mut k.inh_clips, true, 32);
         swap_twin(&mut self.paint.inh_cold, &mut k.inh_cold, true, 32);
+        swap_twin(&mut self.paint.inh_mods, &mut k.inh_mods, true, 32);
+        self.paint.inh_mods_anim_base = None;
+        swap_twin(&mut k.shift_origins, &mut k.prev_shift_origins, true, 32);
         swap_twin(&mut k.pages, &mut k.prev_pages, true, 64);
         swap_twin(&mut k.images, &mut k.prev_images, true, 64);
         swap_twin(&mut k.dot_cycles, &mut k.prev_dot_cycles, true, 16);
@@ -484,6 +524,10 @@ impl RuntimeCore {
         k.clip_remap.resize(k.inh_clips.len(), 0);
         k.cold_remap.clear();
         k.cold_remap.resize(k.inh_cold.len(), 0);
+        k.mod_remap.clear();
+        k.mod_remap.resize(k.inh_mods.len(), 0);
+        k.origin_remap.clear();
+        k.origin_remap.resize(k.prev_shift_origins.len(), 0);
         k.sticky_remap.clear();
         k.sticky_remap.resize(k.sticky_frame.frames_len(), 0);
         k.prev_vp = k.vp;
@@ -493,6 +537,8 @@ impl RuntimeCore {
         k.hi = 0;
         k.kept = 0;
         k.unshifted_kept = 0;
+        #[cfg(test)]
+        { k.last_slack_text_hits = 0; }
         k.base_cache = None;
         k.in_retry = false;
     }
@@ -537,7 +583,7 @@ impl RuntimeCore {
                 && prev_stamp.2 == atlas_stamp.2
                 && (!k.prev_has_outlines || prev_stamp.3 == atlas_stamp.3));
         let prev_hits_ok = k.prev.first().is_some_and(|r| {
-            r.capture_slot != super::retained::keep::BASE_CAPTURE_SLOT || {
+            r.capture_slot() != super::retained::keep::BASE_CAPTURE_SLOT || {
                 let ex = &k.prev_rec_extras;
                 r.hits(ex)[1] as usize <= k.hits.len()
                     && r.wheel(ex)[1] as usize <= k.wheel.len()
@@ -561,6 +607,8 @@ impl RuntimeCore {
             return;
         }
         if !k.recording {
+            k.prev_plain_own = None;
+            k.clear_same_id_topo();
             if k.track_reasons {
                 k.record_begin_off(n, flying || !self.motion.flights().is_empty(), prev_key, key, retry_stamp_ok, false);
             }
@@ -568,13 +616,15 @@ impl RuntimeCore {
             k.prev_link_nodes = cur_links;
             return;
         }
-        let fits_stamp = (self.tree.nodes_gen(), current_epoch(), n);
-        if k.fits_stamp == Some(fits_stamp) && k.scan_flags.len() == n {
+        let (nodes_gen, cur_epoch, text_fill_gen, prev_gen) = (self.tree.nodes_gen(), current_epoch(), self.tree.text_fill_gen, k.prev_nodes_gen);
+        let same_topo_known = prev_gen.is_some_and(|pg| (pg == nodes_gen || k.same_topo.matches(pg, nodes_gen, n)) && k.prev.len() == n);
+        let clean_spans_ok = same_topo_known && prev_gen.is_some_and(|pg| k.same_topo.clean_spans_valid(pg, nodes_gen, n, cur_epoch, text_fill_gen));
+        let fits_stamp = (nodes_gen, cur_epoch, n);
+        let preserve_fits = k.scan_flags.len() == n && (k.fits_stamp == Some(fits_stamp) || (clean_spans_ok && k.fits_stamp.is_some_and(|(fg, _, fn_)| Some(fg) == prev_gen && fn_ == n)));
+        if preserve_fits {
             for f in &mut k.scan_flags { *f &= SCAN_FITS; }
         } else {
-            k.scan_flags.clear();
-            reserve_twin_headroom(&mut k.scan_flags, n, 64);
-            k.scan_flags.resize(n, 0);
+            k.scan_flags.clear(); reserve_twin_headroom(&mut k.scan_flags, n, 64); k.scan_flags.resize(n, 0);
             k.fits_stamp = None;
         }
         let has_ranged = !sel.is_empty() || !marks.is_empty();
@@ -584,11 +634,8 @@ impl RuntimeCore {
             }
         }
         if has_lifted { scan::prepare_lifted(self, tree_order); }
-        // Last paint's index of each node: identity reuse when `nodes_gen` is unchanged,
-        // else cursor advance + 1-step lookahead + suffix-only `by_id`.
-        let nodes_gen = self.tree.nodes_gen();
         let k = &mut self.paint.keep;
-        let same_topo = if k.prev_nodes_gen == Some(nodes_gen) && k.prev.len() == n {
+        let same_topo = if same_topo_known {
             debug_assert!(k.prev.iter().enumerate().all(|(i, r)| r.id == self.tree.nodes[i].id));
             if k.old_identity_len != Some(n) {
                 k.old.clear(); reserve_twin_headroom(&mut k.old, n, 64); k.old.extend(0..n as u32);
@@ -603,9 +650,13 @@ impl RuntimeCore {
             if struct_same { k.old_identity_len = Some(n); } else { k.end_nodes_gen = None; }
             struct_same
         };
-        scan::fill_fits(self);
-        let k = &mut self.paint.keep;
-        if !k.on {
+        let (prev_plain_own, prev_any_screen_box) = (k.prev_plain_own, k.prev_any_screen_box);
+        scan::fill_fits(self, clean_spans_ok && preserve_fits);
+        if !self.paint.keep.on {
+            let first_plain_own = (!has_lifted).then(|| scan::compute_plain_own(self)).flatten();
+            let k = &mut self.paint.keep;
+            k.prev_plain_own = first_plain_own;
+            k.same_topo.text_fill_gen_at_paint = text_fill_gen;
             if k.track_reasons {
                 k.record_begin_off(n, flying || !self.motion.flights().is_empty(), prev_key, key, retry_stamp_ok, true);
             }
@@ -613,13 +664,13 @@ impl RuntimeCore {
             k.prev_link_nodes = cur_links;
             return;
         }
+        let k = &mut self.paint.keep;
         scan::mark_focus_dirty(&self.tree, k, self.kbd.focus.path(), cur_focus_flags, cur_default_ring);
         scan::mark_links_dirty(&self.tree, k, cur_links);
         for f in &mut k.scan_flags { if (*f & SCAN_MOVED) != 0 { *f |= SCAN_LAYOUT_CAND; } }
         for id in &k.moved {
             if let Some(&i) = self.tree.node_index.get(id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }
         }
-        // One past each subtree, and whether each node is as it was.
         let reuse_end = same_topo && k.end_nodes_gen.is_some() && k.end_nodes_gen == k.prev_nodes_gen && k.end.len() == n;
         if !reuse_end {
             k.end.clear(); reserve_twin_headroom(&mut k.end, n, 64); k.end.resize(n, n as u32);
@@ -627,7 +678,18 @@ impl RuntimeCore {
         }
         k.own_at.clear(); reserve_twin_headroom(&mut k.own_at, n, 64);
         let scan_ctx = scan::prepare_scan_ctx(self);
-        for i in 0..n {
+        let fast_clean_own = (same_topo && reuse_end && clean_spans_ok && evicted_pages == 0 && !logging() && !scan_ctx.any_per_node_dynamic && !has_ranged && !has_lifted && !prev_any_screen_box && prev_plain_own.is_some() && prev_plain_own == scan_ctx.plain_own).then_some(scan_ctx.plain_own).flatten();
+        let (mut clean_idx, mut i) = (0usize, 0usize);
+        while i < n {
+            if let Some(default_own) = fast_clean_own
+                && let Some(&(cs, ce)) = self.paint.keep.same_topo.clean_spans.get(clean_idx)
+                && cs as usize == i
+            {
+                clean_idx += 1;
+                scan::finish_clean_span_fast(self, &scan_ctx, cs as usize, ce as usize, default_own);
+                i = ce as usize;
+                continue;
+            }
             let parent = self.tree.nodes[i].parent();
             let (own, fit) = scan::own_and_dynamic(self, &scan_ctx, i);
             let k = &mut self.paint.keep;
@@ -674,14 +736,22 @@ impl RuntimeCore {
                     }
                 }
             }
+            i += 1;
         }
         let k = &mut self.paint.keep;
         if !reuse_end { k.open.clear(); }
         k.end_nodes_gen = Some(nodes_gen);
+        k.prev_plain_own = (!has_lifted).then_some(scan_ctx.plain_own).flatten();
+        k.same_topo.text_fill_gen_at_paint = text_fill_gen;
         layout_shift::propagate_scan_flags(same_topo && reuse_end, &self.tree.nodes, &k.prev, &k.old, &k.end, &mut k.scan_flags);
-        self.paint.keep.global_miss_reason = None;
-        self.paint.keep.last_same_topo = same_topo;
-        self.paint.keep.last_evicted_pages = evicted_pages;
+        #[cfg(test)]
+        {
+            k.last_same_topo_fast = same_topo_known;
+            k.last_clean_span_fast = fast_clean_own.is_some();
+        }
+        k.global_miss_reason = None;
+        k.last_same_topo = same_topo;
+        k.last_evicted_pages = evicted_pages;
     }
 
     #[inline]
@@ -736,13 +806,12 @@ impl RuntimeCore {
             epoch: self.tree.nodes[i].epoch,
             up: self.tree.nodes[i].parent().map_or(0, |p| (i - p) as u32),
             end: 0,
-            inst: [self.instances.len() as u32; 2],
-            glyphs: 0,
-            extra_base: NONE,
+            inst_start: self.instances.len() as u32,
+            extra_base_and_slot: PaintRec::pack_extra_base_and_slot(EXTRA_NONE, capture_slot),
+            inst_len: 0,
             range_mask: 0,
-            flags: if (self.paint.keep.scan_flags[i] & SCAN_FITS) != 0 { REC_FLAG_FITS } else { 0 },
-            keep,
-            capture_slot,
+            flags: (if (self.paint.keep.scan_flags[i] & SCAN_FITS) != 0 { REC_FLAG_FITS } else { 0 })
+                | (if keep { REC_FLAG_KEEP } else { 0 }),
         };
         let k = &mut self.paint.keep;
         k.recs[i] = rec;
@@ -784,6 +853,8 @@ use layout_shift::swap_twin;
 
 #[cfg(test)]
 mod layout_shift_tests;
+#[cfg(test)]
+mod slack_text_tests;
 
 #[cfg(test)]
 #[path = "keep_tests.rs"]

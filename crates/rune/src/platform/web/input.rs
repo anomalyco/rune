@@ -323,6 +323,16 @@ impl Running {
             sync_click_through(&self.input.handle, capture, rects);
         }
     }
+    /// Synchronize the web focus proxy bounds and semantics (O(1) when `focus_at` is unchanged),
+    /// safe to run on `PoseOnly` retained-scroll and `LoopOnly` frames that skip full `sync_input`.
+    pub(super) fn sync_focus_a11y(&mut self) {
+        if self.in_canvas.manager.focused_slot().is_some() {
+            return;
+        }
+        if !self.input.document && let Some(focus) = self.app.rt().web_a11y_focus(&mut self.input.a11y) {
+            focus_a11y(&self.input.handle, focus);
+        }
+    }
     pub(super) fn sync_input(&mut self, focus: bool) {
         self.sync_click_through_state();
         if self.sync_focused_in_canvas_input(focus) { return; }
@@ -400,9 +410,7 @@ impl Running {
         );
         self.run_a11y_schedule(event);
         // An app's focus, for a reader: the browser's focus stays on the canvas or its text field.
-        if !self.input.document && let Some(focus) = self.app.rt().web_a11y_focus(&mut self.input.a11y) {
-            focus_a11y(&self.input.handle, focus);
-        }
+        self.sync_focus_a11y();
         // `Tx::announce`: the page's own live regions say it, as the native tree's announcer does.
         for (words, how) in self.app.rt_mut().host.announcement.drain_pending_for_cursor(&mut self.input.announced) {
             announce_a11y(&self.input.handle, &words, how == crate::LiveRegion::Assertive);

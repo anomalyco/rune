@@ -11,7 +11,7 @@ use super::grid::{
     FwdCursor, GRID_THRESHOLD, GridKind, HitGrids, RevCursor, SpatialGrid, find_rev_query,
 };
 use crate::present::{
-    FrameId, HitEntry, HitQuery, LayerContentKey, PresentBridge, PresentRect, PresentedFrame,
+    FrameId, HitEntry, HitQuery, PresentBridge, PresentRect, PresentedFrame,
     RetainedLayerContent, RetainedLayerId, RetainedTargetBinding, SceneGeneration, TargetId,
     TargetRegistry,
 };
@@ -57,9 +57,9 @@ fn snap_target(t: &RetainedTargetBinding) -> TargetSnap {
 }
 
 /// Cached local-space [`SpatialGrid`] over one [`RetainedLayerContent::targets`] slice, keyed by
-/// [`LayerContentKey`] so 120 Hz `PoseOnly` scroll ticks reuse the same grid without rebuilding.
+/// [`RetainedLayerId`] so 120 Hz `PoseOnly` scroll ticks and target-identical recaptures reuse the
+/// same grid without rebuilding.
 struct LayerTargetGrid {
-    key: LayerContentKey,
     targets_snap: Vec<TargetSnap>,
     origin_x: f32,
     origin_y: f32,
@@ -116,7 +116,6 @@ impl LayerTargetGrid {
             [x0, y0, x1, y1]
         });
         Some(Self {
-            key: content.key,
             targets_snap: content.targets.iter().map(snap_target).collect(),
             origin_x,
             origin_y,
@@ -125,9 +124,8 @@ impl LayerTargetGrid {
     }
 
     #[inline]
-    fn matches(&self, content: &RetainedLayerContent) -> bool {
-        self.key == content.key
-            && self.targets_snap.len() == content.targets.len()
+    fn matches_targets(&self, content: &RetainedLayerContent) -> bool {
+        self.targets_snap.len() == content.targets.len()
             && self
                 .targets_snap
                 .iter()
@@ -143,12 +141,12 @@ impl LayerTargetGrid {
     }
 }
 
-/// Soft cap before sweeping retired [`LayerContentKey`] grid entries out of `layer_grids`.
+/// Soft cap before sweeping retired [`RetainedLayerId`] grid entries out of `layer_grids`.
 const LAYER_GRID_SWEEP_CAP: usize = 32;
 
 /// Reusable cache of `(runs, prefix_targets)` keyed by `(frame_id, scene_gen, bridge_scene_gen,
 /// base_len, grid_seq)` so repeated point queries against the same frame allocate zero bytes,
-/// plus lazy local-space target grids keyed by [`LayerContentKey`] across 120 Hz `PoseOnly` ticks.
+/// plus lazy local-space target grids keyed by [`RetainedLayerId`] across 120 Hz `PoseOnly` ticks.
 #[derive(Default)]
 pub(super) struct PresentedRunCache {
     stamp: Option<PresentedRunStamp>,
@@ -156,7 +154,7 @@ pub(super) struct PresentedRunCache {
     pub(super) prefix_targets: Vec<usize>,
     pub(super) total_targets: usize,
     index_map: FxHashMap<RetainedLayerId, usize>,
-    layer_grids: FxHashMap<LayerContentKey, Option<LayerTargetGrid>>,
+    layer_grids: FxHashMap<RetainedLayerId, Option<LayerTargetGrid>>,
     layer_grids_gen: u64,
     #[cfg(test)]
     pub(super) rebuilds: usize,
@@ -180,7 +178,7 @@ impl PresentedRunCache {
             .saturating_add(
                 self.layer_grids
                     .capacity()
-                    .saturating_mul(size_of::<(LayerContentKey, Option<LayerTargetGrid>)>() + 1),
+                    .saturating_mul(size_of::<(RetainedLayerId, Option<LayerTargetGrid>)>() + 1),
             )
             .saturating_add(layer_grid_heap)
     }
@@ -194,18 +192,18 @@ impl PresentedRunCache {
             live_eligible += 1;
             let fresh = self
                 .layer_grids
-                .get(&content.key)
-                .is_some_and(|slot| slot.as_ref().is_none_or(|g| g.matches(content)));
+                .get(&content.layer_id)
+                .is_some_and(|slot| slot.as_ref().is_some_and(|g| g.matches_targets(content)));
             if !fresh {
                 let built = LayerTargetGrid::build(content);
                 #[cfg(test)]
                 if built.is_some() {
                     self.layer_grid_rebuilds += 1;
                 }
-                self.layer_grids.insert(content.key, built);
+                self.layer_grids.insert(content.layer_id, built);
             }
         }
-        // Evict retired `LayerContentKey` entries in O(L) only when stale keys exist and either
+        // Evict retired `RetainedLayerId` entries in O(L) only when stale ids exist and either
         // `layer_grids` grew past `LAYER_GRID_SWEEP_CAP` or `bridge.scene_gen()` advanced.
         let scene_gen = bridge.scene_gen().0;
         let scene_advanced = self.layer_grids_gen != scene_gen;
@@ -217,11 +215,11 @@ impl PresentedRunCache {
                 self.layer_grids.clear();
             } else if bridge.contents.len() <= 16 {
                 self.layer_grids
-                    .retain(|&key, _| bridge.contents.iter().any(|c| c.key == key));
+                    .retain(|&id, _| bridge.contents.iter().any(|c| c.layer_id == id));
             } else {
-                let live_keys: rustc_hash::FxHashSet<LayerContentKey> =
-                    bridge.contents.iter().map(|c| c.key).collect();
-                self.layer_grids.retain(|key, _| live_keys.contains(key));
+                let live_ids: rustc_hash::FxHashSet<RetainedLayerId> =
+                    bridge.contents.iter().map(|c| c.layer_id).collect();
+                self.layer_grids.retain(|id, _| live_ids.contains(id));
             }
         }
     }
@@ -229,9 +227,9 @@ impl PresentedRunCache {
     #[inline]
     fn layer_grid_for(&self, content: &RetainedLayerContent) -> Option<&LayerTargetGrid> {
         self.layer_grids
-            .get(&content.key)
+            .get(&content.layer_id)
             .and_then(|slot| slot.as_ref())
-            .filter(|g| g.matches(content))
+            .filter(|g| g.matches_targets(content))
     }
 
     #[inline]

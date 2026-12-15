@@ -450,7 +450,7 @@ fn pack_once(cap: &Runecap, expected_total_len: usize) -> Result<Vec<u8>, Captur
     out[28..32].copy_from_slice(&(cap.semantic_deltas.len() as u32).to_le_bytes());
     // [32..36] reserved = 0.
 
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = rune_core::blake3::Hasher::new();
     hasher.update(&out[0..36]);
     hasher.update(&out[RUNECAP_HEADER_LEN..]);
     let digest = hasher.finalize();

@@ -607,7 +607,8 @@ pub fn resolve_stage_root(app: &Path, updates_dir: &Path, app_slug: &str) -> Pat
 
 /// O(1) receipt-backed pre-handoff check (zero subprocesses): confirms `ready_dir` is `0700`
 /// user-owned, `(dev, ino, size, ctime_nsec)` matches `expected`, and `Info.plist` (XML or
-/// binary `bplist00`) carries `(expected_bundle_id, expected_version)`.
+/// binary `bplist00`) carries `(expected_bundle_id, expected_version)` under
+/// [`super::bundle::DEFAULT_VERSION_KEY`].
 pub fn verify_quick_stage(
     ready_dir: &Path,
     app: &Path,
@@ -615,6 +616,27 @@ pub fn verify_quick_stage(
     expected: Option<StagedMeta>,
     expected_bundle_id: &str,
     expected_version: &str,
+) -> Result<(), String> {
+    verify_quick_stage_with_key(
+        ready_dir,
+        app,
+        exe_rel,
+        expected,
+        expected_bundle_id,
+        expected_version,
+        super::bundle::DEFAULT_VERSION_KEY,
+    )
+}
+
+/// Like [`verify_quick_stage`], reading the staged bundle version from `version_key`.
+pub fn verify_quick_stage_with_key(
+    ready_dir: &Path,
+    app: &Path,
+    exe_rel: &Path,
+    expected: Option<StagedMeta>,
+    expected_bundle_id: &str,
+    expected_version: &str,
+    version_key: &str,
 ) -> Result<(), String> {
     let Some(expected) = expected else {
         return Err("staged bundle has no O(1) metadata receipt".to_owned());
@@ -630,7 +652,7 @@ pub fn verify_quick_stage(
     if actual != expected {
         return Err("staged bundle inode, size, or ctime changed since verification".to_owned());
     }
-    let (id, version) = super::bundle::read_plist_identity(app)?;
+    let (id, version) = super::bundle::read_plist_identity_with_key(app, version_key)?;
     if id != expected_bundle_id {
         return Err(format!(
             "staged Info.plist bundle ID {id} did not match {expected_bundle_id}"

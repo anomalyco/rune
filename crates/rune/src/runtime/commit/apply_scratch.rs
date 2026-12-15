@@ -222,7 +222,7 @@ pub(in crate::runtime) enum VirtualScrollOwner {
     /// this nearest enclosing viewport.
     Single {
         list_id: NodeId,
-        list_path: Rc<str>,
+        list_path: types::NodePath,
     },
     /// Multiple direct virtual lists, a nested virtual list sharing this viewport, or a
     /// `virtual_items` container sit beneath this scroll viewport (fail-closed against `PoseOnly`).
@@ -426,14 +426,14 @@ impl RuntimeCore {
                         saw_resolved_ancestor = true;
                         match owners.entry(sid) {
                             std::collections::hash_map::Entry::Vacant(e) => {
-                                let rc = ln
-                                    .path
-                                    .as_rc()
-                                    .cloned()
-                                    .unwrap_or_else(|| Rc::from(list_path.as_str()));
+                                let path = if !ln.path.is_empty() {
+                                    ln.path.clone()
+                                } else {
+                                    types::NodePath::from(list_path.as_str())
+                                };
                                 e.insert(VirtualScrollOwner::Single {
                                     list_id,
-                                    list_path: rc,
+                                    list_path: path,
                                 });
                             }
                             std::collections::hash_map::Entry::Occupied(mut e) => {
@@ -521,7 +521,7 @@ pub(in crate::runtime) fn clear_old_nodes(
                 debug_assert!(
                     stub.is_moved_stub()
                         && stub.path.is_empty()
-                        && stub.path.as_rc().is_none()
+                        && stub.path.ptr_addr().is_none()
                         && stub.key.is_none()
                         && stub.text().is_none()
                         && stub.text_layout().is_none()
@@ -592,7 +592,7 @@ pub(in crate::runtime::commit) struct OffsetApply {
 
 impl RuntimeCore {
     /// Updates `prop::OFFSET` (including sequence resting lift, row-reorder slides, and landing
-    /// holds) and returns `(sequence_rest, sequence_playing)` for the rotation pass.
+    /// holds) and returns `(sequence_rest, rotation_playing)` for the rotation pass.
     pub(in crate::runtime::commit) fn apply_node_offset(
         &mut self,
         node: &Node,
@@ -602,20 +602,26 @@ impl RuntimeCore {
     ) -> (Option<rune_motion::Beat>, bool) {
         let shift = node.vis.offset;
         // A moving sequence plays on top of `El::offset` and `El::rotate`; between plays they
-        // aim at its resting pose so a change still springs (`step_loops_into_scene`). While
-        // the sequence actively plays, `step_loops_into_scene` owns both channels so an
+        // aim at its resting pose so a change still springs (`step_loops_into_scene`). While a
+        // moving sequence or a non-icon `Rotation` / `RotationPaced` loop actively plays,
+        // `step_loops_into_scene` owns `prop::ROTATION` (and `prop::OFFSET` for sequences) so an
         // unrelated commit doesn't start a spring back toward `rest`.
         let sequence_rest = match node.looping.as_deref().map(|l| l.kind) {
             Some(rune_motion::LoopKind::Sequence(q)) if q.moves() => Some(q.rest()),
             _ => None,
         };
-        let sequence_playing = sequence_rest.is_some()
+        let non_icon_rotation_loop = node.vis.icon.is_none()
+            && matches!(
+                node.looping.as_deref().map(|l| l.kind),
+                Some(rune_motion::LoopKind::Rotation | rune_motion::LoopKind::RotationPaced { .. })
+            );
+        let rotation_playing = (sequence_rest.is_some() || non_icon_rotation_loop)
             && !node.looping.as_deref().is_some_and(|l| l.held(self.reduced_motion))
             && self.motion.loop_active(p.id, self.scene.store().node_time(p.id));
         if p.tracing && !p.first && p.was_present && !p.was_exiting && node.instant_changes() && !p.riding {
-            self.note_landed_transforms(node, sequence_rest.map(|b| (b.translate, b.rotate)), sequence_playing, p.reorder_jump);
+            self.note_landed_transforms(node, sequence_rest.map(|b| (b.translate, b.rotate)), rotation_playing, p.reorder_jump);
         }
-        if (node.looping.is_none() || (sequence_rest.is_some() && !sequence_playing))
+        if (node.looping.is_none() || (sequence_rest.is_some() && !rotation_playing))
             && !node.live.iter().any(|b| b.property == crate::live::Property::Offset)
             && (shift != [0.0; 2] || p.reorder_jump != 0.0 || (p.was_present && self.scene.store().has(p.id, prop::OFFSET)))
         {
@@ -658,7 +664,7 @@ impl RuntimeCore {
             if slid.is_empty() { slid.resize(p.node_count, false); }
             slid[p.idx] = true;
         }
-        (sequence_rest, sequence_playing)
+        (sequence_rest, rotation_playing)
     }
 }
 

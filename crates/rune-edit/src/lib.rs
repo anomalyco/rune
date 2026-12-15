@@ -55,6 +55,8 @@ pub use caret_motion::{
 pub use commands::{EditCmd, KeyCommands};
 #[doc(hidden)]
 pub use direction_keys::{DirChord, step_dir_chord};
+#[doc(hidden)]
+pub use display::PreeditDisplay;
 pub use display_map::{DisplayMap, DisplaySpan};
 pub use drag::DraggedSlice;
 #[doc(hidden)]

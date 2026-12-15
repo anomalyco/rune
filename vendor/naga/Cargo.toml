@@ -45,15 +45,12 @@ all-features = true
 arbitrary = [
     "dep:arbitrary",
     "bitflags/arbitrary",
-    "half/arbitrary",
-    "half/std",
     "naga-types/arbitrary",
 ]
 default = []
 deserialize = [
     "dep:serde",
     "bitflags/serde",
-    "half/serde",
     "hashbrown/serde",
     "naga-types/deserialize",
 ]
@@ -68,7 +65,6 @@ msl-out-if-target-apple = []
 serialize = [
     "dep:serde",
     "bitflags/serde",
-    "half/serde",
     "hashbrown/serde",
     "naga-types/serialize",
 ]
@@ -110,11 +106,6 @@ version = "1"
 version = "0.13"
 default-features = false
 
-[dependencies.half]
-version = "2.5"
-features = ["num-traits"]
-default-features = false
-
 [dependencies.hashbrown]
 version = "0.17"
 features = [
@@ -139,6 +130,7 @@ version = "30.0.0"
 
 [dependencies.num-traits]
 version = "0.2.16"
+features = ["libm"]
 default-features = false
 
 [dependencies.once_cell]
@@ -233,9 +225,6 @@ default-features = false
 
 [dev-dependencies.walkdir]
 version = "2.3"
-
-[build-dependencies.cfg_aliases]
-version = "0.2.2"
 
 [lints.clippy]
 alloc_instead_of_core = "warn"

@@ -528,3 +528,60 @@ fn android_bitmap_bounds_within_limit_rejects_zero_negative_and_oversized() {
     assert!(!bitmap_bounds_within_limit(1, max + 1));
     assert!(!bitmap_bounds_within_limit(i32::MAX, i32::MAX));
 }
+
+#[test]
+fn android_thread_name_modified_utf8_encoding_and_truncation() {
+    use super::android_format::encode_modified_utf8_thread_name;
+
+    let encode = |raw: &[u8; 16]| -> Option<Vec<u8>> {
+        let mut out = [0xAAu8; 32];
+        let ptr = encode_modified_utf8_thread_name(raw, &mut out)?;
+        assert_eq!(ptr, out.as_mut_ptr().cast());
+        let nul = out
+            .iter()
+            .position(|&b| b == 0)
+            .expect("encoded name must be NUL-terminated");
+        Some(out[..nul].to_vec())
+    };
+    let comm = |src: &[u8]| -> [u8; 16] {
+        let mut buf = [0u8; 16];
+        let n = src.len().min(buf.len());
+        buf[..n].copy_from_slice(&src[..n]);
+        buf
+    };
+
+    // Pure ASCII, 15-byte max, empty -> None, non-NUL 16-byte clamp.
+    assert_eq!(encode(&comm(b"notify-worker")), Some(b"notify-worker".to_vec()));
+    assert_eq!(encode(&comm(b"0123456789abcde")), Some(b"0123456789abcde".to_vec()));
+    assert_eq!(encode(&[0u8; 16]), None);
+    assert_eq!(encode(&[b'z'; 16]), Some(vec![b'z'; 15]));
+
+    // Mid-2-byte, mid-3-byte, and mid-4-byte UTF-8 kernel truncation at byte 15.
+    let mut mid2 = [0u8; 16];
+    mid2[..14].copy_from_slice(b"notify-worker-");
+    mid2[14] = 0xC3;
+    assert_eq!(encode(&mid2), Some(b"notify-worker-".to_vec()));
+
+    let mut mid3 = [0u8; 16];
+    mid3[..13].copy_from_slice(b"notify-queue-");
+    mid3[13..15].copy_from_slice(&[0xE2, 0x80]);
+    assert_eq!(encode(&mid3), Some(b"notify-queue-".to_vec()));
+
+    let mut mid4 = [0u8; 16];
+    mid4[..12].copy_from_slice(b"notify-task-");
+    mid4[12..15].copy_from_slice(&[0xF0, 0x9F, 0xA6]);
+    assert_eq!(encode(&mid4), Some(b"notify-task-".to_vec()));
+
+    // Supplementary 4-byte emoji -> 6-byte CESU-8 surrogate pairs, zero 0xF0.. bytes.
+    const CRAB_CESU8: [u8; 6] = [0xED, 0xA0, 0xBE, 0xED, 0xB6, 0x80];
+    let mut expected = CRAB_CESU8.to_vec();
+    expected.extend_from_slice(b"-worker");
+    let crab_worker = encode(&comm("🦀-worker".as_bytes())).expect("emoji worker should encode");
+    assert_eq!(crab_worker, expected);
+    assert!(!crab_worker.iter().any(|&b| b >= 0xF0));
+
+    let three = encode(&comm("🦀🦀🦀".as_bytes())).expect("three emojis should encode");
+    assert_eq!(three.len(), 18);
+    assert_eq!(three, [CRAB_CESU8, CRAB_CESU8, CRAB_CESU8].concat());
+    assert!(!three.iter().any(|&b| b >= 0xF0));
+}

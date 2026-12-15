@@ -358,7 +358,7 @@ impl RuntimeCore {
         let (list, index) = self.resolve_virtual_row(None, key)?;
         let v = *self.tree.node_index.get(self.tree.path_ids.get(list.scroll_path.as_str())?)?;
         let mid = if center { list.item_extent_f64(index) * 0.5 } else { 0.0 };
-        Some((v, (f64::from(list.top) + f64::from(list.pad_top) + list.prefix(index) + mid - at).max(0.0)))
+        Some((v, (list.top + f64::from(list.pad_top) + list.prefix(index) + mid - at).max(0.0)))
     }
 
     /// Picks the target vertical scroll container for a system "scroll to top" gesture (such as
@@ -430,11 +430,11 @@ impl RuntimeCore {
         let moving = stack.moving || !stack.closing.is_empty();
         let path = &self.tree.nodes[i].path;
         let owned = self.scroll.requests.owns(path);
-        let view_bottom = self.tree.nodes[i].target[3];
+        let (view_bottom, end_pad) = (self.tree.nodes[i].target[3], f64::from(self.scroll_end_inset_y(i)));
         let end = self.scroll_children(i)
-            .map(|k| f64::from(self.tree.nodes[k].target[3] - view_bottom) + self.virtual_omitted_under(k, path))
+            .map(|k| f64::from(self.tree.nodes[k].target[3] - view_bottom) + self.virtual_omitted_under(k, path) + end_pad)
             .reduce(f64::max)
-            .unwrap_or_else(|| f64::from(self.tree.nodes[c].target[3] - view_bottom) + self.virtual_omitted_under(c, path))
+            .unwrap_or_else(|| f64::from(self.tree.nodes[c].target[3] - view_bottom) + self.virtual_omitted_under(c, path) + end_pad)
             .max(0.0);
         let held = self.reduced_motion || owned;
         let st = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id)?;
@@ -586,10 +586,10 @@ impl ScrollState {
         if self.pinned() || matches!(self.mode, ScrollMode::Glide { to: GlideTo::Bottom, .. }) {
             let _ = mode::step(&mut self.mode, mode::Event::Rest);
             self.spring = None;
-        } else if let ScrollMode::Glide { to, .. } = &mut self.mode
-            && let GlideTo::Offset(y) = *to
-        {
+        } else if let ScrollMode::Glide { to, .. } = &mut self.mode && let GlideTo::Offset(y) = *to {
             *to = GlideTo::OffsetDetached(y);
+        } else if let ScrollMode::Wheel { curve, .. } = &mut self.mode {
+            curve.release_pin();
         }
         self.let_down = true;
     }

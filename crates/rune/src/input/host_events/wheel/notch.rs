@@ -41,14 +41,16 @@ pub(crate) fn decode_web_wheel_meta(buf: &[f64; 5]) -> Option<WebWheelMeta> {
 
 /// Result of classifying a browser `DOM_DELTA_PIXEL` event as a discrete mouse-wheel notch.
 ///
-/// `ticks` carries the signed integer vertical notch count (`0.0` for horizontal-only notches)
-/// only when it is uniquely determined across all plausible `(os_scale, browser_zoom)`
-/// factorizations of `window.devicePixelRatio`, and `None` when multiple integer notch counts
-/// remain consistent (while still classifying the event as discrete for smooth `WheelEase`).
+/// `ticks` and `ticks_x` carry the signed integer vertical and horizontal notch counts (`0.0`
+/// on the inactive axis) only when the integer notch count is uniquely determined across all
+/// plausible `(os_scale, browser_zoom)` factorizations of `window.devicePixelRatio`, and both
+/// are `None` when multiple integer notch counts remain consistent (while still classifying the
+/// event as discrete for smooth `WheelEase`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) struct WebNotch {
     pub ticks: Option<f32>,
+    pub ticks_x: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,9 +172,10 @@ fn is_plausible_discrete_step_dips(ad: f64, ai: f64, is_mac: bool) -> bool {
 /// formula, a zoom-invariant plausible discrete step distance per tick, and at least one matching
 /// `(os_scale, browser_zoom)` factorization of `scale`.
 ///
-/// Returns `Some(WebNotch { ticks })` when discrete (`ticks = Some(±k)` when uniquely determined
-/// across all plausible OS/zoom pairs, `Some(0.0)` for horizontal-only notches, or `None` when
-/// multiple notch counts remain consistent), or `None` to keep the event pixel-precise.
+/// Returns `Some(WebNotch { ticks, ticks_x })` when discrete (with `Some(±k)` on the active
+/// axis and `Some(0.0)` on the inactive axis when uniquely determined across all plausible
+/// OS/zoom pairs, or both `None` when multiple notch counts remain consistent), or `None` to
+/// keep the event pixel-precise.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn web_pixel_delta_notch(
     delta: MouseScrollDelta,
@@ -288,13 +291,16 @@ pub(crate) fn web_pixel_delta_notch(
             }
         }
     }
-    let ticks = if meta.delta_y == 0.0 {
-        Some(0.0)
-    } else if let UniqueK::One(k) = unique {
-        let sign = if wdy < 0.0 { -1.0 } else { 1.0 };
-        Some(clean_zero(sign * (k as f32)))
-    } else {
-        None
+    let (ticks, ticks_x) = match unique {
+        UniqueK::One(k) if meta.delta_y != 0.0 => {
+            let sign_y = if wdy < 0.0 { -1.0 } else { 1.0 };
+            (Some(clean_zero(sign_y * (k as f32))), Some(0.0))
+        }
+        UniqueK::One(k) => {
+            let sign_x = if wdx < 0.0 { -1.0 } else { 1.0 };
+            (Some(0.0), Some(clean_zero(sign_x * (k as f32))))
+        }
+        UniqueK::None | UniqueK::Ambiguous => (None, None),
     };
-    Some(WebNotch { ticks })
+    Some(WebNotch { ticks, ticks_x })
 }

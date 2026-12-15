@@ -1,0 +1,1 @@
+- **Editing a single pending line in a large document now splices in place instead of rebuilding the full paragraph list.** Typing, deleting, wrapping, or splitting a 1-line waiting record in `rune-text` reuses the existing paragraph buffer and preserves spare capacity across subsequent lazy fills while clearing lazy state automatically when the last pending line is resolved.

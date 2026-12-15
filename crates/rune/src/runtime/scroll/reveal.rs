@@ -557,8 +557,9 @@ impl RuntimeCore {
                 })
                 .unwrap_or((f64::from(laid_top), f64::from(laid_h)));
             let origin = self.virtual_layout_origin_between(i, s);
+            let end_pad = f64::from(self.scroll_end_inset_y(s));
             let laid_end = self.scroll_children(s)
-                .map(|c| f64::from(self.tree.nodes[c].target[3] - parent.target[1]) + self.virtual_omitted_under(c, &parent.path))
+                .map(|c| f64::from(self.tree.nodes[c].target[3] - parent.target[1]) + self.virtual_omitted_under(c, &parent.path) + end_pad)
                 .reduce(f64::max)
                 .unwrap_or(0.0);
             Some((parent.path.to_string(), top + origin, height, f64::from(parent.local.h), f64::from(laid_top) + origin, f64::from(laid_h), laid_end))
@@ -566,9 +567,12 @@ impl RuntimeCore {
             let (v, index) = self.resolve_virtual_row(scope, key)?;
             if v.horizontal { return None; }
             estimated = true;
-            let top = f64::from(v.top) + f64::from(v.pad_top) + v.item_offset(index);
+            let top = v.top + f64::from(v.pad_top) + v.item_offset(index);
             let height = v.item_extent_f64(index);
-            let end = f64::from(v.top) + f64::from(v.pad_top) + v.prefix(v.row_count()) + f64::from(v.pad_bottom);
+            let vp_end = self.tree.path_ids.get(v.scroll_path.as_str())
+                .and_then(|id| self.tree.node_index.get(id))
+                .map_or(0.0, |&s_idx| f64::from(self.scroll_end_inset_y(s_idx)));
+            let end = v.top + f64::from(v.pad_top) + v.prefix(v.row_count()) + f64::from(v.pad_bottom) + vp_end;
             Some((v.scroll_path.clone(), top, height, f64::from(v.viewport), top, height, end))
         });
         let (path, top, height, viewport, laid_top, laid_h, laid_end) = geometry?;

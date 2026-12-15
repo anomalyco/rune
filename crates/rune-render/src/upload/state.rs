@@ -413,13 +413,15 @@ impl Uploads {
         }
     }
 
-    /// Frees retained oversized staging chunks and trims idle normal chunks to the warm floor.
+    /// Frees retained oversized staging chunks and trims idle normal chunks (dropping the final
+    /// `128 KiB` idle chunk on devices with `uses_shared_textures`).
     pub fn trim_oversized(&self) {
+        let shared = self.device.as_ref().is_some_and(rune_gpu::uses_shared_textures);
         if let Some(staging) = &self.staging {
-            staging.trim_oversized();
+            staging.trim_oversized_for(shared);
         }
         if let Some(frame_writes) = &self.frame_writes {
-            frame_writes.trim_oversized();
+            frame_writes.trim_oversized_for(shared);
         }
     }
 

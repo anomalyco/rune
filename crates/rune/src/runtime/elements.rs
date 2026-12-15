@@ -252,8 +252,9 @@ impl RuntimeCore {
     /// window: scaled and turned as its children draw.
     pub(crate) fn content_to_window(&self, i: usize, v: [f32; 2]) -> [f32; 2] {
         let Some(h) = self.paint.inh_scratch.get(i) else { return v };
-        let [x, y] = v.map(|c| c * h.scale);
-        match h.turn.checked_sub(1).and_then(|k| self.paint.turn_scratch.get(k as usize)) {
+        let m = self.paint.inh_mod_of(h);
+        let [x, y] = v.map(|c| c * m.scale);
+        match m.turn.checked_sub(1).and_then(|k| self.paint.turn_scratch.get(k as usize)) {
             Some(t) => {
                 let [wx, wy] = t.map_vector_f64([f64::from(x), f64::from(y)]);
                 [wx as f32, wy as f32]
@@ -266,9 +267,10 @@ impl RuntimeCore {
     /// past `2^24` points for accessibility transforms and bounds.
     pub(crate) fn content_to_window_f64(&self, i: usize, v: [f64; 2]) -> [f64; 2] {
         let Some(h) = self.paint.inh_scratch.get(i) else { return v };
-        let k = f64::from(h.scale);
+        let m = self.paint.inh_mod_of(h);
+        let k = f64::from(m.scale);
         let [x, y] = [v[0] * k, v[1] * k];
-        match h.turn.checked_sub(1).and_then(|t_idx| self.paint.turn_scratch.get(t_idx as usize)) {
+        match m.turn.checked_sub(1).and_then(|t_idx| self.paint.turn_scratch.get(t_idx as usize)) {
             Some(t) => t.map_vector_f64([x, y]),
             None => [x, y],
         }
@@ -290,7 +292,7 @@ impl RuntimeCore {
     }
 
     /// Per-viewport vertical scroll snapshots for `motion_gate` recording.
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     #[inline]
     pub(crate) fn scroll_samples(&self) -> Vec<crate::motion_gate::check::ScrollSample> {
         self.rich_scroll_samples()
@@ -398,7 +400,7 @@ impl RuntimeCore {
                         let in_place = self.tree.nodes[j].vis.flight_in_place && !is_launch;
                         lifted = Some(parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or((1.0, 0), |h| {
                             let c = self.paint.inh_cold_of(h);
-                            (if is_launch { c.still.0 } else { c.held.0 }, if in_place { h.turn } else { 0 })
+                            (if is_launch { c.still.0 } else { c.held.0 }, if in_place { self.paint.inh_mod_of(h).turn } else { 0 })
                         }));
                     }
                     steps += 1;
@@ -480,7 +482,7 @@ impl RuntimeCore {
                     effective_fill: self.effective_surface_fill(i),
                     border_color: (n.vis.border_width() > 0.0).then(|| self.color(n.id, P_BORDER, n.vis.border())),
                     text_color: paint_tracks::text_color(n)
-                        .map(|c| paint_tracks::group_tint(n, self.color(n.id, P_TEXT, c), group_lit(&self.scene, n, self.paint.inh_scratch.get(i).map_or(0.0, |h| h.group)))),
+                        .map(|c| paint_tracks::group_tint(n, self.color(n.id, P_TEXT, c), group_lit(&self.scene, n, self.paint.inh_scratch.get(i).map_or(0.0, |h| self.paint.inh_mod_of(h).group)))),
                     text_style: n.text_spec().map(|spec| {
                         let family = if secure {
                             self.text.resolved_family(spec.style.family)
@@ -722,7 +724,7 @@ impl RuntimeCore {
             rotation: self.scene.presented(n.id).map_or(n.vis.rotate, |p| p.transform.rotate),
             rotate_y: presented_rotate_y(&self.scene, n),
             rotate_x: presented_rotate_x(&self.scene, n),
-            scale: self.paint.inh_scratch.get(i)?.scale,
+            scale: self.paint.inh_mod_of(self.paint.inh_scratch.get(i)?).scale,
             shadows,
             moving,
         })

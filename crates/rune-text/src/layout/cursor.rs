@@ -6,10 +6,10 @@ use crate::*;
 mod selection;
 
 #[cfg(test)]
-pub(crate) use selection::take_range_box_line_visits;
+pub(crate) use selection::{take_range_box_cluster_visits, take_range_box_line_visits};
 pub(crate) use selection::{
-    clamp_adjacent_line_overlaps_by, for_each_pill_box, for_each_pill_box_with_lookup,
-    range_boxes_unclamped,
+    RangeBoxCache, clamp_adjacent_line_overlaps_by, for_each_pill_box,
+    for_each_pill_box_with_lookup, range_boxes_unclamped,
 };
 #[doc(hidden)]
 pub use selection::{range_boxes, space_ahead, visual_step};
@@ -384,11 +384,15 @@ fn cursor_from_point_on_line(layout: &Layout<Ink>, line_ix: usize, line: parley:
     let (m, r) = (line.metrics(), line.text_range());
     // Trailing empty line (e.g. after a final `\n`, or an empty layout): match Parley's
     // `Cursor::from_point` EOF `Affinity::Downstream` rather than `from_byte_index`'s `Upstream`.
-    let line_has_no_content = !line
-        .items()
-        .any(|it| matches!(it, PositionedLayoutItem::InlineBox(_)))
-        && line.runs().all(|run| run.visual_clusters().next().is_none());
-    if r.start == r.end && line_has_no_content && line_ix + 1 == layout.len() {
+    // Guard the `items()` / `runs()` scan behind `r.start == r.end && line_ix + 1 == layout.len()`
+    // so non-empty and non-final lines short-circuit on two integer comparisons.
+    if r.start == r.end
+        && line_ix + 1 == layout.len()
+        && !line
+            .items()
+            .any(|it| matches!(it, PositionedLayoutItem::InlineBox(_)))
+        && line.runs().all(|run| run.visual_clusters().next().is_none())
+    {
         return Cursor::from_point(layout, 0.0, f32::INFINITY);
     }
     if layout.inline_boxes().next().is_some() {

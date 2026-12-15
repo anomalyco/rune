@@ -1,15 +1,15 @@
 //! Feeds an attached [`Rewind`](crate::rewind::Rewind) each frame: every keyed or trace-named
 //! element on screen, its drawn rect and opacity (ancestors included).
 
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 use std::mem::size_of;
 
 use super::*;
 
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 const UNRESOLVED_SLOT: u32 = u32::MAX;
 
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[derive(Clone, Copy)]
 struct RewindTargetSlot {
     node_idx: u32,
@@ -20,7 +20,7 @@ struct RewindTargetSlot {
     was_seen: bool,
 }
 
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[derive(Default)]
 pub(super) struct RewindTargetCache {
     valid: bool,
@@ -46,7 +46,7 @@ pub(super) struct RewindTargetCache {
     delta_fast_frames: u64,
 }
 
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 impl RewindTargetCache {
     #[inline]
     pub(super) fn invalidate(&mut self) {
@@ -143,7 +143,7 @@ impl RewindTargetCache {
     }
 }
 
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 impl tracks::MotionState {
     #[cfg(test)]
     pub(in crate::runtime) fn rewind_cache_stats(&self) -> (u64, u64, u64, u64) {
@@ -509,7 +509,7 @@ impl tracks::MotionState {
     }
 }
 
-#[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 impl tracks::MotionState {
     #[inline(always)]
     pub(crate) fn record_rewind(

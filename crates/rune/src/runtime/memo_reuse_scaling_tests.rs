@@ -41,7 +41,7 @@ fn stub_node(id: u64) -> Node {
         flags,
         parent_idx: types::ParentIdx::NONE,
         role_tag: crate::el::RoleTag::GROUP,
-        vis_flags: crate::el::VisualFlags::default(),
+        vis_flags: crate::el::VisualFlags::default(), layout_flags: Default::default(),
         hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
         motion_idx: types::NodeTables::DEFAULT_MOTION,
         inset_idx: types::NodeTables::ZERO_INSET,

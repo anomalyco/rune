@@ -88,9 +88,37 @@ impl RuntimeCore {
     /// How tall growth row `id` can be, in its own points, before its bottom passes the bottom
     /// of its clip (a scroll's viewport, the window), from where and how big it last drew
     /// (`El::fold_glide`); unbounded before it draws.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::runtime) fn fold_limit(&self, id: NodeId, hint: usize, held: bool, last: &mut paint_tracks::Finder) -> f32 {
+        self.fold_limit_with(id, hint, held, None, last)
+    }
+
+    /// Commit-time variant of [`Self::fold_limit`] that inspects the incoming `nodes` tree and
+    /// target height `target_h` when checking whether an opening from rest is held above by an
+    /// active `Keep` (matching `ride_from_end` in `fold_hold.rs`).
+    pub(in crate::runtime) fn fold_limit_for(
+        &self,
+        nodes: &[Node],
+        c: usize,
+        j: usize,
+        target_h: f32,
+        held: bool,
+        last: &mut paint_tracks::Finder,
+    ) -> f32 {
+        self.fold_limit_with(nodes[j].id, j, held, Some((nodes, c, j, target_h)), last)
+    }
+
+    fn fold_limit_with(
+        &self,
+        id: NodeId,
+        hint: usize,
+        held: bool,
+        incoming: Option<(&[Node], usize, usize, f32)>,
+        last: &mut paint_tracks::Finder,
+    ) -> f32 {
         if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() { return f32::INFINITY; }
-        let Some(h) = self.motion.grows.get(&id).map(|g| g.h).filter(|&h| h > 0.5) else { return f32::INFINITY };
+        let Some(g) = self.motion.grows.get(&id).filter(|g| g.h > 0.5) else { return f32::INFINITY };
+        let h = g.h;
         // During `apply`, `self.tree.nodes` holds the previous commit (matching `paint.drawn`)
         // while `self.tree.node_index` already indexes the incoming `nodes`. Probe `hint` first to
         // stay O(1) without forcing `last`'s map build on in-step commits, then use `last`.
@@ -109,13 +137,51 @@ impl RuntimeCore {
                 .any(|a| self.tree.nodes[a].growth.is_some());
             if nested || enclosing { return f32::INFINITY; }
             // `ride_from_end` already bounds pinned opening sweeps via `Stage::RideTo`; shutting or
-            // reversing a bottom-pinned fold must never cut `g.h` at `dt = 0`.
+            // reversing a bottom-pinned fold must never cut `g.h` at `dt = 0`. When an active `Keep`
+            // at or above this fold in the incoming tree will unpin `ride_from_end` on an opening
+            // from rest, keep the viewport clip limit so the fold stops past the viewport edge.
             let pinned_scroll = std::iter::successors(self.tree.nodes[i].parent(), |&a| self.tree.nodes[a].parent())
                 .find(|&a| self.tree.nodes[a].scroll.is_some() && self.tree.nodes[a].scroll_axes.y())
                 .is_some_and(|a| {
-                    self.tree.nodes[a].scroll.is_some_and(|sp| sp.stick_bottom)
+                    let pinned = self.tree.nodes[a].scroll.is_some_and(|sp| sp.stick_bottom)
                         && self.scroll.scrolls.get(&self.tree.nodes[a].id)
-                            .is_some_and(|st| st.pinned() && st.slack.height() == 0.0)
+                            .is_some_and(|st| st.pinned() && st.slack.height() == 0.0);
+                    if !pinned {
+                        return false;
+                    }
+                    let held_above = incoming.is_some_and(|(nodes, c, j, target_h)| {
+                        target_h > g.target + 1e-4
+                            && target_h > g.h + 1e-4
+                            && !g.shut()
+                            && g.lift() <= 1.0 / 64.0
+                            && g.give.is_none()
+                            && std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
+                                .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
+                                .is_some_and(|s| {
+                                    let viewport = &nodes[s].path;
+                                    let mut end = j + 1;
+                                    while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= j) {
+                                        end += 1;
+                                    }
+                                    self.scroll.requests.keeps().any(|k| {
+                                        k.viewport == *viewport
+                                            && (nodes.iter().position(|n| n.path == k.path).is_some_and(|ki| ki < end)
+                                                || k.virtual_row.as_ref().is_some_and(|(vp, key, _)| {
+                                                    *vp == nodes[c].path
+                                                        && self.commit.virtuals.get(vp).is_some_and(|v| {
+                                                            match (
+                                                                v.index_of(key),
+                                                                nodes[j].key.as_deref().and_then(|rk| v.index_of(rk)),
+                                                            ) {
+                                                                (Some(ki), Some(ji)) => ki <= ji,
+                                                                _ => false,
+                                                            }
+                                                        })
+                                                }))
+                                    })
+                                })
+                    });
+                    !held_above
                 });
             if pinned_scroll { return f32::INFINITY; }
         }
@@ -225,6 +291,7 @@ impl RuntimeCore {
             let nodes = &self.tree.nodes;
             let drawn = &self.paint.drawn;
             let inh = &self.paint.inh_scratch;
+            let inh_mods = &self.paint.inh_mods;
             let inh_clips = &self.paint.inh_clips;
             let inh_cold = &self.paint.inh_cold;
             let turns = &self.paint.turn_scratch;
@@ -238,7 +305,7 @@ impl RuntimeCore {
                 if rh <= 1e-4 && grows.get(&id).is_some_and(|g| g.h <= 1e-4 && g.target > 1e-4) {
                     return true;
                 }
-                let clip = screen_clip_of(nodes[i].parent(), inh, inh_clips, inh_cold, turns);
+                let clip = screen_clip_of(nodes[i].parent(), inh, inh_mods, inh_clips, inh_cold, turns);
                 let shows = (x + rw).min(clip[2] / s).min(w) > x.max(clip[0] / s).max(0.0)
                     && (y + rh).min(clip[3] / s).min(h) > y.max(clip[1] / s).max(0.0);
                 if !shows { land.push(id); }
@@ -378,20 +445,28 @@ impl RuntimeCore {
             let (shift_min, shift_max) = match (self.scroll.scrolls.get(&n.id), n.scroll) {
                 (Some(st), Some(sp)) => {
                     let children = || (i + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(i)).filter(|&j| nodes[j].parent() == Some(i));
+                    let ins = self.tree.tables.node_inset(n);
                     let max_x = match (n.scroll_axes.x(), st.x.flow) {
                         (false, _) => 0.0_f64,
-                        (true, Flow::Ltr) => children().fold(0.0_f64, |m, c| m.max(f64::from(nodes[c].target[2] - n.target[2]))),
-                        (true, Flow::Rtl) => children().fold(0.0_f64, |m, c| m.max(f64::from(n.target[0] - nodes[c].target[0]))),
+                        (true, Flow::Ltr) => {
+                            let end_x = f64::from(ins[2].max(0.0));
+                            children().fold(0.0_f64, |m, c| m.max(f64::from(nodes[c].target[2] - n.target[2]) + end_x))
+                        }
+                        (true, Flow::Rtl) => {
+                            let end_x = f64::from(ins[0].max(0.0));
+                            children().fold(0.0_f64, |m, c| m.max(f64::from(n.target[0] - nodes[c].target[0]) + end_x))
+                        }
                     };
                     let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
                     let max_y = if n.scroll_axes.y() {
+                        let end_y = f64::from(ins[3].max(0.0));
                         children().fold(0.0_f64, |m, c| {
                             let extra = if any_corr {
                                 virtual_omitted_under_in(nodes, &self.commit.virtuals, c, &n.path)
                             } else {
                                 0.0
                             };
-                            m.max(f64::from(nodes[c].target[3] - n.target[3]) + extra)
+                            m.max(f64::from(nodes[c].target[3] - n.target[3]) + extra + end_y)
                         })
                     } else {
                         0.0

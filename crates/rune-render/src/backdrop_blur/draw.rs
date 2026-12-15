@@ -50,7 +50,38 @@ impl Renderer {
     /// Builds what this frame's backdrop blur records need, batches independent sibling blurs
     /// within each pass, packs their pyramid tiles, and writes their dynamic uniforms.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub fn prepare_backdrop_blur(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        instances: &[Instance],
+        viewport: (u32, u32),
+        byte_source: bool,
+        unsubmitted_flush: bool,
+        cull_root_blurs: bool,
+    ) {
+        if let Some(h) = super::hooks::get() {
+            (h.prepare_backdrop_blur)(
+                self,
+                device,
+                queue,
+                instances,
+                viewport,
+                byte_source,
+                unsubmitted_flush,
+                cull_root_blurs,
+            );
+        } else {
+            debug_assert!(
+                !self.effects.iter().any(|(_, i)| i.kind() == Some(Kind::BackdropBlur)),
+                "Kind::BackdropBlur prepared without BACKDROP_BLUR_HOOK registered"
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_backdrop_blur_impl(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -298,7 +329,27 @@ impl Renderer {
     /// this record inside its rounded rect and clip. Draws nothing (the element shows only its
     /// fill) when the pass can't be split, the record is fully occluded in this pass, or the record
     /// wasn't prepared.
+    #[inline]
     pub fn draw_backdrop_blur(
+        &self,
+        pass: &mut ActivePass<'_, '_>,
+        format: wgpu::TextureFormat,
+        at: u32,
+        instance: &Instance,
+        target: Option<usize>,
+        cull_end: u32,
+    ) {
+        if let Some(h) = super::hooks::get() {
+            (h.draw_backdrop_blur)(self, pass, format, at, instance, target, cull_end);
+        } else {
+            debug_assert!(
+                false,
+                "Kind::BackdropBlur drawn without BACKDROP_BLUR_HOOK registered"
+            );
+        }
+    }
+
+    pub(crate) fn draw_backdrop_blur_impl(
         &self,
         pass: &mut ActivePass<'_, '_>,
         format: wgpu::TextureFormat,

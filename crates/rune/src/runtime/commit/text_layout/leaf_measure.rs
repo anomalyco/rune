@@ -289,9 +289,12 @@ fn compute_layout_inner(
             }
             let wrap_px = w.map(|w| if min_content { 0.0 } else { w * scale + FIT_SLACK });
             let node_secure = types::TreeState::node_is_secure_in(nodes, i);
+            let is_hidden_single_secure = nodes[i]
+                .input
+                .as_ref()
+                .is_some_and(|inp| inp.single_line && (node_secure || inp.edit.is_secure()));
             let is_masked_secure = mask_unmasked_secure
-                && node_secure
-                && nodes[i].has_unmasked_text_if_secure()
+                && ((node_secure && nodes[i].has_unmasked_text_if_secure()) || is_hidden_single_secure)
                 && !spec.display_str(nodes[i].input.as_deref()).is_empty();
             if !is_masked_secure && let Some((run, at)) = &spec.cold.advance_in {
                 let r = text.run_layout(run, spec.style, scale);

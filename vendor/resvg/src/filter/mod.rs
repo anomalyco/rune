@@ -3,7 +3,29 @@
 
 use std::rc::Rc;
 
-use rgb::{FromSlice, RGBA8};
+/// An 8-bit RGBA pixel.
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub struct RGBA8 {
+    /// Red channel.
+    pub r: u8,
+    /// Green channel.
+    pub g: u8,
+    /// Blue channel.
+    pub b: u8,
+    /// Alpha channel.
+    pub a: u8,
+}
+
+#[inline]
+pub(crate) fn as_rgba(bytes: &[u8]) -> &[RGBA8] {
+    bytemuck::cast_slice(bytes)
+}
+
+#[inline]
+pub(crate) fn as_rgba_mut(bytes: &mut [u8]) -> &mut [RGBA8] {
+    bytemuck::cast_slice_mut(bytes)
+}
 use tiny_skia::IntRect;
 use usvg::{ApproxEqUlps, ApproxZeroUlps};
 
@@ -113,15 +135,15 @@ impl PixmapExt for tiny_skia::Pixmap {
     }
 
     fn into_srgb(&mut self) {
-        demultiply_alpha(self.data_mut().as_rgba_mut());
-        from_linear_rgb(self.data_mut().as_rgba_mut());
-        multiply_alpha(self.data_mut().as_rgba_mut());
+        demultiply_alpha(as_rgba_mut(self.data_mut()));
+        from_linear_rgb(as_rgba_mut(self.data_mut()));
+        multiply_alpha(as_rgba_mut(self.data_mut()));
     }
 
     fn into_linear_rgb(&mut self) {
-        demultiply_alpha(self.data_mut().as_rgba_mut());
-        into_linear_rgb(self.data_mut().as_rgba_mut());
-        multiply_alpha(self.data_mut().as_rgba_mut());
+        demultiply_alpha(as_rgba_mut(self.data_mut()));
+        into_linear_rgb(as_rgba_mut(self.data_mut()));
+        multiply_alpha(as_rgba_mut(self.data_mut()));
     }
 }
 
@@ -550,7 +572,7 @@ fn get_input(
         usvg::filter::Input::SourceAlpha => {
             let mut image = source.clone();
             // Set RGB to black. Keep alpha as is.
-            for p in image.data_mut().as_rgba_mut() {
+            for p in as_rgba_mut(image.data_mut()) {
                 p.r = 0;
                 p.g = 0;
                 p.b = 0;
@@ -581,11 +603,11 @@ trait PixmapToImageRef<'a> {
 
 impl<'a> PixmapToImageRef<'a> for tiny_skia::Pixmap {
     fn as_image_ref(&'a self) -> ImageRef<'a> {
-        ImageRef::new(self.width(), self.height(), self.data().as_rgba())
+        ImageRef::new(self.width(), self.height(), as_rgba(self.data()))
     }
 
     fn as_image_ref_mut(&'a mut self) -> ImageRefMut<'a> {
-        ImageRefMut::new(self.width(), self.height(), self.data_mut().as_rgba_mut())
+        ImageRefMut::new(self.width(), self.height(), as_rgba_mut(self.data_mut()))
     }
 }
 
@@ -907,9 +929,9 @@ fn apply_component_transfer(
 ) -> Result<Image, Error> {
     let mut pixmap = input.into_color_space(cs)?.take()?;
 
-    demultiply_alpha(pixmap.data_mut().as_rgba_mut());
+    demultiply_alpha(as_rgba_mut(pixmap.data_mut()));
     component_transfer::apply(fe, pixmap.as_image_ref_mut());
-    multiply_alpha(pixmap.data_mut().as_rgba_mut());
+    multiply_alpha(as_rgba_mut(pixmap.data_mut()));
 
     Ok(Image::from_image(pixmap, cs))
 }
@@ -921,9 +943,9 @@ fn apply_color_matrix(
 ) -> Result<Image, Error> {
     let mut pixmap = input.into_color_space(cs)?.take()?;
 
-    demultiply_alpha(pixmap.data_mut().as_rgba_mut());
+    demultiply_alpha(as_rgba_mut(pixmap.data_mut()));
     color_matrix::apply(fe.kind(), pixmap.as_image_ref_mut());
-    multiply_alpha(pixmap.data_mut().as_rgba_mut());
+    multiply_alpha(as_rgba_mut(pixmap.data_mut()));
 
     Ok(Image::from_image(pixmap, cs))
 }
@@ -936,7 +958,7 @@ fn apply_convolve_matrix(
     let mut pixmap = input.into_color_space(cs)?.take()?;
 
     if fe.preserve_alpha() {
-        demultiply_alpha(pixmap.data_mut().as_rgba_mut());
+        demultiply_alpha(as_rgba_mut(pixmap.data_mut()));
     }
 
     convolve_matrix::apply(fe, pixmap.as_image_ref_mut());
@@ -979,7 +1001,7 @@ fn apply_displacement_map(
     let mut pixmap2 = input2.into_color_space(cs)?.take()?;
 
     // The displacement map must be read using non-premultiplied color values.
-    demultiply_alpha(pixmap2.data_mut().as_rgba_mut());
+    demultiply_alpha(as_rgba_mut(pixmap2.data_mut()));
 
     let mut pixmap = tiny_skia::Pixmap::try_create(region.width(), region.height())?;
 
@@ -1027,7 +1049,7 @@ fn apply_turbulence(
         pixmap.as_image_ref_mut(),
     );
 
-    multiply_alpha(pixmap.data_mut().as_rgba_mut());
+    multiply_alpha(as_rgba_mut(pixmap.data_mut()));
 
     Ok(Image::from_image(pixmap, cs))
 }

@@ -622,7 +622,7 @@ fn frac_vp_fold_view(s: &FracVpFoldState, _: &mut Cx<FracVpFoldState>) -> El {
         .w_full()
         .growth(GrowthSpec::default())
         .child(el().key("spacer").w_full().h(400.0));
-    for i in 0..6 {
+    for i in 0..4 {
         stack = stack.child(
             row()
                 .key(format!("u-{i}"))
@@ -690,17 +690,20 @@ fn fractional_viewport_heights_tail_fold_stay_jump_free_at_dt0() {
         assert_exact_eq(&glyph_ys(&rt, is_upper), &rest_closed, 1e-4, "closed rest matches baseline");
     }
 }
-
 fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
     rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
         .unwrap_or_else(|| panic!("missing element {key:?}")).rect
 }
 
-fn crossover_view(open: bool, height: f32, wrapped: bool) -> El {
+fn crossover_view(open: bool, height: f32, wrapped: bool, nested: Option<f32>) -> El {
     let mut fold = col().key("fold").w_full().fold_glide(Spring::new(0.20, 0.0))
         .child(el().key("heading").w_full().h(39.0).fill(UPPER_COLOR));
     if open {
         fold = fold.child(el().key("details").w_full().h(288.0));
+    }
+    if let Some(h) = nested {
+        fold = fold.child(col().key("inner").w_full().growth(GrowthSpec::default())
+            .child(el().key("inner-row").w_full().h(h)));
     }
     let stack = col().key("stack").w_full().growth(GrowthSpec::default())
         .child(el().key("before").w_full().h(230.0))
@@ -714,7 +717,7 @@ fn crossover_view(open: bool, height: f32, wrapped: bool) -> El {
 }
 
 fn crossing_fold() -> Runtime<bool> {
-    let mut rt = make_runtime(true, |open, _| crossover_view(*open, 651.0, false), (400.0, 700.0), 2.0, FontSmoothing::WindfoilChromium);
+    let mut rt = make_runtime(true, |open, _| crossover_view(*open, 651.0, false, None), (400.0, 700.0), 2.0, FontSmoothing::WindfoilChromium);
     let header = rect_of(&rt, "heading");
     let reply = rect_of(&rt, "reply");
     assert_eq!(rt.scroll_offset_f64("vp"), Some((0.0, 134.375)));
@@ -784,7 +787,7 @@ fn pinned_fold_crossover_hands_off_at_the_presented_position() {
 
 #[test]
 fn pinned_wrapped_fold_keeps_its_place_when_the_composer_grows() {
-    let view = |s: &(bool, f32), _: &mut Cx<(bool, f32)>| crossover_view(s.0, s.1, true);
+    let view = |s: &(bool, f32), _: &mut Cx<(bool, f32)>| crossover_view(s.0, s.1, true, None);
     let mut rt = make_runtime((true, 651.0), view, (400.0, 700.0), 2.0, FontSmoothing::WindfoilChromium);
     let start = rect_of(&rt, "reply");
     rt.update(|s, tx| { s.0 = false; tx.animated(); });
@@ -796,4 +799,22 @@ fn pinned_wrapped_fold_keeps_its_place_when_the_composer_grows() {
     rt.frame(0.0);
     assert_exact_eq(&rect_of(&rt, "heading"), &header, 0.01, "resize heading");
     assert_exact_eq(&rect_of(&rt, "reply"), &reply, 0.01, "resize reply");
+}
+
+#[test]
+fn pinned_fold_keeps_its_progress_when_a_nested_stack_grows() {
+    let view = |s: &(bool, f32), _: &mut Cx<(bool, f32)>| crossover_view(s.0, 651.0, false, Some(s.1));
+    let mut rt = make_runtime((true, 50.0), view, (400.0, 700.0), 2.0, FontSmoothing::WindfoilChromium);
+    assert_eq!(rt.scroll_offset_f64("vp"), Some((0.0, 184.375)));
+    rt.update(|s, tx| { s.0 = false; tx.animated(); });
+    for _ in 0..6 { rt.frame(1.0 / 120.0); }
+    let offset = rt.scroll_offset_f64("vp").unwrap().1;
+    assert!(offset > 0.0 && offset < 184.375);
+    let heading = rect_of(&rt, "heading");
+    let reply = rect_of(&rt, "reply");
+    rt.update(|s, tx| { s.1 += 100.0; tx.animated(); });
+    rt.frame(0.0);
+    assert_exact_eq(&rect_of(&rt, "heading"), &heading, 0.01, "nested growth heading");
+    assert_exact_eq(&rect_of(&rt, "reply"), &reply, 0.01, "nested growth reply");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
 }

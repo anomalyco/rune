@@ -128,6 +128,12 @@ impl AudioOutputSpec {
         self
     }
 
+    /// Returns the configured initial `(volume, muted)` pair so wrappers that own per-sample
+    /// gain ramping can capture it before opening the underlying output at unity gain.
+    pub(super) fn configured_gain(&self) -> (f32, bool) {
+        (self.volume, self.muted)
+    }
+
     /// Sets the application name reported to the system audio mixer.
     pub fn app_name(mut self, name: impl Into<String>) -> Self {
         self.app_name = name.into();

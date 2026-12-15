@@ -8,13 +8,13 @@ mod node_pack;
 mod tables;
 mod tree_state;
 
-pub(crate) use flags::NodeFlags;
+pub(crate) use flags::{NodeFlags, NodeLayoutFlags};
 pub(crate) use node_cold::{NodeCold, NodeRare};
 pub(crate) use node_pack::{NodeColdSlot, NodeKey, NodePath, NodeText, ParentIdx};
 pub(crate) use rune_present::timing::fast_paths::CrossBoundaryCounts;
 pub(crate) use tables::NodeTables;
 pub(crate) use tree_state::TreeState;
-pub(in crate::runtime) use tree_state::{HitGeomMeta, InputIndices, sync_tracked_slab_gauge};
+pub(in crate::runtime) use tree_state::{HitGeomMeta, InputIndices, reserve_quarter_octave, sync_tracked_slab_gauge};
 
 /// A node's place under a growth stack's row. The row's height carries vertical motion there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,13 +78,15 @@ pub(crate) struct Node {
     /// Per-tree table index for padding + border inset (`0` = `[0.0; 4]`, `255` =
     /// `NodeRare::inset_overflow`).
     pub(super) inset_idx: u8,
+    /// Bit-packed layout-axis metadata captured from Taffy's `CompactStyle` (`NodeLayoutFlags`).
+    pub(super) layout_flags: NodeLayoutFlags,
 }
 
-// Keep `Node` packed at 144 bytes on 64-bit (down from 160 B, saving 16 B per node across
-// both ping-pong `Vec<Node>` buffers `nodes` and `spare_nodes`, with zero extra heap boxes
-// on keyed container nodes; text nodes and cold/memo roots share one 40 B `NodeExtra` box).
+// Keep `Node` packed at 136 bytes on 64-bit (down from 144 B via thin 8 B `NodePath`, saving
+// 8 B per node across both ping-pong `Vec<Node>` buffers `nodes` and `spare_nodes`, with zero
+// extra heap boxes on keyed container nodes; text nodes and cold/memo roots share one `NodeExtra` box).
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Node>() == 144);
+const _: () = assert!(std::mem::size_of::<Node>() == 136);
 
 impl std::ops::Deref for Node {
     type Target = NodeCold;
@@ -569,7 +571,12 @@ impl Stack {
             if *id == target_id {
                 return Some(y);
             }
-            y += f64::from(g.h) + f64::from(mb);
+            let nested = if self.nested_deficits.is_empty() {
+                0.0
+            } else {
+                self.nested_deficits.get(id).copied().unwrap_or(0.0)
+            };
+            y += (f64::from(g.h) - nested).max(0.0) + f64::from(mb);
         }
         None
     }

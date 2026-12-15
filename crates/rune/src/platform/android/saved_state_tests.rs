@@ -535,8 +535,8 @@ fn android_saved_state_preserves_el_and_node_size_invariants() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
     }
     assert!(std::mem::size_of::<El>() <= 160);
-    assert!(std::mem::size_of::<Node>() <= 144);
+    assert!(std::mem::size_of::<Node>() <= 136);
 }

@@ -45,6 +45,7 @@ pub(in crate::window) mod settle_pace;
 pub(in crate::window) use quiet::loop_step;
 #[cfg(test)]
 pub(in crate::window) use frame::macos_live_resize_transaction;
+use quiet::QuietTick;
 #[cfg(test)]
 use quiet::{UnchangedPacing, quiet_tick_eligible, settle_unchanged_core};
 #[cfg(test)]
@@ -405,7 +406,7 @@ struct FrameState {
     frame_decision: crate::window::surface::FrameDecision,
     pose_plan: Option<crate::present::PosePlan>,
     encoded_present_frame_id: Option<crate::present::FrameId>,
-    quiet_tick: bool,
+    quiet_tick: QuietTick,
     ran_loop_step: bool,
     looped: Option<Vec<u32>>,
     profile: FrameProfile,

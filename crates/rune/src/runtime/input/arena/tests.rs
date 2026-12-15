@@ -717,6 +717,121 @@ fn reset_preserves_simultaneous_pairs_and_ignores_non_finite_input() {
 }
 
 #[test]
+fn double_tap_max_duration_enforces_first_and_second_down_hold_limits() {
+    // 1. FirstDown exceeding default interval (0.35s) rejects on Tick and on Move/Up.
+    let mut a1 = GestureArena::new();
+    let dbl1 = a1.add(DoubleTapRecognizer::new());
+    assert!(a1.dispatch(down(1, (20.0, 20.0), 0.0)).is_empty());
+    let d1 = a1.next_deadline().expect("FirstDown must arm hold deadline");
+    assert!((d1 - DEFAULT_DOUBLE_TAP_INTERVAL).abs() < 1e-9);
+    assert!(a1.advance_clock(d1).is_empty());
+    assert_eq!(a1.member_status(dbl1), Some(ArenaMemberStatus::Rejected));
+    assert!(a1.dispatch(up(1, (20.0, 20.0), d1 + 0.01)).is_empty());
+    assert!(!a1.is_held());
+
+    let mut a1_move = GestureArena::new();
+    let dbl1_move = a1_move.add(DoubleTapRecognizer::new());
+    assert!(a1_move.dispatch(down(1, (20.0, 20.0), 0.0)).is_empty());
+    assert!(a1_move.dispatch(mov(1, (21.0, 20.0), DEFAULT_DOUBLE_TAP_INTERVAL + 0.01)).is_empty());
+    assert_eq!(a1_move.member_status(dbl1_move), Some(ArenaMemberStatus::Rejected));
+
+    // 2. SecondDown exceeding default interval rejects on Tick, committing waiting exclusive Tap 1.
+    let mut a2 = GestureArena::new();
+    let tap2 = a2.add(TapRecognizer::exclusive());
+    let dbl2 = a2.add(DoubleTapRecognizer::new());
+    assert!(a2.dispatch(down(1, (30.0, 30.0), 0.0)).is_empty());
+    assert!(a2.dispatch(up(1, (30.0, 30.0), 0.05)).is_empty());
+    assert_eq!(a2.state(), ArenaState::Held);
+    assert!(a2.dispatch(down(2, (32.0, 30.0), 0.15)).is_empty());
+    let d2 = a2.next_deadline().expect("SecondDown must arm hold deadline");
+    assert!((d2 - (0.15 + DEFAULT_DOUBLE_TAP_INTERVAL)).abs() < 1e-9);
+    let out = a2.advance_clock(d2);
+    assert_eq!(
+        out,
+        vec![ArenaOutput { member: tap2, output: RecognizerOutput::Tap { pos: (30.0, 30.0), time: 0.05 } }]
+    );
+    assert_eq!(a2.member_status(dbl2), Some(ArenaMemberStatus::Rejected));
+    assert!(a2.dispatch(up(2, (32.0, 30.0), d2 + 0.05)).is_empty());
+
+    // 3. SecondDown Up past deadline without intermediate Tick also rejects and commits Tap 1.
+    let mut a2_up = GestureArena::new();
+    let tap2_up = a2_up.add(TapRecognizer::exclusive());
+    let dbl2_up = a2_up.add(DoubleTapRecognizer::new());
+    assert!(a2_up.dispatch(down(1, (30.0, 30.0), 0.0)).is_empty());
+    assert!(a2_up.dispatch(up(1, (30.0, 30.0), 0.05)).is_empty());
+    assert!(a2_up.dispatch(down(2, (31.0, 30.0), 0.15)).is_empty());
+    let out_up = a2_up.dispatch(up(2, (31.0, 30.0), 0.15 + DEFAULT_DOUBLE_TAP_INTERVAL + 0.02));
+    assert_eq!(
+        out_up,
+        vec![ArenaOutput { member: tap2_up, output: RecognizerOutput::Tap { pos: (30.0, 30.0), time: 0.05 } }]
+    );
+    assert_eq!(a2_up.member_status(dbl2_up), Some(ArenaMemberStatus::Rejected));
+
+    // 4. Custom with_max_duration(Some(0.15)) bounds hold time independently of interval (0.35s).
+    let mut a3 = GestureArena::new();
+    let dbl3 = a3.add(DoubleTapRecognizer::new().with_max_duration(Some(0.15)));
+    assert!(a3.dispatch(down(1, (10.0, 10.0), 0.0)).is_empty());
+    assert!((a3.next_deadline().unwrap() - 0.15).abs() < 1e-9);
+    assert!(a3.dispatch(up(1, (10.0, 10.0), 0.16)).is_empty());
+    assert_eq!(a3.member_status(dbl3), Some(ArenaMemberStatus::Rejected));
+
+    let mut a3_ok = GestureArena::new();
+    let dbl3_ok = a3_ok.add(DoubleTapRecognizer::new().with_max_duration(Some(0.15)));
+    assert!(a3_ok.dispatch(down(1, (10.0, 10.0), 0.0)).is_empty());
+    assert!(a3_ok.dispatch(up(1, (10.0, 10.0), 0.05)).is_empty());
+    // 0.25s inter-tap gap exceeds max_duration (0.15s) but stays inside interval (0.35s).
+    assert!(a3_ok.dispatch(down(2, (12.0, 10.0), 0.30)).is_empty());
+    assert!((a3_ok.next_deadline().unwrap() - 0.45).abs() < 1e-9);
+    let ok_out = a3_ok.dispatch(up(2, (12.0, 10.0), 0.40));
+    assert_eq!(
+        ok_out,
+        vec![ArenaOutput { member: dbl3_ok, output: RecognizerOutput::DoubleTap { pos: (12.0, 10.0), time: 0.40 } }]
+    );
+
+    // 5. with_max_duration(None) disables the hold limit on both FirstDown and SecondDown.
+    let mut a4 = GestureArena::new();
+    let dbl4 = a4.add(DoubleTapRecognizer::new().with_max_duration(None));
+    assert!(a4.dispatch(down(1, (10.0, 10.0), 0.0)).is_empty());
+    assert_eq!(a4.next_deadline(), None);
+    assert!(a4.dispatch(up(1, (10.0, 10.0), 1.0)).is_empty());
+    assert!(a4.is_held());
+    assert!(a4.dispatch(down(2, (12.0, 10.0), 1.1)).is_empty());
+    assert_eq!(a4.next_deadline(), None);
+    let out4 = a4.dispatch(up(2, (12.0, 10.0), 2.1));
+    assert_eq!(
+        out4,
+        vec![ArenaOutput { member: dbl4, output: RecognizerOutput::DoubleTap { pos: (12.0, 10.0), time: 2.1 } }]
+    );
+
+    // 6. Exact deadline boundary (t == deadline) rejects identically on Tick-then-Up and direct Up.
+    let mut a5_tick = GestureArena::new();
+    let d5_tick = a5_tick.add(DoubleTapRecognizer::new().with_max_duration(Some(0.20)));
+    assert!(a5_tick.dispatch(down(1, (10.0, 10.0), 0.0)).is_empty());
+    assert!(a5_tick.advance_clock(0.20).is_empty());
+    assert_eq!(a5_tick.member_status(d5_tick), Some(ArenaMemberStatus::Rejected));
+    assert!(a5_tick.dispatch(up(1, (10.0, 10.0), 0.20)).is_empty());
+
+    let mut a5_up = GestureArena::new();
+    let d5_up = a5_up.add(DoubleTapRecognizer::new().with_max_duration(Some(0.20)));
+    assert!(a5_up.dispatch(down(1, (10.0, 10.0), 0.0)).is_empty());
+    assert!(a5_up.dispatch(up(1, (10.0, 10.0), 0.20)).is_empty());
+    assert_eq!(a5_up.member_status(d5_up), Some(ArenaMemberStatus::Rejected));
+
+    let mut a6_up = GestureArena::new();
+    let tap6 = a6_up.add(TapRecognizer::exclusive());
+    let d6_up = a6_up.add(DoubleTapRecognizer::new().with_max_duration(Some(0.20)));
+    assert!(a6_up.dispatch(down(1, (10.0, 10.0), 0.0)).is_empty());
+    assert!(a6_up.dispatch(up(1, (10.0, 10.0), 0.05)).is_empty());
+    assert!(a6_up.dispatch(down(2, (10.0, 10.0), 0.15)).is_empty());
+    let exact_out = a6_up.dispatch(up(2, (10.0, 10.0), 0.35));
+    assert_eq!(
+        exact_out,
+        vec![ArenaOutput { member: tap6, output: RecognizerOutput::Tap { pos: (10.0, 10.0), time: 0.05 } }]
+    );
+    assert_eq!(a6_up.member_status(d6_up), Some(ArenaMemberStatus::Rejected));
+}
+
+#[test]
 fn el_and_tx_size_guardrails() {
     assert_eq!(std::mem::size_of::<crate::El>(), 160, "El must remain 160 bytes");
     assert!(

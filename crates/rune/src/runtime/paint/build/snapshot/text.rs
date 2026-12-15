@@ -535,15 +535,14 @@ impl RuntimeCore {
         }
 
         // Field placeholder, selection, composition underlines, spellcheck, extra carets.
-        self.paint.extra_carets_scratch.clear();
-        let mut active_caret: Option<[f32; 4]> = None;
+        let mut carets = field::SnapshotCarets::default();
         let mut selected_ink: Option<(usize, usize, Color)> = None;
         let read_only = self.is_node_read_only(i);
         let window_focused = self.caret_window_focused();
         self.snapshot_text_field(
             i, &key, r, s, inv_s, now, o, color, tk, ins, x0, x1, y0, y1, origin, glide, off,
             clip, shown, input_caret, gliding, read_only, window_focused, masked.as_ref(),
-            &mut active_caret, &mut selected_ink,
+            &mut carets, &mut selected_ink,
         );
 
         let (rows, has_fx, has_grad, has_path, base_style) = {
@@ -569,7 +568,7 @@ impl RuntimeCore {
             // Selectable read-only marks, selection, and browse caret.
             self.snapshot_selectable_text(
                 i, &key, r, s, inv_s, o, tk, gliding, origin, clip, window_focused,
-                sel_ranges, mark_ranges, &mut active_caret, &mut selected_ink,
+                sel_ranges, mark_ranges, &mut carets, &mut selected_ink,
             );
         }
         if has_fx {
@@ -788,7 +787,7 @@ impl RuntimeCore {
         if !redacted {
             self.snapshot_highlight_carets(i, &key, r, s, inv_s, o, tk, gliding, origin, clip);
         }
-        self.snapshot_text_carets(i, inv_s, o, color, clip, active_caret);
+        self.snapshot_text_carets(i, inv_s, o, color, clip, carets);
 
         if pushed_text_clip
             && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
@@ -796,5 +795,4 @@ impl RuntimeCore {
             rec.pop_one();
         }
     }
-
 }

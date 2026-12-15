@@ -189,24 +189,32 @@ impl Measurement<'_> {
         &mut self,
         mut include: impl FnMut(&str) -> bool,
     ) {
-        for (path, v) in self.virtuals.iter_mut() {
-            if !include(path) {
-                continue;
-            }
-            let scroll_idx = self.path_ids.get(v.scroll_path.as_str())
-                .and_then(|id| self.node_index.get(id))
-                .copied()
-                .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == v.scroll_path))
-                .or_else(|| self.nodes.iter().position(|n| n.path == v.scroll_path));
-            let list_idx = self.path_ids.get(path.as_str())
-                .and_then(|id| self.node_index.get(id))
-                .copied()
-                .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == *path && n.virtual_list()))
-                .or_else(|| self.nodes.iter().position(|n| n.path == *path && n.virtual_list()));
-            let scroll = scroll_idx.and_then(|si| self.scrolls.get(&self.nodes[si].id));
-            let sticky = || scroll_idx.and_then(|si| self.nodes[si].scroll).is_some_and(|s| s.stick_bottom);
-            let held = if v.horizontal { false } else { scroll.map_or_else(sticky, |s| s.pinned()) };
-            let raw = if v.horizontal { scroll.map_or(0.0, |s| s.x.offset) } else { scroll.map_or(0.0, |s| s.offset) };
+        // Anchor outer lists before nested ones so nested lists observe their ancestors' anchors.
+        let mut paths: Vec<String> = self.virtuals.keys().filter(|p| include(p)).cloned().collect();
+        if paths.len() > 1 {
+            paths.sort_unstable_by_key(String::len);
+        }
+        for path in paths {
+            let (scroll_idx, list_idx, held, raw) = {
+                let Some(v) = self.virtuals.get(path.as_str()) else { continue };
+                let scroll_idx = self.path_ids.get(v.scroll_path.as_str())
+                    .and_then(|id| self.node_index.get(id))
+                    .copied()
+                    .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == v.scroll_path))
+                    .or_else(|| self.nodes.iter().position(|n| n.path == v.scroll_path));
+                let list_idx = self.path_ids.get(path.as_str())
+                    .and_then(|id| self.node_index.get(id))
+                    .copied()
+                    .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == path && n.virtual_list()))
+                    .or_else(|| self.nodes.iter().position(|n| n.path == path && n.virtual_list()));
+                let scroll = scroll_idx.and_then(|si| self.scrolls.get(&self.nodes[si].id));
+                let sticky = || scroll_idx.and_then(|si| self.nodes[si].scroll).is_some_and(|s| s.stick_bottom);
+                let held = if v.horizontal { false } else { scroll.map_or_else(sticky, |s| s.pinned()) };
+                let raw = if v.horizontal { scroll.map_or(0.0, |s| s.x.offset) } else { scroll.map_or(0.0, |s| s.offset) };
+                (scroll_idx, list_idx, held, raw)
+            };
+            let can_anchor = crate::runtime::commit::measure::virtuals::nested_anchor::list_may_own_anchor(self.virtuals, &path, true, raw);
+            let Some(v) = self.virtuals.get_mut(path.as_str()) else { continue };
             let (offset, pinned) = match (list_idx, scroll_idx) {
                 (Some(li), Some(si)) => virtual_list::enclosing_growth::locate_in_tree(
                     self.nodes, li, si, self.motion, v, raw, held,
@@ -214,8 +222,12 @@ impl Measurement<'_> {
                 ),
                 _ => v.locate(raw, held),
             };
-            v.anchor = if held || pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset.min(v.max_offset()), |_| true) };
-            if held {
+            v.anchor = if held || pinned || v.passed() || v.no_anchor || !can_anchor {
+                None
+            } else {
+                v.first_visible(offset.min(v.camera_max_offset()), |_| true)
+            };
+            if held || !can_anchor {
                 v.anchor_offset = None;
             }
         }
@@ -301,13 +313,44 @@ impl Measurement<'_> {
         reused: &[memo_reuse::ReusedSpan],
         mut has_aspect_fit: bool,
         mut has_trailing: Option<bool>,
-        has_auto_line_widgets: Option<bool>,
+        mut has_auto_line_widgets: Option<bool>,
         verified_text_epoch: Option<u64>,
     ) -> (LayoutEngine, Vec<Node>, Vec<(usize, CompactStyle)>, bool) {
         reset_taffy_visits(&mut taffy);
         let mut placed_nodes = 0usize;
         let mut text_visited_nodes = 0usize;
         let scale = self.env.scale;
+        if has_trailing.is_none() || has_auto_line_widgets.is_none() {
+            let discovered = discover_solve_scan_flags(self.node_index, self.nodes, &nodes, reused);
+            has_aspect_fit = (discovered & crate::runtime::node_index::SCAN_ASPECT_FIT) != 0;
+            has_trailing = Some((discovered & crate::runtime::node_index::SCAN_TRAILING) != 0);
+            has_auto_line_widgets =
+                Some((discovered & crate::runtime::node_index::SCAN_AUTO_LINE_WIDGETS) != 0);
+            self.node_index.set_pending_scan_flags(discovered);
+            #[cfg(debug_assertions)]
+            {
+                let mut exact = 0u8;
+                for n in &nodes {
+                    exact |= scan_node_solve_flags(n);
+                }
+                debug_assert!(
+                    (exact & !discovered) == 0,
+                    "discover_solve_scan_flags missed feature bit(s): exact={exact:#x}, discovered={discovered:#x}"
+                );
+            }
+        } else {
+            let mut flags = 0u8;
+            if has_aspect_fit {
+                flags |= crate::runtime::node_index::SCAN_ASPECT_FIT;
+            }
+            if has_trailing == Some(true) {
+                flags |= crate::runtime::node_index::SCAN_TRAILING;
+            }
+            if has_auto_line_widgets == Some(true) {
+                flags |= crate::runtime::node_index::SCAN_AUTO_LINE_WIDGETS;
+            }
+            self.node_index.set_pending_scan_flags(flags);
+        }
         let room = Size {
             width: if self.content_sizing.fits_width() { AvailableSpace::MaxContent } else { AvailableSpace::Definite(self.viewport.0) },
             height: if self.content_sizing.fits_height() { AvailableSpace::MaxContent } else { AvailableSpace::Definite(self.viewport.1) },
@@ -333,8 +376,12 @@ impl Measurement<'_> {
         let orig_root_style = self.content_sizing.fits_width().then(|| taffy.style(root_id).clone());
         let mut above_fit_styles = Vec::new();
         let mut carried_non_reused = false;
+        let mut bumped_reused_epoch = false;
         for attempt in 0..2 {
             carried_non_reused = false;
+            if attempt > 0 {
+                bumped_reused_epoch = true;
+            }
             let mut trailing_sizes = if has_trailing == Some(false) {
                 Vec::new()
             } else {
@@ -408,10 +455,25 @@ impl Measurement<'_> {
             applied_culls = eager_scroll_cull::mark_deferred_rows(
                 self, &mut taffy, &mut nodes, text, scale, &cull_plan,
             );
-            self.place_with_reused(&taffy, &mut nodes, if attempt == 0 { reused } else { &[] });
+            let place_summary = self.place_with_reused_for_solve(
+                &taffy,
+                &mut nodes,
+                if attempt == 0 { reused } else { &[] },
+                text_epoch,
+                scale.to_bits(),
+            );
             placed_nodes = placed_nodes.saturating_add(nodes.len());
             above_fit_styles.clear();
-            if self.fit_anchored(&mut taffy, &nodes, &mut above_fit_styles) {
+            #[cfg(debug_assertions)]
+            if !place_summary.has_above_fit {
+                debug_assert!(
+                    !nodes.iter().any(|n| n.above.as_ref().is_some_and(|a| a.fit)),
+                    "place_with_reused_for_solve missed an above.fit overlay"
+                );
+            }
+            let fit_ran = place_summary.has_above_fit
+                && self.fit_anchored(&mut taffy, &nodes, &mut above_fit_styles);
+            if fit_ran {
                 text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
                 if has_auto_line_widgets != Some(false) {
                     for _ in 0..3 {
@@ -428,8 +490,32 @@ impl Measurement<'_> {
                 placed_nodes = placed_nodes.saturating_add(nodes.len());
             }
             debug_assert!(reused.windows(2).all(|w| w[0].new_start + w[0].len <= w[1].new_start));
+            let clean_text = if attempt == 0
+                && !fit_ran
+                && self.reflow_widths.is_none_or(|m| m.is_empty())
+            {
+                place_summary.clean_text_spans.as_slice()
+            } else {
+                &[]
+            };
+            let mut clean_idx = 0usize;
             let mut span_idx = 0usize;
-            for i in 0..nodes.len() {
+            let mut i = 0usize;
+            while i < nodes.len() {
+                if !clean_text.is_empty() && text.text_epoch() == text_epoch {
+                    while clean_idx < clean_text.len() && clean_text[clean_idx].1 <= i {
+                        clean_idx += 1;
+                    }
+                    if let Some(&(cs, ce)) = clean_text.get(clean_idx)
+                        && cs == i
+                    {
+                        i = ce;
+                        continue;
+                    }
+                }
+                let cur_i = i;
+                i += 1;
+                let i = cur_i;
                 if nodes[i].deferred_offscreen() {
                     continue;
                 }
@@ -467,25 +553,37 @@ impl Measurement<'_> {
                     continue;
                 }
                 let reflow_relaid = reflow.is_some();
+                let had_waiting = matches!(nodes[i].text_layout(), Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting());
                 if is_live {
                     if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
                         lay_out_text_inner(text, &mut nodes[i], self.tables, w, scale, true);
                         nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                        if reused_old.is_some() { bumped_reused_epoch = true; }
                         if has_inline {
                             inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale);
                             if reflow_relaid { inline::bump_inline_descendant_epochs(&mut nodes, i); }
                         }
                         continue;
                     }
-                    if reused_old.is_some() { nodes[i].epoch = crate::runtime::paint_keep::next_epoch(); epoch_bumped = true; }
+                    if reused_old.is_some() {
+                        nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                        epoch_bumped = true;
+                        bumped_reused_epoch = true;
+                    }
                 } else {
                     text_layout::release_non_paragraph_layout(&mut nodes[i]);
                 }
                 lay_out_text(text, &mut nodes[i], self.tables, w, scale);
-                if !epoch_bumped && (reflow_relaid || nodes[i].text_epoch() != prev_text_epoch) { nodes[i].epoch = crate::runtime::paint_keep::next_epoch(); }
+                if !epoch_bumped && (reflow_relaid || had_waiting || nodes[i].text_epoch() != prev_text_epoch) {
+                    nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                    if reused_old.is_some() { bumped_reused_epoch = true; }
+                }
                 if has_inline {
                     inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale);
-                    if reflow_relaid { inline::bump_inline_descendant_epochs(&mut nodes, i); }
+                    if reflow_relaid {
+                        inline::bump_inline_descendant_epochs(&mut nodes, i);
+                        if reused_old.is_some() { bumped_reused_epoch = true; }
+                    }
                 }
             }
             if text.text_epoch() == text_epoch || attempt == 1 { break; }
@@ -501,14 +599,75 @@ impl Measurement<'_> {
         taffy.clear_scroll_cull_targets();
         self.eager_scroll_culls = Some(applied_culls);
 
+        let visits = taffy_visits(&taffy);
+        self.node_index.set_last_solve_meta(visits, bumped_reused_epoch);
         if self.committing {
             self.stats.layout_total_nodes = nodes.len();
-            self.stats.layout_solver_visits = self.stats.layout_solver_visits.saturating_add(taffy_visits(&taffy));
+            self.stats.layout_solver_visits = self.stats.layout_solver_visits.saturating_add(visits);
             self.stats.layout_placed_nodes = self.stats.layout_placed_nodes.saturating_add(placed_nodes);
             self.stats.layout_text_visited_nodes = self.stats.layout_text_visited_nodes.saturating_add(text_visited_nodes);
         }
         (taffy, nodes, above_fit_styles, carried_non_reused)
     }
+}
+
+#[inline(always)]
+fn scan_node_solve_flags(n: &Node) -> u8 {
+    let mut bits = 0u8;
+    if n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.aspect_fit.is_some()) {
+        bits |= crate::runtime::node_index::SCAN_ASPECT_FIT;
+    }
+    if let Some(spec) = n.text_spec()
+        && let Some(rare) = spec.cold.get().and_then(|c| c.rare.get())
+    {
+        if rare.trailing_last_line.is_some() {
+            bits |= crate::runtime::node_index::SCAN_TRAILING;
+        }
+        if rare.line_widgets.iter().any(|w| w.auto) {
+            bits |= crate::runtime::node_index::SCAN_AUTO_LINE_WIDGETS;
+        }
+    }
+    bits
+}
+
+fn discover_solve_scan_flags(
+    node_index: &NodeIndex,
+    old_nodes: &[Node],
+    nodes: &[Node],
+    reused: &[memo_reuse::ReusedSpan],
+) -> u8 {
+    if let Some(prev_flags) = node_index.committed_scan_flags_if_synced(old_nodes.len())
+        && !reused.is_empty()
+        && reused
+            .windows(2)
+            .all(|w| w[0].new_start + w[0].len <= w[1].new_start)
+    {
+        let mut flags = prev_flags;
+        let n = nodes.len();
+        let mut cur = 0usize;
+        for span in reused {
+            if span.len == 0
+                || span.new_start < cur
+                || span.new_start.checked_add(span.len).is_none_or(|e| e > n)
+                || span.old_start.checked_add(span.len).is_none_or(|e| e > old_nodes.len())
+            {
+                continue;
+            }
+            for node in &nodes[cur..span.new_start] {
+                flags |= scan_node_solve_flags(node);
+            }
+            cur = span.new_start + span.len;
+        }
+        for node in &nodes[cur..n] {
+            flags |= scan_node_solve_flags(node);
+        }
+        return flags;
+    }
+    let mut flags = 0u8;
+    for node in nodes {
+        flags |= scan_node_solve_flags(node);
+    }
+    flags
 }
 
 fn taffy_ancestors(nodes: &[Node], parent: Option<usize>) -> impl Iterator<Item = SlotId> + '_ {

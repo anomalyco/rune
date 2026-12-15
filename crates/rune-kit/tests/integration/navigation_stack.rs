@@ -172,7 +172,7 @@ fn fit_content_inside_dialog_fit_grows_and_shrinks_across_steps() {
         panel_mid_shrink[3]
     );
     assert!(
-        rt.presented("wizard-nav-departing-page-details").is_some(),
+        rt.presented("wizard-nav-page-details").is_some(),
         "departing step 2 remains mounted and pinned during pop slide"
     );
 
