@@ -1,0 +1,557 @@
+//! Direct `libc::poll` Wayland event loop (`PlatformEventLoop`, `PlatformActiveLoop`, proxy).
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::os::fd::AsRawFd;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use raw_window_handle::{DisplayHandle, HandleError};
+use wayland_client::{Connection, EventQueue, QueueHandle};
+use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ZxdgDecoMode;
+
+use crate::backend::{
+    PlatformActiveLoop, PlatformDisplayHandle, PlatformEventLoop, PlatformEventLoopProxy,
+    PlatformWindow,
+};
+use crate::cursor::{CustomCursor, CustomCursorSource};
+use crate::dpi::LogicalSize;
+use crate::event::{DeviceEvents, StartCause, WindowEvent};
+use crate::event_loop::{
+    ActiveEventLoop, ApplicationHandler, ControlFlow, EventLoopClosed, EventLoopError,
+    EventLoopProxy, OsError, OwnedDisplayHandle,
+};
+use crate::monitor::MonitorHandle;
+use crate::platform::startup_notify;
+use crate::unix::QueuedEvent;
+use crate::unix::poll_loop::{WakePipe, poll_fds};
+use crate::window::{ActivationToken, Fullscreen, Theme, WindowAttributes, WindowId};
+
+use super::WaylandOwnedDisplay;
+use super::output::OutputInfo;
+use super::seat::keyboard::fire_repeat_timer;
+use super::state::{WaylandState, WindowObjectData, should_mark_dispatched};
+use super::window::configure::PendingConfigure;
+use super::window::{WaylandWindow, WaylandWindowState};
+use super::make_window_id;
+
+struct ProxyShared<T> {
+    queue: Mutex<VecDeque<T>>,
+    closed: AtomicBool,
+    wake_pipe: Arc<WakePipe>,
+}
+
+struct WaylandProxy<T> {
+    shared: Arc<ProxyShared<T>>,
+}
+
+impl<T: Send + 'static> PlatformEventLoopProxy<T> for WaylandProxy<T> {
+    fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(EventLoopClosed(event));
+        }
+        self.shared.queue.lock().unwrap().push_back(event);
+        self.shared.wake_pipe.wake();
+        Ok(())
+    }
+}
+
+/// Active Wayland event-loop context passed to [`ApplicationHandler`] callbacks.
+pub(crate) struct WaylandActiveLoop {
+    conn: Connection,
+    owned_display: WaylandOwnedDisplay,
+    qh: QueueHandle<WaylandState>,
+    state: Rc<RefCell<WaylandState>>,
+    wake_pipe: Arc<WakePipe>,
+    control_flow: Rc<Cell<ControlFlow>>,
+    exiting: Rc<Cell<bool>>,
+}
+
+
+
+impl PlatformActiveLoop for WaylandActiveLoop {
+    fn create_window(&self, attrs: WindowAttributes) -> Result<Box<dyn PlatformWindow>, OsError> {
+        let mut state = self.state.borrow_mut();
+        let compositor = state
+            .compositor
+            .clone()
+            .ok_or_else(|| OsError::new("Wayland compositor global wl_compositor unavailable"))?;
+        let xdg_wm_base = state
+            .xdg_wm_base
+            .clone()
+            .ok_or_else(|| OsError::new("Wayland xdg_wm_base global unavailable"))?;
+
+        let wl_surface = compositor.create_surface(&self.qh, ());
+        let window_id = make_window_id(&wl_surface);
+        let xdg_surface = xdg_wm_base.get_xdg_surface(&wl_surface, &self.qh, WindowObjectData(window_id));
+        let xdg_toplevel = xdg_surface.get_toplevel(&self.qh, WindowObjectData(window_id));
+
+        let decoration = state.decoration_manager.as_ref().map(|mgr| {
+            let deco = mgr.get_toplevel_decoration(&xdg_toplevel, &self.qh, WindowObjectData(window_id));
+            deco.set_mode(if attrs.decorations {
+                ZxdgDecoMode::ServerSide
+            } else {
+                ZxdgDecoMode::ClientSide
+            });
+            deco
+        });
+
+        let fractional_scale = state.fractional_scale_manager.as_ref().map(|mgr| {
+            mgr.get_fractional_scale(&wl_surface, &self.qh, WindowObjectData(window_id))
+        });
+        let viewport = state.viewporter.as_ref().map(|vp| vp.get_viewport(&wl_surface, &self.qh, ()));
+
+        let initial_size = attrs
+            .inner_size
+            .map(|s| s.to_logical::<u32>(1.0))
+            .unwrap_or_else(|| LogicalSize::new(800, 600));
+        let initial_size = LogicalSize::new(initial_size.width.max(1), initial_size.height.max(1));
+
+        xdg_toplevel.set_title(attrs.title.clone());
+        if let Some(app_id) = attrs.wayland.app_id.as_deref() {
+            xdg_toplevel.set_app_id(app_id.to_owned());
+        }
+        if attrs.maximized {
+            xdg_toplevel.set_maximized();
+        }
+        if let Some(Fullscreen::Borderless(_)) | Some(Fullscreen::Exclusive(_)) = attrs.fullscreen {
+            xdg_toplevel.set_fullscreen(None);
+        }
+
+        let mut win_state = WaylandWindowState {
+            conn: self.conn.clone(),
+            qh: self.qh.clone(),
+            compositor,
+            shm: state.shm.clone(),
+            wl_surface: wl_surface.clone(),
+            xdg_surface,
+            xdg_toplevel,
+            decoration,
+            fractional_scale,
+            viewport,
+            pointer_constraints: state.pointer_constraints.clone(),
+            pointer_warp: state.pointer_warp.clone(),
+            xdg_activation: state.xdg_activation.clone(),
+            icon_manager: state.toplevel_icon_manager.clone(),
+            toplevel_icon: None,
+            size: initial_size,
+            min_inner_size: attrs.min_inner_size.map(|s| s.to_logical::<u32>(1.0)),
+            max_inner_size: attrs.max_inner_size.map(|s| s.to_logical::<u32>(1.0)),
+            scale_factor: 1.0,
+            preferred_buffer_scale: None,
+            has_fractional_scale: false,
+            entered_outputs: Vec::new(),
+            title: attrs.title,
+            transparent: attrs.transparent,
+            decorate: attrs.decorations,
+            resizable: attrs.resizable,
+            enabled_buttons: attrs.enabled_buttons,
+            theme: attrs.preferred_theme,
+            content_corner_radius: 0.0,
+            pending_configure: PendingConfigure::default(),
+            last_configure: None,
+            focused_seats: Vec::new(),
+            entered_pointers: Vec::new(),
+            active_touches: Default::default(),
+            cursor: attrs.cursor,
+            cursor_visible: true,
+            cursor_dirty: false,
+            cursor_grab_mode: Default::default(),
+            locked_pointer: None,
+            confined_pointer: None,
+            ime_allowed: false,
+            ime_purpose: Default::default(),
+            ime_cursor_area: None,
+            ime_dirty: false,
+        };
+
+        win_state.apply_size_constraints();
+        win_state.reload_opaque_region();
+        if let Some(icon) = attrs.window_icon {
+            win_state.set_window_icon(Some(icon));
+        }
+        if let (Some(act), Some(token)) = (state.xdg_activation.as_ref(), attrs.activation_token) {
+            act.activate(token.into_raw(), &wl_surface);
+        }
+        wl_surface.commit();
+        self.conn.flush().ok();
+
+        let shared = Arc::new(Mutex::new(win_state));
+        let closed = Arc::new(AtomicBool::new(false));
+        let redraw_requested = Arc::new(AtomicBool::new(false));
+        state.windows.insert(window_id, Arc::clone(&shared));
+        state.closed_flags.insert(window_id, Arc::clone(&closed));
+        state.redraw_flags.insert(window_id, Arc::clone(&redraw_requested));
+        let monitors = Arc::clone(&state.monitors);
+        drop(state);
+
+        Ok(Box::new(WaylandWindow::new(
+            shared,
+            self.conn.clone(),
+            monitors,
+            closed,
+            redraw_requested,
+            Arc::clone(&self.wake_pipe),
+        )))
+    }
+
+    fn create_custom_cursor(&self, source: CustomCursorSource) -> CustomCursor {
+        CustomCursor::from_source(source)
+    }
+
+    fn available_monitors(&self) -> Vec<MonitorHandle> {
+        self.state
+            .borrow()
+            .monitors
+            .lock()
+            .unwrap()
+            .iter()
+            .map(OutputInfo::to_monitor_handle)
+            .collect()
+    }
+
+    fn primary_monitor(&self) -> Option<MonitorHandle> {
+        None
+    }
+
+    fn listen_device_events(&self, allowed: DeviceEvents) {
+        self.state.borrow_mut().device_events = allowed;
+    }
+
+    fn system_theme(&self) -> Option<Theme> {
+        None
+    }
+
+    fn set_control_flow(&self, control_flow: ControlFlow) {
+        self.control_flow.set(control_flow);
+    }
+
+    fn control_flow(&self) -> ControlFlow {
+        self.control_flow.get()
+    }
+
+    fn exit(&self) {
+        self.exiting.set(true);
+    }
+
+    fn exiting(&self) -> bool {
+        self.exiting.get()
+    }
+
+    fn owned_display_handle(&self) -> OwnedDisplayHandle {
+        OwnedDisplayHandle::new(Arc::new(WaylandOwnedDisplay::new(self.conn.clone())))
+    }
+
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        self.owned_display.display_handle()
+    }
+
+    fn is_wayland(&self) -> bool {
+        true
+    }
+
+    fn set_wake_on_wayland_read(&self, wake: bool) {
+        self.state.borrow_mut().wake_on_wayland_read = wake;
+    }
+
+    fn reap_closed_wayland_windows(&self) {
+        // Drop removed `WaylandWindowState`s strictly outside any `RefCell` borrow.
+        let removed = self.state.borrow_mut().take_closed_windows();
+        drop(removed);
+    }
+
+    fn read_activation_token_from_env(&self) -> Option<ActivationToken> {
+        startup_notify::read_activation_token_env(true)
+    }
+}
+
+/// Direct native Wayland [`PlatformEventLoop`] backed by `libc::poll` and [`WakePipe`].
+pub struct WaylandEventLoop<T: Send + 'static = ()> {
+    conn: Connection,
+    event_queue: EventQueue<WaylandState>,
+    state: Rc<RefCell<WaylandState>>,
+    wake_pipe: Arc<WakePipe>,
+    proxy_shared: Arc<ProxyShared<T>>,
+    control_flow: Rc<Cell<ControlFlow>>,
+    exiting: Rc<Cell<bool>>,
+    owned_display: WaylandOwnedDisplay,
+}
+
+impl<T: Send + 'static> WaylandEventLoop<T> {
+    /// Connects to the Wayland compositor, binds globals, and performs initial roundtrips.
+    pub fn new() -> Result<Self, EventLoopError> {
+        let conn = Connection::connect_to_env()
+            .map_err(|e| EventLoopError::Os(OsError::new(format!("Wayland connect failed: {e}"))))?;
+        let mut event_queue = conn.new_event_queue::<WaylandState>();
+        let qh = event_queue.handle();
+        let display = conn.display();
+        let _registry = display.get_registry(&qh, ());
+
+        let mut state = WaylandState::new();
+        // First roundtrip binds globals; second receives initial wl_output/wl_seat events.
+        event_queue
+            .roundtrip(&mut state)
+            .map_err(|e| EventLoopError::Os(OsError::new(format!("Wayland roundtrip failed: {e}"))))?;
+        event_queue
+            .roundtrip(&mut state)
+            .map_err(|e| EventLoopError::Os(OsError::new(format!("Wayland roundtrip failed: {e}"))))?;
+
+        if state.compositor.is_none() || state.xdg_wm_base.is_none() {
+            return Err(EventLoopError::Os(OsError::new(
+                "Wayland compositor missing required wl_compositor or xdg_wm_base global",
+            )));
+        }
+
+        let wake_pipe = Arc::new(WakePipe::new().map_err(|e| {
+            EventLoopError::Os(OsError::new(format!("failed to create Wayland wake pipe: {e}")))
+        })?);
+        let proxy_shared = Arc::new(ProxyShared {
+            queue: Mutex::new(VecDeque::new()),
+            closed: AtomicBool::new(false),
+            wake_pipe: Arc::clone(&wake_pipe),
+        });
+        let owned_display = WaylandOwnedDisplay::new(conn.clone());
+
+        Ok(Self {
+            conn,
+            event_queue,
+            state: Rc::new(RefCell::new(state)),
+            wake_pipe,
+            proxy_shared,
+            control_flow: Rc::new(Cell::new(ControlFlow::Wait)),
+            exiting: Rc::new(Cell::new(false)),
+            owned_display,
+        })
+    }
+
+    fn make_active_loop(&self) -> ActiveEventLoop {
+        ActiveEventLoop::new(Box::new(WaylandActiveLoop {
+            conn: self.conn.clone(),
+            owned_display: WaylandOwnedDisplay::new(self.conn.clone()),
+            qh: self.event_queue.handle(),
+            state: Rc::clone(&self.state),
+            wake_pipe: Arc::clone(&self.wake_pipe),
+            control_flow: Rc::clone(&self.control_flow),
+            exiting: Rc::clone(&self.exiting),
+        }))
+    }
+
+    fn has_user_events(&self) -> bool {
+        !self.proxy_shared.queue.lock().unwrap().is_empty()
+    }
+
+    fn poll_once(&mut self, timeout: Option<Duration>) -> Result<(), EventLoopError> {
+        self.conn.flush().ok();
+        if let Some(guard) = self.event_queue.prepare_read() {
+            let display_fd = guard.connection_fd().as_raw_fd();
+            let ready = poll_fds(display_fd, self.wake_pipe.read_fd(), None, timeout).map_err(|e| {
+                EventLoopError::Os(OsError::new(format!("Wayland poll failed: {e}")))
+            })?;
+            if ready.wake_readable {
+                self.wake_pipe.drain();
+                self.state.borrow_mut().dispatched_events = true;
+            }
+            if ready.display_readable || ready.display_error {
+                let read_res = guard.read();
+                let read_ok = match read_res {
+                    Ok(_) => true,
+                    Err(wayland_client::backend::WaylandError::Io(ref e))
+                        if e.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
+                        false
+                    }
+                    Err(err) => {
+                        return Err(EventLoopError::Os(OsError::new(format!(
+                            "Wayland display read error: {err}"
+                        ))));
+                    }
+                };
+                let mut st = self.state.borrow_mut();
+                let dispatch_ok = self.event_queue.dispatch_pending(&mut *st).is_ok();
+                if should_mark_dispatched(
+                    read_ok && dispatch_ok,
+                    st.wake_on_wayland_read,
+                    !st.events_sink.is_empty(),
+                    st.has_pending_redraws(),
+                ) {
+                    st.dispatched_events = true;
+                }
+            }
+        } else {
+            let mut st = self.state.borrow_mut();
+            self.event_queue.dispatch_pending(&mut *st).ok();
+            if !st.events_sink.is_empty() || st.has_pending_redraws() {
+                st.dispatched_events = true;
+            }
+        }
+
+        // Fire due key-repeat timers.
+        let due_timers = self.state.borrow_mut().timer_queue.pop_due(rune_core::time::now());
+        if !due_timers.is_empty() {
+            let mut st = self.state.borrow_mut();
+            for tid in due_timers {
+                if let Some(seat_id) = st.repeat_timer_seats.remove(&tid) {
+                    fire_repeat_timer(&mut st, &seat_id, tid);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<T: Send + 'static> PlatformEventLoop<T> for WaylandEventLoop<T> {
+    fn create_proxy(&self) -> EventLoopProxy<T> {
+        EventLoopProxy::new(Arc::new(WaylandProxy { shared: Arc::clone(&self.proxy_shared) }))
+    }
+
+    fn owned_display_handle(&self) -> OwnedDisplayHandle {
+        OwnedDisplayHandle::new(Arc::new(WaylandOwnedDisplay::new(self.conn.clone())))
+    }
+
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        self.owned_display.display_handle()
+    }
+
+    fn listen_device_events(&self, allowed: DeviceEvents) {
+        self.state.borrow_mut().device_events = allowed;
+    }
+
+    fn set_control_flow(&self, control_flow: ControlFlow) {
+        self.control_flow.set(control_flow);
+    }
+
+    fn is_wayland(&self) -> bool {
+        true
+    }
+
+    fn run_app_dyn(
+        mut self: Box<Self>,
+        app: &mut dyn ApplicationHandler<T>,
+    ) -> Result<(), EventLoopError> {
+        let active = self.make_active_loop();
+        let qh = self.event_queue.handle();
+
+        app.new_events(&active, StartCause::Init);
+        app.resumed(&active);
+
+        let mut run_result = Ok(());
+        let mut first_turn = true;
+        while !self.exiting.get() {
+            // Reap any windows dropped during the previous turn outside any borrow.
+            let removed = self.state.borrow_mut().take_closed_windows();
+            drop(removed);
+
+            // Sync cursor/IME changes queued by app methods.
+            self.state.borrow_mut().sync_dirty_window_state(&qh);
+            self.conn.flush().ok();
+
+            let cause = if first_turn {
+                first_turn = false;
+                None
+            } else {
+                let start = rune_core::time::now();
+                let control_flow = self.control_flow.get();
+                let pending_work = self.has_user_events() || {
+                    let st = self.state.borrow();
+                    !st.events_sink.is_empty() || st.has_pending_redraws()
+                };
+                let timer_deadline = self.state.borrow_mut().timer_queue.next_deadline();
+                let (wait_timeout, requested_resume) = if pending_work {
+                    (Some(Duration::ZERO), None)
+                } else {
+                    match control_flow {
+                        ControlFlow::Poll => (Some(Duration::ZERO), None),
+                        ControlFlow::Wait => {
+                            let d = timer_deadline.map(|dl| dl.saturating_duration_since(start));
+                            (d, None)
+                        }
+                        ControlFlow::WaitUntil(dl) => {
+                            let effective = timer_deadline.map_or(dl, |t| t.min(dl));
+                            (Some(effective.saturating_duration_since(start)), Some(dl))
+                        }
+                    }
+                };
+
+                self.state.borrow_mut().dispatched_events = false;
+                if let Err(err) = self.poll_once(wait_timeout) {
+                    run_result = Err(err);
+                    break;
+                }
+
+                let now = rune_core::time::now();
+                let dispatched = self.state.borrow().dispatched_events || self.has_user_events();
+                if !dispatched && matches!(control_flow, ControlFlow::Wait) {
+                    continue;
+                }
+                match control_flow {
+                    ControlFlow::Poll => Some(StartCause::Poll),
+                    ControlFlow::Wait => Some(StartCause::WaitCancelled {
+                        start,
+                        requested_resume: None,
+                    }),
+                    ControlFlow::WaitUntil(dl) => {
+                        if now >= dl {
+                            Some(StartCause::ResumeTimeReached { start, requested_resume: dl })
+                        } else {
+                            Some(StartCause::WaitCancelled { start, requested_resume })
+                        }
+                    }
+                }
+            };
+
+            if let Some(cause) = cause {
+                app.new_events(&active, cause);
+            }
+
+            // Drain protocol window/device events outside RefCell borrows.
+            let events: Vec<QueuedEvent> = self.state.borrow_mut().events_sink.drain().collect();
+            for ev in events {
+                match ev {
+                    QueuedEvent::Window { window_id, event } => {
+                        app.window_event(&active, window_id, event);
+                    }
+                    QueuedEvent::Device { device_id, event } => {
+                        app.device_event(&active, device_id, event);
+                    }
+                }
+            }
+
+            // Drain user events.
+            let user_events: Vec<T> = self.proxy_shared.queue.lock().unwrap().drain(..).collect();
+            for ev in user_events {
+                app.user_event(&active, ev);
+            }
+
+            // Emit RedrawRequested for every window that requested a redraw.
+            let redraws: Vec<WindowId> = self
+                .state
+                .borrow()
+                .redraw_flags
+                .iter()
+                .filter_map(|(&wid, flag)| flag.swap(false, Ordering::AcqRel).then_some(wid))
+                .collect();
+            for wid in redraws {
+                app.window_event(&active, wid, WindowEvent::RedrawRequested);
+            }
+
+            // Reap windows dropped during callbacks before `about_to_wait`.
+            let removed = self.state.borrow_mut().take_closed_windows();
+            drop(removed);
+            self.state.borrow_mut().sync_dirty_window_state(&qh);
+
+            app.about_to_wait(&active);
+            self.conn.flush().ok();
+        }
+
+        self.proxy_shared.closed.store(true, Ordering::Release);
+        app.exiting(&active);
+
+        // Flush destruction of all dropped Wayland windows before exit roundtrip.
+        let removed = self.state.borrow_mut().take_closed_windows();
+        drop(removed);
+        self.event_queue.roundtrip(&mut *self.state.borrow_mut()).ok();
+        run_result
+    }
+}

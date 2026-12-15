@@ -1,0 +1,324 @@
+//! X11 `XCBConnection` wrapper, extension probes (RandR, XSync >= 3.0, XI2, XKB), and helpers.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, RwLock, RwLockReadGuard};
+
+use x11rb::connection::{Connection, RequestConnection};
+use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::sync::{self, ConnectionExt as _};
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
+use x11rb::protocol::xkb::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::{self, ClientMessageData, ClientMessageEvent, ConnectionExt as _};
+use x11rb::resource_manager;
+use x11rb::xcb_ffi::XCBConnection;
+
+use crate::event_loop::OsError;
+use crate::monitor::MonitorHandle;
+
+use super::atoms::Atoms;
+use super::xsettings;
+
+/// Shared X11 connection state built directly over `x11rb::xcb_ffi::XCBConnection`.
+pub(crate) struct XConnection {
+    xcb: XCBConnection,
+    atoms: Box<Atoms>,
+    default_screen: usize,
+    timestamp: AtomicU32,
+    database: RwLock<resource_manager::Database>,
+    randr_version: (u32, u32),
+    sync_supported: bool,
+    xi2_opcode: Option<u8>,
+    xkb_supported: bool,
+    xsettings_screen: Option<xproto::Atom>,
+    supported_hints: RwLock<HashSet<xproto::Atom>>,
+    pub(crate) monitor_cache: Mutex<Option<Vec<MonitorHandle>>>,
+}
+
+impl XConnection {
+    pub(crate) fn connect() -> Result<Self, OsError> {
+        let (xcb, default_screen) = XCBConnection::connect(None)
+            .map_err(|e| OsError::new(format!("X11 XCBConnection::connect failed: {e}")))?;
+
+        let atoms = Atoms::new(&xcb)
+            .map_err(|e| OsError::new(format!("X11 intern atoms failed: {e}")))?
+            .reply()
+            .map_err(|e| OsError::new(format!("X11 intern atoms reply failed: {e}")))?;
+
+        let database = resource_manager::new_from_default(&xcb)
+            .unwrap_or_else(|_| resource_manager::Database::new_from_data(b""));
+
+        let randr_ext = xcb
+            .extension_information(x11rb::protocol::randr::X11_EXTENSION_NAME)
+            .ok()
+            .flatten();
+
+        let randr_version = if randr_ext.is_some() {
+            xcb.randr_query_version(1, 5)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map_or((0, 0), |r| (r.major_version, r.minor_version))
+        } else {
+            (0, 0)
+        };
+
+        // Probe XSync >= 3.0 gracefully for EWMH `_NET_WM_SYNC_REQUEST`.
+        let sync_supported = xcb
+            .extension_information(sync::X11_EXTENSION_NAME)
+            .ok()
+            .flatten()
+            .is_some()
+            && xcb
+                .sync_initialize(3, 1)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|r| r.major_version >= 3);
+
+        // Probe XInput 2.2+ for smooth scroll, touch, and raw device events.
+        let xi2_opcode = xcb
+            .extension_information(xinput::X11_EXTENSION_NAME)
+            .ok()
+            .flatten()
+            .and_then(|info| {
+                let rep = xcb.xinput_xi_query_version(2, 2).ok()?.reply().ok()?;
+                (rep.major_version >= 2).then_some(info.major_opcode)
+            });
+
+        // Probe XKB extension.
+        let xkb_supported = xcb
+            .extension_information(xkb::X11_EXTENSION_NAME)
+            .ok()
+            .flatten()
+            .is_some()
+            && xcb
+                .xkb_use_extension(1, 0)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|rep| rep.supported);
+
+        let xsettings_screen = Self::init_xsettings_screen(&xcb, default_screen);
+
+        let conn = Self {
+            xcb,
+            atoms: Box::new(atoms),
+            default_screen,
+            timestamp: AtomicU32::new(0),
+            database: RwLock::new(database),
+            randr_version,
+            sync_supported,
+            xi2_opcode,
+            xkb_supported,
+            xsettings_screen,
+            supported_hints: RwLock::new(HashSet::new()),
+            monitor_cache: Mutex::new(None),
+        };
+        conn.refresh_supported_hints();
+        Ok(conn)
+    }
+
+    fn init_xsettings_screen(xcb: &XCBConnection, default_screen: usize) -> Option<xproto::Atom> {
+        let atom = xcb
+            .intern_atom(false, format!("_XSETTINGS_S{default_screen}").as_bytes())
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        let owner = xcb.get_selection_owner(atom).ok()?.reply().ok()?.owner;
+        if owner != x11rb::NONE {
+            xcb.change_window_attributes(
+                owner,
+                &xproto::ChangeWindowAttributesAux::new()
+                    .event_mask(xproto::EventMask::PROPERTY_CHANGE),
+            ).ok();
+        }
+        Some(atom)
+    }
+
+    #[inline]
+    pub(crate) fn xcb(&self) -> &XCBConnection {
+        &self.xcb
+    }
+
+    #[inline]
+    pub(crate) fn atoms(&self) -> &Atoms {
+        &self.atoms
+    }
+
+    #[inline]
+    pub(crate) fn default_screen_index(&self) -> usize {
+        self.default_screen
+    }
+
+    #[inline]
+    pub(crate) fn default_root(&self) -> &xproto::Screen {
+        &self.xcb.setup().roots[self.default_screen]
+    }
+
+    #[inline]
+    pub(crate) fn randr_version(&self) -> (u32, u32) {
+        self.randr_version
+    }
+
+    #[inline]
+    pub(crate) fn sync_supported(&self) -> bool {
+        self.sync_supported
+    }
+
+    #[inline]
+    pub(crate) fn xi2_opcode(&self) -> Option<u8> {
+        self.xi2_opcode
+    }
+
+    pub(crate) fn set_timestamp(&self, ts: u32) {
+        if ts == 0 {
+            return;
+        }
+        let mut last = self.timestamp.load(Ordering::Relaxed);
+        loop {
+            if (ts as i32).wrapping_sub(last as i32) <= 0 {
+                break;
+            }
+            match self.timestamp.compare_exchange(last, ts, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(cur) => last = cur,
+            }
+        }
+    }
+
+    pub(crate) fn database(&self) -> RwLockReadGuard<'_, resource_manager::Database> {
+        self.database.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn reload_database(&self) {
+        if let Ok(db) = resource_manager::new_from_default(&self.xcb) {
+            *self.database.write().unwrap_or_else(|e| e.into_inner()) = db;
+        }
+    }
+
+    pub(crate) fn xsettings_dpi(&self) -> Option<f64> {
+        let screen_atom = self.xsettings_screen?;
+        let owner = self.xcb.get_selection_owner(screen_atom).ok()?.reply().ok()?.owner;
+        if owner == x11rb::NONE {
+            return None;
+        }
+        let reply = self
+            .xcb
+            .get_property(
+                false,
+                owner,
+                self.atoms._XSETTINGS_SETTINGS,
+                self.atoms._XSETTINGS_SETTINGS,
+                0,
+                u32::MAX,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        xsettings::parse_xft_dpi(&reply.value).ok().flatten()
+    }
+
+    pub(crate) fn refresh_supported_hints(&self) {
+        let root = self.default_root().root;
+        let Ok(cookie) = self.xcb.get_property(
+            false,
+            root,
+            self.atoms._NET_SUPPORTED,
+            xproto::AtomEnum::ATOM,
+            0,
+            4096,
+        ) else {
+            return;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return;
+        };
+        if let Some(iter) = reply.value32() {
+            let mut guard = self.supported_hints.write().unwrap_or_else(|e| e.into_inner());
+            guard.clear();
+            guard.extend(iter);
+        }
+    }
+
+    pub(crate) fn hint_is_supported(&self, atom: xproto::Atom) -> bool {
+        self.supported_hints.read().unwrap_or_else(|e| e.into_inner()).contains(&atom)
+    }
+
+    pub(crate) fn get_property_u32(
+        &self,
+        window: xproto::Window,
+        property: xproto::Atom,
+        ty: xproto::Atom,
+    ) -> Option<Vec<u32>> {
+        let reply = self.xcb.get_property(false, window, property, ty, 0, 1024).ok()?.reply().ok()?;
+        Some(reply.value32()?.collect())
+    }
+
+    pub(crate) fn get_property_bytes(
+        &self,
+        window: xproto::Window,
+        property: xproto::Atom,
+        ty: xproto::Atom,
+    ) -> Option<Vec<u8>> {
+        let reply =
+            self.xcb.get_property(false, window, property, ty, 0, u32::MAX).ok()?.reply().ok()?;
+        Some(reply.value)
+    }
+
+    pub(crate) fn send_client_msg(
+        &self,
+        window: xproto::Window,
+        target: xproto::Window,
+        message_type: xproto::Atom,
+        event_mask: xproto::EventMask,
+        data: [u32; 5],
+    ) {
+        let ev = ClientMessageEvent {
+            response_type: xproto::CLIENT_MESSAGE_EVENT,
+            format: 32,
+            sequence: 0,
+            window,
+            type_: message_type,
+            data: ClientMessageData::from(data),
+        };
+        if let Ok(c) = self.xcb.send_event(false, target, event_mask, ev) {
+            c.ignore_error();
+        }
+    }
+
+    /// Selects XKB state/map/new-keyboard events on the connection.
+    pub(crate) fn select_xkb_events(&self) {
+        if !self.xkb_supported {
+            return;
+        }
+        let details = xkb::SelectEventsAux::new();
+        let events = xkb::EventType::NEW_KEYBOARD_NOTIFY
+            | xkb::EventType::MAP_NOTIFY
+            | xkb::EventType::STATE_NOTIFY;
+        if let Ok(c) = self.xcb.xkb_select_events(
+            xkb::ID::USE_CORE_KBD.into(),
+            xkb::EventType::default(),
+            events,
+            xkb::MapPart::default(),
+            xkb::MapPart::default(),
+            &details,
+        ) {
+            c.ignore_error();
+        }
+    }
+
+    /// Selects XInput2 events for `device_id` on `window`.
+    pub(crate) fn select_xinput_events(
+        &self,
+        window: xproto::Window,
+        device_id: xinput::DeviceId,
+        mask: xinput::XIEventMask,
+    ) {
+        if self.xi2_opcode.is_none() {
+            return;
+        }
+        let masks = [xinput::EventMask { deviceid: device_id, mask: vec![mask] }];
+        if let Ok(c) = self.xcb.xinput_xi_select_events(window, &masks) {
+            c.ignore_error();
+        }
+    }
+}
