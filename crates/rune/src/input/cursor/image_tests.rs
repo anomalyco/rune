@@ -571,11 +571,18 @@ fn rgba_hotspot_clamping_and_scaled_resampling_work_without_png_feature() {
         assert_eq!((fallback.width, fallback.height, fallback.hot, fallback.scale), (32, 20, [7, 4], 2.0));
     }
 
-    // Extreme scale ratio caps resampled output at MAX_SIDE while preserving aspect ratio.
+    // Valid 256x256 cursor at 1x scales cleanly to 512x512 at 2x on high-DPI displays.
+    let hidpi_src = rgba_solid(256, 256, [30, 120, 210, 255]);
+    let hidpi = CursorImage::rgba(256, 256, &hidpi_src, [100, 50], 1.0).unwrap();
+    let d_hidpi = decode(hidpi, 2.0).unwrap();
+    assert_eq!((d_hidpi.width, d_hidpi.height, d_hidpi.hot, d_hidpi.scale), (512, 512, [200, 100], 2.0));
+    assert_eq!(d_hidpi.rgba.len(), 512 * 512 * 4);
+
+    // Extreme scale ratio caps resampled output at MAX_RESAMPLED_SIDE while preserving aspect ratio.
     let wide = rgba_solid(256, 128, [10, 20, 30, 255]);
     let tiny_scale = CursorImage::rgba(256, 128, &wide, [128, 64], 0.001).unwrap();
     let capped = decode(tiny_scale, 2.0).unwrap();
-    assert_eq!((capped.width, capped.height), (256, 128));
+    assert_eq!((capped.width, capped.height), (MAX_RESAMPLED_SIDE, MAX_RESAMPLED_SIDE / 2));
 }
 
 #[cfg(all(not(target_arch = "wasm32"), not(feature = "png")))]

@@ -9,13 +9,20 @@ use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::num::NonZeroU64;
 
-use crate::cursor::{CursorImage, CursorSource, MAX_SIDE};
+use crate::cursor::{CursorImage, CursorSource};
+#[cfg(any(target_arch = "wasm32", feature = "png", test))]
+use crate::cursor::MAX_SIDE;
 
 /// Pixels per point in a [`CursorImage::png`] PNG.
 pub(crate) const SOURCE_SCALE: f32 = 2.0;
 pub(crate) const MAX_ENTRIES: usize = 32;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BYTES: usize = 8 << 20;
+/// Largest side a resampled cursor output may reach, in pixels (lets 256 px 1x cursors scale
+/// cleanly up to 4x high-DPI displays such as 512 px at 2x while capping extreme scale ratios
+/// well within [`MAX_BYTES`]).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_RESAMPLED_SIDE: u32 = 1024;
 
 /// Why a `w` × `h` px cursor PNG is refused: `what` it is relative to [`MAX_SIDE`].
 #[cfg(any(target_arch = "wasm32", feature = "png", test))]
@@ -172,11 +179,11 @@ fn decode_rgba(
         });
     }
     let raw_k = target_scale / src_scale;
-    let max_k = MAX_SIDE as f32 / entry.width.max(entry.height) as f32;
+    let max_k = MAX_RESAMPLED_SIDE as f32 / entry.width.max(entry.height) as f32;
     let k = raw_k.min(max_k);
     let effective_scale = if raw_k <= max_k { target_scale } else { src_scale * k };
-    let width = ((entry.width as f32 * k).round() as u32).clamp(1, MAX_SIDE);
-    let height = ((entry.height as f32 * k).round() as u32).clamp(1, MAX_SIDE);
+    let width = ((entry.width as f32 * k).round() as u32).clamp(1, MAX_RESAMPLED_SIDE);
+    let height = ((entry.height as f32 * k).round() as u32).clamp(1, MAX_RESAMPLED_SIDE);
     let rgba = if (width, height) == (entry.width, entry.height) {
         entry.rgba.to_vec()
     } else {

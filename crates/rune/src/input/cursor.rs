@@ -415,7 +415,7 @@ impl RgbaCursorPool {
             let Some((&victim_id, _)) = self
                 .by_id
                 .iter()
-                .filter(|(&id, _)| id != keep_id)
+                .filter(|&(&id, _)| id != keep_id)
                 .min_by_key(|(_, entry)| entry.last_used)
             else {
                 break;
