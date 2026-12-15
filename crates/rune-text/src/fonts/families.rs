@@ -55,12 +55,17 @@ pub fn choose_emoji_family(family: Option<&str>) {
     });
 }
 
-/// The slot strings for `sans` and `mono`. On web with `embedded-fonts`, slots end in the
-/// bundled faces before falling through to browser/system fonts; without `embedded-fonts`, the
-/// caller's family lists pass straight through to browser/system fallback.
+/// The slot strings for `sans` and `mono`. On web, slots end in whichever bundled faces
+/// (`embedded-sans` / `embedded-mono`) are enabled before falling through to browser/system
+/// fonts; omitted bundled families pass straight through to browser/system fallback.
 pub(crate) fn slots(sans: &str, mono: &str) -> (String, String) {
     if cfg!(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")) {
-        super::web_fallback::web_slot_families(sans, mono, cfg!(feature = "embedded-fonts"))
+        super::web_fallback::web_slot_families(
+            sans,
+            mono,
+            cfg!(feature = "embedded-sans"),
+            cfg!(feature = "embedded-mono"),
+        )
     } else {
         (sans.to_owned(), mono.to_owned())
     }
