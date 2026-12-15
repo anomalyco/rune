@@ -227,6 +227,7 @@ impl InspectBridge {
         host.inspect.background_lock = false;
         #[cfg(target_os = "macos")]
         if released_background_lock {
+            crate::native_menu::register_native_menu();
             crate::platform::macos::set_dock_icon(true);
         }
         if let Some(w) = &mut host.win {

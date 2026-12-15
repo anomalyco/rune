@@ -88,3 +88,50 @@ fn scroll_remount_reuses_spine_and_old_to_new_scratch_and_rest_shrinks_them() {
     assert!(rt.commit.memo.remount_spine.capacity() <= 64);
     assert!(rt.commit.memo.remount_old_to_new.capacity() <= 64);
 }
+#[test]
+fn remount_growth_reserves_spine_and_old_to_new_for_post_emit_node_count() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                1_000,
+                28.0,
+                |_: &(), i| Cow::Owned(format!("r{i}")),
+                |_: &(), i| row().w_full().h(28.0).child(text(format!("Row {i}")).key("lbl")),
+            );
+        col()
+            .key("vp")
+            .w_full()
+            .h_full()
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(rows)
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 224.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    while rt.frame(1.0 / 120.0) {}
+
+    // Jump from y=0 (lower overscan only) into the middle (both upper and lower overscan), growing
+    // post-emit `nodes.len()` past `old_len` in a single remount.
+    rt.update(|_, tx| {
+        tx.instant();
+        tx.scroll_to_y("vp", 600.0);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.commit.memo.remount_spine.capacity() >= rt.tree.nodes.len(),
+        "remount_spine capacity ({}) must cover post-emit nodes.len() ({})",
+        rt.commit.memo.remount_spine.capacity(),
+        rt.tree.nodes.len()
+    );
+    assert!(
+        rt.commit.memo.remount_old_to_new.capacity() >= rt.tree.nodes.len(),
+        "remount_old_to_new capacity ({}) must cover post-emit nodes.len() ({})",
+        rt.commit.memo.remount_old_to_new.capacity(),
+        rt.tree.nodes.len()
+    );
+    assert!(rt.commit.memo.remount_spine.is_empty());
+    assert!(rt.commit.memo.remount_old_to_new.is_empty());
+}

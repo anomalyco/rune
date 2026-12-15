@@ -24,6 +24,7 @@ pub(in crate::runtime) use lock::{WheelLock, WheelOwner};
 /// vertical delta when non-zero), as browsers and Windows and Linux apps do for a mouse wheel.
 /// macOS turns it itself (`shift` is false there), and a delta that already has a horizontal part
 /// was turned by the system or comes from a trackpad.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn wheel_delta_routed(
     delta: winit::event::MouseScrollDelta,
     scale: f32,

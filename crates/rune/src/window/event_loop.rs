@@ -1,27 +1,28 @@
 //! Building and running the event loop every native window shares.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::rc::Rc;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::event_loop::{ControlFlow, EventLoop};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::app::App;
 use crate::tooling::Args;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::windows::WindowSpec;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::{WakeEvent, Windows};
 use super::Factory;
 
-#[cfg(any(test, not(target_arch = "wasm32")))]
+#[cfg(any(test, not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))))]
 mod exit;
 
-#[cfg(any(test, not(target_arch = "wasm32")))]
+#[cfg(any(test, not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))))]
 pub(crate) use exit::finish_run;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use exit::{ExitAction, exit_action};
 
 /// Process-level settings extracted from `App` or `RunOptions` before building the event loop.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct LaunchConfig {
@@ -37,9 +38,9 @@ struct LaunchConfig {
     service_messages: Vec<String>,
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl LaunchConfig {
     #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn for_app<S: 'static>(app: &App<S>) -> Self {
         let opens_at_launch = app.opens_at_launch();
         Self {
@@ -78,8 +79,7 @@ impl LaunchConfig {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
     let config = LaunchConfig::for_app(&app);
     let start_prewarm_init = app.prewarm_init_starter();
@@ -97,15 +97,20 @@ pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptio
     {
         let inspect = args.inspect_socket.map(|p| p.to_string_lossy().into_owned());
         let _ = (options, cpu_first);
-        return crate::platform::android::run_windows(factory, inspect);
+        crate::platform::android::run_windows(factory, inspect)
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (factory, args, options, cpu_first);
+        Err("native window factories are unsupported on iOS; use App::run or rune::platform::ios".into())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     run_configured(factory, args, LaunchConfig::for_windows(options, cpu_first), None)
 }
 
 /// Without a display (no `WAYLAND_DISPLAY` or `DISPLAY`, a refused X11 connection) the event
 /// loop can't be built.
-#[cfg(any(test, not(target_arch = "wasm32")))]
+#[cfg(any(test, not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))))]
 #[cold]
 #[inline(never)]
 fn event_loop_error(error: winit::error::EventLoopError) -> String {
@@ -159,7 +164,7 @@ fn run_configured(_: Factory, _: Args, _: LaunchConfig, _: Option<Box<dyn FnOnce
     Err("native window factories are unsupported on web; use App::run for one canvas".into())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[allow(unsafe_code)]
 fn run_configured(
     factory: Factory,
@@ -267,14 +272,27 @@ fn run_configured(
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_init_before_finish_launching(true);
     }
+    // Default macOS builds (`macos-standard-menus`) preserve automatic Edit and Window menus
+    // on regular apps without requiring `App::standard_menus`. Lean `default-features = false`
+    // menu-free apps leave `NATIVE_MENU_HOOK` unregistered so `native_menu::macos` dead-strips
+    // while winit keeps its built-in default Application menu (`⌘Q`, `⌘H`, About, Services).
+    #[cfg(all(target_os = "macos", feature = "macos-standard-menus"))]
+    if !config.accessory && !activation.prohibited_policy {
+        crate::native_menu::register_native_menu();
+    }
     // A regular app's menu bar is made once its first window's first frame is on its way, in
-    // the same turn of the launch (`native_menu::bar_ready`): winit's default menu, which it
-    // installs before the first window, with it. `RUNE_MENU_BEFORE_WINDOW` keeps the old order.
+    // the same turn of the launch (`native_menu::hooks::bar_ready`): winit's default menu, which
+    // it installs before the first window, with it. `RUNE_MENU_BEFORE_WINDOW` keeps the old order.
+    // When `NATIVE_MENU_HOOK` is unregistered, `bar_waits()` returns `false` so winit keeps its
+    // built-in default menu without linking `native_menu::macos`.
     #[cfg(target_os = "macos")]
-    if !config.accessory && !activation.prohibited_policy && std::env::var_os("RUNE_MENU_BEFORE_WINDOW").is_none() {
+    if !config.accessory
+        && !activation.prohibited_policy
+        && std::env::var_os("RUNE_MENU_BEFORE_WINDOW").is_none()
+        && crate::native_menu::hooks::bar_waits()
+    {
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_default_menu(false);
-        crate::native_menu::bar_waits();
     }
     // The desktop's light or dark preference, asked for on its own thread from here: the first
     // window waits for the answer, and by then has it (`portal_appearance::begin`).
@@ -470,10 +488,10 @@ fn run_configured(
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 static TURN_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl Windows {
     /// The idle turn winit runs between its message loops, run while a native menu's modal
     /// loop holds winit's (`WakeEvent::Turn`): hosts whose timers are due resume, then

@@ -404,7 +404,7 @@ impl Measurement<'_> {
                         let v = self.virtuals.get_mut(&plan.path).unwrap();
                         if let Some(i) = plan.focused {
                             let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, enclosing, self.key_diagnostics);
-                            measure::collect_virtual_inputs(&row, &plan.path, i, plan.inert, self.virtual_inputs);
+                            measure::collect_virtual_inputs(&row, &plan.path, i, plan.inert, plan.in_secure, self.virtual_inputs);
                             if plan.pinned.contains(&i) {
                                 let before = v.selection.pins.texts().len();
                                 selectable::virtual_selection::collect_row_into_pins_with_state(
@@ -652,6 +652,7 @@ impl Measurement<'_> {
         } = emit;
 
         on_spine.clear();
+        types::reserve_quarter_octave(&mut on_spine, nodes.len());
         self.memo.remount_spine = on_spine;
         path_buf.clear();
         self.memo.path_scratch = path_buf;
@@ -707,6 +708,7 @@ impl Measurement<'_> {
             self.solve(text, taffy, root_id, nodes, &reused)
         };
         old_to_new.clear();
+        types::reserve_quarter_octave(&mut old_to_new, nodes.len());
         self.memo.remount_old_to_new = old_to_new;
         if self.measure_virtuals(&nodes, false, None) {
             if !allow_retry_preserve

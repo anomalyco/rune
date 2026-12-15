@@ -182,8 +182,12 @@ pub(crate) struct HostState {
     path_requests: Vec<crate::open_path::PathRequest>,
     /// System Look Up requests queued by `Tx::look_up` (`Runtime::take_look_up_requests`).
     look_up_requests: Vec<crate::LookUpRequest>,
-    /// Schemes `AppHandle::register_url_scheme` asked to claim that this runtime left alone (`Runtime::take_url_scheme_requests`).
+    /// Schemes `AppHandle::register_url_scheme` / `claim_url_scheme` asked to claim in headless runs (`Runtime::take_url_scheme_requests`).
     url_scheme_requests: Vec<String>,
+    /// Schemes `AppHandle::restore_url_scheme` / `unregister_url_scheme` asked to restore in headless runs (`Runtime::take_url_scheme_restore_requests`).
+    url_scheme_restore_requests: Vec<String>,
+    /// In-memory URL scheme handler map used by headless runs and tests without touching the host OS.
+    headless_url_schemes: std::collections::BTreeMap<String, crate::UrlSchemeHandler>,
     /// True when attached to a live window, overlay or web canvas, not a headless or scripted run.
     pub(crate) open_urls_natively: bool,
     /// True on a live Wayland window host that defers external link opens so it can attach an
@@ -337,6 +341,8 @@ pub(crate) struct HostState {
     /// Latest cross-window activation request queued via [`Tx::focus_window`] with its monotonic
     /// call order so requests across windows resolve last-call-wins.
     pub(crate) pending_focus_window: Option<(std::num::NonZeroU64, String)>,
+    /// RAII lease arming thread-local foreground capture while a standalone/headless runtime lives.
+    pub(crate) foreground_lease: crate::platform::foreground::HeadlessForegroundLease,
 }
 
 impl HostState {
@@ -432,6 +438,8 @@ impl HostState {
             path_requests: Vec::new(),
             look_up_requests: Vec::new(),
             url_scheme_requests: Vec::new(),
+            url_scheme_restore_requests: Vec::new(),
+            headless_url_schemes: std::collections::BTreeMap::new(),
             open_urls_natively: false,
             defer_open_urls: false,
             pending_open_urls: Vec::new(),
@@ -501,6 +509,7 @@ impl HostState {
             viewport_state: cx::viewport::HostViewportState::default(),
             pending_shared_windows: Vec::new(),
             pending_focus_window: None,
+            foreground_lease: crate::platform::foreground::HeadlessForegroundLease::unarmed(),
         }
     }
 
@@ -586,6 +595,38 @@ impl HostState {
     #[inline]
     pub(crate) fn push_url_scheme_request(&mut self, scheme: String) {
         self.url_scheme_requests.push(scheme);
+    }
+
+    /// Takes the schemes `AppHandle::restore_url_scheme` / `unregister_url_scheme` asked to
+    /// restore in headless runs and tests.
+    #[inline]
+    pub(crate) fn take_url_scheme_restore_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.url_scheme_restore_requests)
+    }
+
+    #[inline]
+    pub(crate) fn push_url_scheme_restore_request(&mut self, scheme: String) {
+        self.url_scheme_restore_requests.push(scheme);
+    }
+
+    #[inline]
+    pub(crate) fn headless_url_scheme_handler(
+        &self,
+        scheme: &str,
+    ) -> Option<&crate::UrlSchemeHandler> {
+        self.headless_url_schemes.get(scheme)
+    }
+
+    #[inline]
+    pub(crate) fn set_headless_url_scheme_handler(
+        &mut self,
+        scheme: String,
+        handler: Option<crate::UrlSchemeHandler>,
+    ) {
+        match handler {
+            Some(h) => { self.headless_url_schemes.insert(scheme, h); }
+            None => { self.headless_url_schemes.remove(&scheme); }
+        }
     }
 
     /// Takes the local path requests handlers asked to open or reveal that this runtime didn't

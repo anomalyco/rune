@@ -131,6 +131,8 @@ fn progress_negative_and_non_finite_fill_radius_clamps_to_square() {
         col().w(200.0).child(Progress::new(Some(0.5)).build(&k).key("p"))
     }
 
+    let m = ProgressMetrics::kit(&Kit::neutral(true));
+    let expected_clip_r = (m.height * 0.5 - m.border_width).max(0.0);
     for bad in [-5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mut rt = Runtime::new(bad, view, (240.0, 40.0), Env::new(true, 1.0));
         rt.frame(0.0);
@@ -139,6 +141,10 @@ fn progress_negative_and_non_finite_fill_radius_clamps_to_square() {
         assert_eq!(fill.radius, 0.0, "bad={bad}: clamped to square");
         let inst = find_fill_instance(&rt, fill.rect);
         assert_eq!(inst.radii, [0.0; 4], "bad={bad}: painted square");
-        assert_eq!(unpack_clip_radii(inst.fade[3]), [4.0; 4], "bad={bad}: clipped to 8pt track capsule");
+        assert_eq!(
+            unpack_clip_radii(inst.fade[3]),
+            [expected_clip_r; 4],
+            "bad={bad}: clipped to inner 8pt track capsule inset by 1pt border",
+        );
     }
 }

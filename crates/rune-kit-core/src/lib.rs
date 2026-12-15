@@ -85,6 +85,12 @@ pub use containers::card::Card;
 pub use containers::collapsible::Collapsible;
 pub use containers::description_list::DescriptionList;
 pub use containers::description_list::DescriptionListLayout;
+pub use containers::editable_grid::{
+    CellCoord, CellSelection, EditableGrid, EditableGridStyle, GridCellEdit, GridColumn,
+    GridCommitKind, GridCommitOutcome, GridEditEffect, GridEditEvent, GridEditKeyAction,
+    GridEditPhase, GridEditState, GridEditorKeyOutcome, GridMove, format_tsv, format_tsv_range,
+    parse_tsv, plan_tsv_paste, plan_tsv_paste_in_range, step_cell_coord, step_grid_edit,
+};
 pub use containers::keybind::Keybind;
 pub use containers::keybind::KeybindVariant;
 pub use containers::list::List;
