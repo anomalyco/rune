@@ -6,7 +6,7 @@ mod piece;
 mod pool;
 pub(super) use piece::{inside, no_wrap_ranges_in, pills_in, shaped, span_boxes_in, span_styles_in, spans_in};
 pub(crate) use pool::clear_paragraph_vec_pool;
-pub(super) use pool::{recycle_paragraph_vec, take_paragraph_vec};
+pub(super) use pool::{recycle_paragraph_vec, reserve_paragraph_growth, take_paragraph_vec};
 
 /// A text node's layout: one paragraph layout, a multi-column flow over one layout, or a
 /// by-paragraph field's stack of them.

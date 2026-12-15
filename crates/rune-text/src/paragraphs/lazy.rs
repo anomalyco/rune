@@ -547,6 +547,7 @@ impl TextSystem {
                 debug_assert!(added >= 1);
                 update_top2_for_replace(&mut w_top2, old_widths[0], lines.iter().map(|q| q.widths[0]));
                 update_top2_for_replace(&mut fw_top2, old_widths[1], lines.iter().map(|q| q.widths[1]));
+                types::reserve_paragraph_growth(paragraphs, added.saturating_sub(1));
                 paragraphs.splice(k..k + 1, lines);
                 let delta = added - 1;
                 if k < mid {

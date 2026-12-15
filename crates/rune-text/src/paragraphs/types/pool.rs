@@ -4,7 +4,7 @@ use super::Paragraph;
 
 const PARAGRAPH_POOL_SLOTS: usize = 4;
 const PARAGRAPH_POOL_MIN_CAP: usize = 8;
-const PARAGRAPH_POOL_MAX_CAP: usize = 4096;
+pub(in crate::paragraphs) const PARAGRAPH_POOL_MAX_CAP: usize = 4096;
 
 #[derive(Default)]
 struct ParagraphVecPool {
@@ -40,6 +40,9 @@ pub(crate) fn clear_paragraph_vec_pool() {
 }
 
 pub(in crate::paragraphs) fn take_paragraph_vec(min_cap: usize) -> Vec<Paragraph> {
+    if min_cap > PARAGRAPH_POOL_MAX_CAP {
+        return Vec::with_capacity(min_cap);
+    }
     let mut recycled = PARAGRAPH_VEC_POOL
         .try_with(|cell| {
             let Ok(mut pool) = cell.try_borrow_mut() else {
@@ -70,6 +73,44 @@ pub(in crate::paragraphs) fn take_paragraph_vec(min_cap: usize) -> Vec<Paragraph
     recycled
 }
 
+/// Reserves room for `additional` new records in a `Vec<Paragraph>` before an in-place `splice`.
+/// Small vectors (`len <= PARAGRAPH_POOL_MAX_CAP`) use standard geometric growth; larger vectors
+/// cap spare headroom to `max(additional, len / 8)` rounded up to a 4 KiB page boundary so one
+/// newline or lazy run split never doubles a multi-megabyte paragraph table.
+#[inline]
+pub(in crate::paragraphs) fn reserve_paragraph_growth(v: &mut Vec<Paragraph>, additional: usize) {
+    if additional == 0 || v.capacity().saturating_sub(v.len()) >= additional {
+        return;
+    }
+    if v.len() <= PARAGRAPH_POOL_MAX_CAP {
+        v.reserve(additional);
+    } else {
+        reserve_paragraph_growth_large(v, additional);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn reserve_paragraph_growth_large(v: &mut Vec<Paragraph>, additional: usize) {
+    const PAGE_BYTES: usize = 4096;
+    let len = v.len();
+    let growth = additional.max(len / 8);
+    let Some(mut target) = len.checked_add(growth) else {
+        v.reserve_exact(additional);
+        return;
+    };
+    let elem = size_of::<Paragraph>();
+    if let Some(raw_bytes) = target.checked_mul(elem)
+        && let Some(padded) = raw_bytes.checked_add(PAGE_BYTES - 1)
+    {
+        let aligned_bytes = padded & !(PAGE_BYTES - 1);
+        target = target.max(aligned_bytes / elem);
+    }
+    if v.try_reserve_exact(target - len).is_err() {
+        v.reserve_exact(additional);
+    }
+}
+
 pub(in crate::paragraphs) fn recycle_paragraph_vec(mut v: Vec<Paragraph>) {
     v.clear();
     let cap = v.capacity();
@@ -95,3 +136,7 @@ pub(in crate::paragraphs) fn recycle_paragraph_vec(mut v: Vec<Paragraph>) {
         })
         .ok();
 }
+
+#[cfg(test)]
+#[path = "pool_tests.rs"]
+mod tests;
