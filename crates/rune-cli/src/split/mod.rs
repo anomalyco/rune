@@ -1,0 +1,244 @@
+#![forbid(unsafe_code)]
+
+//! In-tree WebAssembly code splitter (`rune split`).
+//!
+//! Splits a single `--emit-relocs` WebAssembly module annotated with a `.rune_split_points`
+//! custom section into `main.wasm`, an optional auto-extracted `shared.<hash12>.wasm` chunk
+//! (for functions/data reachable from `>= 2` logical chunks and unreachable from `main`), and
+//! deterministic content-hashed `<logical>.<hash12>.wasm` feature chunks, all stamped with a
+//! unified 16-hex-char `rune_build_id` custom section and described by a JSON manifest.
+
+pub mod abi;
+pub mod emit;
+pub mod graph;
+pub mod manifest;
+pub mod reloc;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::CliError;
+use crate::args::error_fmt;
+use crate::split::abi::{MAIN_MODULE_NAME, SHARED_CHUNK_NAME};
+use crate::split::emit::{emit_module, stamp_build_id};
+use crate::split::graph::build_split_plan;
+use crate::split::manifest::{
+    ChunkArtifact, MainArtifact, SplitManifest, chunk_filename, chunk_hash_hex, compute_build_id,
+    finalize_manifest_dir, measure_brotli_bytes, resolve_manifest_path,
+};
+use crate::split::reloc::parse_wasm_module;
+
+/// Help text for `rune split`.
+pub const SPLIT_HELP: &str = "Split a `--emit-relocs` WebAssembly module into main, shared, and feature chunks.
+
+Usage:
+  rune split <input.wasm> --out-dir <dir> [--pre-opt] [--manifest <path>]
+  rune split --finalize-manifest <dir> [--manifest <path>]
+
+Options:
+  -o, --out-dir <dir>         Output directory for emitted .wasm files and manifest
+  --pre-opt                   Emit pre-optimization chunks and manifest before `wasm-opt`
+  --manifest <path>           Override manifest path (default: <out-dir>/split-manifest.json)
+  --finalize-manifest <dir>   Re-hash post-opt chunks in <dir>, re-stamp `rune_build_id`, and rewrite manifest
+  -h, --help                  Show this help message
+";
+
+/// Execution mode for `rune split`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitMode {
+    Split {
+        input: PathBuf,
+        out_dir: PathBuf,
+        pre_opt: bool,
+    },
+    FinalizeManifest {
+        dir: PathBuf,
+    },
+}
+
+/// Parsed command-line options for `rune split`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitArgs {
+    pub mode: SplitMode,
+    pub manifest: Option<PathBuf>,
+}
+
+/// In-memory output of splitting a WebAssembly module.
+#[derive(Debug, Clone)]
+pub struct SplitOutput {
+    pub manifest: SplitManifest,
+    /// Filename (e.g. `main.wasm`, `shared.<hash12>.wasm`, `<slug>.<hash12>.wasm`) -> wasm bytes.
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+/// CLI entry point for `rune split`.
+pub fn run(args: &SplitArgs) -> Result<(), CliError> {
+    match &args.mode {
+        SplitMode::Split { input, out_dir, pre_opt } => {
+            let manifest = split_wasm_file(input, out_dir, *pre_opt, args.manifest.as_deref())?;
+            println!(
+                "split {} -> {} (build_id={}, chunks={}{})",
+                input.display(),
+                out_dir.display(),
+                manifest.build_id,
+                manifest.chunks.len(),
+                if manifest.shared.is_some() { ", shared=yes" } else { "" },
+            );
+            Ok(())
+        }
+        SplitMode::FinalizeManifest { dir } => {
+            let manifest = finalize_manifest_dir(dir, args.manifest.as_deref())?;
+            println!(
+                "finalized {} (build_id={}, chunks={}{})",
+                dir.display(),
+                manifest.build_id,
+                manifest.chunks.len(),
+                if manifest.shared.is_some() { ", shared=yes" } else { "" },
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Splits an in-memory WebAssembly module into `main.wasm`, optional `shared.<hash12>.wasm`,
+/// `<logical>.<hash12>.wasm` chunks, and a [`SplitManifest`].
+pub fn split_wasm_bytes(bytes: &[u8], pre_opt: bool) -> Result<SplitOutput, CliError> {
+    let parsed = parse_wasm_module(bytes)?;
+    let plan = build_split_plan(&parsed)?;
+
+    // 1. Emit canonical (unstamped) validated WASM modules.
+    let main_canon = emit_module(&parsed, &plan.main)?;
+    let main_hash = chunk_hash_hex(MAIN_MODULE_NAME, &main_canon);
+
+    let shared_emitted = match &plan.shared {
+        Some(shared_plan) => {
+            let canon = emit_module(&parsed, shared_plan)?;
+            let hash = chunk_hash_hex(SHARED_CHUNK_NAME, &canon);
+            let file = chunk_filename(SHARED_CHUNK_NAME, &canon);
+            Some((shared_plan, canon, hash, file))
+        }
+        None => None,
+    };
+
+    let mut chunks_emitted = Vec::with_capacity(plan.chunks.len());
+    for chunk_plan in &plan.chunks {
+        let canon = emit_module(&parsed, chunk_plan)?;
+        let hash = chunk_hash_hex(&chunk_plan.name, &canon);
+        let file = chunk_filename(&chunk_plan.name, &canon);
+        chunks_emitted.push((chunk_plan, canon, hash, file));
+    }
+
+    // 2. Compute unified 16-hex-char `rune_build_id` from all output chunk hashes.
+    let mut hash_inputs: Vec<(&str, &str)> = Vec::new();
+    hash_inputs.push((MAIN_MODULE_NAME, main_hash.as_str()));
+    if let Some((_, _, ref sh, _)) = shared_emitted {
+        hash_inputs.push((SHARED_CHUNK_NAME, sh.as_str()));
+    }
+    for (chunk_plan, _, hash, _) in &chunks_emitted {
+        hash_inputs.push((chunk_plan.name.as_str(), hash.as_str()));
+    }
+    let build_id = compute_build_id(&hash_inputs);
+
+    // 3. Stamp `rune_build_id` into `main` and every chunk, re-validating every binary.
+    let mut files = BTreeMap::new();
+    let main_file = "main.wasm".to_string();
+    let main_stamped = stamp_build_id(&main_canon, &build_id, MAIN_MODULE_NAME)?;
+    let main_artifact = MainArtifact {
+        file: main_file.clone(),
+        raw_bytes: main_stamped.len() as u64,
+        brotli_bytes: measure_brotli_bytes(&main_stamped, pre_opt),
+    };
+    files.insert(main_file, main_stamped);
+
+    let shared_artifact = match shared_emitted {
+        Some((shared_plan, canon, _, file)) => {
+            let stamped = stamp_build_id(&canon, &build_id, SHARED_CHUNK_NAME)?;
+            let art = ChunkArtifact {
+                name: SHARED_CHUNK_NAME.to_string(),
+                file: file.clone(),
+                raw_bytes: stamped.len() as u64,
+                brotli_bytes: measure_brotli_bytes(&stamped, pre_opt),
+                imports: shared_plan.manifest_imports.clone(),
+            };
+            files.insert(file, stamped);
+            Some(art)
+        }
+        None => None,
+    };
+
+    let mut chunk_artifacts = Vec::with_capacity(chunks_emitted.len());
+    for (chunk_plan, canon, _, file) in chunks_emitted {
+        let stamped = stamp_build_id(&canon, &build_id, &chunk_plan.name)?;
+        let art = ChunkArtifact {
+            name: chunk_plan.name.clone(),
+            file: file.clone(),
+            raw_bytes: stamped.len() as u64,
+            brotli_bytes: measure_brotli_bytes(&stamped, pre_opt),
+            imports: chunk_plan.manifest_imports.clone(),
+        };
+        files.insert(file, stamped);
+        chunk_artifacts.push(art);
+    }
+
+    let manifest = SplitManifest {
+        build_id,
+        main: main_artifact,
+        shared: shared_artifact,
+        chunks: chunk_artifacts,
+    };
+    Ok(SplitOutput { manifest, files })
+}
+
+/// Reads `input`, splits it, and writes all `.wasm` files and the JSON manifest to `out_dir`.
+pub fn split_wasm_file(
+    input: &Path,
+    out_dir: &Path,
+    pre_opt: bool,
+    manifest_override: Option<&Path>,
+) -> Result<SplitManifest, CliError> {
+    let bytes = fs::read(input).map_err(|err| {
+        error_fmt(format_args!(
+            "failed to read input wasm {}: {err}",
+            input.display()
+        ))
+    })?;
+    let output = split_wasm_bytes(&bytes, pre_opt)?;
+
+    fs::create_dir_all(out_dir).map_err(|err| {
+        error_fmt(format_args!(
+            "failed to create output directory {}: {err}",
+            out_dir.display()
+        ))
+    })?;
+    for (filename, wasm_bytes) in &output.files {
+        let dest = out_dir.join(filename);
+        fs::write(&dest, wasm_bytes).map_err(|err| {
+            error_fmt(format_args!(
+                "failed to write emitted wasm {}: {err}",
+                dest.display()
+            ))
+        })?;
+    }
+
+    let manifest_path = resolve_manifest_path(out_dir, manifest_override);
+    if let Some(parent) = manifest_path.parent() {
+        fs::create_dir_all(parent).map_err(|err| {
+            error_fmt(format_args!(
+                "failed to create manifest directory {}: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    let json = output.manifest.to_json_string()?;
+    fs::write(&manifest_path, json).map_err(|err| {
+        error_fmt(format_args!(
+            "failed to write split manifest {}: {err}",
+            manifest_path.display()
+        ))
+    })?;
+    Ok(output.manifest)
+}
