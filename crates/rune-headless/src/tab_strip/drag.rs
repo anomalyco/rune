@@ -181,7 +181,8 @@ impl TabDragState {
         let Some(lane) = &self.lane else { return };
         let (index, pinned, pitch) = match self.phase {
             TabDragPhase::Pressed { index, pinned, pitch } => {
-                if along.hypot(cross) < self.slop {
+                let dist = along.hypot(cross);
+                if dist <= 0.0 || dist < self.slop {
                     return;
                 }
                 (index, pinned, pitch)

@@ -109,12 +109,12 @@ fn sortable_lift_style_flat_omits_fill_and_applies_layer_opacity_eager_and_virtu
             .lift_style(SortableLiftStyle::flat_with(0.6))
             .state(&s.drag, |a: &mut VApp| &mut a.drag)
             .build(&k);
-        col().size(240.0, 120.0).child(list)
+        col().w_full().h_full().child(col().w_full().grow(1.0).min_h(0.0).child(list))
     }
     let mut vrt = Runtime::new(
-        VApp { items: (0..40).map(|i| format!("r{i}")).collect(), drag: SortableState::new() },
+        VApp { items: (0..200).map(|i| format!("r{i}")).collect(), drag: SortableState::new() },
         vview,
-        (240.0, 120.0),
+        (240.0, 160.0),
         Env::new(true, 1.0),
     );
     settle(&mut vrt);
@@ -124,20 +124,27 @@ fn sortable_lift_style_flat_omits_fill_and_applies_layer_opacity_eager_and_virtu
     vrt.pointer_down(cx, cy);
     vrt.pointer_move(cx, cy + 16.0);
     settle(&mut vrt);
-    // Scroll far down so row 0 unmounts and enters offscreen_lift.
-    vrt.update(|_, tx| tx.scroll_to_y(scroll_viewport_key("vflat"), 1000.0));
+    // Scroll far down so row 0 leaves the virtual window and mounts the offscreen flat-lift copy.
+    vrt.update(|_, tx| tx.scroll_to_y(scroll_viewport_key("vflat"), 100.0 * 44.0));
+    settle(&mut vrt);
+    assert!(find_el(&vrt, &item_key("vflat", "r0")).is_none(), "r0 must unmount after scrolling offscreen");
+    let r100 = rect_of(&vrt, &item_key("vflat", "r100"));
+    vrt.pointer_move(cx, r100[1] + 4.0);
     settle(&mut vrt);
     let vsnap = vrt.frame_snapshot(1.0 / 60.0);
-    if let Some(ghost_idx) = vrt.elements().iter().position(|e| e.key.as_deref() == Some("vflat-ghost")) {
-        let ghost_fill = vsnap.snapshot.commands.iter().any(|cmd| {
-            matches!(cmd, PaintCommand::Fill { element_index: Some(ei), .. } if *ei == ghost_idx)
-        });
-        let ghost_op = vsnap.snapshot.commands.iter().any(|cmd| {
-            matches!(cmd, PaintCommand::PushOpacityGroup(a) if (*a - 0.6).abs() < 1e-2)
-        });
-        assert!(!ghost_fill, "Flat offscreen_lift must omit surface fill");
-        assert!(ghost_op, "Flat offscreen_lift must apply layer_opacity(0.6)");
-    }
+    let ghost_idx = vrt
+        .elements()
+        .iter()
+        .position(|e| e.key.as_deref() == Some("vflat-ghost"))
+        .expect("offscreen flat-lift ghost must mount");
+    let ghost_fill = vsnap.snapshot.commands.iter().any(|cmd| {
+        matches!(cmd, PaintCommand::Fill { element_index: Some(ei), .. } if *ei == ghost_idx)
+    });
+    let ghost_op = vsnap.snapshot.commands.iter().any(|cmd| {
+        matches!(cmd, PaintCommand::PushOpacityGroup(a) if (*a - 0.6).abs() < 1e-2)
+    });
+    assert!(!ghost_fill, "Flat offscreen_lift must omit surface fill");
+    assert!(ghost_op, "Flat offscreen_lift must apply layer_opacity(0.6)");
 }
 
 #[test]

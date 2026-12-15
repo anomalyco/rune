@@ -125,15 +125,18 @@ fn accordion_inline_trailing_and_trailing_stay_siblings_of_trigger_button() {
     assert_eq!(req_a11y(audio, "info-btn")["role"], "button");
     assert_eq!(req_a11y(audio, "reset-btn")["role"], "button");
 
-    click_rect(&mut rt, find_el(&rt, "/info-btn").rect);
+    let info_rect = find_el(&rt, "/info-btn").rect;
+    click_rect(&mut rt, info_rect);
     assert_eq!(rt.state.inline_clicks, 1);
     assert_eq!(rt.state.toggles, 0);
 
-    click_rect(&mut rt, find_el(&rt, "/reset-btn").rect);
+    let reset_rect = find_el(&rt, "/reset-btn").rect;
+    click_rect(&mut rt, reset_rect);
     assert_eq!(rt.state.trailing_clicks, 1);
     assert_eq!(rt.state.toggles, 0);
 
-    click_rect(&mut rt, find_el(&rt, "/audio/header/trigger").rect);
+    let trig_rect = find_el(&rt, "/audio/header/trigger").rect;
+    click_rect(&mut rt, trig_rect);
     assert_eq!(rt.state.toggles, 1);
 }
 

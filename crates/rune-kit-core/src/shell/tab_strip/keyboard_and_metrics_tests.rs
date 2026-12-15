@@ -119,7 +119,7 @@ fn tab_strip_radius_follows_metrics_square_and_override() {
         if let Some(r) = s.metrics_override {
             k.metrics.tab_strip = Some(TabStripMetrics { radius: r });
         }
-        let mut strip = TabStrip::new("strip", TabOrientation::Horizontal)
+        let mut strip = TabStrip::<App>::new("strip", TabOrientation::Horizontal)
             .tabs([TabItem::new("a", "Alpha")])
             .active(Some("a"))
             .viewport_width(Some(240.0));
@@ -160,7 +160,7 @@ fn tab_strip_scroll_bar_and_styled_top_edge_attach_cleanly() {
         let tabs = (0..12).map(|i| TabItem::new(format!("t{i}"), format!("Tab Number {i}")));
         let style = ScrollBarStyle::from_kit(&k).top().always_visible();
         col().size(200.0, 48.0).child(
-            TabStrip::new("hstrip", TabOrientation::Horizontal)
+            TabStrip::<()>::new("hstrip", TabOrientation::Horizontal)
                 .tabs(tabs)
                 .overflow(TabOverflow::Scroll { fade_width: 0.0 })
                 .viewport_width(Some(200.0))
@@ -179,7 +179,7 @@ fn tab_strip_scroll_bar_and_styled_top_edge_attach_cleanly() {
         let k = Kit::neutral(true);
         let tabs = (0..20).map(|i| TabItem::new(format!("v{i}"), format!("Vertical {i}")));
         col().size(180.0, 120.0).child(
-            TabStrip::new("vstrip", TabOrientation::Vertical)
+            TabStrip::<()>::new("vstrip", TabOrientation::Vertical)
                 .tabs(tabs)
                 .scroll_bar(true)
                 .build(&k),

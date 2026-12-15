@@ -366,4 +366,39 @@ fn top_and_start_edge_scroll_bars_anchor_hit_test_and_skip_pose_chrome() {
     let mut vrt = rune::Runtime::new((), start_vert_view, (200.0, 120.0), rune::Env::new(true, 1.0));
     frames(&mut vrt, 2);
     assert_eq!(find_track(&vrt, "scroll-bar").rect, [0.0, INSET, TRACK, 120.0 - 2.0 * INSET]);
+
+    // Two-axis corner clearance when horizontal uses top() and/or vertical uses start_edge():
+    // tracks never overlap in the shared corner.
+    fn xy_start_edges(v_start: &bool, _: &mut rune::Cx<bool>) -> El {
+        let k = Kit::neutral(true);
+        let v = if *v_start { ScrollBarStyle::from_kit(&k).start_edge() } else { ScrollBarStyle::from_kit(&k) };
+        let h = ScrollBarStyle::from_kit(&k).top();
+        col().size(200.0, 120.0).child(
+            col()
+                .key("scroll")
+                .w_full()
+                .h(120.0)
+                .scroll_xy()
+                .child(el().key("canvas").size(800.0, 600.0))
+                .scroll_bars_xy_styled(v, h),
+        )
+    }
+
+    // Top + right: vertical shifts down past top bar, horizontal stops left of right bar.
+    let mut tr = rune::Runtime::new(false, xy_start_edges, (200.0, 120.0), rune::Env::new(true, 1.0));
+    tr.set_system_scroll_bars(ScrollBars::Always);
+    frames(&mut tr, 2);
+    let vt = find_track(&tr, "scroll-bar").rect;
+    let ht = find_track(&tr, "scroll-bar-x").rect;
+    assert!(vt[1] >= ht[1] + ht[3], "vertical track starts below top bar: vt={vt:?}, ht={ht:?}");
+    assert!(ht[0] + ht[2] <= vt[0], "top bar stops before right bar: vt={vt:?}, ht={ht:?}");
+
+    // Top + left: vertical shifts down past top bar, horizontal shifts right past left bar.
+    let mut tl = rune::Runtime::new(true, xy_start_edges, (200.0, 120.0), rune::Env::new(true, 1.0));
+    tl.set_system_scroll_bars(ScrollBars::Always);
+    frames(&mut tl, 2);
+    let vt = find_track(&tl, "scroll-bar").rect;
+    let ht = find_track(&tl, "scroll-bar-x").rect;
+    assert!(vt[1] >= ht[1] + ht[3], "left bar starts below top bar: vt={vt:?}, ht={ht:?}");
+    assert!(ht[0] >= vt[0] + vt[2], "top bar starts right of left bar: vt={vt:?}, ht={ht:?}");
 }

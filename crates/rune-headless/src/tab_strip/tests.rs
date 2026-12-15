@@ -209,7 +209,9 @@ fn tab_strip_sibling_close_custom_labels_alt_shift_and_rtl() {
                 }
             })
             .render_tab(|st| row().size(60.0, 24.0).child(text(st.label)))
-            .render_tab_wrapper(|st| row().key(format!("wrap-{}", st.id)).role("none"))
+            .render_tab_wrapper(|st, tab, close| {
+                row().key(format!("wrap-{}", st.id)).role("none").child(tab).children(close)
+            })
             .render_close(|st| {
                 let mut el = row().size(12.0, 12.0).child(text("x"));
                 if st.id == "a" {
@@ -257,4 +259,75 @@ fn tab_strip_sibling_close_custom_labels_alt_shift_and_rtl() {
     rt.key(KeyEvent { key: Key::Right, mods: Mods { alt: true, shift: true, ..Mods::default() } });
     rt.frame(0.064);
     assert_eq!(rt.state.tabs.iter().map(|t| t.0).collect::<Vec<_>>(), vec!["a", "b"]);
+}
+
+#[test]
+fn tab_strip_render_tab_wrapper_never_nests_close_without_sibling_close_flag() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        TabStrip::new("wraponly")
+            .tab(TabStripItem::new("a", "Alpha").closable(true))
+            .render_tab(|st| row().size(60.0, 24.0).child(text(st.label)))
+            .render_close(|_| row().size(12.0, 12.0).child(text("x")))
+            .render_tab_wrapper(|st, tab, close| {
+                assert!(close.is_some(), "closable tab must receive close button as 3rd argument");
+                row().key(format!("only-wrap-{}", st.id)).role("none").child(tab).children(close)
+            })
+            .build()
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let a11y = rt.accessibility_json();
+    let tab0 = find_a11y(&a11y, "wraponly-tab-0").expect("tab 0");
+    assert!(
+        find_a11y(tab0, "wraponly-close-0").is_none(),
+        "render_tab_wrapper must never nest close inside role=tab even when sibling_close is false"
+    );
+    assert_eq!(find_a11y(&a11y, "wraponly-close-0").expect("sibling close")["role"], "button");
+}
+
+#[test]
+fn tab_strip_zero_drag_threshold_stationary_click_still_selects() {
+    #[derive(Default)]
+    struct App {
+        active: usize,
+        drag: TabDragState,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        TabStrip::new("zero")
+            .selected(s.active)
+            .drag_threshold(0.0)
+            .drag_state(&s.drag, |a: &mut App| &mut a.drag)
+            .on_select(|a: &mut App, idx, _| a.active = idx)
+            .on_reorder(|_: &mut App, _, _| {})
+            .tab(TabStripItem::new("a", "Alpha"))
+            .tab(TabStripItem::new("b", "Beta"))
+            .render_tab(|st| row().size(80.0, 28.0).child(text(st.label)))
+            .build()
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (240.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let r1 = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("zero-tab-1"))
+        .expect("tab 1")
+        .rect;
+    let (cx, cy) = (r1[0] + r1[2] * 0.5, r1[1] + r1[3] * 0.5);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.016);
+    assert_eq!(rt.state.active, 1, "stationary click with drag_threshold(0.0) must still select tab");
+    assert!(!rt.state.drag.is_dragging());
+
+    // Direct state check: 0-distance update stays Pressed, nonzero movement promotes immediately.
+    let mut drag = TabDragState::new().with_drag_threshold(0.0);
+    drag.begin_press(0, false, vec![80.0, 80.0], 0, 2);
+    drag.update_drag(0.0, 0.0, None);
+    assert!(!drag.is_dragging(), "0.0 travel must not promote to dragging");
+    drag.update_drag(0.5, 0.0, None);
+    assert!(drag.is_dragging(), "nonzero travel promotes immediately when slop == 0.0");
 }

@@ -23,6 +23,7 @@ use super::{aria_tab, select_tab_index};
 pub type TabReorderHandler = Rc<dyn Fn(StateAccess<'_>, usize, usize, &mut Tx)>;
 
 type TabStripRenderFn = Rc<dyn Fn(TabStripItemState<'_>) -> El>;
+type TabStripWrapperFn = Rc<dyn Fn(TabStripItemState<'_>, El, Option<El>) -> El>;
 
 /// Decorates a tab's close button with `role="button"`, accessible `"Close {tab_label}"`
 /// (preserving any explicit non-blank [`El::label`] already set on `button`), and explicit
@@ -135,7 +136,7 @@ pub struct TabStrip {
     tablist: Option<El>,
     render_tab: Option<TabStripRenderFn>,
     render_close: Option<TabStripRenderFn>,
-    render_tab_wrapper: Option<TabStripRenderFn>,
+    render_tab_wrapper: Option<TabStripWrapperFn>,
     drag_state: Option<Lens<TabDragState>>,
     drag_snapshot: Option<(Option<usize>, Option<usize>)>,
     on_select: Option<ItemHandler>,
@@ -191,14 +192,25 @@ impl TabStrip {
         )
         (rc:
             render_tab: impl Fn(TabStripItemState<'_>) -> El + 'static,
-            render_close: impl Fn(TabStripItemState<'_>) -> El + 'static,
-            render_tab_wrapper: impl Fn(TabStripItemState<'_>) -> El + 'static
+            render_close: impl Fn(TabStripItemState<'_>) -> El + 'static
         )
     );
 
     /// Selects tab `index`.
     pub fn selected(mut self, index: usize) -> Self {
         self.selected = Some(index);
+        self
+    }
+
+    /// Wraps each tab and its optional close button as siblings, receiving
+    /// `(state, tab_el, close_btn)`. Whenever set, the close button is always passed as the
+    /// separate third argument and never nested inside `role="tab"` (even without calling
+    /// [`Self::sibling_close`]).
+    pub fn render_tab_wrapper(
+        mut self,
+        render: impl Fn(TabStripItemState<'_>, El, Option<El>) -> El + 'static,
+    ) -> Self {
+        self.render_tab_wrapper = Some(Rc::new(render));
         self
     }
 
@@ -388,21 +400,21 @@ impl TabStrip {
             }
 
             let tab_focusable = !item.disabled && is_selected;
-            let entry = if self.sibling_close {
+            let entry = if let Some(render_wrap) = &self.render_tab_wrapper {
                 tab_el = aria_tab(tab_el, i, count, is_selected, tab_focusable);
-                if close_btn.is_some() || self.render_tab_wrapper.is_some() {
-                    let mut wrap = self
-                        .render_tab_wrapper
-                        .as_ref()
-                        .map_or_else(|| row().role("none"), |r| r(snapshot));
-                    if wrap.key_ref().is_none() {
-                        wrap = wrap.key(format!("{}-wrap-{i}", self.key));
-                    }
-                    wrap = wrap.child(tab_el);
-                    if let Some(btn) = close_btn {
-                        wrap = wrap.child(btn);
-                    }
-                    wrap
+                let mut wrap = render_wrap(snapshot, tab_el, close_btn);
+                if wrap.key_ref().is_none() {
+                    wrap = wrap.key(format!("{}-wrap-{i}", self.key));
+                }
+                wrap
+            } else if self.sibling_close {
+                tab_el = aria_tab(tab_el, i, count, is_selected, tab_focusable);
+                if let Some(btn) = close_btn {
+                    row()
+                        .key(format!("{}-wrap-{i}", self.key))
+                        .role("none")
+                        .child(tab_el)
+                        .child(btn)
                 } else {
                     tab_el
                 }
@@ -410,16 +422,7 @@ impl TabStrip {
                 if let Some(btn) = close_btn {
                     tab_el = tab_el.child(btn);
                 }
-                tab_el = aria_tab(tab_el, i, count, is_selected, tab_focusable);
-                if let Some(r) = &self.render_tab_wrapper {
-                    let mut wrap = r(snapshot);
-                    if wrap.key_ref().is_none() {
-                        wrap = wrap.key(format!("{}-wrap-{i}", self.key));
-                    }
-                    wrap.child(tab_el)
-                } else {
-                    tab_el
-                }
+                aria_tab(tab_el, i, count, is_selected, tab_focusable)
             };
 
             nav_meta.push(NavMeta {
