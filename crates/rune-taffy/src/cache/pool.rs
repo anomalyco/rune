@@ -29,6 +29,45 @@ pub(super) struct ColdFinalOutput {
     pub(super) oof_candidates: OofCandidates,
 }
 
+/// Self-contained detached cold final-layout payload for a parked slot (all `Copy`, zero
+/// `OofCandidates` slot handles or heap allocations).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ParkedColdFinal {
+    pub(super) overflow_lt: Point<f32>,
+    pub(super) overflow_br: Size<f32>,
+    pub(super) baseline_last: Option<f32>,
+    pub(super) top_margin: CollapsibleMarginSet,
+    pub(super) bottom_margin: CollapsibleMarginSet,
+    pub(super) margins_can_collapse_through: bool,
+}
+
+impl ParkedColdFinal {
+    #[inline]
+    pub(crate) fn from_cold_final(c: &ColdFinalOutput) -> Option<Self> {
+        c.oof_candidates.is_empty().then_some(Self {
+            overflow_lt: c.overflow_lt,
+            overflow_br: c.overflow_br,
+            baseline_last: c.baseline_last,
+            top_margin: c.top_margin,
+            bottom_margin: c.bottom_margin,
+            margins_can_collapse_through: c.margins_can_collapse_through,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn into_cold_final(self) -> ColdFinalOutput {
+        ColdFinalOutput {
+            overflow_lt: self.overflow_lt,
+            overflow_br: self.overflow_br,
+            baseline_last: self.baseline_last,
+            top_margin: self.top_margin,
+            bottom_margin: self.bottom_margin,
+            margins_can_collapse_through: self.margins_can_collapse_through,
+            oof_candidates: OofCandidates::NONE,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CacheOverflow {
     pub(super) measures: [CompactMeasureEntry; OVERFLOW_MEASURES],
@@ -87,6 +126,21 @@ impl CacheOverflowPool {
             self.entries.push(CacheOverflow::default());
             idx
         }
+    }
+
+    #[inline]
+    pub(crate) fn alloc_cold_final(&mut self, cold: ParkedColdFinal) -> u32 {
+        let idx = self.alloc();
+        self.entries[idx as usize].cold_final = Some(cold.into_cold_final());
+        idx
+    }
+
+    #[inline]
+    pub(crate) fn parked_cold_final(&self, ov_idx: u32) -> Option<ParkedColdFinal> {
+        self.entries[ov_idx as usize]
+            .cold_final
+            .as_ref()
+            .and_then(ParkedColdFinal::from_cold_final)
     }
 
     #[inline]
