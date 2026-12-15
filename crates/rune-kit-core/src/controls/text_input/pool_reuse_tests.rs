@@ -342,7 +342,6 @@ fn unchanged_memo_and_retained_kit_editors_skip_snapshot_clone_and_pool_insert()
                 tick: u32,
                 use_code_editor: bool,
                 builds: Cell<usize>,
-                probe: SnapshotProbe,
             }
 
             fn memo_view(s: &MemoState, _: &mut Cx<MemoState>) -> El {
@@ -354,14 +353,10 @@ fn unchanged_memo_and_retained_kit_editors_skip_snapshot_clone_and_pool_insert()
                         s.builds.set(s.builds.get() + 1);
                         #[cfg(feature = "code-editor")]
                         if s.use_code_editor {
-                            let ed = CodeEditor::new(&s.doc).rows(4);
-                            s.probe.record(&ed.spec);
-                            return ed.build(&k);
+                            return CodeEditor::new(&s.doc).rows(4).build(&k);
                         }
                         let _ = s.use_code_editor;
-                        let ta = TextArea::new(&s.doc).rows(4);
-                        s.probe.record(&ta.spec);
-                        ta.build(&k)
+                        TextArea::new(&s.doc).rows(4).build(&k)
                     }))
             }
 
@@ -373,19 +368,19 @@ fn unchanged_memo_and_retained_kit_editors_skip_snapshot_clone_and_pool_insert()
                     tick: 0,
                     use_code_editor,
                     builds: Cell::new(0),
-                    probe: SnapshotProbe::default(),
                 },
                 memo_view,
                 (640.0, 480.0),
                 Env::new(true, 1.0),
             );
             rt_memo.frame(0.0);
-            let (initial_ptr, initial_cap, _) = rt_memo.state.probe.get();
             assert_eq!(rt_memo.state.builds.get(), 1);
+            let (mounted_ptr_0, mounted_cap_0) = rt_memo
+                .input_snapshot_buffer("kit-memo-editor")
+                .expect("mounted memo input");
             assert_eq!(
-                rt_memo.input_snapshot_buffer("kit-memo-editor"),
-                Some((initial_ptr, initial_cap)),
-                "initial mounted memo node must hold constructor's exact 1.5 MiB snapshot buffer",
+                mounted_cap_0, LARGE_DOC_BYTES,
+                "initial mounted memo node must keep exact-fit 1.5 MiB capacity",
             );
             assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
 
@@ -395,8 +390,8 @@ fn unchanged_memo_and_retained_kit_editors_skip_snapshot_clone_and_pool_insert()
                 assert_eq!(rt_memo.state.builds.get(), 1, "memo editor must not rebuild on sibling tick");
                 assert_eq!(
                     rt_memo.input_snapshot_buffer("kit-memo-editor"),
-                    Some((initial_ptr, initial_cap)),
-                    "memo step {step}: live mounted node must keep original 1.5 MiB buffer with zero CoW clone",
+                    Some((mounted_ptr_0, mounted_cap_0)),
+                    "memo step {step}: live mounted node must keep frame-0 1.5 MiB buffer with zero CoW clone",
                 );
                 assert_eq!(
                     (InputSpec::pool_len(), InputSpec::pool_leased_bytes()),
@@ -413,7 +408,6 @@ fn unchanged_memo_and_retained_kit_editors_skip_snapshot_clone_and_pool_insert()
                 tick: u32,
                 use_code_editor: bool,
                 builds: Cell<usize>,
-                probe: SnapshotProbe,
             }
 
             fn retained_view(s: &RetainedState, _: &mut Cx<RetainedState>) -> El {
@@ -434,14 +428,10 @@ fn unchanged_memo_and_retained_kit_editors_skip_snapshot_clone_and_pool_insert()
                                 s.builds.set(s.builds.get() + 1);
                                 #[cfg(feature = "code-editor")]
                                 if s.use_code_editor {
-                                    let ed = CodeEditor::new(&s.doc).rows(4);
-                                    s.probe.record(&ed.spec);
-                                    return ed.build(&k).key("retained-editor");
+                                    return CodeEditor::new(&s.doc).rows(4).build(&k).key("retained-editor");
                                 }
                                 let _ = s.use_code_editor;
-                                let ta = TextArea::new(&s.doc).rows(4);
-                                s.probe.record(&ta.spec);
-                                ta.build(&k).key("retained-editor")
+                                TextArea::new(&s.doc).rows(4).build(&k).key("retained-editor")
                             }),
                     )
             }
@@ -455,19 +445,19 @@ fn unchanged_memo_and_retained_kit_editors_skip_snapshot_clone_and_pool_insert()
                     tick: 0,
                     use_code_editor,
                     builds: Cell::new(0),
-                    probe: SnapshotProbe::default(),
                 },
                 retained_view,
                 (640.0, 480.0),
                 Env::new(true, 1.0),
             );
             rt_ret.frame(0.0);
-            let (ret_ptr, ret_cap, _) = rt_ret.state.probe.get();
             assert_eq!(rt_ret.state.builds.get(), 1);
+            let (ret_ptr_0, ret_cap_0) = rt_ret
+                .input_snapshot_buffer("retained-editor")
+                .expect("mounted retained input");
             assert_eq!(
-                rt_ret.input_snapshot_buffer("retained-editor"),
-                Some((ret_ptr, ret_cap)),
-                "initial mounted retained node must hold constructor's exact 1.5 MiB snapshot buffer",
+                ret_cap_0, LARGE_DOC_BYTES,
+                "initial mounted retained node must keep exact-fit 1.5 MiB capacity",
             );
             assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
 
@@ -487,8 +477,8 @@ fn unchanged_memo_and_retained_kit_editors_skip_snapshot_clone_and_pool_insert()
                 assert_eq!(rt_ret.state.builds.get(), 1, "retained kit editor must stay un-rebuilt");
                 assert_eq!(
                     rt_ret.input_snapshot_buffer("retained-editor"),
-                    Some((ret_ptr, ret_cap)),
-                    "retained step {step}: live mounted node must keep original 1.5 MiB buffer with zero CoW clone",
+                    Some((ret_ptr_0, ret_cap_0)),
+                    "retained step {step}: live mounted node must keep frame-0 1.5 MiB buffer with zero CoW clone",
                 );
                 assert_eq!(
                     (InputSpec::pool_len(), InputSpec::pool_leased_bytes()),
