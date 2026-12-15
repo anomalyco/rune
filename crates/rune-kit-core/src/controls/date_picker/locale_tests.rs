@@ -79,7 +79,7 @@ fn kit_date_and_time_controls_honor_locale_and_explicit_precedence() {
                 DateValue::new(2026, 3, 9).unwrap(),
                 TimeValue::hm(15, 30).unwrap(),
             ))),
-            picker: DatePickerState::new(DateValue::new(2026, 3, 9).unwrap()),
+            picker: DatePickerState::new(DateValue::new(2026, 3, 9)),
         },
         view,
         (480.0, 640.0),
@@ -98,7 +98,7 @@ fn kit_date_and_time_controls_honor_locale_and_explicit_precedence() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("dt-de-period").is_none());
 
-    let tree = rt.accessibility_tree();
+    let tree = rt.accessibility_json();
     // cs-CZ unpadded day/month: "9" / "3".
     assert_eq!(find_a11y(&tree, "df-day").unwrap()["value"], "9");
     assert_eq!(find_a11y(&tree, "df-month").unwrap()["value"], "3");

@@ -5,7 +5,7 @@ use rune::{El, StateAccess, Tx, TxHandler, el};
 
 use super::bind::erase_tx;
 use super::date_field::{
-    DatePickerConfig, PickerState, RenderDateSepFn, date_digit_bounds, impl_date_picker_builders,
+    DatePickerConfig, PickerState, RenderDateSep, date_digit_bounds, impl_date_picker_builders,
     matches_date_separator, render_date_sep,
 };
 use super::dt_state::DateTimeFieldState;
@@ -37,7 +37,7 @@ pub struct DateTimeField {
     date_picker_controls: Option<String>,
     on_date_picker_toggle: Option<TxHandler>,
     section_divider: Option<El>,
-    render_date_separator: Option<RenderDateSepFn>,
+    render_date_separator: Option<RenderDateSep>,
     render_time_separator: Option<RenderTimeSepFn>,
 }
 
@@ -105,10 +105,18 @@ impl DateTimeField {
         self
     }
 
-    /// Render-prop slot invoked for separator literals between (and optionally after) date
-    /// segments.
-    pub fn render_date_separator(mut self, render: impl Fn(&str) -> El + 'static) -> Self {
-        self.render_date_separator = Some(Box::new(render));
+    /// Render-prop slot invoked for standard static separator literals between (and optionally
+    /// after) date segments. Use [`Self::render_date_separator_str`] to handle arbitrary custom
+    /// separator strings.
+    pub fn render_date_separator(mut self, render: impl Fn(&'static str) -> El + 'static) -> Self {
+        self.render_date_separator = Some(RenderDateSep::Static(Box::new(render)));
+        self
+    }
+
+    /// Render-prop slot invoked for every separator literal (including arbitrary custom strings)
+    /// between and optionally after date segments.
+    pub fn render_date_separator_str(mut self, render: impl Fn(&str) -> El + 'static) -> Self {
+        self.render_date_separator = Some(RenderDateSep::Dynamic(Box::new(render)));
         self
     }
 

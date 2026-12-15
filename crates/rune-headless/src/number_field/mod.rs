@@ -164,6 +164,15 @@ impl NumberFieldState {
         self.draft.is_invalid()
     }
 
+    /// Whether `self.value` is authoritative and `self.edit.text` has not been edited since
+    /// construction or the last settled value (so locale switches never misparse stale ASCII
+    /// `"1.5"` under a dot-grouped locale like `de-DE`).
+    pub(super) fn is_pristine(&self) -> bool {
+        matches!(self.draft, DraftState::Synced)
+            && self.value.is_some()
+            && self.committed_text.as_deref() == Some(self.edit.text.as_str())
+    }
+
     /// Programmatically sets the value and updates the editor text to match, clearing any draft
     /// validation error.
     pub fn set_value(&mut self, value: Option<f64>) {
@@ -600,6 +609,8 @@ impl NumberField {
         let mut state = self.state;
         if let Some(ctrl) = &self.controlled {
             self::controlled::sync_if_idle(&mut state, ctrl, spec, self.codec.as_deref());
+        } else if self.codec.is_none() && !state.is_focused() && !state.is_scrubbing() {
+            spec.sync_pristine(&mut state);
         }
         let (value, at_min, at_max, a11y_bounds, a11y_step) = match &self.codec {
             Some(codec) => {

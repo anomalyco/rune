@@ -84,6 +84,25 @@ impl DateSep {
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
+
+    /// Returns a `'static` string slice when this separator matches a standard built-in literal
+    /// (for backwards-compatible `Fn(&'static str)` separator renderers).
+    pub fn as_static_str(&self) -> Option<&'static str> {
+        match self.as_str() {
+            "" => Some(""),
+            "-" => Some("-"),
+            "/" => Some("/"),
+            "." => Some("."),
+            ". " => Some(". "),
+            " " => Some(" "),
+            "," => Some(","),
+            ", " => Some(", "),
+            "年" => Some("年"),
+            "月" => Some("月"),
+            "日" => Some("日"),
+            _ => None,
+        }
+    }
 }
 
 impl Default for DateSep {

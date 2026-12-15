@@ -7,7 +7,7 @@ use rune::DecimalSymbols;
 use super::codec::{CodecDraft, NumberFieldCodec};
 use super::grouping::{
     GroupedInt, effective_grouping, format_grouped_digits, is_decimal_sep, is_single_decimal_sep,
-    sanitize_grouping_separator, strip_grouping_int,
+    sanitize_grouping_separator, strip_grouping_int, trim_for_draft,
 };
 use super::spec::{
     normalize_zero, sanitize_alternate_decimal_separator, sanitize_decimal_separator,
@@ -36,10 +36,22 @@ fn parse_ascii_decimal(
     sep: char,
     alt: Option<char>,
     group: Option<char>,
+    preserve_trailing_space_group: bool,
 ) -> AsciiDecimal {
     let sep = sanitize_decimal_separator(sep);
     let alt = sanitize_opt_separator(alt);
     let group = effective_grouping(group, sep);
+    let is_sep = |c: char| is_decimal_sep(c, sep, alt, group);
+    if preserve_trailing_space_group {
+        let draft_s = trim_for_draft(raw, group);
+        let draft_body = draft_s.strip_prefix(['+', '-']).unwrap_or(draft_s);
+        if !draft_body.is_empty()
+            && !draft_body.contains(is_sep)
+            && matches!(strip_grouping_int(draft_body, group, false), GroupedInt::TrailingGroup)
+        {
+            return AsciiDecimal::TrailingGroup;
+        }
+    }
     let s = raw.trim();
     if s.is_empty() {
         return AsciiDecimal::Empty;
@@ -52,7 +64,6 @@ fn parse_ascii_decimal(
     if body.is_empty() || (scale != 0 && is_single_decimal_sep(body, sep, alt, group)) {
         return AsciiDecimal::SignOrDot;
     }
-    let is_sep = |c: char| is_decimal_sep(c, sep, alt, group);
     let (int_part, frac_opt) = match body.split_once(is_sep) {
         Some((_, f)) if f.contains(is_sep) => return AsciiDecimal::Invalid,
         Some((i, f)) => (i, Some(f)),
@@ -248,6 +259,18 @@ impl FixedDecimalCodec {
             self.decimal_separator,
             self.alternate_decimal_separator,
             self.grouping_separator,
+            false,
+        )
+    }
+
+    fn parse_draft_raw(&self, text: &str) -> AsciiDecimal {
+        parse_ascii_decimal(
+            text,
+            self.scale,
+            self.decimal_separator,
+            self.alternate_decimal_separator,
+            self.grouping_separator,
+            true,
         )
     }
 
@@ -330,7 +353,7 @@ impl FixedDecimalCodec {
 
 impl NumberFieldCodec for FixedDecimalCodec {
     fn parse_draft(&self, text: &str) -> CodecDraft {
-        match self.parse(text) {
+        match self.parse_draft_raw(text) {
             AsciiDecimal::Empty => CodecDraft::Empty,
             AsciiDecimal::TrailingDot(_) if self.scale == 0 => CodecDraft::Invalid,
             AsciiDecimal::SignOrDot
@@ -401,7 +424,7 @@ impl NumberFieldCodec for FixedDecimalCodec {
         }
         let prec = usize::from(self.scale);
         let raw_ascii = format!("{value:.prec$}");
-        match parse_ascii_decimal(&raw_ascii, self.scale, '.', None, None) {
+        match parse_ascii_decimal(&raw_ascii, self.scale, '.', None, None, false) {
             AsciiDecimal::Exact(v) | AsciiDecimal::Rounded(v) | AsciiDecimal::TrailingDot(v) => {
                 Some(self.format_scaled(self.clamp(v)))
             }

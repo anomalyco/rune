@@ -130,23 +130,23 @@ fn parse_fw_subtag(fw: &str) -> Option<Weekday> {
     }
 }
 
-/// 73 territories in CLDR `supplementalData.xml` (`weekData/firstDay`) whose week does not begin
-/// on Monday (`001` default).
+/// Territories in CLDR / ICU 78.3 `supplementalData.xml` (`weekData/firstDay`) whose week does
+/// not begin on Monday (`001` default).
 fn first_day_for_region(code: [u8; 2]) -> Weekday {
     match &code {
-        // 15 Saturday-start territories
-        b"AE" | b"AF" | b"BH" | b"DJ" | b"DZ" | b"EG" | b"IQ" | b"IR" | b"JO" | b"KW" | b"LY"
-        | b"OM" | b"QA" | b"SD" | b"SY" => Weekday::Saturday,
+        // 14 Saturday-start territories (AE moved to Monday in CLDR / ICU 78)
+        b"AF" | b"BH" | b"DJ" | b"DZ" | b"EG" | b"IQ" | b"IR" | b"JO" | b"KW" | b"LY" | b"OM"
+        | b"QA" | b"SD" | b"SY" => Weekday::Saturday,
         // 1 Friday-start territory
         b"MV" => Weekday::Friday,
-        // 57 Sunday-start territories
-        b"AG" | b"AS" | b"AU" | b"BD" | b"BR" | b"BS" | b"BT" | b"BW" | b"BZ" | b"CA" | b"CN"
-        | b"CO" | b"DM" | b"DO" | b"ET" | b"GT" | b"GU" | b"HK" | b"HN" | b"ID" | b"IL" | b"IN"
+        // 57 Sunday-start territories (AU moved to Monday; IS is Sunday in CLDR / ICU 78)
+        b"AG" | b"AS" | b"BD" | b"BR" | b"BS" | b"BT" | b"BW" | b"BZ" | b"CA" | b"CN" | b"CO"
+        | b"DM" | b"DO" | b"ET" | b"GT" | b"GU" | b"HK" | b"HN" | b"ID" | b"IL" | b"IN" | b"IS"
         | b"JM" | b"JP" | b"KE" | b"KH" | b"KR" | b"LA" | b"MH" | b"MM" | b"MO" | b"MT" | b"MX"
         | b"MZ" | b"NI" | b"NP" | b"PA" | b"PE" | b"PH" | b"PK" | b"PR" | b"PT" | b"PY" | b"SA"
         | b"SG" | b"SV" | b"TH" | b"TT" | b"TW" | b"UM" | b"US" | b"VE" | b"VI" | b"WS" | b"YE"
         | b"ZA" | b"ZW" => Weekday::Sunday,
-        // CLDR `001` default
+        // CLDR `001` default (includes AU, AE, GB, DE, FR, etc.)
         _ => Weekday::Monday,
     }
 }

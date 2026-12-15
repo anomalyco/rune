@@ -79,16 +79,68 @@ fn codecs_support_locale_grouping_and_from_f64_without_dot_corruption() {
     assert_eq!(de.commit("1.234,56", None), Some("1.234,56".into()));
     assert_eq!(de.from_f64(1234.56), Some("1.234,56".into()));
     assert_eq!(de.to_f64("1.234,56"), Some(1234.56));
-    assert_eq!(de.step(Some("999,99"), 1), Some("1.000,00".into()));
+    assert_eq!(
+        <FixedDecimalCodec as NumberFieldCodec>::step(&de, Some("999,99"), 1),
+        Some("1.000,00".into()),
+    );
 
     let i_codec = Int64Codec::new().decimal_symbols(DecimalSymbols::from_locale("en-US"));
     assert_eq!(i_codec.parse_draft("1,"), CodecDraft::Intermediate);
     assert_eq!(i_codec.commit("1234567", None), Some("1,234,567".into()));
     assert_eq!(i_codec.parse("-1,234,567"), Some(-1_234_567));
-    assert_eq!(i_codec.step(Some("999"), 1), Some("1,000".into()));
+    assert_eq!(
+        <Int64Codec as NumberFieldCodec>::step(&i_codec, Some("999"), 1),
+        Some("1,000".into()),
+    );
 
     let u_codec = Uint64Codec::new().locale("fr-FR");
     assert_eq!(u_codec.commit("1000000", None), Some("1\u{202F}000\u{202F}000".into()));
     assert_eq!(u_codec.parse("1 000 000"), Some(1_000_000));
     assert_eq!(u_codec.parse("1\u{00A0}000\u{00A0}000"), Some(1_000_000));
+    assert_eq!(
+        <Uint64Codec as NumberFieldCodec>::step(&u_codec, Some("999"), 1),
+        Some("1\u{202F}000".into()),
+    );
+}
+
+#[test]
+fn pristine_state_under_de_de_preserves_value_on_step_and_commit() {
+    let de = NumberFieldSpec::normalized(None, None, 1.0, None, Some(2), false, true)
+        .locale("de-DE");
+
+    // Stepping untouched `NumberFieldState::new(Some(1.5))` gives 2.5 ("2,5"), NEVER 16.
+    let mut step_state = NumberFieldState::new(Some(1.5));
+    let (changed, committed) = de.step_by(&mut step_state, 1);
+    assert_eq!((changed, committed), (Some(Some(2.5)), Some(2.5)));
+    assert_eq!(step_state.value(), Some(2.5));
+    assert_eq!(step_state.text(), "2,5");
+
+    // Forced commit on untouched `NumberFieldState::new(Some(1.5))` gives 1.5 ("1,5"), NEVER 15.
+    let mut commit_state = NumberFieldState::new(Some(1.5));
+    let out = de.commit(&mut commit_state, true);
+    assert_eq!(out.changed, None);
+    assert_eq!(out.committed, Some(Some(1.5)));
+    assert_eq!(commit_state.value(), Some(1.5));
+    assert_eq!(commit_state.text(), "1,5");
+}
+
+#[test]
+fn trailing_space_like_grouping_is_intermediate_in_fr_fr() {
+    let fr = NumberFieldSpec::normalized(None, None, 1.0, None, Some(2), false, true)
+        .locale("fr-FR");
+    for raw in ["1\u{202F}", "1\u{00A0}", "1 "] {
+        let mut s = NumberFieldState::empty();
+        s.edit_mut().replace_text(raw);
+        assert_eq!(fr.apply_input_change(&mut s), None, "raw={raw:?}");
+        assert!(!s.is_invalid(), "trailing space grouping must be Intermediate: raw={raw:?}");
+    }
+
+    let fr_dec = FixedDecimalCodec::new(2).locale("fr-FR");
+    let fr_i64 = Int64Codec::new().locale("fr-FR");
+    let fr_u64 = Uint64Codec::new().locale("fr-FR");
+    for raw in ["1\u{202F}", "1\u{00A0}", "1 "] {
+        assert_eq!(fr_dec.parse_draft(raw), CodecDraft::Intermediate, "dec raw={raw:?}");
+        assert_eq!(fr_i64.parse_draft(raw), CodecDraft::Intermediate, "i64 raw={raw:?}");
+        assert_eq!(fr_u64.parse_draft(raw), CodecDraft::Intermediate, "u64 raw={raw:?}");
+    }
 }

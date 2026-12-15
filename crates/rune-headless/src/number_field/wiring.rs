@@ -292,10 +292,12 @@ impl NumberFieldWiring {
                 let Some(nf) = lens.try_call(s.reborrow()) else {
                     return;
                 };
-                if matches!(d.phase, Phase::Down)
-                    && let Some(c) = &ctrl
-                {
-                    controlled::sync_if_idle(nf, c, spec, None);
+                if matches!(d.phase, Phase::Down) {
+                    if let Some(c) = &ctrl {
+                        controlled::sync_if_idle(nf, c, spec, None);
+                    } else {
+                        spec.sync_pristine(nf);
+                    }
                 }
                 let ctx = ScrubContext {
                     spec,

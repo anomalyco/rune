@@ -22,7 +22,10 @@ use super::wiring::{
 };
 use crate::{Lens, OptionalLens, Placement, content_key, pin_opt_lens};
 
-pub(super) type RenderDateSepFn = Box<dyn Fn(&str) -> El>;
+pub(super) enum RenderDateSep {
+    Static(Box<dyn Fn(&'static str) -> El>),
+    Dynamic(Box<dyn Fn(&str) -> El>),
+}
 pub(super) type RenderPickerBtnFn = Box<dyn Fn(PickerButtonState<'_>) -> El>;
 pub(super) type MakeLegacyClose = Box<dyn FnOnce(String) -> LegacyCloseFn>;
 
@@ -301,9 +304,13 @@ macro_rules! impl_date_picker_builders {
 
 pub(super) use impl_date_picker_builders;
 
-pub(super) fn render_date_sep(render: Option<&RenderDateSepFn>, glyph: &str) -> El {
+pub(super) fn render_date_sep(render: Option<&RenderDateSep>, glyph: &str) -> El {
     match render {
-        Some(f) => f(glyph),
+        Some(RenderDateSep::Dynamic(f)) => f(glyph),
+        Some(RenderDateSep::Static(f)) => match DateSep::new(glyph).as_static_str() {
+            Some(s) => f(s),
+            None => text(glyph.to_owned()).unselectable().a11y_hidden(),
+        },
         None => text(glyph.to_owned()).unselectable().a11y_hidden(),
     }
 }
@@ -349,7 +356,7 @@ pub struct DateField {
     common: FieldCommon<DateFieldState, DateValue, DateSegment>,
     picker: DatePickerConfig,
     show_picker: bool,
-    render_separator: Option<RenderDateSepFn>,
+    render_separator: Option<RenderDateSep>,
 }
 
 impl DateField {
@@ -387,10 +394,18 @@ impl DateField {
         self
     }
 
-    /// Render-prop slot invoked for each separator literal between (and optionally after) date
-    /// segments.
-    pub fn render_separator(mut self, render: impl Fn(&str) -> El + 'static) -> Self {
-        self.render_separator = Some(Box::new(render));
+    /// Render-prop slot invoked for each standard static separator literal between (and
+    /// optionally after) date segments. Use [`Self::render_separator_str`] to handle arbitrary
+    /// custom separator strings.
+    pub fn render_separator(mut self, render: impl Fn(&'static str) -> El + 'static) -> Self {
+        self.render_separator = Some(RenderDateSep::Static(Box::new(render)));
+        self
+    }
+
+    /// Render-prop slot invoked for every separator literal (including arbitrary custom strings)
+    /// between and optionally after date segments.
+    pub fn render_separator_str(mut self, render: impl Fn(&str) -> El + 'static) -> Self {
+        self.render_separator = Some(RenderDateSep::Dynamic(Box::new(render)));
         self
     }
 

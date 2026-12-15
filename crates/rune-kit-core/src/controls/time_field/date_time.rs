@@ -120,7 +120,7 @@ impl DateTimeField {
                 };
                 look.render(seg, min_width)
             })
-            .render_date_separator(move |glyph| separator_el(glyph, style, sep_color))
+            .render_date_separator_str(move |glyph| separator_el(glyph, style, sep_color))
             .render_time_separator(move |kind| time_separator_el(kind, style, sep_color))
             .render_picker_button(move |btn| style_picker_button(&kit_btn, height, btn.disabled));
 

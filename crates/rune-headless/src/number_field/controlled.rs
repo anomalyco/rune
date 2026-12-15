@@ -76,15 +76,20 @@ pub(super) fn synced_lens(
     spec: NumberFieldSpec,
     codec: Option<&Rc<dyn NumberFieldCodec>>,
 ) -> NumberFieldLens {
-    let Some(ctrl) = controlled.cloned() else {
+    if controlled.is_none() && (codec.is_some() || !spec.needs_pristine_sync()) {
         return lens.clone();
-    };
+    }
+    let ctrl = controlled.cloned();
     let fallible = lens.is_fallible();
     let lens = lens.clone();
     let codec = codec.cloned();
     NumberFieldLens::from_erased_opt(move |s| {
         let nf = lens.try_call(s)?;
-        sync_if_idle(nf, &ctrl, spec, codec.as_deref());
+        if let Some(c) = &ctrl {
+            sync_if_idle(nf, c, spec, codec.as_deref());
+        } else if codec.is_none() {
+            spec.sync_pristine(nf);
+        }
         Some(nf)
     })
     .with_fallible(fallible)

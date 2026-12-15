@@ -83,7 +83,7 @@ impl DateField {
                 let min_width = if seg.segment == DateSegment::Year { 36.0 } else { 22.0 };
                 look.render(seg, min_width)
             })
-            .render_separator(move |glyph| separator_el(glyph, style, sep_color))
+            .render_separator_str(move |glyph| separator_el(glyph, style, sep_color))
             .render_picker_button(move |btn| style_picker_button(&kit_btn, height, btn.disabled));
 
         if let Some(label) = prep.label {

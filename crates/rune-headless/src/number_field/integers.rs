@@ -8,6 +8,7 @@ use rune::DecimalSymbols;
 use super::codec::{CodecDraft, NumberFieldCodec};
 use super::grouping::{
     GroupedInt, format_grouped_digits, sanitize_grouping_separator, strip_grouping_int,
+    trim_for_draft,
 };
 
 enum AsciiInt {
@@ -20,8 +21,17 @@ enum AsciiInt {
     Invalid,
 }
 
-fn parse_ascii_int(raw: &str, group: Option<char>) -> AsciiInt {
-    let s = raw.trim();
+fn parse_ascii_int(
+    raw: &str,
+    group: Option<char>,
+    preserve_trailing_space_group: bool,
+) -> AsciiInt {
+    let group = sanitize_grouping_separator(group);
+    let s = if preserve_trailing_space_group {
+        trim_for_draft(raw, group)
+    } else {
+        raw.trim()
+    };
     if s.is_empty() {
         return AsciiInt::Empty;
     }
@@ -35,7 +45,7 @@ fn parse_ascii_int(raw: &str, group: Option<char>) -> AsciiInt {
     if body.is_empty() {
         return AsciiInt::SignOnly { neg };
     }
-    let digits = match strip_grouping_int(body, sanitize_grouping_separator(group), false) {
+    let digits = match strip_grouping_int(body, group, false) {
         GroupedInt::Digits(d) => d,
         GroupedInt::TrailingGroup => return AsciiInt::TrailingGroup,
         GroupedInt::Invalid => return AsciiInt::Invalid,
@@ -193,7 +203,7 @@ macro_rules! impl_integer_codec {
 
             #[doc = $parse_doc]
             pub fn parse(&self, text: &str) -> Option<$int> {
-                match parse_ascii_int(text, self.grouping_separator) {
+                match parse_ascii_int(text, self.grouping_separator, false) {
                     AsciiInt::Value(v) => <$int>::try_from(v).ok(),
                     _ => None,
                 }
@@ -241,7 +251,7 @@ macro_rules! impl_integer_codec {
 
         impl NumberFieldCodec for $name {
             fn parse_draft(&self, text: &str) -> CodecDraft {
-                match parse_ascii_int(text, self.grouping_separator) {
+                match parse_ascii_int(text, self.grouping_separator, true) {
                     AsciiInt::Empty => CodecDraft::Empty,
                     AsciiInt::SignOnly { neg } => sign_only_draft(neg, $allow_neg),
                     AsciiInt::TrailingGroup => CodecDraft::Intermediate,
@@ -256,7 +266,7 @@ macro_rules! impl_integer_codec {
             }
 
             fn commit(&self, text: &str, previous: Option<&str>) -> Option<String> {
-                match parse_ascii_int(text, self.grouping_separator) {
+                match parse_ascii_int(text, self.grouping_separator, false) {
                     AsciiInt::Empty if self.allow_empty => None,
                     AsciiInt::Value(v) => Some(self.format(self.clamp_i128(v))),
                     AsciiInt::OverflowPos => Some(self.format(self.effective_max())),

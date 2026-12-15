@@ -162,7 +162,7 @@ impl DateTimeFieldState {
     }
 
     /// Updates only the date portion (for example from a calendar popover pick), preserving the
-    /// entered time and recomputing [`Self::value`].
+    /// entered time, settling any active typing buffer, and recomputing [`Self::value`].
     pub fn set_date(&mut self, date: Option<DateValue>) {
         self.slots = DateSlots::from_option(date);
         self.value = self.date().zip(self.time()).map(|(d, t)| DateTimeValue::new(d, t));
@@ -170,13 +170,20 @@ impl DateTimeFieldState {
         if let Some(picker) = self.popover.picker_mut() {
             picker.set_selected(date);
         }
+        if let Some(seg) = self.phase.active_segment() {
+            apply_no_effect(&mut self.phase, SegmentEditEvent::Settled(seg));
+        }
     }
 
-    /// Updates only the time portion, preserving the entered date and recomputing [`Self::value`].
+    /// Updates only the time portion, preserving the entered date, settling any active typing
+    /// buffer, and recomputing [`Self::value`].
     pub fn set_time(&mut self, time: Option<TimeValue>) {
         self.time.set_value(time);
         self.value = self.date().zip(time).map(|(d, t)| DateTimeValue::new(d, t));
         self.out_of_range = false;
+        if let Some(seg) = self.phase.active_segment() {
+            apply_no_effect(&mut self.phase, SegmentEditEvent::Settled(seg));
+        }
     }
 
     pub(crate) fn max_day_for_current(&self) -> u8 {

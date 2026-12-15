@@ -82,6 +82,22 @@ pub(super) enum GroupedInt {
     Invalid,
 }
 
+/// Trims leading whitespace and trailing control whitespace while preserving a trailing
+/// space-like grouping character (such as `' '`, `'\u{00A0}'`, or `'\u{202F}'`) when `group`
+/// is space-like, so live input like `"1\u{202F}"` stays `Intermediate`.
+pub(super) fn trim_for_draft(raw: &str, group: Option<char>) -> &str {
+    let start = raw.trim_start();
+    if let Some(g) = group
+        && is_space_grouping(g)
+    {
+        let no_ctrl = start.trim_end_matches(['\r', '\n', '\t']);
+        if no_ctrl.chars().last().is_some_and(|c| matches_grouping(c, g)) {
+            return no_ctrl;
+        }
+    }
+    start.trim_end()
+}
+
 /// Validates and strips grouping characters from `int_part`.
 pub(super) fn strip_grouping_int(
     int_part: &str,

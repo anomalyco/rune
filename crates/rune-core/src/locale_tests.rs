@@ -24,10 +24,12 @@ fn weekday_first_day_from_locale_honors_fw_extension_and_cldr_territories() {
     assert_eq!(Weekday::first_day_from_locale("sv-SE"), Weekday::Monday);
     assert_eq!(Weekday::first_day_from_locale("nl-NL"), Weekday::Monday);
     assert_eq!(Weekday::first_day_from_locale("en-NZ"), Weekday::Monday);
+    assert_eq!(Weekday::first_day_from_locale("en-AU"), Weekday::Monday);
+    assert_eq!(Weekday::first_day_from_locale("ar-AE"), Weekday::Monday);
+    assert_eq!(Weekday::first_day_from_locale("is-IS"), Weekday::Sunday);
 
     assert_eq!(Weekday::first_day_from_locale("ar-EG"), Weekday::Saturday);
     assert_eq!(Weekday::first_day_from_locale("fa-IR"), Weekday::Saturday);
-    assert_eq!(Weekday::first_day_from_locale("ar-AE"), Weekday::Saturday);
 
     assert_eq!(Weekday::first_day_from_locale("dv-MV"), Weekday::Friday);
 

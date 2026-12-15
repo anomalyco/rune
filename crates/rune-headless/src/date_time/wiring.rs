@@ -2,12 +2,31 @@
 //! [`TimeField`](super::TimeField), [`DateField`](super::DateField), and
 //! [`DateTimeField`](super::DateTimeField).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{
     BoolHandler, El, Key, KeyEvent, KeyHandler, StateAccess, StepHandler, Tx, TxHandler,
     ValueHandler, row, text,
 };
+
+thread_local! {
+    static FIELD_WRITABLE: RefCell<HashMap<u64, bool>> = RefCell::new(HashMap::default());
+}
+
+fn record_field_writable(id: u64, writable: bool) {
+    FIELD_WRITABLE.with_borrow_mut(|map| {
+        if map.len() >= 4096 && !map.contains_key(&id) {
+            map.clear();
+        }
+        map.insert(id, writable);
+    });
+}
+
+fn is_field_writable(id: u64) -> bool {
+    FIELD_WRITABLE.with_borrow(|map| map.get(&id).copied().unwrap_or(false))
+}
 
 use super::bind::{ValueFn, notify, notify_change};
 use super::keys::{SegmentKey, SegmentOps, handle_segment_key};
@@ -124,13 +143,14 @@ impl<State, Value, Seg: FieldSegment> FieldCommon<State, Value, Seg> {
         }
     }
 
-    pub(super) fn finish_container<B: FieldBackend>(
+    pub(super) fn finish_container<B: FieldBackend<State = State>>(
         &mut self,
         show_invalid: bool,
         seg_row: El,
         trailing: Option<El>,
         wire: Option<&SegmentFieldWiring<B>>,
     ) -> El {
+        record_field_writable(B::state_id(&self.state), !self.disabled && !self.read_only);
         let (container, off) = (self.container.take().unwrap_or_else(row), self.disabled);
         let mut box_el = container.role("group").invalid(show_invalid).disabled(off);
         if let Some(key) = self.key.take()
@@ -222,6 +242,9 @@ macro_rules! impl_common_backend_ops {
         type Value = $Value;
         type Seg = $Seg;
 
+        fn state_id(state: &$State) -> u64 {
+            state.id
+        }
         fn phase(state: &mut $State) -> &mut $crate::date_time::SegmentEditPhase<$Seg> {
             &mut state.phase
         }
@@ -267,6 +290,7 @@ pub(super) trait FieldBackend: 'static {
     type Value: Copy + 'static;
     type Seg: FieldSegment;
 
+    fn state_id(state: &Self::State) -> u64;
     fn phase(state: &mut Self::State) -> &mut SegmentEditPhase<Self::Seg>;
     fn first_segment(&self) -> Self::Seg;
     fn segments(&self) -> Vec<Self::Seg>;
@@ -412,6 +436,12 @@ impl<B: FieldBackend> SegmentFieldWiring<B> {
                     let w_paste = Rc::clone(&w);
                     tx.read_clipboard_erased(move |mut s, content, tx| {
                         let state = (w_paste.lens)(s.reborrow());
+                        // Revalidate live focus/mount and writability in case the field blurred,
+                        // unmounted, or became disabled/read-only while the clipboard read was in
+                        // flight.
+                        if !B::phase(state).is_focused() || !is_field_writable(B::state_id(state)) {
+                            return;
+                        }
                         if let Some((changed, committed)) =
                             w_paste.backend.apply_paste(state, content.text())
                         {

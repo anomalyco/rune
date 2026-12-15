@@ -55,7 +55,7 @@ fn date_field_locale_separators_trailing_and_unpadded_leading_zero() {
             .render_segment(|seg| {
                 row().size(28.0, 20.0).child(text(seg.display.to_owned()).a11y_hidden())
             })
-            .render_separator(move |sep| {
+            .render_separator_str(move |sep| {
                 let i = sep_idx.get();
                 sep_idx.set(i + 1);
                 row().key(format!("sep-{i}:{sep}")).child(text(sep.to_owned()).a11y_hidden())
@@ -76,7 +76,7 @@ fn date_field_locale_separators_trailing_and_unpadded_leading_zero() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    let tree = rt.accessibility_tree();
+    let tree = rt.accessibility_json();
     assert_eq!(find_a11y(&tree, "df-month").unwrap()["value"], "03");
     assert_eq!(find_a11y(&tree, "df-day").unwrap()["value"], "09");
     assert!(rt.find("sep-0:. ").is_some());
@@ -86,7 +86,7 @@ fn date_field_locale_separators_trailing_and_unpadded_leading_zero() {
     // US (`en-US`): MDY unpadded (`"3"` / `"9"`), while typing `'0'` preserves `"0"` mid-entry.
     rt.state.locale = "en-US";
     rt.frame(1.0 / 60.0);
-    let tree = rt.accessibility_tree();
+    let tree = rt.accessibility_json();
     assert_eq!(find_a11y(&tree, "df-month").unwrap()["value"], "3");
     assert_eq!(find_a11y(&tree, "df-day").unwrap()["value"], "9");
     assert!(rt.find("sep-0:/").is_some());
@@ -95,11 +95,11 @@ fn date_field_locale_separators_trailing_and_unpadded_leading_zero() {
 
     click_key(&mut rt, "df-month");
     send_key(&mut rt, Key::Text("0".into()), Mods::default());
-    let tree = rt.accessibility_tree();
+    let tree = rt.accessibility_json();
     assert_eq!(find_a11y(&tree, "df-month").unwrap()["value"], "0");
     send_key(&mut rt, Key::Text("4".into()), Mods::default());
     assert_eq!(rt.state.date.value(), DateValue::new(2026, 4, 9));
-    let tree = rt.accessibility_tree();
+    let tree = rt.accessibility_json();
     assert_eq!(find_a11y(&tree, "df-month").unwrap()["value"], "4");
 }
 
@@ -223,7 +223,7 @@ fn locale_precedence_is_order_independent_for_hour_cycle_and_first_day() {
     let mut rt = Runtime::new(
         App {
             time: TimeFieldState::new(TimeValue::hm(14, 30)),
-            picker: DatePickerState::new(DateValue::new(2026, 4, 15).unwrap()),
+            picker: DatePickerState::new(DateValue::new(2026, 4, 15)),
         },
         view,
         (420.0, 420.0),
@@ -234,7 +234,70 @@ fn locale_precedence_is_order_independent_for_hour_cycle_and_first_day() {
     assert!(rt.find("t1-period").is_none());
     assert!(rt.find("t2-period").is_some());
 
-    let tree = rt.accessibility_tree();
+    let tree = rt.accessibility_json();
     assert_eq!(find_a11y(&tree, "p1-wd-0").unwrap()["label"], "Wednesday");
     assert_eq!(find_a11y(&tree, "p2-wd-0").unwrap()["label"], "Monday");
+}
+
+#[test]
+fn async_paste_revalidates_read_only_and_partial_dt_paste_settles_typing() {
+    struct App {
+        date: DateFieldState,
+        dt: DateTimeFieldState,
+        read_only: bool,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let df = DateField::new(&s.date)
+            .key("df")
+            .locale("de-DE")
+            .read_only(s.read_only)
+            // Backwards-compatible &'static str separator closure still compiles cleanly.
+            .render_separator(|sep: &'static str| text(sep).a11y_hidden())
+            .render_segment(|seg| row().size(28.0, 20.0).child(text(seg.display.to_owned())))
+            .on_edit(|s: &mut App| &mut s.date)
+            .build(&mut layer);
+        let dtf = DateTimeField::new(&s.dt)
+            .key("dtf")
+            .locale("de-DE")
+            .render_segment(|seg| row().size(28.0, 20.0).child(text(seg.display.to_owned())))
+            .on_edit(|s: &mut App| &mut s.dt)
+            .build();
+        root(col().padding(8.0).gap(8.0).child(df).child(dtf), layer)
+    }
+
+    let initial = DateValue::new(2026, 1, 1);
+    let mut rt = Runtime::new(
+        App {
+            date: DateFieldState::new(initial),
+            dt: DateTimeFieldState::new(Some(DateTimeValue::new(
+                initial.unwrap(),
+                TimeValue::hm(10, 0).unwrap(),
+            ))),
+            read_only: false,
+        },
+        view,
+        (420.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Queue clipboard read while writable, then switch to read_only before completion -> ignored!
+    click_key(&mut rt, "df-day");
+    send_key(&mut rt, Key::Command('v'), Mods::default());
+    rt.state.read_only = true;
+    rt.frame(1.0 / 60.0);
+    deliver_paste(&mut rt, "09.03.2026");
+    assert_eq!(rt.state.date.value(), initial);
+
+    // Partial date-only paste into DateTimeField mid-typing settles stale typing buffer.
+    click_key(&mut rt, "dtf-day");
+    send_key(&mut rt, Key::Text("2".into()), Mods::default());
+    assert!(matches!(rt.state.dt.phase(), SegmentEditPhase::Typing { .. }));
+    send_key(&mut rt, Key::Command('v'), Mods::default());
+    deliver_paste(&mut rt, "09.03.2026");
+    assert!(!matches!(rt.state.dt.phase(), SegmentEditPhase::Typing { .. }));
+    assert_eq!(rt.state.dt.date(), DateValue::new(2026, 3, 9));
+    let tree = rt.accessibility_json();
+    assert_eq!(find_a11y(&tree, "dtf-day").unwrap()["value"], "09");
 }
