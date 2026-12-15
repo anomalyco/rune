@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -6,7 +6,7 @@ use rune_core::diagnostic::{
     DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics,
 };
 
-use super::FETCHERS;
+use super::{FETCHERS, FetchJob, FetchQueue};
 use crate::pixels::{Backing, ImageAtlas};
 use crate::place::ImageFilter;
 use crate::{ImageCache, ImageError, ImageId, ImageLimits};
@@ -139,7 +139,7 @@ fn fetch_keyed_deduplicates_inflight_and_ready_shares_load_keyed_and_scopes_acco
     assert_ne!(unscaled.id(), scaled.id());
     assert_eq!(unscaled.wait(), Ok([32, 16]));
     assert_eq!(scaled.wait(), Ok([8, 4]));
-    assert_eq!(scaled.intrinsic_size(), Some([32.0, 16.0]));
+    assert_eq!(scaled.intrinsic_size(), Some([8.0, 4.0]));
 }
 
 #[test]
@@ -314,6 +314,8 @@ fn four_blocked_fetchers_do_not_block_local_decoding_workers() {
     let local_png = encode_test_png(16, 12, [20, 200, 140, 255]);
 
     let (entered_tx, entered_rx) = mpsc::channel();
+    let released = Arc::new(AtomicBool::new(false));
+    let any_exited = Arc::new(AtomicBool::new(false));
     let mut release_txs = Vec::with_capacity(FETCHERS);
     let mut blockers = Vec::with_capacity(FETCHERS);
     for i in 0..FETCHERS {
@@ -321,9 +323,19 @@ fn four_blocked_fetchers_do_not_block_local_decoding_workers() {
         release_txs.push(rel_tx);
         let ent = entered_tx.clone();
         let bytes = fetch_png.clone();
+        let released_ref = Arc::clone(&released);
+        let exited_ref = Arc::clone(&any_exited);
         blockers.push(cache.fetch_keyed([0xE0 + i as u8; 32], move |_| {
             let _ignored = ent.send(());
-            let _ignored = rel_rx.recv_timeout(Duration::from_secs(5));
+            assert!(
+                rel_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+                "blocked fetcher timed out before release barrier"
+            );
+            assert!(
+                released_ref.load(Ordering::SeqCst),
+                "fetcher unblocked before local decode finished"
+            );
+            exited_ref.store(true, Ordering::SeqCst);
             Ok(Arc::from(bytes))
         }));
     }
@@ -331,15 +343,22 @@ fn four_blocked_fetchers_do_not_block_local_decoding_workers() {
     for _ in 0..FETCHERS {
         assert!(entered_rx.recv_timeout(Duration::from_secs(5)).is_ok());
     }
+    assert!(!any_exited.load(Ordering::SeqCst));
 
-    // While all 4 fetch workers are blocked, local DECODING still completes promptly.
+    // While all 4 fetch workers are still parked, local DECODING completes promptly.
     let local = cache.load(local_png);
     assert_eq!(local.wait(), Ok([16, 12]));
+    assert!(
+        !any_exited.load(Ordering::SeqCst),
+        "local decode must complete while all 4 fetchers remain parked"
+    );
 
+    released.store(true, Ordering::SeqCst);
     guard.release();
     for img in blockers {
         assert_eq!(img.wait(), Ok([4, 4]));
     }
+    assert!(any_exited.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -402,4 +421,113 @@ fn fetch_keyed_with_gpu_only_populates_reload_spec_and_redecodes_from_bytes() {
         .expect("scaled place succeeds");
     atlas3.drain_page_uploads(placed3.page, false, |_, _, _, _, _| {});
     assert_eq!(scaled.decoded_bytes(), 0);
+}
+
+#[test]
+fn fetch_queue_aging_uses_immutable_enqueued_seq_even_when_touched() {
+    let mut queue = FetchQueue::new();
+    let waker: rune_core::Waker = Arc::new(|| {});
+    let mut states = Vec::with_capacity(10);
+    for i in 0..10u8 {
+        let state = Arc::new(crate::State::new([i; 32], crate::Pixels::new()));
+        queue.push(FetchJob {
+            state: Arc::downgrade(&state),
+            fetcher: Box::new(|_| Err(ImageError("unused".into()))),
+            max_px: None,
+            limits: ImageLimits::new(),
+            waker: Arc::clone(&waker),
+            enqueued_seq: 0,
+        });
+        states.push(state);
+    }
+
+    let mut dead = Vec::new();
+    let mut retired = Vec::new();
+    // First 7 pops take LIFO order: 9, 8, 7, 6, 5, 4, 3; leaving 0, 1, 2.
+    for expected in (3..10u8).rev() {
+        let job = queue.pop_next(&mut dead, &mut retired).expect("expected LIFO job");
+        let strong = job.state.upgrade().expect("state alive");
+        assert!(Arc::ptr_eq(&strong, &states[expected as usize]));
+        retired.clear();
+    }
+
+    // Refreshing request_seq on the oldest entry (0) must NOT prevent it from winning the 8th
+    // anti-starvation pop (which compares immutable enqueued_seq).
+    states[0].touch_request_seq();
+    let aged = queue.pop_next(&mut dead, &mut retired).expect("expected 8th aging pop");
+    let strong = aged.state.upgrade().expect("state alive");
+    assert!(Arc::ptr_eq(&strong, &states[0]), "8th pop must select smallest enqueued_seq");
+}
+
+#[test]
+fn fetch_keyed_cancelled_closure_drop_panic_does_not_strand_live_job() {
+    struct PanicOnUnusedDrop {
+        armed: bool,
+    }
+    impl Drop for PanicOnUnusedDrop {
+        fn drop(&mut self) {
+            if self.armed {
+                panic!("cancelled-closure-drop-panic-7827");
+            }
+        }
+    }
+
+    let _serial = BLOCKING_FETCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let png = encode_test_png(4, 4, [70, 90, 110, 255]);
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let mut release_txs = Vec::with_capacity(FETCHERS);
+    let mut blockers = Vec::with_capacity(FETCHERS);
+    for i in 0..FETCHERS {
+        let (rel_tx, rel_rx) = mpsc::channel();
+        release_txs.push(rel_tx);
+        let ent = entered_tx.clone();
+        let bytes = png.clone();
+        blockers.push(cache.fetch_keyed([0x90 + i as u8; 32], move |_| {
+            let _ignored = ent.send(());
+            let _ignored = rel_rx.recv_timeout(Duration::from_secs(5));
+            Ok(Arc::from(bytes))
+        }));
+    }
+    let mut guard = ReleaseOnDrop(release_txs);
+    for _ in 0..FETCHERS {
+        assert!(entered_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    }
+
+    // Enqueue a cancelled job whose Drop panics alongside a live job while all 4 workers are full.
+    let mut trap = PanicOnUnusedDrop { armed: true };
+    let cancelled = cache.fetch_keyed([0x9A; 32], move |_| {
+        trap.armed = false;
+        Ok(Arc::from(Vec::new()))
+    });
+    let live = cache.fetch_keyed([0x9B; 32], move |_| Ok(Arc::from(png)));
+    drop(cancelled);
+
+    guard.release();
+    for img in blockers {
+        assert_eq!(img.wait(), Ok([4, 4]));
+    }
+    assert_eq!(live.wait(), Ok([4, 4]));
+}
+
+#[test]
+fn evict_removes_aliased_entries_for_same_state() {
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let png = encode_test_png(4, 4, [12, 34, 56, 255]);
+    let img = cache.load_keyed([0x77; 32], png);
+    assert_eq!(img.wait(), Ok([4, 4]));
+
+    let alias_id: ImageId = [0x78; 32];
+    {
+        let mut entries = cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.insert(alias_id, Arc::downgrade(img.state()));
+        assert!(entries.get(&img.id()).is_some());
+        assert!(entries.get(&alias_id).is_some());
+    }
+
+    assert!(cache.evict(img.id()));
+    let entries = cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(entries.get(&img.id()).is_none());
+    assert!(entries.get(&alias_id).is_none(), "evict must also remove aliased keys for the same State");
 }

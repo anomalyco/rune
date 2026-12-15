@@ -129,8 +129,23 @@ impl CacheEntries {
         let Some(weak) = self.map.remove(id) else {
             return false;
         };
+        let target = weak.upgrade();
+        let live = if target.is_some() {
+            self.map.retain(|_, entry| !Weak::ptr_eq(entry, &weak));
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            {
+                self.ktx2_headers.retain(|_, entry| {
+                    entry.live.retain(|w| !Weak::ptr_eq(w, &weak) && w.strong_count() > 0);
+                    !entry.live.is_empty()
+                });
+            }
+            true
+        } else {
+            false
+        };
+        drop(target);
         self.sync_gauge();
-        weak.strong_count() > 0
+        live
     }
 
     #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]

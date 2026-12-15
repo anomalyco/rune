@@ -42,17 +42,14 @@ struct FetchJob {
     max_px: Option<u32>,
     limits: ImageLimits,
     waker: rune_core::Waker,
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-struct QueuedFetch {
-    job: FetchJob,
+    /// Immutable enqueue sequence assigned when queued; drives every-8th-pop anti-starvation so
+    /// repeated cache-hit touches on `State::request_seq` cannot starve long-waiting requests.
     enqueued_seq: u64,
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 struct FetchQueue {
-    pending: Vec<QueuedFetch>,
+    pending: Vec<FetchJob>,
     workers: usize,
     pops: u64,
 }
@@ -63,18 +60,20 @@ impl FetchQueue {
         Self { pending: Vec::new(), workers: 0, pops: 0 }
     }
 
-    fn push(&mut self, job: FetchJob) -> u64 {
+    fn push(&mut self, mut job: FetchJob) -> u64 {
         if self.pending.is_empty() {
             self.pops = 0;
         }
         let seq = crate::next_request_seq();
-        self.pending.push(QueuedFetch { job, enqueued_seq: seq });
+        job.enqueued_seq = seq;
+        self.pending.push(job);
         seq
     }
 
-    /// Pops the next live fetch job using LIFO recency priority (`State::request_seq`) with
-    /// every-8th-pop anti-starvation aging. Cancelled jobs and temporary strong `State` refs are
-    /// moved into `dead` and `retired` so the caller drops them outside the `FETCHING` lock.
+    /// Pops the next live fetch job: 7 of every 8 pops select highest LIFO recency
+    /// (`State::request_seq`), and every 8th pop selects the minimum immutable `enqueued_seq` for
+    /// anti-starvation. Cancelled jobs and temporary strong `State` refs are moved into `dead` and
+    /// `retired` so the caller drops them outside the `FETCHING` lock.
     fn pop_next(
         &mut self,
         dead: &mut Vec<FetchJob>,
@@ -86,13 +85,13 @@ impl FetchQueue {
         let mut best_key: (u64, u64) = (0, 0);
         while i < self.pending.len() {
             let enqueued = self.pending[i].enqueued_seq;
-            let Some(strong) = self.pending[i].job.state.upgrade() else {
-                dead.push(self.pending.swap_remove(i).job);
+            let Some(strong) = self.pending[i].state.upgrade() else {
+                dead.push(self.pending.swap_remove(i));
                 continue;
             };
             let priority = strong.request_seq().max(enqueued);
             retired.push(strong);
-            let key = (priority, enqueued);
+            let key = if oldest_turn { (enqueued, enqueued) } else { (priority, enqueued) };
             let better = match best_idx {
                 None => true,
                 Some(_) if oldest_turn => key < best_key,
@@ -106,7 +105,7 @@ impl FetchQueue {
         }
         if let Some(idx) = best_idx {
             self.pops = self.pops.wrapping_add(1);
-            return Some(self.pending.swap_remove(idx).job);
+            return Some(self.pending.swap_remove(idx));
         }
         None
     }
@@ -114,6 +113,72 @@ impl FetchQueue {
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 static FETCHING: Mutex<FetchQueue> = Mutex::new(FetchQueue::new());
+
+/// Drops a caller-supplied fetcher value inside `catch_unwind` so a panicking `Drop` on a
+/// cancelled or stranded closure cannot abort queue cleanup or strand live handles.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn drop_caught<T>(value: T) {
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))) {
+        let why = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Image,
+            rune_core::diagnostic::DiagnosticSeverity::Error,
+            rune_core::diagnostic::DiagnosticCode::ImageDecodePanic,
+            None,
+            format!("cancelled image fetcher panicked on drop: {}", why.unwrap_or("no message")),
+        );
+    }
+}
+
+/// Finishes all pending jobs drained when zero fetch workers remain, outside the `FETCHING` lock,
+/// so no live handle can ever hang waiting on a stopped fetch pool.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn fail_stranded_jobs(jobs: Vec<FetchJob>, skip_seq: Option<u64>, reason: &str) {
+    for job in jobs {
+        let FetchJob { state, fetcher, waker, enqueued_seq, .. } = job;
+        drop_caught(fetcher);
+        if skip_seq == Some(enqueued_seq) {
+            continue;
+        }
+        if let Some(strong) = state.upgrade() {
+            Image::new(strong).finish_from_worker(Err(ImageError(reason.into())), &waker);
+        }
+    }
+}
+
+/// Ensures a popped live fetch job always resolves its `Image` handle with an error if an
+/// unexpected unwind happens before the job finishes or hands off to `DECODING`.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+struct LiveFetchGuard {
+    state: Weak<State>,
+    waker: rune_core::Waker,
+    completed: bool,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl LiveFetchGuard {
+    fn disarm(&mut self) {
+        self.completed = true;
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl Drop for LiveFetchGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Some(strong) = self.state.upgrade() {
+            Image::new(strong).finish_from_worker(
+                Err(ImageError("image fetch worker aborted before completing".into())),
+                &self.waker,
+            );
+        }
+    }
+}
 
 /// Queues `job` onto the dedicated background fetch pool, starting up to [`FETCHERS`] shared-task
 /// workers that exit to `0` when the queue drains.
@@ -130,20 +195,15 @@ fn fetch_later(job: FetchJob) -> bool {
         Ok(()) => return true,
         Err(err) => err,
     };
-    let mut dropped_job = None;
-    let has_worker = {
+    let (has_worker, stranded) = {
         let mut q = FETCHING.lock().unwrap_or_else(|e| e.into_inner());
         q.workers -= 1;
         if q.workers > 0 {
-            true
+            (true, Vec::new())
         } else {
-            if let Some(pos) = q.pending.iter().rposition(|w| w.enqueued_seq == seq) {
-                dropped_job = Some(q.pending.swap_remove(pos).job);
-            }
-            false
+            (false, std::mem::take(&mut q.pending))
         }
     };
-    drop(dropped_job);
     let severity = if has_worker {
         rune_core::diagnostic::DiagnosticSeverity::Degraded
     } else {
@@ -156,6 +216,7 @@ fn fetch_later(job: FetchJob) -> bool {
         None,
         format!("image fetch worker could not start: {err}"),
     );
+    fail_stranded_jobs(stranded, Some(seq), "image fetch worker stopped");
     has_worker
 }
 
@@ -179,10 +240,11 @@ fn fetch_jobs() {
                 }
             };
             if respawn && let Err(err) = rune_core::task::spawn("rune-image-fetch", fetch_jobs) {
-                {
+                let stranded = {
                     let mut q = FETCHING.lock().unwrap_or_else(|e| e.into_inner());
                     q.workers -= 1;
-                }
+                    if q.workers == 0 { std::mem::take(&mut q.pending) } else { Vec::new() }
+                };
                 rune_core::diagnostic::emit(
                     rune_core::diagnostic::DiagnosticSubsystem::Image,
                     rune_core::diagnostic::DiagnosticSeverity::Error,
@@ -190,6 +252,7 @@ fn fetch_jobs() {
                     None,
                     format!("image fetch worker could not respawn: {err}"),
                 );
+                fail_stranded_jobs(stranded, None, "image fetch worker stopped");
             }
         }
     }
@@ -206,51 +269,70 @@ fn fetch_jobs() {
             }
             next
         };
-        dead.clear();
+        let mut live_guard = job.as_ref().map(|j| LiveFetchGuard {
+            state: j.state.clone(),
+            waker: j.waker.clone(),
+            completed: false,
+        });
+        for cancelled in dead.drain(..) {
+            drop_caught(cancelled);
+        }
         retired.clear();
         let Some(job) = job else {
             return;
         };
-        run_fetch_job(job);
+        if let Some(live_guard) = live_guard.as_mut() {
+            run_fetch_job(job, live_guard);
+        }
     }
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn run_fetch_job(job: FetchJob) {
-    if !wanted(&job.state) {
+fn run_fetch_job(job: FetchJob, live_guard: &mut LiveFetchGuard) {
+    let FetchJob { state, fetcher, max_px, limits, waker, .. } = job;
+    if !wanted(&state) {
+        live_guard.disarm();
+        drop_caught(fetcher);
         return;
     }
-    let max_bytes = usize::try_from(job.limits.max_encoded_bytes()).unwrap_or(usize::MAX);
-    let fetched = call_fetcher_caught(job.fetcher, max_bytes);
-    if !wanted(&job.state) {
+    let max_bytes = usize::try_from(limits.max_encoded_bytes()).unwrap_or(usize::MAX);
+    let fetched = call_fetcher_caught(fetcher, max_bytes);
+    if !wanted(&state) {
+        live_guard.disarm();
         return;
     }
-    let Some(strong) = job.state.upgrade() else {
+    let Some(strong) = state.upgrade() else {
+        live_guard.disarm();
         return;
     };
-    let input = match validate_fetched(fetched, max_bytes, job.max_px, job.limits) {
+    let input = match validate_fetched(fetched, max_bytes, max_px, limits) {
         Ok(input) => input,
         Err(err) => {
-            Image::new(strong).finish_from_worker(Err(err), &job.waker);
+            Image::new(strong).finish_from_worker(Err(err), &waker);
+            live_guard.disarm();
             return;
         }
     };
-    if job.limits.gpu_only()
+    if limits.gpu_only()
         && let Some(reload_input) = crate::gpu_only::ReloadInput::from_input(&input)
     {
         *strong.reload.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(ReloadSpec { input: reload_input, waker: job.waker.clone() });
+            Some(ReloadSpec { input: reload_input, waker: waker.clone() });
     }
     drop(strong);
-    if !decode_later(Job {
-        target: JobTarget::Image(job.state.clone()),
+    if decode_later(Job {
+        target: JobTarget::Image(state.clone()),
         input,
-        waker: job.waker.clone(),
+        waker: waker.clone(),
         ktx2_register: None,
-    }) && let Some(strong) = job.state.upgrade()
-    {
+    }) {
+        live_guard.disarm();
+    } else if let Some(strong) = state.upgrade() {
         Image::new(strong)
-            .finish_from_worker(Err(ImageError("image worker stopped".into())), &job.waker);
+            .finish_from_worker(Err(ImageError("image worker stopped".into())), &waker);
+        live_guard.disarm();
+    } else {
+        live_guard.disarm();
     }
 }
 
@@ -415,6 +497,7 @@ impl ImageCache {
                 max_px,
                 limits,
                 waker: self.waker.clone(),
+                enqueued_seq: 0,
             }) {
                 image.finish(Err(ImageError("image fetch worker stopped".into())));
             }
