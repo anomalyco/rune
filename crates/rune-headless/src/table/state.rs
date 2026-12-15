@@ -460,4 +460,40 @@ impl TableState {
         }
         Some(next)
     }
+
+    /// Advances the active cell in row-major order (`Tab` when `!backward`, `Shift+Tab` when
+    /// `backward`), wrapping across row boundaries and updating [`Self::focused_row`]. Returns
+    /// `None` when the grid is empty or already at the first/last cell.
+    pub fn step_cell_tab(
+        &mut self,
+        backward: bool,
+        rows: usize,
+        cols: usize,
+    ) -> Option<CellCoord> {
+        let cur = self.cells.active.unwrap_or(CellCoord::new(0, 0));
+        let mv = if backward { super::GridMove::PrevCell } else { super::GridMove::NextCell };
+        let next = super::step_cell_coord(cur, mv, rows, cols)?;
+        self.cells.select(next);
+        self.focused_row = Some(next.row);
+        self.cell_dragging = false;
+        Some(next)
+    }
+
+    /// Queues scoped `Tx::scroll_into_view_in` requests for both the target virtual row and cell
+    /// inside `scope` (falling back to unscoped `Tx::scroll_into_view` when `scope` is empty).
+    pub fn reveal_cell_in(
+        &self,
+        scope: &str,
+        row_key: String,
+        cell_key: String,
+        tx: &mut Tx,
+    ) {
+        if scope.is_empty() {
+            tx.scroll_into_view(row_key);
+            tx.scroll_into_view(cell_key);
+        } else {
+            tx.scroll_into_view_in(scope, row_key);
+            tx.scroll_into_view_in(scope, cell_key);
+        }
+    }
 }

@@ -84,7 +84,7 @@ pub(super) fn resolve_minimized_state(
 
 #[derive(Default)]
 pub(crate) struct NativeWindow {
-    pub(super) window: Mutex<Weak<Window>>,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))] pub(super) window: Mutex<Weak<Window>>,
     pub(super) number: AtomicU32,
     pub(super) transient_outcome: std::sync::atomic::AtomicU8,
     pub(super) ready: AtomicBool,
@@ -131,6 +131,7 @@ pub(crate) struct NativeWindow {
 }
 
 impl NativeWindow {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub(super) fn live_window(&self) -> Option<Arc<Window>> {
         let window = crate::sync::lock_unpoisoned(&self.window).upgrade();
         #[cfg(target_os = "windows")]
@@ -181,7 +182,7 @@ impl NativeWindow {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Clone)]
 pub(super) enum BoundSink {
     EventLoop(EventLoopProxy<WakeEvent>),
@@ -189,7 +190,7 @@ pub(super) enum BoundSink {
     Test(Arc<dyn Fn(WakeEvent) + Send + Sync>),
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl BoundSink {
     fn send(&self, event: WakeEvent) {
         match self {
@@ -208,7 +209,7 @@ pub(super) enum Route {
     Unbound { queued: Vec<Request> },
     /// The host's event loop and slot, plus any activation token extracted from pre-bind
     /// `WindowHandle::activate` requests for a window that opens visibly at launch.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     Bound { proxy: BoundSink, slot: usize, startup_token: Option<String> },
     /// Non-winit host callback (Android page stack, web in-canvas windows, and host tests).
     Callback { send: Arc<dyn Fn(WakeEvent) + Send + Sync>, slot: usize },
@@ -234,12 +235,10 @@ impl WindowHandle {
     /// `Host::resume`), extracts any leading pre-bind `WindowHandle::activate` token so
     /// `Host::resume` passes it into `create_window` (`with_activation_token`) instead of
     /// deferring it to a post-map `WakeEvent::Window`.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn bind(&self, proxy: EventLoopProxy<WakeEvent>, slot: usize, extract_startup_token: bool) {
-        self.bind_sink(BoundSink::EventLoop(proxy), slot, extract_startup_token);
-    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    pub(super) fn bind(&self, proxy: EventLoopProxy<WakeEvent>, slot: usize, extract_startup_token: bool) { self.bind_sink(BoundSink::EventLoop(proxy), slot, extract_startup_token); }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn bind_sink(&self, proxy: BoundSink, slot: usize, extract_startup_token: bool) {
         let queued = {
             let mut route = crate::sync::lock_unpoisoned(&self.native.route);
@@ -270,7 +269,7 @@ impl WindowHandle {
     }
 
     /// Takes the activation token extracted from pre-bind `WindowHandle::activate` requests.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(super) fn take_startup_token(&self) -> Option<String> {
         let mut route = crate::sync::lock_unpoisoned(&self.native.route);
         match &mut *route {
@@ -288,10 +287,8 @@ impl WindowHandle {
             let mut route = crate::sync::lock_unpoisoned(&self.native.route);
             let queued = match &mut *route {
                 Route::Unbound { queued } => std::mem::take(queued),
-                #[cfg(not(target_arch = "wasm32"))]
-                Route::Bound { .. } => Vec::new(),
-                Route::Callback { .. } => Vec::new(),
                 Route::Closed => return,
+                _ => Vec::new(),
             };
             *route = Route::Callback { send: Arc::clone(&send), slot };
             queued
@@ -314,9 +311,7 @@ impl WindowHandle {
     pub(crate) fn take_headless(&self) -> Vec<WakeEvent> {
         let queued = match &mut *crate::sync::lock_unpoisoned(&self.native.route) {
             Route::Unbound { queued } => std::mem::take(queued),
-            #[cfg(not(target_arch = "wasm32"))]
-            Route::Bound { .. } => Vec::new(),
-            Route::Callback { .. } | Route::Closed => Vec::new(),
+            _ => Vec::new(),
         };
         queued.into_iter().map(|request| request(0)).collect()
     }
@@ -327,12 +322,9 @@ impl WindowHandle {
     }
 
     pub(super) fn send(&self, request: impl FnOnce(usize) -> WakeEvent + Send + 'static) {
-        #[cfg(not(target_arch = "wasm32"))]
-        enum Dispatch {
-            Bound(BoundSink, usize),
-            Callback(Arc<dyn Fn(WakeEvent) + Send + Sync>, usize),
-        }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        enum Dispatch { Bound(BoundSink, usize), Callback(Arc<dyn Fn(WakeEvent) + Send + Sync>, usize) }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         let dispatch = {
             let mut route = crate::sync::lock_unpoisoned(&self.native.route);
             match &mut *route {
@@ -345,12 +337,12 @@ impl WindowHandle {
                 Route::Closed => return,
             }
         };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         match dispatch {
             Dispatch::Bound(proxy, slot) => proxy.send(request(slot)),
             Dispatch::Callback(send, slot) => send(request(slot)),
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
             let (send, slot) = {
                 let mut route = crate::sync::lock_unpoisoned(&self.native.route);
@@ -367,8 +359,10 @@ impl WindowHandle {
     /// The first frame has completed for the current native lifetime. For a launcher
     /// this confirms GPU completion of an alpha-zero frame before reveal. False after destruction.
     pub fn is_ready(&self) -> bool {
-        self.native.ready.load(Ordering::Acquire)
-            && (self.native.non_winit.load(Ordering::Acquire) || self.window().is_ok())
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        { self.native.ready.load(Ordering::Acquire) && (self.native.non_winit.load(Ordering::Acquire) || self.window().is_ok()) }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        { self.native.ready.load(Ordering::Acquire) && self.native.non_winit.load(Ordering::Acquire) }
     }
     /// Whether this window's host has permanently finished or failed to open (including
     /// duplicate-key rejection). Requests sent through a closed handle are dropped.
@@ -381,10 +375,12 @@ impl WindowHandle {
     /// or on backends that cannot reliably report minimized state (Wayland, web, mobile, and
     /// headless). Safe to call from any thread.
     pub fn is_minimized(&self) -> Option<bool> { self.native.query_minimized() }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn set_shown(&self, shown: bool) {
         self.native.shown.store(shown, Ordering::Release);
     }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn clear_minimized_cache(&self) {
         self.native.minimized.store(MINIMIZED_UNKNOWN, Ordering::Release);
@@ -463,19 +459,15 @@ impl WindowHandle {
     /// The window's frame counts: redraws, presents, failed drawable acquisitions, loop turns
     /// and pacing: current totals, and per-second rates updated once a second while it draws.
     pub fn surface_stats(&self) -> SurfaceStats { crate::frame::surface_stats::read(&self.native.stats) }
-    pub(super) fn window(&self) -> Result<Arc<Window>, String> {
-        self.native.live_window().ok_or_else(|| "window is closed".into())
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(not(any(target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-    pub(crate) fn native_window(&self) -> Option<Arc<Window>> {
-        self.window().ok()
-    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub(super) fn window(&self) -> Result<Arc<Window>, String> { self.native.live_window().ok_or_else(|| "window is closed".into()) }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    pub(crate) fn native_window(&self) -> Option<Arc<Window>> { self.window().ok() }
     #[cfg(any(target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
     pub(crate) fn wake_app(&self) {
         self.send(WakeEvent::App);
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) fn set_transient_outcome(&self, outcome: Option<crate::TransientOutcome>) {
         self.native.transient_outcome.store(crate::TransientOutcome::to_raw(outcome), Ordering::Release);
     }
@@ -483,22 +475,22 @@ impl WindowHandle {
     /// before it mapped for the current native lifetime. Returns `None` when no transient parent was
     /// configured, before the native window exists, or after it closes.
     pub fn transient_outcome(&self) -> Option<crate::TransientOutcome> {
-        let _window = self.window().ok()?;
-        crate::TransientOutcome::from_raw(self.native.transient_outcome.load(Ordering::Acquire))
+        #[cfg(any(target_os = "ios", target_os = "android"))] { None }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        { let _window = self.window().ok()?; crate::TransientOutcome::from_raw(self.native.transient_outcome.load(Ordering::Acquire)) }
     }
     /// macOS CGWindowID for ScreenCaptureKit exclusion; None before registration or after destruction.
     pub fn window_number(&self) -> Option<u32> {
-        let _window = self.window().ok()?;
-        let number = self.native.number.load(Ordering::Acquire);
-        (number != 0).then_some(number)
+        #[cfg(any(target_os = "ios", target_os = "android"))] { None }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        { let _window = self.window().ok()?; let number = self.native.number.load(Ordering::Acquire); (number != 0).then_some(number) }
     }
     /// The window's scale factor, as `placement` reports it, without reading where the window
     /// is and how it is shown (on macOS the position is asked of the window server: about
     /// 1,700 µs in a first frame). None while it's closed. Call it on the UI thread.
     pub fn scale(&self) -> Option<f64> {
-        if let Ok(window) = self.window() {
-            return Some(window.scale_factor());
-        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        if let Ok(window) = self.window() { return Some(window.scale_factor()); }
         let bits = self.native.scale_bits.load(Ordering::Acquire);
         (bits != 0).then(|| f64::from_bits(bits))
     }
@@ -523,22 +515,24 @@ impl WindowHandle {
     /// let _ = spec;
     /// ```
     pub fn display(&self) -> Option<crate::Display> {
-        let window = self.window().ok()?;
-        crate::window::displays::for_window(&window)
+        #[cfg(any(target_os = "ios", target_os = "android"))] { None }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        { let window = self.window().ok()?; crate::window::displays::for_window(&window) }
     }
     /// Where the window is on the desktop and whether it's maximized, minimized or full screen,
     /// to save and reopen it there. None while it's closed, and on Wayland, which hides window
     /// positions (use [`Self::display`] when you only need the window's current monitor). Call it
     /// on the UI thread.
     pub fn placement(&self) -> Option<crate::windows::WindowPlacement> {
-        let Ok(window) = self.window() else {
-            return crate::sync::lock_unpoisoned(&self.native.non_winit_placement).as_ref().map(|(p, _)| *p);
-        };
-        #[cfg(target_os = "macos")]
-        let panel = crate::platform::macos::is_panel(&window);
-        #[cfg(not(target_os = "macos"))]
-        let panel = false;
-        crate::window::placement::sample_native_placement(&window, panel, None)
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        { crate::sync::lock_unpoisoned(&self.native.non_winit_placement).as_ref().map(|(p, _)| *p) }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            let Ok(window) = self.window() else { return crate::sync::lock_unpoisoned(&self.native.non_winit_placement).as_ref().map(|(p, _)| *p); };
+            #[cfg(target_os = "macos")] let panel = crate::platform::macos::is_panel(&window);
+            #[cfg(not(target_os = "macos"))] let panel = false;
+            crate::window::placement::sample_native_placement(&window, panel, None)
+        }
     }
     /// Captures macOS AppKit's opaque restorable state for this window (`NSKeyedArchiver` +
     /// `NSWindow.encodeRestorableState(with:)`), including its Space assignment, so passing the
@@ -609,12 +603,16 @@ impl WindowHandle {
             self.native.click_through.store(click_through, Ordering::Release);
             return Ok(());
         }
-        let window = self.window()?;
-        let hittest = appearance::accepts_pointer_hittest_for(click_through, self.native.concealed.load(Ordering::Acquire), self.opacity());
-        window.set_cursor_hittest(hittest).map_err(|e| e.to_string())?;
-        self.native.click_through.store(click_through, Ordering::Release);
-        self.reapply_win32_styles(&window);
-        Ok(())
+        #[cfg(any(target_os = "ios", target_os = "android"))] { Err("window is closed".into()) }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            let window = self.window()?;
+            let hittest = appearance::accepts_pointer_hittest_for(click_through, self.native.concealed.load(Ordering::Acquire), self.opacity());
+            window.set_cursor_hittest(hittest).map_err(|e| e.to_string())?;
+            self.native.click_through.store(click_through, Ordering::Release);
+            self.reapply_win32_styles(&window);
+            Ok(())
+        }
     }
     /// Moves the pointer to `position` in logical window points from the top-left of the
     /// window's content (view points times [`Cx::zoom`](crate::Cx::zoom), independent of display
@@ -629,25 +627,22 @@ impl WindowHandle {
     /// - **Non-finite coordinates, before creation, after close, headless, web, iOS, Android:**
     ///   returns an error.
     pub fn set_pointer_position(&self, position: (f64, f64)) -> Result<(), String> {
-        let pos = validate_pointer_position(position)?;
-        let window = self.window()?;
-        window.set_cursor_position(pos).map_err(|e| e.to_string())
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        { if !position.0.is_finite() || !position.1.is_finite() { return Err("pointer position must be finite".into()); } Err("window is closed".into()) }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        { let pos = validate_pointer_position(position)?; self.window()?.set_cursor_position(pos).map_err(|e| e.to_string()) }
     }
     #[cfg(target_os = "windows")]
     pub(super) fn reapply_win32_styles_base(&self, window: &Window) {
         if let Some(hwnd) = crate::platform::win32::hwnd(window) {
             crate::platform::win32::apply_hwnd_styles(hwnd, self.native.no_activate.load(Ordering::Acquire), self.native.tool_window.load(Ordering::Acquire));
-            if self.native.skip_taskbar.load(Ordering::Acquire) {
-                let _ = crate::platform::win32::apply_hwnd_skip_taskbar(hwnd, true);
-            }
+            if self.native.skip_taskbar.load(Ordering::Acquire) { let _ = crate::platform::win32::apply_hwnd_skip_taskbar(hwnd, true); }
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "ios", target_os = "android")))]
     pub(super) fn reapply_win32_styles_base(&self, _: &Window) {}
-    fn reapply_win32_styles(&self, window: &Window) {
-        self.reapply_win32_styles_base(window);
-        #[cfg(target_os = "windows")] self.reapply_win32_opacity(window);
-    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn reapply_win32_styles(&self, window: &Window) { self.reapply_win32_styles_base(window); #[cfg(target_os = "windows")] self.reapply_win32_opacity(window); }
     /// Conceals (`true`) or reveals (`false`) this window visually and makes it transparent to
     /// pointer hit-testing while keeping it open, shown, and key, so any press or drag it holds
     /// continues uninterrupted. Revealing restores full opacity and [`Self::set_click_through`].
@@ -665,10 +660,13 @@ impl WindowHandle {
     }
     /// Whether this window is currently concealed ([`Self::set_concealed`]).
     /// Returns `false` before creation, after it hides or closes, and on unsupported platforms.
-    pub fn is_concealed(&self) -> bool { self.native.concealed.load(Ordering::Acquire) && self.window().is_ok() }
+    pub fn is_concealed(&self) -> bool {
+        #[cfg(any(target_os = "ios", target_os = "android"))] { false }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))] { self.native.concealed.load(Ordering::Acquire) && self.window().is_ok() }
+    }
     /// Clears conceal state after `Host::wind_down` hides the window so a later show never
     /// reappears invisible or click-through.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(super) fn clear_concealed_on_hide(&self, restore_native: bool) {
         if !self.native.concealed.load(Ordering::Acquire) { return; }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -697,7 +695,7 @@ impl WindowHandle {
 /// Extracts any leading pre-bind `WindowRequest::Open(Some(token))` before the first `Hide` or
 /// `Close`, removing the consumed `Open(Some(_))` events while preserving all other queued events
 /// in order. When multiple leading activation tokens were queued, the latest wins.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) fn extract_startup_activation_token(events: Vec<WakeEvent>) -> (Option<String>, Vec<WakeEvent>) {
     let mut token = None;
     let mut seen_hide_or_close = false;
@@ -724,10 +722,11 @@ pub(super) fn extract_startup_activation_token(events: Vec<WakeEvent>) -> (Optio
 pub(super) fn native_window_number(window: &Window) -> Option<u32> {
     u32::try_from(crate::platform::macos::ns_window(window)?.windowNumber()).ok().filter(|n| *n != 0)
 }
-#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) fn native_window_number(_: &Window) -> Option<u32> { None }
 
 /// Validates `position` for [`WindowHandle::set_pointer_position`] as finite logical window points.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(super) fn validate_pointer_position(position: (f64, f64)) -> Result<winit::dpi::LogicalPosition<f64>, String> {
     if !position.0.is_finite() || !position.1.is_finite() {
         return Err("pointer position must be finite".into());
@@ -783,9 +782,9 @@ mod requests;
 mod tabbing;
 #[cfg(any(target_os = "macos", test))]
 pub(in crate::window) use frame::{MacZoomAction, macos_zoom_action};
-#[cfg(any(all(not(target_os = "macos"), not(target_os = "windows"), not(target_arch = "wasm32")), test))]
+#[cfg(any(not(any(target_os = "macos", target_os = "windows", target_arch = "wasm32", target_os = "ios", target_os = "android")), test))]
 pub(in crate::window) use frame::outer_to_inner_logical_size;
-#[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg(any(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), test))]
 pub(in crate::window) use frame::sanitize_outer_frame;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) use frame::physical_outer_size_to_logical;

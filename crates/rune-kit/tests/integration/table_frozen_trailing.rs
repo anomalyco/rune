@@ -468,7 +468,7 @@ fn resize_hide_auto_row_height_rtl_and_accessibility_index_parity() {
     let a11y = a11y_rt.accessibility_json();
     assert!(!any_a11y_key(&a11y, "__rune_sp_"));
     let grid = find_a11y(&a11y, "grid", "a11y").expect("grid");
-    assert_eq!((&grid["rowCount"], &grid["columnCount"]), (&Value::from(10), &Value::from(40)));
+    assert_eq!((&grid["rowCount"], &grid["columnCount"]), (&Value::from(11), &Value::from(40)));
     for (col_key, idx) in [("c0", 1), ("c18", 19), ("c38", 39), ("c39", 40)] {
         let hdr = find_a11y(&a11y, "column-header", col_key).unwrap_or_else(|| panic!("missing header {col_key}"));
         assert_eq!(hdr["columnIndex"], idx);

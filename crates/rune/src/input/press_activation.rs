@@ -101,7 +101,7 @@ impl Drop for Scope {
 
 /// Queries the host platform for whether the mouse-down event currently being dispatched on
 /// `window` brought that window to the front.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[inline]
 pub(crate) fn for_window(window: &winit::window::Window) -> PlatformActivation {
     #[cfg(target_os = "windows")]

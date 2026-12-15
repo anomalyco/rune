@@ -40,7 +40,7 @@ fn a_culled_row_collects_a_disabled_or_opted_out_field_unfocused() {
         .on_edit(|s: &mut Form| &mut s.edit);
     for (el, why) in [(disabled, "a disabled field"), (opted_out, "an opted-out field")] {
         let mut inputs = HashMap::default();
-        collect_virtual_inputs(&el, "row", 0, false, &mut inputs);
+        collect_virtual_inputs(&el, "row", 0, false, false, &mut inputs);
         let collected: Vec<_> = inputs.values().collect();
         assert_eq!(collected.len(), 1, "{why} in a culled row is still collected for its edit access");
         assert!(!collected[0].edit.focused, "{why} in a culled row was collected as a focus request");

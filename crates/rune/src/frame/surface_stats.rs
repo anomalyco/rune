@@ -24,7 +24,7 @@ pub(crate) const fn failure_from_missed(missed: crate::window::Missed) -> Surfac
 
 /// Whether the loop turned on a deadline that was still ahead when it slept: an overdue one
 /// turns it at once, as a poll does.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn slept(cause: winit::event::StartCause) -> bool {
     matches!(
         cause,

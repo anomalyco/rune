@@ -175,13 +175,13 @@ impl<S> std::ops::Deref for Requests<S> {
 }
 
 /// Deferred overlay builders queued by `AppHandle::overlay`, closed once the owning host ends.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 enum OverlayQueue {
     Open(Vec<crate::overlay::OverlayBuilder>),
     Closed,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl Default for OverlayQueue {
     fn default() -> Self {
         Self::Open(Vec::new())
@@ -217,7 +217,7 @@ pub(crate) struct SharedCore {
     /// cloned before or after `.gpu_loss_policy(...)` sees the app's latch.
     #[cfg(not(target_arch = "wasm32"))]
     gpu_loss_latch: Mutex<Option<Arc<crate::render::loss_latch::GpuLossLatch>>>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     overlays: Mutex<OverlayQueue>,
     #[cfg(target_arch = "wasm32")]
     web_overlays: Mutex<Vec<crate::platform::web_math::in_canvas::WebOverlayBuilder>>,
@@ -290,7 +290,7 @@ impl SharedCore {
         #[cfg(any(target_arch = "wasm32", test))]
         let purge_island_updates =
             crate::sync::lock_unpoisoned(&self.on_close_island_updates).take();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         self.close_overlays();
         #[cfg(target_arch = "wasm32")]
         drop(std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)));
@@ -563,7 +563,7 @@ impl SharedCore {
         self.requests.lock().unwrap().place.take()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     #[inline(never)]
     pub(crate) fn push_overlay(&self, builder: crate::overlay::OverlayBuilder) -> bool {
         let rejected = {
@@ -585,7 +585,7 @@ impl SharedCore {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) fn has_overlays(&self) -> bool {
         let overlays = crate::sync::lock_unpoisoned(&self.overlays);
         match &*overlays {
@@ -594,7 +594,7 @@ impl SharedCore {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) fn take_overlays(&self) -> Vec<crate::overlay::OverlayBuilder> {
         let mut overlays = crate::sync::lock_unpoisoned(&self.overlays);
         match &mut *overlays {
@@ -611,7 +611,7 @@ impl SharedCore {
     }
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn take_web_overlays(&self) -> Vec<crate::platform::web_math::in_canvas::WebOverlayBuilder> { std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)) }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) fn close_overlays(&self) {
         let dropped = std::mem::replace(
             &mut *crate::sync::lock_unpoisoned(&self.overlays),
@@ -747,7 +747,7 @@ impl<S: 'static> AppHandle<S> {
         &self,
         build: impl FnOnce() -> (crate::OverlaySpec<T>, T) + Send + 'static,
     ) -> crate::overlay::OverlayHandle<T> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             let (builder, handle) = crate::overlay::make_pending_overlay(build);
             if self.shared.core.push_overlay(builder) {
@@ -762,6 +762,11 @@ impl<S: 'static> AppHandle<S> {
             let (builder, handle) = crate::platform::web_math::in_canvas::overlay::make_pending_web_overlay(build);
             self.shared.core.push_web_overlay(builder);
             handle
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let _ = build;
+            crate::overlay::OverlayHandle::disconnected()
         }
     }
 }

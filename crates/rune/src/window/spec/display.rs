@@ -77,6 +77,7 @@ impl ResizeEdge {
     }
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl From<ResizeEdge> for winit::window::ResizeDirection {
     fn from(edge: ResizeEdge) -> Self {
         match edge {

@@ -391,6 +391,7 @@ pub(crate) fn low_memory() -> bool {
 }
 
 /// Event-loop subsystem owning the desktop OS memory-pressure monitor.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 pub(crate) struct MemoryPressureWatch {
     active: bool,
@@ -398,6 +399,7 @@ pub(crate) struct MemoryPressureWatch {
     _macos: Option<macos::MacMemoryPressureWatch>,
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl MemoryPressureWatch {
     /// Starts the platform memory-pressure monitor once the event loop resumes.
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]

@@ -15,6 +15,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) view_reads: Option<&'a mut Option<crate::memo::Reads>>,
     pub(in crate::runtime) env: Env,
     pub(in crate::runtime) window_key: Option<Rc<str>>,
+    pub(in crate::runtime) window_title: Option<&'a str>,
     pub(in crate::runtime) current_url: Option<Rc<str>>,
     pub(in crate::runtime) viewport: (f32, f32),
     pub(in crate::runtime) window_size: (f32, f32),
