@@ -40,6 +40,8 @@ mod macos;
 pub(crate) mod token;
 #[cfg(any(test, target_os = "windows"))]
 mod windows;
+#[cfg(any(test, target_os = "linux"))]
+mod xdg;
 
 #[cfg(test)]
 mod tests;
@@ -442,10 +444,16 @@ pub(crate) fn dispatch_headless(host: &mut crate::runtime::HostState, request: R
             let previous = host
                 .headless_url_scheme_handler(&scheme)
                 .map(token::HeadlessHandlerSnapshot::from_handler);
-            let restore_token = UrlSchemeRestoreToken::encode(
+            let restore_token = match UrlSchemeRestoreToken::encode(
                 &scheme,
                 &token::RestorePayload::Headless { previous },
-            );
+            ) {
+                Ok(token) => token,
+                Err(e) => {
+                    reply.send(Err(e));
+                    return;
+                }
+            };
             host.push_url_scheme_request(scheme.clone());
             host.set_headless_url_scheme_handler(scheme, Some(headless_current_handler()));
             reply.send(Ok(restore_token));

@@ -4,10 +4,12 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::linux::{
-    AppIdentity, SetDefaultStrategy, XdgPaths, claim_in_xdg, ensure_desktop_entry_for_scheme,
-    extract_exec_exe, format_scheme_desktop_entry, is_valid_desktop_id, parse_desktop_file,
-    remove_mimeapps_default, restore_in_xdg, set_mimeapps_default, status_in_xdg,
-    upsert_desktop_mime_type,
+    SetDefaultStrategy, claim_in_xdg, desktop_is_current_app, ensure_desktop_entry_for_scheme,
+    restore_in_xdg, status_in_xdg,
+};
+use super::xdg::{
+    AppIdentity, XdgPaths, extract_exec_exe, format_scheme_desktop_entry, is_valid_desktop_id,
+    parse_desktop_file, remove_mimeapps_default, set_mimeapps_default, upsert_desktop_mime_type,
 };
 use super::macos::{bundle_name_from_path, macos_handler_matches_current};
 use super::token::{
@@ -15,7 +17,7 @@ use super::token::{
     WindowsHkcuSnapshot,
 };
 use super::windows::{
-    handler_name_from_registry, parse_windows_command_exe, windows_paths_match,
+    handler_name_from_registry, parse_windows_command_exe, windows_file_stem, windows_paths_match,
 };
 use super::*;
 use crate::app::{AppHandle, Shared};
@@ -61,6 +63,7 @@ fn make_xdg(root: &Path) -> XdgPaths {
         data_home: root.join("data-home"),
         data_dirs: vec![root.join("usr-share")],
         desktop_envs: vec!["gnome".to_owned()],
+        path_env: None,
     }
 }
 
@@ -143,7 +146,6 @@ fn headless_status_claim_restore_and_not_current_default_guard() {
     let handle = AppHandle { shared: shared.clone() };
     let mut rt = Runtime::new((), |_: &(), _: &mut Cx<()>| el(), (100.0, 100.0), Env::default());
 
-    // Pre-seed another app as default handler in headless state.
     let other = UrlSchemeHandler {
         name: Some("Other App".to_owned()),
         path: Some(PathBuf::from("/Applications/Other.app")),
@@ -152,28 +154,24 @@ fn headless_status_claim_restore_and_not_current_default_guard() {
     };
     rt.host.set_headless_url_scheme_handler("myapp".to_owned(), Some(other.clone()));
 
-    // Query status -> sees Other App, is_current_app == false.
     let st = handle.url_scheme_status("MyApp");
     shared.drain_window(&mut rt, |_| {});
     let status = poll_ready(st).unwrap().unwrap();
     assert!(status.can_claim);
     assert_eq!(status.handler.as_ref(), Some(&other));
 
-    // Unregister while another app owns it -> NotCurrentDefault, untouched.
     let unreg = handle.unregister_url_scheme("myapp");
     shared.drain_window(&mut rt, |_| {});
     assert_eq!(poll_ready(unreg), Some(Ok(UrlSchemeRestore::NotCurrentDefault)));
     assert_eq!(rt.take_url_scheme_restore_requests(), ["myapp"]);
     assert_eq!(rt.host.headless_url_scheme_handler("myapp"), Some(&other));
 
-    // Claim -> snapshots Other App, marks current app as default, records request.
     let claim = handle.claim_url_scheme("MyApp");
     shared.drain_window(&mut rt, |_| {});
     let token = poll_ready(claim).unwrap().unwrap();
     assert_eq!(rt.take_url_scheme_requests(), ["myapp"]);
     assert!(rt.host.headless_url_scheme_handler("myapp").is_some_and(|h| h.is_current_app));
 
-    // Restore using persisted token string -> hands scheme back to Other App!
     let reparsed = UrlSchemeRestoreToken::from_str(token.as_str()).unwrap();
     let rest = handle.restore_url_scheme("myapp", Some(&reparsed));
     shared.drain_window(&mut rt, |_| {});
@@ -181,7 +179,6 @@ fn headless_status_claim_restore_and_not_current_default_guard() {
     assert_eq!(rt.take_url_scheme_restore_requests(), ["myapp"]);
     assert_eq!(rt.host.headless_url_scheme_handler("myapp"), Some(&other));
 
-    // Scheme mismatch on restore is rejected.
     let mismatch = handle.restore_url_scheme("different", Some(&reparsed));
     shared.drain_window(&mut rt, |_| {});
     assert!(matches!(poll_ready(mismatch), Some(Err(UrlSchemeError::Failed(_)))));
@@ -228,7 +225,7 @@ fn restore_token_round_trips_all_platforms_and_rejects_malformed() {
     ];
 
     for (scheme, payload) in cases {
-        let token = UrlSchemeRestoreToken::encode(scheme, &payload);
+        let token = UrlSchemeRestoreToken::encode(scheme, &payload).expect("encode valid token");
         let text = token.to_string();
         assert_eq!(text, token.as_str());
         let parsed = UrlSchemeRestoreToken::from_str(&text).expect("valid token");
@@ -248,6 +245,27 @@ fn restore_token_round_trips_all_platforms_and_rejects_malformed() {
         }
     }
 
+    // Encode rejects unrepresentable payloads BEFORE any system mutation occurs.
+    assert!(matches!(
+        UrlSchemeRestoreToken::encode(
+            "myapp",
+            &RestorePayload::Windows(WindowsHkcuSnapshot::Present {
+                def: Some(RegValueSnapshot { ty: 1, bytes: vec![b'A', 0] }), // missing UTF-16 NUL
+                proto: None,
+                icon: None,
+                cmd: None,
+            })
+        ),
+        Err(UrlSchemeError::Failed(_))
+    ));
+    assert!(matches!(
+        UrlSchemeRestoreToken::encode(
+            "myapp",
+            &RestorePayload::Linux { previous_desktop_id: Some("a".repeat(40_000)) }
+        ),
+        Err(UrlSchemeError::Failed(_))
+    ));
+
     for bad in [
         "",
         "not-a-token",
@@ -257,7 +275,7 @@ fn restore_token_round_trips_all_platforms_and_rejects_malformed() {
         "rune-url-scheme-restore:v1:linux:myapp:id=zz",
         "rune-url-scheme-restore:v1:linux:myapp:id=ff",
         "rune-url-scheme-restore:v1:linux:myapp:id=00",
-        "rune-url-scheme-restore:v1:windows:myapp:hkcu:cmd=1:4100", // missing UTF-16 NUL
+        "rune-url-scheme-restore:v1:windows:myapp:hkcu:cmd=1:4100",
         "rune-url-scheme-restore:v1:windows:myapp:hkcu:bogus=1:0000",
         "rune-url-scheme-restore:v1:windows:myapp:hkcu:def=1:0000;def=1:0000",
     ] {
@@ -290,7 +308,6 @@ fn linux_xdg_reuses_packaged_desktop_without_shadowing() {
     .unwrap();
 
     let token = claim_in_xdg(&xdg, &identity, "myapp", SetDefaultStrategy::MimeappsOnly).unwrap();
-    // Must reuse packaged desktop entry WITHOUT shadowing in $XDG_DATA_HOME/applications!
     assert!(!xdg.user_applications_dir().join("com.example.App.desktop").exists());
     let mimeapps = std::fs::read_to_string(xdg.config_home.join("mimeapps.list")).unwrap();
     assert!(mimeapps.contains("[Default Applications]\nx-scheme-handler/myapp=com.example.App.desktop\n"));
@@ -302,7 +319,6 @@ fn linux_xdg_reuses_packaged_desktop_without_shadowing() {
     assert_eq!(handler.name.as_deref(), Some("Packaged App"));
     assert_eq!(handler.id.as_deref(), Some("com.example.App.desktop"));
 
-    // Restore removes mimeapps.list entry and leaves packaged .desktop untouched.
     assert_eq!(
         restore_in_xdg(&xdg, &identity, "myapp", Some(&token), SetDefaultStrategy::MimeappsOnly),
         Ok(UrlSchemeRestore::Restored)
@@ -313,13 +329,83 @@ fn linux_xdg_reuses_packaged_desktop_without_shadowing() {
 }
 
 #[test]
+fn linux_ownership_verifies_resolved_exec_and_path_not_bare_stem() {
+    let tmp = TempDir::new("linux-owner");
+    let bin_a = tmp.path().join("bin-a");
+    let bin_b = tmp.path().join("bin-b");
+    std::fs::create_dir_all(&bin_a).unwrap();
+    std::fs::create_dir_all(&bin_b).unwrap();
+    let exe_a = bin_a.join("companion");
+    let exe_b = bin_b.join("companion");
+    std::fs::write(&exe_a, "a").unwrap();
+    std::fs::write(&exe_b, "b").unwrap();
+
+    let identity_a = AppIdentity::from_parts(None, Some(exe_a.clone())).unwrap();
+    let other_desktop = parse_desktop_file(&format!(
+        "[Desktop Entry]\nName=Other Companion\nExec=\"{}\" %u\nMimeType=x-scheme-handler/myapp;\n",
+        exe_b.display()
+    ));
+    // Same executable filename ("companion.desktop"), DIFFERENT directory -> NOT current app!
+    assert!(!desktop_is_current_app("companion.desktop", Some(&other_desktop), &identity_a, None));
+
+    // Bare command in Exec= resolved through $PATH to our binary -> IS current app!
+    let path_desktop = parse_desktop_file(
+        "[Desktop Entry]\nName=Path Companion\nExec=companion %u\nMimeType=x-scheme-handler/myapp;\n",
+    );
+    let path_env = std::env::join_paths([&bin_a]).unwrap();
+    assert!(desktop_is_current_app(
+        "companion.desktop",
+        Some(&path_desktop),
+        &identity_a,
+        Some(path_env.as_os_str()),
+    ));
+    let other_path_env = std::env::join_paths([&bin_b]).unwrap();
+    assert!(!desktop_is_current_app(
+        "companion.desktop",
+        Some(&path_desktop),
+        &identity_a,
+        Some(other_path_env.as_os_str()),
+    ));
+}
+
+#[test]
+fn linux_desktop_specific_mimeapps_snapshot_and_restore() {
+    let tmp = TempDir::new("linux-de-mimeapps");
+    let xdg = make_xdg(tmp.path());
+    std::fs::create_dir_all(&xdg.config_home).unwrap();
+    std::fs::create_dir_all(xdg.user_applications_dir()).unwrap();
+    std::fs::write(
+        xdg.user_applications_dir().join("gnome-other.desktop"),
+        "[Desktop Entry]\nType=Application\nName=GNOME Other\nExec=/usr/bin/gnome-other %u\nMimeType=x-scheme-handler/myapp;\n",
+    )
+    .unwrap();
+    // Prior handler lives ONLY in desktop-specific `gnome-mimeapps.list` (not generic mimeapps.list).
+    std::fs::write(
+        xdg.config_home.join("gnome-mimeapps.list"),
+        "[Default Applications]\nx-scheme-handler/myapp=gnome-other.desktop\n",
+    )
+    .unwrap();
+
+    let identity = AppIdentity::from_parts(Some("com.example.App"), Some(PathBuf::from("/opt/app"))).unwrap();
+    let token = claim_in_xdg(&xdg, &identity, "myapp", SetDefaultStrategy::MimeappsOnly).unwrap();
+    let claimed = status_in_xdg(Some(&xdg), Some(&identity), "myapp", false);
+    assert!(claimed.handler.as_ref().is_some_and(|h| h.is_current_app));
+
+    assert_eq!(
+        restore_in_xdg(&xdg, &identity, "myapp", Some(&token), SetDefaultStrategy::MimeappsOnly),
+        Ok(UrlSchemeRestore::Restored)
+    );
+    let restored = status_in_xdg(Some(&xdg), Some(&identity), "myapp", false);
+    assert_eq!(restored.handler.as_ref().and_then(|h| h.id.as_deref()), Some("gnome-other.desktop"));
+}
+
+#[test]
 fn linux_xdg_creates_and_updates_desktop_preserving_mime_and_mimeapps() {
     let tmp = TempDir::new("linux-user");
     let xdg = make_xdg(tmp.path());
     std::fs::create_dir_all(&xdg.config_home).unwrap();
     std::fs::create_dir_all(xdg.user_applications_dir()).unwrap();
 
-    // Seed an existing unrelated desktop handler and rich mimeapps.list.
     std::fs::write(
         xdg.user_applications_dir().join("other.desktop"),
         "[Desktop Entry]\nType=Application\nName=Other Handler\nExec=/usr/bin/other %u\nMimeType=x-scheme-handler/myapp;\n",
@@ -331,7 +417,6 @@ fn linux_xdg_creates_and_updates_desktop_preserving_mime_and_mimeapps() {
     )
     .unwrap();
 
-    // Test $APPIMAGE preference over current_exe() and Desktop Entry Exec= escaping.
     let identity = AppIdentity::resolve_with_env(
         Some("com.example.MyApp"),
         |k| (k == "APPIMAGE").then(|| OsString::from("/opt/My Apps/100%App$1.AppImage")),
@@ -340,18 +425,15 @@ fn linux_xdg_creates_and_updates_desktop_preserving_mime_and_mimeapps() {
     .unwrap();
     assert_eq!(identity.exe_path.as_deref(), Some(Path::new("/opt/My Apps/100%App$1.AppImage")));
 
-    // Before claiming, status shows Other Handler (`is_current_app == false`).
     let before = status_in_xdg(Some(&xdg), Some(&identity), "myapp", false);
     assert_eq!(before.handler.as_ref().and_then(|h| h.id.as_deref()), Some("other.desktop"));
     assert!(!before.handler.as_ref().unwrap().is_current_app);
 
-    // Unregister while Other Handler is active -> NotCurrentDefault, untouched!
     assert_eq!(
         restore_in_xdg(&xdg, &identity, "myapp", None, SetDefaultStrategy::MimeappsOnly),
         Ok(UrlSchemeRestore::NotCurrentDefault)
     );
 
-    // Claim -> writes escaped user `.desktop` and updates mimeapps.list preserving other entries.
     let token = claim_in_xdg(&xdg, &identity, "myapp", SetDefaultStrategy::MimeappsOnly).unwrap();
     let desktop_path = xdg.user_applications_dir().join("com.example.MyApp.desktop");
     let desktop_text = std::fs::read_to_string(&desktop_path).unwrap();
@@ -369,12 +451,10 @@ fn linux_xdg_creates_and_updates_desktop_preserving_mime_and_mimeapps() {
     assert!(mimeapps.contains("x-scheme-handler/myapp=com.example.MyApp.desktop\n"));
     assert!(mimeapps.contains("[Added Associations]\ntext/plain=gedit.desktop;\n"));
 
-    // Claiming a second scheme updates the existing user `.desktop` preserving the first scheme!
     ensure_desktop_entry_for_scheme(&xdg, &identity, "myapp-beta").unwrap();
     let updated_desktop = std::fs::read_to_string(&desktop_path).unwrap();
     assert!(updated_desktop.contains("MimeType=x-scheme-handler/myapp;x-scheme-handler/myapp-beta;\n"));
 
-    // Restore with token -> hands myapp back to other.desktop and keeps unrelated entries!
     assert_eq!(
         restore_in_xdg(&xdg, &identity, "myapp", Some(&token), SetDefaultStrategy::MimeappsOnly),
         Ok(UrlSchemeRestore::Restored)
@@ -383,7 +463,6 @@ fn linux_xdg_creates_and_updates_desktop_preserving_mime_and_mimeapps() {
     assert_eq!(restored.handler.as_ref().and_then(|h| h.id.as_deref()), Some("other.desktop"));
     assert!(!restored.handler.as_ref().unwrap().is_current_app);
 
-    // Restoring again now that other.desktop owns it returns NotCurrentDefault.
     assert_eq!(
         restore_in_xdg(&xdg, &identity, "myapp", Some(&token), SetDefaultStrategy::MimeappsOnly),
         Ok(UrlSchemeRestore::NotCurrentDefault)
@@ -391,7 +470,7 @@ fn linux_xdg_creates_and_updates_desktop_preserving_mime_and_mimeapps() {
 }
 
 #[test]
-fn linux_unregister_removes_rune_managed_desktop_when_empty_and_keeps_custom() {
+fn linux_unregister_cleans_rune_managed_and_strips_added_mime_from_custom() {
     let tmp = TempDir::new("linux-unreg");
     let xdg = make_xdg(tmp.path());
     let identity = AppIdentity::from_parts(Some("dev.rune.solo"), Some(PathBuf::from("/usr/bin/solo"))).unwrap();
@@ -407,7 +486,8 @@ fn linux_unregister_removes_rune_managed_desktop_when_empty_and_keeps_custom() {
     assert!(!desktop_path.exists(), "empty Rune-managed desktop entry is cleaned up");
     assert!(status_in_xdg(Some(&xdg), Some(&identity), "solo", false).handler.is_none());
 
-    // Non-managed user `.desktop` file is updated, never deleted.
+    // Non-managed user `.desktop`: claim adds `x-scheme-handler/solo`, unregister strips ONLY
+    // `x-scheme-handler/solo` while preserving the file, Icon=, and `text/plain;`!
     std::fs::create_dir_all(xdg.user_applications_dir()).unwrap();
     std::fs::write(
         &desktop_path,
@@ -415,11 +495,38 @@ fn linux_unregister_removes_rune_managed_desktop_when_empty_and_keeps_custom() {
     )
     .unwrap();
     claim_in_xdg(&xdg, &identity, "solo", SetDefaultStrategy::MimeappsOnly).unwrap();
+    assert!(std::fs::read_to_string(&desktop_path).unwrap().contains("x-scheme-handler/solo"));
     assert_eq!(
         restore_in_xdg(&xdg, &identity, "solo", None, SetDefaultStrategy::MimeappsOnly),
         Ok(UrlSchemeRestore::Restored)
     );
-    assert!(desktop_path.exists(), "user-authored desktop entry must never be deleted");
+    let custom_after = std::fs::read_to_string(&desktop_path).unwrap();
+    assert!(custom_after.contains("Icon=solo"));
+    assert!(custom_after.contains("MimeType=text/plain;"));
+    assert!(!custom_after.contains("x-scheme-handler/solo"));
+    assert!(status_in_xdg(Some(&xdg), Some(&identity), "solo", false).handler.is_none());
+}
+
+#[test]
+fn linux_concurrent_claims_preserve_all_schemes() {
+    let tmp = TempDir::new("linux-concurrent");
+    let xdg = make_xdg(tmp.path());
+    let identity = AppIdentity::from_parts(Some("dev.rune.conc"), Some(PathBuf::from("/usr/bin/conc"))).unwrap();
+    std::thread::scope(|scope| {
+        for scheme in ["alpha", "beta", "gamma", "delta"] {
+            let xdg = xdg.clone();
+            let identity = identity.clone();
+            scope.spawn(move || {
+                claim_in_xdg(&xdg, &identity, scheme, SetDefaultStrategy::MimeappsOnly).unwrap();
+            });
+        }
+    });
+    let desktop = std::fs::read_to_string(xdg.user_applications_dir().join("dev.rune.conc.desktop")).unwrap();
+    let mimeapps = std::fs::read_to_string(xdg.config_home.join("mimeapps.list")).unwrap();
+    for scheme in ["alpha", "beta", "gamma", "delta"] {
+        assert!(desktop.contains(&format!("x-scheme-handler/{scheme}")), "missing {scheme} in {desktop}");
+        assert!(mimeapps.contains(&format!("x-scheme-handler/{scheme}=dev.rune.conc.desktop")), "missing {scheme} in {mimeapps}");
+    }
 }
 
 #[test]
@@ -493,6 +600,9 @@ fn windows_and_macos_pure_helpers() {
         Path::new(r"\\?\C:\Program Files\App\App.exe"),
         Path::new(r"c:\program files\app\app.exe"),
     ));
+    assert_eq!(windows_file_stem(Path::new(r"C:\companion.exe")).as_deref(), Some("companion"));
+    assert_eq!(windows_file_stem(Path::new(r"\\?\C:\Program Files\My App\my.tool.exe")).as_deref(), Some("my.tool"));
+    assert_eq!(windows_file_stem(Path::new("C:/Tools/app.exe")).as_deref(), Some("app"));
     assert_eq!(
         handler_name_from_registry(Some("URL:My Companion"), "myapp", Some(Path::new("C:\\app.exe"))).as_deref(),
         Some("My Companion")

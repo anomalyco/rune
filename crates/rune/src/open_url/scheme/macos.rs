@@ -1,5 +1,8 @@
 //! macOS URL scheme backend via `NSWorkspace` (`URLForApplicationToOpenURL:` and macOS 12+
 //! `setDefaultApplicationAtURL:toOpenURLsWithScheme:completionHandler:`) and `NSBundle`.
+//!
+//! AppKit `NSWorkspace` calls stay on the main thread; synchronous filesystem checks
+//! (`canonicalize`, `exists`) run off the UI thread via `rune_core::task::spawn`.
 
 use std::path::Path;
 
@@ -9,6 +12,9 @@ use std::path::Path;
 /// two separate copies of an app with the same bundle identifier (such as `/Applications/App.app`
 /// vs a dev build) are distinguished accurately; falls back to bundle identifier equality only
 /// when a bundle path is unavailable.
+///
+/// May perform synchronous filesystem canonicalization when both paths are present and differ
+/// syntactically; call off the UI thread when paths are not already equal.
 pub(super) fn macos_handler_matches_current(
     handler_path: Option<&Path>,
     handler_id: Option<&str>,
@@ -45,7 +51,7 @@ mod live {
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyObject, Bool};
     use objc2::{class, msg_send, sel};
-    use objc2_foundation::{NSError, NSString, NSURL};
+    use objc2_foundation::{NSError, NSOperationQueue, NSString, NSURL};
 
     use super::{bundle_name_from_path, macos_handler_matches_current};
     use crate::open_url::scheme::token::{RestorePayload, UrlSchemeRestoreToken};
@@ -60,10 +66,55 @@ mod live {
         is_app_bundle: bool,
     }
 
+    struct RawStatusSnapshot {
+        handler_name: Option<String>,
+        handler_path: Option<PathBuf>,
+        handler_id: Option<String>,
+        has_handler: bool,
+        can_claim: bool,
+        main_is_app_bundle: bool,
+        main_path: Option<PathBuf>,
+        main_id: Option<String>,
+    }
+
+    impl RawStatusSnapshot {
+        /// Whether resolving `is_current_app` requires calling `std::fs::canonicalize` off the
+        /// UI thread (both bundle paths exist and differ syntactically).
+        fn needs_path_canonicalize(&self) -> bool {
+            self.has_handler
+                && self.main_is_app_bundle
+                && matches!(
+                    (&self.handler_path, &self.main_path),
+                    (Some(hp), Some(mp)) if hp != mp
+                )
+        }
+
+        fn into_status(self) -> UrlSchemeStatus {
+            if !self.has_handler {
+                return UrlSchemeStatus { handler: None, can_claim: self.can_claim };
+            }
+            let is_current_app = self.main_is_app_bundle
+                && macos_handler_matches_current(
+                    self.handler_path.as_deref(),
+                    self.handler_id.as_deref(),
+                    self.main_path.as_deref(),
+                    self.main_id.as_deref(),
+                );
+            UrlSchemeStatus {
+                handler: Some(UrlSchemeHandler {
+                    name: self.handler_name,
+                    path: self.handler_path,
+                    id: self.handler_id,
+                    is_current_app,
+                }),
+                can_claim: self.can_claim,
+            }
+        }
+    }
+
     /// SAFETY: caller must be on the main thread inside an `autoreleasepool`.
     unsafe fn main_bundle_info() -> MainBundleInfo {
-        // SAFETY: `NSBundle.mainBundle`, `bundlePath`, `bundleIdentifier`, and `bundleURL` return
-        // valid objects or nil on the main thread.
+        // SAFETY: `NSBundle.mainBundle` returns a valid pointer or null on the main thread.
         let bundle: *mut AnyObject = unsafe { msg_send![class!(NSBundle), mainBundle] };
         if bundle.is_null() {
             return MainBundleInfo { path: None, id: None, url: None, is_app_bundle: false };
@@ -121,8 +172,11 @@ mod live {
         None
     }
 
+    /// Queries AppKit/NSWorkspace for `scheme` on the main thread without performing synchronous
+    /// `std::fs` canonicalization.
+    ///
     /// SAFETY: runs on the main thread inside an `autoreleasepool`.
-    unsafe fn query_status_sync(scheme: &str) -> Result<UrlSchemeStatus, UrlSchemeError> {
+    unsafe fn query_raw_status(scheme: &str) -> Result<RawStatusSnapshot, UrlSchemeError> {
         // SAFETY: called on the main thread inside an `autoreleasepool`.
         let workspace: *mut AnyObject = unsafe { msg_send![class!(NSWorkspace), sharedWorkspace] };
         if workspace.is_null() {
@@ -142,7 +196,16 @@ mod live {
         let app_url: Option<Retained<NSURL>> =
             unsafe { msg_send![workspace, URLForApplicationToOpenURL: &*probe_url] };
         let Some(app_url) = app_url else {
-            return Ok(UrlSchemeStatus { handler: None, can_claim });
+            return Ok(RawStatusSnapshot {
+                handler_name: None,
+                handler_path: None,
+                handler_id: None,
+                has_handler: false,
+                can_claim,
+                main_is_app_bundle: main.is_app_bundle,
+                main_path: main.path,
+                main_id: main.id,
+            });
         };
 
         let path = app_url
@@ -166,25 +229,39 @@ mod live {
             None => (path.as_deref().and_then(bundle_name_from_path), None),
         };
 
-        let is_current_app = main.is_app_bundle
-            && macos_handler_matches_current(
-                path.as_deref(),
-                id.as_deref(),
-                main.path.as_deref(),
-                main.id.as_deref(),
-            );
-
-        Ok(UrlSchemeStatus {
-            handler: Some(UrlSchemeHandler { name, path, id, is_current_app }),
+        Ok(RawStatusSnapshot {
+            handler_name: name,
+            handler_path: path,
+            handler_id: id,
+            has_handler: true,
             can_claim,
+            main_is_app_bundle: main.is_app_bundle,
+            main_path: main.path,
+            main_id: main.id,
         })
     }
 
     pub(in super::super) fn status(scheme: String, reply: Reply<UrlSchemeStatus>) {
         // SAFETY: runs on the UI (main) thread, which AppKit's `NSWorkspace` requires.
-        autoreleasepool(|_| unsafe {
-            reply.send(query_status_sync(&scheme));
-        });
+        let raw = autoreleasepool(|_| unsafe { query_raw_status(&scheme) });
+        let snapshot = match raw {
+            Ok(s) => s,
+            Err(e) => {
+                reply.send(Err(e));
+                return;
+            }
+        };
+        if !snapshot.needs_path_canonicalize() {
+            reply.send(Ok(snapshot.into_status()));
+            return;
+        }
+        // Keep `std::fs::canonicalize` off the UI thread when bundle paths differ syntactically.
+        let answer = reply.clone();
+        if let Err(e) = rune_core::task::spawn("rune url scheme", move || {
+            answer.send(Ok(snapshot.into_status()));
+        }) {
+            reply.send(Err(UrlSchemeError::Failed(format!("thread: {e}"))));
+        }
     }
 
     pub(in super::super) fn register(scheme: String, reply: Reply<()>) {
@@ -207,7 +284,6 @@ mod live {
             let ns_scheme = NSString::from_str(&scheme);
             let answer = reply.clone();
             let done = block2::RcBlock::new(move |error: *mut NSError| {
-                // SAFETY: AppKit passes either null or a valid `NSError` pointer for this call.
                 answer.send(match error.as_ref() {
                     Some(e) => Err(UrlSchemeError::Failed(e.localizedDescription().to_string())),
                     None => Ok(()),
@@ -239,19 +315,24 @@ mod live {
             if !workspace_supports_set_default(workspace) {
                 return unsupported("needs macOS 12 or later");
             }
-            let previous_app_path = query_status_sync(&scheme)
+            let previous_app_path = query_raw_status(&scheme)
                 .ok()
-                .and_then(|s| s.handler)
-                .and_then(|h| h.path)
+                .filter(|s| s.has_handler)
+                .and_then(|s| s.handler_path)
                 .map(|p| p.to_string_lossy().into_owned());
-            let token = UrlSchemeRestoreToken::encode(
+            let token = match UrlSchemeRestoreToken::encode(
                 &scheme,
                 &RestorePayload::Macos { previous_app_path },
-            );
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    reply.send(Err(e));
+                    return;
+                }
+            };
             let ns_scheme = NSString::from_str(&scheme);
             let answer = reply.clone();
             let done = block2::RcBlock::new(move |error: *mut NSError| {
-                // SAFETY: AppKit passes either null or a valid `NSError` pointer for this call.
                 answer.send(match error.as_ref() {
                     Some(e) => Err(UrlSchemeError::Failed(e.localizedDescription().to_string())),
                     None => Ok(token.clone()),
@@ -263,6 +344,58 @@ mod live {
                 toOpenURLsWithScheme: &*ns_scheme,
                 completionHandler: &*done
             ];
+        });
+    }
+
+    /// Dispatches `setDefaultApplicationAtURL:toOpenURLsWithScheme:completionHandler:` onto the
+    /// main queue after background filesystem verification succeeds.
+    fn finish_restore_on_main_queue(
+        scheme: String,
+        prev_path: String,
+        reply: Reply<UrlSchemeRestore>,
+    ) {
+        autoreleasepool(|_| {
+            let block = block2::RcBlock::new(move || {
+                // SAFETY: executes on `NSOperationQueue.mainQueue`, which AppKit requires.
+                autoreleasepool(|_| unsafe {
+                    let workspace: *mut AnyObject =
+                        msg_send![class!(NSWorkspace), sharedWorkspace];
+                    if workspace.is_null() {
+                        reply.send(Err(UrlSchemeError::Unsupported(
+                            "NSWorkspace unavailable".into(),
+                        )));
+                        return;
+                    }
+                    if !workspace_supports_set_default(workspace) {
+                        reply.send(Err(UrlSchemeError::Unsupported(
+                            "needs macOS 12 or later".into(),
+                        )));
+                        return;
+                    }
+                    let target_url =
+                        NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&prev_path), true);
+                    let ns_scheme = NSString::from_str(&scheme);
+                    let answer = reply.clone();
+                    let done = block2::RcBlock::new(move |error: *mut NSError| {
+                        answer.send(match error.as_ref() {
+                            Some(e) => {
+                                Err(UrlSchemeError::Failed(e.localizedDescription().to_string()))
+                            }
+                            None => Ok(UrlSchemeRestore::Restored),
+                        });
+                    });
+                    let _: () = msg_send![
+                        workspace,
+                        setDefaultApplicationAtURL: &*target_url,
+                        toOpenURLsWithScheme: &*ns_scheme,
+                        completionHandler: &*done
+                    ];
+                });
+            });
+            let main = NSOperationQueue::mainQueue();
+            // SAFETY: `block` captures only `Send` values (`String`, `Reply`) and dispatches
+            // AppKit `NSWorkspace` work onto `NSOperationQueue.mainQueue`.
+            unsafe { main.addOperationWithBlock(&block) };
         });
     }
 
@@ -288,59 +421,42 @@ mod live {
             None => None,
         };
 
-        // SAFETY: runs on the UI (main) thread; checks `is_current_app` before modifying Launch Services.
-        autoreleasepool(|_| unsafe {
-            let status = match query_status_sync(&scheme) {
-                Ok(s) => s,
-                Err(e) => {
-                    reply.send(Err(e));
-                    return;
-                }
-            };
+        // Step 1 (UI thread, zero filesystem I/O): snapshot current AppKit handler metadata.
+        // SAFETY: runs on the UI (main) thread, which AppKit's `NSWorkspace` requires.
+        let snapshot = match autoreleasepool(|_| unsafe { query_raw_status(&scheme) }) {
+            Ok(s) => s,
+            Err(e) => {
+                reply.send(Err(e));
+                return;
+            }
+        };
+
+        // Step 2 (off UI thread): run `canonicalize()` and `Path::exists()` off the main thread,
+        // then hop back to `NSOperationQueue.mainQueue` to invoke `NSWorkspace`.
+        let answer = reply.clone();
+        if let Err(e) = rune_core::task::spawn("rune url scheme", move || {
+            let status = snapshot.into_status();
             if !status.handler.as_ref().is_some_and(|h| h.is_current_app) {
-                reply.send(Ok(UrlSchemeRestore::NotCurrentDefault));
+                answer.send(Ok(UrlSchemeRestore::NotCurrentDefault));
                 return;
             }
             let Some(prev_path) = previous_app_path else {
-                reply.send(Err(UrlSchemeError::Unsupported(
+                answer.send(Err(UrlSchemeError::Unsupported(
                     "macOS requires a previously recorded application to restore a URL scheme handler"
                         .into(),
                 )));
                 return;
             };
-            let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-            if workspace.is_null() {
-                reply.send(Err(UrlSchemeError::Unsupported("NSWorkspace unavailable".into())));
-                return;
-            }
-            if !workspace_supports_set_default(workspace) {
-                reply.send(Err(UrlSchemeError::Unsupported("needs macOS 12 or later".into())));
-                return;
-            }
             if !Path::new(&prev_path).exists() {
-                reply.send(Err(UrlSchemeError::Failed(format!(
+                answer.send(Err(UrlSchemeError::Failed(format!(
                     "previous handler application no longer exists at {prev_path}"
                 ))));
                 return;
             }
-            let target_url =
-                NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&prev_path), true);
-            let ns_scheme = NSString::from_str(&scheme);
-            let answer = reply.clone();
-            let done = block2::RcBlock::new(move |error: *mut NSError| {
-                // SAFETY: AppKit passes either null or a valid `NSError` pointer for this call.
-                answer.send(match error.as_ref() {
-                    Some(e) => Err(UrlSchemeError::Failed(e.localizedDescription().to_string())),
-                    None => Ok(UrlSchemeRestore::Restored),
-                });
-            });
-            let _: () = msg_send![
-                workspace,
-                setDefaultApplicationAtURL: &*target_url,
-                toOpenURLsWithScheme: &*ns_scheme,
-                completionHandler: &*done
-            ];
-        });
+            finish_restore_on_main_queue(scheme, prev_path, answer);
+        }) {
+            reply.send(Err(UrlSchemeError::Failed(format!("thread: {e}"))));
+        }
     }
 }
 

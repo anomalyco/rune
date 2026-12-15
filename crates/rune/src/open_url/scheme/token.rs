@@ -34,7 +34,7 @@ impl UrlSchemeRestoreToken {
         &self.raw
     }
 
-    pub(super) fn encode(scheme: &str, payload: &RestorePayload) -> Self {
+    pub(super) fn encode(scheme: &str, payload: &RestorePayload) -> Result<Self, UrlSchemeError> {
         let mut raw = String::with_capacity(PREFIX.len() + scheme.len() + 32);
         raw.push_str(PREFIX);
         match payload {
@@ -110,7 +110,12 @@ impl UrlSchemeRestoreToken {
                 }
             }
         }
-        Self { raw }
+        parse_raw(&raw).map_err(|_| {
+            UrlSchemeError::Failed(
+                "previous URL scheme handler cannot be encoded into a valid restore token".into(),
+            )
+        })?;
+        Ok(Self { raw })
     }
 
     pub(super) fn decode(&self) -> Result<(String, RestorePayload), UrlSchemeError> {
