@@ -1,5 +1,5 @@
 //! The pool's single lazy `rune-timer` thread: delayed jobs wait in one heap and are forwarded
-//! to the pool when due, so no `8 MiB`-stack worker parks inside `std::thread::sleep`.
+//! to the pool when due, so no pool worker parks inside `std::thread::sleep`.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;

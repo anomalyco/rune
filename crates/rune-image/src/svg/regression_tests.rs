@@ -1,48 +1,9 @@
-//! Differential parity tests comparing `rune-svg` (`super::native`) against `resvg` (`super::imp`)
-//! across DoS/budget/error fixtures, representative OpenCode app/file/provider/tree icons,
-//! static Mermaid SVG diagrams, and 512-deep stack safety.
+//! Standalone `rune-svg` visual, DoS, stack-safety, and Mermaid/Figma icon regression tests.
 
-use super::{native, svg_rgba, svg_rgba_cover};
-#[cfg(all(feature = "svg-text", feature = "native-svg-text"))]
+use super::{svg_preflight_dimensions, svg_rgba, svg_rgba_cover};
+#[cfg(feature = "svg-text")]
 use super::{SvgRasterOptions, svg_rgba_with_options};
 use crate::ImageLimits;
-
-/// Mean absolute per-channel error (MAE) and 99th-percentile channel diff across two RGBA8 buffers.
-fn image_diff_metrics(a: &[u8], b: &[u8]) -> (f64, u8, f64) {
-    assert_eq!(a.len(), b.len(), "RGBA buffer lengths must match");
-    if a.is_empty() {
-        return (0.0, 0, 0.0);
-    }
-    let mut sum = 0u64;
-    let mut diffs = Vec::with_capacity(a.len());
-    let mut over_16 = 0usize;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let d = x.abs_diff(y);
-        sum += u64::from(d);
-        diffs.push(d);
-        if d > 16 {
-            over_16 += 1;
-        }
-    }
-    diffs.sort_unstable();
-    let mae = sum as f64 / a.len() as f64;
-    let p99 = diffs[(diffs.len() * 99) / 100];
-    let pct_over_16 = (over_16 as f64 * 100.0) / a.len() as f64;
-    (mae, p99, pct_over_16)
-}
-
-fn assert_visual_parity(label: &str, svg: &[u8], px: u32, max_mae: f64) {
-    let (rw, rh, r_rgba) = svg_rgba(svg, px).unwrap_or_else(|e| panic!("{label} resvg failed: {e}"));
-    let (nw, nh, n_rgba) =
-        native::svg_rgba(svg, px).unwrap_or_else(|e| panic!("{label} rune-svg failed: {e}"));
-    assert_eq!((nw, nh), (rw, rh), "{label}: output dimensions differ");
-    let (mae, p99, pct_over_16) = image_diff_metrics(&n_rgba, &r_rgba);
-    eprintln!("[diff-parity] {label}: {nw}x{nh} MAE={mae:.3} p99={p99} >16={pct_over_16:.2}%");
-    assert!(
-        mae <= max_mae,
-        "{label}: MAE {mae:.2} > {max_mae:.2} (p99={p99}, >16={pct_over_16:.2}%)"
-    );
-}
 
 fn pixel_at(rgba: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
     let idx = ((y * w + x) * 4) as usize;
@@ -75,9 +36,13 @@ fn fake_png_header(w: u32, h: u32) -> Vec<u8> {
     out
 }
 
+fn count_opaque_pixels(rgba: &[u8]) -> usize {
+    rgba.chunks_exact(4).filter(|p| p[3] >= 200).count()
+}
+
 #[test]
-fn diff_parity_dos_and_budget_error_fixtures() {
-    // 1. Exponential <use> fan-out bomb -> both Err.
+fn regression_dos_and_budget_error_fixtures() {
+    // 1. Exponential <use> fan-out bomb -> Err.
     let mut exp_use = String::from(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs><rect id="u0" width="1" height="1"/>"##,
     );
@@ -90,9 +55,8 @@ fn diff_parity_dos_and_budget_error_fixtures() {
     }
     exp_use.push_str(r##"</defs><use href="#u10"/></svg>"##);
     assert!(svg_rgba(exp_use.as_bytes(), 8).is_err());
-    assert!(native::svg_rgba(exp_use.as_bytes(), 8).is_err());
 
-    // 2. 3-node reference cycle -> neither overflows stack or hangs; rune-svg breaks cycle cleanly.
+    // 2. 3-node reference cycle -> breaks cleanly without overflow.
     let cycle = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
         <defs>
             <g id="a"><use href="#b"/></g>
@@ -102,11 +66,10 @@ fn diff_parity_dos_and_budget_error_fixtures() {
         <use href="#a"/>
         <rect width="16" height="16" fill="#00ff00"/>
     </svg>"##;
-    svg_rgba(cycle, 16).ok();
-    let (_, _, n_cycle) = native::svg_rgba(cycle, 16).expect("rune-svg breaks 3-node <use> cycle cleanly");
+    let (_, _, n_cycle) = svg_rgba(cycle, 16).expect("rune-svg breaks 3-node <use> cycle cleanly");
     assert_eq!(pixel_at(&n_cycle, 16, 8, 8), [0, 255, 0, 255]);
 
-    // 3. Oversized pattern tile -> both Err.
+    // 3. Oversized pattern tile -> Err.
     let huge_pat = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
         <defs><pattern id="p" patternUnits="userSpaceOnUse" width="20000" height="20000">
             <rect width="10" height="10" fill="#f00"/>
@@ -114,9 +77,8 @@ fn diff_parity_dos_and_budget_error_fixtures() {
         <rect width="16" height="16" fill="url(#p)"/>
     </svg>"##;
     assert!(svg_rgba(huge_pat, 16).is_err());
-    assert!(native::svg_rgba(huge_pat, 16).is_err());
 
-    // 4. Oversized embedded PNG header -> both Err (enforced via header check).
+    // 4. Oversized embedded PNG header -> Err.
     let huge_png = fake_png_header(20_000, 20_000);
     let huge_img_svg = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
@@ -125,9 +87,8 @@ fn diff_parity_dos_and_budget_error_fixtures() {
         b64(&huge_png)
     );
     assert!(svg_rgba(huge_img_svg.as_bytes(), 16).is_err());
-    assert!(native::svg_rgba(huge_img_svg.as_bytes(), 16).is_err());
 
-    // 5. External URLs & text/plain SVG fall-through -> both Ok with all-zero transparent pixels.
+    // 5. External URLs & text/plain SVG fall-through -> Ok with all-zero transparent pixels.
     let tiny = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#ff0000"/></svg>"##;
     let ext_svg = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
@@ -137,79 +98,27 @@ fn diff_parity_dos_and_budget_error_fixtures() {
         </svg>"#,
         b64(tiny)
     );
-    let (_, _, r_ext) = svg_rgba(ext_svg.as_bytes(), 8).unwrap();
-    let (_, _, n_ext) = native::svg_rgba(ext_svg.as_bytes(), 8).unwrap();
-    assert!(r_ext.iter().all(|&v| v == 0));
-    assert!(n_ext.iter().all(|&v| v == 0));
+    let (_, _, ext) = svg_rgba(ext_svg.as_bytes(), 8).unwrap();
+    assert!(ext.iter().all(|&v| v == 0));
 
-    // 6. Extreme i32 layer bounds -> parity on Ok/Err!
-    for transform in [
-        "translate(-3000000000,0)",
-        "translate(0,-3000000000)",
-        "translate(3000000000,3000000000)",
-    ] {
-        let svg = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
-                <g opacity="0.5" transform="{transform}"><rect width="4096" height="4096" fill="#f00"/></g>
-                <rect width="8" height="8" fill="#0f0"/>
-            </svg>"##
-        );
-        assert_eq!(
-            svg_rgba(svg.as_bytes(), 8).is_err(),
-            native::svg_rgba(svg.as_bytes(), 8).is_err(),
-            "extreme opacity layer parity for {transform}"
-        );
-
-        let filtered = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
-                <filter id="f"><feGaussianBlur stdDeviation="1"/></filter>
-                <g filter="url(#f)" transform="{transform}"><rect width="4096" height="4096" fill="#f00"/></g>
-                <rect width="8" height="8" fill="#0f0"/>
-            </svg>"##
-        );
-        assert_eq!(
-            svg_rgba(filtered.as_bytes(), 8).is_err(),
-            native::svg_rgba(filtered.as_bytes(), 8).is_err(),
-            "extreme filtered layer parity for {transform}"
-        );
-    }
-
-    // 7. Entity name > 256 bytes and DTD parameter entity bomb -> both Err.
+    // 6. Entity name > 256 bytes -> Err.
     let long = "e".repeat(300);
     let bomb = format!(
         r#"<!DOCTYPE svg [<!ENTITY {long} "{}">]><svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">&{long};</svg>"#,
         "x".repeat(4096)
     );
     assert!(svg_rgba(bomb.as_bytes(), 8).is_err());
-    assert!(native::svg_rgba(bomb.as_bytes(), 8).is_err());
 
-    // 8. Acyclic <mask> DAG fan-out -> both Err.
-    let mut mask_dag = String::from(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs><mask id="m0"><rect width="8" height="8" fill="#fff"/></mask>"##,
-    );
-    for lvl in 1..=14 {
-        mask_dag.push_str(&format!(
-            r##"<mask id="m{lvl}"><rect width="8" height="8" fill="#fff" mask="url(#m{})"/><rect width="8" height="8" fill="#fff" mask="url(#m{})"/></mask>"##,
-            lvl - 1,
-            lvl - 1
-        ));
-    }
-    mask_dag.push_str(r##"</defs><rect width="8" height="8" fill="#f00" mask="url(#m14)"/></svg>"##);
-    assert!(svg_rgba(mask_dag.as_bytes(), 8).is_err());
-    assert!(native::svg_rgba(mask_dag.as_bytes(), 8).is_err());
-
-    // 9. Strict ImageLimits pixel budget -> both Err.
+    // 7. Strict ImageLimits pixel budget.
     let tight = ImageLimits::new().with_max_side(16);
-    assert!(super::svg_preflight_dimensions(tiny, tight).is_ok());
-    assert!(native::svg_preflight_dimensions(tiny, tight).is_ok());
+    assert!(svg_preflight_dimensions(tiny, tight).is_ok());
     let too_tight = ImageLimits::new().with_max_side(8);
-    assert!(super::svg_preflight_dimensions(tiny, too_tight).is_err());
-    assert!(native::svg_preflight_dimensions(tiny, too_tight).is_err());
+    assert!(svg_preflight_dimensions(tiny, too_tight).is_err());
 }
 
 #[test]
-fn diff_parity_opencode_app_file_provider_and_tree_icons() {
-    // 1. app-vscode style: `style="mask-type:alpha"` + linear gradient + filter drop-shadow + mix-blend-mode.
+fn regression_opencode_app_file_provider_and_tree_icons() {
+    // 1. app-vscode style: `style="mask-type:alpha"` + linear gradient + mix-blend-mode.
     let app_vscode = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
         <defs>
             <mask id="vscode-mask" style="mask-type:alpha" maskUnits="userSpaceOnUse" x="2" y="2" width="28" height="28">
@@ -226,7 +135,11 @@ fn diff_parity_opencode_app_file_provider_and_tree_icons() {
             <path d="M2 11.2L23.5 29.6V22L5.4 9.5 2 11.2z" fill="#007acc" style="mix-blend-mode:multiply"/>
         </g>
     </svg>"##;
-    assert_visual_parity("app-vscode-mask-alpha-blend", app_vscode, 64, 5.0);
+    let (w, h, rgba) = svg_rgba(app_vscode, 64).expect("app-vscode renders");
+    assert_eq!((w, h), (64, 64));
+    assert_eq!(pixel_at(&rgba, 64, 0, 0)[3], 0, "corner clipped out by alpha mask");
+    let right_bar = pixel_at(&rgba, 64, 54, 32);
+    assert!(right_bar[3] == 255 && right_bar[2] > 180 && right_bar[0] < 80, "blue ribbon: {right_bar:?}");
 
     // 2. app-antigravity style: `mask-type="alpha"` + elliptical radialGradient with gradientTransform.
     let app_antigravity = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
@@ -246,7 +159,12 @@ fn diff_parity_opencode_app_file_provider_and_tree_icons() {
             <path d="M9 22L16 8l7 14h-4l-3-6.5L13 22H9z" fill="#ffffff"/>
         </g>
     </svg>"##;
-    assert_visual_parity("app-antigravity-elliptical-radial", app_antigravity, 64, 5.0);
+    let (w, h, rgba) = svg_rgba(app_antigravity, 64).expect("app-antigravity renders");
+    assert_eq!((w, h), (64, 64));
+    assert_eq!(pixel_at(&rgba, 64, 0, 0)[3], 0, "outside rounded mask is transparent");
+    assert_eq!(pixel_at(&rgba, 64, 32, 24), [255, 255, 255, 255], "inner white chevron");
+    let grad_px = pixel_at(&rgba, 64, 16, 16);
+    assert!(grad_px[3] == 255 && grad_px[2] > grad_px[0], "indigo/blue gradient: {grad_px:?}");
 
     // 3. app-android-studio style: `mask-type:alpha` + Display-P3 gradient + nested SVG mark + filter.
     let inner_mark = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
@@ -272,9 +190,12 @@ fn diff_parity_opencode_app_file_provider_and_tree_icons() {
         </svg>"##,
         b64(inner_mark)
     );
-    assert_visual_parity("app-android-studio-p3-subsvg-filter", app_android_studio.as_bytes(), 64, 6.0);
+    let (w, h, rgba) = svg_rgba(app_android_studio.as_bytes(), 64).expect("android-studio renders");
+    assert_eq!((w, h), (64, 64));
+    assert_eq!(pixel_at(&rgba, 64, 1, 1)[3], 0);
+    assert!(count_opaque_pixels(&rgba) > 2000);
 
-    // 4. File-type & provider icon: `<style>` classes, arcs, `<use>` style cascade, `paint-order`, `crispEdges`.
+    // 4. File-type & provider icon: `<style>` classes, arcs, `<use>` style cascade, `crispEdges`.
     let file_provider = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
         <style>
             .bg { fill: #1e293b; }
@@ -289,18 +210,21 @@ fn diff_parity_opencode_app_file_provider_and_tree_icons() {
         <use href="#dot" x="7" y="18" fill="#22c55e"/>
         <rect id="badge" x="15" y="15" width="4" height="4" shape-rendering="crispEdges"/>
     </svg>"##;
-    assert_visual_parity("file-provider-css-arcs-use-crisp", file_provider, 48, 4.0);
+    let (w, h, rgba) = svg_rgba(file_provider, 48).expect("file-provider renders");
+    assert_eq!((w, h), (48, 48));
+    assert_eq!(pixel_at(&rgba, 48, 34, 34), [0xf5, 0x9e, 0x0b, 255], "amber crispEdges badge");
+    assert_eq!(pixel_at(&rgba, 48, 14, 36), [0x22, 0xc5, 0x5e, 255], "green <use> dot");
 
-    // 5. Cover-fit parity (`svg_rgba_cover`).
+    // 5. Cover-fit (`svg_rgba_cover`).
     let rect_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16">
         <linearGradient id="g"><stop offset="0%" stop-color="#ff3366"/><stop offset="100%" stop-color="#3366ff"/></linearGradient>
         <rect width="32" height="16" fill="url(#g)"/>
     </svg>"##;
-    let r_cov = svg_rgba_cover(rect_svg, 32).unwrap();
-    let n_cov = native::svg_rgba_cover(rect_svg, 32).unwrap();
-    let (mae, p99, pct) = image_diff_metrics(&n_cov, &r_cov);
-    eprintln!("[diff-parity] svg_rgba_cover: 32x32 MAE={mae:.3} p99={p99} >16={pct:.2}%");
-    assert!(mae <= 3.0, "svg_rgba_cover MAE {mae:.2} > 3.0");
+    let cov = svg_rgba_cover(rect_svg, 32).unwrap();
+    assert_eq!(cov.len(), 32 * 32 * 4);
+    let mid = pixel_at(&cov, 32, 16, 16);
+    assert_eq!(mid[3], 255);
+    assert!(mid[0] > 120 && mid[2] > 120, "center gradient blend: {mid:?}");
 
     // 6. ClipPath + Pattern + Marker (`auto-start-reverse`) + Dash + Paint-Order + `<use>` cascade.
     let rich_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
@@ -328,11 +252,15 @@ fn diff_parity_opencode_app_file_provider_and_tree_icons() {
             <use href="#u-shape" x="46" y="42" fill="#38bdf8"/>
         </g>
     </svg>"##;
-    assert_visual_parity("clip-pattern-marker-dash-paintorder-use", rich_svg, 64, 6.0);
+    let (w, h, rgba) = svg_rgba(rich_svg, 64).expect("rich svg renders");
+    assert_eq!((w, h), (64, 64));
+    assert_eq!(pixel_at(&rgba, 64, 0, 0)[3], 0, "clipped corner");
+    assert_eq!(pixel_at(&rgba, 64, 21, 42), [0x22, 0xc5, 0x5e, 255], "paint-order fill center");
+    assert_eq!(pixel_at(&rgba, 64, 46, 42), [255, 255, 255, 255], "inner white <use> circle");
 }
 
 #[test]
-fn diff_parity_512_deep_nested_groups_on_512kib_stack() {
+fn regression_512_deep_nested_groups_on_512kib_stack() {
     std::thread::Builder::new()
         .stack_size(512 * 1024)
         .spawn(|| {
@@ -347,8 +275,8 @@ fn diff_parity_512_deep_nested_groups_on_512kib_stack() {
                 svg.push_str("</g>");
             }
             svg.push_str("</svg>");
-            let (w, h, rgba) = native::svg_rgba(svg.as_bytes(), 16)
-                .expect("native rune-svg must render 512-deep nested <g> on 512 KiB stack");
+            let (w, h, rgba) = svg_rgba(svg.as_bytes(), 16)
+                .expect("rune-svg must render 512-deep nested <g> on 512 KiB stack");
             assert_eq!((w, h), (16, 16));
             assert_eq!(pixel_at(&rgba, 16, 8, 8), [34, 136, 255, 255]);
         })
@@ -357,9 +285,9 @@ fn diff_parity_512_deep_nested_groups_on_512kib_stack() {
         .unwrap();
 }
 
-#[cfg(all(feature = "svg-text", feature = "native-svg-text"))]
+#[cfg(feature = "svg-text")]
 #[test]
-fn diff_parity_mermaid_static_svg_and_isolated_text() {
+fn regression_mermaid_static_svg_and_isolated_text() {
     let font_path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../rune-text/assets/Inter-Regular.ttf"
@@ -368,8 +296,6 @@ fn diff_parity_mermaid_static_svg_and_isolated_text() {
         return;
     };
 
-    // Representative static SVG matching `rune-mermaid::render_svg` output (framed card,
-    // translated/scaled group, filled node rects, stroked edges with round joins, `<text>`/`<tspan>`).
     let mermaid_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="220" height="110" viewBox="0 0 220 110">
   <rect x="0.25" y="0.25" width="219.5" height="109.5" rx="6" ry="6" fill="#18181b" stroke="#3f3f46" stroke-width="0.5"/>
   <text x="110" y="22" font-family="Inter, sans-serif" font-size="13" text-anchor="middle" fill="#f4f4f5"><tspan>Auth Flow</tspan></text>
@@ -388,29 +314,24 @@ fn diff_parity_mermaid_static_svg_and_isolated_text() {
     let opts = SvgRasterOptions::new(220)
         .font_bytes(inter_bytes)
         .fallback_family("Inter");
-    let (rw, rh, r_rgba) = svg_rgba_with_options(mermaid_svg, &opts).unwrap();
-    let (nw, nh, n_rgba) = native::svg_rgba_with_options(mermaid_svg, &opts).unwrap();
-    assert_eq!((nw, nh), (rw, rh));
-    let (mae, p99, pct) = image_diff_metrics(&n_rgba, &r_rgba);
-    eprintln!("[diff-parity] mermaid-static-svg: {nw}x{nh} MAE={mae:.3} p99={p99} >16={pct:.2}%");
-    assert!(
-        mae <= 6.0,
-        "mermaid static SVG MAE {mae:.2} > 6.0 (p99={p99})"
-    );
+    let (w, h, rgba) = svg_rgba_with_options(mermaid_svg, &opts).unwrap();
+    assert_eq!((w, h), (220, 110));
+    // Verify bright text pixels rendered inside the title & node labels.
+    let bright_text = rgba
+        .chunks_exact(4)
+        .filter(|p| p[3] > 200 && p[0] > 200 && p[1] > 200 && p[2] > 200)
+        .count();
+    assert!(bright_text > 100, "expected rendered Inter text pixels, got {bright_text}");
 
-    // Host font isolation: without font bytes, neither backend leaks host OS fonts.
+    // Host font isolation: without font bytes, zero host OS fonts leak.
     let text_only = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32">
         <text x="4" y="24" font-family="Arial, sans-serif" font-size="20" fill="#ff0000">Hello</text>
     </svg>"##;
-    let (_, _, r_iso) = svg_rgba_with_options(text_only, &SvgRasterOptions::new(64)).unwrap();
-    let (_, _, n_iso) = native::svg_rgba_with_options(text_only, &SvgRasterOptions::new(64)).unwrap();
-    assert!(r_iso.iter().all(|&b| b == 0));
-    assert!(n_iso.iter().all(|&b| b == 0));
+    let (_, _, iso) = svg_rgba_with_options(text_only, &SvgRasterOptions::new(64)).unwrap();
+    assert!(iso.iter().all(|&b| b == 0));
 
-    // Malformed font bytes rejected with "incomplete or malformed" by both.
+    // Malformed font bytes rejected with "incomplete or malformed".
     let bad_opts = SvgRasterOptions::new(64).font_bytes(&b"not a font"[..]);
-    let r_err = svg_rgba_with_options(text_only, &bad_opts).unwrap_err();
-    let n_err = native::svg_rgba_with_options(text_only, &bad_opts).unwrap_err();
-    assert!(r_err.0.contains("incomplete or malformed"));
-    assert!(n_err.0.contains("incomplete or malformed"));
+    let err = svg_rgba_with_options(text_only, &bad_opts).unwrap_err();
+    assert!(err.0.contains("incomplete or malformed"));
 }

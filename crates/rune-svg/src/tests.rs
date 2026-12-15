@@ -324,3 +324,82 @@ fn standalone_jpeg_and_webp_header_probes_reject_oversized_embedded_images() {
         );
     }
 }
+
+#[test]
+fn nested_clip_path_intersects_child_and_parent_clips_instead_of_unioning() {
+    // 1. Child shape inside <clipPath id="outer"> carries clip-path="url(#inner)":
+    //    outer rect covers y=0..8 (top half), inner rect covers x=0..8 (left half).
+    //    SVG spec requires the INTERSECTION (top-left 8x8 quadrant only), never the union.
+    let child_nested = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <defs>
+            <clipPath id="inner"><rect x="0" y="0" width="8" height="16"/></clipPath>
+            <clipPath id="outer"><rect x="0" y="0" width="16" height="8" clip-path="url(#inner)"/></clipPath>
+        </defs>
+        <rect width="16" height="16" fill="#00ff00" clip-path="url(#outer)"/>
+    </svg>"##;
+    let (w, h, _, rgba) = render_svg_rgba(child_nested, 16, &SvgOptions::default()).unwrap();
+    assert_eq!((w, h), (16, 16));
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * 16 + x) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+    assert_eq!(px(4, 4), [0, 255, 0, 255], "top-left intersection must be opaque green");
+    assert_eq!(px(12, 4)[3], 0, "top-right outside inner clip must be transparent");
+    assert_eq!(px(4, 12)[3], 0, "bottom-left outside outer clip must be transparent");
+    assert_eq!(px(12, 12)[3], 0, "bottom-right outside both clips must be transparent");
+
+    // 2. Sibling shapes inside <clipPath id="outer"> still UNION while each child intersects its own clip-path.
+    let sibling_union = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <defs>
+            <clipPath id="left"><rect x="0" y="0" width="8" height="16"/></clipPath>
+            <clipPath id="combo">
+                <rect x="0" y="0" width="16" height="8" clip-path="url(#left)"/>
+                <rect x="8" y="8" width="8" height="8"/>
+            </clipPath>
+        </defs>
+        <rect width="16" height="16" fill="#00ff00" clip-path="url(#combo)"/>
+    </svg>"##;
+    let (_, _, _, rgba2) = render_svg_rgba(sibling_union, 16, &SvgOptions::default()).unwrap();
+    let px2 = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * 16 + x) * 4) as usize;
+        [rgba2[i], rgba2[i + 1], rgba2[i + 2], rgba2[i + 3]]
+    };
+    assert_eq!(px2(4, 4), [0, 255, 0, 255], "first child intersection");
+    assert_eq!(px2(12, 12), [0, 255, 0, 255], "second sibling unioned");
+    assert_eq!(px2(12, 4)[3], 0, "top-right clipped by #left");
+    assert_eq!(px2(4, 12)[3], 0, "bottom-left outside both");
+}
+
+#[test]
+fn deeply_curved_stroked_svg_path_runs_safely_on_2mib_worker_stack() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            // High-curvature cusping cubics + tight loops + round joins + dashes to stress
+            // path_stroke/stroker/curves.rs recursive subdivision depth on a 2 MiB worker stack.
+            let mut d = String::from("M 2 2 ");
+            for i in 0..64 {
+                let y = 2.0 + (i as f32) * 0.9;
+                d.push_str(&format!(
+                    "C 120 {y:.2} -60 {:.2} 62 {:.2} C -40 {:.2} 100 {y:.2} 2 {:.2} ",
+                    y + 0.15,
+                    y + 0.3,
+                    y + 0.45,
+                    y + 0.6
+                ));
+            }
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+                    <path d="{d}" fill="none" stroke="#ff5500" stroke-width="2.5"
+                          stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 1.5"/>
+                </svg>"##
+            );
+            let (w, h, _, rgba) = render_svg_rgba(svg.as_bytes(), 64, &SvgOptions::default())
+                .expect("deeply curved stroked path must render on 2 MiB stack");
+            assert_eq!((w, h), (64, 64));
+            assert!(rgba.chunks_exact(4).any(|p| p[3] > 200), "expected stroked ink");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

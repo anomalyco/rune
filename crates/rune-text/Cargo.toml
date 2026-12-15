@@ -14,7 +14,7 @@ default = ["embedded-fonts", "png", "svg", "web-browser", "rune-image/default"]
 # SVG icons via `web-sys`). Off (for example with `default-features = false`), `rune-text` emits
 # no `wasm-bindgen` JS snippets on `wasm32-unknown-unknown`, using the built-in Latin collator,
 # non-complex ICU4X word segmentation, and app/embedded fonts. No effect on native or WASI targets.
-web-browser = ["rune-image/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
+web-browser = ["rune-image/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys", "rune-svg/svg"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Enables both `embedded-sans` and `embedded-mono`. Disable when
 # `AppSpec::fonts` supplies the app's own fonts, or opt into only `embedded-sans` / `embedded-mono`
@@ -40,10 +40,10 @@ segmenter-dictionaries = ["parley/complex-scripts"]
 # Decode PNG-encoded embedded bitmap glyphs (`sbix`/`CBDT`) through `rune-image/png`.
 # Off, PNG bitmap strikes are skipped and no Rust PNG codec is linked.
 png = ["rune-image/png"]
-# Colour SVG icons rasterized through rune-image/resvg. Off, native targets draw every icon
-# monochrome, while browser `wasm32` rasterizes restricted colour SVG icons synchronously via
-# native Canvas 2D (`Path2D` + 2D context).
-svg = ["rune-image/svg"]
+# Colour SVG icons rasterized directly via pure-Rust `rune-svg`. Off, native targets draw
+# every icon monochrome, while browser `wasm32` rasterizes restricted colour SVG icons
+# synchronously via native Canvas 2D (`Path2D` + 2D context) driven by `rune-svg`.
+svg = ["rune-image/svg", "rune-svg/svg"]
 # Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `brotli-decompressor`.
 # Off by default on native targets so minimal windows omit `brotli-decompressor` (and its
 # 122 KB static RFC 7932 dictionary) and WOFF2 table reconstruction; browser `wasm32` always
