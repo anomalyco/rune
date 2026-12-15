@@ -56,6 +56,9 @@ impl RuntimeCore {
         if self.tree.nodes[i].elided.is_some() {
             k.recs[i].set_text_elided(true);
         }
+        if !k.cur_virtual_origins.is_empty() && i < k.cur_scene_stamps.len() {
+            k.cur_scene_stamps[i] = buffers::SceneStamp::capture(&self.scene, &self.tree.nodes[i]);
+        }
     }
 
     /// Closes the records of the open subtrees node `next`'s parent isn't inside (all of them
@@ -129,6 +132,9 @@ impl RuntimeCore {
             k.recs.clear();
             k.rec_extras.clear();
             k.shift_origins.clear();
+            k.cur_virtual_origins.clear();
+            k.stepped_virtual_origins.clear();
+            k.cur_scene_stamps.clear();
             k.cur_max_id = 0;
             k.cur_nodes_gen = None;
             return;

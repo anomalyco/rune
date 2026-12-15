@@ -438,8 +438,7 @@ impl RuntimeCore {
                 }
             }
             Some(plan) => {
-                shift::copy_shifted(self, i, o, end, plan, glyph_count);
-                end
+                shift::copy_shifted_or_siblings(self, i, o, end, plan, pinh, pinh_clips, pcold, glyph_count, tree_order)
             }
         };
         self.paint.keep.hi = self.paint.keep.hi.max(copied_end);

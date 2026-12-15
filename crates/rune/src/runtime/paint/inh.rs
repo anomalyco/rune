@@ -350,14 +350,13 @@ impl InhCold {
             anchor, anchor_to, blur, brightness, color_matrix, smart_invert_exempt, cover,
             pressed, press_to, group_rect: _, group_hidden, still, held, scale_target,
             scale_lands_at_one, press_off_by, snap_steady, snap_contain, snap_offset,
-            snap_phase, snap_phase_err, snap_phase_exact, snap_shift_int, scroll_dy_err,
+            snap_phase, snap_phase_err, snap_phase_exact, snap_shift_int: _, scroll_dy_err,
             scroll_rigid_err, exact_anchor_y, exact_anchor_to_y, has_exact_anchor,
             in_scroll, rigid_corr, rigid_gliding, snap_layer, snap_parent, growth_bottom,
             screen_units, clip_spill: _,
         } = self;
         const ONE: u32 = 1.0f32.to_bits();
         *snap_layer == 0
-            && *snap_shift_int == 0
             && !*group_hidden
             && *scale_lands_at_one
             && !*has_exact_anchor
@@ -728,7 +727,6 @@ pub(in crate::runtime) fn inh_keys(
         for v in [c.snap_phase_err, c.snap_phase_exact, c.exact_anchor_y, c.exact_anchor_to_y] {
             h.write_u64(if v == 0.0 { 0 } else { v.to_bits() });
         }
-        h.write_i64(c.snap_shift_int);
         match c.rounded {
             Some((a, b)) => { h.write_u8(1); hash_f32s(&mut h, &a); hash_f32s(&mut h, &b); }
             None => h.write_u8(0),
@@ -764,7 +762,7 @@ pub(in crate::runtime) fn inh_keys(
         }
     }
     let base = h.finish();
-    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], [c.snap_steady[0], c.snap_contain[0], 0.0, 0.0], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin);
+    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.snap_shift_int, [c.snap_steady[0], c.snap_contain[0], 0.0, 0.0], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin);
     (full, base)
 }
 

@@ -322,6 +322,7 @@ pub(super) fn shifted_inh_cold_differ(
             || cc.snap_steady[1].to_bits() != wc.snap_steady[1].to_bits()
             || cc.snap_contain[0].to_bits() != exp_contain_x.to_bits()
             || cc.snap_contain[1].to_bits() != wc.snap_contain[1].to_bits()
+            || cc.snap_shift_int != wc.snap_shift_int.saturating_sub(plan.snap_shift_int_delta)
         {
             return true;
         }
