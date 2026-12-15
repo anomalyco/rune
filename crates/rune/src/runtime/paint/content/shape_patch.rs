@@ -127,6 +127,12 @@ pub(in crate::runtime) struct PaintFastState {
     pub(in crate::runtime) upload_prefix: paint_keep::UploadPrefixTracker,
     /// Active semantic frame snapshot recorder, populated strictly inside `Runtime::frame_snapshot`.
     pub(in crate::runtime::paint) snapshot: Option<Box<crate::runtime::paint::build::snapshot::SnapshotRecorder>>,
+    /// Geometry-only step active inside `Runtime::step_headless` (no GPU instances or snapshot commands).
+    pub(in crate::runtime) headless_step: bool,
+    /// Set when the last `build()` omitted GPU `Instance`s (`step_headless` or `frame_snapshot`).
+    pub(in crate::runtime) headless_geom_only: bool,
+    /// Set by `try_skip_idle_build` when a zero-patch `idle_quiet` skip bypassed `build()`.
+    pub(in crate::runtime) last_idle_quiet_skip: bool,
     /// Scale ratio (`target_scale / env.scale`) during isolated `paint_*_at_scale` passes.
     pub(in crate::runtime) isolated_scale_ratio: Option<f32>,
     #[cfg(test)]
@@ -158,6 +164,7 @@ impl PaintFastState {
         self.last_build_tree_order = tree_order;
         self.last_build_interaction = false;
         self.last_build_landed_entrance = false;
+        self.headless_geom_only = self.headless_step || self.snapshot.is_some();
     }
 
     /// Whether a follow-up `build()` in the same frame may advance `PaintKeep::frame` and reuse

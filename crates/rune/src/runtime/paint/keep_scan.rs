@@ -678,7 +678,7 @@ impl state::PaintState {
 
     #[inline]
     pub(in crate::runtime) fn idle_paint_state_ready_ignoring_moved(&self) -> bool {
-        !self.keep.off_once
+        (!self.keep.off_once || (self.fast.headless_step && self.fast.headless_geom_only))
             && self.paint_rank.is_none()
             && self.layer_motion_blurs.is_empty()
             && self

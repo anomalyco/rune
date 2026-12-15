@@ -55,6 +55,26 @@ impl<S: 'static> Runtime<S> {
         })
     }
 
+    /// Advances one frame without emitting GPU `Instance`s, `SnapshotFrame` commands, or
+    /// rasterizing into the glyph / image atlases, returning whether anything changed or another
+    /// frame is requested.
+    ///
+    /// Runs the full frame pipeline—clock, timers, polls, input dispatch, view commits, layout,
+    /// motion, scroll, hit-testing, hover, `ime_area`, `keep_on_screen`, `on_drawn_layout`,
+    /// and `on_visible`—so headless and TUI hosts can step cheaply and only call
+    /// [`Self::frame_snapshot`] when `step_headless` returns `true`.
+    #[inline(always)]
+    pub fn step_headless(&mut self, dt: f64) -> bool {
+        self.with_outer_frame(|rt| {
+            rt.drain_headless_handle_updates();
+            let changed = rt.with_scoped_driver(|core, app| core.step_headless(app, dt));
+            rt.drain_headless_shared_windows();
+            rt.run_headless_on_ready();
+            rt.poll_headless_quit_cleanup();
+            changed
+        })
+    }
+
     /// Advances one frame `gap` seconds after the previous frame using the same
     /// `FrameClock` cap (`250 ms`) that real window hosts apply across stalls, hitches, or
     /// covered gaps: the logical app clock advances by the full `gap`, while animation time
