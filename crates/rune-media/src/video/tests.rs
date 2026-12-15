@@ -940,3 +940,52 @@ fn picture_in_picture_is_disabled_in_headless_and_stub_targets() {
     v.exit_picture_in_picture();
     assert!(!v.is_picture_in_picture());
 }
+
+#[test]
+fn no_frame_and_failed_video_leave_surface_empty_without_grey_placeholder() {
+    use crate::native_surface::{ColorInfo, Format};
+
+    let wake = rune_core::live::Wake::new(Arc::new(|| {}));
+
+    // Unloaded video with no decoded frame yet starts with an empty surface (poster visible).
+    let v = quiet_video();
+    assert!(v.surface().latest().is_none());
+    let empty_rev = v.surface().revision();
+
+    // Entering Failed before any frame was presented must NOT push a synthetic grey frame.
+    v.shared.ctl.lock().unwrap().fail("cannot decode".into());
+    let pulled = v.shared.pull(v.surface(), Clock::Virtual(0.0), &wake, None);
+    assert!(!pulled.active);
+    assert!(matches!(v.state(), PlayerState::Failed(_)));
+    assert!(matches!(v.shared.ctl.lock().unwrap().run, Run::Failed { drawn: true, .. }));
+    assert!(v.surface().latest().is_none(), "failed video must leave surface empty");
+    assert_eq!(v.surface().revision(), empty_rev, "no synthetic placeholder frame pushed");
+
+    // Subsequent pulls keep the surface empty without bumping revision.
+    let pulled2 = v.shared.pull(v.surface(), Clock::Virtual(0.1), &wake, None);
+    assert!(!pulled2.active);
+    assert!(v.surface().latest().is_none());
+    assert_eq!(v.surface().revision(), empty_rev);
+
+    // If a video previously presented a frame and later fails, the first pull clears it cleanly
+    // instead of painting a grey placeholder, and later pulls do not clear again.
+    let v2 = quiet_video();
+    let frame = ByteFrame {
+        width: 2,
+        height: 2,
+        format: Format::Bgra,
+        color: ColorInfo::default(),
+        planes: [vec![0xffu8; 16], Vec::new()],
+    };
+    v2.surface().push_bytes(frame, 1).unwrap();
+    assert!(v2.surface().latest().is_some());
+    let with_frame_rev = v2.surface().revision();
+    v2.shared.ctl.lock().unwrap().fail("mid-stream decode error".into());
+    let p1 = v2.shared.pull(v2.surface(), Clock::Virtual(0.0), &wake, None);
+    assert!(!p1.active);
+    assert!(v2.surface().latest().is_none(), "failure clears prior frame instead of pushing grey");
+    let cleared_rev = v2.surface().revision();
+    assert_ne!(cleared_rev, with_frame_rev);
+    let _ = v2.shared.pull(v2.surface(), Clock::Virtual(0.1), &wake, None);
+    assert_eq!(v2.surface().revision(), cleared_rev, "drawn=true prevents redundant clears");
+}

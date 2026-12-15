@@ -185,6 +185,7 @@ fn cached_fallback_adoption_enforces_verify_fallback_payload_in_mem_and_persiste
         sha256: fb_sha_hex,
         dir: cached_fb_dir,
         had_companion_dll: false,
+        channel: None,
     });
     assert!(
         plat.stage(&|_, _, _| {}).is_err(),

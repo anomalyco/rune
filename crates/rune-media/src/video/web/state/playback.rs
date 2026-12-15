@@ -184,7 +184,7 @@ pub(in crate::video::web) trait WebMediaHost {
 fn carry_effects(c: &mut Control, host: &mut impl WebMediaHost, effects: rune_core::machine::Effects<Effect>) {
     for effect in effects {
         match effect {
-            Effect::Placeholder | Effect::AskPoster(..) | Effect::ShowPoster | Effect::Orient | Effect::SetOutputDevice => {}
+            Effect::AskPoster(..) | Effect::ShowPoster | Effect::Orient | Effect::SetOutputDevice => {}
             Effect::MakePlayer => {}
             Effect::DropPlayer => host.drop_element(),
             Effect::ReadFacts => {

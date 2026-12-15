@@ -14,6 +14,7 @@ use super::*;
 mod overlay;
 mod reads;
 mod solve;
+mod text_spans;
 mod validation;
 pub(super) use solve::dirty_boundary_ancestors_to_root;
 use validation::{fixed_box_edges_ok, is_auto_or_fixed_lpa, is_fixed_lpa};
