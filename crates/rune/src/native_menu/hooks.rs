@@ -91,6 +91,7 @@ pub(crate) fn register_native_menu() {
 #[cold]
 #[inline(never)]
 fn register_native_menu_cold() {
+    rune_render::layers::register_layer_effects();
     NATIVE_MENU_HOOK.register(NativeMenuVtable {
         attach_hooked: MenuGuard::attach_hooked_impl,
         #[cfg(any(

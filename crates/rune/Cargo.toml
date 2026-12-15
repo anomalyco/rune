@@ -535,6 +535,9 @@ name = "alloc"
 name = "heap_trim_custom_alloc"
 
 [[test]]
+name = "layer_hook_unregistered"
+
+[[test]]
 name = "macos_harness"
 harness = false
 
