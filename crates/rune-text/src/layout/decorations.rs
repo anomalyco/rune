@@ -17,10 +17,16 @@ pub struct Deco {
 }
 
 mod highlight;
+mod range;
 mod styled;
 
 #[doc(hidden)]
 pub use highlight::wrapped_edge_pads;
+#[doc(hidden)]
+pub use range::{
+    custom_fragment_byte_range, line_fragment_byte_range, snap_custom_range,
+    snap_range_to_clusters,
+};
 
 /// Analytic pattern encoded onto `KIND_DASHED` (`uv.w > 0.5`) for 1-quad styled text decorations.
 #[doc(hidden)]
@@ -66,9 +72,11 @@ pub struct PaintedDeco {
     pub corners: Option<[f32; 4]>,
     /// Optional analytic 1-quad line pattern (dotted/dashed/wavy) in device px.
     pub pattern: Option<DecoPattern>,
-    /// Inclusive start UTF-8 byte offset within the owning layout/piece.
+    /// Reveal-fade byte offset (trailing byte of the owning decoration/highlight).
     pub byte: u32,
-    /// Exclusive end UTF-8 byte offset within the owning layout/piece (`>= byte`).
+    /// Inclusive start UTF-8 byte offset within the owning layout/piece for this visual fragment.
+    pub start_byte: u32,
+    /// Exclusive end UTF-8 byte offset within the owning layout/piece for this visual fragment.
     pub end_byte: u32,
     /// 0-based visual line index within the owning layout/piece (adjusted by paragraph offset for
     /// multi-paragraph flows).
@@ -80,26 +88,20 @@ pub struct PaintedDeco {
 impl PaintedDeco {
     #[doc(hidden)]
     pub fn with_corners(deco: Deco, ring: Option<(Color, f32)>, corners: [f32; 4], byte: u32) -> Self {
-        Self { deco, ring, ring_sides: None, corners: Some(corners), pattern: None, byte, end_byte: byte, line_index: 0, kind: PaintedDecoKind::SpanBackground }
+        Self { deco, ring, ring_sides: None, corners: Some(corners), pattern: None, byte, start_byte: byte, end_byte: byte, line_index: 0, kind: PaintedDecoKind::SpanBackground }
     }
 
     #[doc(hidden)]
     pub fn with_pattern(deco: Deco, pattern: DecoPattern, byte: u32) -> Self {
-        Self { deco, ring: None, ring_sides: None, corners: None, pattern: Some(pattern), byte, end_byte: byte, line_index: 0, kind: PaintedDecoKind::Line }
+        Self { deco, ring: None, ring_sides: None, corners: None, pattern: Some(pattern), byte, start_byte: byte, end_byte: byte, line_index: 0, kind: PaintedDecoKind::Line }
     }
 
     #[doc(hidden)]
     #[inline]
-    pub fn with_end(mut self, end_byte: u32) -> Self {
-        self.end_byte = end_byte.max(self.byte);
+    pub fn with_text_range(mut self, start_byte: u32, end_byte: u32) -> Self {
+        self.start_byte = start_byte;
+        self.end_byte = end_byte.max(start_byte);
         self
-    }
-
-    /// Inclusive byte offset used for streaming reveal-fade lookups (trailing covered byte).
-    #[doc(hidden)]
-    #[inline]
-    pub fn reveal_byte(&self) -> u32 {
-        self.end_byte.saturating_sub(1).max(self.byte)
     }
 
     #[doc(hidden)]
@@ -153,37 +155,36 @@ impl std::ops::DerefMut for PaintedDeco {
 
 pub(crate) trait Decoration {
     fn new(deco: Deco, ring: Option<(Color, f32)>, byte: u32) -> Self;
-    fn new_range_on_line(deco: Deco, ring: Option<(Color, f32)>, start: u32, end: u32, line_index: u32) -> Self where Self: Sized {
-        let mut this = Self::new(deco, ring, start);
-        this.set_end(end);
+    fn new_on_line(deco: Deco, ring: Option<(Color, f32)>, byte: u32, start: u32, end: u32, line_index: u32) -> Self where Self: Sized {
+        let mut this = Self::new(deco, ring, byte);
+        this.set_text_range(start, end);
         this.set_line(line_index);
         this
     }
-    fn new_line_range_on_line(deco: Deco, start: u32, end: u32, line_index: u32) -> Self where Self: Sized {
-        let mut this = Self::new_range_on_line(deco, None, start, end, line_index);
+    fn new_line_on_line(deco: Deco, byte: u32, start: u32, end: u32, line_index: u32) -> Self where Self: Sized {
+        let mut this = Self::new_on_line(deco, None, byte, start, end, line_index);
         this.set_line_kind();
         this
     }
-    fn set_end(&mut self, _end_byte: u32) {}
+    fn set_text_range(&mut self, _start: u32, _end: u32) {}
     fn set_line(&mut self, _line_index: u32) {}
     fn set_line_kind(&mut self) {}
     fn paint(&mut self) -> (&mut Deco, Option<(Color, f32)>);
-    fn extend_range(&mut self, _start: u32, _end: u32) {}
+    fn extend_to(&mut self, _byte: u32) {}
+    fn extend_text_range(&mut self, _start: u32, _end: u32) {}
 }
 impl Decoration for Deco {
     fn new(deco: Deco, _: Option<(Color, f32)>, _: u32) -> Self { deco }
     fn paint(&mut self) -> (&mut Deco, Option<(Color, f32)>) { (self, None) }
 }
 impl Decoration for PaintedDeco {
-    fn new(deco: Deco, ring: Option<(Color, f32)>, byte: u32) -> Self { Self { deco, ring, ring_sides: None, corners: None, pattern: None, byte, end_byte: byte, line_index: 0, kind: PaintedDecoKind::SpanBackground } }
-    fn set_end(&mut self, end_byte: u32) { self.end_byte = end_byte.max(self.byte); }
+    fn new(deco: Deco, ring: Option<(Color, f32)>, byte: u32) -> Self { Self { deco, ring, ring_sides: None, corners: None, pattern: None, byte, start_byte: byte, end_byte: byte, line_index: 0, kind: PaintedDecoKind::SpanBackground } }
+    fn set_text_range(&mut self, start: u32, end: u32) { self.start_byte = start; self.end_byte = end.max(start); }
     fn set_line(&mut self, line_index: u32) { self.line_index = line_index; }
     fn set_line_kind(&mut self) { self.kind = PaintedDecoKind::Line; }
     fn paint(&mut self) -> (&mut Deco, Option<(Color, f32)>) { (&mut self.deco, self.ring) }
-    fn extend_range(&mut self, start: u32, end: u32) {
-        self.byte = self.byte.min(start);
-        self.end_byte = self.end_byte.max(end);
-    }
+    fn extend_to(&mut self, byte: u32) { self.byte = self.byte.max(byte); }
+    fn extend_text_range(&mut self, start: u32, end: u32) { self.start_byte = self.start_byte.min(start); self.end_byte = self.end_byte.max(end); }
 }
 
 macro_rules! impl_line_deco_pair {
@@ -288,6 +289,7 @@ impl TextSystem {
                     // one rect, as tall as its widest run, so a thin run in another font doesn't
                     // poke out as a sliver.
                     let rr = gr.run().text_range();
+                    let byte = (rr.end as u32).min(s.end).saturating_sub(1);
                     let start = (rr.start as u32).max(s.start).min(s.end);
                     let end = (rr.end as u32).min(s.end).max(start);
                     let merge_idx = last_bg.and_then(|(i, last_base, prev_x1)| {
@@ -307,11 +309,12 @@ impl TextSystem {
                             (d.rect[1], d.rect[3]) = (rect[1], rect[3]);
                         }
                         d.rect[2] = rect[0] + rect[2] - d.rect[0];
-                        painted.extend_range(start, end);
+                        painted.extend_to(byte);
+                        painted.extend_text_range(start, end);
                         last_bg = Some((prev_idx, run_base, x0 + w));
                     } else {
                         last_bg = Some((out.len(), run_base, x0 + w));
-                        out.push(D::new_range_on_line(Deco { rect, color: bg, radius }, ring, start, end, li as u32));
+                        out.push(D::new_on_line(Deco { rect, color: bg, radius }, ring, byte, start, end, li as u32));
                     }
                 }
                 if let Some(uc) = s.underline.filter(|c| c.a > 0.0) {
@@ -319,9 +322,10 @@ impl TextSystem {
                     let end = *line_end.get_or_insert_with(|| super::underline::line_end(&line));
                     let (l, r) = super::underline::underline_edges_with_end(end, origin[0], gr.offset(), gr.offset() + w);
                     let rr = gr.run().text_range();
+                    let byte = (rr.end as u32).min(s.end).saturating_sub(1);
                     let b_start = (rr.start as u32).max(s.start).min(s.end);
                     let b_end = (rr.end as u32).min(s.end).max(b_start);
-                    out.push(D::new_line_range_on_line(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, b_start, b_end, li as u32));
+                    out.push(D::new_line_on_line(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, byte, b_start, b_end, li as u32));
                 }
             }
         }
@@ -372,19 +376,20 @@ impl TextSystem {
         let multi = ranges.len() > 1;
         let mut box_cache = multi.then(super::cursor::RangeBoxCache::default);
         for &(s_start, s_end, sc) in ranges {
-            let (a, b) = (s_start as usize, s_end as usize);
-            if a >= b {
+            let (raw_a, raw_b) = (s_start as usize, s_end as usize);
+            if raw_a >= raw_b {
                 continue;
             }
+            let (a, b) = snap_range_to_clusters(layout, raw_a, raw_b);
             let span_color = sc.or_else(|| {
                 if multi && spans.len() > 1 {
-                    span_index.get_or_insert_with(|| StrikeSpanIndex::new(spans)).color_for(a, b)
+                    span_index.get_or_insert_with(|| StrikeSpanIndex::new(spans)).color_for(raw_a, raw_b)
                 } else {
                     spans
                         .iter()
                         .find(|sp| {
                             count_visit(Visit::StrikeSpan);
-                            (sp.start as usize) <= a && b <= (sp.end as usize) && sp.color.is_some()
+                            (sp.start as usize) <= raw_a && raw_b <= (sp.end as usize) && sp.color.is_some()
                         })
                         .and_then(|sp| sp.color)
                 }
@@ -395,7 +400,7 @@ impl TextSystem {
                 None => range_boxes(layout, a, b, false),
             };
             let use_cache = multi || boxes.len() > 1;
-            for (bb, line_idx) in boxes {
+            for (bi, &(bb, line_idx)) in boxes.iter().enumerate() {
                 if !lines.contains(&line_idx) {
                     continue;
                 }
@@ -431,11 +436,15 @@ impl TextSystem {
                 let x0 = origin[0] + bb.x0 as f32;
                 let y = (origin[1] + base - off).round();
                 let lr = line.text_range();
-                let start = lr.start.max(a).min(b) as u32;
-                let end = lr.end.min(b).max(start as usize) as u32;
-                out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, start).with_end(end).with_line(line_idx as u32).as_line());
+                let byte = lr.end.min(raw_b).saturating_sub(1) as u32;
+                let multi_frag = (bi > 0 && boxes[bi - 1].1 == line_idx) || (bi + 1 < boxes.len() && boxes[bi + 1].1 == line_idx);
+                let (fs, fe) = multi_frag
+                    .then(|| line_fragment_byte_range(layout, &line, a, b, bx0, bx1))
+                    .flatten()
+                    .map_or_else(|| { let s = lr.start.max(a).min(b); (s as u32, lr.end.min(b).max(s) as u32) }, |r| (r.start as u32, r.end as u32));
+                out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte).with_text_range(fs, fe).with_line(line_idx as u32).as_line());
                 if gap > 0.0 {
-                    out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, start).with_end(end).with_line(line_idx as u32).as_line());
+                    out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte).with_text_range(fs, fe).with_line(line_idx as u32).as_line());
                 }
             }
         }

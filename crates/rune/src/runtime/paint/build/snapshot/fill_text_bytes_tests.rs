@@ -289,3 +289,197 @@ fn selection_spelling_and_ime_composition_fills_report_text_bytes_and_target_fla
         ],
     );
 }
+
+#[test]
+fn bidi_disjoint_fragments_crlf_utf8_boundaries_and_multiline_reveal_byte() {
+    // 1. Mixed LTR + RTL disjoint visual boxes on line 0 emit distinct byte ranges for
+    //    selection, highlight, and styled underline (never duplicate identical ranges).
+    const BIDI: &str = "hello مرحبا world";
+    let bidi_a = BIDI.find("lo").unwrap();
+    let bidi_mid = BIDI.find("مرح").unwrap();
+    let bidi_b = bidi_mid + "مرح".len();
+    assert_eq!(&BIDI[bidi_a..bidi_mid], "lo ");
+    assert_eq!(&BIDI[bidi_mid..bidi_b], "مرح");
+
+    // 2. RTL with embedded LTR suffix + explicit newline (`cursor_tests.rs:163-169`):
+    //    disjoint "2048" and "\n" fragments on line 0 get separate byte ranges.
+    const RTL_MIX: &str = "تمام INV-2048\nالشحنة وصلت";
+    let rtl_nl = RTL_MIX.find('\n').unwrap();
+    let rtl_suf = RTL_MIX.find("2048").unwrap();
+
+    // 3. CRLF paragraph separator (`\r\n`): line 0 retains both `\r` and `\n` (2..7).
+    const CRLF: &str = "hello\r\nworld";
+    assert_eq!(&CRLF[2..7], "llo\r\n");
+    assert_eq!(&CRLF[7..10], "wor");
+
+    // 4. Mid-character UTF-8 highlight endpoints (0..1 and 1..2 inside 2-byte "é") snap to 0..2.
+    const UTF8: &str = "éx";
+
+    struct State {
+        bidi_edit: TextEdit,
+        crlf_edit: TextEdit,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let bidi_a = BIDI.find("lo").unwrap();
+        let bidi_b = BIDI.find("مرح").unwrap() + "مرح".len();
+        let rtl_nl = RTL_MIX.find('\n').unwrap();
+        let rtl_suf = RTL_MIX.find("2048").unwrap();
+        col()
+            .size(480.0, 360.0)
+            .child(
+                text_input(&s.bidi_edit, style)
+                    .key("bidi_sel")
+                    .size(440.0, 32.0)
+                    .color(Color::WHITE)
+                    .on_edit(|st: &mut State| &mut st.bidi_edit),
+            )
+            .child(
+                text(BIDI)
+                    .key("bidi_decos")
+                    .font(style)
+                    .color(Color::WHITE)
+                    .text_highlight(TextHighlight::new(bidi_a..bidi_b, HL_C))
+                    .text_decoration(TextDecoration::underline(bidi_a..bidi_b).wavy().color(UL_C)),
+            )
+            .child(
+                text(RTL_MIX)
+                    .key("rtl_nl_hl")
+                    .font(style)
+                    .color(Color::WHITE)
+                    .text_highlight(TextHighlight::new(rtl_suf..rtl_nl + 1, HL_C)),
+            )
+            .child(
+                text_input(&s.crlf_edit, style)
+                    .key("crlf_sel")
+                    .size(440.0, 60.0)
+                    .color(Color::WHITE)
+                    .on_edit(|st: &mut State| &mut st.crlf_edit),
+            )
+            .child(
+                text(CRLF)
+                    .key("crlf_hl")
+                    .by_line()
+                    .font(style)
+                    .color(Color::WHITE)
+                    .text_highlight(TextHighlight::new(2..10, HL_C)),
+            )
+            .child(
+                text(UTF8)
+                    .key("utf8_hl")
+                    .font(style)
+                    .color(Color::WHITE)
+                    .text_highlight(TextHighlight::new(0..1, HL_C))
+                    .text_highlight(TextHighlight::new(1..2, HL_C)),
+            )
+    }
+
+    let mut bidi_edit = TextEdit::new(BIDI);
+    bidi_edit.focused = true;
+    bidi_edit.set_selection(bidi_a, bidi_b);
+
+    let mut crlf_edit = TextEdit::new(CRLF);
+    crlf_edit.set_selection(2, 10);
+
+    let mut rt = Runtime::new(
+        State { bidi_edit, crlf_edit },
+        view,
+        (480.0, 360.0),
+        Env::new(true, 1.0),
+    );
+    rt.window_focus(true);
+    let snap1 = rt.frame_snapshot(0.0).snapshot;
+
+    // BiDi selection emits 2 disjoint fragments on line 0 with distinct ranges ("lo " and "مرح").
+    let mut bidi_sel_ranges: Vec<Range<usize>> = fills_for(&snap1, "bidi_sel")
+        .into_iter()
+        .filter(|f| f.0 == "selection")
+        .map(|f| {
+            assert_eq!(f.1, Some(0));
+            f.2.expect("bidi selection text_bytes")
+        })
+        .collect();
+    bidi_sel_ranges.sort_by_key(|r| (r.start, r.end));
+    assert_eq!(bidi_sel_ranges, vec![bidi_a..bidi_mid, bidi_mid..bidi_b]);
+
+    // BiDi highlight & styled underline each emit 2 disjoint fragments with distinct ranges.
+    for role in ["highlight", "underline"] {
+        let mut ranges: Vec<Range<usize>> = fills_for(&snap1, "bidi_decos")
+            .into_iter()
+            .filter(|f| f.0 == role)
+            .map(|f| {
+                assert_eq!(f.1, Some(0));
+                f.2.expect("bidi deco text_bytes")
+            })
+            .collect();
+        ranges.sort_by_key(|r| (r.start, r.end));
+        assert_eq!(ranges, vec![bidi_a..bidi_mid, bidi_mid..bidi_b], "role={role}");
+    }
+
+    // RTL + embedded LTR suffix + explicit newline: disjoint "2048" and "\n" fragments on line 0.
+    let mut rtl_ranges: Vec<Range<usize>> = fills_for(&snap1, "rtl_nl_hl")
+        .into_iter()
+        .filter(|f| f.0 == "highlight")
+        .map(|f| {
+            assert_eq!(f.1, Some(0));
+            f.2.expect("rtl newline text_bytes")
+        })
+        .collect();
+    rtl_ranges.sort_by_key(|r| (r.start, r.end));
+    assert_eq!(rtl_ranges, vec![rtl_suf..rtl_nl, rtl_nl..rtl_nl + 1]);
+
+    // CRLF multi-paragraph highlight preserves both \r and \n on line 0 (2..7) and 7..10 on line 1.
+    let crlf_hl: Vec<_> = fills_for(&snap1, "crlf_hl")
+        .into_iter()
+        .filter(|f| f.0 == "highlight")
+        .map(|f| (f.1, f.2))
+        .collect();
+    assert_eq!(crlf_hl, vec![(Some(0), Some(2..7)), (Some(1), Some(7..10))]);
+
+    // Mid-char UTF-8 highlight endpoints snap cleanly to valid char boundaries (0..2 = "é").
+    let utf8_hl: Vec<Range<usize>> = fills_for(&snap1, "utf8_hl")
+        .into_iter()
+        .filter(|f| f.0 == "highlight")
+        .map(|f| f.2.expect("utf8 highlight text_bytes"))
+        .collect();
+    assert_eq!(utf8_hl, vec![0..2, 0..2]);
+    for r in &utf8_hl {
+        assert!(UTF8.is_char_boundary(r.start) && UTF8.is_char_boundary(r.end));
+        assert_eq!(&UTF8[r.clone()], "é");
+    }
+
+    // Switch focus to crlf_sel: CRLF multi-paragraph selection preserves \r\n on line 0 (2..7).
+    rt.update(|s, _| {
+        s.bidi_edit.focused = false;
+        s.crlf_edit.focused = true;
+    });
+    let snap2 = rt.frame_snapshot(1.0 / 60.0).snapshot;
+    let crlf_sel: Vec<_> = fills_for(&snap2, "crlf_sel")
+        .into_iter()
+        .filter(|f| f.0 == "selection")
+        .map(|f| (f.1, f.2))
+        .collect();
+    assert_eq!(crlf_sel, vec![(Some(0), Some(2..7)), (Some(1), Some(7..10))]);
+
+    // Multi-line highlight preserves whole-highlight reveal byte (`d.byte == len - 1`) on line 0
+    // while recording per-line `start_byte..end_byte` for snapshot `text_bytes`.
+    let mut ts = crate::text::TextSystem::default();
+    let ml = "one\ntwo";
+    let layout = ts.layout_rich(ml, &[], TextStyle::new(14.0, 400.0), 1.0, None);
+    let mut decos = Vec::new();
+    ts.highlight_decorations_flow(
+        crate::text::TextFlow::Single(&layout),
+        &[TextHighlight::new(0..ml.len(), HL_C)],
+        ml.len(),
+        1.0,
+        [0.0, 0.0],
+        f32::NEG_INFINITY..f32::INFINITY,
+        &mut decos,
+    );
+    assert_eq!(decos.len(), 2);
+    assert_eq!(decos[0].byte, (ml.len() - 1) as u32, "line 0 keeps trailing reveal byte");
+    assert_eq!(decos[0].start_byte..decos[0].end_byte, 0..4);
+    assert_eq!(decos[1].byte, (ml.len() - 1) as u32);
+    assert_eq!(decos[1].start_byte..decos[1].end_byte, 4..7);
+}

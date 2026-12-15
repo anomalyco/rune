@@ -487,13 +487,14 @@ pub fn span_box_decorations_in_lines(
                     if keep_left { w } else { 0.0 },
                 ])
             });
+            let byte = fe.saturating_sub(1) as u32;
             let mut deco = PaintedDeco::with_corners(
                 Deco { rect, color: fill, radius: 0.0 },
                 ring,
                 corners,
-                fs as u32,
+                byte,
             )
-            .with_end(fe as u32)
+            .with_text_range(fs as u32, fe as u32)
             .with_line(line_idx as u32);
             if let Some(sides) = ring_sides {
                 deco = deco.with_ring_sides(sides);

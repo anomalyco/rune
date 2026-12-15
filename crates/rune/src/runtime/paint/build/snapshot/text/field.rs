@@ -137,60 +137,103 @@ fn clamp_snapshot_selection_overlap(
     }
 }
 
-/// Clamps drawn-display byte range `a..b` to visual line `line_idx`'s UTF-8 byte range in `flow`.
-fn flow_line_text_bytes(
+/// Resolves the drawn-display UTF-8 byte range covered by visual box `boxes[box_idx]` for `a..b`,
+/// separating disjoint BiDi fragments on the same line and preserving CRLF paragraph separators.
+fn flow_box_text_bytes(
     flow: crate::text::TextFlow<'_>,
-    line_idx: usize,
+    boxes: &[(parley::BoundingBox, f32, usize)],
+    box_idx: usize,
     a: usize,
     b: usize,
 ) -> std::ops::Range<usize> {
     let b = b.max(a);
-    let line_range = match flow {
-        crate::text::TextFlow::Single(l) => l.get(line_idx).map(|line| line.text_range()),
-        crate::text::TextFlow::Columns(cl) => cl.layout.get(line_idx).map(|line| line.text_range()),
-        crate::text::TextFlow::Custom(c) => c.measured.lines.get(line_idx).map(|line| line.bytes.clone()),
+    let (bb, _, line_idx) = boxes[box_idx];
+    let multi_frag = boxes.iter().enumerate().any(|(j, &(_, _, li))| j != box_idx && li == line_idx);
+    match flow {
+        crate::text::TextFlow::Single(l) => {
+            let (a, b) = crate::text::snap_range_to_clusters(l, a, b);
+            let Some(line) = l.get(line_idx) else { return a..b };
+            if multi_frag
+                && let Some(r) = crate::text::line_fragment_byte_range(l, &line, a, b, bb.x0 as f32, bb.x1 as f32)
+            {
+                return r;
+            }
+            let lr = line.text_range();
+            let s = lr.start.max(a).min(b);
+            s..lr.end.min(b).max(s)
+        }
+        crate::text::TextFlow::Columns(cl) => {
+            let (a, b) = crate::text::snap_range_to_clusters(&cl.layout, a, b);
+            let Some(line) = cl.layout.get(line_idx) else { return a..b };
+            if multi_frag {
+                let col_x = cl.column_for_line(line_idx).map_or(0.0, |c| c.x);
+                if let Some(r) = crate::text::line_fragment_byte_range(
+                    &cl.layout, &line, a, b, bb.x0 as f32 - col_x, bb.x1 as f32 - col_x,
+                ) {
+                    return r;
+                }
+            }
+            let lr = line.text_range();
+            let s = lr.start.max(a).min(b);
+            s..lr.end.min(b).max(s)
+        }
+        crate::text::TextFlow::Custom(c) => {
+            let (a, b) = crate::text::snap_custom_range(c, a, b);
+            crate::text::custom_fragment_byte_range(c, line_idx, a, b, bb.x0 as f32, bb.x1 as f32)
+        }
         crate::text::TextFlow::Paragraphs(pl) => {
             let n = pl.paragraphs.len();
             let (mut lo, mut hi) = (0usize, n);
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                if pl.paragraph_line_offset(mid) <= line_idx {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
+                if pl.paragraph_line_offset(mid) <= line_idx { lo = mid + 1; } else { hi = mid; }
             }
-            lo.checked_sub(1).and_then(|pi| {
-                let base_line = pl.paragraph_line_offset(pi);
-                let local_li = line_idx.saturating_sub(base_line);
-                let p = &pl.paragraphs[pi];
-                let piece = flow.piece_at(p.start_byte());
-                let includes_nl = pi + 1 < n && a <= p.end_byte() && p.end_byte() < b;
-                let last_local = p.layout.len().saturating_sub(1);
-                if piece.is_blank() {
-                    let end = if includes_nl { (p.end_byte() + 1).min(b) } else { p.end_byte() };
-                    Some(p.start_byte()..end)
+            let Some(pi) = lo.checked_sub(1) else { return a..b };
+            let local_li = line_idx.saturating_sub(pl.paragraph_line_offset(pi));
+            let p = &pl.paragraphs[pi];
+            let piece = flow.piece_at(p.start_byte());
+            let next_start = pl.paragraphs.get(pi + 1).map(|q| q.start_byte());
+            let includes_nl = next_start.is_some() && a <= p.end_byte() && p.end_byte() < b;
+            let nl_end = next_start.map_or(p.end_byte(), |ns| ns.min(b));
+            if piece.is_blank() {
+                return p.start_byte()..if includes_nl { nl_end } else { p.end_byte() };
+            }
+            let Some(line) = p.layout.get(local_li) else { return a..b };
+            let (sa, sb) = piece
+                .clip(a, b)
+                .map(|(sa, sb)| crate::text::snap_range_to_clusters(&p.layout, sa, sb))
+                .unwrap_or_else(|| { let end = piece.shaped(p.end_byte()); (end, end) });
+            let is_nl_box = includes_nl && local_li == p.layout.len().saturating_sub(1) && (!multi_frag || {
+                let iter = boxes.iter().enumerate().filter(|&(_, &(_, _, li))| li == line_idx);
+                let extreme = if piece.flow == crate::el::Flow::Rtl {
+                    iter.min_by(|(_, x), (_, y)| x.0.x0.total_cmp(&y.0.x0)).map(|(k, _)| k)
                 } else {
-                    p.layout.get(local_li).map(|line| {
-                        let lr = line.text_range();
-                        let cs = piece.content(lr.start);
-                        let mut ce = piece.content(lr.end);
-                        if includes_nl && local_li == last_local {
-                            ce = ce.max((p.end_byte() + 1).min(b));
-                        }
+                    iter.max_by(|(_, x), (_, y)| x.0.x1.total_cmp(&y.0.x1)).map(|(k, _)| k)
+                };
+                extreme == Some(box_idx)
+            });
+            if multi_frag {
+                return match crate::text::line_fragment_byte_range(
+                    &p.layout, &line, sa, sb, bb.x0 as f32 - piece.x, bb.x1 as f32 - piece.x,
+                ) {
+                    Some(r) => {
+                        let cs = piece.content(r.start);
+                        let mut ce = piece.content(r.end).max(cs);
+                        if is_nl_box { ce = ce.max(nl_end); }
                         cs..ce
-                    })
-                }
-            })
+                    }
+                    None => if is_nl_box { p.end_byte()..nl_end } else { p.end_byte()..p.end_byte() },
+                };
+            }
+            let lr = line.text_range();
+            let cs = piece.content(lr.start.max(sa).min(sb));
+            let mut ce = piece.content(lr.end.min(sb)).max(cs);
+            if is_nl_box {
+                if sa >= sb { return p.end_byte()..nl_end; }
+                ce = ce.max(nl_end);
+            }
+            cs..ce
         }
-    };
-    match line_range {
-        Some(lr) => {
-            let start = lr.start.max(a).min(b);
-            let end = lr.end.min(b).max(start);
-            start..end
-        }
-        None => a..b,
     }
 }
 
@@ -238,9 +281,10 @@ fn emit_snapshot_selection_boxes(
     element_index: Option<usize>, key: &Option<Arc<str>>, hl_color: Color,
     override_bytes: Option<std::ops::Range<usize>>,
 ) {
-    for (bb, _, line_idx) in flow.range_boxes_with_lines(a, b, true) {
+    let boxes = flow.range_boxes_with_lines(a, b, true);
+    for (bi, &(bb, _, line_idx)) in boxes.iter().enumerate() {
         let rect = selection::text_marks::pixel_rect(origin, bb, tk);
-        let text_bytes = override_bytes.clone().unwrap_or_else(|| flow_line_text_bytes(flow, line_idx, a, b));
+        let text_bytes = override_bytes.clone().unwrap_or_else(|| flow_box_text_bytes(flow, &boxes, bi, a, b));
         push_snapshot_selection_box(rec, rect, [2.0 * s * tk; 4], inv_s, clip, element_index, key, "selection", hl_color, line_idx, text_bytes);
     }
 }
@@ -596,7 +640,8 @@ impl RuntimeCore {
                     let is_target = clause.is_target();
                     let thick = if is_target { 2.0 } else { 1.0 };
                     let (ca, cb) = (pa + clause.range().start, pa + clause.range().end);
-                    for (bb, _, line_idx) in flow.range_boxes_with_lines(ca, cb, false) {
+                    let boxes = flow.range_boxes_with_lines(ca, cb, false);
+                    for (bi, &(bb, _, line_idx)) in boxes.iter().enumerate() {
                         let (lx0, lx1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
                         let inset = if !is_custom && lx1 - lx0 > 4.0 * s { s } else { 0.0 };
                         let h = thick * s;
@@ -609,7 +654,7 @@ impl RuntimeCore {
                                 shape: rounded_box_pt(rect, [0.0; 4], inv_s),
                                 color: comp_c,
                                 text_line_index: Some(line_idx),
-                                text_bytes: Some(flow_line_text_bytes(flow, line_idx, ca, cb)),
+                                text_bytes: Some(flow_box_text_bytes(flow, &boxes, bi, ca, cb)),
                                 decoration_style: Some(crate::DecorationStyle::Solid),
                                 composition_target: is_target,
                             });
@@ -651,7 +696,8 @@ impl RuntimeCore {
                     let parts = n.elided.map_or([Some((da, db)), None], |el| el.visible_parts(da, db));
                     for (pa, pb) in parts.into_iter().flatten() {
                         if pa >= pb || pb < shown_a || pa > shown_b { continue; }
-                        for (bb, baseline, line_idx) in flow.range_boxes_with_lines(pa, pb, false) {
+                        let boxes = flow.range_boxes_with_lines(pa, pb, false);
+                        for (bi, &(bb, baseline, line_idx)) in boxes.iter().enumerate() {
                             let top = origin[1] + (baseline + s) * tk;
                             let (lx0, lx1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
                             let rect = [lx0, top, (lx1 - lx0).max(0.0), (s * tk).max(1.0)];
@@ -663,7 +709,7 @@ impl RuntimeCore {
                                     shape: rounded_box_pt(rect, [0.0; 4], inv_s),
                                     color: sp_c,
                                     text_line_index: Some(line_idx),
-                                    text_bytes: Some(flow_line_text_bytes(flow, line_idx, pa, pb)),
+                                    text_bytes: Some(flow_box_text_bytes(flow, &boxes, bi, pa, pb)),
                                     decoration_style: Some(if cfg!(target_os = "macos") {
                                         crate::DecorationStyle::Dotted
                                     } else {
@@ -716,9 +762,10 @@ impl RuntimeCore {
                 for line in marked.split_inclusive('\n') {
                     let trimmed = at + line.trim_end_matches(['\n', '\r']).len();
                     let (from, to) = n.elided.map_or((at, trimmed), |e| e.range(at, trimmed));
-                    for (bb, _, line_idx) in flow.range_boxes_with_lines(from, to, true) {
+                    let boxes = flow.range_boxes_with_lines(from, to, true);
+                    for (bi, &(bb, _, line_idx)) in boxes.iter().enumerate() {
                         let rect = selection::text_marks::pixel_rect(base_origin, bb, tk);
-                        let text_bytes = flow_line_text_bytes(flow, line_idx, from, to);
+                        let text_bytes = flow_box_text_bytes(flow, &boxes, bi, from, to);
                         push_snapshot_selection_box(rec, rect, [0.0; 4], inv_s, clip, Some(i), key, "highlight", mark_hl, line_idx, text_bytes);
                     }
                     at += line.len();

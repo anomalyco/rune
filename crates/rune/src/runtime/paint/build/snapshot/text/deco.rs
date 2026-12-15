@@ -582,6 +582,7 @@ impl RuntimeCore {
             order.sort_by_key(|&idx| Self::deco_sort_key(&decos[idx]));
         }
         let pill_fg_default = spec.cold.pill_colors.and_then(|(_, fg)| fg).unwrap_or(color);
+        let unelided_display = n.elided.is_none().then(|| spec.display_str(n.input.as_deref()));
 
         if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
             for idx in order {
@@ -598,15 +599,15 @@ impl RuntimeCore {
                 }
                 let radii_px = d.corners.map(|cs| cs.map(|v| v * tk)).unwrap_or([d.radius * tk; 4]);
                 let shape = rounded_box_pt(rect, radii_px, inv_s);
-                let alpha = reveal.map_or(1.0, |fade_rev| fade_rev.alpha(d.reveal_byte(), node_time));
+                let alpha = reveal.map_or(1.0, |fade_rev| fade_rev.alpha(d.byte, node_time));
                 let fc = scale_color_alpha(d.color, o * alpha);
                 let (role, decoration_style) = meta
                     .get(idx)
                     .copied()
                     .unwrap_or(("span_background", None));
                 if fc.a > 0.0005 {
-                    let start = d.byte as usize;
-                    let end = (d.end_byte as usize).max(start);
+                    let (raw_s, raw_e) = (d.start_byte as usize, (d.end_byte as usize).max(d.start_byte as usize));
+                    let text_bytes = unelided_display.map_or(raw_s..raw_e, |s| super::clamp_utf8_range(s, raw_s, raw_e));
                     rec.push(PaintCommand::Fill {
                         element_index: Some(i),
                         key: key.clone(),
@@ -614,7 +615,7 @@ impl RuntimeCore {
                         shape,
                         color: fc,
                         text_line_index: Some(d.line_index as usize),
-                        text_bytes: Some(start..end),
+                        text_bytes: Some(text_bytes),
                         decoration_style,
                         composition_target: false,
                     });

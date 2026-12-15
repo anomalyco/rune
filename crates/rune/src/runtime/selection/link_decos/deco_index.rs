@@ -83,7 +83,7 @@ fn apply_bg_matches(
     ring: Option<(Color, f32)>,
     split: bool,
     s: f32,
-    bytes: (u32, u32),
+    bytes: (u32, u32, u32),
     line_index: u32,
 ) -> Option<usize> {
     let mut matched = false;
@@ -99,12 +99,12 @@ fn apply_bg_matches(
         return None;
     }
     let idx = out.len();
-    out.push(PaintedDeco { deco: Deco { rect, color: p.bg.unwrap_or(Color::TRANSPARENT), radius: 4.0 * s }, ring, ring_sides: None, corners: None, pattern: None, byte: bytes.0, end_byte: bytes.1, line_index, kind: crate::text::PaintedDecoKind::SpanBackground });
+    out.push(PaintedDeco { deco: Deco { rect, color: p.bg.unwrap_or(Color::TRANSPARENT), radius: 4.0 * s }, ring, ring_sides: None, corners: None, pattern: None, byte: bytes.0, start_byte: bytes.1, end_byte: bytes.2, line_index, kind: crate::text::PaintedDecoKind::SpanBackground });
     Some(idx)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn apply_bg_single(out: &mut Vec<PaintedDeco>, rect: [f32; 4], p: LinkPaint, ring: Option<(Color, f32)>, has_rings: bool, s: f32, bytes: (u32, u32), line_index: u32) {
+pub(super) fn apply_bg_single(out: &mut Vec<PaintedDeco>, rect: [f32; 4], p: LinkPaint, ring: Option<(Color, f32)>, has_rings: bool, s: f32, bytes: (u32, u32, u32), line_index: u32) {
     let (rx0, y0, rw, y1) = (rect[0], rect[1], rect[2], rect[1] + rect[3]);
     let rx1 = rx0 + rw;
     let mut contained = Vec::new();
@@ -187,7 +187,7 @@ impl BgIndex {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply(&mut self, out: &mut Vec<PaintedDeco>, rect: [f32; 4], p: LinkPaint, ring: Option<(Color, f32)>, has_rings: bool, s: f32, bytes: (u32, u32), line_index: u32) {
+    pub(super) fn apply(&mut self, out: &mut Vec<PaintedDeco>, rect: [f32; 4], p: LinkPaint, ring: Option<(Color, f32)>, has_rings: bool, s: f32, bytes: (u32, u32, u32), line_index: u32) {
         let (rx0, y0, rw, y1) = (rect[0], rect[1], rect[2], rect[1] + rect[3]);
         let rx1 = rx0 + rw;
         let bands_range = (rx0.is_finite() && rw.is_finite())
