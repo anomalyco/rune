@@ -2407,10 +2407,11 @@ test('web-chunk-loader.mjs verifies main rune_build_id fail-closed, verifies chu
         (err) => err instanceof SplitLoadError && err.code === 'TIMEOUT',
     );
 
-    // 2) compileMain + bindMain with matching main rune_build_id
+    // 2) compileMain + bindMain with matching main rune_build_id publishes __runeBuildId
     const mainModule = await loader.compileMain('https://example.test/app/app_bg.wasm');
     const mainInst = await WebAssembly.instantiate(mainModule);
     loader.bindMain(mainInst.exports, { mainModule });
+    assert.equal(fakeWindow.__runeBuildId, manifest.build_id);
 
     // 3) First settings fetch fails with 503 -> SplitLoadError(FETCH, status=503)
     await assert.rejects(
@@ -2419,13 +2420,15 @@ test('web-chunk-loader.mjs verifies main rune_build_id fail-closed, verifies chu
     );
 
     // 4) Concurrent retries share ONE fetch, load untouched shared + settings (no chunk build_id needed),
-    //    and compute (5 + 10) * 2 + 1 = 31
+    //    return { exports, buildId } matching Rust bridge contract, and compute (5 + 10) * 2 + 1 = 31
     const [a, b] = await Promise.all([
         fakeWindow.__runeSplitLoad('settings'),
         fakeWindow.__runeSplitLoad('open_settings'),
     ]);
     assert.strictEqual(a, b);
-    assert.equal(a.run(5), 31);
+    assert.equal(a.buildId, manifest.build_id);
+    assert.equal(a.exports.run(5), 31);
+    assert.equal(fakeWindow.__runeBuildId, manifest.build_id);
     assert.equal(fetchCounts.get('https://example.test/app/shared.111111111111.wasm'), 1);
     assert.equal(fetchCounts.get('https://example.test/app/settings.222222222222.wasm'), 2);
 
@@ -2435,7 +2438,33 @@ test('web-chunk-loader.mjs verifies main rune_build_id fail-closed, verifies chu
         (err) => err instanceof SplitLoadError && err.code === 'STALE',
     );
 
-    // 6) Stalled fetch headers AND stalled response.arrayBuffer() body both settle with SplitLoadError(TIMEOUT)
+    // 6) Pure-JS SHA-256 fallback when crypto.subtle is absent (e.g. non-HTTPS HTTP dev):
+    //    verifies exact digest, accepts valid chunk, and rejects same-size tampered chunk
+    const { sha256PureJs } = await import('./web-chunk-loader.mjs');
+    for (const sample of [new Uint8Array([]), new TextEncoder().encode('abc'), new Uint8Array(200).fill(0x5a), settingsWasm]) {
+        assert.equal(sha256PureJs(sample), sha256Full(sample));
+    }
+    const noSubtleWin = {};
+    const noSubtleLoader = createSplitLoader({
+        global: noSubtleWin,
+        manifest,
+        baseUrl: 'https://example.test/app',
+        fetch: mockFetch,
+        crypto: null,
+    });
+    noSubtleLoader.bindMain(mainInst.exports, { mainModule });
+    const noSubtleRes = await noSubtleWin.__runeSplitLoad('settings');
+    assert.equal(noSubtleRes.buildId, manifest.build_id);
+    assert.equal(noSubtleRes.exports.run(5), 31);
+    assert.equal(noSubtleWin.__runeBuildId, manifest.build_id);
+    await assert.rejects(
+        () => noSubtleWin.__runeSplitLoad('tampered_chunk'),
+        (err) => err instanceof SplitLoadError && err.code === 'STALE',
+    );
+    noSubtleLoader.destroy();
+    assert.equal('__runeBuildId' in noSubtleWin, false);
+
+    // 7) Stalled fetch headers AND stalled response.arrayBuffer() body both settle with SplitLoadError(TIMEOUT)
     await assert.rejects(
         () => fakeWindow.__runeSplitLoad('hung_headers', { timeoutMs: 40 }),
         (err) => err instanceof SplitLoadError && err.code === 'TIMEOUT',
@@ -2447,6 +2476,7 @@ test('web-chunk-loader.mjs verifies main rune_build_id fail-closed, verifies chu
 
     loader.destroy();
     assert.equal('__runeSplitLoad' in fakeWindow, false);
+    assert.equal('__runeBuildId' in fakeWindow, false);
 
     // 7) Main wasm with mismatched rune_build_id fails closed with SplitLoadError(STALE)
     const staleMainMod = await WebAssembly.compile(mainWasmStale);
