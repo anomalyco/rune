@@ -5,7 +5,7 @@ use super::keys::{
     RawUiKey, UI_KEY_MODIFIER_ALPHA_SHIFT, UI_KEY_MODIFIER_ALTERNATE, UI_KEY_MODIFIER_COMMAND,
     UI_KEY_MODIFIER_CONTROL, UI_KEY_MODIFIER_SHIFT,
 };
-use crate::clipboard::{Client as ClipboardClient, memory};
+use crate::clipboard::{Client as ClipboardClient, ClipboardContent, ClipboardImage, Forms, memory};
 use crate::{Cx, El, Env, Runtime, TextEdit, TextStyle, col, text, text_input};
 
 fn style() -> TextStyle {
@@ -190,13 +190,11 @@ fn responder_paste_routes_with_and_without_open_text_popup_menu() {
     struct S {
         note: TextEdit,
         readonly: TextEdit,
-        root_pasted: Vec<String>,
     }
 
     fn view(s: &S, _cx: &mut Cx<S>) -> El {
         col()
             .size(390.0, 220.0)
-            .on_paste(|s: &mut S, text: &str, _| s.root_pasted.push(text.to_owned()))
             .child(
                 text_input(&s.note, style())
                     .key("note")
@@ -225,7 +223,6 @@ fn responder_paste_routes_with_and_without_open_text_popup_menu() {
         S {
             note: TextEdit::new("Hello "),
             readonly: TextEdit::new("Locked"),
-            root_pasted: Vec::new(),
         },
         view,
         (390.0, 220.0),
@@ -279,12 +276,81 @@ fn responder_paste_routes_with_and_without_open_text_popup_menu() {
     rt.frame(0.0);
     assert_eq!(rt.state.note.text, "Hello From Clipboard!?");
 
-    // 4. Read-only field refuses responder paste.
+    // 4. Read-only field without a root on_paste refuses responder paste.
     rt.update(|_, tx| tx.focus("readonly", false));
     rt.frame(0.0);
     assert!(!perform_responder_paste_on(&mut rt, false));
+    assert_eq!(rt.state.readonly.text, "Locked");
 
-    // 5. Unfocused root on_paste still accepts responder paste.
+    // 5. Unfocused view without a root on_paste also refuses responder paste.
+    rt.update(|_, tx| tx.blur());
+    rt.frame(0.0);
+    assert!(!perform_responder_paste_on(&mut rt, false));
+}
+
+#[test]
+fn responder_paste_delivers_image_content_from_edit_menu_and_root_paste_fallback() {
+    #[derive(Default)]
+    struct S {
+        composer: TextEdit,
+        pasted_images: Vec<Vec<u8>>,
+        root_pasted: Vec<String>,
+    }
+
+    fn view(s: &S, _cx: &mut Cx<S>) -> El {
+        col()
+            .size(390.0, 220.0)
+            .on_paste(|s: &mut S, text: &str, _| s.root_pasted.push(text.to_owned()))
+            .child(
+                text_input(&s.composer, style())
+                    .key("composer")
+                    .label("Composer")
+                    .w(300.0)
+                    .h(44.0)
+                    .on_edit(|s: &mut S| &mut s.composer)
+                    .on_input_paste(|s: &mut S, content, _| {
+                        if let Some(img) = content.image() {
+                            s.pasted_images.push(img.png().to_vec());
+                            return true;
+                        }
+                        false
+                    }),
+            )
+    }
+
+    let png = ClipboardImage::from_rgba(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255])
+        .expect("valid sample PNG")
+        .png()
+        .to_vec();
+    let img = ClipboardImage::from_png(png.clone()).unwrap();
+
+    let mem = memory();
+    mem.set_content(ClipboardContent::default().with_image(img));
+    let mut client = ClipboardClient::default();
+    client.use_memory(&mem);
+
+    let mut rt = Runtime::new(S::default(), view, (390.0, 220.0), Env::new(true, 3.0));
+    rt.set_touch_controls(true);
+    rt.core_mut().host.text_menus = true;
+    rt.frame(0.0);
+
+    // Focused composer with on_input_paste requests Forms::All and receives PNG image from edit menu.
+    rt.update(|_, tx| tx.focus("composer", false));
+    rt.frame(0.0);
+    assert_eq!(rt.core().paste_forms(rt.core().paste_target().as_deref()), Forms::All);
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(core.open_selection_text_menu(&mut app));
+    }
+    assert!(rt.core_mut().take_text_menu().is_some());
+    assert!(perform_responder_paste_on(&mut rt, true));
+    assert!(!rt.core().front_is_text_menu());
+    client.flush_core(rt.core_mut());
+    let _ = client.receive_core(rt.core_mut());
+    rt.frame(0.0);
+    assert_eq!(rt.state.pasted_images, vec![png]);
+
+    // Unfocused root on_paste still accepts responder paste.
     mem.set_text("root-clip");
     rt.update(|_, tx| tx.blur());
     rt.frame(0.0);

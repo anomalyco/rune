@@ -92,18 +92,47 @@ impl WorkerSlot {
         Self::with_open(open, false)
     }
 
-    pub(super) fn send(&self, request: Request) -> bool {
-        match self.slot.send(request) {
-            Ok(()) => true,
-            Err(rejected) => {
-                reply_no_clipboard(rejected);
-                false
+    fn send_tracked(
+        sender: &mpsc::Sender<Request>,
+        latest_write: &AtomicU64,
+        in_flight_writes: &AtomicU64,
+        request: Request,
+    ) -> Option<Request> {
+        let is_mutating = request.is_mutating();
+        if is_mutating {
+            latest_write.fetch_add(1, Ordering::AcqRel);
+            in_flight_writes.fetch_add(1, Ordering::AcqRel);
+        }
+        match sender.send(request) {
+            Ok(()) => None,
+            Err(err) => {
+                if is_mutating {
+                    in_flight_writes.fetch_sub(1, Ordering::AcqRel);
+                }
+                Some(err.0)
             }
         }
     }
 
+    pub(super) fn send(&self, request: Request) -> bool {
+        let rejected = self.slot.with_sender(|sender| match sender {
+            Some(tx) => Self::send_tracked(tx, &self.latest_write, &self.in_flight_writes, request),
+            None => Some(request),
+        });
+        if let Some(rejected) = rejected {
+            reply_no_clipboard(rejected);
+            return false;
+        }
+        true
+    }
+
     pub(super) fn send_if_running(&self, request: Request) {
-        self.slot.send_if_running(request);
+        let rejected = self.slot.with_existing_sender(|sender| {
+            sender.and_then(|tx| {
+                Self::send_tracked(tx, &self.latest_write, &self.in_flight_writes, request)
+            })
+        });
+        drop(rejected);
     }
 
     pub(super) fn send_write(&self, mut copy: ClipboardWrite, notify: Option<Notify>, revision_before: Option<u64>) {
@@ -111,7 +140,11 @@ impl WorkerSlot {
             let Some(sender) = sender else {
                 return Some(Request::Write(copy, notify));
             };
-            copy.bind(Route::System(sender.clone()));
+            copy.bind(Route::SystemTracked {
+                sender: sender.clone(),
+                in_flight_writes: Arc::clone(&self.in_flight_writes),
+                latest_write: Arc::clone(&self.latest_write),
+            });
             let generation = self.latest_write.fetch_add(1, Ordering::AcqRel) + 1;
             copy.stamp(generation, Arc::clone(&self.latest_write), revision_before);
             self.in_flight_writes.fetch_add(1, Ordering::AcqRel);
@@ -129,19 +162,14 @@ impl WorkerSlot {
     }
 
     pub(super) fn send_write_direct(&self, offer: ClipboardOffer, reply: mpsc::Sender<Result<(), CopyError>>) -> bool {
-        let rejected = self.slot.with_sender(|sender| {
-            let Some(sender) = sender else {
-                return Some(Request::WriteDirect { offer, reply });
-            };
-            let _ = self.latest_write.fetch_add(1, Ordering::AcqRel);
-            self.in_flight_writes.fetch_add(1, Ordering::AcqRel);
-            match sender.send(Request::WriteDirect { offer, reply }) {
-                Ok(()) => None,
-                Err(err) => {
-                    self.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
-                    Some(err.0)
-                }
-            }
+        let rejected = self.slot.with_sender(|sender| match sender {
+            Some(tx) => Self::send_tracked(
+                tx,
+                &self.latest_write,
+                &self.in_flight_writes,
+                Request::WriteDirect { offer, reply },
+            ),
+            None => Some(Request::WriteDirect { offer, reply }),
         });
         if let Some(rejected) = rejected {
             reply_no_clipboard(rejected);
@@ -488,9 +516,9 @@ fn run_worker<B: Backend>(
         };
         if matches!(request, Request::Shutdown) { break; }
         if matches!(request, Request::Wake) { continue; }
-        let is_write = matches!(request, Request::Write(..) | Request::WriteDirect { .. });
+        let is_mutating = request.is_mutating();
         let _write_guard = InFlightWriteGuard(
-            is_write
+            is_mutating
                 .then(|| retire.as_ref().map(|ctx| &*ctx.in_flight_writes))
                 .flatten(),
         );
@@ -501,6 +529,7 @@ fn run_worker<B: Backend>(
             continue;
         }
         if matches!(request, Request::Clear(_)) && core.hold.is_free() {
+            core.write_gen = core.write_gen.wrapping_add(1);
             if !clipboard.as_ref().is_some_and(Backend::holds_selection) {
                 idle_since = Some(rune_core::time::now());
             }
@@ -515,7 +544,7 @@ fn run_worker<B: Backend>(
             }
         }
         let Some(cb) = &mut clipboard else {
-            if is_write {
+            if is_mutating {
                 core.write_gen = core.write_gen.wrapping_add(1);
             }
             reply_no_clipboard(request);
@@ -530,8 +559,11 @@ fn run_worker<B: Backend>(
         }
     }
     if let Some(ctx) = &retire {
+        if let Some(req) = pending.take() && req.is_mutating() {
+            ctx.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
+        }
         while let Ok(req) = recv.try_recv() {
-            if matches!(req, Request::Write(..) | Request::WriteDirect { .. }) {
+            if req.is_mutating() {
                 ctx.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
             }
         }

@@ -597,17 +597,17 @@ impl<S: 'static> LayerHost<S> {
     /// suppresses the system "Allow Paste" alert. Routes through normal `flush_clipboard` when a
     /// `MemoryClipboard` is installed so headless tests never touch `UIPasteboard`.
     #[cfg(target_os = "ios")]
-    pub(crate) fn flush_clipboard_with_sync_paste(&mut self) {
+    pub(crate) fn flush_clipboard_with_sync_paste(
+        &mut self,
+        reply_sender: &std::sync::mpsc::Sender<crate::clipboard::Reply>,
+    ) {
         if self.rt.core().has_memory_clipboard() {
             self.flush_clipboard();
             return;
         }
-        let Some(reply_sender) = self.clipboard.as_ref().map(|cb| {
-            crate::clipboard::register_clipboard();
-            cb.reply_sender()
-        }) else {
+        if self.clipboard.is_none() {
             return;
-        };
+        }
         let pastes = self.rt.core_mut().take_paste_requests();
         // Flush any copy/clear/read work first so same-turn writes bump `in_flight_writes` and
         // preserve strict FIFO `Write -> Read` ordering.
@@ -633,6 +633,31 @@ impl<S: 'static> LayerHost<S> {
         if delivered_immediate {
             (self.wake)();
         }
+    }
+
+    /// Drains asynchronous replies queued by [`Self::flush_clipboard_with_sync_paste`] when the
+    /// clipboard worker was running (for `own_pills` reconciliation or FIFO `Write -> Read`).
+    #[cfg(target_os = "ios")]
+    pub(crate) fn receive_ios_sync_paste(
+        &mut self,
+        replies: &std::sync::mpsc::Receiver<crate::clipboard::Reply>,
+    ) -> bool {
+        let mut received = false;
+        for reply in replies.try_iter() {
+            match reply {
+                crate::clipboard::Reply::Content {
+                    purpose: crate::clipboard::Purpose::PasteQueued { id, .. },
+                    content,
+                } => {
+                    received |= self.rt.core_mut().paste_result_queued(id, Some(content));
+                }
+                crate::clipboard::Reply::PasteEmpty { id } => {
+                    received |= self.rt.core_mut().paste_result_queued(id, None);
+                }
+                _ => {}
+            }
+        }
+        received
     }
 }
 

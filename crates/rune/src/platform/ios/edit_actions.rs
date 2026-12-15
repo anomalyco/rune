@@ -75,9 +75,9 @@ pub(crate) fn perform_responder_paste_on<S: 'static>(
         if rt.resolve_popup(Some("paste")).is_ok() {
             return true;
         }
-        let _ = rt.resolve_popup(None);
+        rt.resolve_popup(None).ok();
     } else if rt.core().front_is_text_menu() {
-        let _ = rt.resolve_popup(None);
+        rt.resolve_popup(None).ok();
     }
     rt.perform_edit_action(EditAction::Paste)
 }

@@ -424,12 +424,13 @@ impl Client {
     fn inner(&self) -> &ClientInner {
         self.inner.get_or_init(|| {
             let (sender, replies) = mpsc::channel();
-            ClientInner { sender, replies, changed: Arc::default() }
+            ClientInner {
+                sender,
+                replies,
+                changed: Arc::default(),
+            }
         })
     }
-
-    #[cfg(target_os = "ios")]
-    pub(crate) fn reply_sender(&self) -> mpsc::Sender<Reply> { self.inner().sender.clone() }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn wake_clone(&self) -> Waker {

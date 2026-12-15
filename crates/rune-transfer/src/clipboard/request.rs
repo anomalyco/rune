@@ -1,6 +1,8 @@
 //! The clipboard worker's request and reply messages, and how a paste purpose is answered.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, mpsc};
 
 use rune_core::Waker;
@@ -14,6 +16,13 @@ use super::{Backend, ClipboardContent, ClipboardWrite, CopyImageError, MemoryCli
 pub enum Route {
     #[cfg(not(target_arch = "wasm32"))]
     System(mpsc::Sender<Request>),
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    SystemTracked {
+        sender: mpsc::Sender<Request>,
+        in_flight_writes: Arc<AtomicU64>,
+        latest_write: Arc<AtomicU64>,
+    },
     Memory(MemoryClipboard),
 }
 impl Route {
@@ -21,6 +30,17 @@ impl Route {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Route::System(worker) => { worker.send(request).ok(); }
+            #[cfg(not(target_arch = "wasm32"))]
+            Route::SystemTracked { sender, in_flight_writes, latest_write } => {
+                let is_mutating = request.is_mutating();
+                if is_mutating {
+                    latest_write.fetch_add(1, Ordering::AcqRel);
+                    in_flight_writes.fetch_add(1, Ordering::AcqRel);
+                }
+                if sender.send(request).is_err() && is_mutating {
+                    in_flight_writes.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
             Route::Memory(m) => m.handle(request),
         }
     }
@@ -121,6 +141,15 @@ pub enum Request {
     #[cfg(any(target_os = "linux", test))]
     ReadPrimaryFormatDirect { mime: String, reply: mpsc::Sender<Option<Vec<u8>>> },
 }
+impl Request {
+    /// Whether this request mutates OS clipboard contents (`Write`, `WriteDirect`, or `Clear`)
+    /// and therefore participates in `in_flight_writes` / `write_gen` FIFO ordering.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn is_mutating(&self) -> bool {
+        matches!(self, Request::Write(..) | Request::WriteDirect { .. } | Request::Clear(_))
+    }
+}
+
 impl Purpose {
     pub fn forms(&self) -> Forms {
         match self {

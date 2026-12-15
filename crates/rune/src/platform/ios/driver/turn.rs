@@ -41,6 +41,7 @@ impl<S: 'static> BoxedApp<S> {
         self.drain_handle_events();
         let host = self.host.as_mut()?;
         let _ = host.receive_clipboard();
+        let _ = host.receive_ios_sync_paste(&self.sync_paste.1);
         let _ = self.remote_notifications.drain(host.runtime_mut());
         if let Some(menus) = &mut self.menus {
             menus.drain();
@@ -76,6 +77,7 @@ impl<S: 'static> BoxedApp<S> {
             return (false, None);
         };
         let mut dirty = host.receive_clipboard();
+        dirty |= host.receive_ios_sync_paste(&self.sync_paste.1);
         dirty |= self.remote_notifications.drain(host.runtime_mut());
         if let Some(menus) = &mut self.menus {
             menus.drain();

@@ -16,7 +16,8 @@ use super::host::objc::{add_method, downcast_ref, read_nsstring_opt};
 use super::keys::RawUiKey;
 use super::machine::Event;
 use super::view::{
-    flush_ios_sync_paste, query_wants_system_paste_shortcut, retain_live_view, step_view_retained,
+    dispatch_responder_paste, query_wants_system_paste_shortcut, retain_live_view,
+    step_view_retained,
 };
 
 thread_local! {
@@ -212,9 +213,11 @@ unsafe fn forward_presses(
             }
             if !paste_dispatched {
                 // SAFETY: verified main thread with a strongly retained live `RuneView`.
-                unsafe {
-                    step_view_retained(&view, Event::KeyDown(raw));
-                    flush_ios_sync_paste(&view);
+                // Run responder paste + synchronous clipboard flush immediately while the `⌘V`
+                // `pressesBegan:withEvent:` turn is still active; only fall back to `Event::KeyDown`
+                // if no paste target accepted it.
+                if !unsafe { dispatch_responder_paste(&view) } {
+                    unsafe { step_view_retained(&view, Event::KeyDown(raw)) };
                 }
             }
             any_handled = true;

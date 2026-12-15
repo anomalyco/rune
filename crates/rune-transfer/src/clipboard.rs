@@ -232,7 +232,13 @@ impl Core {
                     }
                 }
             }
-            Request::Clear(which) => self.clear(cb, which.as_ref()),
+            Request::Clear(which) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.write_gen = self.write_gen.wrapping_add(1);
+                }
+                self.clear(cb, which.as_ref());
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Request::Read { purpose, reply, wake } => {
                 if let Some(answer) = self.answer(cb, purpose) && reply.send(answer).is_ok() { wake(); }

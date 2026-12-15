@@ -701,5 +701,120 @@ fn ios_sync_paste_skips_worker_when_idle_and_falls_back_fifo_when_write_in_fligh
     }
     assert_eq!(live.backend_reads.load(Ordering::SeqCst), 1);
     assert_eq!(slot.ios_write_snapshot(), (0, 2));
+
+    // 4. Generic `slot.send(Request::Write / Request::Clear)` tracks `in_flight_writes` and
+    //    `latest_write` symmetrically without underflowing, and `ReadPrefetched` preserves PNG
+    //    images (`Forms::All`) cleanly.
+    let png = sample_png();
+    let img = ClipboardImage::from_png(png.clone()).unwrap();
+    let img_content = ClipboardContent::default().with_image(img);
+    assert!(slot.send(Request::Write(ClipboardWrite::new(img_content.clone()), None)));
+    let (sync_tx2, sync_rx2) = mpsc::channel();
+    assert!(slot.send(Request::FormatsDirect { reply: sync_tx2 }));
+    let _ = sync_rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(slot.ios_write_snapshot(), (0, 3));
+
+    let rev_img = live.data.lock().unwrap().1;
+    let (img_tx, img_rx) = mpsc::channel();
+    let img_res = slot.try_read_sync_with(
+        Purpose::PasteQueued { id: 13, forms: Forms::All },
+        img_tx,
+        Arc::new(|| {}),
+        |forms| {
+            assert_eq!(forms, Forms::All);
+            (Some(img_content.clone()), Some(rev_img))
+        },
+    );
+    assert!(matches!(img_res, IosSyncPaste::Queued));
+    match img_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        Reply::Content { content, .. } => {
+            assert_eq!(content.image().map(ClipboardImage::png), Some(png.as_slice()));
+        }
+        _ => panic!("expected prefetched image Content reply"),
+    }
+    assert_eq!(live.backend_reads.load(Ordering::SeqCst), 1);
+
+    // 5. Generic `Request::Clear` advances `write_gen` without underflowing `in_flight_writes`.
+    assert!(slot.send(Request::Clear(None)));
+    let (sync_tx3, sync_rx3) = mpsc::channel();
+    assert!(slot.send(Request::FormatsDirect { reply: sync_tx3 }));
+    let _ = sync_rx3.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(slot.ios_write_snapshot(), (0, 4));
     slot.shutdown();
+}
+
+/// Proves `Request::Clear` advances `Core::write_gen` so a prefetched paste captured before a
+/// queued secret clear falls back to reading the cleared backend instead of returning stale text.
+#[test]
+fn ios_clear_advances_write_gen_and_invalidates_stale_prefetched_paste() {
+    #[derive(Default)]
+    struct ClearBoard {
+        text: Option<String>,
+        rev: u64,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl Backend for ClearBoard {
+        fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
+            self.text = Some(copy.content.text().to_owned());
+            self.rev += 1;
+            Ok(())
+        }
+        fn text(&mut self) -> Option<Zeroizing<String>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.text.clone().map(Zeroizing::new)
+        }
+        fn revision(&self) -> Option<u64> {
+            Some(self.rev)
+        }
+        fn revision_only_unchanged(&self) -> bool {
+            true
+        }
+        fn clear(&mut self) -> Result<(), String> {
+            self.text = None;
+            self.rev += 1;
+            Ok(())
+        }
+    }
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut board = ClearBoard {
+        text: None,
+        rev: 1,
+        reads: Arc::clone(&reads),
+    };
+    let mut core = Core::default();
+
+    let (secret_write, handle) = ClipboardWrite::secret("otp-123".into(), Duration::from_secs(30));
+    core.handle(&mut board, Request::Write(secret_write, None));
+    assert!(handle.holds());
+    assert_eq!(board.rev, 2);
+
+    // Clear the held secret -> advances write_gen from 1 to 2 and wipes the backend.
+    core.handle(&mut board, Request::Clear(None));
+    assert_eq!(handle.state(), SecretState::Cleared);
+    assert_eq!(board.text, None);
+
+    // A stale ReadPrefetched carrying write_gen == 1 (from before Clear) MUST re-read the cleared
+    // backend and answer PasteEmpty rather than leaking "otp-123".
+    let (tx, rx) = mpsc::channel();
+    core.handle(
+        &mut board,
+        Request::ReadPrefetched {
+            purpose: Purpose::PasteQueued { id: 99, forms: Forms::Text },
+            content: Some(ClipboardContent::new("otp-123")),
+            revision: Some(2),
+            write_gen: 1,
+            reply: tx,
+            wake: Arc::new(|| {}),
+        },
+    );
+    match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        Reply::PasteEmpty { id } => assert_eq!(id, 99),
+        Reply::Content { content, .. } => {
+            panic!("stale prefetched paste leaked cleared secret: {:?}", content.text());
+        }
+        _ => panic!("expected PasteEmpty after Clear"),
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
 }

@@ -109,6 +109,10 @@ pub(super) struct BoxedApp<S: 'static> {
     pub(super) remote_notifications: RemoteNotificationHost<S>,
     pub(super) menus: Option<crate::native_menu::MenuGuard>,
     pub(super) trackpad_dispatch: super::trackpad::TrackpadDispatchState,
+    pub(super) sync_paste: (
+        std::sync::mpsc::Sender<crate::clipboard::Reply>,
+        std::sync::mpsc::Receiver<crate::clipboard::Reply>,
+    ),
 }
 
 impl<S: 'static> BoxedApp<S> {
@@ -192,6 +196,7 @@ impl<S: 'static> BoxedApp<S> {
             remote_notifications,
             menus,
             trackpad_dispatch: super::trackpad::TrackpadDispatchState::default(),
+            sync_paste: std::sync::mpsc::channel(),
         })
     }
 
@@ -602,7 +607,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
             from_open_popup,
         );
         if handled {
-            host.flush_clipboard_with_sync_paste();
+            host.flush_clipboard_with_sync_paste(&self.sync_paste.0);
         }
         handled
     }
@@ -611,12 +616,6 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.host
             .as_mut()
             .is_some_and(|h| h.runtime_mut().can_perform_edit_action(EditAction::Paste))
-    }
-
-    fn flush_clipboard_with_sync_paste(&mut self) {
-        if let Some(host) = self.host.as_mut() {
-            host.flush_clipboard_with_sync_paste();
-        }
     }
 
     fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> {

@@ -453,7 +453,6 @@ mod tests {
         fn perform_edit_action(&mut self, _action: EditAction) -> bool { false }
         fn perform_responder_paste(&mut self, _from_open_popup: bool) -> bool { false }
         fn wants_system_paste_shortcut(&mut self) -> bool { false }
-        fn flush_clipboard_with_sync_paste(&mut self) {}
         fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> { None }
         fn touch_handle_grab(&mut self, _handle: Handle, _x: f32, _y: f32) -> bool { false }
         fn touch_handle_drag(&mut self, _x: f32, _y: f32) -> bool { false }
