@@ -661,6 +661,7 @@ impl Drop for RenderPass<'_> {
         // SAFETY: closes the render pass opened by `CommandEncoder::begin_render_pass`.
         unsafe { enc.shared.raw.cmd_end_render_pass(enc.active) };
         enc.record_cmd(1);
+        enc.flush_post_pass_transitions();
         if let Some((qs, idx)) = self.end_timestamp.take() {
             enc.write_timestamp(&qs, idx).ok();
         }
@@ -759,6 +760,7 @@ impl Drop for ComputePass<'_> {
         self.active = false;
         let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
         let Some(enc) = guard.as_mut() else { return };
+        enc.flush_post_pass_transitions();
         if let Some((qs, idx)) = self.end_timestamp.take() {
             enc.write_timestamp(&qs, idx).ok();
         }

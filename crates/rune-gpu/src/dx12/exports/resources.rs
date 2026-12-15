@@ -609,7 +609,7 @@ impl fmt::Debug for ExternalTexture {
     }
 }
 fn opt_arc_eq<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
-    match (a, b) { (Some(x), Some(y)) => Arc::ptr_eq(x, y), _ => false }
+    match (a, b) { (Some(x), Some(y)) => Arc::ptr_eq(x, y), (None, None) => true, _ => false }
 }
 impl PartialEq for TextureView { fn eq(&self, o: &Self) -> bool { opt_arc_eq(&self._live, &o._live) } }
 impl Eq for TextureView {}
@@ -619,9 +619,9 @@ impl PartialEq for BindGroupLayout { fn eq(&self, o: &Self) -> bool { self.id ==
 impl Eq for BindGroupLayout {}
 impl PartialEq for BindGroup { fn eq(&self, o: &Self) -> bool { opt_arc_eq(&self._live, &o._live) } }
 impl Eq for BindGroup {}
-impl PartialEq for PipelineLayout { fn eq(&self, o: &Self) -> bool { match (&self.raw, &o.raw) { (Some(a), Some(b)) => a.raw == b.raw, _ => false } } }
+impl PartialEq for PipelineLayout { fn eq(&self, o: &Self) -> bool { match (&self.raw, &o.raw) { (Some(a), Some(b)) => a.raw == b.raw, (None, None) => true, _ => false } } }
 impl Eq for PipelineLayout {}
-impl PartialEq for ComputePipeline { fn eq(&self, o: &Self) -> bool { match (&self.raw, &o.raw) { (Some(a), Some(b)) => a.raw == b.raw, _ => false } } }
+impl PartialEq for ComputePipeline { fn eq(&self, o: &Self) -> bool { match (&self.raw, &o.raw) { (Some(a), Some(b)) => a.raw == b.raw, (None, None) => true, _ => false } } }
 impl Eq for ComputePipeline {}
-impl PartialEq for QuerySet { fn eq(&self, o: &Self) -> bool { match (&self.raw, &o.raw) { (Some(a), Some(b)) => a.raw == b.raw, _ => false } } }
+impl PartialEq for QuerySet { fn eq(&self, o: &Self) -> bool { match (&self.raw, &o.raw) { (Some(a), Some(b)) => a.raw == b.raw, (None, None) => true, _ => false } } }
 impl Eq for QuerySet {}

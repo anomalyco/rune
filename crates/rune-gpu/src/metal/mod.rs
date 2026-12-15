@@ -61,10 +61,10 @@ mod builtin;
 #[cfg(test)]
 mod builtin_tests;
 mod bundle;
-#[cfg(all(test, wgpu_backend, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos"))]
 mod bundle_tests;
 mod cache;
-#[cfg(all(test, wgpu_backend))]
+#[cfg(test)]
 mod cache_tests;
 mod clear;
 #[cfg(all(test, wgpu_backend, target_os = "macos"))]
@@ -74,18 +74,18 @@ mod compact_wide_color_tests;
 mod compute;
 #[cfg(all(test, wgpu_backend, target_os = "macos"))]
 mod compressed_tests;
-#[cfg(all(test, wgpu_backend))]
+#[cfg(test)]
 mod compute_tests;
-#[cfg(all(test, wgpu_backend, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos"))]
 mod core_formats_tests;
 mod derive;
-#[cfg(all(test, wgpu_backend))]
+#[cfg(test)]
 mod depth_msaa_tests;
-#[cfg(all(test, wgpu_backend, feature = "metal-wgsl-compiler"))]
+#[cfg(all(test, feature = "metal-wgsl-compiler"))]
 mod derive_tests;
 mod device;
 mod encode;
-#[cfg(all(test, wgpu_backend))]
+#[cfg(test)]
 mod encode_tests;
 pub mod exports;
 #[cfg(all(test, wgpu_backend))]
@@ -102,10 +102,10 @@ mod mipmap_tests;
 mod pass;
 mod pipeline;
 mod pool;
-#[cfg(all(test, wgpu_backend))]
+#[cfg(test)]
 mod pool_tests;
 mod query;
-#[cfg(all(test, wgpu_backend, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos"))]
 mod query_tests;
 mod queue;
 #[cfg(feature = "metal-ray-query")]
@@ -114,14 +114,14 @@ mod ray_query;
 mod ray_query_tests;
 mod resource;
 mod shader;
-#[cfg(all(test, wgpu_backend, feature = "metal-wgsl-compiler"))]
+#[cfg(all(test, feature = "metal-wgsl-compiler"))]
 mod shader_tests;
 #[cfg(all(test, wgpu_backend, target_os = "macos"))]
 mod shared_compressed_tests;
-#[cfg(all(test, wgpu_backend, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos"))]
 mod shared_lazy_tests;
 mod store;
-#[cfg(all(test, wgpu_backend))]
+#[cfg(test)]
 mod store_tests;
 mod submit;
 pub(crate) mod surface;
@@ -129,14 +129,14 @@ pub(crate) mod surface;
 mod surface_tests;
 #[cfg(all(test, wgpu_backend))]
 mod tests;
-#[cfg(all(test, wgpu_backend))]
+#[cfg(test)]
 mod texture_tests;
 #[cfg(feature = "metal-wgsl-compiler")]
 mod wgsl_compiler;
-#[cfg(all(test, wgpu_backend))]
+#[cfg(test)]
 mod wgsl_hook_tests;
 mod write_check;
-#[cfg(all(test, wgpu_backend))]
+#[cfg(test)]
 mod write_check_tests;
 
 use std::future::ready;

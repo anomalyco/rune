@@ -723,7 +723,7 @@ impl fmt::Debug for ExternalTexture {
     }
 }
 fn opt_arc_eq<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
-    match (a, b) { (Some(x), Some(y)) => Arc::ptr_eq(x, y), _ => false }
+    match (a, b) { (Some(x), Some(y)) => Arc::ptr_eq(x, y), (None, None) => true, _ => false }
 }
 impl PartialEq for TextureView { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.raw, &o.raw) } }
 impl Eq for TextureView {}

@@ -384,12 +384,12 @@ pub fn render_msl(
 ) -> [String; 2] {
     register();
     let ir = super::shader::Ir::parse("render_msl", wgsl, wgpu::ShaderRuntimeChecks::checked());
-    #[cfg(direct_metal)]
+    #[cfg(not(wgpu_backend))]
     let converted: Vec<wgpu::BindGroupLayoutEntry> = entries
         .iter()
         .map(super::exports::convert::to_wgpu_bgl_entry)
         .collect();
-    #[cfg(direct_metal)]
+    #[cfg(not(wgpu_backend))]
     let entries: &[wgpu::BindGroupLayoutEntry] = &converted;
     let group = super::layout::BindGroupLayout::from_entries_unchecked(entries);
     let layout = super::layout::PipelineLayout::try_from_groups(&[Some(&group)], 0)

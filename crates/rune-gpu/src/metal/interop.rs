@@ -404,14 +404,14 @@ pub fn write_shared_texture_disjoint(
     if !tex.raw.is_valid() || !tex.raw.is_shared() {
         return false;
     }
-    #[cfg(direct_metal)]
+    #[cfg(not(wgpu_backend))]
     let (origin, layout, size, usage) = (
         exports::convert::to_wgpu_origin(origin),
         exports::convert::to_wgpu_texel_layout(layout),
         exports::convert::to_wgpu_extent(size),
         exports::convert::to_wgpu_texture_usages(texture.usage()),
     );
-    #[cfg(not(direct_metal))]
+    #[cfg(wgpu_backend)]
     let usage = texture.usage();
     let place = write_check::Place {
         target: write_check::Target::of(&tex.raw),

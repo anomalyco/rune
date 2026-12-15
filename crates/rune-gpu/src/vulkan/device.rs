@@ -117,8 +117,9 @@ pub struct VulkanDeviceShared {
     pub(crate) limits: Limits,
     pub(crate) error_hub: Arc<ErrorHub>,
     pub(crate) counters: super::query::VulkanCounters,
-    /// Active acquired swapchain frame shared between `Surface`, `Device`, and `Queue` (P1-1).
-    pub(crate) active_surface: Mutex<Option<Arc<Mutex<Option<super::swapchain::VulkanSurfaceTexture>>>>>,
+    /// Active acquired swapchain frames keyed by swapchain `VkImage`, shared between `Surface`,
+    /// `Device`, and `Queue` so unrelated submits never consume another surface's sync (P0-2).
+    pub(crate) active_surfaces: Mutex<HashMap<vk::Image, Arc<Mutex<Option<super::swapchain::VulkanSurfaceTexture>>>>>,
     pub(crate) queue_lock: Mutex<()>,
     pub(crate) submit_lock: Mutex<()>,
     pub(crate) allocator: VulkanAllocator,
@@ -332,17 +333,25 @@ impl VulkanDevice {
             has_independent_blend: enabled_v10.independent_blend == vk::TRUE,
             has_descriptor_indexing: has_indexing,
             has_descriptor_binding_partially_bound: has_partially_bound,
+            features: {
+                let mut f = adapter.features();
+                if !(enabled_extensions.contains(&ext::external_memory_dma_buf::NAME)
+                    && enabled_extensions.contains(&khr::external_memory_fd::NAME))
+                {
+                    f.remove(Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
+                }
+                f
+            },
             enabled_extensions,
             maintenance1,
             swapchain_loader,
             hardware_lost: AtomicBool::new(false),
             error_gen: AtomicU64::new(0),
             adapter_info: adapter.get_info(),
-            features: adapter.features(),
             limits: adapter.limits().clone(),
             error_hub: ErrorHub::new(),
             counters: super::query::VulkanCounters::default(),
-            active_surface: Mutex::new(None),
+            active_surfaces: Mutex::new(HashMap::new()),
             queue_lock: Mutex::new(()),
             submit_lock: Mutex::new(()),
             allocator,

@@ -206,7 +206,8 @@ impl Instance {
                     inst.raw_factory().clone(),
                     inst.supports_allow_tearing(),
                     visual,
-                );
+                )
+                .with_waitable_mode(inst.waitable_mode.clone());
                 Ok(Surface::new(raw, None))
             }
         }

@@ -288,6 +288,7 @@ pub(crate) struct VulkanBindGroupInner {
     _layout: Arc<VulkanBindGroupLayout>,
     pub(crate) bound_buffers: Vec<VulkanBuffer>,
     pub(crate) bound_views: Vec<VulkanTextureView>,
+    pub(crate) bound_view_layouts: Vec<(VulkanTextureView, vk::ImageLayout)>,
     pub(crate) bound_samplers: Vec<VulkanSampler>,
     pub(crate) last_used_serial: AtomicU64,
     _live: super::query::VkLive,
@@ -336,6 +337,7 @@ impl VulkanBindGroup {
         let mut seen_bindings: Vec<u32> = Vec::with_capacity(entries.len());
         let mut bound_buffers: Vec<VulkanBuffer> = Vec::new();
         let mut bound_views: Vec<VulkanTextureView> = Vec::new();
+        let mut bound_view_layouts: Vec<(VulkanTextureView, vk::ImageLayout)> = Vec::new();
         let mut bound_samplers: Vec<VulkanSampler> = Vec::new();
 
         // Validate every binding's variant, array count, range bounds, and device identity BEFORE
@@ -410,6 +412,7 @@ impl VulkanBindGroup {
                     });
                     write_specs.push((entry.binding, desc_type, start, 1, false));
                     bound_views.push((*view).clone());
+                    bound_view_layouts.push(((*view).clone(), image_layout));
                 }
                 (
                     BindingType::Texture { .. } | BindingType::ExternalTexture | BindingType::StorageTexture { .. },
@@ -438,6 +441,7 @@ impl VulkanBindGroup {
                             image_layout,
                         });
                         bound_views.push((*view).clone());
+                        bound_view_layouts.push(((*view).clone(), image_layout));
                     }
                     write_specs.push((entry.binding, desc_type, start, views.len(), false));
                 }
@@ -451,6 +455,7 @@ impl VulkanBindGroup {
                             image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                         });
                         bound_views.push(plane.clone());
+                        bound_view_layouts.push((plane.clone(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
                     }
                     write_specs.push((entry.binding, vk::DescriptorType::SAMPLED_IMAGE, img_start, 3, false));
                     if let Some(&(_, params_binding)) = layout
@@ -508,6 +513,7 @@ impl VulkanBindGroup {
                 _layout: Arc::clone(layout),
                 bound_buffers,
                 bound_views,
+                bound_view_layouts,
                 bound_samplers,
                 last_used_serial: AtomicU64::new(0),
                 _live: super::query::VkLive::new(&shared.counters.bind_groups),

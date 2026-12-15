@@ -447,10 +447,10 @@ impl Dx12Buffer {
     }
 
     /// Acquires an RAII read-only view over `range`, rejecting any overlap with live mutable views.
-    pub fn get_mapped_range(
+    fn acquire_read_mapping(
         &self,
         range: Range<u64>,
-    ) -> Result<Dx12BufferView<'_>, types::MapRangeError> {
+    ) -> Result<(NonNull<u8>, usize, Range<u64>), types::MapRangeError> {
         let st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
         let BufferMapState::Mapped { range: mapped, .. } = &*st else {
             return Err(types::MapRangeError("buffer is not currently mapped".into()));
@@ -469,20 +469,13 @@ impl Dx12Buffer {
         // SAFETY: `range.start <= range.end <= self.size()` within persistently mapped `base_ptr`
         // or `creation_staging` (pinned while `leases` is non-empty).
         let ptr = unsafe { NonNull::new_unchecked(base_ptr.as_ptr().add(range.start as usize)) };
-        Ok(Dx12BufferView {
-            _owner: self,
-            ptr,
-            len,
-            range,
-            leases: Arc::clone(&self.map_leases),
-        })
+        Ok((ptr, len, range))
     }
 
-    /// Acquires an RAII exclusive mutable view over `range`, rejecting overlap with any live view.
-    pub fn get_mapped_range_mut(
+    fn acquire_write_mapping(
         &self,
         range: Range<u64>,
-    ) -> Result<Dx12BufferViewMut<'_>, types::MapRangeError> {
+    ) -> Result<(NonNull<u8>, usize, Range<u64>), types::MapRangeError> {
         let st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
         let BufferMapState::Mapped { mode, range: mapped } = &*st else {
             return Err(types::MapRangeError("buffer is not currently mapped".into()));
@@ -504,13 +497,24 @@ impl Dx12Buffer {
         // SAFETY: `range.start <= range.end <= self.size()` within persistently mapped `base_ptr`
         // or `creation_staging` (pinned while `leases` is non-empty).
         let ptr = unsafe { NonNull::new_unchecked(base_ptr.as_ptr().add(range.start as usize)) };
-        Ok(Dx12BufferViewMut {
-            _owner: self,
-            ptr,
-            len,
-            range,
-            leases: Arc::clone(&self.map_leases),
-        })
+        Ok((ptr, len, range))
+    }
+
+    pub fn get_mapped_range(
+        &self,
+        range: Range<u64>,
+    ) -> Result<Dx12BufferView<'_>, types::MapRangeError> {
+        let (ptr, len, range) = self.acquire_read_mapping(range)?;
+        Ok(Dx12BufferView { _owner: self, ptr, len, range, leases: Arc::clone(&self.map_leases) })
+    }
+
+    /// Acquires an RAII exclusive mutable view over `range`, rejecting overlap with any live view.
+    pub fn get_mapped_range_mut(
+        &self,
+        range: Range<u64>,
+    ) -> Result<Dx12BufferViewMut<'_>, types::MapRangeError> {
+        let (ptr, len, range) = self.acquire_write_mapping(range)?;
+        Ok(Dx12BufferViewMut { _owner: self, ptr, len, range, leases: Arc::clone(&self.map_leases) })
     }
 
     /// Transitions the buffer back to [`BufferMapState::Unmapped`], rejecting the call if any
@@ -544,16 +548,14 @@ impl Dx12Buffer {
         &self,
         range: Range<u64>,
     ) -> Result<Dx12OwnedBufferView, types::MapRangeError> {
-        let v = self.get_mapped_range(range)?;
-        let owned = Dx12OwnedBufferView {
+        let (ptr, len, range) = self.acquire_read_mapping(range)?;
+        Ok(Dx12OwnedBufferView {
             _owner: self.clone(),
-            ptr: v.ptr,
-            len: v.len,
-            range: v.range.clone(),
-            leases: Arc::clone(&v.leases),
-        };
-        std::mem::forget(v);
-        Ok(owned)
+            ptr,
+            len,
+            range,
+            leases: Arc::clone(&self.map_leases),
+        })
     }
 
     /// Owned counterpart of [`Self::get_mapped_range_mut`] with no lifetime parameter.
@@ -561,16 +563,14 @@ impl Dx12Buffer {
         &self,
         range: Range<u64>,
     ) -> Result<Dx12OwnedBufferViewMut, types::MapRangeError> {
-        let v = self.get_mapped_range_mut(range)?;
-        let owned = Dx12OwnedBufferViewMut {
+        let (ptr, len, range) = self.acquire_write_mapping(range)?;
+        Ok(Dx12OwnedBufferViewMut {
             _owner: self.clone(),
-            ptr: v.ptr,
-            len: v.len,
-            range: v.range.clone(),
-            leases: Arc::clone(&v.leases),
-        };
-        std::mem::forget(v);
-        Ok(owned)
+            ptr,
+            len,
+            range,
+            leases: Arc::clone(&self.map_leases),
+        })
     }
 
     /// Returns the current [`BufferMapState`].

@@ -810,20 +810,20 @@ fn app_adapter_selector_priority_policy_and_automatic_fallback() {
     use super::{AppSelector, PickError, Reason, is_software_info, pick_with_selector_and_requirement as pick_sel};
     use crate::fallback::Policy;
     use crate::selector::AdapterSelector;
-    use wgpu::Backend::Vulkan;
-    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu};
-    use wgpu::PowerPreference::{HighPerformance, LowPower};
+    use crate::Backend::Vulkan;
+    use crate::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu};
+    use crate::PowerPreference::{HighPerformance, LowPower};
 
-    let igpu = wgpu::AdapterInfo {
+    let igpu = crate::AdapterInfo {
         device_pci_bus_id: "0000:00:02.0".into(), vendor: 0x8086, device: 0x9a49,
         ..info("Intel Iris Xe", Vulkan, IntegratedGpu)
     };
-    let dgpu = wgpu::AdapterInfo {
+    let dgpu = crate::AdapterInfo {
         device_pci_bus_id: "0000:01:00.0".into(), vendor: 0x10de, device: 0x2c05,
         ..info("NVIDIA GeForce RTX 5070", Vulkan, DiscreteGpu)
     };
     let sw = info("llvmpipe", Vulkan, Cpu);
-    let sw_label = |a: &wgpu::AdapterInfo| is_software_info(a).then(|| a.name.clone());
+    let sw_label = |a: &crate::AdapterInfo| is_software_info(a).then(|| a.name.clone());
     let mk_enum = |u0: bool, u1: bool| {
         let (a0, a1, a2) = (igpu.clone(), dgpu.clone(), sw.clone());
         move || (vec![a0.clone(), a1.clone(), a2.clone()], vec![(a0.clone(), u0), (a1.clone(), u1), (a2.clone(), true)])

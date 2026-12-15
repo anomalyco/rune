@@ -566,6 +566,11 @@ impl VulkanAdapter {
         if vk_features.texture_compression_astc_ldr == vk::TRUE {
             features |= Features::TEXTURE_COMPRESSION_ASTC;
         }
+        if supported_extensions.iter().any(|e| e.as_c_str() == ext::external_memory_dma_buf::NAME)
+            && supported_extensions.iter().any(|e| e.as_c_str() == khr::external_memory_fd::NAME)
+        {
+            features |= Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+        }
         features |= Features::PIPELINE_CACHE;
 
         Ok(Some(Self {

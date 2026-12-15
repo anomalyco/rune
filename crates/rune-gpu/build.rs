@@ -27,6 +27,7 @@ fn main() {
     let has_webgl = std::env::var_os("CARGO_FEATURE_WEBGL").is_some();
     let has_test_gpu_noop = std::env::var_os("CARGO_FEATURE_TEST_GPU_NOOP").is_some();
     let has_metal_backend = std::env::var_os("CARGO_FEATURE_METAL_BACKEND").is_some();
+    let has_wgpu_metal_fallback = std::env::var_os("CARGO_FEATURE_WGPU_METAL_FALLBACK").is_some();
 
     if is_wasm32_unknown {
         if has_webgl {
@@ -39,6 +40,8 @@ fn main() {
     } else if target_vendor.as_deref().is_some_and(|v| v == "apple") {
         if has_metal_backend {
             println!("cargo::rustc-cfg=direct_metal");
+        } else if has_wgpu_metal_fallback {
+            println!("cargo::rustc-cfg=wgpu_backend");
         } else {
             println!("cargo::rustc-cfg=direct_noop");
         }

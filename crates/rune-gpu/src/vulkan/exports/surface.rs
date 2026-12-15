@@ -87,37 +87,40 @@ impl Queue {
 
     pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
         let mut cbs: Vec<_> = command_buffers.into_iter().filter_map(|cb| cb.raw).collect();
-        // P1-1: use the device-shared `active_surface` slot so the application's Queue waits on
-        // the swapchain acquire semaphore BEFORE rendering and transitions directly from the
-        // rendered layout to `PRESENT_SRC_KHR` (never from `UNDEFINED`).
-        let active_slot = self
-            .0
-            .shared
-            .active_surface
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(slot) = active_slot {
-            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(st) = guard.as_mut() {
-                let raw_img = st.raw_image();
-                let rendered_layout = cbs
-                    .iter()
-                    .rev()
-                    .flat_map(|cb| cb.uses.image_transitions.iter().rev())
-                    .find(|tr| tr.texture.raw() == raw_img)
-                    .map(|tr| tr.final_state.layout);
-                if let Some(layout) = rendered_layout {
-                    st.generation.set_image_layout(st.index, layout);
-                }
-                if let Ok(mut present_enc) = super::super::command::VulkanCommandEncoder::new(&self.0.shared) {
-                    if present_enc.transition_surface_for_present(st).is_ok() {
-                        if let Ok(present_cb) = present_enc.finish() {
-                            cbs.push(present_cb);
+        // P0-2: ONLY attach swapchain acquire/present sync when the submitted command buffers
+        // actually touch that exact swapchain `VkImage` — intervening uploads or other windows'
+        // submits never steal or prematurely signal an acquired swapchain frame.
+        let matched_slots = take_matching_active_surfaces(&self.0.shared.active_surfaces, &cbs);
+        if !matched_slots.is_empty() {
+            let mut guards: Vec<_> = matched_slots
+                .iter()
+                .map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()))
+                .collect();
+            let mut targets: Vec<&mut super::super::swapchain::VulkanSurfaceTexture> = guards
+                .iter_mut()
+                .filter_map(|g| g.as_mut())
+                .collect();
+            if !targets.is_empty() {
+                for st in targets.iter_mut() {
+                    let raw_img = st.raw_image();
+                    let rendered_layout = cbs
+                        .iter()
+                        .rev()
+                        .flat_map(|cb| cb.uses.image_transitions.iter().rev())
+                        .find(|tr| tr.texture.raw() == raw_img)
+                        .map(|tr| tr.final_state.layout);
+                    if let Some(layout) = rendered_layout {
+                        st.generation.set_image_layout(st.index, layout);
+                    }
+                    if let Ok(mut present_enc) = super::super::command::VulkanCommandEncoder::new(&self.0.shared) {
+                        if present_enc.transition_surface_for_present(st).is_ok() {
+                            if let Ok(present_cb) = present_enc.finish() {
+                                cbs.push(present_cb);
+                            }
                         }
                     }
                 }
-                return match self.0.submit_for_surface(cbs, st) {
+                return match self.0.submit_for_surfaces(cbs, &mut targets) {
                     Ok(serial) => SubmissionIndex::new(serial),
                     Err(err) => {
                         resources::report_vk_error(&self.0.shared.error_hub, &err);
@@ -173,13 +176,9 @@ impl SurfaceInner {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|(d, _)| d.clone());
-        if let Some(dev) = bound_dev {
-            let mut active = dev.shared.active_surface.lock().unwrap_or_else(|e| e.into_inner());
-            if let (Some(cur), Some(slot)) = (active.as_ref(), live.as_ref()) {
-                if Arc::ptr_eq(cur, slot) {
-                    *active = None;
-                }
-            }
+        if let (Some(dev), Some(slot)) = (bound_dev, live.as_ref()) {
+            let mut active = dev.shared.active_surfaces.lock().unwrap_or_else(|e| e.into_inner());
+            active.retain(|_, cur| !Arc::ptr_eq(cur, slot));
         }
         if let Some(slot) = live {
             if let Some(st) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -223,8 +222,38 @@ impl fmt::Debug for SurfaceTexture {
     }
 }
 
+pub(crate) fn take_matching_active_surfaces(
+    active_surfaces: &Mutex<std::collections::HashMap<ash::vk::Image, SharedFrameSlot>>,
+    cbs: &[super::super::command::VulkanCommandBuffer],
+) -> Vec<SharedFrameSlot> {
+    let mut map = active_surfaces.lock().unwrap_or_else(|e| e.into_inner());
+    if map.is_empty() {
+        return Vec::new();
+    }
+    let mut matched = Vec::new();
+    for cb in cbs {
+        for &img in &cb.uses.touched_images {
+            if let Some(slot) = map.remove(&img) {
+                matched.push(slot);
+            }
+        }
+        for tr in &cb.uses.image_transitions {
+            if let Some(slot) = map.remove(&tr.texture.raw()) {
+                matched.push(slot);
+            }
+        }
+    }
+    matched
+}
+
 impl SurfaceTexture {
     pub fn present(self) {
+        self.device
+            .shared
+            .active_surfaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, cur| !Arc::ptr_eq(cur, &self.raw));
         let taken = self.raw.lock().unwrap_or_else(|e| e.into_inner()).take();
         if self.inner.swapchain_gen.load(Ordering::Acquire) != self.swapchain_gen {
             if let Some(st) = taken {
@@ -267,6 +296,12 @@ impl SurfaceTexture {
 
 impl Drop for SurfaceTexture {
     fn drop(&mut self) {
+        self.device
+            .shared
+            .active_surfaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, cur| !Arc::ptr_eq(cur, &self.raw));
         let taken = self.raw.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(st) = taken {
             if let Some(surf) = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -459,11 +494,12 @@ impl<'window> Surface<'window> {
                 let shared_st: SharedFrameSlot = Arc::new(Mutex::new(Some(st)));
                 *self.inner.live_frame.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Arc::clone(&shared_st));
-                *device
+                device
                     .shared
-                    .active_surface
+                    .active_surfaces
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&shared_st));
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(tex.raw(), Arc::clone(&shared_st));
                 let hub = Arc::clone(&device.shared.error_hub);
                 let wrapped = SurfaceTexture {
                     texture: Texture::valid(tex, Arc::clone(&hub)),
