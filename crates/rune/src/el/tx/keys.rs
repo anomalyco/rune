@@ -343,6 +343,22 @@ impl Tx {
         snap.matches(key).then(|| snap.at_visual_edge(top))
     }
 
+    /// Caret line `[x, y, w, h]` in window points of the currently focused mounted non-secure
+    /// text field when it matches `key` (bare key, full path, or keyed path suffix), read
+    /// synchronously during key dispatch.
+    ///
+    /// Matches [`Cx::caret`](crate::Cx::caret) (accounting for scroll, single-line horizontal
+    /// scroll, IME preedit, and [`El::text_geometry`](crate::El::text_geometry)), and stays
+    /// available at the active focus byte even while a non-empty selection is active (such as
+    /// `Shift+Up` / `Shift+Down`). Returns `None` when `key` is empty, does not match the
+    /// focused field, is secure, is not yet laid out, or is read outside key dispatch. Pair with
+    /// [`Tx::text_offset_on_edge_line`](crate::Tx::text_offset_on_edge_line) to preserve the
+    /// caret column across sibling text fields in one commit.
+    pub fn input_caret(&self, key: &str) -> Option<[f32; 4]> {
+        let snap = self.cold()?.input_visual.as_deref()?;
+        snap.matches(key).then_some(snap.caret_rect).flatten()
+    }
+
     pub(crate) fn replace_input_visual(
         &mut self,
         snapshot: Option<std::rc::Rc<InputVisualSnapshot>>,
@@ -365,6 +381,7 @@ pub(crate) struct InputVisualSnapshot {
     pub(crate) source: InputVisualSource,
     pub(crate) caret: usize,
     pub(crate) affinity: crate::text::Affinity,
+    pub(crate) caret_rect: Option<[f32; 4]>,
 }
 
 #[derive(Clone)]
@@ -380,6 +397,7 @@ impl std::fmt::Debug for InputVisualSnapshot {
             .field("key", &self.key)
             .field("caret", &self.caret)
             .field("affinity", &self.affinity)
+            .field("caret_rect", &self.caret_rect)
             .finish_non_exhaustive()
     }
 }

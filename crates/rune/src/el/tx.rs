@@ -40,7 +40,7 @@ pub(crate) use elements::GpuResourcesRead;
 pub(crate) use focus::{FocusAsk, MenuReturnFocusOp, SelectRequest};
 pub(crate) use pick::{
     AnchorReadFn, ElementsReadFn, FrameDamageReadFn, LayoutReadFn, PickFn, PickRead, PickStackFn,
-    PresentedReadFn, ScrollOffsetReadFn, TextLineFn, TextOffsetFn,
+    PresentedReadFn, ScrollOffsetReadFn, TextHitFn, TextLineFn, TextOffsetFn,
 };
 pub(crate) use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
 pub(crate) use keymap::{KeymapSnapshot, KeymapTxOp};
