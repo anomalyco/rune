@@ -19,6 +19,7 @@ mod skip;
 
 pub(super) use buf::SpokenCache;
 use buf::{CachedNode, WalkBuf, remap_slot};
+pub(crate) use hash::input_focus_hash_impl;
 pub(super) use hash::{A11yGauge, target_cap};
 use hash::{InhState, clear_cap, input_focus_hash, live_geom_hash, shrink_vec, vec_bytes};
 

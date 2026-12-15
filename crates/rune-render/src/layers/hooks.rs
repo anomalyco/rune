@@ -14,7 +14,6 @@ use std::sync::OnceLock;
 use super::Layers;
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-hooks")))]
 use crate::breaker;
-#[cfg(not(target_arch = "wasm32"))]
 use crate::layer_blur;
 use crate::{ActivePass, Atlas, EffectBackdropHook, Instance, Renderer, backdrop_blur};
 
@@ -85,6 +84,10 @@ pub(crate) struct LayerEffectsHooks {
     pub(crate) layer_step_at: fn(&Layers, u32) -> Option<backdrop_blur::LayerStep>,
     #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
     pub(crate) precheck_layer_features: fn(&mut Renderer, &wgpu::Device, &[Instance]),
+    pub(crate) new_layer_blur_uncached:
+        fn(&wgpu::Device, wgpu::TextureFormat) -> layer_blur::Pipeline,
+    pub(crate) build_blur_atlas_pipelines: fn(&mut Renderer, &wgpu::Device),
+    pub(crate) clear_blur_atlas_all: fn(&mut Layers),
     pub(crate) prewarm_layer_blur_for_cache: fn(&mut Renderer, &wgpu::Device),
     pub(crate) prewarm_blur_atlas_for_cache: fn(&mut Renderer, &wgpu::Device, bool),
     #[cfg(not(target_arch = "wasm32"))]
@@ -177,6 +180,9 @@ fn register_layer_effects_cold() {
             layer_step_at: Layers::layer_step_at_impl,
             #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
             precheck_layer_features: Renderer::precheck_layer_features_impl,
+            new_layer_blur_uncached: layer_blur::Pipeline::new_uncached_inner,
+            build_blur_atlas_pipelines: Renderer::build_blur_atlas_pipelines_impl,
+            clear_blur_atlas_all: clear_blur_atlas_all_impl,
             prewarm_layer_blur_for_cache: Renderer::prewarm_layer_blur_for_cache_impl,
             prewarm_blur_atlas_for_cache: Renderer::prewarm_blur_atlas_for_cache_impl,
             #[cfg(not(target_arch = "wasm32"))]
@@ -201,6 +207,10 @@ fn ensure_cutout_format_impl(
     if let Some(c) = &mut renderer.layers.cutout {
         c.ensure_for_format(device, format);
     }
+}
+
+fn clear_blur_atlas_all_impl(layers: &mut Layers) {
+    layers.blur_atlas.clear_all();
 }
 
 /// Returns the registered layer-effects hooks, or `None` if no layer/effect entrypoint has run.

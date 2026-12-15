@@ -33,6 +33,8 @@ use stamp::{Stamp, StampKey};
 
 #[cfg(test)]
 pub(crate) use cache::A11yWalkStats;
+pub(crate) use cache::input_focus_hash_impl;
+pub(crate) use stamp::focused_input_hash_impl;
 pub(super) use scroll::is_transform_container;
 pub(super) use update::update_with_revision;
 pub(crate) use walk::virtual_set_pos;

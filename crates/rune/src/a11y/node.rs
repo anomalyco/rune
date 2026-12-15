@@ -307,42 +307,16 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
         n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)).hash(&mut h);
     }
     if let Some(input) = n.input.as_deref() {
-        let e = &input.edit;
-        if !secure {
-            if long_key.is_none() || e.preedit().is_some() {
-                if long_field {
-                    // During IME composition on a long field, `t.display_str` owns the spliced text and
-                    // `long_key` already hashed it; only hash `e.text.len()` + preedit metadata.
-                    e.text.len().hash(&mut h);
-                } else {
-                    let mut eh = rustc_hash::FxHasher::default();
-                    e.text.hash(&mut eh);
-                    let e_hash = eh.finish();
-                    e_hash.hash(&mut h);
-                    text_content_hash = mix(text_content_hash, e_hash);
-                }
-            }
-            (e.anchor, e.focus, e.preedit().map(|p| (p.0.len(), p.1))).hash(&mut h);
-            if e.has_concealed() { e.concealed().hash(&mut h); }
-            if e.has_replacements() { e.replacements().hash(&mut h); }
-            if !long_field {
-                view.input_scroll(&n.path).map(f32::to_bits).hash(&mut h);
-            }
-            input.spellcheck.hash(&mut h);
-            if input.spellcheck && !long_field {
-                input.spellcheck_skip.hash(&mut h);
-                crate::runtime::hooks::spell_revision().hash(&mut h);
-                if e.focused {
-                    view.spell_pause_caret(&n.path, e.range()).hash(&mut h);
-                }
-                if !e.is_plain() {
-                    for (r, _) in e.pills() {
-                        (r.start, r.end).hash(&mut h);
-                    }
-                }
-            }
-        }
-        (e.focused, &input.placeholder, input.single_line, input.access.is_some(), view.is_node_read_only(i)).hash(&mut h);
+        crate::runtime::hooks::a11y_hash_input_node_print(
+            view,
+            i,
+            input,
+            secure,
+            long_field,
+            long_key.is_some(),
+            &mut h,
+            &mut text_content_hash,
+        );
     }
     let handlers = n.handlers.get();
     (handlers.is_some_and(|h| h.on_press.is_some()), handlers.is_some_and(|h| h.on_secondary_press.is_some()),
@@ -398,6 +372,60 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
     (h.finish(), sub_print)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hash_input_node_print_impl(
+    view: SemanticView<'_>,
+    i: usize,
+    input: &crate::el::InputSpec,
+    secure: bool,
+    long_field: bool,
+    has_long_key: bool,
+    h: &mut rustc_hash::FxHasher,
+    text_content_hash: &mut u64,
+) {
+    let n = &view.nodes()[i];
+    let e = &input.edit;
+    if !secure {
+        if !has_long_key || e.preedit().is_some() {
+            if long_field {
+                // During IME composition on a long field, `t.display_str` owns the spliced text and
+                // `long_key` already hashed it; only hash `e.text.len()` + preedit metadata.
+                e.text.len().hash(h);
+            } else {
+                let mut eh = rustc_hash::FxHasher::default();
+                e.text.hash(&mut eh);
+                let e_hash = eh.finish();
+                e_hash.hash(h);
+                *text_content_hash = mix(*text_content_hash, e_hash);
+            }
+        }
+        (e.anchor, e.focus, e.preedit().map(|p| (p.0.len(), p.1))).hash(h);
+        if e.has_concealed() { e.concealed().hash(h); }
+        if e.has_replacements() { e.replacements().hash(h); }
+        if !long_field {
+            view.input_scroll(&n.path).map(f32::to_bits).hash(h);
+        }
+        input.spellcheck.hash(h);
+        if input.spellcheck && !long_field {
+            input.spellcheck_skip.hash(h);
+            crate::runtime::hooks::spell_revision().hash(h);
+            if e.focused {
+                view.spell_pause_caret(&n.path, e.range()).hash(h);
+            }
+            if !e.is_plain() {
+                for (r, _) in e.pills() {
+                    (r.start, r.end).hash(h);
+                }
+            }
+        }
+    }
+    (e.focused, &input.placeholder, input.single_line, input.access.is_some(), view.is_node_read_only(i)).hash(h);
+}
+
+pub(crate) fn hash_input_text_impl(input: &crate::el::InputSpec, h: &mut rustc_hash::FxHasher) {
+    input.edit.text.hash(h);
+}
+
 /// Signature of a live region's spoken content and politeness (`Polite` or `Assertive`),
 /// independent of layout geometry. `None` when the element is not an active live root.
 pub(super) fn live_sig(view: SemanticView<'_>, i: usize, content_print: u64, rels: &Relations<'_>) -> Option<u64> {
@@ -416,7 +444,7 @@ pub(super) fn live_sig(view: SemanticView<'_>, i: usize, content_print: u64, rel
     }
     if !secure {
         if let Some(input) = n.input.as_deref() {
-            input.edit.text.hash(&mut h);
+            crate::runtime::hooks::a11y_hash_input_text(input, &mut h);
         } else if let Some(t) = n.text_spec() {
             text::spoken_text(t).hash(&mut h);
         }

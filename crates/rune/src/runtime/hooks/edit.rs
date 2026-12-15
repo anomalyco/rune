@@ -11,7 +11,19 @@
 //! `field_menu.rs` (including its `PopupMenu` root), `paint/content/text/field.rs`, host IME
 //! dispatch, and `a11y` edit/spelling paths automatically with zero feature-flag friction.
 
+mod a11y;
 mod runtime;
+
+pub(in crate::runtime) use a11y::{
+    InputPrepFlags, input_prep_flags, placeholder_measure_key, prepare_secure_input_text,
+};
+pub(crate) use a11y::{
+    a11y_field_display_selection, a11y_field_select_bytes, a11y_field_selection,
+    a11y_focused_input_hash, a11y_hash_input_line_cache, a11y_hash_input_node_print,
+    a11y_hash_input_text, a11y_input_drawn_len, a11y_input_drawn_text, a11y_input_focus_hash,
+    a11y_input_props, a11y_long_field_build_lines_box, a11y_long_field_lines_box_print,
+    a11y_uses_long_field,
+};
 
 use super::{HookSlot, register_selection};
 use crate::KeyEvent;
@@ -226,6 +238,42 @@ pub(crate) struct EditHooks {
         fn(&str, Vec<Line>, &[(usize, usize)], usize) -> Vec<Line>,
     pub(crate) a11y_split_lines_for_spelling_with:
         fn(Option<&str>, Vec<Line>, &[(usize, usize)], usize, bool) -> Vec<Line>,
+    pub(crate) a11y_field_select_bytes: fn(&InputSpec, usize, usize) -> (usize, usize),
+    pub(crate) a11y_hash_input_node_print: fn(
+        SemanticView<'_>,
+        usize,
+        &InputSpec,
+        bool,
+        bool,
+        bool,
+        &mut rustc_hash::FxHasher,
+        &mut u64,
+    ),
+    pub(crate) a11y_hash_input_text: fn(&InputSpec, &mut rustc_hash::FxHasher),
+    pub(crate) a11y_field_selection:
+        fn(SemanticView<'_>, usize, &str, &[Line]) -> Option<accesskit::TextSelection>,
+    pub(crate) a11y_field_display_selection: fn(&InputSpec, bool) -> Option<(usize, usize)>,
+    pub(crate) a11y_input_drawn_text: for<'a> fn(&'a InputSpec) -> std::borrow::Cow<'a, str>,
+    pub(crate) a11y_input_drawn_len:
+        fn(Option<&crate::el::TextSpec>, &InputSpec) -> Option<usize>,
+    pub(crate) a11y_input_props: fn(SemanticView<'_>, usize, &InputSpec, &mut accesskit::Node),
+    pub(crate) a11y_uses_long_field: fn(SemanticView<'_>, usize) -> bool,
+    pub(crate) a11y_long_field_lines_box_print:
+        fn(SemanticView<'_>, usize, &crate::a11y::tree::Walk) -> u64,
+    pub(crate) a11y_long_field_build_lines_box:
+        fn(
+            SemanticView<'_>,
+            usize,
+            &crate::a11y::tree::Walk,
+        ) -> Vec<(accesskit::NodeId, accesskit::Node)>,
+    pub(crate) a11y_hash_input_line_cache:
+        fn(SemanticView<'_>, usize, &InputSpec, &mut rustc_hash::FxHasher),
+    pub(crate) a11y_focused_input_hash: fn(SemanticView<'_>) -> u64,
+    pub(crate) a11y_input_focus_hash:
+        fn(SemanticView<'_>, &crate::runtime::types::Node) -> u64,
+    pub(in crate::runtime) input_prep_flags: fn(&InputSpec) -> InputPrepFlags,
+    pub(in crate::runtime) prepare_secure_input_text: fn(&mut crate::el::TextSpec, &InputSpec),
+    pub(in crate::runtime) placeholder_measure_key: fn(&InputSpec, &crate::el::TextSpec, f32) -> u64,
 }
 
 static EDIT_HOOK: HookSlot<EditHooks> = HookSlot::new();
@@ -331,6 +379,23 @@ fn register_edit_cold() {
         a11y_field_display_misspelled_in_bands: crate::a11y::text::field_display_misspelled_in_bands,
         a11y_split_lines_for_spelling: crate::a11y::text::split_lines_for_spelling,
         a11y_split_lines_for_spelling_with: crate::a11y::text::split_lines_for_spelling_with,
+        a11y_field_select_bytes: crate::a11y::actions::field_select_bytes_impl,
+        a11y_hash_input_node_print: crate::a11y::node::hash_input_node_print_impl,
+        a11y_hash_input_text: crate::a11y::node::hash_input_text_impl,
+        a11y_field_selection: crate::a11y::text::field_selection_impl,
+        a11y_field_display_selection: crate::a11y::text::field_display_selection_impl,
+        a11y_input_drawn_text: crate::a11y::text::input_drawn_text_impl,
+        a11y_input_drawn_len: crate::a11y::text::input_drawn_len_impl,
+        a11y_input_props: crate::a11y::text::input_props_impl,
+        a11y_uses_long_field: crate::a11y::text::uses_long_field_impl,
+        a11y_long_field_lines_box_print: crate::a11y::text::lines_box_print_impl,
+        a11y_long_field_build_lines_box: crate::a11y::text::build_lines_box_impl,
+        a11y_hash_input_line_cache: crate::a11y::text::hash_input_line_cache_impl,
+        a11y_focused_input_hash: crate::a11y::tree::focused_input_hash_impl,
+        a11y_input_focus_hash: crate::a11y::tree::input_focus_hash_impl,
+        input_prep_flags: a11y::input_prep_flags_impl,
+        prepare_secure_input_text: a11y::prepare_secure_input_text_impl,
+        placeholder_measure_key: a11y::placeholder_measure_key_impl,
     });
 }
 

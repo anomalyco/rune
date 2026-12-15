@@ -282,7 +282,8 @@ pub(crate) type DropTextFn = Rc<dyn Fn(crate::states::States<'_>, &str, &mut Tx)
 /// [`El::accepts_files`], [`El::accepts_drag`], [`El::drop_feedback`], [`El::on_drop_hover`],
 /// [`El::on_drop_move`], [`El::on_drop_rejected`], [`El::on_drop_rejected_file_handles`],
 /// [`El::on_drop_rejected_hover`], [`El::on_drop_hover_within`] and [`El::on_drop_move_within`].
-#[derive(Clone, Default)]
+#[derive(Clone)]
+#[cfg_attr(not(target_os = "macos"), derive(Default))]
 pub(crate) struct DropSpec {
     pub on_drop: Option<DropFilesFn>,
     pub on_drop_handles: Option<DropFileHandlesFn>,
@@ -303,7 +304,6 @@ pub(crate) type AcceptsDragFn = Rc<dyn Fn(StatesRef<'_>, &[std::path::PathBuf]) 
 pub(crate) type DropFeedbackFn = Rc<dyn Fn(StatesRef<'_>, &DropInfo<'_>) -> DropFeedback>;
 pub(crate) type DropHoverFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx)>;
 pub(crate) type DropMoveFn = Rc<dyn Fn(crate::states::States<'_>, PointerEvent, &mut Tx)>;
-
 impl DropSpec {
     /// Whether this element accepts desktop path-backed file drops (either [`El::on_drop_files`]
     /// or [`El::on_drop_file_handles`]).
@@ -755,5 +755,27 @@ impl Tx {
     /// the next drag enters. Calling this for a non-`Ask` drop or a stale `id` is a no-op.
     pub fn finish_drop(&mut self, id: FileDragId, operation: Option<DragOperation>) {
         self.cold_mut().drop_finishes.push((id, operation));
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Default for DropSpec {
+    fn default() -> Self {
+        crate::clipboard::register_tiff_to_png();
+        Self {
+            on_drop: None,
+            on_drop_handles: None,
+            on_drop_text: None,
+            accepts: None,
+            accepts_drag: None,
+            feedback: None,
+            on_hover: None,
+            on_reject: None,
+            on_reject_handles: None,
+            on_reject_hover: None,
+            on_move: None,
+            on_hover_within: None,
+            on_move_within: None,
+        }
     }
 }
