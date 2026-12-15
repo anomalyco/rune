@@ -300,6 +300,74 @@ source = "{git(MIRROR, REV)}"
         )
         self.assertEqual(check(app(), RUNE, locked), [])
 
+    def test_malformed_semver_fails_closed(self):
+        for malformed in ("1.bad.0", "1.2.3.4", "1.2"):
+            with self.subTest(version=malformed):
+                locked = lock(
+                    ("rune", "0.0.0", git()),
+                    ("winit", "0.30.13", git()),
+                    ("winit", malformed, CRATES_IO),
+                )
+                problems = check(app(), RUNE, locked)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(f"winit {malformed} resolves from crates.io", problems[0])
+
+    def test_lookalike_crates_io_registry_not_misclassified_or_trusted(self):
+        lookalike = "sparse+https://index.crates.io.example.org/"
+        only_lookalike = lock(
+            ("rune", "0.0.0", git()),
+            ("winit", "0.30.13", git()),
+            ("naga", "27.0.1", lookalike),
+        )
+        self.assertEqual(check(app(), RUNE, only_lookalike), [])
+
+        masked_attempt = lock(
+            ("rune", "0.0.0", git()),
+            ("winit", "0.30.13", git()),
+            ("naga", "27.0.1", lookalike),
+            ("naga", "26.0.0", CRATES_IO),
+        )
+        problems = check(app(), RUNE, masked_attempt)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("naga 26.0.0 resolves from crates.io", problems[0])
+
+    def test_unrelated_git_and_private_registry_not_trusted_as_rune_patch(self):
+        other_git = git("https://github.com/example/other-naga", "f9882cf1c1664081cef8e5a5d6fa678fed800b97")
+        private_reg = "registry+https://registry.example.org/index"
+        for source in (other_git, private_reg):
+            with self.subTest(kind="active", source=source):
+                locked = lock(
+                    ("rune", "0.0.0", git()),
+                    ("winit", "0.30.13", git()),
+                    ("naga", "27.0.1", source),
+                    ("naga", "26.0.0", CRATES_IO),
+                )
+                problems = check(app(), RUNE, locked)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("naga 26.0.0 resolves from crates.io", problems[0])
+            with self.subTest(kind="unused", source=source):
+                locked = lock(
+                    ("rune", "0.0.0", git()),
+                    ("winit", "0.30.13", git()),
+                    ("naga", "27.0.2", CRATES_IO),
+                    unused=[("naga", "27.0.1", source)],
+                )
+                problems = check(app(), RUNE, locked)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("naga 27.0.2 resolves from crates.io", problems[0])
+                self.assertNotIn("--precise", problems[0])
+
+        # Local path patches (absent source) still count as valid Rune patches.
+        path_unused = lock(
+            ("rune", "0.0.0", git()),
+            ("winit", "0.30.13", git()),
+            ("naga", "27.0.2", CRATES_IO),
+            unused=[("naga", "27.0.1", None)],
+        )
+        problems = check(app(), RUNE, path_unused)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("cargo update -p naga --precise 27.0.1", problems[0])
+
     def test_readme_patch_lists_match_root_cargo_toml(self):
         repo_root = Path(__file__).resolve().parent.parent
         root_manifest = tomllib.loads((repo_root / "Cargo.toml").read_text(encoding="utf-8"))

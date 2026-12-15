@@ -10,8 +10,24 @@ use super::{norm_url, rev_matches, toml_err};
 
 /// Returns true for a package that came from crates.io instead of a patch source.
 fn is_crates_io_source(source: &str) -> bool {
-    source.starts_with("registry+https://github.com/rust-lang/crates.io-index")
-        || source.starts_with("sparse+https://index.crates.io")
+    matches!(
+        source.trim_end_matches('/'),
+        "registry+https://github.com/rust-lang/crates.io-index"
+            | "sparse+https://index.crates.io"
+    )
+}
+
+/// Extracts and normalizes the base repository URL from a `git+...` lockfile source.
+fn git_source_base_url(source: &str) -> Option<&str> {
+    let rest = source.strip_prefix("git+")?;
+    let url_part = rest.split_once('#').map_or(rest, |(u, _)| u);
+    let base_url = url_part.split_once('?').map_or(url_part, |(b, _)| b);
+    Some(norm_url(base_url))
+}
+
+/// Returns true when `source` belongs to Rune's configured git URL or a local path patch.
+fn is_rune_patch_source(source: &str, urls: &BTreeSet<String>) -> bool {
+    source.is_empty() || git_source_base_url(source).is_some_and(|url| urls.contains(url))
 }
 
 /// The crates.io versions of a required-patch crate that its patch should have replaced.
@@ -43,10 +59,13 @@ fn semver_compatible(a: &str, b: &str) -> bool {
 
 fn semver_compat_key(version: &str) -> Option<(u64, u64, u64)> {
     let core = version.split_once(['-', '+']).map_or(version, |(c, _)| c);
-    let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
-    let major = parts.next().flatten()?;
-    let minor = parts.next().flatten().unwrap_or(0);
-    let patch = parts.next().flatten().unwrap_or(0);
+    let mut parts = core.split('.');
+    let major = parse_semver_part(parts.next()?)?;
+    let minor = parse_semver_part(parts.next()?)?;
+    let patch = parse_semver_part(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
     Some(if major > 0 {
         (major, 0, 0)
     } else if minor > 0 {
@@ -54,6 +73,13 @@ fn semver_compat_key(version: &str) -> Option<(u64, u64, u64)> {
     } else {
         (0, 0, patch)
     })
+}
+
+fn parse_semver_part(part: &str) -> Option<u64> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u64>().ok()
 }
 
 pub(super) fn check_lock(
@@ -85,12 +111,11 @@ pub(super) fn check_lock(
             let source = pkg.get("source").and_then(Item::as_str).unwrap_or("");
             if !name.is_empty() && required_patches.contains(name) {
                 let version = pkg.get("version").and_then(Item::as_str).unwrap_or("");
-                let versions = if is_crates_io_source(source) {
-                    &mut registry_versions
-                } else {
-                    &mut patched_versions
-                };
-                versions.entry(name).or_default().push(version);
+                if is_crates_io_source(source) {
+                    registry_versions.entry(name).or_default().push(version);
+                } else if is_rune_patch_source(source, urls) {
+                    patched_versions.entry(name).or_default().push(version);
+                }
             }
             if let Some(rest) = source.strip_prefix("git+")
                 && let Some((url_part, commit)) = rest.split_once('#')
@@ -114,6 +139,7 @@ pub(super) fn check_lock(
                     entry.get("name").and_then(Item::as_str).unwrap_or(""),
                     entry.get("version").and_then(Item::as_str).unwrap_or(""),
                     entry.get("source").and_then(Item::as_str).unwrap_or(""),
+                    urls,
                     required_patches,
                     &mut unused_patch_versions,
                 );
@@ -125,6 +151,7 @@ pub(super) fn check_lock(
                         entry.get("name").and_then(Value::as_str).unwrap_or(""),
                         entry.get("version").and_then(Value::as_str).unwrap_or(""),
                         entry.get("source").and_then(Value::as_str).unwrap_or(""),
+                        urls,
                         required_patches,
                         &mut unused_patch_versions,
                     );
@@ -214,10 +241,11 @@ fn record_unused_patch<'a>(
     name: &'a str,
     version: &'a str,
     source: &str,
+    urls: &BTreeSet<String>,
     required_patches: &BTreeSet<&str>,
     unused_patch_versions: &mut BTreeMap<&'a str, Vec<&'a str>>,
 ) {
-    if !name.is_empty() && required_patches.contains(name) && !is_crates_io_source(source) {
+    if !name.is_empty() && required_patches.contains(name) && is_rune_patch_source(source, urls) {
         unused_patch_versions.entry(name).or_default().push(version);
     }
 }
