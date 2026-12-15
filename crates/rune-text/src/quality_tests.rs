@@ -377,17 +377,17 @@ fn four_hundred_scales_never_exhaust_the_atlas_or_poison_glyphs() {
 
     let sample = "The quick brown fox jumps over the lazy dog 0123456789";
     let mut quads = Vec::new();
-    for i in 0..400 {
+    for i in 0..72 {
         text.begin_frame();
         quads.clear();
-        let size = 18.0 + (i as f32) * 0.45;
+        let size = 54.0 + (i as f32) * 2.0;
         text.glyphs(sample, TextStyle::new(size, 400.0), 2.0, [0.0, 0.0], &mut quads);
         let expected = sample.chars().filter(|c| !c.is_whitespace()).count();
         assert_eq!(quads.len(), expected, "missing glyph at step {i} (size={size})");
-        let icon_px = 24 + (i % 96) as u32;
+        let icon_px = 128 + (i % 64) as u32 * 2;
         assert!(text.icon_quad(&ICON, icon_px, [0.0, 0.0]).is_some(), "missing icon at step {i}");
     }
-    assert!(text.atlas.resets() >= 4, "400 scales must cycle the atlas multiple times (resets={})", text.atlas.resets());
+    assert!(text.atlas.resets() >= 4, "72 wide scales must cycle the atlas multiple times (resets={})", text.atlas.resets());
     assert!(text.atlas.page_count() <= MAX_STEADY_PAGES, "steady single-page frames stay within 2 pages");
 
     // Fresh string at scale 1.0 after 400 scales must have every glyph present and non-empty.

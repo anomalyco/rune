@@ -315,7 +315,7 @@ impl Gpu {
     pub(crate) fn for_headless_setup<T>(
         wanted: rune_gpu::Features,
         setup: impl FnMut(&Gpu) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(Gpu, T), SurfaceSetupError> {
+    ) -> Result<(std::sync::Arc<Gpu>, T), SurfaceSetupError> {
         Self::for_headless_setup_with_policy(wanted, true, setup)
     }
 
@@ -327,9 +327,66 @@ impl Gpu {
         wanted: rune_gpu::Features,
         allow_software_gl: bool,
         mut setup: impl FnMut(&Gpu) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(Gpu, T), SurfaceSetupError> {
+    ) -> Result<(std::sync::Arc<Gpu>, T), SurfaceSetupError> {
         if let Some(err) = apple_unavailable_backend_error() {
             return Err(err);
+        }
+        #[cfg(test)]
+        if wanted.is_empty() {
+            use std::sync::{Arc, Mutex};
+            static SHARED_TEST_HEADLESS_GPU: Mutex<Option<Arc<Gpu>>> = Mutex::new(None);
+            static SHARED_TEST_HEADLESS_INIT: Mutex<()> = Mutex::new(());
+            let compatible = |gpu: &Arc<Gpu>| {
+                !gpu.is_lost()
+                    && (allow_software_gl
+                        || gpu.backend() != rune_gpu::Backend::Gl
+                        || !crate::gpu::pick::is_software_info(&gpu.adapter.get_info()))
+            };
+            let take_cached = || {
+                SHARED_TEST_HEADLESS_GPU
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .filter(|gpu| compatible(gpu))
+                    .cloned()
+            };
+            if let Some(gpu) = take_cached() {
+                let value = setup(&gpu)?;
+                return Ok((gpu, value));
+            }
+            let _init_guard = SHARED_TEST_HEADLESS_INIT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(gpu) = take_cached() {
+                drop(_init_guard);
+                let value = setup(&gpu)?;
+                return Ok((gpu, value));
+            }
+            let instance = Self::instance_for(wanted);
+            let fallback = Self::instance_fallback_with_policy(&instance, allow_software_gl);
+            let (gpu, (), value) = Self::try_setup_on_with_fallback_inner(
+                instance,
+                (),
+                None,
+                false,
+                wanted,
+                false,
+                allow_software_gl,
+                |_| Ok(()),
+                fallback,
+                |_| None,
+                |gpu, _| setup(gpu),
+            )?;
+            let gpu = Arc::new(gpu);
+            if !gpu.is_lost() {
+                let mut slot = SHARED_TEST_HEADLESS_GPU
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if slot.as_ref().is_none_or(|existing| existing.is_lost()) {
+                    *slot = Some(Arc::clone(&gpu));
+                }
+            }
+            return Ok((gpu, value));
         }
         let instance = Self::instance_for(wanted);
         let fallback = Self::instance_fallback_with_policy(&instance, allow_software_gl);
@@ -346,7 +403,7 @@ impl Gpu {
             |_| None,
             |gpu, _| setup(gpu),
         )?;
-        Ok((gpu, value))
+        Ok((std::sync::Arc::new(gpu), value))
     }
 
     /// Picks a software adapter (`DeviceType::Cpu`, e.g. DX12 WARP on Windows) for repeated
@@ -515,7 +572,7 @@ impl Gpu {
     pub(crate) fn for_headless_setup<T>(
         _: rune_gpu::Features,
         _: impl FnMut(&Gpu) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(Gpu, T), SurfaceSetupError> {
+    ) -> Result<(std::sync::Arc<Gpu>, T), SurfaceSetupError> {
         Err(SurfaceSetupError {
             kind: rune_gpu::fallback::Failure::DeviceCreate,
             message: "synchronous GPU initialization is unsupported on web; use App::run".into(),
@@ -527,7 +584,7 @@ impl Gpu {
         wanted: rune_gpu::Features,
         _allow_software_gl: bool,
         setup: impl FnMut(&Gpu) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(Gpu, T), SurfaceSetupError> {
+    ) -> Result<(std::sync::Arc<Gpu>, T), SurfaceSetupError> {
         Self::for_headless_setup(wanted, setup)
     }
 }

@@ -254,11 +254,35 @@ fn compile(device: &ProtocolObject<dyn MTLDevice>, case: &Case) -> Result<usize,
 
 #[test]
 fn every_wgsl_shader_compiles_to_a_metal_library() {
-    let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let all_cases = cases();
+    let next = AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<Result<usize, String>>>> =
+        (0..all_cases.len()).map(|_| Mutex::new(None)).collect();
+    let workers = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .min(all_cases.len())
+        .max(1);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= all_cases.len() { break; }
+                    let res = compile(&device, &all_cases[i]);
+                    *results[i].lock().unwrap() = Some(res);
+                }
+            });
+        }
+    });
+
     let mut files: Vec<(&str, bool)> = Vec::new();
     let mut failures = Vec::new();
-    for case in cases() {
-        let result = compile(&device, &case);
+    for (case, slot) in all_cases.into_iter().zip(results) {
+        let result = slot.into_inner().unwrap().expect("every case compiled");
         match &result {
             Ok(n) => println!("ok    {:<26} {n} libraries", case.name),
             Err(e) => { println!("FAIL  {:<26} {e}", case.name); failures.push(case.name.clone()); }

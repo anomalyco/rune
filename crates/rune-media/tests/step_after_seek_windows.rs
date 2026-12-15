@@ -19,6 +19,7 @@ mod windows_display_step {
         what: &str,
         v: &Player,
         wake: &Arc<rune_core::live::Wake>,
+        wake_rx: &std::sync::mpsc::Receiver<()>,
         limit: Duration,
         mut pred: impl FnMut() -> bool,
     ) {
@@ -32,7 +33,8 @@ mod windows_display_step {
                 v.presented_time(),
                 v.is_seeking(),
             );
-            std::thread::sleep(Duration::from_millis(5));
+            let _ = wake_rx.recv_timeout(Duration::from_millis(10));
+            while wake_rx.try_recv().is_ok() {}
             pull(v, wake);
         }
     }
@@ -40,6 +42,7 @@ mod windows_display_step {
     fn exact_seek_and_settle(
         v: &Player,
         wake: &Arc<rune_core::live::Wake>,
+        wake_rx: &std::sync::mpsc::Receiver<()>,
         target: f64,
         expected_pts: f64,
         other_pts_time: f64,
@@ -47,13 +50,13 @@ mod windows_display_step {
         if v.presented_time().is_some_and(|p| (p - expected_pts).abs() < 1e-3) {
             v.seek(other_pts_time);
             pull(v, wake);
-            wait_until("move away before seek", v, wake, Duration::from_secs(10), || {
+            wait_until("move away before seek", v, wake, wake_rx, Duration::from_secs(10), || {
                 !v.is_seeking() && v.presented_time().is_some_and(|p| (p - expected_pts).abs() > 0.05)
             });
         }
         v.seek(target);
         pull(v, wake);
-        wait_until("seek land", v, wake, Duration::from_secs(10), || {
+        wait_until("seek land", v, wake, wake_rx, Duration::from_secs(10), || {
             !v.is_seeking() && v.presented_time().is_some_and(|p| (p - expected_pts).abs() < 1e-3)
         });
         let Some(pts) = v.presented_time() else {
@@ -71,17 +74,22 @@ mod windows_display_step {
 
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/rgbw.mp4");
         let v = Player::file(path);
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
         let pushes = Arc::new(AtomicUsize::new(0));
         let p = pushes.clone();
+        let tx_push = wake_tx.clone();
         v.surface().set_waker(Arc::new(move || {
             p.fetch_add(1, Ordering::SeqCst);
+            let _ = tx_push.send(());
         }));
-        let wake = rune_core::live::Wake::new(Arc::new(|| {}));
+        let wake = rune_core::live::Wake::new(Arc::new(move || {
+            let _ = wake_tx.send(());
+        }));
 
         // Open the real Media Foundation decoder off-screen (falls back to CPU when no window
         // presenting device is registered) and wait for frame 0 to land paused.
         pull(&v, &wake);
-        wait_until("initial frame", &v, &wake, Duration::from_secs(15), || {
+        wait_until("initial frame", &v, &wake, &wake_rx, Duration::from_secs(15), || {
             v.presented_time().is_some() && v.state() == PlayerState::Ready && !v.is_seeking()
         });
 
@@ -119,11 +127,11 @@ mod windows_display_step {
 
         for &(label, seek_t, from_pts, delta, want_pts) in cases {
             let other = if from_pts < 0.5 { 0.75 } else { 0.0 };
-            exact_seek_and_settle(&v, &wake, seek_t, from_pts, other);
+            exact_seek_and_settle(&v, &wake, &wake_rx, seek_t, from_pts, other);
             let before_pushes = pushes.load(Ordering::SeqCst);
             v.step(delta);
             pull(&v, &wake);
-            wait_until(label, &v, &wake, Duration::from_secs(10), || !v.is_seeking());
+            wait_until(label, &v, &wake, &wake_rx, Duration::from_secs(10), || !v.is_seeking());
             let got = v.presented_time().expect("presented_time after step");
             let pushed = pushes.load(Ordering::SeqCst) - before_pushes;
             assert!(
@@ -133,14 +141,14 @@ mod windows_display_step {
         }
 
         // First and last frame clamps complete without seeking or pushing a frame.
-        exact_seek_and_settle(&v, &wake, 0.06, 0.0, 0.75);
+        exact_seek_and_settle(&v, &wake, &wake_rx, 0.06, 0.0, 0.75);
         let p0 = pushes.load(Ordering::SeqCst);
         v.step(-1);
         pull(&v, &wake);
         assert!(!v.is_seeking(), "step(-1) at frame 0 must not seek");
         assert_eq!(pushes.load(Ordering::SeqCst), p0);
 
-        exact_seek_and_settle(&v, &wake, 0.93, 0.75, 0.0);
+        exact_seek_and_settle(&v, &wake, &wake_rx, 0.93, 0.75, 0.0);
         let p3 = pushes.load(Ordering::SeqCst);
         v.step(1);
         pull(&v, &wake);
@@ -148,12 +156,12 @@ mod windows_display_step {
         assert_eq!(pushes.load(Ordering::SeqCst), p3);
 
         // Consecutive steps forward and backward across all 4 frames.
-        exact_seek_and_settle(&v, &wake, 0.0, 0.0, 0.75);
+        exact_seek_and_settle(&v, &wake, &wake_rx, 0.0, 0.0, 0.75);
         for (delta, want) in [(1, 0.25), (1, 0.50), (1, 0.75), (-1, 0.50), (-1, 0.25), (-1, 0.00)] {
             let before = pushes.load(Ordering::SeqCst);
             v.step(delta);
             pull(&v, &wake);
-            wait_until("step-after-step", &v, &wake, Duration::from_secs(10), || !v.is_seeking());
+            wait_until("step-after-step", &v, &wake, &wake_rx, Duration::from_secs(10), || !v.is_seeking());
             let got = v.presented_time().expect("presented_time after step-after-step");
             let pushed = pushes.load(Ordering::SeqCst) - before;
             assert!(
@@ -163,12 +171,12 @@ mod windows_display_step {
         }
 
         // A seek arriving while a step is in flight overrides it cleanly.
-        exact_seek_and_settle(&v, &wake, 0.0, 0.0, 0.75);
+        exact_seek_and_settle(&v, &wake, &wake_rx, 0.0, 0.0, 0.75);
         v.step(1);
         pull(&v, &wake);
         v.seek(0.75);
         pull(&v, &wake);
-        wait_until("seek overrides in-flight step", &v, &wake, Duration::from_secs(10), || {
+        wait_until("seek overrides in-flight step", &v, &wake, &wake_rx, Duration::from_secs(10), || {
             !v.is_seeking() && v.presented_time().is_some_and(|p| (p - 0.75).abs() < 1e-3)
         });
     }

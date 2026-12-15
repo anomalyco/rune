@@ -282,12 +282,11 @@ fn init_gpu_and_renderer(
             Ok((gpu, renderer))
         }
         None => {
-            let (gpu, renderer) = Gpu::for_headless_setup(features, |gpu| {
+            Gpu::for_headless_setup(features, |gpu| {
                 Renderer::try_new_classified(&gpu.device, target_format)
                     .map_err(crate::render::SurfaceSetupError::from_shader)
             })
-            .map_err(|e| StartError::Headless(e.message))?;
-            Ok((Arc::new(gpu), renderer))
+            .map_err(|e| StartError::Headless(e.message))
         }
     }
 }
