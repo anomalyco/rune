@@ -7,10 +7,12 @@
 //! shared `edge_scroll` machine.
 #![cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
 
+mod cx_tx;
 mod drag;
 
 use super::*;
 use super::selectable::virtual_selection::EndRef;
+pub(crate) use cx_tx::{TOUCH_SELECTION, TouchHandleOp, touch_selection_moved};
 pub(in crate::runtime) use drag::HandleDrag;
 
 /// Which handle of a touch selection is being manipulated.
@@ -419,6 +421,8 @@ impl RuntimeCore {
     }
 }
 
+#[cfg(test)]
+mod cx_tx_tests;
 #[cfg(test)]
 #[path = "touch_ui_tests.rs"]
 mod tests;

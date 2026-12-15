@@ -76,7 +76,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn layout_of(&self, nodes: &[Node], index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> {
-        if key == SELECTION || key.starts_with(ANCHOR) || field_selection_read_key(key).is_some() { return None; }
+        if key == SELECTION || key == TOUCH_SELECTION || key.starts_with(ANCHOR) || field_selection_read_key(key).is_some() { return None; }
         let (key, scrolled) = key.strip_prefix(WINDOW).map_or((key, false), |key| (key, true));
         let (scope, key) = split_scoped_key(key);
         let first = match index {
@@ -145,6 +145,10 @@ impl RuntimeCore {
         });
         let field_boxes = reads.iter().any(|r| field_selection_read_key(&r.key).is_some())
             .then(|| self.field_selection_boxes_in(nodes));
+        let touch_selection = reads.iter().any(|r| r.key == TOUCH_SELECTION).then(|| {
+            let ranges = pass.map(|(_, ranges)| ranges);
+            self.touch_selection_snapshot_in(nodes, ranges).map(Rc::new)
+        });
         // The first commit's layout, checking rects the last launch read (`layout_seed`).
         let seed = self.seed_unchecked();
         let rects = &mut self.commit.layout_seen.rects;
@@ -164,12 +168,16 @@ impl RuntimeCore {
                 boxes_moved(field_selection_of(&rects.field_selection, k), field_selection_of(now_fs, k))
             })
         });
+        let touch_moved = touch_selection.as_ref().is_some_and(|now_ts| {
+            touch_selection_moved(rects.touch_selection.as_deref(), now_ts.as_deref())
+        });
         let changed = moved.is_some()
             || boxes.as_ref().is_some_and(|b| boxes_moved(&rects.selection, b))
-            || field_moved;
+            || field_moved
+            || touch_moved;
         if seed && moved.is_some() {
             for (r, rect) in reads.iter().zip(&now) {
-                if r.key.starts_with(ANCHOR) || field_selection_read_key(&r.key).is_some() { continue; }
+                if r.key == SELECTION || r.key == TOUCH_SELECTION || r.key.starts_with(ANCHOR) || field_selection_read_key(&r.key).is_some() { continue; }
                 let seeded = rects.get(&r.key).copied();
                 if seeded.is_none_or(|old| r.moved(old, *rect)) { layout_seed::log_moved(&r.key, seeded, *rect); }
             }
@@ -180,6 +188,7 @@ impl RuntimeCore {
         if changed || force {
             if let Some(b) = boxes { rects.selection = b.into(); }
             if let Some(fs) = field_boxes { rects.field_selection = fs; }
+            if let Some(ts) = touch_selection { rects.touch_selection = ts; }
             for (idx, (r, rect)) in reads.iter().zip(now).enumerate() {
                 if field_selection_read_key(&r.key).is_some() { continue; }
                 if let Some(k) = r.key.strip_prefix(ANCHOR) {
@@ -230,7 +239,7 @@ impl RuntimeCore {
                 .key_index_for(&self.tree.nodes, self.commit.commit_gen());
             let mut rect_updates: Vec<(String, Option<[f32; 4]>)> = Vec::new();
             for (k, seen) in self.commit.layout_seen.rects.iter() {
-                if k.as_str() == SELECTION {
+                if k.as_str() == SELECTION || k.as_str() == TOUCH_SELECTION {
                     continue;
                 }
                 let now = self.layout_of(&self.tree.nodes, index, k);
@@ -268,6 +277,10 @@ impl RuntimeCore {
             }
             if self.commit.layout_seen.rects.contains_key(SELECTION) {
                 self.commit.layout_seen.rects.selection = self.selection_boxes().into();
+            }
+            if self.commit.layout_seen.rects.contains_key(TOUCH_SELECTION) {
+                let snap = self.touch_selection_snapshot_in(&self.tree.nodes, None).map(Rc::new);
+                self.commit.layout_seen.rects.touch_selection = snap;
             }
         }
         if has_field_sel {
@@ -359,11 +372,14 @@ impl LayoutSeen {
 
         let mut has_selection = false;
         let mut has_field_selection = false;
+        let mut has_touch_selection = false;
         for r in &self.reads {
             if field_selection_read_key(&r.key).is_some() {
                 has_field_selection = true;
             } else if r.key == SELECTION {
                 has_selection = true;
+            } else if r.key == TOUCH_SELECTION {
+                has_touch_selection = true;
             } else if let Some(k) = r.key.strip_prefix(ANCHOR) {
                 if self.rects.placements.contains_key(k) {
                     if let Some(slot) = self.placement_retention.get_mut(k) {
@@ -404,6 +420,12 @@ impl LayoutSeen {
         if !has_field_selection {
             self.rects.field_selection = None;
         }
+        if !has_touch_selection {
+            if self.rects.contains_key(TOUCH_SELECTION) {
+                Rc::make_mut(&mut self.rects.rects).remove(TOUCH_SELECTION);
+            }
+            self.rects.touch_selection = None;
+        }
 
         settle_retention_entries(
             &mut self.rects.rects,
@@ -411,7 +433,7 @@ impl LayoutSeen {
             seq,
             env_changed,
             COLD_LAYOUT_RECTS_CAP,
-            Some(SELECTION),
+            &[SELECTION, TOUCH_SELECTION],
         );
         settle_retention_entries(
             &mut self.rects.placements,
@@ -419,7 +441,7 @@ impl LayoutSeen {
             seq,
             env_changed,
             COLD_LAYOUT_PLACEMENTS_CAP,
-            None,
+            &[],
         );
     }
 
@@ -542,12 +564,12 @@ fn settle_retention_entries<V: Clone>(
     seq: u64,
     env_changed: bool,
     cap: usize,
-    skip_key: Option<&str>,
+    skip_keys: &[&str],
 ) {
     let mut drop_keys: Vec<String> = Vec::new();
     let mut cold_count = 0usize;
     for k in map.keys() {
-        if skip_key == Some(k.as_str()) {
+        if skip_keys.contains(&k.as_str()) {
             continue;
         }
         match retention.get_mut(k.as_str()) {
