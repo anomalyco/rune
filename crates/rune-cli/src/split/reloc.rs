@@ -314,6 +314,7 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
     let mut split_point_sections: Vec<Vec<u8>> = Vec::new();
     let mut linking = LinkingMetadata::default();
     let mut preserved_customs = Vec::new();
+    let mut name_sec_funcs = BTreeMap::new();
 
     let mut section_ordinal = 0u32;
     let (mut code_ord, mut data_ord) = (None, None);
@@ -469,6 +470,9 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
                 } else if name != BUILD_ID_SECTION {
                     match custom.as_known() {
                         KnownCustom::Linking(reader) => parse_linking(reader, &mut linking)?,
+                        KnownCustom::Name(reader) => {
+                            crate::split::names::parse_func_names(reader, &mut name_sec_funcs)?;
+                        }
                         KnownCustom::Reloc(reader) => {
                             let target = reader.section_index();
                             let mut entries = Vec::new();
@@ -515,7 +519,10 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
         &mut bodies,
         &mut data_segments,
     )?;
-    let (func_names, global_names) = collect_symbol_names(&linking, &exports);
+    let (mut func_names, global_names) = collect_symbol_names(&linking, &exports);
+    for (idx, name) in name_sec_funcs {
+        func_names.entry(idx).or_insert(name);
+    }
 
     Ok(ParsedModule {
         raw: bytes.to_vec(),

@@ -1,7 +1,7 @@
 //! Per-frame redraw loop and host frame request application.
 
 use std::{sync::Arc, time::Duration};
-use winit::{event_loop::{ActiveEventLoop, EventLoopProxy}, platform::web::WindowExtWebSys, window::Window};
+use rune_window::{event_loop::{ActiveEventLoop, EventLoopProxy}, platform::web::WindowExtWebSys, window::Window};
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{self, Acquire, FrameHost, Gate, PostStepCheck, ReacquireReason, RenderPrep, StepInfo};
 use crate::frame::stage::{FrameStage, StageGuard};
@@ -692,7 +692,7 @@ impl Browser {
                 self.enter_terminal_gpu_loss(msg);
                 return;
             }
-            error(&msg, self.window.as_ref().and_then(|w| w.canvas()).as_ref(), embedded, document);
+            error(&msg, self.window.as_ref().and_then(|w| w.html_canvas()).as_ref(), embedded, document);
             self.end(event_loop);
             return;
         }

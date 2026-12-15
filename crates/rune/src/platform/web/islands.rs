@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
-use winit::platform::web::WindowExtWebSys;
-use winit::window::{Window, WindowId};
+use rune_window::event::WindowEvent;
+use rune_window::event_loop::{ActiveEventLoop, EventLoopProxy};
+use rune_window::platform::web::WindowExtWebSys;
+use rune_window::window::{Window, WindowId};
 
 use crate::app::{IslandControl, SharedCore, WebWindowEventTarget, classify_web_window_event};
 use crate::time::Instant;
@@ -88,7 +88,7 @@ struct IslandSlot {
 impl IslandSlot {
     fn fail_gpu_init(&mut self, message: &str, mut on_gpu_fallback: Option<crate::app::OnGpuFallback>) {
         self.control.fail(message);
-        let canvas = self.window.canvas();
+        let canvas = self.window.html_canvas();
         self.borrowed.give_back_styles();
         let canvas_hidden_before = canvas.as_ref().is_some_and(health::canvas_hidden_or_detached);
         if self.independent_shared {
@@ -353,7 +353,7 @@ impl IslandManager {
             WindowEvent::ThemeChanged(theme) => {
                 r.frame_touch.mark_full();
                 r.frame_cap.arm_urgent();
-                r.app.rt_mut().set_system_dark(theme == winit::window::Theme::Dark);
+                r.app.rt_mut().set_system_dark(theme == rune_window::window::Theme::Dark);
                 r.request_redraw_uncapped(&slot.window);
             }
             _ => {}
@@ -381,7 +381,7 @@ impl IslandManager {
             }
         };
         if let Some(msg) = fatal {
-            error(&msg, slot.window.canvas().as_ref(), true, false);
+            error(&msg, slot.window.html_canvas().as_ref(), true, false);
             let id = slot.id;
             self.unmount_island(id);
         } else if should_unmount {
@@ -442,7 +442,7 @@ impl IslandManager {
         }
         for (id, msg) in failed {
             if let Some(slot) = self.slots.iter().find(|s| s.id == id) {
-                error(&msg, slot.window.canvas().as_ref(), true, false);
+                error(&msg, slot.window.html_canvas().as_ref(), true, false);
             }
             self.unmount_island(id);
         }

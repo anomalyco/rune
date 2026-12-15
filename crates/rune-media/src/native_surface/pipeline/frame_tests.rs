@@ -35,12 +35,12 @@ fn render_with_staging(
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     staging.flush(&mut encoder);
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
             })],
             timestamp_writes: renderer.timestamp_writes(),
             ..Default::default()
@@ -256,12 +256,12 @@ fn timing_pool_reuses_resolve_and_readback_buffers_on(gpu: Gpu) {
         renderer.prepare(&gpu.device, &gpu.queue, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8));
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
                 })],
                 timestamp_writes: renderer.timestamp_writes(),
                 ..Default::default()
@@ -277,7 +277,7 @@ fn timing_pool_reuses_resolve_and_readback_buffers_on(gpu: Gpu) {
     // 2. Unsubmitted prepare() followed by 12 synchronous observed timed frames reuses a single
     //    (resolve, readback) buffer pair across all 12 frames.
     renderer.prepare(&gpu.device, &gpu.queue, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8));
-    let has_ts = gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+    let has_ts = gpu.device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY);
     for frame in 0..12u64 {
         let p = render(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8));
         assert_eq!(pixel(&p, 8, 0, 0), [0, 255, 0, 255]);
@@ -310,12 +310,12 @@ fn timing_pool_reuses_resolve_and_readback_buffers_on(gpu: Gpu) {
         renderer.prepare(&gpu.device, &gpu.queue, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8));
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
                 })],
                 timestamp_writes: renderer.timestamp_writes(),
                 ..Default::default()

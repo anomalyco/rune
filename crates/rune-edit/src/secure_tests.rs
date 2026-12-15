@@ -160,3 +160,124 @@ fn prefix_shared_splice_hash_matches_full_hash_and_detects_direct_text_mutation(
     direct.text.push_str(" extra");
     assert!(direct.cached_text_hash().is_none(), "length mismatch must invalidate cached_text_hash");
 }
+
+#[test]
+fn non_secure_snapshot_capacity_and_view_snapshot_bound_large_slack() {
+    // Below 64 KiB: exact-fit capacity.
+    for len in [0usize, 1, 64, 4096, 64 * 1024 - 1] {
+        assert_eq!(non_secure_snapshot_capacity(len), len, "len={len} must be exact-fit");
+    }
+
+    // At or above 64 KiB: len + clamp(len >> 4, 16 KiB, 256 KiB), rounded to 4 KiB.
+    assert_eq!(non_secure_snapshot_capacity(64 * 1024), 80 * 1024);
+    assert_eq!(non_secure_snapshot_capacity(200 * 1024), 216 * 1024);
+    assert_eq!(non_secure_snapshot_capacity(1024 * 1024), 1024 * 1024 + 64 * 1024);
+    assert_eq!(
+        non_secure_snapshot_capacity(10 * 1024 * 1024),
+        10 * 1024 * 1024 + 256 * 1024,
+        "10 MiB snapshot must add +256 KiB (+2.5%), never 2x double to 20 MiB",
+    );
+    assert_eq!(
+        non_secure_snapshot_capacity(10 * 1024 * 1024 + 1),
+        10 * 1024 * 1024 + 256 * 1024 + 4096,
+    );
+
+    // Unedited mounts stay exact-fit across all sizes; edited non-secure snapshots reserve bounded
+    // slack only at >= 64 KiB, while secure snapshots stay exact-fit.
+    for len in [16 * 1024, 200 * 1024, 1024 * 1024, 10 * 1024 * 1024] {
+        let mut edit = TextEdit::new("a".repeat(len));
+        assert!(edit.last_edit().is_none());
+        let unedited = edit.view_snapshot();
+        assert_eq!(
+            unedited.text.capacity(),
+            unedited.text.len(),
+            "unedited mount at len={len} must keep zero slack",
+        );
+
+        edit.insert("b");
+        assert!(edit.last_edit().is_some());
+        let edited = edit.view_snapshot();
+        let expected_cap = non_secure_snapshot_capacity(edited.text.len());
+        assert_eq!(edited.text.capacity(), expected_cap, "edited len={len}");
+        assert!(
+            edited.text.capacity() <= edited.text.len() + 256 * 1024 + 4096,
+            "edited cap must never double at len={len}: cap={}",
+            edited.text.capacity(),
+        );
+
+        let mut sec = TextEdit::new("s".repeat(len)).secure();
+        sec.insert("!");
+        let sec_snap = sec.view_snapshot();
+        assert_eq!(
+            sec_snap.text.capacity(),
+            sec_snap.text.len(),
+            "secure snapshot at len={len} must stay exact-fit",
+        );
+    }
+}
+
+#[test]
+fn refresh_view_snapshot_into_grows_and_shrinks_with_bounded_slack() {
+    // 10 MiB exact-fit snapshot growing by 1 byte allocates bounded +256 KiB slack instead of 20 MiB.
+    let mut big = TextEdit::new("x".repeat(10 * 1024 * 1024));
+    let mut dst = big.view_snapshot();
+    assert_eq!(dst.text.capacity(), 10 * 1024 * 1024);
+    let old_ptr = dst.text.as_ptr();
+
+    big.insert("!");
+    big.refresh_view_snapshot_into(&mut dst);
+    assert_ne!(dst.text.as_ptr(), old_ptr, "grow must reallocate fresh buffer");
+    assert_eq!(dst.text.capacity(), non_secure_snapshot_capacity(big.text.len()));
+    assert!(dst.text.capacity() <= big.text.len() + 256 * 1024 + 4096);
+
+    // Steady-state edit inside headroom reuses buffer in place.
+    let grown_ptr = dst.text.as_ptr();
+    let grown_cap = dst.text.capacity();
+    big.insert("more");
+    big.refresh_view_snapshot_into(&mut dst);
+    assert_eq!(dst.text.as_ptr(), grown_ptr);
+    assert_eq!(dst.text.capacity(), grown_cap);
+
+    // Shrink to >= 64 KiB uses bounded large capacity.
+    big.replace_text(&"y".repeat(100 * 1024));
+    big.refresh_view_snapshot_into(&mut dst);
+    assert_eq!(dst.text.capacity(), non_secure_snapshot_capacity(100 * 1024));
+
+    // Shrink to small non-empty uses `(len * 2).max(4096)`.
+    big.replace_text("short");
+    big.refresh_view_snapshot_into(&mut dst);
+    assert_eq!(dst.text.capacity(), 4096);
+
+    // Shrink to empty from > 64 KiB drops heap allocation completely (`cap == 0`).
+    big.replace_text(&"z".repeat(200 * 1024));
+    big.refresh_view_snapshot_into(&mut dst);
+    assert!(dst.text.capacity() >= 200 * 1024);
+    big.replace_text("");
+    big.refresh_view_snapshot_into(&mut dst);
+    assert_eq!(dst.text.capacity(), 0);
+    assert!(dst.text.is_empty());
+
+    // Small grow uses `(len * 2).max(64)`.
+    let mut small = TextEdit::new("hi");
+    let mut small_dst = small.view_snapshot();
+    small.insert(" there");
+    small.refresh_view_snapshot_into(&mut small_dst);
+    assert_eq!(small_dst.text.capacity(), 64);
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn wipe_zeroes_full_capacity_including_spare_tail() {
+    let mut s = String::with_capacity(8192);
+    s.push_str(&"S".repeat(8192));
+    s.truncate(128);
+    let cap = s.capacity();
+    let ptr = s.as_ptr();
+    wipe(&mut s);
+    assert!(s.is_empty());
+    assert_eq!(s.capacity(), cap);
+    assert_eq!(s.as_ptr(), ptr);
+    // SAFETY: `wipe` wrote zeros across all `cap` bytes of `s`'s live allocation and kept it live.
+    let raw = unsafe { std::slice::from_raw_parts(ptr, cap) };
+    assert!(raw.iter().all(|&b| b == 0), "wipe must zero 100% of allocated capacity");
+}

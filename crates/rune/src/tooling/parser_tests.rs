@@ -55,6 +55,31 @@ fn script_events_answer_a_multi_file_dialog() {
     assert!(public_empty.is_empty());
 
     assert!(matches!(script[2].public().event, ScriptEvent::FileDialog(None)));
+    let with_checked = parse_script(json!([
+        {"t": 0.1, "type": "file-dialog", "path": "/exports/out.csv", "checked": ["headers"]},
+        {"t": 0.2, "type": "file-dialog", "paths": ["/a.csv", "/b.csv"], "checked": ["readonly", "hidden"]},
+        {"t": 0.3, "type": "file-dialog", "path": "/exports/none.csv", "checked": []},
+    ]));
+    let ScriptEvent::FileDialogChoice(ref c0) = with_checked[0].public().event else {
+        panic!("public event lost FileDialogChoice");
+    };
+    assert_eq!(c0.paths, vec![std::path::PathBuf::from("/exports/out.csv")]);
+    assert_eq!(c0.checked, vec!["headers".to_owned()]);
+    assert!(c0.is_checked("headers"));
+
+    let ScriptEvent::FileDialogChoice(ref c1) = with_checked[1].public().event else {
+        panic!("public event lost multi FileDialogChoice");
+    };
+    assert_eq!(c1.paths, vec![std::path::PathBuf::from("/a.csv"), std::path::PathBuf::from("/b.csv")]);
+    assert_eq!(c1.checked, vec!["readonly".to_owned(), "hidden".to_owned()]);
+
+    let ScriptEvent::FileDialogChoice(ref c2) = with_checked[2].public().event else {
+        panic!("public event lost empty checked FileDialogChoice");
+    };
+    assert!(c2.checked.is_empty());
+
+    assert!(try_parse_script(json!([{"t": 0.1, "type": "file-dialog", "path": "/a", "checked": "bad"}])).is_err());
+    assert!(try_parse_script(json!([{"t": 0.1, "type": "file-dialog", "path": "/a", "checked": [123]}])).is_err());
 }
 
 #[test]

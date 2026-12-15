@@ -4,7 +4,7 @@
 //! `<clipPath>` definitions and `clip-path="url(#...)"` on groups and shapes). What
 //! `defs`, `clipPath`, `mask` and the like hold doesn't paint directly.
 
-pub(crate) mod aaa;
+pub(crate) use rune_svg::aaa;
 pub(crate) mod anim;
 pub(crate) mod area;
 mod clip;

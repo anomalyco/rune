@@ -7,7 +7,7 @@
 //! targeting unmounted, replaced, exiting, or modal-occluded nodes are rejected before mutating
 //! state, while incremental node updates within the same generation remain valid.
 
-use accesskit::{Action as Ak, ActionData, ActionRequest, NodeId as AkId, ScrollUnit};
+use rune_a11y::{Action as Ak, ActionData, ActionRequest, NodeId as AkId, ScrollUnit};
 
 use super::node;
 use super::semantic::{QueuedActionFence, SemanticActionFence, SemanticActionRejection};
@@ -117,13 +117,13 @@ pub(crate) fn resolve_custom_action_ids(actions: &[crate::el::CustomA11yAction])
 }
 
 /// Populates `El::a11y_action` custom actions on an actionable AccessKit node.
-pub(super) fn push_custom_actions(handlers: Option<&crate::el::Handlers>, node: &mut accesskit::Node) {
+pub(super) fn push_custom_actions(handlers: Option<&crate::el::Handlers>, node: &mut rune_a11y::Node) {
     let Some(actions) = handlers.and_then(|h| h.custom_a11y_actions.as_deref()).filter(|a| !a.is_empty()) else { return };
     let ids = resolve_custom_action_ids(actions);
     node.add_action(Ak::CustomAction);
     node.set_custom_actions(
         actions.iter().zip(ids)
-            .map(|(a, id)| accesskit::CustomAction { id, description: a.label.clone() })
+            .map(|(a, id)| rune_a11y::CustomAction { id, description: a.label.clone() })
             .collect::<Vec<_>>(),
     );
 }
@@ -227,7 +227,7 @@ pub(crate) fn action_fenced(
         && request.action != Ak::CustomAction
         && n.a11y.more.as_deref().is_some_and(|m| m.proxy.actions.is_some())
     {
-        let ok = request.target_tree == accesskit::TreeId::ROOT
+        let ok = request.target_tree == rune_a11y::TreeId::ROOT
             && explicit_a11y_allowed(view, i, request.action)
             && queue_delegate_to(host, i, request.action, Some(id), queued_fence);
         return if ok { Ok(()) } else { Err(SemanticActionRejection::Unsupported) };
@@ -364,7 +364,7 @@ pub(crate) fn action_fenced(
             let Some((_, lines)) = text::node_lines_local(view, i) else {
                 return Err(SemanticActionRejection::Unsupported);
             };
-            let byte = |p: accesskit::TextPosition| {
+            let byte = |p: rune_a11y::TextPosition| {
                 let (pid, line) = split_id(p.node);
                 if pid != id || line == 0 || line >= tree::LINK_BASE { return None; }
                 text::byte_at(&lines, line as usize - 1, p.character_index)
@@ -378,7 +378,7 @@ pub(crate) fn action_fenced(
             let Some(ActionData::SetTextSelection(sel)) = &request.data else {
                 return Err(SemanticActionRejection::Unsupported);
             };
-            let resolve = |p: accesskit::TextPosition| -> Option<(String, usize)> {
+            let resolve = |p: rune_a11y::TextPosition| -> Option<(String, usize)> {
                 let (pid, line) = split_id(p.node);
                 if line == 0 || line >= tree::LINK_BASE { return None; }
                 let ti = view.index_of_id(pid)?;
@@ -448,7 +448,7 @@ pub(crate) fn action_fenced(
 #[cfg_attr(not(any(all(feature = "accessibility", target_os = "windows"), test)), allow(dead_code))]
 pub(crate) fn set_scroll_offset_fenced(
     host: &mut SemanticHost<'_>,
-    target_tree: accesskit::TreeId,
+    target_tree: rune_a11y::TreeId,
     target_node: AkId,
     x: Option<f64>,
     y: Option<f64>,
@@ -460,7 +460,7 @@ pub(crate) fn set_scroll_offset_fenced(
         return Err(SemanticActionRejection::NodeUnmounted { target: target_node });
     }
     let (id, sub) = split_id(target_node);
-    if sub != 0 || target_tree != accesskit::TreeId::ROOT {
+    if sub != 0 || target_tree != rune_a11y::TreeId::ROOT {
         return Err(SemanticActionRejection::Unsupported);
     }
     let Some(i) = view.index_of_id(id) else {
@@ -570,7 +570,7 @@ pub(crate) fn accessibility_action(
     let Some(target_node) = snapshot.nodes.iter().find(|(_, n)| n.author_id() == Some(key)).map(|(id, _)| *id) else {
         return false;
     };
-    action(host, &ActionRequest { action: ak, target_tree: accesskit::TreeId::ROOT, target_node, data })
+    action(host, &ActionRequest { action: ak, target_tree: rune_a11y::TreeId::ROOT, target_node, data })
 }
 
 /// Runs a queued accessibility action in its frame.

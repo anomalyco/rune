@@ -598,7 +598,7 @@ fn scoped_focus_only_with_unrelated_input_help_cut_and_live_geometry() {
 
 #[test]
 fn rigid_container_translation_reuses_walk_cache_emits_affine_translate_and_keeps_world_bounds_identical() {
-    use accesskit::{Affine, Point, Rect};
+    use rune_a11y::{Affine, Point, Rect};
 
     fn world_transforms(mirror: &TreeMirror) -> FxHashMap<NodeId, Affine> {
         let mut out = FxHashMap::default();
@@ -842,7 +842,7 @@ fn rigid_container_translation_reuses_walk_cache_emits_affine_translate_and_keep
 
 #[test]
 fn transform_container_clip_scroll_invalidation_and_sticky_scroller_no_double_translate() {
-    use accesskit::Affine;
+    use rune_a11y::Affine;
 
     struct ClipSticky {
         tick: u32,

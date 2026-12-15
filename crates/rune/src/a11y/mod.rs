@@ -9,8 +9,8 @@
 use std::sync::{Arc, Mutex};
 
 #[cfg(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
-use accesskit::{ActionHandler, ActivationHandler};
-use accesskit::{ActionRequest, DeactivationHandler, TreeUpdate};
+use rune_a11y::{ActionHandler, ActivationHandler};
+use rune_a11y::{ActionRequest, DeactivationHandler, TreeUpdate};
 
 use crate::runtime::Runtime;
 
@@ -126,7 +126,7 @@ pub use roles::intern_role;
 enum InboxAction {
     Request(ActionRequest),
     #[cfg_attr(not(any(all(feature = "accessibility", target_os = "windows"), test)), allow(dead_code))]
-    SetScrollOffset { target_tree: accesskit::TreeId, target_node: accesskit::NodeId, x: Option<f64>, y: Option<f64> },
+    SetScrollOffset { target_tree: rune_a11y::TreeId, target_node: rune_a11y::NodeId, x: Option<f64>, y: Option<f64> },
 }
 
 /// An action request queued by an adapter handler paired with its runtime staleness fence.
@@ -176,7 +176,7 @@ impl Inbox {
     }
 
     #[cfg_attr(not(any(all(feature = "accessibility", target_os = "windows"), test)), allow(dead_code))]
-    fn push_partial_scroll_offset(&mut self, target_tree: accesskit::TreeId, target_node: accesskit::NodeId, x: Option<f64>, y: Option<f64>) {
+    fn push_partial_scroll_offset(&mut self, target_tree: rune_a11y::TreeId, target_node: rune_a11y::NodeId, x: Option<f64>, y: Option<f64>) {
         let fence = SemanticActionFence::Generation(self.published_revision);
         self.actions.push(QueuedAction { action: InboxAction::SetScrollOffset { target_tree, target_node, x, y }, fence });
     }
@@ -300,7 +300,7 @@ impl AccessibilityLink {
     /// Queues one per-axis scroll-offset update (`None` leaves that axis untouched) tagged with
     /// the link's latest published [`SemanticRevision`] generation.
     #[cfg(test)]
-    pub(crate) fn queue_partial_scroll_offset(&self, target_tree: accesskit::TreeId, target_node: accesskit::NodeId, x: Option<f64>, y: Option<f64>) {
+    pub(crate) fn queue_partial_scroll_offset(&self, target_tree: rune_a11y::TreeId, target_node: rune_a11y::NodeId, x: Option<f64>, y: Option<f64>) {
         self.shared.push(|i| i.push_partial_scroll_offset(target_tree, target_node, x, y));
     }
 
@@ -408,7 +408,7 @@ impl AccessibilityLink {
             if log() {
                 let (ak, target_node) = match &item.action {
                     InboxAction::Request(req) => (req.action, req.target_node),
-                    InboxAction::SetScrollOffset { target_node, .. } => (accesskit::Action::SetScrollOffset, *target_node),
+                    InboxAction::SetScrollOffset { target_node, .. } => (rune_a11y::Action::SetScrollOffset, *target_node),
                 };
                 match result {
                     Ok(()) => eprintln!("rune: a11y {name:?}: {ak:?} on {target_node:?} queued"),

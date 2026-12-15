@@ -576,6 +576,13 @@ fn recycle_replaced_inputs(
         if !is_present || !node_index.get(&old.id).is_some_and(|&ni| ni < present_len) {
             return;
         }
+        if !old
+            .cold
+            .extra()
+            .is_some_and(|e| e.cold.strong_count() == 1 && e.cold.rare.strong_count() == 1)
+        {
+            return;
+        }
         if let Some(boxed) = old
             .cold
             .get_mut_if_some()

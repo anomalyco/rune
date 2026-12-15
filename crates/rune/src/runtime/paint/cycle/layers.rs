@@ -76,6 +76,7 @@ impl paint_state::PaintState {
         let folded = instances.len() < before;
         if folded {
             self.shift_selection_rect_indices_signed(start + 1, -1);
+            crate::runtime::paint::slots::shift_effect_backdrops_folded(&mut self.effect_backdrops, start);
             if (is_cycle || is_track) && primitives > 1 {
                 self.keep.cycles.exclude_multi_fold_geometry_slots(start);
             }
@@ -106,7 +107,7 @@ impl paint_state::PaintState {
         }
         if surfaces_len != oc.surface_start
             || self.materials.len() != oc.material_start
-            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start || self.layer_motion_blurs.len() != oc.motion_blur_start || self.layer_scroll_fade_blurs.len() != oc.scroll_fade_blur_start || self.layer_drop_shadows.len() != oc.drop_shadow_start || self.backdrop_filters.len() != oc.backdrop_filter_start
+            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start || self.layer_motion_blurs.len() != oc.motion_blur_start || self.layer_scroll_fade_blurs.len() != oc.scroll_fade_blur_start || self.layer_drop_shadows.len() != oc.drop_shadow_start || self.backdrop_filters.len() != oc.backdrop_filter_start || self.effect_backdrops.len() != oc.effect_backdrop_start
         {
             self.keep.cycles.note_missed("a cycle in a layer");
             return;
@@ -229,7 +230,7 @@ impl RuntimeCore {
             icon_start: self.paint.keep.cycles.icons.len(), surface_start: self.surfaces.len(),
             material_start: self.paint.materials.len(), shader_start: self.paint.element_shaders.len(),
             mask_start: self.paint.layer_masks.len(), motion_blur_start: self.paint.layer_motion_blurs.len(),
-            scroll_fade_blur_start: self.paint.layer_scroll_fade_blurs.len(), drop_shadow_start: self.paint.layer_drop_shadows.len(), backdrop_filter_start: self.paint.backdrop_filters.len(), rect: info.rect, disqualified: None,
+            scroll_fade_blur_start: self.paint.layer_scroll_fade_blurs.len(), drop_shadow_start: self.paint.layer_drop_shadows.len(), backdrop_filter_start: self.paint.backdrop_filters.len(), effect_backdrop_start: self.paint.effect_backdrops.len(), rect: info.rect, disqualified: None,
         });
     }
 

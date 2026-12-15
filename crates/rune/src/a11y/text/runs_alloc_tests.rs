@@ -1,14 +1,14 @@
 //! Parity tests for accessibility text-run capacity pre-sizing, scratch cluster reuse,
 //! owned `LocalLines` moves, `LineCache` hits, and long-field fallback (`#7499`).
 
-use accesskit::{Node as AkNode, NodeId as AkId, Role, TextDirection, TextPosition, TextSelection};
+use rune_a11y::{Node as AkNode, NodeId as AkId, Role, TextDirection, TextPosition, TextSelection};
 
 use super::RUN_MAX_BYTES;
 use super::runs;
 use super::super::tree::{LINE_CLASS, LINES_BOX_CLASS};
 use crate::{Cx, El, Env, Ime, InlineImage, Pixels, Runtime, TextEdit, col, text, text_input};
 
-fn run_nodes_for<'a>(tree: &'a accesskit::TreeUpdate, key: &str) -> (AkId, &'a AkNode, Vec<(AkId, &'a AkNode)>) {
+fn run_nodes_for<'a>(tree: &'a rune_a11y::TreeUpdate, key: &str) -> (AkId, &'a AkNode, Vec<(AkId, &'a AkNode)>) {
     let (id, node) = tree
         .nodes
         .iter()
@@ -24,7 +24,7 @@ fn run_nodes_for<'a>(tree: &'a accesskit::TreeUpdate, key: &str) -> (AkId, &'a A
     (id, node, runs)
 }
 
-fn assert_runs_parity(tree: &accesskit::TreeUpdate, key: &str, expected_value: &str, expected_runs: &str) {
+fn assert_runs_parity(tree: &rune_a11y::TreeUpdate, key: &str, expected_value: &str, expected_runs: &str) {
     let (_, node, runs) = run_nodes_for(tree, key);
     assert_eq!(node.value(), Some(expected_value), "node value for {key}");
     assert!(!runs.is_empty(), "expected TextRun children for {key}");
@@ -86,7 +86,7 @@ fn assert_byte_roundtrip<S: 'static>(rt: &Runtime<S>, key: &str) {
     assert_eq!(runs::position(&lines, content.len()), Some((last, lines[last].lengths.len())));
 }
 
-fn assert_selection_matches_byte<S: 'static>(rt: &Runtime<S>, tree: &accesskit::TreeUpdate, key: &str, byte: usize) {
+fn assert_selection_matches_byte<S: 'static>(rt: &Runtime<S>, tree: &rune_a11y::TreeUpdate, key: &str, byte: usize) {
     let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect("tree node");
     let (_, lines) = rt.core().a11y_lines(i).expect("a11y_lines");
     let (k, c) = runs::position(&lines, byte).expect("position for selection byte");

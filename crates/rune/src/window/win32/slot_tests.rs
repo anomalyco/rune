@@ -409,7 +409,7 @@ mod win32 {
     fn slot_timeout_drains_modal_escape_and_updates_a11y_while_preserving_backpressure() {
         use std::collections::HashMap;
 
-        use accesskit::{Node as AkNode, NodeId as AkId, Role};
+        use rune_a11y::{Node as AkNode, NodeId as AkId, Role};
 
         use crate::a11y::{AccessibilityLink, throttle};
         use crate::frame::clock::FrameClock;
@@ -501,7 +501,7 @@ mod win32 {
             root
         }
 
-        fn apply_update(nodes: &mut HashMap<AkId, AkNode>, root: &mut AkId, update: &accesskit::TreeUpdate) {
+        fn apply_update(nodes: &mut HashMap<AkId, AkNode>, root: &mut AkId, update: &rune_a11y::TreeUpdate) {
             if let Some(info) = &update.tree {
                 *root = info.root;
                 nodes.clear();

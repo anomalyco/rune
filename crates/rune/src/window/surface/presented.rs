@@ -156,6 +156,7 @@ pub(crate) fn resting_app_runtime_eligible(rt: &RuntimeCore) -> bool {
         && rt.layer_motion_blurs().is_empty()
         && rt.layer_drop_shadows().is_empty()
         && rt.backdrop_filters().is_empty()
+        && rt.effect_backdrops().is_empty()
         && rt.images.pages.iter().all(|p| p.dirty.is_none())
         && rt.images.all_shown_current()
 }
@@ -189,6 +190,7 @@ pub(crate) struct Presented {
     layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
     layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>,
     backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
+    effect_backdrops: Vec<crate::render::EffectBackdropDraw>,
     meta: PresentedMeta,
 }
 
@@ -316,6 +318,7 @@ impl Presented {
         self.layer_motion_blurs.clear();
         self.layer_drop_shadows.clear();
         self.backdrop_filters.clear();
+        self.effect_backdrops.clear();
     }
 
     /// Whether this snapshot is valid, uncomposed, and matches the live surface's swap-chain
@@ -570,6 +573,7 @@ impl Presented {
             layer_motion_blurs: Vec::new(),
             layer_drop_shadows: Vec::new(),
             backdrop_filters: Vec::new(),
+            effect_backdrops: Vec::new(),
             meta,
         });
         p.valid = resting;
@@ -603,6 +607,7 @@ impl Presented {
             p.layer_drop_shadows
                 .extend_from_slice(rt.layer_drop_shadows());
             p.backdrop_filters.extend_from_slice(rt.backdrop_filters());
+            p.effect_backdrops.extend_from_slice(rt.effect_backdrops());
         }
         p.meta = meta;
     }
@@ -778,6 +783,7 @@ impl Presented {
             && self.layer_motion_blurs.as_slice() == rt.layer_motion_blurs()
             && self.layer_drop_shadows.as_slice() == rt.layer_drop_shadows()
             && self.backdrop_filters.as_slice() == rt.backdrop_filters()
+            && self.effect_backdrops.as_slice() == rt.effect_backdrops()
             && glyph_uploads_clean
             && rt.images.all_shown_current();
         if !stamps_ok { return false; }

@@ -91,6 +91,7 @@ impl state::PaintState {
             if instances.len() < before {
                 self.keep.cycles.layer_folded(start, primitives, opacity);
                 self.shift_selection_rect_indices_signed(start + 1, -1);
+                crate::runtime::paint::slots::shift_effect_backdrops_folded(&mut self.effect_backdrops, start);
             }
             return;
         }

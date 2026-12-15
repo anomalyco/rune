@@ -114,7 +114,7 @@ pub(crate) fn a11y_field_selection(
     i: usize,
     content: &str,
     lines: &[Line],
-) -> Option<accesskit::TextSelection> {
+) -> Option<rune_a11y::TextSelection> {
     let h = edit()?;
     (h.a11y_field_selection)(view, i, content, lines)
 }
@@ -145,7 +145,7 @@ pub(crate) fn a11y_input_props(
     view: SemanticView<'_>,
     i: usize,
     input: &InputSpec,
-    node: &mut accesskit::Node,
+    node: &mut rune_a11y::Node,
 ) {
     if let Some(h) = edit() {
         (h.a11y_input_props)(view, i, input, node);
@@ -177,7 +177,7 @@ pub(crate) fn a11y_long_field_build_lines_box(
     view: SemanticView<'_>,
     i: usize,
     w: &crate::a11y::tree::Walk,
-) -> Vec<(accesskit::NodeId, accesskit::Node)> {
+) -> Vec<(rune_a11y::NodeId, rune_a11y::Node)> {
     let Some(h) = edit() else {
         return Vec::new();
     };
