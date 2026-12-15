@@ -9,9 +9,12 @@
 //!
 //! - **Ownership:** Rune owns only the empty host container. Every direct subview added to it is
 //!   automatically sized to the container's bounds. On Windows, same-process child `HWND`s resize
-//!   synchronously while cross-process `SetParent` children resize asynchronously with
-//!   `SWP_ASYNCWINDOWPOS` so a stalled foreign message loop cannot block Rune's UI thread (reparent
-//!   or close cross-process children before dropping the host slot). Unmounting the
+//!   synchronously while cross-process `SetParent` children pass `SWP_ASYNCWINDOWPOS` so resizes
+//!   post asynchronously when the foreign thread runs on a separate unattached input queue
+//!   (preventing synchronous cross-process `SendMessage` stalls during `WM_SIZE` /
+//!   `WM_PARENTNOTIFY`, though Win32 input-queue attachment—explicit `AttachThreadInput` or
+//!   implicit cross-process parent/child input attachment—can still synchronize the two threads;
+//!   reparent or close cross-process children before dropping the host slot). Unmounting the
 //!   [`El`](crate::El) only hides the container (preserving web view / GPU state and
 //!   [`NativeView::in_window`]); dropping the last clone detaches the container from its window
 //!   and releases it. Closing a window detaches containers from that window without destroying
@@ -507,8 +510,10 @@ impl crate::El {
     /// [`El::modal`](Self::modal), and made non-hit-testable inside [`El::inert`](Self::inert).
     ///
     /// On Windows, direct child `HWND`s auto-resize to fill the container: same-process children
-    /// resize synchronously, while cross-process `SetParent` children use `SWP_ASYNCWINDOWPOS` so
-    /// a stalled foreign message loop cannot block Rune's UI thread.
+    /// resize synchronously, while cross-process `SetParent` children pass `SWP_ASYNCWINDOWPOS` so
+    /// resizes post asynchronously when the foreign thread runs on an unattached input queue
+    /// (Win32 input-queue attachment—explicit `AttachThreadInput` or implicit cross-process
+    /// parent/child input attachment—can still synchronize the two threads).
     ///
     /// Occupied hosts participate in Rune's Tab order: entering via `Tab`, `Shift+Tab`, or
     /// programmatic focus hands platform first responder to the hosted subview tree after the

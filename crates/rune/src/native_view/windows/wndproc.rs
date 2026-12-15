@@ -254,8 +254,11 @@ pub(super) unsafe fn set_window_long_ptr(hwnd: HWND, index: i32, value: isize) -
 /// Resizes a single live direct child `HWND` to `(0, 0, w, h)` in its parent's client area.
 ///
 /// Same-process children resize synchronously to stay tear-free with the host container; children
-/// owned by another process receive `SWP_ASYNCWINDOWPOS` so a stalled foreign message loop cannot
-/// block Rune's UI thread.
+/// owned by another process receive `SWP_ASYNCWINDOWPOS` so `SetWindowPos` posts the resize
+/// asynchronously when the foreign thread runs on a separate unattached input queue (preventing
+/// synchronous cross-process `SendMessage` stalls during `WM_SIZE` / `WM_PARENTNOTIFY`). Win32
+/// input-queue attachment (explicit `AttachThreadInput` or implicit cross-process parent/child
+/// input attachment) can still synchronize the two threads.
 fn resize_child_hwnd(child: HWND, current_pid: u32, w: i32, h: i32) {
     let mut child_pid = 0u32;
     // SAFETY: `GetWindowThreadProcessId` accepts any `HWND` and writes the owning process ID into
@@ -269,7 +272,9 @@ fn resize_child_hwnd(child: HWND, current_pid: u32, w: i32, h: i32) {
         flags |= SWP_ASYNCWINDOWPOS;
     }
     // SAFETY: `child` was confirmed live by `GetWindowThreadProcessId`; `SetWindowPos` resizes it
-    // without changing Z-order or stealing activation, using `SWP_ASYNCWINDOWPOS` across processes.
+    // without changing Z-order or stealing activation, passing `SWP_ASYNCWINDOWPOS` across processes
+    // to post asynchronously when input queues are unattached (input-queue attachment can still
+    // synchronize the two threads).
     unsafe {
         SetWindowPos(child, ptr::null_mut(), 0, 0, w, h, flags);
     }

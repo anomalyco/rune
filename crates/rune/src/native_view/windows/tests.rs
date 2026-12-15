@@ -426,7 +426,7 @@ fn same_process_child_hwnd_resizes_synchronously_to_exact_container_bounds() {
         size: (f32, f32),
     }
     fn view(s: &State, _: &mut Cx<State>) -> El {
-        el().size(300.0, 240.0).child(
+        el().size(300.0, 240.0).instant_changes().child(
             el().key("host")
                 .absolute(0.0, 0.0)
                 .size(s.size.0, s.size.1)
@@ -497,7 +497,8 @@ fn foreign_hung_child_helper() {
         )
     };
     assert!(!child.is_null(), "CreateWindowExW for foreign child failed");
-    println!("READY {}", child.addr());
+    let addr = child.addr();
+    println!("\nREADY {addr}");
     std::io::stdout().flush().ok();
     // Intentionally never pump a Win32 message loop so a synchronous cross-process `SetWindowPos`
     // from the host process would hang until this helper exits.
@@ -511,7 +512,7 @@ fn cross_process_hung_child_hwnd_resize_does_not_block_ui_thread() {
         size: (f32, f32),
     }
     fn view(s: &State, _: &mut Cx<State>) -> El {
-        el().size(300.0, 240.0).child(
+        el().size(300.0, 240.0).instant_changes().child(
             el().key("host")
                 .absolute(0.0, 0.0)
                 .size(s.size.0, s.size.1)
@@ -559,8 +560,8 @@ fn cross_process_hung_child_hwnd_resize_does_not_block_ui_thread() {
             match reader.read_line(&mut line) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    if let Some(rest) = line.strip_prefix("READY ")
-                        && let Ok(addr) = rest.trim().parse::<usize>()
+                    if let Some(pos) = line.find("READY ")
+                        && let Ok(addr) = line[pos + "READY ".len()..].trim().parse::<usize>()
                     {
                         ready_tx.send(addr).ok();
                         break;

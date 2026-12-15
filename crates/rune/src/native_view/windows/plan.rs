@@ -506,8 +506,9 @@ pub(crate) fn dcomp_under_plan_from_draws(draws: &[NativeViewDraw]) -> Vec<Dcomp
 /// Returns `None` when `GetWindowThreadProcessId` could not resolve a live owning thread and
 /// process (`child_tid == 0 || child_pid == 0`), `Some(false)` for same-process children (keeping
 /// in-process child resizes synchronous and tear-free), and `Some(true)` for child `HWND`s owned
-/// by another process so `SetWindowPos` posts the resize asynchronously instead of blocking
-/// Rune's UI thread on a stalled foreign message loop.
+/// by another process so `SetWindowPos` posts the resize asynchronously when the foreign thread
+/// runs on an unattached input queue (avoiding synchronous cross-process `SendMessage` stalls,
+/// though Win32 input-queue attachment can still synchronize the two threads).
 #[inline]
 pub(crate) const fn child_resize_uses_async_pos(
     current_pid: u32,
