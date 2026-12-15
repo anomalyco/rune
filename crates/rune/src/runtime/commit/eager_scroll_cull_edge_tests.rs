@@ -678,7 +678,7 @@ fn stale_focused_descendant_in_offscreen_row_unpins_when_removed_or_disabled() {
                         .key("row-btn")
                         .size(48.0, 24.0)
                         .focusable(true)
-                        .on_press(|_: &mut State, _| {})
+                        .on_press(|_: &mut State| {})
                         .disabled(s.disable_child_btn),
                 );
             }
