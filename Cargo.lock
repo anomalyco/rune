@@ -4739,7 +4739,6 @@ dependencies = [
  "rune-image",
  "rune-justify",
  "rune-motion",
- "rune-tiny-skia-path",
  "serde_json",
  "skrifa",
  "unicode-segmentation",
@@ -4760,13 +4759,6 @@ dependencies = [
  "rune-kit",
  "rune-kit-core",
  "serde_json",
-]
-
-[[package]]
-name = "rune-tiny-skia-path"
-version = "0.11.4"
-dependencies = [
- "bytemuck",
 ]
 
 [[package]]

@@ -123,7 +123,7 @@ default-members = [
     "crates/rune-taffy",
     "themes/opencode",
 ]
-exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/resvg", "vendor/tiny-skia-path", "vendor/usvg", "vendor/wgpu", "vendor/wgpu-hal", "vendor/winit"]
+exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/resvg", "vendor/usvg", "vendor/wgpu", "vendor/wgpu-hal", "vendor/winit"]
 
 # wgpu-hal as published plus `vendor/wgpu-hal.patch`: `dx12::Instance::expose_adapter` (validated via `EnumAdapterByLuid`, a `wgpu::Adapter` for the
 # one adapter Rune picks through DXGI, with no device made on the others, `crates/rune-gpu/src/pick.rs`), pre-`CreateSwapChainFor*` `EnumAdapterByLuid` guard in `dx12::Surface::configure` (preventing Windows 11 `dxgi!InternalGetAdapterDesc` null-deref), FXC loaded on
@@ -369,7 +369,7 @@ opt-level = "z"
 
 # Keep small, compute-dense inner-loop leaf crates at -O3 so motion springs, instance packing,
 # layout, and glyph/path rasterization stay fast while the workspace builds at -Os
-# (and so `[profile.perf]`, which inherits `release`, keeps all five crates at `opt-level = 3`).
+# (and so `[profile.perf]`, which inherits `release`, keeps all four crates at `opt-level = 3`).
 [profile.release.package.rune-motion]
 opt-level = 3
 [profile.release.package.rune-paint]
@@ -377,8 +377,6 @@ opt-level = 3
 [profile.release.package.rune-taffy]
 opt-level = 3
 [profile.release.package.zeno]
-opt-level = 3
-[profile.release.package.rune-tiny-skia-path]
 opt-level = 3
 
 # Benchmarks and perf numbers. Same codegen as release, keeping symbols for profiling and
