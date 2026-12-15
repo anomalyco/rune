@@ -55,7 +55,7 @@ pub(super) trait TableBind {
     fn bind_virtual_rows(&self, rows: El, count: usize, spec: RowSpec) -> El;
     fn bind_viewport_layout(&self, viewport: El, header_inset: f32, row_height: f32) -> El;
     fn bind_content_layout(&self, content: El, band: BandParams) -> El;
-    fn bind_root_key(&self, root: El, wide_scroll: Option<(String, f32)>) -> El;
+    fn bind_root_key(&self, root: El, table_key: String, wide_scroll: Option<(String, f32)>) -> El;
 }
 
 pub(super) struct TableHandlers<S> {
@@ -300,15 +300,15 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         })
     }
 
-    fn bind_root_key(&self, root: El, wide_scroll: Option<(String, f32)>) -> El {
+    fn bind_root_key(&self, root: El, table_key: String, wide_scroll: Option<(String, f32)>) -> El {
         let Some(get_mut) = self.get_mut.clone() else {
             return root;
         };
         let (len, row_id) = (self.len.clone(), self.row_id.clone());
         let (on_select, on_open) = (self.on_select.clone(), self.on_open.clone());
         let tree_ctx = self.row_nesting.clone().zip(self.get.clone()).map(|(nesting, get)| TreeKeyCtx {
-            get, get_mut: get_mut.clone(), len: len.clone(),
-            row_id: row_id.clone(), nesting, on_select: on_select.clone(), on_toggle: self.on_toggle.clone(),
+            get, get_mut: get_mut.clone(), len: len.clone(), row_id: row_id.clone(),
+            table_key: table_key.clone(), nesting, on_select: on_select.clone(), on_toggle: self.on_toggle.clone(),
         });
         root.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
             if let Some(ctx) = &tree_ctx && tree::handle_tree_key(s, ev, ctx, tx) {
@@ -321,7 +321,7 @@ impl<S: 'static> TableBind for TableHandlers<S> {
             }
             let n = len(s);
             let mut st = std::mem::take(get_mut(s));
-            let out = st.handle_key(ev, n, &|j| row_id(s, j), tx);
+            let out = st.handle_key(ev, n, &|j| row_id(s, j), &table_key, tx);
             let cursor = st.cursor.clone();
             *get_mut(s) = st;
             match out {
@@ -443,6 +443,9 @@ impl TableCore {
         } else {
             0.0
         };
+        // Stateless tables have no mutable TableState to track horizontal scroll updates, so
+        // keep all visible columns mounted rather than risking blank unmounted columns on scroll.
+        let virtual_columns = virtual_columns && bind.can_mutate_state();
         let pinned = if scroll_wide && virtual_columns {
             window::pinned_indices(state, &layout.columns)
         } else {
@@ -550,7 +553,7 @@ impl TableCore {
                 viewport = crate::ScrollBar::scroll_bars_xy_styled(viewport, v, bar.horizontal());
             }
             let root = if interactive_grid {
-                bind.bind_root_key(root, Some((viewport_path, plan.total_width)))
+                bind.bind_root_key(root, root_key.to_owned(), Some((viewport_path, plan.total_width)))
             } else {
                 root
             };
@@ -569,7 +572,7 @@ impl TableCore {
             if let Some(bar) = bar_style {
                 viewport = crate::ScrollBar::scroll_bar_styled(viewport, bar);
             }
-            let root = if interactive_grid { bind.bind_root_key(root, None) } else { root };
+            let root = if interactive_grid { bind.bind_root_key(root, root_key.to_owned(), None) } else { root };
             root.child(header).child(viewport)
         }
     }

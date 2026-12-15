@@ -644,7 +644,7 @@ fn ansi_log_view_bold_weight_span_budget_and_internal_scroll() {
 }
 
 #[test]
-fn log_view_invalidates_row_memo_when_bold_weight_or_span_budget_changes() {
+fn log_view_invalidates_row_memo_and_enforces_per_row_span_budget() {
     struct App {
         log: AnsiLog,
         bold_weight: f32,
@@ -655,7 +655,9 @@ fn log_view_invalidates_row_memo_when_bold_weight_or_span_budget_changes() {
         let k = Kit::neutral(true);
         let pal = AnsiPalette::neutral(true)
             .with_default_fg(Color::WHITE)
-            .with_color(1, Color::p3(0.95, 0.2, 0.2));
+            .with_color(1, Color::p3(0.95, 0.2, 0.2))
+            .with_color(2, Color::p3(0.2, 0.9, 0.3))
+            .with_color(3, Color::p3(0.95, 0.85, 0.2));
         col().size(320.0, 120.0).child(
             LogView::new(|st: &App| &st.log)
                 .palette(pal)
@@ -667,9 +669,12 @@ fn log_view_invalidates_row_memo_when_bold_weight_or_span_budget_changes() {
         )
     }
 
-    let log = AnsiLog::parse("\x1b[1;31mHEAD\x1b[0m plain\n");
+    let log = AnsiLog::parse(concat!(
+        "\x1b[1;31mHEAD\x1b[0m \x1b[32mB1\x1b[0m \x1b[33mC1\x1b[0m\n",
+        "\x1b[31mR2A\x1b[0m \x1b[32mR2B\x1b[0m \x1b[33mR2C\x1b[0m\n",
+    ));
     let mut rt = Runtime::new(
-        App { log, bold_weight: 500.0, span_budget: 4 },
+        App { log, bold_weight: 500.0, span_budget: 2 },
         view,
         (320.0, 120.0),
         Env::new(true, 1.0),
@@ -685,6 +690,17 @@ fn log_view_invalidates_row_memo_when_bold_weight_or_span_budget_changes() {
         .expect("HEAD run frame 0");
     assert_eq!(head0.style.weight, 500.0);
     assert_ne!(head0.color, Color::WHITE);
+
+    // Per-row budget(2): each mounted row keeps its first 2 colored runs and drops its 3rd run
+    // back to default_fg while preserving 100% of decoded plain text on both rows.
+    let colored_in_row = |snap: &rune::FrameSnapshot, row_text: &str| -> usize {
+        snap.commands
+            .iter()
+            .filter(|c| matches!(c, PaintCommand::Text(r) if r.key.as_deref() == Some("text") && r.display.as_ref() == row_text && r.color != Color::WHITE))
+            .count()
+    };
+    assert_eq!(colored_in_row(&snap0, "HEAD B1 C1"), 2, "row 0 capped at 2 entries");
+    assert_eq!(colored_in_row(&snap0, "R2A R2B R2C"), 2, "row 1 independently capped at 2 entries");
 
     // Changing bold_weight invalidates RowLook.hash and updates the memoized row.
     rt.update(|s, _| s.bold_weight = 750.0);
@@ -702,6 +718,8 @@ fn log_view_invalidates_row_memo_when_bold_weight_or_span_budget_changes() {
     // Changing span_budget to 0 invalidates RowLook.hash and drops styled spans while keeping plain text.
     rt.update(|s, _| s.span_budget = 0);
     let snap2 = rt.frame_snapshot(2.0 / 60.0).snapshot;
+    assert_eq!(colored_in_row(&snap2, "HEAD B1 C1"), 0);
+    assert_eq!(colored_in_row(&snap2, "R2A R2B R2C"), 0);
     let row_runs: Vec<_> = snap2
         .commands
         .iter()
@@ -710,7 +728,6 @@ fn log_view_invalidates_row_memo_when_bold_weight_or_span_budget_changes() {
             _ => None,
         })
         .collect();
-    assert!(!row_runs.is_empty());
-    assert!(row_runs.iter().all(|r| r.color == Color::WHITE));
-    assert!(row_runs.iter().any(|r| r.display.as_ref() == "HEAD plain"));
+    assert!(row_runs.iter().any(|r| r.display.as_ref() == "HEAD B1 C1"));
+    assert!(row_runs.iter().any(|r| r.display.as_ref() == "R2A R2B R2C"));
 }

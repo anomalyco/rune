@@ -216,10 +216,25 @@ fn close_variant_skin_and_skin_with_override_only_close_button() {
     let k = Kit::neutral(true);
     let els = rt.elements();
 
-    // `close_variant` tints the Close icon without altering Previous/Next (`GhostMuted`).
-    assert_eq!(find_path(&els, "variant-bar/close/icon").text_color, Some(k.c.danger.fg));
+    // `GhostDanger` renders muted ink at rest and switches to danger ink/fill on hover,
+    // without altering Previous/Next (`GhostMuted`).
+    let close_rest = find_path(&els, "variant-bar/close");
+    assert_eq!(close_rest.fill, Color::TRANSPARENT);
+    assert_eq!(find_path(&els, "variant-bar/close/icon").text_color, Some(k.c.icon_muted));
     assert_eq!(find_path(&els, "variant-bar/prev/icon").text_color, Some(k.c.icon_muted));
     assert_eq!(find_path(&els, "variant-bar/next/icon").text_color, Some(k.c.icon_muted));
+
+    let cr = close_rest.rect;
+    rt.pointer_move(cr[0] + cr[2] * 0.5, cr[1] + cr[3] * 0.5);
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.032);
+    let hovered = rt.elements();
+    let close_hover = find_path(&hovered, "variant-bar/close");
+    assert_eq!(close_hover.hover, 1.0);
+    assert_eq!(close_hover.effective_fill, Some(k.c.danger.bg));
+    assert_eq!(find_path(&hovered, "variant-bar/close/icon").text_color, Some(k.c.danger.fg));
+    assert_eq!(find_path(&hovered, "variant-bar/prev/icon").text_color, Some(k.c.icon_muted));
 
     // `close_skin` after `close_skin_with` takes precedence and leaves Previous/Next untouched.
     assert_eq!(find_path(&els, "skin-bar/close").fill, CUSTOM_FILL);

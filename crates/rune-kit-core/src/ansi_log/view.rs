@@ -162,14 +162,6 @@ macro_rules! impl_ansi_view_builders {
             self
         }
 
-        /// Caps total resolved style and decoration entries (`spans + strikes + overlines +
-        /// double_underlines`), preserving 100% of decoded plain text once the budget is exhausted
-        /// (`None` = unlimited).
-        pub fn span_budget(mut self, budget: usize) -> Self {
-            self.opts.span_budget = Some(budget);
-            self
-        }
-
         /// Overrides the [`AnsiPalette`](super::AnsiPalette) (defaults to
         /// [`AnsiPalette::from_kit`](super::AnsiPalette::from_kit)).
         pub fn palette(mut self, palette: super::palette::AnsiPalette) -> Self {
@@ -386,6 +378,15 @@ impl<'a> AnsiLogView<'a> {
     /// Enables or disables [`El::by_line`] deferred paragraph shaping (`true` by default).
     pub fn by_line(mut self, on: bool) -> Self {
         self.by_line = on;
+        self
+    }
+
+    /// Caps the total resolved style and decoration entries (`spans + strikes + overlines +
+    /// double_underlines`) emitted across the entire view (both single-block and wrapped
+    /// line-numbered paths), preserving 100% of decoded plain text once the budget is exhausted
+    /// (`None` = unlimited).
+    pub fn span_budget(mut self, budget: usize) -> Self {
+        self.opts.span_budget = Some(budget);
         self
     }
 

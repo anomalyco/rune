@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use rune::{Align, Cx, El, Env, Runtime, col};
+use rune::{Align, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 
 use super::{Cell, SortDir, Table, TableColumn, TableRole, TableState};
 use crate::Kit;
@@ -219,4 +219,99 @@ fn stateful_table_with_static_role_omits_grid_selection_but_supports_sorting() {
     rt.frame(1.0);
     assert_eq!(rt.state.table.sort(), Some(("score", SortDir::Descending)));
     assert_eq!(rt.state.rows[0].id, "alpha");
+}
+
+#[test]
+fn static_wide_table_disables_column_windowing_so_all_columns_stay_mounted() {
+    struct App {
+        rows: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let mut t = Table::new_static(|s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i]))
+            .key("wide-static")
+            .scroll_wide(true)
+            .virtual_columns(true);
+        for c in 0..12 {
+            t = t.column(TableColumn::new(format!("c{c}"), format!("Col {c}")).width(100.0));
+        }
+        col().size(300.0, 140.0).child(
+            t.cell(|s: &App, i, col| Cell::text(format!("{}:{col}", s.rows[i])))
+                .build(s, &k)
+                .h(140.0),
+        )
+    }
+
+    let mut rt = Runtime::new(App { rows: vec!["r0", "r1"] }, view, (300.0, 140.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+
+    for c in 0..12 {
+        assert!(
+            els.iter().any(|e| e.path.ends_with(&format!("header/c{c}"))),
+            "wide stateless table must mount header column c{c}"
+        );
+        assert!(
+            els.iter().any(|e| e.path.ends_with(&format!("r0/c{c}"))),
+            "wide stateless table must mount body column c{c}"
+        );
+    }
+    assert!(
+        els.iter().all(|e| !e.key.as_deref().is_some_and(|k| k.starts_with("spacer-"))),
+        "wide stateless table must not emit column windowing spacers"
+    );
+}
+
+#[test]
+fn stateful_table_key_override_keeps_keyboard_scroll_reveal_in_sync() {
+    struct App {
+        rows: Vec<String>,
+        table: TableState,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col().size(360.0, 160.0).child(
+            Table::new(
+                |s: &App| &s.table,
+                |s: &mut App| &mut s.table,
+                |s: &App| s.rows.len(),
+                |s: &App, i| Cow::Borrowed(s.rows[i].as_str()),
+            )
+            .key("custom-grid")
+            .column(TableColumn::new("name", "Name").flex(1.0))
+            .cell(|s: &App, i, _| Cell::text(&s.rows[i]))
+            .build(s, &k)
+            .h(160.0),
+        )
+    }
+
+    let app = App {
+        rows: (0..40).map(|i| format!("row-{i}")).collect(),
+        table: TableState::new(), // TableState::key stays default "table" while Table::key is "custom-grid"
+    };
+    let mut rt = Runtime::new(app, view, (360.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.update(|_, tx| tx.focus("custom-grid", false));
+    rt.frame(0.0);
+    let scroll_before = rt.scroll_offset_f64("custom-grid/viewport").expect("custom viewport scroll").1;
+    assert_eq!(scroll_before, 0.0);
+
+    rt.key(KeyEvent { key: Key::End, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.table.cursor(), Some("row-39"));
+    let scroll_after = rt.scroll_offset_f64("custom-grid/viewport").expect("custom viewport scroll").1;
+    assert!(
+        scroll_after > 100.0,
+        "End key must scroll custom-keyed table viewport to reveal row-39: before={scroll_before} after={scroll_after}"
+    );
+    assert!(
+        rt.elements().iter().any(|e| e.key.as_deref() == Some("row-39")),
+        "row-39 must be mounted after keyboard reveal on custom-keyed table"
+    );
 }
