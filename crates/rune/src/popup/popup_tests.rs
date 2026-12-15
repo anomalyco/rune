@@ -13,7 +13,7 @@ use super::{
 
 #[path = "mock_backend_tests.rs"]
 mod mock_backend_tests;
-pub(super) use mock_backend_tests::*;
+use mock_backend_tests::*;
 
 #[test]
 fn state_machine_full_lifecycle_gates_mapped_on_buffer_commit() {

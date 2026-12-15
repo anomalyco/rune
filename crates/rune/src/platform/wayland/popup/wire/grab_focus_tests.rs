@@ -307,7 +307,7 @@ impl Drop for TwoSeatServer {
     fn drop(&mut self) {
         self.cmd_tx.take();
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            drop(h.join());
         }
     }
 }
