@@ -532,14 +532,14 @@ fn plain_ascii_plan_cache_invalidates_across_sibling_shared_collection_weight_re
     let before_blob = layout_sig(&before).runs[0].0;
     assert_eq!(ts_b.family_stacks.plain_ascii_plan.builds, 1);
 
-    let families_before = ts_b.font_cx.collection.family_ids().count();
+    let families_before = ts_b.fonts.family_count();
     let epoch_before = ts_b.shaped_epoch;
 
     // Sibling A registers Inter-SemiBold into the EXISTING shared "Inter" family.
     let added = ts_a.add_static_font_bytes(INTER_SEMIBOLD);
     assert!(added.iter().any(|n| n.eq_ignore_ascii_case("Inter")));
     assert_eq!(
-        ts_b.font_cx.collection.family_ids().count(),
+        ts_b.fonts.family_count(),
         families_before,
         "adding a new weight to an existing family must not change family count",
     );

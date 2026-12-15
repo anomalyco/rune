@@ -1,5 +1,6 @@
 //! Shaping and line-breaking a keyed rich text layout ([`TextSystem::layout_keyed`]).
 
+use crate::{Collection, FamilyId};
 use std::rc::Rc;
 
 use parley::{
@@ -181,20 +182,21 @@ fn dw_nearest_weight(wanted: f32, weights: impl Iterator<Item = f32>) -> Option<
 /// Predicts DirectWrite weight override and synthetic-bold flag for the first populated family in
 /// `stack` when it is a non-variable Windows system family.
 fn predict_stack_dw_face(
-    fcx: &mut FontContext,
-    sys_ids: &[parley::fontique::FamilyId],
+    fonts: &Collection,
+    sys_ids: &[FamilyId],
     stack: &[FontFamilyName<'_>],
     wanted: f32,
     italic: bool,
 ) -> (Option<f32>, bool) {
+    use crate::fonts::locale::{FontStyle as RuneFontStyle, FontWidth as RuneFontWidth};
     for fam in stack {
         let FontFamilyName::Named(name) = fam else {
             continue;
         };
-        let Some(fid) = fcx.collection.family_id(name.as_ref()) else {
+        let Some(fid) = fonts.family_id(name.as_ref()) else {
             continue;
         };
-        let Some(family) = fcx.collection.family(fid) else {
+        let Some(family) = fonts.family(fid) else {
             continue;
         };
         if family.fonts().is_empty() {
@@ -205,8 +207,8 @@ fn predict_stack_dw_face(
         }
         let has_italic = italic
             && family.fonts().iter().any(|f| {
-                f.width() == parley::fontique::FontWidth::NORMAL
-                    && f.style() != parley::fontique::FontStyle::Normal
+                f.width() == RuneFontWidth::NORMAL
+                    && f.style() != RuneFontStyle::Normal
             });
         let near = dw_nearest_weight(
             wanted,
@@ -214,11 +216,11 @@ fn predict_stack_dw_face(
                 .fonts()
                 .iter()
                 .filter(|f| {
-                    f.width() == parley::fontique::FontWidth::NORMAL
+                    f.width() == RuneFontWidth::NORMAL
                         && if has_italic {
-                            f.style() != parley::fontique::FontStyle::Normal
+                            f.style() != RuneFontStyle::Normal
                         } else {
-                            f.style() == parley::fontique::FontStyle::Normal
+                            f.style() == RuneFontStyle::Normal
                         }
                 })
                 .map(|f| f.weight().value()),
@@ -237,7 +239,7 @@ fn predict_stack_dw_face(
 /// stacks and loaded system faces before Parley Pass 1 using O(N) amortized `SpanMap` sweeps.
 #[allow(clippy::too_many_arguments)]
 fn predict_windows_weights_and_bold(
-    fcx: &mut FontContext,
+    fonts: &Collection,
     font_files: &crate::fonts::system_fonts::LoadedFiles,
     text: &str,
     spans: &[Span],
@@ -271,7 +273,7 @@ fn predict_windows_weights_and_bold(
         && pua_routed.is_empty();
     if simple {
         let (w_ov, needs_bold) =
-            predict_stack_dw_face(fcx, &sys_ids, sans, style.weight, style.italic);
+            predict_stack_dw_face(fonts, &sys_ids, sans, style.weight, style.italic);
         if let Some(w) = w_ov {
             pre_weights.push((0..text.len(), w));
         }
@@ -357,7 +359,7 @@ fn predict_windows_weights_and_bold(
                 });
             let wanted = weight_map.get(a).unwrap_or(style.weight);
             let italic = style.italic || italic_map.get(a).is_some();
-            let (w_ov, needs_bold) = predict_stack_dw_face(fcx, &sys_ids, stack, wanted, italic);
+            let (w_ov, needs_bold) = predict_stack_dw_face(fonts, &sys_ids, stack, wanted, italic);
             if let Some(w) = w_ov {
                 match pre_weights.last_mut() {
                     Some((last, prev)) if last.end == a && *prev == w => last.end = b,
@@ -783,7 +785,7 @@ impl TextSystem {
 }
 
 mod cold;
-pub(crate) use cold::printable_ascii_fully_covered;
+pub(crate) use cold::printable_ascii_fully_covered_rune;
 pub(crate) mod prepare;
 
 #[cfg(test)]
