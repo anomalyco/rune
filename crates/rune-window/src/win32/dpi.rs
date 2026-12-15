@@ -20,10 +20,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::dpi::PhysicalSize;
-use crate::event::{InnerSizeWriter, WindowEvent};
 use crate::window::WindowId;
 
 use super::dll;
+use super::event_loop::InternalEvent;
 use super::state::{WindowFlags, WindowState};
 use super::wndproc::{ProcResult, WindowData, should_refit_maximized_on_dpi_change};
 use super::{WindowArea, loword};
@@ -152,6 +152,8 @@ pub(crate) unsafe fn handle_dpichanged(
 ) {
     let new_dpi = u32::from(loword(wparam.0 as u32));
     let new_scale = dpi_to_scale_factor(new_dpi);
+    // SAFETY: queries Win32 maximized state BEFORE acquiring `window_state_lock()`.
+    let zoomed_before = unsafe { IsZoomed(window) }.as_bool();
     let (old_scale, allow_resize, flags) = {
         let mut state = userdata.window_state_lock();
         let old = state.scale_factor;
@@ -159,11 +161,9 @@ pub(crate) unsafe fn handle_dpichanged(
         if (new_scale - old).abs() < f64::EPSILON {
             return;
         }
-        // SAFETY: queries Win32 maximized state of `window`.
-        let zoomed = unsafe { IsZoomed(window) }.as_bool();
         let allow = state.fullscreen.is_none()
             && !state.window_flags().contains(WindowFlags::MAXIMIZED)
-            && !zoomed;
+            && !zoomed_before;
         (old, allow, state.window_flags)
     };
 
@@ -187,29 +187,35 @@ pub(crate) unsafe fn handle_dpichanged(
     };
 
     let cell = Arc::new(Mutex::new(proposed_inner));
-    userdata.send_window_event(
+    userdata.event_loop_runner.send_event(InternalEvent::ScaleFactorChanged {
         window_id,
-        WindowEvent::ScaleFactorChanged {
-            scale_factor: new_scale,
-            inner_size_writer: InnerSizeWriter::new(Arc::downgrade(&cell)),
-        },
-    );
+        scale_factor: new_scale,
+        new_inner_size: Arc::clone(&cell),
+        window_state: Arc::clone(&userdata.window_state),
+        destroyed: Arc::clone(&userdata.destroyed),
+    });
     let chosen_inner = *cell.lock().unwrap_or_else(|e| e.into_inner());
     drop(cell);
 
-    let (dragging_window, still_maximized) = {
+    let (dragging_window, mut cur_flags, in_fs) = {
         let state = userdata.window_state_lock();
         let cur_flags = state.window_flags();
         let dragging = cur_flags.contains(WindowFlags::MARKER_IN_SIZE_MOVE);
         let in_fs = state.fullscreen.is_some();
         if chosen_inner != old_inner {
             WindowState::set_window_flags(state, window, |f| f.set(WindowFlags::MAXIMIZED, false));
-            (dragging, false)
-        } else {
-            // SAFETY: queries Win32 maximized state of `window`.
-            let zoomed = unsafe { IsZoomed(window) }.as_bool();
-            (dragging, should_refit_maximized_on_dpi_change(cur_flags, in_fs, zoomed, false))
         }
+        (dragging, cur_flags, in_fs)
+    };
+    if chosen_inner != old_inner {
+        cur_flags.set(WindowFlags::MAXIMIZED, false);
+    }
+    let still_maximized = if chosen_inner != old_inner {
+        false
+    } else {
+        // SAFETY: queries Win32 maximized state AFTER releasing `window_state_lock()`.
+        let zoomed = unsafe { IsZoomed(window) }.as_bool();
+        should_refit_maximized_on_dpi_change(cur_flags, in_fs, zoomed, false)
     };
 
     let (outer_rect, swp) = if still_maximized {
@@ -241,7 +247,7 @@ pub(crate) unsafe fn handle_dpichanged(
             right: ul_x + chosen_inner.width as i32,
             bottom: ul_y + chosen_inner.height as i32,
         };
-        rect = flags.adjust_rect(window, rect).unwrap_or(rect);
+        rect = cur_flags.adjust_rect(window, rect).unwrap_or(rect);
         if dragging_window {
             let mut cursor = POINT::default();
             // SAFETY: queries current cursor screen position to preserve drag grab ratio.
@@ -345,18 +351,20 @@ pub(crate) unsafe fn handle_sizing(
 /// Applies `min_size` and `max_size` outer track bounds during `WM_GETMINMAXINFO`.
 pub(crate) unsafe fn handle_getminmaxinfo(window: HWND, lparam: LPARAM, userdata: &WindowData) {
     let mmi_ptr = std::ptr::with_exposed_provenance_mut::<MINMAXINFO>(lparam.0 as usize);
-    let state = userdata.window_state_lock();
-    let flags = state.window_flags;
-    if let Some(min_size) = state.min_size {
-        let outer = flags.adjust_size(window, min_size.to_physical::<u32>(state.scale_factor));
+    let (flags, scale, min_size, max_size) = {
+        let state = userdata.window_state_lock();
+        (state.window_flags, state.scale_factor, state.min_size, state.max_size)
+    };
+    if let Some(min_size) = min_size {
+        let outer = flags.adjust_size(window, min_size.to_physical::<u32>(scale));
         // SAFETY: `lparam` addresses a valid `MINMAXINFO`; raw field write avoids `&mut`.
         unsafe {
             (&raw mut (*mmi_ptr).ptMinTrackSize)
                 .write(POINT { x: outer.width as i32, y: outer.height as i32 });
         }
     }
-    if let Some(max_size) = state.max_size {
-        let outer = flags.adjust_size(window, max_size.to_physical::<u32>(state.scale_factor));
+    if let Some(max_size) = max_size {
+        let outer = flags.adjust_size(window, max_size.to_physical::<u32>(scale));
         // SAFETY: `lparam` addresses a valid `MINMAXINFO`; raw field write avoids `&mut`.
         unsafe {
             (&raw mut (*mmi_ptr).ptMaxTrackSize)

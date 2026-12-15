@@ -752,10 +752,12 @@ fn vendored_macos_and_windows_adapters_expose_scroll_actions_and_pattern_with_pa
     assert!(macos_actions.contains("ActionData::ScrollUnit(ScrollUnit::Page)"), "crates/rune-a11y/src/macos/node/actions.rs missing page scroll action");
     assert!(macos_text_tests.contains("scroll_page_actions_reject_single_non_finite_bound"), "crates/rune-a11y/src/macos/text_tests.rs missing non-finite bound test");
 
-    let win_node = include_str!("../../../../vendor/accesskit_windows/src/node.rs").replace("\r\n", "\n");
-    let win_context = include_str!("../../../../vendor/accesskit_windows/src/context.rs").replace("\r\n", "\n");
-    let win_adapter = include_str!("../../../../vendor/accesskit_windows/src/adapter.rs").replace("\r\n", "\n");
-    let win_patch = include_str!("../../../../vendor/accesskit_windows.patch").replace("\r\n", "\n");
+    let win_node = include_str!("../../../rune-a11y/src/windows/node.rs").replace("\r\n", "\n");
+    let win_table_scroll = include_str!("../../../rune-a11y/src/windows/table_scroll.rs").replace("\r\n", "\n");
+    let win_scroll_tests = include_str!("../../../rune-a11y/src/windows/scroll_tests.rs").replace("\r\n", "\n");
+    let win_context = include_str!("../../../rune-a11y/src/windows/context.rs").replace("\r\n", "\n");
+    let win_adapter = include_str!("../../../rune-a11y/src/windows/adapter.rs").replace("\r\n", "\n");
+    let win_scroll = format!("{win_node}\n{win_table_scroll}\n{win_scroll_tests}");
     for needle in [
         "IScrollProvider",
         "UIA_ScrollPatternId",
@@ -776,21 +778,18 @@ fn vendored_macos_and_windows_adapters_expose_scroll_actions_and_pattern_with_pa
         "fn Scroll(&self, horizontal_amount: ScrollAmount, vertical_amount: ScrollAmount) -> Result<()>",
         "fn SetScrollPercent(&self, horizontal_percent: f64, vertical_percent: f64) -> Result<()>",
     ] {
-        assert!(win_node.contains(needle), "vendor/accesskit_windows/src/node.rs missing `{needle}`");
-        assert!(win_patch.contains(needle), "vendor/accesskit_windows.patch missing `{needle}`");
+        assert!(win_scroll.contains(needle), "crates/rune-a11y/src/windows missing `{needle}`");
     }
     for needle in [
         "pub struct PartialScrollOffset",
         "pub(crate) fn do_actions(&self, requests: Vec<ActionRequest>)",
     ] {
-        assert!(win_context.contains(needle), "vendor/accesskit_windows/src/context.rs missing `{needle}`");
-        assert!(win_patch.contains(needle), "vendor/accesskit_windows.patch missing `{needle}`");
+        assert!(win_context.contains(needle), "crates/rune-a11y/src/windows/context.rs missing `{needle}`");
     }
     for needle in [
         "pub fn with_scroll_offset_handler(",
         "pub fn with_action_batch_handler(",
     ] {
-        assert!(win_adapter.contains(needle), "vendor/accesskit_windows/src/adapter.rs missing `{needle}`");
-        assert!(win_patch.contains(needle), "vendor/accesskit_windows.patch missing `{needle}`");
+        assert!(win_adapter.contains(needle), "crates/rune-a11y/src/windows/adapter.rs missing `{needle}`");
     }
 }

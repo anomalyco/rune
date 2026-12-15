@@ -1,5 +1,6 @@
 //! Shared menu-snapshot storage, validation, lookup, and typed action dispatch.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::app::Shared;
@@ -30,6 +31,9 @@ impl Presence {
 
 pub(super) struct CoreState {
     pub(super) descriptions: Vec<Description>,
+    /// Opt-in leftmost app-menu title for non-macOS/iOS menu bars (`App::app_menu_title` /
+    /// `AppHandle::set_app_menu_title`), normalized so empty/whitespace is stored as `None`.
+    pub(super) app_menu_title: Option<String>,
     /// Incremented whenever `descriptions` is cleared without holding the typed actions lock, so
     /// the typed table discards stale actions before its next read or write.
     clear_gen: u64,
@@ -60,6 +64,7 @@ impl CoreState {
 
 pub(super) struct HubCore {
     pub(super) state: Mutex<CoreState>,
+    pub(super) app_menu_title_gen: AtomicU64,
 }
 
 impl Default for HubCore {
@@ -67,12 +72,14 @@ impl Default for HubCore {
         Self {
             state: Mutex::new(CoreState {
                 descriptions: Vec::new(),
+                app_menu_title: None,
                 clear_gen: 0,
                 revision: Seq::default(),
                 presence: Presence::Absent,
                 errors: Vec::new(),
                 dispatch: None,
             }),
+            app_menu_title_gen: AtomicU64::new(0),
         }
     }
 }
@@ -80,6 +87,30 @@ impl Default for HubCore {
 impl HubCore {
     pub(super) fn take_errors(&self) -> Vec<MenuError> {
         std::mem::take(&mut crate::sync::lock_unpoisoned(&self.state).errors)
+    }
+
+    pub(crate) fn set_app_menu_title(&self, title: Option<String>) -> bool {
+        let next = super::normalize_app_menu_title(title.as_deref()).map(str::to_owned);
+        let mut state = crate::sync::lock_unpoisoned(&self.state);
+        if state.app_menu_title == next {
+            return false;
+        }
+        state.app_menu_title = next;
+        state.revision.next();
+        self.app_menu_title_gen.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    pub(crate) fn sync_app_menu_title(&self, runtime_core: &mut crate::runtime::RuntimeCore) -> bool {
+        if self.app_menu_title_gen.load(Ordering::Acquire) == 0
+            && runtime_core.app_menu_title().is_none()
+        {
+            return false;
+        }
+        let title = crate::sync::lock_unpoisoned(&self.state).app_menu_title.clone();
+        let before = runtime_core.needs_commit();
+        runtime_core.set_app_menu_title(title.as_deref());
+        !before && runtime_core.needs_commit()
     }
 }
 
@@ -95,6 +126,10 @@ impl<S> Default for Hub<S> {
 }
 
 impl<S: 'static> Hub<S> {
+    pub(crate) fn sync_app_menu_title(&self, runtime_core: &mut crate::runtime::RuntimeCore) -> bool {
+        self.core.sync_app_menu_title(runtime_core)
+    }
+
     fn make_dispatch(shared: &Arc<Shared<S>>) -> Dispatch {
         let weak = Arc::downgrade(shared);
         Arc::new(move |revision, id| {

@@ -1,10 +1,9 @@
 //! Win32 keyboard layout translation cache (`ToUnicodeEx` 256-VK table) and modifier queries.
 
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bitflags::bitflags;
 use windows::Win32::System::SystemServices::{LANG_JAPANESE, LANG_KOREAN};
@@ -45,16 +44,22 @@ pub(crate) fn layout_cache() -> &'static Mutex<LayoutCache> {
 pub(crate) fn warm_layout(thread_id: u32) {
     // SAFETY: `GetKeyboardLayout` accepts any thread id (or 0 for current thread).
     let hkl = unsafe { GetKeyboardLayout(thread_id) }.0 as usize as u64;
-    if layout_cache().lock().unwrap_or_else(|e| e.into_inner()).layouts.contains_key(&hkl) {
+    let cached = layout_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .layouts
+        .contains_key(&hkl);
+    if cached {
         return;
     }
-    let layout = LayoutCache::prepare_layout(hkl);
-    layout_cache().lock().unwrap_or_else(|e| e.into_inner()).layouts.entry(hkl).or_insert(layout);
+    let layout = Arc::new(LayoutCache::prepare_layout(hkl));
+    let mut cache = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.layouts.entry(hkl).or_insert(layout);
 }
 
 #[inline]
 pub(crate) fn hkl_from_u64(locale_id: u64) -> HKL {
-    HKL(locale_id as usize as *mut c_void)
+    HKL(std::ptr::without_provenance_mut::<c_void>(locale_id as usize))
 }
 
 fn key_pressed(vkey: VIRTUAL_KEY) -> bool {
@@ -200,27 +205,35 @@ impl Layout {
 
 #[derive(Default)]
 pub(crate) struct LayoutCache {
-    pub(crate) layouts: HashMap<u64, Layout>,
+    pub(crate) layouts: HashMap<u64, Arc<Layout>>,
 }
 
 impl LayoutCache {
-    pub(crate) fn get_current_layout(&mut self) -> (u64, &Layout) {
+    /// Returns the cached keyboard [`Layout`] for the calling thread without holding
+    /// [`layout_cache`] across any Win32 call (`GetKeyboardLayout`, `MapVirtualKeyExW`,
+    /// `ToUnicodeEx`).
+    pub(crate) fn current_layout() -> Arc<Layout> {
         // SAFETY: `GetKeyboardLayout(0)` queries the calling thread's active HKL.
         let locale_id = unsafe { GetKeyboardLayout(0) }.0 as usize as u64;
-        match self.layouts.entry(locale_id) {
-            Entry::Occupied(entry) => (locale_id, entry.into_mut()),
-            Entry::Vacant(entry) => {
-                let layout = Self::prepare_layout(locale_id);
-                (locale_id, entry.insert(layout))
-            }
+        let cached = layout_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .layouts
+            .get(&locale_id)
+            .cloned();
+        if let Some(layout) = cached {
+            return layout;
         }
+        let prepared = Arc::new(Self::prepare_layout(locale_id));
+        let mut cache = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(cache.layouts.entry(locale_id).or_insert(prepared))
     }
 
     /// Reads current modifier and lock states (`SHIFT`, `CONTROL`, `ALT`, `SUPER`, `CAPS_LOCK`,
-    /// `NUM_LOCK`, `SCROLL_LOCK`, `ALT_GRAPH`), suppressing synthetic Ctrl+Alt when AltGr is held.
-    pub(crate) fn get_mods(&mut self) -> ModifiersState {
-        let (_, layout) = self.get_current_layout();
-        let filter_out_altgr = layout.has_alt_graph && key_pressed(VK_RMENU);
+    /// `NUM_LOCK`, `SCROLL_LOCK`, `ALT_GRAPH`) without holding `LAYOUT_CACHE` across Win32 calls.
+    pub(crate) fn current_mods() -> ModifiersState {
+        let has_alt_graph = Self::current_layout().has_alt_graph;
+        let filter_out_altgr = has_alt_graph && key_pressed(VK_RMENU);
         let mut mods = ModifiersState::empty();
         mods.set(ModifiersState::SHIFT, key_pressed(VK_SHIFT));
         mods.set(ModifiersState::CONTROL, key_pressed(VK_CONTROL) && !filter_out_altgr);

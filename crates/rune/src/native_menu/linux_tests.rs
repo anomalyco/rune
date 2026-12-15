@@ -59,7 +59,7 @@ fn top_level_ranking_omits_macos_only_locations_and_chains_after() {
             .menu("File")
             .after("does-not-exist"),
     ];
-    let plan = plan_linux_menu_bar(&split_items(items), |name| format!("L:{name}"));
+    let plan = plan_linux_menu_bar(&split_items(items), None, |name| format!("L:{name}"));
     let names: Vec<&str> = plan.tops.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, ["File", "Edit", "Tools", "View", "Window", "Help"]);
     assert_eq!(plan.tops[0].label, "L:File");
@@ -91,7 +91,7 @@ fn dbusmenu_label_escaping_mnemonics_and_cjk_fallback() {
         MenuItem::new("New", |_, _| {}).id("new").menu("File").menu_access_key('f'),
         MenuItem::new("Open", |_, _| {}).id("open").menu("File").menu_access_key('i'),
     ];
-    let plan = plan_linux_menu_bar(&split_items(items), str::to_owned);
+    let plan = plan_linux_menu_bar(&split_items(items), None, str::to_owned);
     assert_eq!(plan.tops[0].label, "_File");
 }
 
@@ -123,7 +123,7 @@ fn shortcuts_serialize_for_dbusmenu_and_match_enabled_accelerators_only() {
         .enabled(false),
     ];
 
-    let plan = plan_linux_menu_bar(&split_items(items), str::to_owned);
+    let plan = plan_linux_menu_bar(&split_items(items), None, str::to_owned);
     let mut menu = DbusMenu::new();
     let _ = menu.update(&plan);
     let save_id = find_id_by_label(&menu, DBUSMENU_ROOT, "Save").unwrap();
@@ -172,12 +172,12 @@ fn three_way_diff_unchanged_properties_changed_and_layout_updated() {
         if extra {
             items.push(MenuItem::new("Quit", |_, _| {}).id("quit").menu("File"));
         }
-        plan_linux_menu_bar(&split_items(items), str::to_owned)
+        plan_linux_menu_bar(&split_items(items), None, str::to_owned)
     };
 
     let mut menu = DbusMenu::new();
     assert_eq!(menu.revision(), 1);
-    assert_eq!(menu.update(&plan_linux_menu_bar(&[], str::to_owned)), DbusMenuUpdate::Unchanged);
+    assert_eq!(menu.update(&plan_linux_menu_bar(&[], None, str::to_owned)), DbusMenuUpdate::Unchanged);
     assert_eq!(menu.revision(), 1);
 
     let p1 = make_plan(true, Some(false), true, false);
@@ -230,6 +230,7 @@ fn three_way_diff_unchanged_properties_changed_and_layout_updated() {
 fn sink_overwritten_even_when_update_is_unchanged() {
     let plan = plan_linux_menu_bar(
         &split_items(vec![MenuItem::new("Open", |_, _| {}).id("open").menu("File")]),
+        None,
         str::to_owned,
     );
     let hits = Arc::new(Mutex::new(Vec::<(&'static str, String)>::new()));
@@ -272,7 +273,7 @@ fn event_dispatch_drops_lock_catches_panics_and_filters_disabled_and_unknown() {
             .menu("File")
             .enabled(false),
     ];
-    let plan = plan_linux_menu_bar(&split_items(items), str::to_owned);
+    let plan = plan_linux_menu_bar(&split_items(items), None, str::to_owned);
     let model = Arc::new(Mutex::new(WindowMenuModel::new()));
     let fired = Arc::new(Mutex::new(Vec::<String>::new()));
 
@@ -330,7 +331,7 @@ fn submenu_nesting_is_bounded_by_max_depth() {
     for level in 0..(MAX_SUBMENU_DEPTH + 4) {
         item = MenuItem::submenu(format!("Sub{level}"), [item]).id(format!("sub-{level}"));
     }
-    let plan = plan_linux_menu_bar(&split_items(vec![item.menu("File")]), str::to_owned);
+    let plan = plan_linux_menu_bar(&split_items(vec![item.menu("File")]), None, str::to_owned);
     let mut menu = DbusMenu::new();
     let _ = menu.update(&plan);
     assert_eq!(
@@ -374,4 +375,50 @@ fn export_state_truth_table_requires_all_four_conditions() {
     assert!(status.is_disconnected());
     assert!(!status.is_served());
     assert!(!status.is_registrar_owned());
+}
+
+#[test]
+fn plan_linux_menu_bar_app_menu_title_places_app_items_at_slot_zero() {
+    let items = vec![
+        MenuItem::about("About App", |_, _| {}).id("about").menu_access_key('a'),
+        MenuItem::new("Settings", |_, _| {})
+            .id("settings")
+            .key_equivalent(linux_shortcut("ctrl+p")),
+        MenuItem::new("Dock Action", |_, _| {}).id("dock").dock(),
+        MenuItem::new("Undo", |_, _| {}).id("edit-undo").menu("Edit"),
+        MenuItem::new("Open", |_, _| {}).id("file-open").menu("File"),
+    ];
+    let descriptions = split_items(items);
+
+    // Default None and blank titles omit Location::App unchanged.
+    for title in [None, Some(""), Some(" \t\n ")] {
+        let plan = plan_linux_menu_bar(&descriptions, title, str::to_owned);
+        let names: Vec<&str> = plan.tops.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["File", "Edit"]);
+        assert!(plan.accelerators.is_empty());
+    }
+
+    // Opt-in title exports Location::App at index 0 ahead of File and Edit in DbusMenu too.
+    let plan = plan_linux_menu_bar(&descriptions, Some("App"), str::to_owned);
+    let names: Vec<&str> = plan.tops.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["App", "File", "Edit"]);
+    assert_eq!(plan.tops[0].label, "_App");
+    assert_eq!(plan.accelerators.len(), 1);
+    assert_eq!(plan.accelerators[0].id, "settings");
+
+    let mut menu = DbusMenu::new();
+    let _ = menu.update(&plan);
+    let top_labels: Vec<String> = menu
+        .children_of(DBUSMENU_ROOT)
+        .iter()
+        .filter_map(|&id| {
+            menu.properties(id, &[]).into_iter().find_map(|(k, v)| match (k, v) {
+                ("label", DbusMenuValue::Str(s)) => Some(s),
+                _ => None,
+            })
+        })
+        .collect();
+    assert_eq!(top_labels, ["_App", "File", "Edit"]);
+    assert!(find_id_by_label(&menu, DBUSMENU_ROOT, "About App").is_some());
+    assert!(find_id_by_label(&menu, DBUSMENU_ROOT, "Dock Action").is_none());
 }

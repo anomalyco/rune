@@ -26,7 +26,6 @@ copy every patch listed in Rune's [root `Cargo.toml`](../../Cargo.toml) into you
 rune = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }

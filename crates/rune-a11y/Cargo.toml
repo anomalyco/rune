@@ -3,13 +3,13 @@ name = "rune-a11y"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "Rune's owned accessibility tree, text navigation, long-text range model, and native macOS, Linux, and Android accessibility bridges."
+description = "Rune's owned accessibility tree, text navigation, long-text range model, and native macOS, Windows, Linux, and Android accessibility bridges."
 
 [features]
 default = []
 # Temporary M4-1..M4-3 compatibility bridge converting between `rune-a11y` and `accesskit` 0.25
-# for platforms whose native bridges have not yet been promoted (Windows).
-# Never enabled on macOS, Linux, Android, iOS, or wasm32.
+# Optional compatibility bridge converting between `rune-a11y` and `accesskit` 0.25.
+# Never enabled by `rune` on any platform (macOS, Windows, Linux, Android, iOS, or wasm32).
 accesskit-compat = ["dep:accesskit"]
 # Native Android TalkBack (`AccessibilityNodeProvider`) bridge (`rune_a11y::android`),
 # compiled only on Android directly over `jni-sys`.
@@ -26,6 +26,8 @@ linux = [
 ]
 # Native macOS NSAccessibility bridge (`rune_a11y::macos`), compiled only on macOS.
 macos = ["dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
+# Native Windows UI Automation bridge (`rune_a11y::windows`), compiled only on Windows.
+windows = ["dep:windows", "dep:windows-core"]
 
 [dependencies]
 rune-core = { workspace = true }
@@ -72,6 +74,20 @@ futures-lite = { version = "2", default-features = false, features = ["std"], op
 serde = { workspace = true, features = ["derive"], optional = true }
 zbus = { version = "5.19", default-features = false, features = ["async-io"], optional = true }
 zvariant = { version = "5", default-features = false, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = { workspace = true, optional = true }
 
 [lints]
 workspace = true

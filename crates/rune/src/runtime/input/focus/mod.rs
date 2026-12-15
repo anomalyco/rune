@@ -368,10 +368,10 @@ fn resolve_modal_host(
     }
     let mut cur = modal;
     for _ in 0..crate::runtime::anchor::MAX_ANCHOR_CHAIN {
-        let next = nodes.get(cur).and_then(|n| n.above.as_ref()).and_then(|a| {
+        let next = nodes.get(cur).and_then(anchor_scope_key).and_then(|key| {
             nodes.iter().enumerate().find_map(|(j, n)| {
                 (j != cur && !node_in_subtree(nodes, j, cur) && !is_exiting(j) && !is_unmounted(j)
-                    && n.key.as_deref() == Some(&a.key))
+                    && n.key.as_deref() == Some(key))
                 .then_some(j)
             })
         }).or_else(|| portal_owner_in(nodes, cur, is_exiting, is_unmounted));
@@ -382,6 +382,14 @@ fn resolve_modal_host(
         cur = anchor;
     }
     (0..nodes.len()).find(|&j| ok(j))
+}
+
+/// Element key whose modal scope an anchored node `n` inherits: its target/scope key
+/// (`Anchor::scope_key`), falling back to `above_boundary` for explicit-rect anchors without an
+/// explicit scope key.
+fn anchor_scope_key(n: &Node) -> Option<&str> {
+    let a = n.above.as_ref()?;
+    a.scope_key().or_else(|| a.rect.is_some().then(|| n.above_boundary.as_deref()).flatten())
 }
 
 /// Nearest enclosing [`El::portal`](crate::El::portal) root's live logical owner outside `cur`.
@@ -418,10 +426,10 @@ fn modal_logically_inside(
             return true;
         }
         let next = portal_owner_in(nodes, cur, is_exiting, is_unmounted).or_else(|| {
-            nodes[cur].above.as_ref().and_then(|a| {
+            anchor_scope_key(&nodes[cur]).and_then(|key| {
                 nodes.iter().enumerate().find_map(|(j, n)| {
                     (j != cur && !node_in_subtree(nodes, j, cur) && !is_exiting(j) && !is_unmounted(j)
-                        && n.key.as_deref() == Some(&a.key))
+                        && n.key.as_deref() == Some(key))
                     .then_some(j)
                 })
             })
@@ -490,8 +498,8 @@ fn build_own_mask(
         for (i, n) in nodes.iter().enumerate() {
             if own[i] || n.hidden() || is_exiting(i) || is_unmounted(i) { continue; }
             let parent_inside = n.parent().is_some_and(|p| own[p]);
-            let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
-                .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && own[j]));
+            let anchor_inside = anchor_scope_key(n).is_some_and(|key| nodes.iter().enumerate()
+                .any(|(j, anchor)| anchor.key.as_deref() == Some(key) && own[j]));
             let portal_owner_inside = n.portal_owner_path().is_some_and(|owner| nodes.iter().enumerate()
                 .any(|(j, cand)| own[j] && cand.path == owner));
             if parent_inside || anchor_inside || portal_owner_inside { own[i] = true; changed = true; }
@@ -519,8 +527,8 @@ fn build_host_mask(
         for (i, n) in nodes.iter().enumerate() {
             if mask[i] || own[i] || n.hidden() || is_exiting(i) || is_unmounted(i) || is_window_caption(nodes, n) { continue; }
             let parent_inside = n.parent().is_some_and(|p| mask[p]);
-            let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
-                .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && mask[j]));
+            let anchor_inside = anchor_scope_key(n).is_some_and(|key| nodes.iter().enumerate()
+                .any(|(j, anchor)| anchor.key.as_deref() == Some(key) && mask[j]));
             let portal_owner_inside = n.portal_owner_path().is_some_and(|owner| nodes.iter().enumerate()
                 .any(|(j, cand)| mask[j] && cand.path == owner));
             if parent_inside || anchor_inside || portal_owner_inside { mask[i] = true; changed = true; }

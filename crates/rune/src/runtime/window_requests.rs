@@ -18,6 +18,9 @@ pub(crate) struct HostState {
     pub(in crate::runtime) maximized: bool,
     pub(in crate::runtime) full_screen: bool,
     pub(in crate::runtime) has_native_menubar: bool,
+    /// Opt-in leftmost app-menu title (`App::app_menu_title` / `AppHandle::set_app_menu_title`),
+    /// reported by [`Cx::app_menu_title`].
+    pub(in crate::runtime) app_menu_title: Option<Rc<str>>,
     /// Confirmed OS-active whole-window backdrop reported by [`Cx::window_backdrop`].
     pub(in crate::runtime) window_backdrop: crate::WindowBackdrop,
     /// Bitmask of non-`None` `WindowBackdrop` variants currently supported by the active host
@@ -361,6 +364,7 @@ impl HostState {
             maximized: false,
             full_screen: false,
             has_native_menubar: false,
+            app_menu_title: None,
             window_backdrop: crate::WindowBackdrop::None,
             window_backdrop_supported: 0,
             renderer_kind: crate::RendererKind::Gpu,
@@ -720,6 +724,39 @@ impl HostState {
     #[inline]
     pub(crate) fn set_app_stats(&mut self, stats: Option<fn() -> String>) {
         self.app_stats = stats;
+    }
+
+    #[inline]
+    pub(crate) fn app_menu_title(&self) -> Option<&str> {
+        self.app_menu_title.as_deref()
+    }
+
+    pub(in crate::runtime) fn set_app_menu_title(&mut self, title: Option<&str>) -> bool {
+        let clean = crate::native_menu::normalize_app_menu_title(title);
+        if self.app_menu_title.as_deref() == clean {
+            return false;
+        }
+        self.app_menu_title = clean.map(Rc::from);
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+}
+
+impl RuntimeCore {
+    /// The opt-in leftmost app-menu title reported by [`Cx::app_menu_title`], or `None` by
+    /// default.
+    #[inline]
+    pub fn app_menu_title(&self) -> Option<&str> {
+        self.host.app_menu_title()
+    }
+
+    /// Sets what [`Cx::app_menu_title`] reports; empty or whitespace-only strings normalize to
+    /// `None`. A change re-runs the view and its memos.
+    #[inline]
+    pub fn set_app_menu_title(&mut self, title: Option<&str>) {
+        if self.host.set_app_menu_title(title) {
+            self.commit.dirty = true;
+        }
     }
 }
 

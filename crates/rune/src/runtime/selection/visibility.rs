@@ -41,11 +41,15 @@ impl RuntimeCore {
             if layer_opacity <= 0.001 {
                 return true;
             }
-            if let Some(a) = &n.above
-                && anchor_index_live(&self.tree.nodes, j, a, |idx| self.subtree_exiting(idx)).is_none()
-                && !(self.subtree_exiting(j) && self.paint.last_anchor_targets.contains_key(&n.id))
-            {
-                return true;
+            if let Some(a) = &n.above {
+                let resolved = if a.rect.is_some() {
+                    a.explicit_target().is_some()
+                } else {
+                    anchor_index_live(&self.tree.nodes, j, a, |idx| self.subtree_exiting(idx)).is_some()
+                };
+                if !resolved && !(self.subtree_exiting(j) && self.paint.last_anchor_targets.contains_key(&n.id)) {
+                    return true;
+                }
             }
             if let Some(p) = self.scene.presented(n.id) {
                 let mut own = p.opacity;

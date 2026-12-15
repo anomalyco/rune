@@ -12,6 +12,7 @@ pub(super) struct EffectPiece<'a> {
     pub(super) r_origin: [f32; 2],
     pub(super) band: std::ops::Range<f32>,
     pub(super) lines: std::ops::Range<usize>,
+    pub(super) x_band: Option<std::ops::Range<f32>>,
     pub(super) reveal: Option<crate::runtime::motion::reveal_phase::Fade<'a>>,
 }
 
@@ -109,6 +110,8 @@ fn emit_effect_pass(
         text.glyphs_in_scaled(r, *at, cell, raster, &mut paint.glyph_scratch);
     } else if let Some(tab) = ep.tabular {
         text.glyphs_for_tabular(tab, pass_r_origin, raster, bytes, ep.band.clone(), &mut paint.glyph_scratch);
+    } else if let Some(xb) = ep.x_band.clone() {
+        text.glyphs_in_lines_in_x(ep.piece.layout, ep.lines.clone(), pass_r_origin, raster, bytes, xb, &mut paint.glyph_scratch);
     } else {
         text.glyphs_in_lines(ep.piece.layout, ep.lines.clone(), pass_r_origin, raster, bytes, &mut paint.glyph_scratch);
     }

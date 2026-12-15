@@ -619,7 +619,6 @@ pub(super) fn static_ok(n: &Node) -> bool {
             && c.native_view.is_none()
             && c.sticky.is_none()
             && c.above.is_none()
-            && c.matched.is_none()
             && c.retained_layer.is_none()
             && !c.help_open
     });
