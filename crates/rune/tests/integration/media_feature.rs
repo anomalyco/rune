@@ -205,7 +205,7 @@ fn media_feature_reexports_timeline_audio_clock_frame_thumbnail_and_voice_helper
     assert!(!fwd_effects.is_empty());
     assert_eq!(transport.rate(), ShuttleRate::Fwd1x);
 
-    let mut shuttle_state = ShuttleState::Paused { position_frames: 0.0 };
+    let mut shuttle_state = ShuttleState::Paused { position_frames: 1024.0 };
     let effects = step_shuttle(&mut shuttle_state, ShuttleEvent::PressJ, &shuttle_cfg);
     assert_eq!(shuttle_state.rate(), ShuttleRate::Rev1x);
     assert!(!effects.is_empty());
