@@ -4167,7 +4167,6 @@ dependencies = [
  "windows-core",
  "windows-registry",
  "windows-sys 0.61.2",
- "winit",
  "x11rb",
  "xkbcommon-dl",
  "zbus",
@@ -4883,6 +4882,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "web-sys",
+ "windows",
  "x11rb",
  "xkbcommon-dl",
 ]
