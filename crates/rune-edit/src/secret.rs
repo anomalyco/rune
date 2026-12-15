@@ -31,7 +31,7 @@ mod string;
 
 use std::fmt;
 
-use parley::Layout;
+use rune_text::parley::Layout;
 use rune_text::{Ink, TextFlow};
 
 use crate::budget::EditOrigin;

@@ -81,10 +81,10 @@ mod wasm_store {
     use super::pinned::{self, Disposition, OwnerInbox, OwnerTable};
 
     thread_local! {
-        static OWNER: RefCell<Option<OwnerTable<wgpu::Texture>>> = const { RefCell::new(None) };
+        static OWNER: RefCell<Option<OwnerTable<rune_gpu::Texture>>> = const { RefCell::new(None) };
     }
 
-    pub(super) fn insert(texture: wgpu::Texture) -> (Arc<OwnerInbox>, u64) {
+    pub(super) fn insert(texture: rune_gpu::Texture) -> (Arc<OwnerInbox>, u64) {
         pinned::insert(&OWNER, rune_staging::retire_texture, texture)
     }
 
@@ -139,7 +139,7 @@ struct WasmHeadTexture {
 
 #[cfg(target_arch = "wasm32")]
 impl WasmHeadTexture {
-    fn new(texture: wgpu::Texture) -> Self {
+    fn new(texture: rune_gpu::Texture) -> Self {
         let (inbox, id) = wasm_store::insert(texture);
         Self {
             inbox,
@@ -180,7 +180,7 @@ impl Drop for WasmHeadTexture {
 /// texture destruction or drop runs strictly on its owning thread.
 pub(crate) struct ManagedHeadTexture {
     #[cfg(not(target_arch = "wasm32"))]
-    texture: Mutex<Option<wgpu::Texture>>,
+    texture: Mutex<Option<rune_gpu::Texture>>,
     #[cfg(target_arch = "wasm32")]
     texture: WasmHeadTexture,
     slot: Option<Weak<GpuResidentSlot>>,
@@ -196,7 +196,7 @@ const _: fn() = || {
 
 impl ManagedHeadTexture {
     pub(crate) fn new_control(
-        texture: wgpu::Texture,
+        texture: rune_gpu::Texture,
         slot: Option<Weak<GpuResidentSlot>>,
         device_key: u64,
         supports_purgeable: bool,
@@ -318,7 +318,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn adopt_shared_tail_page(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         images: &ImageAtlas,
         index: usize,
         shared: &rune_image::SharedTailPageRef,
@@ -393,8 +393,8 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn upload_block_tail_page(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         images: &mut ImageAtlas,
         index: usize,
         format: BlockFormat,
@@ -421,9 +421,9 @@ impl Renderer {
         let target_format = if native_ok {
             block_wgpu_format(format, srgb)
         } else if srgb {
-            wgpu::TextureFormat::Rgba8UnormSrgb
+            rune_gpu::TextureFormat::Rgba8UnormSrgb
         } else {
-            wgpu::TextureFormat::Rgba8Unorm
+            rune_gpu::TextureFormat::Rgba8Unorm
         };
         let recreated = self.images[index].as_ref().is_none_or(|(t, _)| {
             t.width() != width
@@ -440,7 +440,7 @@ impl Renderer {
             } else if srgb {
                 Self::image_texture(device, width, height)
             } else {
-                Self::standalone_image_texture(device, wgpu::TextureFormat::Rgba8Unorm, width, height, 1)
+                Self::standalone_image_texture(device, rune_gpu::TextureFormat::Rgba8Unorm, width, height, 1)
             };
             let bind = Self::image_bind_group_mip(
                 device,
@@ -474,19 +474,19 @@ impl Renderer {
                 (w * 4, h)
             };
             queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
+                rune_gpu::TexelCopyTextureInfo {
                     texture,
                     mip_level: 0,
-                    origin: wgpu::Origin3d { x, y, z: 0 },
-                    aspect: wgpu::TextureAspect::All,
+                    origin: rune_gpu::Origin3d { x, y, z: 0 },
+                    aspect: rune_gpu::TextureAspect::All,
                 },
                 bytes,
-                wgpu::TexelCopyBufferLayout {
+                rune_gpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(bytes_per_row),
                     rows_per_image: Some(rows_per_image),
                 },
-                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             );
         });
         if recreated || uploaded {

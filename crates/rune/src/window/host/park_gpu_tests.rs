@@ -88,7 +88,7 @@ fn frame_idle_wait_polls_device_at_most_once_across_all_four_gates() {
         wait.wait_live(
             || {
                 polls.set(polls.get() + 1);
-                Ok(wgpu::PollStatus::QueueEmpty)
+                Ok(rune_gpu::PollStatus::QueueEmpty)
             },
             || lost,
         )
@@ -124,11 +124,11 @@ fn evict_stale_gpu_pool_clears_matching_and_lost_entries_and_preserves_healthy_r
         return;
     }
     let old_gpu = Arc::new(
-        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        Gpu::try_for_display(Gpu::wgpu_instance(), rune_gpu::Features::empty())
             .expect("old display wgpu device"),
     );
     let new_gpu = Arc::new(
-        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        Gpu::try_for_display(Gpu::wgpu_instance(), rune_gpu::Features::empty())
             .expect("new display wgpu device"),
     );
 
@@ -147,7 +147,7 @@ fn evict_stale_gpu_pool_clears_matching_and_lost_entries_and_preserves_healthy_r
 
     // 3. Pool holds a lost GPU with old_gpu == None: must be cleared.
     old_gpu.device.destroy();
-    rune_gpu::health::poll(&old_gpu.device, wgpu::PollType::Poll).ok();
+    rune_gpu::health::poll(&old_gpu.device, rune_gpu::PollType::Poll).ok();
     assert!(old_gpu.is_lost());
     *pool.borrow_mut() = Arc::downgrade(&old_gpu);
     assert!(evict_stale_gpu_pool(&pool, None));

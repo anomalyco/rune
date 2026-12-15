@@ -88,7 +88,7 @@ impl DrawableCountPolicy {
     /// Explicit `.frame_latency(1)` windows enter [`Self::FixedTwo`] and never promote; automatic
     /// windows (`desired_maximum_frame_latency >= 2`) start in [`Self::Two`] and promote to 3
     /// drawables only when continuous motion or a scroll gesture begins.
-    pub(crate) fn cap(config: &mut wgpu::SurfaceConfiguration) -> Self {
+    pub(crate) fn cap(config: &mut rune_gpu::SurfaceConfiguration) -> Self {
         if config.desired_maximum_frame_latency <= 1 {
             return Self::FixedTwo;
         }

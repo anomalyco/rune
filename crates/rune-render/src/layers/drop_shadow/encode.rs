@@ -17,7 +17,7 @@ impl Renderer {
     /// for drop-shadow layer `layer_index` right after its sharp subtree rendered into `target.view`.
     pub(in crate::layers) fn encode_drop_shadow_blurs(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut rune_gpu::CommandEncoder,
         layer_index: usize,
         target: &Target,
         recorded_targets: &mut Vec<(Arc<TargetEncodeSync>, u64)>,
@@ -108,17 +108,17 @@ impl Renderer {
         {
             for (batch_idx, batch) in accum.batches.iter().enumerate() {
                 let load = if batch_idx == 0 {
-                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                    rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT)
                 } else {
-                    wgpu::LoadOp::Load
+                    rune_gpu::LoadOp::Load
                 };
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                     label: Some("drop shadow accum"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                         view: &accum.view,
                         depth_slice: None,
                         resolve_target: None,
-                        ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                        ops: rune_gpu::Operations { load, store: rune_gpu::StoreOp::Store },
                     })],
                     ..Default::default()
                 });
@@ -133,22 +133,22 @@ impl Renderer {
     }
 
     fn run_alpha_blur_pass(
-        encoder: &mut wgpu::CommandEncoder,
-        pipeline: &wgpu::RenderPipeline,
-        dest: &wgpu::TextureView,
-        bind: &wgpu::BindGroup,
+        encoder: &mut rune_gpu::CommandEncoder,
+        pipeline: &rune_gpu::RenderPipeline,
+        dest: &rune_gpu::TextureView,
+        bind: &rune_gpu::BindGroup,
         dyn_offset: u32,
         used: [f32; 2],
     ) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("drop shadow alpha blur"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: dest,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             ..Default::default()
@@ -163,7 +163,7 @@ impl Renderer {
     pub fn draw_drop_shadow_layer(
         &self,
         pass: &mut ActivePass<'_, '_>,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         blend: BlendMode,
         target: &Target,
         layer_index: usize,
@@ -173,8 +173,8 @@ impl Renderer {
 
     pub(crate) fn draw_drop_shadow_pass(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        format: wgpu::TextureFormat,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        format: rune_gpu::TextureFormat,
         blend: BlendMode,
         target: &Target,
         layer_index: usize,
@@ -184,11 +184,11 @@ impl Renderer {
 
     pub(in crate::layers) fn draw_drop_shadow_pass_with_bind(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        format: wgpu::TextureFormat,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        format: rune_gpu::TextureFormat,
         blend: BlendMode,
         target: &Target,
-        group0_bind: &wgpu::BindGroup,
+        group0_bind: &rune_gpu::BindGroup,
         layer_index: usize,
     ) {
         let Some(pipes) = self.layers.drop_shadow.pipelines.as_ref() else {

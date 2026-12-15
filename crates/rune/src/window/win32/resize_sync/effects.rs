@@ -92,7 +92,7 @@ impl Host {
                 {
                     // Reclaim dropped shared D3D12 textures immediately instead of retaining them
                     // in wgpu's deferred-destroy queue while the window sits idle.
-                    rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+                    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
                 }
                 self.sync_modal_tick();
             }

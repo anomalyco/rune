@@ -3,8 +3,8 @@ use super::*;
 /// True for the 8-bit SDR render formats that use 4 B/px isolated layers; HDR, wide-color, and
 /// 10-bit (`Rgb10a2Unorm`) formats stay on `Rgba16Float` (8 B/px).
 #[inline]
-pub const fn is_sdr_8bit(f: wgpu::TextureFormat) -> bool {
-    use wgpu::TextureFormat as F;
+pub const fn is_sdr_8bit(f: rune_gpu::TextureFormat) -> bool {
+    use rune_gpu::TextureFormat as F;
     matches!(
         f,
         F::Rgba8Unorm | F::Bgra8Unorm | F::Rgba8UnormSrgb | F::Bgra8UnormSrgb
@@ -13,10 +13,10 @@ pub const fn is_sdr_8bit(f: wgpu::TextureFormat) -> bool {
 /// Aligned 8-bit SDR reuses `surface_format` (no extra uber PSO); mismatched SDR uses `Rgba8Unorm*`; HDR/10-bit uses `Rgba16Float`.
 #[inline]
 pub const fn format_for(
-    surface_format: wgpu::TextureFormat,
+    surface_format: rune_gpu::TextureFormat,
     srgb_blend: bool,
-) -> wgpu::TextureFormat {
-    use wgpu::TextureFormat as F;
+) -> rune_gpu::TextureFormat {
+    use rune_gpu::TextureFormat as F;
     match (surface_format, srgb_blend) {
         (F::Bgra8Unorm | F::Rgba8Unorm, true) | (F::Bgra8UnormSrgb | F::Rgba8UnormSrgb, false) => {
             surface_format
@@ -31,8 +31,8 @@ pub const fn format_for(
 /// storing 12-byte `#[repr(C)] wgpu::TextureFormat` inside per-target render signatures and plan
 /// guards).
 #[inline]
-pub(crate) const fn layer_format_tag(f: wgpu::TextureFormat) -> u8 {
-    use wgpu::TextureFormat as F;
+pub(crate) const fn layer_format_tag(f: rune_gpu::TextureFormat) -> u8 {
+    use rune_gpu::TextureFormat as F;
     match f {
         F::Rgba8Unorm => 0,
         F::Bgra8Unorm => 1,
@@ -161,9 +161,9 @@ impl SparePolicy {
 
     /// Selects the desktop spare retention policy for `device_type`.
     #[inline]
-    pub const fn for_device_type(device_type: wgpu::DeviceType) -> Self {
+    pub const fn for_device_type(device_type: rune_gpu::DeviceType) -> Self {
         match device_type {
-            wgpu::DeviceType::IntegratedGpu => Self::INTEGRATED_GPU,
+            rune_gpu::DeviceType::IntegratedGpu => Self::INTEGRATED_GPU,
             _ => Self::STANDARD,
         }
     }
@@ -176,7 +176,7 @@ impl SparePolicy {
     /// stay on [`Self::STANDARD`], while other desktop integrated GPUs (including Intel integrated
     /// Macs on Metal) keep [`Self::INTEGRATED_GPU`] (`2 MiB` SDR cap).
     #[inline]
-    pub fn for_adapter_info(info: &wgpu::AdapterInfo) -> Self {
+    pub fn for_adapter_info(info: &rune_gpu::AdapterInfo) -> Self {
         Self::for_adapter_info_for_target(info, cfg!(any(target_os = "android", target_os = "ios")))
     }
 
@@ -184,20 +184,20 @@ impl SparePolicy {
     /// verify Android/iOS mobile hardware GPU selection alongside desktop Apple Silicon, iGPU, and
     /// discrete GPUs.
     #[inline]
-    pub fn for_adapter_info_for_target(info: &wgpu::AdapterInfo, is_mobile_os: bool) -> Self {
+    pub fn for_adapter_info_for_target(info: &rune_gpu::AdapterInfo, is_mobile_os: bool) -> Self {
         const APPLE_VENDOR_ID: u32 = 0x106B;
         if is_mobile_os {
             return match info.device_type {
-                wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu => {
+                rune_gpu::DeviceType::IntegratedGpu | rune_gpu::DeviceType::DiscreteGpu => {
                     Self::MOBILE_TBDR
                 }
-                wgpu::DeviceType::Other if rune_gpu::present_policy::is_mobile_gpu(info) => {
+                rune_gpu::DeviceType::Other if rune_gpu::present_policy::is_mobile_gpu(info) => {
                     Self::MOBILE_TBDR
                 }
                 _ => Self::STANDARD,
             };
         }
-        let is_apple_metal = info.backend == wgpu::Backend::Metal
+        let is_apple_metal = info.backend == rune_gpu::Backend::Metal
             && (info.vendor == APPLE_VENDOR_ID
                 || (info.vendor == 0
                     && info

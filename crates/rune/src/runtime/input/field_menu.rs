@@ -308,7 +308,7 @@ impl RuntimeCore {
                         Some((wa, wb)) => e.set_selection(wa, wb),
                         None => {
                             e.set_caret(caret);
-                            e.affinity = h.side;
+                            e.affinity = crate::text::affinity_from_parley(h.side);
                         }
                     }
                 }

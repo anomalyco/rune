@@ -117,7 +117,7 @@ impl RuntimeCore {
                 (true, true) => CaretArrow::WordRight,
             };
             let drawn = n.elided.map_or(focus_byte, |e| e.range(focus_byte, focus_byte).0);
-            if let Some((landing, dir)) = crate::edit::visual_in(flow, drawn, affinity, arrow, false) {
+            if let Some((landing, dir)) = crate::edit::visual_in(flow, drawn, crate::text::affinity_from_parley(affinity), arrow, false) {
                 match landing {
                     CaretLanding::At(mut j, mut side) => {
                         if word && self.kbd.key_platform != crate::KeyPlatform::Mac {
@@ -131,7 +131,7 @@ impl RuntimeCore {
                         let byte = n.elided.map_or(j, |e| e.content(j)).min(content.len());
                         let forward = byte > focus_byte;
                         let byte = snap_out_of_pill(&pills, byte, forward);
-                        return StepOut::Mounted(i, byte, side);
+                        return StepOut::Mounted(i, byte, crate::text::affinity_to_parley(side));
                     }
                     CaretLanding::Edge => {
                         let forward = right == (dir == crate::el::Flow::Ltr);

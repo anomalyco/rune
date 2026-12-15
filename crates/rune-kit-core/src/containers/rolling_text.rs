@@ -11,7 +11,7 @@
 //!   displayed number grows and down as it shrinks; one that doesn't change holds still. Every
 //!   wheel rolls on rolling-number's spring, `x(t) = target + (d + (v + 10d)·t)·e^(−10t)` over
 //!   the duration (500 ms by default), and a newer value retargets it from where it is, with its
-//!   velocity ([`wheel`]).
+//!   velocity. On a burst the reel skips unpainted laps and limits its cruising speed.
 //! - Columns slide to their new x on the same spring and the label's width follows, so the text
 //!   around it glides with it.
 //! - A new digit slides out from where its neighbour was (`collapsePositions`), holds below its
@@ -247,7 +247,7 @@ impl Look {
         let clear = ((self.h - 0.73 * size) * 0.5 - 0.5).max(0.0);
         let fade = self.edge.unwrap_or_else(|| (size * 0.12).max(2.5).min(clear));
         let (lo, hi) = w.span();
-        let roll: Anim = if self.reduced { Anim::INSTANT } else { Anim::from(self.spring).delay(w.delay) };
+        let roll: Anim = if self.reduced { Anim::INSTANT } else { Anim::from(w.curve(self.spring)).delay(w.delay) };
         // The reel moves by whole lines from its base; face `p` sits at line `p − base` of it
         // for the wheel's life, so faces come and go without anything moving, a face's baseline
         // is the same at rest and in flight, and the reel lands exactly.
@@ -272,10 +272,14 @@ impl Look {
             }
             r
         };
-        let sharp = reel(format!("{key}.t"), 0.0);
+        let mut sharp = reel(format!("{key}.t"), 0.0);
         // The slot takes the digit's slice of the label shaped as one line; the faces centre in it.
         let size_to = text(c.text.clone()).key(format!("{key}.w")).font(self.font).advance_in(&self.run, c.at).opacity(0.0).transition(Transition::identity()).a11y_hidden();
         let mut rise = el().key(format!("{key}.r")).h(self.h).child(size_to);
+        if let Some(track) = &w.track {
+            rise = rise.drawn_rect_into(&track.slot);
+            sharp = sharp.drawn_rect_into(&track.reel);
+        }
         if self.blur && !self.reduced {
             let (fade, layer) = self.smear(key, w, &reel);
             // A sequence on the reel itself would hold its offset, so the fade sits around it.
@@ -347,7 +351,10 @@ impl Look {
     /// than blurring sideways too.
     fn smear(&self, key: &str, w: &memory::Wheel, strip: &dyn Fn(String, f32) -> El) -> (Option<rune::Sequence>, El) {
         let sigma = 0.035 * self.h;
-        let (sharp, smear) = wheel::blur_beats(w.moved.unsigned_abs(), self.d);
+        let (sharp, smear) = match w.curve(self.spring) {
+            Curve::Hermite { duration, .. } => wheel::blur_beats(wheel::Roll::Cruise(wheel::cruise(self.spring).round() as u32), duration),
+            _ => wheel::blur_beats(wheel::Roll::FromRest(w.travel().abs().round() as u64), self.d),
+        };
         // A new spec replays a one-shot sequence; the parity keeps a rebuild from replaying it.
         let replay = |s: &'static [rune::Beat]| rune::Sequence::new(s).delay(f64::from(w.delay) + (w.rolls % 2) as f64 * 1e-6);
         let mut layer = el().key(format!("{key}.m")).absolute(0.0, 0.0).w_full().h_full().transition(Transition::identity()).opacity(0.0);

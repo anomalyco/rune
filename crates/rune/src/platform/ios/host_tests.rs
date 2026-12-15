@@ -205,24 +205,24 @@ fn ios_frame_latency_maps_to_valid_metal_drawable_count_and_surface_config() {
     use crate::window::{FRAME_LATENCY, effective_frame_latency, surface_config_from_caps};
 
     let make_spec = || AppSpec::new("IosMetalSurface", (390.0, 844.0), || (), |_, _| el());
-    let metal_caps = wgpu::SurfaceCapabilities {
-        formats: vec![wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Bgra8UnormSrgb],
+    let metal_caps = rune_gpu::SurfaceCapabilities {
+        formats: vec![rune_gpu::TextureFormat::Bgra8Unorm, rune_gpu::TextureFormat::Bgra8UnormSrgb],
         format_capabilities: vec![
-            wgpu::SurfaceFormatCapabilities {
-                format: wgpu::TextureFormat::Bgra8Unorm,
-                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            rune_gpu::SurfaceFormatCapabilities {
+                format: rune_gpu::TextureFormat::Bgra8Unorm,
+                color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
             },
-            wgpu::SurfaceFormatCapabilities {
-                format: wgpu::TextureFormat::Bgra8UnormSrgb,
-                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            rune_gpu::SurfaceFormatCapabilities {
+                format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
+                color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
             },
         ],
-        present_modes: vec![wgpu::PresentMode::Fifo],
+        present_modes: vec![rune_gpu::PresentMode::Fifo],
         alpha_modes: vec![
-            wgpu::CompositeAlphaMode::Opaque,
-            wgpu::CompositeAlphaMode::PreMultiplied,
+            rune_gpu::CompositeAlphaMode::Opaque,
+            rune_gpu::CompositeAlphaMode::PreMultiplied,
         ],
-        usages: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usages: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
     };
 
     // Unset -> default latency 2 -> 3 drawables.
@@ -255,7 +255,7 @@ fn ios_frame_latency_maps_to_valid_metal_drawable_count_and_surface_config() {
 
     let mut portrait = surface_config_from_caps(
         &metal_caps,
-        wgpu::Backend::Metal,
+        rune_gpu::Backend::Metal,
         (1170, 2532),
         true,
         false,
@@ -274,7 +274,7 @@ fn ios_frame_latency_maps_to_valid_metal_drawable_count_and_surface_config() {
     // Surface reattach rebuilds from the preserved IosSurfaceConfig and keeps latency 1.
     let reattached = surface_config_from_caps(
         &metal_caps,
-        wgpu::Backend::Metal,
+        rune_gpu::Backend::Metal,
         (2532, 1170),
         true,
         false,
@@ -289,7 +289,7 @@ fn ios_frame_latency_maps_to_valid_metal_drawable_count_and_surface_config() {
     // Default (unset) iOS Metal surface keeps desired_maximum_frame_latency = 2 (3 drawables).
     let default_surface = surface_config_from_caps(
         &metal_caps,
-        wgpu::Backend::Metal,
+        rune_gpu::Backend::Metal,
         (1170, 2532),
         true,
         false,

@@ -78,16 +78,16 @@ fn zero_masks_and_unavailable_are_distinguishable_from_exact_agreement() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn real_test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+fn real_test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
     let adapter = rune_core::task::block_on(
-        instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
     )
     .ok()?;
-    if adapter.get_info().backend == wgpu::Backend::Noop {
+    if adapter.get_info().backend == rune_gpu::Backend::Noop {
         return None;
     }
-    rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -182,26 +182,26 @@ fn fill_drift_after_outline_release_reports_unavailable_regenerates_clean_and_ca
         .into_iter()
         .find(|(_, _, bytes)| bytes.iter().any(|&b| b > 0))
         .expect("expected at least one non-blank reconstructed glyph mask");
-    let target: &wgpu::Texture = if page == 0 {
+    let target: &rune_gpu::Texture = if page == 0 {
         renderer.atlas.as_ref()
     } else {
         renderer.atlas_pages[usize::from(page) - 1].0.as_ref()
     };
     let inverted: Vec<u8> = cpu.iter().map(|&b| b ^ 0xFF).collect();
     queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
+        rune_gpu::TexelCopyTextureInfo {
             texture: target,
             mip_level: 0,
-            origin: wgpu::Origin3d { x, y, z: 0 },
-            aspect: wgpu::TextureAspect::All,
+            origin: rune_gpu::Origin3d { x, y, z: 0 },
+            aspect: rune_gpu::TextureAspect::All,
         },
         &inverted,
-        wgpu::TexelCopyBufferLayout {
+        rune_gpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(w),
             rows_per_image: Some(h),
         },
-        wgpu::Extent3d {
+        rune_gpu::Extent3d {
             width: w,
             height: h,
             depth_or_array_layers: 1,

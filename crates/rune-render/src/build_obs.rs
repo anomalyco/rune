@@ -212,7 +212,7 @@ pub(crate) fn observe_pipeline_build<T>(
 #[inline(always)]
 pub(crate) fn emit_layer_target_allocated(
     size: [u32; 2],
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     reused_pool: bool,
 ) {
     let Some(hooks) = HOOKS.get() else {
@@ -229,7 +229,7 @@ pub(crate) fn emit_layer_target_allocated(
 fn emit_layer_target_allocated_slow(
     hooks: &BuildObsHooks,
     size: [u32; 2],
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     reused_pool: bool,
 ) {
     let bpp = u64::from(format.block_copy_size(None).unwrap_or(4));
@@ -311,7 +311,7 @@ mod tests {
             );
             assert_eq!(val, 42);
             assert!(!precompiled_evaluated, "disabled path must not evaluate precompiled closure");
-            emit_layer_target_allocated([512, 256], wgpu::TextureFormat::Bgra8UnormSrgb, false);
+            emit_layer_target_allocated([512, 256], rune_gpu::TextureFormat::Bgra8UnormSrgb, false);
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let _warm = enter_warm_thread();
@@ -379,8 +379,8 @@ mod tests {
             let mut scope = obs.enter_frame(&mut reports);
             assert!(is_active());
             observe_pipeline_build(Some("uber"), || true, || ());
-            emit_layer_target_allocated([512, 256], wgpu::TextureFormat::Bgra8UnormSrgb, false);
-            emit_layer_target_allocated([256, 128], wgpu::TextureFormat::Rgba16Float, true);
+            emit_layer_target_allocated([512, 256], rune_gpu::TextureFormat::Bgra8UnormSrgb, false);
+            emit_layer_target_allocated([256, 128], rune_gpu::TextureFormat::Rgba16Float, true);
             scope.end();
             reports.end_attempt(scope.saved_attempt());
         }
@@ -557,8 +557,8 @@ mod tests {
         assert_eq!(pipeline_label_key(Some("backdrop blur")), "backdrop blur");
         assert_eq!(pipeline_label_key(Some("unknown dynamic")), "render pipeline");
         assert_eq!(pipeline_label_key(None), "render pipeline");
-        assert_eq!(texture_format_name(wgpu::TextureFormat::Bgra8UnormSrgb), "Bgra8UnormSrgb");
-        assert_eq!(texture_format_name(wgpu::TextureFormat::Rgba16Float), "Rgba16Float");
-        assert_eq!(texture_format_name(wgpu::TextureFormat::Rgba8UnormSrgb), "Rgba8UnormSrgb");
+        assert_eq!(texture_format_name(rune_gpu::TextureFormat::Bgra8UnormSrgb), "Bgra8UnormSrgb");
+        assert_eq!(texture_format_name(rune_gpu::TextureFormat::Rgba16Float), "Rgba16Float");
+        assert_eq!(texture_format_name(rune_gpu::TextureFormat::Rgba8UnormSrgb), "Rgba8UnormSrgb");
     }
 }

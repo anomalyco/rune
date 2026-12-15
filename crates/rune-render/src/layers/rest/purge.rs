@@ -12,13 +12,14 @@ impl Renderer {
     pub(super) fn trim_metal_spares_at_rest(&self) {
         #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
         if let Some(device) = self.live_device_for_trim() {
-            let _ = rune_gpu::health::poll(
+            rune_gpu::health::poll(
                 &device,
-                wgpu::PollType::Wait {
+                rune_gpu::PollType::Wait {
                     submission_index: None,
                     timeout: Some(std::time::Duration::ZERO),
                 },
-            );
+            )
+            .ok();
         }
     }
 
@@ -34,12 +35,12 @@ impl Renderer {
                 matches!(
                     rune_gpu::health::poll(
                         &device,
-                        wgpu::PollType::Wait {
+                        rune_gpu::PollType::Wait {
                             submission_index: None,
                             timeout: Some(std::time::Duration::ZERO),
                         },
                     ),
-                    Ok(wgpu::PollStatus::QueueEmpty)
+                    Ok(rune_gpu::PollStatus::QueueEmpty)
                 )
             });
             let _ = self.mark_damage_retained_volatile_if_confirmed_idle(gpu_idle);

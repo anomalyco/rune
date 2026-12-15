@@ -32,26 +32,26 @@ fn cpu_gauges_are_heap_kind_and_per_owner_leases_sum_and_release_on_drop() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
     if let Ok(adapter) =
-        rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
         && let Ok(pair) =
-            rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
     {
         return Some(pair);
     }
     #[cfg(feature = "test-gpu-noop")]
     {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::NOOP;
+        let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = rune_gpu::Backends::NOOP;
         descriptor.backend_options.noop.enable = true;
-        let instance = wgpu::Instance::new(descriptor);
+        let instance = rune_gpu::Instance::new(descriptor);
         let adapter = rune_core::task::block_on(
-            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+            instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
         )
         .ok()?;
-        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
     }
     #[cfg(not(feature = "test-gpu-noop"))]
     {
@@ -69,7 +69,7 @@ fn expire_aged_spares_runs_on_prepare_and_kept_layer_cadence() {
     let Some((device, queue)) = test_device_and_queue() else {
         return;
     };
-    let mut renderer = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut renderer = Renderer::new(&device, rune_gpu::TextureFormat::Rgba8Unorm);
     let rect = Instance {
         rect: [0.0, 0.0, 24.0, 24.0],
         fill: [0.2, 0.5, 0.8, 1.0],
@@ -149,7 +149,7 @@ fn expire_aged_spares_runs_on_prepare_and_kept_layer_cadence() {
 
 #[test]
 fn spare_policy_selects_tight_igpu_caps_and_standard_defaults() {
-    let igpu = SparePolicy::for_device_type(wgpu::DeviceType::IntegratedGpu);
+    let igpu = SparePolicy::for_device_type(rune_gpu::DeviceType::IntegratedGpu);
     assert_eq!(igpu, SparePolicy::INTEGRATED_GPU);
     assert_eq!(igpu.max_targets, IGPU_MAX_SPARE_TARGETS);
     assert_eq!(igpu.max_bytes_for_bpp(4), 2 * 1024 * 1024);
@@ -157,10 +157,10 @@ fn spare_policy_selects_tight_igpu_caps_and_standard_defaults() {
     assert_eq!(igpu.excess_trim_grace_frames, Some(IGPU_EXCESS_SPARE_GRACE_FRAMES));
 
     for dt in [
-        wgpu::DeviceType::DiscreteGpu,
-        wgpu::DeviceType::VirtualGpu,
-        wgpu::DeviceType::Cpu,
-        wgpu::DeviceType::Other,
+        rune_gpu::DeviceType::DiscreteGpu,
+        rune_gpu::DeviceType::VirtualGpu,
+        rune_gpu::DeviceType::Cpu,
+        rune_gpu::DeviceType::Other,
     ] {
         let std = SparePolicy::for_device_type(dt);
         assert_eq!(std, SparePolicy::STANDARD);
@@ -181,7 +181,7 @@ fn igpu_spare_pool_caps_targets_and_bytes_and_trims_excess_after_grace_frames() 
     let Some((device, queue)) = test_device_and_queue() else {
         return;
     };
-    let mut renderer = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut renderer = Renderer::new(&device, rune_gpu::TextureFormat::Rgba8Unorm);
     renderer.layers.spare_policy = SparePolicy::INTEGRATED_GPU;
 
     let mk_group = |x: f32, y: f32, w: f32, h: f32| -> [Instance; 3] {
@@ -255,7 +255,7 @@ fn igpu_spare_pool_caps_targets_and_bytes_and_trims_excess_after_grace_frames() 
 
     // 5. Byte cap on iGPU SDR (4 B/px): 6 x 500x240 rects (+1 px pad -> 502x242 -> exact
     //    512x256 64-px bucket = 512 KiB each = 3 MiB total) trims to <= 2 MiB (4 targets).
-    let mut renderer2 = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut renderer2 = Renderer::new(&device, rune_gpu::TextureFormat::Rgba8Unorm);
     renderer2.layers.spare_policy = SparePolicy::INTEGRATED_GPU;
     let medium: Vec<Instance> = (0..6)
         .flat_map(|i| {
@@ -320,7 +320,7 @@ fn trim_spare_to_warm_enforces_discrete_and_igpu_floors_immediately() {
     };
 
     // 1. Discrete GPU policy: 6 parked small spares trim immediately to WARM_SPARE_TARGETS (4).
-    let mut discrete = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut discrete = Renderer::new(&device, rune_gpu::TextureFormat::Rgba8Unorm);
     discrete.layers.spare_policy = SparePolicy::STANDARD;
     let six_small: Vec<Instance> = (0..6)
         .flat_map(|i| mk_group(i as f32 * 140.0 + 4.0, 4.0, 120.0, 60.0))
@@ -336,7 +336,7 @@ fn trim_spare_to_warm_enforces_discrete_and_igpu_floors_immediately() {
     );
 
     // 2. Integrated GPU policy: 6 small spares trim immediately to IGPU_WARM_SPARE_TARGETS (2).
-    let mut igpu = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut igpu = Renderer::new(&device, rune_gpu::TextureFormat::Rgba8Unorm);
     igpu.layers.spare_policy = SparePolicy::INTEGRATED_GPU;
     igpu.prepare_layers(&device, &queue, &six_small, (1024, 128));
     igpu.prepare_layers(&device, &queue, &[], (1024, 128));
@@ -349,7 +349,7 @@ fn trim_spare_to_warm_enforces_discrete_and_igpu_floors_immediately() {
     );
 
     // 3. Integrated GPU SDR byte cap: 4 x 512 KiB spares (2 MiB) trim to <= 1 MiB / <= 2 targets.
-    let mut igpu_bytes = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut igpu_bytes = Renderer::new(&device, rune_gpu::TextureFormat::Rgba8Unorm);
     igpu_bytes.layers.spare_policy = SparePolicy::INTEGRATED_GPU;
     let four_med: Vec<Instance> = (0..4)
         .flat_map(|i| {
@@ -380,45 +380,45 @@ fn trim_spare_to_warm_enforces_discrete_and_igpu_floors_immediately() {
 
 #[test]
 fn mobile_tbdr_policy_selects_mobile_hardware_gpus_and_preserves_desktop_igpu_cap() {
-    let info = |backend, device_type, vendor, name: &str| wgpu::AdapterInfo {
+    let info = |backend, device_type, vendor, name: &str| rune_gpu::AdapterInfo {
         name: name.into(),
         vendor,
-        ..wgpu::AdapterInfo::new(device_type, backend)
+        ..rune_gpu::AdapterInfo::new(device_type, backend)
     };
 
     let adreno = info(
-        wgpu::Backend::Vulkan,
-        wgpu::DeviceType::IntegratedGpu,
+        rune_gpu::Backend::Vulkan,
+        rune_gpu::DeviceType::IntegratedGpu,
         rune_gpu::present_policy::QUALCOMM_VENDOR_ID,
         "Adreno (TM) 740",
     );
     let mali_gles = info(
-        wgpu::Backend::Gl,
-        wgpu::DeviceType::Other,
+        rune_gpu::Backend::Gl,
+        rune_gpu::DeviceType::Other,
         rune_gpu::present_policy::ARM_VENDOR_ID,
         "Mali-G715",
     );
     let apple_a = info(
-        wgpu::Backend::Metal,
-        wgpu::DeviceType::IntegratedGpu,
+        rune_gpu::Backend::Metal,
+        rune_gpu::DeviceType::IntegratedGpu,
         0x106B,
         "Apple A18 Pro",
     );
     let swiftshader = info(
-        wgpu::Backend::Vulkan,
-        wgpu::DeviceType::Cpu,
+        rune_gpu::Backend::Vulkan,
+        rune_gpu::DeviceType::Cpu,
         0x1AE0,
         "SwiftShader Device (LLVM 16.0.0)",
     );
     let desktop_intel = info(
-        wgpu::Backend::Dx12,
-        wgpu::DeviceType::IntegratedGpu,
+        rune_gpu::Backend::Dx12,
+        rune_gpu::DeviceType::IntegratedGpu,
         rune_gpu::present_policy::INTEL_VENDOR_ID,
         "Intel(R) Iris(R) Xe Graphics",
     );
     let desktop_adreno = info(
-        wgpu::Backend::Dx12,
-        wgpu::DeviceType::IntegratedGpu,
+        rune_gpu::Backend::Dx12,
+        rune_gpu::DeviceType::IntegratedGpu,
         rune_gpu::present_policy::QUALCOMM_VENDOR_ID,
         "Qualcomm(R) Adreno(TM) X1-85 GPU",
     );
@@ -443,14 +443,14 @@ fn mobile_tbdr_policy_selects_mobile_hardware_gpus_and_preserves_desktop_igpu_ca
         assert_eq!(p.max_bytes_for_bpp(4), 2 * 1024 * 1024);
     }
     for desktop_apple in [
-        info(wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu, 0x106B, "Apple M4"),
-        info(wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu, 0, "Apple M4"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu, 0x106B, "Apple M4"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu, 0, "Apple M4"),
     ] {
         assert_eq!(SparePolicy::for_adapter_info_for_target(&desktop_apple, false), SparePolicy::STANDARD);
     }
     for intel_metal in [
-        info(wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu, rune_gpu::present_policy::INTEL_VENDOR_ID, "Intel(R) Iris(TM) Plus Graphics 655"),
-        info(wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu, 0, "Intel(R) UHD Graphics 630"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu, rune_gpu::present_policy::INTEL_VENDOR_ID, "Intel(R) Iris(TM) Plus Graphics 655"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu, 0, "Intel(R) UHD Graphics 630"),
     ] {
         assert_eq!(SparePolicy::for_adapter_info_for_target(&intel_metal, false), SparePolicy::INTEGRATED_GPU);
     }
@@ -489,7 +489,7 @@ fn mobile_tbdr_retains_fullscreen_sheet_spare_across_reopen_and_releases_on_give
     // 1. Mobile TBDR keeps the ~12.6 MiB (1280x2752 bucketed = 13.44 MiB) SDR target parked
     //    across sheet close, holds it past 120 frames, recycles it on reopen with zero new
     //    allocation, and drops it immediately on give_back().
-    let mut mobile = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut mobile = Renderer::new(&device, rune_gpu::TextureFormat::Rgba8Unorm);
     if mobile.max_texture_dim < 2752 {
         return;
     }
@@ -561,7 +561,7 @@ fn mobile_tbdr_retains_fullscreen_sheet_spare_across_reopen_and_releases_on_give
     assert_eq!(mobile.spare_layers(), 0, "give_back() must release parked mobile spares");
 
     // 2. Desktop IntegratedGpu keeps its tight 2 MiB SDR cap and drops the 1220x2712 target.
-    let mut igpu = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut igpu = Renderer::new(&device, rune_gpu::TextureFormat::Rgba8Unorm);
     igpu.layers.spare_policy = SparePolicy::INTEGRATED_GPU;
     igpu.prepare_layers(&device, &queue, &sheet, viewport);
     igpu.prepare_layers(&device, &queue, &[], viewport);

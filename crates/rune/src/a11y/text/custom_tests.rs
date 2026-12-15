@@ -574,7 +574,7 @@ fn custom_long_field_full_512_viewport_reserves_offscreen_caret_and_honors_soft_
     let mut wedit = TextEdit::new("a".repeat(RUN_MAX_BYTES + 100));
     wedit.focused = true;
     wedit.set_selection(10, 10);
-    wedit.affinity = parley::Affinity::Downstream;
+    wedit.affinity = rune_core::Affinity::Downstream;
 
     let ts2 = text_system_with(GridMeasurer::new(10.0, 20.0));
     let mut rt2 = Runtime::with_text(State { edit: wedit }, view_wrapped, (400.0, 120.0), Env::new(true, 1.0), ts2);
@@ -588,7 +588,7 @@ fn custom_long_field_full_512_viewport_reserves_offscreen_caret_and_honors_soft_
 
     rt2.update(|s, _| {
         s.edit.set_selection(10, 10);
-        s.edit.affinity = parley::Affinity::Upstream;
+        s.edit.affinity = rune_core::Affinity::Upstream;
     });
     rt2.frame(1.0 / 60.0);
     let upstream_ids = drawn_line_ids(&rt2.accessibility_tree());

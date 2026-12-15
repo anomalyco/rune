@@ -271,26 +271,26 @@ fn filtered_video_and_image_page_match_primitive_source() {
     assert_eq!(black[(18 * 64 + 22) * 4 + 3], reference[(18 * 64 + 22) * 4 + 3]);
 }
 
-pub(super) fn gpu_time(gpu: &Gpu, mut draw: impl FnMut(&mut wgpu::CommandEncoder, wgpu::RenderPassTimestampWrites<'_>)) -> (f64, f64) {
+pub(super) fn gpu_time(gpu: &Gpu, mut draw: impl FnMut(&mut rune_gpu::CommandEncoder, rune_gpu::RenderPassTimestampWrites<'_>)) -> (f64, f64) {
     const N: u32 = 68;
-    let queries = gpu.device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: N * 2 });
-    let resolve = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::from(N) * 16,
-        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
-    let read = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::from(N) * 16,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    let queries = gpu.device.create_query_set(&rune_gpu::QuerySetDescriptor { label: None, ty: rune_gpu::QueryType::Timestamp, count: N * 2 });
+    let resolve = gpu.device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size: u64::from(N) * 16,
+        usage: rune_gpu::BufferUsages::QUERY_RESOLVE | rune_gpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+    let read = gpu.device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size: u64::from(N) * 16,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     for i in 0..N {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        draw(&mut enc, wgpu::RenderPassTimestampWrites { query_set: &queries,
+        draw(&mut enc, rune_gpu::RenderPassTimestampWrites { query_set: &queries,
             beginning_of_pass_write_index: Some(i * 2), end_of_pass_write_index: Some(i * 2 + 1) });
         gpu.queue.submit([enc.finish()]);
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     }
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     enc.resolve_query_set(&queries, 0..N * 2, &resolve, 0);
     enc.copy_buffer_to_buffer(&resolve, 0, &read, 0, u64::from(N) * 16);
     gpu.queue.submit([enc.finish()]);
-    read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    read.slice(..).map_async(rune_gpu::MapMode::Read, |_| {});
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     let bytes = read.slice(..).get_mapped_range().unwrap();
     let mut ms: Vec<f64> = bytes.as_chunks::<16>().0.iter().skip(8).map(|b| {
         let a = u64::from_le_bytes(b[..8].try_into().unwrap());
@@ -327,7 +327,7 @@ fn pill_blur_gpu_cost() {
 #[test]
 fn reduced_gaussian_accuracy_and_resolution_boundary_continuity() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     let target = Offscreen::with_format(&gpu.device, 128, 96, format);
     let mut atlas = crate::text::TextSystem::default().atlas;
@@ -423,28 +423,28 @@ fn blur_replace_cost_and_appearance() {
 // Rotate order every sample to avoid attributing a changing shared-worker load to a variant.
 fn interleaved_gpu_times(gpu: &Gpu, renderers: &[Renderer], target: &Offscreen) -> Vec<Vec<f64>> {
     let count = 68 * renderers.len() as u32;
-    let queries = gpu.device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: count * 2 });
-    let resolve = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::from(count) * 16,
-        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
-    let read = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::from(count) * 16,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    let queries = gpu.device.create_query_set(&rune_gpu::QuerySetDescriptor { label: None, ty: rune_gpu::QueryType::Timestamp, count: count * 2 });
+    let resolve = gpu.device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size: u64::from(count) * 16,
+        usage: rune_gpu::BufferUsages::QUERY_RESOLVE | rune_gpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+    let read = gpu.device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size: u64::from(count) * 16,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     for sample in 0..68 {
         for j in 0..renderers.len() {
             let mode = (j + sample) % renderers.len();
             let index = (sample * renderers.len() + mode) as u32;
             let mut enc = gpu.device.create_command_encoder(&Default::default());
-            renderers[mode].draw_timed(&mut enc, &target.view, [0.0; 4], Some(wgpu::RenderPassTimestampWrites {
+            renderers[mode].draw_timed(&mut enc, &target.view, [0.0; 4], Some(rune_gpu::RenderPassTimestampWrites {
                 query_set: &queries, beginning_of_pass_write_index: Some(index * 2), end_of_pass_write_index: Some(index * 2 + 1) }));
             gpu.queue.submit([enc.finish()]);
-            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
         }
     }
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     enc.resolve_query_set(&queries, 0..count * 2, &resolve, 0);
     enc.copy_buffer_to_buffer(&resolve, 0, &read, 0, u64::from(count) * 16);
     gpu.queue.submit([enc.finish()]);
-    read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    read.slice(..).map_async(rune_gpu::MapMode::Read, |_| {});
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     let bytes = read.slice(..).get_mapped_range().unwrap();
     let mut samples = vec![Vec::new(); renderers.len()];
     for (index, b) in bytes.as_chunks::<16>().0.iter().enumerate().skip(8 * renderers.len()) {

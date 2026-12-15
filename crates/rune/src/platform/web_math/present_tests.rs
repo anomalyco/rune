@@ -280,7 +280,7 @@ struct MockWebPoseHost {
     pose_plan: Option<PosePlan>,
     encoded_frame_id: Option<FrameId>,
     last_presented: Option<crate::window::Presented>,
-    config: wgpu::SurfaceConfiguration,
+    config: rune_gpu::SurfaceConfiguration,
     configure_gen: u64,
     armed_gpu: bool,
     fail_acquire: Option<Missed>,
@@ -313,14 +313,14 @@ impl MockWebPoseHost {
         rt.set_system_reduced_motion(false);
         rt.wall_start = Some(start);
         rt.set_srgb_blend(true);
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: wgpu::TextureFormat::Bgra8Unorm,
+        let config = rune_gpu::SurfaceConfiguration {
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            format: rune_gpu::TextureFormat::Bgra8Unorm,
             width: 320,
             height: 240,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: rune_gpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
             view_formats: Vec::new(),
             color_space: Default::default(),
         };

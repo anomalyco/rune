@@ -28,7 +28,7 @@ fn shared_window_spec_with_vsync_and_frame_hooks_is_send_even_for_non_send_state
     }
 
     let spec = SharedWindowSpec::new("inspector", "Inspector", (200.0, 120.0), non_send_view)
-        .present_mode(wgpu::PresentMode::Mailbox)
+        .present_mode(rune_gpu::PresentMode::Mailbox)
         .vsync(false)
         .ambient_fps(30.0)
         .unfocused_fps(15.0)
@@ -556,7 +556,7 @@ fn shared_window_typed_window_app_inherits_turn_scope_with_key_on_startup_and_dy
 
 #[test]
 fn shared_window_present_mode_inherits_primary_app_and_respects_vsync_last_call_wins() {
-    use wgpu::PresentMode::{AutoNoVsync, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoNoVsync, FifoRelaxed, Immediate, Mailbox};
 
     let app_mailbox = App::new(AppSpec::new("main", (200.0, 120.0), || (), unit_view))
         .present_mode(Mailbox);

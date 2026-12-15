@@ -1,6 +1,6 @@
 //! Keys, IME and paste on a [`TextEdit`].
 
-use parley::Layout;
+use rune_text::parley::Layout;
 use rune_text::{Flow, Ink, TextFlow};
 
 use super::*;
@@ -107,10 +107,10 @@ impl TextEdit {
         self.snap_to_pills();
         self.snap_to_display_transforms();
         self.typing = Typing::Inherited;
-        self.affinity = parley::Affinity::Downstream;
+        self.affinity = Affinity::Downstream;
     }
 
-    pub(super) fn set_with_affinity(&mut self, (i, side): (usize, parley::Affinity), extend: bool) {
+    pub(super) fn set_with_affinity(&mut self, (i, side): (usize, Affinity), extend: bool) {
         self.set(i, extend);
         if self.focus == i {
             self.affinity = side;
@@ -119,13 +119,13 @@ impl TextEdit {
 
     /// Moves the caret to `i` (on `side` of it, from a visual step), or collapses a selection to
     /// the end the arrow points at (`right`).
-    pub(super) fn move_h(&mut self, (i, side): (usize, parley::Affinity), extend: bool, right: bool, layout: Option<TextFlow<'_>>) {
+    pub(super) fn move_h(&mut self, (i, side): (usize, Affinity), extend: bool, right: bool, layout: Option<TextFlow<'_>>) {
         let (a, b) = self.range();
         if !extend && a != b {
             let to = self.collapse_to(layout, right);
             self.anchor = to;
             self.focus = to;
-            self.affinity = parley::Affinity::Downstream;
+            self.affinity = Affinity::Downstream;
         } else {
             self.set_with_affinity((i, side), extend);
         }
@@ -399,7 +399,7 @@ impl TextEdit {
                     } else {
                         self.prev_visible_char(self.focus)
                     };
-                    self.move_h((i, parley::Affinity::Downstream), m.shift, right, layout);
+                    self.move_h((i, Affinity::Downstream), m.shift, right, layout);
                 }
             }
             // Home and End go to the text's ends on macOS unless `line_home_end` opts into

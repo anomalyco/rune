@@ -114,13 +114,15 @@ impl VirtualList {
         let next_range = self.item_range_of_rows(start..end);
         let next_before = self.prefix(start);
         let next_after = if start < end { (total - self.row_end(end)).max(0.0) } else { (total - next_before).max(0.0) };
-        let prev = (self.range.clone(), self.before_f64.to_bits(), self.after_f64.to_bits(), self.layout_origin.to_bits(), self.tail_omitted.to_bits(), self.pinned_header);
+        let prev = (self.range.clone(), self.before_f64.to_bits(), self.after_f64.to_bits(), self.layout_origin.to_bits(), self.tail_omitted.to_bits());
         self.range = next_range;
         (self.before_f64, self.after_f64) = (next_before, next_after);
         (self.before, self.after) = (self.before_f64 as f32, self.after_f64 as f32);
         (self.layout_origin, self.tail_omitted) = if self.should_rebase() { (self.before_f64, self.after_f64) } else { (0.0, 0.0) };
-        self.pinned_header = if !self.horizontal { self.compute_pinned_header() } else { None };
-        if prev != (self.range.clone(), self.before_f64.to_bits(), self.after_f64.to_bits(), self.layout_origin.to_bits(), self.tail_omitted.to_bits(), self.pinned_header) {
+        let next_pinned = if !self.horizontal { self.compute_pinned_headers() } else { PinnedHeaders::EMPTY };
+        let pinned_changed = self.pinned_headers != next_pinned;
+        self.pinned_headers = next_pinned;
+        if pinned_changed || prev != (self.range.clone(), self.before_f64.to_bits(), self.after_f64.to_bits(), self.layout_origin.to_bits(), self.tail_omitted.to_bits()) {
             self.layout_gen = self.layout_gen.wrapping_add(1);
         }
     }
@@ -179,7 +181,7 @@ impl VirtualList {
         // (or a pinned header) must request a window pass so those offscreen rows evict cleanly.
         if !self.sole_scroll_child
             && (self.passed || offset >= self.extent())
-            && (cur.start < cur.end || self.pinned_header.is_some())
+            && (cur.start < cur.end || !self.pinned_headers.is_empty())
         {
             let (want_start, want_end) = self.overscan(offset);
             if want_start >= want_end {

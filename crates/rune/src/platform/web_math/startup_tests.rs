@@ -371,8 +371,8 @@ fn webgpu_surface_unconfigures_on_hide_skips_draw_and_reconfigures_on_reveal() {
         should_unconfigure_web_surface, web_surface_covered,
     };
 
-    assert!(should_unconfigure_web_surface(wgpu::Backend::BrowserWebGpu));
-    assert!(!should_unconfigure_web_surface(wgpu::Backend::Gl));
+    assert!(should_unconfigure_web_surface(rune_gpu::Backend::BrowserWebGpu));
+    assert!(!should_unconfigure_web_surface(rune_gpu::Backend::Gl));
     assert!(!web_surface_covered(false, false, false));
     assert!(web_surface_covered(true, false, false));
     assert!(web_surface_covered(false, true, false));
@@ -472,7 +472,7 @@ fn webgpu_surface_unconfigure_preserves_gave_up_and_webgl2_behavior() {
     let ready = SurfaceHealth::default();
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::Gl,
+            rune_gpu::Backend::Gl,
             (1800, 2072),
             (1800, 2072),
             false,
@@ -484,7 +484,7 @@ fn webgpu_surface_unconfigure_preserves_gave_up_and_webgl2_behavior() {
     );
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::Gl,
+            rune_gpu::Backend::Gl,
             (1800, 2072),
             (1200, 900),
             false,
@@ -503,7 +503,7 @@ fn webgpu_resize_while_covered_defers_configure_and_reconfigures_same_size_on_re
     // Covered WebGPU resize updates target size without allocating swap buffers.
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1800, 2072),
             (1200, 800),
             false,
@@ -515,7 +515,7 @@ fn webgpu_resize_while_covered_defers_configure_and_reconfigures_same_size_on_re
     );
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1800, 2072),
             (1200, 800),
             false,
@@ -529,7 +529,7 @@ fn webgpu_resize_while_covered_defers_configure_and_reconfigures_same_size_on_re
     // Document canvas shrinking vertically while covered still keeps its band height.
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1179, 2556),
             (1179, 2400),
             true,
@@ -544,7 +544,7 @@ fn webgpu_resize_while_covered_defers_configure_and_reconfigures_same_size_on_re
     // because SurfaceHealth is Unconfigured.
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1800, 2072),
             (1800, 2072),
             false,
@@ -558,7 +558,7 @@ fn webgpu_resize_while_covered_defers_configure_and_reconfigures_same_size_on_re
     // Once configured and Ready at the same size, duplicate resizes are no-ops.
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1800, 2072),
             (1800, 2072),
             false,
@@ -621,7 +621,7 @@ fn hidden_island_display_none_and_reveal_both_observer_orders_reconfigure_once_a
     suspended = false;
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             config_size,
             (1800, 2072),
             false,
@@ -666,7 +666,7 @@ fn hidden_island_display_none_and_reveal_both_observer_orders_reconfigure_once_a
     suspended = false;
     assert!(!super::web_surface_covered(false, suspended, raf.is_occluded()));
     match plan_web_surface_resize(
-        wgpu::Backend::BrowserWebGpu,
+        rune_gpu::Backend::BrowserWebGpu,
         config_size,
         (1280, 720),
         false,
@@ -728,7 +728,7 @@ fn gave_up_surface_recovers_on_reveal_after_covered_nonzero_resize() {
     // Non-zero resize arrives while occluded -> defers configure, clears GaveUp -> Unconfigured.
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1800, 2072),
             (1280, 720),
             false,

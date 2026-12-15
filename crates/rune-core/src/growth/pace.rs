@@ -1,6 +1,6 @@
 //! Streaming C^2 jerk-limited climb parameters (`pace`), `Pace` state, and `GrowTrack::climb`.
 
-use super::{GrowTrack, Spring, StreamEdge, caps, pace};
+use super::{GrowTrack, Spring, StreamEdge, cadence::Cadence, caps, pace};
 
 /// 1st-pole arrival-rate time constant (s); unit DC gain into `raw_rate`.
 pub const TAU_RATE: f32 = 0.50;
@@ -56,10 +56,29 @@ pub(crate) enum Pace {
     /// Climbing on the arrival rate: from a row's first streaming frame until it rests off the
     /// stream. `ended` counts the seconds since the stream stopped feeding it, and `restart`
     /// says this climb is the first word after a pause (see [`pace::RESTART_AFTER`]).
-    Climbing { ended: f32, restart: f32, active: f32, quiet: f32, superseded: bool },
+    Climbing { ended: f32, restart: f32, active: f32, quiet: f32, superseded: bool, cadence: Cadence },
+}
+
+pub(super) fn rate_bias(active: f32) -> f32 {
+    (1.0 - (-(active + 0.14) / pace::TAU_RATE).exp()).max(0.24)
 }
 
 impl GrowTrack {
+    /// Whether it climbs on a stream's pace.
+    #[doc(hidden)]
+    pub fn paced(&self) -> bool { matches!(self.pace, Pace::Climbing { .. }) }
+
+    /// Whether a finished streaming climb is handing off to a waiting zero-height row below it.
+    #[doc(hidden)]
+    pub fn superseded(&self) -> bool { matches!(self.pace, Pace::Climbing { superseded: true, .. }) }
+
+    #[doc(hidden)]
+    pub fn set_superseded(&mut self, superseded: bool) {
+        if let Pace::Climbing { superseded: s, .. } = &mut self.pace {
+            *s = !self.streaming && superseded;
+        }
+    }
+
     /// Current `(raw_rate, rate)` streaming arrival-rate filter values (pt/s).
     #[doc(hidden)]
     #[inline]
@@ -72,14 +91,16 @@ impl GrowTrack {
             return;
         }
         self.rest_age += dt;
-        if let Pace::Climbing { quiet, .. } = &mut self.pace {
+        if let Pace::Climbing { quiet, cadence, .. } = &mut self.pace {
             *quiet = (*quiet + dt).min(10.0);
+            if matches!(cadence, Cadence::Following { .. }) && *quiet > 0.335 {
+                *cadence = Cadence::Off;
+            }
         }
         self.raw_rate *= (-dt / pace::TAU_RATE).exp();
         let unbiased_raw = match self.pace {
             Pace::Climbing { active, .. } => {
-                let bias = 1.0 - (-(active + 0.14) / pace::TAU_RATE).exp();
-                self.raw_rate / bias.max(0.24)
+                self.raw_rate / rate_bias(active)
             }
             Pace::Rest => self.raw_rate,
         };
@@ -128,15 +149,21 @@ impl GrowTrack {
 
     /// One substep of the C^2 rate-adaptive cushion controller (`Pace::Climbing`).
     pub(super) fn climb(&mut self, dt: f32, edge: &StreamEdge, superseded: bool) {
-        let Pace::Climbing { ended, restart, active, quiet, superseded: sup } = &mut self.pace else { return };
+        if let Pace::Climbing { cadence, active, .. } = &mut self.pace
+            && let Cadence::Following { lead, .. } = *cadence
+        {
+            if !superseded { return self.follow_text(dt, edge); }
+            *cadence = Cadence::Draining { bottom: (self.h + lead).min(self.target) };
+            self.raw_rate = self.rate * rate_bias(*active);
+        }
+        let Pace::Climbing { ended, restart, active, quiet, superseded: sup, .. } = &mut self.pace else { return };
         // 1. Startup-unbiased 2-pole arrival rate filter (unit DC gain, 0 pt/s step on retarget).
         if self.streaming {
             *active = (*active + dt).min(10.0);
             *quiet = (*quiet + dt).min(10.0);
         }
-        let bias = 1.0 - (-(*active + 0.14) / pace::TAU_RATE).exp();
         self.raw_rate *= (-dt / pace::TAU_RATE).exp();
-        let unbiased_raw = self.raw_rate / bias.max(0.24);
+        let unbiased_raw = self.raw_rate / rate_bias(*active);
         self.rate += (unbiased_raw - self.rate) * (1.0 - (-dt / pace::TAU_SMOOTH).exp());
         // 2. C^1 smoothstep landing blend once streaming finishes; hand off faster when a newly
         // mounted zero-height successor row is waiting below this one (`superseded`).

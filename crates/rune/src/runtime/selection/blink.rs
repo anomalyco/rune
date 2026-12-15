@@ -75,7 +75,7 @@ impl CaretFingerprint {
         let extra_hash = if edit.has_extra_carets() {
             let mut h = rune_motion::Fx::default();
             for (sa, sf, aff) in edit.secondary_carets() {
-                (sa, sf, matches!(aff, parley::Affinity::Upstream)).hash(&mut h);
+                (sa, sf, matches!(aff, rune_core::Affinity::Upstream)).hash(&mut h);
             }
             h.finish()
         } else {
@@ -85,7 +85,7 @@ impl CaretFingerprint {
             node,
             anchor: edit.anchor,
             focus: edit.focus,
-            upstream: matches!(edit.affinity, parley::Affinity::Upstream),
+            upstream: matches!(edit.affinity, rune_core::Affinity::Upstream),
             text_len: edit.text.len(),
             around_hash: around.finish(),
             extra_hash,

@@ -16,18 +16,18 @@ use crate::{Renderer, backdrop_blur, breaker, layers};
 /// Dispatch table for background effect-pipeline prewarming.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct EffectWarmHooks {
-    pub(crate) warm_effects_spawn: fn(&mut Renderer, &wgpu::Device),
+    pub(crate) warm_effects_spawn: fn(&mut Renderer, &rune_gpu::Device),
     pub(crate) poll_effect_warm: fn(&mut Renderer),
     pub(crate) shader_changed: fn(&mut EffectWarm),
     pub(crate) harvest_warmed_feature:
-        fn(&mut Renderer, &wgpu::Device, breaker::Feature) -> Option<breaker::Verdict>,
+        fn(&mut Renderer, &rune_gpu::Device, breaker::Feature) -> Option<breaker::Verdict>,
     pub(crate) harvest_warmed_backdrop_blur:
         fn(&mut Renderer) -> Option<backdrop_blur::WarmedBackdropBlur>,
     pub(crate) harvest_warmed_affine: fn(&mut Renderer) -> Option<layers::affine::AffinePipelines>,
     pub(crate) harvest_warmed_mask: fn(&mut Renderer) -> Option<layers::mask::MaskPipelines>,
     pub(crate) harvest_warmed_scroll_fade_blur:
         fn(&mut Renderer) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines>,
-    pub(crate) try_harvest_warmed_blur_atlas: fn(&mut Renderer, &wgpu::Device) -> bool,
+    pub(crate) try_harvest_warmed_blur_atlas: fn(&mut Renderer, &rune_gpu::Device) -> bool,
     pub(crate) drop_active: fn(&mut EffectWarm),
 }
 
@@ -116,7 +116,7 @@ pub fn effect_warm_registered() -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Renderer {
-    pub fn warm_effects(&mut self, device: &wgpu::Device) {
+    pub fn warm_effects(&mut self, device: &rune_gpu::Device) {
         if self.is_host_lost_or_terminal_failed() {
             return;
         }
@@ -150,7 +150,7 @@ impl Renderer {
     #[inline]
     pub fn harvest_warmed_feature(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         feature: breaker::Feature,
     ) -> Option<breaker::Verdict> {
         get().and_then(|h| (h.harvest_warmed_feature)(self, device, feature))
@@ -174,7 +174,7 @@ impl Renderer {
     }
 
     #[inline]
-    pub(crate) fn try_harvest_warmed_blur_atlas(&mut self, device: &wgpu::Device) -> bool {
+    pub(crate) fn try_harvest_warmed_blur_atlas(&mut self, device: &rune_gpu::Device) -> bool {
         get().is_some_and(|h| (h.try_harvest_warmed_blur_atlas)(self, device))
     }
 
@@ -185,7 +185,7 @@ impl Renderer {
 
     /// Hidden benchmark hook: triggers post-first-frame effect warming explicitly.
     #[doc(hidden)]
-    pub fn bench_trigger_effect_warm(&mut self, device: &wgpu::Device) {
+    pub fn bench_trigger_effect_warm(&mut self, device: &rune_gpu::Device) {
         if !self.effect_warm.wanted.is_empty() {
             register_for_effects(self.effect_warm.wanted);
         }

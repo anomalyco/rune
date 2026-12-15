@@ -15,11 +15,11 @@ use crate::Renderer;
 #[doc(hidden)]
 pub enum ImageSlotTexture {
     Owned(rune_staging::OwnedTexture),
-    Shared(wgpu::Texture),
+    Shared(rune_gpu::Texture),
 }
 
 impl std::ops::Deref for ImageSlotTexture {
-    type Target = wgpu::Texture;
+    type Target = rune_gpu::Texture;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -30,16 +30,16 @@ impl std::ops::Deref for ImageSlotTexture {
     }
 }
 
-impl AsRef<wgpu::Texture> for ImageSlotTexture {
+impl AsRef<rune_gpu::Texture> for ImageSlotTexture {
     #[inline]
-    fn as_ref(&self) -> &wgpu::Texture {
+    fn as_ref(&self) -> &rune_gpu::Texture {
         self
     }
 }
 
-impl PartialEq<wgpu::Texture> for ImageSlotTexture {
+impl PartialEq<rune_gpu::Texture> for ImageSlotTexture {
     #[inline]
-    fn eq(&self, other: &wgpu::Texture) -> bool {
+    fn eq(&self, other: &rune_gpu::Texture) -> bool {
         self.as_ref() == other
     }
 }
@@ -52,7 +52,7 @@ pub(crate) struct BlockGpuTexture {
     pub(crate) texture: rune_staging::OwnedTexture,
     pub(crate) generation: u64,
     pub(crate) alloc_id: u64,
-    pub(crate) format: wgpu::TextureFormat,
+    pub(crate) format: rune_gpu::TextureFormat,
     pub(crate) base_mip: u32,
     pub(crate) mip_count: u32,
     /// Active `Renderer::images` slots currently binding a view of this texture (O(1) pruning).
@@ -89,7 +89,7 @@ pub(crate) struct BlockImageState {
     /// Reusable scratch buffer for draining `ImageAtlas::take_dirty_pages` with 0 allocations.
     pub(crate) dirty_scratch: Vec<usize>,
     #[cfg(any(test, feature = "test-hooks"))]
-    pub(crate) disabled_compression_features: wgpu::Features,
+    pub(crate) disabled_compression_features: rune_gpu::Features,
 }
 
 impl Default for BlockImageState {
@@ -110,14 +110,14 @@ impl Default for BlockImageState {
             retry_pages: Vec::new(),
             dirty_scratch: Vec::new(),
             #[cfg(any(test, feature = "test-hooks"))]
-            disabled_compression_features: wgpu::Features::empty(),
+            disabled_compression_features: rune_gpu::Features::empty(),
         }
     }
 }
 
 /// Maps `(BlockFormat, srgb)` to its exact `wgpu::TextureFormat`.
-pub(crate) fn block_wgpu_format(format: BlockFormat, srgb: bool) -> wgpu::TextureFormat {
-    use wgpu::{AstcBlock as B, AstcChannel as C, TextureFormat as F};
+pub(crate) fn block_wgpu_format(format: BlockFormat, srgb: bool) -> rune_gpu::TextureFormat {
+    use rune_gpu::{AstcBlock as B, AstcChannel as C, TextureFormat as F};
     match format {
         BlockFormat::Bc7 => {
             if srgb { F::Bc7RgbaUnormSrgb } else { F::Bc7RgbaUnorm }
@@ -169,7 +169,7 @@ pub(crate) fn all_mip_block_grids_match(
 impl Renderer {
     /// Returns the device's compression features minus any test-hook mask.
     #[inline]
-    pub(crate) fn effective_compression_features(&self, device: &wgpu::Device) -> wgpu::Features {
+    pub(crate) fn effective_compression_features(&self, device: &rune_gpu::Device) -> rune_gpu::Features {
         let feats = device.features();
         #[cfg(any(test, feature = "test-hooks"))]
         let feats = feats - self.uploads.block_images.disabled_compression_features;
@@ -177,16 +177,16 @@ impl Renderer {
     }
 
     #[inline]
-    pub(crate) fn supports_block_format_pub(&self, device: &wgpu::Device, format: BlockFormat) -> bool {
+    pub(crate) fn supports_block_format_pub(&self, device: &rune_gpu::Device, format: BlockFormat) -> bool {
         self.supports_block_format(device, format)
     }
 
     #[inline]
-    fn supports_block_format(&self, device: &wgpu::Device, format: BlockFormat) -> bool {
+    fn supports_block_format(&self, device: &rune_gpu::Device, format: BlockFormat) -> bool {
         let feats = self.effective_compression_features(device);
         match format {
-            BlockFormat::Bc7 => feats.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
-            BlockFormat::Astc { .. } => feats.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
+            BlockFormat::Bc7 => feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_BC),
+            BlockFormat::Astc { .. } => feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_ASTC),
         }
     }
 
@@ -194,7 +194,7 @@ impl Renderer {
     /// software ASTC/BC7 fallback can be exercised deterministically on hardware that supports
     /// them.
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn set_disabled_compression_features(&mut self, features: wgpu::Features) {
+    pub fn set_disabled_compression_features(&mut self, features: rune_gpu::Features) {
         self.uploads.block_images.disabled_compression_features = features;
     }
 
@@ -253,10 +253,10 @@ impl Renderer {
     pub(super) fn ensure_shared_standalone_entry(
         &mut self,
         source_id: u64,
-        texture: wgpu::Texture,
+        texture: rune_gpu::Texture,
         generation: u64,
         alloc_id: u64,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         base_mip: u32,
         mip_count: u32,
     ) {
@@ -293,10 +293,10 @@ impl Renderer {
     fn ensure_shared_block_entry(
         &mut self,
         source_id: u64,
-        texture: wgpu::Texture,
+        texture: rune_gpu::Texture,
         generation: u64,
         alloc_id: u64,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         base_mip: u32,
         mip_count: u32,
     ) {
@@ -331,7 +331,7 @@ impl Renderer {
 
     /// Calls `f(page_index, texture)` once per distinct underlying GPU image texture (deduplicating
     /// shared multi-mip block textures bound across sibling mip pages).
-    pub(crate) fn for_each_unique_image_texture(&self, mut f: impl FnMut(usize, &wgpu::Texture)) {
+    pub(crate) fn for_each_unique_image_texture(&self, mut f: impl FnMut(usize, &rune_gpu::Texture)) {
         let blocks = &self.uploads.block_images;
         if blocks.textures.is_empty() && blocks.standalone_textures.is_empty() {
             for (idx, slot) in self.images.iter().enumerate() {
@@ -374,8 +374,8 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn upload_block_page(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         images: &mut ImageAtlas,
         index: usize,
         meta: BlockPageMeta,
@@ -499,19 +499,19 @@ impl Renderer {
                         #[cfg(any(test, feature = "test-hooks"))]
                         crate::upload::worker::note_texture_write();
                         queue.write_texture(
-                            wgpu::TexelCopyTextureInfo {
+                            rune_gpu::TexelCopyTextureInfo {
                                 texture: &texture,
                                 mip_level: lv,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
+                                origin: rune_gpu::Origin3d::ZERO,
+                                aspect: rune_gpu::TextureAspect::All,
                             },
                             bytes,
-                            wgpu::TexelCopyBufferLayout {
+                            rune_gpu::TexelCopyBufferLayout {
                                 offset: 0,
                                 bytes_per_row: Some(row_bytes),
                                 rows_per_image: Some(rows),
                             },
-                            wgpu::Extent3d {
+                            rune_gpu::Extent3d {
                                 width: pw,
                                 height: ph,
                                 depth_or_array_layers: 1,
@@ -616,19 +616,19 @@ impl Renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             crate::upload::worker::note_texture_write();
             queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
+                rune_gpu::TexelCopyTextureInfo {
                     texture: &texture,
                     mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
+                    origin: rune_gpu::Origin3d::ZERO,
+                    aspect: rune_gpu::TextureAspect::All,
                 },
                 bytes,
-                wgpu::TexelCopyBufferLayout {
+                rune_gpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(row_bytes),
                     rows_per_image: Some(rows),
                 },
-                wgpu::Extent3d {
+                rune_gpu::Extent3d {
                     width: phys_page_w,
                     height: phys_page_h,
                     depth_or_array_layers: 1,
@@ -680,9 +680,9 @@ impl Renderer {
 
         // Software fallback: device lacks ASTC/BC7 (or test hook disabled it).
         let fallback_format = if meta.srgb {
-            wgpu::TextureFormat::Rgba8UnormSrgb
+            rune_gpu::TextureFormat::Rgba8UnormSrgb
         } else {
-            wgpu::TextureFormat::Rgba8Unorm
+            rune_gpu::TextureFormat::Rgba8Unorm
         };
         let same_fallback = self.uploads.block_images.keys[index] == Some(key)
             && self.uploads.block_images.page_kinds[index].is_none()
@@ -706,24 +706,24 @@ impl Renderer {
         let texture = if meta.srgb {
             Self::image_texture(device, w, h)
         } else {
-            Self::standalone_image_texture(device, wgpu::TextureFormat::Rgba8Unorm, w, h, 1)
+            Self::standalone_image_texture(device, rune_gpu::TextureFormat::Rgba8Unorm, w, h, 1)
         };
         #[cfg(any(test, feature = "test-hooks"))]
         crate::upload::worker::note_texture_write();
         queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
+            rune_gpu::TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
+                origin: rune_gpu::Origin3d::ZERO,
+                aspect: rune_gpu::TextureAspect::All,
             },
             &rgba,
-            wgpu::TexelCopyBufferLayout {
+            rune_gpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(w * 4),
                 rows_per_image: Some(h),
             },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         let bind = Self::image_bind_group_mip(
             device,

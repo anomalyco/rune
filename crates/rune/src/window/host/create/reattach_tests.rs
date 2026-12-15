@@ -17,17 +17,17 @@ use crate::gpu::fallback::{GpuMode, Policy};
 use crate::window::surface::win::{SURFACE_BACKOFF, SURFACE_TRIES, SurfaceRetries, SurfaceStep};
 
 fn adapter_info(
-    backend: wgpu::Backend,
-    device_type: wgpu::DeviceType,
+    backend: rune_gpu::Backend,
+    device_type: rune_gpu::DeviceType,
     vendor: u32,
     device: u32,
     name: &str,
-) -> wgpu::AdapterInfo {
-    wgpu::AdapterInfo {
+) -> rune_gpu::AdapterInfo {
+    rune_gpu::AdapterInfo {
         name: name.into(),
         vendor,
         device,
-        ..wgpu::AdapterInfo::new(device_type, backend)
+        ..rune_gpu::AdapterInfo::new(device_type, backend)
     }
 }
 
@@ -50,7 +50,7 @@ struct FakeRecoveryHarness {
     resize_sync: bool,
     composition_topmost: bool,
     policy: Policy,
-    env_swapchain: Option<wgpu::Dx12SwapchainKind>,
+    env_swapchain: Option<rune_gpu::Dx12SwapchainKind>,
     inner_size: (u32, u32),
     minimized: bool,
     finished: bool,
@@ -210,14 +210,14 @@ impl FakeRecoveryHarness {
             self.resize_sync,
             self.composition_topmost,
             true,
-            wgpu::Dx12SwapchainKind::DxgiFromVisual,
+            rune_gpu::Dx12SwapchainKind::DxgiFromVisual,
         );
         let plan = plan_reattach_target(ReattachTargetInput {
             mode,
             transparent: self.transparent,
             policy: self.policy,
             env_swapchain: self.env_swapchain,
-            swapchain_kind: wgpu::Dx12SwapchainKind::DxgiFromVisual,
+            swapchain_kind: rune_gpu::Dx12SwapchainKind::DxgiFromVisual,
             existing_handover: self.handover,
             lost_handover_topmost: self.lost_handover_topmost,
             desired_handover: desired,
@@ -361,8 +361,8 @@ fn valid_visual_is_reused_on_surface_only_recovery_and_commit_failure_invalidate
 
 #[test]
 fn opaque_automatic_warp_fallback_drops_handover_without_altering_transparency_or_pinning() {
-    let visual = wgpu::Dx12SwapchainKind::DxgiFromVisual;
-    let hwnd = wgpu::Dx12SwapchainKind::DxgiFromHwnd;
+    let visual = rune_gpu::Dx12SwapchainKind::DxgiFromVisual;
+    let hwnd = rune_gpu::Dx12SwapchainKind::DxgiFromHwnd;
     let dead_handover = Some(HandoverStatus { valid: false, topmost: false, generation: 3 });
     let live_handover = Some(HandoverStatus { valid: true, topmost: false, generation: 3 });
 
@@ -459,8 +459,8 @@ fn opaque_automatic_warp_fallback_drops_handover_without_altering_transparency_o
     );
 
     // 7. Post-pick WARP HWND helpers guard transparency, pinning, terminal policy, and hardware GPUs.
-    let warp = adapter_info(wgpu::Backend::Dx12, wgpu::DeviceType::Cpu, 0x1414, 0x008C, "Microsoft Basic Render Driver");
-    let hw = adapter_info(wgpu::Backend::Dx12, wgpu::DeviceType::DiscreteGpu, 0x10DE, 0x2684, "RTX");
+    let warp = adapter_info(rune_gpu::Backend::Dx12, rune_gpu::DeviceType::Cpu, 0x1414, 0x008C, "Microsoft Basic Render Driver");
+    let hw = adapter_info(rune_gpu::Backend::Dx12, rune_gpu::DeviceType::DiscreteGpu, 0x10DE, 0x2684, "RTX");
     assert!(should_fallback_reattach_to_warp_hwnd(false, Policy::Automatic, None, true, &warp));
     assert!(!should_fallback_reattach_to_warp_hwnd(true, Policy::Automatic, None, true, &warp));
     assert!(!should_fallback_reattach_to_warp_hwnd(false, Policy::Pinned, None, true, &warp));

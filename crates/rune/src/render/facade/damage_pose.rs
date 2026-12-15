@@ -38,14 +38,14 @@ impl Renderer {
         core_mut pub(crate) fn release_damage_retained(&mut self);
         #[allow(clippy::too_many_arguments)]
         core_mut pub(crate) fn arm_damage_culled(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance],
-            rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat,
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, instances: &[Instance],
+            rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: rune_gpu::TextureFormat,
             copy_dst: bool
         );
         #[allow(clippy::too_many_arguments)]
         core_mut pub(crate) fn arm_damage_culled_with_synthetic(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance],
-            rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat,
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, instances: &[Instance],
+            rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: rune_gpu::TextureFormat,
             copy_dst: bool, synthetic_present: bool
         );
         #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -53,22 +53,22 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         #[allow(clippy::too_many_arguments)]
         core_mut pub(crate) fn arm_damage_scroll_culled(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance],
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, instances: &[Instance],
             blit: ScrollBlit, rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32),
-            format: wgpu::TextureFormat, copy_dst: bool
+            format: rune_gpu::TextureFormat, copy_dst: bool
         ) -> bool;
         #[cfg_attr(not(test), allow(dead_code))]
         #[allow(clippy::too_many_arguments)]
         core_mut pub(crate) fn arm_cycle(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64,
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, paint: u64,
             instances: &[Instance], slots: &[u32], clear: [f32; 4], size: (u32, u32),
-            format: wgpu::TextureFormat, copy_dst: bool
+            format: rune_gpu::TextureFormat, copy_dst: bool
         ) -> Result<(), &'static str>;
         #[allow(clippy::too_many_arguments)]
         core_mut pub(crate) fn arm_loop(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64,
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, paint: u64,
             instances: &[Instance], patched: &[u32], clear: [f32; 4], size: (u32, u32),
-            format: wgpu::TextureFormat, copy_dst: bool
+            format: rune_gpu::TextureFormat, copy_dst: bool
         ) -> Result<Vec<[i32; 4]>, &'static str>;
         core pub(crate) fn damage_drawn(&self) -> rune_render::damaged::Drawn;
         #[cfg(not(target_arch = "wasm32"))]
@@ -88,7 +88,7 @@ impl Renderer {
         ) -> bool;
         #[cfg_attr(not(test), allow(dead_code))]
         core pub(crate) fn draw_armed(
-            &self, encoder: &mut wgpu::CommandEncoder, dst_view: &wgpu::TextureView
+            &self, encoder: &mut rune_gpu::CommandEncoder, dst_view: &rune_gpu::TextureView
         ) -> bool;
         #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         core pub(crate) fn note_armed_dirty_image(
@@ -98,17 +98,17 @@ impl Renderer {
             not(any(test, target_os = "macos", target_os = "android")),
             allow(dead_code)
         )]
-        core pub(crate) fn before_submit(&self, encoder: &mut wgpu::CommandEncoder);
+        core pub(crate) fn before_submit(&self, encoder: &mut rune_gpu::CommandEncoder);
         core_mut pub(crate) fn write_buffer(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
-            encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer, offset: u64, data: &[u8]
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
+            encoder: &mut rune_gpu::CommandEncoder, buffer: &rune_gpu::Buffer, offset: u64, data: &[u8]
         );
         core_mut pub fn upload_images(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &mut ImageAtlas
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, images: &mut ImageAtlas
         );
         #[cfg(target_os = "windows")]
         core_mut pub(crate) fn upload_images_retaining_cpu(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &mut ImageAtlas
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, images: &mut ImageAtlas
         );
         #[cfg(not(target_arch = "wasm32"))]
         core_mut pub(crate) fn clear_images(&mut self) -> bool;
@@ -116,20 +116,20 @@ impl Renderer {
         #[cfg_attr(not(test), allow(dead_code))]
         core_mut pub(crate) fn prune_images(&mut self, images: &ImageAtlas) -> bool;
         core_mut pub fn prepare_lists(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, atlas: &mut Atlas,
             lists: &[&[Instance]], viewport: (u32, u32)
         ) -> Vec<std::ops::Range<u32>>;
         core_mut pub fn prepare(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, atlas: &mut Atlas,
             instances: &[Instance], viewport: (u32, u32)
         );
         core_mut pub(crate) fn prepare_ui(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, atlas: &mut Atlas,
             instances: &[Instance], viewport: (u32, u32)
         );
         #[cfg(target_os = "windows")]
         core_mut pub(crate) fn prepare_ui_retaining_cpu(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, atlas: &mut Atlas,
             instances: &[Instance], viewport: (u32, u32)
         );
         #[cfg_attr(not(any(all(test, not(target_arch = "wasm32")), target_os = "windows")), allow(dead_code))]
@@ -138,7 +138,7 @@ impl Renderer {
         core pub(crate) fn retain_cpu_for_handover(&self) -> bool;
         #[cfg(feature = "media")]
         core_mut pub(crate) fn build_surfaces(
-            &mut self, device: &wgpu::Device, draws: &[crate::native_surface::SurfaceDraw],
+            &mut self, device: &rune_gpu::Device, draws: &[crate::native_surface::SurfaceDraw],
             done: impl FnOnce() + Send + 'static
         );
         #[cfg_attr(not(test), allow(dead_code))]
@@ -153,12 +153,12 @@ impl Renderer {
         core pub(crate) fn surface_drew_isolated(&self, key: usize) -> Option<bool>;
         #[cfg(feature = "media")]
         core_mut pub fn prepare_surfaces(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
             draws: &[crate::native_surface::SurfaceDraw], viewport: (u32, u32)
         );
         #[cfg(feature = "media")]
         core_mut pub fn surface_texture(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, surface: &crate::NativeSurface
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, surface: &crate::NativeSurface
         ) -> Result<Option<crate::native_surface::ImportedSurface>, String>;
         core pub(crate) fn last_instances(&self) -> Option<&[Instance]>;
         #[cfg(any(test, target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
@@ -186,27 +186,27 @@ impl Renderer {
         core_mut pub(crate) fn set_frame_wake(&mut self, wake: &std::sync::Arc<crate::live::Wake>);
         #[doc(hidden)]
         core_mut pub fn compile_subpixel_now(
-            &mut self, device: &wgpu::Device
+            &mut self, device: &rune_gpu::Device
         ) -> Result<(), String>;
         #[doc(hidden)]
         core_mut pub fn compile_pinned_now(
-            &mut self, device: &wgpu::Device, kind: u32
+            &mut self, device: &rune_gpu::Device, kind: u32
         ) -> Result<(), String>;
         #[doc(hidden)]
         core_mut pub fn compile_pinned_classic_now(
-            &mut self, device: &wgpu::Device, kind: u32
+            &mut self, device: &rune_gpu::Device, kind: u32
         ) -> Result<(), String>;
         #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
         core_mut pub(crate) fn wait_pinned(&mut self);
         #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
         core pub(crate) fn note_first_frame_submitted(&self);
         #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-        core_mut pub(crate) fn warm_effects(&mut self, device: &wgpu::Device);
+        core_mut pub(crate) fn warm_effects(&mut self, device: &rune_gpu::Device);
         core_mut pub fn set_prewarm_effects(&mut self, effects: impl Into<PrewarmEffects>);
         core pub fn prewarm_effects(&self) -> PrewarmEffects;
         #[doc(hidden)]
         #[cfg(not(target_arch = "wasm32"))]
-        core_mut pub fn bench_trigger_effect_warm(&mut self, device: &wgpu::Device);
+        core_mut pub fn bench_trigger_effect_warm(&mut self, device: &rune_gpu::Device);
         #[doc(hidden)]
         #[cfg(not(target_arch = "wasm32"))]
         core_mut pub fn bench_wait_effect_warm(&mut self);
@@ -222,57 +222,57 @@ impl Renderer {
             &mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>
         );
         core pub fn prewarm_shaders(&self) -> &[crate::ShaderSpec];
-        core_mut pub fn prewarm_shader(&mut self, device: &wgpu::Device, spec: &crate::ShaderSpec);
-        core pub fn shader_status(&self, device: &wgpu::Device, spec: &crate::ShaderSpec) -> crate::ShaderStatus;
+        core_mut pub fn prewarm_shader(&mut self, device: &rune_gpu::Device, spec: &crate::ShaderSpec);
+        core pub fn shader_status(&self, device: &rune_gpu::Device, spec: &crate::ShaderSpec) -> crate::ShaderStatus;
         core_mut pub(crate) fn sync_element_shader_statuses(
             &mut self,
-            device: &wgpu::Device,
+            device: &rune_gpu::Device,
             watched: &[u64],
             report: &mut dyn FnMut(u64, crate::ShaderStatus)
         );
         core_mut pub(crate) fn watch_element_shaders(
             &mut self,
-            device: &wgpu::Device,
+            device: &rune_gpu::Device,
             watched: &[u64],
             report: &mut dyn FnMut(u64, crate::ShaderStatus)
         );
-        core_mut pub(crate) fn warm_element_shaders(&mut self, device: &wgpu::Device);
+        core_mut pub(crate) fn warm_element_shaders(&mut self, device: &rune_gpu::Device);
         core_mut pub(crate) fn set_sync_element_shaders(&mut self, sync: bool);
         #[doc(hidden)]
         #[cfg(not(target_arch = "wasm32"))]
         core pub fn fill_drift(
-            &self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &Atlas
+            &self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, atlas: &Atlas
         ) -> FillDrift;
         #[doc(hidden)]
         #[cfg(not(target_arch = "wasm32"))]
         core pub fn fill_drift_with_text(
-            &self, device: &wgpu::Device, queue: &wgpu::Queue, text: &crate::text::TextSystem
+            &self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, text: &crate::text::TextSystem
         ) -> FillDrift;
         #[doc(hidden)]
-        core pub fn make_backdrop_blur(&self, device: &wgpu::Device);
+        core pub fn make_backdrop_blur(&self, device: &rune_gpu::Device);
         #[doc(hidden)]
-        core pub fn make_blur_atlas(&self, device: &wgpu::Device);
+        core pub fn make_blur_atlas(&self, device: &rune_gpu::Device);
         #[doc(hidden)]
-        core pub fn make_compact_glyph(&self, device: &wgpu::Device);
+        core pub fn make_compact_glyph(&self, device: &rune_gpu::Device);
         #[cfg(target_os = "windows")]
         #[doc(hidden)]
-        core pub fn make_rect_opaque(&self, device: &wgpu::Device);
+        core pub fn make_rect_opaque(&self, device: &rune_gpu::Device);
         #[cfg(target_os = "windows")]
         #[doc(hidden)]
-        core pub fn make_rect_fast(&self, device: &wgpu::Device);
+        core pub fn make_rect_fast(&self, device: &rune_gpu::Device);
         #[doc(hidden)]
-        core pub fn make_compact_glyph_lcd(&self, device: &wgpu::Device);
+        core pub fn make_compact_glyph_lcd(&self, device: &rune_gpu::Device);
         #[doc(hidden)]
-        core pub fn make_glyph_lcd_atlas(&self, device: &wgpu::Device);
+        core pub fn make_glyph_lcd_atlas(&self, device: &rune_gpu::Device);
         #[doc(hidden)]
-        core pub fn first_use_ms(&self, device: &wgpu::Device) -> Vec<(&'static str, f64)>;
+        core pub fn first_use_ms(&self, device: &rune_gpu::Device) -> Vec<(&'static str, f64)>;
         core pub(crate) fn pose_epochs(&self) -> (u64, u64);
         #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         core pub(crate) fn armed_pose_image_binding_hash(&self) -> u64;
         core_mut pub(crate) fn disarm_pose(&mut self);
         core_mut pub(crate) fn clear_staged_pose(&mut self);
         core_mut pub(crate) fn stage_pose_op(
-            &mut self, device: &wgpu::Device, op: pose::StagedPoseOp
+            &mut self, device: &rune_gpu::Device, op: pose::StagedPoseOp
         );
         core_mut pub(crate) fn take_staged_pose_op(&mut self) -> Option<pose::StagedPoseOp>;
         core pub(crate) fn is_armed_for(
@@ -288,39 +288,39 @@ impl Renderer {
         #[cfg_attr(not(test), allow(dead_code))]
         #[allow(clippy::too_many_arguments)]
         core_mut pub(crate) fn arm_pose_ui(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, atlas: &mut Atlas,
             prefix: &[Instance], retained: &[Instance], suffix: &[Instance], viewport: (u32, u32),
             plan: rune_present::PosePlan
         ) -> bool;
         #[cfg_attr(not(test), allow(dead_code))]
         core_mut pub(crate) fn draw_pose_only(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
-            encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4],
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
+            encoder: &mut rune_gpu::CommandEncoder, view: &rune_gpu::TextureView, clear: [f32; 4],
             plan: rune_present::PosePlan
         ) -> bool;
         core_mut pub(crate) fn draw_pose_only_with_stats(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
-            encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4],
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
+            encoder: &mut rune_gpu::CommandEncoder, view: &rune_gpu::TextureView, clear: [f32; 4],
             plan: rune_present::PosePlan
         ) -> Option<rune_present::PoseSubmit>;
         core_mut pub(crate) fn try_draw_staged_pose_only_with_stats(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
-            encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4],
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
+            encoder: &mut rune_gpu::CommandEncoder, view: &rune_gpu::TextureView, clear: [f32; 4],
             plan: rune_present::PosePlan
         ) -> Option<rune_present::PoseSubmit>;
         core_mut pub(crate) fn arm_and_draw_pose(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
-            encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4],
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
+            encoder: &mut rune_gpu::CommandEncoder, view: &rune_gpu::TextureView, clear: [f32; 4],
             input: pose::PoseArmInput<'_>
         ) -> Option<pose::ArmedPoseDraw>;
         #[cfg(not(target_arch = "wasm32"))]
         #[allow(dead_code)]
         core_mut pub(crate) fn poll_gpu_timer(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, device_lost: bool
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, device_lost: bool
         ) -> rune_render::CompletedTimestamps;
         #[cfg(not(target_arch = "wasm32"))]
         core_mut pub(crate) fn poll_gpu_timer_with_mode(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, device_lost: bool,
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, device_lost: bool,
             mode: rune_render::gpu_timer::TimerPollMode
         ) -> rune_render::CompletedTimestamps;
         #[cfg(not(target_arch = "wasm32"))]
@@ -329,17 +329,17 @@ impl Renderer {
         core pub(crate) fn has_gpu_timer(&self) -> bool;
         #[cfg(not(target_arch = "wasm32"))]
         core_mut pub(crate) fn begin_gpu_timer(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame_seq: u64,
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, frame_seq: u64,
             defer_end_to_post_pass: bool
         ) -> bool;
         #[cfg(not(target_arch = "wasm32"))]
         core pub(crate) fn active_gpu_post_pass_end_writes(
             &self
-        ) -> Option<wgpu::RenderPassTimestampWrites<'_>>;
+        ) -> Option<rune_gpu::RenderPassTimestampWrites<'_>>;
         #[cfg(not(target_arch = "wasm32"))]
-        core_mut pub(crate) fn resolve_gpu_timer(&mut self, encoder: &mut wgpu::CommandEncoder);
+        core_mut pub(crate) fn resolve_gpu_timer(&mut self, encoder: &mut rune_gpu::CommandEncoder);
         #[cfg(not(target_arch = "wasm32"))]
-        core_mut pub(crate) fn finish_gpu_timer_submit(&mut self, queue: &wgpu::Queue);
+        core_mut pub(crate) fn finish_gpu_timer_submit(&mut self, queue: &rune_gpu::Queue);
         #[cfg(not(target_arch = "wasm32"))]
         core_mut pub(crate) fn abort_gpu_timer(&mut self);
         #[cfg(not(target_arch = "wasm32"))]
@@ -363,14 +363,14 @@ impl Renderer {
         core pub fn gpu_resource_usage(&self) -> GpuResourceUsage;
         core pub fn gpu_resource_usage_for(&self, window_id: u64) -> GpuResourceUsage;
         core pub(crate) fn max_texture_dim(&self) -> u32;
-        core pub(crate) fn subtree_target_format(&self, srgb_blend: bool) -> wgpu::TextureFormat;
+        core pub(crate) fn subtree_target_format(&self, srgb_blend: bool) -> rune_gpu::TextureFormat;
         core_mut pub(crate) fn render_subtree_to_readback(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &mut ImageAtlas,
-            atlas: &mut Atlas, capture: &SubtreeCapture, target_format: wgpu::TextureFormat
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, images: &mut ImageAtlas,
+            atlas: &mut Atlas, capture: &SubtreeCapture, target_format: rune_gpu::TextureFormat
         ) -> rune_staging::Readback;
         #[cfg(not(target_arch = "wasm32"))]
         core_mut pub(crate) fn capture_prepared_subtree_pixels(
-            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &mut ImageAtlas,
+            &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, images: &mut ImageAtlas,
             atlas: &mut Atlas, capture: &SubtreeCapture
         ) -> Result<crate::Pixels, String>;
     }
@@ -385,8 +385,8 @@ impl Renderer {
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn new_warm(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
     ) -> warmup::WarmRenderer {
         ensure_host_services();
         rune_render::RendererCore::new_warm(device, format)
@@ -394,8 +394,8 @@ impl Renderer {
 
     #[cfg(test)]
     pub(crate) fn try_create(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
         classic: bool,
     ) -> Result<Renderer, ShaderError> {
         ensure_host_services();
@@ -407,26 +407,26 @@ impl Renderer {
 
     #[cfg(all(test, any(target_os = "windows", target_os = "macos")))]
     pub(crate) fn pipeline(
-        device: &wgpu::Device,
-        layout: &wgpu::PipelineLayout,
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::PipelineLayout,
         shader: &rune_render::dxbc::Shaders,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         vertex_entry: &str,
         blend: Blend,
-    ) -> wgpu::RenderPipeline {
+    ) -> rune_gpu::RenderPipeline {
         rune_render::RendererCore::pipeline(device, layout, shader, format, vertex_entry, blend)
     }
 
     #[cfg(test)]
     pub(crate) fn pipeline_with(
-        device: &wgpu::Device,
-        layout: &wgpu::PipelineLayout,
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::PipelineLayout,
         shader: &rune_render::dxbc::Shaders,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         vertex_entry: &str,
         label: &str,
-        blend: wgpu::BlendState,
-    ) -> wgpu::RenderPipeline {
+        blend: rune_gpu::BlendState,
+    ) -> rune_gpu::RenderPipeline {
         rune_render::RendererCore::pipeline_with(
             device,
             layout,
@@ -440,14 +440,14 @@ impl Renderer {
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn pipeline_with_blend(
-        device: &wgpu::Device,
-        layout: &wgpu::PipelineLayout,
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::PipelineLayout,
         shader: &rune_render::dxbc::Shaders,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         vertex_entry: &str,
         label: &str,
-        blend: Option<wgpu::BlendState>,
-    ) -> wgpu::RenderPipeline {
+        blend: Option<rune_gpu::BlendState>,
+    ) -> rune_gpu::RenderPipeline {
         rune_render::RendererCore::pipeline_with_blend(
             device,
             layout,
@@ -460,7 +460,7 @@ impl Renderer {
     }
 
     #[cfg(test)]
-    pub(crate) fn image_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+    pub(crate) fn image_texture(device: &rune_gpu::Device, width: u32, height: u32) -> rune_gpu::Texture {
         rune_render::RendererCore::image_texture(device, width, height)
     }
 
@@ -481,7 +481,7 @@ impl Renderer {
     #[cfg(test)]
     pub(crate) fn write_rows(
         staging: &rune_staging::Staging,
-        texture: &wgpu::Texture,
+        texture: &rune_gpu::Texture,
         data: &[u8],
         rows: (u32, u32),
     ) {

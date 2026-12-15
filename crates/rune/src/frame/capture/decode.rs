@@ -59,14 +59,14 @@ pub(crate) fn encode_xr10_channel(encoded: f32) -> u32 {
 }
 
 /// Bytes per pixel for formats Rune can decode during frame capture.
-pub(crate) fn bytes_per_pixel(format: wgpu::TextureFormat) -> Option<u32> {
+pub(crate) fn bytes_per_pixel(format: rune_gpu::TextureFormat) -> Option<u32> {
     match format {
-        wgpu::TextureFormat::Rgba8Unorm
-        | wgpu::TextureFormat::Rgba8UnormSrgb
-        | wgpu::TextureFormat::Bgra8Unorm
-        | wgpu::TextureFormat::Bgra8UnormSrgb
-        | wgpu::TextureFormat::Rgb10a2Unorm => Some(4),
-        wgpu::TextureFormat::Rgba16Float => Some(8),
+        rune_gpu::TextureFormat::Rgba8Unorm
+        | rune_gpu::TextureFormat::Rgba8UnormSrgb
+        | rune_gpu::TextureFormat::Bgra8Unorm
+        | rune_gpu::TextureFormat::Bgra8UnormSrgb
+        | rune_gpu::TextureFormat::Rgb10a2Unorm => Some(4),
+        rune_gpu::TextureFormat::Rgba16Float => Some(8),
         _ => None,
     }
 }
@@ -92,7 +92,7 @@ fn row_slice(
 
 fn checked_region_layout(
     region: [u32; 4],
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
 ) -> Result<(usize, usize, usize), CaptureError> {
     let bpp = bytes_per_pixel(format).ok_or(CaptureError::UnsupportedFormat)? as usize;
     let [rx, _, rw, rh] = region;
@@ -196,7 +196,7 @@ pub(crate) fn decode_region_to_straight_rgba(
     src: &[u8],
     row_bytes: usize,
     region: [u32; 4],
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
 ) -> Result<Vec<u8>, CaptureError> {
     decode_region_to_straight_rgba_with(src, row_bytes, region, format, false)
 }
@@ -207,7 +207,7 @@ pub(crate) fn decode_region_to_straight_rgba_with(
     src: &[u8],
     row_bytes: usize,
     region: [u32; 4],
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     srgb_blend: bool,
 ) -> Result<Vec<u8>, CaptureError> {
     let (pixel_count, src_row_span, x_off) = checked_region_layout(region, format)?;
@@ -219,18 +219,18 @@ pub(crate) fn decode_region_to_straight_rgba_with(
 
     let mut out = Vec::with_capacity(out_len);
     match format {
-        wgpu::TextureFormat::Rgba8Unorm
-        | wgpu::TextureFormat::Rgba8UnormSrgb
-        | wgpu::TextureFormat::Bgra8Unorm
-        | wgpu::TextureFormat::Bgra8UnormSrgb => {
-            let bgra = matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+        rune_gpu::TextureFormat::Rgba8Unorm
+        | rune_gpu::TextureFormat::Rgba8UnormSrgb
+        | rune_gpu::TextureFormat::Bgra8Unorm
+        | rune_gpu::TextureFormat::Bgra8UnormSrgb => {
+            let bgra = matches!(format, rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb);
             let srgb_target = format.is_srgb();
             for row in 0..rh as usize {
                 out.extend_from_slice(row_slice(src, row_bytes, ry, row, x_off, src_row_span)?);
             }
             crate::render::surface_alpha::premul_to_straight_rgba(&mut out, bgra, srgb_target);
         }
-        wgpu::TextureFormat::Rgba16Float => {
+        rune_gpu::TextureFormat::Rgba16Float => {
             for row in 0..rh as usize {
                 let slice = row_slice(src, row_bytes, ry, row, x_off, src_row_span)?;
                 for px in slice.as_chunks::<8>().0 {
@@ -255,7 +255,7 @@ pub(crate) fn decode_region_to_straight_rgba_with(
                 }
             }
         }
-        wgpu::TextureFormat::Rgb10a2Unorm => {
+        rune_gpu::TextureFormat::Rgb10a2Unorm => {
             for row in 0..rh as usize {
                 let slice = row_slice(src, row_bytes, ry, row, x_off, src_row_span)?;
                 for px in slice.as_chunks::<4>().0 {
@@ -293,7 +293,7 @@ pub(crate) fn decode_region_to_straight_linear(
     src: &[u8],
     row_bytes: usize,
     region: [u32; 4],
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
 ) -> Result<Vec<[f32; 4]>, CaptureError> {
     decode_region_to_straight_linear_with(src, row_bytes, region, format, false)
 }
@@ -305,7 +305,7 @@ pub(crate) fn decode_region_to_straight_linear_with(
     src: &[u8],
     row_bytes: usize,
     region: [u32; 4],
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     srgb_blend: bool,
 ) -> Result<Vec<[f32; 4]>, CaptureError> {
     let (pixel_count, src_row_span, x_off) = checked_region_layout(region, format)?;
@@ -319,11 +319,11 @@ pub(crate) fn decode_region_to_straight_linear_with(
 
     let mut out = Vec::with_capacity(pixel_count);
     match format {
-        wgpu::TextureFormat::Rgba8Unorm
-        | wgpu::TextureFormat::Rgba8UnormSrgb
-        | wgpu::TextureFormat::Bgra8Unorm
-        | wgpu::TextureFormat::Bgra8UnormSrgb => {
-            let bgra = matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+        rune_gpu::TextureFormat::Rgba8Unorm
+        | rune_gpu::TextureFormat::Rgba8UnormSrgb
+        | rune_gpu::TextureFormat::Bgra8Unorm
+        | rune_gpu::TextureFormat::Bgra8UnormSrgb => {
+            let bgra = matches!(format, rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb);
             let srgb_target = format.is_srgb();
             for row in 0..rh as usize {
                 let slice = row_slice(src, row_bytes, ry, row, x_off, src_row_span)?;
@@ -354,7 +354,7 @@ pub(crate) fn decode_region_to_straight_linear_with(
                 }
             }
         }
-        wgpu::TextureFormat::Rgba16Float => {
+        rune_gpu::TextureFormat::Rgba16Float => {
             for row in 0..rh as usize {
                 let slice = row_slice(src, row_bytes, ry, row, x_off, src_row_span)?;
                 for px in slice.as_chunks::<8>().0 {
@@ -378,7 +378,7 @@ pub(crate) fn decode_region_to_straight_linear_with(
                 }
             }
         }
-        wgpu::TextureFormat::Rgb10a2Unorm => {
+        rune_gpu::TextureFormat::Rgb10a2Unorm => {
             for row in 0..rh as usize {
                 let slice = row_slice(src, row_bytes, ry, row, x_off, src_row_span)?;
                 for px in slice.as_chunks::<4>().0 {

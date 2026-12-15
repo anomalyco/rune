@@ -113,7 +113,7 @@ impl RuntimeCore {
         } else {
             caret_index(&inp.edit, content)
         };
-        (content.floor_char_boundary(raw), e.affinity)
+        (content.floor_char_boundary(raw), crate::text::affinity_to_parley(e.affinity))
     }
 
     fn node_input_visual(
@@ -162,7 +162,7 @@ impl RuntimeCore {
 
     /// 0-based visual line `(line, total)` holding the caret of the text field named `key`
     /// (focused or not), accounting for soft wrapping, explicit newlines, IME preedit, and
-    /// [`Affinity`](crate::text::parley::Affinity). Returns `None` when `key` is empty, missing,
+    /// [`Affinity`](crate::text::Affinity). Returns `None` when `key` is empty, missing,
     /// exiting, unmounted, not a text field, secure, or not yet laid out.
     pub fn input_visual_line(&self, key: &str) -> Option<(usize, usize)> {
         let i = self.live_named(None, key)?;

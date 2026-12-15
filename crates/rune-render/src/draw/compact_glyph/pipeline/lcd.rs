@@ -14,18 +14,18 @@ use crate::{
 /// Whether `device` supports the `24 B` compact dual-source LCD-glyph pipeline
 /// ([`supports_compact_glyphs`] plus `wgpu::Features::DUAL_SOURCE_BLENDING`).
 #[inline]
-pub fn supports_compact_lcd_glyphs(device: &wgpu::Device) -> bool {
+pub fn supports_compact_lcd_glyphs(device: &rune_gpu::Device) -> bool {
     supports_compact_glyphs(device)
-        && device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING)
+        && device.features().contains(rune_gpu::Features::DUAL_SOURCE_BLENDING)
 }
 
 #[inline]
 pub(in crate::draw::compact_glyph) fn try_get_cached_lcd_pipeline(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     uber_key: UberKey,
-    format: wgpu::TextureFormat,
-) -> Option<wgpu::RenderPipeline> {
-    (format != wgpu::TextureFormat::Rgba8Snorm)
+    format: rune_gpu::TextureFormat,
+) -> Option<rune_gpu::RenderPipeline> {
+    (format != rune_gpu::TextureFormat::Rgba8Snorm)
         .then(|| cache::for_device(device))
         .flatten()
         .and_then(|c| c.get_compact_glyph_lcd_pipeline(uber_key, format))
@@ -33,11 +33,11 @@ pub(in crate::draw::compact_glyph) fn try_get_cached_lcd_pipeline(
 
 #[inline]
 pub(in crate::draw::compact_glyph) fn try_get_cached_lcd_unfaded_pipeline(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     uber_key: UberKey,
-    format: wgpu::TextureFormat,
-) -> Option<wgpu::RenderPipeline> {
-    (format != wgpu::TextureFormat::Rgba8Snorm)
+    format: rune_gpu::TextureFormat,
+) -> Option<rune_gpu::RenderPipeline> {
+    (format != rune_gpu::TextureFormat::Rgba8Snorm)
         .then(|| cache::for_device(device))
         .flatten()
         .and_then(|c| c.get_compact_glyph_lcd_unfaded_pipeline(uber_key, format))
@@ -45,37 +45,37 @@ pub(in crate::draw::compact_glyph) fn try_get_cached_lcd_unfaded_pipeline(
 
 #[inline]
 pub(in crate::draw::compact_glyph) fn try_get_cached_lcd_gray_pipeline(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     uber_key: UberKey,
-    format: wgpu::TextureFormat,
-) -> Option<wgpu::RenderPipeline> {
-    (format != wgpu::TextureFormat::Rgba8Snorm)
+    format: rune_gpu::TextureFormat,
+) -> Option<rune_gpu::RenderPipeline> {
+    (format != rune_gpu::TextureFormat::Rgba8Snorm)
         .then(|| cache::for_device(device))
         .flatten()
         .and_then(|c| c.get_compact_glyph_lcd_gray_pipeline(uber_key, format))
 }
 
 pub(in crate::draw::compact_glyph) fn get_or_build_lcd_pipeline(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     uber_key: UberKey,
     base: &mut CompactGlyphBase,
-    format: wgpu::TextureFormat,
-) -> Option<wgpu::RenderPipeline> {
+    format: rune_gpu::TextureFormat,
+) -> Option<rune_gpu::RenderPipeline> {
     get_or_build_lcd_pipeline_cancellable(device, uber_key, base, format, true, &|| false)
 }
 
 pub(in crate::draw::compact_glyph) fn get_or_build_lcd_pipeline_cancellable(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     uber_key: UberKey,
     base: &mut CompactGlyphBase,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     publish_cache: bool,
     is_cancelled: &dyn Fn() -> bool,
-) -> Option<wgpu::RenderPipeline> {
+) -> Option<rune_gpu::RenderPipeline> {
     if is_cancelled() || !supports_compact_lcd_glyphs(device) {
         return None;
     }
-    let device_cache = (format != wgpu::TextureFormat::Rgba8Snorm)
+    let device_cache = (format != rune_gpu::TextureFormat::Rgba8Snorm)
         .then(|| cache::for_device(device))
         .flatten();
     if let Some(pipeline) = device_cache
@@ -127,26 +127,26 @@ pub(in crate::draw::compact_glyph) fn get_or_build_lcd_pipeline_cancellable(
 }
 
 pub(in crate::draw::compact_glyph) fn get_or_build_lcd_unfaded_pipeline(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     uber_key: UberKey,
     base: &mut CompactGlyphBase,
-    format: wgpu::TextureFormat,
-) -> Option<wgpu::RenderPipeline> {
+    format: rune_gpu::TextureFormat,
+) -> Option<rune_gpu::RenderPipeline> {
     get_or_build_lcd_unfaded_pipeline_cancellable(device, uber_key, base, format, true, &|| false)
 }
 
 pub(in crate::draw::compact_glyph) fn get_or_build_lcd_unfaded_pipeline_cancellable(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     uber_key: UberKey,
     base: &mut CompactGlyphBase,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     publish_cache: bool,
     is_cancelled: &dyn Fn() -> bool,
-) -> Option<wgpu::RenderPipeline> {
+) -> Option<rune_gpu::RenderPipeline> {
     if is_cancelled() || !supports_compact_lcd_glyphs(device) {
         return None;
     }
-    let device_cache = (format != wgpu::TextureFormat::Rgba8Snorm)
+    let device_cache = (format != rune_gpu::TextureFormat::Rgba8Snorm)
         .then(|| cache::for_device(device))
         .flatten();
     if let Some(pipeline) = device_cache
@@ -202,26 +202,26 @@ pub(in crate::draw::compact_glyph) fn get_or_build_lcd_unfaded_pipeline_cancella
 /// `glyph_compact_lcd_gray.fs.dxbc` on Windows DX12 so isolated layers and secondary windows never
 /// invoke FXC on the UI thread.
 pub(in crate::draw::compact_glyph) fn get_or_build_lcd_gray_pipeline(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     uber_key: UberKey,
     base: &mut CompactGlyphBase,
-    format: wgpu::TextureFormat,
-) -> Option<wgpu::RenderPipeline> {
+    format: rune_gpu::TextureFormat,
+) -> Option<rune_gpu::RenderPipeline> {
     get_or_build_lcd_gray_pipeline_cancellable(device, uber_key, base, format, true, &|| false)
 }
 
 pub(in crate::draw::compact_glyph) fn get_or_build_lcd_gray_pipeline_cancellable(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     uber_key: UberKey,
     base: &mut CompactGlyphBase,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     publish_cache: bool,
     is_cancelled: &dyn Fn() -> bool,
-) -> Option<wgpu::RenderPipeline> {
+) -> Option<rune_gpu::RenderPipeline> {
     if is_cancelled() {
         return None;
     }
-    let device_cache = (format != wgpu::TextureFormat::Rgba8Snorm)
+    let device_cache = (format != rune_gpu::TextureFormat::Rgba8Snorm)
         .then(|| cache::for_device(device))
         .flatten();
     if let Some(pipeline) = device_cache
@@ -280,11 +280,11 @@ pub(in crate::draw::compact_glyph) fn get_or_build_lcd_gray_pipeline_cancellable
 }
 
 fn build_lcd_pipeline(
-    device: &wgpu::Device,
-    pipeline_layout: &wgpu::PipelineLayout,
+    device: &rune_gpu::Device,
+    pipeline_layout: &rune_gpu::PipelineLayout,
     shaders: &crate::dxbc::Shaders,
-    format: wgpu::TextureFormat,
-) -> wgpu::RenderPipeline {
+    format: rune_gpu::TextureFormat,
+) -> rune_gpu::RenderPipeline {
     build_compact_render_pipeline(
         device,
         "compact LCD glyph",
@@ -298,11 +298,11 @@ fn build_lcd_pipeline(
 }
 
 fn build_lcd_unfaded_pipeline(
-    device: &wgpu::Device,
-    pipeline_layout: &wgpu::PipelineLayout,
+    device: &rune_gpu::Device,
+    pipeline_layout: &rune_gpu::PipelineLayout,
     shaders: &crate::dxbc::Shaders,
-    format: wgpu::TextureFormat,
-) -> wgpu::RenderPipeline {
+    format: rune_gpu::TextureFormat,
+) -> rune_gpu::RenderPipeline {
     build_compact_render_pipeline(
         device,
         "compact LCD glyph unfaded",
@@ -316,11 +316,11 @@ fn build_lcd_unfaded_pipeline(
 }
 
 fn build_lcd_gray_pipeline(
-    device: &wgpu::Device,
-    pipeline_layout: &wgpu::PipelineLayout,
+    device: &rune_gpu::Device,
+    pipeline_layout: &rune_gpu::PipelineLayout,
     shaders: &crate::dxbc::Shaders,
-    format: wgpu::TextureFormat,
-) -> wgpu::RenderPipeline {
+    format: rune_gpu::TextureFormat,
+) -> rune_gpu::RenderPipeline {
     build_compact_render_pipeline(
         device,
         "compact LCD glyph gray fallback",
@@ -336,15 +336,15 @@ fn build_lcd_gray_pipeline(
 /// Compiles `glyph_compact_lcd.wgsl` directly from WGSL against `uber_bgl`, bypassing DXBC and
 /// `DevicePipelineCache`, for `regen_dxbc` and `pass_dxbc_is_fresh`.
 pub(crate) fn compile_lcd_wgsl_now(
-    device: &wgpu::Device,
-    uber_bgl: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
-) -> Option<wgpu::RenderPipeline> {
+    device: &rune_gpu::Device,
+    uber_bgl: &rune_gpu::BindGroupLayout,
+    format: rune_gpu::TextureFormat,
+) -> Option<rune_gpu::RenderPipeline> {
     if !supports_compact_lcd_glyphs(device) {
         return None;
     }
     let style_bgl = CompactGlyphGpu::style_bgl(device);
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: Some("compact LCD glyph"),
         bind_group_layouts: &[Some(uber_bgl), Some(&style_bgl)],
         immediate_size: 0,
@@ -363,15 +363,15 @@ pub(crate) fn compile_lcd_wgsl_now(
 /// Compiles `glyph_compact_lcd_unfaded.wgsl` directly from WGSL against `uber_bgl`, bypassing DXBC
 /// and `DevicePipelineCache`, for `regen_dxbc` and `pass_dxbc_is_fresh`.
 pub(crate) fn compile_lcd_unfaded_wgsl_now(
-    device: &wgpu::Device,
-    uber_bgl: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
-) -> Option<wgpu::RenderPipeline> {
+    device: &rune_gpu::Device,
+    uber_bgl: &rune_gpu::BindGroupLayout,
+    format: rune_gpu::TextureFormat,
+) -> Option<rune_gpu::RenderPipeline> {
     if !supports_compact_lcd_glyphs(device) {
         return None;
     }
     let style_bgl = CompactGlyphGpu::style_bgl(device);
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: Some("compact LCD glyph unfaded"),
         bind_group_layouts: &[Some(uber_bgl), Some(&style_bgl)],
         immediate_size: 0,
@@ -390,12 +390,12 @@ pub(crate) fn compile_lcd_unfaded_wgsl_now(
 /// Compiles `fs_glyph_compact_lcd_gray` directly from `glyph_compact.wgsl` against `uber_bgl`,
 /// bypassing DXBC and `DevicePipelineCache`, for `regen_dxbc` and `pass_dxbc_is_fresh`.
 pub(crate) fn compile_lcd_gray_wgsl_now(
-    device: &wgpu::Device,
-    uber_bgl: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
-) -> Option<wgpu::RenderPipeline> {
+    device: &rune_gpu::Device,
+    uber_bgl: &rune_gpu::BindGroupLayout,
+    format: rune_gpu::TextureFormat,
+) -> Option<rune_gpu::RenderPipeline> {
     let style_bgl = CompactGlyphGpu::style_bgl(device);
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: Some("compact LCD glyph gray fallback"),
         bind_group_layouts: &[Some(uber_bgl), Some(&style_bgl)],
         immediate_size: 0,
@@ -414,9 +414,9 @@ pub(crate) fn compile_lcd_gray_wgsl_now(
 impl CompactGlyphGpu {
     pub(in crate::draw::compact_glyph) fn try_ensure_lcd_cached(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         uber_key: UberKey,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
     ) -> bool {
         if format != self.pipeline_format {
             return false;
@@ -445,10 +445,10 @@ impl CompactGlyphGpu {
     /// `SyncBasis` unless a qualifying LCD run still needs an `Unbuilt` LCD pipeline.
     pub(in crate::draw::compact_glyph) fn finalize_lcd_plan(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-        extra: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
+        uber_bgl: &rune_gpu::BindGroupLayout,
+        extra: &[(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)],
         instances: &[crate::Instance],
         want_lcd: bool,
     ) -> bool {
