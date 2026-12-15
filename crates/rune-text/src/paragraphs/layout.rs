@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod rebreak_reuse;
+
 /// Minimum paragraph-record count at which a settled (`!waiting()`) single-owner interactive edit
 /// evicts the prior `ParagraphLayout` from `self.paragraphs` to splice its `Vec<Paragraph>` in
 /// place. Smaller settled documents stay warm in `self.paragraphs` so Backspace / Undo / Redo
@@ -454,6 +456,7 @@ impl TextSystem {
             let mut w_cursor = 0usize;
             let mut line_offset = 0u32;
             let mut shared_blank: Option<(Rc<Layout<Ink>>, f32, [f32; 2])> = None;
+            let mut rebreak_reuse = rebreak_reuse::RebreakReuseCache::default();
             let mut again: Vec<Found> = Vec::new();
             let mut last_placed_flow = start_flow;
             let mut place_one = |ts: &mut TextSystem, ascii: &mut Option<Option<Rc<AsciiLine>>>, f: Found, kept_idx: Option<usize>| {
@@ -532,28 +535,33 @@ impl TextSystem {
                     }
                 }
                 let para_widgets = &sorted_widgets[para_w_start..w_cursor];
-                let blank_eligible = can_share_blank
-                    && a == b
-                    && flow == Flow::Ltr
-                    && block == Block::Paragraph
-                    && para_indent == 0.0
-                    && para_ll.is_empty()
-                    && isolates.is_empty()
-                    && para_widgets.is_empty()
-                    && (layout_spans.is_empty() || spans_in(&layout_spans, a, b, &[], layout_disjoint).next().is_none())
-                    && (spec.span_boxes.is_empty() || span_boxes_in(spec.span_boxes, a, b, &[]).next().is_none())
-                    && (spec.no_wrap_ranges.is_empty() || no_wrap_ranges_in(spec.no_wrap_ranges, a, b, &[]).next().is_none())
-                    && (spec.span_styles.is_empty() || span_styles_in(spec.span_styles, a, b, &[]).next().is_none());
+                let check_plain_shareable = || {
+                    rebreak_reuse::is_plain_shareable_row(
+                        can_share_blank, spec, &layout_spans, layout_disjoint, block, para_indent, para_ll, &isolates, para_widgets, a, b,
+                    )
+                };
+                let blank_eligible = a == b && flow == Flow::Ltr && check_plain_shareable();
+                let rebreak_shareable = a < b
+                    && !pretty_active
+                    && again.is_some_and(|o| Rc::strong_count(&o.layout) > 1)
+                    && check_plain_shareable();
                 let words = &content[a..b];
                 let para_text = |isolates: &[(u32, u32)]| -> Cow<'_, str> {
                     if isolates.is_empty() { Cow::Borrowed(words) } else { Cow::Owned(with_isolates(words, isolates)) }
                 };
+                let mut cached_base_clean: Option<bool> = None;
                 // A paragraph kept as it was keeps its measures too: touching 2,000 layouts to read
-                // them again costs more than the edit. Identical plain LTR blanks share one Rc per pass.
+                // them again costs more than the edit. Identical plain LTR blanks and shared repeated
+                // rows reuse one Rc per pass.
                 let (mut layout, mut height, mut widths) = match (kept, again) {
                     (_, Some(o)) => {
                         if blank_eligible && let Some((blank_l, blank_h, blank_w)) = &shared_blank {
                             (blank_l.clone(), *blank_h, *blank_w)
+                        } else if rebreak_shareable
+                            && let Some((cached_l, cached_h, cached_w, cached_clean)) = rebreak_reuse.lookup(key, flow, &o.layout)
+                        {
+                            cached_base_clean = Some(cached_clean);
+                            (cached_l, cached_h, cached_w)
                         } else {
                             let mut l = o.layout.clone();
                             let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { para_text(&isolates) } else { Cow::Borrowed("") };
@@ -562,6 +570,16 @@ impl TextSystem {
                             ts.layout_ids.build(&l);
                             let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);
                             if blank_eligible && l.len() <= 1 { shared_blank = Some((l.clone(), h, w)); }
+                            if rebreak_shareable && Rc::strong_count(&o.layout) > 1 && (l.len() <= 1 || ((y - y.floor()) as f32).abs() <= 1e-5) {
+                                let bc = if let Some(ko) = kept && primary_face.is_some() && prev_primary_matches {
+                                    ko.is_base_clean()
+                                } else {
+                                    let no_para_overrides = no_pills_or_blocks && ts.script_fallbacks.is_empty();
+                                    primary_face.is_some_and(|pf| fallback_retain::is_paragraph_base_clean(&l, words, pf, no_para_overrides))
+                                };
+                                cached_base_clean = Some(bc);
+                                rebreak_reuse.insert(key, flow, &o.layout, &l, h, w, bc);
+                            }
                             (l, h, w)
                         }
                     }
@@ -591,72 +609,27 @@ impl TextSystem {
                     }
                 };
                 let reused_exact = matches!((kept, again), (Some(_), None));
-                let last_li = layout.len().saturating_sub(1);
-                let mut widget_lines: Vec<(usize, LineWidgetRun)> = Vec::new();
-                let mut interior_gaps: Vec<(usize, f64)> = Vec::new();
-                let mut total_interior_gap = 0.0f64;
-                if !para_widgets.is_empty() {
-                    widget_lines.reserve(para_widgets.len());
-                    for &w in para_widgets {
-                        let li = if a == b || layout.len() <= 1 {
-                            last_li
-                        } else {
-                            let local_shaped = types::shaped(&isolates, (w.at as usize).clamp(a, b) - a);
-                            let mut found_li = last_li;
-                            for (idx, l) in layout.lines().enumerate() {
-                                let r = l.text_range();
-                                if r.start <= r.end && local_shaped < r.end {
-                                    found_li = idx;
-                                    break;
-                                }
-                            }
-                            found_li
-                        };
-                        let wh = if w.height.is_finite() && w.height > 0.0 { w.height } else { 0.0 };
-                        widget_lines.push((li, LineWidgetRun { height: wh, ..w }));
-                        if li < last_li && wh > 0.0 {
-                            let gap_px = f64::from(wh) * f64::from(scale);
-                            total_interior_gap += gap_px;
-                            if let Some(last) = interior_gaps.last_mut().filter(|(prev_li, _)| *prev_li == li) {
-                                last.1 += gap_px;
-                            } else {
-                                interior_gaps.push((li, gap_px));
-                            }
-                        }
-                    }
-                }
+                let resolved_widgets = rebreak_reuse::resolve_para_widgets(&layout, para_widgets, &isolates, a, b, scale);
                 let want_frac = if layout.len() > 1 { (y - y.floor()) as f32 } else { 0.0 };
                 let have_frac = match (kept, again) { (Some(o), None) => o.y_frac, _ => 0.0 };
-                if (want_frac - have_frac).abs() > 1e-5 || (!reused_exact && !interior_gaps.is_empty()) {
+                if (want_frac - have_frac).abs() > 1e-5 || (!reused_exact && !resolved_widgets.interior_gaps.is_empty()) {
                     let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { para_text(&isolates) } else { Cow::Borrowed("") };
-                    line_break::rebreak_at_y_with_gaps(Rc::make_mut(&mut layout), &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &interior_gaps);
+                    line_break::rebreak_at_y_with_gaps(Rc::make_mut(&mut layout), &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &resolved_widgets.interior_gaps);
                     ts.layout_ids.build(&layout);
                     let base_h = if a == b { layout.height().max(line) } else { layout.height() };
-                    (height, widths) = (base_h + total_interior_gap as f32, [layout.width(), layout.full_width()]);
+                    (height, widths) = (base_h + resolved_widgets.total_interior_gap as f32, [layout.width(), layout.full_width()]);
                 }
                 let py = if want_frac != 0.0 { y.floor() as f32 } else { y.round() as f32 };
-                if !widget_lines.is_empty() {
-                    let mut prev_li = usize::MAX;
-                    let mut wy = 0.0f32;
-                    for &(li, w) in &widget_lines {
-                        if li < last_li {
-                            if li != prev_li {
-                                prev_li = li;
-                                wy = py + layout.get(li).map_or(0.0, |l| l.metrics().block_max_coord);
-                            }
-                            let gh = w.height * scale;
-                            placed_widgets.push(PlacedLineWidget { child: w.child, y: wy, height: gh });
-                            wy += gh;
-                        }
-                    }
-                }
+                resolved_widgets.place_interior(&layout, py, scale, &mut placed_widgets);
                 width_top2.push(widths[0]);
                 full_width_top2.push(widths[1]);
                 exact_int_y &= height.fract() == 0.0;
                 shaped_bytes += b - a;
                 shaped_count += 1;
-                has_shaped_blank |= a == b;
-                let base_clean = if let Some(o) = kept && primary_face.is_some() && prev_primary_matches {
+                has_shaped_blank |= a == b || Rc::strong_count(&layout) > 1;
+                let base_clean = if let Some(bc) = cached_base_clean {
+                    bc
+                } else if let Some(o) = kept && primary_face.is_some() && prev_primary_matches {
                     o.is_base_clean()
                 } else {
                     let no_para_overrides = no_pills_or_blocks && ts.script_fallbacks.is_empty() && isolates.is_empty()
@@ -671,15 +644,7 @@ impl TextSystem {
                 if is_last_code && code_vgap > 0.0 {
                     y += code_vgap;
                 }
-                if !widget_lines.is_empty() {
-                    for &(li, w) in &widget_lines {
-                        if li == last_li {
-                            let gh = w.height * scale;
-                            placed_widgets.push(PlacedLineWidget { child: w.child, y: y.round() as f32, height: gh });
-                            y += f64::from(gh);
-                        }
-                    }
-                }
+                resolved_widgets.place_trailing(scale, &mut y, &mut placed_widgets);
             };
             // Stream each retained or newly keyed record directly into placement. A waiting run
             // whose widest line still fits at `max_width` stays as-is; otherwise it is keyed again.
