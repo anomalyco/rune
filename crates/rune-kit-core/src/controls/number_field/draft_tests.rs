@@ -127,3 +127,90 @@ fn an_untouched_field_is_never_invalid_and_its_blur_commits_nothing() {
     step(&mut state, DraftEvent::Settled);
     assert_eq!(state, DraftState::Synced);
 }
+
+#[test]
+fn kit_number_field_parity_setters_escape_revert_and_preserve_invalid_draft() {
+    use rune::{Autofill, Cx, Direction, El, Env, InputBudget, InputMode, Key, KeyEvent, Mods, Runtime, col, el};
+    use crate::Kit;
+    use super::NumberField;
+
+    struct App {
+        nf: NumberFieldState,
+        ext: Option<f64>,
+        commits: Vec<Option<f64>>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .gap(6.0)
+            .child(
+                NumberField::new(&s.nf)
+                    .label("Limit")
+                    .range(10.0..=20.0)
+                    .allow_empty(false)
+                    .required(true)
+                    .preserve_invalid_draft(true)
+                    .controlled_value(s.ext)
+                    .input_budget(InputBudget::chars(5))
+                    .input_mode(InputMode::Decimal)
+                    .autofill(Autofill::Off)
+                    .dir(Direction::Ltr)
+                    .on_edit(|s: &mut App| &mut s.nf)
+                    .on_commit(|s: &mut App, v| s.commits.push(v))
+                    .build(&k)
+                    .key("limit"),
+            )
+            .child(el().key("away").focusable(true).size(40.0, 20.0))
+    }
+
+    fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        if v["key"] == key { return Some(v); }
+        v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
+    }
+
+    let mut rt = Runtime::new(
+        App { nf: NumberFieldState::new(Some(15.0)), ext: Some(15.0), commits: vec![] },
+        view,
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let tree = rt.accessibility_json();
+    let spin = find_a11y(find_a11y(&tree, "limit").unwrap(), "input").unwrap();
+    assert!(spin["states"].as_array().unwrap().iter().any(|s| s == "required"));
+
+    // Focus via focus_in, type out-of-bounds "999999" (capped at 5 chars -> "99999"), press Enter.
+    rt.update(|_, tx| tx.focus_in("limit", "input", false));
+    rt.frame(0.0);
+    rt.update(|s, _| s.nf.edit_mut().replace_text(""));
+    rt.frame(0.0);
+    for ch in "999999".chars() {
+        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+    }
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nf.text(), "99999");
+
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nf.text(), "99999", "preserve_invalid_draft keeps text on Enter");
+    assert!(rt.state.nf.is_invalid());
+    assert!(rt.state.commits.is_empty());
+
+    // Blur keeps invalid draft across frames while controlled_value still matches 15.0.
+    rt.update(|_, tx| tx.focus("away", true));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nf.text(), "99999");
+    assert!(rt.state.nf.is_invalid());
+
+    // Refocus and press Escape -> reverts to "15" without committing.
+    rt.update(|_, tx| tx.focus_in("limit", "input", false));
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nf.text(), "15");
+    assert!(!rt.state.nf.is_invalid());
+    assert!(rt.state.commits.is_empty());
+}

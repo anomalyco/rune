@@ -311,7 +311,7 @@ impl RuntimeCore {
         }
         let store = self.scene.store();
         let animating = |id: NodeId| store.is_animating(id, prop::FRAME) || store.is_animating(id, prop::TRAVEL)
-            || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::PRESENCE_OPACITY) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_HOVER_SCALE) || store.is_animating(id, P_GROUP_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
+            || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::PRESENCE_OPACITY) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_PRESS_SCALE_Y) || store.is_animating(id, P_HOVER_SCALE) || store.is_animating(id, P_GROUP_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
             || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || store.is_animating(id, P_ROTATE_Y) || store.is_animating(id, P_ROTATE_X) || paint_pose_springing(store, id)
             || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion);
         let sel_ranges = self.selection_ranges();
@@ -630,6 +630,7 @@ impl RuntimeCore {
                     P::Presented { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.presented(&key); f(app.states(), v, out); },
                     P::RevealCaret { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.reveal_caret(&key); f(app.states(), v, out); },
                     P::Anchor { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.virtual_anchor(&key); f(app.states(), v, out); },
+                    P::Anchors { key, limit, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.virtual_anchors(&key, limit); f(app.states(), v, out); },
                     P::ScrollOffset { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.scroll_offset_snapshot(&key); f(app.states(), v, out); },
                     P::StaticHtml { opts, f } => if let Some(f) = f.take() { ran_cb = true; let v = crate::runtime::web_export::dispatch_static_html_snapshot(this, opts); f(app.states(), v, out); },
                 }

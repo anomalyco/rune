@@ -162,7 +162,8 @@ pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, ScrollPos, Scrol
 pub use el::motion::{MAX_MOTION_BLUR_RADIUS, MotionBlur, MotionIntent};
 pub use el::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, Align,
-    AlignContent, Anchor, AnyPressHandler, AutoComplete, Autofill, BackdropBlur, BoolHandler,
+    AlignContent, Anchor, AnyPressHandler, AutoComplete, Autofill, BackGestureHandler,
+    BackdropBlur, BoolHandler,
     ButtonHandler, CaretStyle, Current, Cursor, CursorImage, Cycle, Direction, DotCycle,
     DotCycleDot, Drag, DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler,
     DragPreviewHandler, DropDescription, DropDescriptionKind, DropFeedback, DropFileHandlesHandler,
@@ -178,10 +179,11 @@ pub use el::{
     OptionAsAlt, Orientation, Outline, OverlayTarget, OverscrollBehavior, PasteContentHandler,
     PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler,
     PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler, PillStyle, PointerEvent,
-    PointerHandler, PointerKind, PointerMetrics, PointerPress, PressActivation, RadialRadius,
+    PointerHandler, PointerKind, PointerLockHandler, PointerMetrics, PointerPress, PressActivation,
+    RadialRadius,
     RevealUnit, RotateHandler, ScaleMode, ScreenScale, ScrollAnchor, ScrollBoolHandler, ScrollFade,
     ScrollFling, ScrollGlide, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop,
-    ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionMenuBuildHandler,
+    ScrollSnapType, ScrollSpec, SecretEditLens, SelectionChangeHandler, SelectionMenuBuildHandler,
     SelectionMenuPickHandler, SelectionStyle, ShaderPending, ShaderSpec,
     ShaderStatus, ShaderUniforms, Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler,
     SpellcheckLanguagesHandler, StepHandler, SwipeEdge, SystemContextMenuActionHandler,
@@ -330,7 +332,8 @@ pub use message_dialog::{
     MessageButton, MessageButtonRole, MessageDialog, MessageKind, MessageResult,
 };
 pub use native_menu::{
-    AboutPanel, MenuError, MenuItem, MenuItemAction, MenuLocation, StandardEditAction,
+    AboutPanel, ErasedMenu, ErasedMenuItem, ErasedMenuItemAction, MenuActionHandler, MenuError,
+    MenuItem, MenuItemAction, MenuLocation, StandardEditAction,
 };
 pub use native_view::{
     NativeView,
@@ -338,7 +341,7 @@ pub use native_view::{
     NativeViewId,
     NativeViewPlacement,
 };
-pub use open_path::{OpenPathError, PathAction, PathRequest, open_path, reveal_path};
+pub use open_path::{OpenPathError, OpenWithRequest, PathAction, PathRequest, open_path, open_paths_with, reveal_path};
 pub use open_url::instance::{LaunchArgs, release_instance, single_instance, url_schemes};
 pub use open_url::scheme::{
     ClaimUrlScheme, RegisterUrlScheme, RestoreUrlScheme, UrlSchemeError, UrlSchemeHandler,
@@ -461,15 +464,39 @@ pub use rune_core::{
 pub use rune_edit as edit;
 pub use rune_image as image;
 #[cfg(feature = "media")]
+pub use rune_media as media;
+#[cfg(feature = "media")]
 pub use rune_media::{
     AudioBackend, AudioClip, AudioClipError, AudioClipPlayer, AudioEvent, AudioInputCallback,
     AudioInputConfig, AudioInputDevice, AudioInputError, AudioInputFeeder, AudioInputState,
-    AudioInputStream, AudioLoopBounds, AudioOutput, AudioOutputError, AudioOutputSpec,
-    AudioOutputState, AudioPosition, AudioPushError, AudioRenderCallback, AudioRenderInfo,
-    AudioTrim, ByteStream, FakeMicrophone, Level, MediaInfo, MediaRequest, MediaSource,
-    MediaStream, MicPermission, NativeSurface, Player, PlayerState, RecordFormat, Recorder,
-    RecorderConfig, RecorderState, Recording, SampleFormat, Thumbnail, ThumbnailPrecision,
-    ThumbnailRequest, Thumbnails, Video, list_audio_input_devices, native_surface, probe_media,
+    AudioInputStream, AudioLoopBounds, AudioMixerOutput, AudioOutput, AudioOutputError,
+    AudioOutputSpec, AudioOutputState, AudioPosition, AudioPushError, AudioRenderCallback,
+    AudioRenderInfo, AudioTrim, BarrierFailure, BarrierStatus, BeatMarker, ByteStream,
+    CallbackPcmSource, ClockError, ClockMode, DEFAULT_FALLBACK_GOP_WINDOW,
+    DEFAULT_THUMBNAIL_MAX_SIDE, DecodePriority, DecodeTicket, DecodedThumbnail, DisplayGeometry,
+    FakeMicrophone, FakeVoice, FrameBarrier, FrameBudget, FrameClock, FrameError, FrameIndex,
+    FrameKey, FrameMemory, FrameRate, FrameRequest, FrameRingCache, FrameStorageKind, GopBatch,
+    GopBatchPlan, GopDecodeRequest, GopDecoderFactory, GopDecoderSession, GopIndex, GopRange,
+    KeyframeEntry, Level, MAX_THUMBNAIL_DIMENSION, MediaInfo, MediaRequest, MediaSource,
+    MediaStream, MicPermission, MixerConfig, MixerError, MixerEvent, MixerEventKind,
+    MultiTrackMixer, NativeSurface, NeighborWindow, OutputLimiter, PcmWindowSource,
+    PcmWindowStreamer, Player, PlayerState, RationalTime, ReadinessKind, ReadinessToken,
+    RealtimeStep, RecordFormat, Recorder, RecorderConfig, RecorderState, Recording, SampleAspect,
+    SampleFormat, ScrubDirection, ScrubError, SeekReceipt, ShuttleConfig, ShuttleEffect,
+    ShuttleEffects, ShuttleEvent, ShuttleRate, ShuttleState, ShuttleTransport, SoloMode,
+    StreamingPcmRing, StripBatchStats, StripCancelToken, StripSampleCallback, StripSampleEvent,
+    StripScopeId, Thumbnail, ThumbnailAssetId, ThumbnailCacheBudget, ThumbnailCacheInsert,
+    ThumbnailCacheKey, ThumbnailCacheStats, ThumbnailLayout, ThumbnailPoolConfig,
+    ThumbnailPoolStats, ThumbnailPrecision, ThumbnailQuality, ThumbnailRequest, ThumbnailSample,
+    ThumbnailSizeMode, ThumbnailSizeSpec, ThumbnailSlotState, ThumbnailStripCache,
+    ThumbnailStripError, ThumbnailStripHandle, ThumbnailStripPool, ThumbnailStripRequest,
+    Thumbnails, TimelineClip, TimestampTarget, TokenResolution, TrackConfig, TrackHandle,
+    TrackId as AudioTrackId, TrackRole, Video, VideoFrame, VideoFrameBuilder, Voice, VoiceError,
+    VoiceEvent, VoiceMic, VoicePushError, VoiceSpeaker, VoiceSpec, VoiceState, WarmupPlan,
+    WaveformBin, WaveformBuilder, WaveformConfig, WaveformError, WaveformJob, WaveformLevel,
+    WaveformMipmap, WaveformProgress, WaveformState, WeakVideoFrame, WindowStreamConfig,
+    list_audio_input_devices, native_surface, plan_gop_batches, probe_media,
+    resolve_thumbnail_layout, step_shuttle,
 };
 pub use rune_motion::{
     Anim, AnimExt, AnimLoop, AnimPlayback, AnimRate, Beat, Blend, Clock, CubicBezier, Curve, Decay,

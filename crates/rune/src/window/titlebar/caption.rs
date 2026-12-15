@@ -98,6 +98,7 @@ pub(crate) fn frame(
     let show_bar = caption.system_bar && !caption.hidden;
     let window = scale / zoom;
     let bar_h = system_bar_height(caption.height, window, zoom);
+    let csd_radius = if caption.csd_radius > 0.0 { caption.csd_radius / zoom } else { 0.0 };
     let outer = el().key(FRAME_KEY);
     let outer = if show_bar { outer.pt(bar_h) } else { outer };
     outer
@@ -105,6 +106,7 @@ pub(crate) fn frame(
         .children(show_bar.then(|| system_headerbar(caption, title, dark, symbol, bar_h, (scale, zoom))))
         .children(caption.edges.any().then(|| edges(EDGES_KEY, zoom, caption.edges)))
         .children(shown.then(|| buttons(caption, symbol, scale, zoom)))
+        .children((csd_radius > 0.0).then(|| csd_border(csd_radius, symbol, zoom)))
 }
 
 /// Wraps the view's root in [`FRAME_KEY`] with interior resize bands ([`SERVER_EDGES_KEY`]) over
@@ -127,6 +129,20 @@ pub(crate) const BUTTONS_KEY: &str = "rune-caption";
 pub(crate) const EDGES_KEY: &str = "rune-frame-edges";
 /// Interior resize bands for Wayland `DecorationMode::Server` (kept outside `ModalScope`).
 pub(crate) const SERVER_EDGES_KEY: &str = "rune-resize-edges";
+/// The 1 pt perimeter hairline border ring around a floating Linux/Wayland CSD window.
+pub(crate) const BORDER_KEY: &str = "rune-frame-border";
+
+/// Subtle 1 pt perimeter hairline ring around a floating Linux/Wayland own-frame window so its
+/// rounded contour separates cleanly from overlapping windows on compositors without shadows.
+fn csd_border(csd_radius: f32, symbol: Color, zoom: f32) -> El {
+    el().key(BORDER_KEY)
+        .transition(crate::Transition::none())
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .border(1.0 / zoom, symbol.alpha(symbol.a * SYSTEM_BAR_BORDER_ALPHA))
+        .radius(csd_radius)
+        .inert()
+        .a11y_hidden()
+}
 
 /// The band inside the window's edges that resizes it: `linux::EDGE` window points deep along
 /// each of `sides`, and `linux::CORNER` along both sides of a corner for the diagonals, where

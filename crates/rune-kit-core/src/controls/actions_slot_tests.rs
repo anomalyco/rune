@@ -435,3 +435,105 @@ fn button_leading_and_trailing_with_render_variants_hover_disabled_a11y_and_rtl(
         "RTL order: trail < label < lead"
     );
 }
+
+#[test]
+fn button_mirror_icon_in_rtl_flips_glyph_only_when_enabled_in_rtl() {
+    use rune::PaintCommand;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = distinct_slot_kit();
+        col()
+            .gap(6.0)
+            .child(
+                col()
+                    .dir(Direction::Rtl)
+                    .gap(4.0)
+                    .child(
+                        Button::new("Next")
+                            .icon(k.glyph.caret_right)
+                            .build(&k)
+                            .key("rtl-default"),
+                    )
+                    .child(
+                        Button::new("Next")
+                            .icon(k.glyph.caret_right)
+                            .mirror_icon_in_rtl(true)
+                            .build(&k)
+                            .key("rtl-mirrored"),
+                    )
+                    .child(
+                        Button::new("Next")
+                            .icon(k.glyph.caret_right)
+                            .mirror_icon_in_rtl(true)
+                            .mirror_icon_in_rtl(false)
+                            .build(&k)
+                            .key("rtl-off"),
+                    ),
+            )
+            .child(
+                col()
+                    .dir(Direction::Ltr)
+                    .gap(4.0)
+                    .child(
+                        Button::new("Next")
+                            .icon(k.glyph.caret_right)
+                            .mirror_icon_in_rtl(true)
+                            .build(&k)
+                            .key("ltr-mirrored"),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (240.0, 220.0), Env::new(true, 1.0));
+    let out = rt.frame_snapshot(0.0);
+    let els = rt.elements();
+
+    let icon_snap = |btn_key: &str| -> ([f32; 4], Option<[f32; 6]>) {
+        let btn = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some(btn_key))
+            .unwrap_or_else(|| panic!("missing {btn_key}"));
+        let path = format!("{}/icon", btn.path);
+        let idx = els.iter().position(|e| e.path == path).unwrap_or_else(|| panic!("missing {path}"));
+        let mut stack: Vec<Option<[f32; 6]>> = Vec::new();
+        for cmd in &out.snapshot.commands {
+            match cmd {
+                PaintCommand::PushTransform(m) => stack.push(Some(*m)),
+                PaintCommand::PushClip(_) | PaintCommand::PushOpacityGroup(_) => stack.push(None),
+                PaintCommand::Pop => {
+                    stack.pop();
+                }
+                PaintCommand::Icon { element_index: Some(ei), rect, .. } if *ei == idx => {
+                    let mirror_tx = stack.iter().rev().find_map(|m| *m);
+                    return (*rect, mirror_tx);
+                }
+                _ => {}
+            }
+        }
+        panic!("missing PaintCommand::Icon for {path}");
+    };
+
+    let assert_mirrored = |btn_key: &str, expected: bool| {
+        let (rect, tx) = icon_snap(btn_key);
+        if expected {
+            let cx = rect[0] + rect[2] * 0.5;
+            let m = tx.unwrap_or_else(|| panic!("{btn_key}: expected horizontal mirror transform in RTL"));
+            assert!(
+                (m[0] + 1.0).abs() < 1e-5
+                    && m[1].abs() < 1e-5
+                    && m[2].abs() < 1e-5
+                    && (m[3] - 1.0).abs() < 1e-5
+                    && (m[4] - 2.0 * cx).abs() < 1e-3
+                    && m[5].abs() < 1e-5,
+                "{btn_key}: expected mirror around cx={cx}, got {m:?}",
+            );
+        } else {
+            assert!(tx.is_none(), "{btn_key}: expected no mirror transform, got {tx:?}");
+        }
+    };
+
+    assert_mirrored("rtl-default", false);
+    assert_mirrored("rtl-mirrored", true);
+    assert_mirrored("rtl-off", false);
+    assert_mirrored("ltr-mirrored", false);
+}

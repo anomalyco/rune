@@ -23,6 +23,30 @@ impl Kit {
         k
     }
 
+    /// Whether controls built with this kit expand their hit targets to at least 44 pt for coarse
+    /// touch input.
+    ///
+    /// Follows [`rune::Cx::touch_controls`] automatically when obtained through
+    /// [`KitCx::kit`](crate::KitCx::kit), or defaults to `false` on a standalone [`Kit::neutral`].
+    #[inline]
+    pub fn touch_controls(&self) -> bool {
+        self.metrics.touch_controls.unwrap_or(false)
+    }
+
+    /// Returns a copy of this kit with touch-sized control targets explicitly enabled or disabled.
+    pub fn with_touch_controls(&self, touch: bool) -> Kit {
+        let mut k = self.clone();
+        k.metrics.touch_controls = Some(touch);
+        k
+    }
+
+    /// Clamps `points` up to [`TOUCH_TARGET_MIN`](crate::tokens::metrics::TOUCH_TARGET_MIN) when
+    /// [`Self::touch_controls`] is active, leaving `points` unchanged otherwise.
+    #[inline]
+    pub(crate) fn touch_floor(&self, points: f32) -> f32 {
+        if self.touch_controls() { points.max(crate::tokens::metrics::TOUCH_TARGET_MIN) } else { points }
+    }
+
     /// Whether form controls whose built-in default width is 280 pt
     /// ([`TextInput`](crate::TextInput), [`TextArea`](crate::TextArea),
     /// [`Select`](crate::Select) with [`SelectAppearance::Field`](crate::SelectAppearance::Field),

@@ -134,3 +134,299 @@ fn select_modal_focus_honors_highlighted_and_preserves_aria_selected() {
         assert!(!rt_dis.state.open, "split={split}: Escape dismisses modal listbox");
     }
 }
+
+fn send_physical_key<S: 'static>(
+    rt: &mut Runtime<S>,
+    code: rune::PhysicalKeyCode,
+    key: Key,
+    repeat: bool,
+) {
+    let mods = Mods::default();
+    rt.physical_key_input(
+        rune::PhysicalInput::Key {
+            key: code,
+            mods,
+            pressed: true,
+            repeat,
+            text: None,
+            consumed_mods: Mods::default(),
+        },
+        KeyEvent { key, mods },
+        None,
+    );
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn aria_listbox_aria_option_and_emit_position_in_set() {
+    use rune::Orientation;
+    use crate::{Listbox, aria_listbox, aria_option};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let manual = aria_listbox(
+            col().key("manual-list"),
+            Some("Manual"),
+            Some(Orientation::Vertical),
+            true,
+            Some("opt-with-pos"),
+        )
+        .child(
+            aria_option(row().key("opt-no-pos").size(100.0, 24.0), Some("No Pos"), false, false, false, None),
+        )
+        .child(
+            aria_option(
+                row().key("opt-with-pos").size(100.0, 24.0),
+                Some("With Pos"),
+                true,
+                true,
+                false,
+                Some((2, 5)),
+            ),
+        );
+
+        let built_no_pos = Listbox::new("lb-nopos")
+            .label("Filtered")
+            .emit_position_in_set(false)
+            .item(ListboxItem::new("a", "Alpha").visual(row().size(100.0, 24.0)))
+            .item(ListboxItem::new("b", "Beta").visual(row().size(100.0, 24.0)))
+            .build();
+
+        let standalone = col()
+            .child(
+                ListboxItem::new("s1", "Standalone One")
+                    .selected(true)
+                    .visual(row().size(100.0, 24.0))
+                    .build_option(None, false)
+                    .key("standalone-no-pos"),
+            )
+            .child(
+                ListboxItem::new("s2", "Standalone Two")
+                    .selected(true)
+                    .visual(row().size(100.0, 24.0))
+                    .build_option_selected(None, true)
+                    .key("standalone-selected"),
+            );
+
+        col().w_full().h_full().child(manual).child(built_no_pos).child(standalone)
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+
+    let manual = find_a11y(&tree, "manual-list").expect("manual-list");
+    assert_eq!(manual["role"], "list-box");
+    assert_eq!(manual["name"], "Manual");
+    assert_eq!(manual["orientation"], "vertical");
+    assert_eq!(manual["setSize"], 5);
+
+    let no_pos = find_a11y(&tree, "opt-no-pos").expect("opt-no-pos");
+    assert_eq!(no_pos["role"], "list-box-option");
+    assert!(no_pos["position"].is_null(), "pos_in_set=None must omit position: {no_pos}");
+    assert!(no_pos["setSize"].is_null(), "pos_in_set=None must omit setSize: {no_pos}");
+
+    let with_pos = find_a11y(&tree, "opt-with-pos").expect("opt-with-pos");
+    assert_eq!(with_pos["role"], "list-box-option");
+    assert_eq!(with_pos["position"], 2);
+    assert!(has_state(with_pos, "selected"));
+
+    let lb_nopos = find_a11y(&tree, "lb-nopos").expect("lb-nopos");
+    assert_eq!(lb_nopos["role"], "list-box");
+    assert!(lb_nopos["setSize"].is_null(), "emit_position_in_set(false) must omit setSize: {lb_nopos}");
+    let lb_a = find_a11y(&tree, "lb-nopos-item-a").expect("lb-nopos-item-a");
+    assert!(lb_a["position"].is_null(), "emit_position_in_set(false) must omit position: {lb_a}");
+    assert!(lb_a["setSize"].is_null(), "emit_position_in_set(false) must omit setSize: {lb_a}");
+
+    let s1 = find_a11y(&tree, "standalone-no-pos").expect("standalone-no-pos");
+    assert_eq!(s1["role"], "list-box-option");
+    assert!(s1["position"].is_null());
+
+    let s2 = find_a11y(&tree, "standalone-selected").expect("standalone-selected");
+    assert_eq!(s2["role"], "list-box-option");
+    assert!(s2["position"].is_null());
+    assert!(has_state(s2, "selected"));
+}
+
+#[test]
+fn listbox_item_aria_disabled_stays_roving_focusable_but_blocks_activate_and_press() {
+    use crate::Listbox;
+
+    #[derive(Default)]
+    struct App {
+        chosen: Vec<String>,
+        active: Option<usize>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col().w_full().h_full().child(
+            Listbox::new("opts")
+                .label("Choices")
+                .active(s.active)
+                .item(ListboxItem::new("a", "Alpha").visual(row().size(120.0, 24.0)))
+                .item(
+                    ListboxItem::new("b", "Beta")
+                        .aria_disabled(true)
+                        .visual(row().size(120.0, 24.0)),
+                )
+                .item(ListboxItem::new("c", "Gamma").disabled(true).visual(row().size(120.0, 24.0)))
+                .item(ListboxItem::new("d", "Delta").visual(row().size(120.0, 24.0)))
+                .on_active(|a: &mut App, idx| a.active = Some(idx))
+                .on_choose(|a: &mut App, _, id| a.chosen.push(id.to_owned()))
+                .build(),
+        )
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Focus first item and arrow Down onto the aria_disabled item "b".
+    rt.update(|_, tx| tx.focus("opts-item-a", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("opts-item-a"));
+
+    press(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("opts-item-b"));
+
+    let tree = rt.accessibility_json();
+    let beta = find_a11y(&tree, "opts-item-b").expect("beta");
+    assert!(has_state(beta, "disabled"), "aria_disabled item must report disabled state: {beta}");
+
+    // Enter, Space, and pointer click on aria_disabled item must NOT invoke on_choose.
+    press(&mut rt, Key::Enter);
+    press(&mut rt, Key::Text(" ".into()));
+    let (bx, by) = rt.find("opts-item-b").expect("opts-item-b");
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.0);
+    assert!(rt.state.chosen.is_empty(), "aria_disabled item must block activation: {:?}", rt.state.chosen);
+
+    // Next Down skips hard-disabled "c" and lands on "d", which activates normally.
+    press(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("opts-item-d"));
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.chosen, ["d"]);
+}
+
+#[test]
+fn select_key_repeat_press_on_return_autofocus_and_emit_position_in_set() {
+    use rune::PhysicalKeyCode;
+
+    struct App {
+        state: SelectState,
+        current: Option<String>,
+        chooses: Vec<String>,
+        toggles: usize,
+        key_repeat: bool,
+        press_on_return: bool,
+        autofocus: bool,
+        popup_autofocus: bool,
+        emit_pos: bool,
+        web_focus: bool,
+    }
+
+    fn view(s: &App, cx: &mut Cx<App>) -> El {
+        if s.web_focus {
+            cx.web_focus();
+        }
+        let opts = [
+            SelectOption::new("a", "Alpha"),
+            SelectOption::new("b", "Beta"),
+            SelectOption::new("c", "Gamma"),
+        ];
+        let mut layer = Vec::new();
+        let trigger = Select::new("pick")
+            .label("Pick")
+            .options(&opts)
+            .current(s.current.as_deref())
+            .open_state(&s.state, |a: &mut App| &mut a.state)
+            .step_closed(true)
+            .key_repeat(s.key_repeat)
+            .press_on_return(s.press_on_return)
+            .autofocus(s.autofocus)
+            .popup_autofocus(s.popup_autofocus)
+            .emit_position_in_set(s.emit_pos)
+            .trigger(row().size(140.0, 28.0))
+            .render_option(|opt| row().size(140.0, 24.0).child(text(opt.label).a11y_hidden()))
+            .on_toggle(|a: &mut App| a.toggles += 1)
+            .on_choose(|a: &mut App, id, _| {
+                a.current = Some(id.to_owned());
+                a.chooses.push(id.to_owned());
+            })
+            .build(&mut layer);
+        root(col().w_full().h_full().child(trigger), layer)
+    }
+
+    // 1. autofocus(true) + press_on_return(true) + key_repeat(false) + popup_autofocus(true) + emit_position_in_set(false).
+    let mut rt = Runtime::new(
+        App {
+            state: SelectState::new(),
+            current: Some("b".into()),
+            chooses: Vec::new(),
+            toggles: 0,
+            key_repeat: false,
+            press_on_return: true,
+            autofocus: true,
+            popup_autofocus: true,
+            emit_pos: false,
+            web_focus: true,
+        },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    // Repeated Down while closed is blocked when key_repeat(false).
+    rt.update(|_, tx| tx.focus("pick-trigger", true));
+    rt.frame(0.0);
+    send_physical_key(&mut rt, PhysicalKeyCode::ArrowDown, Key::Down, true);
+    assert_eq!(rt.state.current.as_deref(), Some("b"), "key_repeat(false) must block step_closed repeat");
+
+    // Non-repeat Enter opens the trigger via press_on_return(true); popup_autofocus focuses "b" even under web_focus!
+    send_physical_key(&mut rt, PhysicalKeyCode::Enter, Key::Enter, false);
+    assert!(rt.state.state.is_open(), "press_on_return(true) must open trigger on Enter");
+    assert_eq!(focused_key(&rt).as_deref(), Some("pick-option-b"), "popup_autofocus must focus active option under web_focus");
+
+    let tree = rt.accessibility_json();
+    let popup = find_a11y(&tree, "pick-content").expect("pick-content");
+    assert!(popup["setSize"].is_null(), "emit_position_in_set(false) must omit setSize: {popup}");
+    let opt_b = find_a11y(&tree, "pick-option-b").expect("pick-option-b");
+    assert!(opt_b["position"].is_null(), "emit_position_in_set(false) must omit position: {opt_b}");
+    assert!(opt_b["setSize"].is_null(), "emit_position_in_set(false) must omit setSize: {opt_b}");
+
+    // Held Enter repeat must NOT immediately pick the newly focused option!
+    send_physical_key(&mut rt, PhysicalKeyCode::Enter, Key::Enter, true);
+    assert!(rt.state.state.is_open(), "repeated Enter must not close/pick option");
+    assert!(rt.state.chooses.is_empty());
+
+    // Distinct non-repeat Enter chooses "b" and closes.
+    send_physical_key(&mut rt, PhysicalKeyCode::Enter, Key::Enter, false);
+    assert_eq!(rt.state.chooses, ["b"]);
+    assert!(!rt.state.state.is_open());
+
+    // 2. Default press_on_return(false) ignores Enter on trigger without web_focus/Cx::press_on_return.
+    let mut rt_no_ret = Runtime::new(
+        App {
+            state: SelectState::new(),
+            current: Some("a".into()),
+            chooses: Vec::new(),
+            toggles: 0,
+            key_repeat: true,
+            press_on_return: false,
+            autofocus: false,
+            popup_autofocus: false,
+            emit_pos: true,
+            web_focus: false,
+        },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt_no_ret.frame(0.0);
+    rt_no_ret.update(|_, tx| tx.focus("pick-trigger", true));
+    rt_no_ret.frame(0.0);
+    send_physical_key(&mut rt_no_ret, PhysicalKeyCode::Enter, Key::Enter, false);
+    assert!(!rt_no_ret.state.state.is_open(), "press_on_return(false) must ignore Enter on trigger");
+    // Default key_repeat(true) allows repeated Down in step_closed.
+    send_physical_key(&mut rt_no_ret, PhysicalKeyCode::ArrowDown, Key::Down, true);
+    assert_eq!(rt_no_ret.state.current.as_deref(), Some("b"));
+}

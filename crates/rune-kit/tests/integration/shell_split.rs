@@ -731,3 +731,145 @@ fn rtl_pointer_drag_inverts_sidebar_and_inspector_grip_deltas() {
     ltr.pointer_up(lix + 40.0, liy);
     ltr.frame(1.0 / 60.0);
 }
+
+#[test]
+fn split_view_and_page_titlebar_background_keys_labels_and_width_callbacks() {
+    use rune::Color;
+    use rune::a11y::{Action, ActionData};
+    use rune_kit::shell::SidebarPeek;
+
+    const CUSTOM_BG: Color = Color { r: 0.05, g: 0.08, b: 0.14, a: 1.0 };
+
+    struct C {
+        sidebar: PaneState,
+        inspector: PaneState,
+        titlebar: bool,
+        explicit_toggle: bool,
+        bg: Option<Option<Color>>,
+        sb_widths: Vec<f32>,
+        in_widths: Vec<f32>,
+    }
+
+    fn custom_view(s: &C, _: &mut Cx<C>) -> El {
+        let k = Kit::neutral(true);
+        let mut split = SplitView::new(col().key("body").w_full().h_full())
+            .sidebar(&s.sidebar, |s: &mut C| &mut s.sidebar, col().key("sb-body"))
+            .inspector(&s.inspector, |s: &mut C| &mut s.inspector, col().key("in-body"))
+            .titlebar(s.titlebar)
+            .sidebar_peek(SidebarPeek::new())
+            .region_labels("Navigation", "Properties")
+            .pane_keys("nav-pane", "canvas-pane", "props-pane")
+            .grip_keys("nav-grip", "props-grip")
+            .sidebar_toggle_key("nav-toggle")
+            .grip_tab_stop(true)
+            .on_sidebar_width_change(|st: &mut C, w| {
+                // Reading st.sidebar.width() inside the callback proves PaneState borrow dropped first.
+                assert_eq!(st.sidebar.width(), w);
+                st.sb_widths.push(w);
+            })
+            .on_inspector_width_change(|st: &mut C, w| {
+                assert_eq!(st.inspector.width(), w);
+                st.in_widths.push(w);
+            })
+            .reduced_motion(true);
+        if s.explicit_toggle {
+            split = split.sidebar_toggle(SidebarToggle::new());
+        }
+        if let Some(bg) = s.bg {
+            split = match bg {
+                Some(c) => split.background(Some(c)),
+                None => split.no_background(),
+            };
+        }
+        split.build(&k)
+    }
+
+    let mut rt = Runtime::new(
+        C {
+            sidebar: PaneState::new(240.0).range(160.0, 420.0).auto_collapse(false),
+            inspector: PaneState::new(220.0).range(160.0, 400.0),
+            titlebar: false,
+            explicit_toggle: false,
+            bg: Some(None),
+            sb_widths: Vec::new(),
+            in_widths: Vec::new(),
+        },
+        custom_view,
+        (1000.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+
+    // titlebar(false) omits sidebar-titlebar, toolbar, and default floating sidebar toggle.
+    let els = rt.elements();
+    assert!(!els.iter().any(|e| e.key.as_deref() == Some("sidebar-titlebar")));
+    assert!(!els.iter().any(|e| e.key.as_deref() == Some("nav-toggle")));
+    assert_eq!(find(&rt, "shell").fill, Color::TRANSPARENT, "no_background omits outer fill");
+    assert_eq!(find(&rt, "canvas-pane").rect[1], 0.0, "main starts at y=0 without titlebar");
+    assert_eq!(find(&rt, "nav-pane").label.as_deref(), Some("Navigation"));
+    assert_eq!(find(&rt, "props-pane").label.as_deref(), Some("Properties"));
+
+    // Custom background + explicit sidebar_toggle + closed sidebar peek edge starts at top=0.
+    rt.update(|s, tx| {
+        s.bg = Some(Some(CUSTOM_BG));
+        s.explicit_toggle = true;
+        s.sidebar.set_open(false);
+        tx.instant();
+    });
+    rt.frame(0.0);
+    assert_eq!(find(&rt, "shell").fill, CUSTOM_BG);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("nav-toggle")));
+    assert_eq!(find(&rt, "sidebar-peek-edge").rect[1], 0.0, "peek edge starts at top without titlebar");
+
+    // Reopen sidebar: drag below min*0.5 clamps to 160 without collapsing (auto_collapse=false) and fires callback.
+    rt.update(|s, tx| { s.sidebar.set_open(true); tx.instant(); });
+    rt.frame(0.0);
+    let (gx, gy) = rt.find("nav-grip").expect("nav-grip");
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx - 220.0, gy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(gx - 220.0, gy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sidebar.is_open() && rt.state.sidebar.width() == 160.0);
+    assert_eq!(rt.state.sb_widths.last().copied(), Some(160.0));
+
+    // Double-press resets sidebar width to 240 and fires on_sidebar_width_change.
+    let (gx, gy) = rt.find("nav-grip").expect("nav-grip");
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    rt.frame(0.02);
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    rt.frame(0.02);
+    assert_eq!(rt.state.sidebar.width(), 240.0);
+    assert_eq!(rt.state.sb_widths.last().copied(), Some(240.0));
+
+    // Keyboard step and AccessKit SetValue fire on_inspector_width_change.
+    assert!(rt.accessibility_action("props-grip", Action::Focus, None));
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Left, mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.inspector.width(), 228.0);
+    assert_eq!(rt.state.in_widths.last().copied(), Some(228.0));
+    assert!(rt.accessibility_action("props-grip", Action::SetValue, Some(ActionData::NumericValue(300.0))));
+    rt.frame(0.0);
+    assert_eq!(rt.state.inspector.width(), 300.0);
+    assert_eq!(rt.state.in_widths.last().copied(), Some(300.0));
+
+    // Page forwards titlebar(false) and no_background().
+    let mut prt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            let k = Kit::neutral(true);
+            Page::new(col().key("body").w_full().h_full()).titlebar(false).no_background().flat_main(true).build(&k)
+        },
+        (800.0, 500.0),
+        Env::new(true, 1.0),
+    );
+    prt.frame(0.0);
+    assert_eq!(find(&prt, "shell").fill, Color::TRANSPARENT);
+    assert_eq!(find(&prt, "main-pane").rect, [0.0, 0.0, 800.0, 500.0]);
+}

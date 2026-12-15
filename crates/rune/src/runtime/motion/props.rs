@@ -17,8 +17,10 @@ pub(in crate::runtime) const P_PRESS: Prop<f32> = Prop::custom(74, PropClass::Op
 pub(in crate::runtime) const P_GRADIENT: [Prop<Color>; 2] = [Prop::custom(75, PropClass::Color), Prop::custom(76, PropClass::Color)];
 pub(in crate::runtime) const P_OUTLINE: Prop<Color> = Prop::custom(77, PropClass::Color);
 pub(in crate::runtime) const P_BORDER_BOTTOM: Prop<Color> = Prop::custom(78, PropClass::Color);
-/// `El::press_scale`'s presented factor, multiplied into the element's own scale.
+/// `El::press_scale` / `El::press_scale_xy`'s presented X (or uniform) factor.
 pub(in crate::runtime) const P_PRESS_SCALE: Prop<f32> = Prop::custom(79, PropClass::Scale);
+/// `El::press_scale_xy`'s presented Y factor when non-uniform (`sx != sy`).
+pub(in crate::runtime) const P_PRESS_SCALE_Y: Prop<f32> = Prop::custom(114, PropClass::Scale);
 /// `El::hover_scale`'s presented factor, multiplied into the element's own scale.
 pub(in crate::runtime) const P_HOVER_SCALE: Prop<f32> = Prop::custom(105, PropClass::Scale);
 /// `El::group_scale`'s presented factor, multiplied into the element's own scale.
@@ -75,6 +77,7 @@ pub(in crate::runtime) fn prop_name(id: u16) -> &'static str {
         111 => "dash-phase",
         112 => "rotate-x",
         113 => "shape-mix",
+        114 => "press-scale-y",
         _ => "custom",
     }
 }

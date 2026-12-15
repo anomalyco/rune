@@ -306,3 +306,342 @@ fn macos_file_url_sets_directory_flag_without_stat() {
         );
     });
 }
+
+#[test]
+fn validates_open_paths_with_syntax_without_touching_filesystem() {
+    let check = |app: &str, paths: &[&str], supported: bool| {
+        let mut iter = paths.iter().copied().map(PathBuf::from);
+        let mut next = || iter.next();
+        make_open_with_request(OsStr::new(app), &mut next, supported)
+    };
+
+    // Nonexistent apps and paths are accepted syntactically (no stat on the UI thread).
+    assert_eq!(
+        check(
+            "/nonexistent/editor",
+            &["/nonexistent/a.txt", "relative/b.txt", " ", "-flag.txt", "café/日本語.png"],
+            true,
+        ),
+        Ok(OpenWithRequest {
+            application: PathBuf::from("/nonexistent/editor"),
+            paths: vec![
+                PathBuf::from("/nonexistent/a.txt"),
+                PathBuf::from("relative/b.txt"),
+                PathBuf::from(" "),
+                PathBuf::from("-flag.txt"),
+                PathBuf::from("café/日本語.png"),
+            ],
+        }),
+    );
+    assert_eq!(
+        check("/Applications/Visual Studio Code.app", &["/tmp/project"], true),
+        Ok(OpenWithRequest {
+            application: PathBuf::from("/Applications/Visual Studio Code.app"),
+            paths: vec![PathBuf::from("/tmp/project")],
+        }),
+    );
+
+    // Empty application, empty path list, or any empty path element returns Empty.
+    assert_eq!(check("", &["/tmp/a.txt"], true), Err(OpenPathError::Empty));
+    assert_eq!(check("/usr/bin/code", &[], true), Err(OpenPathError::Empty));
+    assert_eq!(check("/usr/bin/code", &[""], true), Err(OpenPathError::Empty));
+    assert_eq!(check("/usr/bin/code", &["/tmp/a.txt", ""], true), Err(OpenPathError::Empty));
+    assert_eq!(check("/usr/bin/code", &["", "/tmp/a.txt"], true), Err(OpenPathError::Empty));
+
+    // Embedded NUL in application or any path element returns Invalid.
+    assert_eq!(check("bad\0app", &["/tmp/a.txt"], true), Err(OpenPathError::Invalid));
+    assert_eq!(check("\0", &["/tmp/a.txt"], true), Err(OpenPathError::Invalid));
+    assert_eq!(check("/usr/bin/code", &["bad\0path"], true), Err(OpenPathError::Invalid));
+    assert_eq!(
+        check("/usr/bin/code", &["/tmp/ok.txt", "bad\0path"], true),
+        Err(OpenPathError::Invalid),
+    );
+
+    // Unsupported platforms refuse everything up front.
+    assert_eq!(check("/usr/bin/code", &["/tmp/a.txt"], false), Err(OpenPathError::Unsupported));
+    assert_eq!(check("", &[], false), Err(OpenPathError::Unsupported));
+}
+
+#[test]
+fn resolve_application_path_preserves_bare_names_and_resolves_relative_paths() {
+    // Bare executable names keep no directory prefix so `Command::new` can resolve them on PATH.
+    assert_eq!(resolve_application_path(Path::new("code")), PathBuf::from("code"));
+    assert_eq!(resolve_application_path(Path::new("notepad.exe")), PathBuf::from("notepad.exe"));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let rel = resolve_application_path(Path::new("./bin/editor"));
+        assert!(rel.is_absolute(), "relative path with separator should resolve: {rel:?}");
+    }
+}
+
+#[test]
+fn macos_app_bundle_extension_matches_only_app_bundles() {
+    assert!(is_macos_app_bundle_extension(Path::new("/Applications/TextEdit.app")));
+    assert!(is_macos_app_bundle_extension(Path::new("/Applications/TextEdit.app/")));
+    assert!(is_macos_app_bundle_extension(Path::new("/Applications/CUSTOM.APP")));
+    assert!(!is_macos_app_bundle_extension(Path::new("TextEdit")));
+    assert!(!is_macos_app_bundle_extension(Path::new("/usr/bin/code")));
+    assert!(!is_macos_app_bundle_extension(Path::new("/usr/bin/app")));
+    assert!(!is_macos_app_bundle_extension(Path::new("/Applications/Visual Studio Code")));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn macos_app_bundle_dir_routes_only_existing_app_directories() {
+    let uniq = std::process::id();
+    let root = std::env::temp_dir().join(format!("rune-open-with-bundle-test-{uniq}"));
+    std::fs::remove_dir_all(&root).ok();
+    let bundle_dir = root.join("Editor.app");
+    let plain_dir = root.join("PlainFolder");
+    let regular_app_file = root.join("script.app");
+    std::fs::create_dir_all(&bundle_dir).expect("create .app dir");
+    std::fs::create_dir_all(&plain_dir).expect("create plain dir");
+    std::fs::write(&regular_app_file, b"#!/bin/sh\n").expect("create .app file");
+
+    assert_eq!(macos_app_bundle_dir(&bundle_dir), Some(resolve_path(&bundle_dir)));
+    assert_eq!(macos_app_bundle_dir(&regular_app_file), None);
+    assert_eq!(macos_app_bundle_dir(&plain_dir), None);
+    // Bare `.app`-suffixed name that is not a local bundle dir falls through to `Command::new`.
+    assert_eq!(macos_app_bundle_dir(Path::new("nonexistent-cli-tool.app")), None);
+    assert_eq!(macos_app_bundle_dir(&root.join("Missing.app")), None);
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn headless_runtime_records_open_with_requests_fifo_and_keeps_path_requests_unchanged() {
+    fn view(_: &Vec<&'static str>, _: &mut Cx<Vec<&'static str>>) -> El {
+        crate::row().key("row").size(40.0, 20.0)
+            .child(el().key("open_with").size(20.0, 20.0).on_press(|seen: &mut Vec<&'static str>, tx: &mut Tx| {
+                seen.push("open_with");
+                let res = tx.open_paths_with(
+                    "/Applications/Visual Studio Code.app",
+                    ["/nonexistent/a.rs", "/nonexistent/b.rs"],
+                );
+                if SUPPORTED_PLATFORM {
+                    assert_eq!(res, Ok(()));
+                } else {
+                    assert_eq!(res, Err(OpenPathError::Unsupported));
+                }
+            }))
+            .child(el().key("open_default").size(20.0, 20.0).on_press(|seen: &mut Vec<&'static str>, tx: &mut Tx| {
+                seen.push("open_default");
+                let res = tx.open_path("/nonexistent/default.txt");
+                if SUPPORTED_PLATFORM {
+                    assert_eq!(res, Ok(()));
+                } else {
+                    assert_eq!(res, Err(OpenPathError::Unsupported));
+                }
+            }))
+    }
+
+    let mut rt = Runtime::new(Vec::new(), view, (80.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let mut results = Vec::new();
+    rt.update(|_, tx| {
+        results.push(tx.open_paths_with("/usr/bin/code", ["/nonexistent/first.txt"]));
+        results.push(tx.open_paths_with("", ["/nonexistent/first.txt"]));
+        results.push(tx.open_paths_with("/usr/bin/code", std::iter::empty::<&str>()));
+        results.push(tx.open_paths_with("/usr/bin/code", ["/nonexistent/ok.txt", ""]));
+        results.push(tx.open_paths_with("bad\0app", ["/nonexistent/first.txt"]));
+        results.push(tx.open_paths_with("/usr/bin/code", ["bad\0path"]));
+        results.push(tx.open_paths_with("subl", ["relative/one.txt", "relative/two.txt"]));
+    });
+
+    if SUPPORTED_PLATFORM {
+        assert_eq!(
+            results,
+            [
+                Ok(()),
+                Err(OpenPathError::Empty),
+                Err(OpenPathError::Empty),
+                Err(OpenPathError::Empty),
+                Err(OpenPathError::Invalid),
+                Err(OpenPathError::Invalid),
+                Ok(()),
+            ],
+        );
+    } else {
+        assert_eq!(results, vec![Err(OpenPathError::Unsupported); 7]);
+    }
+
+    let open_with_at = rt.find("open_with").expect("open_with button");
+    rt.pointer_down(open_with_at.0, open_with_at.1);
+    rt.pointer_up(open_with_at.0, open_with_at.1);
+    let default_at = rt.find("open_default").expect("open_default button");
+    rt.pointer_down(default_at.0, default_at.1);
+    rt.pointer_up(default_at.0, default_at.1);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state, ["open_with", "open_default"]);
+    if SUPPORTED_PLATFORM {
+        assert_eq!(
+            rt.take_open_with_requests(),
+            [
+                OpenWithRequest {
+                    application: PathBuf::from("/usr/bin/code"),
+                    paths: vec![PathBuf::from("/nonexistent/first.txt")],
+                },
+                OpenWithRequest {
+                    application: PathBuf::from("subl"),
+                    paths: vec![PathBuf::from("relative/one.txt"), PathBuf::from("relative/two.txt")],
+                },
+                OpenWithRequest {
+                    application: PathBuf::from("/Applications/Visual Studio Code.app"),
+                    paths: vec![PathBuf::from("/nonexistent/a.rs"), PathBuf::from("/nonexistent/b.rs")],
+                },
+            ],
+        );
+        assert!(rt.take_open_with_requests().is_empty());
+
+        // `PathRequest` and `PathAction` remain completely untouched and independent.
+        assert_eq!(
+            rt.take_path_requests(),
+            [PathRequest { path: PathBuf::from("/nonexistent/default.txt"), action: PathAction::Open }],
+        );
+        assert!(rt.take_path_requests().is_empty());
+    } else {
+        assert!(rt.take_open_with_requests().is_empty());
+        assert!(rt.take_path_requests().is_empty());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn offscreen_dialog_suppression_drops_open_with_requests() {
+    let mut rt = Runtime::new((), |_, _| el().size(20.0, 20.0), (40.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    {
+        let _guard = crate::compose::suppress_offscreen_dialogs();
+        let mut res = None;
+        rt.update(|_, tx| {
+            res = Some(tx.open_paths_with("/usr/bin/code", ["/nonexistent/suppressed.txt"]));
+        });
+        if SUPPORTED_PLATFORM {
+            assert_eq!(res, Some(Ok(())));
+        } else {
+            assert_eq!(res, Some(Err(OpenPathError::Unsupported)));
+        }
+        assert!(rt.take_open_with_requests().is_empty());
+    }
+}
+
+#[test]
+fn native_open_with_dispatch_seam_routes_requests_to_launcher_without_recording() {
+    let mut rt = Runtime::new((), |_, _| el().size(20.0, 20.0), (100.0, 100.0), Env::new(true, 1.0));
+    rt.host.open_urls_natively = true;
+
+    let mut launched = Vec::new();
+    let requests = vec![
+        OpenWithRequest {
+            application: PathBuf::from("/usr/bin/code"),
+            paths: vec![PathBuf::from("/a/first.txt")],
+        },
+        OpenWithRequest {
+            application: PathBuf::from("/usr/bin/zed"),
+            paths: vec![PathBuf::from("/a/second.txt"), PathBuf::from("/a/third.txt")],
+        },
+    ];
+    rt.host.dispatch_open_with(requests.clone(), |req| {
+        let fail = req.application == Path::new("/usr/bin/zed");
+        launched.push(req);
+        if fail { Err(OpenPathError::Failed("simulated failure".into())) } else { Ok(()) }
+    });
+
+    assert_eq!(launched, requests);
+    assert!(
+        rt.take_open_with_requests().is_empty(),
+        "native dispatch must not queue into headless buffer",
+    );
+}
+
+#[test]
+fn standalone_open_paths_with_validates_and_noops_when_headless() {
+    if SUPPORTED_PLATFORM {
+        assert_eq!(crate::open_paths_with("", ["/tmp/a.txt"]), Err(OpenPathError::Empty));
+        assert_eq!(
+            crate::open_paths_with("/usr/bin/code", std::iter::empty::<&str>()),
+            Err(OpenPathError::Empty),
+        );
+        assert_eq!(
+            crate::open_paths_with("/usr/bin/code", ["/tmp/a.txt", ""]),
+            Err(OpenPathError::Empty),
+        );
+        assert_eq!(
+            crate::open_paths_with("bad\0app", ["/tmp/a.txt"]),
+            Err(OpenPathError::Invalid),
+        );
+        assert_eq!(
+            crate::open_paths_with("/usr/bin/code", ["bad\0path"]),
+            Err(OpenPathError::Invalid),
+        );
+        // Under `cfg!(test)`, standalone helpers run headless and never launch external apps.
+        assert_eq!(
+            crate::open_paths_with("/usr/bin/code", ["/nonexistent/a.txt", "/nonexistent/b.txt"]),
+            Ok(()),
+        );
+    } else {
+        assert_eq!(
+            crate::open_paths_with("/usr/bin/code", ["/nonexistent/a.txt"]),
+            Err(OpenPathError::Unsupported),
+        );
+    }
+}
+
+#[test]
+fn dispatch_open_with_for_platform_routes_live_and_suppresses_headless() {
+    let run = |app: &str,
+               paths: &[&str],
+               supported: bool,
+               is_headless: bool,
+               launched: &mut Vec<OpenWithRequest>,
+               fail: bool| {
+        let mut iter = paths.iter().copied().map(PathBuf::from);
+        let mut next = || iter.next();
+        dispatch_open_with_for_platform(OsStr::new(app), &mut next, supported, is_headless, |req| {
+            launched.push(req);
+            if fail { Err(OpenPathError::Failed("worker stopped".into())) } else { Ok(()) }
+        })
+    };
+
+    let mut launched = Vec::new();
+    // Validation errors fail even when headless.
+    assert_eq!(run("", &["/tmp/a.txt"], true, true, &mut launched, false), Err(OpenPathError::Empty));
+    assert_eq!(run("/usr/bin/code", &[], true, true, &mut launched, false), Err(OpenPathError::Empty));
+    assert_eq!(
+        run("/usr/bin/code", &["a\0b"], true, true, &mut launched, false),
+        Err(OpenPathError::Invalid),
+    );
+    assert_eq!(
+        run("/usr/bin/code", &["/tmp/a.txt"], false, true, &mut launched, false),
+        Err(OpenPathError::Unsupported),
+    );
+    // Valid headless calls succeed without invoking the OS launcher.
+    assert_eq!(run("/usr/bin/code", &["/tmp/a.txt"], true, true, &mut launched, false), Ok(()));
+    assert!(launched.is_empty());
+
+    // Live calls route requests to the launcher and surface dispatch errors.
+    assert_eq!(
+        run("/usr/bin/code", &["/tmp/a.txt", "/tmp/b.txt"], true, false, &mut launched, false),
+        Ok(()),
+    );
+    assert_eq!(
+        run("/usr/bin/zed", &["/tmp/c.txt"], true, false, &mut launched, true),
+        Err(OpenPathError::Failed("worker stopped".into())),
+    );
+    assert_eq!(
+        launched,
+        [
+            OpenWithRequest {
+                application: PathBuf::from("/usr/bin/code"),
+                paths: vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")],
+            },
+            OpenWithRequest {
+                application: PathBuf::from("/usr/bin/zed"),
+                paths: vec![PathBuf::from("/tmp/c.txt")],
+            },
+        ],
+    );
+}

@@ -590,6 +590,14 @@ impl EngineScratch {
         target.rebreak_into_with(shaped, params, &mut self.breaker_scratch, constraint_for);
     }
 
+    /// Enables or disables reusable ASCII edit headroom and segmented dirty-span retention
+    /// (disabled for throwaway `Keep::Secret` scratch so secret paragraphs retain `0 B` extra).
+    #[inline]
+    pub(crate) fn set_ascii_edit_reuse_enabled(&mut self, enabled: bool) {
+        self.analyzer.set_edit_headroom_enabled(enabled);
+        self.shaper.set_ascii_segment_reuse_enabled(enabled);
+    }
+
     /// Releases cached shaper plans/tables and trims scratch buffers during idle rest.
     pub fn clear_caches(&mut self) {
         self.shaper.clear_caches();

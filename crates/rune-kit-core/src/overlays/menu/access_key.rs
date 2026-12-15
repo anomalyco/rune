@@ -33,7 +33,7 @@ impl EnabledSlot {
         let mut last_item_key = None;
         for (i, entry) in menu.entries.iter().enumerate() {
             if let MenuEntry::Item(item) = entry
-                && item.is_enabled()
+                && item.is_focusable()
             {
                 has_focusable_item = true;
                 last_item_key = Some(item.resolved_key(&menu.key, i));

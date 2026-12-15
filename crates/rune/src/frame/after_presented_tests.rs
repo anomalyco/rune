@@ -555,3 +555,41 @@ fn tracker_surface_replacement_discards_old_generation_waiters_and_isolates_new_
     assert_eq!(out, vec![(30, PresentedOutcome::Presented(Some(t_new)))]);
     assert!(tracker.is_empty());
 }
+
+#[test]
+fn inline_u64s_and_tracker_scratch_roundtrip_without_losing_fifo_order() {
+    use super::InlineU64s;
+    let mut ids = InlineU64s::new();
+    assert!(ids.is_empty());
+    assert_eq!(ids.len(), 0);
+    ids.push_back(11);
+    ids.push_back(22);
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&11) && ids.contains(&22));
+    ids.retain(|v| v != 11);
+    assert_eq!(ids.len(), 1);
+    assert_eq!(ids.pop_front(), Some(22));
+    assert!(ids.is_empty());
+
+    // Spill past 2 inline entries into overflow while keeping FIFO order.
+    for v in [1u64, 2, 3, 4] {
+        ids.push_back(v);
+    }
+    assert_eq!(ids.len(), 4);
+    assert_eq!(ids.pop_front(), Some(1));
+    ids.retain(|v| v != 3);
+    assert_eq!(ids.into_vec(), vec![2, 4]);
+
+    // Tracker inline push + scratch pool reuse.
+    let t = crate::time::now();
+    let mut tracker = AfterPresentedTracker::default();
+    assert!(tracker.push_inline(WaitKind::Drawable(7), InlineU64s::from_one(42)).is_empty());
+    let mut scratch = tracker.take_completed_scratch();
+    tracker.complete_drawable(7, PresentedOutcome::Presented(Some(t)), &mut scratch);
+    assert_eq!(scratch, vec![(42, PresentedOutcome::Presented(Some(t)))]);
+    let cap = scratch.capacity();
+    tracker.recycle_completed_scratch(scratch);
+    let reused = tracker.take_completed_scratch();
+    assert!(reused.is_empty());
+    assert!(reused.capacity() >= cap, "pooled completion scratch must retain capacity");
+}

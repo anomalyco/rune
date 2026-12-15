@@ -418,6 +418,7 @@ impl RuntimeCore {
             || store.is_animating(id, prop::OFFSET)
             || store.is_animating(id, prop::SCALE)
             || store.is_animating(id, P_PRESS_SCALE)
+            || store.is_animating(id, P_PRESS_SCALE_Y)
             || store.is_animating(id, P_HOVER_SCALE)
             || store.is_animating(id, P_GROUP_SCALE)
             || store.is_animating(id, P_PRESS_OX)

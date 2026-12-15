@@ -88,17 +88,28 @@ pub(crate) fn monitor_handle_from_hmonitor(hmonitor: HMONITOR) -> MonitorHandle 
 
     let scale_factor = dpi_to_scale_factor(get_monitor_dpi(hmonitor).unwrap_or(BASE_DPI));
     let refresh_rate_millihertz = info.as_ref().and_then(query_refresh_rate_millihertz);
-    let video_modes = info.as_ref().map(query_video_modes).unwrap_or_default();
 
-    MonitorHandle::new(MonitorInfo {
+    let base = MonitorInfo {
         name: (!device_name.is_empty()).then(|| device_name.clone()),
         size,
         position,
         scale_factor,
         refresh_rate_millihertz,
         native_id: MonitorNativeId::Windows { hmonitor: hmonitor.0 as isize, device_name },
-        video_modes,
-    })
+        video_modes: Vec::new(),
+    };
+    MonitorHandle::with_lazy_video_modes(base, load_win32_video_modes)
+}
+
+fn load_win32_video_modes(info: &MonitorInfo) -> Vec<VideoModeInfo> {
+    let MonitorNativeId::Windows { device_name, .. } = &info.native_id else {
+        return Vec::new();
+    };
+    if device_name.is_empty() {
+        return Vec::new();
+    }
+    let device_wide = super::encode_wide(device_name);
+    query_video_modes_for_device(&device_wide)
 }
 
 fn query_refresh_rate_millihertz(info: &MONITORINFOEXW) -> Option<u32> {
@@ -118,7 +129,7 @@ fn query_refresh_rate_millihertz(info: &MONITORINFOEXW) -> Option<u32> {
     (ok && mode.dmDisplayFrequency > 0).then(|| mode.dmDisplayFrequency.saturating_mul(1000))
 }
 
-fn query_video_modes(info: &MONITORINFOEXW) -> Vec<VideoModeInfo> {
+fn query_video_modes_for_device(device_wide: &[u16]) -> Vec<VideoModeInfo> {
     let mut modes = BTreeSet::new();
     let required = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
     let mut index = 0u32;
@@ -126,10 +137,10 @@ fn query_video_modes(info: &MONITORINFOEXW) -> Vec<VideoModeInfo> {
         // SAFETY: `DEVMODEW` is a plain C POD struct.
         let mut mode: DEVMODEW = unsafe { mem::zeroed() };
         mode.dmSize = mem::size_of::<DEVMODEW>() as u16;
-        // SAFETY: `szDevice` is NUL-terminated UTF-16 and `mode.dmSize` is initialized.
+        // SAFETY: `device_wide` is NUL-terminated UTF-16 from `encode_wide` and `mode.dmSize` is initialized.
         let ok = unsafe {
             EnumDisplaySettingsExW(
-                PCWSTR(info.szDevice.as_ptr()),
+                PCWSTR(device_wide.as_ptr()),
                 ENUM_DISPLAY_SETTINGS_MODE(index),
                 &mut mode,
                 ENUM_DISPLAY_SETTINGS_FLAGS(0),
@@ -185,3 +196,7 @@ pub(crate) fn find_matching_devmode(
         index += 1;
     }
 }
+
+#[cfg(test)]
+#[path = "monitor_tests.rs"]
+mod tests;

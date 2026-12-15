@@ -11,7 +11,7 @@ use super::{
 /// when it fits on its side or the other one as it is. The bound is the larger room (its own
 /// side's on a tie), a little short of it so [`anchor_position`] puts the bounded overlay on
 /// that side.
-fn fit_bound(a: &Anchor, t: [f32; 4], len: f32, bounds: [f32; 4]) -> Option<f32> {
+pub(in crate::runtime) fn fit_bound(a: &Anchor, t: [f32; 4], len: f32, bounds: [f32; 4]) -> Option<f32> {
     let margin = a.effective_margin();
     let (before, after) = match a.side {
         Side::Top | Side::Bottom => (t[1] - a.gap - (bounds[1] + margin), bounds[3] - margin - (t[3] + a.gap)),
@@ -26,7 +26,7 @@ fn fit_bound(a: &Anchor, t: [f32; 4], len: f32, bounds: [f32; 4]) -> Option<f32>
 
 /// The longest an `anchored_fit` overlay `cross_len` long may be along the cross axis inside
 /// `bounds`, or `None` when it already fits with the anchor's margin on both ends.
-fn cross_fit_bound(a: &Anchor, cross_len: f32, bounds: [f32; 4]) -> Option<f32> {
+pub(in crate::runtime) fn cross_fit_bound(a: &Anchor, cross_len: f32, bounds: [f32; 4]) -> Option<f32> {
     let margin = a.effective_margin();
     let room = match a.side {
         Side::Top | Side::Bottom => bounds[2] - bounds[0] - 2.0 * margin,

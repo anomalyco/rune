@@ -22,7 +22,7 @@ pub(crate) fn bind_popover_for<S: 'static>() -> BindPopover {
 /// Renders the visual appearance of the trailing calendar popover trigger button (ARIA role,
 /// popup attributes, focusability, and press handler are applied by `rune_headless`).
 pub(crate) fn style_picker_button(k: &Kit, height: f32, disabled: bool) -> El {
-    let btn_side = (height - 6.0).clamp(k.text_size(18.0), k.text_size(24.0));
+    let btn_side = k.touch_floor((height - 6.0).clamp(k.text_size(18.0), k.text_size(24.0)));
     let icon_color = if disabled { k.c.icon_faint } else { k.c.icon_muted };
     let btn = row()
         .size(btn_side, btn_side)

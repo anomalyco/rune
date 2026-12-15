@@ -218,6 +218,7 @@ mod live {
                 prime,
                 launch_display: crate::window::surface::LaunchDisplay::Settled,
                 launch_drawables: LaunchDrawables::Steady,
+                demote_expose: crate::window::surface::launch_drawables::DemoteExpose::Idle,
                 hidden_drawable: HiddenDrawable::Full,
                 copy_src: crate::window::MetalCopySrc::FramebufferOnly,
                 metal_alpha: crate::window::MetalAlpha::Opaque,

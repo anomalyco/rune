@@ -1,6 +1,6 @@
 //! A full-window screen sharing [`SplitView`]'s title bar geometry and content card.
 
-use rune::El;
+use rune::{Color, El};
 
 use super::{SidebarToggle, SplitView};
 use crate::Kit;
@@ -12,37 +12,61 @@ use crate::shell::toolbar::Toolbar;
 /// pixel: `Page::new(content).title("Settings").leading(back).trailing(done).titlebar_inset(cx.titlebar_inset()).build(&kit)`.
 pub struct Page {
     split: SplitView,
-    toolbar: Toolbar,
+    toolbar: Option<Toolbar>,
     toggle: SidebarToggle,
+    titlebar: bool,
 }
 
 impl Page {
     pub fn new(main: El) -> Page {
         Page {
             split: SplitView::new(main).hide_sidebar_toggle(),
-            toolbar: Toolbar::new(),
+            toolbar: None,
             toggle: SidebarToggle::new(),
+            titlebar: true,
         }
     }
     /// A centred title in the toolbar band.
     pub fn title(self, t: impl Into<String>) -> Self {
-        Self { toolbar: self.toolbar.title(t), ..self }
+        let tb = self.toolbar.unwrap_or_default().title(t);
+        Self { toolbar: Some(tb), ..self }
     }
     /// The toolbar's centre slot (replaces [`Self::title`]).
     pub fn center(self, e: El) -> Self {
-        Self { toolbar: self.toolbar.center(e), ..self }
+        let tb = self.toolbar.unwrap_or_default().center(e);
+        Self { toolbar: Some(tb), ..self }
     }
     /// Adds a leading control to the toolbar (a Back button, say), placed past the traffic lights.
     pub fn leading(self, e: El) -> Self {
-        Self { toolbar: self.toolbar.leading(e), ..self }
+        let tb = self.toolbar.unwrap_or_default().leading(e);
+        Self { toolbar: Some(tb), ..self }
     }
     /// Adds a trailing control to the toolbar.
     pub fn trailing(self, e: El) -> Self {
-        Self { toolbar: self.toolbar.trailing(e), ..self }
+        let tb = self.toolbar.unwrap_or_default().trailing(e);
+        Self { toolbar: Some(tb), ..self }
     }
     /// Replaces the toolbar with a pre-built [`Toolbar`].
     pub fn toolbar(self, t: Toolbar) -> Self {
-        Self { toolbar: t, ..self }
+        Self { toolbar: Some(t), ..self }
+    }
+    /// Controls whether the shell emits the default 48-point titlebar band (default `true`),
+    /// matching [`SplitView::titlebar`].
+    pub fn titlebar(self, on: bool) -> Self {
+        Self { split: self.split.titlebar(on), titlebar: on, ..self }
+    }
+    /// Overrides the shell's outer background fill (`None` omits the fill), matching
+    /// [`SplitView::background`].
+    pub fn background(self, color: Option<Color>) -> Self {
+        Self { split: self.split.background(color), ..self }
+    }
+    /// Omits the shell's outer background fill, matching [`SplitView::no_background`].
+    pub fn no_background(self) -> Self {
+        Self { split: self.split.no_background(), ..self }
+    }
+    /// Sets the shell root element's key (default `"shell"`), matching [`SplitView::key`].
+    pub fn key(self, key: impl Into<String>) -> Self {
+        Self { split: self.split.key(key), ..self }
     }
     /// Points the traffic lights take at the window's leading edge: `Cx::titlebar_inset`.
     pub fn titlebar_inset(self, points: f32) -> Self {
@@ -80,6 +104,12 @@ impl Page {
     }
 
     pub fn build(self, k: &Kit) -> El {
-        self.split.toolbar(self.toolbar).sidebar_toggle(self.toggle).build(k)
+        let mut split = self.split.sidebar_toggle(self.toggle);
+        if let Some(toolbar) = self.toolbar {
+            split = split.toolbar(toolbar);
+        } else if self.titlebar {
+            split = split.toolbar(Toolbar::new());
+        }
+        split.build(k)
     }
 }

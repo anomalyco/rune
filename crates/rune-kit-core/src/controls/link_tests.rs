@@ -632,3 +632,93 @@ fn label_with_marks_custom_subtree_inert_so_focus_and_clicks_stay_on_link() {
     assert_eq!(rt.state.link_presses, 1, "click over inert custom child activates parent Link");
     assert_eq!(rt.state.child_presses, 0, "inert custom child must not receive pointer press");
 }
+
+#[test]
+fn aria_disabled_keeps_focusable_and_focus_ring_while_dimming_and_suppressing_interaction() {
+    #[derive(Default)]
+    struct App {
+        presses: usize,
+    }
+
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .padding(8.0)
+            .gap(8.0)
+            .child(
+                Link::new("Active")
+                    .href("https://example.com/active")
+                    .on_press(|s: &mut App| s.presses += 1)
+                    .build(&k)
+                    .key("active"),
+            )
+            .child(
+                Link::new("Unavailable")
+                    .aria_disabled(true)
+                    .href("https://example.com/blocked")
+                    .help("Requires admin access")
+                    .on_press(|s: &mut App| s.presses += 1)
+                    .build(&k)
+                    .key("aria-dis"),
+            )
+            .child(
+                Link::new("Hard disabled")
+                    .disabled(true)
+                    .aria_disabled(true)
+                    .href("https://example.com/hard")
+                    .on_press(|s: &mut App| s.presses += 1)
+                    .build(&k)
+                    .key("hard-dis"),
+            )
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (260.0, 160.0), Env::new(true, 1.0));
+    rt.set_full_keyboard_access(true);
+    settle(&mut rt);
+
+    let els = rt.elements();
+    let aria_el = elem(&els, "aria-dis");
+    let hard_el = elem(&els, "hard-dis");
+    assert!(aria_el.focusable, "aria_disabled Link stays focusable");
+    assert!(!hard_el.focusable, "hard disabled Link overrides aria_disabled and is not focusable");
+    assert!(aria_el.layer_opacity < 0.7, "aria_disabled Link is dimmed: {}", aria_el.layer_opacity);
+    assert!(
+        !has_path(&els, "aria-dis/label-wrap/underline"),
+        "aria_disabled Link suppresses hover underline"
+    );
+
+    let tree = rt.accessibility_json();
+    let aria_node = find_a11y(&tree, "aria-dis").expect("aria-dis a11y node");
+    assert_eq!(aria_node["role"], "link");
+    assert!(
+        aria_node["states"].as_array().is_some_and(|a| a.iter().any(|s| s == "disabled")),
+        "aria_disabled exposes disabled state: {aria_node}"
+    );
+
+    // Tab reaches aria-dis (with focus ring) and skips hard-dis.
+    send_key(&mut rt, Key::Tab);
+    send_key(&mut rt, Key::Tab);
+    let focused_key = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+    assert_eq!(focused_key.as_deref(), Some("aria-dis"));
+    assert!(
+        rt.elements().iter().any(|e| e.key.as_deref() == Some("aria-dis") && e.focus_visible),
+        "keyboard focus on aria_disabled Link keeps focus_visible for focus ring"
+    );
+
+    // Enter, Space, pointer hover/click, and a11y Click all remain suppressed (no press, no href, no Pointer cursor).
+    send_key(&mut rt, Key::Enter);
+    send_key(&mut rt, Key::Text(" ".into()));
+    let r = elem(&rt.elements(), "aria-dis").rect;
+    let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.pointer_move(cx, cy);
+    settle(&mut rt);
+    assert_ne!(rt.cursor(), Cursor::Pointer, "aria_disabled Link must not set Cursor::Pointer");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    settle(&mut rt);
+    rt.accessibility_action("aria-dis", Action::Click, None);
+    settle(&mut rt);
+
+    assert_eq!(rt.state.presses, 0, "aria_disabled Link suppresses on_press");
+    assert!(rt.take_url_requests().is_empty(), "aria_disabled Link suppresses href");
+}

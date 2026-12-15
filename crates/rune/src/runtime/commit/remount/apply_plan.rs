@@ -561,13 +561,26 @@ impl Measurement<'_> {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
 
+        let mut remount_uniform_grid: Option<(NodeId, u64, u32)> = None;
+        let single_plan = plans.len() == 1;
         for plan in &mut plans {
             if let Plan::List(plan) = plan {
                 let v = self.virtuals.get_mut(&plan.path).unwrap();
                 plan.quiet = plan.mounted_indices().map(|i| v.mounts_quietly(i, self.commits)).collect();
+                let mut u_ok = single_plan && v.is_grid() && !v.has_grid_full_rows() && v.pinned_headers.is_empty() && !self.nodes[plan.old_list_idx].in_whole_rows();
+                let mut u_hb: Option<u32> = None;
                 for (pos, row_i, row) in &mut plan.built_rows {
                     v.set_row_no_anchor(*row_i, row.cold.scroll_edges.no_anchor);
                     row.flags.set(crate::el::ElFlags::VIRTUAL_MOUNT, plan.quiet[*pos]);
+                    if u_ok {
+                        match measure::virtuals::fixed_uniform_cell_height(row) {
+                            Some(h) if u_hb.is_none() || u_hb == Some(h.to_bits()) => u_hb = Some(h.to_bits()),
+                            _ => u_ok = false,
+                        }
+                    }
+                }
+                if u_ok && let Some(hb) = u_hb && emit::staying_grid_rows_match_uniform(self.nodes, self.layout, v, plan, hb) {
+                    remount_uniform_grid = Some((self.nodes[plan.old_list_idx].id, self.commits, hb));
                 }
                 v.reanchor_if_excluded();
             }
@@ -713,6 +726,7 @@ impl Measurement<'_> {
         old_to_new.clear();
         types::reserve_quarter_octave(&mut old_to_new, nodes.len());
         self.memo.remount_old_to_new = old_to_new;
+        measure::virtuals::set_uniform_grid_cell_h(remount_uniform_grid);
         if self.measure_virtuals(&nodes, false, None) {
             if !allow_retry_preserve
                 && let Some((b_idx, _)) = solved_boundary

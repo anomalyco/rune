@@ -148,10 +148,17 @@ impl TooltipStyle {
     /// The kit's look for `appearance`.
     pub fn from_kit(k: &Kit, appearance: TooltipAppearance) -> TooltipStyle {
         let c = &k.c;
+        let mm = k.menu_metrics();
+        let radius = k.radius_sm();
+        let compact_fill = super::popover::resolve_popup_fill(k, mm.fill.unwrap_or(c.layer_01), None);
+        let compact_border = (mm.border_width > 0.0)
+            .then(|| mm.border_color.unwrap_or_else(|| k.alpha(c.std_border, 0.5)))
+            .filter(|bc| bc.a > 0.0)
+            .map(|bc| (mm.border_width, bc));
         let base = TooltipStyle {
-            fill: c.layer_01,
-            border: None,
-            radius: 4.0,
+            fill: compact_fill,
+            border: compact_border,
+            radius,
             padding: (6.0, 5.0),
             max_w: None,
             font: tabular(k.ty.small_medium),
@@ -168,19 +175,26 @@ impl TooltipStyle {
             TooltipAppearance::Large => {
                 TooltipStyle { padding: (12.0, 12.0), font: tabular(TextStyle { weight: 530.0, ..k.ty.ui_compact }), ..base }
             }
-            TooltipAppearance::Standard => TooltipStyle {
-                fill: c.surface_float,
-                border: Some((1.0, c.border_weak)),
-                radius: k.radius.sm,
-                padding: (8.0, 2.0),
-                max_w: Some(320.0),
-                font: k.ty.text_small_medium,
-                ink: c.text_invert_strong,
-                shadows: k.shadow_layers(&k.elevation.md).collect(),
-                // `display: block`: it doesn't sit on the positioner's line.
-                line: None,
-                ..base
-            },
+            TooltipAppearance::Standard => {
+                let std_fill = super::popover::resolve_popup_fill(k, mm.fill.unwrap_or(c.surface_float), None);
+                let std_border = (mm.standard_inner_border > 0.0)
+                    .then(|| mm.border_color.unwrap_or(c.border_weak))
+                    .filter(|bc| bc.a > 0.0)
+                    .map(|bc| (mm.standard_inner_border, bc));
+                TooltipStyle {
+                    fill: std_fill,
+                    border: std_border,
+                    radius,
+                    padding: (8.0, 2.0),
+                    max_w: Some(320.0),
+                    font: k.ty.text_small_medium,
+                    ink: c.text_invert_strong,
+                    shadows: k.shadow_layers(&k.elevation.md).collect(),
+                    // `display: block`: it doesn't sit on the positioner's line.
+                    line: None,
+                    ..base
+                }
+            }
         }
     }
     /// The compact tooltip on Rune's neutral light or dark tokens, for apps without a kit.
@@ -283,15 +297,26 @@ fn tabular(t: TextStyle) -> TextStyle {
     if t.features.is_empty() { t.features("'tnum' 1") } else { t }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+enum TooltipAnchor {
+    #[default]
+    Trigger,
+    Key(String),
+    Rect([f32; 4]),
+}
+
 /// A tooltip: `Tooltip::new("save-tip").trigger(btn).text(&kit, "Save").open(hovered).build(&kit, &mut layer)`,
 /// or without a kit `Tooltip::new("save-tip").trigger(btn).label("Save").open(hovered).render(&TooltipStyle::neutral(dark), &mut layer)`.
 pub struct Tooltip {
     key: String,
+    anchor: TooltipAnchor,
     trigger: Option<El>,
     value: Vec<Content>,
     appearance: TooltipAppearance,
     open: bool,
     placement: Placement,
+    gutter: f32,
+    boundary: Option<String>,
 }
 
 enum Content {
@@ -305,16 +330,34 @@ impl Tooltip {
     pub fn new(key: impl Into<String>) -> Tooltip {
         Tooltip {
             key: key.into(),
+            anchor: TooltipAnchor::Trigger,
             trigger: None,
             value: Vec::new(),
             appearance: TooltipAppearance::Compact,
             open: false,
             // Kobalte's tooltips in the kit open below their trigger (observed in Storybook).
             placement: Placement::Bottom,
+            gutter: 4.0,
+            boundary: None,
         }
     }
     pub fn trigger(mut self, t: El) -> Self {
         self.trigger = Some(t);
+        self
+    }
+    /// Anchors the open tooltip to an independently keyed element instead of `{key}-trigger`, for
+    /// mounting via [`Self::build_overlay`] or [`Self::render_overlay`]. Passing an empty string
+    /// restores `{key}-trigger`. Replaces any prior [`Self::anchor_rect`] (last call wins).
+    pub fn anchor_key(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        self.anchor = if key.is_empty() { TooltipAnchor::Trigger } else { TooltipAnchor::Key(key) };
+        self
+    }
+    /// Anchors the open tooltip to an explicit window-point rect `[x, y, w, h]` via
+    /// [`El::anchored_rect_fit`](rune::El::anchored_rect_fit), for caret or canvas-anchored
+    /// tooltips. Replaces any prior [`Self::anchor_key`] (last call wins).
+    pub fn anchor_rect(mut self, rect: [f32; 4]) -> Self {
+        self.anchor = TooltipAnchor::Rect(rect);
         self
     }
     /// Plain text content. It wraps at the style's [`max_width`](TooltipStyle::max_width).
@@ -346,6 +389,20 @@ impl Tooltip {
         self.placement = p;
         self
     }
+    /// Gap in points between the anchor and the tooltip surface (default `4.0`).
+    pub fn gutter(mut self, g: f32) -> Self {
+        self.gutter = g;
+        self
+    }
+    /// Keeps the open tooltip inside the element keyed `key` (intersected with the window) when it
+    /// flips, aligns, clamps, and fits ([`El::anchored_in`](rune::El::anchored_in)). Passing an
+    /// empty string clears any previously configured boundary and returns to clamping against the
+    /// full window.
+    pub fn boundary(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        self.boundary = (!key.is_empty()).then_some(key);
+        self
+    }
 
     /// The tooltip's type for its appearance (use it for extra spans).
     pub fn font(&self, k: &Kit) -> TextStyle {
@@ -355,21 +412,24 @@ impl Tooltip {
         TooltipStyle::from_kit(k, self.appearance).ink
     }
 
-    pub fn build(self, k: &Kit, layer: &mut Vec<El>) -> El {
-        let style = TooltipStyle::from_kit(k, self.appearance);
-        self.render(&style, layer)
-    }
-
-    /// Builds with `style` instead of a kit's tokens (the appearance is then up to the style).
-    pub fn render(self, style: &TooltipStyle, layer: &mut Vec<El>) -> El {
+    fn into_headless(self, style: &TooltipStyle) -> crate::headless::Tooltip {
+        let mut floating = crate::headless::FloatingPlacement::new(self.placement).gap(self.gutter);
+        if let Some(boundary) = self.boundary {
+            floating = floating.boundary(boundary);
+        }
         let mut tip = crate::headless::Tooltip::new(self.key.as_str())
             .open(self.open)
-            .floating(crate::headless::FloatingPlacement::new(self.placement).gap(4.0));
+            .floating(floating);
+        tip = match self.anchor {
+            TooltipAnchor::Trigger => tip,
+            TooltipAnchor::Key(key) => tip.anchor_key(key),
+            TooltipAnchor::Rect(rect) => tip.anchor_rect(rect),
+        };
         if let Some(t) = self.trigger {
             tip = tip.trigger(t);
         }
         if !self.open {
-            return tip.build(layer);
+            return tip;
         }
         // While it shows, the tooltip's text describes its trigger (ARIA `aria-describedby`).
         let mut text_count = 0usize;
@@ -422,7 +482,37 @@ impl Tooltip {
         body = body
             .transition(Transition::scale_anchor(0.96, anchor_origin(side, align)))
             .token_motion(style.motion);
-        tip.content(body).build(layer)
+        tip.content(body)
+    }
+
+    pub fn build(self, k: &Kit, layer: &mut Vec<El>) -> El {
+        let style = TooltipStyle::from_kit(k, self.appearance);
+        self.render(&style, layer)
+    }
+
+    /// Builds with `style` instead of a kit's tokens (the appearance is then up to the style).
+    pub fn render(self, style: &TooltipStyle, layer: &mut Vec<El>) -> El {
+        self.into_headless(style).build(layer)
+    }
+
+    /// Pushes only the open tooltip surface into `layer` without rendering a trigger wrapper, for
+    /// tooltips anchored via [`Self::anchor_key`] or [`Self::anchor_rect`]. Does nothing while
+    /// closed.
+    pub fn build_overlay(self, k: &Kit, layer: &mut Vec<El>) {
+        if !self.open {
+            return;
+        }
+        let style = TooltipStyle::from_kit(k, self.appearance);
+        self.render_overlay(&style, layer);
+    }
+
+    /// Pushes only the open tooltip surface into `layer` styled with `style`, without rendering a
+    /// trigger wrapper. Does nothing while closed.
+    pub fn render_overlay(self, style: &TooltipStyle, layer: &mut Vec<El>) {
+        if !self.open {
+            return;
+        }
+        self.into_headless(style).build_overlay(layer);
     }
 }
 

@@ -64,6 +64,7 @@ impl SplitDrag {
             Some(split_drag::step(&mut active.state, event, &SplitDragConfig::ratio(active.available)))
         })
     }
+    pub(super) fn cancel_if_active(&self) -> bool { self.with_grip(|g| g.lose()).is_some() }
     fn pointer(&self, at: [f32; 2]) -> bool { self.with_grip(|g| g.pointer(at)).is_some() }
 }
 
@@ -101,6 +102,24 @@ pub(super) fn kept(slot: &RefCell<SplitMap>, path: &str, axis: SplitAxis) -> Rc<
 
 pub(super) fn has_active_drag(slot: &RefCell<SplitMap>) -> bool {
     slot.borrow().0.values().any(|drag| drag.is_dragging())
+}
+
+pub(super) fn cancel_unique_drag(slot: &RefCell<SplitMap>, key: Option<&str>, axis: SplitAxis) -> bool {
+    let guard = slot.borrow();
+    let mut found: Option<&Rc<SplitDrag>> = None;
+    for drag in guard.0.values() {
+        let matches = match key {
+            Some(k) => Rc::strong_count(drag) > 1 && drag.key.get().is_some_and(|dk| dk == k),
+            None => Rc::strong_count(drag) > 1 && drag.key.get().is_none(),
+        };
+        if matches {
+            if found.is_some() || drag.axis.get() != axis {
+                return false;
+            }
+            found = Some(drag);
+        }
+    }
+    found.is_some_and(|d| d.cancel_if_active())
 }
 
 pub(super) fn cached_span(slot: &RefCell<SplitMap>, key: &str, axis: SplitAxis) -> Option<f32> {

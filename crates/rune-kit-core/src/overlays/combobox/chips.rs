@@ -40,8 +40,9 @@ pub(super) fn build_multi_trigger(
     );
     let sm = k.select_metrics();
     let chevron: &'static Icon = if open { k.glyph.chevron_up } else { k.glyph.chevron_down };
+    let touch = k.touch_controls();
     let mut chips =
-        row().key("chips").grow(1.0).shrink().min_w(0.0).flex_wrap().gap(4.0).center_y();
+        row().key("chips").grow(1.0).shrink().min_w(0.0).flex_wrap().gap(if touch { 6.0 } else { 4.0 }).center_y();
     if spec.selected.is_empty() {
         chips = chips.child(
             text(spec.placeholder)
@@ -52,31 +53,59 @@ pub(super) fn build_multi_trigger(
                 .a11y_hidden(),
         );
     } else {
-        let chip_h = k.text_size(20.0);
+        let base_chip_h = k.text_size(20.0);
+        let chip_h = if touch { 38.0_f32.max(base_chip_h) } else { base_chip_h };
         let btn_s = k.text_size(16.0);
         let close_s = k.text_size(10.0);
         for (id, label) in
             resolve_combobox_selected_labels(spec.options, spec.selected, spec.selected_labels)
         {
-            let mut remove_btn = el()
-                .key(combobox_chip_remove_key(spec.key, id))
-                .size(btn_s, btn_s)
-                .center()
-                .radius(k.radius.sm)
-                .role("button")
-                .label(format!("Remove {label}"))
-                .disabled(spec.disabled)
-                .focusable(!spec.disabled)
-                .child(icon(k.glyph.close, close_s).color(c.icon_muted).a11y_hidden());
+            let mut remove_btn = if touch {
+                let hit_s = k.touch_floor(btn_s);
+                let pad_y = ((hit_s - chip_h) * 0.5).max(0.0);
+                let mut vis = el()
+                    .key("remove-visual")
+                    .size(btn_s, btn_s)
+                    .center()
+                    .radius(k.radius.sm)
+                    .a11y_hidden()
+                    .child(icon(k.glyph.close, close_s).color(c.icon_muted).a11y_hidden());
+                if !spec.disabled {
+                    vis = k.apply_hover_motion(vis.group_fill(c.hover));
+                }
+                el()
+                    .key(combobox_chip_remove_key(spec.key, id))
+                    .size(hit_s, hit_s)
+                    .my(-pad_y)
+                    .center()
+                    .radius(k.radius.sm)
+                    .role("button")
+                    .label(format!("Remove {label}"))
+                    .disabled(spec.disabled)
+                    .focusable(!spec.disabled)
+                    .hover_group_pointer()
+                    .child(vis)
+            } else {
+                let b = el()
+                    .key(combobox_chip_remove_key(spec.key, id))
+                    .size(btn_s, btn_s)
+                    .center()
+                    .radius(k.radius.sm)
+                    .role("button")
+                    .label(format!("Remove {label}"))
+                    .disabled(spec.disabled)
+                    .focusable(!spec.disabled)
+                    .child(icon(k.glyph.close, close_s).color(c.icon_muted).a11y_hidden());
+                if !spec.disabled { k.apply_hover_motion(b.hover(c.hover)) } else { b }
+            };
             if !spec.disabled {
-                remove_btn = bind
-                    .bind_chip_remove(k.apply_hover_motion(remove_btn.hover(c.hover)), id.to_owned());
+                remove_btn = bind.bind_chip_remove(remove_btn, id.to_owned());
             }
             let chip = row()
                 .key(combobox_chip_key(spec.key, id))
                 .h(chip_h)
-                .pl(6.0)
-                .pr(2.0)
+                .pl(if touch { 10.0 } else { 6.0 })
+                .pr(if touch { 0.0 } else { 2.0 })
                 .gap(2.0)
                 .center_y()
                 .radius(k.radius.sm)
@@ -103,7 +132,7 @@ pub(super) fn build_multi_trigger(
     let base = row().center_y();
     let mut t = if spec.fill { base.w_full().shrink() } else { base.w(spec.width) }
         .key(trigger_key(&[spec.key, "-value"].concat()))
-        .min_h(k.text_size(28.0))
+        .min_h(k.touch_floor(k.text_size(28.0)))
         .pl(if spec.selected.is_empty() { 8.0 } else { 4.0 })
         .pr(6.0)
         .py(3.0)

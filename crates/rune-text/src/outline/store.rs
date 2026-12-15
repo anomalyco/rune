@@ -49,7 +49,7 @@ use backing::push_texels;
 #[path = "store_tests.rs"]
 mod store_tests;
 
-static OUTLINE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.outline");
+pub(super) static OUTLINE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.outline");
 
 /// Texels per row of the store's texture.
 #[doc(hidden)]
@@ -222,7 +222,7 @@ impl OutlineStore {
     }
 
     /// The record of `key`, built by `build` the first time it's asked for.
-    pub(crate) fn glyph(&mut self, key: Key, build: impl FnOnce() -> Option<Built>) -> Found {
+    #[allow(dead_code)] pub(crate) fn glyph(&mut self, key: Key, build: impl FnOnce() -> Option<Built>) -> Found {
         if let Some(g) = self.glyphs.get(&key) {
             return g.map_or(Found::Empty, Found::Outline);
         }
@@ -273,7 +273,7 @@ impl OutlineStore {
         Found::Outline(g)
     }
 
-    fn record_empty_glyph(&mut self, key: Key) {
+    pub(super) fn record_empty_glyph(&mut self, key: Key) {
         if self.empty_glyphs >= MAX_EMPTY_GLYPHS || self.glyphs.len() >= MAX_GLYPHS {
             self.prune_empty_glyphs();
         }

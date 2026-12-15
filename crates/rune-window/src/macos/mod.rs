@@ -2,6 +2,7 @@
 
 #![allow(unsafe_code)]
 
+pub(crate) mod a11y;
 pub(crate) mod app;
 pub(crate) mod cursor;
 pub(crate) mod event_loop;

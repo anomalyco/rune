@@ -15,12 +15,16 @@ mod split_tests;
 pub use native::{MenubarState, native_menu_bar};
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use rune::{El, HasPopup, KeyHandler, StateAccess, Tx, el, row};
 
-use self::input::{build_scrim, wire_compact_trigger, wire_popup_layer, wire_trigger};
+#[cfg(test)]
+use self::input::{MAX_TRACKED_MENUBARS, menubar_store, rest_menubar_store};
+use self::input::{
+    build_scrim, clear_menubar_shared, menubar_shared, wire_compact_trigger, wire_popup_layer,
+    wire_trigger,
+};
 use super::super::overlay::{scrim_key, trigger_key};
 use super::super::popover::anchored;
 use super::access_key::{
@@ -32,9 +36,6 @@ use crate::{Button, ButtonVariant, ControlSize, Kit, headless};
 
 /// Default horizontal spacing between menubar triggers, in points.
 const DEFAULT_GAP: f32 = 2.0;
-
-/// Minimum tracked-entry count before sweeping dead menubars on insertion.
-const MAX_TRACKED_MENUBARS: usize = 64;
 
 pub(super) type OpenChangeFn = Rc<dyn Fn(StateAccess<'_>, Option<&str>, &mut Tx)>;
 
@@ -82,7 +83,7 @@ impl MenubarShared {
         }
     }
 
-    fn clear_overlay(&self, commit: u64) {
+    pub(super) fn clear_overlay(&self, commit: u64) {
         self.live_open.set(None);
         *self.active_closers.borrow_mut() = None;
         *self.active_return_to.borrow_mut() = None;
@@ -117,54 +118,6 @@ impl MenubarShared {
         };
         innermost.call(s, false, tx);
         true
-    }
-}
-
-struct MenubarStore {
-    bars: HashMap<String, Weak<MenubarShared>>,
-    prune_at: usize,
-}
-
-impl Default for MenubarStore {
-    fn default() -> Self {
-        Self { bars: HashMap::new(), prune_at: MAX_TRACKED_MENUBARS }
-    }
-}
-
-impl MenubarStore {
-    fn sweep_dead(&mut self) {
-        self.bars.retain(|_, shared| shared.strong_count() > 0);
-        self.prune_at = self.bars.len().saturating_mul(2).max(MAX_TRACKED_MENUBARS);
-    }
-}
-
-fn rest_menubar_store(store: &mut MenubarStore, _commit_gen: u64) {
-    store.sweep_dead();
-}
-
-fn menubar_store() -> Rc<RefCell<MenubarStore>> {
-    rune::runtime_slot(MenubarStore::default, Some(rest_menubar_store))
-}
-
-fn menubar_shared(key: &str) -> Rc<MenubarShared> {
-    let store = menubar_store();
-    let mut store = store.borrow_mut();
-    if let Some(existing) = store.bars.get(key).and_then(Weak::upgrade) {
-        return existing;
-    }
-    if store.bars.len() >= store.prune_at {
-        store.sweep_dead();
-    }
-    let created = Rc::new(MenubarShared::default());
-    store.bars.insert(key.to_owned(), Rc::downgrade(&created));
-    created
-}
-
-fn clear_menubar_shared(key: &str, commit: u64) {
-    let store = menubar_store();
-    let store = store.borrow();
-    if let Some(shared) = store.bars.get(key).and_then(Weak::upgrade) {
-        shared.clear_overlay(commit);
     }
 }
 
@@ -267,6 +220,16 @@ impl MenubarMenu {
         self.access_key = normalize_access_key(key);
         self
     }
+
+    /// Visible trigger label for this slot.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Consumes this slot and returns its underlying [`Menu`].
+    pub fn into_menu(self) -> Menu {
+        self.menu
+    }
 }
 
 /// Standalone controlled menu bar (`role="menubar"`) coordinating a contiguous row of non-modal
@@ -320,6 +283,7 @@ pub struct Menubar {
     wheel_dismiss_outside: bool,
     alt_activation: bool,
     show_access_keys: Option<bool>,
+    keybind_shortcuts: Option<bool>,
     focus_return: Option<String>,
     pub(super) shortcut_eager: Option<rune::KeyHandler>,
     pub(super) shortcut_fallback: Option<rune::KeyHandler>,
@@ -346,6 +310,7 @@ impl Menubar {
             wheel_dismiss_outside: false,
             alt_activation: default_alt_activation(),
             show_access_keys: None,
+            keybind_shortcuts: None,
             focus_return: None,
             shortcut_eager: None,
             shortcut_fallback: None,
@@ -463,6 +428,13 @@ impl Menubar {
 
     /// Overrides access-key underline cues (`None` follows runtime keyboard cues / `SPI_GETKEYBOARDCUES`).
     pub fn show_access_keys(mut self, show: bool) -> Self { self.show_access_keys = Some(show); self }
+
+    /// Renders item shortcuts as styled [`crate::Keybind`] chips across menus in this bar unless
+    /// an individual [`Menu`] overrides it.
+    pub fn keybind_shortcuts(mut self, enabled: bool) -> Self {
+        self.keybind_shortcuts = Some(enabled);
+        self
+    }
 
     /// Element key to receive focus when an open menu closes ([`El::focus_return`](rune::El::focus_return)),
     /// such as a text editor that was active before the user opened a menubar menu.
@@ -676,6 +648,7 @@ impl Menubar {
         let mut menu = slot.menu;
         if menu.label.is_none() { menu.label = crate::nonblank(a11y_name); }
         if menu.show_access_keys.is_none() { menu.show_access_keys = self.show_access_keys; }
+        if menu.look.keybind_shortcuts.is_none() { menu.look.keybind_shortcuts = self.keybind_shortcuts; }
         let (return_to, explicit_focus_return) = match menu.focus_return.take().or(self.focus_return) {
             Some(key) => (key, true),
             None => (anchor_key.clone(), false),

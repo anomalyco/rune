@@ -379,6 +379,7 @@ impl IslandManager {
             let ambient_period = pending.ambient_period;
             let unfocused_period = pending.unfocused_period;
             let rest_after = pending.rest_after;
+            let idle_surface_after = pending.web_idle_surface_reconfigure;
             let (transparent, click_through_empty, preserve_host_focus) = (pending.transparent, pending.click_through_empty, pending.preserve_host_focus);
             let gpu_loss_policy = pending.gpu_loss_policy;
             let spec_size = pending.size;
@@ -586,6 +587,9 @@ impl IslandManager {
                 frame_cap: rune_present::pacing::frame_cap::FrameCap::new(ambient_period, unfocused_period, doc_focused),
                 rest: crate::window::Rest::default(),
                 rest_after,
+                idle_surface_after,
+                idle_surface_config: Default::default(),
+                idle_surface: Default::default(),
                 suspended: initial_suspended, frame_touch: web_math::present::WebFrameTouch::Full, raf_wake: web_math::raf_wake::initial_web_raf_state(slot.occluded, !doc_visible), embedded: true, document: false,
                 presented: false, cpu_blocked_on_gpu: false, last_presented: None,
                 window_key, window_handle, owns_gpu_device, shares_gpu_device, gpu_device_lost: false, on_ready, frame_reports, observability,

@@ -254,7 +254,13 @@ impl RuntimeCore {
     /// skip, content-only same-size `Pixels` refresh, active/passive versioned-shape splice, or
     /// in-place patching of `loop_step`-compatible loops and animated SVG icons).
     pub(super) fn try_skip_idle_build(&mut self, motion_clean: bool) -> IdleBuildSkip {
-        if self.paint.is_snapshot() || !motion_clean || !self.frame.queue.is_empty() {
+        self.paint.fast.last_idle_quiet_skip = false;
+        let headless = self.paint.fast.headless_step;
+        if self.paint.fast.has_snapshot_recorder()
+            || (!headless && self.paint.fast.headless_geom_only)
+            || !motion_clean
+            || !self.frame.queue.is_empty()
+        {
             return IdleBuildSkip::Rebuild;
         }
         let Some(prev) = self.paint.fast.idle_stamp else {
@@ -264,14 +270,25 @@ impl RuntimeCore {
             return IdleBuildSkip::Rebuild;
         }
         if !self.scene.changed().is_empty() || !self.idle_paint_eligible() {
+            if headless {
+                return IdleBuildSkip::Rebuild;
+            }
             if self.scene.changed().is_empty() && self.tooltip_fade_only_eligible() {
                 return self.try_repaint_tooltip_overlay(prev);
             }
             return self.try_skip_quiet_loop_build(prev);
         }
-        let all_images_current = self.images.all_shown_current();
+        let all_images_current = if self.paint.fast.headless_geom_only {
+            self.headless_shown_pixels_current()
+        } else {
+            self.images.all_shown_current()
+        };
         let mode = self.paint.passive_shape_mode;
-        let dirty_shape = self.has_dirty_shape_for_mode();
+        let dirty_shape = if self.paint.fast.headless_geom_only {
+            self.has_dirty_headless_shape(mode != crate::el::PassiveShapeMode::Live)
+        } else {
+            self.has_dirty_shape_for_mode()
+        };
         let idle_quiet = self.paint.fast.frame_quiet
             && all_images_current
             && matches!(
@@ -279,13 +296,17 @@ impl RuntimeCore {
                 crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live
             )
             && !dirty_shape;
-        let pixels_in_place =
-            !all_images_current && self.paint.fast.frame_pixels_candidate && !dirty_shape;
-        let passive_only = mode == crate::el::PassiveShapeMode::Live
+        let pixels_in_place = !headless
+            && !all_images_current
+            && self.paint.fast.frame_pixels_candidate
+            && !dirty_shape;
+        let passive_only = !headless
+            && mode == crate::el::PassiveShapeMode::Live
             && dirty_shape
             && self.paint.fast.frame_quiet
             && !self.has_dirty_active_shape();
-        let active_only = dirty_shape
+        let active_only = !headless
+            && dirty_shape
             && self.paint.fast.frame_active_shape_candidate
             && (mode == crate::el::PassiveShapeMode::Hold
                 || (mode == crate::el::PassiveShapeMode::Live && !self.has_dirty_passive_shape()));
@@ -303,6 +324,9 @@ impl RuntimeCore {
         }
         let cur = self.compute_idle_paint_stamp();
         if self.has_hard_caret_slot() && cur.caret_blink_stamp != prev.caret_blink_stamp {
+            if headless {
+                return IdleBuildSkip::Rebuild;
+            }
             return self.try_skip_quiet_loop_build(prev);
         }
         if shape_only {
@@ -373,7 +397,9 @@ impl RuntimeCore {
         if let Some(after) = self.text.mask_cache_frame(false) {
             self.schedule_wakes([after]);
         }
-        self.sync_quiet_idle_upload_prefix(&[], (self.paint_count(), self.instances.len()));
+        if !self.paint.fast.headless_geom_only {
+            self.sync_quiet_idle_upload_prefix(&[], (self.paint_count(), self.instances.len()));
+        }
         self.paint.record_idle_skip_hits(self.tree.nodes.len());
         self.motion.set_anim_sources(0);
         self.motion.record_rewind_unchanged(
@@ -383,6 +409,7 @@ impl RuntimeCore {
             &self.paint,
         );
         self.paint.keep.record_idle_skip();
+        self.paint.fast.last_idle_quiet_skip = true;
         #[cfg(test)]
         {
             self.paint.fast.idle_build_skips += 1;
@@ -533,20 +560,36 @@ impl RuntimeCore {
         animating: bool,
         build_anim: bool,
     ) {
-        let base_ok = !self.paint.is_snapshot()
+        let is_snap = self.paint.is_snapshot();
+        let dirty_active_shape = if self.paint.fast.headless_geom_only {
+            self.has_dirty_headless_shape(true)
+        } else {
+            self.has_dirty_active_shape()
+        };
+        let images_current = if self.paint.fast.headless_geom_only {
+            self.headless_shown_pixels_current()
+        } else {
+            self.images.all_shown_current()
+        };
+        let base_ok = (!is_snap
+            || self.paint.fast.headless_step
+            || self.paint.fast.has_snapshot_recorder())
             && !build_anim
             && self.frame.queue.is_empty()
-            && !self.has_dirty_active_shape()
+            && !dirty_active_shape
             && !self.text.has_pending_smoothing_change()
-            && self.images.all_shown_current();
+            && images_current;
         let quiet_allowed_sources =
             AnimSource::LOOP | AnimSource::ICON_ANIM | AnimSource::CARET_PULSE;
         let only_quiet_anim = !other_anim
             || (self.edit.caret_blink.is_pulsing()
                 && (self.motion.anim_sources() & !quiet_allowed_sources) == 0);
         let eligible = base_ok
-            && ((!animating && (self.idle_paint_eligible() || self.tooltip_fade_only_eligible()))
-                || (only_quiet_anim
+            && ((!animating
+                && (self.idle_paint_eligible()
+                    || (!is_snap && self.tooltip_fade_only_eligible())))
+                || (!is_snap
+                    && only_quiet_anim
                     && self.idle_paint_base_eligible(true, true, false)
                     && self.quiet_moved_clean()
                     && self.quiet_loop_slots_eligible()));

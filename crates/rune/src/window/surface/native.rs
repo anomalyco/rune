@@ -49,6 +49,8 @@ pub(in crate::window) struct Native {
     /// immediate uncover redraw if a pre-order-in drawable was skipped or has not displayed yet.
     pub(in crate::window) launch_display: super::LaunchDisplay,
     pub(in crate::window) launch_drawables: super::LaunchDrawables,
+    /// Time-bounded 1-shot window suppressing CoreAnimation's self-triggered post-demote expose.
+    pub(in crate::window) demote_expose: super::launch_drawables::DemoteExpose,
     /// Whether the layer's `drawableSize` was shrunk to `1×1` while hidden.
     pub(in crate::window) hidden_drawable: super::HiddenDrawable,
     /// Lazy `COPY_SRC` upgrade state preserving `CAMetalLayer.framebufferOnly` (AFBC) at rest.

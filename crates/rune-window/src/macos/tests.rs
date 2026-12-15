@@ -484,3 +484,64 @@ fn event_loop_proxy_send_sync_requires_send_payload() {
     assert_send_sync::<crate::event_loop::EventLoopProxy<u32>>();
     assert_send_sync::<super::event_loop::MacOsProxy<u32>>();
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn rune_view_declares_native_accessibility_selectors() {
+    use std::ffi::CStr;
+    use objc2::encode::Encode;
+    use objc2::{ClassType, sel};
+    use objc2_foundation::NSPoint;
+    use super::view::RuneView;
+
+    let methods = RuneView::class().instance_methods();
+    let bool_enc = if cfg!(target_arch = "aarch64") { "B@:" } else { "c@:" };
+    let hit_test_enc = format!("@@:{}", NSPoint::ENCODING);
+    assert_eq!(hit_test_enc, "@@:{CGPoint=dd}");
+
+    for (name, selector, expected_encoding) in [
+        ("isAccessibilityElement", sel!(isAccessibilityElement), bool_enc),
+        ("accessibilityChildren", sel!(accessibilityChildren), "@@:"),
+        ("accessibilityFocusedUIElement", sel!(accessibilityFocusedUIElement), "@@:"),
+        ("accessibilityHitTest:", sel!(accessibilityHitTest:), hit_test_enc.as_str()),
+    ] {
+        let method = methods
+            .iter()
+            .copied()
+            .find(|m| m.name() == selector)
+            .unwrap_or_else(|| {
+                panic!("RuneView must directly declare Objective-C selector {name} (not inherit it)")
+            });
+        // SAFETY: `method` is a live Objective-C `Method` directly declared on `RuneView`;
+        // `method_getTypeEncoding` returns a process-lifetime NUL-terminated C string.
+        let raw = unsafe { objc2::ffi::method_getTypeEncoding(method) };
+        assert!(!raw.is_null(), "method_getTypeEncoding must be non-null for {name}");
+        // SAFETY: Verified non-null NUL-terminated static type-encoding string from the Obj-C runtime.
+        let encoding = unsafe { CStr::from_ptr(raw) }
+            .to_str()
+            .expect("valid UTF-8 ObjC type encoding");
+        assert_eq!(
+            encoding, expected_encoding,
+            "RuneView::{name} Objective-C type encoding mismatch",
+        );
+    }
+}
+
+#[test]
+fn a11y_handler_token_clear_preserves_newer_registration() {
+    use super::a11y::clear_slot_if_token;
+
+    let mut slot = Some((1_u64, "first"));
+    // Mismatched token must leave the installed handler untouched.
+    assert_eq!(clear_slot_if_token(&mut slot, 2), None);
+    assert_eq!(slot, Some((1, "first")));
+    // Matching token removes the handler.
+    assert_eq!(clear_slot_if_token(&mut slot, 1), Some("first"));
+    assert_eq!(slot, None);
+    // Replacing with a newer token prevents a stale token from detaching it.
+    slot = Some((2, "second"));
+    assert_eq!(clear_slot_if_token(&mut slot, 1), None);
+    assert_eq!(slot, Some((2, "second")));
+    assert_eq!(clear_slot_if_token(&mut slot, 2), Some("second"));
+    assert_eq!(slot, None);
+}

@@ -28,6 +28,8 @@ pub struct PaneState {
     /// The width and the width it was made with (the default), as asked, before clamping, so a
     /// later `range` can widen to them.
     asked: [f32; 2],
+    /// Whether dragging below half the minimum width collapses the pane (default `true`).
+    auto_collapse: bool,
 }
 
 /// Active resize gesture on a pane's edge, plus its starting openness for cancel rollback.
@@ -94,6 +96,7 @@ impl PaneState {
             max: Self::MAX,
             grip: Grip::Idle,
             asked: [width; 2],
+            auto_collapse: true,
         };
         p.clamp();
         p
@@ -119,6 +122,20 @@ impl PaneState {
         }
         self.set_width(width);
         self
+    }
+    /// Controls whether dragging the resize grip below half the minimum width collapses the pane
+    /// (default `true`). When `false`, drags clamp cleanly at `min_width`.
+    pub fn auto_collapse(mut self, enabled: bool) -> Self {
+        self.auto_collapse = enabled;
+        self
+    }
+    /// Updates whether dragging below half the minimum width collapses the pane.
+    pub fn set_auto_collapse(&mut self, enabled: bool) {
+        self.auto_collapse = enabled;
+    }
+    /// Whether dragging below half the minimum width collapses the pane.
+    pub fn auto_collapse_enabled(&self) -> bool {
+        self.auto_collapse
     }
 
     pub fn width(&self) -> f32 {
@@ -282,7 +299,7 @@ impl PaneState {
     /// width) once dragged below half its minimum, as AppKit's split views do. Dragging back
     /// out opens it again.
     pub fn drag_to(&mut self, width: f32) {
-        if width < self.min * 0.5 {
+        if self.auto_collapse && width < self.min * 0.5 {
             self.set_open(false);
         } else {
             self.set_open(true);
@@ -680,5 +697,23 @@ mod tests {
         assert!(!p.clear_narrow_overrides());
         assert!(p.is_open() && !p.is_narrow_docked() && !p.is_peeking());
         assert_eq!(p.peek_phase_for(false), Peek::None);
+    }
+
+    #[test]
+    fn auto_collapse_opt_out_clamps_to_min_and_preserves_copy() {
+        fn assert_copy_eq<T: Copy + Clone + std::fmt::Debug + PartialEq>(_: T) {}
+        let mut p = PaneState::new(240.0).range(160.0, 480.0).auto_collapse(false);
+        assert_copy_eq(p);
+        assert!(!p.auto_collapse_enabled());
+        p.drag_to(20.0);
+        assert!(p.is_open() && p.width() == 160.0, "opt-out clamps at min instead of collapsing");
+        p.press_grip([240.0, 100.0]);
+        p.drag_grip([0.0, 100.0], -240.0, DragDirection::Forward);
+        assert!(p.is_open() && p.width() == 160.0);
+        p.release_grip(false);
+        p.set_auto_collapse(true);
+        assert!(p.auto_collapse_enabled());
+        p.drag_to(20.0);
+        assert!(!p.is_open() && p.width() == 160.0, "re-enabling auto_collapse restores collapse");
     }
 }

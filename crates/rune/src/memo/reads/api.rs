@@ -110,6 +110,11 @@ pub(crate) fn read_field_selection(key: &str, boxes: &Rc<[[f32; 4]]>) {
     record(|| Read::FieldSelection(key.to_owned(), boxes.clone()));
 }
 
+/// Records a `Cx::touch_selection_snapshot` read for the memo building, if any.
+pub(crate) fn read_touch_selection(snapshot: Option<crate::TouchSelectionSnapshot>) {
+    record(|| Read::TouchSelection(snapshot));
+}
+
 /// Records a `Cx::layout_with` read for the memo building, if any.
 pub(crate) fn read_layout_with(key: &str, same: &Same, rect: Option<[f32; 4]>) {
     record(|| Read::LayoutWith(key.to_owned(), same.clone(), rect));

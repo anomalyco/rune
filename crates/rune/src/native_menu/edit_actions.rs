@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
-use crate::{Label, TextSubstitutions, Tx, labels::label};
+use crate::{Label, StateAccess, TextSubstitutions, Tx, labels::label};
 
-use super::MenuItem;
+use super::{MenuActionHandler, MenuItem};
 
 /// Standard Edit menu toggle actions for text substitutions and spell checking
 /// (`Edit > Substitutions` and `Edit > Spelling and Grammar`).
@@ -139,6 +139,66 @@ impl<S: 'static> MenuItem<S> {
         Self::submenu(
             label(Label::SpellingAndGrammar),
             [Self::standard_edit_action(
+                StandardEditAction::CheckSpellingWhileTyping,
+                check_while_typing,
+                on_toggle,
+            )],
+        )
+        .id("edit.spelling")
+        .menu("Edit")
+    }
+}
+
+impl<S: 'static> MenuItem<S> {
+    /// Like [`Self::standard_edit_action`], accepting a pre-erased [`MenuActionHandler`]. Works
+    /// identically on typed [`MenuItem<S>`] and non-generic [`ErasedMenuItem`](super::ErasedMenuItem).
+    pub fn standard_edit_action_with_handler(
+        action: StandardEditAction,
+        checked: bool,
+        on_toggle: MenuActionHandler,
+    ) -> Self {
+        Self::with_handler(label(action.label()), on_toggle)
+            .id(action.id())
+            .checked(checked)
+    }
+
+    /// Like [`Self::substitutions_submenu`], passing [`StateAccess`] into `on_toggle` so
+    /// non-generic menu builders can construct `Edit > Substitutions` on
+    /// [`ErasedMenuItem`](super::ErasedMenuItem) without naming an app state type `S`.
+    pub fn substitutions_submenu_erased(
+        subs: TextSubstitutions,
+        on_toggle: impl Fn(StateAccess<'_>, StandardEditAction, &mut Tx) + Send + Sync + 'static,
+    ) -> Self {
+        let on_toggle = Arc::new(on_toggle);
+        let item = |action: StandardEditAction, checked: bool| {
+            let cb = Arc::clone(&on_toggle);
+            Self::standard_edit_action_with_handler(
+                action,
+                checked,
+                MenuActionHandler::from_erased(move |s, tx| cb(s, action, tx)),
+            )
+        };
+        Self::submenu(
+            label(Label::Substitutions),
+            [
+                item(StandardEditAction::SmartQuotes, subs.smart_quotes),
+                item(StandardEditAction::SmartDashes, subs.smart_dashes),
+                item(StandardEditAction::TextReplacement, subs.text_replacement),
+            ],
+        )
+        .id("edit.substitutions")
+        .menu("Edit")
+    }
+
+    /// Like [`Self::spelling_submenu`], accepting a pre-erased [`MenuActionHandler`]. Works
+    /// identically on typed [`MenuItem<S>`] and non-generic [`ErasedMenuItem`](super::ErasedMenuItem).
+    pub fn spelling_submenu_with_handler(
+        check_while_typing: bool,
+        on_toggle: MenuActionHandler,
+    ) -> Self {
+        Self::submenu(
+            label(Label::SpellingAndGrammar),
+            [Self::standard_edit_action_with_handler(
                 StandardEditAction::CheckSpellingWhileTyping,
                 check_while_typing,
                 on_toggle,

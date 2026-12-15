@@ -114,14 +114,31 @@ impl QueuedEvent {
 pub struct QueuedEvents {
     context: Rc<Context>,
     events: Vec<QueuedEvent>,
+    retired: Option<super::adapter::DeactivatedContext>,
 }
 
 impl QueuedEvents {
     pub(crate) fn new(context: Rc<Context>, events: Vec<QueuedEvent>) -> Self {
-        Self { context, events }
+        Self { context, events, retired: None }
     }
 
-    pub fn raise(self) {
+    pub(crate) fn with_retired(
+        context: Rc<Context>,
+        events: Vec<QueuedEvent>,
+        retired: super::adapter::DeactivatedContext,
+    ) -> Self {
+        Self { context, events, retired: Some(retired) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_retired(&self) -> bool {
+        self.retired.is_some()
+    }
+
+    pub fn raise(mut self) {
+        // Drop any retired placeholder context first (under `InternalNotificationGuard` via
+        // `DeactivatedContext::drop`) before posting notifications for the newly active tree.
+        drop(self.retired.take());
         for event in self.events {
             event.raise(&self.context);
         }

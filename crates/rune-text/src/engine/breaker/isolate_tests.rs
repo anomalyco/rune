@@ -6,17 +6,25 @@ use std::sync::Arc;
 
 use crate::fonts::blob::FontBlob;
 use crate::fonts::collection::{FamilyId, FontCollection};
-use crate::fonts::locale::GenericFamily;
+use crate::fonts::locale::{GenericFamily, Synthesis};
 
 use super::super::super::analyze::LineBreakConfig;
 use super::super::super::bidi::reorder_visual;
-use super::super::super::shaped::{L1Class, LogicalItem, ShapedParagraph};
-use super::super::super::spans::SpanInput;
-use super::super::super::{
-    AnalysisMode, BaseDirection, BidiLevel, BreakReason, EngineScratch, FamilyStack, InlineBox,
+use super::super::super::shaped::{
+    L1Class, LogicalItem, RUN_FLAG_HAS_MULTI_SPAN, ShapedCluster, ShapedFace, ShapedInlineBox,
+    ShapedParagraph, ShapedRun,
 };
-use super::super::{BreakParams, BrokenParagraph, PendingItem};
-use super::{IsolateCursor, apply_line_l1, last_isolate_visits};
+use super::super::super::spans::{SPAN_FLAG_TEXT_WRAP, SpanInput, SpanStyleMetrics};
+use super::super::super::unicode::Whitespace;
+use super::super::super::{
+    AnalysisMode, BaseDirection, BidiLevel, BreakReason, EngineScratch, FamilyStack, FontMetrics,
+    InlineBox, InlineBoxKind,
+};
+use super::super::{
+    BreakParams, BreakerScratch, BrokenParagraph, LineConstraint, PendingItem,
+    intact_atom_boundaries,
+};
+use super::{IsolateCursor, apply_line_l1, last_isolate_visits, slice_advance};
 
 const INTER_REG: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
 
@@ -431,5 +439,397 @@ fn cursor_non_monotonic_backward_queries_and_empty_lines_match_oracle() {
             assert!(!cursor.has_unclosed(events, &box_only), "step {step} box-only slice");
             assert_eq!((cursor.next_event, cursor.depth, cursor.visits), saved);
         }
+    }
+}
+
+fn assert_text_advances_match_slice(case: &str, broken: &BrokenParagraph) {
+    let shaped = &broken.shaped;
+    for li in 0..broken.line_count() {
+        let mut expected_x = 0.0_f32;
+        for vi in &broken.items[broken.line_item_range(li)] {
+            assert_eq!(vi.x.to_bits(), expected_x.to_bits(), "[{case}] line {li} visual x mismatch");
+            if !vi.is_inline_box() {
+                let sl = broken.glyph_slices[vi.index as usize];
+                let want = slice_advance(shaped, sl.cluster_start as usize, sl.cluster_end as usize);
+                assert_eq!(
+                    vi.advance.to_bits(),
+                    want.to_bits(),
+                    "[{case}] line {li} slice {}..{} advance mismatch: got {} ({:#x}), want {} ({:#x})",
+                    sl.cluster_start,
+                    sl.cluster_end,
+                    vi.advance,
+                    vi.advance.to_bits(),
+                    want,
+                    want.to_bits(),
+                );
+            }
+            expected_x += vi.advance;
+        }
+    }
+}
+
+fn mk_cluster(
+    byte_start: u32,
+    byte_len: u16,
+    advance: f32,
+    ws: Whitespace,
+    soft_wrap: bool,
+    ligature_cont: bool,
+) -> ShapedCluster {
+    ShapedCluster::new(byte_start, byte_len, advance, 0, 0, false, ws, soft_wrap, false, ligature_cont, true)
+}
+
+fn mk_run(
+    cluster_start: u32,
+    cluster_end: u32,
+    byte_start: u32,
+    byte_end: u32,
+    bidi_level: BidiLevel,
+    flags: u16,
+) -> ShapedRun {
+    ShapedRun {
+        byte_start,
+        byte_end,
+        cluster_start,
+        cluster_end,
+        glyph_start: 0,
+        glyph_end: 0,
+        face_id: 0,
+        span_id: 0,
+        font_size: 14.0,
+        advance: 0.0,
+        mono_shift_px: 0.0,
+        metrics_index: 0,
+        coords_start: 0,
+        coords_len: 0,
+        bidi_level,
+        synth_bold: false,
+        flags,
+    }
+}
+
+fn synthetic_shaped(
+    text_len: u32,
+    base_level: BidiLevel,
+    runs: Vec<ShapedRun>,
+    clusters: Vec<ShapedCluster>,
+    cluster_style_indices: Vec<u32>,
+    ligature_advances: Vec<(u32, f32)>,
+    inline_boxes: Vec<ShapedInlineBox>,
+    logical_items: Vec<LogicalItem>,
+    span_count: usize,
+) -> Arc<ShapedParagraph> {
+    let run_count = runs.len();
+    let metrics = SpanStyleMetrics {
+        ascent: 11.2,
+        descent: 2.8,
+        over: 11.2,
+        under: 2.8,
+        baseline_offset: 0.0,
+        letter_spacing: 0.0,
+        word_spacing: 0.0,
+    };
+    Arc::new(ShapedParagraph {
+        text_len,
+        base_level,
+        quantize: true,
+        runs: runs.into_boxed_slice(),
+        clusters: clusters.into_boxed_slice(),
+        glyphs: Box::new([]),
+        faces: Box::new([ShapedFace {
+            blob: FontBlob::from_static(INTER_REG),
+            index: 0,
+            synthesis: Synthesis::default(),
+            family: None,
+        }]),
+        font_metrics: Box::new([FontMetrics::fallback(14.0)]),
+        normalized_coords: Box::new([]),
+        span_metrics: vec![metrics; span_count].into_boxed_slice(),
+        span_flags: vec![SPAN_FLAG_TEXT_WRAP; span_count].into_boxed_slice(),
+        style_span_ids: (0..span_count as u32).collect(),
+        run_style_indices: vec![0; run_count].into_boxed_slice(),
+        cluster_style_indices: cluster_style_indices.into_boxed_slice(),
+        ligature_advances: ligature_advances.into_boxed_slice(),
+        large_cluster_byte_lens: Box::new([]),
+        large_cluster_glyph_lens: Box::new([]),
+        large_run_coords: Box::new([]),
+        para_base_levels: Box::new([]),
+        l1_resettable_clusters: Box::new([]),
+        isolate_events: Box::new([]),
+        inline_boxes: inline_boxes.into_boxed_slice(),
+        logical_items: logical_items.into_boxed_slice(),
+    })
+}
+
+#[test]
+fn single_run_advance_parity_soft_emergency_char_cap_and_final() {
+    let mut h = Harness::new();
+    let mut broken = BrokenParagraph::empty();
+
+    // Soft wrap (`Regular`) + final line (`None`) on single-run lines.
+    let prose = h.shape("alpha beta gamma delta epsilon zeta eta theta", &[], BaseDirection::Ltr);
+    h.rebreak(&mut broken, Arc::clone(&prose), 72.0);
+    assert!(broken.lines.iter().any(|l| l.break_reason() == BreakReason::Regular));
+    assert_eq!(broken.lines.last().unwrap().break_reason(), BreakReason::None);
+    assert_text_advances_match_slice("soft-and-final", &broken);
+
+    // Emergency wrap (`Emergency`) + final line (`None`).
+    let word = h.shape("supercalifragilisticexpialidocious", &[], BaseDirection::Ltr);
+    let emerg_params = BreakParams { max_width: Some(44.0), wrap_anywhere: true, ..BreakParams::default() };
+    h.scratch.rebreak_into(&mut broken, Arc::clone(&word), &emerg_params);
+    assert!(broken.lines.iter().any(|l| l.break_reason() == BreakReason::Emergency));
+    assert_eq!(broken.lines.last().unwrap().break_reason(), BreakReason::None);
+    assert_text_advances_match_slice("emergency-and-final", &broken);
+
+    // Per-line `char_cap` (`Emergency`) + final line (`None`).
+    h.scratch.rebreak_into_with(&mut broken, word, &BreakParams::default(), |_, _| LineConstraint {
+        char_cap: Some(5),
+        ..LineConstraint::default()
+    });
+    assert!(broken.line_count() >= 4);
+    assert!(broken.lines.iter().any(|l| l.break_reason() == BreakReason::Emergency));
+    assert_eq!(broken.lines.last().unwrap().break_reason(), BreakReason::None);
+    assert_text_advances_match_slice("char-cap-and-final", &broken);
+}
+
+#[test]
+fn single_run_advance_parity_explicit_newlines_and_special_floats() {
+    let mut scratch = BreakerScratch::default();
+    let mut broken = BrokenParagraph::empty();
+
+    // Explicit `\n` and `\r\n` carrying synthetic non-zero (`0.25_f32`) newline cluster advances.
+    let nl_clusters = vec![
+        mk_cluster(0, 1, 6.25, Whitespace::None, false, false),
+        mk_cluster(1, 1, 5.5, Whitespace::None, false, false),
+        mk_cluster(2, 1, 0.25, Whitespace::Newline, false, false),
+        mk_cluster(3, 1, 4.75, Whitespace::None, false, false),
+        mk_cluster(4, 1, 7.125, Whitespace::None, false, false),
+        mk_cluster(5, 2, 0.25, Whitespace::Newline, false, false),
+        mk_cluster(7, 1, 3.3, Whitespace::None, false, false),
+        mk_cluster(8, 1, 2.7, Whitespace::None, false, false),
+    ];
+    let nl_shaped = synthetic_shaped(
+        9,
+        BidiLevel::new(0),
+        vec![mk_run(0, 8, 0, 9, BidiLevel::new(0), 0)],
+        nl_clusters,
+        vec![],
+        vec![],
+        vec![],
+        vec![LogicalItem::TextRun(0)],
+        1,
+    );
+    broken.rebreak_into(nl_shaped, &BreakParams::default(), &mut scratch);
+    assert_eq!(broken.line_count(), 3);
+    assert_eq!(broken.lines[0].break_reason(), BreakReason::Explicit);
+    assert_eq!(broken.lines[1].break_reason(), BreakReason::Explicit);
+    assert_eq!(broken.lines[2].break_reason(), BreakReason::None);
+    assert_eq!(broken.items[broken.line_item_range(0)][0].advance.to_bits(), (6.25_f32 + 5.5_f32 + 0.25_f32).to_bits());
+    assert_eq!(broken.items[broken.line_item_range(1)][0].advance.to_bits(), (4.75_f32 + 7.125_f32 + 0.25_f32).to_bits());
+    assert_text_advances_match_slice("explicit-lf-crlf-nonzero-adv", &broken);
+
+    // `-0.0_f32`, `0.0_f32`, and fractional non-associative advances.
+    let float_cases: &[(&str, &[f32])] = &[
+        ("neg-zero-only", &[-0.0_f32]),
+        ("zero-and-neg-zero", &[0.0_f32, -0.0_f32, 0.0_f32]),
+        ("fractional-mix", &[0.1_f32, 0.2_f32, 1.0_f32 / 3.0_f32, -0.0_f32, 0.0_f32, 0.000_976_562_5_f32, 0.3_f32]),
+    ];
+    for &(name, advs) in float_cases {
+        let clusters: Vec<_> = advs
+            .iter()
+            .enumerate()
+            .map(|(i, &a)| mk_cluster(i as u32, 1, a, Whitespace::None, i > 0, false))
+            .collect();
+        let n = clusters.len() as u32;
+        let shaped = synthetic_shaped(
+            n,
+            BidiLevel::new(0),
+            vec![mk_run(0, n, 0, n, BidiLevel::new(0), 0)],
+            clusters,
+            vec![],
+            vec![],
+            vec![],
+            vec![LogicalItem::TextRun(0)],
+            1,
+        );
+        broken.rebreak_into(Arc::clone(&shaped), &BreakParams::default(), &mut scratch);
+        assert_text_advances_match_slice(name, &broken);
+        broken.rebreak_into(shaped, &BreakParams { max_width: Some(0.35), ..BreakParams::default() }, &mut scratch);
+        assert_text_advances_match_slice(&format!("{name}-wrapped"), &broken);
+    }
+}
+
+#[test]
+fn single_run_advance_parity_intact_and_split_ligatures() {
+    let mut scratch = BreakerScratch::default();
+    let mut broken = BrokenParagraph::empty();
+
+    // Intact 2-cluster ligature (`12.25` != `5.5 + 6.0`) followed by trailing cluster.
+    let intact = synthetic_shaped(
+        3,
+        BidiLevel::new(0),
+        vec![mk_run(0, 3, 0, 3, BidiLevel::new(0), 0)],
+        vec![
+            mk_cluster(0, 1, 5.5, Whitespace::None, false, false),
+            mk_cluster(1, 1, 6.0, Whitespace::None, false, true),
+            mk_cluster(2, 1, 4.1, Whitespace::None, true, false),
+        ],
+        vec![],
+        vec![(0, 12.25)],
+        vec![],
+        vec![LogicalItem::TextRun(0)],
+        1,
+    );
+    assert!(intact_atom_boundaries(&intact, 0, 3));
+    assert!(intact_atom_boundaries(&intact, 0, 2));
+    broken.rebreak_into(Arc::clone(&intact), &BreakParams::default(), &mut scratch);
+    assert_text_advances_match_slice("intact-ligature-single-line", &broken);
+    broken.rebreak_into_with(intact, &BreakParams::default(), &mut scratch, |_, _| LineConstraint {
+        char_cap: Some(2),
+        ..LineConstraint::default()
+    });
+    assert_eq!(broken.line_count(), 2);
+    assert_eq!(broken.items[broken.line_item_range(0)][0].advance.to_bits(), 12.25_f32.to_bits());
+    assert_text_advances_match_slice("intact-ligature-char-cap", &broken);
+
+    // 3-cluster ligature split across two runs (`0..2` and `2..3`): `cur.x` on run 0 uses
+    // `ligature_advances` (`19.25`), while `slice_advance(0, 2)` sums per-cluster shares (`11.5`).
+    let split = synthetic_shaped(
+        3,
+        BidiLevel::new(0),
+        vec![mk_run(0, 2, 0, 2, BidiLevel::new(0), 0), mk_run(2, 3, 2, 3, BidiLevel::new(0), 0)],
+        vec![
+            mk_cluster(0, 1, 5.5, Whitespace::None, false, false),
+            mk_cluster(1, 1, 6.0, Whitespace::None, false, true),
+            mk_cluster(2, 1, 6.5, Whitespace::None, false, true),
+        ],
+        vec![],
+        vec![(0, 19.25)],
+        vec![],
+        vec![LogicalItem::TextRun(0), LogicalItem::TextRun(1)],
+        1,
+    );
+    assert!(!intact_atom_boundaries(&split, 0, 2));
+    assert!(!intact_atom_boundaries(&split, 2, 3));
+    broken.rebreak_into_with(split, &BreakParams::default(), &mut scratch, |_, _| LineConstraint {
+        char_cap: Some(2),
+        ..LineConstraint::default()
+    });
+    assert_eq!(broken.line_count(), 2);
+    assert_eq!(broken.items[broken.line_item_range(0)][0].advance.to_bits(), (5.5_f32 + 6.0_f32).to_bits());
+    assert_eq!(broken.items[broken.line_item_range(1)][0].advance.to_bits(), 6.5_f32.to_bits());
+    assert_text_advances_match_slice("split-ligature-runs", &broken);
+}
+
+#[test]
+fn single_run_advance_parity_l1_bidi_inline_boxes_and_multi_span() {
+    let mut h = Harness::new();
+    let mut scratch = BreakerScratch::default();
+    let mut broken = BrokenParagraph::empty();
+
+    // Mixed LTR/RTL `apply_line_l1` trailing-whitespace split on an otherwise single-run line.
+    let l1_split = synthetic_shaped(
+        5,
+        BidiLevel::new(0),
+        vec![mk_run(0, 5, 0, 5, BidiLevel::new(1), 0)],
+        vec![
+            mk_cluster(0, 1, 5.1, Whitespace::None, false, false),
+            mk_cluster(1, 1, 6.2, Whitespace::None, false, false),
+            mk_cluster(2, 1, 4.3, Whitespace::None, false, false),
+            mk_cluster(3, 1, 3.5, Whitespace::Space, false, false),
+            mk_cluster(4, 1, 3.5, Whitespace::Space, false, false),
+        ],
+        vec![],
+        vec![],
+        vec![],
+        vec![LogicalItem::TextRun(0)],
+        1,
+    );
+    broken.rebreak_into(l1_split, &BreakParams::default(), &mut scratch);
+    assert_eq!(broken.line_item_range(0).len(), 2, "L1 must split trailing RTL whitespace");
+    assert_text_advances_match_slice("l1-rtl-trailing-ws-split", &broken);
+
+    let bidi = h.shape("hello שלום   world مرحبا   tail", &[], BaseDirection::Ltr);
+    h.rebreak(&mut broken, bidi, 96.0);
+    assert_text_advances_match_slice("mixed-ltr-rtl-real", &broken);
+
+    // `OutOfFlow` (single text run reused) vs `InFlow` (box + run fallback) inline boxes.
+    let mut out_box = InlineBox::new(1, 0, 30.0, 12.0);
+    out_box.kind = InlineBoxKind::OutOfFlow;
+    let in_box = InlineBox::new(2, 0, 24.0, 12.0);
+    let mk_sb = |inline_box| ShapedInlineBox {
+        inline_box,
+        bidi_level: BidiLevel::new(0),
+        span_id: 0,
+        ascent: 10.0,
+        descent: 2.0,
+        baseline_offset: 0.0,
+    };
+    for (name, boxes, items, expected_vis_len) in [
+        (
+            "out-of-flow-inline-box",
+            vec![mk_sb(out_box), mk_sb(out_box)],
+            vec![LogicalItem::InlineBox(0), LogicalItem::TextRun(0), LogicalItem::InlineBox(1)],
+            1_usize,
+        ),
+        (
+            "in-flow-inline-box",
+            vec![mk_sb(in_box)],
+            vec![LogicalItem::InlineBox(0), LogicalItem::TextRun(0)],
+            2_usize,
+        ),
+    ] {
+        let shaped = synthetic_shaped(
+            3,
+            BidiLevel::new(0),
+            vec![mk_run(0, 3, 0, 3, BidiLevel::new(0), 0)],
+            vec![
+                mk_cluster(0, 1, 5.25, Whitespace::None, false, false),
+                mk_cluster(1, 1, 6.75, Whitespace::None, false, false),
+                mk_cluster(2, 1, 4.125, Whitespace::None, false, false),
+            ],
+            vec![],
+            vec![],
+            boxes,
+            items,
+            1,
+        );
+        broken.rebreak_into(shaped, &BreakParams::default(), &mut scratch);
+        assert_eq!(broken.line_item_range(0).len(), expected_vis_len, "[{name}] item count");
+        assert_text_advances_match_slice(name, &broken);
+    }
+
+    // Multi-span run: single-style per wrapped line (reused) vs multi-style on one line (fallback),
+    // for both LTR and RTL runs.
+    for (dir_name, level) in [("ltr", BidiLevel::new(0)), ("rtl", BidiLevel::new(1))] {
+        let multi = synthetic_shaped(
+            5,
+            level,
+            vec![mk_run(0, 5, 0, 5, level, RUN_FLAG_HAS_MULTI_SPAN)],
+            vec![
+                mk_cluster(0, 1, 4.1, Whitespace::None, false, false),
+                mk_cluster(1, 1, 5.2, Whitespace::None, false, false),
+                mk_cluster(2, 1, 6.3, Whitespace::None, false, false),
+                mk_cluster(3, 1, 7.4, Whitespace::None, false, false),
+                mk_cluster(4, 1, 8.5, Whitespace::None, false, false),
+            ],
+            vec![0, 0, 0, 1, 1],
+            vec![],
+            vec![],
+            vec![LogicalItem::TextRun(0)],
+            2,
+        );
+        broken.rebreak_into_with(Arc::clone(&multi), &BreakParams::default(), &mut scratch, |_, _| {
+            LineConstraint { char_cap: Some(3), ..LineConstraint::default() }
+        });
+        assert_eq!(broken.line_count(), 2);
+        assert_eq!(broken.line_item_range(0).len(), 1);
+        assert_eq!(broken.line_item_range(1).len(), 1);
+        assert_text_advances_match_slice(&format!("multi-span-single-style-{dir_name}"), &broken);
+
+        broken.rebreak_into(multi, &BreakParams::default(), &mut scratch);
+        assert_eq!(broken.line_count(), 1);
+        assert_eq!(broken.line_item_range(0).len(), 2);
+        assert_text_advances_match_slice(&format!("multi-span-multi-style-{dir_name}"), &broken);
     }
 }

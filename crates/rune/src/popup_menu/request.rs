@@ -185,8 +185,53 @@ impl PopupMenuRequest {
         Rc::clone(&self.open)
     }
 
-    /// Shared open-submenu index path for `rune-kit`'s `Menu::from_popup_menu` helper.
-    #[doc(hidden)]
+    /// Presentation-only open submenu index path shared across all clones of this delivered
+    /// request, for custom in-window fallback menu renderers (such as
+    /// `rune_kit::Menu::from_popup_menu` or stock-`rune` design systems).
+    ///
+    /// Each element is the 0-based index into [`PopupMenu::entries`] at that nesting depth:
+    /// empty when no submenu is open, `[2]` when top-level entry `2` is an open submenu,
+    /// `[2, 0]` when entry `0` inside that submenu is also open, and so on. Because clones of
+    /// the same `PopupMenuRequest` share the underlying `Rc<RefCell<Vec<usize>>>`, event
+    /// handlers can update the open path without requiring extra fields in app state.
+    ///
+    /// # Borrowing and memoization
+    ///
+    /// - Keep `RefCell` borrows short-lived (for example, clone the `Vec<usize>` before walking
+    ///   entries and drop the guard before invoking callbacks) so re-entrant view rebuilds or
+    ///   close handlers never trigger a `BorrowMutError`.
+    /// - The submenu path is presentation-only: [`PartialEq`] ignores it, and mutating it does
+    ///   not automatically invalidate [`memo`](crate::memo) / [`region`](crate::region) scopes
+    ///   (unlike [`Self::is_open`]). If a fallback menu is wrapped in `memo`, include a snapshot
+    ///   of the path (such as `req.submenu_open_path().borrow().clone()`) in the memo key.
+    ///
+    /// ```
+    /// use rune::{App, AppSpec, Env, PopupItem, PopupMenu, PopupMenuRequest, Tx, el};
+    ///
+    /// #[derive(Default)]
+    /// struct S { open_menu: Option<PopupMenuRequest> }
+    ///
+    /// let mut rt = App::new(AppSpec::new("demo", (240.0, 160.0), S::default, |_, _| el()))
+    ///     .in_window_popup_menus(true)
+    ///     .on_popup_menu(|s: &mut S, req: PopupMenuRequest, _| s.open_menu = Some(req))
+    ///     .headless_runtime((240.0, 160.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx: &mut Tx| {
+    ///     let menu = PopupMenu::new()
+    ///         .item(PopupItem::new("copy", "Copy"))
+    ///         .submenu("Export", PopupMenu::new().item(PopupItem::new("pdf", "PDF")));
+    ///     tx.popup_menu(menu, (16.0, 16.0), |_: &mut S, _, _| {});
+    /// });
+    /// rt.frame(0.0);
+    ///
+    /// let req = rt.state.open_menu.clone().unwrap();
+    /// let clone = req.clone();
+    /// assert!(req.submenu_open_path().borrow().is_empty());
+    /// req.submenu_open_path().borrow_mut().push(1);
+    /// assert_eq!(*clone.submenu_open_path().borrow(), [1]);
+    /// assert_eq!(req, clone);
+    /// ```
+    #[inline]
     pub fn submenu_open_path(&self) -> Rc<RefCell<Vec<usize>>> {
         Rc::clone(&self.open_submenu)
     }

@@ -1,6 +1,6 @@
 //! Outside-press scrim and Escape dismissal helpers for custom overlays and popovers.
 
-use rune::{El, Tx, TxHandler};
+use rune::{El, Transition, Tx, TxHandler};
 
 use crate::{dismissal, dismissal_handler, dismissal_tx, scrim, scrim_handler, scrim_tx};
 
@@ -42,6 +42,7 @@ pub struct Dismiss {
     wrap: Box<dyn FnOnce(El) -> El>,
     wheel_outside: bool,
     is_modal: bool,
+    transition: Option<Transition>,
 }
 
 impl Dismiss {
@@ -49,19 +50,19 @@ impl Dismiss {
     /// surface with [`El::modal_tx`] (dismissing on Escape and outside presses).
     pub fn modal<S: 'static>(scrim_key: impl Into<String>, on_dismiss: impl Fn(&mut S) + 'static) -> Self {
         let (s, wrap) = dismissal(scrim_key.into(), on_dismiss);
-        Self { scrim: Some(s), wrap, wheel_outside: false, is_modal: true }
+        Self { scrim: Some(s), wrap, wheel_outside: false, is_modal: true, transition: None }
     }
 
     /// [`Self::modal`] whose callback also receives [`Tx`].
     pub fn modal_tx<S: 'static>(scrim_key: impl Into<String>, on_dismiss: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         let (s, wrap) = dismissal_tx(scrim_key.into(), on_dismiss);
-        Self { scrim: Some(s), wrap, wheel_outside: false, is_modal: true }
+        Self { scrim: Some(s), wrap, wheel_outside: false, is_modal: true, transition: None }
     }
 
     /// [`Self::modal_tx`] accepting a pre-erased [`TxHandler`].
     pub fn modal_handler(scrim_key: impl Into<String>, on_dismiss: TxHandler) -> Self {
         let (s, wrap) = dismissal_handler(scrim_key.into(), on_dismiss);
-        Self { scrim: Some(s), wrap, wheel_outside: false, is_modal: true }
+        Self { scrim: Some(s), wrap, wheel_outside: false, is_modal: true, transition: None }
     }
 
     /// Creates a non-modal dismissal: mounts an outside-press scrim and attaches
@@ -86,6 +87,7 @@ impl Dismiss {
             wrap: Box::new(move |e: El| e.on_escape_handler(on_dismiss)),
             wheel_outside: false,
             is_modal: false,
+            transition: None,
         }
     }
 
@@ -110,6 +112,7 @@ impl Dismiss {
             wrap: Box::new(std::convert::identity),
             wheel_outside: false,
             is_modal: false,
+            transition: None,
         }
     }
 
@@ -125,6 +128,7 @@ impl Dismiss {
             wrap: Box::new(move |e: El| e.on_escape_handler(on_dismiss)),
             wheel_outside: false,
             is_modal: false,
+            transition: None,
         }
     }
 
@@ -133,6 +137,20 @@ impl Dismiss {
     /// on the scrim for non-modal surfaces).
     pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
         self.wheel_outside = enabled;
+        self
+    }
+
+    /// Sets an enter/exit [`Transition`] on the mounted outside-press scrim (no-op for
+    /// Escape-only dismissal without a scrim).
+    pub fn transition(mut self, transition: Transition) -> Self {
+        self.transition = Some(transition);
+        self
+    }
+
+    pub(crate) fn transition_if_unset(mut self, transition: Transition) -> Self {
+        if self.transition.is_none() {
+            self.transition = Some(transition);
+        }
         self
     }
 
@@ -158,6 +176,9 @@ impl Dismiss {
                 if self.wheel_outside {
                     s = s.wheel_dismiss_below(true);
                 }
+            }
+            if let Some(t) = self.transition {
+                s = s.transition(t);
             }
             layer.push(s);
         }
@@ -186,3 +207,7 @@ pub fn modal_dismiss_tx<S: 'static>(
 pub fn modal_dismiss_handler(scrim_key: impl Into<String>, on_dismiss: TxHandler) -> Dismiss {
     Dismiss::modal_handler(scrim_key, on_dismiss)
 }
+
+#[cfg(test)]
+#[path = "dismiss_tests.rs"]
+mod tests;

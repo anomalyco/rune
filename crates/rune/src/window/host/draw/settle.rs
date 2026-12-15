@@ -274,9 +274,9 @@ impl WindowFrame<'_> {
             self.host.after_presented.rearm_drawable(seq);
         }
         let after_ids = if self.state.hidden {
-            Vec::new()
+            crate::frame::after_presented::InlineU64s::new()
         } else {
-            self.host.app.rt_mut().take_after_presented()
+            self.host.app.rt_mut().take_after_presented_inline()
         };
         if !after_ids.is_empty() {
             let wait = {
@@ -315,12 +315,12 @@ impl WindowFrame<'_> {
                     crate::frame::after_presented::WaitKind::NextTurn { ready: false }
                 }
             };
-            self.host.record_window_presented(after_ids, Some(wait));
+            self.host.record_window_presented_inline(after_ids, Some(wait));
         }
         if let (Some(frame_seq), Some(drawable_seq)) = (frame_seq, drawable) {
             #[cfg(target_os = "macos")]
             {
-                let mut comps = Vec::new();
+                let mut comps = self.host.after_presented.take_outcomes_scratch();
                 self.host.frame_presented.push_and_drain_with(
                     drawable_seq,
                     frame_seq,
@@ -329,6 +329,7 @@ impl WindowFrame<'_> {
                     },
                 );
                 self.host.apply_drawable_after_presented(&comps);
+                self.host.after_presented.recycle_outcomes_scratch(comps);
             }
             #[cfg(target_os = "windows")]
             self.host
@@ -636,7 +637,15 @@ impl Host {
     fn finish_macos_demote(&mut self, demote_to: Option<u32>, needs_retire: bool, can_demote: bool) {
         let Some(mut policy) = self.win.as_ref().map(|l| l.native.launch_drawables) else { return };
         finish_demote_step(&mut policy, demote_to, needs_retire, can_demote, |op| match op {
-            DemoteOp::ApplyLatency(latency) => self.try_apply_frame_latency(latency),
+            DemoteOp::ApplyLatency(latency) => {
+                let applied = self.try_apply_frame_latency(latency);
+                if applied && latency == 1 && self.rest == crate::window::Rest::Idle
+                    && let Some(l) = self.win.as_mut()
+                {
+                    l.native.demote_expose.arm(crate::time::now());
+                }
+                applied
+            }
             DemoteOp::RetireNowIsIdle => {
                 if let Some((gpu, _)) = self.gpu.as_ref() {
                     self.retire.retire_now(gpu, crate::time::now());
