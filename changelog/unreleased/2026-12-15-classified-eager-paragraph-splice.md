@@ -1,0 +1,1 @@
+- Keep medium multi-line wrapped pastes (`28..=64` line breaks, `<= 16 KiB`) on the O(dirty) incremental paragraph splice path when classification proves no pasted line qualifies for lazy deferral, avoiding full-document paragraph table rebuilds while preserving lazy deferral for unwrapped ASCII pastes and BiDi tail flips.
