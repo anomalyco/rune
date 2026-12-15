@@ -61,18 +61,35 @@ pub fn install() {
 #[doc(hidden)]
 pub fn install() {}
 
-/// Appends OS/browser dictionary word boundaries strictly inside `text` (ascending byte offsets)
-/// for a single dictionary language (`th`, `lo`, `km`, `my`, `ja`).
+/// Appends OS/browser or ICU4X dictionary word boundaries strictly inside `text` (ascending byte
+/// offsets) for a single dictionary language (`th`, `lo`, `km`, `my`, `ja`). Returns `true`
+/// when a dictionary backend handled the run.
 #[allow(unused_variables)]
-pub(crate) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) {
+pub(crate) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) -> bool {
     #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
-    win32::dictionary_words(text, language, out);
+    { win32::dictionary_words(text, language, out); return true; }
     #[cfg(all(target_vendor = "apple", not(feature = "segmenter-dictionaries")))]
-    macos::dictionary_words(text, language, out);
+    { macos::dictionary_words(text, language, out); return true; }
     #[cfg(all(target_os = "linux", not(feature = "segmenter-dictionaries")))]
-    unix::dictionary_words(text, language, out);
+    { unix::dictionary_words(text, language, out); return true; }
     #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-    web::dictionary_words(text, language, out);
+    { web::dictionary_words(text, language, out); return true; }
+    #[cfg(not(any(
+        all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"),
+        all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser"), not(feature = "segmenter-dictionaries")),
+        all(
+            any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
+            not(feature = "segmenter-dictionaries"),
+        ),
+    )))]
+    {
+        use icu_segmenter::{WordSegmenter, options::WordBreakInvariantOptions};
+        let seg = WordSegmenter::new_dictionary(WordBreakInvariantOptions::default());
+        out.extend(seg.segment_str(text).filter(|&b| b > 0 && b < text.len()));
+        return true;
+    }
+    #[allow(unreachable_code)]
+    false
 }
 
 /// Where each of `text`'s words ends, in order, the last at `text.len()` (empty for empty `text`):

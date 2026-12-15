@@ -483,8 +483,9 @@ fn itemize_segments(text: &str, analysis: &Analysis, flattened: &FlattenedSpans<
     if analysis.is_plain_ascii && analysis.bidi_levels().is_empty() && analysis.paragraph_level().is_ltr()
         && !flattened.has_multiple_styles && inline_boxes.is_empty()
     {
+        let style_index = flattened.runs.first().map_or(0, |r| r.style_index);
         return vec![ItemizedSegment {
-            byte_range: 0..text.len(), char_range: 0..char_count, style_index: 0,
+            byte_range: 0..text.len(), char_range: 0..char_count, style_index,
             script: Script::from_bytes(*b"Latn"), bidi_level: BidiLevel::new(0),
         }];
     }

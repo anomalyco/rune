@@ -219,11 +219,24 @@ pub struct ShapedParagraph {
     pub normalized_coords: Box<[i16]>,
     pub span_metrics: Box<[SpanStyleMetrics]>,
     pub span_flags: Box<[u8]>,
-    /// Empty when every cluster in every run shares its run's `span_id`; otherwise 1:1 with `clusters`.
-    pub cluster_span_ids: Box<[u32]>,
-    /// Non-empty when a multi-grapheme ligature cluster spans >1 grapheme; stores exact unsplit
-    /// atom advance for cluster `0` of each ligature so line totals have 0-ULP drift.
+    /// Maps dense `style_index` -> caller-supplied `SpanInput::span_id`.
+    pub style_span_ids: Box<[u32]>,
+    /// Dense primary `style_index` per run (parallel to `runs`).
+    pub run_style_indices: Box<[u32]>,
+    /// Empty when every cluster in every run shares its run's `style_index`; otherwise dense `style_index` 1:1 with `clusters`.
+    pub cluster_style_indices: Box<[u32]>,
+    /// Exact unsplit atom advance for cluster `0` of each multi-grapheme ligature.
     pub ligature_advances: Box<[(u32, f32)]>,
+    /// Lossless overflow table for clusters with `byte_len >= u16::MAX` (`(cluster_idx, byte_len)`).
+    pub large_cluster_byte_lens: Box<[(u32, u32)]>,
+    /// Lossless overflow table for non-inline clusters with `glyph_len >= u8::MAX` (`(cluster_idx, glyph_len)`).
+    pub large_cluster_glyph_lens: Box<[(u32, u32)]>,
+    /// Lossless overflow table for runs whose coords start/len exceed `u16::MAX` (`(run_idx, start, len)`).
+    pub large_run_coords: Box<[(u32, u32, u32)]>,
+    /// Per-paragraph `(byte_start, base_level)` when paragraphs differ in base direction.
+    pub para_base_levels: Box<[(u32, BidiLevel)]>,
+    /// Sorted cluster indices of non-whitespace UAX #9 L1-resettable chars (isolates, PDI, X9).
+    pub l1_resettable_clusters: Box<[u32]>,
     pub inline_boxes: Box<[ShapedInlineBox]>,
     pub logical_items: Box<[LogicalItem]>,
 }
@@ -234,18 +247,93 @@ const _: fn() = || {
 };
 
 impl ShapedParagraph {
-    /// Returns the `span_id` (style index) of cluster `cluster_idx` in `run`.
+    /// Returns the dense `style_index` of cluster `cluster_idx` in run `run_idx`.
     #[inline]
-    pub fn cluster_span_id(&self, run: &ShapedRun, cluster_idx: usize) -> u32 {
-        if self.cluster_span_ids.is_empty() {
-            run.span_id
+    pub fn cluster_style_index(&self, run_idx: usize, cluster_idx: usize) -> u32 {
+        if self.cluster_style_indices.is_empty() {
+            self.run_style_indices.get(run_idx).copied().unwrap_or(0)
         } else {
-            self.cluster_span_ids[cluster_idx]
+            self.cluster_style_indices[cluster_idx]
         }
     }
 
-    /// Returns the exact atom advance for an atom starting at `start` (ending at `end`, where
-    /// `start + 1..end` are `LIGATURE_CONT` clusters) with 0-ULP fidelity to `harfrust`.
+    /// Returns the caller-supplied `span_id` for dense `style_index`.
+    #[inline]
+    pub fn caller_span_id(&self, style_index: u32) -> u32 {
+        self.style_span_ids.get(style_index as usize).copied().unwrap_or(style_index)
+    }
+
+    /// Lossless UTF-8 byte length of cluster `cluster_idx`.
+    #[inline]
+    pub fn cluster_byte_len(&self, cluster_idx: usize) -> usize {
+        let raw = self.clusters[cluster_idx].byte_len;
+        if raw < u16::MAX {
+            usize::from(raw)
+        } else {
+            self.large_cluster_byte_lens
+                .binary_search_by_key(&(cluster_idx as u32), |&(c, _)| c)
+                .map_or(usize::from(raw), |p| self.large_cluster_byte_lens[p].1 as usize)
+        }
+    }
+
+    /// Lossless UTF-8 byte range of cluster `cluster_idx`.
+    #[inline]
+    pub fn cluster_byte_range(&self, cluster_idx: usize) -> Range<usize> {
+        let s = self.clusters[cluster_idx].byte_start as usize;
+        s..(s + self.cluster_byte_len(cluster_idx))
+    }
+
+    /// Lossless glyph count of cluster `cluster_idx`.
+    #[inline]
+    pub fn cluster_glyph_len(&self, cluster_idx: usize) -> usize {
+        let c = self.clusters[cluster_idx];
+        if c.is_inline_glyph() {
+            return 1;
+        }
+        let raw = c.glyph_len();
+        if raw < u8::MAX as usize {
+            raw
+        } else {
+            self.large_cluster_glyph_lens
+                .binary_search_by_key(&(cluster_idx as u32), |&(ci, _)| ci)
+                .map_or(raw, |p| self.large_cluster_glyph_lens[p].1 as usize)
+        }
+    }
+
+    /// Lossless normalized variation coordinates slice for run `run_idx`.
+    #[inline]
+    pub fn run_coords(&self, run_idx: usize) -> &[i16] {
+        let r = &self.runs[run_idx];
+        if r.coords_start < u16::MAX {
+            let s = usize::from(r.coords_start);
+            &self.normalized_coords[s..s + usize::from(r.coords_len)]
+        } else if let Ok(p) = self.large_run_coords.binary_search_by_key(&(run_idx as u32), |&(ri, _, _)| ri) {
+            let (_, s, l) = self.large_run_coords[p];
+            &self.normalized_coords[s as usize..(s + l) as usize]
+        } else {
+            &[]
+        }
+    }
+
+    /// Returns the UAX #9 base embedding level of the paragraph containing `byte_offset`.
+    #[inline]
+    pub fn paragraph_level_at_byte(&self, byte_offset: u32) -> BidiLevel {
+        if self.para_base_levels.is_empty() {
+            return self.base_level;
+        }
+        let idx = self.para_base_levels.partition_point(|&(b, _)| b <= byte_offset);
+        self.para_base_levels[idx.saturating_sub(1)].1
+    }
+
+    /// Whether cluster `cluster_idx` resets to the paragraph level under UAX #9 Rule L1.
+    #[inline]
+    pub fn is_l1_resettable(&self, cluster_idx: usize) -> bool {
+        self.clusters[cluster_idx].whitespace().is_whitespace()
+            || (!self.l1_resettable_clusters.is_empty()
+                && self.l1_resettable_clusters.binary_search(&(cluster_idx as u32)).is_ok())
+    }
+
+    /// Returns the exact atom advance for an atom starting at `start` (ending at `end`) with 0-ULP fidelity.
     #[inline]
     pub fn atom_raw_advance(&self, start: usize, end: usize) -> f32 {
         if end - start == 1 {
@@ -259,24 +347,24 @@ impl ShapedParagraph {
             c.advance
         } else {
             let gs = c.glyph_data as usize;
-            let gl = c.glyph_len();
+            let gl = self.cluster_glyph_len(start);
             self.glyphs[gs..gs + gl].iter().map(|g| g.advance).sum()
         }
     }
 
     #[inline]
-    pub fn span_text_wrap(&self, span_idx: u32) -> bool {
-        self.span_flags.get(span_idx as usize).copied().unwrap_or(SPAN_FLAG_TEXT_WRAP) & SPAN_FLAG_TEXT_WRAP != 0
+    pub fn span_text_wrap(&self, style_idx: u32) -> bool {
+        self.span_flags.get(style_idx as usize).copied().unwrap_or(SPAN_FLAG_TEXT_WRAP) & SPAN_FLAG_TEXT_WRAP != 0
     }
 
     #[inline]
-    pub fn span_overflow_wrap(&self, span_idx: u32) -> bool {
-        self.span_flags.get(span_idx as usize).copied().unwrap_or(0) & SPAN_FLAG_OVERFLOW_WRAP != 0
+    pub fn span_overflow_wrap(&self, style_idx: u32) -> bool {
+        self.span_flags.get(style_idx as usize).copied().unwrap_or(0) & SPAN_FLAG_OVERFLOW_WRAP != 0
     }
 
     #[inline]
-    pub fn span_preserve_ws(&self, span_idx: u32) -> bool {
-        self.span_flags.get(span_idx as usize).copied().unwrap_or(SPAN_FLAG_PRESERVE_WS) & SPAN_FLAG_PRESERVE_WS != 0
+    pub fn span_preserve_ws(&self, style_idx: u32) -> bool {
+        self.span_flags.get(style_idx as usize).copied().unwrap_or(SPAN_FLAG_PRESERVE_WS) & SPAN_FLAG_PRESERVE_WS != 0
     }
 
     /// Exact Rust heap bytes owned by this [`ShapedParagraph`] (excluding shared `FontBlob` bytes).
@@ -290,8 +378,15 @@ impl ShapedParagraph {
             + std::mem::size_of_val(&*self.normalized_coords)
             + std::mem::size_of_val(&*self.span_metrics)
             + std::mem::size_of_val(&*self.span_flags)
-            + std::mem::size_of_val(&*self.cluster_span_ids)
+            + std::mem::size_of_val(&*self.style_span_ids)
+            + std::mem::size_of_val(&*self.run_style_indices)
+            + std::mem::size_of_val(&*self.cluster_style_indices)
             + std::mem::size_of_val(&*self.ligature_advances)
+            + std::mem::size_of_val(&*self.large_cluster_byte_lens)
+            + std::mem::size_of_val(&*self.large_cluster_glyph_lens)
+            + std::mem::size_of_val(&*self.large_run_coords)
+            + std::mem::size_of_val(&*self.para_base_levels)
+            + std::mem::size_of_val(&*self.l1_resettable_clusters)
             + std::mem::size_of_val(&*self.inline_boxes)
             + std::mem::size_of_val(&*self.logical_items)
     }
@@ -303,6 +398,7 @@ pub struct ShapedParagraphBuilder {
     pub base_level: BidiLevel,
     pub quantize: bool,
     pub runs: Vec<ShapedRun>,
+    pub run_style_indices: Vec<u32>,
     pub clusters: Vec<ShapedCluster>,
     pub glyphs: Vec<Glyph>,
     pub faces: Vec<ShapedFace>,
@@ -310,9 +406,15 @@ pub struct ShapedParagraphBuilder {
     pub normalized_coords: Vec<i16>,
     pub span_metrics: Vec<SpanStyleMetrics>,
     pub span_flags: Vec<u8>,
-    pub cluster_span_ids: Vec<u32>,
+    pub style_span_ids: Vec<u32>,
+    pub cluster_style_indices: Vec<u32>,
     pub has_multi_span_cluster: bool,
     pub ligature_advances: Vec<(u32, f32)>,
+    pub large_cluster_byte_lens: Vec<(u32, u32)>,
+    pub large_cluster_glyph_lens: Vec<(u32, u32)>,
+    pub large_run_coords: Vec<(u32, u32, u32)>,
+    pub para_base_levels: Vec<(u32, BidiLevel)>,
+    pub l1_resettable_clusters: Vec<u32>,
 }
 
 impl ShapedParagraphBuilder {
@@ -322,6 +424,7 @@ impl ShapedParagraphBuilder {
             base_level,
             quantize,
             runs: Vec::new(),
+            run_style_indices: Vec::new(),
             clusters: Vec::new(),
             glyphs: Vec::new(),
             faces: Vec::new(),
@@ -329,9 +432,15 @@ impl ShapedParagraphBuilder {
             normalized_coords: Vec::new(),
             span_metrics: Vec::new(),
             span_flags: Vec::new(),
-            cluster_span_ids: Vec::new(),
+            style_span_ids: Vec::new(),
+            cluster_style_indices: Vec::new(),
             has_multi_span_cluster: false,
             ligature_advances: Vec::new(),
+            large_cluster_byte_lens: Vec::new(),
+            large_cluster_glyph_lens: Vec::new(),
+            large_run_coords: Vec::new(),
+            para_base_levels: Vec::new(),
+            l1_resettable_clusters: Vec::new(),
         }
     }
 
@@ -355,10 +464,16 @@ impl ShapedParagraphBuilder {
         id
     }
 
-    pub fn push_coords(&mut self, coords: &[harfrust::NormalizedCoord]) -> (u16, u16) {
-        let start = self.normalized_coords.len() as u16;
+    pub fn push_coords(&mut self, run_idx: u32, coords: &[harfrust::NormalizedCoord]) -> (u16, u16) {
+        let start = self.normalized_coords.len();
+        let len = coords.len();
         self.normalized_coords.extend(coords.iter().map(|c| c.to_bits()));
-        (start, coords.len() as u16)
+        if start < u16::MAX as usize && len <= u16::MAX as usize {
+            (start as u16, len as u16)
+        } else {
+            self.large_run_coords.push((run_idx, start as u32, len as u32));
+            (u16::MAX, 0)
+        }
     }
 
     /// Finalizes the builder, interleaving `inline_boxes` into `logical_items` in byte order.
@@ -368,7 +483,7 @@ impl ShapedParagraphBuilder {
 
         let mut box_iter = inline_boxes.iter().enumerate().peekable();
         for (run_idx, run) in self.runs.iter().enumerate() {
-            let prev_lvl = if run_idx > 0 { self.runs[run_idx - 1].bidi_level } else { BidiLevel::new(0) };
+            let prev_lvl = if run_idx > 0 { self.runs[run_idx - 1].bidi_level } else { self.base_level };
             while let Some(&(bi, ib)) = box_iter.peek() {
                 if ib.index <= run.byte_start as usize {
                     shaped_boxes.push(place_inline_box(*ib, prev_lvl, 0, &self.span_metrics, self.quantize));
@@ -380,14 +495,14 @@ impl ShapedParagraphBuilder {
             }
             logical_items.push(LogicalItem::TextRun(run_idx as u32));
         }
-        let last_lvl = self.runs.last().map_or(BidiLevel::new(0), |r| r.bidi_level);
+        let last_lvl = self.runs.last().map_or(self.base_level, |r| r.bidi_level);
         for (bi, ib) in box_iter {
             shaped_boxes.push(place_inline_box(*ib, last_lvl, 0, &self.span_metrics, self.quantize));
             logical_items.push(LogicalItem::InlineBox(bi as u32));
         }
 
-        let cluster_span_ids = if self.has_multi_span_cluster {
-            self.cluster_span_ids.into_boxed_slice()
+        let cluster_style_indices = if self.has_multi_span_cluster {
+            self.cluster_style_indices.into_boxed_slice()
         } else {
             Box::new([])
         };
@@ -404,8 +519,15 @@ impl ShapedParagraphBuilder {
             normalized_coords: self.normalized_coords.into_boxed_slice(),
             span_metrics: self.span_metrics.into_boxed_slice(),
             span_flags: self.span_flags.into_boxed_slice(),
-            cluster_span_ids,
+            style_span_ids: self.style_span_ids.into_boxed_slice(),
+            run_style_indices: self.run_style_indices.into_boxed_slice(),
+            cluster_style_indices,
             ligature_advances: self.ligature_advances.into_boxed_slice(),
+            large_cluster_byte_lens: self.large_cluster_byte_lens.into_boxed_slice(),
+            large_cluster_glyph_lens: self.large_cluster_glyph_lens.into_boxed_slice(),
+            large_run_coords: self.large_run_coords.into_boxed_slice(),
+            para_base_levels: self.para_base_levels.into_boxed_slice(),
+            l1_resettable_clusters: self.l1_resettable_clusters.into_boxed_slice(),
             inline_boxes: shaped_boxes.into_boxed_slice(),
             logical_items: logical_items.into_boxed_slice(),
         })

@@ -58,6 +58,7 @@ autohint-shaping = ["skrifa/autohint_shaping"]
 [dependencies]
 bytemuck = { workspace = true }
 harfrust = { workspace = true }
+icu_locale_core = { version = "2.4", default-features = false }
 icu_normalizer = { workspace = true }
 # Bidi classes for `Direction::Auto` (Parley already builds it, with its data).
 icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }

@@ -460,13 +460,30 @@ impl EmojiDFA {
 
     #[inline]
     pub fn step(&mut self, cat: EmojiSegmentationCategory) {
+        if matches!(self.state, EmojiState::Reject) {
+            return;
+        }
         let next = EmojiState::from_u8(DFA_TRANS[self.state as usize][cat as usize]);
+        self.state = next;
         if matches!(next, EmojiState::Reject) {
             return;
         }
         self.states_seen |= 1 << (next as u8);
         self.cats_seen |= 1 << (cat as u8);
-        self.state = next;
+    }
+
+    #[inline]
+    const fn is_accepting(self) -> bool {
+        matches!(
+            self.state,
+            EmojiState::Terminal
+                | EmojiState::Emoji
+                | EmojiState::EmojiModifierBase
+                | EmojiState::OptionalZwj
+                | EmojiState::KeycapVs
+                | EmojiState::TagBase
+                | EmojiState::RegionalIndicator
+        )
     }
 
     #[inline]
@@ -483,18 +500,28 @@ impl EmojiDFA {
     #[inline]
     pub const fn presentation_style(self, leading_emoji_pres: bool) -> EmojiPresentationStyle {
         use EmojiSegmentationCategory as C;
+        if matches!(self.state, EmojiState::Reject) {
+            return if leading_emoji_pres {
+                EmojiPresentationStyle::Emoji
+            } else {
+                EmojiPresentationStyle::Text
+            };
+        }
         if self.has_cat(C::Vs15) {
             return EmojiPresentationStyle::Text;
         }
         if self.has_cat(C::Vs16) {
             return EmojiPresentationStyle::Emoji;
         }
-        let is_compound = self.has_cat(C::Zwj)
-            || (self.has_cat(C::TagBase) && self.has_cat(C::TagEnd))
-            || (self.has_state(EmojiState::RegionalIndicator)
-                && self.has_state(EmojiState::Terminal))
-            || (self.has_cat(C::EmojiModifierBase) && self.has_cat(C::EmojiModifier))
-            || self.has_cat(C::KeycapEnd);
+        // Only treat compound sequences (ZWJ, tag, flag, modifier, keycap) as emoji when the DFA
+        // ended in an accepting state (e.g., an incomplete trailing ZWJ ends in `EmojiState::Zwj`).
+        let is_compound = self.is_accepting()
+            && (self.has_cat(C::Zwj)
+                || (self.has_cat(C::TagBase) && self.has_cat(C::TagEnd))
+                || (self.has_state(EmojiState::RegionalIndicator)
+                    && self.has_state(EmojiState::Terminal))
+                || (self.has_cat(C::EmojiModifierBase) && self.has_cat(C::EmojiModifier))
+                || self.has_cat(C::KeycapEnd));
         if is_compound || leading_emoji_pres {
             EmojiPresentationStyle::Emoji
         } else {

@@ -1,14 +1,15 @@
 //! Horizontal line alignment (`Start`, `End`, `Left`, `Center`, `Right`, `Justify`),
-//! CSS Text 4 hanging trailing whitespace, and `rune-justify` total-fit planning over [`ShapedParagraph`].
+//! line-local UAX #9 Rule L1, CSS Text 4 hanging trailing whitespace, and `rune-justify`
+//! total-fit planning over [`ShapedParagraph`].
 
 #![forbid(unsafe_code)]
 
 use rune_core::fx::FxHashMap;
 
-use super::{LineExtra, LineRecord, PendingItem};
 use super::super::shaped::{LogicalItem, ShapedParagraph};
 use super::super::unicode::Whitespace;
-use super::super::{Alignment, AlignmentOptions, BreakReason};
+use super::super::{Alignment, AlignmentOptions, BidiLevel, BreakReason};
+use super::{LineExtra, LineRecord, PendingItem};
 
 /// Configuration for `rune-justify` total-fit paragraph justification.
 #[derive(Clone, Copy, Debug)]
@@ -127,11 +128,18 @@ impl FitBuilder {
         if self.gap.1 > 0 { self.p.push_gap(self.gap.0, self.gap.1); self.gap = (0.0, 0); }
     }
     fn finish(mut self, para_idx: usize, room_for: &impl Fn(usize, bool) -> Option<f32>, out: &mut FxHashMap<(usize, usize), FitLine>) {
+        // Only attach trailing spaces to a word if no words were pushed yet (all-space paragraph);
+        // after a real word ("word " / "hello   "), trailing spaces hang and must NOT emit an
+        // ungapped trailing word without a preceding `push_gap`.
         if self.gap.1 > 0 {
-            let (w, count) = std::mem::take(&mut self.gap);
-            let word = self.word.get_or_insert((0.0, 0.0, 0));
-            word.0 += w;
-            word.2 += count;
+            if self.word.is_some() || self.p.is_empty() {
+                let (w, count) = std::mem::take(&mut self.gap);
+                let word = self.word.get_or_insert((0.0, 0.0, 0));
+                word.0 += w;
+                word.2 += count;
+            } else {
+                self.gap = (0.0, 0);
+            }
         }
         self.flush_word();
         if self.p.is_empty() { return; }
@@ -152,10 +160,67 @@ impl FitBuilder {
     }
 }
 
+/// Applies line-local UAX #9 Rule L1 on `logical_items` BEFORE L2 visual reordering: resets
+/// trailing whitespace, isolate initiators, and PDIs at the end of a wrapped line to `para_level`.
+/// Returns `true` if any item's bidi level changed or is non-zero.
+pub(super) fn apply_line_l1(
+    shaped: &ShapedParagraph,
+    logical_items: &mut Vec<PendingItem>,
+    para_level: BidiLevel,
+) -> bool {
+    let mut split_at: Option<(usize, u32)> = None;
+    let mut i = logical_items.len();
+    while i > 0 {
+        i -= 1;
+        match logical_items[i] {
+            PendingItem::Box { .. } => break,
+            PendingItem::Text { cluster_start, cluster_end, bidi_level, .. } => {
+                let mut first_trailing = cluster_end;
+                while first_trailing > cluster_start {
+                    let prev = first_trailing - 1;
+                    if shaped.is_l1_resettable(prev as usize) {
+                        first_trailing = prev;
+                    } else {
+                        break;
+                    }
+                }
+                if first_trailing == cluster_end {
+                    break;
+                }
+                if first_trailing == cluster_start {
+                    if bidi_level != para_level {
+                        if let PendingItem::Text { bidi_level: ref mut lvl, .. } = logical_items[i] {
+                            *lvl = para_level;
+                        }
+                    }
+                } else {
+                    if bidi_level != para_level {
+                        split_at = Some((i, first_trailing));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if let Some((idx, split_cluster)) = split_at {
+        if let PendingItem::Text { run_idx, cluster_start, cluster_end, bidi_level } = logical_items[idx] {
+            logical_items[idx] = PendingItem::Text { run_idx, cluster_start, cluster_end: split_cluster, bidi_level };
+            logical_items.insert(
+                idx + 1,
+                PendingItem::Text { run_idx, cluster_start: split_cluster, cluster_end, bidi_level: para_level },
+            );
+        }
+    }
+    logical_items.iter().any(|it| match *it {
+        PendingItem::Text { bidi_level, .. } | PendingItem::Box { bidi_level, .. } => bidi_level.to_u8() != 0,
+    })
+}
+
 /// Computes trailing hanging whitespace advance, justification end cluster, and hanging separator count.
 pub(super) fn compute_hanging_whitespace(
     shaped: &ShapedParagraph,
     logical_items: &[PendingItem],
+    para_level: BidiLevel,
     overflow: f32,
 ) -> (f32, u32, u32) {
     let (mut hanging, mut justify_end, mut hanging_gaps) = (0.0_f32, u32::MAX, 0_u32);
@@ -165,8 +230,7 @@ pub(super) fn compute_hanging_whitespace(
         match item {
             PendingItem::Box { .. } => break,
             PendingItem::Text { run_idx, cluster_start, cluster_end, bidi_level } => {
-                if bidi_level != shaped.base_level { break; }
-                let run = &shaped.runs[run_idx as usize];
+                if bidi_level != para_level { break; }
                 let mut ci = cluster_end as usize;
                 while ci > cluster_start as usize {
                     let atom_end = ci;
@@ -181,8 +245,8 @@ pub(super) fn compute_hanging_whitespace(
                     if !hangs { break 'outer; }
                     let adv = shaped.atom_raw_advance(ci, atom_end);
                     if in_cond_suffix && ws != Whitespace::Newline {
-                        let span_id = shaped.cluster_span_id(run, ci);
-                        if shaped.span_preserve_ws(span_id) {
+                        let style_idx = shaped.cluster_style_index(run_idx as usize, ci);
+                        if shaped.span_preserve_ws(style_idx) {
                             *cond_adv.get_or_insert(0.0) += adv;
                         } else {
                             in_cond_suffix = false;
@@ -214,16 +278,21 @@ pub(super) fn slice_advance(shaped: &ShapedParagraph, start: usize, end: usize) 
     sum
 }
 
-/// Applies horizontal alignment matching `parley::layout::alignment::align` bit-for-bit.
+/// Applies horizontal alignment matching `parley::layout::alignment::align` bit-for-bit,
+/// using per-paragraph RTL direction and keeping `line_extras` strictly sorted by `line_index`.
 pub fn align_lines(
+    shaped: &ShapedParagraph,
     lines: &mut [LineRecord],
+    line_byte_ranges: &[(u32, u32)],
     line_extras: &mut Vec<LineExtra>,
     default_line_width: f32,
-    is_rtl: bool,
     alignment: Alignment,
     options: AlignmentOptions,
 ) {
+    let mut appended_unsorted = false;
     for (line_idx, line) in lines.iter_mut().enumerate() {
+        let line_byte_start = line_byte_ranges.get(line_idx).map_or(0, |&(s, _)| s);
+        let is_rtl = shaped.paragraph_level_at_byte(line_byte_start).is_rtl();
         let extra_pos = line.extra_pos(line_idx as u32, line_extras);
         let (indent, hanging, line_width, num_gaps) = if let Some(ep) = extra_pos {
             let ex = &line_extras[ep];
@@ -267,6 +336,7 @@ pub fn align_lines(
             line_extras[ep].offset = offset;
             line_extras[ep].justify_per_gap = justify_per_gap;
         } else if offset != 0.0 || justify_per_gap != 0.0 {
+            let prev_last = line_extras.last().map(|e| e.line_index);
             let idx = line_extras.len();
             line_extras.push(LineExtra {
                 line_index: line_idx as u32, offset, indent: 0.0, hanging_advance: 0.0,
@@ -275,6 +345,15 @@ pub fn align_lines(
                 justify_per_gap, justify_end_cluster: u32::MAX, num_justify_gaps: 0,
             });
             line.set_extra_index(idx);
+            if prev_last.is_some_and(|p| p > line_idx as u32) {
+                appended_unsorted = true;
+            }
+        }
+    }
+    if appended_unsorted {
+        line_extras.sort_unstable_by_key(|e| e.line_index);
+        for (pos, ex) in line_extras.iter().enumerate() {
+            lines[ex.line_index as usize].set_extra_index(pos);
         }
     }
 }

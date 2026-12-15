@@ -245,6 +245,7 @@ pub fn finalize_span_metrics(
 ) {
     let mut out_metrics = Vec::with_capacity(flattened.styles.len());
     let mut out_flags = Vec::with_capacity(flattened.styles.len());
+    let mut out_span_ids = Vec::with_capacity(flattened.styles.len());
 
     let mut root_x_height = 0.0_f32;
     let mut root_ascent = 0.0_f32;
@@ -317,9 +318,11 @@ pub fn finalize_span_metrics(
             _ => {}
         }
         out_flags.push(flags);
+        out_span_ids.push(style.span_id);
     }
     builder.span_metrics = out_metrics;
     builder.span_flags = out_flags;
+    builder.style_span_ids = out_span_ids;
 }
 
 fn first_available_font_metrics(

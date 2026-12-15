@@ -440,9 +440,8 @@ impl EngineScratch {
         quantize: bool,
         collection: &FontCollection,
     ) -> Arc<ShapedParagraph> {
-        let shape_text = if text.is_empty() && inline_boxes.is_empty() { " " } else { text };
         self.analyzer.analyze(
-            shape_text,
+            text,
             base_direction,
             mode,
             line_break,
@@ -450,7 +449,7 @@ impl EngineScratch {
             &mut self.analysis,
         );
         let flattened = spans::flatten_spans(
-            shape_text,
+            text,
             default_span,
             override_spans,
             &mut self.span_scratch,
@@ -460,14 +459,37 @@ impl EngineScratch {
             self.analysis.paragraph_level(),
             quantize,
         );
-        self.shaper.shape_into(
-            shape_text,
-            &self.analysis,
-            &flattened,
-            inline_boxes,
-            collection,
-            &mut builder,
-        );
+        if !self.analysis.para_levels.is_empty() {
+            // Convert per-paragraph char starts to byte offsets for O(log P) lookup in Stage 2.
+            let mut char_to_byte = Vec::with_capacity(self.analysis.para_levels.len());
+            let mut cur_ci = 0_usize;
+            let mut iter = text.char_indices();
+            for &(target_ci, lvl) in &self.analysis.para_levels {
+                let mut byte_pos = text.len();
+                while cur_ci <= target_ci as usize {
+                    if let Some((bi, _)) = iter.next() {
+                        if cur_ci == target_ci as usize {
+                            byte_pos = bi;
+                        }
+                        cur_ci += 1;
+                    } else {
+                        break;
+                    }
+                }
+                char_to_byte.push((byte_pos as u32, lvl));
+            }
+            builder.para_base_levels = char_to_byte;
+        }
+        if !text.is_empty() {
+            self.shaper.shape_into(
+                text,
+                &self.analysis,
+                &flattened,
+                inline_boxes,
+                collection,
+                &mut builder,
+            );
+        }
         spans::finalize_span_metrics(&flattened, collection, &mut builder, quantize);
         builder.finish(inline_boxes)
     }
@@ -479,5 +501,16 @@ impl EngineScratch {
         params: &BreakParams<'_>,
     ) -> Rc<BrokenParagraph> {
         breaker::break_paragraph(shaped, params, &mut self.breaker_scratch)
+    }
+
+    /// Re-breaks `shaped` directly into an existing `BrokenParagraph`, reusing all `Vec`
+    /// capacities with zero heap allocations once warm.
+    pub fn rebreak_into(
+        &mut self,
+        target: &mut BrokenParagraph,
+        shaped: Arc<ShapedParagraph>,
+        params: &BreakParams<'_>,
+    ) {
+        target.rebreak_into(shaped, params, &mut self.breaker_scratch);
     }
 }

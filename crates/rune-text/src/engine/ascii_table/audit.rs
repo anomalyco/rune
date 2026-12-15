@@ -82,8 +82,8 @@ pub(super) fn audit_legacy_kern_pairs(font: &FontRef<'_>, slot_gid: &[GlyphId16;
 pub(super) fn active_feature_tags(user_features: &[harfrust::Feature]) -> Vec<Tag> {
     let mut tags: Vec<Tag> = [
         b"abvm", b"blwm", b"calt", b"ccmp", b"clig", b"curs", b"dist", b"kern", b"liga", b"locl",
-        b"ltra", b"ltrm", b"mark", b"mkmk", b"rand", b"rclt", b"rlig", b"rvrn", b"Harf", b"HARF",
-        b"Buzz", b"BUZZ",
+        b"ltra", b"ltrm", b"mark", b"mkmk", b"rand", b"rclt", b"rlig", b"rvrn", b"trak", b"Harf",
+        b"HARF", b"Buzz", b"BUZZ",
     ].into_iter().map(Tag::new).collect();
     for feat in user_features {
         if feat.value != 0 {
@@ -115,14 +115,14 @@ fn lang_sys_lookups(lang_sys: &LangSys<'_>, fl: &FeatureList<'_>, active_tags: &
     let (fl_data, records) = (fl.offset_data(), fl.feature_records());
     let mut lookups = Vec::new();
     let (mut has_optional_kern, mut has_any_kern, mut has_rvrn_lookups) = (false, false, false);
-    let (kern_tag, rvrn_tag) = (Tag::new(b"kern"), Tag::new(b"rvrn"));
+    let (kern_tag, rvrn_tag, trak_tag) = (Tag::new(b"kern"), Tag::new(b"rvrn"), Tag::new(b"trak"));
     let mut add = |fi: u16, req: bool| -> Option<()> {
         let rec = records.get(usize::from(fi))?;
         let tag = rec.feature_tag();
         if !req && !active_tags.contains(&tag) { return Some(()); }
         if tag == kern_tag { has_any_kern = true; if !req { has_optional_kern = true; } }
         let indices = rec.feature(fl_data).ok()?.lookup_list_indices();
-        if tag == rvrn_tag && !indices.is_empty() { has_rvrn_lookups = true; }
+        if (tag == rvrn_tag || tag == trak_tag) && !indices.is_empty() { has_rvrn_lookups = true; }
         lookups.extend(indices.iter().map(|i| i.get()));
         Some(())
     };
@@ -511,7 +511,11 @@ pub(super) fn audit_gpos(
     let Some(script) = select_latin(&gpos.script_list().ok()?)? else { return Some((false, false)) };
     let (fl, ll) = (gpos.feature_list().ok()?, gpos.lookup_list().ok()?);
     let dflt = match select_default_lang_sys(&script)? {
-        Some(ls) => lang_sys_lookups(&ls, &fl, active_tags)?,
+        Some(ls) => {
+            let res = lang_sys_lookups(&ls, &fl, active_tags)?;
+            if res.has_rvrn_lookups { return None; }
+            res
+        }
         None => LangSysResult { lookups: Vec::new(), has_optional_kern: false, has_any_kern: false, has_rvrn_lookups: false },
     };
     let lookups = ll.lookups();

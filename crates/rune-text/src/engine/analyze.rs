@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use icu_locale_core::{LanguageIdentifier, langid};
 use icu_properties::props::{GeneralCategory, Script as IcuScript};
 use icu_segmenter::options::{
     LineBreakOptions, LineBreakStrictness as IcuStrictness,
@@ -78,6 +79,8 @@ pub struct Analysis {
     pub info: Vec<CharInfo>,
     pub levels: Vec<BidiLevel>,
     pub paragraph_level: BidiLevel,
+    /// Per-paragraph `(char_start, base_level)` when paragraphs differ in base direction.
+    pub para_levels: Vec<(u32, BidiLevel)>,
     pub is_plain_ascii: bool,
 }
 
@@ -86,6 +89,7 @@ impl Analysis {
         self.info.clear();
         self.levels.clear();
         self.paragraph_level = BidiLevel::new(0);
+        self.para_levels.clear();
         self.is_plain_ascii = false;
     }
     #[inline] pub fn char_info(&self) -> &[CharInfo] { &self.info }
@@ -310,6 +314,7 @@ impl Analyzer {
         if !byte_order_ltr && (needs_bidi || base_dir == BaseDirection::Rtl) {
             self.bidi.resolve(text.chars().map(|ch| (ch, data.bidi_class(ch), data.bracket(ch))), base_dir, false);
             std::mem::swap(&mut out.levels, &mut self.bidi.levels);
+            std::mem::swap(&mut out.para_levels, &mut self.bidi.para_base_levels);
             out.paragraph_level = self.bidi.base_level();
         }
     }
@@ -320,8 +325,8 @@ fn push_dict_run(text: &str, start: usize, end: usize, lang: &'static str, sa: b
     let run = &text[start..end];
     if run.chars().nth(1).is_none() { return; }
     scratch.clear();
-    crate::segmenter::dictionary_words(run, lang, scratch);
-    if scratch.is_empty() { return; }
+    let handled = crate::segmenter::dictionary_words(run, lang, scratch);
+    if !handled || scratch.is_empty() { return; }
     for &b in scratch.iter() {
         if b > 0 && b < run.len() && run.is_char_boundary(b) {
             bounds.push(start + b);
@@ -442,10 +447,32 @@ const fn grapheme_segmenter() -> GraphemeClusterSegmenterBorrowed<'static> {
 
 #[inline]
 const fn word_segmenter() -> WordSegmenterBorrowed<'static> {
-    WordSegmenter::new_for_non_complex_scripts(WordBreakInvariantOptions::default())
+    #[cfg(not(any(
+        all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"),
+        all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser"), not(feature = "segmenter-dictionaries")),
+        all(
+            any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
+            not(feature = "segmenter-dictionaries"),
+        ),
+    )))]
+    {
+        return WordSegmenter::new_dictionary(WordBreakInvariantOptions::default());
+    }
+    #[cfg(any(
+        all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"),
+        all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser"), not(feature = "segmenter-dictionaries")),
+        all(
+            any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
+            not(feature = "segmenter-dictionaries"),
+        ),
+    ))]
+    {
+        WordSegmenter::new_for_non_complex_scripts(WordBreakInvariantOptions::default())
+    }
 }
 
-const fn line_segmenter(cfg: LineBreakConfig) -> LineSegmenterBorrowed<'static> {
+fn line_segmenter(cfg: LineBreakConfig) -> LineSegmenterBorrowed<'static> {
+    static JA: LanguageIdentifier = langid!("ja");
     let mut opts = LineBreakOptions::default();
     opts.strictness = Some(match cfg.strictness {
         LineBreakStrictness::Strict => IcuStrictness::Strict,
@@ -457,5 +484,27 @@ const fn line_segmenter(cfg: LineBreakConfig) -> LineSegmenterBorrowed<'static> 
         WordBreakMode::KeepAll => IcuWordOption::KeepAll,
         WordBreakMode::Normal => IcuWordOption::Normal,
     });
-    LineSegmenter::new_for_non_complex_scripts(opts)
+    opts.content_locale = cfg.is_cj.then_some(&JA);
+    #[cfg(not(any(
+        all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"),
+        all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser"), not(feature = "segmenter-dictionaries")),
+        all(
+            any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
+            not(feature = "segmenter-dictionaries"),
+        ),
+    )))]
+    {
+        return LineSegmenter::new_dictionary(opts);
+    }
+    #[cfg(any(
+        all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"),
+        all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser"), not(feature = "segmenter-dictionaries")),
+        all(
+            any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
+            not(feature = "segmenter-dictionaries"),
+        ),
+    ))]
+    {
+        LineSegmenter::new_for_non_complex_scripts(opts)
+    }
 }

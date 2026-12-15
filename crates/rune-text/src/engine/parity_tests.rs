@@ -567,3 +567,220 @@ fn parity_zero_clone_rebreak_y_frac_ascii_fast_path_and_total_fit() {
     );
     assert!(rebreak_us < 2_000_000, "200 zero-clone rebreaks took {rebreak_us}us");
 }
+
+#[test]
+fn parity_crlf_combining_full_override_multispan_and_spacing() {
+    let mut h = ParityHarness::new();
+
+    // 1. CRLF ("a\r\nb") must ALWAYS produce 1 explicit break (2 lines) on BOTH HarfRust and ASCII fast path.
+    for fast in [false, true] {
+        h.scratch.shaper.ascii_fast_path = fast;
+        let e_crlf = h.build_engine(
+            "a\r\nb", h.inter_id, 14.0, 400.0, LineHeight::Absolute(20.0),
+            0.0, 0.0, BaseDirection::Ltr, AnalysisMode::default(), &[], false, &[],
+            None, Alignment::Start, AlignmentOptions::default(), 0.0, true,
+        );
+        assert_eq!(e_crlf.line_count(), 2, "CRLF must emit 2 lines (fast={fast})");
+        assert_eq!(e_crlf.line(0).unwrap().break_reason(), BreakReason::Explicit);
+        assert_eq!(e_crlf.line(0).unwrap().text_range(), 0..3);
+        assert_eq!(e_crlf.line(1).unwrap().text_range(), 3..4);
+    }
+    h.scratch.shaper.ascii_fast_path = true;
+
+    // 2. Base + combining mark ("e\u{0301}e\u{0301}") must stay merged per UAX #29 grapheme and never split under wrap_anywhere.
+    let comb = "e\u{0301}e\u{0301}";
+    let e_comb = h.build_engine(
+        comb, h.inter_id, 14.0, 400.0, LineHeight::Absolute(20.0),
+        0.0, 0.0, BaseDirection::Ltr, AnalysisMode::default(), &[], true, &[],
+        Some(1.0), Alignment::Start, AlignmentOptions::default(), 0.0, true,
+    );
+    assert_eq!(e_comb.shaped.clusters.len(), 2, "each base+combining mark must be 1 cluster");
+    assert_eq!(e_comb.line_count(), 2, "emergency wrap breaks between graphemes, never inside one");
+    assert_eq!(e_comb.line(0).unwrap().text_range(), 0..3);
+    assert_eq!(e_comb.line(1).unwrap().text_range(), 3..6);
+
+    // 3. Full-range ASCII font-size override renders at overridden 24px (not default 14px).
+    let sample = "Override size 24";
+    let base_span = SpanInput::plain(FamilyStack::from_slice(&[h.inter_id]), 14.0);
+    let mut ov_span = SpanInput::plain(FamilyStack::from_slice(&[h.inter_id]), 24.0);
+    ov_span.range = 0..sample.len();
+    ov_span.span_id = 77;
+    let shaped_ov = h.scratch.shape_paragraph(
+        sample, &base_span, &[ov_span], &[], &[], BaseDirection::Ltr, AnalysisMode::default(),
+        LineBreakConfig::default(), true, &h.collection,
+    );
+    let broken_ov = h.scratch.break_paragraph(shaped_ov, &BreakParams::default());
+    let p_24 = h.build_parley(
+        sample, "Inter", 24.0, 400.0, PLineHeight::MetricsRelative(1.0),
+        0.0, 0.0, PDir::Ltr, false, false, &[], None, PAlign::Start, PAlignOpts::default(), 0.0, true,
+    );
+    assert_f32_0ulp("full-range override width matches 24px", broken_ov.width, p_24.width());
+    assert_eq!(broken_ov.line(0).unwrap().runs().next().unwrap().span_id(), 77);
+
+    // 4. Multi-style single shaped run preserves distinct caller span_ids (10, 20) & baseline_shift!
+    let ms_text = "HelloWorld";
+    let mut s0 = SpanInput::plain(FamilyStack::from_slice(&[h.inter_id]), 16.0);
+    s0.span_id = 10;
+    let mut s1 = SpanInput::plain(FamilyStack::from_slice(&[h.inter_id]), 16.0);
+    s1.range = 5..10;
+    s1.span_id = 20;
+    s1.vertical_align.shift = super::BaselineShift::Super;
+    let shaped_ms = h.scratch.shape_paragraph(
+        ms_text, &s0, &[s1], &[], &[], BaseDirection::Ltr, AnalysisMode::default(),
+        LineBreakConfig::default(), true, &h.collection,
+    );
+    let broken_ms = h.scratch.break_paragraph(shaped_ms, &BreakParams::default());
+    let runs: Vec<_> = broken_ms.line(0).unwrap().runs().collect();
+    assert_eq!(runs.len(), 2, "multi-style shaped run splits into 2 GlyphRunViews");
+    assert_eq!(runs[0].span_id(), 10);
+    assert_eq!(runs[1].span_id(), 20);
+    assert!(runs[1].baseline() < runs[0].baseline(), "Super span must shift baseline upward");
+
+    // 5. Non-inline multi-glyph cluster with letter_spacing: glyph advances sum to measured width bit-for-bit!
+    let e_spaced = h.build_engine(
+        "a\u{0301}b", h.inter_id, 16.0, 400.0, LineHeight::Absolute(22.0),
+        3.0, 0.0, BaseDirection::Ltr, AnalysisMode::default(), &[], false, &[],
+        None, Alignment::Start, AlignmentOptions::default(), 0.0, true,
+    );
+    let glyph_adv_sum: f32 = e_spaced.line(0).unwrap().runs()
+        .flat_map(|r| r.positioned_glyphs())
+        .map(|g| g.advance)
+        .sum();
+    assert_f32_0ulp("non-inline multi-glyph letter_spacing sum matches line advance", glyph_adv_sum, e_spaced.width);
+}
+
+#[test]
+fn parity_empty_text_total_fit_trailing_ws_bidi_l1_and_rebreak_reuse() {
+    let mut h = ParityHarness::new();
+
+    // 1. Empty text "" has 0 clusters, 0 glyphs, 0..0 byte range, and matches Parley strut height 0-ULP!
+    let p_empty = h.build_parley(
+        "", "Inter", 14.0, 400.0, PLineHeight::MetricsRelative(1.0),
+        0.0, 0.0, PDir::Ltr, false, false, &[], None, PAlign::Start, PAlignOpts::default(), 0.0, true,
+    );
+    let e_empty = h.build_engine(
+        "", h.inter_id, 14.0, 400.0, LineHeight::MetricsRelative(1.0),
+        0.0, 0.0, BaseDirection::Ltr, AnalysisMode::default(), &[], false, &[],
+        None, Alignment::Start, AlignmentOptions::default(), 0.0, true,
+    );
+    assert!(e_empty.shaped.clusters.is_empty());
+    assert!(e_empty.shaped.glyphs.is_empty());
+    assert!(e_empty.cluster_at_byte(0).is_none());
+    assert_eq!(e_empty.line_count(), 1);
+    assert_eq!(e_empty.line(0).unwrap().text_range(), 0..0);
+    assert_f32_0ulp("empty text height matches Parley strut", e_empty.height, p_empty.height());
+
+    // 2. Trailing spaces ("word " and "hello   ") in rune-justify total-fit must not panic or push ungapped words!
+    for sample in ["word ", "hello   ", "one two three   "] {
+        let base_narrowing = -0.125 * 14.0;
+        let mut span = SpanInput::plain(FamilyStack::from_slice(&[h.inter_id]), 14.0);
+        span.word_spacing = base_narrowing;
+        let shaped = h.scratch.shape_paragraph(
+            sample, &span, &[], &[], &[], BaseDirection::Ltr, AnalysisMode::default(),
+            LineBreakConfig::default(), true, &h.collection,
+        );
+        let broken = h.scratch.break_paragraph(
+            shaped,
+            &BreakParams {
+                max_width: Some(180.0),
+                alignment: Alignment::Justify,
+                total_fit: Some((sample, TotalFitConfig::default_with(base_narrowing, &[]))),
+                ..BreakParams::default()
+            },
+        );
+        assert!(broken.line_count() >= 1);
+        assert!(broken.width.is_finite());
+    }
+
+    // 3. Per-paragraph BaseDirection::Auto ("Hello\nمرحبا") resolves para 0 LTR (0) and para 1 RTL (1)!
+    let multi = "Hello world\nمرحبا بالعالم";
+    let e_multi = h.build_engine(
+        multi, h.inter_id, 14.0, 400.0, LineHeight::Absolute(20.0),
+        0.0, 0.0, BaseDirection::Auto, AnalysisMode::default(), &[], false, &[],
+        Some(200.0), Alignment::Start, AlignmentOptions::default(), 0.0, true,
+    );
+    assert_eq!(e_multi.shaped.paragraph_level_at_byte(0).to_u8(), 0);
+    assert_eq!(e_multi.shaped.paragraph_level_at_byte(12).to_u8(), 1);
+    assert_eq!(e_multi.line(0).unwrap().offset(), 0.0, "LTR para 0 aligns left");
+    assert!(e_multi.line(1).unwrap().offset() > 0.0, "RTL para 1 aligns right");
+
+    // 4. Wrapped RTL line trailing whitespace UAX #9 L1 before L2: trailing space after LTR run inside RTL paragraph resets to level 1 (visual left)!
+    let rtl_wrap = "مرحبا abc def ghi";
+    let e_rtl_wrap = h.build_engine(
+        rtl_wrap, h.inter_id, 14.0, 400.0, LineHeight::Absolute(20.0),
+        0.0, 0.0, BaseDirection::Rtl, AnalysisMode::default(), &[], false, &[],
+        Some(80.0), Alignment::Start, AlignmentOptions::default(), 0.0, true,
+    );
+    assert!(e_rtl_wrap.line_count() >= 2);
+    let first_line_runs: Vec<_> = e_rtl_wrap.line(0).unwrap().runs().collect();
+    assert!(
+        first_line_runs.first().unwrap().clusters().any(|c| c.is_space_or_nbsp()),
+        "UAX #9 L1 must place trailing space of wrapped RTL line at visual left",
+    );
+
+    // 5. Differential no_wrap_ranges layout comparison: protected range stays unbroken on one line.
+    let nw_text = "alpha beta gamma delta";
+    let e_wrap = h.build_engine(
+        nw_text, h.inter_id, 14.0, 400.0, LineHeight::Absolute(20.0),
+        0.0, 0.0, BaseDirection::Ltr, AnalysisMode::default(), &[], false, &[],
+        Some(80.0), Alignment::Start, AlignmentOptions::default(), 0.0, true,
+    );
+    let e_nowrap = h.build_engine(
+        nw_text, h.inter_id, 14.0, 400.0, LineHeight::Absolute(20.0),
+        0.0, 0.0, BaseDirection::Ltr, AnalysisMode::default(), &[(6, 16)], false, &[],
+        Some(80.0), Alignment::Start, AlignmentOptions::default(), 0.0, true,
+    );
+    assert!(e_nowrap.lines().any(|l| { let r = l.text_range(); r.start <= 6 && r.end >= 16 }));
+    assert!(e_wrap.lines().all(|l| { let r = l.text_range(); !(r.start <= 6 && r.end >= 16) }));
+
+    // 6. Line x_origin + inline box justification + BrokenParagraph::rebreak_into zero-alloc reuse!
+    let ib_text = "one two three";
+    let span = SpanInput::plain(FamilyStack::from_slice(&[h.inter_id]), 14.0);
+    let ib = super::InlineBox::new(1, 8, 12.0, 12.0);
+    let shaped_ib = h.scratch.shape_paragraph(
+        ib_text, &span, &[], &[ib], &[], BaseDirection::Ltr, AnalysisMode::default(),
+        LineBreakConfig::default(), true, &h.collection,
+    );
+    let bp_ib = h.scratch.break_paragraph(
+        Arc::clone(&shaped_ib),
+        &BreakParams {
+            max_width: Some(160.0),
+            alignment: Alignment::Justify,
+            alignment_options: AlignmentOptions { align_when_overflowing: false, last_line_alignment: Some(Alignment::Justify) },
+            line_boxes: &[(0, 0, 15.0, 160.0)],
+            ..BreakParams::default()
+        },
+    );
+    let ib_item = bp_ib.line(0).unwrap().items().find_map(|it| match it {
+        super::views::PositionedItem::InlineBox(b) => Some(b),
+        _ => None,
+    }).expect("inline box present");
+    assert!(ib_item.x > 15.0, "inline box x must include line x_origin and justification shift");
+
+    // rebreak_into reuses Vec capacities with 0 reallocations!
+    let mut reusable = std::rc::Rc::try_unwrap(bp_ib).expect("unique Rc");
+    let lines_cap = reusable.lines.capacity();
+    let items_cap = reusable.items.capacity();
+    h.scratch.rebreak_into(
+        &mut reusable,
+        Arc::clone(&shaped_ib),
+        &BreakParams { max_width: Some(200.0), ..BreakParams::default() },
+    );
+    assert_eq!(reusable.lines.capacity(), lines_cap);
+    assert_eq!(reusable.items.capacity(), items_cap);
+    assert!(reusable.line_extras.windows(2).all(|w| w[0].line_index < w[1].line_index));
+
+    // 7. Emoji DFA rejects trailing ZWJ & rejected transitions!
+    let data = UnicodeData::new();
+    let eval = |seq: &str| {
+        let mut dfa = EmojiDFA::new();
+        let mut lead = false;
+        for (i, ch) in seq.chars().enumerate() {
+            if i == 0 { lead = data.is_emoji_presentation(ch); }
+            dfa.step(data.emoji_category(ch));
+        }
+        dfa.presentation_style(lead)
+    };
+    assert_eq!(eval("✌\u{200D}"), EmojiPresentationStyle::Text, "trailing ZWJ is incomplete");
+    assert_eq!(eval("a\u{FE0F}"), EmojiPresentationStyle::Text, "rejected transition must not turn non-emoji into emoji");
+}
