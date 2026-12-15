@@ -1,10 +1,7 @@
 //! SVG `viewBox` resolution and `preserveAspectRatio="xMidYMid meet"` mapping for [`super::Icon`].
 //!
 //! Shared across all three icon paths (static monochrome, animated monochrome, and multi-colour
-//! `resvg`) so non-square and non-zero-origin viewBoxes centre identically everywhere.
-
-#[cfg(feature = "svg")]
-use std::ops::Range;
+//! `rune-svg`) so non-square and non-zero-origin viewBoxes centre identically everywhere.
 
 use zeno::Transform;
 
@@ -14,15 +11,6 @@ const MAX_ROOT_ATTRS: usize = 64;
 
 /// Parsed opening tag of a single root `<svg ...>` wrapper in an icon body.
 pub(super) struct RootSvg<'a> {
-    /// Byte offset of `<svg` in the source body.
-    #[cfg(feature = "svg")]
-    pub tag_start: usize,
-    /// Byte offset immediately after the opening tag's `>` or `/>`.
-    #[cfg(feature = "svg")]
-    pub tag_end: usize,
-    /// Whether the opening tag is self-closing (`<svg .../>`).
-    #[cfg(feature = "svg")]
-    pub self_closing: bool,
     /// Parsed attributes on the opening `<svg>` tag.
     pub attrs: Vec<SvgAttr<'a>>,
 }
@@ -30,8 +18,6 @@ pub(super) struct RootSvg<'a> {
 pub(super) struct SvgAttr<'a> {
     pub name: &'a str,
     pub value: &'a str,
-    #[cfg(feature = "svg")]
-    pub span: Range<usize>,
 }
 
 /// Resolves an icon's `[min_x, min_y, width, height]` viewBox: if `body` is a single root
@@ -72,44 +58,6 @@ pub(super) fn transform([vx, vy, vw, vh]: [f32; 4], size: f32) -> Transform {
         Transform::scale(s, s)
     } else {
         Transform::new(s, 0.0, 0.0, s, tx, ty)
-    }
-}
-
-/// Builds a complete `px × px` square SVG document for `resvg` so colour icons apply the exact
-/// same `xMidYMid meet` fitting and centring as monochrome icons, even when `body` is a full
-/// `<svg width="..." height="..." viewBox="...">...</svg>` with non-square dimensions.
-#[cfg(feature = "svg")]
-pub(super) fn svg_document(body: &str, [vx, vy, vw, vh]: [f32; 4], px: u32) -> String {
-    use std::fmt::Write as _;
-    if let Some(root) = parse_root_svg(body) {
-        let mut out = String::with_capacity(body.len() + 128);
-        out.push_str(&body[..root.tag_start]);
-        write!(
-            out,
-            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{px}" height="{px}" viewBox="{vx} {vy} {vw} {vh}""#,
-        )
-        .ok();
-        for attr in &root.attrs {
-            if matches!(
-                attr.name,
-                "xmlns" | "xmlns:xlink" | "width" | "height" | "x" | "y" | "viewBox" | "preserveAspectRatio"
-            ) {
-                continue;
-            }
-            out.push(' ');
-            out.push_str(&body[attr.span.clone()]);
-        }
-        if root.self_closing {
-            out.push_str("/>");
-        } else {
-            out.push('>');
-        }
-        out.push_str(&body[root.tag_end..]);
-        out
-    } else {
-        format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{px}" height="{px}" viewBox="{vx} {vy} {vw} {vh}">{body}</svg>"#
-        )
     }
 }
 
@@ -349,7 +297,7 @@ pub(super) fn parse_root_svg(body: &str) -> Option<RootSvg<'_>> {
         if attrs.len() >= MAX_ROOT_ATTRS {
             return None;
         }
-        attrs.push(SvgAttr { name, value, #[cfg(feature = "svg")] span: attr_start..i });
+        attrs.push(SvgAttr { name, value });
     };
 
     // Confirm no sibling elements follow this root <svg>: walk nested <svg> tags if not self-closing.
@@ -359,7 +307,7 @@ pub(super) fn parse_root_svg(body: &str) -> Option<RootSvg<'_>> {
         return None;
     }
 
-    Some(RootSvg { #[cfg(feature = "svg")] tag_start, #[cfg(feature = "svg")] tag_end, #[cfg(feature = "svg")] self_closing, attrs })
+    Some(RootSvg { attrs })
 }
 
 /// Starting immediately after an opening `<svg ...>`, finds the byte offset immediately after its

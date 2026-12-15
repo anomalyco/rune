@@ -278,7 +278,7 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
         "feature `svg-text` must remain opt-in and off by default: {default_line}"
     );
     assert!(
-        manifest.lines().any(|l| l.trim_start().starts_with(r#"svg-text = ["svg", "resvg/text"]"#)),
+        manifest.lines().any(|l| l.trim_start().starts_with(r#"svg-text = ["svg", "rune-svg/text"]"#)),
         "feature `svg-text` must be declared in crates/rune-image/Cargo.toml"
     );
     assert!(

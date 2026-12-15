@@ -192,12 +192,6 @@ CRATES=(
 )
 CRATE_COUNT="${#CRATES[@]}"
 
-PATCHED_VENDOR_CRATES=(
-  "wgpu-hal"
-  "naga"
-  "parley_engine"
-)
-
 SRC="$STAGE_DIR/src"
 CRATES_OUT="$STAGE_DIR/crates"
 VERIFY_DIR="$STAGE_DIR/verify"

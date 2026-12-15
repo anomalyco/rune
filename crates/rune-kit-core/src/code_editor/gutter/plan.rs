@@ -31,6 +31,7 @@ pub(in crate::code_editor) struct GutterOptions<'a> {
     pub(in crate::code_editor) explicit_width: Option<f32>,
     pub(in crate::code_editor) active_line: Option<usize>,
     pub(in crate::code_editor) wrap_width: Option<f32>,
+    pub(in crate::code_editor) wrap_pending: bool,
     pub(in crate::code_editor) wrap_anywhere: bool,
     pub(in crate::code_editor) line_starts: Option<&'a [usize]>,
     pub(in crate::code_editor) format_numbers: bool,
@@ -340,6 +341,7 @@ impl GutterPlan {
                 explicit_width: None,
                 active_line: Some(active_line),
                 wrap_width,
+                wrap_pending: false,
                 wrap_anywhere: false,
                 line_starts: None,
                 format_numbers,
@@ -415,36 +417,40 @@ impl GutterPlan {
             folds.map_or(clamped, |f| f.source_to_visible_line(clamped)).min(vis_count - 1)
         });
 
-        let projected_starts: Option<Vec<usize>> = match (folds, line_starts, vis_sources.as_ref()) {
-            (Some(fm), Some(ls), Some(vs)) if fm.has_collapsed() && opts.wrap_width.is_some() => {
-                let starts = resolve_line_starts(authored_source, Some(ls));
-                let owned_map;
-                let map = match byte_map {
-                    Some(bm) => bm,
-                    None => {
-                        owned_map = fm.byte_map_with_starts(authored_source, &starts);
-                        &owned_map
-                    }
-                };
-                Some(
-                    vs.iter()
-                        .map(|&src| {
-                            let s = starts.get(src).copied().unwrap_or(authored_source.len());
-                            map.source_to_display_byte(s)
-                        })
-                        .collect(),
-                )
-            }
-            _ => None,
-        };
-        let measure_starts =
-            if folds.is_some_and(FoldMap::has_collapsed) { projected_starts.as_deref() } else { line_starts };
-
-        let wrap_width = opts.wrap_width.filter(|&w| w > 0.0 && w.is_finite());
-        let line_metrics = if secure {
-            line_metrics_per_logical_line_uncached(display_text, vis_count, style, wrap_width, opts.wrap_anywhere, measure_starts)
+        let line_metrics = if opts.wrap_pending {
+            CachedLineMetrics::empty_uniform(vis_count, line_px)
         } else {
-            line_metrics_per_logical_line(display_text, vis_count, style, wrap_width, opts.wrap_anywhere, measure_starts)
+            let projected_starts: Option<Vec<usize>> = match (folds, line_starts, vis_sources.as_ref()) {
+                (Some(fm), Some(ls), Some(vs)) if fm.has_collapsed() && opts.wrap_width.is_some() => {
+                    let starts = resolve_line_starts(authored_source, Some(ls));
+                    let owned_map;
+                    let map = match byte_map {
+                        Some(bm) => bm,
+                        None => {
+                            owned_map = fm.byte_map_with_starts(authored_source, &starts);
+                            &owned_map
+                        }
+                    };
+                    Some(
+                        vs.iter()
+                            .map(|&src| {
+                                let s = starts.get(src).copied().unwrap_or(authored_source.len());
+                                map.source_to_display_byte(s)
+                            })
+                            .collect(),
+                    )
+                }
+                _ => None,
+            };
+            let measure_starts =
+                if folds.is_some_and(FoldMap::has_collapsed) { projected_starts.as_deref() } else { line_starts };
+
+            let wrap_width = opts.wrap_width.filter(|&w| w > 0.0 && w.is_finite());
+            if secure {
+                line_metrics_per_logical_line_uncached(display_text, vis_count, style, wrap_width, opts.wrap_anywhere, measure_starts)
+            } else {
+                line_metrics_per_logical_line(display_text, vis_count, style, wrap_width, opts.wrap_anywhere, measure_starts)
+            }
         };
         let default_h = line_metrics.default_row_height();
         let overrides = line_metrics.height_overrides();
@@ -490,7 +496,7 @@ impl GutterPlan {
         let gutter_width =
             resolve_gutter_width_with_folds(first_line, line_count, style, opts.min_digits, opts.explicit_width, has_folds);
 
-        let plan_cache = (!has_folds && !secure).then(plan_cache_slot);
+        let plan_cache = (!has_folds && !secure && !opts.wrap_pending).then(plan_cache_slot);
         if let Some(slot) = &plan_cache
             && let Some(hit) = slot.borrow_mut().get(first_line, vis_count, line_px, &line_metrics)
         {

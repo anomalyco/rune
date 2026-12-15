@@ -40,10 +40,11 @@ fn masked_single_line_offset(
     inp: &crate::el::InputSpec,
     caret_byte: usize,
     layout: crate::text::TextFlow<'_>,
+    keep_unfocused: bool,
     s: f32,
     visible: f32,
 ) -> f32 {
-    if !inp.edit.focused {
+    if !inp.edit.focused && !keep_unfocused {
         return 0.0;
     }
     let style = inp.caret_style;
@@ -129,7 +130,8 @@ impl RuntimeCore {
     ) -> Option<(f32, bool)> {
         let inp = self.tree.nodes[i].input.as_ref().filter(|inp| inp.single_line)?;
         let flow = crate::text::TextFlow::Single(&masked.layout);
-        let raw_scroll = masked_single_line_offset(inp, masked.text.len(), flow, s, (x1 - x0) / tk.max(1e-4));
+        let keep_unfocused = !inp.edit.focused && self.input_shows_selection(i);
+        let raw_scroll = masked_single_line_offset(inp, masked.text.len(), flow, keep_unfocused, s, (x1 - x0) / tk.max(1e-4));
         Some((raw_scroll, flow.full_width() * tk > x1 - x0 || raw_scroll.abs() > 0.0))
     }
 

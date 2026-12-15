@@ -631,6 +631,7 @@ fn gutter_numbers_tile_builder_and_decimal_cursor_match_oracle_everywhere() {
                 explicit_width: None,
                 active_line: Some(98),
                 wrap_width: Some(120.0),
+                wrap_pending: false,
                 wrap_anywhere: false,
                 line_starts: None,
                 format_numbers: true,

@@ -134,7 +134,7 @@ pub(in crate::runtime) fn input_caret(n: &Node, inset: [f32; 4], r: [f32; 4], sc
     let mut x = text_x_flow(spec, x0, x1, text_width(layout.full_width() * scale), layout, scale);
     let y = text_y(spec, y0, y1, text_height(spec, layout, s) * scale);
     if input.single_line && (laid.single().is_some() || laid.custom().is_some()) {
-        x -= single_line_scroll(edit, text, &n.path, input, content, laid, redacted, s, (x1 - x0) / scale.max(1e-4)) * scale;
+        x -= single_line_scroll(edit, text, &n.path, input, content, laid, redacted, false, s, (x1 - x0) / scale.max(1e-4)) * scale;
     }
     let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
     let bb = edit.single_line_caret_box(text, laid, input, redacted, caret_index(e, content), crate::text::affinity_to_parley(e.affinity), width_pt * s);
