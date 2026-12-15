@@ -619,3 +619,81 @@ fn jpeg_and_webp_decoders_abort_cleanly_when_alive_is_false() {
     );
     assert!(webp_res.is_none(), "WebP decode must return None on cancellation");
 }
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn reentrant_wait_inside_waker_and_pixel_subscriber_does_not_deadlock() {
+    let slot: Arc<Mutex<Option<Image>>> = Arc::new(Mutex::new(None));
+    let waker_res: Arc<Mutex<Option<Result<[u32; 2], String>>>> = Arc::new(Mutex::new(None));
+    let waker_done = Arc::new(AtomicBool::new(false));
+    let (slot_w, res_w, done_w) = (Arc::clone(&slot), Arc::clone(&waker_res), Arc::clone(&waker_done));
+    let cache = ImageCache::new(Arc::new(move || {
+        let img = slot_w.lock().unwrap().clone().expect("image stored before gate release");
+        *res_w.lock().unwrap() = Some(img.wait().map_err(|e| e.to_string()));
+        done_w.store(true, Ordering::Release);
+    }));
+
+    let (release, gate) = mpsc::channel();
+    let img = cache.request(
+        [0xE9; 32],
+        Input::Gated(Box::new(Input::Rgba(2, 2, vec![255; 2 * 2 * 4].into())), gate),
+    );
+    *slot.lock().unwrap() = Some(img.clone());
+
+    let sub_res: Arc<Mutex<Option<Result<[u32; 2], String>>>> = Arc::new(Mutex::new(None));
+    let (img_sub, res_sub) = (img.clone(), Arc::clone(&sub_res));
+    let sub_wake = rune_core::live::Wake::new(Arc::new(move || {
+        *res_sub.lock().unwrap() = Some(img_sub.wait().map_err(|e| e.to_string()));
+    }));
+    let _sub = img.pixels().source.subscribe(&sub_wake);
+
+    // An external thread waiting on the same image must still wait until the cache waker finishes.
+    let (ext_tx, ext_rx) = mpsc::channel();
+    let (img_ext, done_ext) = (img.clone(), Arc::clone(&waker_done));
+    let ext = std::thread::spawn(move || {
+        let got = img_ext.wait().map_err(|e| e.to_string());
+        ext_tx.send((got, done_ext.load(Ordering::Acquire))).ok();
+    });
+
+    release.send(()).unwrap();
+    let (ext_got, saw_waker_done) = ext_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("external Image::wait() must complete without deadlocking");
+    ext.join().unwrap();
+
+    assert_eq!(ext_got, Ok([2, 2]));
+    assert!(saw_waker_done, "external Image::wait() must not unblock before the cache waker finishes");
+    assert_eq!(*waker_res.lock().unwrap(), Some(Ok([2, 2])));
+    assert_eq!(*sub_res.lock().unwrap(), Some(Ok([2, 2])));
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn panicking_pixel_subscriber_still_wakes_external_wait_callers() {
+    let image = Image::new(Arc::new(State::new([0xEA; 32], Pixels::new())));
+    let panic_wake = rune_core::live::Wake::new(Arc::new(|| {
+        panic!("simulated pixel subscriber panic");
+    }));
+    let _sub = image.pixels().source.subscribe(&panic_wake);
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (wait_tx, wait_rx) = mpsc::channel();
+    let img_wait = image.clone();
+    let waiter = std::thread::spawn(move || {
+        started_tx.send(()).ok();
+        wait_tx.send(img_wait.wait().map_err(|e| e.to_string())).ok();
+    });
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        image.finish(mip_chain(2, 1, &[200, 30, 30, 255, 200, 30, 30, 255]));
+    }));
+    assert!(res.is_err(), "panicking pixel subscriber must unwind out of finish");
+
+    let got = wait_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("external Image::wait() must not strand when a pixel subscriber panics");
+    waiter.join().unwrap();
+    assert_eq!(got, Ok([2, 1]));
+    assert_eq!(image.wait(), Ok([2, 1]));
+}

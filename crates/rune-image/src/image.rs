@@ -378,24 +378,23 @@ impl Image {
                 BudgetTailPublish::Published(_) => {}
             }
         }
-        let won = self.0.mark_ready_flag();
-        if won {
-            if has_mips {
-                self.0.pixels.notify_all();
-                if let BudgetTailPublish::Published(plan) = budget_outcome {
-                    crate::gpu_upload::start_budget_heads_after_decode(&self.0, plan);
-                } else if self.0.gpu.warm_requested() {
-                    let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);
-                }
+        let Some(_notify) = self.0.begin_ready_notify() else {
+            return false;
+        };
+        if has_mips {
+            self.0.pixels.notify_all();
+            if let BudgetTailPublish::Published(plan) = budget_outcome {
+                crate::gpu_upload::start_budget_heads_after_decode(&self.0, plan);
+            } else if self.0.gpu.warm_requested() {
+                let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);
             }
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            self.drain_followers();
-            if let Some(waker) = waker {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
-            }
-            self.0.notify_wait_ready();
         }
-        won
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        self.drain_followers();
+        if let Some(waker) = waker {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
+        }
+        true
     }
 
     /// Transitions `followers` from `Decoding` -> `AwaitingTail` and populates every follower's
@@ -487,18 +486,18 @@ impl Image {
                 self.0.gpu.publish_tail(tail);
             }
         }
-        if self.0.mark_ready_flag() {
-            if has_mips {
-                self.0.pixels.notify_all();
-                if self.0.gpu.warm_requested() {
-                    let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);
-                }
+        let Some(_notify) = self.0.begin_ready_notify() else {
+            return;
+        };
+        if has_mips {
+            self.0.pixels.notify_all();
+            if self.0.gpu.warm_requested() {
+                let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);
             }
-            self.drain_followers();
-            if let Some(waker) = waker {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
-            }
-            self.0.notify_wait_ready();
+        }
+        self.drain_followers();
+        if let Some(waker) = waker {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
         }
     }
 }

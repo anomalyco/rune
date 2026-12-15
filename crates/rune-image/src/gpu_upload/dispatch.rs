@@ -347,9 +347,9 @@ fn flush_pending_pre_device_tails() {
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn finalize_ready_without_tail(state: &Arc<State>) {
-    if !state.mark_ready_flag() {
+    let Some(_notify) = state.begin_ready_notify() else {
         return;
-    }
+    };
     let has_mips = matches!(state.decoded.get(), Some(Ok(_)));
     if has_mips {
         state.pixels.notify_all();
@@ -361,7 +361,6 @@ fn finalize_ready_without_tail(state: &Arc<State>) {
     if let Some(waker) = &state.waker {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
     }
-    state.notify_wait_ready();
 }
 
 /// Runs off the UI thread on a decode worker to publish a deferred image's device-shared tail,
@@ -408,16 +407,15 @@ pub(crate) fn run_publish_tail_job(state: Arc<State>) {
             return;
         }
     };
-    if !state.mark_ready_flag() {
+    let Some(_notify) = state.begin_ready_notify() else {
         return;
-    }
+    };
     state.pixels.notify_all();
     start_budget_heads_after_decode(&state, plan);
     crate::Image::new(Arc::clone(&state)).drain_followers();
     if let Some(waker) = &state.waker {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
     }
-    state.notify_wait_ready();
 }
 
 /// Returns `true` when `device_key` currently has a live registered off-thread GPU uploader.
