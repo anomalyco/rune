@@ -580,7 +580,7 @@ impl RuntimeCore {
     fn scroll_offset_snapshot(&self, key: &str) -> Option<crate::ScrollPos> {
         if key.is_empty() { return None; }
         let i = self.scroll_viewport_on(key, true, true)?;
-        if self.subtree_exiting(i) { return None; }
+        if self.subtree_exiting(i) || self.subtree_unmounted(i) { return None; }
         let st = self.scroll.scrolls.get(&self.tree.nodes[i].id)?;
         let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
         let max = [st.x.max as f32, st.max as f32];
