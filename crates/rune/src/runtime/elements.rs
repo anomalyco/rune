@@ -424,6 +424,9 @@ impl RuntimeCore {
                     {
                         return Some([w, crate::text::spec_height(&r.layout, spec.style, s, spec.exact_lines) / s]);
                     }
+                    if let Some(glide) = self.motion.wrap_glides.get(&n.id) {
+                        return Some(glide.size());
+                    }
                     let laid = n.text_layout()?;
                     let l = laid.view();
                     // Parley shapes an empty string as a synthetic space to hold line metrics;

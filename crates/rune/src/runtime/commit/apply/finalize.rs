@@ -270,6 +270,11 @@ impl RuntimeCore {
                 true
             });
         }
+        let motion = &mut self.motion;
+        motion.wrap_glides.retain(|id, g| {
+            self.scene.store().is_animating(*id, prop::FRAME)
+                && self.tree.node_index.get(id).is_some_and(|&i| i < present_len && g.matches(&self.tree.nodes[i]))
+        });
         next_summary.mark_valid(
             self.tree.nodes_gen(),
             present_len,

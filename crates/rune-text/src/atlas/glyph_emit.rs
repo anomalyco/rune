@@ -122,22 +122,28 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     pub fn glyphs_in_lines(
-        &mut self,
-        layout: &Layout<Ink>,
-        line_range: std::ops::Range<usize>,
-        origin: [f32; 2],
-        k: f32,
-        bytes: bool,
-        out: &mut Vec<GlyphQuad>,
+        &mut self, layout: &Layout<Ink>, line_range: std::ops::Range<usize>, origin: [f32; 2],
+        k: f32, bytes: bool, out: &mut Vec<GlyphQuad>,
     ) {
+        self.glyphs_in_lines_with_offsets(layout, line_range, origin, k, bytes, out, None);
+    }
+
+    /// Translate each cluster by `offset(line, byte)` layout px after positioning
+    /// its resting pen. `place` splits the combined motion into pixels and mask
+    /// phases; translating a finished mask would lose the fraction.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn glyphs_in_lines_with_offsets(
+        &mut self, layout: &Layout<Ink>, line_range: std::ops::Range<usize>, origin: [f32; 2], k: f32,
+        bytes: bool, out: &mut Vec<GlyphQuad>, offset: Option<&dyn Fn(&parley::Line<'_, Ink>, u32) -> [f32; 2]>,
+    ) {
+        let glide = self.glide;
         let end = line_range.end.min(layout.len());
         let start = line_range.start.min(end);
-        if start >= end {
-            return;
-        }
+        if start >= end { return; }
         let mut table = std::mem::take(&mut self.cluster_scratch);
         let mut coords = std::mem::take(&mut self.coords_scratch);
-        let need_bytes = bytes || !self.ink_spans.is_empty();
+        let need_bytes = bytes || offset.is_some() || !self.ink_spans.is_empty();
         let mut cursor = 0usize;
         for li in start..end {
             let Some(line) = layout.get(li) else { break };
@@ -156,16 +162,27 @@ impl TextSystem {
                 let baseline = (origin[1] + face.baseline * k).round();
                 let mut mark_y = crate::layout::symbol_spacing::RunMarkY::new(&glyph_run);
                 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-                if self.glyph_effect.is_none() && crate::fonts::platform_face::is(&face.font) {
+                let platform = crate::fonts::platform_face::is(&face.font);
+                let pen_x = |rel: f32, x: f32| {
+                    if k == 1.0 { origin[0] + rel + (x + shift_x) } else { origin[0] + (rel + (x + shift_x)) * k }
+                };
+                let position = |at: [f32; 2], byte| {
+                    let Some(offset) = offset else { return (at, glide) };
+                    let [dx, dy] = offset(&line, byte).map(|d| d * k);
+                    // Canvas fallback masks take their phase from the pen, not
+                    // TextSystem::glide. Warm the same phase we'll actually draw.
+                    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+                    if platform { return ([at[0] + dx, at[1] + dy], glide); }
+                    (at, [glide[0] + dx, glide[1] + dy])
+                };
+                #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+                if self.glyph_effect.is_none() && platform {
                     let mut pre_rel = glyph_run.offset();
                     let mut pre_reqs: Vec<(u32, f32)> = Vec::new();
-                    for g in glyph_run.glyphs() {
-                        let x = if k == 1.0 {
-                            origin[0] + pre_rel + (g.x + shift_x)
-                        } else {
-                            origin[0] + (pre_rel + (g.x + shift_x)) * k
-                        };
-                        pre_reqs.push((g.id, x));
+                    for (index, g) in glyph_run.glyphs().enumerate() {
+                        let byte = table.get(gi + index).copied().unwrap_or(0);
+                        let (pen, _) = position([pen_x(pre_rel, g.x), baseline], byte);
+                        pre_reqs.push((g.id, pen[0]));
                         pre_rel += g.advance;
                     }
                     self.prewarm_platform_glyphs(&face, k, &pre_reqs);
@@ -176,23 +193,19 @@ impl TextSystem {
                         let b = table.get(gi).copied().unwrap_or(0);
                         gi += 1;
                         b
-                    } else {
-                        0
-                    };
+                    } else { 0 };
                     let ink = if self.ink_spans.is_empty() { 0 } else { self.ink_at(cluster_byte, &mut cursor) };
                     let byte = if bytes { cluster_byte } else { 0 };
                     let gy = mark_y.next_y(&glyph_run, g);
-                    let at = if k == 1.0 {
-                        [origin[0] + rel + (g.x + shift_x), baseline + gy]
-                    } else {
-                        [origin[0] + (rel + (g.x + shift_x)) * k, baseline + gy * k]
-                    };
+                    let (at, motion) = position([pen_x(rel, g.x), baseline + gy * k], cluster_byte);
+                    if offset.is_some() { self.glide = motion; }
                     self.push_glyph(&face, &coords, g.id, at, k, ink, byte, out);
                     rel += g.advance;
                 }
             }
             debug_assert!(!need_bytes || gi == table.len());
         }
+        self.glide = glide;
         self.cluster_scratch = table;
         self.coords_scratch = coords;
     }
