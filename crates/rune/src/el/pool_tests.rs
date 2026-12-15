@@ -582,3 +582,78 @@ fn children_pool_40mib_active_cap_trims_and_drains_with_exact_gauge() {
     assert_eq!(pool::pool_bytes(), 0);
     assert_eq!(pool::pool_gauge_bytes(), 0);
 }
+
+#[test]
+fn batched_recycle_scratch_reuses_with_zero_allocs_and_drains_on_trim_and_rest() {
+    pool::clear_pool();
+    assert_eq!(pool::scratch_heap_bytes(), 0);
+
+    let title_a = "Batched recycle scratch zero-alloc payload";
+    let title_b = "Updated recycle scratch zero-alloc payload";
+    assert_eq!(title_a.len(), title_b.len());
+    assert!(title_a.len() > 22 && title_a.len() <= MAX_EXACT_STR_BUF_LEN);
+    let build = |lbl: &str| {
+        col()
+            .child(row().child(text(lbl)).child(text("short-a")))
+            .child(row().child(text(lbl)).child(text("short-b")))
+    };
+
+    // Warm EL_POOL and all four TLS recycle scratch buffers (work, bufs, specs, strs).
+    drop(build(title_a));
+    assert!(pool::scratch_heap_bytes() > 0, "batched drop must warm TLS scratch");
+
+    // Steady-state multi-child nested drop must allocate 0 heap blocks.
+    pool::reset_pool_stats();
+    let before = allocs();
+    let steady = build(title_b);
+    drop(steady);
+    let delta = allocs() - before;
+    let stats = pool::pool_stats();
+    assert_eq!(delta, 0, "steady-state batched multi-child El::drop must perform 0 heap allocs");
+    assert_eq!(stats.children_hits, 3);
+    assert_eq!(stats.children_misses, 0);
+    assert_eq!(stats.text_spec_hits, 4);
+    assert_eq!(stats.text_spec_misses, 0);
+    assert_eq!(stats.exact_str_hits, 2);
+    assert_eq!(stats.exact_str_misses, 0);
+
+    // Re-entrant batched drop inside a child closure falls back cleanly without panicking.
+    pool::clear_pool();
+    let captured = row()
+        .on_press(TxHandler::any(|_| {}))
+        .child(text("inner-a"))
+        .child(text("inner-b"));
+    let outer = col()
+        .child(
+            row()
+                .on_press(TxHandler::any(move |_| {
+                    let _keep = &captured;
+                }))
+                .child(text("outer-a")),
+        )
+        .child(text("outer-b"));
+    drop(outer);
+    assert_eq!(pool::children_pool_len(), 3);
+    assert_eq!(pool::text_spec_pool_len(), 4);
+    assert_eq!(pool::handlers_pool_len(), 2);
+    assert!(pool::scratch_heap_bytes() > 0);
+
+    // trim_pool() shrinks TLS recycle scratch back to 0 capacity.
+    pool::trim_pool();
+    assert_eq!(pool::scratch_heap_bytes(), 0, "trim_pool() must shrink TLS scratch to 0");
+
+    // Runtime::rest() runs clear_pool() and drains TLS recycle scratch to 0 capacity.
+    let mut rt = Runtime::new(
+        0u32,
+        |_: &u32, _: &mut Cx<u32>| col().key("root").size(200.0, 100.0).child(text("a")).child(text("b")),
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    drop(build(title_a));
+    assert!(pool::scratch_heap_bytes() > 0);
+    rt.rest();
+    assert_eq!(pool::scratch_heap_bytes(), 0, "rest() must shrink TLS scratch to 0");
+    assert_eq!(pool::pool_bytes(), 0);
+    assert_eq!(pool::pool_gauge_bytes(), 0);
+}

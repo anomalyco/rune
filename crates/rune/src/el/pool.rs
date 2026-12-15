@@ -26,6 +26,11 @@ use std::rc::Rc;
 use crate::cold::{Cold, Empty, SharedBox};
 use crate::el::{El, Handlers, TextSpec, TextStr};
 
+mod recycle;
+
+#[cfg(test)]
+pub(crate) use recycle::scratch_heap_bytes;
+
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<SharedBox<TextSpec>>() == 8);
 #[cfg(target_pointer_width = "64")]
@@ -501,68 +506,7 @@ pub(crate) fn recycle_children(mut children: Vec<El>) {
         );
         return;
     }
-    recycle_children_batched(children);
-}
-
-#[inline(never)]
-fn recycle_children_batched(root: Vec<El>) {
-    let (mut work, mut bufs, mut specs, mut strs) =
-        (Vec::with_capacity(8), Vec::new(), Vec::new(), Vec::new());
-    work.push(root);
-    while let Some(mut cur) = work.pop() {
-        for mut el in cur.drain(..) {
-            if let Some(t) = el.text.take() {
-                let (rc, sb) = harvest_text_spec(t.into_rc());
-                if let Some(r) = rc {
-                    specs.push(r);
-                }
-                if let Some(s) = sb {
-                    strs.push(s);
-                }
-            }
-            if el.children.capacity() != 0 {
-                let nested = std::mem::take(&mut el.children);
-                if !nested.is_empty() {
-                    work.push(nested);
-                } else if children_cap_poolable(nested.capacity()) {
-                    bufs.push(nested);
-                }
-            }
-            drop(el);
-        }
-        if children_cap_poolable(cur.capacity()) {
-            bufs.push(cur);
-        }
-    }
-    if bufs.is_empty() && specs.is_empty() && strs.is_empty() {
-        return;
-    }
-    ensure_rest_hooks_registered();
-    let (mut rej_bufs, mut rej_specs, mut rej_strs) = (Vec::new(), Vec::new(), Vec::new());
-    EL_POOL
-        .try_with(|cell| {
-            let Ok(mut pool) = cell.try_borrow_mut() else {
-                return;
-            };
-            for v in bufs.drain(..) {
-                if let Some(r) = pool.park_any_children_no_sync(v) {
-                    rej_bufs.push(r);
-                }
-            }
-            for r in specs.drain(..) {
-                if let Some(rej) = pool.park_text_spec_no_sync(r) {
-                    rej_specs.push(rej);
-                }
-            }
-            for (len, b) in strs.drain(..) {
-                if let Some(rej) = pool.park_exact_str_buf_no_sync(len, b) {
-                    rej_strs.push(rej);
-                }
-            }
-            pool.sync_gauge();
-        })
-        .ok();
-    drop((bufs, specs, strs, rej_bufs, rej_specs, rej_strs));
+    recycle::recycle_children_batched(children);
 }
 
 /// Allocates an exact-fit `Box<str>` copying `s`, reusing a parked exact-capacity `Vec<u8>`
@@ -781,6 +725,7 @@ pub(crate) fn trim_pool() {
         .ok()
         .flatten();
     drop(drained);
+    recycle::clear_scratch();
 }
 
 /// Releases every pooled child buffer, `large_children` slot, `Rc<TextSpec>`, `Rc<Handlers>`,
@@ -817,6 +762,7 @@ pub(crate) fn clear_pool() {
         .ok()
         .flatten();
     drop(drained);
+    recycle::clear_scratch();
 }
 
 impl Drop for El {
