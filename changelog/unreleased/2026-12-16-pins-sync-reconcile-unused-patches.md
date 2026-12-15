@@ -1,0 +1,1 @@
+- `rune pins sync`: reconcile `Cargo.lock` entries that stay locked on crates.io beside a semver-compatible unused Rune `[patch.crates-io]` entry by running `cargo update -p <crate>@<locked> --precise <patched>` after `cargo metadata`, and format `rune pins check`'s single-leak `--precise` hint with `<crate>@<locked>` to avoid multi-major ambiguity.

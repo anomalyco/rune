@@ -19,6 +19,7 @@ use crate::{CliError, DEFAULT_REPO_URL, default_patches};
 
 pub(crate) use entries::collect_dep_entries;
 use lock::check_lock;
+pub(crate) use lock::{UnusedPatchLeak, find_unused_patch_leaks};
 
 /// File written beside a downstream workspace's `Cargo.toml` by `rune pins sync`.
 pub const RUNE_PIN_FILE: &str = ".rune-pin.json";
