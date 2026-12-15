@@ -347,33 +347,70 @@ fn unpinned_web_and_macos_uber_rect_plus_compact_glyph_cards_cut_binds_and_draws
         assert_eq!(hoisted_stats.compact_drawn_glyphs, 16 * 24);
 
         if use_ui_prepare {
-            let scrolled = build_cards(u0, v0, page, 3.0);
             let size = (target.width, target.height);
-            renderer.set_hoist_disjoint_runs(true);
-            renderer.reset_glyph_pack_stats();
-            renderer.reset_frame_draw_stats();
-            renderer.prepare_ui(&gpu.device, &gpu.queue, &mut text.atlas, &scrolled, size);
-            let mut enc = gpu.device.create_command_encoder(&Default::default());
-            renderer.draw(&mut enc, &target.view, [0.05, 0.06, 0.08, 1.0]);
-            target.copy(&mut enc);
-            renderer.submit(&gpu.queue, enc);
-            let scroll_stats = renderer.glyph_pack_stats();
-            let scroll_draws = renderer.take_frame_draw_stats().draw_calls;
-            let scroll_hoisted_px = target.read(&gpu.device);
+            let step_ui = |renderer: &mut Renderer,
+                           atlas: &mut crate::text::Atlas,
+                           frame: &[Instance],
+                           hoist: bool|
+             -> (Vec<u8>, GlyphPackStats, u16) {
+                renderer.set_hoist_disjoint_runs(hoist);
+                renderer.reset_glyph_pack_stats();
+                renderer.reset_frame_draw_stats();
+                renderer.prepare_ui(&gpu.device, &gpu.queue, atlas, frame, size);
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                renderer.draw(&mut enc, &target.view, [0.05, 0.06, 0.08, 1.0]);
+                target.copy(&mut enc);
+                renderer.submit(&gpu.queue, enc);
+                let stats = renderer.glyph_pack_stats();
+                let draws = renderer.take_frame_draw_stats().draw_calls;
+                (target.read(&gpu.device), stats, draws)
+            };
 
-            assert_eq!(
-                scroll_stats.actual_upload_bytes, 0,
-                "compact scroll frame must keep 0 B wide-instance uploads"
-            );
-            assert_eq!(scroll_stats.compact_upload_glyphs, 16 * 24);
-            assert!(scroll_stats.pipeline_binds <= 6);
-            assert!(scroll_draws < unhoisted_draws);
+            // Multi-card scroll: hoisting must match unhoisted wide uploads (zero degenerate wide-hole inflation).
+            let scrolled = build_cards(u0, v0, page, 3.0);
+            let (scroll_hoisted_px, scroll_hoisted_stats, scroll_hoisted_draws) =
+                step_ui(&mut renderer, &mut text.atlas, &scrolled, true);
+            let _ = step_ui(&mut renderer, &mut text.atlas, &cards, false);
+            let (scroll_unhoisted_px, scroll_unhoisted_stats, scroll_unhoisted_draws) =
+                step_ui(&mut renderer, &mut text.atlas, &scrolled, false);
 
-            let (scroll_unhoisted_px, _, _) =
-                render_with_hoist_stats(&gpu, &mut renderer, &target, &mut text.atlas, &scrolled, false, true);
             assert_eq!(
                 scroll_hoisted_px, scroll_unhoisted_px,
-                "compact scroll frame must preserve 0-LSB parity"
+                "multi-card compact scroll frame must preserve 0-LSB parity"
+            );
+            assert_eq!(
+                scroll_hoisted_stats.actual_upload_bytes,
+                scroll_unhoisted_stats.actual_upload_bytes,
+                "hoisting must not inflate wide-buffer uploads on multi-card scroll"
+            );
+            assert_eq!(scroll_hoisted_stats.compact_upload_glyphs, 16 * 24);
+            assert!(scroll_hoisted_stats.pipeline_binds <= 6);
+            assert!(scroll_hoisted_draws < scroll_unhoisted_draws);
+
+            // Isolated single-card compact-only scroll: zero interleaved dirty rects -> 0 B wide upload.
+            let mut single_card_scrolled = scrolled.clone();
+            for inst in &mut single_card_scrolled[1..25] {
+                inst.rect[0] += 2.0;
+            }
+            let (single_hoisted_px, single_stats, single_draws) =
+                step_ui(&mut renderer, &mut text.atlas, &single_card_scrolled, true);
+            assert_eq!(
+                single_stats.actual_upload_spans, 0,
+                "isolated single-card compact scroll must stage 0 wide spans"
+            );
+            assert_eq!(
+                single_stats.actual_upload_bytes, 0,
+                "isolated single-card compact scroll must write 0 B wide bytes"
+            );
+            assert!(single_stats.compact_upload_glyphs >= 24);
+            assert!(single_stats.pipeline_binds <= 6);
+            assert!(single_draws < scroll_unhoisted_draws);
+
+            let (single_unhoisted_px, _, _) =
+                step_ui(&mut renderer, &mut text.atlas, &single_card_scrolled, false);
+            assert_eq!(
+                single_hoisted_px, single_unhoisted_px,
+                "isolated single-card compact scroll must preserve 0-LSB parity"
             );
         }
     }
