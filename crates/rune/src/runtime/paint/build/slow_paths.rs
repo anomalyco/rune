@@ -380,6 +380,7 @@ impl RuntimeCore {
         gliding: bool,
         node_turn: Option<Turn>,
     ) -> Option<([f32; 4], [f32; 4])> {
+        let redacted = self.tree.node_is_secure(i);
         let n = &self.tree.nodes[i];
         let caret = n
             .input
@@ -399,7 +400,9 @@ impl RuntimeCore {
                     sc,
                     s,
                     gliding,
-                    &mut self.edit.input_scroll,
+                    redacted,
+                    &self.text,
+                    &mut self.edit,
                 )
             });
         if let Some((_, area)) = caret {
