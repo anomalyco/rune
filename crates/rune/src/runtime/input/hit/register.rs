@@ -71,12 +71,14 @@ impl RuntimeCore {
                     let hits_after = self.hit.hits_len();
                     if hits_after > hits_before {
                         let meta = self.bake_hit_entry_meta(i);
+                        let drawn = self.paint.drawn.get(i).copied();
                         self.hit.record_packed_hits(
                             hits_before,
                             hits_after,
                             self.tree.nodes_gen(),
                             self.commit.commit_gen(),
                             meta,
+                            drawn,
                         );
                     }
                 }

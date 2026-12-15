@@ -117,6 +117,62 @@ impl LayoutStore {
         self.slots[idx].child_start = new_start;
     }
 
+    /// Reuses a contiguous slice of unchanged slots (`slots[k]` -> `first_node_idx + k`),
+    /// pre-reserving `curr_live_slots` once and coalescing adjacent `prev_children` ranges.
+    #[inline]
+    pub fn reuse_contiguous_slots(&mut self, slots: &[SlotId], first_node_idx: u32) {
+        self.reuse_slots_iter(slots.iter().copied(), first_node_idx);
+    }
+
+    /// Iterator counterpart of [`Self::reuse_contiguous_slots`] for zero-allocation reuse from
+    /// node slices (`old_slice.iter().map(|n| n.taffy)`).
+    #[inline]
+    pub fn reuse_slots_iter(
+        &mut self,
+        slots: impl ExactSizeIterator<Item = SlotId>,
+        first_node_idx: u32,
+    ) {
+        let count = slots.len();
+        if count == 0 { return; }
+        reserve_quarter_octave(&mut self.curr_live_slots, count);
+        let mut run: Option<(usize, usize)> = None;
+        for (k, slot) in slots.enumerate() {
+            let idx = slot.0 as usize;
+            debug_assert!(idx < self.slots.len());
+            if self.node_idx[idx] == UNMOUNTED {
+                self.visited_existing += 1;
+                self.curr_live_slots.push(slot.0);
+            }
+            self.node_idx[idx] = first_node_idx + k as u32;
+            let old_start = self.slots[idx].child_start as usize;
+            let len = self.slots[idx].child_len() as usize;
+            if len == 0 {
+                self.slots[idx].child_start = (self.curr_children.len() + run.map_or(0, |(a, b)| b - a)) as u32;
+                continue;
+            }
+            match run {
+                Some((a, b)) if b == old_start => {
+                    self.slots[idx].child_start = (self.curr_children.len() + (b - a)) as u32;
+                    run = Some((a, old_start + len));
+                }
+                Some((a, b)) => {
+                    reserve_quarter_octave(&mut self.curr_children, b - a);
+                    self.curr_children.extend_from_slice(&self.prev_children[a..b]);
+                    self.slots[idx].child_start = self.curr_children.len() as u32;
+                    run = Some((old_start, old_start + len));
+                }
+                None => {
+                    self.slots[idx].child_start = self.curr_children.len() as u32;
+                    run = Some((old_start, old_start + len));
+                }
+            }
+        }
+        if let Some((a, b)) = run {
+            reserve_quarter_octave(&mut self.curr_children, b - a);
+            self.curr_children.extend_from_slice(&self.prev_children[a..b]);
+        }
+    }
+
     /// Rebases a slice of `(old_key, new_key, slot, node_idx)` entries when a memoized subtree
     /// moves to a new parent path, preserving each slot's warm cache and children.
     pub fn rekey_and_reuse_batch(

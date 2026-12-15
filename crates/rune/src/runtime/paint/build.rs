@@ -54,6 +54,15 @@ impl RuntimeCore {
             }
             self.keep_close(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count);
             self.close_layers_for_node(i, node_parent, &mut layers, &mut active_cache, &mut glyph_count);
+            if !tree_order
+                && !self.commit.eager_scroll_cull.is_empty()
+                && !lift
+                && !raised
+                && let Some(len) = self.try_skip_deferred_cull_run(i, node_parent, vp, tree_order)
+            {
+                skip_to = paint_index + len;
+                continue;
+            }
             self.keep_open(i, glyph_count);
             let mut pinh = node_parent.map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
             if self.tree.nodes[i].hidden() {

@@ -192,6 +192,22 @@ impl BaselineLayoutStore {
         }
     }
 
+    #[inline]
+    pub fn reuse_contiguous_slots(&mut self, slots: &[SlotId], first_node_idx: u32) {
+        self.reuse_slots_iter(slots.iter().copied(), first_node_idx);
+    }
+
+    #[inline]
+    pub fn reuse_slots_iter(
+        &mut self,
+        slots: impl ExactSizeIterator<Item = SlotId>,
+        first_node_idx: u32,
+    ) {
+        for (k, slot) in slots.enumerate() {
+            self.reuse_slot(slot, first_node_idx + k as u32);
+        }
+    }
+
     pub fn rekey_and_reuse_batch(
         &mut self,
         items: impl ExactSizeIterator<Item = (u64, u64, SlotId, u32)> + Clone,
