@@ -184,14 +184,26 @@ impl RuntimeCore {
             .focused_index()
             .is_some_and(|i| self.edit.link_tab(&self.tree.nodes[i], shift))
         {
-            if let Some((dirty, cb_shared, cb_tx)) = self.notify_link_focus_change(app, None) {
+            let mut cb_dirty = false;
+            let space_cb = self
+                .kbd
+                .armed_space
+                .is_held()
+                .then(|| self.disarm_space_collecting(app))
+                .flatten();
+            let link_cb = self.notify_link_focus_change(app, None);
+            for (dirty, cb_shared, cb_tx) in [space_cb, link_cb].into_iter().flatten() {
                 if dirty {
                     self.commit.dirty = true;
+                    cb_dirty = true;
                 }
                 if cb_shared {
                     app.notify_state_changed();
                 }
                 merge(tx, cb_tx);
+            }
+            if cb_dirty {
+                return FocusKeyOutcome::Handled;
             }
             tx.local_only = true;
             return FocusKeyOutcome::Local;

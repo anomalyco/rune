@@ -34,6 +34,9 @@ impl RuntimeCore {
         if self.kbd.focus.keyboard() && let Some(p) = self.kbd.focus.path() {
             add_chain(self.tree.index_of_path(p));
         }
+        if let Some(id) = self.kbd.armed_space.node() {
+            add_chain(self.tree.node_index.get(&id).copied());
+        }
         for &id in &self.pointer.hover_hold.active_tracks {
             add_chain(self.tree.node_index.get(&id).copied());
         }

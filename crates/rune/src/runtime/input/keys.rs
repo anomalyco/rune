@@ -127,6 +127,10 @@ impl RuntimeCore {
         // confirm or cancel it, and submit, blur and press nothing.
         let composing = self.composing(app);
         if key_releases::is_ime_key(&ev.key) && composing { return Handled; }
+        if let Some(outcome) = self.cancel_armed_space_on_escape(app, ev, one) {
+            self.cancel_pending_keymap();
+            return outcome;
+        }
         // The window's keymap, before anything that has focus (`App::on_key_capture`).
         if app.has_on_key_capture() && !composing && !app.playground_typing() && Tx::took(app.on_key_capture(ev, one), one) {
             self.cancel_pending_keymap();
