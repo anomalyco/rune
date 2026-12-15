@@ -77,6 +77,10 @@ impl GainSegment {
         self.total_frames().saturating_sub(self.step_offset)
     }
 
+    fn settle_frame(self) -> u64 {
+        self.start_frame.saturating_add(self.remaining_frames())
+    }
+
     fn gain_at_step(self, step: u64) -> f32 {
         let total = self.total_frames();
         if total == 0 || self.from_gain == self.to_gain || step >= total {
@@ -145,6 +149,10 @@ impl GainSegment {
 #[derive(Clone, Debug, PartialEq)]
 struct GainTrack {
     target: f32,
+    /// Gain strictly preceding `segments[0].start_frame`, preserved across pruning and rebasing
+    /// so querying `gain_before(heard)` at an unheard transition boundary (`start_frame == heard`)
+    /// returns the true last audible gain rather than the unheard future snap.
+    prior_gain: f32,
     segments: Vec<GainSegment>,
     pending: Option<GainTransition>,
 }
@@ -153,6 +161,7 @@ impl GainTrack {
     fn new(initial: f32) -> Self {
         Self {
             target: initial,
+            prior_gain: initial,
             segments: vec![GainSegment::constant(0, initial)],
             pending: None,
         }
@@ -163,15 +172,10 @@ impl GainTrack {
     }
 
     fn prune_before(&mut self, heard: u64) {
-        let mut keep_from = 0usize;
-        for (i, seg) in self.segments.iter().enumerate() {
-            if seg.start_frame <= heard {
-                keep_from = i;
-            } else {
-                break;
-            }
-        }
+        let keep_from = self.segment_index_for(heard);
         if keep_from > 0 {
+            let first_kept_start = self.segments[keep_from].start_frame;
+            self.prior_gain = self.gain_before(first_kept_start);
             self.segments.drain(..keep_from);
         }
     }
@@ -179,11 +183,13 @@ impl GainTrack {
     fn snap_to_target(&mut self) {
         let target = self.target;
         self.pending = None;
+        self.prior_gain = target;
         self.segments.clear();
         self.segments.push(GainSegment::constant(0, target));
     }
 
     fn rebase_to_zero_from(&mut self, old_stream_frame: u64, sample_rate: u32) {
+        let prior_before_rebase = self.gain_before(old_stream_frame);
         if let Some(transition) = self.pending.take() {
             let target = self.target;
             self.retarget_at(target, old_stream_frame, transition, sample_rate);
@@ -204,6 +210,7 @@ impl GainTrack {
             }
         };
 
+        self.prior_gain = prior_before_rebase;
         if idx > 0 {
             self.segments.drain(..idx);
         }
@@ -270,18 +277,17 @@ impl GainTrack {
     }
 
     fn segment_index_for(&self, stream_frame: u64) -> usize {
-        let mut idx = 0usize;
-        for (i, seg) in self.segments.iter().enumerate().skip(1) {
-            if seg.start_frame <= stream_frame {
-                idx = i;
-            } else {
-                break;
-            }
-        }
-        idx
+        self.segments.partition_point(|seg| seg.start_frame <= stream_frame).saturating_sub(1)
     }
 
     fn segment_and_limit(&self, cur_stream: u64, max_frames: usize) -> (GainSegment, usize) {
+        if cur_stream < self.segments[0].start_frame {
+            let limit = self.segments[0]
+                .start_frame
+                .saturating_sub(cur_stream)
+                .min(max_frames as u64) as usize;
+            return (GainSegment::constant(0, self.prior_gain), limit);
+        }
         let idx = self.segment_index_for(cur_stream);
         let seg = self.segments[idx];
         let limit = if idx + 1 < self.segments.len() {
@@ -296,19 +302,17 @@ impl GainTrack {
     }
 
     fn gain_before(&self, anchor: u64) -> f32 {
-        if anchor == 0 {
-            let first = self.segments[0];
-            if first.remaining_frames() == 0 || first.from_gain == first.to_gain {
-                first.to_gain
-            } else {
-                first.gain_at_step(first.step_offset)
-            }
+        if anchor <= self.segments[0].start_frame {
+            self.prior_gain
         } else {
             self.gain_at(anchor - 1)
         }
     }
 
     fn gain_at(&self, stream_frame: u64) -> f32 {
+        if stream_frame < self.segments[0].start_frame {
+            return self.prior_gain;
+        }
         let idx = self.segment_index_for(stream_frame);
         self.segments[idx].gain_at(stream_frame)
     }
@@ -451,9 +455,34 @@ impl GainEnvelope {
         while offset < frames {
             let cur_stream = stream_start.saturating_add(offset as u64);
             let remaining = frames - offset;
-            let (vol_seg, vol_limit) = self.volume_track.segment_and_limit(cur_stream, remaining);
-            let (mute_seg, mute_limit) = self.mute_track.segment_and_limit(cur_stream, remaining);
-            let run = remaining.min(vol_limit).min(mute_limit);
+            let (mute_seg, mut mute_limit) = self.mute_track.segment_and_limit(cur_stream, remaining);
+            if mute_limit == 0 {
+                break;
+            }
+
+            // Check settled mute FIRST: bulk-zero straight through to the next mute boundary in
+            // O(1) without splitting on or scanning volume_track segment boundaries.
+            if mute_seg.constant_gain_for_run(cur_stream, mute_limit) == Some(0.0) {
+                let start = offset * channels;
+                let end = (offset + mute_limit) * channels;
+                dst[start..end].fill(0.0);
+                offset += mute_limit;
+                continue;
+            }
+
+            // If an active mute-out ramp settles to 0.0 mid-run, cap the active portion at its
+            // settle frame so the settled muted tail immediately hits the O(1) bulk-zero path.
+            let mute_settle = mute_seg.settle_frame();
+            if mute_seg.to_gain == 0.0 && cur_stream < mute_settle {
+                let until_settle =
+                    mute_settle.saturating_sub(cur_stream).min(mute_limit as u64) as usize;
+                if until_settle > 0 && until_settle < mute_limit {
+                    mute_limit = until_settle;
+                }
+            }
+
+            let (vol_seg, vol_limit) = self.volume_track.segment_and_limit(cur_stream, mute_limit);
+            let run = mute_limit.min(vol_limit);
             if run == 0 {
                 break;
             }

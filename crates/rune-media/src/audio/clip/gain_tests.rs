@@ -336,3 +336,147 @@ fn player_exponential_target_and_gain_accessors_smoke() {
     player.set_muted(false);
     assert_eq!(player.effective_gain(), 1.0);
 }
+
+#[test]
+fn heard_gain_preserves_prior_audible_value_at_zero_duration_transition_boundary() {
+    let clip = dc_mono(500, 48_000);
+
+    // 1) Pruning at `start_frame == heard` after a live Duration::ZERO snap must keep reporting
+    // the last audible gain before the snap until at least one post-snap frame is heard.
+    let mut cur = PlaybackCursor::with_gain(500, 48_000, 48_000, 1.0, false);
+    let mut head = [0.0f32; 100];
+    assert_eq!(cur.render(&clip, &mut head, render_info(0, 48_000, 1)), (100, false));
+    assert!(head.iter().all(|&s| s == 1.0));
+
+    cur.queue_volume(0.25, GainTransition::Linear(Duration::ZERO), false, 100);
+    let mut snap_buf = [0.0f32; 20];
+    assert_eq!(cur.render(&clip, &mut snap_buf, render_info(100, 48_000, 1)), (20, false));
+    assert!(snap_buf.iter().all(|&s| s == 0.25));
+    assert_eq!(cur.envelope_gain(100), 1.0);
+    assert_eq!(cur.effective_gain(100), 1.0);
+
+    // Trigger prune_before(100) via a subsequent live queue call while heard is still 100.
+    cur.queue_volume(0.8, GainTransition::Linear(DEFAULT_DECLICK_RAMP), false, 100);
+    assert_eq!(cur.envelope_gain(100), 1.0);
+    assert_eq!(cur.effective_gain(100), 1.0);
+    assert_eq!(cur.envelope_gain(101), 0.25);
+
+    // Same boundary invariant on the independent mute track.
+    let mut mute_cur = PlaybackCursor::with_gain(500, 48_000, 48_000, 1.0, false);
+    let mut m_head = [0.0f32; 100];
+    assert_eq!(mute_cur.render(&clip, &mut m_head, render_info(0, 48_000, 1)), (100, false));
+    mute_cur.queue_muted(true, Duration::ZERO, false, 100);
+    let mut m_snap = [1.0f32; 20];
+    assert_eq!(mute_cur.render(&clip, &mut m_snap, render_info(100, 48_000, 1)), (20, false));
+    assert!(m_snap.iter().all(|&s| s == 0.0));
+    mute_cur.queue_muted(false, DEFAULT_DECLICK_RAMP, false, 100);
+    assert_eq!(mute_cur.effective_gain(100), 1.0);
+    assert_eq!(mute_cur.effective_gain(101), 0.0);
+
+    // 2) Rebase during Draining with a pending Duration::ZERO snap preserves the pre-snap audible
+    // gain while awaiting_flush, then transitions to the snapped gain once rendered and heard.
+    let mut drain_cur = PlaybackCursor::with_gain(500, 48_000, 48_000, 1.0, false);
+    let mut d_head = [0.0f32; 100];
+    assert_eq!(drain_cur.render(&clip, &mut d_head, render_info(0, 48_000, 1)), (100, false));
+    drain_cur.queue_volume(0.25, GainTransition::Exponential(Duration::ZERO), false, 100);
+    assert!(drain_cur.reset_for_rate_while_draining(2.0, 100, 48_000));
+    assert_eq!(drain_cur.envelope_gain(100), 1.0);
+    assert_eq!(drain_cur.effective_gain(100), 1.0);
+
+    let mut d_post = [0.0f32; 10];
+    assert_eq!(drain_cur.render(&clip, &mut d_post, render_info(0, 48_000, 1)), (10, false));
+    assert!(d_post.iter().all(|&s| s == 0.25));
+    assert_eq!(drain_cur.envelope_gain(0), 1.0);
+    assert_eq!(drain_cur.envelope_gain(1), 0.25);
+
+    // 3) Pre-frame-0 live Duration::ZERO snap preserves initial gain at heard == 0.
+    let mut zero_cur = PlaybackCursor::with_gain(500, 48_000, 48_000, 1.0, false);
+    zero_cur.queue_volume(0.25, GainTransition::Target(Duration::ZERO), false, 0);
+    let mut z_out = [0.0f32; 16];
+    assert_eq!(zero_cur.render(&clip, &mut z_out, render_info(0, 48_000, 1)), (16, false));
+    assert!(z_out.iter().all(|&s| s == 0.25));
+    assert_eq!(zero_cur.envelope_gain(0), 1.0);
+    assert_eq!(zero_cur.envelope_gain(1), 0.25);
+}
+
+#[test]
+fn rapid_volume_retargets_while_muted_bulk_zero_and_unmute_at_exact_curve_level() {
+    let clip = dc_mono(3_000, 48_000);
+    let mut cur = PlaybackCursor::with_gain(3_000, 48_000, 48_000, 1.0, true);
+
+    // Accumulate 200 rapid live volume retargets while muted and heard == 0 (unpruned history).
+    let mut scratch = [1.0f32; 8];
+    for i in 0..200u64 {
+        let target = if i % 2 == 0 { 0.8 } else { 0.2 };
+        let transition = match i % 3 {
+            0 => GainTransition::Linear(Duration::from_millis(5)),
+            1 => GainTransition::Exponential(Duration::from_millis(10)),
+            _ => GainTransition::Target(Duration::from_millis(4)),
+        };
+        cur.queue_volume(target, transition, false, 0);
+        assert_eq!(cur.render(&clip, &mut scratch, render_info(i * 8, 48_000, 1)), (8, false));
+        assert!(scratch.iter().all(|&s| s == 0.0), "audible leak during muted retarget {i}");
+    }
+
+    // Anchor a final 10 ms (480-frame) exponential ramp to 0.01 at stream frame 1600.
+    let start_gain = cur.envelope_gain(1_600);
+    assert!(start_gain > 0.1 && start_gain <= 1.0, "unexpected start_gain={start_gain}");
+    cur.queue_volume(0.01, GainTransition::Exponential(Duration::from_millis(10)), false, 0);
+    let mut silent_half = [1.0f32; 240];
+    assert_eq!(cur.render(&clip, &mut silent_half, render_info(1_600, 48_000, 1)), (240, false));
+    assert!(silent_half.iter().all(|&s| s == 0.0));
+
+    // Roll back and bulk-zero across all 200 volume segment boundaries in one quantum.
+    let mut full_rollback = vec![1.0f32; 1_840];
+    assert_eq!(cur.render(&clip, &mut full_rollback, render_info(0, 48_000, 1)), (1_840, false));
+    assert!(full_rollback.iter().all(|&s| s == 0.0));
+    assert_eq!(cur.effective_gain(1_840), 0.0);
+
+    // At frame 1840 (midpoint of 1600..2080), envelope_gain equals exact geometric midpoint.
+    let expected_mid = (f64::from(start_gain) * 0.01_f64).sqrt() as f32;
+    assert!(
+        (cur.envelope_gain(1_840) - expected_mid).abs() < 1e-6,
+        "midpoint={}, expected {expected_mid}",
+        cur.envelope_gain(1_840)
+    );
+
+    // Unmute at frame 1840 and confirm playback resumes directly on the exact exponential curve.
+    cur.queue_muted(false, Duration::ZERO, false, 1_840);
+    let mut post_unmute = [0.0f32; 260];
+    assert_eq!(cur.render(&clip, &mut post_unmute, render_info(1_840, 48_000, 1)), (260, false));
+    let expected_step_241 =
+        (f64::from(start_gain) * (0.01_f64 / f64::from(start_gain)).powf(241.0 / 480.0)) as f32;
+    assert!(
+        (post_unmute[0] - expected_step_241).abs() < 1e-6,
+        "post_unmute[0]={}, expected {expected_step_241}",
+        post_unmute[0]
+    );
+    assert_eq!(post_unmute[239], 0.01);
+    assert!(post_unmute[240..].iter().all(|&s| s == 0.01));
+    assert_eq!(cur.effective_gain(2_080), 0.01);
+
+    // Mid-quantum mute settle fast path: mute-out 0..240 followed by many volume retargets in
+    // 240..500 must fade smoothly over 0..240 and zero cleanly across 240..500 on full rollback.
+    let mut settle_cur = PlaybackCursor::with_gain(1_000, 48_000, 48_000, 1.0, false);
+    settle_cur.queue_muted(true, DEFAULT_DECLICK_RAMP, false, 0);
+    let mut mute_tail = [0.0f32; 240];
+    assert_eq!(settle_cur.render(&clip, &mut mute_tail, render_info(0, 48_000, 1)), (240, false));
+    for i in 0..20u64 {
+        settle_cur.queue_volume(
+            if i % 2 == 0 { 0.9 } else { 0.1 },
+            GainTransition::Exponential(Duration::from_millis(5)),
+            false,
+            0,
+        );
+        let mut s = [1.0f32; 13];
+        assert_eq!(
+            settle_cur.render(&clip, &mut s, render_info(240 + i * 13, 48_000, 1)),
+            (13, false)
+        );
+        assert!(s.iter().all(|&x| x == 0.0));
+    }
+    let mut combined = [1.0f32; 500];
+    assert_eq!(settle_cur.render(&clip, &mut combined, render_info(0, 48_000, 1)), (500, false));
+    assert_eq!(&combined[..240], &mute_tail[..]);
+    assert!(combined[240..].iter().all(|&s| s == 0.0));
+}
