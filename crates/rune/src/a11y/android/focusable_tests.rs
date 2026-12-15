@@ -438,3 +438,73 @@ fn incremental_update_tracks_focus_and_mixed_list_item_with_switch() {
     });
     assert!(!index.focus_is_root());
 }
+
+#[test]
+fn pane_disappearance_uses_bound_vvid_before_pruning_removed_nodes() {
+    use super::semantics::{
+        CONTENT_CHANGE_TYPE_PANE_DISAPPEARED, FOCUS_INPUT,
+    };
+
+    let mut root = node(Role::Window);
+    root.set_children(vec![NodeId(20), NodeId(30)]);
+
+    let mut dialog = node(Role::Dialog);
+    dialog.set_label("Confirm");
+    dialog.set_bounds(Rect::new(0.0, 0.0, 300.0, 200.0));
+
+    let mut list = node(Role::ListBox);
+    list.set_children(vec![NodeId(31)]);
+    list.set_active_descendant(NodeId(31));
+    list.set_bounds(Rect::new(0.0, 200.0, 300.0, 400.0));
+
+    let mut item = node(Role::ListBoxOption);
+    item.set_label("First option");
+    item.set_position_in_set(0);
+    item.set_size_of_set(1);
+    item.set_bounds(Rect::new(0.0, 200.0, 300.0, 240.0));
+
+    let mut index = AndroidTreeIndex::default();
+    let init = tree(
+        NodeId(1),
+        NodeId(30),
+        vec![
+            (NodeId(1), root),
+            (NodeId(20), dialog),
+            (NodeId(30), list),
+            (NodeId(31), item),
+        ],
+    );
+    assert!(index.apply_update_and_pane_events(&init).is_empty());
+
+    // Bind virtual view IDs and place accessibility focus on the dialog.
+    index.bind_virtual_view(7, NodeId(20));
+    index.set_accessibility_focus(Some(7));
+
+    // FOCUS_INPUT resolves active_descendant (NodeId(30) -> NodeId(31)) and returns item semantics.
+    let q = NodeQuery {
+        class_name: "android.view.View",
+        bounds_px: None,
+        content_description: None,
+        text: None,
+        child_count: 0,
+        focusable: false,
+        clickable: false,
+    };
+    let sem = index.semantics_for_query(None, FOCUS_INPUT, &q);
+    assert!(sem.collection_item.is_some(), "FOCUS_INPUT must resolve active_descendant item");
+
+    // Remove the dialog: PANE_DISAPPEARED must carry vvid 7, and THEN vvid 7 + stale a11y focus are pruned.
+    let mut root_after = node(Role::Window);
+    root_after.set_children(vec![NodeId(30)]);
+    let events = index.apply_update_and_pane_events(&TreeUpdate {
+        nodes: vec![(NodeId(1), root_after)],
+        tree: None,
+        tree_id: TreeId::ROOT,
+        focus: NodeId(30),
+        kind: rune_a11y::UpdateKind::Incremental,
+    });
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].virtual_view_id, 7);
+    assert_eq!(events[0].change_type, CONTENT_CHANGE_TYPE_PANE_DISAPPEARED);
+    assert!(index.resolve_custom_action(7, 0x3F00_0001).is_none());
+}

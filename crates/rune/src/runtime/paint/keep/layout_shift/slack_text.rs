@@ -9,6 +9,7 @@ pub(in crate::runtime::paint::keep) struct SlackTextPatch {
     pub(super) new_drawn_w: f32,
     pub(super) new_bounds: [f32; 4],
     pub(super) new_cull: [f32; 4],
+    pub(super) ink_bounds: [f32; 4],
     pub(super) inst_bounds: Option<[f32; 4]>,
 }
 
@@ -211,15 +212,30 @@ pub(super) fn check_slack_text_leaf(
         .iter()
         .filter_map(|sp| sp.size)
         .fold(spec.style.size.max(spec.style.line_px()), f32::max);
-    let pad = 2.0 * em * s + 2.0 + bleed;
+    let pad_x = 2.0 + bleed;
+    let pad_y = 2.0 * em * s + 2.0 + bleed;
     let full_h = text_height(spec, flow, s);
     let tb = [
-        new_r[0].min(new_r[2] - full_w) - pad,
-        new_r[1].min(new_r[3] - full_h) - pad,
-        new_r[2].max(new_r[0] + full_w) + pad,
-        new_r[3].max(new_r[1] + full_h) + pad,
+        new_r[0].min(new_r[2] - full_w) - pad_x,
+        new_r[1].min(new_r[3] - full_h) - pad_y,
+        new_r[2].max(new_r[0] + full_w) + pad_x,
+        new_r[3].max(new_r[1] + full_h) + pad_y,
     ];
     new_bounds = shift::union_bounds(new_bounds, tb);
+    let ins = raw_ins.map(|v| v * s);
+    let eo_y = r_paint_exact[1] - new_r[1];
+    let text_x0 = new_r[0].min(r_paint_exact[0]) + ins[0];
+    let text_x1 = new_r[0].max(r_paint_exact[0]) + ins[0] + full_w;
+    let text_y0_lo = new_r[1].min(r_paint_exact[1]) + ins[1];
+    let text_y0_hi = new_r[1].max(r_paint_exact[1]) + ins[1];
+    let text_y1_lo = new_r[3] + eo_y.min(0.0) - ins[3];
+    let text_y1_hi = new_r[3] + eo_y.max(0.0) - ins[3];
+    let mut ink_bounds = [
+        text_x0 - pad_x,
+        text_y0_lo.min(text_y1_lo - full_h) - pad_y,
+        text_x1 + pad_x,
+        text_y1_hi.max(text_y0_hi + full_h) + pad_y,
+    ];
 
     let k = &rt.paint.keep;
     let prev_inst = r.inst(&k.prev_rec_extras);
@@ -235,10 +251,14 @@ pub(super) fn check_slack_text_leaf(
             None => rq,
         });
     }
+    if let Some(ib) = inst_bounds {
+        ink_bounds = shift::union_bounds(ink_bounds, ib);
+    }
     Some(SlackTextPatch {
         new_drawn_w: cur_drawn0[2],
         new_bounds,
         new_cull,
+        ink_bounds,
         inst_bounds,
     })
 }

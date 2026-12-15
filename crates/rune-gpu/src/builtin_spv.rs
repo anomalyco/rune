@@ -187,7 +187,7 @@ pub fn variant_key(hash: &rune_core::blake3::Hash, constants: &[(&str, f64)]) ->
         if idx > 0 {
             key.push(',');
         }
-        let _ = write!(&mut key, "{name}={val}");
+        write!(&mut key, "{name}={val}").ok();
     }
     key
 }
@@ -336,3 +336,9 @@ pub(crate) fn registered_occurrences(
 #[cfg(test)]
 #[path = "builtin_spv_tests.rs"]
 mod tests;
+
+/// Returns the lowercase hex BLAKE3 digest of a raw `.spv` archive payload.
+#[must_use]
+pub fn archive_blake3_hex(bytes: &[u8]) -> String {
+    rune_core::blake3::hash(bytes).to_hex().to_string()
+}

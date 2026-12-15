@@ -268,7 +268,7 @@ pub(super) fn line_metrics_per_logical_line_uncached(
         return CachedLineMetrics::empty_uniform(line_count, style.line_px());
     }
     let options = layout_options(wrap_width, wrap_anywhere);
-    full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts)
+    full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts, true)
 }
 
 /// Incrementally measures compact per-logical-line visual row counts and sparse exact unrounded
@@ -335,7 +335,7 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
     };
     if !scan_ok {
         return_scratch(&scratch_slot, scratch);
-        return full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts);
+        return full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts, false);
     }
 
     let best = select_best_candidate(
@@ -379,7 +379,7 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
             options,
             &mut scratch,
         ),
-        None => full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts),
+        None => full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts, false),
     };
 
     let fingerprints = match new_block_lines {

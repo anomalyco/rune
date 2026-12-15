@@ -183,7 +183,7 @@ pub(super) fn dispatch_with_target(
     let mut shutdown_bridge = ShutdownBridgeGuard { env, bridge: None };
     let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
     #[cfg(feature = "accessibility")]
-    let mut queued_a11y_events: Option<accesskit_android::QueuedEvents> = None;
+    let mut queued_a11y_events: Option<rune_a11y::android::QueuedEvents> = None;
     #[cfg(feature = "accessibility")]
     let mut queued_a11y_pane_events: Vec<crate::a11y::android::semantics::PaneEvent> = Vec::new();
     #[cfg(feature = "media")]

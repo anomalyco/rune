@@ -66,6 +66,8 @@ pub mod pose;
 #[cfg(test)]
 mod precompiled_check;
 #[cfg(test)]
+mod wgsl_const;
+#[cfg(test)]
 mod precompiled_check_tests;
 #[doc(hidden)]
 pub mod renderer_kind;
