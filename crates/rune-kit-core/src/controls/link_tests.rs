@@ -304,7 +304,8 @@ fn wrapped_underline_modes_emit_per_line_quads_on_hover_focus_always_none_and_di
     rt.pointer_move(hx, hy);
     settle(&mut rt);
     assert_eq!(rt.cursor(), Cursor::Pointer);
-    let hovered_ul = by_path(&rt.elements(), "hover-wrap/label-wrap/underline");
+    let hovered_els = rt.elements();
+    let hovered_ul = by_path(&hovered_els, "hover-wrap/label-wrap/underline");
     assert!(hovered_ul.opacity > 0.95, "hover lights up wrapped underline: {}", hovered_ul.opacity);
     let hovered_quads = underline_quads_in(&rt, hover_wrap_box);
     assert!(
@@ -554,4 +555,80 @@ fn label_with_custom_element_a11y_label_href_and_keyboard_activation_without_a11
     assert_eq!(rt.take_url_requests(), vec!["https://example.com/api"]);
     send_key(&mut rt, Key::Text(" ".into()));
     assert_eq!(rt.take_url_requests(), vec!["https://example.com/api"]);
+}
+
+#[test]
+fn label_with_marks_custom_subtree_inert_so_focus_and_clicks_stay_on_link() {
+    #[derive(Default)]
+    struct App {
+        link_presses: usize,
+        child_presses: usize,
+    }
+
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .w(200.0)
+            .padding(8.0)
+            .gap(8.0)
+            .child(
+                Link::new("Open profile")
+                    .label_with(|font, ink| {
+                        row()
+                            .key("custom-wrap")
+                            .gap(4.0)
+                            .child(text("Profile").font(font).color(ink))
+                            .child(
+                                el().key("inner-btn")
+                                    .role("button")
+                                    .label("Inner action")
+                                    .size(48.0, 20.0)
+                                    .focusable(true)
+                                    .on_press(|s: &mut App| s.child_presses += 1),
+                            )
+                    })
+                    .on_press(|s: &mut App| s.link_presses += 1)
+                    .build(&k)
+                    .key("custom-link"),
+            )
+            .child(
+                Link::new("Next link")
+                    .on_press(|_: &mut App| {})
+                    .build(&k)
+                    .key("next-link"),
+            )
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (240.0, 160.0), Env::new(true, 1.0));
+    rt.set_full_keyboard_access(true);
+    settle(&mut rt);
+
+    let focused_key = |rt: &Runtime<App>| {
+        rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+    };
+
+    // Tab moves from custom-link straight to next-link, never landing on the inert inner child.
+    send_key(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("custom-link"));
+    send_key(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("next-link"));
+    send_key(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("custom-link"));
+
+    // Programmatic focus on the inert inner child is rejected too.
+    rt.update(|_, tx| tx.focus("inner-btn", true));
+    settle(&mut rt);
+    assert_ne!(focused_key(&rt).as_deref(), Some("inner-btn"));
+
+    // Pointer click directly over the inert inner child activates the parent Link, not the child.
+    let els = rt.elements();
+    let inner = by_path(&els, "custom-link/custom-wrap/inner-btn");
+    let cx = inner.rect[0] + inner.rect[2] * 0.5;
+    let cy = inner.rect[1] + inner.rect[3] * 0.5;
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    settle(&mut rt);
+    assert_eq!(rt.state.link_presses, 1, "click over inert custom child activates parent Link");
+    assert_eq!(rt.state.child_presses, 0, "inert custom child must not receive pointer press");
 }

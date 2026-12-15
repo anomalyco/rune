@@ -150,8 +150,10 @@ impl Link {
     /// Replaces the built-in text label with a custom element built from the link's resolved
     /// typography and text ink.
     ///
-    /// The returned element is marked [`El::a11y_hidden`] so assistive technology reads only the
-    /// link's accessible name (see [`Self::a11y_label`]) without duplicating child text.
+    /// The returned element is marked [`El::inert`] and [`El::a11y_hidden`] so custom content
+    /// cannot introduce hidden focus stops or intercept pointer input, and assistive technology
+    /// reads only the link's accessible name (see [`Self::a11y_label`]) without duplicating child
+    /// text.
     pub fn label_with(mut self, f: impl FnOnce(TextStyle, Color) -> El + 'static) -> Self {
         self.label_el = Some(Box::new(f));
         self
@@ -260,7 +262,7 @@ impl Link {
         }
 
         if let Some(build_label) = self.label_el {
-            e = e.child(build_label(font, ink).a11y_hidden());
+            e = e.child(build_label(font, ink).inert().a11y_hidden());
         } else {
             let mut label_el = text(self.label.clone()).key("label").font(font).color(ink);
             if self.underline == LinkUnderline::Always && !self.label.is_empty() {
