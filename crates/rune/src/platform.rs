@@ -121,6 +121,9 @@ pub(crate) mod win32_popup {
     pub(crate) mod geometry;
     pub(crate) mod machine;
 }
+#[cfg(all(test, not(target_os = "windows"), not(target_arch = "wasm32")))]
+#[path = "platform/win32/vblank_clock.rs"]
+pub(crate) mod win32_vblank_clock;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/winrt.rs"]
 pub(crate) mod win32_winrt;

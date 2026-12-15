@@ -156,49 +156,124 @@ pub(crate) fn env_win32_compositor_clock_override() -> Option<bool> {
     }
 }
 
-/// Whether the current OS supports the Windows 11 `DCompositionWaitForCompositorClock` pacer.
-pub(crate) fn win32_compositor_clock_supported() -> bool {
+/// Which Windows pacing clock backs a DX12 `PresentMode::Mailbox` surface.
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Win32ClockKind {
+    /// No Windows pacing clock is available (non-Windows or disabled).
+    None,
+    /// Windows 11 (`build >= 22_000`) `DCompositionWaitForCompositorClock`: DWM-commit-aligned,
+    /// permitting 1-per-tick `CopyRingTarget::Preserving` and `Present1` dirty rects.
+    DcompCompositorClock,
+    /// Windows 10 (`build < 22_000`, or missing `DCompositionWaitForCompositorClock` export)
+    /// per-`HMONITOR` `IDXGIOutput::WaitForVBlank` fallback: scanout-aligned rather than
+    /// DWM-commit-aligned, so `CompositorPace` forces `CopyRingTarget::NonPreserving` and whole
+    /// `Present(0, 0)` to preserve `FlipSequentialGuard` back-buffer safety.
+    DxgiVblankFallback,
+}
+
+impl Win32ClockKind {
+    /// Whether any Windows pacing clock backend is available.
+    #[inline]
+    pub(crate) const fn is_available(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Whether this clock ticks on DWM's composition commit boundary (allowing preserving
+    /// `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` copy-ring restores and `Present1` dirty rects).
+    ///
+    /// Returns `true` only for Windows 11's [`Self::DcompCompositorClock`]. Windows 10's
+    /// [`Self::DxgiVblankFallback`] aligns to monitor scanout rather than DWM commits, so
+    /// callers must fail closed to `CopyRingTarget::NonPreserving` and whole `Present(0, 0)`.
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    #[inline]
+    pub(crate) const fn allows_preserving_copy_ring(self) -> bool {
+        matches!(self, Self::DcompCompositorClock)
+    }
+}
+
+/// Selects the Windows pacing clock backend from OS capabilities.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(crate) const fn select_win32_clock_kind(
+    dcomp_clock_supported: bool,
+    dxgi_vblank_supported: bool,
+) -> Win32ClockKind {
+    if dcomp_clock_supported {
+        Win32ClockKind::DcompCompositorClock
+    } else if dxgi_vblank_supported {
+        Win32ClockKind::DxgiVblankFallback
+    } else {
+        Win32ClockKind::None
+    }
+}
+
+/// Returns the active Windows pacing clock backend for this OS build without creating any Win32
+/// event, DXGI factory, or background thread.
+pub(crate) fn win32_compositor_clock_kind() -> Win32ClockKind {
     #[cfg(target_os = "windows")]
     {
-        crate::platform::win32::compositor_clock::is_supported()
+        crate::platform::win32::compositor_clock::clock_kind()
     }
     #[cfg(not(target_os = "windows"))]
     {
-        false
+        Win32ClockKind::None
     }
 }
 
-/// Whether opt-in `RUNE_WIN32_COMPOSITOR_CLOCK=1` promotes default Windows 11 DX12 presentation
+/// Whether opt-in `RUNE_WIN32_COMPOSITOR_CLOCK=1` promotes default Windows DX12 presentation
 /// (when `frame_latency >= 2` and `Mailbox` is advertised) from `AutoVsync` to `Mailbox`.
+///
+/// Default presentation (`env_compositor_clock == None`) stays on `AutoVsync` (`Fifo + Slot`)
+/// on both Windows 10 and Windows 11.
 #[inline]
 pub(crate) const fn win32_compositor_clock_default_mailbox(
     env_compositor_clock: Option<bool>,
-    clock_supported: bool,
+    clock_kind: Win32ClockKind,
     backend: wgpu::Backend,
 ) -> bool {
     matches!(env_compositor_clock, Some(true))
-        && clock_supported
+        && clock_kind.is_available()
         && matches!(backend, wgpu::Backend::Dx12)
 }
 
-/// Whether a Windows DX12 surface configured with `present_mode` should engage the Win11
-/// compositor-clock pacer.
+/// Resolves which Windows pacing clock backend engages for a surface configured with
+/// `(present_mode, backend)`.
 ///
-/// Engages when `backend == Dx12`, `present_mode == Mailbox`, `clock_supported == true`
-/// (Windows 11 build >= 22000 with `DCompositionWaitForCompositorClock`), and
+/// Engages `clock_kind` (`DcompCompositorClock` on Win11 or `DxgiVblankFallback` on Win10)
+/// when `backend == Dx12`, `present_mode == Mailbox`, `clock_kind.is_available()`, and
 /// `RUNE_WIN32_COMPOSITOR_CLOCK` is not explicitly set to `0`/`false`/`off`/`no`.
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+#[inline]
+pub(crate) const fn resolve_win32_pacer_clock(
+    present_mode: wgpu::PresentMode,
+    backend: wgpu::Backend,
+    clock_kind: Win32ClockKind,
+    env_compositor_clock: Option<bool>,
+) -> Win32ClockKind {
+    if matches!(present_mode, wgpu::PresentMode::Mailbox)
+        && matches!(backend, wgpu::Backend::Dx12)
+        && clock_kind.is_available()
+        && !matches!(env_compositor_clock, Some(false))
+    {
+        clock_kind
+    } else {
+        Win32ClockKind::None
+    }
+}
+
+/// Whether a Windows DX12 surface configured with `present_mode` should engage the Windows
+/// compositor/vblank pacer (`DcompCompositorClock` on Win11 or `DxgiVblankFallback` on Win10).
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(crate) const fn should_use_win32_compositor_pacer(
     present_mode: wgpu::PresentMode,
     backend: wgpu::Backend,
-    clock_supported: bool,
+    clock_kind: Win32ClockKind,
     env_compositor_clock: Option<bool>,
 ) -> bool {
-    matches!(present_mode, wgpu::PresentMode::Mailbox)
-        && matches!(backend, wgpu::Backend::Dx12)
-        && clock_supported
-        && !matches!(env_compositor_clock, Some(false))
+    resolve_win32_pacer_clock(present_mode, backend, clock_kind, env_compositor_clock)
+        .is_available()
 }
 
 /// Capability-safe resolution for an explicit [`wgpu::PresentMode`] request so

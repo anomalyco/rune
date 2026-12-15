@@ -162,7 +162,7 @@ impl LayerHostCore {
             crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
         }
         self.wide_color_depth = wide_color_depth;
-        self.surface = Some(AttachedSurface { surface: acquired.surface, config });
+        self.surface = Some(AttachedSurface { surface: acquired.surface, config, pending_resize_px: None });
         self.damage.reset();
         self.surface_health.step(EmbedSurfaceEvent::Resized);
         self.suspended = vp.suspended;

@@ -486,7 +486,7 @@ fn completion_worker_preserves_cpu_gpu_overlap() {
     panic!("on {name}, no attempt found the snatch write lock free while GPU work was pending: {outcomes:?}");
 }
 fn publish(s: &NativeSurface, b: ByteFrame, id: u64, native: bool) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     if native {
         s.push(macos::PixelBuffer::from_bytes(&b).unwrap(), id).unwrap();
         return;
@@ -504,7 +504,7 @@ fn queued_video_frames_then_readback_on(gpu: Gpu) {
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            publish(s, synthetic(640, 360, 0), 0, cfg!(target_os = "macos"));
+            publish(s, synthetic(640, 360, 0), 0, cfg!(any(target_os = "macos", target_os = "ios")));
             let done = done.clone();
             s.set_observer(Arc::new(move |t| {
                 if t.completed_at.is_some() {
@@ -560,7 +560,7 @@ on_each_backend!(video_gpu_colour_sharpness_geometry_and_lifetime, video_gpu_col
 fn video_gpu_colour_sharpness_geometry_and_lifetime_on(gpu: Gpu) {
     // Other renderers (including the parallel burst test) may own native planes.
     // Their lifetime must not affect this renderer's ownership assertions.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     let _unrelated = {
         let surface = NativeSurface::new();
         publish(&surface, synthetic(16, 16, 0), 0, true);
@@ -572,7 +572,7 @@ fn video_gpu_colour_sharpness_geometry_and_lifetime_on(gpu: Gpu) {
     let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let surface = NativeSurface::new();
     let mut id = 0;
-    for native in [false, cfg!(target_os = "macos")] {
+    for native in [false, cfg!(any(target_os = "macos", target_os = "ios"))] {
         for format in [Format::Nv12Video, Format::Nv12Full] {
             for matrix in [Matrix::Bt601, Matrix::Bt709] {
                 for transfer in [Transfer::Srgb, Transfer::Bt709] {
@@ -655,7 +655,7 @@ fn video_gpu_colour_sharpness_geometry_and_lifetime_on(gpu: Gpu) {
     renderer.prepare(&gpu.device, &gpu.queue, &[], (256, 16));
     gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     assert!(weak.upgrade().is_none(), "old frame leaked after completion and removal");
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     assert_eq!(renderer.live_planes(), 0, "CVMetalTexture ownership leaked");
     let (submitted, completed) = surface.counts();
     assert_eq!(submitted, completed);
@@ -696,7 +696,7 @@ fn video_gpu_colour_sharpness_geometry_and_lifetime_on(gpu: Gpu) {
     assert_eq!(p[(8 * 16 + 14) * 4 + 3], 0);
     assert_eq!(p[(8 * 16 + 8) * 4 + 3], 255);
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         // Drop mailbox + renderer references while commands are encoded but unsubmitted.
         // The wgpu HAL ownership guard, not a borrowed CoreVideo/Metal pointer, must survive.
@@ -750,7 +750,7 @@ on_each_backend!(mirrored_video_is_exact_cropped_centred_and_toggles_without_a_n
 fn mirrored_video_is_exact_cropped_centred_and_toggles_without_a_new_frame_on(gpu: Gpu) {
     let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut id = 0;
-    for native in [false, cfg!(target_os = "macos")] {
+    for native in [false, cfg!(any(target_os = "macos", target_os = "ios"))] {
         let surface = NativeSurface::new();
         surface.set_mirrored(true);
         let mut publish_next = |b: ByteFrame| {
@@ -902,7 +902,7 @@ fn turned(b: &ByteFrame, o: Orient) -> ByteFrame {
     ByteFrame { width, height, format: b.format, color: b.color, planes }
 }
 fn publish_oriented(s: &NativeSurface, b: ByteFrame, id: u64, native: bool, o: Orient) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     if native {
         s.push_oriented(macos::PixelBuffer::from_bytes(&b).unwrap(), id, o).unwrap();
         return;
@@ -932,7 +932,7 @@ on_each_backend!(oriented_frames_draw_like_frames_turned_upright, oriented_frame
 fn oriented_frames_draw_like_frames_turned_upright_on(gpu: Gpu) {
     let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut id = 0;
-    for native in [false, cfg!(target_os = "macos")] {
+    for native in [false, cfg!(any(target_os = "macos", target_os = "ios"))] {
         for m in ORIENTS {
             let o = Orient(m);
             for frame in [bgra_ramp(16, 8).0, synthetic(32, 16, 3)] {
@@ -957,9 +957,9 @@ fn oriented_frames_draw_like_frames_turned_upright_on(gpu: Gpu) {
 
 // A portrait clip stored sideways (display matrix rotate=90): its player buffers, drawn with
 // the track's orientation, match the upright poster AVFoundation decodes, quadrant by quadrant.
-#[cfg(target_os = "macos")]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
 on_each_backend!(rotated_clip_buffers_draw_upright_like_its_poster, rotated_clip_on_metal, rotated_clip_buffers_draw_upright_like_its_poster_on);
-#[cfg(target_os = "macos")]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
 fn rotated_clip_buffers_draw_upright_like_its_poster_on(gpu: Gpu) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/quadrants-rot90.mp4");
     let (upright, raw, o) = crate::video::test_frames(&crate::MediaSource::File(path), 0.125).unwrap();

@@ -7,7 +7,7 @@ use super::{
     SwipeEdge, TxHandler, into_press,
 };
 use crate::el::{DragOutFn, El, PointerFn, PressFn, RoleTag, Tx};
-use crate::states::{downcast, downcast_ref};
+use crate::states::{StateRef, downcast, downcast_ref};
 
 impl El {
     /// Installs a primary press handler, replacing any previously installed one and promoting a
@@ -231,6 +231,26 @@ impl El {
         f: impl Fn(&S) -> Option<crate::DragItem> + 'static,
     ) -> Self {
         self.drag_out_inner(Rc::new(move |s| f(downcast_ref::<S>(s))))
+    }
+
+    /// [`El::drag_out`] delivering read-only state via [`StateRef`] so non-generic component
+    /// builders can offer OS drag-out items without naming the app's state type `S`.
+    ///
+    /// Call [`StateRef::cast`] inside `f` to return `None` cleanly if a playground stage was
+    /// dropped, or [`StateRef::downcast`] when `S` is required.
+    pub fn drag_out_handler(
+        self,
+        f: impl Fn(StateRef<'_>) -> Option<crate::DragItem> + 'static,
+    ) -> Self {
+        self.drag_out_inner(Rc::new(move |s| f(StateRef::new(s))))
+    }
+
+    /// [`El::drag_out`] for a component that doesn't read the app's state, so it works in any app.
+    pub fn drag_out_any(
+        self,
+        f: impl Fn() -> Option<crate::DragItem> + 'static,
+    ) -> Self {
+        self.drag_out_inner(Rc::new(move |_| f()))
     }
 
     #[inline(never)]

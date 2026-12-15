@@ -40,6 +40,10 @@ struct FakeState {
     fail_write: Option<SinkError>,
     /// Next error to inject on `latency_frames`.
     fail_latency: Option<SinkError>,
+    /// Number of `SinkDevice::resume` calls observed.
+    resumes: usize,
+    /// Next error to inject on `resume`.
+    fail_resume: Option<SinkError>,
     /// True once the device has been dropped (proves worker exited).
     dropped: bool,
 }
@@ -62,6 +66,8 @@ impl FakeHandle {
                 write_permits: None,
                 fail_write: None,
                 fail_latency: None,
+                resumes: 0,
+                fail_resume: None,
                 dropped: false,
             }),
             Condvar::new(),
@@ -84,6 +90,12 @@ impl FakeHandle {
         let mut s = self.state.0.lock().unwrap();
         s.fail_write = Some(err);
         s.write_permits = None;
+        self.state.1.notify_all();
+    }
+
+    fn fail_next_resume(&self, err: SinkError) {
+        let mut s = self.state.0.lock().unwrap();
+        s.fail_resume = Some(err);
         self.state.1.notify_all();
     }
 
@@ -163,6 +175,17 @@ impl SinkDevice for FakeDevice {
         Ok(())
     }
 
+    fn resume(&mut self) -> Result<(), SinkError> {
+        let mut s = self.state.0.lock().unwrap();
+        s.resumes += 1;
+        let err = s.fail_resume.take();
+        self.state.1.notify_all();
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     fn pace(&self) -> Duration {
         let s = self.state.0.lock().unwrap();
         if s.write_permits == Some(0) {
@@ -186,6 +209,7 @@ fn open_returns_unsupported_and_validates_spec_ranges() {
     #[cfg(not(any(
         target_os = "linux",
         target_os = "macos",
+        target_os = "ios",
         all(target_os = "windows", feature = "windows-media")
     )))]
     assert_eq!(
@@ -610,4 +634,39 @@ fn dropping_last_audio_output_inside_waker_exits_worker_without_self_join_panic(
         wait_until("waker dropped last AudioOutput on DeviceLost", || slot.lock().unwrap().is_none());
         fake.wait_for("worker exited cleanly after DeviceLost self-drop", |s| s.dropped);
     }
+}
+
+#[test]
+fn play_while_playing_invokes_sink_resume_and_rebinds() {
+    let clock = FakeClock::new();
+    let spec = AudioOutputSpec::new(SampleFormat::I16, 48_000, 2)
+        .buffer_duration(Duration::from_millis(200))
+        .validate()
+        .unwrap();
+    let (h1, d1) = FakeHandle::new(spec.frame_bytes);
+    let (h2, d2) = FakeHandle::new(spec.frame_bytes);
+    let d2_slot = Arc::new(Mutex::new(Some(d2)));
+    let reopen: ReopenFn = Arc::new(move |_| {
+        let device = d2_slot
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| AudioOutputError::OpenFailed("no device".into()))?;
+        Ok(OpenedSink { device, sample_rate: 48_000, channels: 2 })
+    });
+    h1.set_permits(Some(0));
+    let audio = AudioOutput::from_device_with_reopen(spec, d1, reopen, clock.clock_fn()).unwrap();
+    assert_eq!(audio.push_i16(&vec![123i16; 480 * 2]), Ok(480));
+    audio.play();
+    h1.wait_for("initial resume on play", |s| s.resumes == 1);
+    assert_eq!(audio.state(), AudioOutputState::Playing);
+
+    // Calling play() again while already Playing (e.g. after an iOS interruption with
+    // ShouldResume == false) propagates resume() to the sink and triggers a clean Rebind.
+    h1.fail_next_resume(SinkError::Rebind("resuming after interruption".into()));
+    audio.play();
+    h1.wait_for("rebind dropped held sink", |s| s.dropped);
+    h2.wait_for("rebound sink resumed playback", |s| s.writes >= 1);
+    assert_eq!(audio.state(), AudioOutputState::Playing);
+    assert!(audio.take_events().contains(&AudioEvent::DeviceChanged { sample_rate: 48_000, channels: 2 }));
 }

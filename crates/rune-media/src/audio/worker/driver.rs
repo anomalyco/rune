@@ -69,6 +69,7 @@ pub(super) struct DriverState {
 
 pub(super) enum Work {
     Device(PendingDevice),
+    Resume,
     Write {
         frames: usize,
         flush_seq: u64,
@@ -156,6 +157,7 @@ impl DriverState {
         }
         match self.next_work(shared) {
             Work::Device(pending) => self.handle_pending_device(shared, pending),
+            Work::Resume => self.handle_resume(shared),
             Work::Write { frames, flush_seq } => self.write_quantum(shared, frames, flush_seq),
             Work::Pull { flush_seq } => self.pull_quantum(shared, flush_seq),
             Work::Poll { draining } => self.poll_empty(shared, draining),
@@ -166,7 +168,7 @@ impl DriverState {
     fn next_work(&mut self, shared: &Shared) -> Work {
         let q_frames = shared.quantum_frames();
         let pull_mode = shared.is_pull_mode();
-        let g = shared.lock_inner();
+        let mut g = shared.lock_inner();
         #[cfg(not(target_arch = "wasm32"))]
         if g.stop {
             return Work::Exit;
@@ -176,6 +178,12 @@ impl DriverState {
         }
         if let Some(pending) = g.phase.pending_device() {
             return Work::Device(pending);
+        }
+        if g.resume_requested {
+            g.resume_requested = false;
+            if matches!(g.phase, Phase::Playing { .. } | Phase::Draining { .. }) {
+                return Work::Resume;
+            }
         }
         let (draining, idle_park) = match g.phase {
             Phase::Paused { .. } | Phase::Ended { .. } => return Work::Park,
@@ -597,6 +605,15 @@ impl DriverState {
         next_action
     }
 
+    fn handle_resume(&mut self, shared: &Shared) -> Work {
+        match self.device.as_deref_mut().map(SinkDevice::resume) {
+            None => Work::Exit,
+            Some(Ok(()) | Err(SinkError::Underrun)) => Work::Again,
+            Some(Err(SinkError::Rebind(reason))) => self.rebind_device(shared, reason),
+            Some(Err(SinkError::Lost(reason))) => record_lost(shared, reason),
+        }
+    }
+
     fn handle_pending_device(&mut self, shared: &Shared, pending: PendingDevice) -> Work {
         let Some(dev) = self.device.as_deref_mut() else {
             return Work::Exit;
@@ -748,17 +765,14 @@ pub(super) fn run_worker(
             Work::Wait(delay) => Some(delay),
             Work::Park => None,
             Work::Exit => return,
-            Work::Again
-            | Work::Device(_)
-            | Work::Write { .. }
-            | Work::Pull { .. }
-            | Work::Poll { .. } => continue,
+            Work::Again | Work::Device(_) | Work::Resume
+            | Work::Write { .. } | Work::Pull { .. } | Work::Poll { .. } => continue,
         };
         let g = crate::lock::lock(&inner);
         if g.stop || g.phase.is_lost() {
             return;
         }
-        if g.phase.pending_device().is_some() {
+        if g.phase.pending_device().is_some() || g.resume_requested {
             continue;
         }
         if let Some(delay) = wait_delay {
