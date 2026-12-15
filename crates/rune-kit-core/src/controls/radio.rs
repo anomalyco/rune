@@ -1,9 +1,12 @@
 //! RadioGroup and RadioItem (`@opencode/ui` forms/radio).
 
-use rune::{El, Shadow, TextStyle, Tx, col, el, row, text};
+use rune::{Color, El, Orientation, Shadow, TextStyle, Tx, col, el, row, text};
 
 use super::{LabelSpec, label_block};
-use crate::{Acts, Kit, State, headless};
+use crate::tokens::metrics::non_neg;
+use crate::{Acts, Kit, State, headless, nonblank};
+
+type LabelFn = Box<dyn FnOnce(TextStyle, Color) -> El>;
 
 /// What a radio group's controls sit on (`@opencode/ui` radio `surface`): the fill of a control
 /// that is neither selected nor invalid.
@@ -17,26 +20,44 @@ pub enum RadioSurface {
 }
 
 pub struct RadioItem {
+    key: Option<String>,
     label: String,
     description: Option<String>,
+    hide_label: bool,
+    hide_description: bool,
     checked: bool,
     state: State,
+    aria_disabled: bool,
     invalid: bool,
     surface: RadioSurface,
+    content: Option<El>,
+    label_with: Option<LabelFn>,
     acts: Acts,
 }
 
 impl RadioItem {
     pub fn new(label: impl Into<String>, checked: bool) -> RadioItem {
         RadioItem {
+            key: None,
             label: label.into(),
             description: None,
+            hide_label: false,
+            hide_description: false,
             checked,
             state: State::Rest,
+            aria_disabled: false,
             invalid: false,
             surface: RadioSurface::Base,
+            content: None,
+            label_with: None,
             acts: Acts::default(),
         }
+    }
+    /// Explicit element key for this radio item (overrides the default `item{i}` key inside a
+    /// [`RadioGroup`]).
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = nonblank(key);
+        self
     }
     /// What the control sits on ([`RadioGroup::surface`] sets it for a group's items).
     pub fn surface(mut self, s: RadioSurface) -> Self {
@@ -45,6 +66,34 @@ impl RadioItem {
     }
     pub fn description(mut self, d: impl Into<String>) -> Self {
         self.description = Some(d.into());
+        self
+    }
+    /// Keeps the label for accessibility (`aria-label`) while hiding it visually.
+    pub fn hide_label(mut self) -> Self {
+        self.hide_label = true;
+        self
+    }
+    /// Keeps the description for accessibility (`aria-description`) while hiding it visually.
+    pub fn hide_description(mut self) -> Self {
+        self.hide_description = true;
+        self
+    }
+    /// Marks the radio item `aria-disabled` while keeping it focusable and dropping activation
+    /// handlers. Hard [`Self::disabled`] takes precedence.
+    pub fn aria_disabled(mut self, d: bool) -> Self {
+        self.aria_disabled = d;
+        self
+    }
+    /// Replaces the text column beside the radio indicator with a custom element while keeping
+    /// [`Self::label`] and [`Self::description`] for assistive technology.
+    pub fn content(mut self, content: El) -> Self {
+        self.content = Some(content);
+        self
+    }
+    /// Replaces the visible label text element with a custom element built from the radio item's
+    /// resolved typography and ink while keeping the accessible label intact.
+    pub fn label_with(mut self, f: impl FnOnce(TextStyle, Color) -> El + 'static) -> Self {
+        self.label_with = Some(Box::new(f));
         self
     }
     state_setters!();
@@ -57,10 +106,12 @@ impl RadioItem {
         self
     }
 
-    fn into_headless(self, k: &Kit, id: String, key: Option<String>) -> headless::RadioItem {
+    fn into_headless(self, k: &Kit, id: String, fallback_key: Option<String>) -> headless::RadioItem {
         let c = &k.c;
         let disabled = self.state == State::Disabled;
-        let hover = self.state == State::Hover;
+        let aria_disabled = !disabled && self.aria_disabled;
+        let visual_disabled = disabled || aria_disabled;
+        let hover = self.state == State::Hover && !aria_disabled;
         let look = k.radio_look();
         let checked_fill = look.checked_fill.unwrap_or(c.bg_accent);
         // radio.css: only a selected control has the top light; one that is not is flat, on its
@@ -102,7 +153,7 @@ impl RadioItem {
             base,
             overlay,
             hover,
-            self.state == State::Rest && !self.checked,
+            self.state == State::Rest && !self.checked && !aria_disabled,
         );
         let fr = k.focus_ring_metrics();
         control = k.focus_ring_state(control, fr.width, fr.offset, self.state == State::Focus);
@@ -127,39 +178,71 @@ impl RadioItem {
             }
             control = control.child(indicator);
         }
-        control = k.disabled_dim(control, disabled);
-        let mut root = row().gap(8.0);
+        control = k.disabled_dim(control, visual_disabled);
+        let visible_desc = self.description.as_deref().filter(|d| !self.hide_description && !d.is_empty());
+        let show_label_with = !self.hide_label && self.label_with.is_some();
+        let has_side = self.content.is_some()
+            || show_label_with
+            || (!self.hide_label && !self.label.is_empty())
+            || visible_desc.is_some();
+        let mut root = if has_side { row().gap(8.0) } else { row() };
         if k.touch_controls() {
             root = root
                 .min_w(crate::tokens::metrics::TOUCH_TARGET_MIN)
                 .min_h(crate::tokens::metrics::TOUCH_TARGET_MIN);
-            if self.description.is_some() {
+            if visible_desc.is_some() && self.content.is_none() {
                 let pad_y = ((crate::tokens::metrics::TOUCH_TARGET_MIN - (stack_h + 6.0 + k.text_size(11.0))) * 0.5).max(0.0);
                 root = root.items_start().py(pad_y);
-            } else {
+            } else if has_side {
                 root = root.center_y();
+            } else {
+                root = root.center();
             }
         } else {
             root = root.items_start();
         }
         root = root.child(el().key("stack").size(look.size, stack_h).child(control).a11y_hidden());
-        if let Some(key) = key {
+        if let Some(key) = self.key.or(fallback_key) {
             root = root.key(key);
         }
-        let (root, words) = label_block(
-            root,
-            "text",
-            6.0,
-            LabelSpec {
-                label: Some((&self.label, TextStyle { line_height: k.text_size(20.0), ..k.ty.ui }, if disabled { c.text_muted } else { c.text_base })),
-                hide_label: false,
-                desc: self.description.as_deref().map(|d| (d, k.ty.small.lh(k.text_size(11.0)), if disabled { c.text_faint } else { c.text_muted })),
-            },
-        );
-        let root = root.child(words);
+        let label_style = TextStyle { line_height: k.text_size(20.0), ..k.ty.ui };
+        let label_color = if visual_disabled { c.text_muted } else { c.text_base };
+        let desc_style = k.ty.small.lh(k.text_size(11.0));
+        let desc_color = if visual_disabled { c.text_faint } else { c.text_muted };
+        let root = if let Some(custom) = self.content {
+            root.child(col().key("text").shrink().a11y_hidden().child(custom))
+        } else if let Some(build_label) = self.label_with {
+            if has_side {
+                let mut words = col().key("text").shrink().a11y_hidden().gap(6.0);
+                if !self.hide_label {
+                    words = words.child(build_label(label_style, label_color));
+                }
+                if let Some(d) = visible_desc {
+                    words = words.child(text(d).key("description").font(desc_style).color(desc_color).wrap());
+                }
+                root.child(words)
+            } else {
+                root
+            }
+        } else if has_side {
+            let (root, words) = label_block(
+                root,
+                "text",
+                6.0,
+                LabelSpec {
+                    label: (!self.label.is_empty()).then_some((&self.label, label_style, label_color)),
+                    hide_label: self.hide_label,
+                    desc: visible_desc.map(|d| (d, desc_style, desc_color)),
+                },
+            );
+            root.child(words)
+        } else {
+            root
+        };
         let mut item = headless::RadioItem::new(id, self.label)
             .checked(self.checked)
             .disabled(disabled)
+            .aria_disabled(aria_disabled)
             .visual(root)
             .with_acts(self.acts);
         if let Some(d) = self.description {
@@ -174,17 +257,41 @@ impl RadioItem {
 }
 
 pub struct RadioGroup {
+    key: Option<String>,
     label: Option<String>,
     description: Option<String>,
+    hide_label: bool,
+    hide_description: bool,
+    orientation: Option<Orientation>,
+    gap: Option<f32>,
     items: Vec<RadioItem>,
     disabled: bool,
+    aria_disabled: bool,
     invalid: bool,
     surface: RadioSurface,
 }
 
 impl RadioGroup {
     pub fn new() -> RadioGroup {
-        RadioGroup { label: None, description: None, items: Vec::new(), disabled: false, invalid: false, surface: RadioSurface::Base }
+        RadioGroup {
+            key: None,
+            label: None,
+            description: None,
+            hide_label: false,
+            hide_description: false,
+            orientation: None,
+            gap: None,
+            items: Vec::new(),
+            disabled: false,
+            aria_disabled: false,
+            invalid: false,
+            surface: RadioSurface::Base,
+        }
+    }
+    /// Explicit element key for the outer `radiogroup` container.
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = nonblank(key);
+        self
     }
     pub fn label(mut self, l: impl Into<String>) -> Self {
         self.label = Some(l.into());
@@ -194,12 +301,44 @@ impl RadioGroup {
         self.description = Some(d.into());
         self
     }
+    /// Keeps the group label for accessibility (`aria-label`) while hiding it visually.
+    pub fn hide_label(mut self) -> Self {
+        self.hide_label = true;
+        self
+    }
+    /// Keeps the group description for accessibility (`aria-description`) while hiding it
+    /// visually.
+    pub fn hide_description(mut self) -> Self {
+        self.hide_description = true;
+        self
+    }
+    /// Explicit layout direction and `aria-orientation` for the radio group (`None` by default).
+    pub fn orientation(mut self, orientation: Orientation) -> Self {
+        self.orientation = Some(orientation);
+        self
+    }
+    /// Lays items out in a horizontal row and sets `aria-orientation="horizontal"`.
+    pub fn horizontal(mut self) -> Self {
+        self.orientation = Some(Orientation::Horizontal);
+        self
+    }
+    /// Spacing in points between radio items (`12.0` by default).
+    pub fn gap(mut self, points: f32) -> Self {
+        self.gap = Some(points);
+        self
+    }
     pub fn item(mut self, i: RadioItem) -> Self {
         self.items.push(i);
         self
     }
     pub fn disabled(mut self, d: bool) -> Self {
         self.disabled = d;
+        self
+    }
+    /// Marks the group and its items `aria-disabled` while keeping items focusable and dropping
+    /// activation handlers. Hard [`Self::disabled`] takes precedence.
+    pub fn aria_disabled(mut self, d: bool) -> Self {
+        self.aria_disabled = d;
         self
     }
     pub fn invalid(mut self, i: bool) -> Self {
@@ -215,31 +354,46 @@ impl RadioGroup {
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
         let mut root = col().gap(8.0);
+        if let Some(key) = &self.key {
+            root = root.key(key.clone());
+        }
         // The group's name and description say its label and the line under it.
-        if let Some(l) = &self.label {
+        if !self.hide_label && let Some(l) = &self.label {
             root = root.child(
                 text(l.clone()).key("label").font(k.ty.small.lh(k.text_size(11.0))).color(c.text_faint).a11y_hidden(),
             );
         }
-        if let Some(d) = &self.description {
+        if !self.hide_description && let Some(d) = &self.description {
             root = root.child(
                 text(d.clone()).key("description").font(k.ty.small.lh(k.text_size(13.2))).color(c.text_faint).wrap().a11y_hidden(),
             );
         }
+        let group_aria_disabled = !self.disabled && self.aria_disabled;
         let items = self.items.into_iter().enumerate().map(|(i, mut item)| {
             if self.disabled {
                 item = item.disabled(true);
+            } else if group_aria_disabled {
+                item = item.aria_disabled(true);
             }
             item.invalid = self.invalid;
             item.surface = self.surface;
-            let key = format!("item{i}");
+            let key = item.key.take().unwrap_or_else(|| format!("item{i}"));
             item.into_headless(k, key.clone(), Some(key))
         });
-        let mut group = headless::RadioGroup::new("")
+        let item_gap = self.gap.map(non_neg).unwrap_or(12.0);
+        let items_container = match self.orientation {
+            Some(Orientation::Horizontal) => row().key("items").gap(item_gap),
+            Some(Orientation::Vertical) | None => col().key("items").gap(item_gap),
+        };
+        let mut group = headless::RadioGroup::new(self.key.unwrap_or_default())
             .disabled(self.disabled)
+            .aria_disabled(group_aria_disabled)
             .container(root)
-            .items_container(col().key("items").gap(12.0))
+            .items_container(items_container)
             .items(items);
+        if let Some(orientation) = self.orientation {
+            group = group.orientation(orientation);
+        }
         if let Some(l) = self.label {
             group = group.label(l);
         }

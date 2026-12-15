@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::dpi::{PhysicalPosition, PhysicalSize};
 
@@ -110,59 +110,146 @@ impl Hash for MonitorInfo {
     }
 }
 
+struct MonitorHandleInner {
+    base: MonitorInfo,
+    lazy_modes: Option<(OnceLock<MonitorInfo>, fn(&MonitorInfo) -> Vec<VideoModeInfo>)>,
+}
+
+impl MonitorHandleInner {
+    #[inline]
+    fn resolved_info(&self) -> &MonitorInfo {
+        match &self.lazy_modes {
+            Some((cache, loader)) => cache.get_or_init(|| {
+                let mut info = self.base.clone();
+                info.video_modes = loader(&self.base);
+                info
+            }),
+            None => &self.base,
+        }
+    }
+}
+
 /// Handle to an OS monitor backed by shared [`MonitorInfo`].
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone)]
 pub struct MonitorHandle {
-    info: Arc<MonitorInfo>,
+    inner: Arc<MonitorHandleInner>,
+}
+
+impl fmt::Debug for MonitorHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MonitorHandle").field("info", &self.inner.base).finish()
+    }
+}
+
+impl PartialEq for MonitorHandle {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.inner.base == other.inner.base
+    }
+}
+
+impl Eq for MonitorHandle {}
+
+impl PartialOrd for MonitorHandle {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MonitorHandle {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.inner.base.cmp(&other.inner.base)
+    }
+}
+
+impl Hash for MonitorHandle {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.inner.base.hash(state);
+    }
 }
 
 impl MonitorHandle {
     /// Creates a [`MonitorHandle`] from backend-supplied [`MonitorInfo`].
     #[inline]
     pub fn new(info: MonitorInfo) -> Self {
-        Self { info: Arc::new(info) }
+        Self {
+            inner: Arc::new(MonitorHandleInner { base: info, lazy_modes: None }),
+        }
+    }
+
+    /// Creates a [`MonitorHandle`] whose fullscreen video modes are populated on first call to
+    /// [`Self::video_modes`] or [`Self::info`] rather than eagerly when the handle is built.
+    #[cfg_attr(
+        not(any(test, all(target_os = "windows", feature = "windows"))),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn with_lazy_video_modes(
+        mut base: MonitorInfo,
+        loader: fn(&MonitorInfo) -> Vec<VideoModeInfo>,
+    ) -> Self {
+        base.video_modes = Vec::new();
+        Self {
+            inner: Arc::new(MonitorHandleInner {
+                base,
+                lazy_modes: Some((OnceLock::new(), loader)),
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_lazy_video_modes(&self) -> bool {
+        self.inner.lazy_modes.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_loaded_lazy_video_modes(&self) -> bool {
+        self.inner.lazy_modes.as_ref().is_some_and(|(cache, _)| cache.get().is_some())
     }
 
     /// Returns the underlying pure-data [`MonitorInfo`].
     #[inline]
     pub fn info(&self) -> &MonitorInfo {
-        &self.info
+        self.inner.resolved_info()
     }
 
     /// Returns a human-readable name for the monitor, if available.
     #[inline]
     pub fn name(&self) -> Option<String> {
-        self.info.name.clone()
+        self.inner.base.name.clone()
     }
 
     /// Returns the monitor's resolution in physical pixels.
     #[inline]
     pub fn size(&self) -> PhysicalSize<u32> {
-        self.info.size
+        self.inner.base.size
     }
 
     /// Returns the monitor's top-left corner in physical desktop coordinates.
     #[inline]
     pub fn position(&self) -> PhysicalPosition<i32> {
-        self.info.position
+        self.inner.base.position
     }
 
     /// Returns the monitor's refresh rate in millihertz, if known.
     #[inline]
     pub fn refresh_rate_millihertz(&self) -> Option<u32> {
-        self.info.refresh_rate_millihertz
+        self.inner.base.refresh_rate_millihertz
     }
 
     /// Returns the monitor's DPI scale factor.
     #[inline]
     pub fn scale_factor(&self) -> f64 {
-        self.info.scale_factor
+        self.inner.base.scale_factor
     }
 
     /// Returns an iterator over all fullscreen video modes supported by this monitor.
     #[inline]
     pub fn video_modes(&self) -> impl Iterator<Item = VideoModeHandle> + '_ {
-        self.info.video_modes.iter().copied().map(|info| VideoModeHandle {
+        self.inner.resolved_info().video_modes.iter().copied().map(|info| VideoModeHandle {
             monitor: self.clone(),
             info,
         })
@@ -171,7 +258,7 @@ impl MonitorHandle {
     /// Returns the platform-native monitor identifier.
     #[inline]
     pub fn native_id_info(&self) -> &MonitorNativeId {
-        &self.info.native_id
+        &self.inner.base.native_id
     }
 }
 

@@ -410,8 +410,10 @@ pub use tokens::legible::legible;
 pub use tokens::legible::legible_on_all;
 pub use tokens::metrics::{
     AccordionMetrics, BadgeMetrics, ButtonMetrics, BySize, CalloutMetrics, CheckboxColors, DialogMetrics, FieldMetrics,
+    BadgeMetrics, ButtonMetrics, BySize, CalloutMetrics, CheckboxColors, CheckboxMetrics, DialogMetrics, FieldMetrics,
     FocusRingMetrics, IconButtonLook, IconButtonMetrics, ImageZoomMetrics, KeybindMetrics, MenuCheckPlacement,
     MenuMetrics, Metrics, PopoverMetrics, PopupBackdrop, PopupRowMetrics, ProgressMetrics, RadioLook,
+    SegmentedLook, SegmentedMetrics, SelectMetrics, StandardSwitchMetrics, SwitchLook, SwitchMetrics, TextAreaMetrics,
     SegmentedMetrics, SelectMetrics, StandardSwitchMetrics, SwitchLook, SwitchMetrics, TabStripMetrics,
     TextAreaMetrics,
 };

@@ -284,7 +284,7 @@ impl TabStrip {
         let group_ranges: Rc<[Range<usize>]> = self.group_ranges.into();
         let (dragged_idx, target_idx) = self.drag_snapshot.unwrap_or((None, None));
 
-        let mut list = prepare_tablist(self.tablist, &self.key, self.orientation, Some(self.label));
+        let mut list = prepare_tablist(self.tablist, &self.key, self.orientation, self.activation, Some(self.label));
         let mut nav_meta = Vec::with_capacity(count);
         let mut children = Vec::with_capacity(count);
 

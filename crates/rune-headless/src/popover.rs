@@ -52,7 +52,8 @@ pub(crate) use builder_setters;
 /// Generates shared floating anchor, placement, and surface setters across overlay builders.
 macro_rules! floating_builder_setters {
     (placement: $($field:ident).+) => {
-        /// Preferred placement relative to the trigger (preserves the configured gap, margin, and boundary).
+        /// Preferred placement relative to the trigger (preserves the configured gap, margin,
+        /// boundary, and scope).
         pub fn placement(mut self, placement: $crate::Placement) -> Self {
             self.$($field).+ = self.$($field).+.set_placement(placement);
             self
@@ -68,6 +69,14 @@ macro_rules! floating_builder_setters {
         /// previously configured boundary and returns to clamping against the full window.
         pub fn boundary(mut self, key: impl Into<String>) -> Self {
             self.$($field).+ = self.$($field).+.boundary(key);
+            self
+        }
+        /// Associates explicit-rect floating surfaces with the element keyed `key` via
+        /// [`FloatingPlacement::scope`](crate::FloatingPlacement::scope) and
+        /// [`El::anchored_scope`](rune::El::anchored_scope) for modal focus/hit scoping and
+        /// stacking order. Passing an empty string clears any previously configured scope.
+        pub fn scope(mut self, key: impl Into<String>) -> Self {
+            self.$($field).+ = self.$($field).+.scope(key);
             self
         }
         /// Full [`FloatingPlacement`](crate::FloatingPlacement) configuration.
@@ -321,6 +330,16 @@ impl Popover {
         if let Some(mut d) = dismiss {
             if self.modal_wheel_outside {
                 d = d.modal_wheel_outside(true);
+            }
+            if let Some(t) = self.transition {
+                fn scrim_transition_for(t: Transition) -> Transition {
+                    if t.springs == rune::SpringPair::NONE {
+                        Transition::none()
+                    } else {
+                        Transition::opacity().springs(t.springs)
+                    }
+                }
+                d = d.transition_if_unset(scrim_transition_for(t));
             }
             surface = d.mount_anchored(surface, &anchor_key, layer);
         }

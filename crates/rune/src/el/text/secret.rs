@@ -21,30 +21,30 @@ impl El {
     /// Binds a [`secret_input`] field to a [`SecretInput`](crate::SecretInput) in app state.
     /// Wrap capturing closures in [`secret_edit_access`] if Rust needs help tying the borrow to
     /// `S`.
+    #[inline]
     pub fn on_secret_edit<S: 'static>(
-        mut self,
+        self,
         f: impl for<'a> Fn(&'a mut S) -> &'a mut crate::edit::SecretInput + 'static,
     ) -> Self {
         crate::runtime::hooks::register_edit();
-        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            i.access = Some(Rc::new(edit_fn(move |s| Some(f(downcast::<S>(s)).as_secure_edit_mut()))));
+        if self.cold.get().and_then(|c| c.input.as_ref()).is_none() {
+            return self;
         }
-        self
+        self.on_secret_edit_handler(SecretEditLens::new(f))
     }
 
     /// Fallible form of [`El::on_secret_edit`] for a [`SecretInput`](crate::SecretInput) that may
     /// no longer exist when an event arrives (for example inside a closed modal dialog).
+    #[inline]
     pub fn on_secret_edit_opt<S: 'static>(
-        mut self,
+        self,
         f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut crate::edit::SecretInput> + 'static,
     ) -> Self {
         crate::runtime::hooks::register_edit();
-        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            i.access = Some(Rc::new(edit_fn(move |s| {
-                f(downcast::<S>(s)).map(crate::edit::SecretInput::as_secure_edit_mut)
-            })));
+        if self.cold.get().and_then(|c| c.input.as_ref()).is_none() {
+            return self;
         }
-        self
+        self.on_secret_edit_handler(SecretEditLens::new_opt(f))
     }
 }
 

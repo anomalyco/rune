@@ -1,4 +1,4 @@
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, Tx, col, row, text};
+use rune::{Cx, El, Env, Key, KeyEvent, KeyHandler, Mods, Runtime, Tx, col, row, text};
 
 use super::*;
 use crate::Button;
@@ -396,4 +396,279 @@ fn dialog_focus_shield_preserves_focus_on_empty_press() {
 fn dialog_key_helpers_match_canonical_format() {
     assert_eq!(dialog_key("settings"), "settings-dialog");
     assert_eq!(dialog_layer_key("settings"), "settings-layer");
+}
+#[test]
+fn content_key_overrides_panel_while_preserving_scrim_and_layer_keys() {
+    struct App {
+        custom: Option<&'static str>,
+        alert: bool,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let body = col().size(200.0, 100.0).child(text("Body"));
+        if s.alert {
+            let mut dlg = AlertDialog::new("confirm")
+                .open(true)
+                .label("Confirm")
+                .content(body);
+            if let Some(ck) = s.custom {
+                dlg = dlg.content_key(ck);
+            }
+            dlg.build(&mut layer);
+        } else {
+            let mut dlg = Dialog::new("confirm")
+                .open(true)
+                .label("Confirm")
+                .content(body);
+            if let Some(ck) = s.custom {
+                dlg = dlg.content_key(ck);
+            }
+            dlg.build(&mut layer);
+        }
+        crate::root(col(), layer)
+    }
+
+    let mut rt = Runtime::new(
+        App { custom: Some("custom-panel"), alert: false },
+        view,
+        (500.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("custom-panel")));
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("confirm-dialog")));
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("confirm-scrim")));
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("confirm-layer")));
+
+    // Blank content_key restores the canonical "{key}-dialog" panel key.
+    rt.update(|s, _| s.custom = Some("   "));
+    settle(&mut rt);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("confirm-dialog")));
+
+    // AlertDialog forwards content_key identically.
+    rt.update(|s, _| {
+        s.alert = true;
+        s.custom = Some("alert-panel");
+    });
+    settle(&mut rt);
+    let tree = rt.accessibility_json();
+    let dlg = find_a11y(&tree, "alert-panel").expect("alertdialog panel under custom key");
+    assert_eq!(dlg["role"], "alert-dialog");
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("confirm-scrim")));
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("confirm-layer")));
+}
+
+#[test]
+fn modal_scope_confines_isolation_to_host_container_and_forwards_on_alert() {
+    #[derive(Default)]
+    struct App {
+        open: bool,
+        alert: bool,
+        scope: Option<&'static str>,
+        in_pane_clicks: usize,
+        out_pane_clicks: usize,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let panel = col()
+            .size(180.0, 100.0)
+            .child(Button::new(text("OK").size(60.0, 28.0)).label("OK").build().key("ok"));
+        if s.alert {
+            let mut dlg = AlertDialog::new("scoped").open(s.open).label("Scoped").content(panel);
+            if let Some(scope) = s.scope {
+                dlg = dlg.modal_scope(scope);
+            }
+            dlg.build(&mut layer);
+        } else {
+            let mut dlg = Dialog::new("scoped").open(s.open).label("Scoped").content(panel);
+            if let Some(scope) = s.scope {
+                dlg = dlg.modal_scope(scope);
+            }
+            dlg.build(&mut layer);
+        }
+        let pane_a = col()
+            .key("pane-a")
+            .size(260.0, 360.0)
+            .child(
+                Button::new(text("Inside").size(90.0, 30.0))
+                    .label("Inside")
+                    .on_press(|s: &mut App| s.in_pane_clicks += 1)
+                    .build()
+                    .key("in-pane"),
+            );
+        let pane_b = col()
+            .key("pane-b")
+            .size(260.0, 360.0)
+            .child(
+                Button::new(text("Outside").size(90.0, 30.0))
+                    .label("Outside")
+                    .on_press(|s: &mut App| s.out_pane_clicks += 1)
+                    .build()
+                    .key("out-pane"),
+            );
+        crate::root(row().size(600.0, 400.0).child(pane_a).child(pane_b), layer)
+    }
+
+    let mut rt = Runtime::new(
+        App { open: true, scope: Some("pane-a"), ..App::default() },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    // Button outside the scoped host stays interactive while button inside pane-a is inert.
+    let out_r = find_el(&rt, "out-pane").target;
+    click(&mut rt, out_r[0] + out_r[2] * 0.5, out_r[1] + out_r[3] * 0.5);
+    settle(&mut rt);
+    assert_eq!(rt.state.out_pane_clicks, 1, "control outside modal_scope remains clickable");
+
+    let in_r = find_el(&rt, "in-pane").target;
+    click(&mut rt, in_r[0] + in_r[2] * 0.5, in_r[1] + in_r[3] * 0.5);
+    settle(&mut rt);
+    assert_eq!(rt.state.in_pane_clicks, 0, "control inside modal_scope is inert");
+
+    // AlertDialog also forwards modal_scope.
+    rt.update(|s, _| s.alert = true);
+    settle(&mut rt);
+    let out_r = find_el(&rt, "out-pane").target;
+    click(&mut rt, out_r[0] + out_r[2] * 0.5, out_r[1] + out_r[3] * 0.5);
+    settle(&mut rt);
+    assert_eq!(rt.state.out_pane_clicks, 2, "AlertDialog modal_scope leaves pane-b clickable");
+
+    // Blank scope restores whole-window isolation (out-pane becomes inert).
+    rt.update(|s, _| s.scope = Some("   "));
+    settle(&mut rt);
+    let out_r = find_el(&rt, "out-pane").target;
+    click(&mut rt, out_r[0] + out_r[2] * 0.5, out_r[1] + out_r[3] * 0.5);
+    settle(&mut rt);
+    assert_eq!(rt.state.out_pane_clicks, 2, "blank modal_scope falls back to whole-window modal");
+}
+
+#[test]
+fn on_key_and_on_key_handler_compose_with_content_and_escape_dismissal() {
+    #[derive(Default)]
+    struct App {
+        open: bool,
+        content_takes_enter: bool,
+        dialog_takes_escape: bool,
+        use_erased: bool,
+        alert: bool,
+        log: Vec<&'static str>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let panel = col()
+            .size(220.0, 120.0)
+            .on_key(|s: &mut App, ev: &KeyEvent, _| {
+                if ev.key == Key::Enter {
+                    s.log.push("content-enter");
+                    return s.content_takes_enter;
+                }
+                false
+            })
+            .child(
+                Button::new(text("Focus").size(80.0, 28.0))
+                    .label("Focus")
+                    .press_on_return(false)
+                    .build()
+                    .key("btn"),
+            );
+        let key_cb = |s: &mut App, ev: &KeyEvent, _: &mut Tx| match ev.key {
+            Key::Enter => {
+                s.log.push("dialog-enter");
+                true
+            }
+            Key::Escape => {
+                s.log.push("dialog-escape");
+                s.dialog_takes_escape
+            }
+            _ => false,
+        };
+        if s.alert {
+            let dlg = AlertDialog::new("k")
+                .open(s.open)
+                .label("Keys")
+                .content(panel)
+                .on_close(|s: &mut App| {
+                    s.log.push("closed");
+                    s.open = false;
+                });
+            let dlg = if s.use_erased {
+                dlg.on_key_handler(KeyHandler::new(key_cb))
+            } else {
+                dlg.on_key(key_cb)
+            };
+            dlg.build(&mut layer);
+        } else {
+            let dlg = Dialog::new("k")
+                .open(s.open)
+                .label("Keys")
+                .content(panel)
+                .on_close(|s: &mut App| {
+                    s.log.push("closed");
+                    s.open = false;
+                });
+            let dlg = if s.use_erased {
+                dlg.on_key_handler(KeyHandler::new(key_cb))
+            } else {
+                dlg.on_key(key_cb)
+            };
+            dlg.build(&mut layer);
+        }
+        crate::root(col(), layer)
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            open: true,
+            content_takes_enter: true,
+            dialog_takes_escape: true,
+            ..App::default()
+        },
+        view,
+        (500.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    // Content's own on_key runs first and short-circuits when returning true.
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.log, vec!["content-enter"]);
+
+    // When content declines, Dialog::on_key receives the key.
+    rt.update(|s, _| s.content_takes_enter = false);
+    settle(&mut rt);
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.log, vec!["content-enter", "content-enter", "dialog-enter"]);
+
+    // Consuming Escape in Dialog::on_key suppresses dismissal.
+    press_key(&mut rt, Key::Escape);
+    settle(&mut rt);
+    assert!(rt.state.open, "consumed Escape must not dismiss");
+    assert_eq!(rt.state.log.last(), Some(&"dialog-escape"));
+
+    // Declining Escape lets modal dismissal run.
+    rt.update(|s, _| s.dialog_takes_escape = false);
+    settle(&mut rt);
+    press_key(&mut rt, Key::Escape);
+    settle(&mut rt);
+    assert!(!rt.state.open, "declined Escape must dismiss dialog");
+    assert_eq!(rt.state.log.last(), Some(&"closed"));
+
+    // AlertDialog with pre-erased on_key_handler behaves identically.
+    rt.update(|s, _| {
+        s.open = true;
+        s.alert = true;
+        s.use_erased = true;
+        s.dialog_takes_escape = false;
+        s.log.clear();
+    });
+    settle(&mut rt);
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.log, vec!["content-enter", "dialog-enter"]);
+    press_key(&mut rt, Key::Escape);
+    settle(&mut rt);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.log, vec!["content-enter", "dialog-enter", "dialog-escape", "closed"]);
 }

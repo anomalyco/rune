@@ -141,6 +141,11 @@ impl NumberField {
         /// Whether clearing the field produces `None` (default `true`, distinct from `Some(0.0)`).
         /// When `false`, committing an empty field restores the last accepted value.
         pub fn allow_empty(allow: bool);
+        /// When `true`, committing an invalid, disallowed-empty, out-of-bounds, excess-decimals,
+        /// or non-committable intermediate (`"-"`, `"."`) draft on blur or `Enter` keeps the
+        /// user's text untouched and marks the field invalid instead of clamping or reverting.
+        /// Default `false`.
+        pub fn preserve_invalid_draft(preserve: bool);
         /// Sets the decimal separator character used when formatting, stepping, scrubbing, and
         /// committing, while accepting either the configured separator or `'.'` (at most one total)
         /// during draft and commit parsing. Default `'.'`.
@@ -177,6 +182,18 @@ impl NumberField {
         pub fn invalid(invalid: bool);
         /// Keeps focus, caret, and navigation while refusing edits, stepping, and clearing.
         pub fn read_only(read_only: bool);
+        /// Marks the inner spinbutton as required before submitting (`aria-required`,
+        /// [`El::required`](rune::El::required)). Unset by default.
+        pub fn required(required: bool);
+        /// Length budget with explicit counting unit and enforcement scope
+        /// ([`El::input_budget`](rune::El::input_budget)).
+        pub fn input_budget(budget: rune::InputBudget);
+        /// Virtual keyboard layout and input mode hint ([`El::input_mode`](rune::El::input_mode)).
+        pub fn input_mode(mode: rune::InputMode);
+        /// Browser and OS autofill hint ([`El::autofill`](rune::El::autofill), HTML `autocomplete`).
+        pub fn autofill(hint: rune::Autofill);
+        /// Text direction of the inner editor ([`El::dir`](rune::El::dir)).
+        pub fn dir(dir: rune::Direction);
         /// Enables sideways pointer scrubbing (default `false`).
         ///
         /// When a non-empty [`Self::prefix`] is set, dragging the prefix sideways adjusts the value

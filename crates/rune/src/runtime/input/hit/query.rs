@@ -192,6 +192,7 @@ impl RuntimeCore {
             let b = if self.tree.has_hover_scale || self.tree.has_group_scale {
                 self.unscale_hover_rect_from(Some(i), b, turn_k)
             } else { b };
+            let b = self.unscale_press_xy_rect(i, b);
             let shown = intersect(b, lc);
             let Some([ux, uy]) = t.unturn([x * s, y * s]).map(|p| p.map(|v| v / s)) else { return false };
             return contains(shown, ux, uy) && slant_contains(b, self.tree.nodes[i].vis.slant, ux, uy);
@@ -224,6 +225,7 @@ impl RuntimeCore {
             let b = if self.tree.has_hover_scale || self.tree.has_group_scale {
                 self.unscale_hover_rect_from(Some(i), b, turn_k)
             } else { b };
+            let b = self.unscale_press_xy_rect(i, b);
             let shown = intersect(b, lc);
             let r = conservative_turned_bbox(t, shown, s);
             return (r[0] < r[2] && r[1] < r[3]).then_some((r, false));

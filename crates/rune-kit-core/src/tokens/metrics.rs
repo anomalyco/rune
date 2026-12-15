@@ -13,8 +13,8 @@ mod overlays;
 pub use containers::{AccordionMetrics, TabStripMetrics};
 pub use controls::{BadgeMetrics, CalloutMetrics, FocusRingMetrics, IconButtonLook, ImageZoomMetrics, RadioLook};
 pub use inputs::{
-    CheckboxColors, FieldMetrics, KeybindMetrics, ProgressMetrics, SegmentedMetrics, StandardSwitchMetrics, SwitchLook,
-    SwitchMetrics, TextAreaMetrics,
+    CheckboxColors, CheckboxMetrics, FieldMetrics, KeybindMetrics, ProgressMetrics, SegmentedLook, SegmentedMetrics,
+    StandardSwitchMetrics, SwitchLook, SwitchMetrics, TextAreaMetrics,
 };
 pub use overlays::{
     DialogMetrics, MenuCheckPlacement, MenuMetrics, PopoverMetrics, PopupBackdrop, PopupRowMetrics, SelectMetrics,
@@ -202,6 +202,8 @@ pub struct Metrics {
     pub focus_ring: Option<FocusRingMetrics>,
     /// [`Checkbox`](crate::Checkbox) colours and box geometry; else [`CheckboxColors::kit`].
     pub checkbox: Option<CheckboxColors>,
+    /// [`Checkbox`](crate::Checkbox) spacing and line heights; else [`CheckboxMetrics::kit`].
+    pub checkbox_metrics: Option<CheckboxMetrics>,
     /// [`RadioItem`](crate::RadioItem) / [`RadioGroup`](crate::RadioGroup) look; else [`RadioLook::kit`].
     pub radio_look: Option<RadioLook>,
 
@@ -209,6 +211,9 @@ pub struct Metrics {
     /// [`SegmentedControl`](crate::SegmentedControl) height, side padding and corner radius; else
     /// [`SegmentedMetrics::kit`].
     pub segmented: Option<SegmentedMetrics>,
+    /// [`SegmentedControl`](crate::SegmentedControl) track, indicator, and ink styling; else
+    /// [`SegmentedLook::kit`].
+    pub segmented_look: Option<SegmentedLook>,
     /// [`Collapsible`](crate::Collapsible) and [`Accordion`](crate::Accordion) header row height;
     /// else `32.0`.
     pub disclosure_header_height: Option<f32>,
@@ -344,6 +349,18 @@ impl Kit {
         }
     }
 
+    pub(crate) fn checkbox_metrics(&self) -> CheckboxMetrics {
+        let m = self.metrics.checkbox_metrics.unwrap_or_else(|| CheckboxMetrics::kit(self));
+        let def = CheckboxMetrics::kit(self);
+        let pos = |v: f32, fallback: f32| if v.is_finite() && v > 0.0 { v } else { fallback };
+        CheckboxMetrics {
+            gap: non_neg(m.gap),
+            text_gap: non_neg(m.text_gap),
+            label_line_height: pos(m.label_line_height, def.label_line_height),
+            description_line_height: pos(m.description_line_height, def.description_line_height),
+        }
+    }
+
     pub(crate) fn segmented_metrics(&self) -> SegmentedMetrics {
         let m = self.metrics.segmented.unwrap_or_else(|| SegmentedMetrics::kit(self));
         let height = non_neg(m.height);
@@ -353,6 +370,15 @@ impl Kit {
             radius: non_neg(m.radius),
             inset: non_neg(m.inset).min(height / 2.0),
             gap: non_neg(m.gap),
+        }
+    }
+
+    pub(crate) fn segmented_look(&self) -> SegmentedLook {
+        let m = self.metrics.segmented_look.unwrap_or_else(|| SegmentedLook::kit(self));
+        SegmentedLook {
+            track_border_width: non_neg(m.track_border_width),
+            indicator_border_width: non_neg(m.indicator_border_width),
+            ..m
         }
     }
     pub(crate) fn disclosure_header_height(&self) -> f32 {

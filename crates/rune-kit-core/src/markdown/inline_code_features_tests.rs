@@ -62,7 +62,7 @@ fn collect_inlines<'a>(
     for b in blocks {
         match b {
             Block::Heading(lvl, inl) => {
-                out.push(("heading", inl, s.headings[(*lvl as usize).clamp(1, 4) - 1]));
+                out.push(("heading", inl, s.headings[(*lvl as usize).clamp(1, 6) - 1]));
             }
             Block::Para(inl) => out.push(("para", inl, s.body)),
             Block::List { items, .. } => {

@@ -2,15 +2,30 @@
 //! WAI-ARIA roles, states, keyboard activation, and disabled-safe handlers to caller-supplied
 //! [`El`] visuals without prescribing any visual chrome.
 
-use rune::{El, HasPopup, IntoPressHandler, Tx, TxHandler};
+use rune::{El, HasPopup, IntoPressHandler, Key, KeyHandler, Mods, Tx, TxHandler};
 
 use crate::{Acts, format_shortcut, nonblank};
+
+pub(crate) fn swallow_aria_disabled_activate(e: El, return_activates: bool) -> El {
+    e.chain_on_key_handler(KeyHandler::from_erased(move |_, ev, tx| {
+        if ev.mods == Mods::default()
+            && (matches!(&ev.key, Key::Text(t) if t == " ")
+                || (return_activates && ev.key == Key::Enter))
+        {
+            tx.live_only();
+            true
+        } else {
+            false
+        }
+    }))
+}
 
 struct ControlCore {
     content: El,
     label: Option<String>,
     description: Option<String>,
     disabled: bool,
+    aria_disabled: bool,
     return_activates: bool,
     acts: Acts,
 }
@@ -22,6 +37,7 @@ impl ControlCore {
             label: None,
             description: None,
             disabled: false,
+            aria_disabled: false,
             return_activates,
             acts: Acts::default(),
         }
@@ -44,21 +60,27 @@ impl ControlCore {
     }
 
     fn build_toggle(self, role: &'static str, checked: bool, mixed: bool) -> El {
-        let enabled = !self.disabled;
-        let mut e = self
-            .content
-            .role(role)
-            .focusable(enabled)
-            .disabled(self.disabled);
+        let interactive = !self.disabled && !self.aria_disabled;
+        let mut e = self.content.role(role);
+        if self.disabled {
+            e = e.focusable(false).disabled(true);
+        } else if self.aria_disabled {
+            e = swallow_aria_disabled_activate(
+                e.focusable(true).aria_disabled(true),
+                self.return_activates,
+            );
+        } else {
+            e = e.focusable(true).disabled(false);
+        }
         e = if mixed {
             e.checked_mixed()
         } else {
             e.checked(checked)
         };
-        if enabled && self.return_activates {
+        if interactive && self.return_activates {
             e = e.press_on_return();
         }
-        Self::finish(e, self.label, self.description, self.acts, enabled)
+        Self::finish(e, self.label, self.description, self.acts, interactive)
     }
 }
 
@@ -80,6 +102,16 @@ macro_rules! impl_control_setters {
             #[doc = concat!("Disables the ", $noun, " and drops activation handlers.")]
             pub fn disabled(mut self, disabled: bool) -> Self {
                 self.core.disabled = disabled;
+                self
+            }
+
+            #[doc = concat!(
+                "Marks the ",
+                $noun,
+                " `aria-disabled` while keeping it focusable (WAI-ARIA focusable disabled pattern) and dropping activation handlers. Hard `disabled(true)` takes precedence."
+            )]
+            pub fn aria_disabled(mut self, disabled: bool) -> Self {
+                self.core.aria_disabled = disabled;
                 self
             }
 
@@ -143,7 +175,6 @@ pub struct Button {
     pressed: Option<bool>,
     controls: Option<String>,
     has_popup: Option<HasPopup>,
-    aria_disabled: bool,
     aria_disabled_pressable: bool,
 }
 
@@ -159,7 +190,6 @@ impl Button {
             pressed: None,
             controls: None,
             has_popup: None,
-            aria_disabled: false,
             aria_disabled_pressable: false,
         }
     }
@@ -194,13 +224,6 @@ impl Button {
         self
     }
 
-    /// Marks the button `aria-disabled` while keeping it focusable (WAI-ARIA focusable disabled
-    /// pattern), dropping press handlers unless [`Self::aria_disabled_pressable`] opts them in.
-    pub fn aria_disabled(mut self, disabled: bool) -> Self {
-        self.aria_disabled = disabled;
-        self
-    }
-
     /// Opts an [`Self::aria_disabled`] button into delivering [`Self::on_press`] events while
     /// preserving `aria-disabled="true"` semantics. Has no effect when hard-disabled via
     /// [`Self::disabled`].
@@ -224,7 +247,7 @@ impl Button {
     /// Returns the caller's [`El`] decorated with headless button behaviour and ARIA attributes.
     pub fn build(self) -> El {
         let core = self.core;
-        let interactive = !core.disabled && (!self.aria_disabled || self.aria_disabled_pressable);
+        let interactive = !core.disabled && (!core.aria_disabled || self.aria_disabled_pressable);
         let mut e = core.content.role("button");
         if let Some(sc) = self
             .shortcut
@@ -248,7 +271,7 @@ impl Button {
         }
         if core.disabled {
             e = e.focusable(false).disabled(true);
-        } else if self.aria_disabled {
+        } else if core.aria_disabled {
             e = e.focusable(true).aria_disabled(true);
             if self.aria_disabled_pressable {
                 e = e.aria_disabled_pressable(true);

@@ -1,6 +1,12 @@
 //! Design tokens: the one place for colour, space, radius, type and motion.
 
+mod intern;
+#[cfg(test)]
+mod tests;
+
 use crate::color::{Color, oklch, oklcha};
+
+pub use intern::{MAX_INTERNED_BYTES, MAX_INTERNED_STRINGS, interned_bytes};
 
 pub mod motion {
     pub use rune_motion::motion::*;
@@ -36,6 +42,30 @@ pub enum Family {
     /// Mono then Consolas on Windows, and fontconfig's `monospace` on Linux. Falls back to the
     /// mono slot when none is installed (headless on a bare machine, the web).
     SystemMono,
+}
+
+impl Family {
+    /// Interns a dynamic font family name (or CSS family list) in Rune's bounded typography pool
+    /// (`MAX_INTERNED_STRINGS` / `MAX_INTERNED_BYTES`), deduplicating repeated names to the same
+    /// `'static` allocation.
+    ///
+    /// Empty or whitespace-only names resolve to `Some(Family::Sans)` without interning. Returns
+    /// `None` when inserting an unseen name would exceed the pool's entry or byte cap; already-
+    /// interned names continue to return `Some`.
+    #[must_use]
+    pub fn try_intern(name: &str) -> Option<Family> {
+        if name.trim().is_empty() {
+            return Some(Family::Sans);
+        }
+        intern::try_intern(name).ok().map(Family::Named)
+    }
+
+    /// Interns a dynamic font family name (or CSS family list) in Rune's bounded typography pool,
+    /// falling back to [`Family::Sans`] if `name` is empty/whitespace or if the pool is full.
+    #[must_use]
+    pub fn intern(name: &str) -> Family {
+        Self::try_intern(name).unwrap_or(Family::Sans)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -111,8 +141,36 @@ impl TextStyle {
     pub const fn variations(self, variations: &'static str) -> TextStyle {
         TextStyle { variations, ..self }
     }
+    /// Interns a dynamic CSS OpenType variation string in Rune's bounded typography pool
+    /// (`MAX_INTERNED_STRINGS` / `MAX_INTERNED_BYTES`), returning `None` if an unseen string
+    /// would exceed the pool's caps. Empty strings fast-path without locking or allocating.
+    #[must_use]
+    pub fn try_intern_variations(self, variations: &str) -> Option<TextStyle> {
+        intern::try_intern(variations).ok().map(|s| self.variations(s))
+    }
+    /// Interns a dynamic CSS OpenType variation string in Rune's bounded typography pool, falling
+    /// back to `self.variations("")` if the pool is full.
+    #[must_use]
+    pub fn intern_variations(self, variations: &str) -> TextStyle {
+        self.try_intern_variations(variations)
+            .unwrap_or_else(|| self.variations(""))
+    }
     pub const fn features(self, features: &'static str) -> TextStyle {
         TextStyle { features, ..self }
+    }
+    /// Interns a dynamic CSS OpenType feature string in Rune's bounded typography pool
+    /// (`MAX_INTERNED_STRINGS` / `MAX_INTERNED_BYTES`), returning `None` if an unseen string
+    /// would exceed the pool's caps. Empty strings fast-path without locking or allocating.
+    #[must_use]
+    pub fn try_intern_features(self, features: &str) -> Option<TextStyle> {
+        intern::try_intern(features).ok().map(|s| self.features(s))
+    }
+    /// Interns a dynamic CSS OpenType feature string in Rune's bounded typography pool, falling
+    /// back to `self.features("")` if the pool is full.
+    #[must_use]
+    pub fn intern_features(self, features: &str) -> TextStyle {
+        self.try_intern_features(features)
+            .unwrap_or_else(|| self.features(""))
     }
     /// Fixes `opsz` at `size` points and picks the `trak` tracking with it: text is tracked as
     /// Core Text tracks `size`-point text scaled to the set size, so

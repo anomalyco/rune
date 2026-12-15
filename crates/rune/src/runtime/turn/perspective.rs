@@ -166,6 +166,7 @@ fn build_local_homography_4x4(
     rotate_x: f32,
     rotate_y: f32,
     vis: &Visual,
+    press_scale_xy: Option<[f32; 2]>,
     k_scale: f64,
 ) -> Option<([f64; 9], bool)> {
     let t3d = vis.transform_3d();
@@ -213,7 +214,7 @@ fn build_local_homography_4x4(
         return None;
     }
 
-    let (a00, a01, a10, a11, tx, ty) = local_affine_2x3(vis.layer_affine(), k_scale);
+    let (a00, a01, a10, a11, tx, ty) = local_affine_2x3(vis.layer_affine(), press_scale_xy, k_scale);
     if a00 != 1.0 || a01 != 0.0 || a10 != 0.0 || a11 != 1.0 || tx != 0.0 || ty != 0.0 {
         m = mul_mat4(m, [
             [a00, a01, 0.0, tx],
@@ -238,7 +239,7 @@ pub(in crate::runtime) fn is_3d_culled_or_singular(rotate_x: f32, rotate_y: f32,
     if rotate_x == 0.0 && rotate_y == 0.0 && !vis.has_transform_3d() {
         return false;
     }
-    let Some((l, is_2d_fallback)) = build_local_homography_4x4(0.0, rotate_x, rotate_y, vis, 1.0) else {
+    let Some((l, is_2d_fallback)) = build_local_homography_4x4(0.0, rotate_x, rotate_y, vis, None, 1.0) else {
         return true;
     };
     if is_2d_fallback {
@@ -267,18 +268,20 @@ pub(super) fn resolve_perspective_turn(
     rotate_x: f32,
     rotate_y: f32,
     vis: &Visual,
+    press_scale_xy: Option<[f32; 2]>,
     pivot: [f32; 2],
     px_per_pt: f32,
 ) -> Option<LayerTransform> {
     let k_scale = f64::from(if px_per_pt.is_finite() && px_per_pt > 0.0 { px_per_pt } else { 1.0 });
-    let Some((l, is_2d_fallback)) = build_local_homography_4x4(angle, rotate_x, rotate_y, vis, k_scale) else {
+    let Some((l, is_2d_fallback)) = build_local_homography_4x4(angle, rotate_x, rotate_y, vis, press_scale_xy, k_scale) else {
         return Some(LayerTransform::Perspective([0.0; 9]));
     };
     if is_2d_fallback {
-        return match vis.layer_affine() {
-            Some(affine) => resolve_affine_turn(angle, affine, pivot, px_per_pt),
-            None => (angle != 0.0).then_some(LayerTransform::Rotate { angle, pivot }),
-        };
+        let affine = vis.layer_affine();
+        if affine.is_none() && press_scale_xy.is_none() {
+            return (angle != 0.0).then_some(LayerTransform::Rotate { angle, pivot });
+        }
+        return resolve_affine_turn(angle, affine, press_scale_xy, pivot, px_per_pt);
     }
 
     let px = f64::from(pivot[0]);
