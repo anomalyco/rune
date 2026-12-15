@@ -36,6 +36,7 @@ pub(crate) struct CodeSurfaceOpts {
     pub(crate) site: &'static Location<'static>,
     pub(crate) key: Option<String>,
     pub(crate) cache_key: Option<u64>,
+    pub(crate) model_id: Option<u64>,
     pub(crate) label: Option<String>,
     pub(crate) description: Option<String>,
     pub(crate) syntax_theme: Option<SyntaxTheme>,
@@ -75,6 +76,7 @@ impl CodeSurfaceOpts {
             site,
             key: None,
             cache_key: None,
+            model_id: None,
             label: None,
             description: None,
             syntax_theme: None,
@@ -184,12 +186,14 @@ impl CodeSurfaceOpts {
         }
         if let Some(slot) = gutter_slot {
             let layout_site = self.layout_site_key();
+            let model_site = self.model_id.map(|id| hash_of((layout_site, id)));
             let _ = call_site_key;
             let mut caches = slot.borrow_mut();
-            caches.bind_layout_site(site_key, layout_site);
+            caches.bind_layout_site(site_key, layout_site, model_site);
             if let Some(w) = caches.wrap_width_for_chrome_with_fallback(
                 site_key,
                 layout_site,
+                model_site,
                 expected_gutter_w,
                 pad_x2,
             ) {
