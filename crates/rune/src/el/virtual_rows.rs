@@ -485,9 +485,9 @@ pub(crate) fn prepare_grid_full_row(row: &mut El, full_row_width: f32) {
     }
 }
 
-pub(crate) fn prepare_sticky_row(row: &mut El, pinned_out_of_window: Option<(f32, f32, f32)>) {
+pub(crate) fn prepare_sticky_row(row: &mut El, depth: u8, pinned_out_of_window: Option<(f32, f32, f32)>) {
     let sticky = row.cold_mut().sticky.get_or_insert_with(Default::default);
-    sticky.ensure_top();
+    sticky.ensure_top_with_depth(depth);
     if let Some((top, pad_left, pad_right)) = pinned_out_of_window {
         row.set_pin(Some(pad_left), Some(top), Some(pad_right), None);
         if (pad_left > 0.0 || pad_right > 0.0)

@@ -1,11 +1,175 @@
-//! Sticky section headers (`El::virtual_sticky_headers`) of a [`VirtualList`].
+//! Sticky section headers (`El::virtual_sticky_headers` / `El::virtual_sticky_header_levels`)
+//! of a [`VirtualList`].
 
 use std::rc::Rc;
+use std::slice;
 
 use super::VirtualList;
 
+/// Compact inline sequence holding 0–2 entries with zero heap allocation, spilling to `Box<[T]>`
+/// for 3 or more entries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinnedSlot<T>(PinnedSlotInner<T>);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum PinnedSlotInner<T> {
+    #[default]
+    Empty,
+    One(T),
+    Two([T; 2]),
+    Many(Box<[T]>),
+}
+
+/// Compact ascending list of out-of-window pinned sticky header row indices (`0–2` entries inline
+/// with zero heap allocation, spilling to `Box<[usize]>` for `3+` nested levels).
+pub type PinnedHeaders = PinnedSlot<usize>;
+
+impl<T> PinnedSlot<T> {
+    pub const EMPTY: Self = Self(PinnedSlotInner::Empty);
+
+    #[cfg(test)]
+    #[inline]
+    pub const fn one(v: T) -> Self {
+        Self(PinnedSlotInner::One(v))
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub const fn two(a: T, b: T) -> Self {
+        Self(PinnedSlotInner::Two([a, b]))
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[T] {
+        match &self.0 {
+            PinnedSlotInner::Empty => &[],
+            PinnedSlotInner::One(a) => slice::from_ref(a),
+            PinnedSlotInner::Two(pair) => pair.as_slice(),
+            PinnedSlotInner::Many(boxed) => boxed.as_ref(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        matches!(self.0, PinnedSlotInner::Empty)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.0 = PinnedSlotInner::Empty;
+    }
+
+    #[inline]
+    pub fn push(&mut self, value: T) {
+        let prev = std::mem::replace(&mut self.0, PinnedSlotInner::Empty);
+        self.0 = match prev {
+            PinnedSlotInner::Empty => PinnedSlotInner::One(value),
+            PinnedSlotInner::One(a) => PinnedSlotInner::Two([a, value]),
+            PinnedSlotInner::Two([a, b]) => PinnedSlotInner::Many(Box::from([a, b, value])),
+            PinnedSlotInner::Many(boxed) => {
+                let mut vec = boxed.into_vec();
+                vec.push(value);
+                PinnedSlotInner::Many(vec.into_boxed_slice())
+            }
+        };
+    }
+
+    #[inline]
+    pub fn reverse(&mut self) {
+        match &mut self.0 {
+            PinnedSlotInner::Empty | PinnedSlotInner::One(_) => {}
+            PinnedSlotInner::Two(pair) => pair.swap(0, 1),
+            PinnedSlotInner::Many(boxed) => boxed.reverse(),
+        }
+    }
+
+    #[inline]
+    pub fn map<U>(&self, mut f: impl FnMut(&T) -> U) -> PinnedSlot<U> {
+        match &self.0 {
+            PinnedSlotInner::Empty => PinnedSlot::EMPTY,
+            PinnedSlotInner::One(a) => PinnedSlot(PinnedSlotInner::One(f(a))),
+            PinnedSlotInner::Two([a, b]) => PinnedSlot(PinnedSlotInner::Two([f(a), f(b)])),
+            PinnedSlotInner::Many(boxed) => {
+                PinnedSlot(PinnedSlotInner::Many(boxed.iter().map(f).collect()))
+            }
+        }
+    }
+
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        match &self.0 {
+            PinnedSlotInner::Many(boxed) => boxed.len().saturating_mul(std::mem::size_of::<T>()),
+            _ => 0,
+        }
+    }
+}
+
+impl PinnedHeaders {
+    #[inline]
+    pub fn contains(&self, index: usize) -> bool {
+        self.as_slice().contains(&index)
+    }
+
+    #[inline]
+    pub fn position(&self, index: usize) -> Option<usize> {
+        self.as_slice().iter().position(|&h| h == index)
+    }
+
+    #[inline]
+    pub fn iter(&self) -> std::iter::Copied<slice::Iter<'_, usize>> {
+        self.as_slice().iter().copied()
+    }
+
+    #[inline]
+    pub fn into_iter_owned(&self) -> PinnedHeadersIter {
+        PinnedHeadersIter { inner: self.clone(), pos: 0 }
+    }
+
+    #[inline]
+    pub fn retain_map(&self, mut f: impl FnMut(usize) -> Option<usize>) -> Self {
+        let mut out = Self::EMPTY;
+        for &h in self.as_slice() {
+            if let Some(mapped) = f(h) {
+                out.push(mapped);
+            }
+        }
+        out
+    }
+}
+
+/// Owned, `Clone` iterator over [`PinnedHeaders`] (zero heap allocation for `0–2` entries).
+#[derive(Clone, Debug)]
+pub struct PinnedHeadersIter {
+    inner: PinnedHeaders,
+    pos: usize,
+}
+
+impl Iterator for PinnedHeadersIter {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        let item = self.inner.as_slice().get(self.pos).copied()?;
+        self.pos += 1;
+        Some(item)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.inner.len().saturating_sub(self.pos);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for PinnedHeadersIter {}
+
 impl VirtualList {
-    pub(crate) fn set_sticky_headers(&mut self, headers: Option<Rc<[usize]>>) -> bool {
+    pub(crate) fn set_sticky_headers(&mut self, headers: Option<Rc<[(usize, u8)]>>) -> bool {
         let changed = self.sticky_headers != headers;
         self.sticky_headers = headers;
         if changed { self.layout_gen = self.layout_gen.wrapping_add(1); }
@@ -13,23 +177,61 @@ impl VirtualList {
     }
 
     #[inline]
-    pub(crate) fn is_sticky_header(&self, index: usize) -> bool {
-        self.sticky_headers.as_deref().is_some_and(|hs| hs.binary_search(&index).is_ok())
+    pub(crate) fn sticky_header_depth(&self, index: usize) -> Option<u8> {
+        let hs = self.sticky_headers.as_deref()?;
+        let pos = hs.binary_search_by_key(&index, |&(h, _)| h).ok()?;
+        Some(hs[pos].1)
     }
 
-    /// Logical bottom (in list content coordinates, without `pad_top`) of the section started by
-    /// sticky header `header_index`: the bottom of the last row before the next section header
-    /// (whether sticky or a non-sticky full-width row), or the bottom of the entire list for the
-    /// final section. `None` when `header_index` is not a registered sticky header.
-    pub(crate) fn section_end(&self, header_index: usize) -> Option<f64> {
+    #[inline]
+    pub(crate) fn is_sticky_header(&self, index: usize) -> bool {
+        self.sticky_header_depth(index).is_some()
+    }
+
+    fn has_non_sticky_full_row_in_open_closed(&self, lo: usize, hi: usize) -> bool {
+        let mut cursor = lo;
+        while let Some(fr) = self.grid_row_map.next_full_row_after(cursor) {
+            if fr > hi {
+                return false;
+            }
+            if !self.is_sticky_header(fr) {
+                return true;
+            }
+            cursor = fr;
+        }
+        false
+    }
+
+    /// `(depth, section_end)` for sticky header `header_index`: logical bottom (in list content
+    /// coordinates, without `pad_top`) of the section started by `header_index` — ending at the
+    /// next sticky header with `depth <= d`, an intervening non-sticky full-width grid section
+    /// break, or the bottom of the list. `None` when `header_index` is not a sticky header.
+    pub(crate) fn sticky_section(&self, header_index: usize) -> Option<(u8, f64)> {
         let hs = self.sticky_headers.as_deref()?;
         if header_index >= self.keys.len() {
             return None;
         }
-        let pos = hs.binary_search(&header_index).ok()?;
-        let next_sticky = hs.get(pos + 1).copied().filter(|&nh| nh < self.keys.len());
-        let next_full = self.grid_row_map.next_full_row_after(header_index);
-        let end_item = match (next_sticky, next_full) {
+        let pos = hs.binary_search_by_key(&header_index, |&(h, _)| h).ok()?;
+        let depth = hs[pos].1;
+        let next_sticky = hs[pos + 1..]
+            .iter()
+            .copied()
+            .take_while(|&(nh, _)| nh < self.keys.len())
+            .find(|&(_, nd)| nd <= depth)
+            .map(|(nh, _)| nh);
+        let mut next_non_sticky_full = None;
+        let mut cursor = header_index;
+        while let Some(fr) = self.grid_row_map.next_full_row_after(cursor) {
+            if next_sticky.is_some_and(|ns| fr >= ns) {
+                break;
+            }
+            if !self.is_sticky_header(fr) {
+                next_non_sticky_full = Some(fr);
+                break;
+            }
+            cursor = fr;
+        }
+        let end_item = match (next_sticky, next_non_sticky_full) {
             (Some(a), Some(b)) => a.min(b),
             (Some(a), None) | (None, Some(a)) => a,
             (None, None) => self.keys.len(),
@@ -40,30 +242,74 @@ impl VirtualList {
         } else {
             self.row_of_item(end_item).max(header_row + 1)
         };
-        Some(self.row_end(end_row))
+        Some((depth, self.row_end(end_row)))
     }
 
-    /// The single sticky section header strictly above `self.range.start` that must stay mounted
-    /// out of flow so the active section header remains visible and pinned at the top of the
-    /// viewport (or ready to slide back in on upward scroll). `None` when `range.start` itself
-    /// begins a section, precedes the first header, or falls inside a subsequent non-sticky
-    /// section.
-    pub(crate) fn compute_pinned_header(&self) -> Option<usize> {
-        let hs = self.sticky_headers.as_deref()?;
-        if hs.is_empty() || self.range.is_empty() {
-            return None;
+    /// Logical bottom (in list content coordinates, without `pad_top`) of the section started by
+    /// sticky header `header_index`. `None` when `header_index` is not a registered sticky header.
+    pub(crate) fn section_end(&self, header_index: usize) -> Option<f64> {
+        self.sticky_section(header_index).map(|(_, end)| end)
+    }
+
+    /// Active sticky ancestor chain `[h_d0, h_d1, ...]` strictly above `header_index` whose
+    /// sections enclose `header_index` (strictly increasing depths `< depth(header_index)`).
+    pub(crate) fn sticky_ancestors(&self, header_index: usize) -> PinnedHeaders {
+        if header_index >= self.keys.len() || !self.is_sticky_header(header_index) {
+            return PinnedHeaders::EMPTY;
         }
-        let idx = hs.partition_point(|&h| h < self.range.start);
+        self.compute_pinned_headers_for(header_index, true)
+    }
+
+    /// Active sticky ancestor chain `[h_d0, h_d1, ...]` strictly above `self.range.start` (not
+    /// already mounted at `self.range.start`) whose sections still cover `self.range.start`, in
+    /// ascending row order.
+    pub(crate) fn compute_pinned_headers(&self) -> PinnedHeaders {
+        self.compute_pinned_headers_for(self.range.start, !self.range.is_empty())
+    }
+
+    pub(crate) fn compute_pinned_headers_for(&self, start: usize, non_empty: bool) -> PinnedHeaders {
+        let Some(hs) = self.sticky_headers.as_deref() else {
+            return PinnedHeaders::EMPTY;
+        };
+        if hs.is_empty() || !non_empty || start == 0 {
+            return PinnedHeaders::EMPTY;
+        }
+        let idx = hs.partition_point(|&(h, _)| h < start);
         if idx == 0 {
-            return None;
+            return PinnedHeaders::EMPTY;
         }
-        let h = hs[idx - 1];
-        if h >= self.keys.len() || hs.get(idx) == Some(&self.range.start) {
-            return None;
+        let mut ceiling_depth = if let Some(&(h, d)) = hs.get(idx)
+            && h == start
+        {
+            if d == 0 {
+                return PinnedHeaders::EMPTY;
+            }
+            Some(d)
+        } else if self.is_grid_full_row(start) {
+            return PinnedHeaders::EMPTY;
+        } else {
+            None
+        };
+
+        let mut rev_chain = PinnedHeaders::EMPTY;
+        let mut next_bound = start;
+        for &(h, d) in hs[..idx].iter().rev() {
+            if h >= self.keys.len() {
+                continue;
+            }
+            if self.has_non_sticky_full_row_in_open_closed(h, next_bound) {
+                break;
+            }
+            next_bound = h;
+            if ceiling_depth.is_none_or(|c| d < c) {
+                rev_chain.push(h);
+                ceiling_depth = Some(d);
+                if d == 0 {
+                    break;
+                }
+            }
         }
-        if self.grid_row_map.next_full_row_after(h).is_some_and(|next| next <= self.range.start) {
-            return None;
-        }
-        Some(h)
+        rev_chain.reverse();
+        rev_chain
     }
 }

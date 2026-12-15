@@ -503,12 +503,13 @@ pub(super) fn sync_scroll_viewports(
 }
 
 #[inline]
-fn node_is_sticky(n: &Node) -> bool {
+fn node_sticky_place(n: &Node) -> u8 {
     n.cold
         .get()
         .and_then(|c| c.rare.get())
         .and_then(|r| r.sticky.as_deref())
-        .is_some_and(crate::el::Sticky::has_edge)
+        .filter(|s| s.has_edge())
+        .map_or(0, |s| (u8::MAX - 1).saturating_sub(s.depth()).max(1))
 }
 
 #[inline]
@@ -524,7 +525,7 @@ fn layer_order_node_same(old: &Node, new: &Node) -> bool {
         && new.parent() == old.parent()
         && new.vis.paint_order == old.vis.paint_order
         && new.vis_flags.raise() == old.vis_flags.raise()
-        && node_is_sticky(new) == node_is_sticky(old)
+        && node_sticky_place(new) == node_sticky_place(old)
         && node_is_overlay_place(new) == node_is_overlay_place(old)
 }
 

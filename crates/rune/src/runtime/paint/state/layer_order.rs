@@ -62,9 +62,10 @@ impl PaintState {
                 || nd.handlers.get().is_some_and(|h| h.modal.is_some())
                 || (tree.has_portal && nd.portal_meta().is_some())
             {
-                2
+                u8::MAX
             } else if sticky_of(i) {
-                1
+                let depth = nd.sticky.as_deref().map_or(0, crate::el::Sticky::depth);
+                (u8::MAX - 1).saturating_sub(depth).max(1)
             } else {
                 0
             };

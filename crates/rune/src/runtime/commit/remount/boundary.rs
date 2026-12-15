@@ -385,7 +385,7 @@ impl Measurement<'_> {
                     path,
                     old_list_idx,
                     list_subtree_end,
-                    pinned_header,
+                    pinned_headers,
                     horizontal,
                     focused,
                     pinned,
@@ -406,7 +406,7 @@ impl Measurement<'_> {
                     if *horizontal || v.horizontal {
                         return Err(Some(RemountBoundaryBlocker::Scrollport));
                     }
-                    if pinned_header.is_some() || v.sticky_headers.is_some() {
+                    if !pinned_headers.is_empty() || v.sticky_headers.is_some() {
                         return Err(Some(RemountBoundaryBlocker::InteriorHazard));
                     }
                     if focused.is_some()
