@@ -25,13 +25,13 @@ fn list_scene_origin<S: 'static>(rt: &Runtime<S>, list_key: &str) -> f64 {
         .map_or(0.0, |(_, v)| v.scene_origin())
 }
 
-fn list_is_rebased<S: 'static>(rt: &Runtime<S>, list_key: &str) -> bool {
+fn list_layout_origin<S: 'static>(rt: &Runtime<S>, list_key: &str) -> f64 {
     let suffix = format!("/{list_key}");
     rt.commit
         .virtuals
         .iter()
         .find(|(path, _)| path.as_str() == list_key || path.ends_with(&suffix))
-        .is_some_and(|(_, v)| v.is_rebased())
+        .map_or(0.0, |(_, v)| v.layout_origin)
 }
 
 fn list_mounted_rows<S: 'static>(rt: &Runtime<S>, list_key: &str) -> usize {
@@ -170,7 +170,7 @@ fn virtual_rows_5001_fling_preserves_origin_steps_zero_ulp_and_zero_alloc_across
                     "{label}: verify mode must keep surviving rows across SCENE_ORIGIN_SPAN ({prev_origin} -> {now_origin}), got {verify_hits} / {total}"
                 );
             }
-            if list_is_rebased(&copy_rt, "rows") {
+            if list_layout_origin(&copy_rt, "rows") >= VIRTUAL_REBASE_THRESHOLD {
                 saw_rebased = true;
             }
             assert!(
@@ -348,7 +348,12 @@ fn shifted_sibling_coalescing_absorbs_mounted_rows_and_bounds_inh_cold_before_an
                 r.update(|_, tx| tx.scroll_to_instant_f64("table", 0.0, start_y));
                 settle(r);
             }
-            assert_eq!(list_is_rebased(&rt, "rows"), want_rebased, "scale={scale} {tag}: rebase state");
+            let layout_origin = list_layout_origin(&rt, "rows");
+            assert_eq!(
+                layout_origin >= VIRTUAL_REBASE_THRESHOLD,
+                want_rebased,
+                "scale={scale} {tag}: expected leading layout_origin rebase={want_rebased}, got {layout_origin}"
+            );
             rt.set_paint_keep_copies(true);
 
             // Execute one clean fling step and verify coalescing bulk-copy count, absorption >= 80%,

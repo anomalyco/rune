@@ -21,9 +21,7 @@ impl SceneStamp {
         let Some(p) = scene.presented(n.id) else {
             return Self::NONE;
         };
-        if p.phase != rune_motion::Phase::Present
-            || (p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED)) != 0
-        {
+        if p.phase != rune_motion::Phase::Present || scene.store().is_node_animating(n.id) {
             return Self::NONE;
         }
         Self {

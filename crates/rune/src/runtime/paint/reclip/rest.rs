@@ -208,8 +208,10 @@ impl PaintKeep {
         shrink_tight_clear(&mut self.cur_virtual_origins, 8);
         shrink_tight_clear(&mut self.prev_virtual_origins, 8);
         shrink_tight_clear(&mut self.stepped_virtual_origins, 8);
-        shrink_twin_clear(&mut self.cur_scene_stamps, if self.cur_scene_stamps.is_empty() { 0 } else { live_nodes }, 64, idle_rest);
-        shrink_twin_clear(&mut self.prev_scene_stamps, if self.prev_scene_stamps.is_empty() { 0 } else { live_nodes }, 64, idle_rest);
+        let cur_stamps_live = if self.cur_scene_stamps.is_empty() { 0 } else { live_nodes };
+        let prev_stamps_live = if self.prev_scene_stamps.is_empty() { 0 } else { live_nodes };
+        shrink_twin_clear(&mut self.cur_scene_stamps, cur_stamps_live, 64, idle_rest);
+        shrink_twin_clear(&mut self.prev_scene_stamps, prev_stamps_live, 64, idle_rest);
         self.fits_stamp = None;
         self.base_cache = None;
         self.cur_nodes_gen = None;

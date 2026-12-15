@@ -20,8 +20,7 @@ pub(in crate::runtime::paint::keep) fn copy_shifted_or_siblings(
     first_end: usize,
     plan: ShiftPlan,
     pinh: &Inh,
-    _pinh_clips: ([f32; 4], [f32; 4]),
-    pcold: &InhCold,
+    pcold_buf: Option<&InhCold>,
     glyph_count: &mut usize,
     tree_order: bool,
 ) -> usize {
@@ -61,6 +60,8 @@ pub(in crate::runtime::paint::keep) fn copy_shifted_or_siblings(
         return first_end;
     }
 
+    let pcold = pcold_buf.unwrap_or_else(|| rt.paint.inh_cold_of(pinh));
+    let k = &rt.paint.keep;
     let n = rt.tree.nodes.len();
     let s = rt.env.scale;
     let first_origin_bits = k.prev_origin_of(k.prev_shift[o]).map(f32::to_bits);
