@@ -88,3 +88,52 @@ fn island_control_releases_waker_on_unmount_and_fail() {
     control.notify();
     assert_eq!(hits.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn update_island_purges_on_mark_mounted_false_and_close_host() {
+    let spec = crate::AppSpec::new("Islands", (200.0, 100.0), || 0u32, |_, _| crate::el());
+    let mut app = crate::App::new(spec).canvas_id("primary");
+    let handle = app.handle();
+    let island_a = app.web_island("island-a", |_, _| crate::el());
+    let island_b = handle.mount_web_island(crate::WebIsland::new("island-b", |_, _| crate::el()));
+
+    let tok_a = Arc::new(());
+    let weak_a: Weak<()> = Arc::downgrade(&tok_a);
+    handle.update_island(&island_a, move |s, _| {
+        let _keep = &tok_a;
+        *s += 1;
+    });
+    assert!(weak_a.upgrade().is_some());
+    assert_eq!(app.shared.island_update_count(island_a.inner.id()), 1);
+
+    // Terminal slot teardown via mark_mounted(false) purges queued updates and blocks new ones.
+    island_a.inner.mark_mounted(false);
+    assert!(weak_a.upgrade().is_none(), "mark_mounted(false) must purge queued island updates");
+    assert_eq!(app.shared.island_update_count(island_a.inner.id()), 0);
+    let after_a = Arc::new(());
+    let after_a_weak: Weak<()> = Arc::downgrade(&after_a);
+    handle.update_island(&island_a, move |s, _| {
+        let _keep = &after_a;
+        *s += 1;
+    });
+    assert!(after_a_weak.upgrade().is_none());
+
+    // Closing the owning app host purges all remaining island update queues and rejects later calls.
+    let tok_b = Arc::new(());
+    let weak_b: Weak<()> = Arc::downgrade(&tok_b);
+    handle.update_island(&island_b, move |s, _| {
+        let _keep = &tok_b;
+        *s += 1;
+    });
+    assert!(weak_b.upgrade().is_some());
+    app.shared.close_host();
+    assert!(weak_b.upgrade().is_none(), "close_host() must purge all queued island updates");
+    assert_eq!(app.shared.total_island_update_queues(), 0);
+    let after_close = Arc::new(());
+    let after_close_weak: Weak<()> = Arc::downgrade(&after_close);
+    handle.update_island(&island_b, move |s, _| {
+        let _keep = &after_close;
+        *s += 1;
+    });
+    assert!(after_close_weak.upgrade().is_none());
+}

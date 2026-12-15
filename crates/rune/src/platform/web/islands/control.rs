@@ -133,12 +133,20 @@ impl IslandManager {
                     }
                     let mut urgent_redraw = requests.urgent;
                     let stale_before = r.app.rt().stale();
-                    let (had_updates, any_updated) = {
+                    let (had_app_updates, any_app_updated) = {
                         let _no_island = super::super::panic_hook::enter_no_island();
                         let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
                         let _receiving = r.shortcuts.receiving();
                         r.app.drain_updates_checked()
                     };
+                    let (had_island_updates, any_island_updated) = {
+                        let _island = r.panic_target.enter();
+                        let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
+                        let _receiving = r.shortcuts.receiving();
+                        r.app.drain_island_updates_checked(slot.id)
+                    };
+                    let had_updates = had_app_updates || had_island_updates;
+                    let any_updated = any_app_updated || any_island_updated;
                     if r.app.rt_mut().take_urgent_frame() {
                         r.frame_cap.arm_urgent();
                         urgent_redraw = true;
@@ -175,6 +183,9 @@ impl IslandManager {
                         match plan {
                             web_math::raf_wake::WebAppWakePlan::QuietNoOp => {
                                 r.commit_requests(&slot.window);
+                                if had_island_updates {
+                                    r.sync_input(false);
+                                }
                                 if r.take_quit_or_consent() {
                                     to_unmount.push(slot.id);
                                 }
@@ -187,6 +198,9 @@ impl IslandManager {
                                 match r.app.app_wake() {
                                     Some(false) => {
                                         r.commit_requests(&slot.window);
+                                        if had_island_updates {
+                                            r.sync_input(false);
+                                        }
                                         if r.take_quit_or_consent() {
                                             to_unmount.push(slot.id);
                                         }
@@ -212,6 +226,9 @@ impl IslandManager {
                                     }
                                     let _ = r.note_covered_trim_wake(crate::time::Instant::now());
                                     r.commit_requests(&slot.window);
+                                    if had_island_updates {
+                                        r.sync_input(false);
+                                    }
                                     if r.take_quit_or_consent() {
                                         to_unmount.push(slot.id);
                                     }
@@ -225,6 +242,78 @@ impl IslandManager {
                                 r.request_redraw_uncapped(&slot.window);
                             } else {
                                 r.request_redraw_capped(&slot.window, crate::time::Instant::now());
+                            }
+                        }
+                    }
+                } else {
+                    let stale_before = r.app.rt().stale();
+                    let (had_updates, any_updated) = {
+                        let _island = r.panic_target.enter();
+                        let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
+                        let _receiving = r.shortcuts.receiving();
+                        r.app.drain_island_updates_checked(slot.id)
+                    };
+                    if had_updates {
+                        let urgent_redraw = r.app.rt_mut().take_urgent_frame();
+                        if urgent_redraw {
+                            r.frame_cap.arm_urgent();
+                        }
+                        let updates_changed = any_updated
+                            || stale_before
+                            || r.app.rt().stale()
+                            || r.app.rt().needs_commit()
+                            || r.app.rt().patch_pending()
+                            || r.app.rt().has_pending_input()
+                            || r.app.rt().has_pending_frame_captures()
+                            || r.app.rt().has_pending_after_presented();
+                        let host_changed = urgent_redraw
+                            || r.app.rt().text.full_faces_behind()
+                            || r.app.rt().text.families_behind()
+                            || r.native_views.has_pending_focus_events();
+                        let covered = web_math::raf_wake::web_canvas_wake_covered(
+                            r.raf_wake,
+                            !slot.shared.is_visible(),
+                            r.suspended,
+                        );
+                        let plan = web_math::raf_wake::plan_web_app_wake(web_math::raf_wake::WebAppWakeInput {
+                            is_app_wake: true,
+                            covered,
+                            host_changed,
+                            had_updates: true,
+                            updates_changed,
+                            explicit_wake: false,
+                            compositor_animating: r.app.compositor_animating(),
+                        });
+                        match plan {
+                            web_math::raf_wake::WebAppWakePlan::QuietNoOp
+                            | web_math::raf_wake::WebAppWakePlan::TryQuietAppPoll => {
+                                r.commit_requests(&slot.window);
+                                r.sync_input(false);
+                                if r.take_quit_or_consent() {
+                                    to_unmount.push(slot.id);
+                                }
+                                r.app.rt_mut().schedule_pending_wakes();
+                            }
+                            web_math::raf_wake::WebAppWakePlan::Redraw { invalidate } => {
+                                r.frame_touch.mark_full();
+                                if invalidate {
+                                    r.app.rt_mut().invalidate();
+                                }
+                                if covered {
+                                    if r.app.covered_wake() || r.app.rt().needs_commit() {
+                                        r.note_covered_dirty();
+                                    }
+                                    let _ = r.note_covered_trim_wake(crate::time::Instant::now());
+                                    r.commit_requests(&slot.window);
+                                    r.sync_input(false);
+                                    if r.take_quit_or_consent() {
+                                        to_unmount.push(slot.id);
+                                    }
+                                } else if urgent_redraw {
+                                    r.request_redraw_uncapped(&slot.window);
+                                } else {
+                                    r.request_redraw_capped(&slot.window, crate::time::Instant::now());
+                                }
                             }
                         }
                     }

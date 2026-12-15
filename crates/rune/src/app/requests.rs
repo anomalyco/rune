@@ -235,7 +235,7 @@ pub(crate) struct SharedCore {
 }
 
 impl SharedCore {
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     #[inline]
     pub(crate) fn id(&self) -> u64 {
         self.id.0

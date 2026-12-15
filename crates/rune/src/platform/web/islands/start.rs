@@ -431,6 +431,16 @@ impl IslandManager {
             app.install_state_notify(Box::new(move |group_id| {
                 sync_proxy.send_event(Wake::SyncGroup(group_id)).ok();
             }));
+            let had_targeted = {
+                let _island = target_ref.enter();
+                let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
+                let _receiving = shortcuts.receiving();
+                let (had, _) = app.drain_island_updates_checked(slot.id);
+                if had {
+                    app.rt_mut().schedule_pending_wakes();
+                }
+                had
+            };
             spawned_sub_islands.extend(app.take_queued_web_islands());
             if fit_height {
                 let w = (size.width as f32 / scale).max(1.0);
@@ -593,9 +603,23 @@ impl IslandManager {
                 _memory,
             };
             run.sync_gpu_panic_state();
+            let mut should_unmount = false;
+            if had_targeted && initial_suspended {
+                let _island = run.panic_target.enter();
+                if run.app.covered_wake() || run.app.rt().needs_commit() {
+                    run.note_covered_dirty();
+                }
+                run.commit_requests(&slot.window);
+                run.sync_input(false);
+                should_unmount = run.take_quit_or_consent();
+            }
             run.note_redraw_requested();
             *slot.running.borrow_mut() = Some(run);
-            slot.window.request_redraw();
+            if should_unmount {
+                failed_ids.push(slot.id);
+            } else {
+                slot.window.request_redraw();
+            }
         }
         for id in failed_ids {
             self.unmount_island(id);

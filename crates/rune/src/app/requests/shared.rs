@@ -24,6 +24,8 @@ pub(crate) struct Shared<S: 'static> {
     shared_windows: Mutex<SharedWindowQueue<S>>,
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     web_islands: Mutex<Vec<(WebIsland<S>, IslandHandle)>>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    island_updates: Mutex<std::collections::HashMap<u64, Vec<Update<S>>>>,
 }
 
 impl<S: 'static> Default for Shared<S> {
@@ -35,6 +37,8 @@ impl<S: 'static> Default for Shared<S> {
             updates: Mutex::default(),
             shared_windows: Mutex::default(),
             web_islands: Mutex::default(),
+            #[cfg(any(target_arch = "wasm32", test))]
+            island_updates: Mutex::default(),
         }
     }
 }
@@ -174,8 +178,13 @@ impl<S: 'static> Shared<S> {
         self.core.close_host();
         let dropped_updates = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.updates));
         let dropped_islands = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_islands));
+        #[cfg(any(target_arch = "wasm32", test))]
+        let dropped_island_updates =
+            std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.island_updates));
         #[cfg(not(target_arch = "wasm32"))]
         self.close_shared_windows();
+        #[cfg(any(target_arch = "wasm32", test))]
+        drop(dropped_island_updates);
         drop((dropped_updates, dropped_islands));
     }
 
@@ -197,9 +206,37 @@ impl<S: 'static> Shared<S> {
         self.core.wake();
     }
 
+    /// Creates an [`IslandHandle`] for `canvas_id` bound to this owning app.
+    pub(crate) fn new_web_island_handle(self: &Arc<Self>, canvas_id: &str) -> IslandHandle {
+        let handle = IslandHandle::new(canvas_id);
+        self.bind_web_island(&handle);
+        handle
+    }
+
+    /// Binds `handle` to this owning app so targeted [`AppHandle::update_island`] calls validate
+    /// ownership and purge queued updates immediately on unmount, mount failure, or teardown.
+    pub(crate) fn bind_web_island(self: &Arc<Self>, handle: &IslandHandle) {
+        #[cfg(any(target_arch = "wasm32", test))]
+        {
+            let island_id = handle.inner.id();
+            handle.inner.bind_owner_app(self.core.id());
+            let weak = Arc::downgrade(self);
+            handle.inner.set_purge(Box::new(move || {
+                if let Some(shared) = weak.upgrade() {
+                    shared.purge_island_updates(island_id);
+                }
+            }));
+        }
+        #[cfg(not(any(target_arch = "wasm32", test)))]
+        {
+            let _ = handle;
+        }
+    }
+
     /// Queues a dynamically mounted shared-state web island and wakes the event loop.
-    pub(crate) fn push_web_island(&self, island: WebIsland<S>, handle: IslandHandle) {
+    pub(crate) fn push_web_island(self: &Arc<Self>, island: WebIsland<S>, handle: IslandHandle) {
         if self.core.is_closed() { return; }
+        self.bind_web_island(&handle);
         {
             let mut islands = crate::sync::lock_unpoisoned(&self.web_islands);
             if self.core.is_closed() {
@@ -210,6 +247,62 @@ impl<S: 'static> Shared<S> {
             islands.push((island, handle));
         }
         self.core.wake();
+    }
+
+    /// Queues a targeted update for `island` in FIFO order and wakes only that island.
+    /// Drops `f` immediately when the app is closed, `island` belongs to another app, or `island`
+    /// has already unmounted, failed to mount, or closed.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn push_island_update(&self, island: &IslandHandle, f: Update<S>) {
+        if self.core.is_closed()
+            || island.inner.owner_app_id() != self.core.id()
+            || island.inner.is_closed()
+        {
+            drop(f);
+            return;
+        }
+        let island_id = island.inner.id();
+        let rejected = {
+            let mut queues = crate::sync::lock_unpoisoned(&self.island_updates);
+            if self.core.is_closed() || island.inner.is_closed() {
+                Some(f)
+            } else {
+                queues.entry(island_id).or_default().push(f);
+                None
+            }
+        };
+        if let Some(f) = rejected {
+            drop(f);
+            return;
+        }
+        island.inner.notify();
+    }
+
+    /// Drains targeted FIFO updates queued for `island_id`, removing the empty queue entry.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn take_island_updates(&self, island_id: u64) -> Vec<Update<S>> {
+        crate::sync::lock_unpoisoned(&self.island_updates)
+            .remove(&island_id)
+            .unwrap_or_default()
+    }
+
+    /// Purges and drops all queued targeted updates for `island_id` outside the queue mutex.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn purge_island_updates(&self, island_id: u64) {
+        let dropped = crate::sync::lock_unpoisoned(&self.island_updates).remove(&island_id);
+        drop(dropped);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn island_update_count(&self, island_id: u64) -> usize {
+        crate::sync::lock_unpoisoned(&self.island_updates)
+            .get(&island_id)
+            .map_or(0, Vec::len)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_island_update_queues(&self) -> usize {
+        crate::sync::lock_unpoisoned(&self.island_updates).len()
     }
 
     /// Whether any dynamically mounted shared-state web islands wait to be drained.

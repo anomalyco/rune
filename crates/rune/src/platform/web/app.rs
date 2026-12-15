@@ -112,6 +112,10 @@ pub(super) trait WebApp {
 
     fn drain_updates(&mut self) -> bool { self.drain_updates_checked().0 }
     fn drain_updates_checked(&mut self) -> (bool, bool);
+    fn drain_island_updates_checked(&mut self, island_id: u64) -> (bool, bool) {
+        let _ = island_id;
+        (false, false)
+    }
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool;
     fn has_compositor(&self) -> bool;
     fn compositor_features(&self) -> wgpu::Features;
@@ -599,6 +603,10 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
         super::super::web_math::drain_runtime_updates_checked(&mut self.rt, &self.shared)
     }
 
+    fn drain_island_updates_checked(&mut self, island_id: u64) -> (bool, bool) {
+        super::web_math::islands::drain_runtime_island_updates_checked(&mut self.rt, &self.shared, island_id)
+    }
+
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool {
         self.rt.with_scoped_driver(|core, driver| {
             if !driver.has_on_panic() {
@@ -710,6 +718,9 @@ impl<S: 'static> WebApp for SharedWebApp<S> {
         self.rt.with_driver(f);
     }
     fn drain_updates_checked(&mut self) -> (bool, bool) { self.rt.drain_updates_checked() }
+    fn drain_island_updates_checked(&mut self, island_id: u64) -> (bool, bool) {
+        self.rt.drain_island_updates_checked(island_id)
+    }
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool { self.rt.try_invoke_on_panic(report) }
     fn has_compositor(&self) -> bool { false }
     fn compositor_features(&self) -> wgpu::Features { wgpu::Features::empty() }
