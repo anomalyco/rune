@@ -372,5 +372,5 @@ fn fence_ring_concurrent_waiters_pin_slots_safely() {
         }
         assert!(sync.last_completed_serial() >= serial);
     }
-    sync.shutdown(&device.shared);
+    assert!(sync.shutdown(&device.shared));
 }

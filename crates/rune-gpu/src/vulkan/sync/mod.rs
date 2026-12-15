@@ -443,9 +443,19 @@ impl VulkanSync {
         release_retained(shared, matching);
     }
 
-    pub(crate) fn shutdown(&self, shared: &VulkanDeviceShared) {
-        let idle_or_lost = super::surface::wait_graphics_queue_idle(shared);
-        if idle_or_lost && !shared.is_hardware_lost() {
+    /// Drains GPU work and destroys retained objects and sync primitives. Returns `true` when the
+    /// queue/device is confirmed idle or hardware-lost (safe to destroy the parent `VkDevice`), or
+    /// `false` if waiting failed with a non-device-loss error and live GPU objects were leaked.
+    #[must_use]
+    pub(crate) fn shutdown(&self, shared: &VulkanDeviceShared) -> bool {
+        if !super::surface::wait_graphics_queue_idle(shared) {
+            // Non-device-loss idle wait failure: leak pending retained objects (including deferred
+            // swapchains + `Arc<VulkanSurfaceHandle>`), semaphores, and fences so neither child
+            // handles nor `VkDevice` are destroyed while presentation/GPU work may still run.
+            core::mem::forget(lock_unpoison(&self.state).retained.drain_all());
+            return false;
+        }
+        if !shared.is_hardware_lost() {
             let target = self.last_submitted.load(Ordering::Acquire);
             if target > 0 { self.wait_for_serial(shared, target, Some(Duration::from_secs(5))).ok(); }
         }
@@ -467,16 +477,7 @@ impl VulkanSync {
             }
             (drained, sem, fences)
         };
-        let to_release = if idle_or_lost {
-            drained
-        } else {
-            // Non-device-loss idle wait failure: forget `SwapchainGen` entries (with their
-            // `Arc<VulkanSurfaceHandle>`) so swapchains/surfaces do not destroy while present runs.
-            drained.into_iter().filter_map(|item| {
-                if matches!(item, RetainedObject::SwapchainGen(_)) { core::mem::forget(item); None } else { Some(item) }
-            }).collect()
-        };
-        release_retained(shared, to_release);
+        release_retained(shared, drained);
         if let Some(sem) = sem_to_destroy {
             // SAFETY: queue is idle or device lost.
             unsafe { shared.raw.destroy_semaphore(sem, None) };
@@ -485,6 +486,7 @@ impl VulkanSync {
             // SAFETY: queue is idle or device lost.
             unsafe { shared.raw.destroy_fence(fence, None) };
         }
+        true
     }
 
     fn advance_completed(&self, completed: u64) {
