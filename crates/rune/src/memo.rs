@@ -637,7 +637,7 @@ impl Drop for Guard {
 }
 
 pub(crate) fn hash_of(v: &impl Hash) -> u64 {
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     v.hash(&mut h);
     h.finish()
 }

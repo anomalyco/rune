@@ -48,7 +48,7 @@ use inner::{
 
 #[inline]
 fn hash_key(key: impl Hash) -> u64 {
-    let mut hasher = rustc_hash::FxHasher::default();
+    let mut hasher = crate::fx::FxHasher::default();
     key.hash(&mut hasher);
     hasher.finish()
 }

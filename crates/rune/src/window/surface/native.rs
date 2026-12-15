@@ -170,6 +170,7 @@ pub(in crate::window) struct Native {
 #[derive(Clone, Copy)]
 pub(in crate::window) struct X11PendingShow {
     pub(in crate::window) open_as: crate::windows::OpenAs,
+    pub(in crate::window) window_level: winit::window::WindowLevel,
     pub(in crate::window) focus: bool,
     pub(in crate::window) deadline: crate::time::Instant,
 }

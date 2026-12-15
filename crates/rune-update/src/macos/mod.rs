@@ -24,7 +24,6 @@ use crate::machine::Target;
 use crate::model::{DeliveryMode, InstallKind, TargetArch, TargetOs, TargetPlatform};
 use crate::platform::{Platform, Report};
 use crate::store::{FileUpdateStore, UpdateStore};
-use crate::trust::MacTeamPolicy;
 use crate::tx::macos::DestDirLock;
 
 pub mod bundle;
@@ -61,7 +60,8 @@ pub struct MacUpdateConfig {
     pub skip_gatekeeper: bool,
     /// Explicit Gatekeeper/notarization override. When `Some(b)`, decouples Gatekeeper enforcement
     /// from `TrustPolicy::mac_team` and `skip_gatekeeper`; when `None`, Gatekeeper runs unless
-    /// `skip_gatekeeper` is set or `config.trust.mac_team` is `MacTeamPolicy::Disabled`.
+    /// `skip_gatekeeper` is set or `config.trust.mac_team` does not enforce Gatekeeper by default
+    /// (i.e. `Disabled`, `AppleDevelopment`, `AnyApple`, or custom `Requirement`).
     pub require_gatekeeper: Option<bool>,
     /// Optional explicit environment variable that forces `auto_install()` when set to `"1"`.
     pub auto_install_env: Option<String>,
@@ -274,11 +274,10 @@ impl MacPlatform {
     }
 
     pub(super) fn check_gatekeeper(&self) -> bool {
-        if let Some(require) = self.mac_config.require_gatekeeper {
-            return require;
-        }
-        !self.mac_config.skip_gatekeeper
-            && !matches!(self.config.trust.mac_team, MacTeamPolicy::Disabled)
+        self.config.trust.mac_team.should_check_gatekeeper(
+            self.mac_config.require_gatekeeper,
+            self.mac_config.skip_gatekeeper,
+        )
     }
 
     fn external_target_slug(&self, plat: TargetPlatform) -> String {

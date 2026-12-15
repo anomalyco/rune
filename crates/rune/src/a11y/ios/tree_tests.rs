@@ -82,7 +82,7 @@ fn deep_subtree_memoizes_interactive_descendants_linearly_and_preserves_leaves()
     assert_eq!(state.elements()[0].node_id, top_id);
 
     // Verify `has_interactive_descendant_cached` memoizes every visited node as `Some(false)`.
-    let mut cache = rustc_hash::FxHashMap::default();
+    let mut cache = rune_core::fx::FxHashMap::default();
     let top = state.nodes.get(&top_id.0).unwrap();
     assert!(!state.has_interactive_descendant_cached(top_id.0, top, &mut cache));
     assert_eq!(cache.len(), DEPTH as usize + 1);
@@ -142,7 +142,7 @@ fn cyclic_tree_updates_terminate_without_poisoning_interactive_descendant_cache(
         tree_id: TreeId::ROOT,
         focus: root,
     });
-    let mut cache = rustc_hash::FxHashMap::default();
+    let mut cache = rune_core::fx::FxHashMap::default();
     let node_b = state2.nodes.get(&b.0).unwrap();
     assert!(state2.has_interactive_descendant_cached(b.0, node_b, &mut cache));
 }

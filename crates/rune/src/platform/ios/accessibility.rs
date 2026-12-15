@@ -15,7 +15,7 @@ use objc2::{MainThreadMarker, sel};
 use objc2_foundation::{
     NSMutableArray, NSNotification, NSNotificationCenter, NSObjectProtocol, NSString,
 };
-use rustc_hash::FxHashSet;
+use rune_core::fx::FxHashSet;
 
 use crate::a11y::ios::{IosAdapter, IosNotification, IosTraits};
 use crate::machine::Attempt;

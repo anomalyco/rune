@@ -90,6 +90,8 @@ impl Host {
         let built = self.shown && self.build_for_show();
         let plan = self.window_plan(event_loop, token, focus);
         let attrs = plan.attrs;
+        #[cfg(x11)]
+        let window_level = attrs.window_level;
         #[cfg(target_os = "macos")]
         let size = plan.size;
         let launcher = plan.launcher;
@@ -196,15 +198,17 @@ impl Host {
         // AT-SPI's D-Bus thread and session bus connection past Frame 1. On macOS, when no system
         // assistive client (VoiceOver / Switch Control / app-level AX) is active, the adapter
         // waits until right after `flush_launch_transaction()` on the same startup turn.
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        let a11y_disabled = crate::a11y::env_a11y_disabled();
         #[cfg(target_os = "windows")]
-        let a11y_start = if crate::platform::win32::screen_reader() { native::A11yStart::Made } else { native::A11yStart::AfterFirstFrame };
+        let a11y_start = a11y::initial_a11y_start(!a11y_disabled && crate::platform::win32::screen_reader(), a11y_disabled);
         #[cfg(target_os = "linux")]
-        let a11y_start = native::A11yStart::AfterFirstFrame;
+        let a11y_start = a11y::initial_a11y_start(false, a11y_disabled);
         #[cfg(target_os = "macos")]
-        let a11y_start = if crate::a11y::macos_assistive_client_active() { native::A11yStart::Made } else { native::A11yStart::AfterFirstFrame };
+        let a11y_start = a11y::initial_a11y_start(!a11y_disabled && crate::a11y::macos_assistive_client_active(), a11y_disabled);
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         #[cfg_attr(target_os = "linux", allow(unused_mut))]
-        let mut a11y = if a11y_start == native::A11yStart::Made { self.a11y_adapter(&window) } else { None };
+        let mut a11y = if !a11y_disabled && a11y_start == native::A11yStart::Made { self.a11y_adapter(&window) } else { None };
         #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         #[allow(unused_mut)]
         let mut a11y = self.a11y_adapter(&window);
@@ -336,15 +340,30 @@ impl Host {
         let transient_outcome = self.transient.parent.as_ref().map(|_| crate::TransientOutcome::Unsupported);
         self.native_handle.set_transient_outcome(transient_outcome);
         #[cfg(x11)]
+        if !self.wayland
+            && (self.linux_window.skip_taskbar
+                || (x11_defer_show && window_level != winit::window::WindowLevel::Normal))
+        {
+            crate::platform::x11::skip_taskbar::apply_before_map(
+                &window,
+                self.linux_window.skip_taskbar.then_some(true),
+                window_level,
+            );
+        }
+        #[cfg(x11)]
         let x11_pending_show = if x11_defer_show && visible && self.recreating_for_transparency && !self.wayland {
             Some(crate::window::surface::native::X11PendingShow {
                 open_as,
+                window_level,
                 focus,
                 deadline: crate::time::now() + crate::window::surface::win::READY_FALLBACK,
             })
         } else {
             if x11_defer_show && visible {
                 window.set_visible(true);
+                if window_level != winit::window::WindowLevel::Normal {
+                    window.set_window_level(window_level);
+                }
                 let maximize_first = open_as.maximizes() && !open_as.full_screens();
                 if maximize_first {
                     window.set_maximized(true);

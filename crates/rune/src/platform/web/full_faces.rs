@@ -6,10 +6,10 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(feature = "embedded-fonts")]
+#[cfg(feature = "embedded-sans")]
 use wasm_bindgen::prelude::*;
 
-#[cfg(feature = "embedded-fonts")]
+#[cfg(feature = "embedded-sans")]
 #[wasm_bindgen]
 extern "C" {
     /// The URL of the app's `app.js`, which a web build serves the faces beside.
@@ -19,11 +19,11 @@ extern "C" {
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static ON_DEMAND_INSTALLED: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "embedded-fonts")]
+#[cfg(feature = "embedded-sans")]
 static INTER_FETCHED: AtomicBool = AtomicBool::new(false);
 
 /// Starts the all-or-none full Inter fetch batch at most once per page.
-#[cfg(feature = "embedded-fonts")]
+#[cfg(feature = "embedded-sans")]
 fn start_embedded_inter_fetch(
     base: &str,
     window_key: Option<String>,
@@ -133,7 +133,7 @@ pub(super) fn fetch(
         return;
     }
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
-    #[cfg(feature = "embedded-fonts")]
+    #[cfg(feature = "embedded-sans")]
     {
         let base = MODULE_URL.with(String::clone);
         let fetch_key = window_key.clone();

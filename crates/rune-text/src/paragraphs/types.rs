@@ -341,6 +341,9 @@ impl ParagraphLayout {
     /// Wrap width (device px) this layout was broken at, for single-width ownership transfer.
     #[inline] #[doc(hidden)] pub const fn max_width(&self) -> Option<f32> { self.max_width }
 
+    /// Alignment this layout was broken at, for verifying cached or measured paragraph reuse.
+    #[inline] #[doc(hidden)] pub const fn align(&self) -> Alignment { self.align }
+
     /// Whether some of its paragraphs wait to be shaped.
     pub fn waiting(&self) -> bool {
         self.lazy.is_some()
@@ -452,7 +455,7 @@ impl ParagraphLayout {
 
     pub(super) fn cache_cost_parts_uncounted(&self) -> (usize, usize, usize, usize) {
         let (mut seen_buf, mut seen_len) = ([0usize; 4], 0usize);
-        let mut seen_overflow: Option<rustc_hash::FxHashSet<usize>> = None;
+        let mut seen_overflow: Option<rune_core::fx::FxHashSet<usize>> = None;
         let (mut bytes, mut n, mut extra_bytes) = (0usize, 0usize, 0usize);
         for p in self.paragraphs.iter() {
             extra_bytes += p.extra_bytes();
@@ -461,7 +464,7 @@ impl ParagraphLayout {
                 let addr = Rc::as_ptr(&p.layout).addr();
                 if seen_buf[..seen_len].contains(&addr) { continue; }
                 if seen_len < seen_buf.len() { seen_buf[seen_len] = addr; seen_len += 1; }
-                else if !seen_overflow.get_or_insert_with(rustc_hash::FxHashSet::default).insert(addr) { continue; }
+                else if !seen_overflow.get_or_insert_with(rune_core::fx::FxHashSet::default).insert(addr) { continue; }
             }
             bytes += p.end_byte() - p.start_byte();
             n += 1;

@@ -13,9 +13,9 @@ use crate::slots::SlotExposure;
 
 impl ImageAtlas {
     /// Forgets dropped images everywhere, unshown live slots on pages `0..IMAGE_ATLAS_MAX_PAGES`
-    /// past `UNSHOWN_GRACE_FRAMES`, images on untouched overflow pages `>= IMAGE_ATLAS_MAX_PAGES`,
-    /// and oldest unshown slots past `IMAGE_ATLAS_MAX_SLOTS` / `IMAGE_ATLAS_MAX_BYTES` /
-    /// `IMAGE_ATLAS_MAX_PAGES`, freeing their shelf spans and emptying pages left with zero slots.
+    /// past `UNSHOWN_GRACE_FRAMES` (exempting live reloadable GPU-only shelf slots), images on
+    /// untouched overflow pages `>= IMAGE_ATLAS_MAX_PAGES`, and oldest unshown slots past
+    /// `IMAGE_ATLAS_MAX_SLOTS` / `IMAGE_ATLAS_MAX_BYTES` / `IMAGE_ATLAS_MAX_PAGES`.
     pub fn end_frame(&mut self) {
         if self.gpu_budget_active() {
             self.ensure_budget_indices();
@@ -39,6 +39,7 @@ impl ImageAtlas {
                 || (s.live.strong_count() > 0
                     && if s.page < IMAGE_ATLAS_MAX_PAGES {
                         frame.saturating_sub(s.last_frame) < UNSHOWN_GRACE_FRAMES
+                            || s.keep_unshown_gpu_only_reloadable(&pages[s.page], IMAGE_ATLAS_MAX_PAGES)
                     } else {
                         pages[s.page].touched
                     });
@@ -283,6 +284,7 @@ impl ImageAtlas {
         if let Some(slot) = self.slots.get_mut(&key) && let Some(inner) = slot.live.upgrade() {
             if inner.is_gpu_only_released() {
                 slot.generation = 0;
+                slot.gpu_only_reloadable = false;
                 reloads.push(inner);
                 self.pages[page_idx].mark_dirty_rows(ny, ny + h);
                 self.pages[page_idx].bump_content_gen();
@@ -565,17 +567,16 @@ impl ImageAtlas {
         let mut reloads = Vec::new();
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |_, s, pages| {
-            let keep = s.exposure.is_active();
+            let keep = s.exposure.is_active()
+                || s.keep_unshown_gpu_only_reloadable(&pages[s.page], IMAGE_ATLAS_MAX_PAGES);
             if !keep {
                 pages[s.page].free_rect(s.x, s.y, s.w);
                 Self::collect_gpu_only_reload(s, &mut reloads);
-            } else if s.live.strong_count() == 0 {
-                if unrecoverable.is_empty() {
-                    unrecoverable.resize(pages.len(), false);
-                }
-                if let Some(flag) = unrecoverable.get_mut(s.page) {
-                    *flag = true;
-                }
+            } else if s.live.strong_count() == 0
+                || (pages[s.page].data().is_empty() && s.refresh_gpu_only_reloadable())
+            {
+                if unrecoverable.is_empty() { unrecoverable.resize(pages.len(), false); }
+                if let Some(flag) = unrecoverable.get_mut(s.page) { *flag = true; }
             }
             keep
         });
@@ -766,6 +767,7 @@ impl ImageAtlas {
                 && slot.y > 0
                 && slot.y.saturating_add(slot.h) > cut
                 && slot.live.strong_count() > 0
+                && !(pages[slot.page].data().is_empty() && slot.refresh_gpu_only_reloadable())
                 && pages[slot.page]
                     .shelves
                     .can_fit_below(slot.w, slot.h, (pages[slot.page].height / 2).min(slot.y))
@@ -777,21 +779,13 @@ impl ImageAtlas {
 
     pub(super) fn shrink_sparse_tables(&mut self) {
         let pages_cap = (self.pages.len().saturating_mul(2)).max(4);
-        if self.pages.capacity() > pages_cap {
-            self.pages.shrink_to(pages_cap);
-        }
+        if self.pages.capacity() > pages_cap { self.pages.shrink_to(pages_cap); }
         self.slots.shrink_sparse();
         let starts_cap = (self.starts.len().saturating_mul(2)).max(16);
-        if self.starts.capacity() > starts_cap {
-            self.starts.shrink_to(starts_cap);
-        }
+        if self.starts.capacity() > starts_cap { self.starts.shrink_to(starts_cap); }
         let prev_cap = (self.deferred_prev_frame.len().saturating_mul(2)).max(32);
-        if self.deferred_prev_frame.capacity() > prev_cap {
-            self.deferred_prev_frame.shrink_to(prev_cap);
-        }
+        if self.deferred_prev_frame.capacity() > prev_cap { self.deferred_prev_frame.shrink_to(prev_cap); }
         let this_cap = (self.deferred_this_frame.len().saturating_mul(2)).max(32);
-        if self.deferred_this_frame.capacity() > this_cap {
-            self.deferred_this_frame.shrink_to(this_cap);
-        }
+        if self.deferred_this_frame.capacity() > this_cap { self.deferred_this_frame.shrink_to(this_cap); }
     }
 }

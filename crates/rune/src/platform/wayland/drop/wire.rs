@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::os::fd::AsFd;
 use std::sync::{Arc, mpsc};
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use wayland_backend::client::Backend;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};

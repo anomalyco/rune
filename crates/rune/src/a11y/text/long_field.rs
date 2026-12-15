@@ -138,7 +138,7 @@ pub(crate) fn lines_box_print(view: SemanticView<'_>, i: usize, w: &Walk) -> u64
 
 pub(crate) fn lines_box_print_impl(view: SemanticView<'_>, i: usize, w: &Walk) -> u64 {
     let n = &view.nodes()[i];
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     n.text_layout().map(crate::text::TextLayout::address).hash(&mut h);
     long_content_key(view, i).hash(&mut h);
     n.text_spec().map_or(0, |t| t.display_str(n.input.as_deref()).len()).hash(&mut h);

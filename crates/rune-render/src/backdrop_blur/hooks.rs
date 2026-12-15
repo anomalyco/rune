@@ -61,6 +61,7 @@ pub fn register_backdrop_blur() {
 #[cold]
 #[inline(never)]
 fn register_backdrop_blur_cold() {
+    rune_gpu::register_effects_metallib();
     BACKDROP_BLUR_HOOK
         .set(BackdropBlurHooks {
             has_active_backdrop_blur: Renderer::has_active_backdrop_blur_impl,

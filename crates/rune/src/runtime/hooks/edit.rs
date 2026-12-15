@@ -246,10 +246,10 @@ pub(crate) struct EditHooks {
         bool,
         bool,
         bool,
-        &mut rustc_hash::FxHasher,
+        &mut rune_core::fx::FxHasher,
         &mut u64,
     ),
-    pub(crate) a11y_hash_input_text: fn(&InputSpec, &mut rustc_hash::FxHasher),
+    pub(crate) a11y_hash_input_text: fn(&InputSpec, &mut rune_core::fx::FxHasher),
     pub(crate) a11y_field_selection:
         fn(SemanticView<'_>, usize, &str, &[Line]) -> Option<accesskit::TextSelection>,
     pub(crate) a11y_field_display_selection: fn(&InputSpec, bool) -> Option<(usize, usize)>,
@@ -267,7 +267,7 @@ pub(crate) struct EditHooks {
             &crate::a11y::tree::Walk,
         ) -> Vec<(accesskit::NodeId, accesskit::Node)>,
     pub(crate) a11y_hash_input_line_cache:
-        fn(SemanticView<'_>, usize, &InputSpec, &mut rustc_hash::FxHasher),
+        fn(SemanticView<'_>, usize, &InputSpec, &mut rune_core::fx::FxHasher),
     pub(crate) a11y_focused_input_hash: fn(SemanticView<'_>) -> u64,
     pub(crate) a11y_input_focus_hash:
         fn(SemanticView<'_>, &crate::runtime::types::Node) -> u64,

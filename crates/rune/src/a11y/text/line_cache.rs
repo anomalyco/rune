@@ -9,7 +9,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use rustc_hash::FxHasher;
+use rune_core::fx::FxHasher;
 
 use super::runs::Line;
 use crate::a11y::tree::{Walk, round};

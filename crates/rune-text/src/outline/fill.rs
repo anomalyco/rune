@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::cover::{hint_y, integrate_x, moved, y_lanes_on};
 use super::lanes::{F8, Lanes, MAX_LANES};
@@ -599,9 +599,9 @@ pub(super) fn scratch_capacities_for_test() -> [usize; 11] {
 #[cfg(test)]
 mod f8_tests {
     use super::super::lanes::{F8, Lanes};
-    #[cfg(feature = "embedded-fonts")]
+    #[cfg(feature = "embedded-sans")]
     use super::super::lanes::{F4, Portable};
-    #[cfg(feature = "embedded-fonts")]
+    #[cfg(feature = "embedded-sans")]
     use super::{QueuedFill, fill_shared, share_rows};
 
     #[test]
@@ -644,7 +644,7 @@ mod f8_tests {
         );
     }
 
-    #[cfg(feature = "embedded-fonts")]
+    #[cfg(feature = "embedded-sans")]
     #[test]
     fn f8_fill_shared_matches_f4_portable_and_scalar_byte_for_byte() {
         use crate::{FontSmoothing, SubpixelOrder, TextStyle, TextSystem, note_dual_source, outline};

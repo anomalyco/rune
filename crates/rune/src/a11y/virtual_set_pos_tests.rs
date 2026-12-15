@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use accesskit::{Node, NodeId, TreeUpdate};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::{AccessibilityLink, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, memo, row, text};
 

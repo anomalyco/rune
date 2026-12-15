@@ -557,10 +557,19 @@ impl Renderer {
         use super::pipelines::cache;
         let device_cache = cache::for_device(device);
         let mut compiled = false;
-        let fill_pipe = device_cache
-            .as_ref()
-            .and_then(|c| c.get_fill_pipeline(self.uber_key))
-            .unwrap_or_else(|| {
+        let cached_or_joined = device_cache.as_ref().and_then(|c| {
+            c.get_fill_pipeline(self.uber_key)
+                .or_else(|| c.join_fill_pipeline(self.uber_key))
+        });
+        let fill_pipe = match cached_or_joined {
+            Some(p) => p,
+            None => {
+                if device_cache
+                    .as_ref()
+                    .is_some_and(|c| c.is_evicted() || c.is_fill_coordinator_shutdown())
+                {
+                    return;
+                }
                 compiled = true;
                 let p = match &self.shader {
                     Some(s) => FillPass::build_pipeline(device, &self.layout, s),
@@ -579,7 +588,8 @@ impl Renderer {
                     c.put_fill_pipeline(self.uber_key, p.clone());
                 }
                 p
-            });
+            }
+        };
         if compiled {
             cache::flush_pipeline_cache_async(device);
         }
@@ -619,6 +629,9 @@ impl Renderer {
         self.submit_fills();
         self.ensure_fill_pass(device);
         let variant::Uber::Windfoil { fill, .. } = &mut self.uber else { return false };
+        if !fill.is_ready() {
+            return false;
+        }
         for (page, _) in &fills {
             let texture: Option<&wgpu::Texture> = if *page == 0 {
                 Some(&self.atlas)

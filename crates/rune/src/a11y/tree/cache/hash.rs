@@ -4,7 +4,7 @@
 use std::hash::{Hash, Hasher};
 
 use accesskit::Role;
-use rustc_hash::FxHasher;
+use rune_core::fx::FxHasher;
 
 use super::super::super::node::A11yModalMask;
 use super::super::{Slot, Walk, scroll};

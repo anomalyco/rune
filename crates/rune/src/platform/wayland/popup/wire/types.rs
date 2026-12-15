@@ -1,7 +1,7 @@
 //! Shared Wayland popup wire state types, `PopupProxies` strict-teardown container, and
 //! `xdg_positioner` enum translation helpers.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 use wayland_backend::client::Backend;
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::wl_callback::WlCallback;

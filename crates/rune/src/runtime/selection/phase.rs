@@ -2,7 +2,7 @@
 //! A press, a drag, a release and the ways a selection is made at once or cleared are events, and
 //! [`step`] moves between the three; what resolving the selection's texts asks for afterwards
 //! (pinning its virtual rows, sealing the texts between its ends) comes back as effects.
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use crate::machine::Effects;
 

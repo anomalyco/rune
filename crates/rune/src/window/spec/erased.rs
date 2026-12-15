@@ -647,7 +647,7 @@ fn flatten_with_overlays_iter(windows: &mut dyn Iterator<Item = AnyWindowSpec>) 
 
 pub(crate) fn validate(windows: &[AnyWindowSpec]) -> Result<(), String> {
     // Window keys are app-defined identifiers, not untrusted input, so FxHash is safe here.
-    let mut keys = rustc_hash::FxHashSet::with_capacity_and_hasher(windows.len(), Default::default());
+    let mut keys = rune_core::fx::FxHashSet::with_capacity_and_hasher(windows.len(), Default::default());
     for window in windows {
         if window.key().is_empty() || !keys.insert(window.key()) { return Err(format!("empty or duplicate window key: {:?}", window.key())); }
     }

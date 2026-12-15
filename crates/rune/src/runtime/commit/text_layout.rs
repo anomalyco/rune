@@ -727,7 +727,7 @@ pub(in crate::runtime) fn placeholder_measure_key(
         return 0;
     };
     let bits = |v: f32| if v == 0.0 { 0u32 } else { v.to_bits() };
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     inp.placeholder.hash(&mut h);
     inp.placeholder_style.hash(&mut h);
     placeholder_wraps(spec, inp).hash(&mut h);

@@ -24,7 +24,7 @@ use objc2::{class, msg_send, sel};
 use objc2_app_kit::NSPasteboardItem;
 use objc2_app_kit::{NSPasteboard, NSView};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSPoint, NSString, NSURL};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::platform::macos::{has_subclass, kvo_observed};
 use crate::window::FileStep;

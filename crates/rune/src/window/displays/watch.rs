@@ -1,6 +1,6 @@
 //! Display change events (`DisplayEvent`) and cross-platform watcher backing `App::on_displays`.
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::windows::Display;
 
