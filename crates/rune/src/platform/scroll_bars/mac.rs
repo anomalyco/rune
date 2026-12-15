@@ -88,7 +88,9 @@ pub(super) fn watch() {
     if WATCHING.replace(true) {
         return;
     }
-    store(read(mtm));
+    if GENERATION.load(Ordering::Acquire) == 0 {
+        store(read(mtm));
+    }
     let block = block2::RcBlock::new(|_: NonNull<NSNotification>| {
         let Some(mtm) = MainThreadMarker::new() else {
             return;

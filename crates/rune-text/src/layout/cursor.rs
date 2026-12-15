@@ -57,40 +57,89 @@ pub(super) fn trailing_affinity(layout: &Layout<Ink>, line: &parley::Line<'_, In
 }
 
 /// Byte start of the trailing newline cluster on an explicit-break line, if present.
-fn explicit_break_start(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>) -> Option<usize> {
+fn explicit_break_start(line: &parley::Line<'_, Ink>) -> Option<usize> {
     let r = line.text_range();
-    if line.break_reason() == parley::BreakReason::Explicit && r.end > r.start {
-        parley::Cluster::from_byte_index(layout, r.end - 1).map(|c| c.text_range().start)
+    if line.break_reason() != parley::BreakReason::Explicit || r.end <= r.start {
+        return None;
+    }
+    let byte = r.end - 1;
+    let run = line.runs().find(|run| run.text_range().contains(&byte))?;
+    if run.is_rtl() {
+        run.visual_clusters()
+            .find(|c| c.text_range().contains(&byte))
+            .map(|c| c.text_range().start)
     } else {
-        None
+        run.clusters()
+            .find(|c| c.text_range().contains(&byte))
+            .map(|c| c.text_range().start)
     }
 }
 
-/// Visual line holding byte `at` with `affinity`, resolving line breaks by byte range rather than
-/// Parley's `visual_clusters` / `is_end_of_line` (which misplaces RTL line-0 byte 0 before an
-/// explicit break and wrapped pills).
+/// Visual line holding byte `at` with `affinity`, resolving line breaks by byte range in
+/// `O(log L)` rather than Parley's `visual_clusters` / `is_end_of_line` (which misplaces RTL
+/// line-0 byte 0 before an explicit break and wrapped pills).
 pub(crate) fn line_for_cursor(layout: &Layout<Ink>, at: usize, affinity: parley::layout::Affinity) -> Option<(usize, parley::Line<'_, Ink>)> {
     use parley::{BreakReason, layout::Affinity};
     let n = layout.len();
     if n == 0 { return None; }
-    for (li, line) in layout.lines().enumerate() {
-        let lr = line.text_range();
-        if lr.start > lr.end { continue; }
+    let matches = |li: usize, line: &parley::Line<'_, Ink>, lr: &std::ops::Range<usize>| -> bool {
         if at < lr.end {
-            if at == lr.start && li > 0 && affinity == Affinity::Upstream
-                && let Some(prev) = layout.get(li - 1) && prev.break_reason() != BreakReason::Explicit
-            {
-                return Some((li - 1, prev));
-            }
-            return Some((li, line));
+            true
+        } else if at == lr.end {
+            li + 1 == n || (line.break_reason() != BreakReason::Explicit && affinity == Affinity::Upstream)
+        } else {
+            false
         }
-        if at == lr.end {
-            if li + 1 < n {
-                if line.break_reason() != BreakReason::Explicit && affinity == Affinity::Upstream { return Some((li, line)); }
-                continue;
+    };
+    let (mut lo, mut hi, mut found) = (0usize, n, None);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let line = layout.get(mid)?;
+        let lr = line.text_range();
+        if lr.start <= lr.end {
+            if matches(mid, &line, &lr) {
+                found = Some(mid);
+                hi = mid;
+            } else {
+                lo = mid + 1;
             }
-            return Some((li, line));
+        } else {
+            // Rare inline-box-only line (`usize::MAX..0`): probe right within `(mid + 1)..hi`
+            // for the first valid text line so normal layouts stay strictly O(log L).
+            let mut probe = mid + 1;
+            let mut right_valid = None;
+            while probe < hi {
+                let pline = layout.get(probe)?;
+                let plr = pline.text_range();
+                if plr.start <= plr.end {
+                    right_valid = Some((probe, matches(probe, &pline, &plr)));
+                    break;
+                }
+                probe += 1;
+            }
+            match right_valid {
+                Some((r_idx, true)) => {
+                    found = Some(r_idx);
+                    hi = mid;
+                }
+                Some((r_idx, false)) => lo = r_idx + 1,
+                None => hi = mid,
+            }
         }
+    }
+    if let Some(li) = found {
+        let line = layout.get(li)?;
+        let lr = line.text_range();
+        if at < lr.end
+            && at == lr.start
+            && li > 0
+            && affinity == Affinity::Upstream
+            && let Some(prev) = layout.get(li - 1)
+            && prev.break_reason() != BreakReason::Explicit
+        {
+            return Some((li - 1, prev));
+        }
+        return Some((li, line));
     }
     let last = n - 1;
     Some((last, layout.get(last)?))
@@ -362,7 +411,7 @@ pub(crate) fn cursor_from_point_in_lines(layout: &Layout<Ink>, lines: std::ops::
     let last = layout.get(end - 1).unwrap();
     let (lm, lr_last) = (last.metrics(), last.text_range());
     if !rtl && lr_last.start <= lr_last.end && y >= lm.block_max_coord && x >= lm.inline_min_coord + lm.offset + lm.advance {
-        if let Some(s) = explicit_break_start(layout, &last) { return Cursor::from_byte_index(layout, s, Affinity::Downstream); }
+        if let Some(s) = explicit_break_start(&last) { return Cursor::from_byte_index(layout, s, Affinity::Downstream); }
         return Cursor::from_byte_index(layout, lr_last.end, Affinity::Upstream);
     }
     let (line_ix, line) = clamped_line_for_y(layout, start, end, y).unwrap();
@@ -374,6 +423,124 @@ pub(crate) fn cursor_from_point_in_lines(layout: &Layout<Ink>, lines: std::ops::
 #[inline]
 fn cluster_leading_half(x: f32, cx: f32, adv: f32) -> bool {
     x - cx <= adv * 0.5
+}
+
+/// Resolves `(byte_index, affinity)` for horizontal coordinate `x` (layout device px) on visual
+/// line `line_ix` in a single fused run walk, skipping `visual_clusters()` on runs strictly left
+/// of `x` via `run.advance()` and avoiding full-layout `Cursor::from_byte_index` rescans.
+fn byte_and_affinity_from_point_on_line(
+    layout: &Layout<Ink>,
+    line_ix: usize,
+    line: &parley::Line<'_, Ink>,
+    x: f32,
+) -> (usize, parley::layout::Affinity) {
+    use parley::layout::Affinity;
+    let rtl = layout.is_rtl();
+    let plain = layout.inline_boxes().next().is_none();
+    let (m, r) = (line.metrics(), line.text_range());
+    if r.start == r.end {
+        if line_ix + 1 == layout.len()
+            && (plain || !line.items().any(|it| matches!(it, PositionedLayoutItem::InlineBox(_))))
+            && line.runs().all(|run| run.visual_clusters().next().is_none())
+        {
+            return (r.start, Affinity::Downstream);
+        }
+        return (r.start, Affinity::Upstream);
+    }
+    // Parley shapes an empty string (`""`) with a synthetic strut space whose line `text_range`
+    // stays `0..1` while `layout.text_len() == 0`; `Cursor::from_byte_index` always clamps to
+    // `(0, Upstream)` because no real cluster exists.
+    if layout.text_len() == 0 {
+        return (0, Affinity::Upstream);
+    }
+    let mixed_dir = || {
+        let clusters = line_clusters(line);
+        let stops = line_stops(&clusters, rtl, line);
+        let chosen = if x <= stops[0].1 {
+            stops[0].0
+        } else if x >= stops.last().unwrap().1 {
+            stops.last().unwrap().0
+        } else {
+            stops.windows(2)
+                .find_map(|w| (x <= w[1].1).then(|| if x - w[0].1 <= (w[1].1 - w[0].1) * 0.5 { w[0].0 } else { w[1].0 }))
+                .unwrap_or_else(|| stops.last().unwrap().0)
+        };
+        let aff = if chosen == 0 {
+            Affinity::Downstream
+        } else if line_ix + 1 == layout.len() && chosen >= r.end {
+            Affinity::Upstream
+        } else {
+            trailing_affinity(layout, line, line_ix, chosen)
+        };
+        (chosen, aff)
+    };
+    let normalize = |idx: usize, aff: Affinity| -> (usize, Affinity) {
+        (idx, if idx == 0 { Affinity::Downstream } else { aff })
+    };
+    // Left of a right-to-left line is its end, and right of it its start.
+    if x <= m.inline_min_coord + m.offset {
+        if line_has_mixed_dir(line, rtl) {
+            return mixed_dir();
+        }
+        if rtl {
+            if let Some(s) = explicit_break_start(line) {
+                return (s, Affinity::Downstream);
+            }
+            return normalize(r.end, Affinity::Upstream);
+        }
+        return (r.start, Affinity::Downstream);
+    }
+    let mut run_offset = m.offset;
+    let mut runs = line.runs();
+    while let Some(run) = runs.next() {
+        if run.is_rtl() != rtl {
+            return mixed_dir();
+        }
+        let run_adv = run.advance();
+        let cx_start = if plain {
+            let x0 = m.inline_min_coord + run_offset;
+            run_offset += run_adv;
+            x0
+        } else {
+            run_start_x(m, &run)
+        };
+        if x > cx_start + run_adv + 1e-3 {
+            continue;
+        }
+        let mut cx = cx_start;
+        for cl in run.visual_clusters() {
+            let adv = cl.advance();
+            if x <= cx + adv {
+                if cl.is_rtl() != rtl || runs.any(|rem| rem.is_rtl() != rtl) {
+                    return mixed_dir();
+                }
+                let leading = cluster_leading_half(x, cx, adv);
+                let cr = cl.text_range();
+                let (idx, aff) = if rtl {
+                    if cl.is_hard_line_break() {
+                        (cr.start, Affinity::Downstream)
+                    } else if leading {
+                        (cr.end, Affinity::Upstream)
+                    } else {
+                        (cr.start, Affinity::Downstream)
+                    }
+                } else if leading || cl.is_hard_line_break() {
+                    (cr.start, Affinity::Downstream)
+                } else {
+                    (cr.end, Affinity::Upstream)
+                };
+                return normalize(idx, aff);
+            }
+            cx += adv;
+        }
+    }
+    if rtl {
+        return (r.start, Affinity::Downstream);
+    }
+    if let Some(s) = explicit_break_start(line) {
+        return (s, Affinity::Downstream);
+    }
+    normalize(r.end, Affinity::Upstream)
 }
 
 /// Hit-tests horizontal coordinate `x` (layout device px) directly on visual line `line_ix`
@@ -438,61 +605,8 @@ fn cursor_from_point_on_line(layout: &Layout<Ink>, line_ix: usize, line: parley:
         let idx = edge_box.and_then(|id| layout.inline_boxes().find(|ib| ib.id == id)).map_or(0, |ib| ib.index);
         return Cursor::from_byte_index(layout, idx, Affinity::Downstream);
     }
-    if line_has_mixed_dir(&line, rtl) {
-        let clusters = line_clusters(&line);
-        let stops = line_stops(&clusters, rtl, &line);
-        let chosen = if x <= stops[0].1 {
-            stops[0].0
-        } else if x >= stops.last().unwrap().1 {
-            stops.last().unwrap().0
-        } else {
-            stops.windows(2)
-                .find_map(|w| (x <= w[1].1).then(|| if x - w[0].1 <= (w[1].1 - w[0].1) * 0.5 { w[0].0 } else { w[1].0 }))
-                .unwrap_or_else(|| stops.last().unwrap().0)
-        };
-        return Cursor::from_byte_index(layout, chosen, trailing_affinity(layout, &line, line_ix, chosen));
-    }
-    // Left of a right-to-left line is its end, and right of it its start.
-    if x <= m.inline_min_coord + m.offset {
-        if rtl {
-            if let Some(s) = explicit_break_start(layout, &line) {
-                return Cursor::from_byte_index(layout, s, Affinity::Downstream);
-            }
-            return Cursor::from_byte_index(layout, r.end, Affinity::Upstream);
-        }
-        return Cursor::from_byte_index(layout, r.start, Affinity::Downstream);
-    }
-    for run in line.runs() {
-        let mut cx = run_start_x(m, &run);
-        for cl in run.visual_clusters() {
-            let adv = cl.advance();
-            if x <= cx + adv {
-                let leading = cluster_leading_half(x, cx, adv);
-                let (idx, aff) = if cl.is_rtl() {
-                    if cl.is_hard_line_break() {
-                        (cl.text_range().start, Affinity::Downstream)
-                    } else if leading {
-                        (cl.text_range().end, Affinity::Upstream)
-                    } else {
-                        (cl.text_range().start, Affinity::Downstream)
-                    }
-                } else if leading || cl.is_hard_line_break() {
-                    (cl.text_range().start, Affinity::Downstream)
-                } else {
-                    (cl.text_range().end, Affinity::Upstream)
-                };
-                return Cursor::from_byte_index(layout, idx, aff);
-            }
-            cx += adv;
-        }
-    }
-    if rtl {
-        return Cursor::from_byte_index(layout, r.start, Affinity::Downstream);
-    }
-    if let Some(s) = explicit_break_start(layout, &line) {
-        return Cursor::from_byte_index(layout, s, Affinity::Downstream);
-    }
-    Cursor::from_byte_index(layout, r.end, Affinity::Upstream)
+    let (idx, aff) = byte_and_affinity_from_point_on_line(layout, line_ix, &line, x);
+    Cursor::from_byte_index(layout, idx, aff)
 }
 
 /// Starting byte of the visual cluster directly under `(x, y)` on a mixed-direction line,
@@ -528,7 +642,7 @@ pub fn line_edge_with_affinity(layout: &Layout<Ink>, byte: usize, side: parley::
     if r.start > r.end { return (byte, Affinity::Downstream); }
     if !end { return (r.start, Affinity::Downstream); }
     if line.break_reason() == BreakReason::Explicit && r.end > r.start {
-        (explicit_break_start(layout, &line).unwrap_or(r.end - 1), Affinity::Downstream)
+        (explicit_break_start(&line).unwrap_or(r.end - 1), Affinity::Downstream)
     } else {
         (r.end, trailing_affinity(layout, &line, line_ix, r.end))
     }
@@ -550,19 +664,27 @@ pub fn move_line(layout: &Layout<Ink>, byte: usize, down: bool, goal: Option<f32
     let (idx, line) = line_for_cursor(layout, byte, parley::layout::Affinity::Downstream)?;
     let limit = layout.len() - 1;
     if down && idx >= limit { return None; }
+    let plain = layout.inline_boxes().next().is_none();
     let x = match goal {
         Some(gx) => gx,
         None => {
-            let at = if layout.inline_boxes().next().is_some() {
-                parley::editing::Cursor::from_byte_index(layout, byte, parley::layout::Affinity::Downstream).index()
-            } else {
+            let at = if plain {
                 byte
+            } else {
+                parley::editing::Cursor::from_byte_index(layout, byte, parley::layout::Affinity::Downstream).index()
             };
             caret_x_on_line(layout, &line, at)
         }
     };
     if !down && idx == 0 { return Some((0, x)); }
-    Some((hit_line_middle(layout, if down { idx + 1 } else { idx - 1 }, x)?.index(), x))
+    let target_idx = if down { idx + 1 } else { idx - 1 };
+    let target_byte = if plain {
+        let target_line = layout.get(target_idx)?;
+        byte_and_affinity_from_point_on_line(layout, target_idx, &target_line, x).0
+    } else {
+        hit_line_middle(layout, target_idx, x)?.index()
+    };
+    Some((target_byte, x))
 }
 
 /// Like [`move_line`], but respects `side` affinity on wrapped lines and returns `None` at both
@@ -573,19 +695,27 @@ pub fn move_line_strict(layout: &Layout<Ink>, byte: usize, side: parley::layout:
     if layout.is_empty() { return None; }
     let (idx, line) = line_for_cursor(layout, byte, side)?;
     if (!down && idx == 0) || (down && idx + 1 >= layout.len()) { return None; }
+    let plain = layout.inline_boxes().next().is_none();
     let x = match goal {
         Some(gx) => gx,
         None => {
-            let at = if layout.inline_boxes().next().is_some() {
-                parley::editing::Cursor::from_byte_index(layout, byte, side).index()
-            } else {
+            let at = if plain {
                 byte
+            } else {
+                parley::editing::Cursor::from_byte_index(layout, byte, side).index()
             };
             caret_x_on_line(layout, &line, at)
         }
     };
-    let hit = hit_line_middle(layout, if down { idx + 1 } else { idx - 1 }, x)?;
-    Some((hit.index(), hit.affinity(), x))
+    let target_idx = if down { idx + 1 } else { idx - 1 };
+    if plain {
+        let target_line = layout.get(target_idx)?;
+        let (target_byte, target_aff) = byte_and_affinity_from_point_on_line(layout, target_idx, &target_line, x);
+        Some((target_byte, target_aff, x))
+    } else {
+        let hit = hit_line_middle(layout, target_idx, x)?;
+        Some((hit.index(), hit.affinity(), x))
+    }
 }
 
 /// Horizontal width of a selected/highlighted line break from font metrics (or line's last run).
@@ -600,3 +730,104 @@ mod overlap_tests;
 #[cfg(test)]
 #[path = "cursor_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+    use parley::{BreakReason, layout::Affinity};
+
+    fn linear_line_for_cursor(
+        layout: &Layout<Ink>,
+        at: usize,
+        affinity: Affinity,
+    ) -> Option<usize> {
+        let n = layout.len();
+        if n == 0 { return None; }
+        for (li, line) in layout.lines().enumerate() {
+            let lr = line.text_range();
+            if lr.start > lr.end { continue; }
+            if at < lr.end {
+                if at == lr.start && li > 0 && affinity == Affinity::Upstream
+                    && let Some(prev) = layout.get(li - 1) && prev.break_reason() != BreakReason::Explicit
+                {
+                    return Some(li - 1);
+                }
+                return Some(li);
+            }
+            if at == lr.end {
+                if li + 1 < n {
+                    if line.break_reason() != BreakReason::Explicit && affinity == Affinity::Upstream {
+                        return Some(li);
+                    }
+                    continue;
+                }
+                return Some(li);
+            }
+        }
+        Some(n - 1)
+    }
+
+    #[test]
+    fn binary_line_for_cursor_and_direct_hit_match_reference_across_all_shapes() {
+        let mut ts = TextSystem::default();
+        let style = TextStyle::new(14.0, 400.0);
+
+        let ltr_multi = "fi office   \nshort\n\nline with trailing spaces   \n";
+        let wrapped = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
+        let rtl_mixed = "مرحبا Hello 123\nالشحنة world وصلت\nنهاية\n";
+        let rtl_pure = "تمام يا أستاذ هذا نص عربي طويل يلتف على أكثر من سطر بدون فواصل صريحة";
+        let emoji_lig = "fi fl 👨‍👩‍👧‍👦 café 👍🏽\nnext line\n";
+        let empty = "";
+
+        let layouts: Vec<(&str, Rc<Layout<Ink>>, usize)> = vec![
+            ("ltr_multi", ts.layout_rich(ltr_multi, &[], style, 2.0, Some(600.0)), ltr_multi.len()),
+            ("wrapped", ts.layout_rich(wrapped, &[], style, 2.0, Some(150.0)), wrapped.len()),
+            ("rtl_mixed", ts.layout_rich_with(rtl_mixed, &[], style, 2.0, Some(600.0), RichLayoutOptions::new().direction(Direction::Auto)), rtl_mixed.len()),
+            ("rtl_pure", ts.layout_rich_with(rtl_pure, &[], style, 2.0, Some(220.0), RichLayoutOptions::new().direction(Direction::Auto)), rtl_pure.len()),
+            ("emoji_lig", ts.layout_rich(emoji_lig, &[], style, 2.0, Some(600.0)), emoji_lig.len()),
+            ("empty", ts.layout_rich(empty, &[], style, 2.0, Some(300.0)), empty.len()),
+            (
+                "inline_box_only_line",
+                ts.layout_inline_with(
+                    "top\n\nbottom",
+                    &[],
+                    &[InlineBoxRun { at: 4, slot: InlineBox::new(36.0, 16.0), child: 0 }],
+                    style,
+                    1.0,
+                    Some(200.0),
+                    RichLayoutOptions::default(),
+                ),
+                "top\n\nbottom".len(),
+            ),
+        ];
+
+        for (label, l, text_len) in &layouts {
+            // Verify binary-search `line_for_cursor` matches linear scan on every byte + past EOF.
+            for byte in 0..=(text_len + 2) {
+                for aff in [Affinity::Downstream, Affinity::Upstream] {
+                    let got = line_for_cursor(l, byte, aff).map(|(i, _)| i);
+                    let want = linear_line_for_cursor(l, byte, aff);
+                    assert_eq!(got, want, "{label}: line_for_cursor mismatch at byte={byte} aff={aff:?}");
+                }
+            }
+
+            // Verify `byte_and_affinity_from_point_on_line` matches `hit_line_middle` across all x.
+            if l.inline_boxes().next().is_none() {
+                let max_x = l.full_width().max(l.width()) + 40.0;
+                for li in 0..l.len() {
+                    let line = l.get(li).unwrap();
+                    for step in 0..=32 {
+                        let x = -20.0 + (max_x + 20.0) * (step as f32 / 32.0);
+                        let direct = byte_and_affinity_from_point_on_line(l, li, &line, x);
+                        let ref_cur = hit_line_middle(l, li, x).unwrap();
+                        assert_eq!(
+                            direct,
+                            (ref_cur.index(), ref_cur.affinity()),
+                            "{label}: line={li} x={x:.2} mismatch"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

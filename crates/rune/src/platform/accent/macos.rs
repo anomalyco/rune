@@ -1,7 +1,6 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
-use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -59,61 +58,72 @@ pub(super) fn current() -> SystemAccent {
 }
 
 fn read() -> SystemAccent {
-    let resolve = |selector: Sel| {
-        ["NSAppearanceNameAqua", "NSAppearanceNameDarkAqua"].map(|name| resolve(selector, name))
-    };
-    let ([Some(light), Some(dark)], focus, selection) = (
-        resolve(sel!(controlAccentColor)),
-        resolve(sel!(keyboardFocusIndicatorColor)),
-        resolve(sel!(selectedTextBackgroundColor)),
-    ) else {
+    // SAFETY: main thread (callers check); `sRGBColorSpace` is an immutable AppKit singleton.
+    let space: *mut AnyObject = unsafe { msg_send![class!(NSColorSpace), sRGBColorSpace] };
+    let [light_accent, light_focus, light_selection] = resolve_all("NSAppearanceNameAqua", space);
+    let [dark_accent, dark_focus, dark_selection] = resolve_all("NSAppearanceNameDarkAqua", space);
+    let (Some(light), Some(dark)) = (light_accent, dark_accent) else {
         return SystemAccent::DEFAULT;
     };
     let accent = SystemAccent::new(light, dark);
-    let accent = match focus {
+    let accent = match [light_focus, dark_focus] {
         [Some(light), Some(dark)] => accent.with_focus(light, dark),
         _ => accent,
     };
-    match selection {
+    match [light_selection, dark_selection] {
         [Some(light), Some(dark)] => accent.with_selection(light, dark),
         _ => accent,
     }
 }
 
-/// `NSColor`'s `selector` as `appearance` draws it, in linear sRGB.
-fn resolve(selector: Sel, appearance: &str) -> Option<Color> {
-    let out = Rc::new(Cell::new(None));
-    let found = out.clone();
-    let read = move || {
-        // SAFETY: main thread; NSColor's class colours and sRGB conversion return
-        // autoreleased objects or nil, and the component getters return CGFloat.
+/// Resolves one `NSColor` class selector in the active drawing appearance into linear sRGB.
+///
+/// # Safety
+/// Must be called on the AppKit main thread with a valid `NSColorSpace` pointer (or null).
+unsafe fn resolve_selector(selector: Sel, space: *mut AnyObject) -> Option<Color> {
+    let color: *mut AnyObject = unsafe { msg_send![class!(NSColor), performSelector: selector] };
+    if color.is_null() || space.is_null() {
+        return None;
+    }
+    let srgb: *mut AnyObject = unsafe { msg_send![color, colorUsingColorSpace: space] };
+    if srgb.is_null() {
+        return None;
+    }
+    let [r, g, b, a]: [f64; 4] = unsafe {
+        [
+            msg_send![srgb, redComponent],
+            msg_send![srgb, greenComponent],
+            msg_send![srgb, blueComponent],
+            msg_send![srgb, alphaComponent],
+        ]
+    };
+    let d = |v: f64| crate::color::srgb_decode(v.clamp(0.0, 1.0) as f32);
+    Some(Color {
+        r: d(r),
+        g: d(g),
+        b: d(b),
+        a: a.clamp(0.0, 1.0) as f32,
+    })
+}
+
+/// Resolves `controlAccentColor`, `keyboardFocusIndicatorColor`, and
+/// `selectedTextBackgroundColor` inside one `performAsCurrentDrawingAppearance:` call per
+/// appearance, using a stack block and zero heap allocations.
+fn resolve_all(appearance: &str, space: *mut AnyObject) -> [Option<Color>; 3] {
+    let out = Cell::new([None; 3]);
+    let read = || {
+        // SAFETY: main thread; `space` is the live `NSColorSpace.sRGBColorSpace` singleton.
         unsafe {
-            let color: *mut AnyObject = msg_send![class!(NSColor), performSelector: selector];
-            if color.is_null() {
-                return;
-            }
-            let space: *mut AnyObject = msg_send![class!(NSColorSpace), sRGBColorSpace];
-            let srgb: *mut AnyObject = msg_send![color, colorUsingColorSpace: space];
-            if srgb.is_null() {
-                return;
-            }
-            let [r, g, b, a]: [f64; 4] = [
-                msg_send![srgb, redComponent],
-                msg_send![srgb, greenComponent],
-                msg_send![srgb, blueComponent],
-                msg_send![srgb, alphaComponent],
-            ];
-            let d = |v: f64| crate::color::srgb_decode(v.clamp(0.0, 1.0) as f32);
-            found.set(Some(Color {
-                r: d(r),
-                g: d(g),
-                b: d(b),
-                a: a.clamp(0.0, 1.0) as f32,
-            }));
+            out.set([
+                resolve_selector(sel!(controlAccentColor), space),
+                resolve_selector(sel!(keyboardFocusIndicatorColor), space),
+                resolve_selector(sel!(selectedTextBackgroundColor), space),
+            ]);
         }
     };
     // SAFETY: main thread (callers check); `appearanceNamed:` returns nil for unknown names,
-    // and the block runs synchronously before `performAsCurrentDrawingAppearance:` returns.
+    // and `performAsCurrentDrawingAppearance:` invokes the stack block synchronously before
+    // returning so `out` stays live for the duration of the call.
     unsafe {
         let name = NSString::from_str(appearance);
         let appearance: *mut AnyObject = msg_send![class!(NSAppearance), appearanceNamed: &*name];
@@ -123,8 +133,9 @@ fn resolve(selector: Sel, appearance: &str) -> Option<Color> {
             msg_send![appearance, respondsToSelector: sel!(performAsCurrentDrawingAppearance:)]
         };
         if draws.as_bool() {
-            let block = block2::RcBlock::new(read);
-            let _: () = msg_send![appearance, performAsCurrentDrawingAppearance: &*block];
+            let block = block2::StackBlock::new(read);
+            let block: &block2::DynBlock<dyn Fn() + '_> = &block;
+            let _: () = msg_send![appearance, performAsCurrentDrawingAppearance: block];
         } else {
             read();
         }
@@ -139,7 +150,9 @@ pub(super) fn watch() {
     if !MainThreadMarker::new().is_some() || WATCHING.replace(true) {
         return;
     }
-    store(read());
+    if GENERATION.load(Ordering::Acquire) == 0 {
+        store(read());
+    }
     let block = block2::RcBlock::new(|_: *mut AnyObject| {
         store(read());
         // SAFETY: main thread (the observer has no queue, and AppKit posts this there);
