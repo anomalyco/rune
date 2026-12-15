@@ -307,6 +307,9 @@ pub(crate) struct Masks {
     fonts: FxHashMap<u64, (parley::fontique::Blob<u8>, Option<u64>)>,
     /// Each icon the atlas was asked for (its `icons` key), by the key a write stores it under.
     icons: FxHashMap<super::IconKey, StableKey>,
+    /// Reusable live-font scratch set for `TextSystem::trim_masks` so repeat `rest()` calls
+    /// perform zero temporary allocations.
+    live_fonts_scratch: FxHashSet<u64>,
     saving: Saving,
 }
 
@@ -344,7 +347,7 @@ impl Masks {
         }
         self.icons.retain(|k, _| live.contains_key(k));
         let cap = self.icons.len().saturating_mul(2).max(16);
-        if self.icons.capacity() > cap {
+        if self.icons.capacity() > crate::hash_usable_cap(cap) {
             self.icons.shrink_to(cap);
         }
     }
@@ -356,7 +359,7 @@ impl Masks {
         }
         self.fonts.retain(|id, _| live.contains(id));
         let cap = self.fonts.len().saturating_mul(2).max(8);
-        if self.fonts.capacity() > cap {
+        if self.fonts.capacity() > crate::hash_usable_cap(cap) {
             self.fonts.shrink_to(cap);
         }
     }

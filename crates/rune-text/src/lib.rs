@@ -696,6 +696,30 @@ pub struct TextSystem {
 }
 
 
+/// Usable element capacity `hashbrown` allocates for `shrink_to(cap)` (`HashMap` / `HashSet`).
+///
+/// For `1..=14`, `hashbrown` uses up to 16 buckets (`14` usable entries) on 16-byte SIMD groups
+/// (x86_64 SSE2 / aarch64 NEON) for small entries (`size_of::<T>() <= 8`); for `>= 15`,
+/// `buckets = (cap * 8 / 7).next_power_of_two()` with `7/8` load factor. Gating
+/// `m.shrink_to(cap)` on `m.capacity() > hash_usable_cap(cap)` keeps repeated idle trims
+/// idempotent with zero reallocations across all entry sizes and architectures.
+#[inline]
+pub(crate) const fn hash_usable_cap(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    if cap <= 14 {
+        return 14;
+    }
+    let Some(scaled) = cap.checked_mul(8) else {
+        return usize::MAX;
+    };
+    let Some(buckets) = (scaled / 7).checked_next_power_of_two() else {
+        return usize::MAX;
+    };
+    (buckets / 8) * 7
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod core_text_tests;
 
