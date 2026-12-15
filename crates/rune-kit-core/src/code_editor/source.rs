@@ -144,8 +144,8 @@ impl<'a> CodeView<'a> {
             .then(|| fold_map.byte_map_with_starts(self.source, resolved_starts.as_deref().unwrap_or(&[])));
 
         let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(gutter_caches_slot);
-        let (resolved_wrap_width, expected_gutter_w, pad_x2) = if consumed_wrap {
-            self.surface.resolve_wrap_width(
+        let (resolved_wrap_width, wrap_confirmed, expected_gutter_w, pad_x2) = if consumed_wrap {
+            let resolved = self.surface.resolve_wrap_width(
                 self.wrap,
                 gutter_slot.as_ref(),
                 site_key,
@@ -153,9 +153,10 @@ impl<'a> CodeView<'a> {
                 style,
                 self.gutter_width,
                 has_folds,
-            )
+            );
+            (resolved.wrap_width, resolved.confirmed, resolved.expected_gutter_w, resolved.pad_x2)
         } else {
-            (None, 0.0, 2.0 * pad_x)
+            (None, !self.wrap || explicit_wrap_width.is_some(), 0.0, 2.0 * pad_x)
         };
         let wrap_pending = self.wrap && resolved_wrap_width.is_none();
 
@@ -251,7 +252,7 @@ impl<'a> CodeView<'a> {
                 },
                 !wrap_pending,
             );
-            handle.publish_snapshot(snapshot, !wrap_pending);
+            handle.publish_snapshot(snapshot, wrap_confirmed);
         }
 
         let content = build_surface_content(

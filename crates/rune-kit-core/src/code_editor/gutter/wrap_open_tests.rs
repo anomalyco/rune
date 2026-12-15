@@ -450,14 +450,19 @@ fn flex_wrapped_resize_and_digit_boundary_transitions_avoid_extra_rebuild() {
             );
             let mut dt = 0.0;
             for _ in 0..3 { drt.frame(dt); dt += 1.0 / 60.0; }
+            drt.settle_all();
+            drt.frame(dt);
+            dt += 1.0 / 60.0;
             assert!(d_layout.is_wrap_settled());
-            let g_before = find(&drt, "gutter").expect("gutter").rect[2];
+            let g_before = resolve_gutter_width_with_folds(1, start_lines, style, min_digits, None, false);
+            assert_eq!(find(&drt, "gutter").expect("gutter").rect[2].to_bits(), g_before.to_bits());
 
             d_builds.set(0);
-            drt.update(|s, _| {
+            drt.update(|s, tx| {
                 let end = s.code.text.len();
                 s.code.set_caret(end);
                 s.code.insert("\nnew wrapped line alpha beta gamma delta epsilon");
+                tx.instant();
             });
             drt.frame(dt);
             dt += 1.0 / 60.0;
@@ -469,16 +474,19 @@ fn flex_wrapped_resize_and_digit_boundary_transitions_avoid_extra_rebuild() {
                 "{start_lines} -> {} digit growth must resolve in the same frame with 0 extra commits",
                 start_lines + 1,
             );
+            let expected_g_grown = resolve_gutter_width_with_folds(1, start_lines + 1, style, min_digits, None, false);
             let g_grown = find(&drt, "gutter").expect("grown gutter").rect[2];
-            assert!(g_grown > g_before, "gutter width must grow across digit boundary");
-            let input_w = find(&drt, "input").expect("input").rect[2];
-            assert_eq!(d_layout.snapshot().unwrap().wrap_width().map(f32::to_bits), Some(input_w.to_bits()));
+            assert!(g_grown > g_before && g_grown.to_bits() == expected_g_grown.to_bits());
+            let settled_text_w = d_layout.text_rect().expect("settled text rect")[2];
+            assert_eq!(find(&drt, "input").expect("input").rect[2].to_bits(), settled_text_w.to_bits());
+            assert_eq!(d_layout.snapshot().unwrap().wrap_width().map(f32::to_bits), Some(settled_text_w.to_bits()));
             assert!(d_layout.is_wrap_settled());
 
             if shrink_back {
                 d_builds.set(0);
-                drt.update(|s, _| {
+                drt.update(|s, tx| {
                     s.code = TextEdit::new(&base_src);
+                    tx.instant();
                 });
                 drt.frame(dt);
                 dt += 1.0 / 60.0;
@@ -486,8 +494,12 @@ fn flex_wrapped_resize_and_digit_boundary_transitions_avoid_extra_rebuild() {
                 assert_eq!(d_builds.get(), 1, "100 -> 99 digit shrink must resolve in the same frame");
                 let g_shrunk = find(&drt, "gutter").expect("shrunk gutter").rect[2];
                 assert_eq!(g_shrunk.to_bits(), g_before.to_bits());
-                let input_w2 = find(&drt, "input").expect("input").rect[2];
-                assert_eq!(d_layout.snapshot().unwrap().wrap_width().map(f32::to_bits), Some(input_w2.to_bits()));
+                let settled_text_w2 = d_layout.text_rect().expect("shrunk text rect")[2];
+                assert_eq!(find(&drt, "input").expect("input").rect[2].to_bits(), settled_text_w2.to_bits());
+                assert_eq!(
+                    d_layout.snapshot().unwrap().wrap_width().map(f32::to_bits),
+                    Some(settled_text_w2.to_bits()),
+                );
                 assert!(d_layout.is_wrap_settled());
             }
         }
@@ -542,6 +554,7 @@ fn collapsed_zero_width_flex_container_has_no_rebuild_loop_and_measures_once_on_
         }
         assert_eq!(builds.get(), 1, "w(0.0) collapsed container must not loop rebuilds");
         assert_eq!(take_measured_logical_lines(), 0, "w(0.0) collapsed container must measure 0 lines");
+        assert!(!layout.is_wrap_settled(), "w(0.0) observation must never mark wrap settled");
 
         rt.update(|s, tx| {
             s.container_w = 280.0;
@@ -558,6 +571,123 @@ fn collapsed_zero_width_flex_container_has_no_rebuild_loop_and_measures_once_on_
         assert!(layout.is_wrap_settled());
         let expected_w = 280.0 - find(&rt, "gutter").expect("gutter").rect[2] - 2.0 * PAD_X;
         assert_eq!(layout.snapshot().unwrap().wrap_width().map(f32::to_bits), Some(expected_w.to_bits()));
+
+        // Re-collapsing a settled editor back to w(0.0) clears settled state without looping rebuilds.
+        builds.set(0);
+        rt.update(|s, tx| {
+            s.container_w = 0.0;
+            tx.instant();
+        });
+        for step in 10..14 {
+            rt.frame(step as f64 / 60.0);
+        }
+        assert_eq!(builds.get(), 1, "re-collapsing to w(0.0) must not loop rebuilds");
+        assert!(!layout.is_wrap_settled(), "re-collapsing to w(0.0) must mark wrap unsettled");
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn mounted_editor_survives_rest_and_eviction_and_unconfirmed_estimate_starts_unsettled() {
+    std::thread::spawn(|| {
+        let k = Kit::neutral(true);
+        let style = k.ty.mono;
+        let line_count = 24usize;
+        let src = wrapped_fixture(line_count);
+
+        // 1. Unconfirmed fixed-width estimate before layout must NOT report is_wrap_settled() == true.
+        let est_handle = CodeLayoutHandle::new();
+        let est_edit = TextEdit::new(&src);
+        drop(
+            CodeEditor::new(&est_edit)
+                .width(Some(260.0))
+                .wrap(true)
+                .layout_handle(&est_handle)
+                .build(&k),
+        );
+        assert!(
+            !est_handle.is_wrap_settled(),
+            "fixed-width estimate before layout confirmation must report is_wrap_settled() == false",
+        );
+
+        // 2. Mounted flex-width wrapped CodeEditor survives rt.rest() and MAX_WRAP_WIDTHS churn
+        //    without stranding a subsequent same-size keystroke in wrap_pending.
+        struct App {
+            open: bool,
+            code: TextEdit,
+            layout: CodeLayoutHandle,
+            slot: Rc<RefCell<Option<Rc<RefCell<GutterCaches>>>>>,
+        }
+        fn view(s: &App, _: &mut Cx<App>) -> El {
+            let k = Kit::neutral(true);
+            *s.slot.borrow_mut() = Some(gutter_caches_slot());
+            if s.open {
+                col().w(260.0).child(
+                    CodeEditor::new(&s.code)
+                        .plain()
+                        .wrap(true)
+                        .height(220.0)
+                        .layout_handle(&s.layout)
+                        .on_edit(|st: &mut App| &mut st.code)
+                        .build(&k),
+                )
+            } else {
+                rune::el()
+            }
+        }
+
+        let layout = CodeLayoutHandle::new();
+        let slot_cap = Rc::new(RefCell::new(None));
+        let mut rt = Runtime::new(
+            App {
+                open: true,
+                code: TextEdit::new(&src),
+                layout: layout.clone(),
+                slot: Rc::clone(&slot_cap),
+            },
+            view,
+            (320.0, 260.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(2.0 / 60.0);
+        assert!(layout.is_wrap_settled());
+        let settled_w = layout.text_rect().expect("settled text rect")[2];
+        let before_gutter = find(&rt, "gutter-numbers").and_then(|e| e.text).expect("gutter text");
+        assert!(before_gutter.contains("\n\n"), "fixture must wrap before rest()");
+
+        // Rest while mounted AND flood unmounted sites past MAX_WRAP_WIDTHS (64).
+        let slot = slot_cap.borrow().clone().expect("gutter slot");
+        rt.rest();
+        for site in 10_000..10_070u64 {
+            slot.borrow_mut().record_wrap_width(site, 150.0, 36.0, 20.0);
+        }
+
+        // Perform a same-size 1-character replacement on a short line so the layout rect does NOT
+        // change (on_layout_any_exact will not re-fire).
+        rt.update(|s, _| {
+            let r = s.code.line_range(1);
+            s.code.set_selection(r.end - 1, r.end);
+            s.code.insert("X");
+        });
+        rt.frame(3.0 / 60.0);
+        rt.frame(4.0 / 60.0);
+
+        assert!(layout.is_wrap_settled(), "same-size edit after rest()/eviction must remain settled");
+        assert_eq!(layout.snapshot().unwrap().wrap_width().map(f32::to_bits), Some(settled_w.to_bits()));
+        let after_gutter = find(&rt, "gutter-numbers").and_then(|e| e.text).expect("gutter text after edit");
+        assert_eq!(after_gutter, before_gutter, "wrapped gutter must not revert to unwrapped provisional rows");
+        assert!(!slot.borrow().has_wrap_rows_bucket(style, None, false));
+
+        // Unmounting and resting releases the site entry cleanly with zero leaks.
+        rt.update(|s, _| s.open = false);
+        rt.frame(5.0 / 60.0);
+        rt.settle_all();
+        rt.frame(6.0 / 60.0);
+        rt.rest();
+        assert_eq!(slot.borrow().wrap_widths_len(), 0, "unmounted editor must release wrap_widths pin on rest()");
     })
     .join()
     .unwrap();

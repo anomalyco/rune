@@ -1,9 +1,8 @@
 //! Per-runtime chrome-aware wrap-width cache, soft-wrap visual-row budget, and active drag state
 //! for [`super::GutterPlan`] and [`super::LineNumberGutter`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
@@ -11,7 +10,7 @@ use super::ActiveGutterDrag;
 use super::wrap_rows::{WRAP_ROWS_BUDGET, WrapRowsBucket};
 use crate::budget::Budget;
 
-/// Maximum cached wrap-width entries per runtime.
+/// Maximum cached wrap-width entries retained for unmounted sites per runtime.
 const MAX_WRAP_WIDTHS: usize = 64;
 
 /// Last observed text width paired with the gutter and horizontal-padding chrome active when it
@@ -23,13 +22,18 @@ struct CachedWrapWidth {
     pad_x2: f32,
 }
 
+/// Strong-reference pin held by a mounted layout observer closure so [`GutterCaches::rest`] and
+/// `MAX_WRAP_WIDTHS` eviction drop only unmounted sites and never strand a mounted editor in
+/// `wrap_pending` when its layout rect stays unchanged.
+pub(crate) struct WrapWidthPin(#[allow(dead_code)] Rc<Cell<Option<CachedWrapWidth>>>);
+
 #[inline]
 fn sanitize_chrome(v: f32) -> f32 {
     if v.is_finite() && v > 0.0 { v } else { 0.0 }
 }
 
 pub(crate) struct GutterCaches {
-    wrap_widths: HashMap<u64, CachedWrapWidth, BuildHasherDefault<rune_motion::Fx>>,
+    wrap_widths: HashMap<u64, Rc<Cell<Option<CachedWrapWidth>>>, BuildHasherDefault<rune_motion::Fx>>,
     pub(super) wrap_rows: Budget<u64, WrapRowsBucket>,
     pub(super) active_drag: Option<ActiveGutterDrag>,
 }
@@ -44,7 +48,7 @@ impl GutterCaches {
     }
 
     fn rest(&mut self, commit_gen: u64) {
-        self.wrap_widths.clear();
+        self.wrap_widths.retain(|_, cell| Rc::strong_count(cell) > 1);
         self.wrap_widths.shrink_to_fit();
         self.wrap_rows.rest_at(commit_gen);
     }
@@ -53,10 +57,23 @@ impl GutterCaches {
         self.wrap_rows.trim_unused_at(commit_gen);
     }
 
+    /// Pins `site` in the wrap-width table for the lifetime of a mounted layout observer.
+    pub(crate) fn pin_wrap_width(&mut self, site: u64) -> WrapWidthPin {
+        if let Some(existing) = self.wrap_widths.get(&site) {
+            return WrapWidthPin(Rc::clone(existing));
+        }
+        if self.wrap_widths.len() >= MAX_WRAP_WIDTHS {
+            self.wrap_widths.retain(|_, cell| Rc::strong_count(cell) > 1);
+        }
+        let cell = Rc::new(Cell::new(None));
+        self.wrap_widths.insert(site, Rc::clone(&cell));
+        WrapWidthPin(cell)
+    }
+
     /// Returns the cached text wrap width for `site`, adjusted in Taffy's exact subtraction order
     /// when `gutter_width` or `pad_x2` changed since the last layout observation.
     pub(crate) fn wrap_width_for_chrome(&self, site: u64, gutter_width: f32, pad_x2: f32) -> Option<f32> {
-        let entry = *self.wrap_widths.get(&site)?;
+        let entry = self.wrap_widths.get(&site)?.get()?;
         let gutter_width = sanitize_chrome(gutter_width);
         let pad_x2 = sanitize_chrome(pad_x2);
         if entry.gutter_width.to_bits() == gutter_width.to_bits() && entry.pad_x2.to_bits() == pad_x2.to_bits() {
@@ -76,26 +93,27 @@ impl GutterCaches {
             gutter_width: sanitize_chrome(gutter_width),
             pad_x2: sanitize_chrome(pad_x2),
         };
-        let at_cap = self.wrap_widths.len() >= MAX_WRAP_WIDTHS;
-        match self.wrap_widths.entry(site) {
-            Entry::Occupied(mut occ) => {
-                *occ.get_mut() = entry;
-                return;
-            }
-            Entry::Vacant(vac) => {
-                if !at_cap {
-                    vac.insert(entry);
-                    return;
-                }
-            }
+        if let Some(cell) = self.wrap_widths.get(&site) {
+            cell.set(Some(entry));
+            return;
         }
-        self.wrap_widths.clear();
-        self.wrap_widths.insert(site, entry);
+        if self.wrap_widths.len() >= MAX_WRAP_WIDTHS {
+            self.wrap_widths.retain(|_, cell| Rc::strong_count(cell) > 1);
+        }
+        self.wrap_widths.insert(site, Rc::new(Cell::new(Some(entry))));
+    }
+
+    /// Clears any cached wrap width for `site` (for example when a mounted container collapses to
+    /// zero width) while keeping its pin intact.
+    pub(crate) fn clear_wrap_width(&mut self, site: u64) {
+        if let Some(cell) = self.wrap_widths.get(&site) {
+            cell.set(None);
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn wrap_width(&self, site: u64) -> Option<f32> {
-        self.wrap_widths.get(&site).map(|e| e.text_width)
+        self.wrap_widths.get(&site)?.get().map(|e| e.text_width)
     }
 
     #[cfg(test)]
@@ -103,7 +121,7 @@ impl GutterCaches {
         if !width.is_finite() || width <= 0.0 {
             return false;
         }
-        let prev = self.wrap_widths.get(&site).map(|e| e.text_width.to_bits());
+        let prev = self.wrap_widths.get(&site).and_then(|c| c.get()).map(|e| e.text_width.to_bits());
         self.record_wrap_width(site, width, 0.0, 0.0);
         prev != Some(width.to_bits())
     }
@@ -111,6 +129,11 @@ impl GutterCaches {
     #[cfg(test)]
     pub(crate) fn wrap_rows_bytes(&self) -> usize {
         self.wrap_rows.bytes()
+    }
+
+    #[cfg(test)]
+    pub(super) fn wrap_widths_len(&self) -> usize {
+        self.wrap_widths.len()
     }
 
     #[cfg(test)]

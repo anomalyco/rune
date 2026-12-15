@@ -11,6 +11,18 @@ use super::{CodeLayoutHandle, FoldRange, PAD_X, PAD_Y};
 use crate::syntax::{SyntaxTheme, hash_of};
 use crate::{Kit, ScrollBarStyle};
 
+/// Wrap-width resolution result shared by [`CodeEditor`](super::CodeEditor) and [`CodeView`](super::CodeView).
+#[derive(Clone, Copy)]
+pub(crate) struct ResolvedWrapWidth {
+    pub(crate) wrap_width: Option<f32>,
+    /// True only when `wrap_width` is already settled (unwrapped, explicit `.wrap_width(...)`, or
+    /// backed by a prior layout observation); false for unconfirmed fixed-width estimates and
+    /// pending flex opens.
+    pub(crate) confirmed: bool,
+    pub(crate) expected_gutter_w: f32,
+    pub(crate) pad_x2: f32,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy)]
 pub(crate) enum EditorScrollBar {
@@ -121,7 +133,7 @@ impl CodeSurfaceOpts {
         style: TextStyle,
         gutter_width: Option<f32>,
         has_folds: bool,
-    ) -> (Option<f32>, f32, f32) {
+    ) -> ResolvedWrapWidth {
         let expected_gutter_w = if self.line_numbers {
             resolve_gutter_width_with_folds(
                 self.first_line,
@@ -136,15 +148,18 @@ impl CodeSurfaceOpts {
         };
         let pad_x2 = 2.0 * self.pad_x;
         if !wrap {
-            return (None, expected_gutter_w, pad_x2);
+            return ResolvedWrapWidth { wrap_width: None, confirmed: true, expected_gutter_w, pad_x2 };
         }
-        let resolved = self
-            .wrap_width
-            .or_else(|| {
-                gutter_slot.and_then(|slot| slot.borrow().wrap_width_for_chrome(site_key, expected_gutter_w, pad_x2))
-            })
-            .or_else(|| self.estimate_wrap_width(expected_gutter_w, pad_x2));
-        (resolved, expected_gutter_w, pad_x2)
+        if let Some(w) = self.wrap_width {
+            return ResolvedWrapWidth { wrap_width: Some(w), confirmed: true, expected_gutter_w, pad_x2 };
+        }
+        if let Some(w) =
+            gutter_slot.and_then(|slot| slot.borrow().wrap_width_for_chrome(site_key, expected_gutter_w, pad_x2))
+        {
+            return ResolvedWrapWidth { wrap_width: Some(w), confirmed: true, expected_gutter_w, pad_x2 };
+        }
+        let estimated = self.estimate_wrap_width(expected_gutter_w, pad_x2);
+        ResolvedWrapWidth { wrap_width: estimated, confirmed: false, expected_gutter_w, pad_x2 }
     }
 
     pub(crate) fn resolve_bar_style(&self, k: &Kit) -> Option<ScrollBarStyle> {
