@@ -10,7 +10,7 @@ use core::ptr;
 #[cfg(all(target_os = "android", feature = "android"))]
 use jni_sys::{JNIEnv, jint, jobject, jvalue};
 
-use crate::filter::common_filter as filter;
+use crate::filter::{FilterResult, common_filter as filter};
 use crate::geometry::Point;
 use crate::long_text::{drawn_state, long_text, long_text_selection};
 use crate::model::{Node, NodeId, TreeId, TreeInfo, TreeUpdate, UpdateKind};
@@ -41,6 +41,23 @@ use super::util::{
 };
 
 const PLACEHOLDER_ROOT_ID: NodeId = NodeId(0);
+
+fn exposed_node<'a>(tree: &'a A11yTree, node_id: NodeId) -> Option<NodeRef<'a>> {
+    let node = tree.node_by_id(node_id)?;
+    (node.is_root() || filter(&node) == FilterResult::Include).then_some(node)
+}
+
+fn exposed_node_for_virtual_view<'a>(
+    tree: &'a A11yTree,
+    node_id_map: &NodeIdMap,
+    virtual_view_id: i32,
+) -> Option<NodeRef<'a>> {
+    if virtual_view_id == HOST_VIEW_ID {
+        return Some(tree.root());
+    }
+    let node_id = node_id_map.get(virtual_view_id)?;
+    exposed_node(tree, node_id)
+}
 
 #[derive(Debug, Default)]
 enum State {
@@ -107,17 +124,15 @@ impl Adapter {
     #[inline]
     pub fn node_id_for_virtual_view(&self, virtual_view_id: i32) -> Option<NodeId> {
         let tree = self.state.active_tree()?;
-        if virtual_view_id == HOST_VIEW_ID {
-            return Some(tree.root_id());
-        }
-        self.node_id_map.get(virtual_view_id)
+        Some(exposed_node_for_virtual_view(tree, &self.node_id_map, virtual_view_id)?.id())
     }
 
     /// Resolves the Android virtual view ID currently mapped to `node_id`, if any.
     #[inline]
     pub fn virtual_view_id_for_node(&self, node_id: NodeId) -> Option<i32> {
         let tree = self.state.active_tree()?;
-        if tree.root_id() == node_id {
+        let node = exposed_node(tree, node_id)?;
+        if node.is_root() {
             return Some(HOST_VIEW_ID);
         }
         self.node_id_map.get_java_id(node_id)
@@ -139,8 +154,12 @@ impl Adapter {
         match &mut self.state {
             State::Inactive => return None,
             State::Placeholder(_) => {
+                let update = update_factory();
+                if update.tree.is_none() {
+                    return None;
+                }
                 self.node_id_map.clear();
-                let tree = A11yTree::new(update_factory(), true);
+                let tree = A11yTree::new(update, true);
                 enqueue_window_content_changed(&mut events);
                 if let Some(focus) = tree.focus() {
                     enqueue_focus_event_if_applicable(&mut events, &mut self.node_id_map, &focus);
@@ -183,16 +202,9 @@ impl Adapter {
             return ptr::null_mut();
         };
         let tree = self.state.get_or_init_tree(activation_handler);
-        let node = if virtual_view_id == HOST_VIEW_ID {
-            tree.root()
-        } else {
-            let Some(node_id) = self.node_id_map.get(virtual_view_id) else {
-                return ptr::null_mut();
-            };
-            let Some(node) = tree.node_by_id(node_id) else {
-                return ptr::null_mut();
-            };
-            node
+        let Some(node) = exposed_node_for_virtual_view(tree, &self.node_id_map, virtual_view_id)
+        else {
+            return ptr::null_mut();
         };
 
         let Some(cls) = jni.find_class(c"android/view/accessibility/AccessibilityNodeInfo") else {
@@ -240,13 +252,20 @@ impl Adapter {
         let virtual_view_id = match focus_type {
             FOCUS_INPUT => {
                 let tree = self.state.get_or_init_tree(activation_handler);
-                let node = tree.focus_in_tree();
+                let focus_id = tree.focus_in_tree().id();
+                let Some(node) = exposed_node(tree, focus_id) else {
+                    return ptr::null_mut();
+                };
                 self.node_id_map.get_or_create_java_id(&node)
             }
             FOCUS_ACCESSIBILITY => {
                 let Some(id) = self.accessibility_focus else {
                     return ptr::null_mut();
                 };
+                let tree = self.state.get_or_init_tree(activation_handler);
+                if exposed_node_for_virtual_view(tree, &self.node_id_map, id).is_none() {
+                    return ptr::null_mut();
+                }
                 id
             }
             _ => return ptr::null_mut(),
@@ -262,13 +281,26 @@ impl Adapter {
         action: i32,
     ) -> Option<QueuedEvents> {
         let tree = self.state.active_tree()?;
-        let target = if virtual_view_id == HOST_VIEW_ID {
-            tree.root_id()
-        } else {
-            self.node_id_map.get(virtual_view_id)?
-        };
-        let (target_node, target_tree) = tree.locate_node(target)?;
-        let node = tree.node_by_id(target)?;
+        if action == ACTION_CLEAR_ACCESSIBILITY_FOCUS {
+            let valid = self.accessibility_focus == Some(virtual_view_id)
+                || exposed_node_for_virtual_view(tree, &self.node_id_map, virtual_view_id)
+                    .is_some();
+            if !valid {
+                return None;
+            }
+            if self.accessibility_focus == Some(virtual_view_id) {
+                self.accessibility_focus = None;
+            }
+            return Some(QueuedEvents(vec![
+                QueuedEvent::InvalidateHost,
+                QueuedEvent::Simple {
+                    virtual_view_id,
+                    event_type: EVENT_VIEW_ACCESSIBILITY_FOCUS_CLEARED,
+                },
+            ]));
+        }
+        let node = exposed_node_for_virtual_view(tree, &self.node_id_map, virtual_view_id)?;
+        let (target_node, target_tree) = tree.locate_node(node.id())?;
         let mut events = Vec::new();
         let request = match action {
             ACTION_CLICK => ActionRequest {
@@ -332,17 +364,6 @@ impl Adapter {
                 });
                 return Some(QueuedEvents(events));
             }
-            ACTION_CLEAR_ACCESSIBILITY_FOCUS => {
-                if self.accessibility_focus == Some(virtual_view_id) {
-                    self.accessibility_focus = None;
-                }
-                events.push(QueuedEvent::InvalidateHost);
-                events.push(QueuedEvent::Simple {
-                    virtual_view_id,
-                    event_type: EVENT_VIEW_ACCESSIBILITY_FOCUS_CLEARED,
-                });
-                return Some(QueuedEvents(events));
-            }
             _ => return None,
         };
         action_handler.do_action(request);
@@ -363,8 +384,8 @@ impl Adapter {
     ) -> Option<QueuedEvents> {
         let tree = self.state.active_tree()?;
         let target = self.node_id_map.get(virtual_view_id)?;
+        let node = exposed_node(tree, target)?;
         let (target_node, target_tree) = tree.locate_node(target)?;
-        let node = tree.node_by_id(target)?;
         if !node.supports_action(Action::SetValue, &filter) || node.numeric_value().is_none() {
             return None;
         }
@@ -388,15 +409,10 @@ impl Adapter {
         F: FnOnce(&NodeRef<'_>) -> Option<(TextSelection, Extra)>,
     {
         let tree = self.state.active_tree_mut()?;
-        let target = if virtual_view_id == HOST_VIEW_ID {
-            tree.root_id()
-        } else {
-            self.node_id_map.get(virtual_view_id)?
-        };
-        let (node_id, tree_id) = tree.locate_node(target)?;
-        let focus_id = tree.focus_id_in_tree();
-        let (selection, new_node, extra) = {
-            let node = tree.node_by_id(target)?;
+        let (node_id, tree_id, focus_id, selection, new_node, extra) = {
+            let node = exposed_node_for_virtual_view(tree, &self.node_id_map, virtual_view_id)?;
+            let (node_id, tree_id) = tree.locate_node(node.id())?;
+            let focus_id = tree.focus_id_in_tree();
             // TalkBack expects text selection updates immediately, so we apply an optimistic update
             // only when the node actually supports `SetTextSelection`.
             if !node.supports_action(Action::SetTextSelection, &filter) {
@@ -405,7 +421,7 @@ impl Adapter {
             let (selection, extra) = selection_factory(&node)?;
             let mut updated = node.data().clone();
             updated.set_text_selection(selection);
-            (selection, updated, extra)
+            (node_id, tree_id, focus_id, selection, updated, extra)
         };
         let update = TreeUpdate {
             nodes: vec![(node_id, new_node)],
@@ -602,5 +618,15 @@ impl Adapter {
     #[cfg(test)]
     pub(crate) fn activate_for_test<H: ActivationHandler + ?Sized>(&mut self, handler: &mut H) {
         let _ = self.state.get_or_init_tree(handler);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accessibility_focus_for_test(&self) -> Option<i32> {
+        self.accessibility_focus
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hover_target_for_test(&self) -> Option<i32> {
+        self.hover_target
     }
 }

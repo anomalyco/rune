@@ -563,3 +563,387 @@ fn bounds_in_parent_text_action_gate_and_active_descendant_focus() {
     assert_eq!(adapter.virtual_view_id_for_node(item_id), Some(item_vvid));
     assert_eq!(adapter.virtual_view_id_for_node(root_id), Some(HOST_VIEW_ID));
 }
+
+#[test]
+fn placeholder_adapter_ignores_incremental_update_until_initial_tree() {
+    let mut adapter = Adapter::default();
+    let mut act = StaticActivation(None);
+    adapter.activate_for_test(&mut act);
+    assert_eq!(adapter.node_id_for_virtual_view(HOST_VIEW_ID), None);
+
+    let incremental = TreeUpdate {
+        nodes: vec![(NodeId(2), Node::new(Role::Button))],
+        tree: None,
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Incremental,
+    };
+    assert!(adapter.update_if_active(|| incremental).is_none());
+    assert_eq!(adapter.node_id_for_virtual_view(HOST_VIEW_ID), None);
+
+    let root_id = NodeId(10);
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(11)]);
+    let initial = TreeUpdate {
+        nodes: vec![(root_id, root), (NodeId(11), Node::new(Role::Button))],
+        tree: Some(TreeInfo::new(root_id)),
+        tree_id: TreeId::ROOT,
+        focus: root_id,
+        kind: UpdateKind::Full,
+    };
+    let ev = adapter
+        .update_if_active(|| initial)
+        .expect("full initial tree promotes Placeholder -> Active");
+    assert!(!ev.events().is_empty());
+    assert_eq!(adapter.node_id_for_virtual_view(HOST_VIEW_ID), Some(root_id));
+}
+
+#[test]
+fn hiding_node_and_subtree_prunes_clears_focus_hover_and_refuses_actions() {
+    let root_id = NodeId(1);
+    let btn_id = NodeId(2);
+    let group_id = NodeId(3);
+    let nested_btn_id = NodeId(4);
+
+    let mut root = Node::new(Role::Window);
+    root.set_bounds(Rect::new(0.0, 0.0, 400.0, 400.0));
+    root.set_children(vec![btn_id, group_id]);
+
+    let mut btn = Node::new(Role::Button);
+    btn.set_bounds(Rect::new(0.0, 0.0, 100.0, 50.0));
+    btn.add_action(Action::Click);
+
+    let mut group = Node::new(Role::Group);
+    group.set_bounds(Rect::new(0.0, 100.0, 200.0, 200.0));
+    group.set_children(vec![nested_btn_id]);
+
+    let mut nested = Node::new(Role::Button);
+    nested.set_bounds(Rect::new(0.0, 100.0, 100.0, 150.0));
+    nested.add_action(Action::Click);
+
+    let initial = TreeUpdate {
+        nodes: vec![
+            (root_id, root),
+            (btn_id, btn),
+            (group_id, group),
+            (nested_btn_id, nested),
+        ],
+        tree: Some(TreeInfo::new(root_id)),
+        tree_id: TreeId::ROOT,
+        focus: root_id,
+        kind: UpdateKind::Full,
+    };
+
+    let mut adapter = Adapter::default();
+    let mut act = StaticActivation(Some(initial));
+    let _hover = adapter
+        .on_hover_event(&mut act, MOTION_ACTION_HOVER_ENTER, 10.0, 10.0)
+        .expect("hover enters btn");
+    let btn_vvid = adapter
+        .virtual_view_id_for_node(btn_id)
+        .expect("btn mapped");
+    let mut actions = RecordingActions::default();
+    let _focus = adapter
+        .perform_action(
+            &mut actions,
+            btn_vvid,
+            &PlatformAction::simple(ACTION_ACCESSIBILITY_FOCUS),
+        )
+        .expect("a11y focus btn");
+    assert_eq!(adapter.accessibility_focus_for_test(), Some(btn_vvid));
+    assert_eq!(adapter.hover_target_for_test(), Some(btn_vvid));
+
+    // In-place hide of btn must prune it, clear focus & hover, emit events, and refuse actions.
+    let mut hidden_btn = Node::new(Role::Button);
+    hidden_btn.set_bounds(Rect::new(0.0, 0.0, 100.0, 50.0));
+    hidden_btn.add_action(Action::Click);
+    hidden_btn.set_hidden();
+    let hide_ev = adapter
+        .update_if_active(|| TreeUpdate {
+            nodes: vec![(btn_id, hidden_btn)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: root_id,
+            kind: UpdateKind::Incremental,
+        })
+        .expect("hide emits events");
+    let assert_pruned = |ev: &[QueuedEvent], adapter: &mut Adapter, actions: &mut RecordingActions, id: NodeId, vvid: i32| {
+        assert!(ev.contains(&QueuedEvent::InvalidateHost));
+        assert!(ev.contains(&QueuedEvent::Simple { virtual_view_id: vvid, event_type: EVENT_VIEW_ACCESSIBILITY_FOCUS_CLEARED }));
+        assert!(ev.contains(&QueuedEvent::Simple { virtual_view_id: vvid, event_type: EVENT_VIEW_HOVER_EXIT }));
+        assert_eq!(adapter.accessibility_focus_for_test(), None);
+        assert_eq!(adapter.hover_target_for_test(), None);
+        assert_eq!(adapter.node_id_for_virtual_view(vvid), None);
+        assert_eq!(adapter.virtual_view_id_for_node(id), None);
+        assert!(adapter.perform_action(actions, vvid, &PlatformAction::simple(ACTION_CLICK)).is_none());
+        assert!(actions.0.is_empty());
+    };
+    assert_pruned(hide_ev.events(), &mut adapter, &mut actions, btn_id, btn_vvid);
+
+    // Now hover and focus nested_btn inside group, then hide group (ExcludeSubtree).
+    let _hover2 = adapter.on_hover_event(&mut act, MOTION_ACTION_HOVER_ENTER, 10.0, 120.0).expect("hover enters nested_btn");
+    let nested_vvid = adapter.virtual_view_id_for_node(nested_btn_id).expect("nested_btn mapped");
+    let _focus2 = adapter.perform_action(&mut actions, nested_vvid, &PlatformAction::simple(ACTION_ACCESSIBILITY_FOCUS)).expect("a11y focus nested_btn");
+    assert_eq!(adapter.accessibility_focus_for_test(), Some(nested_vvid));
+    assert_eq!(adapter.hover_target_for_test(), Some(nested_vvid));
+
+    let mut hidden_group = Node::new(Role::Group);
+    hidden_group.set_bounds(Rect::new(0.0, 100.0, 200.0, 200.0));
+    hidden_group.set_children(vec![nested_btn_id]);
+    hidden_group.set_hidden();
+    let subtree_ev = adapter
+        .update_if_active(|| TreeUpdate {
+            nodes: vec![(group_id, hidden_group)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: root_id,
+            kind: UpdateKind::Incremental,
+        })
+        .expect("subtree hide emits events");
+    assert_pruned(subtree_ev.events(), &mut adapter, &mut actions, nested_btn_id, nested_vvid);
+}
+
+#[test]
+fn scroll_clip_exclusion_prunes_focus_hover_and_refuses_actions() {
+    let root_id = NodeId(1);
+    let scroll_id = NodeId(2);
+    let item0 = NodeId(3);
+    let item1 = NodeId(4);
+    let item2 = NodeId(5);
+    let item3 = NodeId(6);
+
+    let mut root = Node::new(Role::Window);
+    root.set_bounds(Rect::new(0.0, 0.0, 200.0, 400.0));
+    root.set_children(vec![scroll_id]);
+
+    let mut scroll = Node::new(Role::Group);
+    scroll.set_clips_children();
+    scroll.set_bounds(Rect::new(0.0, 0.0, 100.0, 100.0));
+    scroll.set_children(vec![item0, item1, item2, item3]);
+
+    let make_item = |y0: f64| {
+        let mut n = Node::new(Role::Button);
+        n.set_bounds(Rect::new(0.0, y0, 100.0, y0 + 50.0));
+        n.add_action(Action::Click);
+        n
+    };
+
+    let initial = TreeUpdate {
+        nodes: vec![
+            (root_id, root),
+            (scroll_id, scroll),
+            (item0, make_item(0.0)),
+            (item1, make_item(50.0)),
+            (item2, make_item(100.0)),
+            (item3, make_item(200.0)),
+        ],
+        tree: Some(TreeInfo::new(root_id)),
+        tree_id: TreeId::ROOT,
+        focus: root_id,
+        kind: UpdateKind::Full,
+    };
+
+    let mut adapter = Adapter::default();
+    let mut act = StaticActivation(Some(initial));
+    let _hover = adapter
+        .on_hover_event(&mut act, MOTION_ACTION_HOVER_ENTER, 10.0, 10.0)
+        .expect("hover enters item0");
+    let vvid0 = adapter.virtual_view_id_for_node(item0).expect("item0 mapped");
+    let vvid1 = adapter.register_virtual_view_for_test(item1);
+    let mut actions = RecordingActions::default();
+    let _focus = adapter
+        .perform_action(
+            &mut actions,
+            vvid0,
+            &PlatformAction::simple(ACTION_ACCESSIBILITY_FOCUS),
+        )
+        .expect("a11y focus item0");
+    assert_eq!(adapter.accessibility_focus_for_test(), Some(vvid0));
+    assert_eq!(adapter.hover_target_for_test(), Some(vvid0));
+
+    // Move only scroll_id's clip rect down to y=200..300 so item0 & item1 become indirectly clipped
+    // (neither intersects the clip rect, and neither has a sibling intersecting it).
+    let mut moved_scroll = Node::new(Role::Group);
+    moved_scroll.set_clips_children();
+    moved_scroll.set_bounds(Rect::new(0.0, 200.0, 100.0, 300.0));
+    moved_scroll.set_children(vec![item0, item1, item2, item3]);
+
+    let clip_ev = adapter
+        .update_if_active(|| TreeUpdate {
+            nodes: vec![(scroll_id, moved_scroll)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: root_id,
+            kind: UpdateKind::Incremental,
+        })
+        .expect("scroll clip emits events");
+    assert!(clip_ev.events().contains(&QueuedEvent::InvalidateHost));
+    assert!(clip_ev.events().contains(&QueuedEvent::Simple {
+        virtual_view_id: vvid0,
+        event_type: EVENT_VIEW_ACCESSIBILITY_FOCUS_CLEARED,
+    }));
+    assert!(clip_ev.events().contains(&QueuedEvent::Simple {
+        virtual_view_id: vvid0,
+        event_type: EVENT_VIEW_HOVER_EXIT,
+    }));
+    assert_eq!(adapter.accessibility_focus_for_test(), None);
+    assert_eq!(adapter.hover_target_for_test(), None);
+    assert_eq!(adapter.node_id_for_virtual_view(vvid0), None);
+    assert_eq!(adapter.virtual_view_id_for_node(item0), None);
+    // Unfocused/unhovered indirectly clipped item1 is also hidden from lookup and actions.
+    assert_eq!(adapter.node_id_for_virtual_view(vvid1), None);
+    assert_eq!(adapter.virtual_view_id_for_node(item1), None);
+    assert!(
+        adapter
+            .perform_action(&mut actions, vvid0, &PlatformAction::simple(ACTION_CLICK))
+            .is_none()
+    );
+    assert!(
+        adapter
+            .perform_action(&mut actions, vvid1, &PlatformAction::simple(ACTION_CLICK))
+            .is_none()
+    );
+    assert!(
+        adapter
+            .perform_action(
+                &mut actions,
+                vvid1,
+                &PlatformAction::simple(ACTION_ACCESSIBILITY_FOCUS),
+            )
+            .is_none()
+    );
+    assert!(actions.0.is_empty());
+}
+
+#[test]
+fn text_run_and_generic_container_updates_propagate_deduped_text_changed() {
+    let root_id = NodeId(1);
+    let input_id = NodeId(2);
+    let wrap_id = NodeId(3);
+    let run1_id = NodeId(4);
+    let run2_id = NodeId(5);
+
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![input_id]);
+    let mut input = Node::new(Role::MultilineTextInput);
+    input.set_children(vec![wrap_id]);
+    let mut wrap = Node::new(Role::GenericContainer);
+    wrap.set_children(vec![run1_id, run2_id]);
+    let mut run1 = Node::new(Role::TextRun);
+    run1.set_value("hello ");
+    run1.set_character_lengths([1u8; 6]);
+    let mut run2 = Node::new(Role::TextRun);
+    run2.set_value("world");
+    run2.set_character_lengths([1u8; 5]);
+
+    let initial = TreeUpdate {
+        nodes: vec![
+            (root_id, root),
+            (input_id, input),
+            (wrap_id, wrap),
+            (run1_id, run1),
+            (run2_id, run2),
+        ],
+        tree: Some(TreeInfo::new(root_id)),
+        tree_id: TreeId::ROOT,
+        focus: input_id,
+        kind: UpdateKind::Full,
+    };
+
+    let mut adapter = Adapter::default();
+    let mut act = StaticActivation(Some(initial));
+    adapter.activate_for_test(&mut act);
+    let input_vvid = adapter.register_virtual_view_for_test(input_id);
+
+    // 1. Updating only a TextRun child propagates TextChanged to the exposed parent.
+    let mut run1_hi = Node::new(Role::TextRun);
+    run1_hi.set_value("hi ");
+    run1_hi.set_character_lengths([1u8; 3]);
+    let ev1 = adapter
+        .update_if_active(|| TreeUpdate {
+            nodes: vec![(run1_id, run1_hi)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: input_id,
+            kind: UpdateKind::Incremental,
+        })
+        .expect("TextRun update emits TextChanged");
+    let text_events1: Vec<_> = ev1
+        .events()
+        .iter()
+        .filter(|e| matches!(e, QueuedEvent::TextChanged { .. }))
+        .collect();
+    assert_eq!(
+        text_events1,
+        vec![&QueuedEvent::TextChanged {
+            virtual_view_id: input_vvid,
+            old: "hello world".into(),
+            new: "hi world".into(),
+        }]
+    );
+
+    // 2. Updating both TextRuns, GenericContainer, and parent in one update emits exactly ONE TextChanged.
+    let mut run1_hey = Node::new(Role::TextRun);
+    run1_hey.set_value("hey ");
+    run1_hey.set_character_lengths([1u8; 4]);
+    let mut run2_there = Node::new(Role::TextRun);
+    run2_there.set_value("there");
+    run2_there.set_character_lengths([1u8; 5]);
+    let mut wrap_same = Node::new(Role::GenericContainer);
+    wrap_same.set_children(vec![run1_id, run2_id]);
+    let mut input_same = Node::new(Role::MultilineTextInput);
+    input_same.set_children(vec![wrap_id]);
+    let ev2 = adapter
+        .update_if_active(|| TreeUpdate {
+            nodes: vec![
+                (run1_id, run1_hey),
+                (run2_id, run2_there),
+                (wrap_id, wrap_same),
+                (input_id, input_same),
+            ],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: input_id,
+            kind: UpdateKind::Incremental,
+        })
+        .expect("batched update emits deduped TextChanged");
+    let text_events2: Vec<_> = ev2
+        .events()
+        .iter()
+        .filter(|e| matches!(e, QueuedEvent::TextChanged { .. }))
+        .collect();
+    assert_eq!(
+        text_events2,
+        vec![&QueuedEvent::TextChanged {
+            virtual_view_id: input_vvid,
+            old: "hi world".into(),
+            new: "hey there".into(),
+        }]
+    );
+
+    // 3. Updating only GenericContainer children (dropping run2) propagates TextChanged to parent.
+    let mut wrap_drop = Node::new(Role::GenericContainer);
+    wrap_drop.set_children(vec![run1_id]);
+    let ev3 = adapter
+        .update_if_active(|| TreeUpdate {
+            nodes: vec![(wrap_id, wrap_drop)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: input_id,
+            kind: UpdateKind::Incremental,
+        })
+        .expect("GenericContainer child removal emits TextChanged");
+    let text_events3: Vec<_> = ev3
+        .events()
+        .iter()
+        .filter(|e| matches!(e, QueuedEvent::TextChanged { .. }))
+        .collect();
+    assert_eq!(
+        text_events3,
+        vec![&QueuedEvent::TextChanged {
+            virtual_view_id: input_vvid,
+            old: "hey there".into(),
+            new: "hey ".into(),
+        }]
+    );
+}

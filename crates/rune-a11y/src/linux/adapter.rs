@@ -571,11 +571,15 @@ impl Adapter {
         match &mut *state {
             AdapterState::Inactive { .. } => (),
             AdapterState::Pending { is_window_focused, root_window_bounds, action_handler } => {
+                let update = update_factory();
+                if update.tree.is_none() {
+                    return;
+                }
                 let active = TreeAdapter::new(
                     self.id,
                     get_or_init_app_context(),
-                    EventSink::Channel(get_or_init_messages()),
-                    update_factory(),
+                    EventSink::Channel(self.messages.clone()),
+                    update,
                     *is_window_focused,
                     *root_window_bounds,
                     Arc::clone(action_handler),
@@ -593,6 +597,30 @@ impl Adapter {
             | AdapterState::Pending { is_window_focused, .. } => *is_window_focused = is_focused,
             AdapterState::Active(active) => active.update_window_focus_state(is_focused),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_pending_for_test(
+        action_handler: impl ActionHandler + Send + 'static,
+    ) -> (Self, async_channel::Receiver<Message>) {
+        let (messages, rx) = async_channel::unbounded();
+        let id = next_adapter_id();
+        let state = Arc::new(Mutex::new(AdapterState::Pending {
+            is_window_focused: false,
+            root_window_bounds: WindowBounds::default(),
+            action_handler: Arc::new(ActionHandlerMutex::new(action_handler)),
+        }));
+        (Self { messages, id, state }, rx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pending_for_test(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), AdapterState::Pending { .. })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_active_for_test(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), AdapterState::Active(_))
     }
 }
 
