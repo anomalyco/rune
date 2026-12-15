@@ -650,32 +650,32 @@ fn hash_draw_state(
     h.finish()
 }
 
-pub fn build_base(device: &wgpu::Device) -> super::super::pipelines::cache::ElementShaderBase {
-    let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+pub fn build_base(device: &rune_gpu::Device) -> super::super::pipelines::cache::ElementShaderBase {
+    let tex_entry = |binding: u32| rune_gpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
+        visibility: rune_gpu::ShaderStages::FRAGMENT,
+        ty: rune_gpu::BindingType::Texture {
+            sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+            view_dimension: rune_gpu::TextureViewDimension::D2,
             multisampled: false,
         },
         count: None,
     };
-    let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
         label: Some("element shader inputs"),
         entries: &[
             tex_entry(0),
-            wgpu::BindGroupLayoutEntry {
+            rune_gpu::BindGroupLayoutEntry {
                 binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
                 count: None,
             },
-            wgpu::BindGroupLayoutEntry {
+            rune_gpu::BindGroupLayoutEntry {
                 binding: 2,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
+                visibility: rune_gpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: rune_gpu::BindingType::Buffer {
+                    ty: rune_gpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
                     min_binding_size: NonZeroU64::new(size_of::<UniformBlock>() as u64),
                 },
@@ -687,28 +687,28 @@ pub fn build_base(device: &wgpu::Device) -> super::super::pipelines::cache::Elem
             tex_entry(6),
         ],
     });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: Some("element shader"),
         bind_group_layouts: &[Some(&bind_layout)],
         immediate_size: 0,
     });
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+    let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
         label: Some("element shader sampler"),
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        address_mode_u: wgpu::AddressMode::ClampToEdge,
-        address_mode_v: wgpu::AddressMode::ClampToEdge,
-        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: rune_gpu::FilterMode::Linear,
+        min_filter: rune_gpu::FilterMode::Linear,
+        address_mode_u: rune_gpu::AddressMode::ClampToEdge,
+        address_mode_v: rune_gpu::AddressMode::ClampToEdge,
+        address_mode_w: rune_gpu::AddressMode::ClampToEdge,
         ..Default::default()
     });
-    let empty_texture = device.create_texture(&wgpu::TextureDescriptor {
+    let empty_texture = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("element shader empty texture"),
-        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Rgba8UnormSrgb,
+        usage: rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let empty_view = empty_texture.create_view(&Default::default());
@@ -717,28 +717,28 @@ pub fn build_base(device: &wgpu::Device) -> super::super::pipelines::cache::Elem
 }
 
 pub fn build_pipeline(
-    device: &wgpu::Device,
-    pipeline_layout: &wgpu::PipelineLayout,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    pipeline_layout: &rune_gpu::PipelineLayout,
+    format: rune_gpu::TextureFormat,
     spec: &ShaderSpec,
-) -> wgpu::RenderPipeline {
+) -> rune_gpu::RenderPipeline {
     let mut full = String::with_capacity(ELEMENT_SHADER_PRELUDE_WGSL.len() + spec.source().len() + 2);
     full.push_str(ELEMENT_SHADER_PRELUDE_WGSL);
     full.push('\n');
     full.push_str(spec.source());
     let pipeline = crate::dxbc::release_vulkan_ir_after(|| {
         rune_gpu::register_metal_wgsl_compiler();
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("element shader"),
-            source: wgpu::ShaderSource::Wgsl(full.into()),
+            source: rune_gpu::ShaderSource::Wgsl(full.into()),
         });
         let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
         crate::pipelines::cache::create_render_pipeline(
             device,
-            &wgpu::RenderPipelineDescriptor {
+            &rune_gpu::RenderPipelineDescriptor {
                 label: Some("element shader"),
                 layout: Some(pipeline_layout),
-                vertex: wgpu::VertexState {
+                vertex: rune_gpu::VertexState {
                     module: &module,
                     entry_point: Some("rune_vs_main"),
                     compilation_options: Default::default(),
@@ -747,14 +747,14 @@ pub fn build_pipeline(
                 primitive: Default::default(),
                 depth_stencil: None,
                 multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
+                fragment: Some(rune_gpu::FragmentState {
                     module: &module,
                     entry_point: Some(spec.entry_point()),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
+                    targets: &[Some(rune_gpu::ColorTargetState {
                         format,
                         blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask: rune_gpu::ColorWrites::ALL,
                     })],
                 }),
                 multiview_mask: None,

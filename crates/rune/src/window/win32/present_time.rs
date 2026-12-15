@@ -311,7 +311,7 @@ impl DxgiPresentTracker {
     /// Records the `PresentCount` of a just-presented frame on `surface`.
     pub(crate) fn record_present(
         &mut self,
-        surface: &wgpu::Surface<'_>,
+        surface: &rune_gpu::Surface<'_>,
         now: Instant,
         refresh_hz: Option<f64>,
     ) -> Option<u64> {
@@ -319,7 +319,7 @@ impl DxgiPresentTracker {
             return None;
         }
         // SAFETY: borrows the live DX12 swap chain only for the duration of `GetLastPresentCount`.
-        let swap_chain = unsafe { surface.as_hal::<wgpu::hal::api::Dx12>()?.swap_chain()? };
+        let swap_chain = unsafe { surface.as_hal::<rune_gpu::hal::api::Dx12>()?.swap_chain()? };
         self.record_present_with(&SwapChainSeam(&swap_chain), now, refresh_hz)
     }
 
@@ -362,7 +362,7 @@ impl DxgiPresentTracker {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn poll_surface(
         &mut self,
-        surface: &wgpu::Surface<'_>,
+        surface: &rune_gpu::Surface<'_>,
         reports: &mut crate::frame::presented::FramePresentReports,
         after: &crate::frame::after_presented::AfterPresentedTracker,
         extra_pending: &[u64],
@@ -383,7 +383,7 @@ impl DxgiPresentTracker {
         }
         // SAFETY: borrows the live DX12 swap chain only for the duration of `GetFrameStatistics`.
         let Some(swap_chain) =
-            (unsafe { surface.as_hal::<wgpu::hal::api::Dx12>().and_then(|h| h.swap_chain()) })
+            (unsafe { surface.as_hal::<rune_gpu::hal::api::Dx12>().and_then(|h| h.swap_chain()) })
         else {
             return false;
         };

@@ -550,14 +550,14 @@ impl<S: 'static> TypedPage<S> {
                             if let Some(gpu) = gpu
                                 && !gpu.is_lost()
                             {
-                                rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+                                rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
                             }
                             renderer.trim_uploads();
                         } else if released_damage
                             && let Some(gpu) = gpu
                             && !gpu.is_lost()
                         {
-                            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+                            rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
                         }
                     } else if all {
                         self.damage.reset();

@@ -90,7 +90,7 @@ impl Signal {
 fn probe_before_device<A, G>(
     hardware_only: bool,
     pinned: bool,
-    adapter: Result<(A, wgpu::AdapterInfo), String>,
+    adapter: Result<(A, rune_gpu::AdapterInfo), String>,
     make_device: impl FnOnce(A) -> Result<G, String>,
 ) -> Result<G, DisplayDeviceError> {
     let (adapter, info) = match adapter {
@@ -106,26 +106,26 @@ fn probe_before_device<A, G>(
     make_device(adapter).map_err(DisplayDeviceError::Failed)
 }
 
-fn mk_info(name: &str, backend: wgpu::Backend, kind: wgpu::DeviceType) -> wgpu::AdapterInfo {
-    wgpu::AdapterInfo { name: name.into(), ..wgpu::AdapterInfo::new(kind, backend) }
+fn mk_info(name: &str, backend: rune_gpu::Backend, kind: rune_gpu::DeviceType) -> rune_gpu::AdapterInfo {
+    rune_gpu::AdapterInfo { name: name.into(), ..rune_gpu::AdapterInfo::new(kind, backend) }
 }
 
 #[test]
 fn hardware_only_rejects_software_before_device_creation_without_poisoning_explicit_requests() {
-    use wgpu::Backend::{Dx12, Gl, Vulkan};
-    use wgpu::DeviceType::{Cpu, DiscreteGpu, Other, VirtualGpu};
+    use rune_gpu::Backend::{Dx12, Gl, Vulkan};
+    use rune_gpu::DeviceType::{Cpu, DiscreteGpu, Other, VirtualGpu};
 
     let software_cases = [
         mk_info("llvmpipe (LLVM 19.1.0, 256 bits)", Vulkan, Cpu),
         mk_info("llvmpipe (LLVM 19.1.0, 256 bits)", Gl, Cpu),
         mk_info("softpipe", Gl, Other),
         mk_info("Microsoft Basic Render Driver", Dx12, Cpu),
-        wgpu::AdapterInfo {
+        rune_gpu::AdapterInfo {
             vendor: WARP_VENDOR_ID,
             device: WARP_DEVICE_ID,
             ..mk_info("Headless Basic Render", Dx12, Other)
         },
-        wgpu::AdapterInfo { driver: "lavapipe".into(), ..mk_info("Mesa CPU", Vulkan, Other) },
+        rune_gpu::AdapterInfo { driver: "lavapipe".into(), ..mk_info("Mesa CPU", Vulkan, Other) },
     ];
 
     let mut device_calls = 0usize;

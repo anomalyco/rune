@@ -376,6 +376,19 @@ impl A11yTree {
     }
 
     #[inline]
+    pub fn focus_id_in_tree(&self) -> NodeId {
+        self.focus_id
+    }
+
+    #[inline]
+    pub fn focus_in_tree(&self) -> NodeRef<'_> {
+        TreeView::Live(self)
+            .resolved_focus_id_ignoring_host()
+            .and_then(|id| self.node_by_id(id))
+            .unwrap_or_else(|| self.root())
+    }
+
+    #[inline]
     pub fn locate_node(&self, id: NodeId) -> Option<(NodeId, TreeId)> {
         self.nodes.contains_key(&id).then_some((id, self.tree_id))
     }

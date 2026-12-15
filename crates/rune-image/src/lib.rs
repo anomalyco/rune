@@ -401,6 +401,55 @@ pub(crate) enum Followers {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const WAIT_PENDING: u8 = 0;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const WAIT_DEFERRED: u8 = 1;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const WAIT_READY: u8 = 2;
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+std::thread_local! {
+    /// Stack of `State` pointers whose post-ready notifications (`pixels.notify_all`,
+    /// follower drains, cache `waker`) are currently running on this thread so a re-entrant
+    /// `Image::wait()` on the same image returns immediately instead of deadlocking.
+    static ACTIVE_READY_NOTIFY: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// RAII guard for decode-completion notification windows. Tracks re-entrant `Image::wait()`
+/// calls on the current thread and unconditionally broadcasts `target_wait` (`WAIT_READY` or
+/// `WAIT_DEFERRED`) on drop, even if a subscriber or waker panics.
+pub(crate) struct ReadyNotifyGuard<'a> {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    state: &'a State,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    target_wait: u8,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    _marker: std::marker::PhantomData<&'a State>,
+}
+
+impl Drop for ReadyNotifyGuard<'_> {
+    fn drop(&mut self) {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let ptr = std::ptr::from_ref(self.state).addr();
+            ACTIVE_READY_NOTIFY
+                .try_with(|stack| {
+                    let mut stack = stack.borrow_mut();
+                    if let Some(pos) = stack.iter().rposition(|&p| p == ptr) {
+                        stack.remove(pos);
+                    }
+                })
+                .ok();
+            if self.target_wait == WAIT_READY {
+                self.state.notify_wait_ready();
+            } else {
+                self.state.notify_wait_deferred();
+            }
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 static REQUEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Allocates a strictly increasing draw/request epoch sequence number for LIFO decode priority.
@@ -418,7 +467,7 @@ pub(crate) struct State {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     last_requested_seq: std::sync::atomic::AtomicU64,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    ready_wait: (std::sync::Mutex<()>, std::sync::Condvar),
+    ready_wait: (std::sync::Mutex<u8>, std::sync::Condvar),
     reload: std::sync::Mutex<Option<ReloadSpec>>,
     gpu: Arc<gpu_upload::GpuResidentSlot>,
     waker: Option<rune_core::Waker>,
@@ -453,7 +502,7 @@ impl State {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             last_requested_seq: std::sync::atomic::AtomicU64::new(next_request_seq()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            ready_wait: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
+            ready_wait: (std::sync::Mutex::new(WAIT_PENDING), std::sync::Condvar::new()),
             reload: std::sync::Mutex::new(reload),
             gpu: Arc::new(gpu_upload::GpuResidentSlot::new()),
             waker,
@@ -531,26 +580,63 @@ impl State {
         self.last_requested_seq.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Atomically flips `ready` from `false` to `true` and wakes any `Image::wait` threads.
-    /// Returns `true` only for the winning transition so callers wake once.
-    pub(crate) fn mark_ready(&self) -> bool {
+    /// Atomically flips `ready` from `false` to `true` and enters the unwind-safe notification
+    /// window: re-entrant `Image::wait()` calls on this thread return immediately, while external
+    /// waiters unblock once the returned guard drops (including on subscriber/waker panic).
+    pub(crate) fn begin_ready_notify(&self) -> Option<ReadyNotifyGuard<'_>> {
+        if self.ready.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return None;
+        }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let _guard = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
-        let won = !self.ready.swap(true, std::sync::atomic::Ordering::AcqRel);
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        if won {
+        {
+            let ptr = std::ptr::from_ref(self).addr();
+            ACTIVE_READY_NOTIFY.try_with(|stack| stack.borrow_mut().push(ptr)).ok();
+            Some(ReadyNotifyGuard { state: self, target_wait: WAIT_READY })
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            Some(ReadyNotifyGuard { _marker: std::marker::PhantomData })
+        }
+    }
+
+    /// Enters an unwind-safe notification window for a GPU-budget-deferred decode: re-entrant
+    /// `Image::wait()` on this thread returns immediately and `WAIT_DEFERRED` is broadcast on drop.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn begin_deferred_notify(&self) -> ReadyNotifyGuard<'_> {
+        let ptr = std::ptr::from_ref(self).addr();
+        ACTIVE_READY_NOTIFY.try_with(|stack| stack.borrow_mut().push(ptr)).ok();
+        ReadyNotifyGuard { state: self, target_wait: WAIT_DEFERRED }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn notify_wait_ready(&self) {
+        let mut state = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
+        *state = WAIT_READY;
+        self.ready_wait.1.notify_all();
+    }
+
+    /// Records that CPU decode completed while GPU tail publication is deferred, so pure-CPU
+    /// `Image::wait` callers can return without deadlocking when no live uploader is registered.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn notify_wait_deferred(&self) {
+        let mut state = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *state == WAIT_PENDING {
+            *state = WAIT_DEFERRED;
             self.ready_wait.1.notify_all();
         }
-        won
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn wait_ready(&self) {
-        if self.is_ready() || !self.has_any_live_uploader() {
+        let ptr = std::ptr::from_ref(self).addr();
+        if ACTIVE_READY_NOTIFY
+            .try_with(|stack| stack.borrow().contains(&ptr))
+            .unwrap_or(false)
+        {
             return;
         }
         let mut guard = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
-        while !self.is_ready() && self.has_any_live_uploader() {
+        while *guard == WAIT_PENDING || (*guard == WAIT_DEFERRED && self.has_any_live_uploader()) {
             let (next, _) = self
                 .ready_wait
                 .1

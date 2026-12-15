@@ -202,7 +202,7 @@ impl MetalSlotWake {
     /// Binds this wake controller to a newly attached macOS Metal surface. Leaves the controller
     /// detached when `surface` is not backed by Rune's native Metal backend.
     #[cfg(target_os = "macos")]
-    pub(in crate::window) fn attach_surface(&mut self, surface: &wgpu::Surface<'_>) {
+    pub(in crate::window) fn attach_surface(&mut self, surface: &rune_gpu::Surface<'_>) {
         let (ticket, wake) = self.bind().into_parts();
         if !crate::gpu::set_frame_slot_wake_ticketed(surface, ticket, wake) {
             self.detach();
@@ -211,13 +211,13 @@ impl MetalSlotWake {
 
     /// Rebinds on surface reconfigure so any pre-reconfigure completion wake is ignored.
     #[cfg(target_os = "macos")]
-    pub(in crate::window) fn reconfigure_surface(&mut self, surface: &wgpu::Surface<'_>) {
+    pub(in crate::window) fn reconfigure_surface(&mut self, surface: &rune_gpu::Surface<'_>) {
         self.attach_surface(surface);
     }
 
     /// Detaches and clears any registered wake callback on `surface` before replace or drop.
     #[cfg(target_os = "macos")]
-    pub(in crate::window) fn detach_surface(&mut self, surface: Option<&wgpu::Surface<'_>>) {
+    pub(in crate::window) fn detach_surface(&mut self, surface: Option<&rune_gpu::Surface<'_>>) {
         self.detach();
         if let Some(surface) = surface {
             let _ = crate::gpu::set_frame_slot_wake(surface, None);

@@ -218,6 +218,8 @@ impl Measurement<'_> {
         let has_pending_scroll_request = self.scroll_requests.owns(scroll_path)
             || self.scroll_requests.reveals().any(|r| r.viewport == scroll_path)
             || tx.cold().is_some_and(|c| c.scrolls());
+        let prev_prefix_total = v.prefix_bootstrap.as_ref().map(|p| p.total_items);
+        let prev_append_probes = v.prefix_bootstrap.as_ref().and_then(|p| p.append_probes.clone());
         let frame0_prefix_cap = source.and_then(|rows| {
             let allow_pass = self.pass.spreads_rows()
                 || (matches!(self.pass, Pass::Retry { n: ..=4 })
@@ -263,11 +265,55 @@ impl Measurement<'_> {
             }
             Some(cap)
         });
+        let versioned_prefix_target = source.and_then(|rows| {
+            let total = prev_prefix_total?;
+            let keep_eligible = frame0_prefix_cap.is_none()
+                && !self.state_unchanged
+                && !restored
+                && version.is_some()
+                && version == prev_version
+                && total == rows.count
+                && !v.keys.is_empty()
+                && v.keys.len() < rows.count
+                && v.grid_cols == target_grid_cols
+                && !pinned
+                && !held
+                && !force_all
+                && !eager_fill
+                && !is_rtl
+                && !scroll_ctx.resize_proportion
+                && !has_pending_scroll_request
+                && (!v.no_anchor || v.fill_mode() == crate::el::VirtualFill::Lazy)
+                && el.cold.virtual_row_heights.is_none()
+                && el.cold.virtual_row_estimates.is_none()
+                && v.sticky_headers.is_none()
+                && target_full_rows.is_none()
+                && self.focused.is_none()
+                && v.selection.pins.rows().is_empty()
+                && el.cold.focus.selected_row.is_none();
+            if !keep_eligible {
+                return None;
+            }
+            let stride = (f64::from(estimate) + f64::from(v.gap_val())).max(1.0);
+            let covered = f64::from(v.pad_start()) + v.prefix(v.row_count());
+            let want_end = offset.max(0.0)
+                + f64::from(v.viewport) * (1.0 + f64::from(v.overscan_vp().max(0.0)));
+            let extra_rows = if want_end > covered {
+                ((want_end - covered) / stride).ceil() as usize + 2
+            } else {
+                0
+            };
+            let cols = target_grid_cols.max(1);
+            let needed = v.row_count().saturating_add(extra_rows).saturating_mul(cols);
+            let target = v.keys.len().max(needed);
+            (target < rows.count).then_some(target)
+        });
         let mut probed_prefix: Option<usize> = None;
         let same = match source {
             Some(rows) => {
-                let target_count = frame0_prefix_cap.unwrap_or(rows.count);
-                if target_count != v.keys.len() {
+                let target_count = frame0_prefix_cap.or(versioned_prefix_target).unwrap_or(rows.count);
+                let logical_matches = prev_prefix_total.is_none_or(|total| total == rows.count);
+                if target_count != v.keys.len() || !logical_matches {
                     false
                 } else if (!restored && self.state_unchanged)
                     || (version.is_some() && version == prev_version)
@@ -288,24 +334,59 @@ impl Measurement<'_> {
         v.keys_version = version;
         v.keys_prefix_version = prefix_version;
         let mut renamed_children = Vec::new();
-        let prev_len = v.keys.len();
+        let prev_len = v.logical_item_count();
+        let anchor_offset = (!held && !pinned && !v.passed() && can_anchor).then_some(offset);
+        let prefix_extended = source
+            .filter(|_| !same && frame0_prefix_cap.is_none())
+            .and_then(|rows| {
+                let target = versioned_prefix_target?;
+                if target <= v.keys.len() {
+                    return None;
+                }
+                if let Some(undo) = self.splice_undo.as_mut() {
+                    undo.promote_full(path, v);
+                }
+                let extra = rows.collect_keys_range(state, v.keys.len()..target);
+                let anchor = v.extend_prefix_keys(extra, self.commits, anchor_offset)?;
+                let grid_cols = v.grid_cols;
+                let row_count = v.row_count();
+                let gap_val = v.gap_val();
+                if let Some(pb) = v.prefix_bootstrap.as_mut() {
+                    let full_rows = if grid_cols > 0 {
+                        pb.total_items.div_ceil(grid_cols)
+                    } else {
+                        pb.total_items
+                    };
+                    let tail_rows = full_rows.saturating_sub(row_count);
+                    pb.tail_extent =
+                        (tail_rows as f64) * (f64::from(estimate) + f64::from(gap_val));
+                }
+                Some(anchor)
+            });
+        let had_prefix_extended = prefix_extended.is_some();
         let prefix_invariant = version == prev_version
             || (prefix_version.is_some() && prefix_version == prev_prefix_version);
         let appended = source
-            .filter(|_| frame0_prefix_cap.is_none() && el.cold.virtual_rows_append_only && prefix_invariant)
+            .filter(|_| {
+                frame0_prefix_cap.is_none()
+                    && prefix_extended.is_none()
+                    && el.cold.virtual_rows_append_only
+                    && prefix_invariant
+            })
             .and_then(|rows| {
-                if v.grid_cols > 0
+                if (v.grid_cols > 0 || v.has_unhydrated_prefix())
                     && let Some(undo) = self.splice_undo.as_mut()
                 {
                     undo.promote_full(path, v);
                 }
-                v.try_append_rows(path, rows, state, self.commits, (!held && !pinned && !v.passed() && can_anchor).then_some(offset))
+                v.try_append_rows(path, rows, state, self.commits, anchor_offset)
             });
         let appended_from = appended.as_ref().map(|_| prev_len);
-        let anchor_offset = (!held && !pinned && !v.passed() && can_anchor).then_some(offset);
         let spliced = if !same
             && frame0_prefix_cap.is_none()
+            && prefix_extended.is_none()
             && appended.is_none()
+            && !v.has_unhydrated_prefix()
             && (!el.cold.virtual_rows_append_only || prefix_invariant)
             && v.grid_cols == 0
             && !v.keys.is_empty()
@@ -355,6 +436,8 @@ impl Measurement<'_> {
         };
         let anchor = if same {
             if held || pinned || v.passed() || v.no_anchor || !can_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }
+        } else if let Some(anchor) = prefix_extended {
+            anchor
         } else if let Some(anchor) = appended {
             anchor
         } else if let Some(anchor) = spliced {
@@ -484,8 +567,9 @@ impl Measurement<'_> {
                 exact_need,
             },
         );
-        let prefix_bootstrapped =
-            frame0_prefix_cap.is_some() && source.is_some_and(|rows| v.keys.len() < rows.count);
+        let prefix_bootstrapped = (frame0_prefix_cap.is_some()
+            || (versioned_prefix_target.is_some() && (same || had_prefix_extended)))
+            && source.is_some_and(|rows| v.keys.len() < rows.count);
         let (post_offset, post_pinned) = virtual_list::enclosing_growth::locate_prelayout(
             enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
             self.nodes, self.path_ids, self.node_index, self.motion, self.virtuals, raw_scroll_offset, held,
@@ -544,7 +628,7 @@ impl Measurement<'_> {
         {
             crate::el::virtual_list::SelectBudget::None
         } else {
-            crate::el::virtual_list::SelectBudget::for_window(v.indexed, spreads, budgets_fresh_retry, rescaled, pinned, v.no_anchor || held, tx.commit.lands(), self.committing, force_all, fresh_window, v.has_deferred_overscan_fill(), v.fill_mode(), &shown)
+            crate::el::virtual_list::SelectBudget::for_window(v.indexed, spreads, budgets_fresh_retry, rescaled, tx.relayout, pinned, v.no_anchor || held, tx.commit.lands(), self.committing, force_all, fresh_window, v.has_deferred_overscan_fill(), v.fill_mode(), &shown)
         };
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
@@ -565,9 +649,31 @@ impl Measurement<'_> {
             if tail_rows > 0 {
                 let tail_extent =
                     (tail_rows as f64) * (f64::from(estimate) + f64::from(v.gap_val()));
+                let append_probes = if el.cold.virtual_rows_append_only {
+                    prev_append_probes
+                        .filter(|_| prev_prefix_total == Some(rows.count))
+                        .or_else(|| {
+                            let mid = rows.count / 2;
+                            let last = rows.count - 1;
+                            let mid_key = v
+                                .keys
+                                .get(mid)
+                                .cloned()
+                                .or_else(|| rows.collect_keys_range(state, mid..mid + 1).pop())?;
+                            let last_key = v
+                                .keys
+                                .get(last)
+                                .cloned()
+                                .or_else(|| rows.collect_keys_range(state, last..last + 1).pop())?;
+                            Some(Box::new([(mid, mid_key), (last, last_key)]))
+                        })
+                } else {
+                    None
+                };
                 v.prefix_bootstrap = Some(crate::el::virtual_list::PrefixBootstrap {
                     total_items: rows.count,
                     tail_extent,
+                    append_probes,
                 });
                 v.after_f64 += tail_extent;
                 v.after = v.after_f64 as f32;
@@ -587,7 +693,7 @@ impl Measurement<'_> {
             v.anchor = None;
             v.anchor_offset = None;
         }
-        if force_all { v.range = 0..v.keys.len(); v.before = 0.0; v.after = 0.0; v.before_f64 = 0.0; v.after_f64 = 0.0; v.layout_origin = 0.0; v.tail_omitted = 0.0; v.pinned_header = None; }
+        if force_all { v.range = 0..v.keys.len(); v.before = 0.0; v.after = 0.0; v.before_f64 = 0.0; v.after_f64 = 0.0; v.layout_origin = 0.0; v.tail_omitted = 0.0; v.pinned_headers.clear(); }
         // Keys are unique, so a key is mounted when its row's index is in the window or pinned header.
         for key in shown.iter().filter(|k| v.index_of(k).is_some_and(|i| !v.is_mounted(i))) {
             self.virtual_culled.insert(node_path(path, Some(key), 0));

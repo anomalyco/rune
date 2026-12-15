@@ -71,10 +71,10 @@ fn an_occluded_surface_never_asks_wgpu_and_draws_once_visible() {
     let frame = acquire(&surface, &gpu, &config, true, 1, &mut meter).expect("a visible surface gets a drawable");
     let target = frame.texture.create_view(&Default::default());
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+    encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+        color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
             view: &target, depth_slice: None, resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK), store: rune_gpu::StoreOp::Store },
         })],
         ..Default::default()
     });

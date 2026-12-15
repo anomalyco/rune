@@ -49,7 +49,7 @@ pub(super) fn presented_surface(win: &Win, corners: f32) -> PresentedSurface {
 pub(super) fn quiet_frame_unchanged_with(
     app: &dyn super::super::WindowApp,
     presented: Option<&Presented>,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
     surface: PresentedSurface,
     renderer_srgb: bool,
     looped: bool,

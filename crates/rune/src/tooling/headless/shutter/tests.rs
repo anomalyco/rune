@@ -83,14 +83,14 @@ fn shutter_linear_light_vs_naive_srgb_averaging() {
     acc.begin(2, 1);
     acc.accumulate_raw(
         &[255, 255, 255, 255, 0, 0, 0, 255],
-        wgpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureFormat::Rgba8Unorm,
         true,
         true,
     );
     for _ in 0..7 {
         acc.accumulate_raw(
             &[0, 0, 0, 255, 0, 0, 0, 255],
-            wgpu::TextureFormat::Rgba8Unorm,
+            rune_gpu::TextureFormat::Rgba8Unorm,
             true,
             true,
         );
@@ -103,14 +103,14 @@ fn shutter_linear_light_vs_naive_srgb_averaging() {
 
     // 1 white + 1 black => linear 0.5 => sRGB 188 (NOT naive 128).
     acc.begin(1, 1);
-    acc.accumulate_raw(&[255, 255, 255, 255], wgpu::TextureFormat::Rgba8UnormSrgb, true, false);
-    acc.accumulate_raw(&[0, 0, 0, 255], wgpu::TextureFormat::Rgba8UnormSrgb, true, false);
+    acc.accumulate_raw(&[255, 255, 255, 255], rune_gpu::TextureFormat::Rgba8UnormSrgb, true, false);
+    acc.accumulate_raw(&[0, 0, 0, 255], rune_gpu::TextureFormat::Rgba8UnormSrgb, true, false);
     assert_eq!(acc.resolve_srgb_rgba8(), vec![188, 188, 188, 255]);
 
     // BGRA8 swaps R and B accurately in linear light.
     acc.begin(1, 1);
-    acc.accumulate_raw(&[0, 0, 255, 255], wgpu::TextureFormat::Bgra8Unorm, true, true); // red in BGRA
-    acc.accumulate_raw(&[0, 0, 0, 255], wgpu::TextureFormat::Bgra8Unorm, true, true);
+    acc.accumulate_raw(&[0, 0, 255, 255], rune_gpu::TextureFormat::Bgra8Unorm, true, true); // red in BGRA
+    acc.accumulate_raw(&[0, 0, 0, 255], rune_gpu::TextureFormat::Bgra8Unorm, true, true);
     assert_eq!(acc.resolve_srgb_rgba8(), vec![188, 0, 0, 255]);
 
     // Rgba16Float preserves HDR values unclamped in linear accumulation (2.0 + 0.0 -> 1.0).
@@ -123,8 +123,8 @@ fn shutter_linear_light_vs_naive_srgb_averaging() {
         f16_zero.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
     }
     acc.begin(1, 1);
-    acc.accumulate_raw(&f16_two, wgpu::TextureFormat::Rgba16Float, true, false);
-    acc.accumulate_raw(&f16_zero, wgpu::TextureFormat::Rgba16Float, true, false);
+    acc.accumulate_raw(&f16_two, rune_gpu::TextureFormat::Rgba16Float, true, false);
+    acc.accumulate_raw(&f16_zero, rune_gpu::TextureFormat::Rgba16Float, true, false);
     let lin = acc.resolve_linear_f32(true);
     assert!((lin[0] - 1.0).abs() < 1e-3, "HDR 2.0 + 0.0 must average to 1.0 linear, got {}", lin[0]);
     assert!((lin[1] - 0.25).abs() < 1e-3, "got {}", lin[1]);
@@ -143,7 +143,7 @@ fn shutter_accumulator_roundtrip_identity_and_memory_reuse() {
     for samples in [1u32, 2, 8, 16, 64] {
         acc.begin(256, 1);
         for _ in 0..samples {
-            acc.accumulate_raw(&row, wgpu::TextureFormat::Rgba8Unorm, true, true);
+            acc.accumulate_raw(&row, rune_gpu::TextureFormat::Rgba8Unorm, true, true);
         }
         assert_eq!(acc.resolve_srgb_rgba8(), row, "identity failed for samples={samples}");
     }
@@ -155,7 +155,7 @@ fn shutter_accumulator_roundtrip_identity_and_memory_reuse() {
     let frame = vec![128u8; 64 * 32 * 4];
     for _ in 0..50 {
         acc.begin(64, 32);
-        acc.accumulate_raw(&frame, wgpu::TextureFormat::Rgba8Unorm, true, true);
+        acc.accumulate_raw(&frame, rune_gpu::TextureFormat::Rgba8Unorm, true, true);
         assert_eq!(acc.capacity(), cap0, "accumulator must reuse its Vec<f32> without reallocating");
     }
 }
@@ -169,14 +169,14 @@ fn shutter_alpha_premultiplied_averaging_no_dark_fringe() {
     acc.begin(2, 1);
     acc.accumulate_raw(
         &[255, 255, 255, 255, 0, 0, 0, 0],
-        wgpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureFormat::Rgba8Unorm,
         false,
         true,
     );
     for _ in 0..7 {
         acc.accumulate_raw(
             &[0, 0, 0, 0, 0, 0, 0, 0],
-            wgpu::TextureFormat::Rgba8Unorm,
+            rune_gpu::TextureFormat::Rgba8Unorm,
             false,
             true,
         );
@@ -187,8 +187,8 @@ fn shutter_alpha_premultiplied_averaging_no_dark_fringe() {
 
     // Mixed semi-transparent red + blue averages cleanly to straight purple with preserved alpha.
     acc.begin(1, 1);
-    acc.accumulate_raw(&[255, 0, 0, 128], wgpu::TextureFormat::Rgba8Unorm, false, true);
-    acc.accumulate_raw(&[0, 0, 255, 128], wgpu::TextureFormat::Rgba8Unorm, false, true);
+    acc.accumulate_raw(&[255, 0, 0, 128], rune_gpu::TextureFormat::Rgba8Unorm, false, true);
+    acc.accumulate_raw(&[0, 0, 255, 128], rune_gpu::TextureFormat::Rgba8Unorm, false, true);
     let mixed = acc.resolve_srgb_rgba8();
     assert_eq!(mixed, vec![188, 0, 188, 128]);
 }

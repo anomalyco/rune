@@ -22,7 +22,7 @@ use crate::runtime::RuntimeCore;
 const POPUP_TEARDOWN_WAIT: Duration = Duration::from_millis(50);
 
 enum AcquireDrawable {
-    Ready(wgpu::SurfaceTexture),
+    Ready(rune_gpu::SurfaceTexture),
     Deferred,
 }
 
@@ -77,11 +77,11 @@ impl PopupConfigOpts {
 pub(crate) struct PopupGpuSurface {
     // Field declaration order mirrors `teardown`: release submission handle, straight-alpha pass,
     // renderer, config, and `wgpu::Surface<'static>` before dropping `Arc<Gpu>` last.
-    last_submission: Option<wgpu::SubmissionIndex>,
+    last_submission: Option<rune_gpu::SubmissionIndex>,
     alpha: Option<AlphaSurface>,
     renderer: Option<Renderer>,
-    config: Option<wgpu::SurfaceConfiguration>,
-    surface: Option<wgpu::Surface<'static>>,
+    config: Option<rune_gpu::SurfaceConfiguration>,
+    surface: Option<rune_gpu::Surface<'static>>,
     gpu: Arc<Gpu>,
 }
 
@@ -90,12 +90,12 @@ impl PopupGpuSurface {
     /// `translucent` is requested, or opaque fallback) and wraps it in a [`PopupGpuSurface`].
     pub(crate) fn new(
         gpu: Arc<Gpu>,
-        surface: wgpu::Surface<'static>,
+        surface: rune_gpu::Surface<'static>,
         translucent: bool,
     ) -> Result<Self, PopupFallbackReason> {
         let supported = (translucent
-            && crate::render::translucency::serves(&gpu, &surface, wgpu::Features::empty(), true))
-            || crate::render::translucency::serves(&gpu, &surface, wgpu::Features::empty(), false);
+            && crate::render::translucency::serves(&gpu, &surface, rune_gpu::Features::empty(), true))
+            || crate::render::translucency::serves(&gpu, &surface, rune_gpu::Features::empty(), false);
         if !supported {
             drop(surface);
             return Err(PopupFallbackReason::SurfaceCreationFailed);
@@ -115,7 +115,7 @@ impl PopupGpuSurface {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn raw_surface(&self) -> Option<&wgpu::Surface<'static>> {
+    pub(crate) fn raw_surface(&self) -> Option<&rune_gpu::Surface<'static>> {
         self.surface.as_ref()
     }
 
@@ -137,8 +137,8 @@ impl PopupGpuSurface {
         size: (u32, u32),
         rt: &mut RuntimeCore,
         opts: PopupConfigOpts,
-        on_surface: impl FnOnce(&wgpu::Surface<'static>),
-        after_configure: impl FnOnce(&wgpu::Surface<'static>),
+        on_surface: impl FnOnce(&rune_gpu::Surface<'static>),
+        after_configure: impl FnOnce(&rune_gpu::Surface<'static>),
     ) -> Result<bool, PopupFallbackReason> {
         if self.gpu.is_lost() {
             return Err(PopupFallbackReason::SurfaceCreationFailed);
@@ -243,34 +243,34 @@ impl PopupGpuSurface {
             .as_ref()
             .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
         match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(tex)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Ok(AcquireDrawable::Ready(tex)),
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            rune_gpu::CurrentSurfaceTexture::Success(tex)
+            | rune_gpu::CurrentSurfaceTexture::Suboptimal(tex) => Ok(AcquireDrawable::Ready(tex)),
+            rune_gpu::CurrentSurfaceTexture::Outdated | rune_gpu::CurrentSurfaceTexture::Lost => {
                 if self.gpu.is_lost() {
                     return Err(PopupFallbackReason::SurfaceCreationFailed);
                 }
                 crate::window::configure(surface, &self.gpu, config)
                     .map_err(|_| PopupFallbackReason::SurfaceCreationFailed)?;
                 match surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(tex)
-                    | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
+                    rune_gpu::CurrentSurfaceTexture::Success(tex)
+                    | rune_gpu::CurrentSurfaceTexture::Suboptimal(tex) => {
                         Ok(AcquireDrawable::Ready(tex))
                     }
                     _ if self.gpu.is_lost() => Err(PopupFallbackReason::SurfaceCreationFailed),
-                    wgpu::CurrentSurfaceTexture::Validation => {
+                    rune_gpu::CurrentSurfaceTexture::Validation => {
                         Err(PopupFallbackReason::SurfaceCreationFailed)
                     }
-                    wgpu::CurrentSurfaceTexture::Timeout
-                    | wgpu::CurrentSurfaceTexture::Occluded
-                    | wgpu::CurrentSurfaceTexture::Outdated
-                    | wgpu::CurrentSurfaceTexture::Lost => Ok(AcquireDrawable::Deferred),
+                    rune_gpu::CurrentSurfaceTexture::Timeout
+                    | rune_gpu::CurrentSurfaceTexture::Occluded
+                    | rune_gpu::CurrentSurfaceTexture::Outdated
+                    | rune_gpu::CurrentSurfaceTexture::Lost => Ok(AcquireDrawable::Deferred),
                 }
             }
             _ if self.gpu.is_lost() => Err(PopupFallbackReason::SurfaceCreationFailed),
-            wgpu::CurrentSurfaceTexture::Validation => {
+            rune_gpu::CurrentSurfaceTexture::Validation => {
                 Err(PopupFallbackReason::SurfaceCreationFailed)
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+            rune_gpu::CurrentSurfaceTexture::Timeout | rune_gpu::CurrentSurfaceTexture::Occluded => {
                 Ok(AcquireDrawable::Deferred)
             }
         }
@@ -295,7 +295,7 @@ impl PopupGpuSurface {
             .ok_or(PopupFallbackReason::SurfaceCreationFailed)?
             .format;
         let target_format = crate::window::blend_target(config_format, rt.srgb_blend());
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+        let view = frame.texture.create_view(&rune_gpu::TextureViewDescriptor {
             format: (target_format != config_format).then_some(target_format),
             ..Default::default()
         });
@@ -368,7 +368,7 @@ impl PopupGpuSurface {
             && matches!(
                 rune_gpu::health::poll(
                     &self.gpu.device,
-                    wgpu::PollType::Wait {
+                    rune_gpu::PollType::Wait {
                         submission_index: Some(idx),
                         timeout: Some(POPUP_TEARDOWN_WAIT),
                     },
@@ -387,7 +387,7 @@ impl PopupGpuSurface {
         if Arc::strong_count(&self.gpu) > 1
             && !self.gpu.is_lost()
             && matches!(
-                rune_gpu::health::poll(&self.gpu.device, wgpu::PollType::Poll),
+                rune_gpu::health::poll(&self.gpu.device, rune_gpu::PollType::Poll),
                 Err(rune_gpu::health::PollFailed::Lost)
             )
         {

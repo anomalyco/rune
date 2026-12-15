@@ -513,16 +513,16 @@ fn dense_disjoint_sparklines_retained_kept_partial_matches_fresh_whole_draw() {
     let (frame_a, frame_b, frame_c) = build_parity_sparkline_frames();
 
     let make_target = || {
-        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("dense-clusters-partial-target"),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                | rune_gpu::TextureUsages::COPY_DST
+                | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = tex.create_view(&Default::default());

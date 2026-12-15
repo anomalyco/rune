@@ -66,11 +66,16 @@ fn physical_keys_and_their_releases_can_be_live_only() {
     assert_eq!((rt.stats.commits - before, rt.frame.live_only_skips), (0, 2), "on_key, then on_key_up");
     assert_eq!(camera_x(&rt), 20.0, "the frames drew both");
 
-    // A key the app declines goes on to Rune's own handling and commits as before.
+    // A key the app declines goes on to Rune's own handling; Tab onto a non-input control
+    // moves focus locally via KeyOutcome::Local without running a view commit.
     let (ev, fallback) = key(PhysicalKeyCode::Tab, Key::Tab, true);
     rt.physical_with_fallback(ev, fallback);
     rt.frame(1.0 / 120.0);
-    assert_eq!(rt.stats.commits - before, 1);
+    assert_eq!(rt.stats.commits - before, 0);
+    assert!(
+        rt.elements().into_iter().any(|e| e.key.as_deref() == Some("recorder") && e.focused),
+        "declined Tab must still move focus to recorder"
+    );
 }
 
 #[test]

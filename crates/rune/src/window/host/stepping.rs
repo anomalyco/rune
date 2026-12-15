@@ -230,7 +230,7 @@ impl Host {
             w.native.wayland_backdrop.is_none()
                 && !cpu
                 && w.surface.is_some()
-                && (!transparent || w.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque)
+                && (!transparent || w.config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque)
         });
         if needs_attach && let Some(w) = self.win.as_mut() {
             w.native.wayland_backdrop =
@@ -263,7 +263,7 @@ impl Host {
             w.native.wayland_backdrop.is_none()
                 && !cpu
                 && w.surface.is_some()
-                && w.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque
+                && w.config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque
         });
         if !needs_attach {
             return false;

@@ -204,7 +204,7 @@ fn same_turn_tx_appearance_coalesces_into_single_transition() {
 
 #[test]
 fn windows_recreation_toggles_no_redirection_bitmap_and_restores_resize_sync_handover() {
-    let visual = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+    let visual = rune_gpu::Dx12SwapchainKind::DxgiFromVisual;
     // Opaque initial window: no WS_EX_NOREDIRECTIONBITMAP, ResizeSync gets Handover(topmost=false).
     assert!(!needs_no_redirection_bitmap(false, visual));
     assert_eq!(

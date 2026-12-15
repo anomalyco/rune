@@ -7,9 +7,9 @@ use super::gpu_loss::validate_wgpu_limits;
 #[test]
 fn validate_wgpu_limits_accepts_default_downlevel_and_webgl2_profiles() {
     for (name, limits) in [
-        ("default", wgpu::Limits::default()),
-        ("downlevel_defaults", wgpu::Limits::downlevel_defaults()),
-        ("downlevel_webgl2_defaults", wgpu::Limits::downlevel_webgl2_defaults()),
+        ("default", rune_gpu::Limits::default()),
+        ("downlevel_defaults", rune_gpu::Limits::downlevel_defaults()),
+        ("downlevel_webgl2_defaults", rune_gpu::Limits::downlevel_webgl2_defaults()),
     ] {
         assert!(
             validate_wgpu_limits(&limits).is_ok(),
@@ -20,8 +20,8 @@ fn validate_wgpu_limits_accepts_default_downlevel_and_webgl2_profiles() {
 
 #[test]
 fn validate_wgpu_limits_rejects_each_shortfall_with_limit_name() {
-    let base = wgpu::Limits::downlevel_webgl2_defaults();
-    type LimitMutator = Box<dyn Fn(&mut wgpu::Limits)>;
+    let base = rune_gpu::Limits::downlevel_webgl2_defaults();
+    type LimitMutator = Box<dyn Fn(&mut rune_gpu::Limits)>;
     let cases: Vec<(&str, LimitMutator)> = vec![
         ("max_texture_dimension_2d", Box::new(|l| l.max_texture_dimension_2d = 1024)),
         ("max_bind_groups", Box::new(|l| l.max_bind_groups = 0)),
@@ -54,15 +54,15 @@ fn validate_wgpu_limits_rejects_each_shortfall_with_limit_name() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn make_external_wgpu(
-    required_limits: Option<wgpu::Limits>,
-) -> Option<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    required_limits: Option<rune_gpu::Limits>,
+) -> Option<(rune_gpu::Instance, rune_gpu::Adapter, rune_gpu::Device, rune_gpu::Queue)> {
     let base = Gpu::test_headless_wgpu()?;
     let instance = base.instance.clone();
     let adapter = base.adapter.clone();
     let limits = required_limits.unwrap_or_else(|| adapter.limits());
-    let (device, queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    let (device, queue) = rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor {
         label: Some("external-wgpu-test"),
-        required_features: wgpu::Features::empty(),
+        required_features: rune_gpu::Features::empty(),
         required_limits: limits,
         experimental_features: Default::default(),
         memory_hints: Default::default(),
@@ -75,7 +75,7 @@ fn make_external_wgpu(
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn try_from_wgpu_rejects_device_below_minimum_limits() {
-    let mut low_limits = wgpu::Limits::downlevel_webgl2_defaults();
+    let mut low_limits = rune_gpu::Limits::downlevel_webgl2_defaults();
     low_limits.max_texture_dimension_2d = 1024;
     let Some((instance, adapter, device, queue)) = make_external_wgpu(Some(low_limits)) else {
         return;
@@ -141,8 +141,8 @@ fn app_with_gpu_renders_headless_on_the_exact_external_device() {
     use crate::{App, Color, Cx, el};
 
     struct SameDeviceProbe {
-        external_buf: wgpu::Buffer,
-        seen_adapter: Arc<Mutex<Option<wgpu::AdapterInfo>>>,
+        external_buf: rune_gpu::Buffer,
+        seen_adapter: Arc<Mutex<Option<rune_gpu::AdapterInfo>>>,
         copied: Arc<Mutex<bool>>,
     }
 
@@ -151,14 +151,14 @@ fn app_with_gpu_renders_headless_on_the_exact_external_device() {
             // Copying from `self.external_buf` (allocated on the caller's device before `App::with_gpu`)
             // into a buffer allocated on `frame.device` through `frame.encoder` is strictly validated
             // by wgpu to require the exact same `wgpu::Device`.
-            let dst = frame.device.create_buffer(&wgpu::BufferDescriptor {
+            let dst = frame.device.create_buffer(&rune_gpu::BufferDescriptor {
                 label: Some("external-gpu-copy-dst"),
                 size: 16,
-                usage: wgpu::BufferUsages::COPY_DST,
+                usage: rune_gpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             frame.encoder.copy_buffer_to_buffer(&self.external_buf, 0, &dst, 0, 16);
-            *self.seen_adapter.lock().unwrap() = frame.adapter().map(wgpu::Adapter::get_info);
+            *self.seen_adapter.lock().unwrap() = frame.adapter().map(rune_gpu::Adapter::get_info);
             *self.copied.lock().unwrap() = true;
             frame.draw_ui();
         }
@@ -168,10 +168,10 @@ fn app_with_gpu_renders_headless_on_the_exact_external_device() {
         return;
     };
     let expected_info = adapter.get_info();
-    let external_buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let external_buf = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("external-gpu-copy-src"),
         size: 16,
-        usage: wgpu::BufferUsages::COPY_SRC,
+        usage: rune_gpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
     let gpu = Gpu::try_from_wgpu(instance, adapter, device, queue).expect("adopt external GPU");
@@ -228,16 +228,16 @@ fn window_spec_with_gpu_plumbs_external_device_into_virtual_desktop() {
     use crate::{App, Color, Cx, WindowSpec, el};
 
     struct SameDeviceCheck {
-        external_buf: wgpu::Buffer,
+        external_buf: rune_gpu::Buffer,
         ran: Arc<Mutex<bool>>,
     }
 
     impl Compositor<()> for SameDeviceCheck {
         fn render(&mut self, frame: &mut Frame<'_, ()>) {
-            let dst = frame.device.create_buffer(&wgpu::BufferDescriptor {
+            let dst = frame.device.create_buffer(&rune_gpu::BufferDescriptor {
                 label: Some("vd-external-copy-dst"),
                 size: 16,
-                usage: wgpu::BufferUsages::COPY_DST,
+                usage: rune_gpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             frame.encoder.copy_buffer_to_buffer(&self.external_buf, 0, &dst, 0, 16);
@@ -249,10 +249,10 @@ fn window_spec_with_gpu_plumbs_external_device_into_virtual_desktop() {
     let Some((instance, adapter, device, queue)) = make_external_wgpu(None) else {
         return;
     };
-    let external_buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let external_buf = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("vd-external-copy-src"),
         size: 16,
-        usage: wgpu::BufferUsages::COPY_SRC,
+        usage: rune_gpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
     let gpu = Gpu::try_from_wgpu(instance, adapter, device, queue).expect("adopt external GPU");

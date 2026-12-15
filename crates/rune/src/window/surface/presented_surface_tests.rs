@@ -4,15 +4,15 @@
 use super::*;
 use crate::{Color, Cx, El, Env, Runtime, col, el};
 
-fn config() -> wgpu::SurfaceConfiguration {
-    wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+fn config() -> rune_gpu::SurfaceConfiguration {
+    rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 400,
         height: 200,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     }
@@ -148,7 +148,7 @@ fn presented_rejects_same_instances_with_new_swap_alpha_corners_pixels_shader_fa
 
     // 2. Changed alpha_mode, straight-alpha pass, or Wayland CSD corner radius MUST draw.
     let mut pre_cfg = cfg.clone();
-    pre_cfg.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
+    pre_cfg.alpha_mode = rune_gpu::CompositeAlphaMode::PreMultiplied;
     assert!(
         !presented
             .as_ref()

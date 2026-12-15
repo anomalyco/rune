@@ -696,7 +696,10 @@ fn pack_block_rows_repacks_only_unaligned_multi_row_or_multi_slice_compressed_wr
     assert_eq!(&packed[48..64], &src[80..96]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(not(target_vendor = "apple"), feature = "wgpu-metal-fallback"),
+))]
 #[test]
 fn naga_validates_enable_f16_wgsl_only_with_shader_float16_capability() {
     use wgpu::naga::{

@@ -48,11 +48,11 @@ impl HeadlessApp for OverlayHeadlessApp {
     fn settle_ready_timeout(&self) -> Option<std::time::Duration> { None }
     fn is_settle_ready(&mut self) -> bool { true }
     fn has_compositor(&self) -> bool { self.overlay.has_compositor() }
-    fn compositor_features(&self) -> wgpu::Features { self.overlay.compositor_features() }
+    fn compositor_features(&self) -> rune_gpu::Features { self.overlay.compositor_features() }
     fn render_compositor(&mut self, args: HeadlessRenderArgs<'_>) -> bool {
         self.overlay.render_compositor(args)
     }
-    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
+    fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String> {
         self.overlay.compositor_summary(device)
     }
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]

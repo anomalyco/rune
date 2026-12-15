@@ -121,7 +121,7 @@ pub(super) fn step_runtime_core(
 /// had it run), else the step's `(animating, dt)` to draw with.
 #[cfg(test)]
 pub(super) fn quiet_step(app: &mut dyn OverlayApp, clock: &mut FrameClock, presented: &Presented,
-    config: &wgpu::SurfaceConfiguration, now: Instant, next_tick: Option<Instant>) -> Option<(bool, f64)> {
+    config: &rune_gpu::SurfaceConfiguration, now: Instant, next_tick: Option<Instant>) -> Option<(bool, f64)> {
     let (animating, dt) = crate::runtime::RuntimeCore::with_passive_shape_mode_in(
         app,
         OverlayApp::rt_mut,
@@ -219,12 +219,12 @@ pub(super) fn try_submit_on_macos_worker(
     renderer: &Renderer,
     gpu: &Gpu,
     rt: &RuntimeCore,
-    encoder: wgpu::CommandEncoder,
-    frame: wgpu::SurfaceTexture,
+    encoder: rune_gpu::CommandEncoder,
+    frame: rune_gpu::SurfaceTexture,
     prewarm: bool,
     terminal: bool,
     on_materials: &mut Option<crate::system_material::OnMaterials>,
-) -> Result<(), (wgpu::CommandEncoder, wgpu::SurfaceTexture)> {
+) -> Result<(), (rune_gpu::CommandEncoder, rune_gpu::SurfaceTexture)> {
     #[cfg(target_os = "macos")]
     if !terminal && !prewarm && live.materials.presents_plainly() && live.native_views.presents_plainly() && renderer.submits_plainly() && !crate::gpu::native(&gpu.queue) {
         crate::system_material::announce(on_materials, rt);
@@ -268,7 +268,7 @@ pub(super) fn present_submitted(
     gpu: &Gpu,
     rt: &RuntimeCore,
     window_backdrop: crate::WindowBackdrop,
-    frame: wgpu::SurfaceTexture,
+    frame: rune_gpu::SurfaceTexture,
     prewarm: bool,
     want_present_feedback: bool,
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]

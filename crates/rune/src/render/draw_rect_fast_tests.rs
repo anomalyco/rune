@@ -352,14 +352,14 @@ fn prepare_rebatches_on_rect_opaque_fast_and_general_transitions() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn build_rect_pinned_slots(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     renderer: &super::Renderer,
-    format: wgpu::TextureFormat,
-) -> Vec<Option<wgpu::RenderPipeline>> {
-    let compile_pipe = |wgsl: &str, label: &str, blend: Option<wgpu::BlendState>| {
-        let shader = super::dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    format: rune_gpu::TextureFormat,
+) -> Vec<Option<rune_gpu::RenderPipeline>> {
+    let compile_pipe = |wgsl: &str, label: &str, blend: Option<rune_gpu::BlendState>| {
+        let shader = super::dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
         }));
         super::Renderer::pipeline_with_blend(
             device,
@@ -386,7 +386,7 @@ fn build_rect_pinned_slots(
         "test pinned rect fast",
         Some(super::blend_state(super::Blend::SourceOver)),
     );
-    let mut slots: Vec<Option<wgpu::RenderPipeline>> =
+    let mut slots: Vec<Option<rune_gpu::RenderPipeline>> =
         (0..super::variant::PINNED_SLOTS).map(|_| None).collect();
     slots[super::variant::PINNED_SLOT_RECT] = Some(pinned_rect);
     slots[super::variant::PINNED_SLOT_RECT_OPAQUE] = Some(pinned_opaque);
@@ -402,18 +402,18 @@ fn rect_opaque_and_rect_fast_match_uber_shader_across_formats() {
     let (w, h) = (192u32, 160u32);
 
     let formats = [
-        wgpu::TextureFormat::Rgba8Unorm,
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-        wgpu::TextureFormat::Bgra8Unorm,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-        wgpu::TextureFormat::Rgba16Float,
+        rune_gpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureFormat::Rgba8UnormSrgb,
+        rune_gpu::TextureFormat::Bgra8Unorm,
+        rune_gpu::TextureFormat::Bgra8UnormSrgb,
+        rune_gpu::TextureFormat::Rgba16Float,
     ];
 
     let mut round_clip_fade = [0u32; 4];
     round_clip_fade[3] = super::pack_clip_radii([140.0, 110.0, 184.0, 152.0], [10.0; 4]);
 
     for format in formats {
-        let is_hdr = format == wgpu::TextureFormat::Rgba16Float;
+        let is_hdr = format == rune_gpu::TextureFormat::Rgba16Float;
         let hdr_fill = if is_hdr { [1.5, 0.35, 2.0, 1.0] } else { [0.92, 0.35, 0.18, 1.0] };
         let instances = vec![
             // 0: Full-viewport integer opaque flat background (RectOpaqueFlatLarge, blend: None).
@@ -599,20 +599,20 @@ fn rect_opaque_disables_under_shrunk_and_caller_scaled_viewports() {
         let draw_caller = |r: &super::Renderer| {
             let mut enc = device.create_command_encoder(&Default::default());
             {
-                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                     label: Some("caller-scaled-viewport"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                         view: &caller_target.view,
                         depth_slice: None,
                         resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                        ops: rune_gpu::Operations {
+                            load: rune_gpu::LoadOp::Clear(rune_gpu::Color {
                                 r: clear[0] as f64,
                                 g: clear[1] as f64,
                                 b: clear[2] as f64,
                                 a: clear[3] as f64,
                             }),
-                            store: wgpu::StoreOp::Store,
+                            store: rune_gpu::StoreOp::Store,
                         },
                     })],
                     depth_stencil_attachment: None,

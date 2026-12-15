@@ -36,17 +36,17 @@ pub(crate) struct ConfigureError {
 /// Classifies the first captured wgpu error scope result, prioritizing out-of-memory over
 /// internal/validation refusals.
 pub(crate) fn classify_scope_error(
-    memory: Option<wgpu::Error>,
-    internal: Option<wgpu::Error>,
-    validation: Option<wgpu::Error>,
-) -> Option<(ConfigureErrorKind, wgpu::Error)> {
+    memory: Option<rune_gpu::Error>,
+    internal: Option<rune_gpu::Error>,
+    validation: Option<rune_gpu::Error>,
+) -> Option<(ConfigureErrorKind, rune_gpu::Error)> {
     if let Some(error) = memory {
         return Some((ConfigureErrorKind::OutOfMemory, error));
     }
     if let Some(error) = internal.or(validation) {
         let kind = match error {
-            wgpu::Error::OutOfMemory { .. } => ConfigureErrorKind::OutOfMemory,
-            wgpu::Error::Internal { .. } | wgpu::Error::Validation { .. } => {
+            rune_gpu::Error::OutOfMemory { .. } => ConfigureErrorKind::OutOfMemory,
+            rune_gpu::Error::Internal { .. } | rune_gpu::Error::Validation { .. } => {
                 ConfigureErrorKind::Refused
             }
         };
@@ -57,7 +57,7 @@ pub(crate) fn classify_scope_error(
 
 /// Rejects a zero-width or zero-height configuration before `Surface::configure`, which would
 /// trigger a wgpu validation error (`Surface cannot be configured with zero width/height`).
-pub(crate) fn validate_config_size(config: &wgpu::SurfaceConfiguration) -> Result<(), ConfigureError> {
+pub(crate) fn validate_config_size(config: &rune_gpu::SurfaceConfiguration) -> Result<(), ConfigureError> {
     if config.width == 0 || config.height == 0 {
         return Err(ConfigureError {
             kind: ConfigureErrorKind::Refused,
@@ -75,7 +75,7 @@ pub(crate) fn validate_config_size(config: &wgpu::SurfaceConfiguration) -> Resul
 }
 
 /// Turns captured error-scope results from `configure_checked` into `Result<(), ConfigureError>`.
-fn finish_configure(errors: rune_gpu::health::ScopeErrors, config: &wgpu::SurfaceConfiguration) -> Result<(), ConfigureError> {
+fn finish_configure(errors: rune_gpu::health::ScopeErrors, config: &rune_gpu::SurfaceConfiguration) -> Result<(), ConfigureError> {
     match classify_scope_error(errors.memory, errors.internal, errors.validation) {
         None => Ok(()),
         Some((kind, error)) => Err(ConfigureError {
@@ -95,7 +95,7 @@ fn finish_configure(errors: rune_gpu::health::ScopeErrors, config: &wgpu::Surfac
 /// callback") without recording the surface's error sink, so the surface has no presentation
 /// and the next `get_current_texture` panics ("Surface is not configured for presentation").
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn configure_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration) -> Result<(), ConfigureError> {
+pub(crate) fn configure_checked(surface: &rune_gpu::Surface, gpu: &Gpu, config: &rune_gpu::SurfaceConfiguration) -> Result<(), ConfigureError> {
     if gpu.is_lost() {
         return Err(ConfigureError { kind: ConfigureErrorKind::DeviceLost, message: lost_device(config) });
     }
@@ -108,7 +108,7 @@ pub(crate) fn configure_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgp
         // next maintains itself, at the soonest a poll. Without this, a device destroyed before it
         // reported itself configures nothing while `is_lost` still reads false, and the drawable
         // its surface is asked for panics.
-        rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+        rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
     });
     if gpu.is_lost() {
         return Err(ConfigureError { kind: ConfigureErrorKind::DeviceLost, message: lost_device(config) });
@@ -120,7 +120,7 @@ pub(crate) fn configure_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgp
 
 /// Configures `surface`, returning the formatted error string on failure.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn configure(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration) -> Result<(), String> {
+pub(crate) fn configure(surface: &rune_gpu::Surface, gpu: &Gpu, config: &rune_gpu::SurfaceConfiguration) -> Result<(), String> {
     configure_checked(surface, gpu, config).map_err(|error| error.message)
 }
 
@@ -152,7 +152,7 @@ pub(crate) fn configured_key(key: usize) -> u64 {
     n
 }
 
-fn configured(surface: &wgpu::Surface) {
+fn configured(surface: &rune_gpu::Surface) {
     configured_key(std::ptr::from_ref(surface).addr());
 }
 
@@ -164,7 +164,7 @@ pub(crate) fn generation_for_key(key: usize) -> u64 {
 /// The number of `surface`'s last successful configuration (0 before any). A surface dropped and
 /// another made at its address configures before it draws, so it never reads the old number.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn generation(surface: &wgpu::Surface) -> u64 {
+pub(crate) fn generation(surface: &rune_gpu::Surface) -> u64 {
     let key = std::ptr::from_ref(surface).addr();
     crate::sync::lock_unpoisoned(&CONFIGURED).iter().find(|(k, _)| *k == key).map_or(0, |e| e.1)
 }
@@ -173,14 +173,14 @@ pub(crate) fn generation(surface: &wgpu::Surface) -> u64 {
 #[cfg(not(target_arch = "wasm32"))]
 #[cold]
 #[inline(never)]
-fn lost_device(config: &wgpu::SurfaceConfiguration) -> String {
+fn lost_device(config: &rune_gpu::SurfaceConfiguration) -> String {
     format!("the GPU device was lost ({}x{}, {:?}, {:?}, {:?})", config.width, config.height, config.format, config.alpha_mode, config.present_mode)
 }
 
 /// wgpu's error text on one line, with the configuration it refused.
 #[cold]
 #[inline(never)]
-fn format_error(text: &str, width: u32, height: u32, format: wgpu::TextureFormat, alpha: wgpu::CompositeAlphaMode, present: wgpu::PresentMode) -> String {
+fn format_error(text: &str, width: u32, height: u32, format: rune_gpu::TextureFormat, alpha: rune_gpu::CompositeAlphaMode, present: rune_gpu::PresentMode) -> String {
     let mut out = String::with_capacity(text.len() + 64);
     let mut first = true;
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty() && *line != "Caused by:") {
@@ -197,7 +197,7 @@ fn format_error(text: &str, width: u32, height: u32, format: wgpu::TextureFormat
 /// Configures `surface` on WebGL2, whose `wgpu-core` error scopes answer at once. A WebGPU
 /// surface goes through `configure_then`: wgpu's own scopes there panic on a `GPUInternalError`.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn configure_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration) -> Result<(), ConfigureError> {
+pub(crate) fn configure_checked(surface: &rune_gpu::Surface, gpu: &Gpu, config: &rune_gpu::SurfaceConfiguration) -> Result<(), ConfigureError> {
     validate_config_size(config)?;
     let ((), errors) = rune_gpu::health::with_error_scopes(&gpu.device, || {
         surface.configure(&gpu.device, config);
@@ -208,7 +208,7 @@ pub(crate) fn configure_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgp
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn configure(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration) -> Result<(), String> {
+pub(crate) fn configure(surface: &rune_gpu::Surface, gpu: &Gpu, config: &rune_gpu::SurfaceConfiguration) -> Result<(), String> {
     configure_checked(surface, gpu, config).map_err(|error| error.message)
 }
 
@@ -217,9 +217,9 @@ pub(crate) fn configure(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::Surfa
 /// WebGL2. Surface configuration generation is recorded only once the outcome is known.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn configure_then(
-    surface: &wgpu::Surface,
+    surface: &rune_gpu::Surface,
     gpu: &Gpu,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
     on_result: impl FnOnce(Result<(), String>) + 'static,
 ) {
     if let Err(error) = validate_config_size(config) {

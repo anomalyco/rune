@@ -381,7 +381,7 @@ fn headless_core(
     args.apply_accessibility_preferences(core);
     let srgb_blend = core.srgb_blend();
     let target_format = if srgb_blend { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
-    let (gpu, mut renderer) = Gpu::for_headless_setup(wgpu::Features::empty(), |gpu| {
+    let (gpu, mut renderer) = Gpu::for_headless_setup(rune_gpu::Features::empty(), |gpu| {
         Renderer::try_new_classified(&gpu.device, target_format)
             .map_err(crate::render::SurfaceSetupError::from_shader)
     })

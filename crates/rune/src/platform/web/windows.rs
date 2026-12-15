@@ -55,7 +55,7 @@ pub(crate) fn notify_opened() {
 
 struct SlotGpu {
     renderer: Renderer,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     srgb_blend: bool,
 }
 
@@ -332,8 +332,8 @@ impl WebWindows {
     pub(super) fn draw_gpu_over(
         &mut self,
         side: &GpuSide,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
+        encoder: &mut rune_gpu::CommandEncoder,
+        target: &rune_gpu::TextureView,
         canvas_px: (u32, u32),
         proxy: &EventLoopProxy<Wake>,
     ) {

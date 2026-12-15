@@ -257,6 +257,8 @@ impl<'a> NodeRef<'a> {
 
     #[inline] pub fn is_required(&self) -> bool { self.node.is_required() }
 
+    #[inline] pub fn is_live_atomic(&self) -> bool { self.node.is_live_atomic() }
+
     #[inline] pub fn is_modal(&self) -> bool { self.node.is_modal() }
 
     #[inline] pub fn is_dialog(&self) -> bool { matches!(self.role(), Role::AlertDialog | Role::Dialog) }
@@ -365,6 +367,34 @@ impl<'a> NodeRef<'a> {
     #[inline]
     pub fn is_clickable(&self, filter: &impl Fn(&NodeRef<'_>) -> FilterResult) -> bool {
         self.supports_action(Action::Click, filter)
+    }
+
+    #[inline]
+    pub fn supports_toggle(&self) -> bool {
+        self.toggled().is_some()
+    }
+
+    #[inline]
+    pub fn supports_expand_collapse(&self) -> bool {
+        self.has_popup().is_some()
+            || self.node.is_expanded().is_some()
+            || matches!(
+                self.role(),
+                Role::ComboBox
+                    | Role::EditableComboBox
+                    | Role::DisclosureTriangle
+                    | Role::TreeItem
+            )
+    }
+
+    #[inline]
+    pub fn is_invocable(&self, filter: &impl Fn(&NodeRef<'_>) -> FilterResult) -> bool {
+        self.is_clickable(filter)
+            && !self.is_text_input()
+            && !matches!(self.role(), Role::Document | Role::Terminal)
+            && !self.supports_toggle()
+            && !self.supports_expand_collapse()
+            && self.is_selected().is_none()
     }
 
     #[inline]
@@ -494,13 +524,21 @@ impl<'a> NodeRef<'a> {
 
     #[inline] pub fn max_numeric_value(&self) -> Option<f64> { self.node.max_numeric_value() }
 
+    #[inline] pub fn numeric_value_jump(&self) -> Option<f64> { self.node.numeric_value_jump() }
+
+    #[inline] pub fn scroll_x(&self) -> Option<f64> { self.node.scroll_x() }
+
     #[inline] pub fn scroll_x_min(&self) -> Option<f64> { self.node.scroll_x_min() }
 
     #[inline] pub fn scroll_x_max(&self) -> Option<f64> { self.node.scroll_x_max() }
 
+    #[inline] pub fn scroll_y(&self) -> Option<f64> { self.node.scroll_y() }
+
     #[inline] pub fn scroll_y_min(&self) -> Option<f64> { self.node.scroll_y_min() }
 
     #[inline] pub fn scroll_y_max(&self) -> Option<f64> { self.node.scroll_y_max() }
+
+    #[inline] pub fn class_name(&self) -> Option<&'a str> { self.node.class_name() }
 
     #[inline] pub fn role_description(&self) -> Option<&'a str> { self.node.role_description() }
 
@@ -520,7 +558,14 @@ impl<'a> NodeRef<'a> {
 
     #[inline] pub fn raw_value(&self) -> Option<&'a str> { self.node.value() }
 
+    #[inline]
+    pub fn has_value(&self) -> bool {
+        self.node.value().is_some() || (self.supports_text_ranges() && !self.is_multiline())
+    }
+
     #[inline] pub fn raw_text_selection(&self) -> Option<&'a TextSelection> { self.node.text_selection() }
+
+    #[inline] pub fn has_text_selection(&self) -> bool { self.node.text_selection().is_some() }
 
     #[inline] pub fn url(&self) -> Option<&'a str> { self.node.url() }
 

@@ -153,17 +153,32 @@ fn editable_text_input_keeps_focus_across_commits_via_locally_focusable() {
     rt.update(|_, tx| tx.focus("field", false));
     rt.frame(1.0 / 60.0);
     assert_eq!(focused_key(&rt).as_deref(), Some("field"));
+    assert!(rt.state.edit.focused, "focusing field must sync model edit.focused = true");
 
-    // Clearing the model's `focused` bit before a sibling rebuild must still preserve focus on
-    // the live editable text field through `locally_focusable(n)` in `keep_focus`.
+    // An unrelated sibling rebuild while `s.edit.focused` remains true must preserve focus on
+    // the live editable text field.
     rt.update(|s, _| {
-        s.edit.focused = false;
         s.tick = 1;
     });
     rt.frame(2.0 / 60.0);
     assert_eq!(
         focused_key(&rt).as_deref(),
         Some("field"),
-        "keep_focus must retain focus on a live editable text_input"
+        "keep_focus must retain focus on a live editable text_input while edit.focused is true"
     );
+    assert!(rt.state.edit.focused);
+
+    // Explicitly clearing `s.edit.focused = false` must blur the field cleanly instead of
+    // keeping focus pinned across the commit.
+    rt.update(|s, _| {
+        s.edit.focused = false;
+        s.tick = 2;
+    });
+    rt.frame(3.0 / 60.0);
+    assert_eq!(
+        focused_key(&rt),
+        None,
+        "explicit model-driven edit.focused = false must blur the text_input cleanly"
+    );
+    assert!(!rt.state.edit.focused);
 }

@@ -86,7 +86,7 @@ struct MockWebHost {
     frames_drawn: u32,
     compositor_draws_own: bool,
     last_presented: Option<crate::window::Presented>,
-    config: wgpu::SurfaceConfiguration,
+    config: rune_gpu::SurfaceConfiguration,
     log: Vec<&'static str>,
 }
 
@@ -97,14 +97,14 @@ impl MockWebHost {
         rt.set_system_reduced_motion(false);
         rt.wall_start = Some(start);
         rt.set_srgb_blend(true);
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: wgpu::TextureFormat::Bgra8Unorm,
+        let config = rune_gpu::SurfaceConfiguration {
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            format: rune_gpu::TextureFormat::Bgra8Unorm,
             width: 300,
             height: 40,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: rune_gpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
             view_formats: Vec::new(),
             color_space: Default::default(),
         };

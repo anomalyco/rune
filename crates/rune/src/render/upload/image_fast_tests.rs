@@ -359,10 +359,10 @@ fn prepare_promoted_subslice_bounds_scratch_to_first_through_last_promotable_ima
 #[test]
 fn windows_dx12_pinned_populates_image_fast_slot_with_zero_validation_errors() {
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
-    if gpu.backend() != wgpu::Backend::Dx12 {
+    if gpu.backend() != rune_gpu::Backend::Dx12 {
         return;
     }
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
     let mut renderer = crate::render::Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
     renderer.start_pinned(&gpu.device);
     renderer.wait_pinned();

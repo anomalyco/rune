@@ -25,7 +25,7 @@ fn create_shared_gpu() -> Result<Arc<Gpu>, String> {
         return Err("GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets".into());
     }
     #[cfg(any(not(target_vendor = "apple"), feature = "metal-backend", feature = "wgpu-metal-fallback"))]
-    Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()).map(Arc::new)
+    Gpu::try_for_display(Gpu::instance(), rune_gpu::Features::empty()).map(Arc::new)
 }
 
 fn shared_gpu() -> Result<Arc<Gpu>, String> {
@@ -65,7 +65,7 @@ pub fn prewarm() {
     STARTED.get_or_init(|| {
         std::thread::Builder::new().name("rune-embed-prewarm".into()).spawn(|| {
             if let Ok(gpu) = shared_gpu() {
-                Renderer::try_new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm).ok();
+                Renderer::try_new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm).ok();
             }
         }).ok();
     });
@@ -595,7 +595,7 @@ impl<S: 'static> LayerHost<S> {
 
 pub(super) fn sync_embed_copy_src(
     gpu: &Gpu,
-    attached: Option<(&wgpu::Surface<'_>, &mut wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
+    attached: Option<(&rune_gpu::Surface<'_>, &mut rune_gpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
     damage: &mut EmbedDamage,
     instances: &[crate::render::Instance],
     has_compositor: bool,
@@ -634,13 +634,13 @@ pub(super) fn sync_embed_copy_src(
 
 pub(super) fn embed_needs_copy_src_upgrade(
     gpu: &Gpu,
-    attached: Option<(&wgpu::SurfaceConfiguration, crate::window::MetalCopySrc)>,
+    attached: Option<(&rune_gpu::SurfaceConfiguration, crate::window::MetalCopySrc)>,
     instances: &[crate::render::Instance],
     has_compositor: bool,
     has_pending_captures: bool,
 ) -> bool {
     let Some((config, copy_src)) = attached else { return false };
-    gpu.backend() == wgpu::Backend::Metal
+    gpu.backend() == rune_gpu::Backend::Metal
         && copy_src.needs_post_step_check()
         && crate::window::frame_needs_drawable_copy_src(
             instances,
@@ -653,7 +653,7 @@ pub(super) fn embed_needs_copy_src_upgrade(
 
 pub(super) fn upgrade_embed_copy_src(
     gpu: &Gpu,
-    attached: Option<(&wgpu::Surface<'_>, &mut wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
+    attached: Option<(&rune_gpu::Surface<'_>, &mut rune_gpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
     damage: &mut EmbedDamage,
 ) -> bool {
     let Some((surface, config, copy_src)) = attached else { return false };
@@ -680,7 +680,7 @@ pub(super) fn upgrade_embed_copy_src(
 }
 
 pub(super) fn settle_embed_copy_src(
-    attached: Option<(&wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
+    attached: Option<(&rune_gpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
     instances: &[crate::render::Instance],
     has_compositor: bool,
     had_pending_captures: bool,

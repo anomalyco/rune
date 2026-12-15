@@ -36,7 +36,7 @@ use std::thread::JoinHandle;
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PinnedKey {
-    pub(crate) format: wgpu::TextureFormat,
+    pub(crate) format: rune_gpu::TextureFormat,
     pub(crate) precompiled: bool,
 }
 

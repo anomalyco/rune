@@ -523,8 +523,8 @@ pub(crate) fn sanitize_embed_viewport(viewport: (f32, f32), scale: f32, max_dim:
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EmbedDamageTarget {
     pub(crate) size: (u32, u32),
-    pub(crate) format: wgpu::TextureFormat,
-    pub(crate) usage: wgpu::TextureUsages,
+    pub(crate) format: rune_gpu::TextureFormat,
+    pub(crate) usage: rune_gpu::TextureUsages,
     pub(crate) swap: u64,
     pub(crate) has_compositor: bool,
     pub(crate) has_alpha: bool,
@@ -535,8 +535,8 @@ impl EmbedDamageTarget {
     /// Builds target metadata directly from an attached swapchain `surface` and `config`.
     #[inline]
     pub(crate) fn for_surface(
-        surface: &wgpu::Surface<'_>,
-        config: &wgpu::SurfaceConfiguration,
+        surface: &rune_gpu::Surface<'_>,
+        config: &rune_gpu::SurfaceConfiguration,
         has_compositor: bool,
         has_alpha: bool,
     ) -> Self {

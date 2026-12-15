@@ -477,7 +477,7 @@ fn srgb_blend_images_surfaces_keycaps_and_compositor() {
     }
 
     // 5. A Compositor sees the blend mode and the matching non-sRGB target format.
-    static COMP_STATE: std::sync::OnceLock<(bool, wgpu::TextureFormat)> = std::sync::OnceLock::new();
+    static COMP_STATE: std::sync::OnceLock<(bool, rune_gpu::TextureFormat)> = std::sync::OnceLock::new();
     struct CheckComp;
     impl Compositor<()> for CheckComp {
         fn render(&mut self, f: &mut Frame<'_, ()>) {
