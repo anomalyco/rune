@@ -679,7 +679,7 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn current_monitor(&self) -> Option<MonitorHandle> {
-        let screen = self.window().screen()?;
+        let screen = self.effective_window().screen()?;
         monitor_for_screen(&screen)
     }
 

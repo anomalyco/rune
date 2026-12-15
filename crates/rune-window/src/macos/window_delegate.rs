@@ -44,10 +44,18 @@ use crate::window::{
 };
 
 #[derive(Debug)]
+pub(crate) struct AdoptedPanel {
+    pub(crate) panel: Retained<NSWindow>,
+    pub(crate) ordinary: bool,
+}
+
+#[derive(Debug)]
 pub(crate) struct DelegateState {
     pub(crate) app_delegate: Retained<RuneApplicationDelegate>,
     pub(crate) window: Retained<RuneWindow>,
     pub(crate) view: Retained<RuneView>,
+    pub(crate) adopted_panel: RefCell<Option<AdoptedPanel>>,
+    pub(crate) content_aspect_ratio: Cell<Option<NSSize>>,
     pub(crate) previous_position: Cell<NSPoint>,
     pub(crate) previous_scale_factor: Cell<f64>,
     pub(crate) resize_increments: Cell<NSSize>,
@@ -94,6 +102,7 @@ define_class!(
             self.ivars().closing.set(true);
             self.ivars().initial_fullscreen.set(false);
             self.invalidate_fullscreen_retry();
+            self.detach_from_panel();
             if let Some(Fullscreen::Exclusive(mode)) = self.ivars().fullscreen.replace(None) {
                 restore_and_release_display(&mode.monitor());
             }
@@ -113,12 +122,22 @@ define_class!(
 
         #[unsafe(method(windowWillStartLiveResize:))]
         fn window_will_start_live_resize(&self, _: Option<&NSNotification>) {
-            self.window().setContentResizeIncrements(self.ivars().resize_increments.get());
+            let target = self.geometry_window();
+            if let Some(ratio) = self.ivars().content_aspect_ratio.get() {
+                target.setContentAspectRatio(ratio);
+            } else {
+                target.setContentResizeIncrements(self.ivars().resize_increments.get());
+            }
         }
 
         #[unsafe(method(windowDidEndLiveResize:))]
         fn window_did_end_live_resize(&self, _: Option<&NSNotification>) {
-            self.window().setContentResizeIncrements(NSSize::new(1.0, 1.0));
+            let target = self.geometry_window();
+            if let Some(ratio) = self.ivars().content_aspect_ratio.get() {
+                target.setContentAspectRatio(ratio);
+            } else {
+                target.setContentResizeIncrements(NSSize::new(1.0, 1.0));
+            }
         }
 
         #[unsafe(method(windowDidMove:))]
@@ -267,7 +286,10 @@ define_class!(
 
         #[unsafe(method(windowDidChangeOcclusionState:))]
         fn window_did_change_occlusion_state(&self, _: Option<&NSNotification>) {
-            let visible = self.window().occlusionState().contains(NSWindowOcclusionState::Visible);
+            let visible = self
+                .effective_window()
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible);
             self.queue_event(WindowEvent::Occluded(!visible));
         }
 
@@ -371,6 +393,8 @@ impl RuneWindowDelegate {
             app_delegate: app_delegate.retain(),
             window: window.retain(),
             view,
+            adopted_panel: RefCell::new(None),
+            content_aspect_ratio: Cell::new(None),
             previous_position: Cell::new(flip_window_screen_coordinates(window.frame())),
             previous_scale_factor: Cell::new(scale_factor),
             resize_increments: Cell::new(resize_increments),
@@ -459,6 +483,24 @@ impl RuneWindowDelegate {
         &self.ivars().window
     }
 
+    /// Returns the adopted panel when attached (overlay or ordinary), else the source `RuneWindow`.
+    pub(crate) fn effective_window(&self) -> Retained<NSWindow> {
+        if let Some(adopted) = self.ivars().adopted_panel.borrow().as_ref() {
+            return adopted.panel.clone();
+        }
+        self.window().retain().into_super()
+    }
+
+    /// Returns the adopted panel when attached as an ordinary panel host, else the source `RuneWindow`.
+    pub(crate) fn geometry_window(&self) -> Retained<NSWindow> {
+        if let Some(adopted) = self.ivars().adopted_panel.borrow().as_ref()
+            && adopted.ordinary
+        {
+            return adopted.panel.clone();
+        }
+        self.window().retain().into_super()
+    }
+
     pub(crate) fn id(&self) -> WindowId {
         self.window().id()
     }
@@ -472,13 +514,14 @@ impl RuneWindowDelegate {
     }
 
     fn handle_scale_factor_changed(&self, scale_factor: CGFloat) {
-        let window = self.window();
-        let content_size = window.contentRectForFrameRect(window.frame()).size;
+        let win_id = self.id();
+        let target = self.geometry_window();
+        let content_size = target.contentRectForFrameRect(target.frame()).size;
         let suggested =
             LogicalSize::new(content_size.width, content_size.height).to_physical::<u32>(scale_factor);
         let shared = Arc::new(Mutex::new(suggested));
         self.ivars().app_delegate.handle_window_event(
-            window.id(),
+            win_id,
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
                 inner_size_writer: InnerSizeWriter::new(Arc::downgrade(&shared)),
@@ -489,15 +532,16 @@ impl RuneWindowDelegate {
 
         if physical_size != suggested {
             let logical = physical_size.to_logical::<f64>(scale_factor);
-            window.setContentSize(NSSize::new(logical.width, logical.height));
+            target.setContentSize(NSSize::new(logical.width, logical.height));
         }
         self.ivars()
             .app_delegate
-            .handle_window_event(window.id(), WindowEvent::Resized(physical_size));
+            .handle_window_event(win_id, WindowEvent::Resized(physical_size));
     }
 
     fn emit_move_event(&self) {
-        let pos = flip_window_screen_coordinates(self.window().frame());
+        let target = self.geometry_window();
+        let pos = flip_window_screen_coordinates(target.frame());
         if self.ivars().previous_position.get() == pos {
             return;
         }
@@ -512,7 +556,7 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn scale_factor(&self) -> f64 {
-        self.window().backingScaleFactor()
+        self.effective_window().backingScaleFactor()
     }
 
     pub(crate) fn request_redraw(&self) {
@@ -520,38 +564,41 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn outer_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {
-        let pos = flip_window_screen_coordinates(self.window().frame());
+        let pos = flip_window_screen_coordinates(self.geometry_window().frame());
         Ok(LogicalPosition::new(pos.x, pos.y).to_physical(self.scale_factor()))
     }
 
     pub(crate) fn inner_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {
-        let rect = self.window().contentRectForFrameRect(self.window().frame());
+        let target = self.geometry_window();
+        let rect = target.contentRectForFrameRect(target.frame());
         let pos = flip_window_screen_coordinates(rect);
         Ok(LogicalPosition::new(pos.x, pos.y).to_physical(self.scale_factor()))
     }
 
     pub(crate) fn set_outer_position(&self, position: Position) {
         let pos = position.to_logical::<f64>(self.scale_factor());
+        let target = self.geometry_window();
         let point = flip_window_screen_coordinates(NSRect::new(
             NSPoint::new(pos.x, pos.y),
-            self.window().frame().size,
+            target.frame().size,
         ));
-        self.window().setFrameOrigin(point);
+        target.setFrameOrigin(point);
     }
 
     pub(crate) fn inner_size(&self) -> PhysicalSize<u32> {
-        let rect = self.window().contentRectForFrameRect(self.window().frame());
+        let target = self.geometry_window();
+        let rect = target.contentRectForFrameRect(target.frame());
         LogicalSize::new(rect.size.width, rect.size.height).to_physical(self.scale_factor())
     }
 
     pub(crate) fn outer_size(&self) -> PhysicalSize<u32> {
-        let frame = self.window().frame();
+        let frame = self.geometry_window().frame();
         LogicalSize::new(frame.size.width, frame.size.height).to_physical(self.scale_factor())
     }
 
     pub(crate) fn request_inner_size(&self, size: Size) -> Option<PhysicalSize<u32>> {
         let logical = size.to_logical::<f64>(self.scale_factor());
-        self.window().setContentSize(NSSize::new(logical.width, logical.height));
+        self.geometry_window().setContentSize(NSSize::new(logical.width, logical.height));
         None
     }
 
@@ -655,7 +702,7 @@ impl RuneWindowDelegate {
             WindowLevel::AlwaysOnBottom => (kCGNormalWindowLevel - 1) as NSWindowLevel,
             WindowLevel::Normal => kCGNormalWindowLevel as NSWindowLevel,
         };
-        self.window().setLevel(ns_level);
+        self.geometry_window().setLevel(ns_level);
     }
 
     pub(crate) fn set_ime_cursor_area(&self, spot: Position, size: Size) {
@@ -680,7 +727,7 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn has_focus(&self) -> bool {
-        self.window().isKeyWindow()
+        self.geometry_window().isKeyWindow()
     }
 
     pub(crate) fn request_user_attention(&self, request_type: Option<UserAttentionType>) {

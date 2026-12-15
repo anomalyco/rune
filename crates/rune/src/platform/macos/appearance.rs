@@ -1,9 +1,8 @@
-//! winit 0.30 (and master) observes `effectiveAppearance` on each window and treats both KVO
-//! values as `NSAppearance`. AppKit reports `NSNull` while a window's frame view is rebuilt
-//! (ReplayKit, which ScreenCaptureKit starts, calls `setStyleMask:` on every app window), so
-//! winit messages `NSNull` inside a callback that cannot unwind and the process aborts.
-//! Wrap winit's observer once per process: nil transitions are held back, and the last real
-//! appearance stands in for a nil old value, so real changes still reach winit's `ThemeChanged`.
+//! macOS appearance helpers: per-app/per-window `NSAppearance`, system dark-mode cache, and
+//! `AppleInterfaceThemeChangedNotification` observer.
+//!
+//! `RuneWindowDelegate` handles `NSNull` in `effectiveAppearance` KVO dictionaries natively, so
+//! no Objective-C method swizzle is needed.
 
 #![allow(unsafe_code)]
 
@@ -19,103 +18,13 @@ use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSUserDefaults, ns_s
 use std::{
     cell::Cell,
     ffi::c_void,
-    sync::{
-        Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
-
-type Observe = unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject, *mut c_void);
-
-unsafe extern "C" {
-    fn class_getInstanceMethod(class: *const AnyClass, selector: Sel) -> *const c_void;
-    fn method_getImplementation(method: *const c_void) -> *const c_void;
-    fn method_setImplementation(method: *const c_void, imp: *const c_void) -> *const c_void;
-    fn objc_getAssociatedObject(object: *const AnyObject, key: *const c_void) -> *mut AnyObject;
-    fn objc_setAssociatedObject(object: *const AnyObject, key: *const c_void, value: *const AnyObject, policy: usize);
-}
-#[link(name = "Foundation", kind = "framework")]
-unsafe extern "C" {
-    static NSKeyValueChangeOldKey: *mut AnyObject;
-    static NSKeyValueChangeNewKey: *mut AnyObject;
-}
-#[link(name = "AppKit", kind = "framework")]
-unsafe extern "C" {
-    static NSApp: *mut AnyObject;
-}
-
-const RETAIN_NONATOMIC: usize = 1;
-static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static LAST_APPEARANCE: u8 = 0;
-
-/// Main thread, after winit has created a window (its delegate class registers lazily).
-#[doc(hidden)]
-pub fn install() {
-    if ORIGINAL.load(Ordering::Relaxed) != 0 { return; }
-    let (Some(delegate), Some(object)) = (AnyClass::get(c"RuneWindowDelegate"), AnyClass::get(c"NSObject")) else { return };
-    let selector = sel!(observeValueForKeyPath:ofObject:change:context:);
-    // SAFETY: called on the main thread after winit registers `WinitWindowDelegate`; `delegate` and `object`
-    // are valid classes, `ORIGINAL` is stored before swapping the IMP, and `observe` matches the KVO selector ABI.
-    unsafe {
-        let method = class_getInstanceMethod(delegate, selector);
-        // Only winit's own override; never NSObject's inherited implementation.
-        if method.is_null() || method == class_getInstanceMethod(object, selector) { return; }
-        ORIGINAL.store(method_getImplementation(method) as usize, Ordering::Relaxed);
-        method_setImplementation(method, observe as *const c_void);
-    }
-}
-
-unsafe fn appearance(value: *mut AnyObject) -> bool {
-    let Some(class) = AnyClass::get(c"NSAppearance") else { return false };
-    // SAFETY: `value` is checked non-null and caller guarantees it is a valid ObjC object; `class` is `NSAppearance`.
-    !value.is_null() && unsafe { msg_send![value, isKindOfClass: class] }
-}
-
-unsafe fn remember(window: *mut AnyObject, value: *mut AnyObject) {
-    // SAFETY: caller guarantees `window` and `value` are valid ObjC objects; `&LAST_APPEARANCE` is a unique static key.
-    unsafe { objc_setAssociatedObject(window, (&LAST_APPEARANCE as *const u8).cast(), value, RETAIN_NONATOMIC) }
-}
-
-unsafe extern "C" fn observe(this: *mut AnyObject, cmd: Sel, key_path: *mut AnyObject, window: *mut AnyObject, change: *mut AnyObject, context: *mut c_void) {
-    // SAFETY: set before this implementation was installed.
-    let original: Observe = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Relaxed)) };
-    let key: &AnyObject = ns_string!("effectiveAppearance");
-    let watched = !key_path.is_null() && !window.is_null() && !change.is_null()
-        // SAFETY: `key_path` is non-null and passed as an `NSString` by KVO; `key` is a valid `NSString`.
-        && unsafe { msg_send![key_path, isEqualToString: key] };
-    // SAFETY: `original` is winit's original KVO IMP with the same ABI and arguments passed by AppKit.
-    if !watched { return unsafe { original(this, cmd, key_path, window, change, context) } }
-    // SAFETY: KVO guarantees non-null `window` and `change` (`NSDictionary`) are live ObjC objects,
-    // `NSKeyValueChange*Key` are valid Foundation keys, and `patched` from `mutableCopy` is released after forwarding.
-    unsafe {
-        let old: *mut AnyObject = msg_send![change, objectForKey: NSKeyValueChangeOldKey];
-        let new: *mut AnyObject = msg_send![change, objectForKey: NSKeyValueChangeNewKey];
-        match (appearance(old), appearance(new)) {
-            (true, true) => { remember(window, new); original(this, cmd, key_path, window, change, context) }
-            (old_known, false) => if old_known { remember(window, old) },
-            (false, true) => {
-                let last = objc_getAssociatedObject(window, (&LAST_APPEARANCE as *const u8).cast());
-                let patched: *mut AnyObject = msg_send![change, mutableCopy];
-                let _: () = msg_send![patched, setObject: if last.is_null() { new } else { last }, forKey: NSKeyValueChangeOldKey];
-                remember(window, new);
-                original(this, cmd, key_path, window, patched, context);
-                let _: () = msg_send![patched, release];
-            }
-        }
-    }
-}
 
 /// Returns the existing `NSApplication` singleton on the main thread, or `None` if AppKit's
 /// global `NSApp` has not been initialized yet.
-///
-/// Checking `NSApp` before calling `NSApplication::sharedApplication` ensures queries before
-/// winit initializes its `WinitApplication` subclass never prematurely create a plain
-/// `NSApplication` (which would cause winit 0.30 to panic).
 pub(crate) fn existing_shared_app(mtm: MainThreadMarker) -> Option<Retained<NSApplication>> {
-    // SAFETY: main thread (`mtm`); `NSApp` is AppKit's global `NSApplication *`, NULL until
-    // `+[NSApplication sharedApplication]` (or winit's `WinitApplication`) initializes it.
-    let raw: *mut AnyObject = unsafe { (&raw const NSApp).read() };
-    if raw.is_null() {
+    if !winit::platform::macos::has_shared_application(mtm) {
         return None;
     }
     Some(NSApplication::sharedApplication(mtm))
