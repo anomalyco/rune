@@ -473,6 +473,7 @@ impl VulkanSwapchain {
         })
     }
 
+    pub(crate) fn device(&self) -> &Arc<VulkanDeviceShared> { &self.generation.device }
     pub fn set_present_rects(&mut self, rects: &[[i32; 4]]) { self.present_rects.set(rects); }
     #[must_use] pub const fn presents_rects(&self) -> bool { self.present_rects.supported() }
     pub fn set_next_acquire_timeout(&mut self, timeout: Option<Duration>) { self.next_acquire_timeout = timeout; }

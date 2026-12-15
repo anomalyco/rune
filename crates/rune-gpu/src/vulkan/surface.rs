@@ -464,28 +464,49 @@ impl VulkanSurface {
     }
 }
 
+fn wait_graphics_queue_idle(shared: &VulkanDeviceShared) {
+    if !shared.is_hardware_lost() {
+        let _guard = lock_unpoison(&shared.queue_lock);
+        // SAFETY: serialized via `queue_lock`; waits for queued `vkQueuePresentKHR` and submits.
+        unsafe { shared.raw.queue_wait_idle(shared.graphics_queue) }.ok();
+    }
+}
+
 impl Drop for VulkanSurface {
     fn drop(&mut self) {
-        // Take and drop the active swapchain outside the lock so it retires onto its device first.
         let old = {
             let mut slot = lock_unpoison(&self.swapchain);
             slot.take()
         };
+        let mut live_devices: Vec<Arc<VulkanDeviceShared>> = {
+            let mut devs = lock_unpoison(&self.configured_devices);
+            core::mem::take(&mut *devs)
+                .into_iter()
+                .filter_map(|weak| weak.upgrade())
+                .collect()
+        };
+        if let Some(sc) = old.as_ref() {
+            let active_dev = sc.device();
+            if !live_devices.iter().any(|d| Arc::ptr_eq(d, active_dev)) {
+                live_devices.push(Arc::clone(active_dev));
+            }
+        }
+
+        // Wait for graphics queue idle BEFORE dropping the active swapchain so
+        // `SwapchainGeneration::drop` -> `retire_at()` can never destroy the swapchain or its
+        // presentation semaphores while a queued `vkQueuePresentKHR` is still pending.
+        for dev in &live_devices {
+            wait_graphics_queue_idle(dev);
+        }
         drop(old);
 
         // Drain and destroy every retired swapchain generation associated with this surface on
         // every live configured device. When no live `VulkanSurfaceTexture` or concurrent
         // `release_retained` thread still retains an `Arc<VulkanSurfaceHandle>`, dropping
         // `self.surface_handle` immediately afterward synchronously invokes `vkDestroySurfaceKHR`.
-        let devices = {
-            let mut devs = lock_unpoison(&self.configured_devices);
-            core::mem::take(&mut *devs)
-        };
         let raw = self.surface_handle.raw;
-        for weak in devices {
-            if let Some(dev) = weak.upgrade() {
-                dev.sync.drain_surface_swapchains(&dev, raw);
-            }
+        for dev in live_devices {
+            dev.sync.drain_surface_swapchains(&dev, raw);
         }
     }
 }
