@@ -9,7 +9,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune::{Anim, Color, Cursor, El, ScrollSpec, TextStyle, TxHandler, col, el, icon, row, text};
+use rune::{Anim, Color, Cursor, El, KeyHandler, ScrollSpec, TextStyle, TxHandler, col, el, icon, row, text};
 #[cfg(test)]
 use rune::Tx;
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
@@ -176,6 +176,11 @@ pub struct Dialog {
     open: bool,
     modal: bool,
     outside: bool,
+    role: &'static str,
+    content_key: Option<String>,
+    focus_return: Option<String>,
+    modal_scope: Option<String>,
+    on_key: Option<KeyHandler>,
     width: f32,
     height: DialogHeight,
     layer_margin: f32,
@@ -240,9 +245,11 @@ impl Dialog {
         }
         let (layer_rect, clamp_bounds) = if self.movable.is_some() {
             let layer_key = crate::headless::dialog_layer_key(&self.key);
-            let panel_key = crate::headless::dialog_key(&self.key);
             let layer_rect = rune::memo::layout(&layer_key);
-            let panel_rect = rune::memo::layout(&panel_key);
+            let panel_rect = match self.content_key.as_deref() {
+                Some(panel_key) => rune::memo::layout(panel_key),
+                None => rune::memo::layout(&crate::headless::dialog_key(&self.key)),
+            };
             let bounds = layer_rect
                 .zip(panel_rect)
                 .and_then(|(lr, pr)| move_bounds(lr, pr, self.layer_margin));
@@ -440,6 +447,7 @@ impl Dialog {
         let mut dialog = crate::headless::Dialog::new(self.key)
             .open(true)
             .modal(self.modal)
+            .role(self.role)
             .click_outside(self.outside)
             .close_disabled(self.close_disabled)
             .label(self.title)
@@ -447,6 +455,18 @@ impl Dialog {
             .scrim(el().fill(k.c.scrim).token_motion(k.motion.overlay))
             .layer_box(col().padding(self.layer_margin).center())
             .content(panel);
+        if let Some(content_key) = self.content_key {
+            dialog = dialog.content_key(content_key);
+        }
+        if let Some(focus_return) = self.focus_return {
+            dialog = dialog.focus_return(focus_return);
+        }
+        if let Some(modal_scope) = self.modal_scope {
+            dialog = dialog.modal_scope(modal_scope);
+        }
+        if let Some(on_key) = self.on_key {
+            dialog = dialog.on_key_handler(on_key);
+        }
         if let Some(close) = self.close {
             dialog = dialog.on_close_handler(close);
         }
@@ -581,3 +601,7 @@ mod movable_clamp_tests;
 #[cfg(test)]
 #[path = "dialog_header_actions_tests.rs"]
 mod header_actions_tests;
+
+#[cfg(test)]
+#[path = "dialog_parity_tests.rs"]
+mod parity_tests;

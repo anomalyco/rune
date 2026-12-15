@@ -3,9 +3,9 @@
 use std::any::Any;
 use std::rc::Rc;
 
-use rune::{Color, Cursor, Direction, Drag, El, Phase, Tx, TxHandler};
+use rune::{Color, Cursor, Direction, Drag, El, KeyEvent, KeyHandler, Phase, Tx, TxHandler};
 
-use crate::IconButtonVariant;
+use crate::{IconButtonVariant, nonblank};
 
 use super::{
     DEFAULT_HEIGHT, DEFAULT_LAYER_MARGIN, DEFAULT_WIDTH, Dialog, DialogHeight, Movable, MoveFn,
@@ -16,14 +16,49 @@ use super::{
 impl Dialog {
     pub fn new(key: impl Into<String>, title: impl Into<String>) -> Self {
         Self { key: key.into(), title: title.into(), description: None, body: Vec::new(), open: false,
-            modal: true, outside: true, width: DEFAULT_WIDTH, height: DialogHeight::Fixed(DEFAULT_HEIGHT),
+            modal: true, outside: true, role: "dialog", content_key: None, focus_return: None,
+            modal_scope: None, on_key: None, width: DEFAULT_WIDTH, height: DialogHeight::Fixed(DEFAULT_HEIGHT),
             layer_margin: DEFAULT_LAYER_MARGIN, body_padded: false, body_scrollable: false, header: true,
             header_actions: Vec::new(), close_label: None, close_disabled: false, close: None,
             close_button: true, close_variant: IconButtonVariant::Ghost,
             footer: None, footer_fill: None, preserve_focus_on_body_press: true,
             movable: None, resizable: None }
     }
+    /// Creates an alert dialog keyed `key` with heading `title` (`role("alertdialog")`, modal,
+    /// and `click_outside(false)` per WAI-ARIA APG so urgent confirmations are not dismissed by an
+    /// accidental outside click). Call [`Self::click_outside`] with `true` afterward to re-enable
+    /// outside-click dismissal.
+    pub fn alert(key: impl Into<String>, title: impl Into<String>) -> Self {
+        Self::new(key, title).role("alertdialog").click_outside(false)
+    }
     pub fn open(mut self, open: bool) -> Self { self.open = open; self }
+    /// ARIA role applied to the dialog surface (`"dialog"` by default, `"alertdialog"` for
+    /// [`Self::alert`]; blank values are ignored).
+    pub fn role(mut self, role: &'static str) -> Self {
+        if !role.trim().is_empty() {
+            self.role = role;
+        }
+        self
+    }
+    /// Overrides the dialog panel element's key (defaults to `"{key}-dialog"`; blank restores the
+    /// default). Scrim and layer keys remain `"{key}-scrim"` and `"{key}-layer"`.
+    pub fn content_key(mut self, key: impl Into<String>) -> Self {
+        self.content_key = nonblank(key);
+        self
+    }
+    /// Key of the element that should receive keyboard focus when this dialog closes
+    /// ([`El::focus_return`](rune::El::focus_return)); blank values leave it unset.
+    pub fn focus_return(mut self, trigger_key: impl Into<String>) -> Self {
+        self.focus_return = nonblank(trigger_key);
+        self
+    }
+    /// Scopes a modal dialog's isolation to the container keyed `host`
+    /// ([`El::modal_scope`](rune::El::modal_scope)); blank values restore whole-window isolation.
+    /// Ignored when [`Self::modal`] is `false`.
+    pub fn modal_scope(mut self, host: impl Into<String>) -> Self {
+        self.modal_scope = nonblank(host);
+        self
+    }
     /// Whether the dialog opens as a modal (`true` by default). With `false`, it opens without a
     /// scrim or focus trap so the window behind it stays interactive, and presses outside leave
     /// it open ([`Self::click_outside`] does not apply). Escape still closes it through
@@ -510,6 +545,22 @@ impl Dialog {
     pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         // The modal vs non-modal policy is applied at build time, regardless of builder call order.
         self.close = Some(TxHandler::new(f));
+        self
+    }
+    /// Chains a keyboard handler onto the dialog panel via
+    /// [`El::chain_on_key_handler`](rune::El::chain_on_key_handler), letting the dialog handle
+    /// panel-scoped shortcuts (such as `Enter` to confirm) while allowing `Escape` dismissal to
+    /// run whenever this handler returns `false`.
+    pub fn on_key<S: 'static>(
+        self,
+        f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        self.on_key_handler(KeyHandler::new(f))
+    }
+    /// Installs a pre-erased [`KeyHandler`] chained onto the dialog panel via
+    /// [`El::chain_on_key_handler`](rune::El::chain_on_key_handler).
+    pub fn on_key_handler(mut self, handler: KeyHandler) -> Self {
+        self.on_key = Some(handler);
         self
     }
 }
