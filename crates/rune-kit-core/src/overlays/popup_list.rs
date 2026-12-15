@@ -212,6 +212,7 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
 pub(super) struct PopupListCore {
     pub(super) key: String,
     pub(super) anchor: String,
+    pub(super) anchor_rect: Option<[f32; 4]>,
     pub(super) open: bool,
     pub(super) side: Side,
     pub(super) align: Align,
@@ -238,7 +239,7 @@ pub(super) struct PopupListCore {
 impl PopupListCore {
     pub(super) fn new(key: String, anchor: String) -> Self {
         Self {
-            key, anchor, open: true, side: Side::Top, align: Align::Start, gutter: 4.0,
+            key, anchor, anchor_rect: None, open: true, side: Side::Top, align: Align::Start, gutter: 4.0,
             boundary: None, width: 260.0, max_height: 240.0, padding: 4.0, row_radius: None,
             auto_row_height: false, items: Vec::new(), rows: None, animate_filtering: false,
             active: None, empty: "No results".into(), label: None, surface: PopupSurface::default(),
@@ -347,8 +348,14 @@ impl PopupListCore {
             .flatten()
             .map(|s| if self.modal_wheel_outside { s.wheel_dismiss_below(true) } else { s });
         let key = content_key(&self.key);
-        let (anchor, side, align, gutter, boundary) =
-            (self.anchor.clone(), self.side, self.align, self.gutter, self.boundary.clone());
+        let (anchor, anchor_rect, side, align, gutter, boundary) = (
+            self.anchor.clone(),
+            self.anchor_rect,
+            self.side,
+            self.align,
+            self.gutter,
+            self.boundary.clone(),
+        );
         let (width, padding, instant, surface_cfg) =
             (self.width, self.padding, !self.animate_filtering, self.surface);
         let list = self.build_list(k, bind);
@@ -368,9 +375,15 @@ impl PopupListCore {
         if let Some(boundary) = boundary {
             placement = placement.boundary(boundary);
         }
+        let positioned = match anchor_rect {
+            Some(rect) => {
+                let el = placement.apply_rect(surface, rect);
+                if !anchor.is_empty() { el.anchored_scope(anchor) } else { el }
+            }
+            None => placement.apply(surface, &anchor),
+        };
         layer.push(
-            placement
-                .apply(surface, &anchor)
+            positioned
                 .transition(Transition::scale_anchor(0.96, anchor_origin(side, align)))
                 .token_motion(k.motion.overlay),
         );
@@ -423,9 +436,32 @@ impl<S: 'static> PopupList<S> {
             on_outside_press: None,
         }
     }
-    /// Anchor to `anchor` with explicit side, alignment and offset, as [`El::anchored`].
+    /// Anchor to the element keyed `anchor`, clearing any prior [`Self::anchor_rect`].
+    pub fn anchor(mut self, anchor: impl Into<String>) -> Self {
+        self.core.anchor = anchor.into();
+        self.core.anchor_rect = None;
+        self
+    }
+    /// Anchor to `anchor` with explicit side, alignment and offset, as [`El::anchored`], clearing
+    /// any prior [`Self::anchor_rect`].
     pub fn anchored(mut self, anchor: impl Into<String>, side: Side, align: Align, gap: f32) -> Self {
         self.core.anchor = anchor.into();
+        self.core.anchor_rect = None;
+        (self.core.side, self.core.align, self.core.gutter) = (side, align, gap);
+        self
+    }
+    /// Anchor to an explicit window-point rect `[x, y, w, h]` (such as a text caret from
+    /// `Cx::caret`) via [`El::anchored_rect_fit`](rune::El::anchored_rect_fit). Any non-empty
+    /// anchor key passed to [`Self::new`] is preserved as [`El::anchored_scope`](rune::El::anchored_scope)
+    /// so the list stays live inside enclosing modals.
+    pub fn anchor_rect(mut self, rect: [f32; 4]) -> Self {
+        self.core.anchor_rect = Some(rect);
+        self
+    }
+    /// Anchor to an explicit window-point rect `[x, y, w, h]` with explicit side, alignment, and
+    /// gap, preserving any non-empty anchor key as [`El::anchored_scope`](rune::El::anchored_scope).
+    pub fn anchored_rect(mut self, rect: [f32; 4], side: Side, align: Align, gap: f32) -> Self {
+        self.core.anchor_rect = Some(rect);
         (self.core.side, self.core.align, self.core.gutter) = (side, align, gap);
         self
     }
@@ -435,7 +471,6 @@ impl<S: 'static> PopupList<S> {
     }
     popup_surface_setters!(core.surface);
     builder_setters! {
-        [into] anchor(anchor: impl Into<String>) => core.anchor;
         [set] side(side: Side) => core.side;
         [set] align(align: Align) => core.align;
         [set] offset(gap: f32) => core.gutter;

@@ -48,17 +48,24 @@ impl RuntimeCore {
         };
         if let Some(anc) = std::iter::successors(Some(i), |&p| nodes[p].parent()).find(|&p| nodes[p].above.is_some())
             && let Some(a) = &nodes[anc].above
-            && let Some(k) = anchor_index(nodes, anc, a)
         {
             let inset_win = self.anchor_window_bounds(false);
-            let at = sticky::anchored_target(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, k, self.viewport, inset_win);
-            let b = anchor::boundary_index(nodes, anc);
-            let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
-            let bounds = anchor::anchor_bounds(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, b, self.viewport, win);
-            let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
-            let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
-            sx += f64::from(ax - nodes[anc].target[0]);
-            sy += f64::from(ay - nodes[anc].target[1]);
+            let target = if a.rect.is_some() {
+                a.explicit_target()
+            } else {
+                anchor_index(nodes, anc, a).map(|k| {
+                    sticky::anchored_target(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, k, self.viewport, inset_win)
+                })
+            };
+            if let Some(at) = target {
+                let b = anchor::boundary_index(nodes, anc);
+                let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
+                let bounds = anchor::anchor_bounds(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, b, self.viewport, win);
+                let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
+                let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
+                sx += f64::from(ax - nodes[anc].target[0]);
+                sy += f64::from(ay - nodes[anc].target[1]);
+            }
         }
         // Layout's own size, not the edges' difference, which rounds differently where it sits.
         [(f64::from(t[0]) + sx) as f32, (f64::from(t[1]) + sy) as f32, nodes[i].local.w, nodes[i].local.h]
@@ -95,10 +102,10 @@ impl RuntimeCore {
             return Some(placed);
         }
         let a = n.above.as_ref()?;
-        let j = anchor_index(nodes, i, a)?;
+        let j = if a.rect.is_some() { None } else { Some(anchor_index(nodes, i, a)?) };
         let b = anchor::boundary_index(nodes, i);
         let inset_win = self.anchor_window_bounds(false);
-        Some(anchor::resolved_placement(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, j, b, a, (n.local.w, n.local.h), self.viewport, inset_win))
+        anchor::resolved_placement(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, j, b, a, (n.local.w, n.local.h), self.viewport, inset_win)
     }
 
     /// Checks `reads` (the last view's when `None`) against `nodes` (the current frame's when
