@@ -144,7 +144,6 @@ impl Windows {
             crate::platform::macos::launch::settle();
             #[cfg(target_os = "macos")]
             crate::platform::app_icon::settle();
-            crate::cursor::os::make_pending(event_loop);
             if !event_loop.exiting() {
                 this.display_watch.poll(event_loop);
                 this.session_lock.poll(event_loop);

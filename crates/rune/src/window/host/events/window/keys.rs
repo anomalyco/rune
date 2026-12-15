@@ -273,14 +273,17 @@ impl Host {
         } else {
             crate::edit::KeyCommands::default()
         };
-        let logical = (pressed && !suppress).then(|| map_key_event(&event, self.mods)).flatten();
+        let mapped_mods = map_mods(self.mods);
+        let logical = (pressed && !suppress)
+            .then(|| crate::window::map_key_event_with_mods(&event, self.mods, mapped_mods))
+            .flatten();
         #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
         let win_menu_accel = if pressed && !suppress && !event.repeat {
             let physical = match event.physical_key {
                 winit::keyboard::PhysicalKey::Code(code) => Some(code),
                 _ => None,
             };
-            match self.menus.match_accelerator(physical, logical.as_ref(), map_mods(self.mods)) {
+            match self.menus.match_accelerator(physical, logical.as_ref(), mapped_mods) {
                 Some((run, false)) => {
                     run();
                     return;
@@ -310,7 +313,8 @@ impl Host {
             .or_else(|| crate::native_menu::hooks::take_unhandled(logical.as_ref()))
             .or_else(|| window_key_fallback(logical.as_ref(), &l.window))
             .or(macos_lookup);
-        if app.keyboard_with_commands(&event, self.mods, unhandled, suppress, commands)
+        let pre_mapped_logical = (pressed && !suppress).then_some(logical);
+        if app.keyboard_with_pre_mapped(&event, self.mods, mapped_mods, pre_mapped_logical, unhandled, suppress, commands)
             && !self.dispatch_immediate_keyboard(event_loop)
         {
             self.reset_frame_hold();

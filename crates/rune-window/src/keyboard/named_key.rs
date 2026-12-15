@@ -1,12 +1,30 @@
 //! Standard W3C UI Events named key values.
 
-/// Logical named key independent of printable character output.
-///
-/// Matches the W3C UI Events KeyboardEvent `key` specification, including `Meta`, `Hyper`,
-/// `Super`, navigation, editing, IME, media, browser, and function keys (`F1`..`F35`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
-pub enum NamedKey {
+macro_rules! define_named_keys {
+    ($($variant:ident),* $(,)?) => {
+        /// Logical named key independent of printable character output.
+        ///
+        /// Matches the W3C UI Events KeyboardEvent `key` specification, including `Meta`, `Hyper`,
+        /// `Super`, navigation, editing, IME, media, browser, and function keys (`F1`..`F35`).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[non_exhaustive]
+        pub enum NamedKey {
+            $($variant,)*
+        }
+
+        impl NamedKey {
+            /// Returns the canonical static W3C UI Events name for this key without formatting or
+            /// heap allocation (guaranteed identical to `format!("{self:?}")`).
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => stringify!($variant),)*
+                }
+            }
+        }
+    };
+}
+
+define_named_keys!(
     Alt,
     AltGraph,
     CapsLock,
@@ -313,7 +331,7 @@ pub enum NamedKey {
     F33,
     F34,
     F35,
-}
+);
 
 impl NamedKey {
     /// Returns the ASCII control/whitespace text associated with this named key, if any.

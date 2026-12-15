@@ -340,7 +340,7 @@ fn map_physical_key(key: winit::keyboard::PhysicalKey) -> PhysicalKey {
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 fn map_logical_key(key: &winit::keyboard::Key) -> LogicalKey {
     match key {
-        winit::keyboard::Key::Named(named) => LogicalKey::Named(format!("{named:?}")),
+        winit::keyboard::Key::Named(named) => LogicalKey::Named(named.name().to_owned()),
         winit::keyboard::Key::Character(s) => LogicalKey::Character(s.to_string()),
         winit::keyboard::Key::Dead(ch) => LogicalKey::Dead(*ch),
         winit::keyboard::Key::Unidentified(native) => match native {
@@ -400,15 +400,11 @@ pub(crate) fn from_winit(
     let mapped_mods = crate::window::map_mods(mods);
     match event {
         W::KeyboardInput { event, is_synthetic: false, .. } => {
-            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-            let key_without_modifiers = {
-                use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-                Some(map_logical_key(&event.key_without_modifiers()))
-            };
-            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-            let key_without_modifiers = None;
+            let unmod_ref = crate::window::key_without_modifiers_ref(event);
+            let key_without_modifiers = unmod_ref.map(map_logical_key);
             let text = crate::window::platform_text(event);
-            let consumed_mods = crate::window::consumed_mods(event, text.as_deref(), mapped_mods);
+            let consumed_mods =
+                crate::window::consumed_mods_for_key(mapped_mods, text.as_deref(), unmod_ref);
             Some(WindowEvent::Key(RawKeyEvent {
                 physical_key: map_physical_key(event.physical_key),
                 logical_key: map_logical_key(&event.logical_key),

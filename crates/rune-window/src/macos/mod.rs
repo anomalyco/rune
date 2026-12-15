@@ -39,7 +39,7 @@ pub(crate) fn build_event_loop<T: Send + 'static>(
     config: &MacOSEventLoopConfig,
 ) -> Result<EventLoop<T>, EventLoopError> {
     let inner = event_loop::MacOsEventLoop::new(config)?;
-    Ok(EventLoop::from_platform(Box::new(inner)))
+    Ok(EventLoop::from_inner(inner))
 }
 
 /// Executes `f` synchronously on the AppKit main thread.

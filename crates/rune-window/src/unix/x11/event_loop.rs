@@ -17,10 +17,9 @@ use x11rb::protocol::Event as XrbEvent;
 use x11rb::protocol::xproto::{self, ConfigureWindowAux, ConnectionExt as _, EventMask};
 
 use crate::backend::{
-    PlatformActiveLoop, PlatformDisplayHandle, PlatformEventLoop, PlatformEventLoopProxy,
-    PlatformWindow,
+    ActiveLoopBackend, DisplayBackend, EventLoopBackend, ProxyBackend,
 };
-use crate::cursor::{CustomCursor, CustomCursorSource};
+use crate::unix::{UnixActiveLoop, UnixDisplayHandle, UnixProxy, UnixWindow};
 use crate::event::{DeviceEvents, InnerSizeWriter, StartCause, WindowEvent};
 use crate::event_loop::{
     ActiveEventLoop, ApplicationHandler, ControlFlow, EventLoopClosed, EventLoopError,
@@ -47,11 +46,17 @@ struct ProxyShared<T> {
     wake_pipe: Arc<WakePipe>,
 }
 
-struct X11Proxy<T> {
+pub(crate) struct X11Proxy<T> {
     shared: Arc<ProxyShared<T>>,
 }
 
-impl<T: Send + 'static> PlatformEventLoopProxy<T> for X11Proxy<T> {
+impl<T: Send + 'static> Clone for X11Proxy<T> {
+    fn clone(&self) -> Self {
+        Self { shared: Arc::clone(&self.shared) }
+    }
+}
+
+impl<T: Send + 'static> ProxyBackend<T> for X11Proxy<T> {
     fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
         if self.shared.closed.load(Ordering::Acquire) {
             return Err(EventLoopClosed(event));
@@ -94,10 +99,14 @@ impl X11ActiveLoop {
         let root = self.xconn.default_root().root;
         self.xconn.select_xinput_events(root, 0 /* XIAllDevices */, mask);
     }
+
+    pub(crate) fn read_activation_token_from_env(&self) -> Option<ActivationToken> {
+        startup_notify::read_activation_token_env(false)
+    }
 }
 
-impl PlatformActiveLoop for X11ActiveLoop {
-    fn create_window(&self, attrs: WindowAttributes) -> Result<Box<dyn PlatformWindow>, OsError> {
+impl ActiveLoopBackend for X11ActiveLoop {
+    fn create_window(&self, attrs: WindowAttributes) -> Result<UnixWindow, OsError> {
         let inner = X11WindowInner::create(
             Arc::clone(&self.xconn),
             Arc::clone(&self.cursor_cache),
@@ -109,11 +118,7 @@ impl PlatformActiveLoop for X11ActiveLoop {
         self.windows.borrow_mut().insert(xwin, Arc::downgrade(&inner));
         self.new_window_ime_tx.send(xwin).ok();
         self.wake_pipe.wake();
-        Ok(Box::new(X11Window { inner, destroyed_tx: self.destroyed_tx.clone() }))
-    }
-
-    fn create_custom_cursor(&self, source: CustomCursorSource) -> CustomCursor {
-        CustomCursor::from_source(source)
+        Ok(UnixWindow::X11(X11Window { inner, destroyed_tx: self.destroyed_tx.clone() }))
     }
 
     fn available_monitors(&self) -> Vec<MonitorHandle> {
@@ -150,19 +155,13 @@ impl PlatformActiveLoop for X11ActiveLoop {
     }
 
     fn owned_display_handle(&self) -> OwnedDisplayHandle {
-        OwnedDisplayHandle::new(Arc::new(X11OwnedDisplay::new(Arc::clone(&self.xconn))))
+        OwnedDisplayHandle::from_inner(UnixDisplayHandle::X11(X11OwnedDisplay::new(Arc::clone(
+            &self.xconn,
+        ))))
     }
 
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         self.owned_display.display_handle()
-    }
-
-    fn is_x11(&self) -> bool {
-        true
-    }
-
-    fn read_activation_token_from_env(&self) -> Option<ActivationToken> {
-        startup_notify::read_activation_token_env(false)
     }
 }
 
@@ -247,7 +246,7 @@ impl<T: Send + 'static> X11EventLoop<T> {
     }
 
     fn make_active_loop(&self) -> ActiveEventLoop {
-        ActiveEventLoop::new(Box::new(X11ActiveLoop {
+        ActiveEventLoop::from_inner(UnixActiveLoop::X11(X11ActiveLoop {
             xconn: Arc::clone(&self.xconn),
             owned_display: X11OwnedDisplay::new(Arc::clone(&self.xconn)),
             cursor_cache: Arc::clone(&self.cursor_cache),
@@ -396,13 +395,17 @@ impl<T: Send + 'static> Drop for X11EventLoop<T> {
     }
 }
 
-impl<T: Send + 'static> PlatformEventLoop<T> for X11EventLoop<T> {
+impl<T: Send + 'static> EventLoopBackend<T> for X11EventLoop<T> {
     fn create_proxy(&self) -> EventLoopProxy<T> {
-        EventLoopProxy::new(Arc::new(X11Proxy { shared: Arc::clone(&self.proxy_shared) }))
+        EventLoopProxy::from_inner(UnixProxy::X11(X11Proxy {
+            shared: Arc::clone(&self.proxy_shared),
+        }))
     }
 
     fn owned_display_handle(&self) -> OwnedDisplayHandle {
-        OwnedDisplayHandle::new(Arc::new(X11OwnedDisplay::new(Arc::clone(&self.xconn))))
+        OwnedDisplayHandle::from_inner(UnixDisplayHandle::X11(X11OwnedDisplay::new(Arc::clone(
+            &self.xconn,
+        ))))
     }
 
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
@@ -417,12 +420,8 @@ impl<T: Send + 'static> PlatformEventLoop<T> for X11EventLoop<T> {
         self.control_flow.set(control_flow);
     }
 
-    fn is_x11(&self) -> bool {
-        true
-    }
-
-    fn run_app_dyn(
-        mut self: Box<Self>,
+    fn run_app(
+        mut self,
         app: &mut dyn ApplicationHandler<T>,
     ) -> Result<(), EventLoopError> {
         let active = self.make_active_loop();

@@ -41,9 +41,11 @@ pub(crate) fn make_standalone_window_data(window: HWND, flags: WindowFlags) -> i
     // SAFETY: `window` is a freshly created HWND on this UI thread.
     let scale_factor = dpi_to_scale_factor(unsafe { hwnd_dpi(window) });
     let mut ws = WindowState::new(&WindowAttributes::default(), scale_factor, Theme::Light, None);
-    ws.window_flags = flags;
+    ws.set_window_flags_in_place(|f| *f = flags);
+    let atomics = Arc::clone(&ws.atomics);
     let userdata = WindowData {
         window_state: Arc::new(Mutex::new(ws)),
+        atomics,
         destroyed: Arc::new(AtomicBool::new(false)),
         event_loop_runner: Rc::new(EventLoopRunner::new()),
         key_event_builder: KeyEventBuilder::default(),

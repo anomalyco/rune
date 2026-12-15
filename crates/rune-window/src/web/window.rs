@@ -13,7 +13,7 @@ use raw_window_handle::{
 };
 use web_sys::{HtmlCanvasElement, Window};
 
-use crate::backend::{PlatformWindow, PlatformWindowHandle};
+use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
 use crate::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
 use crate::event_loop::{ExternalError, NotSupportedError};
@@ -92,7 +92,7 @@ impl Drop for WebWindow {
     }
 }
 
-impl PlatformWindowHandle for WebWindow {
+impl WindowBackend for WebWindow {
     #[allow(unsafe_code)]
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         let raw = RawWindowHandle::Web(WebWindowHandle::new(self.raw_handle_id));
@@ -107,9 +107,6 @@ impl PlatformWindowHandle for WebWindow {
         // SAFETY: `WebDisplayHandle` carries no raw pointer and borrows `&self`.
         Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
-}
-
-impl PlatformWindow for WebWindow {
     fn id(&self) -> WindowId { self.id }
 
     fn scale_factor(&self) -> f64 {
@@ -287,21 +284,23 @@ impl PlatformWindow for WebWindow {
     fn primary_monitor(&self) -> Option<MonitorHandle> {
         self.current_monitor()
     }
+}
 
-    fn web_canvas(&self) -> Option<WebCanvasHandle> {
+impl WebWindow {
+    pub(crate) fn web_canvas(&self) -> Option<WebCanvasHandle> {
         self.inner().map(|i| WebCanvasHandle::new(i.raw.clone()))
     }
 
-    fn web_canvas_id(&self) -> Option<String> {
+    pub(crate) fn web_canvas_id(&self) -> Option<String> {
         let id = self.inner()?.raw.id();
         (!id.is_empty()).then_some(id)
     }
 
-    fn web_prevent_default(&self) -> bool {
+    pub(crate) fn web_prevent_default(&self) -> bool {
         self.inner().is_none_or(|i| i.canvas.borrow().prevent_default.get())
     }
 
-    fn web_set_prevent_default(&self, prevent_default: bool) {
+    pub(crate) fn web_set_prevent_default(&self, prevent_default: bool) {
         if let Some(i) = self.inner() {
             i.canvas.borrow().prevent_default.set(prevent_default);
         }

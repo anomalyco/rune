@@ -162,13 +162,13 @@ pub trait WindowExtWayland {
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
 #[inline]
 fn as_wayland_window(window: &Window) -> Option<&WaylandWindow> {
-    (window.platform() as &dyn std::any::Any).downcast_ref::<WaylandWindow>()
+    window.inner.as_wayland()
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
 #[inline]
 fn as_wayland_active_loop(event_loop: &ActiveEventLoop) -> Option<&WaylandActiveLoop> {
-    (event_loop.platform() as &dyn std::any::Any).downcast_ref::<WaylandActiveLoop>()
+    event_loop.inner.as_wayland()
 }
 
 impl WindowExtWayland for Window {
@@ -222,21 +222,35 @@ impl WindowExtWayland for Window {
         })
     }
 
-    fn xdg_toplevel(&self) -> Option<NonNull<c_void>> { self.platform().wayland_xdg_toplevel() }
-    fn xdg_surface(&self) -> Option<NonNull<c_void>> { self.platform().wayland_xdg_surface() }
-    fn wayland_window_geometry(&self) -> Option<(i32, i32, u32, u32)> { self.platform().wayland_window_geometry() }
-    fn content_corner_radius(&self) -> f32 { self.platform().wayland_content_corner_radius() }
-    fn set_content_corner_radius(&self, radius: f32) { self.platform().wayland_set_content_corner_radius(radius); }
+    fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
+        if_wayland!(as_wayland_window(self).and_then(WaylandWindow::wayland_xdg_toplevel), else None)
+    }
+    fn xdg_surface(&self) -> Option<NonNull<c_void>> {
+        if_wayland!(as_wayland_window(self).and_then(WaylandWindow::wayland_xdg_surface), else None)
+    }
+    fn wayland_window_geometry(&self) -> Option<(i32, i32, u32, u32)> {
+        if_wayland!(as_wayland_window(self).and_then(WaylandWindow::wayland_window_geometry), else None)
+    }
+    fn content_corner_radius(&self) -> f32 {
+        if_wayland!(as_wayland_window(self).map_or(0.0, WaylandWindow::wayland_content_corner_radius), else 0.0)
+    }
+    fn set_content_corner_radius(&self, radius: f32) {
+        if_wayland!(if let Some(w) = as_wayland_window(self) { w.wayland_set_content_corner_radius(radius); }, else { let _ = radius; })
+    }
 
     fn has_server_decorations(&self) -> bool {
         if_wayland!(as_wayland_window(self).is_some_and(WaylandWindow::has_server_decorations), else false)
     }
 
-    fn has_client_side_frame(&self) -> bool { self.platform().wayland_has_client_side_frame() }
-    fn wayland_wm_state(&self) -> Option<(bool, Option<[bool; 4]>, Option<u16>)> {
-        self.platform().wayland_wm_state().map(WaylandWmState::to_tuple)
+    fn has_client_side_frame(&self) -> bool {
+        if_wayland!(as_wayland_window(self).is_some_and(WaylandWindow::wayland_has_client_side_frame), else false)
     }
-    fn wayland_wm_state_info(&self) -> Option<WaylandWmState> { self.platform().wayland_wm_state() }
+    fn wayland_wm_state(&self) -> Option<(bool, Option<[bool; 4]>, Option<u16>)> {
+        self.wayland_wm_state_info().map(WaylandWmState::to_tuple)
+    }
+    fn wayland_wm_state_info(&self) -> Option<WaylandWmState> {
+        if_wayland!(as_wayland_window(self).and_then(WaylandWindow::wayland_wm_state), else None)
+    }
 }
 
 /// Wayland-specific methods on [`ActiveEventLoop`].
@@ -262,7 +276,9 @@ pub trait ActiveEventLoopExtWayland {
 }
 
 impl ActiveEventLoopExtWayland for ActiveEventLoop {
-    fn is_wayland(&self) -> bool { self.platform().is_wayland() }
+    fn is_wayland(&self) -> bool {
+        if_wayland!(as_wayland_active_loop(self).is_some(), else false)
+    }
 
     fn wayland_display_ptr(&self) -> Option<NonNull<c_void>> {
         if_wayland!(as_wayland_active_loop(self).and_then(WaylandActiveLoop::wayland_display_ptr), else None)
@@ -277,8 +293,12 @@ impl ActiveEventLoopExtWayland for ActiveEventLoop {
         as_wayland_active_loop(self).map(WaylandActiveLoop::wayland_connection)
     }
 
-    fn set_wake_on_wayland_read(&self, wake: bool) { self.platform().set_wake_on_wayland_read(wake); }
-    fn reap_closed_wayland_windows(&self) { self.platform().reap_closed_wayland_windows(); }
+    fn set_wake_on_wayland_read(&self, wake: bool) {
+        if_wayland!(if let Some(el) = as_wayland_active_loop(self) { el.set_wake_on_wayland_read(wake); }, else { let _ = wake; })
+    }
+    fn reap_closed_wayland_windows(&self) {
+        if_wayland!(if let Some(el) = as_wayland_active_loop(self) { el.reap_closed_wayland_windows(); }, else ())
+    }
 }
 
 /// Wayland-specific methods on [`EventLoop`].
@@ -290,7 +310,7 @@ pub trait EventLoopExtWayland {
 impl<T: Send + 'static> EventLoopExtWayland for EventLoop<T> {
     #[inline]
     fn is_wayland(&self) -> bool {
-        self.platform().is_wayland()
+        if_wayland!(self.inner.is_wayland(), else false)
     }
 }
 

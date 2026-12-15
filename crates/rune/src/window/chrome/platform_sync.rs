@@ -238,7 +238,7 @@ impl Win {
         if self.native.cursor_sync.on_post_resize_poll(in_live_resize) == CursorSyncAction::Apply {
             let focused = self.window.has_focus();
             self.apply_cursor_core_unchecked(rt, focused);
-            crate::cursor::os::make_pending(event_loop);
+            let _ = event_loop;
         }
     }
 

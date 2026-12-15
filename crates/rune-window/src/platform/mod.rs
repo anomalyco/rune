@@ -101,7 +101,32 @@ pub mod startup_notify {
     impl EventLoopExtStartupNotify for ActiveEventLoop {
         #[inline]
         fn read_token_from_env(&self) -> Option<ActivationToken> {
-            self.platform().read_activation_token_from_env()
+            #[cfg(all(
+                unix,
+                not(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "android",
+                    target_os = "redox",
+                )),
+                any(feature = "wayland", feature = "x11"),
+            ))]
+            {
+                self.inner.read_activation_token_from_env()
+            }
+            #[cfg(not(all(
+                unix,
+                not(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "android",
+                    target_os = "redox",
+                )),
+                any(feature = "wayland", feature = "x11"),
+            )))]
+            {
+                None
+            }
         }
     }
 
@@ -114,7 +139,20 @@ pub mod startup_notify {
     impl WindowExtStartupNotify for Window {
         #[inline]
         fn request_activation_token(&self) -> Result<AsyncRequestSerial, NotSupportedError> {
-            self.platform().request_activation_token()
+            #[cfg(all(
+                unix,
+                not(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "android",
+                    target_os = "redox",
+                )),
+                feature = "wayland",
+            ))]
+            if let Some(w) = self.inner.as_wayland() {
+                return w.request_activation_token();
+            }
+            Err(NotSupportedError::new())
         }
     }
 

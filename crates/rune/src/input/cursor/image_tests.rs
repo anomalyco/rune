@@ -164,6 +164,12 @@ fn a_macos_image_cursor_is_sized_in_points() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_resize_cursors_resolve_distinct_nscursors() {
+    crate::testing::on_main();
+}
+
+#[cfg(target_os = "macos")]
+fn macos_resize_cursors_resolve_distinct_nscursors_on_main(mtm: objc2::MainThreadMarker) {
+    let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
     let kinds = [
         Cursor::ResizeEw, Cursor::ResizeNs, Cursor::ResizeNwse, Cursor::ResizeNesw,
         Cursor::ResizeN, Cursor::ResizeE, Cursor::ResizeS, Cursor::ResizeW,
@@ -240,6 +246,12 @@ fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main(
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_wait_and_all_scroll_cursors_resolve_nscursors() {
+    crate::testing::on_main();
+}
+
+#[cfg(target_os = "macos")]
+fn macos_wait_and_all_scroll_cursors_resolve_nscursors_on_main(mtm: objc2::MainThreadMarker) {
+    let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
     for cursor in [Cursor::Wait, Cursor::AllScroll] {
         assert!(
             crate::platform::macos::cursor::resolve_ns_cursor(cursor).is_some(),
@@ -754,5 +766,7 @@ fn web_cursor_cache_encodes_rgba_to_png_blob_url_and_revokes_evicted_entries() {
 
 #[cfg(target_os = "macos")]
 crate::testing::register_main_thread_tests! {
+    macos_resize_cursors_resolve_distinct_nscursors => macos_resize_cursors_resolve_distinct_nscursors_on_main,
     macos_column_and_row_resize_cursors_resolve_distinct_nscursors => macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main,
+    macos_wait_and_all_scroll_cursors_resolve_nscursors => macos_wait_and_all_scroll_cursors_resolve_nscursors_on_main,
 }
