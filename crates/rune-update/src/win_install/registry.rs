@@ -88,7 +88,12 @@ pub fn read_display_version_under(base_key: &str, id: &str) -> Option<String> {
 
 /// Returns sibling uninstall key names in `spec`'s family installed for the current user.
 pub fn other_entries(spec: &ProductSpec) -> Vec<String> {
-    let Ok(key) = CURRENT_USER.open(UNINSTALL_KEY) else {
+    other_entries_under(UNINSTALL_KEY, spec)
+}
+
+/// Returns sibling uninstall key names in `spec`'s family under `HKCU\<base_key>`.
+pub fn other_entries_under(base_key: &str, spec: &ProductSpec) -> Vec<String> {
+    let Ok(key) = CURRENT_USER.open(base_key) else {
         return Vec::new();
     };
     let Ok(names) = key.keys() else {
@@ -101,7 +106,13 @@ pub fn other_entries(spec: &ProductSpec) -> Vec<String> {
 
 /// Returns `true` when any uninstall entry in `spec`'s family points its `InstallLocation` at `root`.
 pub fn entry_at(spec: &ProductSpec, root: &Path) -> bool {
-    let Ok(key) = CURRENT_USER.open(UNINSTALL_KEY) else {
+    entry_at_under(UNINSTALL_KEY, spec, root)
+}
+
+/// Returns `true` when any uninstall entry in `spec`'s family under `HKCU\<base_key>` points its
+/// `InstallLocation` at `root`.
+pub fn entry_at_under(base_key: &str, spec: &ProductSpec, root: &Path) -> bool {
+    let Ok(key) = CURRENT_USER.open(base_key) else {
         return false;
     };
     let Ok(names) = key.keys() else {
@@ -197,61 +208,34 @@ pub fn remove_entry_under(base_key: &str, id: &str) -> Option<String> {
 
 /// Registers `scheme://` under `HKCU\Software\Classes\<scheme>` pointing at `exe`.
 pub fn write_scheme(scheme: &str, name: &str, exe: &Path) -> Result<(), String> {
-    let exe = exe.to_string_lossy();
-    let key = CURRENT_USER
-        .create(format!(r"Software\Classes\{scheme}"))
-        .map_err(|e| format!("{scheme}: {e}"))?;
-    let err = |e: windows::core::Error| format!("{scheme}: {e}");
-    key.set_string("", format!("URL:{name}")).map_err(err)?;
-    key.set_string("URL Protocol", "").map_err(err)?;
-    key.create("DefaultIcon")
-        .and_then(|k| k.set_string("", format!("\"{exe}\",0")))
-        .map_err(err)?;
-    key.create(r"shell\open\command")
-        .and_then(|k| k.set_string("", format!("\"{exe}\" \"%1\"")))
-        .map_err(err)?;
-    Ok(())
+    super::assoc::write_scheme_under(super::assoc::CLASSES_KEY, scheme, name, exe)
 }
 
 /// Reads `shell\open\command` when `scheme` is registered as a `URL Protocol`.
 pub fn scheme_command(scheme: &str) -> Option<String> {
-    let key = CURRENT_USER
-        .open(format!(r"Software\Classes\{scheme}"))
-        .ok()?;
-    key.get_string("URL Protocol").ok()?;
-    key.open(r"shell\open\command")
-        .and_then(|k| k.get_string(""))
-        .ok()
+    super::assoc::scheme_command_under(super::assoc::CLASSES_KEY, scheme)
 }
 
 /// Removes `HKCU\Software\Classes\<scheme>` only if its command points into `root`.
 pub fn remove_scheme_if_ours(scheme: &str, root: &Path) -> Option<String> {
-    let path = format!(r"Software\Classes\{scheme}");
-    let command = CURRENT_USER
-        .open(format!(r"{path}\shell\open\command"))
-        .ok()?
-        .get_string("")
-        .ok()?;
-    let root = root.to_string_lossy().trim_end_matches('\\').to_lowercase();
-    if !command
-        .to_lowercase()
-        .trim_start_matches('"')
-        .strip_prefix(root.as_str())
-        .is_some_and(|rest| rest.starts_with('\\'))
-    {
-        return None;
-    }
-    CURRENT_USER
-        .remove_tree(&path)
-        .ok()
-        .map(|()| format!(r"removed HKCU\{path}"))
+    super::assoc::remove_scheme_if_ours_under(super::assoc::CLASSES_KEY, scheme, root)
 }
 
 /// Registers `AppUserModelId\<app_id>` and `CLSID\<toast_activator>\LocalServer32`.
 pub fn write_identity(spec: &ProductSpec, root: &Path) -> Result<(), String> {
+    write_identity_under(super::assoc::CLASSES_KEY, spec, root)
+}
+
+/// Registers `AppUserModelId\<app_id>` and `CLSID\<toast_activator>\LocalServer32` under
+/// `HKCU\<classes_base>`.
+pub fn write_identity_under(
+    classes_base: &str,
+    spec: &ProductSpec,
+    root: &Path,
+) -> Result<(), String> {
     let clsid = spec.toast_activator();
     let key = CURRENT_USER
-        .create(identity_key(spec))
+        .create(identity_key_under(classes_base, spec))
         .map_err(|e| format!("notification identity: {e}"))?;
     key.set_string("DisplayName", &spec.name)
         .map_err(|e| format!("notification identity name: {e}"))?;
@@ -267,32 +251,44 @@ pub fn write_identity(spec: &ProductSpec, root: &Path) -> Result<(), String> {
     let exe = root.join(&spec.exe);
     let exe = exe.to_string_lossy();
     CURRENT_USER
-        .create(format!(r"Software\Classes\CLSID\{clsid}\LocalServer32"))
+        .create(format!(r"{classes_base}\CLSID\{clsid}\LocalServer32"))
         .and_then(|k| k.set_string("", format!("\"{exe}\" --toast-activated")))
         .map_err(|e| format!("notification activator server: {e}"))?;
     Ok(())
 }
 
-fn identity_key(spec: &ProductSpec) -> String {
-    format!(r"Software\Classes\AppUserModelId\{}", spec.app_id)
+fn identity_key_under(classes_base: &str, spec: &ProductSpec) -> String {
+    format!(r"{classes_base}\AppUserModelId\{}", spec.app_id)
 }
 
-fn clsid_key(spec: &ProductSpec) -> String {
-    format!(r"Software\Classes\CLSID\{}", spec.toast_activator())
+fn clsid_key_under(classes_base: &str, spec: &ProductSpec) -> String {
+    format!(r"{classes_base}\CLSID\{}", spec.toast_activator())
 }
 
 /// Removes the toast notification identity, COM activator CLSID, and Windows notification settings.
 pub fn remove_identity(spec: &ProductSpec) -> Vec<String> {
-    [
-        identity_key(spec),
-        clsid_key(spec),
-        format!(
+    remove_identity_under(super::assoc::CLASSES_KEY, spec, true)
+}
+
+/// Removes toast notification identity and COM activator CLSID under `HKCU\<classes_base>` (and
+/// Windows notification settings when `clear_notifications_key` is `true`).
+pub fn remove_identity_under(
+    classes_base: &str,
+    spec: &ProductSpec,
+    clear_notifications_key: bool,
+) -> Vec<String> {
+    let mut keys = vec![
+        identity_key_under(classes_base, spec),
+        clsid_key_under(classes_base, spec),
+    ];
+    if clear_notifications_key {
+        keys.push(format!(
             r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\{}",
             spec.app_id
-        ),
-    ]
-    .into_iter()
-    .filter(|key| CURRENT_USER.open(key).is_ok() && CURRENT_USER.remove_tree(key).is_ok())
-    .map(|key| format!(r"removed HKCU\{key}"))
-    .collect()
+        ));
+    }
+    keys.into_iter()
+        .filter(|key| CURRENT_USER.open(key).is_ok() && CURRENT_USER.remove_tree(key).is_ok())
+        .map(|key| format!(r"removed HKCU\{key}"))
+        .collect()
 }

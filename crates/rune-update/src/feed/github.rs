@@ -203,6 +203,45 @@ impl GitHubReleasesFeed {
             rollout_percent: 100,
         })))
     }
+    fn external_artifact_url_rest_api(
+        &self,
+        api_base: &str,
+        token: Option<&str>,
+        manifest_asset: &str,
+        ctx: &CheckCtx<'_>,
+        target_slug: &str,
+    ) -> Option<String> {
+        let api_url = format!(
+            "{api_base}/repos/{}/{}/releases/latest",
+            self.owner, self.repo
+        );
+        let body = if let Some(cached) = ctx.cache.and_then(|c| c.get(&api_url)) {
+            cached.body
+        } else {
+            let mut headers = vec![
+                (
+                    "Accept".to_owned(),
+                    "application/vnd.github+json".to_owned(),
+                ),
+                ("User-Agent".to_owned(), "rune-update/0.1".to_owned()),
+            ];
+            if let Some(tok) = token.filter(|t| !t.is_empty()) {
+                headers.push(("Authorization".to_owned(), format!("Bearer {tok}")));
+            }
+            ctx.fetch_manifest_cached(&api_url, &headers).ok()?.body
+        };
+        let rel: Value = serde_json::from_str(&body).ok()?;
+        let assets = rel.get("assets")?.as_array()?;
+        let asset = assets
+            .iter()
+            .find(|a| a.get("name").and_then(Value::as_str) == Some(manifest_asset))?;
+        let raw_dl = asset.get("browser_download_url")?.as_str()?;
+        let dl_url = resolve_asset_url(&api_url, raw_dl, false).ok()?;
+        let feed = StaticJsonFeed::new(dl_url)
+            .with_id(self.id.clone())
+            .with_version_policy(self.version_policy);
+        feed.external_artifact_url(ctx, target_slug)
+    }
 }
 
 impl Feed for GitHubReleasesFeed {
@@ -227,6 +266,32 @@ impl Feed for GitHubReleasesFeed {
                 token,
                 manifest_asset,
             } => self.check_rest_api(api_base, token.as_deref(), manifest_asset, ctx),
+        }
+    }
+
+    fn external_artifact_url(&self, ctx: &CheckCtx<'_>, target_slug: &str) -> Option<String> {
+        match &self.mode {
+            GitHubMode::LatestDownload { asset_name } => {
+                let url = format!(
+                    "{}/{}/{}/releases/latest/download/{}",
+                    self.web_base, self.owner, self.repo, asset_name
+                );
+                let feed = StaticJsonFeed::new(url)
+                    .with_id(self.id.clone())
+                    .with_version_policy(self.version_policy);
+                feed.external_artifact_url(ctx, target_slug)
+            }
+            GitHubMode::RestApi {
+                api_base,
+                token,
+                manifest_asset,
+            } => self.external_artifact_url_rest_api(
+                api_base,
+                token.as_deref(),
+                manifest_asset,
+                ctx,
+                target_slug,
+            ),
         }
     }
 }
