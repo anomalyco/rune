@@ -693,13 +693,15 @@ impl Renderer {
         let Some(c) = cache::for_device(device) else {
             return false;
         };
+        let format = self.format;
+        let layer_format = self.layer_format();
         let built = self.built_effects();
         let has_blur_atlas = self.layers.blur_atlas.pipelines.is_some();
         harvest_retained_effects_into(
             &c.windfoil_coordinator,
             &mut self.effect_warm,
-            self.format,
-            self.layer_format(),
+            format,
+            layer_format,
             built,
             has_blur_atlas,
         )
