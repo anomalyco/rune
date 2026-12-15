@@ -9,7 +9,7 @@
 //! macOS menu bar takes the new names at the next [`AppHandle::set_menu`].
 //!
 //! [`AppHandle::set_menu`]: crate::AppHandle::set_menu
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Something Rune names on screen.
@@ -195,11 +195,18 @@ pub enum Label<'a> {
     /// A code gutter fold button when expanded, for 1-based `line`
     /// (English: `"Collapse fold at line {line}"`).
     CollapseFold(usize),
+    /// The web hidden text input's fallback accessible name when a focused text field has no
+    /// label or placeholder of its own (English: `"Text input"`).
+    TextInput,
+    /// The web hidden password input's fallback accessible name when a focused secure field has no
+    /// label or placeholder of its own (English: `"Password input"`).
+    PasswordInput,
 }
 
 type Namer = Arc<dyn Fn(Label<'_>) -> Option<String> + Send + Sync>;
 
 static NAMER: RwLock<Option<Namer>> = RwLock::new(None);
+static EPOCH: AtomicU64 = AtomicU64::new(0);
 static LOCALE: RwLock<Option<String>> = RwLock::new(None);
 static RTL: AtomicBool = AtomicBool::new(false);
 
@@ -210,9 +217,17 @@ pub fn set_labels(names: impl Fn(Label<'_>) -> Option<String> + Send + Sync + 's
         let Ok(mut namer) = NAMER.write() else {
             return;
         };
-        namer.replace(next)
+        let old = namer.replace(next);
+        EPOCH.fetch_add(1, Ordering::Release);
+        old
     };
     drop(old);
+}
+
+/// Monotonic counter bumped whenever [`set_labels`] replaces the label namer.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn epoch() -> u64 {
+    EPOCH.load(Ordering::Acquire)
 }
 
 /// The language the app's labels are in, as a BCP 47 tag (`de`, `zh-Hant`). Rune names the
@@ -324,6 +339,8 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::MatchCount(current, total) => format!("{current} of {total}"),
         Label::ExpandFold(line) => format!("Expand fold at line {line}"),
         Label::CollapseFold(line) => format!("Collapse fold at line {line}"),
+        Label::TextInput => "Text input".into(),
+        Label::PasswordInput => "Password input".into(),
     }
 }
 
@@ -341,7 +358,9 @@ impl Drop for LabelsGuard {
             let Ok(mut namer) = NAMER.write() else {
                 return;
             };
-            std::mem::replace(&mut *namer, prev)
+            let old = std::mem::replace(&mut *namer, prev);
+            EPOCH.fetch_add(1, Ordering::Release);
+            old
         };
         drop(old);
     }

@@ -473,6 +473,8 @@ const FAST_HOVER = 7;
 const FAST_SCROLL = 8;
 const FAST_TOUCH_HANDLE_DRAG = 9;
 const FAST_TOUCH_HOLD_CONFIRM = 10;
+const DEFAULT_TEXT_INPUT_LABEL = 'Text input';
+const DEFAULT_PASSWORD_INPUT_LABEL = 'Password input';
 
 export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 'data-testid', automation = false, clickThroughEmpty = false, preserveHostFocus = false, fastCallback = null) {
     const instanceId = nextBridgeId++;
@@ -486,18 +488,18 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     form.setAttribute('autocomplete', 'on');
     form.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;margin:0;padding:0;border:0;overflow:visible;pointer-events:none;';
     const textarea = document.createElement('textarea');
-    textarea.setAttribute('aria-label', 'Text input');
+    textarea.setAttribute('aria-label', DEFAULT_TEXT_INPUT_LABEL);
     textarea.setAttribute('autocapitalize', 'sentences');
     // It is 1 px wide: wrapped, its every character would be a line to a screen reader reading by
     // line. Unwrapped, a line is what a line break ends.
     textarea.wrap = 'off';
     const input = document.createElement('input');
     input.type = 'text';
-    input.setAttribute('aria-label', 'Text input');
+    input.setAttribute('aria-label', DEFAULT_TEXT_INPUT_LABEL);
     input.setAttribute('autocapitalize', 'sentences');
     const password = document.createElement('input');
     password.type = 'password';
-    password.setAttribute('aria-label', 'Password input');
+    password.setAttribute('aria-label', DEFAULT_PASSWORD_INPUT_LABEL);
     password.autocomplete = 'current-password';
     password.setAttribute('autocomplete', 'current-password');
     password.setAttribute('autocorrect', 'off');
@@ -540,7 +542,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
         document.body.append(a11y);
     }
-    const h = { instanceId, canvas, form, textarea, input, password, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
+    const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', enterKeyHint: '', autofill: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
         selection: null, copyText: '', composing: false, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, shift: false, modBits: 0, listeners: [], syncing: false, disposed: false,
@@ -4852,7 +4854,25 @@ function applyA11yItem(h, el, item, tag, origin) {
     return container;
 }
 
+function applyFieldLabelDefaults(h, fl) {
+    if (!Array.isArray(fl) || fl.length < 2) return;
+    const nextText = typeof fl[0] === 'string' && fl[0] ? fl[0] : DEFAULT_TEXT_INPUT_LABEL;
+    const nextPassword = typeof fl[1] === 'string' && fl[1] ? fl[1] : DEFAULT_PASSWORD_INPUT_LABEL;
+    const prevText = h.textInputLabel;
+    const prevPassword = h.passwordInputLabel;
+    if (nextText !== prevText) {
+        h.textInputLabel = nextText;
+        if (h.textarea.getAttribute('aria-label') === prevText) h.textarea.setAttribute('aria-label', nextText);
+        if (h.input.getAttribute('aria-label') === prevText) h.input.setAttribute('aria-label', nextText);
+    }
+    if (nextPassword !== prevPassword) {
+        h.passwordInputLabel = nextPassword;
+        if (h.password.getAttribute('aria-label') === prevPassword) h.password.setAttribute('aria-label', nextPassword);
+    }
+}
+
 function syncA11yPatch(h, patch) {
+    if (Array.isArray(patch.fl)) applyFieldLabelDefaults(h, patch.fl);
     if (patch.dir !== undefined) {
         if (patch.dir) {
             if (h.a11y.getAttribute('dir') !== patch.dir) h.a11y.setAttribute('dir', patch.dir);
@@ -5149,6 +5169,7 @@ function syncFieldA11y(field, f, defaultLabel, testIdAttr) {
 export function focusA11y(h, json) {
     if (h.disposed || h.page) return;
     const f = json ? JSON.parse(json) : null;
+    if (f && Array.isArray(f.fl)) applyFieldLabelDefaults(h, f.fl);
     if (!h.focusProxies) {
         const container = document.createElement('div');
         container.id = `rune-focus-container-${h.instanceId}`;
@@ -5209,9 +5230,9 @@ export function focusA11y(h, json) {
         h.focusOwner = null;
         syncFocusWrappers(h, null);
         for (const p of h.focusProxies) clearFocusProxy(p);
-        syncFieldA11y(h.textarea, null, 'Text input', h.testIdAttr);
-        syncFieldA11y(h.input, null, 'Text input', h.testIdAttr);
-        syncFieldA11y(h.password, null, 'Password input', h.testIdAttr);
+        syncFieldA11y(h.textarea, null, h.textInputLabel, h.testIdAttr);
+        syncFieldA11y(h.input, null, h.textInputLabel, h.testIdAttr);
+        syncFieldA11y(h.password, null, h.passwordInputLabel, h.testIdAttr);
         clearMirrorSelection(h);
         return;
     }
@@ -5229,17 +5250,17 @@ export function focusA11y(h, json) {
         syncFocusWrappers(h, null);
         for (const p of h.focusProxies) clearFocusProxy(p);
         if (h.automation && activeAutoTextbox(h)) {
-            syncFieldA11y(h.textarea, null, 'Text input', h.testIdAttr);
-            syncFieldA11y(h.input, null, 'Text input', h.testIdAttr);
-            syncFieldA11y(h.password, null, 'Password input', h.testIdAttr);
+            syncFieldA11y(h.textarea, null, h.textInputLabel, h.testIdAttr);
+            syncFieldA11y(h.input, null, h.textInputLabel, h.testIdAttr);
+            syncFieldA11y(h.password, null, h.passwordInputLabel, h.testIdAttr);
         } else if (f.sec) {
-            syncFieldA11y(h.password, f, 'Password input', h.testIdAttr);
-            syncFieldA11y(h.textarea, null, 'Text input', h.testIdAttr);
-            syncFieldA11y(h.input, null, 'Text input', h.testIdAttr);
+            syncFieldA11y(h.password, f, h.passwordInputLabel, h.testIdAttr);
+            syncFieldA11y(h.textarea, null, h.textInputLabel, h.testIdAttr);
+            syncFieldA11y(h.input, null, h.textInputLabel, h.testIdAttr);
         } else {
-            syncFieldA11y(activeText, f, 'Text input', h.testIdAttr);
-            syncFieldA11y(activeText === h.input ? h.textarea : h.input, null, 'Text input', h.testIdAttr);
-            syncFieldA11y(h.password, null, 'Password input', h.testIdAttr);
+            syncFieldA11y(activeText, f, h.textInputLabel, h.testIdAttr);
+            syncFieldA11y(activeText === h.input ? h.textarea : h.input, null, h.textInputLabel, h.testIdAttr);
+            syncFieldA11y(h.password, null, h.passwordInputLabel, h.testIdAttr);
         }
         clearMirrorSelection(h);
         return;
@@ -5256,10 +5277,10 @@ export function focusA11y(h, json) {
         setFocusProxyRect(h.focusProxies[h.focusTurn], f.r);
         return;
     }
-    syncFieldA11y(h.password, null, 'Password input', h.testIdAttr);
-    syncFieldA11y(activeText === h.input ? h.textarea : h.input, null, 'Text input', h.testIdAttr);
+    syncFieldA11y(h.password, null, h.passwordInputLabel, h.testIdAttr);
+    syncFieldA11y(activeText === h.input ? h.textarea : h.input, null, h.textInputLabel, h.testIdAttr);
     activeText.removeAttribute('aria-keyshortcuts');
-    activeText.setAttribute('aria-label', fieldOwns && f.f ? f.f : 'Text input');
+    activeText.setAttribute('aria-label', fieldOwns && f.f ? f.f : h.textInputLabel);
     if (f.fti) {
         if (activeText.getAttribute(h.testIdAttr) !== f.fti) activeText.setAttribute(h.testIdAttr, f.fti);
     } else if (activeText.getAttribute(h.testIdAttr) !== null) {

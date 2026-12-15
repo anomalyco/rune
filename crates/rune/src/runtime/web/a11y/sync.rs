@@ -302,6 +302,7 @@ impl RuntimeCore {
             || mirror.positioned_digest != pd
             || mirror.root_dir != Some(root_dir)
             || mirror.root_lang != root_lang
+            || mirror.labels_epoch != crate::labels::epoch()
             || mirror.focused_path != focused
             || follow
     }
@@ -394,15 +395,23 @@ impl RuntimeCore {
             non_virtual_commits: self.commit.non_virtual_commits,
             scroll_digest: sd,
         });
+        let labels_epoch = crate::labels::epoch();
         let root_dir = self.web_a11y_root_dir();
         let root_lang = self.web_a11y_root_lang();
         mirror.root_dir = Some(root_dir);
         mirror.root_lang = root_lang;
+        mirror.labels_epoch = labels_epoch;
         self.kbd.focus.path().unwrap_or_default().clone_into(&mut mirror.focused_path);
         mirror.built = true;
         let items = self.web_a11y_items();
         let lang_str = root_lang.map(|l| l.to_string());
-        let patch = mirror.patch.diff_owned_with_root(items, root_dir, lang_str.as_deref())?;
+        let (text_label, password_label) = super::patch::resolved_field_labels();
+        let patch = mirror.patch.diff_owned_with_root(
+            items,
+            root_dir,
+            lang_str.as_deref(),
+            (&text_label, &password_label),
+        )?;
         mirror.patch_json = serde_json::to_string(&patch).unwrap_or_else(|_| r#"{"p":1}"#.into());
         Some(&mirror.patch_json)
     }

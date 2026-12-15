@@ -6,7 +6,9 @@ use std::hash::{Hash, Hasher};
 
 use serde_json::{Value, json};
 
-use super::patch::clean_zero;
+use super::patch::{
+    DEFAULT_PASSWORD_INPUT_LABEL, DEFAULT_TEXT_INPUT_LABEL, clean_zero, resolved_field_labels,
+};
 use super::text::{clean_slice_for, link_description};
 use super::{A11yMirror, CheckedAttr, RuntimeCore, checked_attr, checked_str, clean_slice, finite_range, round1};
 use crate::a11y::roles;
@@ -165,9 +167,11 @@ impl RuntimeCore {
         let rect = focused.map_or([0.0; 4], |(_, _, target, inline_link, _)| {
             self.web_focus_rect(target, inline_link)
         });
+        let labels_epoch = crate::labels::epoch();
         let at = (
             self.commit.commits,
             self.frame.live_text_gen,
+            labels_epoch,
             self.kbd.focus.path().unwrap_or_default().to_owned(),
             link_focus,
             self.web_caret_selection_digest(),
@@ -175,6 +179,8 @@ impl RuntimeCore {
         );
         if mirror.focus_at == at { return None; }
         mirror.focus_at = at;
+        let patch_sent_fl = mirror.patch.has_sent_field_labels();
+        let mut focus_sent_fl = mirror.focus_sent_fl;
         let next = focused.map(|(i, active, _, inline_link, text_owner)| match active {
             Some(row) => {
                 let mut item = self.web_focus_item(row, None, rect);
@@ -194,23 +200,47 @@ impl RuntimeCore {
                         o.insert("fti".into(), json!(ti));
                     }
                     self.web_attach_caret_selection(i, o);
+                    if text_owner {
+                        Self::web_attach_field_labels(patch_sent_fl, &mut focus_sent_fl, o);
+                    }
                 }
                 item.to_string()
             }
             None => {
                 let mut item = self.web_focus_item(i, inline_link, rect);
-                if text_owner
-                    && let Some(o) = item.as_object_mut()
-                    && o.get("o").and_then(Value::as_str) != Some("textbox")
-                {
-                    o.insert("te".into(), json!(true));
+                if let Some(o) = item.as_object_mut() {
+                    let is_textbox = o.get("o").and_then(Value::as_str) == Some("textbox");
+                    if text_owner && !is_textbox {
+                        o.insert("te".into(), json!(true));
+                    }
+                    let is_secure = o.get("sec").and_then(Value::as_bool) == Some(true);
+                    if is_textbox || is_secure || text_owner {
+                        Self::web_attach_field_labels(patch_sent_fl, &mut focus_sent_fl, o);
+                    }
                 }
                 item.to_string()
             }
         }).unwrap_or_default();
+        mirror.focus_sent_fl = focus_sent_fl;
         if mirror.focus_json == next { return None; }
         mirror.focus_json = next;
         Some(&mirror.focus_json)
+    }
+
+    fn web_attach_field_labels(
+        patch_sent_fl: bool,
+        focus_sent_fl: &mut bool,
+        o: &mut serde_json::Map<String, Value>,
+    ) {
+        let (text, password) = resolved_field_labels();
+        if text != DEFAULT_TEXT_INPUT_LABEL
+            || password != DEFAULT_PASSWORD_INPUT_LABEL
+            || patch_sent_fl
+            || *focus_sent_fl
+        {
+            *focus_sent_fl = true;
+            o.insert("fl".into(), json!([text.as_ref(), password.as_ref()]));
+        }
     }
 
     fn web_focus_item(&self, i: usize, inline_link: Option<usize>, rect: [f32; 4]) -> Value {

@@ -16,6 +16,26 @@ use super::round1;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::runtime::HashMap;
 
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) const DEFAULT_TEXT_INPUT_LABEL: &str = "Text input";
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) const DEFAULT_PASSWORD_INPUT_LABEL: &str = "Password input";
+
+/// Resolves the localized fallback labels for the web bridge's hidden text and password inputs,
+/// borrowing static English defaults with zero allocations when unset or blank.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) fn resolved_field_labels() -> (Cow<'static, str>, Cow<'static, str>) {
+    let text = crate::labels::named(crate::Label::TextInput)
+        .filter(|s| !s.trim().is_empty())
+        .map(Cow::Owned)
+        .unwrap_or(Cow::Borrowed(DEFAULT_TEXT_INPUT_LABEL));
+    let password = crate::labels::named(crate::Label::PasswordInput)
+        .filter(|s| !s.trim().is_empty())
+        .map(Cow::Owned)
+        .unwrap_or(Cow::Borrowed(DEFAULT_PASSWORD_INPUT_LABEL));
+    (text, password)
+}
+
 #[inline]
 pub(super) fn clean_zero(v: f32) -> f32 {
     if v == 0.0 { 0.0 } else { v }
@@ -231,27 +251,34 @@ pub(crate) struct PatchState {
     orders: HashMap<String, OrderEntry>,
     root_dir: Option<&'static str>,
     root_lang: Option<String>,
+    field_labels: Option<(String, String)>,
     scratch: DiffScratch,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
 impl PatchState {
+    pub(super) fn has_sent_field_labels(&self) -> bool {
+        self.field_labels.is_some()
+    }
+
     /// Diffs `items` against the previously sent state through the exact production `diff_owned`
     /// path and updates the cache. Returns `None` when nothing changed.
     #[cfg(test)]
     pub(crate) fn diff(&mut self, items: &[A11yItem]) -> Option<Value> {
-        self.diff_owned(items.to_vec(), None, None)
+        self.diff_owned(items.to_vec(), None, None, None)
     }
 
-    /// Diffs owned `items` together with the mirror root's `dir` and optional BCP 47 `lang`,
-    /// moving changed items directly into the cache without cloning unchanged or changed entries.
+    /// Diffs owned `items` together with the mirror root's `dir`, optional BCP 47 `lang`, and
+    /// hidden input fallback labels, moving changed items directly into the cache without cloning
+    /// unchanged or changed entries.
     pub(crate) fn diff_owned_with_root(
         &mut self,
         items: Vec<A11yItem>,
         root_dir: &'static str,
         root_lang: Option<&str>,
+        field_labels: (&str, &str),
     ) -> Option<Value> {
-        self.diff_owned(items, Some(root_dir), Some(root_lang))
+        self.diff_owned(items, Some(root_dir), Some(root_lang), Some(field_labels))
     }
 
     fn prepare_scratch(&mut self, items: &[A11yItem]) -> u64 {
@@ -298,6 +325,7 @@ impl PatchState {
         items: Vec<A11yItem>,
         next_root_dir: Option<&'static str>,
         next_root_lang: Option<Option<&str>>,
+        next_field_labels: Option<(&str, &str)>,
     ) -> Option<Value> {
         let epoch = self.prepare_scratch(&items);
         {
@@ -370,7 +398,7 @@ impl PatchState {
             }
         }
 
-        self.finish_diff(epoch, next_root_dir, next_root_lang)
+        self.finish_diff(epoch, next_root_dir, next_root_lang, next_field_labels)
     }
 
     fn finish_diff(
@@ -378,6 +406,7 @@ impl PatchState {
         epoch: u64,
         next_root_dir: Option<&'static str>,
         next_root_lang: Option<Option<&str>>,
+        next_field_labels: Option<(&str, &str)>,
     ) -> Option<Value> {
         let mut removed: Vec<String> = Vec::new();
         self.sent.retain(|k, entry| {
@@ -445,8 +474,22 @@ impl PatchState {
         {
             self.root_lang = lang.map(str::to_owned);
         }
+        let cur_fl = match self.field_labels.as_ref() {
+            Some((text, password)) => (text.as_str(), password.as_str()),
+            None => (DEFAULT_TEXT_INPUT_LABEL, DEFAULT_PASSWORD_INPUT_LABEL),
+        };
+        let fl_changed = next_field_labels.is_some_and(|next| next != cur_fl);
+        if fl_changed && let Some((text, password)) = next_field_labels {
+            self.field_labels = Some((text.to_owned(), password.to_owned()));
+        }
 
-        if removed.is_empty() && upserts.is_empty() && changed_orders.is_empty() && !dir_changed && !lang_changed {
+        if removed.is_empty()
+            && upserts.is_empty()
+            && changed_orders.is_empty()
+            && !dir_changed
+            && !lang_changed
+            && !fl_changed
+        {
             return None;
         }
         let mut patch = serde_json::Map::new();
@@ -456,6 +499,9 @@ impl PatchState {
         }
         if lang_changed && let Some(lang) = next_root_lang {
             patch.insert("lang".into(), json!(lang.unwrap_or("")));
+        }
+        if fl_changed && let Some((text, password)) = next_field_labels {
+            patch.insert("fl".into(), json!([text, password]));
         }
         if !removed.is_empty() {
             patch.insert("d".into(), json!(removed));
