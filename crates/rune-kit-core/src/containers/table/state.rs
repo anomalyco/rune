@@ -419,7 +419,9 @@ impl TableState {
     pub fn is_selected(&self, id: &str) -> bool { self.selected.contains(id) }
     /// The keyboard cursor's row.
     pub fn cursor(&self) -> Option<&str> { self.cursor.as_deref() }
-    /// Selects `id` alone and puts the cursor on it.
+    /// The multi-select range anchor row, used when extending selection with `Shift`.
+    pub fn anchor(&self) -> Option<&str> { self.anchor.as_deref() }
+    /// Selects `id` alone and puts the cursor and range anchor on it.
     pub fn select(&mut self, id: impl Into<String>) {
         let id = id.into();
         self.selected.clear();
@@ -427,7 +429,39 @@ impl TableState {
         self.cursor = Some(id.clone());
         self.anchor = Some(id);
     }
+    /// Clears the selected rows while retaining [`Self::cursor`] and [`Self::anchor`].
+    ///
+    /// Use [`Self::reset_selection`] to also clear the cursor and range anchor without losing
+    /// column widths, order, visibility, sort, or scroll state, or [`Self::clear_cursor`] /
+    /// [`Self::clear_anchor`] to clear them individually.
     pub fn clear_selection(&mut self) { self.selected.clear(); }
+    /// Clears the keyboard cursor (and its row-index hint) without changing selected rows,
+    /// [`Self::anchor`], or column and scroll state.
+    ///
+    /// See [`Self::reset_selection`] to clear selection, cursor, and range anchor together.
+    pub fn clear_cursor(&mut self) {
+        self.cursor = None;
+        self.cursor_hint.set(0);
+    }
+    /// Clears the multi-select range anchor (and its row-index hint) so the next `Shift`-extended
+    /// click or key move anchors on its target row, without changing selected rows,
+    /// [`Self::cursor`], or column and scroll state.
+    ///
+    /// See [`Self::reset_selection`] to clear selection, cursor, and range anchor together.
+    pub fn clear_anchor(&mut self) {
+        self.anchor = None;
+        self.anchor_hint.set(0);
+    }
+    /// Clears all selected rows, [`Self::cursor`], and [`Self::anchor`] (including their row-index
+    /// hints) while preserving column widths, order, visibility, sort, and scroll/layout state.
+    ///
+    /// Unlike [`Self::clear_selection`], this also removes the keyboard cursor outline, clears
+    /// `aria-activedescendant`, and drops any stale `Shift`-range anchor.
+    pub fn reset_selection(&mut self) {
+        self.selected.clear();
+        self.clear_cursor();
+        self.clear_anchor();
+    }
     /// Selects `id` and scrolls its row into view.
     pub fn reveal(&mut self, id: impl Into<String>, tx: &mut Tx) {
         let id = id.into();
@@ -528,7 +562,7 @@ impl TableState {
                     self.anchor_hint.set(r);
                     self.select(id_at(r).into_owned());
                 } else {
-                    self.clear_selection();
+                    self.reset_selection();
                 }
                 return KeyOutcome::Handled;
             }
@@ -539,7 +573,8 @@ impl TableState {
             },
         };
         let target_id = id_at(target);
-        let moved = self.cursor.as_deref() != Some(target_id.as_ref());
+        let moved = self.cursor.as_deref() != Some(target_id.as_ref())
+            || !self.selected.contains(target_id.as_ref());
         if extend && self.multi {
             self.extend(target, len, id_at);
             tx.scroll_into_view_in(self.key.clone(), target_id.into_owned());
