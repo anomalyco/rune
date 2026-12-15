@@ -602,11 +602,14 @@ impl Renderer {
         device: &rune_gpu::Device,
         atlas: &mut Atlas,
     ) -> (bool, bool, bool) {
-        if !atlas.outlines.has_records() {
-            #[cfg(target_os = "android")]
-            if self.first_frame_submitted() {
+        #[cfg(target_os = "android")]
+        if matches!(self.uber, Uber::Classic) {
+            if self.first_frame_submitted() && self.has_cached_windfoil_ready() {
                 return self.try_adopt_warmed_windfoil(device, atlas);
             }
+            return (false, false, false);
+        }
+        if !atlas.outlines.has_records() {
             return (false, false, false);
         }
         register_windfoil_render();

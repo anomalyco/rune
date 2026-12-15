@@ -119,7 +119,7 @@ internal object RuneSplash {
         container.addView(runeView, fill)
         if (!runeView.hasPresentedFirstFrame) {
             container.addView(splashView, FrameLayout.LayoutParams(fill))
-            runeView.onFirstFrame = {
+            runeView.onFirstFrameInternal = {
                 dismissSplash(activity, container, splashView)
             }
         }

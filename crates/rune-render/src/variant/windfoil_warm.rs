@@ -216,6 +216,9 @@ impl WindfoilWarmCoordinator {
         if let Some(cancel) = &st.cancel {
             cancel.store(true, Ordering::Release);
         }
+        if let Some(worker) = &st.worker {
+            worker.thread().unpark();
+        }
         self.inner.cv.notify_all();
     }
 
@@ -239,6 +242,7 @@ impl WindfoilWarmCoordinator {
             };
             match handle {
                 Some(h) => {
+                    h.thread().unpark();
                     h.join().ok();
                 }
                 None => return,
@@ -252,7 +256,7 @@ impl WindfoilWarmCoordinator {
     pub(crate) fn submit_work(
         &self,
         already_cached: bool,
-        work: impl FnOnce(&AtomicBool) -> bool + Send + 'static,
+        work: impl FnOnce(&Arc<AtomicBool>) -> bool + Send + 'static,
     ) -> bool {
         let cancel = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -309,6 +313,89 @@ impl Drop for WindfoilWarmCoordinator {
     }
 }
 
+/// Returns `true` only when `UberKey::Windfoil`, its frame `RenderPipeline`, and its `R8Unorm`
+/// `FillPass` pipeline are all already published in `DevicePipelineCache`.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[inline]
+pub(crate) const fn is_windfoil_cache_ready(
+    has_uber: bool,
+    has_uber_pipeline: bool,
+    has_fill_pipeline: bool,
+) -> bool {
+    has_uber && has_uber_pipeline && has_fill_pipeline
+}
+
+/// Returns `true` when Android may adopt Windfoil at the start-of-frame boundary without blocking.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[inline]
+pub(crate) const fn should_adopt_windfoil_on_android(
+    is_classic: bool,
+    first_frame_submitted: bool,
+    cache_ready: bool,
+) -> bool {
+    is_classic && first_frame_submitted && cache_ready
+}
+
+/// Copyable snapshot of `EffectWarm` configuration passed to the background Windfoil worker so
+/// effect pipelines warm directly against Windfoil's 7-binding layout on an idle renderer without
+/// requiring a subsequent user frame or interaction.
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "android", test)))]
+#[cfg_attr(test, allow(dead_code))]
+#[derive(Clone, Copy)]
+pub(crate) struct DeferredEffectPlan {
+    pub(crate) wanted: crate::effect_warm::PrewarmEffects,
+    pub(crate) format: rune_gpu::TextureFormat,
+    pub(crate) layer_format: rune_gpu::TextureFormat,
+    pub(crate) prefer_backdrop_blit: bool,
+    pub(crate) observer_id: Option<u64>,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "android", test)))]
+fn run_chained_effect_warm(
+    device: rune_gpu::Device,
+    built: &super::Built,
+    uber_key: cache::UberKey,
+    plan: DeferredEffectPlan,
+    cancel: &Arc<AtomicBool>,
+) {
+    if plan.wanted.is_empty() || cancel.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(hooks) = crate::effect_warm::hooks::get() else {
+        return;
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let job = crate::effect_warm::WarmJob {
+        device: device.clone(),
+        layout: built.layout.clone(),
+        bind_layout: built.bind_layout.clone(),
+        shader: plan.wanted.needs_uber_shader().then(|| built.shader.clone()).flatten(),
+        uber_key,
+        format: plan.format,
+        layer_format: plan.layer_format,
+        vertex_entry: "vs",
+        plan: plan.wanted,
+        cancel: Arc::clone(cancel),
+        link: Arc::new(crate::effect_warm::pace::Link::default()),
+        rest: (std::time::Duration::ZERO, std::time::Duration::ZERO),
+        sender,
+        timing: Arc::new(Mutex::new(None)),
+        observer_id: plan.observer_id,
+        #[cfg(any(test, feature = "test-hooks"))]
+        refuse: None,
+        #[cfg(any(test, feature = "test-hooks"))]
+        on_step: None,
+        #[cfg(any(test, feature = "test-hooks"))]
+        on_build: None,
+    };
+    // Keep `receiver` alive across `run_worker` so each `sender.send(part)` succeeds and every
+    // built effect populates `DevicePipelineCache` + `vk-*.bin` even while the renderer is idle.
+    (hooks.run_worker_for_cache)(job, plan.prefer_backdrop_blit);
+    while receiver.try_recv().is_ok() {}
+    drop(receiver);
+    cache::flush_pipeline_cache_async(&device);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl DevicePipelineCache {
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
@@ -317,10 +404,12 @@ impl DevicePipelineCache {
     }
 
     #[cfg(any(target_os = "android", test))]
+    #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn submit_windfoil_warmup(
         self: &Arc<Self>,
         device: rune_gpu::Device,
         format: rune_gpu::TextureFormat,
+        effect_plan: Option<DeferredEffectPlan>,
     ) -> bool {
         let uber_key = cache::UberKey::Windfoil { precompiled: cache::windfoil_precompiled() };
         let pipe_key = cache::UberPipelineKey {
@@ -329,18 +418,52 @@ impl DevicePipelineCache {
             vertex_entry: "vs",
             blend: crate::Blend::SourceOver,
         };
-        let already_cached =
-            self.get_uber(uber_key).is_some() && self.get_uber_pipeline(pipe_key).is_some();
+        let has_effects = effect_plan.is_some_and(|p| !p.wanted.is_empty());
+        let already_cached = is_windfoil_cache_ready(
+            self.get_uber(uber_key).is_some(),
+            self.get_uber_pipeline(pipe_key).is_some(),
+            self.get_fill_pipeline(uber_key).is_some(),
+        ) && !has_effects;
         let weak_cache = Arc::downgrade(self);
         self.windfoil_coordinator.submit_work(already_cached, move |cancel| {
             if cancel.load(Ordering::Acquire) {
                 return false;
             }
-            if weak_cache.upgrade().is_none_or(|c| c.is_evicted()) {
+            let Some(c) = weak_cache.upgrade().filter(|c| !c.is_evicted()) else {
                 return false;
-            }
-            let Ok(built) = Renderer::build_windfoil_only(&device, format, "vs") else {
-                return false;
+            };
+            let built = if let (Some(u), Some(p)) = (c.get_uber(uber_key), c.get_uber_pipeline(pipe_key)) {
+                super::Built {
+                    bind_layout: u.bind_layout,
+                    layout: u.layout,
+                    shader: u.shader,
+                    pipeline: p,
+                    source: u.source,
+                }
+            } else {
+                drop(c);
+                let Ok(built) = Renderer::build_windfoil_only(&device, format, "vs") else {
+                    return false;
+                };
+                if cancel.load(Ordering::Acquire) {
+                    drop(built);
+                    return false;
+                }
+                let Some(c) = weak_cache.upgrade().filter(|c| !c.is_evicted()) else {
+                    drop(built);
+                    return false;
+                };
+                c.put_uber(
+                    uber_key,
+                    cache::CachedUber {
+                        bind_layout: built.bind_layout.clone(),
+                        layout: built.layout.clone(),
+                        shader: built.shader.clone(),
+                        source: built.source,
+                    },
+                );
+                c.put_uber_pipeline(pipe_key, built.pipeline.clone());
+                built
             };
             if cancel.load(Ordering::Acquire) {
                 drop(built);
@@ -350,38 +473,42 @@ impl DevicePipelineCache {
                 drop(built);
                 return false;
             };
-            c.put_uber(
-                uber_key,
-                cache::CachedUber {
-                    bind_layout: built.bind_layout.clone(),
-                    layout: built.layout.clone(),
-                    shader: built.shader.clone(),
-                    source: built.source,
-                },
-            );
-            c.put_uber_pipeline(pipe_key, built.pipeline.clone());
+            // Compile/publish `FillPass` (`R8Unorm`) before finishing so cache-gated adoption never
+            // triggers synchronous `FillPass` compilation on the UI thread.
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            if let Some(shader) = built.shader.as_ref()
-                && c.get_fill_pipeline(uber_key).is_none()
-            {
+            if c.get_fill_pipeline(uber_key).is_none() {
+                let shader = built.shader.clone().unwrap_or_else(|| {
+                    crate::dxbc::Shaders::from_wgsl(&device, Some("uber"), super::windfoil_wgsl())
+                });
                 c.submit_fill_pipeline_warmup(
                     uber_key,
                     device.clone(),
                     built.layout.clone(),
-                    shader.clone(),
+                    shader,
                 );
+                if c.join_fill_pipeline(uber_key).is_none() || cancel.load(Ordering::Acquire) {
+                    drop(built);
+                    return false;
+                }
             }
+            drop(c);
             cache::flush_pipeline_cache_async(&device);
+            // Chain `EffectWarm` directly from this worker against Windfoil's 7-binding layout so
+            // an idle renderer still warms effect pipelines into `DevicePipelineCache` + `vk-*.bin`.
+            if let Some(plan) = effect_plan {
+                run_chained_effect_warm(device, &built, uber_key, plan, cancel);
+            }
             true
         })
     }
 }
 
 impl Renderer {
-    /// Returns `true` when `UberKey::Windfoil` and its matching frame pipeline are already cached
-    /// on this device so adopting Windfoil completes in O(1) without synchronous compilation.
+    /// Returns `true` when `UberKey::Windfoil`, its frame `RenderPipeline`, and its `R8Unorm`
+    /// `FillPass` pipeline are all already published in `DevicePipelineCache`, guaranteeing O(1)
+    /// adoption with zero synchronous uber or fill shader compilation.
     #[inline]
-    pub(crate) fn has_cached_windfoil_uber(&self) -> bool {
+    pub(crate) fn has_cached_windfoil_ready(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let Some(c) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) else {
@@ -394,7 +521,11 @@ impl Renderer {
                 vertex_entry: self.vertex_entry,
                 blend: crate::Blend::SourceOver,
             };
-            c.get_uber(uber_key).is_some() && c.get_uber_pipeline(pipe_key).is_some()
+            is_windfoil_cache_ready(
+                c.get_uber(uber_key).is_some(),
+                c.get_uber_pipeline(pipe_key).is_some(),
+                c.get_fill_pipeline(uber_key).is_some(),
+            )
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -403,15 +534,21 @@ impl Renderer {
     }
 
     /// Opportunistically adopts already-warmed Windfoil on a `Classic` renderer without blocking.
+    ///
+    /// Must be called ONLY at the start-of-frame boundary (`upload.rs` before `prepare_ui` /
+    /// layer preparation), never mid-frame from `warm_effects`.
     #[cfg(any(target_os = "android", test))]
+    #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn try_adopt_warmed_windfoil(
         &mut self,
         device: &rune_gpu::Device,
         atlas: &mut Atlas,
     ) -> (bool, bool, bool) {
-        if !matches!(self.uber, Uber::Classic)
-            || self.vertex_entry != "vs"
-            || !self.has_cached_windfoil_uber()
+        if !should_adopt_windfoil_on_android(
+            matches!(self.uber, Uber::Classic),
+            self.first_frame_submitted(),
+            self.has_cached_windfoil_ready(),
+        ) || self.vertex_entry != "vs"
         {
             return (false, false, false);
         }
@@ -420,9 +557,8 @@ impl Renderer {
     }
 
     /// Coordinates Android post-Frame-1 Windfoil warming with `EffectWarm`: kicks off off-thread
-    /// Windfoil + `FillPass` compilation on hardware Vulkan, defers `EffectWarm` until Windfoil
-    /// publishes (avoiding duplicate effect compiles against Classic's 6-binding layout), and
-    /// adopts Windfoil in O(1) once ready.
+    /// Windfoil + `FillPass` + chained `EffectWarm` compilation on hardware Vulkan, and defers
+    /// Classic-layout `EffectWarm` without mutating `self.uber` mid-frame.
     #[cfg(target_os = "android")]
     pub(crate) fn defer_effects_for_android_windfoil(&mut self, device: &rune_gpu::Device) -> bool {
         if !matches!(self.uber, Uber::Classic)
@@ -438,29 +574,28 @@ impl Renderer {
         let Some(c) = cache::for_device(device) else {
             return false;
         };
+        let effect_plan = (!self.effect_warm.wanted.is_empty()).then(|| DeferredEffectPlan {
+            wanted: self.effect_warm.wanted.without(self.built_effects()),
+            format: self.format,
+            layer_format: self.layer_format(),
+            prefer_backdrop_blit: self.prefer_backdrop_blit,
+            observer_id: crate::build_obs::current_observer_id(),
+        });
         let phase = match c.windfoil_warm_phase() {
             WindfoilWarmPhase::Idle => {
-                c.submit_windfoil_warmup(device.clone(), self.format);
+                c.submit_windfoil_warmup(device.clone(), self.format, effect_plan);
                 c.windfoil_warm_phase()
             }
             p => p,
         };
-        match phase {
-            WindfoilWarmPhase::Idle | WindfoilWarmPhase::Warming => true,
-            WindfoilWarmPhase::Ready => {
-                let all_renderable = !atlas_needs_replacement(self.atlas.usage())
-                    && self.atlas_pages.iter().all(|(t, _)| !atlas_needs_replacement(t.usage()));
-                if all_renderable && self.has_cached_windfoil_uber() {
-                    register_windfoil_render();
-                    if self.select_without_rebind(device, Event::OutlinesWanted) {
-                        self.layers.bump_all_glyph_versions(self.atlas_pages.len());
-                        self.rebind_all(device);
-                    }
-                }
-                false
-            }
-            WindfoilWarmPhase::Failed | WindfoilWarmPhase::Shutdown => false,
-        }
+        // Never adopt Windfoil here (`warm_effects` runs after layer prep in `upload.rs`):
+        // adoption runs strictly at the start-of-frame boundary in `adopt_windfoil_for_atlas`.
+        // Defer Classic-layout `EffectWarm` while warming or already warmed (chained worker
+        // warms effects against Windfoil's 7-binding layout even while the renderer stays idle).
+        matches!(
+            phase,
+            WindfoilWarmPhase::Idle | WindfoilWarmPhase::Warming | WindfoilWarmPhase::Ready
+        )
     }
 }
 

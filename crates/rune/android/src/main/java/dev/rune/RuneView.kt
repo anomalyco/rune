@@ -276,6 +276,28 @@ open class RuneView @JvmOverloads constructor(
         get() = firstFramePresented
 
     /**
+     * Internal one-shot first-frame hook reserved for [RuneSplash] so application code setting
+     * [onFirstFrame] never overwrites splash dismissal.
+     */
+    internal var onFirstFrameInternal: (() -> Unit)? = null
+        set(value) {
+            field = value
+            if (value != null && firstFramePresented && !detached) {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    field = null
+                    value.invoke()
+                } else {
+                    mainHandler.post {
+                        if (!detached && firstFramePresented && field === value) {
+                            field = null
+                            value.invoke()
+                        }
+                    }
+                }
+            }
+        }
+
+    /**
      * Optional one-shot observer invoked on the UI thread once Rune presents its first rendered
      * frame to this [RuneView]. Assigning a non-null observer after [hasPresentedFirstFrame] is
      * already `true` invokes it immediately on the UI thread so late listeners and opt-in splash
@@ -2569,9 +2591,12 @@ open class RuneView @JvmOverloads constructor(
         }
         if (detached || firstFramePresented) return
         firstFramePresented = true
-        val cb = onFirstFrame
+        val internalCb = onFirstFrameInternal
+        onFirstFrameInternal = null
+        val userCb = onFirstFrame
         onFirstFrame = null
-        cb?.invoke()
+        internalCb?.invoke()
+        userCb?.invoke()
     }
 
     /** Returns true if Rune consumed Back (routed via back gesture / Escape); false lets the Activity go back. */

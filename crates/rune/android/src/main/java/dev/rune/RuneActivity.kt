@@ -456,6 +456,7 @@ open class RuneActivity : Activity() {
                 runeView.onDocumentPick = null
                 runeView.onUserPresence = null
                 runeView.onBackGestureInterceptChanged = null
+                runeView.onFirstFrameInternal = null
                 runeView.onFirstFrame = null
                 runeView.detachForConfigChange()
             }
@@ -472,6 +473,7 @@ open class RuneActivity : Activity() {
                 runeView.onDocumentPick = null
                 runeView.onUserPresence = null
                 runeView.onBackGestureInterceptChanged = null
+                runeView.onFirstFrameInternal = null
                 runeView.onFirstFrame = null
                 runeView.onDestroy()
             }

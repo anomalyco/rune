@@ -249,3 +249,43 @@ fn adopt_windfoil_preserves_render_attachment_atlas_without_invalidation() {
         "recreated atlas must clear prior page epochs",
     );
 }
+
+#[test]
+fn android_adoption_requires_frame_1_and_both_windfoil_and_fill_pass_cached() {
+    // Cache readiness requires ALL THREE: UberKey::Windfoil, frame pipeline, and R8Unorm FillPass.
+    assert!(!super::is_windfoil_cache_ready(false, false, false));
+    assert!(!super::is_windfoil_cache_ready(true, false, false));
+    assert!(!super::is_windfoil_cache_ready(true, true, false));
+    assert!(!super::is_windfoil_cache_ready(true, false, true));
+    assert!(!super::is_windfoil_cache_ready(false, true, true));
+    assert!(super::is_windfoil_cache_ready(true, true, true));
+
+    // Even if cache were pre-populated, Frame 1 (`first_frame_submitted == false`) never adopts;
+    // once Frame 1 has submitted, adoption requires both Classic state and full cache readiness.
+    assert!(!super::should_adopt_windfoil_on_android(true, false, true));
+    assert!(!super::should_adopt_windfoil_on_android(true, true, false));
+    assert!(!super::should_adopt_windfoil_on_android(false, true, true));
+    assert!(super::should_adopt_windfoil_on_android(true, true, true));
+}
+
+#[test]
+fn idle_renderer_chains_effect_warm_after_windfoil_and_fill_without_extra_frame() {
+    let coord = WindfoilWarmCoordinator::new();
+    let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+    let o = Arc::clone(&order);
+    assert!(coord.submit_work(false, move |cancel| {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        o.lock().unwrap().push("windfoil");
+        o.lock().unwrap().push("fill_pass");
+        o.lock().unwrap().push("effect_warm");
+        true
+    }));
+    let deadline = rune_core::time::now() + std::time::Duration::from_secs(2);
+    while coord.phase() == WindfoilWarmPhase::Warming && rune_core::time::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(coord.phase(), WindfoilWarmPhase::Ready);
+    assert_eq!(*order.lock().unwrap(), ["windfoil", "fill_pass", "effect_warm"]);
+}

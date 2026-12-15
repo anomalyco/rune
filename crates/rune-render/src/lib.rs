@@ -515,7 +515,7 @@ impl Renderer {
         device: &rune_gpu::Device,
         format: rune_gpu::TextureFormat,
     ) -> Result<Renderer, ShaderError> {
-        Self::try_create(device, format, cfg!(target_os = "macos"))
+        Self::try_create(device, format, cfg!(any(target_os = "macos", target_os = "android")))
     }
 
     pub fn set_srgb_blend(&mut self, enabled: bool) {

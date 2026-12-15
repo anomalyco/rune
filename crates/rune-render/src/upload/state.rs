@@ -507,7 +507,7 @@ impl Renderer {
             rune_text::outline::Support::MasksOnly
         } else if cfg!(target_os = "android")
             && matches!(self.uber, variant::Uber::Classic)
-            && !self.has_cached_windfoil_uber()
+            && !self.has_cached_windfoil_ready()
         {
             rune_text::outline::Support::Unavailable
         } else {

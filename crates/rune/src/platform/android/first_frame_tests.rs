@@ -17,7 +17,7 @@ fn latch_ignores_missed_frames_fires_once_on_first_draw_and_resets_across_config
     // Bring lifecycle to an active attached surface.
     let _ = machine::step(
         &mut state,
-        Event::SurfaceCreated { viewport: (1080, 2400), scale: 3.0 },
+        Event::SurfaceCreated { width_px: 1080, height_px: 2400, scale: 3.0, dark: false },
     );
     let _ = machine::step(&mut state, Event::Started);
     let _ = machine::step(&mut state, Event::Resumed);
@@ -38,7 +38,7 @@ fn latch_ignores_missed_frames_fires_once_on_first_draw_and_resets_across_config
     // Configuration change detaches the Activity/RuneView and resets the latch for the recreated
     // RuneView so its `onFirstFrame` / opt-in splash never hangs waiting forever.
     let detach_effects = machine::step(&mut state, Event::DetachForConfigChange);
-    assert!(detach_effects.iter().any(|e| matches!(e, Effect::DetachHost)));
+    assert!(detach_effects.into_iter().any(|e| matches!(e, Effect::DetachHost)));
     latch.reset();
     assert!(!latch.is_notified());
 
@@ -66,16 +66,20 @@ fn kotlin_and_jni_host_wire_on_first_frame_and_opt_in_splash_safely() {
     let host_jni_src = include_str!("host/jni.rs");
     let first_frame_src = include_str!("host/first_frame.rs");
 
-    // 1. RuneView exposes `hasPresentedFirstFrame`, `onFirstFrame` (firing immediately if already
-    // presented), and the JNI callback `onFirstFramePresented()`.
+    // 1. RuneView exposes `hasPresentedFirstFrame`, `onFirstFrame`, a dedicated internal splash
+    // hook `onFirstFrameInternal` (so user `onFirstFrame` assignment never overwrites splash
+    // dismissal), and the JNI callback `onFirstFramePresented()`.
     assert!(view_src.contains("val hasPresentedFirstFrame: Boolean"));
     assert!(view_src.contains("var onFirstFrame: (() -> Unit)? = null"));
+    assert!(view_src.contains("internal var onFirstFrameInternal: (() -> Unit)? = null"));
     assert!(view_src.contains("fun onFirstFramePresented()"));
     assert!(view_src.contains("mainHandler.post { onFirstFramePresented() }"));
+    assert!(view_src.contains("internalCb?.invoke()"));
+    assert!(view_src.contains("userCb?.invoke()"));
 
     // 2. RuneActivity exposes `META_SPLASH`, opt-in `createSplashView(): View?` (default null),
     // keeps `setContentView(runeView)` on the no-splash path, wraps in `RuneSplash` when non-null,
-    // and clears `runeView.onFirstFrame = null` in `onDestroy()`.
+    // and clears both first-frame hooks in `onDestroy()`.
     assert!(activity_src.contains("const val META_SPLASH: String = \"dev.rune.splash\""));
     assert!(activity_src.contains("protected open fun createSplashView(): View?"));
     assert!(activity_src.contains("setContentView(runeView)"));
@@ -84,14 +88,27 @@ fn kotlin_and_jni_host_wire_on_first_frame_and_opt_in_splash_safely() {
         activity_src.matches("runeView.onFirstFrame = null").count() >= 2,
         "RuneActivity.onDestroy must clear runeView.onFirstFrame in both config-change and destroy paths",
     );
+    assert!(
+        activity_src.matches("runeView.onFirstFrameInternal = null").count() >= 2,
+        "RuneActivity.onDestroy must clear runeView.onFirstFrameInternal in both config-change and destroy paths",
+    );
 
-    // 3. RuneSplash supports `"banner"` and `@drawable/...` resId inside a FrameLayout, 150 ms
-    // fade out, instant removal when ANIMATOR_DURATION_SCALE == 0f, and removeView.
+    // 3. RuneSplash uses `onFirstFrameInternal` (never overwriting user `onFirstFrame`), supports
+    // `"banner"` and `@drawable/...` resId inside a FrameLayout, 150 ms fade out, instant removal
+    // when ANIMATOR_DURATION_SCALE == 0f, and removeView.
     assert!(splash_src.contains("const val FADE_DURATION_MS: Long = 150L"));
     assert!(splash_src.contains("const val VALUE_BANNER: String = \"banner\""));
     assert!(splash_src.contains("FrameLayout"));
     assert!(splash_src.contains("Settings.Global.ANIMATOR_DURATION_SCALE"));
     assert!(splash_src.contains("container.removeView(splashView)"));
+    assert!(
+        splash_src.contains("runeView.onFirstFrameInternal = {"),
+        "RuneSplash must bind onFirstFrameInternal so user onFirstFrame never clobbers splash dismissal",
+    );
+    assert!(
+        !splash_src.contains("runeView.onFirstFrame ="),
+        "RuneSplash must not overwrite user-facing runeView.onFirstFrame",
+    );
 
     // 4. Rust host binds optional `onFirstFramePresented()V`, resets on reattach, and invokes JNI
     // strictly AFTER releasing the `HOST` RefCell borrow.
