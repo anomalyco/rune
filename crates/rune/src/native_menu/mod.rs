@@ -21,12 +21,15 @@
 //!   `MenuError::Unsupported`; headless scripts use the same item lookup and action dispatch on
 //!   every platform.
 use std::sync::Arc;
-use crate::{App, AppHandle, Shortcut, Tx};
+use crate::{App, AppHandle, Shortcut, StateAccess, Tx, TxHandler};
 
 mod about_panel;
 #[cfg(any(test, target_os = "macos"))]
 mod bar_wait;
 mod edit_actions;
+mod erased;
+#[cfg(test)]
+mod erased_tests;
 mod guard;
 pub(crate) mod hooks;
 mod hub;
@@ -59,6 +62,7 @@ pub(crate) mod win32;
 
 pub use about_panel::AboutPanel;
 pub use edit_actions::StandardEditAction;
+pub use erased::{ErasedMenu, ErasedMenuItem, ErasedMenuItemAction, MenuActionHandler};
 
 const NATIVE_SUPPORTED: bool = cfg!(any(
     target_os = "macos",
@@ -159,10 +163,11 @@ struct Description {
     kind: EntryKind,
 }
 
-enum MenuAction<S> {
+pub(super) enum MenuAction<S> {
     Fn(fn(&mut S, &mut Tx)),
     #[allow(clippy::type_complexity)]
     Shared(Arc<dyn Fn(&mut S, &mut Tx) + Send + Sync>),
+    Erased(MenuActionHandler),
 }
 
 impl<S> Clone for MenuAction<S> {
@@ -170,35 +175,139 @@ impl<S> Clone for MenuAction<S> {
         match self {
             Self::Fn(f) => Self::Fn(*f),
             Self::Shared(f) => Self::Shared(Arc::clone(f)),
+            Self::Erased(h) => Self::Erased(h.clone()),
         }
     }
 }
 
-impl<S> MenuAction<S> {
+impl<S: 'static> MenuAction<S> {
     fn call(&self, state: &mut S, tx: &mut Tx) {
         match self {
             Self::Fn(f) => f(state, tx),
             Self::Shared(f) => f(state, tx),
+            Self::Erased(h) => h.call_typed(state, tx),
+        }
+    }
+
+    fn call_erased(&self, state: StateAccess<'_>, tx: &mut Tx) {
+        match self {
+            Self::Fn(f) => f(state.downcast::<S>(), tx),
+            Self::Shared(f) => f(state.downcast::<S>(), tx),
+            Self::Erased(h) => h.call(state, tx),
+        }
+    }
+
+    fn try_call_erased(&self, state: StateAccess<'_>, tx: &mut Tx) -> bool {
+        match self {
+            Self::Fn(f) => match state.cast::<S>() {
+                Some(s) => {
+                    f(s, tx);
+                    true
+                }
+                None => false,
+            },
+            Self::Shared(f) => match state.cast::<S>() {
+                Some(s) => {
+                    f(s, tx);
+                    true
+                }
+                None => false,
+            },
+            Self::Erased(h) => {
+                h.call(state, tx);
+                true
+            }
+        }
+    }
+
+    fn to_tx_handler(&self) -> TxHandler {
+        match self {
+            Self::Fn(f) => TxHandler::new::<S>(*f),
+            Self::Shared(f) => {
+                let f = Arc::clone(f);
+                TxHandler::new::<S>(move |s, tx| f(s, tx))
+            }
+            Self::Erased(h) => h.to_tx_handler(),
+        }
+    }
+
+    fn into_tx_handler(self) -> TxHandler {
+        match self {
+            Self::Fn(f) => TxHandler::new::<S>(f),
+            Self::Shared(f) => TxHandler::new::<S>(move |s, tx| f(s, tx)),
+            Self::Erased(h) => h.into(),
+        }
+    }
+
+    fn to_action_handler(&self) -> MenuActionHandler {
+        match self {
+            Self::Fn(f) => MenuActionHandler::new::<S>(*f),
+            Self::Shared(f) => {
+                let f = Arc::clone(f);
+                MenuActionHandler::new::<S>(move |s, tx| f(s, tx))
+            }
+            Self::Erased(h) => h.clone(),
         }
     }
 }
 
 /// Cheaply cloneable action handle extracted from a [`MenuItem`] via [`MenuItem::action`].
 ///
-/// Allows in-window menu bars (such as `rune_kit::Menubar::from_menu_items`) to invoke the exact
-/// same callback as a native menu pick without duplicating handlers.
+/// Allows in-window menu bars (such as `rune_kit::Menubar::from_menu_items` and
+/// `rune_kit::Menubar::from_erased_menu_items`) to invoke the exact same callback as a native menu
+/// pick without duplicating handlers.
 pub struct MenuItemAction<S>(MenuAction<S>);
 
 impl<S> Clone for MenuItemAction<S> {
     fn clone(&self) -> Self { Self(self.0.clone()) }
 }
 
-impl<S> MenuItemAction<S> {
-    /// Runs the menu item's action callback on `state` and `tx`.
-    pub fn call(&self, state: &mut S, tx: &mut Tx) { self.0.call(state, tx); }
+impl<S> std::fmt::Debug for MenuItemAction<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MenuItemAction").finish_non_exhaustive()
+    }
 }
 
-enum ItemKind<S> {
+impl<S: 'static> MenuItemAction<S> {
+    /// Runs the menu item's action callback on `state` and `tx`.
+    #[inline]
+    pub fn call(&self, state: &mut S, tx: &mut Tx) { self.0.call(state, tx); }
+
+    /// Runs the menu item's action callback using an active [`StateAccess`].
+    ///
+    /// Type-erased actions ([`MenuItem::with_handler`], [`ErasedMenuItem`]) invoke their
+    /// [`MenuActionHandler`] directly without downcasting to `S`. Typed actions downcast `state`
+    /// to `&mut S` and panic on mismatch; use [`Self::try_call_erased`] to decline mismatches.
+    #[inline]
+    pub fn call_erased(&self, state: StateAccess<'_>, tx: &mut Tx) {
+        self.0.call_erased(state, tx);
+    }
+
+    /// Runs the menu item's action callback using a checked cast on `state`, returning `true`
+    /// when invoked or `false` when a typed action's state `S` is not reachable.
+    ///
+    /// Type-erased actions ([`MenuItem::with_handler`], [`ErasedMenuItem`]) invoke their
+    /// [`MenuActionHandler`] directly without casting to `S` and return `true`.
+    #[inline]
+    pub fn try_call_erased(&self, state: StateAccess<'_>, tx: &mut Tx) -> bool {
+        self.0.try_call_erased(state, tx)
+    }
+
+    /// Adapts this action handle into a UI-thread [`TxHandler`].
+    #[inline]
+    pub fn to_tx_handler(&self) -> TxHandler {
+        self.0.to_tx_handler()
+    }
+}
+
+impl<S: 'static> From<MenuItemAction<S>> for TxHandler {
+    #[inline]
+    fn from(action: MenuItemAction<S>) -> Self {
+        action.0.into_tx_handler()
+    }
+}
+
+pub(super) enum ItemKind<S> {
     Action(MenuAction<S>),
     Separator,
     Submenu(Vec<MenuItem<S>>),
@@ -219,8 +328,8 @@ impl<S> Clone for ItemKind<S> {
 /// equivalent) animates like an in-window input handler unless the action calls
 /// [`Tx::instant`] or [`Tx::settle`].
 pub struct MenuItem<S> {
-    meta: ItemMeta,
-    kind: ItemKind<S>,
+    pub(super) meta: ItemMeta,
+    pub(super) kind: ItemKind<S>,
 }
 
 impl<S> Clone for MenuItem<S> {
@@ -261,6 +370,16 @@ impl<S> MenuItem<S> {
         Self {
             meta: ItemMeta::new(title.into()),
             kind: ItemKind::Action(MenuAction::Shared(Arc::new(action))),
+        }
+    }
+    /// A menu item backed by a pre-erased [`MenuActionHandler`]. Defaults to the app menu,
+    /// enabled and unchecked, with its title as id. Works identically on typed [`MenuItem<S>`]
+    /// and non-generic [`ErasedMenuItem`].
+    pub fn with_handler(title: impl Into<String>, handler: MenuActionHandler) -> Self {
+        rune_render::layers::register_layer_effects();
+        Self {
+            meta: ItemMeta::new(title.into()),
+            kind: ItemKind::Action(MenuAction::Erased(handler)),
         }
     }
     /// A submenu holding child items (action items, separators, or nested submenus). Defaults
@@ -309,6 +428,13 @@ impl<S> MenuItem<S> {
     /// ```
     pub fn about(title: impl Into<String>, action: fn(&mut S, &mut Tx)) -> Self {
         let mut item = Self::new(title, action);
+        item.meta.replaces_about = true;
+        item
+    }
+    /// Like [`Self::about`], accepting a pre-erased [`MenuActionHandler`]. Works identically on
+    /// typed [`MenuItem<S>`] and non-generic [`ErasedMenuItem`].
+    pub fn about_with_handler(title: impl Into<String>, handler: MenuActionHandler) -> Self {
+        let mut item = Self::with_handler(title, handler);
         item.meta.replaces_about = true;
         item
     }
@@ -392,7 +518,7 @@ impl<S> MenuItem<S> {
     pub fn checked_state(&self) -> Option<bool> { self.meta.checkable.then_some(self.meta.checked) }
     /// Whether [`Self::alternate`] was set on this item.
     pub fn is_alternate(&self) -> bool { self.meta.alternate }
-    /// Whether this item was constructed with [`Self::about`].
+    /// Whether this item was constructed with [`Self::about`] or [`Self::about_with_handler`].
     pub fn is_about(&self) -> bool { self.meta.replaces_about }
     /// Whether this entry is a separator line ([`Self::separator`]).
     pub fn is_separator(&self) -> bool { matches!(self.kind, ItemKind::Separator) }
@@ -413,21 +539,6 @@ impl<S> MenuItem<S> {
             ItemKind::Separator | ItemKind::Submenu(_) => None,
         }
     }
-    /// Runs this item's action on `state` and `tx` when it is an enabled action item.
-    /// Returns `true` if the action ran, or `false` for disabled items, separators, and submenus.
-    pub fn invoke(&self, state: &mut S, tx: &mut Tx) -> bool {
-        if !self.meta.enabled {
-            return false;
-        }
-        match &self.kind {
-            ItemKind::Action(action) => {
-                action.call(state, tx);
-                true
-            }
-            ItemKind::Separator | ItemKind::Submenu(_) => false,
-        }
-    }
-
     /// Splits the tree into a non-generic `Description` and pre-order leaf actions matching
     /// [`walk_leaves`].
     fn split(self, actions: &mut Vec<MenuAction<S>>) -> Description {
@@ -443,6 +554,61 @@ impl<S> MenuItem<S> {
             }
         };
         Description { meta: self.meta, kind }
+    }
+}
+
+impl<S: 'static> MenuItem<S> {
+    /// Converts a non-generic [`ErasedMenuItem`] (and any nested submenu tree) into a typed
+    /// [`MenuItem<S>`], moving [`MenuActionHandler`] leaves in `O(1)`.
+    #[inline]
+    pub fn from_erased(item: ErasedMenuItem) -> Self {
+        item.into_typed()
+    }
+
+    /// Returns a type-erased [`MenuActionHandler`] for this item when it is an action item, or
+    /// `None` for separators and submenus.
+    ///
+    /// Items built with [`Self::with_handler`] or [`Self::about_with_handler`] clone the existing
+    /// `Arc` directly with zero extra allocation; typed items wrap their action with a downcast
+    /// to `&mut S`.
+    pub fn erased_action(&self) -> Option<MenuActionHandler> {
+        match &self.kind {
+            ItemKind::Action(action) => Some(action.to_action_handler()),
+            ItemKind::Separator | ItemKind::Submenu(_) => None,
+        }
+    }
+
+    /// Runs this item's action on `state` and `tx` when it is an enabled action item.
+    /// Returns `true` if the action ran, or `false` for disabled items, separators, and submenus.
+    pub fn invoke(&self, state: &mut S, tx: &mut Tx) -> bool {
+        if !self.meta.enabled {
+            return false;
+        }
+        match &self.kind {
+            ItemKind::Action(action) => {
+                action.call(state, tx);
+                true
+            }
+            ItemKind::Separator | ItemKind::Submenu(_) => false,
+        }
+    }
+
+    /// Runs this item's action using an active [`StateAccess`] when it is an enabled action item.
+    /// Returns `true` if the action ran, or `false` for disabled items, separators, and submenus.
+    ///
+    /// Type-erased actions ([`Self::with_handler`], [`ErasedMenuItem`]) invoke their
+    /// [`MenuActionHandler`] directly without downcasting to `S`.
+    pub fn invoke_erased(&self, state: StateAccess<'_>, tx: &mut Tx) -> bool {
+        if !self.meta.enabled {
+            return false;
+        }
+        match &self.kind {
+            ItemKind::Action(action) => {
+                action.call_erased(state, tx);
+                true
+            }
+            ItemKind::Separator | ItemKind::Submenu(_) => false,
+        }
     }
 }
 
@@ -489,6 +655,13 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Like [`Self::menu_item`], accepting a non-generic [`ErasedMenuItem`] (including nested
+    /// submenus) and moving its [`MenuActionHandler`] leaves into the app's menu table.
+    #[inline]
+    pub fn menu_item_erased(self, item: ErasedMenuItem) -> Self {
+        self.menu_item(item.into_typed())
+    }
+
     /// Opt in to showing app-menu items ([`MenuLocation::App`], including [`MenuItem::about`])
     /// as a leftmost top-level menu (slot 0, ahead of `File` and `Edit`) titled `title` on
     /// Windows, Linux (`com.canonical.dbusmenu`), and in-window fallback bars
@@ -524,6 +697,16 @@ impl<S: 'static> AppHandle<S> {
         self.shared.menus.set(&self.shared, descriptions, actions)?;
         self.shared.core.wake();
         Ok(())
+    }
+
+    /// Like [`Self::set_menu`], replacing all custom items from an iterator of non-generic
+    /// [`ErasedMenuItem`]s.
+    #[inline]
+    pub fn set_menu_erased(
+        &self,
+        items: impl IntoIterator<Item = ErasedMenuItem>,
+    ) -> Result<(), MenuError> {
+        self.set_menu(items.into_iter().map(ErasedMenuItem::into_typed))
     }
 
     /// Updates the opt-in leftmost app-menu title for [`MenuLocation::App`] items on Windows,

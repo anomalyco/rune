@@ -436,3 +436,187 @@ fn on_anim_complete_handler_and_any_fire_on_settle_retarget_and_mismatch() {
     run_to_rest(&mut rt_other, 120);
     assert_eq!(missed.get(), 1);
 }
+
+#[test]
+fn secret_edit_lens_binds_secret_input_handles_fallible_none_and_stays_zero_alloc_on_non_input() {
+    use crate::{
+        Key, KeyEvent, Mods, SecretEditLens, SecretInput, SecretString, TextStyle, secret_input,
+    };
+
+    struct LockApp {
+        password: SecretInput,
+        pin: Option<SecretInput>,
+    }
+
+    fn erased_password_field(key: &str, secret: &SecretInput, lens: SecretEditLens) -> El {
+        secret_input(secret, TextStyle::new(14.0, 400.0))
+            .key(key)
+            .size(180.0, 30.0)
+            .on_secret_edit_handler(lens)
+    }
+
+    let typed = SecretEditLens::new(|s: &mut LockApp| &mut s.password);
+    let typed_clone = typed.clone();
+    let erased = SecretEditLens::from_erased(|s| &mut s.downcast::<LockApp>().password);
+    assert!(typed.ptr_eq(&typed_clone));
+    assert!(!typed.ptr_eq(&erased));
+    assert_eq!(format!("{typed:?}"), "SecretEditLens { .. }");
+
+    // Non-input element must not allocate `ElCold` when attaching a `SecretEditLens`.
+    let plain = el().on_secret_edit_handler(typed.clone());
+    assert!(plain.cold.get().is_none(), "on_secret_edit_handler must not allocate ElCold on non-inputs");
+
+    // End-to-end typing via `from_erased` and fallible `from_erased_opt`.
+    let pw_lens = SecretEditLens::from_erased(|s| &mut s.downcast::<LockApp>().password);
+    let pin_lens = SecretEditLens::from_erased_opt(|s| s.downcast::<LockApp>().pin.as_mut());
+    let mut rt = Runtime::new(
+        LockApp { password: SecretInput::empty(), pin: Some(SecretInput::empty()) },
+        move |s: &LockApp, _: &mut Cx<LockApp>| {
+            let fallback = SecretInput::empty();
+            let pin_ref = s.pin.as_ref().unwrap_or(&fallback);
+            col()
+                .size(220.0, 100.0)
+                .child(erased_password_field("pw", &s.password, pw_lens.clone()))
+                .child(erased_password_field("pin", pin_ref, pin_lens.clone()))
+        },
+        (220.0, 100.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+
+    let (x, y) = rt.find("pw").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(DT);
+    rt.key(KeyEvent { key: Key::Text("s".into()), mods: Mods::default() });
+    rt.frame(DT);
+    assert!(rt.state.password.ct_eq_secret(&SecretString::from("s")));
+
+    // Focus the fallible pin field, type once, then drop `pin` to `None` and verify typing declines cleanly.
+    let (px, py) = rt.find("pin").unwrap();
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    rt.frame(DT);
+    rt.key(KeyEvent { key: Key::Text("4".into()), mods: Mods::default() });
+    rt.frame(DT);
+    assert!(rt.state.pin.as_ref().unwrap().ct_eq_secret(&SecretString::from("4")));
+
+    rt.update(|s, _| s.pin = None);
+    rt.frame(DT);
+    rt.key(KeyEvent { key: Key::Text("2".into()), mods: Mods::default() });
+    rt.frame(DT);
+    assert!(rt.state.pin.is_none());
+}
+
+#[test]
+fn back_gesture_handler_and_pointer_lock_handler_work_end_to_end_and_preserve_debug_site() {
+    use crate::states::States;
+    use crate::{
+        BackGestureEvent, BackGestureHandler, BackSwipeEdge, Key, KeyEvent, PointerLockHandler,
+    };
+
+    #[derive(Default)]
+    struct NavApp {
+        progress: f32,
+        committed: usize,
+        yaw: f32,
+        pitch: f32,
+    }
+
+    let bg = BackGestureHandler::new(|s: &mut NavApp, ev, _| match ev {
+        BackGestureEvent::Progressed { progress, .. } => {
+            s.progress = progress;
+            true
+        }
+        BackGestureEvent::Committed => {
+            s.committed += 1;
+            true
+        }
+        BackGestureEvent::Started { .. } => true,
+        BackGestureEvent::Cancelled => {
+            s.progress = 0.0;
+            false
+        }
+    });
+    assert!(bg.ptr_eq(&bg.clone()));
+    assert_eq!(format!("{bg:?}"), "BackGestureHandler { .. }");
+
+    let pl = PointerLockHandler::new(|s: &mut NavApp, [dx, dy], _| {
+        s.yaw += dx;
+        s.pitch += dy;
+    });
+    assert!(pl.ptr_eq(&pl.clone()));
+    assert_eq!(format!("{pl:?}"), "PointerLockHandler { .. }");
+
+    // Direct `call` + `any` + `from_erased` sanity checks.
+    let mut probe = NavApp::default();
+    let mut tx = Tx::default();
+    assert!(bg.call(
+        StateAccess::new(States::one(&mut probe)),
+        BackGestureEvent::Progressed { progress: 0.25, touch_y: 12.0, edge: BackSwipeEdge::Left },
+        &mut tx,
+    ));
+    assert_eq!(probe.progress, 0.25);
+    let any_bg = BackGestureHandler::any(|_, _| true);
+    assert!(any_bg.call(StateAccess::new(States::one(&mut probe)), BackGestureEvent::Committed, &mut tx));
+    let any_pl_hits = Rc::new(Cell::new(0));
+    let any_pl_hits_cb = any_pl_hits.clone();
+    let any_pl = PointerLockHandler::any(move |_, _| any_pl_hits_cb.set(any_pl_hits_cb.get() + 1));
+    any_pl.call(StateAccess::new(States::one(&mut probe)), [1.0, 2.0], &mut tx);
+    assert_eq!(any_pl_hits.get(), 1);
+    let erased_pl = PointerLockHandler::from_erased(|s, [dx, dy], _| {
+        let a = s.downcast::<NavApp>();
+        a.yaw += dx;
+        a.pitch += dy;
+    });
+    erased_pl.call(StateAccess::new(States::one(&mut probe)), [3.0, -1.0], &mut tx);
+    assert_eq!((probe.yaw, probe.pitch), (3.0, -1.0));
+
+    // Debug `#[track_caller]` site preservation for both `pointer_lock` and `pointer_lock_handler`.
+    #[cfg(debug_assertions)]
+    {
+        let expected_handler_line = line!() + 1;
+        let e1 = el().pointer_lock_handler(pl.clone());
+        assert_eq!(e1.handlers.sites.pointer_lock.unwrap().line(), expected_handler_line);
+
+        let expected_typed_line = line!() + 1;
+        let e2 = el().pointer_lock(|s: &mut NavApp, [dx, _], _| s.yaw += dx);
+        assert_eq!(e2.handlers.sites.pointer_lock.unwrap().line(), expected_typed_line);
+    }
+
+    // End-to-end headless Runtime: back gesture + pointer lock capture/motion/Escape.
+    let bg_view = bg.clone();
+    let pl_view = pl.clone();
+    let mut rt = Runtime::new(
+        NavApp::default(),
+        move |_: &NavApp, _: &mut Cx<NavApp>| {
+            el().key("viewport")
+                .size(200.0, 200.0)
+                .on_back_gesture_handler(bg_view.clone())
+                .pointer_lock_handler(pl_view.clone())
+        },
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    assert!(rt.back_gesture(BackGestureEvent::Progressed {
+        progress: 0.6,
+        touch_y: 80.0,
+        edge: BackSwipeEdge::Right,
+    }));
+    assert_eq!(rt.state.progress, 0.6);
+    assert!(!rt.back_gesture(BackGestureEvent::Cancelled));
+    assert_eq!(rt.state.progress, 0.0);
+    assert!(rt.back_gesture(BackGestureEvent::Committed));
+    assert_eq!(rt.state.committed, 1);
+
+    rt.pointer_down(100.0, 100.0);
+    rt.pointer_motion(14.0, -5.0);
+    rt.frame(0.0);
+    assert!(rt.pointer_locked());
+    assert_eq!((rt.state.yaw, rt.state.pitch), (14.0, -5.0));
+
+    rt.key(KeyEvent::from(Key::Escape));
+    assert!(!rt.pointer_locked());
+}

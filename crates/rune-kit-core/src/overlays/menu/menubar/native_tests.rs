@@ -531,3 +531,175 @@ fn native_menu_bar_forwards_cx_app_menu_title_dynamically() {
     settle(&mut rt);
     assert!(live_el(&rt, "app-bar-menu-Rune-trigger").is_none());
 }
+
+#[test]
+fn from_erased_menu_items_shares_ordering_submenus_shortcuts_and_app_title_without_generics() {
+    use rune::{ErasedMenuItem, MenuActionHandler, StateAccess};
+
+    #[derive(Default)]
+    struct ErasedApp {
+        menubar: MenubarState,
+        actions: Vec<&'static str>,
+        allow_lens: bool,
+    }
+
+    fn build_erased_bar(
+        items: &[ErasedMenuItem],
+        app_title: Option<&str>,
+        state: &MenubarState,
+        access: impl for<'a> Fn(StateAccess<'a>) -> Option<&'a mut MenubarState> + 'static,
+    ) -> Menubar {
+        match app_title {
+            Some(title) => {
+                Menubar::from_erased_menu_items_with_app_title("ebar", items, Some(title), state, access)
+            }
+            None => Menubar::from_erased_menu_items("ebar", items, state, access),
+        }
+    }
+
+    let sc_new: Shortcut = "mod+n".parse().unwrap();
+    let sc_fallback: Shortcut = "mod+k".parse().unwrap();
+    let items = vec![
+        ErasedMenuItem::about_with_handler(
+            "About Erased",
+            MenuActionHandler::new(|s: &mut ErasedApp, _| s.actions.push("about")),
+        )
+        .id("app.about"),
+        ErasedMenuItem::with_handler(
+            "Dock Only",
+            MenuActionHandler::new(|s: &mut ErasedApp, _| s.actions.push("dock")),
+        )
+        .dock(),
+        ErasedMenuItem::with_handler(
+            "Help Docs",
+            MenuActionHandler::new(|s: &mut ErasedApp, _| s.actions.push("help")),
+        )
+        .id("help-docs")
+        .menu("Help"),
+        ErasedMenuItem::with_handler(
+            "New",
+            MenuActionHandler::new(|s: &mut ErasedApp, _| s.actions.push("file-new")),
+        )
+        .id("file-new")
+        .menu("File")
+        .key_equivalent(sc_new),
+        ErasedMenuItem::with_handler(
+            "After New",
+            MenuActionHandler::new(|s: &mut ErasedApp, _| s.actions.push("file-after")),
+        )
+        .id("file-after")
+        .menu("File")
+        .after("file-new"),
+        ErasedMenuItem::submenu(
+            "Export",
+            [
+                ErasedMenuItem::with_handler(
+                    "PDF",
+                    MenuActionHandler::new(|s: &mut ErasedApp, _| s.actions.push("export-pdf")),
+                )
+                .id("export-pdf"),
+                ErasedMenuItem::with_handler(
+                    "Disabled",
+                    MenuActionHandler::new(|s: &mut ErasedApp, _| s.actions.push("disabled")),
+                )
+                .id("export-disabled")
+                .enabled(false),
+            ],
+        )
+        .menu("File"),
+        ErasedMenuItem::with_handler(
+            "Quick Command",
+            MenuActionHandler::new(|s: &mut ErasedApp, _| s.actions.push("edit-cmd")),
+        )
+        .id("edit-cmd")
+        .menu("Edit")
+        .key_equivalent(sc_fallback)
+        .keys_first(),
+    ];
+
+    let items_titled = items.clone();
+    let mut rt = Runtime::new(
+        ErasedApp { allow_lens: true, ..ErasedApp::default() },
+        move |s: &ErasedApp, _: &mut Cx<ErasedApp>| {
+            let k = Kit::neutral(true);
+            let mut layer = Vec::new();
+            let bar = build_erased_bar(
+                &items_titled,
+                Some("ErasedApp"),
+                &s.menubar,
+                |state| {
+                    let app = state.cast::<ErasedApp>()?;
+                    app.allow_lens.then_some(&mut app.menubar)
+                },
+            )
+            .build(&k, &mut layer);
+            root(&k, col().size(640.0, 420.0).child(bar).children(layer))
+        },
+        (640.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    // Slot 0 App menu + desktop-ordered File, Edit, Help; Dock omitted.
+    let tree = rt.accessibility_json();
+    let bar = find_a11y(&tree, "ebar").expect("erased menubar node");
+    let trigger_names: Vec<&str> = bar
+        .get("children")
+        .and_then(|c| c.as_array())
+        .expect("erased menubar triggers")
+        .iter()
+        .filter_map(|child| child.get("name").and_then(|n| n.as_str()))
+        .collect();
+    assert_eq!(trigger_names, ["ErasedApp", "File", "Edit", "Help"]);
+
+    // Click slot-0 About item -> closes menu and fires erased handler.
+    click_key(&mut rt, "ebar-menu-ErasedApp-trigger");
+    assert!(live_el(&rt, "ebar-item-app.about").is_some());
+    assert!(live_el(&rt, "ebar-item-Dock Only").is_none());
+    click_key(&mut rt, "ebar-item-app.about");
+    assert!(!rt.state.menubar.is_open());
+    assert_eq!(rt.state.actions, ["about"]);
+
+    // Open File -> Export submenu -> pick PDF leaf item.
+    click_key(&mut rt, "ebar-menu-File-trigger");
+    assert!(live_el(&rt, "ebar-item-file-new").is_some());
+    assert!(live_el(&rt, "ebar-item-file-after").is_some());
+    click_key(&mut rt, "ebar-sub-1-2");
+    assert!(live_el(&rt, "ebar-item-export-pdf").is_some());
+    click_key(&mut rt, "ebar-item-export-pdf");
+    assert!(!rt.state.menubar.is_open());
+    assert_eq!(rt.state.actions, ["about", "export-pdf"]);
+
+    // Eager and keys_first shortcuts dispatch through `try_call_erased`.
+    rt.key(mod_event('n'));
+    settle(&mut rt);
+    rt.key(mod_event('k'));
+    settle(&mut rt);
+    assert_eq!(rt.state.actions, ["about", "export-pdf", "file-new", "edit-cmd"]);
+
+    // Fallible OptLens returning `None` safely skips menu-open mutation without panicking.
+    rt.state.allow_lens = false;
+    settle(&mut rt);
+    click_key(&mut rt, "ebar-menu-File-trigger");
+    assert!(!rt.state.menubar.is_open());
+
+    // `from_erased_menu_items` without app title omits MenuLocation::App slot 0.
+    let items_plain = items;
+    let mut plain_rt = Runtime::new(
+        ErasedApp { allow_lens: true, ..ErasedApp::default() },
+        move |s: &ErasedApp, _: &mut Cx<ErasedApp>| {
+            let k = Kit::neutral(true);
+            let mut layer = Vec::new();
+            let bar = build_erased_bar(&items_plain, None, &s.menubar, |state| {
+                state.cast::<ErasedApp>().map(|a| &mut a.menubar)
+            })
+            .build(&k, &mut layer);
+            root(&k, col().size(640.0, 420.0).child(bar).children(layer))
+        },
+        (640.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut plain_rt);
+    assert!(live_el(&plain_rt, "ebar-menu-ErasedApp-trigger").is_none());
+    assert!(live_el(&plain_rt, "ebar-menu-File-trigger").is_some());
+}

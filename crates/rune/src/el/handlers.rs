@@ -32,9 +32,9 @@ pub use drag_drop::{
     PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler,
 };
 pub use handles::{
-    A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler,
-    MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler,
-    WheelHandler,
+    A11yActionHandler, BackGestureHandler, BoolHandler, DragHandler, EditLens, KeyHandler,
+    LayoutHandler, MagnifyHandler, PhysicalInputHandler, PointerHandler, PointerLockHandler,
+    SecretEditLens, StepHandler, TxHandler, ValueHandler, WheelHandler,
 };
 pub use into_press::IntoPressHandler;
 pub(crate) use keymap::ActionFn;
@@ -437,17 +437,12 @@ impl El {
     /// assert!(!rt.pointer_locked());
     /// ```
     #[track_caller]
+    #[inline]
     pub fn pointer_lock<S: 'static>(
-        mut self,
+        self,
         f: impl Fn(&mut S, [f32; 2], &mut Tx) + 'static,
     ) -> Self {
-        self.handlers.pointer_lock =
-            Some(Rc::new(move |s, delta, tx| f(downcast::<S>(s), delta, tx)));
-        #[cfg(debug_assertions)]
-        {
-            self.handlers.sites.pointer_lock = Some(std::panic::Location::caller());
-        }
-        self
+        self.pointer_lock_handler(PointerLockHandler::new(f))
     }
 
     /// Marks this element's handlers and text edits as local to the active window in shared-state
