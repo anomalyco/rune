@@ -413,11 +413,13 @@ impl RuntimeCore {
         }
     }
 
-    /// Whether the currently focused field or node is secure (`TextEdit::is_secure` or inside an
-    /// [`El::secure`](crate::El::secure) subtree).
+    /// Whether the currently focused field or node is secure (`TextEdit::is_secure`, inside an
+    /// [`El::secure`](crate::El::secure) subtree, or carrying inherited `El::secure` ancestry on
+    /// an offscreen virtual input).
     #[inline]
     fn focused_ime_is_secure(&self) -> bool {
-        self.focused_input().is_some_and(|i| i.edit.is_secure())
+        self.focused_input()
+            .is_some_and(|i| i.edit.is_secure() || i.secure)
             || self
                 .focused_index()
                 .is_some_and(|idx| self.tree.node_is_secure(idx))
@@ -448,7 +450,7 @@ impl RuntimeCore {
             return None;
         }
         self.editable_focused_input()
-            .filter(|i| !i.edit.is_secure())
+            .filter(|i| !i.edit.is_secure() && !i.secure)
             .and_then(|i| i.edit.ime_text())
     }
 
@@ -463,7 +465,7 @@ impl RuntimeCore {
             return None;
         }
         self.editable_focused_input()
-            .filter(|i| !i.edit.is_secure())
+            .filter(|i| !i.edit.is_secure() && !i.secure)
             .and_then(|i| {
                 i.edit
                     .ime_text_window(prev_start, crate::edit::IME_WINDOW_BYTES)
@@ -476,7 +478,7 @@ impl RuntimeCore {
             return None;
         }
         self.focused_input()
-            .filter(|i| !i.edit.is_secure())
+            .filter(|i| !i.edit.is_secure() && !i.secure)
             .and_then(|i| i.edit.preedit())
     }
 

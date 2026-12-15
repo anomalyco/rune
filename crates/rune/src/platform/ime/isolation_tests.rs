@@ -353,6 +353,113 @@ fn runtime_ime_queries_return_none_for_secure_edit_and_secure_ancestor() {
     assert_eq!(rt.focused_preedit(), None);
 }
 
+#[test]
+fn runtime_ime_queries_return_none_for_offscreen_secure_virtualized_input() {
+    use crate::{
+        Cx, El, Env, GrowthSpec, Ime, Runtime, ScrollSpec, TextEdit, TextStyle, col, el,
+        text_input,
+    };
+
+    struct State {
+        edit: TextEdit,
+        wrap_row_secure: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                100,
+                30.0,
+                |_: &State, i| std::borrow::Cow::Owned(format!("r{i}")),
+                |s: &State, i| {
+                    if i == 0 {
+                        let field = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                            .key("field")
+                            .w_full()
+                            .h(30.0)
+                            .on_edit(|s: &mut State| &mut s.edit);
+                        if s.wrap_row_secure {
+                            col().key("row-sec").w_full().h(30.0).secure().child(field)
+                        } else {
+                            field
+                        }
+                    } else {
+                        el().w_full().h(30.0)
+                    }
+                },
+            );
+        let list = col()
+            .key("viewport")
+            .size(240.0, 100.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(rows);
+        if s.wrap_row_secure {
+            col().key("outer").size(240.0, 120.0).child(list)
+        } else {
+            col().key("outer").size(240.0, 120.0).secure().child(list)
+        }
+    }
+
+    for wrap_row_secure in [false, true] {
+        let mut edit = TextEdit::new("offscreen-vault-secret");
+        edit.focused = true;
+        let mut rt = Runtime::new(
+            State {
+                edit,
+                wrap_row_secure,
+            },
+            view,
+            (240.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.core().focused_index().is_some(), "row 0 starts mounted");
+        assert!(!rt.state.edit.is_secure(), "backing TextEdit itself is non-secure");
+        assert_eq!(rt.ime_area(), None);
+        assert_eq!(rt.window_ime_area(), None);
+        assert_eq!(rt.ime_text(), None);
+        assert_eq!(rt.focused_preedit(), None);
+
+        // Scroll far down so row 0 unmounts into commit.virtual_inputs while staying focused.
+        rt.update(|_, tx| tx.scroll_to("viewport", 0.0, 2000.0));
+        rt.frame(0.0);
+        assert!(
+            rt.core().focused_index().is_none(),
+            "wrap_row_secure={wrap_row_secure}: row 0 input must scroll out of mounted nodes",
+        );
+        assert!(
+            rt.has_focus() && rt.core().paste_target().is_some(),
+            "wrap_row_secure={wrap_row_secure}: focused input must remain live in virtual_inputs",
+        );
+        assert!(rt.state.edit.ime_text().is_some());
+        assert_eq!(rt.ime_area(), None);
+        assert_eq!(rt.window_ime_area(), None);
+        assert_eq!(rt.ime_text(), None);
+        assert_eq!(rt.focused_preedit(), None);
+
+        // Populate an active preedit on the non-secure backing TextEdit while row 0 stays
+        // offscreen in virtual_inputs (mutating via rt.update avoids caret_follow remounting).
+        rt.update(|s, _| {
+            s.edit.ime(&Ime::Preedit("かな".into(), Some((0, 6)), Vec::new()));
+        });
+        rt.frame(0.0);
+        assert!(rt.core().focused_index().is_none());
+        assert!(rt.has_focus() && rt.core().paste_target().is_some());
+        assert_eq!(
+            rt.state.edit.preedit(),
+            Some(("かな", Some((0, 6)))),
+            "wrap_row_secure={wrap_row_secure}: backing non-secure TextEdit holds preedit",
+        );
+        assert_eq!(rt.ime_area(), None);
+        assert_eq!(rt.window_ime_area(), None);
+        assert_eq!(rt.ime_text(), None);
+        assert_eq!(rt.focused_preedit(), None);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn windows_cancel_checks_get_focus_before_imm_get_context() {

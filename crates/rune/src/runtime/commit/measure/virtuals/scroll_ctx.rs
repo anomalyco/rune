@@ -11,11 +11,12 @@ use crate::runtime::virtual_list::enclosing_growth::{EnclosingGrowth, GrowthLink
 /// writes that back into its model. A remount re-collects only the row the keyboard focus is on,
 /// which a disabled list cannot have: disabling one is a view change that re-measures, which
 /// clears the request here, so the row a later remount builds reads `focused = false`.
-pub(in crate::runtime) fn collect_virtual_inputs(el: &El, parent: &str, index: usize, inert: bool, inputs: &mut HashMap<String, Box<InputSpec>>) {
-    collect_virtual_inputs_in(el, parent, index, inert, false, false, inputs);
+pub(in crate::runtime) fn collect_virtual_inputs(el: &El, parent: &str, index: usize, inert: bool, in_secure: bool, inputs: &mut HashMap<String, Box<InputSpec>>) {
+    collect_virtual_inputs_in(el, parent, index, inert, false, false, in_secure, inputs);
 }
 
-fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, read_only: bool, local_only: bool, inputs: &mut HashMap<String, Box<InputSpec>>) {
+#[allow(clippy::too_many_arguments)]
+fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, read_only: bool, local_only: bool, secure: bool, inputs: &mut HashMap<String, Box<InputSpec>>) {
     // Most offscreen rows hold no focused field; find that out before building any paths.
     if !crate::memo::has_focused_input(el) {
         return;
@@ -25,6 +26,7 @@ fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, r
     let inert = inert || el.style.is_hidden() || el.flags.has(ElFlags::INERT) || el.cold.focus.disabled;
     let read_only = read_only || el.cold.a11y.more.as_ref().is_some_and(|m| m.read_only);
     let local_only = el.handlers.get().and_then(|h| h.local_only).unwrap_or(local_only);
+    let secure = secure || el.cold.a11y.secure;
     let input = el.cold.input.as_ref().filter(|i| i.edit.focused && i.access.is_some());
     // A memo's shared children are skipped whole when none is a focused field.
     let skip = el.memo_children().filter(|m| !m.focused_input).map_or(0, |m| m.children.len());
@@ -37,11 +39,12 @@ fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, r
         // The model keeps its own flag; `set_focus_entry` writes the cleared one back with it.
         if inert || el.cold.focus.opt_out { input.edit.focused = false; }
         if read_only { input.read_only = true; }
+        if secure { input.secure = true; }
         input.local_only = el.handlers.get().and_then(|h| h.local_only).unwrap_or(local_only || input.local_only);
         inputs.insert(path.clone(), input);
     }
     for (i, child) in el.all_children().enumerate().skip(skip) {
-        collect_virtual_inputs_in(child, &path, i, inert, read_only, local_only, inputs);
+        collect_virtual_inputs_in(child, &path, i, inert, read_only, local_only, secure, inputs);
     }
 }
 

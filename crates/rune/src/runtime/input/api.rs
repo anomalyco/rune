@@ -343,7 +343,7 @@ impl<S: 'static> Runtime<S> {
         /// (`[x, y, width, height]`), converted via [`Self::to_window`], or `None` when
         /// [`Self::ime_area`] is `None`.
         core pub fn window_ime_area(&self) -> Option<[f32; 4]>;
-        /// The focused editable field's paragraph slice around its selection for platform input
+        /// The focused editable field's text window around its selection for platform input
         /// methods (reconversion and context-aware conversion), or `None` when no editable field
         /// is focused, while a composition is open, or when the focused field is secure or inside
         /// an [`El::secure`](crate::El::secure) subtree.

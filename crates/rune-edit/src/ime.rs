@@ -69,14 +69,17 @@ impl Clause {
     }
 }
 
-/// A focused field's paragraph slice around its selection, exposed to platform input methods for
+/// A focused field's text window around its selection, exposed to platform input methods for
 /// reconversion and context-aware conversion (such as Windows' document feed and macOS
 /// reconversion).
 ///
-/// Covers at most one paragraph and up to 1 KiB on each side of the selection.
+/// Always retains the entire active selection (which may span multiple paragraphs), plus up to
+/// 1 KiB of surrounding context on each side clamped to paragraph boundaries (`'\n'`) when
+/// produced by `Runtime::ime_text` (or a multi-line byte-budgeted window on hosts that request
+/// cross-paragraph context).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImeText {
-    /// Paragraph slice around the selection.
+    /// Context window around the selection.
     pub text: String,
     /// Byte offset where `text` starts in the field's full text.
     pub start: usize,
