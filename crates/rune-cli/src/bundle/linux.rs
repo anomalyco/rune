@@ -197,7 +197,9 @@ fn icon_fhs_rel_path(cfg: &ResolvedBundleConfig) -> Option<String> {
         .and_then(|s| s.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| "png".to_string());
-    if ext == "svg" {
+    if ext == "icon" {
+        None
+    } else if ext == "svg" {
         Some(format!("usr/share/icons/hicolor/scalable/apps/{}.svg", cfg.app_id))
     } else {
         Some(format!("usr/share/icons/hicolor/256x256/apps/{}.{ext}", cfg.app_id))
@@ -316,6 +318,7 @@ pub fn package_linux(
         set_executable_permissions(&apprun_path)?;
         if let Some(icon) = &cfg.icon
             && let Some(ext) = icon.extension().and_then(|s| s.to_str())
+            && !ext.eq_ignore_ascii_case("icon")
         {
             copy_path_recursive(icon, &appdir.join(format!("{}.{ext}", cfg.app_id)))?;
         }
