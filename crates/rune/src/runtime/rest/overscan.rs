@@ -33,7 +33,11 @@ impl RuntimeCore {
             if !vp_h.is_finite() || vp_h <= 0.0 {
                 continue;
             }
-            let scroll_y = self.scroll.scrolls.get(&entry.vp_id).map_or(0.0, |st| st.y);
+            let scroll_y = self
+                .scroll
+                .scrolls
+                .get(&entry.vp_id)
+                .map_or(0.0, |st| st.offset.max(0.0) as f32);
             let vis_y0 = (scroll_y - entry.list_top).max(0.0);
             let vis_y1 = (scroll_y + vp_h - entry.list_top).min(entry.content_h);
             if vis_y0 <= entry.mat_y0 && vis_y1 >= entry.mat_y1 {

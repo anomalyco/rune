@@ -70,6 +70,7 @@ impl Host {
     /// skipped on blur, when `--theme` pins the scheme, or when the window's effective
     /// [`crate::ColorScheme`] explicitly pins `Light` or `Dark` (avoiding spurious post-launch
     /// `Focused(true)` redraws while WindowServer still holds Drawable #0).
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     pub(in crate::window) const fn should_reread_dark_on_focus(
         focused: bool,
         has_theme_arg: bool,
