@@ -340,7 +340,8 @@ fn text_area_active_descendant_and_auto_complete_across_modes_and_clearing() {
     // Re-activating then passing `Some("")` clears `activeDescendant`.
     rt.update(|s, _| s.active = Some("opt-1".to_owned()));
     rt.frame(0.0);
-    assert_eq!(editor_node(&rt.accessibility_json(), "ta-grow")["activeDescendant"], "opt-1");
+    let tree = rt.accessibility_json();
+    assert_eq!(editor_node(&tree, "ta-grow")["activeDescendant"], "opt-1");
 
     rt.update(|s, _| s.active = Some(String::new()));
     rt.frame(0.0);
@@ -352,7 +353,8 @@ fn text_area_active_descendant_and_auto_complete_across_modes_and_clearing() {
     // Unmounting the referenced option clears `activeDescendant` even while the key is still set.
     rt.update(|s, _| s.active = Some("opt-1".to_owned()));
     rt.frame(0.0);
-    assert_eq!(editor_node(&rt.accessibility_json(), "ta-max-trail")["activeDescendant"], "opt-1");
+    let tree = rt.accessibility_json();
+    assert_eq!(editor_node(&tree, "ta-max-trail")["activeDescendant"], "opt-1");
 
     rt.update(|s, _| s.show_options = false);
     rt.frame(0.0);
@@ -419,7 +421,8 @@ fn text_area_active_descendant_updates_preserve_selection_caret_and_ime_preedit(
     for next in [Some("opt-1"), Some("opt-2"), Some(""), None] {
         rt.update(|s, _| s.active = next.map(str::to_owned));
         rt.frame(0.0);
-        let inner = editor_node(&rt.accessibility_json(), "composer");
+        let tree = rt.accessibility_json();
+        let inner = editor_node(&tree, "composer");
         match next {
             Some(k) if !k.is_empty() => assert_eq!(inner["activeDescendant"], k),
             _ => assert!(inner["activeDescendant"].is_null()),
@@ -442,7 +445,8 @@ fn text_area_active_descendant_updates_preserve_selection_caret_and_ime_preedit(
     for next in [Some("opt-1"), Some("opt-2"), None] {
         rt.update(|s, _| s.active = next.map(str::to_owned));
         rt.frame(0.0);
-        let inner = editor_node(&rt.accessibility_json(), "composer");
+        let tree = rt.accessibility_json();
+        let inner = editor_node(&tree, "composer");
         match next {
             Some(k) => assert_eq!(inner["activeDescendant"], k),
             None => assert!(inner["activeDescendant"].is_null()),
