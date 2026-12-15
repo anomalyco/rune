@@ -271,11 +271,16 @@ impl MediaRequest {
     }
     /// An audio clip, as [`Player::audio`].
     pub fn audio(self) -> Player {
-        Player::create(MediaSource::Url(self.url), Kind::Audio, self.headers)
+        Player::create(MediaSource::Url(self.url), Kind::Audio, self.headers, false)
     }
     /// A video, muted, as [`Player::url`].
     pub fn video(self) -> Player {
-        Player::create(MediaSource::Url(self.url), Kind::Video, self.headers)
+        Player::create(MediaSource::Url(self.url), Kind::Video, self.headers, false)
+    }
+    /// A video-only player (no audio track opened or routed), permanently muted, as
+    /// [`Player::video_only`].
+    pub fn video_only(self) -> Player {
+        Player::create(MediaSource::Url(self.url), Kind::Video, self.headers, true)
     }
     /// Starts a [`ThumbnailRequest`] for this URL, carrying the configured request headers.
     ///

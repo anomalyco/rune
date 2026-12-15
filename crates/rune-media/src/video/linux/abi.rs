@@ -45,6 +45,10 @@ pub(super) const GST_MESSAGE_ASYNC_DONE: c_int = 1 << 21;
 // `GstStreamType` (`<gst/gststreams.h>`).
 pub(super) const GST_STREAM_TYPE_AUDIO: c_uint = 1 << 1;
 
+// `GstIteratorResult` (`<gst/gstiterator.h>`).
+pub(super) const GST_ITERATOR_OK: c_int = 1;
+pub(super) const GST_ITERATOR_RESYNC: c_int = 2;
+
 /// `GstState` values (`<gst/gstelement.h>`).
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,12 +245,16 @@ pub(super) struct GstApi {
     pub(super) gst_structure_get_type: unsafe extern "C" fn() -> usize,
     pub(super) gst_element_factory_make:
         unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_void,
+    pub(super) gst_object_ref: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     pub(super) gst_object_ref_sink: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     pub(super) gst_object_unref: unsafe extern "C" fn(*mut c_void),
     pub(super) gst_mini_object_unref: unsafe extern "C" fn(*mut c_void),
     pub(super) gst_util_set_object_arg:
         unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char),
     pub(super) gst_element_set_state: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    pub(super) gst_element_get_state:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int, u64) -> c_int>,
+    pub(super) gst_element_send_event: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
     pub(super) gst_element_seek:
         unsafe extern "C" fn(*mut c_void, f64, c_int, c_int, c_int, i64, c_int, i64) -> c_int,
     pub(super) gst_element_query_duration:
@@ -256,6 +264,13 @@ pub(super) struct GstApi {
     pub(super) gst_element_get_bus: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     pub(super) gst_bus_pop: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     pub(super) gst_bus_timed_pop: unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void,
+    pub(super) gst_bus_set_flushing: Option<unsafe extern "C" fn(*mut c_void, c_int)>,
+    pub(super) gst_event_new_flush_start: Option<unsafe extern "C" fn() -> *mut c_void>,
+    pub(super) gst_bin_iterate_elements: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
+    pub(super) gst_iterator_next:
+        Option<unsafe extern "C" fn(*mut c_void, *mut GValue) -> c_int>,
+    pub(super) gst_iterator_resync: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub(super) gst_iterator_free: Option<unsafe extern "C" fn(*mut c_void)>,
     pub(super) gst_message_parse_error:
         unsafe extern "C" fn(*mut c_void, *mut *mut GError, *mut *mut c_char),
     pub(super) gst_message_type_get_name: Option<unsafe extern "C" fn(c_int) -> *const c_char>,
@@ -450,17 +465,26 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_element_get_type: dlsym_fn(gst, c"gst_element_get_type")?,
             gst_structure_get_type: dlsym_fn(gst, c"gst_structure_get_type")?,
             gst_element_factory_make: dlsym_fn(gst, c"gst_element_factory_make")?,
+            gst_object_ref: dlsym_opt(gst, c"gst_object_ref"),
             gst_object_ref_sink: dlsym_fn(gst, c"gst_object_ref_sink")?,
             gst_object_unref: dlsym_fn(gst, c"gst_object_unref")?,
             gst_mini_object_unref: dlsym_fn(gst, c"gst_mini_object_unref")?,
             gst_util_set_object_arg: dlsym_fn(gst, c"gst_util_set_object_arg")?,
             gst_element_set_state: dlsym_fn(gst, c"gst_element_set_state")?,
+            gst_element_get_state: dlsym_opt(gst, c"gst_element_get_state"),
+            gst_element_send_event: dlsym_opt(gst, c"gst_element_send_event"),
             gst_element_seek: dlsym_fn(gst, c"gst_element_seek")?,
             gst_element_query_duration: dlsym_fn(gst, c"gst_element_query_duration")?,
             gst_element_query_position: dlsym_fn(gst, c"gst_element_query_position")?,
             gst_element_get_bus: dlsym_fn(gst, c"gst_element_get_bus")?,
             gst_bus_pop: dlsym_fn(gst, c"gst_bus_pop")?,
             gst_bus_timed_pop: dlsym_fn(gst, c"gst_bus_timed_pop")?,
+            gst_bus_set_flushing: dlsym_opt(gst, c"gst_bus_set_flushing"),
+            gst_event_new_flush_start: dlsym_opt(gst, c"gst_event_new_flush_start"),
+            gst_bin_iterate_elements: dlsym_opt(gst, c"gst_bin_iterate_elements"),
+            gst_iterator_next: dlsym_opt(gst, c"gst_iterator_next"),
+            gst_iterator_resync: dlsym_opt(gst, c"gst_iterator_resync"),
+            gst_iterator_free: dlsym_opt(gst, c"gst_iterator_free"),
             gst_message_parse_error: dlsym_fn(gst, c"gst_message_parse_error")?,
             gst_message_type_get_name: dlsym_opt(gst, c"gst_message_type_get_name"),
             gst_message_parse_stream_collection: dlsym_opt(gst, c"gst_message_parse_stream_collection"),

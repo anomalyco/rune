@@ -17,7 +17,9 @@ use super::lifecycle::{
     classify_read_result, pull_preroll_with_downgrade, replacement_pull_queue,
     should_await_replacement_on_live_downgrade,
 };
-use super::state::{DecodedFrame, LinuxMediaHost, ResolvedSource, run_linux_turn};
+use super::state::{
+    DecodedFrame, LinuxMediaHost, is_playsink_element_name, playbin_flags, run_linux_turn,
+};
 use crate::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Transfer};
 use std::time::Duration;
 
@@ -364,6 +366,7 @@ struct DualPathMockHost {
     pushed_dmabuf: Vec<u64>,
     pushed_bytes: Vec<u64>,
     stops: usize,
+    video_only: bool,
 }
 
 impl LinuxMediaHost for DualPathMockHost {
@@ -373,13 +376,15 @@ impl LinuxMediaHost for DualPathMockHost {
 
     fn start_worker(
         &mut self,
-        _source: &ResolvedSource,
+        _source: &MediaSource,
         _headers: &[(String, String)],
         _kind: Kind,
+        video_only: bool,
         _muted: bool,
         _volume: f32,
     ) -> Result<(), String> {
         self.running = true;
+        self.video_only = video_only;
         Ok(())
     }
 
@@ -900,4 +905,84 @@ fn active_playback_and_playing_seek_downgrade_use_sample_queue_and_gate_async_do
     assert!(!awaiting, "replacement CPU frame from sample queue clears awaiting_cpu_replacement");
     assert_eq!(sink.preroll_pulls, 0);
     assert_eq!(sink.sample_pulls, 2);
+}
+
+#[test]
+fn playbin_flags_matrix_matches_kind_headless_and_video_only() {
+    assert_eq!(playbin_flags(Kind::Video, false, false), c"video+audio+soft-volume");
+    assert_eq!(playbin_flags(Kind::Video, false, true), c"video");
+    assert_eq!(playbin_flags(Kind::Video, true, false), c"video");
+    assert_eq!(playbin_flags(Kind::Video, true, true), c"video");
+    assert_eq!(playbin_flags(Kind::Audio, false, false), c"audio+soft-volume");
+    assert_eq!(playbin_flags(Kind::Audio, false, true), c"audio+soft-volume");
+    assert_eq!(playbin_flags(Kind::Audio, true, false), c"audio");
+    assert_eq!(playbin_flags(Kind::Audio, true, true), c"audio");
+}
+
+#[test]
+fn playsink_element_name_filter_excludes_only_playsink_children() {
+    assert!(is_playsink_element_name("playsink"));
+    assert!(is_playsink_element_name("playsink0"));
+    assert!(is_playsink_element_name("playsink12"));
+    assert!(!is_playsink_element_name(""));
+    assert!(!is_playsink_element_name("uridecodebin0"));
+    assert!(!is_playsink_element_name("decodebin3-0"));
+    assert!(!is_playsink_element_name("streamsynchronizer0"));
+    assert!(!is_playsink_element_name("appsink0"));
+    assert!(!is_playsink_element_name("not-playsink"));
+    assert!(!is_playsink_element_name("playsink_video"));
+}
+
+#[test]
+fn run_linux_turn_missing_file_starts_worker_without_ui_thread_fs_error() {
+    let source = MediaSource::File(std::path::PathBuf::from(
+        "/nonexistent/rune_missing_ui_turn_test.mp4",
+    ));
+    let mut ctl =
+        Control { kind: Kind::Video, video_only: true, muted: true, ..Control::default() };
+    let mut host = DualPathMockHost::default();
+    let active = run_linux_turn(&mut ctl, &source, &[], &mut host, rune_core::time::now(), true);
+    assert!(active, "missing-file open stays active while worker resolves off UI thread");
+    assert!(host.running);
+    assert!(host.video_only);
+    assert_eq!(ctl.state(), crate::video::PlayerState::Loading);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_handle_missing_file_fails_asynchronously_via_waker() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let player = crate::video::Player::video_only(std::path::PathBuf::from(
+        "/nonexistent/rune_missing_worker_async_test.mp4",
+    ));
+    let woken = Arc::new((Mutex::new(false), Condvar::new()));
+    let woken_cb = Arc::clone(&woken);
+    let wake = rune_core::live::Wake::new(Arc::new(move || {
+        let (lock, cv) = &*woken_cb;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }));
+    crate::lock::lock(&player.shared.wakes).push(Arc::downgrade(&wake));
+    let handle = super::pipeline::WorkerHandle::spawn(
+        &player.shared,
+        player.shared.source.clone(),
+        Vec::new(),
+        Kind::Video,
+        true,
+        true,
+        1.0,
+    )
+    .expect("WorkerHandle::spawn must not touch FS or dlopen on caller thread");
+    let (lock, cv) = &*woken;
+    let guard = lock.lock().unwrap();
+    let (guard, _) = cv
+        .wait_timeout_while(guard, Duration::from_secs(5), |done| !*done)
+        .unwrap();
+    assert!(*guard, "worker must wake owner on async missing-file failure");
+    assert!(
+        matches!(handle.item(), Item::Failed(msg) if msg.contains("no such file")),
+        "expected missing-file failure, got {:?}",
+        handle.item()
+    );
 }

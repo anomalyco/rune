@@ -13,6 +13,7 @@ fn make_shared(kind: Kind, url: &str) -> Arc<Shared> {
         source: MediaSource::Url(url.into()),
         headers: Vec::new(),
         kind,
+        video_only: false,
         ctl: Mutex::new(Control { muted: kind == Kind::Video, kind, ..Control::default() }),
         wakes: Mutex::new(Vec::new()),
         waker: WakerSlot::default(),
