@@ -463,6 +463,34 @@ impl FocusPass {
     }
 }
 
+/// Focused non-input control whose unmodified `Space` key-down is armed to activate on key-up
+/// ([`crate::El::press_on_space_release`] / [`crate::Cx::press_on_space_release`]).
+#[derive(Clone, Default)]
+pub(in crate::runtime) enum ArmedSpace {
+    #[default]
+    Idle,
+    Held {
+        node: rune_motion::NodeId,
+        /// Captured `on_pressing_change` callback + `local_only` flag so unmount still delivers `false`.
+        on_pressing_change: Option<(crate::el::WindowFocusFn, bool)>,
+    },
+}
+
+impl ArmedSpace {
+    #[inline]
+    pub(in crate::runtime) fn is_held(&self) -> bool {
+        matches!(self, Self::Held { .. })
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn node(&self) -> Option<rune_motion::NodeId> {
+        match self {
+            Self::Idle => None,
+            Self::Held { node, .. } => Some(*node),
+        }
+    }
+}
+
 /// Keyboard focus, modal focus/scope, type-select, held keys and modifier tracking owned by
 /// [`crate::runtime::RuntimeCore`]. Ordered hot-first under `#[repr(C)]` so `modal_scope`
 /// (checked per interactive node in `register_node_hits`) sits at offset 0.
@@ -491,6 +519,8 @@ pub(crate) struct KeyboardState {
     /// Key releases an input method takes, and the focus where the held non-IME key(s) went
     /// down, so a release after focus moves still reaches that element first.
     pub(super) key_releases: crate::runtime::key_releases::KeyReleases,
+    /// Unmodified `Space` hold armed to activate an opted-in focused control on key-up.
+    pub(in crate::runtime) armed_space: ArmedSpace,
     /// Whether an app/window `on_key_up_capture` hook is installed on the matching `RuntimeHooks`.
     pub(super) has_on_key_up_capture: bool,
     /// The open modals and where focus returns as each closes (`modal_focus`).
@@ -575,6 +605,7 @@ impl KeyboardState {
             held_mods: Default::default(),
             key_modifier_state: Default::default(),
             key_releases: Default::default(),
+            armed_space: ArmedSpace::Idle,
             has_on_key_up_capture: false,
             keys_lost: false,
             focus_lost_sent: false,
@@ -698,7 +729,7 @@ impl KeyboardState {
 
     #[inline]
     pub(in crate::runtime) fn has_held_physical_keys(&self) -> bool {
-        self.modifier_keys.has_held() || self.key_releases.has_held()
+        self.modifier_keys.has_held() || self.key_releases.has_held() || self.armed_space.is_held()
     }
 
     #[cfg(test)]

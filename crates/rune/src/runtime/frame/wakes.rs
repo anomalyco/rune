@@ -273,6 +273,7 @@ impl RuntimeCore {
     pub(crate) fn keys_lost(&mut self, app: &mut dyn AppDriver) {
         self.cancel_pending_keymap();
         self.cancel_pending_pastes();
+        self.disarm_space_notifying(app);
         if self.has_active_or_queued_ime_composition_for(app) {
             self.finish_composition();
         }

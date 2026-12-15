@@ -238,6 +238,9 @@ impl RuntimeCore {
         if self.run_input_key(app, ev, one) {
             return Handled;
         }
+        if let Some(outcome) = self.cancel_armed_space_on_escape(app, ev, one) {
+            return outcome;
+        }
         // Escape the focused element passed on closes the topmost open surface that asks
         // (`El::on_escape`), wherever focus is, before a field's blur, a modal's dismissal or
         // the window's `on_key`.

@@ -793,3 +793,199 @@ fn physical_key_release_pairs_even_when_shift_changes_logical_key() {
     rt.frame(0.0);
     assert_eq!(rt.state.log, vec![("ptt", crate::Key::Text("A".into()))]);
 }
+
+#[derive(Default)]
+struct SpaceReleaseApp {
+    cx_default: bool, el_opt_in: bool, override_down: bool, disabled: bool, mounted: bool,
+    pressed: Vec<&'static str>, pressing: Vec<bool>, escaped: usize, app_escaped: usize,
+}
+
+fn space_release_view(s: &SpaceReleaseApp, cx: &mut crate::Cx<SpaceReleaseApp>) -> El {
+    if s.cx_default { cx.press_on_space_release(); }
+    let mut root = col().size(200.0, 120.0).on_escape(|st: &mut SpaceReleaseApp, _| st.escaped += 1);
+    if s.mounted {
+        let mut a = el().key("a").role("button").size(80.0, 30.0).focusable(true).disabled(s.disabled)
+            .press(crate::color::Color { r: 1.0, g: 0.0, b: 0.0, a: 0.25 })
+            .press_scale(0.9).press_offset(2.0, 3.0)
+            .on_pressing_change(|st: &mut SpaceReleaseApp, on, _| st.pressing.push(on))
+            .on_press(|st: &mut SpaceReleaseApp| st.pressed.push("a"));
+        if s.el_opt_in { a = a.press_on_space_release(); }
+        if s.override_down { a = a.space_activates_on_release(false); }
+        root = root.child(a);
+    }
+    root.child(el().key("b").role("button").size(80.0, 30.0).focusable(true).on_press(|st: &mut SpaceReleaseApp| st.pressed.push("b")))
+}
+
+fn space_ev() -> KeyEvent { key_ev(Key::Text(" ".into())) }
+
+fn node_id_of<S: 'static>(rt: &Runtime<S>, key: &str) -> rune_motion::NodeId {
+    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id
+}
+
+#[test]
+fn default_space_down_activation_is_unchanged_and_preserves_el_node_sizes() {
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
+    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
+    assert!(el().cold.focus.is_empty(), "bare El must keep Cold<FocusSpec> empty");
+    let mut rt = Runtime::new(SpaceReleaseApp { mounted: true, ..Default::default() }, space_release_view, (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("a", true));
+    rt.frame(0.0);
+    rt.key(space_ev());
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressed, ["a"], "default Space fires on key-down");
+    assert!(rt.state.pressing.is_empty() && !rt.wants_key_up());
+    rt.key_up(space_ev());
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressed, ["a"], "Space key-up must not double-fire default Space-down");
+}
+
+#[test]
+fn press_on_space_release_holds_press_tracks_ignores_repeats_and_fires_once_on_up() {
+    use crate::runtime::motion::props::{P_PRESS, P_PRESS_OX, P_PRESS_OY, P_PRESS_SCALE};
+    let mut rt = Runtime::new(SpaceReleaseApp { el_opt_in: true, mounted: true, ..Default::default() }, space_release_view, (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("a", true));
+    rt.frame(0.0);
+    let id = node_id_of(&rt, "a");
+    assert!(!rt.wants_key_up());
+
+    rt.key(space_ev());
+    rt.frame(0.0);
+    assert!(rt.state.pressed.is_empty(), "Space down must not fire on_press when opted in");
+    assert_eq!(rt.state.pressing, [true]);
+    assert!(rt.wants_key_up());
+    assert_eq!(rt.scene.store().target(id, P_PRESS), Some(1.0));
+    assert_eq!(rt.scene.store().target(id, P_PRESS_SCALE), Some(0.9));
+    assert_eq!(rt.scene.store().target(id, P_PRESS_OX), Some(2.0));
+    assert_eq!(rt.scene.store().target(id, P_PRESS_OY), Some(3.0));
+
+    // Key repeats while held must not activate or re-fire on_pressing_change(true).
+    rt.repeat_key(space_ev());
+    rt.frame(0.0);
+    rt.repeat_key(space_ev());
+    rt.frame(0.0);
+    assert!(rt.state.pressed.is_empty() && rt.state.pressing == [true]);
+    assert_eq!(rt.scene.store().target(id, P_PRESS), Some(1.0));
+
+    // Space key-up releases press tracks, delivers on_pressing_change(false), and fires once.
+    assert!(rt.key_up(space_ev()));
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressed, ["a"]);
+    assert_eq!(rt.state.pressing, [true, false]);
+    assert_eq!(rt.scene.store().target(id, P_PRESS), Some(0.0));
+    assert_eq!(rt.scene.store().target(id, P_PRESS_SCALE), Some(1.0));
+    assert_eq!(rt.scene.store().target(id, P_PRESS_OX), Some(0.0));
+    assert_eq!(rt.scene.store().target(id, P_PRESS_OY), Some(0.0));
+    assert!(!rt.wants_key_up());
+
+    // Duplicate Space key-up after disarm does nothing.
+    rt.key_up(space_ev());
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressed, ["a"]);
+    assert_eq!(rt.state.pressing, [true, false]);
+}
+
+#[test]
+fn cx_press_on_space_release_default_and_per_element_false_override() {
+    let mut rt = Runtime::new(
+        SpaceReleaseApp { cx_default: true, override_down: true, mounted: true, ..Default::default() },
+        space_release_view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    // Button "b" inherits Cx::press_on_space_release().
+    rt.update(|_, tx| tx.focus("b", true));
+    rt.frame(0.0);
+    rt.key(space_ev());
+    rt.frame(0.0);
+    assert!(rt.state.pressed.is_empty() && rt.wants_key_up());
+    assert!(rt.key_up(space_ev()));
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressed, ["b"]);
+    assert!(!rt.wants_key_up());
+
+    // Button "a" overrides back to Space-down via space_activates_on_release(false).
+    rt.update(|_, tx| tx.focus("a", true));
+    rt.frame(0.0);
+    rt.key(space_ev());
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressed, ["b", "a"]);
+    assert!(rt.state.pressing.is_empty() && !rt.wants_key_up());
+}
+
+#[test]
+fn armed_space_cancels_without_firing_on_escape_focus_disable_unmount_and_window_blur() {
+    use crate::runtime::motion::props::P_PRESS;
+    let make = || {
+        let mut rt = Runtime::new(SpaceReleaseApp { el_opt_in: true, mounted: true, ..Default::default() }, space_release_view, (200.0, 120.0), Env::new(true, 1.0));
+        rt.on_key = Some(|s, ev, _| if ev.key == Key::Escape { s.app_escaped += 1; true } else { false });
+        rt.window_focus(true);
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus("a", true));
+        rt.frame(0.0);
+        rt.key(space_ev());
+        rt.frame(0.0);
+        assert!(rt.state.pressing == [true] && rt.wants_key_up());
+        rt
+    };
+
+    // 1. Escape cancels armed Space, releases press tracks, and consumes Escape.
+    let mut rt = make();
+    let id = node_id_of(&rt, "a");
+    rt.key(key_ev(Key::Escape));
+    rt.frame(0.0);
+    assert!(rt.core_mut().kbd.take_key_consumed(), "Escape must be consumed while Space is armed");
+    assert_eq!((rt.state.escaped, rt.state.app_escaped), (0, 0));
+    assert_eq!(rt.state.pressing, [true, false]);
+    assert_eq!(rt.scene.store().target(id, P_PRESS), Some(0.0));
+    assert!(!rt.wants_key_up());
+    rt.key_up(space_ev());
+    rt.frame(0.0);
+    assert!(rt.state.pressed.is_empty());
+
+    // 2. Focus change cancels armed Space without firing on_press.
+    let mut rt = make();
+    let id = node_id_of(&rt, "a");
+    rt.key(key_ev(Key::Tab));
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressing, [true, false]);
+    assert_eq!(rt.scene.store().target(id, P_PRESS), Some(0.0));
+    assert!(!rt.wants_key_up());
+    rt.key_up(space_ev());
+    rt.frame(0.0);
+    assert!(rt.state.pressed.is_empty());
+
+    // 3. Disabling the control cancels armed Space without firing on_press.
+    let mut rt = make();
+    rt.update(|s, _| s.disabled = true);
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressing, [true, false]);
+    assert!(!rt.wants_key_up());
+    rt.key_up(space_ev());
+    rt.frame(0.0);
+    assert!(rt.state.pressed.is_empty());
+
+    // 4. Unmounting the control cancels armed Space without firing on_press.
+    let mut rt = make();
+    rt.update(|s, _| s.mounted = false);
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressing, [true, false]);
+    assert!(!rt.wants_key_up());
+    rt.key_up(space_ev());
+    rt.frame(0.0);
+    assert!(rt.state.pressed.is_empty());
+
+    // 5. Window blur (`window_focus(false)`) cancels armed Space without firing on_press.
+    let mut rt = make();
+    let id = node_id_of(&rt, "a");
+    rt.window_focus(false);
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressing, [true, false]);
+    assert_eq!(rt.scene.store().target(id, P_PRESS), Some(0.0));
+    assert!(!rt.wants_key_up());
+    rt.key_up(space_ev());
+    rt.frame(0.0);
+    assert!(rt.state.pressed.is_empty());
+}

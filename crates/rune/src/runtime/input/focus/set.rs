@@ -268,15 +268,22 @@ impl RuntimeCore {
         } else {
             None
         };
-        let link_cb = self.notify_link_focus_change(app, None);
-        let combined = match (focus_cb, link_cb) {
-            (None, None) => None,
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (Some((d1, s1, mut tx1)), Some((d2, s2, tx2))) => {
-                merge(&mut tx1, tx2);
-                Some((d1 || d2, s1 || s2, tx1))
-            }
+        let space_cb = if moved && self.kbd.armed_space.is_held() {
+            self.disarm_space_collecting(app)
+        } else {
+            None
         };
+        let link_cb = self.notify_link_focus_change(app, None);
+        let mut combined: Option<(bool, bool, Tx)> = None;
+        for cb in [focus_cb, space_cb, link_cb].into_iter().flatten() {
+            combined = Some(match combined {
+                None => cb,
+                Some((d1, s1, mut tx1)) => {
+                    merge(&mut tx1, cb.2);
+                    (d1 || cb.0, s1 || cb.1, tx1)
+                }
+            });
+        }
         if let Some((dirty, cb_shared, cb_tx)) = combined {
             if dirty {
                 self.commit.dirty = true;
@@ -289,7 +296,7 @@ impl RuntimeCore {
         (changed, false, None)
     }
 
-    pub(super) fn finish_focus_tx(&mut self, app: &mut dyn AppDriver, cb_tx: &mut Tx) {
+    pub(in crate::runtime) fn finish_focus_tx(&mut self, app: &mut dyn AppDriver, cb_tx: &mut Tx) {
         self.latch_requests(app, cb_tx);
         self.schedule_tx_wakes(cb_tx);
         merge(&mut self.frame.pending, std::mem::take(cb_tx));
