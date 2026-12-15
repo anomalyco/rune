@@ -170,7 +170,7 @@ pub fn current_memo_site_id() -> Option<u64> {
     SCOPES.with_borrow(|scopes| {
         let s = scopes.last()?;
         let scope = current_scope_hash(&s.path, s.retained_region);
-        match (scope, s.virtual_row) {
+        match (scope, current_virtual_row()) {
             (0, 0) => None,
             (h, 0) => Some(h),
             (0, vr) => Some(vr),
