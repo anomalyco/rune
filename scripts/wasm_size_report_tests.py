@@ -255,6 +255,12 @@ class WasmSizeReportPyTests(unittest.TestCase):
             self.assertIn(chunk_file, txt)
             self.assertIn("total (3 modules)", txt)
 
+            out_no_manifest = io.StringIO()
+            with contextlib.redirect_stdout(out_no_manifest):
+                rc = mod.main(["--wasm", str(main_path), "--no-manifest", "--json", "--no-twiggy"])
+            self.assertEqual(rc, 0)
+            self.assertNotIn("split", json.loads(out_no_manifest.getvalue()))
+
             bad_manifest = tdir / "bad.json"
             bad_manifest.write_text(
                 json.dumps({"build_id": "0123456789abcdef", "main": {"file": "app_bg.wasm"}, "chunks": [{"name": "x", "file": "../escape.wasm"}]}),

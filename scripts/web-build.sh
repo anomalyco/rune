@@ -184,9 +184,6 @@ else
     # Panic messages carry source paths; keep the builder's home folder out of a wasm meant for the public.
     # rustc applies the last matching prefix, so the narrower cargo home comes after the home folder.
     export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
-    if $split; then
-        export RUSTFLAGS="$RUSTFLAGS --cfg rune_wasm_split -C link-arg=--emit-relocs"
-    fi
 fi
 has_rune_cli_member=false
 if $split; then
@@ -225,7 +222,7 @@ write_html() {
     elif $split; then
         if $watch; then
             reload='<script src="reload.js"></script>'
-            load="const v = Date.now(); const { createSplitLoader } = await import('./chunk-loader.js?v=' + v); const splitLoader = createSplitLoader({ cacheBust: v }); const { default: init } = await import('./app.js?v=' + v); const mainExports = await init({ module_or_path: './app_bg.wasm?v=' + v }); splitLoader.bindMain(mainExports);"
+            load="const v = Date.now(); const { createSplitLoader } = await import('./chunk-loader.js?v=' + v); const splitLoader = createSplitLoader({ cacheBust: v }); const { default: init } = await import('./app.js?v=' + v); const mainModule = await splitLoader.compileMain('./app_bg.wasm?v=' + v); const mainExports = await init({ module_or_path: mainModule }); splitLoader.bindMain(mainExports, { mainModule });"
         else
             local js_hash wasm_hash chunk_loader_hash
             js_hash=$(file_sha256_16 "$out/app.js") || return 1
@@ -237,8 +234,9 @@ write_html() {
             import="import init from './app.js?v=${js_hash}';
 import { createSplitLoader } from './chunk-loader.js?v=${chunk_loader_hash}';
 const splitLoader = createSplitLoader();"
-            load="const mainExports = await init({ module_or_path: './app_bg.wasm?v=${wasm_hash}' });
-    splitLoader.bindMain(mainExports);"
+            load="const mainModule = await splitLoader.compileMain('./app_bg.wasm?v=${wasm_hash}');
+    const mainExports = await init({ module_or_path: mainModule });
+    splitLoader.bindMain(mainExports, { mainModule });"
         fi
     elif $watch; then
         reload='<script src="reload.js"></script>'
@@ -719,20 +717,24 @@ optimize_wasm_file() {
 
 run_rune_split() {
     if [[ -n ${RUNE_CLI:-} ]]; then
-        "$RUNE_CLI" split "$@"
+        "$RUNE_CLI" split "$@" >&2
     elif [[ ${has_rune_cli_member:-false} == true ]]; then
-        "$cargo" run -p rune-cli -- split "$@"
+        "$cargo" run -p rune-cli -- split "$@" >&2
     elif command -v rune >/dev/null 2>&1; then
-        rune split "$@"
+        rune split "$@" >&2
     else
-        "$cargo" run -p rune-cli -- split "$@"
+        "$cargo" run -p rune-cli -- split "$@" >&2
     fi
 }
 
 run_size_report() {
     local shipped=$1 named=$2 fmt=$3 manifest_path=${4:-} helper="$script_dir/wasm-size-report.mjs" py_helper="$script_dir/wasm-size-report.py"
     local args=(--wasm "$shipped" --named "$named")
-    [[ -n $manifest_path && -f $manifest_path ]] && args+=(--manifest "$manifest_path")
+    if [[ -n $manifest_path && -f $manifest_path ]]; then
+        args+=(--manifest "$manifest_path")
+    else
+        args+=(--no-manifest)
+    fi
     [[ $fmt == json ]] && args+=(--json)
     if [[ -f $helper ]] && command -v node >/dev/null 2>&1; then
         node "$helper" "${args[@]}"
@@ -1487,7 +1489,7 @@ PY
         br_runner=(python3 "$py_helper")
     fi
     python3 - "$split_stage/split-manifest.json" "$next_dir" "${br_runner[@]}" <<'PY'
-import json, pathlib, subprocess, sys
+import hashlib, json, pathlib, subprocess, sys
 
 src_manifest = pathlib.Path(sys.argv[1])
 next_dir = pathlib.Path(sys.argv[2])
@@ -1507,7 +1509,9 @@ main_obj = manifest.get("main")
 if isinstance(main_obj, dict):
     main_obj["file"] = "app_bg.wasm"
     main_path = next_dir / "app_bg.wasm"
-    main_obj["raw_bytes"] = main_path.stat().st_size
+    main_bytes = main_path.read_bytes()
+    main_obj["raw_bytes"] = len(main_bytes)
+    main_obj["sha256"] = hashlib.sha256(main_bytes).hexdigest()
     br = measure_br(main_path)
     if br is not None:
         main_obj["brotli_bytes"] = br
@@ -1517,7 +1521,9 @@ def refresh_chunk(entry):
         return
     p = next_dir / entry["file"]
     if p.is_file():
-        entry["raw_bytes"] = p.stat().st_size
+        data = p.read_bytes()
+        entry["raw_bytes"] = len(data)
+        entry["sha256"] = hashlib.sha256(data).hexdigest()
         br = measure_br(p)
         if br is not None:
             entry["brotli_bytes"] = br
@@ -1536,7 +1542,10 @@ PY
 
 build_split_wasm() {
     local next_dir=$1 run_wasm_opt=$2 named_copy=$3
-    "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} "${args[@]}" || return 1
+    # Scope wasm-split RUSTFLAGS strictly to the wasm32 target build so host invocations
+    # like `cargo run -p rune-cli -- split` never inherit wasm-ld flags.
+    RUSTFLAGS="${RUSTFLAGS:-} --cfg rune_wasm_split -C link-arg=--emit-relocs" \
+        "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} "${args[@]}" || return 1
     if [[ ! -f $artifact ]]; then
         echo "cargo finished but $artifact is missing. If cargo ran on another machine, set CARGO to a local cargo binary." >&2
         return 1
@@ -1594,7 +1603,7 @@ PY
     local bindgen_dir="$next_dir/.bindgen-app"
     rm -rf "$bindgen_dir" || { rm -rf "$split_stage"; return 1; }
     mkdir -p "$bindgen_dir" || { rm -rf "$split_stage"; return 1; }
-    local bindgen=(--target web --out-dir "$bindgen_dir" --out-name app)
+    local bindgen=(--target web --keep-lld-exports --out-dir "$bindgen_dir" --out-name app)
     ($keep_names || $need_named_copy) || bindgen+=(--remove-name-section)
     wasm-bindgen "${bindgen[@]}" "$split_stage/$main_file" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
     patch_wasm_bindgen_release "$bindgen_dir/app.js" "$bindgen_dir/app.d.ts" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
@@ -1631,6 +1640,8 @@ PY
     fi
 
     # Optimize every split chunk (shared + feature chunks) independently.
+    # Strip any name section before brotli measurement when --names is off so unoptimized
+    # and wasm-opt candidates are compared on exact delivered bytes.
     local cf chunk_path
     for cf in ${chunk_files[@]+"${chunk_files[@]}"}; do
         chunk_path="$split_stage/$cf"
@@ -1639,12 +1650,12 @@ PY
             rm -rf "$split_stage"
             return 1
         fi
-        if $run_wasm_opt; then
-            optimize_wasm_file "$chunk_path" "$keep_names" false true || { rm -rf "$split_stage"; return 1; }
-        fi
         if ! $keep_names; then
             strip_wasm_name_section "$chunk_path" "${chunk_path}.stripped" || { rm -f "${chunk_path}.stripped"; rm -rf "$split_stage"; return 1; }
             mv "${chunk_path}.stripped" "$chunk_path" || { rm -rf "$split_stage"; return 1; }
+        fi
+        if $run_wasm_opt; then
+            optimize_wasm_file "$chunk_path" "$keep_names" false true || { rm -rf "$split_stage"; return 1; }
         fi
     done
 

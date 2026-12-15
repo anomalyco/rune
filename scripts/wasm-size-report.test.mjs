@@ -394,6 +394,16 @@ test('analyzes split-manifest.json alongside main in JSON and text reports and s
         assert.match(textOut, /settings\.aabbccddeeff\.wasm/);
         assert.match(textOut, /total \(3 modules\)/);
 
+        // --no-manifest skips sibling split-manifest.json cleanly
+        const noManifestJson = JSON.parse(
+            execFileSync(
+                process.execPath,
+                [CLI, '--wasm', mainPath, '--named', namedPath, '--no-manifest', '--json', '--no-twiggy'],
+                { encoding: 'utf8' },
+            ),
+        );
+        assert.equal('split' in noManifestJson, false);
+
         // Rejects path traversal filenames in manifest
         const badManifest = join(dir, 'bad-manifest.json');
         writeFileSync(badManifest, JSON.stringify({

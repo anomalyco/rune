@@ -1866,12 +1866,27 @@ test('--split builds with --size + relocs, runs rune split + main-only wasm-bind
             return new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0, ...encodeSec(11, payload), ...extra]);
         };
 
+        const encodeNameSection = (entries) => {
+            const sub = [...encodeU32(entries.length)];
+            for (const [idx, nm] of entries) {
+                sub.push(...encodeU32(idx), ...encodeStr(nm));
+            }
+            return encodeSec(0, [...encodeStr('name'), 1, ...encodeU32(sub.length), ...sub]);
+        };
+
         // Pre-opt fixtures:
         // - main: high entropy raw -> -Os produces tiny-brotli payload
-        // - shared: already tiny-brotli raw -> raw ('none') beats all wasm-opt levels
+        // - shared: tiny-brotli stripped payload, PLUS a bulky high-entropy name section in pre-opt!
+        //   Stripping chunk names BEFORE brotli measurement ensures unoptimized ('none') wins over
+        //   entropy-alt even though pre-opt with names had much larger brotli size.
         // - settings: high entropy raw -> -Oz produces tiny-brotli payload
         const mainPre = makeWasm(240, { seed: 101 });
-        const sharedPre = makeWasm(300, 0x11);
+        const sharedStripped = makeWasm(300, 0x11);
+        const bulkyNameEntries = Array.from({ length: 40 }, (_, i) => [
+            i,
+            `rune::chunk::symbol_${i}_${((i * 2654435761) >>> 0).toString(16)}_${((i * 1597334677) >>> 0).toString(36)}`,
+        ]);
+        const sharedPreWithNames = new Uint8Array([...sharedStripped, ...encodeNameSection(bulkyNameEntries)]);
         const settingsPre = makeWasm(260, { seed: 202 });
 
         const mainOs = makeWasm(280, 0x22);
@@ -1879,21 +1894,24 @@ test('--split builds with --size + relocs, runs rune split + main-only wasm-bind
         const entropyAlt = makeWasm(230, { seed: 303 });
 
         assert.ok(measureBrotliSize(mainOs) < measureBrotliSize(mainPre));
-        assert.ok(measureBrotliSize(sharedPre) < measureBrotliSize(entropyAlt));
+        assert.ok(measureBrotliSize(sharedStripped) < measureBrotliSize(entropyAlt));
+        assert.ok(measureBrotliSize(sharedPreWithNames) > measureBrotliSize(entropyAlt), 'bulky name section would skew brotli if not stripped first');
         assert.ok(measureBrotliSize(settingsOz) < measureBrotliSize(settingsPre));
 
         const fixturesDir = join(ws.dir, 'fixtures');
         mkdirSync(fixturesDir, { recursive: true });
         writeFileSync(join(fixturesDir, 'main-pre.wasm'), mainPre);
-        writeFileSync(join(fixturesDir, 'shared-pre.wasm'), sharedPre);
+        writeFileSync(join(fixturesDir, 'shared-pre.wasm'), sharedPreWithNames);
         writeFileSync(join(fixturesDir, 'settings-pre.wasm'), settingsPre);
         writeFileSync(join(fixturesDir, 'main-os.wasm'), mainOs);
         writeFileSync(join(fixturesDir, 'settings-oz.wasm'), settingsOz);
         writeFileSync(join(fixturesDir, 'entropy-alt.wasm'), entropyAlt);
 
         const cargoEnvLog = join(ws.dir, 'cargo-env.log');
+        const splitEnvLog = join(ws.dir, 'split-env.log');
         const splitLog = join(ws.dir, 'rune-split.log');
         const bindgenLog = join(ws.dir, 'bindgen.log');
+        const bindgenArgsLog = join(ws.dir, 'bindgen-args.log');
         const optLog = join(ws.dir, 'wasm-opt.log');
 
         // Stub cargo supporting `metadata`, `build`, and `run -p rune-cli -- split ...`
@@ -1939,10 +1957,12 @@ if [[ "\${1:-}" == "build" ]]; then
 fi
 if [[ "\${1:-}" == "run" ]]; then
     printf '%s\\n' "$*" >> "${toPosix(splitLog)}"
+    printf 'RUSTFLAGS=%s\\n' "\${RUSTFLAGS:-}" >> "${toPosix(splitEnvLog)}"
     # Strip up to '-- split'
     while (($#)) && [[ "$1" != "split" ]]; do shift; done
     shift # drop 'split'
     if [[ "\${1:-}" == "--finalize-manifest" ]]; then
+        echo "rune split: finalized manifest in $2 (build updated)"
         stage="$2"
         python3 - "$stage" <<'PY'
 import hashlib, json, pathlib, sys
@@ -2029,6 +2049,7 @@ PY
   ]
 }
 MANIFEST
+    echo "rune split: wrote main.wasm + 2 chunks into $out_dir"
     exit 0
 fi
 echo "unexpected cargo args: $*" >&2
@@ -2044,6 +2065,7 @@ exit 1
             `#!/usr/bin/env bash
 set -euo pipefail
 if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+printf '%s\\n' "$*" >> "${toPosix(bindgenArgsLog)}"
 out_dir=; out_name=; in_wasm=
 while (($#)); do
     case "$1" in
@@ -2114,16 +2136,21 @@ fi
         assert.match(cargoEnv, /RUSTFLAGS=.*--cfg rune_wasm_split/);
         assert.match(cargoEnv, /RUSTFLAGS=.*-C link-arg=--emit-relocs/);
 
-        // 2. rune split invoked twice: pre-opt then --finalize-manifest
+        // 2. rune split invoked twice (pre-opt then --finalize-manifest) and did NOT inherit wasm-only RUSTFLAGS
         const splitCalls = readFileSync(splitLog, 'utf8').trim().split(/\r?\n/);
         assert.equal(splitCalls.length, 2);
         assert.match(splitCalls[0], /run -p rune-cli -- split .* --out-dir .* --pre-opt/);
         assert.match(splitCalls[1], /run -p rune-cli -- split --finalize-manifest /);
+        const splitEnv = readFileSync(splitEnvLog, 'utf8');
+        assert.ok(!splitEnv.includes('--cfg rune_wasm_split'), `host rune-cli must not inherit --cfg rune_wasm_split: ${splitEnv}`);
+        assert.ok(!splitEnv.includes('--emit-relocs'), `host rune-cli must not inherit --emit-relocs: ${splitEnv}`);
 
-        // 3. wasm-bindgen invoked EXACTLY ONCE on main.wasm only, and snippets live once in snippets/
+        // 3. wasm-bindgen invoked EXACTLY ONCE on main.wasm only with --keep-lld-exports, and snippets live once in snippets/
         const bindgenCalls = readFileSync(bindgenLog, 'utf8').trim().split(/\r?\n/);
         assert.equal(bindgenCalls.length, 1);
         assert.match(bindgenCalls[0], /main\.wasm$/);
+        const bindgenArgs = readFileSync(bindgenArgsLog, 'utf8');
+        assert.match(bindgenArgs, /--keep-lld-exports/);
         const snippetDirs = readdirSync(join(ws.out, 'snippets'));
         assert.equal(snippetDirs.length, 1);
 
@@ -2135,14 +2162,18 @@ fi
         const manifest = JSON.parse(readFileSync(join(ws.out, 'split-manifest.json'), 'utf8'));
         assert.equal(manifest.main.file, 'app_bg.wasm');
         assert.match(manifest.build_id, /^[0-9a-f]{16}$/);
+        assert.match(manifest.main.sha256, /^[0-9a-f]{64}$/);
         assert.ok(manifest.main.brotli_bytes > 0);
         assert.equal(manifest.shared.name, 'shared');
         assert.notEqual(manifest.shared.file, 'shared.000000000001.wasm');
+        assert.match(manifest.shared.sha256, /^[0-9a-f]{64}$/);
         assert.ok(existsSync(join(ws.out, manifest.shared.file)));
-        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, manifest.shared.file))), sharedPre);
+        // sharedPreWithNames was stripped BEFORE brotli trial so stripped unoptimized bytes won!
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, manifest.shared.file))), sharedStripped);
         assert.equal(manifest.chunks.length, 1);
         assert.equal(manifest.chunks[0].name, 'settings');
         assert.notEqual(manifest.chunks[0].file, 'settings.000000000002.wasm');
+        assert.match(manifest.chunks[0].sha256, /^[0-9a-f]{64}$/);
         assert.ok(existsSync(join(ws.out, manifest.chunks[0].file)));
         assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, manifest.chunks[0].file))), settingsOz);
 
@@ -2157,20 +2188,22 @@ fi
         assert.ok(!loaderJs.includes('const SPLIT_MANIFEST = null;'), 'SPLIT_MANIFEST must be stamped');
         assert.ok(loaderJs.includes(manifest.chunks[0].file));
 
-        // 7. index.html has <link rel="modulepreload"> strictly for main entry (NO chunks!)
+        // 7. index.html has <link rel="modulepreload"> strictly for main entry (NO chunks!) and compiles mainModule once
         const html = readFileSync(join(ws.out, 'index.html'), 'utf8');
         assert.match(html, /<link rel="modulepreload" href="\.\/app\.js\?v=[0-9a-f]{16}">/);
         assert.match(html, /<link rel="modulepreload" href="\.\/chunk-loader\.js\?v=[0-9a-f]{16}">/);
         assert.match(html, /<link rel="preload" as="fetch" href="\.\/app_bg\.wasm\?v=[0-9a-f]{16}" crossorigin>/);
+        assert.match(html, /compileMain\('\.\/app_bg\.wasm\?v=[0-9a-f]{16}'\)/);
+        assert.match(html, /bindMain\(mainExports, \{ mainModule \}\)/);
         assert.ok(!html.includes(manifest.shared.file), 'index.html must not preload shared chunk');
         assert.ok(!html.includes(manifest.chunks[0].file), 'index.html must not preload feature chunks');
 
-        // 8. --report-json includes split per-chunk raw + brotli breakdown
+        // 8. --report-json stdout is pure valid JSON (despite rune split printing status lines) and includes per-chunk breakdown
         const report = JSON.parse(jsonOut);
         assert.equal(report.split.build_id, manifest.build_id);
         assert.equal(report.split.main.file, 'app_bg.wasm');
         assert.equal(report.split.shared.file, manifest.shared.file);
-        assert.equal(report.split.shared.sizes.raw, sharedPre.length);
+        assert.equal(report.split.shared.sizes.raw, sharedStripped.length);
         assert.ok(report.split.shared.sizes.brotli > 0);
         assert.equal(report.split.chunks[0].name, 'settings');
         assert.equal(report.split.chunks[0].file, manifest.chunks[0].file);
@@ -2178,9 +2211,15 @@ fi
         assert.ok(report.split.chunks[0].sizes.brotli > 0);
         assert.equal(report.split.totals.module_count, 3);
 
-        // 9. Switching back from --split to a standard build prunes split artifacts while keeping user files
+        // 9. Switching back from --split to a standard build prunes split artifacts, keeps user files, and omits split report
         writeFileSync(join(ws.out, 'user-note.txt'), 'keep me');
-        execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], { cwd: ws.dir, env: cleanEnv });
+        const nonSplitJsonOut = execFileSync(
+            'bash',
+            [SCRIPT, 'demo', '--report-json', '--out', ws.out],
+            { cwd: ws.dir, env: cleanEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+        );
+        const nonSplitReport = JSON.parse(nonSplitJsonOut);
+        assert.equal('split' in nonSplitReport, false, 'non-split --report-json must not include split section');
         assert.equal(existsSync(join(ws.out, 'user-note.txt')), true);
         assert.equal(existsSync(join(ws.out, 'chunk-loader.js')), false);
         assert.equal(existsSync(join(ws.out, 'split-manifest.json')), false);
@@ -2193,7 +2232,7 @@ fi
     }
 });
 
-test('web-chunk-loader.mjs installs window.__runeSplitLoad, binds main memory/table/stack/shims in V8, deduplicates, retries, and rejects stale/timeout loads', async () => {
+test('web-chunk-loader.mjs verifies main rune_build_id fail-closed, verifies chunk integrity without chunk build_id, binds V8 exports, and enforces end-to-end deadlines', async () => {
     const { createSplitLoader, SplitLoadError } = await import('./web-chunk-loader.mjs');
 
     const encodeU32 = (n) => {
@@ -2205,22 +2244,16 @@ test('web-chunk-loader.mjs installs window.__runeSplitLoad, binds main memory/ta
     const encodeStr = (s) => { const b = [...new TextEncoder().encode(s)]; return [...encodeU32(b.length), ...b]; };
     const encodeSec = (id, p) => [id, ...encodeU32(p.length), ...p];
     const encodeCustom = (name, text) => encodeSec(0, [...encodeStr(name), ...new TextEncoder().encode(text)]);
+    const sha256Full = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-    // Build real minimal V8-valid WebAssembly modules:
-    // 1) main.wasm: exports memory(1), __indirect_function_table(funcref, 4), __stack_pointer(mut i32 = 1024), add_ten(i32)->i32
-    const mainWasm = new Uint8Array([
+    // 1) main.wasm: exports memory, __indirect_function_table, __stack_pointer, add_ten; optionally stamped with rune_build_id
+    const makeMainWasm = (buildId = null) => new Uint8Array([
         0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-        // Type section: [0] (i32) -> (i32)
         ...encodeSec(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
-        // Function section: 1 func of type 0
         ...encodeSec(3, [1, 0]),
-        // Table section: 1 funcref table, min 4
         ...encodeSec(4, [1, 0x70, 0x00, 4]),
-        // Memory section: 1 memory, min 1
         ...encodeSec(5, [1, 0x00, 1]),
-        // Global section: 1 mutable i32 = 1024
         ...encodeSec(6, [1, 0x7f, 0x01, 0x41, ...encodeU32(1024), 0x0b]),
-        // Export section: memory, __indirect_function_table, __stack_pointer, add_ten
         ...encodeSec(7, [
             4,
             ...encodeStr('memory'), 0x02, 0,
@@ -2228,11 +2261,11 @@ test('web-chunk-loader.mjs installs window.__runeSplitLoad, binds main memory/ta
             ...encodeStr('__stack_pointer'), 0x03, 0,
             ...encodeStr('add_ten'), 0x00, 0,
         ]),
-        // Code section: local.get 0; i32.const 10; i32.add; end
         ...encodeSec(10, [1, 7, 0, 0x20, 0, 0x41, 10, 0x6a, 0x0b]),
+        ...(buildId ? encodeCustom('rune_build_id', buildId) : []),
     ]);
 
-    // 2) shared.wasm: imports __rune_main.memory, __rune_main.add_ten; exports shared_double(i32)->i32 = add_ten(x) * 2
+    // 2) Untouched shared.wasm and settings.wasm: NO global rune_build_id section (matching #7555 immutable chunks!)
     const sharedWasm = new Uint8Array([
         0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
         ...encodeSec(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
@@ -2243,14 +2276,10 @@ test('web-chunk-loader.mjs installs window.__runeSplitLoad, binds main memory/ta
         ]),
         ...encodeSec(3, [1, 0]),
         ...encodeSec(7, [1, ...encodeStr('shared_double'), 0x00, 1]),
-        // local.get 0; call 0 (add_ten); i32.const 2; i32.mul; end
         ...encodeSec(10, [1, 9, 0, 0x20, 0, 0x10, 0, 0x41, 2, 0x6c, 0x0b]),
-        ...encodeCustom('rune_build_id', '0123456789abcdef'),
     ]);
 
-    // 3) settings.wasm: imports __rune_main.{memory, __indirect_function_table, __stack_pointer, add_ten}
-    //    and __rune_shared.shared_double; exports run(i32)->i32 = shared_double(x) + 1
-    const makeSettingsWasm = (buildId) => new Uint8Array([
+    const settingsWasm = new Uint8Array([
         0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
         ...encodeSec(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
         ...encodeSec(2, [
@@ -2263,19 +2292,21 @@ test('web-chunk-loader.mjs installs window.__runeSplitLoad, binds main memory/ta
         ]),
         ...encodeSec(3, [1, 0]),
         ...encodeSec(7, [1, ...encodeStr('run'), 0x00, 2]),
-        // local.get 0; call 1 (shared_double); i32.const 1; i32.add; end
         ...encodeSec(10, [1, 9, 0, 0x20, 0, 0x10, 1, 0x41, 1, 0x6a, 0x0b]),
-        ...encodeCustom('rune_build_id', buildId),
     ]);
 
-    const mainInst = (await WebAssembly.instantiate(mainWasm)).instance;
+    const mainWasmGood = makeMainWasm('0123456789abcdef');
+    const mainWasmStale = makeMainWasm('fedcba9876543210');
+    const mainWasmMissingId = makeMainWasm(null);
+
     const manifest = {
         build_id: '0123456789abcdef',
-        main: { file: 'app_bg.wasm', hash: '0'.repeat(64), raw_bytes: mainWasm.length, brotli_bytes: null },
+        main: { file: 'app_bg.wasm', hash: '0'.repeat(64), raw_bytes: mainWasmGood.length, brotli_bytes: null },
         shared: {
             name: 'shared',
             file: 'shared.111111111111.wasm',
             hash: '1'.repeat(64),
+            sha256: sha256Full(sharedWasm),
             raw_bytes: sharedWasm.length,
             brotli_bytes: null,
             imports: ['main'],
@@ -2286,25 +2317,36 @@ test('web-chunk-loader.mjs installs window.__runeSplitLoad, binds main memory/ta
                 name: 'settings',
                 file: 'settings.222222222222.wasm',
                 hash: '2'.repeat(64),
-                raw_bytes: 0,
+                sha256: sha256Full(settingsWasm),
+                raw_bytes: settingsWasm.length,
                 brotli_bytes: null,
                 imports: ['main', 'shared'],
                 split_points: ['open_settings'],
             },
             {
-                name: 'stale_chunk',
-                file: 'stale_chunk.333333333333.wasm',
+                name: 'tampered_chunk',
+                file: 'tampered_chunk.333333333333.wasm',
                 hash: '3'.repeat(64),
-                raw_bytes: 0,
+                sha256: 'f'.repeat(64),
+                raw_bytes: settingsWasm.length,
                 brotli_bytes: null,
                 imports: ['main', 'shared'],
                 split_points: [],
             },
             {
-                name: 'hung_chunk',
-                file: 'hung_chunk.444444444444.wasm',
+                name: 'hung_headers',
+                file: 'hung_headers.444444444444.wasm',
                 hash: '4'.repeat(64),
-                raw_bytes: 0,
+                raw_bytes: settingsWasm.length,
+                brotli_bytes: null,
+                imports: ['main'],
+                split_points: [],
+            },
+            {
+                name: 'stalled_body',
+                file: 'stalled_body.555555555555.wasm',
+                hash: '5'.repeat(64),
+                raw_bytes: settingsWasm.length,
                 brotli_bytes: null,
                 imports: ['main'],
                 split_points: [],
@@ -2312,31 +2354,38 @@ test('web-chunk-loader.mjs installs window.__runeSplitLoad, binds main memory/ta
         ],
     };
 
-    const settingsGood = makeSettingsWasm('0123456789abcdef');
-    const settingsStale = makeSettingsWasm('fedcba9876543210');
-
     const fetchCounts = new Map();
     let failFirstSettings = true;
     const mockFetch = async (url, init) => {
         fetchCounts.set(url, (fetchCounts.get(url) ?? 0) + 1);
-        if (url.endsWith('hung_chunk.444444444444.wasm')) {
+        if (url.endsWith('hung_headers.444444444444.wasm')) {
             return new Promise((_, reject) => {
                 init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
             });
+        }
+        if (url.endsWith('stalled_body.555555555555.wasm')) {
+            return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'content-type': 'application/wasm' }),
+                arrayBuffer() {
+                    return new Promise(() => {}); // headers succeeded, body stalls forever
+                },
+            };
         }
         if (url.endsWith('settings.222222222222.wasm') && failFirstSettings) {
             failFirstSettings = false;
             return { ok: false, status: 503, headers: new Headers() };
         }
-        const bytes = url.endsWith('shared.111111111111.wasm')
-            ? sharedWasm
-            : url.endsWith('settings.222222222222.wasm')
-                ? settingsGood
-                : settingsStale;
+        const bytes = url.endsWith('app_bg.wasm')
+            ? mainWasmGood
+            : url.endsWith('shared.111111111111.wasm')
+                ? sharedWasm
+                : settingsWasm;
         return {
             ok: true,
             status: 200,
-            headers: new Headers({ 'content-type': 'application/octet-stream' }),
+            headers: new Headers({ 'content-type': 'application/wasm' }),
             async arrayBuffer() {
                 return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
             },
@@ -2351,15 +2400,26 @@ test('web-chunk-loader.mjs installs window.__runeSplitLoad, binds main memory/ta
         fetch: mockFetch,
     });
     assert.equal(typeof fakeWindow.__runeSplitLoad, 'function');
-    loader.bindMain(mainInst.exports);
 
-    // 1) First fetch fails with 503 -> SplitLoadError(FETCH, status=503)
+    // 1) Stalled mainReady (before bindMain is ever called) settles with SplitLoadError(TIMEOUT)
+    await assert.rejects(
+        () => fakeWindow.__runeSplitLoad('settings', { timeoutMs: 40 }),
+        (err) => err instanceof SplitLoadError && err.code === 'TIMEOUT',
+    );
+
+    // 2) compileMain + bindMain with matching main rune_build_id
+    const mainModule = await loader.compileMain('https://example.test/app/app_bg.wasm');
+    const mainInst = await WebAssembly.instantiate(mainModule);
+    loader.bindMain(mainInst.exports, { mainModule });
+
+    // 3) First settings fetch fails with 503 -> SplitLoadError(FETCH, status=503)
     await assert.rejects(
         () => fakeWindow.__runeSplitLoad('settings'),
         (err) => err instanceof SplitLoadError && err.code === 'FETCH' && err.status === 503,
     );
 
-    // 2) Concurrent retries share ONE fetch, load shared automatically, and compute (5 + 10) * 2 + 1 = 31
+    // 4) Concurrent retries share ONE fetch, load untouched shared + settings (no chunk build_id needed),
+    //    and compute (5 + 10) * 2 + 1 = 31
     const [a, b] = await Promise.all([
         fakeWindow.__runeSplitLoad('settings'),
         fakeWindow.__runeSplitLoad('open_settings'),
@@ -2367,25 +2427,52 @@ test('web-chunk-loader.mjs installs window.__runeSplitLoad, binds main memory/ta
     assert.strictEqual(a, b);
     assert.equal(a.run(5), 31);
     assert.equal(fetchCounts.get('https://example.test/app/shared.111111111111.wasm'), 1);
-    assert.equal(fetchCounts.get('https://example.test/app/settings.222222222222.wasm'), 2); // 1 failed + 1 deduped retry
+    assert.equal(fetchCounts.get('https://example.test/app/settings.222222222222.wasm'), 2);
 
-    // 3) Stale build_id rejects with SplitLoadError(STALE)
+    // 5) Tampered chunk bytes (sha256 mismatch) fail closed with SplitLoadError(STALE)
     await assert.rejects(
-        () => fakeWindow.__runeSplitLoad('stale_chunk'),
+        () => fakeWindow.__runeSplitLoad('tampered_chunk'),
+        (err) => err instanceof SplitLoadError && err.code === 'STALE',
+    );
+
+    // 6) Stalled fetch headers AND stalled response.arrayBuffer() body both settle with SplitLoadError(TIMEOUT)
+    await assert.rejects(
+        () => fakeWindow.__runeSplitLoad('hung_headers', { timeoutMs: 40 }),
+        (err) => err instanceof SplitLoadError && err.code === 'TIMEOUT',
+    );
+    await assert.rejects(
+        () => fakeWindow.__runeSplitLoad('stalled_body', { timeoutMs: 40 }),
+        (err) => err instanceof SplitLoadError && err.code === 'TIMEOUT',
+    );
+
+    loader.destroy();
+    assert.equal('__runeSplitLoad' in fakeWindow, false);
+
+    // 7) Main wasm with mismatched rune_build_id fails closed with SplitLoadError(STALE)
+    const staleMainMod = await WebAssembly.compile(mainWasmStale);
+    const staleMainInst = await WebAssembly.instantiate(staleMainMod);
+    const staleLoader = createSplitLoader({ global: {}, manifest, baseUrl: 'https://example.test/app', fetch: mockFetch });
+    staleLoader.bindMain(staleMainInst.exports, { mainModule: staleMainMod });
+    await assert.rejects(
+        () => staleLoader.load('settings'),
         (err) => err instanceof SplitLoadError
             && err.code === 'STALE'
             && err.expected === '0123456789abcdef'
             && err.found === 'fedcba9876543210',
     );
 
-    // 4) Hung fetch settles cleanly with SplitLoadError(TIMEOUT)
+    // 8) Main wasm MISSING rune_build_id fails closed with SplitLoadError(STALE, found=null)
+    const missingIdMod = await WebAssembly.compile(mainWasmMissingId);
+    const missingIdInst = await WebAssembly.instantiate(missingIdMod);
+    const missingIdLoader = createSplitLoader({ global: {}, manifest, baseUrl: 'https://example.test/app', fetch: mockFetch });
+    missingIdLoader.bindMain(missingIdInst.exports, { mainModule: missingIdMod });
     await assert.rejects(
-        () => fakeWindow.__runeSplitLoad('hung_chunk', { timeoutMs: 40 }),
-        (err) => err instanceof SplitLoadError && err.code === 'TIMEOUT',
+        () => missingIdLoader.load('settings'),
+        (err) => err instanceof SplitLoadError
+            && err.code === 'STALE'
+            && err.expected === '0123456789abcdef'
+            && err.found === null,
     );
-
-    loader.destroy();
-    assert.equal('__runeSplitLoad' in fakeWindow, false);
 });
 
 test('Python unit test suite scripts/web_build_snippets_tests.py passes', () => {
