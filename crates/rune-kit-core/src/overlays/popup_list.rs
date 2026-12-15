@@ -91,13 +91,14 @@ impl PopupListCore {
             None => Rc::new(std::mem::take(&mut self.items)),
         };
         let count = items.len();
+        let lazy_items = items.lazy_items();
         let active = headless::Listbox::clamp_active(self.active, count, |i| items.disabled(i));
         let list_key: Rc<str> = self.key.as_str().into();
         let key: RowKey = {
             let (items, list_key) = (items.clone(), list_key.clone());
             Rc::new(move |i| {
                 let id = items.id(i);
-                if items.has_trailing_actions(i) {
+                if lazy_items || items.has_trailing_actions(i) {
                     format!("{list_key}-row-{id}")
                 } else {
                     match items.kind(i) {
@@ -108,7 +109,10 @@ impl PopupListCore {
                 }
             })
         };
-        let option_map: Option<(Rc<[Option<usize>]>, usize)> = if items.has_non_options() {
+        let small_lazy_cap = ((3.0 * self.max_height / row_h.max(1.0)).ceil() as usize).max(1);
+        let small_lazy = lazy_items && count <= small_lazy_cap;
+        let large_lazy = lazy_items && !small_lazy;
+        let option_map: Option<(Rc<[Option<usize>]>, usize)> = if !lazy_items && items.has_non_options() {
             let mut next_opt = 0usize;
             let mut map = Vec::with_capacity(count);
             for i in 0..count {
@@ -120,18 +124,37 @@ impl PopupListCore {
                 }
             }
             Some((map.into(), next_opt))
+        } else if small_lazy {
+            let mut has_non_opt = false;
+            let mut next_opt = 0usize;
+            let mut map = Vec::with_capacity(count);
+            for i in 0..count {
+                if items.peek_is_option(i) {
+                    map.push(Some(next_opt));
+                    next_opt += 1;
+                } else {
+                    has_non_opt = true;
+                    map.push(None);
+                }
+            }
+            has_non_opt.then(|| (map.into(), next_opt))
         } else {
             None
         };
-        let lazy_items = items.lazy_items();
+        let lazy_saw_non_option = Rc::new(std::cell::Cell::new(
+            large_lazy && count > 0 && !items.peek_is_option(0),
+        ));
         let multiselectable = self.multiselectable;
         let auto_row_height = self.auto_row_height;
         let selected = active.map(|i| key(i));
         let build: RowBuild = {
-            let (items, k, list_key, row_key) =
-                (items.clone(), Rc::new(k.clone()), list_key.clone(), key.clone());
+            let (items, k, list_key, saw_non_option) =
+                (items.clone(), Rc::new(k.clone()), list_key.clone(), Rc::clone(&lazy_saw_non_option));
             Rc::new(move |i, callback_h, bind| {
                 let option = items.item(i);
+                if large_lazy && !option.is_option() {
+                    saw_non_option.set(true);
+                }
                 let default_h = default_item_height(option.kind, row_h);
                 let override_h = match option.resolved_height() {
                     Some(h) => Some(Some(h)),
@@ -142,19 +165,19 @@ impl PopupListCore {
                     },
                 };
                 let row_height = resolve_row_height(override_h, auto_row_height, default_h);
-                let option_pos = if lazy_items {
+                let option_pos = if let Some((map, total)) = &option_map {
+                    map[i].map(|pos| (pos, *total))
+                } else if large_lazy && saw_non_option.get() {
                     None
                 } else {
-                    match &option_map {
-                        Some((map, total)) => map[i].map(|pos| (pos, *total)),
-                        None => Some((i, count)),
-                    }
+                    Some((i, count))
                 };
-                let outer_key = row_key(i);
+                let row_id = items.id(i);
                 build_row(
                     &k,
                     &list_key,
-                    &outer_key,
+                    &row_id,
+                    lazy_items,
                     &option,
                     i,
                     option_pos,
@@ -177,8 +200,9 @@ impl PopupListCore {
             )
             .reveal_selected(self.reveal_selected)
             .virtual_selected_row(selected.as_deref());
-        if lazy_items {
-            rows = rows.virtual_row_set_pos(|_| None);
+        if large_lazy {
+            let saw_non_option = Rc::clone(&lazy_saw_non_option);
+            rows = rows.virtual_row_set_pos(move |i| (!saw_non_option.get()).then_some((i + 1, Some(count))));
         }
         if items.index_keyed() {
             rows = rows.virtual_rows_version((self.key.as_str(), count));
@@ -618,7 +642,7 @@ impl<S: 'static> PopupList<S> {
     }
     fn set_indexed(mut self, count: usize, id: Option<RowKey>, row_fn: impl Fn(usize) -> PopupItem + 'static) -> Self {
         self.core.items.clear();
-        self.core.rows = Some(Rc::new(IndexedRows { count, id, build: Rc::new(row_fn) }));
+        self.core.rows = Some(Rc::new(IndexedRows::new(count, id, Rc::new(row_fn))));
         self
     }
     /// Supplies `count` lazy rows built on demand by `row_fn` as `virtual_rows` mounts them,

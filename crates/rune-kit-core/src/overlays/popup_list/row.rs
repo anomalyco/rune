@@ -1,6 +1,8 @@
 //! Row items, lazy row sources, height resolution, and row element building for [`super::PopupList`].
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{Color, El, Transition, el, row, text};
@@ -224,6 +226,9 @@ pub(crate) trait PopupRows {
     /// True when items are constructed lazily on demand (`from_count` / `from_count_keyed`), so
     /// mounted rows may carry explicit [`PopupItem::height`] without upfront inspection.
     fn lazy_items(&self) -> bool { false }
+    /// Checks whether row `i` is an option (for lazy sources, caches the built item for this
+    /// commit so mounting row `i` does not invoke `row_fn` twice).
+    fn peek_is_option(&self, i: usize) -> bool { self.kind(i) == PopupItemKind::Option }
 }
 
 impl PopupRows for Vec<PopupItem> {
@@ -243,9 +248,25 @@ impl PopupRows for Vec<PopupItem> {
 }
 
 pub(super) struct IndexedRows {
-    pub(super) count: usize,
-    pub(super) id: Option<RowKey>,
-    pub(super) build: Rc<dyn Fn(usize) -> PopupItem>,
+    count: usize,
+    id: Option<RowKey>,
+    build: Rc<dyn Fn(usize) -> PopupItem>,
+    cache: RefCell<HashMap<usize, PopupItem>>,
+}
+
+impl IndexedRows {
+    pub(super) fn new(count: usize, id: Option<RowKey>, build: Rc<dyn Fn(usize) -> PopupItem>) -> Self {
+        Self { count, id, build, cache: RefCell::new(HashMap::new()) }
+    }
+
+    fn get_cached(&self, i: usize) -> PopupItem {
+        if let Some(item) = self.cache.borrow().get(&i) {
+            return item.clone();
+        }
+        let item = (self.build)(i);
+        self.cache.borrow_mut().insert(i, item.clone());
+        item
+    }
 }
 
 impl PopupRows for IndexedRows {
@@ -256,10 +277,16 @@ impl PopupRows for IndexedRows {
             None => Cow::Owned(i.to_string()),
         }
     }
-    fn disabled(&self, i: usize) -> bool { !(self.build)(i).is_selectable() }
-    fn item(&self, i: usize) -> Cow<'_, PopupItem> { Cow::Owned((self.build)(i)) }
+    fn disabled(&self, i: usize) -> bool { !self.get_cached(i).is_selectable() }
+    fn item(&self, i: usize) -> Cow<'_, PopupItem> {
+        if let Some(item) = self.cache.borrow().get(&i) {
+            return Cow::Owned(item.clone());
+        }
+        Cow::Owned((self.build)(i))
+    }
     fn index_keyed(&self) -> bool { self.id.is_none() }
     fn lazy_items(&self) -> bool { true }
+    fn peek_is_option(&self, i: usize) -> bool { self.get_cached(i).is_option() }
 }
 
 /// Resolved vertical sizing applied to a single mounted popup row.
@@ -340,7 +367,8 @@ fn populate_option_body(k: &Kit, mut item: El, option: &PopupItem) -> El {
 pub(super) fn build_row(
     k: &Kit,
     list_key: &str,
-    outer_row_key: &str,
+    row_id: &str,
+    wrap_option: bool,
     option: &PopupItem,
     i: usize,
     option_pos: Option<(usize, usize)>,
@@ -426,7 +454,8 @@ pub(super) fn build_row(
         }
     };
 
-    if option.trailing_actions.is_empty() {
+    let has_actions = !option.trailing_actions.is_empty();
+    if !has_actions && !wrap_option {
         let mut item = apply_row_height(
             row()
                 .w_full()
@@ -449,45 +478,49 @@ pub(super) fn build_row(
         };
     }
 
-    // Composite row: outer `row()` receives `{list_key}-row-{id}` from `virtual_rows` (and
-    // `virtual_selected_row`), inner `role="option"` carries `{list_key}-option-{id}`, and
-    // `trailing_actions` sit as siblings outside `role="option"` (zero nested buttons).
-    let mut outer = apply_row_height(
-        row()
-            .w_full()
-            .center_y()
-            .radius(row_r)
-            .transition(Transition::opacity())
-            .fill(if active { k.c.hover } else { Color::TRANSPARENT })
-            .role("none"),
-        row_height,
-    );
-    if !active && !option.disabled {
-        outer = k.apply_hover_motion(outer.hover(k.c.hover));
-    }
+    // Composite row (eager or lazy) or lazy option row: outer `row()` receives `{list_key}-row-{id}`
+    // from `virtual_rows` (and `virtual_selected_row`), inner `role="option"` carries
+    // `{list_key}-option-{id}`, and any `trailing_actions` sit as siblings outside `role="option"`.
+    let mut outer = apply_row_height(row().w_full().center_y().role("none"), row_height);
     let mut opt_visual = row().grow(1.0).shrink().min_w(0.0).px(8.0).gap(8.0).center_y();
     opt_visual = match row_height {
         RowHeight::Fixed(_) => opt_visual.h_full(),
         RowHeight::Auto { min } => opt_visual.min_h(min),
     };
-    let option_key = format!("{list_key}-option-{}", option.id);
-    let inner_key = if option_key == outer_row_key {
-        format!("{option_key}-inner")
+    if has_actions {
+        outer = outer
+            .radius(row_r)
+            .transition(Transition::opacity())
+            .fill(if active { k.c.hover } else { Color::TRANSPARENT });
+        if !active && !option.disabled {
+            outer = k.apply_hover_motion(outer.hover(k.c.hover));
+        }
     } else {
-        option_key
-    };
-    let opt_el = make_option(populate_option_body(k, opt_visual, option)).key(inner_key);
+        opt_visual = opt_visual
+            .radius(row_r)
+            .transition(Transition::opacity())
+            .fill(if active { k.c.hover } else { Color::TRANSPARENT });
+        if !active && !option.disabled {
+            opt_visual = k.apply_hover_motion(opt_visual.hover(k.c.hover));
+        }
+    }
+    let opt_el = make_option(populate_option_body(k, opt_visual, option))
+        .key(format!("{list_key}-option-{row_id}"));
     let opt_el = if option.disabled {
         bind.bind_disabled_item(k.disabled_dim(opt_el, true))
     } else {
         bind.bind_item(opt_el, i, option.id.clone())
     };
-    let actions = row()
-        .key("actions")
-        .pr(4.0)
-        .gap(2.0)
-        .center_y()
-        .role("none")
-        .children(option.trailing_actions.iter().cloned());
-    outer.child(opt_el).child(actions)
+    if has_actions {
+        let actions = row()
+            .key("actions")
+            .pr(4.0)
+            .gap(2.0)
+            .center_y()
+            .role("none")
+            .children(option.trailing_actions.iter().cloned());
+        outer.child(opt_el).child(actions)
+    } else {
+        outer.child(opt_el)
+    }
 }
