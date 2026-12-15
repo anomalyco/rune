@@ -261,8 +261,8 @@ impl<S: 'static> App<S> {
     /// without counting as a device loss or software-fallback strike.
     ///
     /// Disabled by default (`None`): windows keep their GPU device while minimized unless you
-    /// opt in. Reattaching on restore costs a device and surface creation. Ignored on mobile
-    /// and the web.
+    /// opt in. Reattaching on restore costs a device and surface creation. Ignored under
+    /// [`GpuLossPolicy::Terminal`](crate::GpuLossPolicy::Terminal), on mobile, and on the web.
     ///
     /// ```no_run
     /// use std::time::Duration;

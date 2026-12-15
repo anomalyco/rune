@@ -191,7 +191,7 @@ impl Host {
                     self.placement_watch.mark_dirty();
                     self.sync_keep_awake();
                     self.sync_window_opacity_on_show();
-                    if !self.is_minimized_now() {
+                    if self.release_gpu_minimized.is_some() && !self.is_minimized_now() {
                         self.note_window_restored();
                     }
                 }

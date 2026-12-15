@@ -122,7 +122,7 @@ impl Host {
         { w.native.prime.stop(); }
         w.window.set_minimized(true);
         self.placement_watch.mark_dirty();
-        if self.is_minimized_now() {
+        if self.release_gpu_minimized.is_some() && self.is_minimized_now() {
             self.note_window_minimized(crate::time::now());
         }
     }

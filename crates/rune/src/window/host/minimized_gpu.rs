@@ -9,12 +9,10 @@
 use std::time::Duration;
 
 use super::Host;
-use super::create::apply_reattach_failure_render_tier;
 use crate::gpu::fallback::GpuMode;
 use crate::machine::{Attempt, Effects, Seq};
 use crate::render::Gpu;
 use crate::time::Instant;
-use crate::window::DriverBridge;
 
 /// Lifecycle state of a window's GPU while the window is minimized.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -152,6 +150,24 @@ pub(in crate::window) const fn should_evict_gpu_pool(strong_count: usize, gpu_lo
     strong_count <= 1 || gpu_lost
 }
 
+/// Whether a window is eligible to arm or perform an intentional minimized GPU release.
+///
+/// Requires a shown, non-finished, non-launcher window under `GpuLossPolicy::Recover`
+/// (`!terminal_policy && !gpu_loss_failed`) with a live, healthy GPU (`!gpu.is_lost()`), so
+/// genuinely lost devices still count against `SurfaceRetries` and `GpuLossPolicy::Terminal`
+/// windows never replace their device.
+#[inline]
+pub(in crate::window) const fn can_release_minimized_gpu(
+    shown: bool,
+    finished: bool,
+    terminal_policy: bool,
+    gpu_loss_failed: bool,
+    launcher: bool,
+    has_healthy_gpu: bool,
+) -> bool {
+    shown && !finished && !terminal_policy && !gpu_loss_failed && !launcher && has_healthy_gpu
+}
+
 impl Host {
     /// Whether this host's live native window currently reports minimized or zero-sized geometry.
     pub(in crate::window) fn is_minimized_now(&self) -> bool {
@@ -177,18 +193,26 @@ impl Host {
         }
     }
 
+    /// Whether this host currently satisfies all preconditions for an intentional minimized release.
+    fn eligible_for_minimized_gpu_release(&self) -> bool {
+        let has_healthy_gpu = self.gpu.as_ref().is_some_and(|(gpu, _)| !gpu.is_lost());
+        can_release_minimized_gpu(
+            self.life.shown(),
+            self.life.finished(),
+            self.is_terminal_gpu_policy(),
+            self.gpu_loss_failed(),
+            self.launcher(),
+            has_healthy_gpu,
+        )
+    }
+
     /// Notes that the window entered (or remained) minimized at `now`, arming the opt-in
     /// `release_gpu_when_minimized` deadline when eligible.
     pub(in crate::window) fn note_window_minimized(&mut self, now: Instant) {
         let Some(after) = self.release_gpu_minimized else {
             return;
         };
-        if !self.life.shown()
-            || self.life.finished()
-            || self.gpu_loss_failed()
-            || self.launcher()
-            || self.gpu.is_none()
-        {
+        if !self.eligible_for_minimized_gpu_release() {
             return;
         }
         let effects = step(
@@ -246,7 +270,8 @@ impl Host {
     }
 
     /// Advances a due `MinimizedGpu::Waiting` deadline on event-loop wake (`new_events_in_turn`),
-    /// releasing the live GPU only if the window is still shown, healthy, and minimized.
+    /// releasing the live GPU only if the window is still shown, healthy, non-terminal, and
+    /// minimized.
     pub(in crate::window) fn tick_minimized_gpu(&mut self, now: Instant) {
         let Some((attempt, due)) = self.minimized_gpu.waiting() else {
             return;
@@ -254,12 +279,7 @@ impl Host {
         if now < due {
             return;
         }
-        if !self.life.shown()
-            || self.life.finished()
-            || self.gpu_loss_failed()
-            || self.launcher()
-            || self.gpu.is_none()
-        {
+        if !self.eligible_for_minimized_gpu_release() {
             self.reset_minimized_gpu();
             return;
         }
@@ -283,24 +303,11 @@ impl Host {
     }
 
     /// Reattaches a window whose GPU was intentionally released while minimized (`Released { mode }`),
-    /// ahead of device-loss policy checks so clean releases never burn `SurfaceRetries` strikes or
-    /// trip `GpuLossPolicy::Terminal`.
+    /// ahead of device-loss policy checks so clean releases never burn `SurfaceRetries` strikes.
     pub(in crate::window) fn restore_minimized_gpu(&mut self, mode: GpuMode) -> bool {
         let result = self.reattach(mode);
         if !matches!(&result, Err(err) if err.is_suspended()) {
             self.reset_minimized_gpu();
-        }
-        if let Err(err) = &result
-            && !err.is_suspended()
-            && !err.is_cancelled()
-            && self.is_terminal_gpu_policy()
-        {
-            apply_reattach_failure_render_tier(self.app.rt_mut(), false);
-            self.latch_loss_latch(
-                crate::render::loss_latch::GpuFailureKind::InitFailed,
-                err.message.clone(),
-            );
-            return false;
         }
         self.finish_reattach(
             result,
@@ -316,18 +323,17 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        MinimizedGpu, MinimizedGpuEffect, MinimizedGpuEvent, is_minimized_for_gpu_release,
-        should_evict_gpu_pool, step,
+        MinimizedGpu, MinimizedGpuEffect, MinimizedGpuEvent, can_release_minimized_gpu,
+        is_minimized_for_gpu_release, should_evict_gpu_pool, step,
     };
     use crate::gpu::fallback::GpuMode;
     use crate::machine::{Attempt, Effects, Seq};
-    use crate::time::Instant;
 
     #[test]
     fn minimize_deadline_wake_release_restore_reattach_cycle() {
         let mut seq = Seq::new();
         let mut state = MinimizedGpu::default();
-        let t0 = Instant::now();
+        let t0 = crate::time::now();
         let after = Duration::from_secs(30);
 
         assert_eq!(state, MinimizedGpu::Kept);
@@ -424,7 +430,7 @@ mod tests {
     fn early_restore_cancels_waiting_and_rejects_stale_attempt() {
         let mut seq = Seq::new();
         let mut state = MinimizedGpu::default();
-        let t0 = Instant::now();
+        let t0 = crate::time::now();
         let after = Duration::from_secs(10);
 
         step(&mut seq, &mut state, MinimizedGpuEvent::Minimized { now: t0, after });
@@ -484,7 +490,7 @@ mod tests {
     fn repeated_minimize_release_restore_cycles_advance_attempt_monotonically() {
         let mut seq = Seq::new();
         let mut state = MinimizedGpu::default();
-        let mut now = Instant::now();
+        let mut now = crate::time::now();
         let after = Duration::from_secs(5);
 
         for cycle in 1..=8u32 {
@@ -518,7 +524,7 @@ mod tests {
     fn zero_delay_and_overflow_delay_handle_boundaries_safely() {
         let mut seq = Seq::new();
         let mut state = MinimizedGpu::default();
-        let t0 = Instant::now();
+        let t0 = crate::time::now();
 
         // Duration::MAX overflows Instant::checked_add -> safely stays Kept.
         assert_eq!(
@@ -557,6 +563,15 @@ mod tests {
         assert!(should_evict_gpu_pool(2, true));
         assert!(!should_evict_gpu_pool(2, false));
         assert!(!should_evict_gpu_pool(4, false));
+
+        // Eligibility requires shown, non-finished, Recover (non-terminal), unlatched, non-launcher, healthy GPU.
+        assert!(can_release_minimized_gpu(true, false, false, false, false, true));
+        assert!(!can_release_minimized_gpu(false, false, false, false, false, true), "hidden refused");
+        assert!(!can_release_minimized_gpu(true, true, false, false, false, true), "finished refused");
+        assert!(!can_release_minimized_gpu(true, false, true, false, false, true), "Terminal policy refused");
+        assert!(!can_release_minimized_gpu(true, false, false, true, false, true), "latched failure refused");
+        assert!(!can_release_minimized_gpu(true, false, false, false, true, true), "launcher refused");
+        assert!(!can_release_minimized_gpu(true, false, false, false, false, false), "lost or missing GPU refused");
     }
 
     #[test]

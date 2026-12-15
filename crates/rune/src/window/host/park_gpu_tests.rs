@@ -223,7 +223,6 @@ fn minimized_gpu_intentional_release_is_immune_to_terminal_loss_latch_and_rearms
     use crate::gpu::fallback::GpuMode;
     use crate::machine::{Effects, Seq};
     use crate::render::loss_latch::{GpuLossPolicy, TerminalLoss};
-    use crate::time::Instant;
 
     if !Gpu::test_adapter_available() {
         return;
@@ -231,7 +230,7 @@ fn minimized_gpu_intentional_release_is_immune_to_terminal_loss_latch_and_rearms
     let tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
     let mut seq = Seq::new();
     let mut state = MinimizedGpu::default();
-    let t0 = Instant::now();
+    let t0 = crate::time::now();
     let after = Duration::from_secs(30);
 
     // 1. Minimize -> deadline wake -> intentional release (sole owner).
@@ -326,13 +325,12 @@ fn minimized_gpu_repeated_cycles_never_charge_surface_retries_or_trigger_softwar
     use super::minimized_gpu::{MinimizedGpu, MinimizedGpuEffect, MinimizedGpuEvent, step};
     use crate::gpu::fallback::{GpuMode, Policy};
     use crate::machine::{Effects, Seq};
-    use crate::time::Instant;
     use crate::window::surface::{SurfaceRetries, SurfaceStep};
 
     let mut seq = Seq::new();
     let mut state = MinimizedGpu::default();
     let mut retries = SurfaceRetries::for_mode(GpuMode::Hardware);
-    let mut now = Instant::now();
+    let mut now = crate::time::now();
     let after = Duration::from_secs(10);
 
     // 10 intentional minimize -> release -> restore cycles (> SURFACE_TRIES = 3) must record 0 losses.

@@ -80,7 +80,12 @@ impl Host {
         self.recover_wake.disconnect();
         // Release compositor and staging holds before inspecting `Arc::strong_count(&gpu)`.
         self.app.release_compositor_gpu();
-        self.subtree_readbacks = Default::default();
+        let capture_reason = if self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.is_lost()) {
+            "GPU device lost"
+        } else {
+            "GPU device released"
+        };
+        self.app.rt_mut().fail_gpu_subtree_captures(&mut self.subtree_readbacks, capture_reason);
         self.initial_gpu = None;
         #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
         {
@@ -124,7 +129,7 @@ impl Host {
     #[allow(unsafe_code)]
     pub(in crate::window) fn reattach(&mut self, mode: crate::gpu::fallback::GpuMode) -> Result<(), ReattachError> {
         self.assert_no_live_frame_texture();
-        if self.is_terminal_gpu_policy() && (self.gpu_loss_failed() || !self.minimized_gpu.is_released()) {
+        if self.is_terminal_gpu_policy() {
             return Err(ReattachError::other("terminal GPU loss policy refuses device replacement"));
         }
         let (minimized, raw_size) = match self.win.as_ref() {
@@ -147,7 +152,18 @@ impl Host {
         let Some(w) = self.win.as_ref() else { return Err(ReattachError::cancelled()) };
         let window = w.window.clone();
         let prev = Some((w.config.width, w.config.height));
-        self.release_live_gpu();
+        let has_live_gpu = self.gpu.is_some() || w.surface.is_some();
+        if has_live_gpu {
+            self.release_live_gpu();
+        } else if !self.minimized_gpu.is_released() {
+            if let Some(w) = self.win.as_mut() {
+                w.presented = None;
+                w.damage.reset();
+            }
+            let rt = self.app.rt_mut();
+            rt.invalidate_text_atlas();
+            rt.images.invalidate();
+        }
         if self.win.is_none() {
             return Err(ReattachError::cancelled());
         }
@@ -704,7 +720,6 @@ impl ReattachError {
     }
 
     pub(in crate::window::host) fn is_suspended(&self) -> bool { self.kind == ReattachErrorKind::Suspended }
-    pub(in crate::window::host) fn is_cancelled(&self) -> bool { self.kind == ReattachErrorKind::Cancelled }
 }
 
 pub(in crate::window) use super::recovery::{
