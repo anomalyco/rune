@@ -475,6 +475,7 @@ pub(in crate::overlay) struct OverlayCore {
     gpu: Option<Arc<Gpu>>,
     gpu_pool: Rc<RefCell<Weak<Gpu>>>,
     rest: crate::window::Rest,
+    pub(in crate::overlay) rest_after: Duration,
     retire: Retire,
     dark: bool,
     dirty: bool,

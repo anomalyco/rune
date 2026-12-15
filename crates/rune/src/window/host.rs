@@ -250,6 +250,8 @@ pub(crate) struct Host {
     pub(in crate::window) frame_hold: super::state::FrameHoldState,
     /// Whether the renderer holds what it gives back at rest (`rest`).
     pub(in crate::window) rest: Rest,
+    /// Per-window idle-rest delay (`App::rest_after`, defaulting to `rest::REST_AFTER`).
+    pub(in crate::window) rest_after: std::time::Duration,
     /// What the GPU still has in flight after a give-back at rest (`give_back`), retired on later
     /// turns without waiting on the UI thread.
     pub(in crate::window) retire: super::retire::Retire,

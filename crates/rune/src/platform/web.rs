@@ -402,6 +402,7 @@ struct Running {
     clock: crate::frame::clock::FrameClock,
     frame_cap: rune_present::pacing::frame_cap::FrameCap,
     rest: crate::window::Rest,
+    rest_after: std::time::Duration,
     suspended: bool,
     /// External host activity since the previous frame (`Untouched`, `ScrollOnly`, or `Full`).
     frame_touch: web_math::present::WebFrameTouch,

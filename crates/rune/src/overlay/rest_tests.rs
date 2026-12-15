@@ -794,3 +794,94 @@ fn text_flight_in_the_air_does_not_hold_released_overlay_masks() {
     assert!(overlay.rt.text.atlas.glyph_entries() > 0);
     assert_eq!(overlay.rt.core().text_flight_count(), 0);
 }
+
+#[test]
+fn overlay_custom_rest_after_avoids_mid_interval_wakes_and_clamps_under_low_memory() {
+    fn view(_: &(), _: &mut Cx<()>) -> El { el().size(120.0, 40.0) }
+    let app = AppSpec::new("overlay-custom-rest", (120.0, 40.0), || (), view);
+    let ten_s = Duration::from_secs(10);
+
+    // Default OverlaySpec keeps REST_AFTER (2 s).
+    let (default_overlay, _) = Overlay::new(
+        OverlaySpec::new("overlay-default-rest", app.size, view).options(Default::default()),
+        (),
+        &app,
+    );
+    assert_eq!(default_overlay.core.rest_after, REST_AFTER);
+
+    // A 3 s-cadence overlay configured with rest_after(10 s) incurs zero mid-interval rest wakes.
+    let (mut overlay, _) = Overlay::new(
+        OverlaySpec::new("overlay-10s-rest", app.size, view)
+            .options(Default::default())
+            .rest_after(ten_s),
+        (),
+        &app,
+    );
+    assert_eq!(overlay.core.rest_after, ten_s);
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.dirty = false;
+    overlay.idle = true;
+
+    let t0 = crate::time::now();
+    overlay.note_presented_with(t0, false);
+    assert_eq!(overlay.wake_deadline(), Some(t0 + ten_s));
+
+    for cycle in 1..=10u64 {
+        let prev = t0 + Duration::from_secs((cycle - 1) * 3);
+        let now = t0 + Duration::from_secs(cycle * 3);
+        let wake = overlay.wake_deadline().expect("armed overlay rest deadline");
+        assert!(
+            wake > now,
+            "3 s redraw cadence with 10 s rest_after must have zero mid-interval rest wakes (cycle {cycle})",
+        );
+        // Crossing the default 2 s REST_AFTER does not rest the overlay.
+        overlay.wake_due(prev + REST_AFTER);
+        assert!(matches!(overlay.rest, Rest::Drawing { .. }));
+        assert_eq!(overlay.wake_deadline(), Some(prev + ten_s));
+        // Next scheduled 3 s redraw pushes the 10 s deadline forward.
+        overlay.wake_due(now);
+        assert!(matches!(overlay.rest, Rest::Drawing { .. }));
+        overlay.note_presented_with(now, false);
+        assert_eq!(overlay.wake_deadline(), Some(now + ten_s));
+    }
+
+    // Once drawing stops, idle rest fires at 10 s (not before) and arms no repeating timer.
+    let last = t0 + Duration::from_secs(30);
+    overlay.wake_due(last + ten_s - Duration::from_millis(1));
+    assert!(matches!(overlay.rest, Rest::Drawing { .. }));
+    assert_eq!(overlay.wake_deadline(), Some(last + ten_s));
+
+    overlay.wake_due(last + ten_s);
+    assert_eq!(overlay.rest, Rest::Idle);
+    assert_eq!(overlay.wake_deadline(), None);
+
+    // Low-memory pressure still clamps to PRESSED_AFTER (1 s) even with rest_after = 10 s.
+    let t_low = last + Duration::from_secs(15);
+    overlay.note_presented_with(t_low, true);
+    assert_eq!(overlay.wake_deadline(), Some(t_low + PRESSED_AFTER));
+    overlay.wake_due(t_low + PRESSED_AFTER);
+    assert_eq!(overlay.rest, Rest::Idle);
+    assert_eq!(overlay.wake_deadline(), None);
+
+    // Shorter custom rest_after (< PRESSED_AFTER) stays clamped at PRESSED_AFTER.min(rest_after).
+    let short = Duration::from_millis(400);
+    let (mut short_overlay, _) = Overlay::new(
+        OverlaySpec::new("overlay-400ms-rest", app.size, view)
+            .options(Default::default())
+            .rest_after(short),
+        (),
+        &app,
+    );
+    short_overlay.presence = Presence::Shown { occluded: false };
+    short_overlay.dirty = false;
+    short_overlay.idle = true;
+    short_overlay.note_presented_with(t_low, true);
+    assert_eq!(short_overlay.wake_deadline(), Some(t_low + short));
+
+    // Hiding still gives back everything immediately (Unseen -> Rested).
+    overlay.note_presented_with(t_low + Duration::from_secs(2), false);
+    assert!(matches!(overlay.rest, Rest::Drawing { .. }));
+    overlay.hide();
+    assert_eq!(overlay.rest, Rest::Rested);
+    assert_eq!(overlay.wake_deadline(), None);
+}

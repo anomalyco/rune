@@ -222,7 +222,9 @@ impl<S: 'static> App<S> {
     /// canvas or `RuneView` surface transparent so content behind it shows through; desktop-only
     /// fields (size limits, resizability, placement) are ignored.
     pub fn window_options(mut self, options: crate::WindowOptions) -> Self {
-        options.apply_to(&mut self.window_options, &mut self.macos_window, &mut self.windows_window, &mut self.linux_window, &mut self.resize_edges, &mut self.transient);
+        if let Some(after) = options.apply_to(&mut self.window_options, &mut self.macos_window, &mut self.windows_window, &mut self.linux_window, &mut self.resize_edges, &mut self.transient) {
+            self.rest_after = after;
+        }
         self.placement.override_from_options(&self.window_options);
         self
     }

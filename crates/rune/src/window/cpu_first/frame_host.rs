@@ -429,12 +429,13 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
             cfg!(target_os = "macos"),
         );
         #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-        let drew = note_cpu_frame_rest(
+        let drew = note_cpu_frame_rest_with_delay(
             &mut self.host.rest,
             self.state.hidden,
             self.state.presented,
             now,
             rest::low_memory(),
+            self.host.rest_after,
         );
         #[cfg(target_os = "macos")]
         if drew {
@@ -450,6 +451,7 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
 
 /// Notifies the window's rest state machine once when a visible CPU frame actually presented
 /// pixels to the display, skipping hidden ticks, failed paints, blocked slots, and idle no-ops.
+#[cfg(test)]
 pub(in crate::window) fn note_cpu_frame_rest(
     rest_state: &mut Rest,
     hidden: bool,
@@ -457,8 +459,20 @@ pub(in crate::window) fn note_cpu_frame_rest(
     now: Instant,
     low: bool,
 ) -> bool {
+    note_cpu_frame_rest_with_delay(rest_state, hidden, presented, now, low, rest::REST_AFTER)
+}
+
+/// Like `note_cpu_frame_rest`, using the window's configured `rest_after` idle delay.
+pub(in crate::window) fn note_cpu_frame_rest_with_delay(
+    rest_state: &mut Rest,
+    hidden: bool,
+    presented: bool,
+    now: Instant,
+    low: bool,
+    rest_after: std::time::Duration,
+) -> bool {
     if !hidden && presented {
-        for _effect in rest::step(rest_state, RestEvent::Drew { now, low }) {
+        for _effect in rest::step_with_delay(rest_state, RestEvent::Drew { now, low }, rest_after) {
             debug_assert!(false, "RestEvent::Drew must not emit rest effects");
         }
         true

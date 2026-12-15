@@ -112,6 +112,24 @@ impl<S: 'static> App<S> {
         /// let _app = App::new(spec).single_instance_dbus(false);
         /// ```
         single_instance_dbus(enabled: bool) => single_instance_dbus;
+        /// How long this window stays idle after presenting a frame before giving back unused
+        /// renderer and runtime caches (default `2 s`).
+        ///
+        /// Increase this on surfaces that redraw on a multi-second cadence (for example every
+        /// 3–5 s) so Rune does not wake between redraws to tear down and reallocate warm caches
+        /// on every cycle. Under OS low-memory pressure, idle rest still clamps to at most `1 s`,
+        /// sustained active drawing still trims every `30 s`, and hiding, minimizing, or full
+        /// occlusion still gives back everything immediately.
+        ///
+        /// ```no_run
+        /// use std::time::Duration;
+        /// use rune::{App, AppSpec, el};
+        ///
+        /// App::new(AppSpec::new("Status", (320.0, 200.0), || (), |_, _| el()))
+        ///     .rest_after(Duration::from_secs(10))
+        ///     .run();
+        /// ```
+        rest_after(after: std::time::Duration) => rest_after;
     }
 
     app_setters! { @opt

@@ -385,7 +385,7 @@ impl Running {
             self.raf_wake.unseen_rest_hook = web_math::raf_wake::UnseenRestHook::Pending;
         }
         let mut needs_redraw = false;
-        for effect in crate::window::rest::step(&mut self.rest, event) {
+        for effect in crate::window::rest::step_with_delay(&mut self.rest, event, self.rest_after) {
             needs_redraw |= match effect {
                 RestEffect::TrimUnused => self.trim_unused(),
                 RestEffect::GiveBackUnused => self.give_back_visible(false).0,

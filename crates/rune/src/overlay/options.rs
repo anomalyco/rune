@@ -454,6 +454,8 @@ pub struct OverlaySpec<T: 'static> {
     pub(crate) animate_reveal: bool,
     pub(crate) suspend_during_file_dialog: bool,
     pub(crate) release_after: Option<std::time::Duration>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) rest_after: std::time::Duration,
     pub(crate) renderer: crate::RendererKind,
     pub(crate) pointer_edge: PointerEdgePolicy,
     pub(crate) sizing: crate::ContentSizing,

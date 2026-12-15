@@ -134,15 +134,27 @@ fn quantize_due(due: Instant, anchor: Instant) -> Instant {
     }
 }
 
-/// The one transition. A drawn frame sets the idle deadline afresh while keeping the sustained
-/// animation trim deadline; the idle deadline passing gives back what the screen doesn't use and
-/// rests; the sustained deadline passing on an active loop wake trims unused caches once and
-/// re-arms for another [`SUSTAINED_TRIM_AFTER`]; going out of sight gives back everything, once.
+/// The one transition, using the default [`REST_AFTER`] idle delay.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn step(state: &mut Rest, event: RestEvent) -> Effects<RestEffect> {
+    step_with_delay(state, event, REST_AFTER)
+}
+
+/// The one transition with a per-surface `rest_after` idle delay. A drawn frame sets the idle
+/// deadline afresh while keeping the sustained animation trim deadline (clamping to
+/// `PRESSED_AFTER.min(rest_after)` under low-memory pressure); the idle deadline passing gives
+/// back what the screen doesn't use and rests; the sustained deadline passing on an active loop
+/// wake trims unused caches once and re-arms for another [`SUSTAINED_TRIM_AFTER`]; going out of
+/// sight gives back everything, once.
+pub(crate) fn step_with_delay(
+    state: &mut Rest,
+    event: RestEvent,
+    rest_after: Duration,
+) -> Effects<RestEffect> {
     use RestEvent as E;
     match (*state, event) {
         (prev, E::Drew { now, low }) => {
-            let due = now + if low { PRESSED_AFTER } else { REST_AFTER };
+            let due = now + if low { PRESSED_AFTER.min(rest_after) } else { rest_after };
             let soft_due = match prev {
                 Rest::Drawing { soft_due, .. } => soft_due,
                 Rest::Rested | Rest::Idle => now + SUSTAINED_TRIM_AFTER,

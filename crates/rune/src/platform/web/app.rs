@@ -45,6 +45,7 @@ pub(super) struct PendingApp {
     pub(super) confirm_leave: bool,
     pub(super) ambient_period: Option<std::time::Duration>,
     pub(super) unfocused_period: Option<std::time::Duration>,
+    pub(super) rest_after: std::time::Duration,
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) font_urls: Vec<String>,
@@ -524,6 +525,7 @@ impl<S: 'static> TypedWebApp<S> {
         let confirm_leave = app.confirm_leave;
         let ambient_period = app.ambient_period;
         let unfocused_period = app.unfocused_period;
+        let rest_after = app.rest_after;
         let cpu_first = app.cpu_first;
         let gpu_loss_policy = app.gpu_loss_policy;
         let font_urls = std::mem::take(&mut app.font_urls);
@@ -567,6 +569,7 @@ impl<S: 'static> TypedWebApp<S> {
             confirm_leave,
             ambient_period,
             unfocused_period,
+            rest_after,
             cpu_first,
             gpu_loss_policy,
             font_urls,
