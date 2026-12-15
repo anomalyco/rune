@@ -128,10 +128,14 @@ impl RuntimeCore {
         if !n.vis.cold.get().is_some_and(|vc| vc.clip_fade_while_moving) {
             return f;
         }
-        if n.vis.growth_card.is_some() {
-            // Account for independent pixel rounding of the two resting edges.
+        if let Some([inset, _]) = n.vis.growth_card {
             let hidden = n.local.h * k - (r[3] - r[1]);
-            let depth = if hidden > 1.0 && k > 0.0 { hidden / k } else { 0.0 };
+            // Independently rounded resting edges can lose a pixel. Keep
+            // that last pixel of fade only at the enclosing fold's edge.
+            let at_edge = || n.parent()
+                .and_then(|p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]).growth_bottom)
+                .is_some_and(|bottom| (bottom - inset * k - r[3]).abs() < 0.5);
+            let depth = if k > 0.0 && hidden > 0.0 && (hidden > 1.0 || at_edge()) { hidden / k } else { 0.0 };
             // Side fades still protect wide content at rest.
             return [f[0], f[1], f[2], f[3].clamp(-depth, depth)];
         }
