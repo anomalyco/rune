@@ -141,6 +141,11 @@ type ChangeBind = Box<dyn FnOnce(El, HandleCfg, Rc<OnceCell<Rc<SplitDrag>>>, Opt
 type DoubleBind = Box<dyn FnOnce(El, El, bool) -> (El, El)>;
 type DismissBind = Box<dyn FnOnce(El, El) -> (El, El)>;
 
+enum HandleOverlay {
+    El(El),
+    With(Box<dyn FnOnce(SplitAxis, bool) -> El>),
+}
+
 /// A nestable two-pane flex split with a draggable divider handle.
 ///
 /// The app owns the split tree and each split's `ratio` in `0.0..=1.0`. Nest `SplitPane`s
@@ -187,7 +192,10 @@ pub struct SplitPane {
     divider_width: f32,
     handle_size: f32,
     divider_color: Option<Color>,
+    hover_color: Option<Color>,
     active_color: Option<Color>,
+    disabled: bool,
+    handle_overlay: Option<HandleOverlay>,
     label: Option<String>,
     help: Option<String>,
     tab_stop: bool,
@@ -216,7 +224,10 @@ impl SplitPane {
             divider_width: DEFAULT_DIVIDER_WIDTH,
             handle_size: DEFAULT_HANDLE_SIZE,
             divider_color: None,
+            hover_color: None,
             active_color: None,
+            disabled: false,
+            handle_overlay: None,
             label: None,
             help: None,
             tab_stop: false,
@@ -317,8 +328,25 @@ impl SplitPane {
     pub fn handle_size(mut self, points: f32) -> Self { self.handle_size = if points.is_finite() && points > 0.0 { points } else { DEFAULT_HANDLE_SIZE }; self }
     /// Color of the divider line at rest (default `kit.c.border_muted`).
     pub fn divider_color(mut self, color: Color) -> Self { self.divider_color = Some(color); self }
+    /// Color of the divider line while the handle is hovered (ignored when [`Self::disabled`]).
+    pub fn hover_color(mut self, color: Color) -> Self { self.hover_color = Some(color); self }
     /// Color of the divider line while dragged (default `kit.c.border_focus`).
     pub fn active_color(mut self, color: Color) -> Self { self.active_color = Some(color); self }
+    /// Disables resizing: suppresses resize cursor, pointer drag, double-press, keyboard stepping,
+    /// assistive range changes, and cancels any active drag so no drag shield is orphaned.
+    pub fn disabled(mut self, disabled: bool) -> Self { self.disabled = disabled; self }
+    /// Mounts a custom visual overlay centred inside the divider handle (for example a hover grip
+    /// pill using `group_opacity`). Replaces any prior [`Self::handle_overlay_with`].
+    pub fn handle_overlay(mut self, overlay: El) -> Self {
+        self.handle_overlay = Some(HandleOverlay::El(overlay));
+        self
+    }
+    /// Builds a custom overlay centred inside the divider handle with `(axis, disabled)`.
+    /// Replaces any prior [`Self::handle_overlay`].
+    pub fn handle_overlay_with(mut self, f: impl FnOnce(SplitAxis, bool) -> El + 'static) -> Self {
+        self.handle_overlay = Some(HandleOverlay::With(Box::new(f)));
+        self
+    }
     /// Accessible name for the `separator` handle (default `"Resize panes"`). Blank strings keep the default.
     pub fn label(mut self, label: impl Into<String>) -> Self {
         self.label = crate::nonblank(label);
