@@ -1,7 +1,6 @@
-//! Tests for reusable scratch buffers, bit-exactness against fresh allocations, oversize
-//! shedding, `trim()`/`release()`, and `SMOOTHING_GAUGE` accounting in [`super::Smoothing`].
-
-use skrifa::{FontRef, MetadataProvider};
+//! Tests for reusable scratch buffers, bit-exactness against a self-contained pre-change
+//! allocating oracle, oversize shedding, `trim()`/`release()`, and `SMOOTHING_GAUGE` accounting
+//! in [`super::Smoothing`].
 
 use super::*;
 
@@ -18,9 +17,235 @@ const ALL_PIPELINES: [ApplePipeline; 8] = [
     ApplePipeline { dilate: true, flatten: true, hint: true },
 ];
 
-/// Fresh-allocation oracle mirroring the pre-scratch-reuse `Smoothing::mask` pipeline.
+const REF_QUAD_FLATNESS: f64 = 0.6400000000000001;
+const REF_CUBIC_FLATNESS: f64 = 0.07111111111111111;
+const REF_MAX_DEPTH: u32 = 22;
+
+struct RefDesignPen {
+    scale: f64,
+    path: Path,
+}
+
+impl RefDesignPen {
+    fn p(&self, x: f32, y: f32) -> Point {
+        [x as f64 * self.scale, y as f64 * self.scale]
+    }
+}
+
+impl OutlinePen for RefDesignPen {
+    fn move_to(&mut self, x: f32, y: f32) { let a = self.p(x, y); self.path.push(Cmd::Move(a)); }
+    fn line_to(&mut self, x: f32, y: f32) { let a = self.p(x, y); self.path.push(Cmd::Line(a)); }
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        let (a, b) = (self.p(cx0, cy0), self.p(x, y));
+        self.path.push(Cmd::Quad(a, b));
+    }
+    fn curve_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, x: f32, y: f32) {
+        let (a, b, c) = (self.p(c0x, c0y), self.p(c1x, c1y), self.p(x, y));
+        self.path.push(Cmd::Cubic(a, b, c));
+    }
+    fn close(&mut self) { self.path.push(Cmd::Close); }
+}
+
+fn ref_design_outline(font: &FontRef<'_>, coords: &[i16], glyph: u16, ppem: f64) -> Option<Path> {
+    let upem = font.head().ok()?.units_per_em();
+    let g = font.outline_glyphs().get(GlyphId::new(glyph as u32))?;
+    let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
+    let mut pen = RefDesignPen { scale: ppem / upem as f64, path: Vec::new() };
+    g.draw(DrawSettings::unhinted(Size::new(upem as f32), LocationRef::new(&location)), &mut pen).ok()?;
+    Some(pen.path)
+}
+
+fn ref_normalize(path: &[Cmd]) -> Path {
+    let mut area = 0.0;
+    let mut prev = [0.0; 2];
+    let mut first = prev;
+    for c in path {
+        match *c {
+            Cmd::Move(p) => {
+                prev = p;
+                first = p;
+            }
+            Cmd::Line(p) => {
+                area += prev[0] * p[1] - p[0] * prev[1];
+                prev = p;
+            }
+            Cmd::Quad(q, p) => {
+                area += curve_area([prev, lerp(prev, q, 2.0 / 3.0), lerp(p, q, 2.0 / 3.0), p]);
+                prev = p;
+            }
+            Cmd::Cubic(a, b, p) => {
+                area += curve_area([prev, a, b, p]);
+                prev = p;
+            }
+            Cmd::Close => {
+                area += prev[0] * first[1] - first[0] * prev[1];
+                prev = first;
+            }
+        }
+    }
+    if area >= 0.0 {
+        return path.to_vec();
+    }
+    fn flush(segs: &mut Vec<(Point, Cmd)>, out: &mut Path, cur: Point) {
+        if segs.is_empty() {
+            return;
+        }
+        out.push(Cmd::Move(cur));
+        for (p, c) in segs.drain(..).rev() {
+            out.push(match c {
+                Cmd::Quad(a, _) => Cmd::Quad(a, p),
+                Cmd::Cubic(a, b, _) => Cmd::Cubic(b, a, p),
+                _ => Cmd::Line(p),
+            });
+        }
+        out.push(Cmd::Close);
+    }
+    let mut out = vec![];
+    let mut segs = vec![];
+    let mut start = [0.0; 2];
+    let mut cur = start;
+    for c in path {
+        match *c {
+            Cmd::Move(p) => {
+                flush(&mut segs, &mut out, cur);
+                start = p;
+                cur = p;
+            }
+            Cmd::Close => {
+                flush(&mut segs, &mut out, cur);
+                cur = start;
+            }
+            _ => {
+                segs.push((cur, *c));
+                cur = c.end().unwrap_or(cur);
+            }
+        }
+    }
+    flush(&mut segs, &mut out, cur);
+    out
+}
+
+fn ref_dilate(path: &[Cmd], dx: f64, dy: f64) -> Path {
+    let mut d = Dilator { out: vec![], cur: [0.0; 2], first: [0.0; 2], started: false, dx: dx as f32, dy: dy as f32 };
+    for c in ref_normalize(path) {
+        match c {
+            Cmd::Move(p) => {
+                d.close();
+                d.cur = f32p(p);
+                d.first = d.cur;
+            }
+            Cmd::Line(p) => d.emit(p, None),
+            Cmd::Quad(q, p) => {
+                let qc = q.map(|x| (2.0 * x / 3.0) as f32);
+                let a = [(d.cur[0] as f32 / 3.0 + qc[0]) as f64, (d.cur[1] as f32 / 3.0 + qc[1]) as f64];
+                let b = [p[0] / 3.0 + qc[0] as f64, p[1] / 3.0 + qc[1] as f64];
+                d.cubic([d.cur, a, b, p]);
+            }
+            Cmd::Cubic(a, b, p) => d.cubic([d.cur, a, b, p]),
+            Cmd::Close => d.close(),
+        }
+    }
+    d.close();
+    d.out
+}
+
+fn ref_flatten_cubic(p: [Point; 4], depth: u32, out: &mut Path) {
+    let flat = (0..2).all(|k| {
+        let a = (p[0][k] + p[2][k]) - 2.0 * p[1][k];
+        let b = (p[1][k] + p[3][k]) - 2.0 * p[2][k];
+        a * a <= REF_CUBIC_FLATNESS && b * b <= REF_CUBIC_FLATNESS
+    });
+    if flat || depth > REF_MAX_DEPTH {
+        out.push(Cmd::Line(p[3]));
+    } else {
+        let (a, b) = split(p, 0.5);
+        ref_flatten_cubic(a, depth + 1, out);
+        ref_flatten_cubic(b, depth + 1, out);
+    }
+}
+
+fn ref_flatten_quad(p: [Point; 3], depth: u32, out: &mut Path) {
+    let flat = (0..2).all(|k| {
+        let a = p[0][k] + p[2][k] - 2.0 * p[1][k];
+        a * a <= REF_QUAD_FLATNESS
+    });
+    if flat || depth > REF_MAX_DEPTH {
+        out.push(Cmd::Line(p[2]));
+    } else {
+        let a = lerp(p[0], p[1], 0.5);
+        let b = lerp(p[1], p[2], 0.5);
+        let m = lerp(a, b, 0.5);
+        ref_flatten_quad([p[0], a, m], depth + 1, out);
+        ref_flatten_quad([m, b, p[2]], depth + 1, out);
+    }
+}
+
+fn ref_flatten(path: &[Cmd]) -> Path {
+    let mut out = Vec::with_capacity(path.len() * 4);
+    let mut cur = [0.0; 2];
+    let mut first = cur;
+    for c in path {
+        match *c {
+            Cmd::Move(p) => {
+                cur = f32p(p);
+                first = cur;
+                out.push(Cmd::Move(cur));
+            }
+            Cmd::Line(p) => {
+                cur = f32p(p);
+                out.push(Cmd::Line(cur));
+            }
+            Cmd::Cubic(a, b, p) => {
+                ref_flatten_cubic([cur, f32p(a), f32p(b), f32p(p)], 0, &mut out);
+                cur = f32p(p);
+            }
+            Cmd::Quad(a, p) => {
+                ref_flatten_quad([cur, f32p(a), f32p(p)], 0, &mut out);
+                cur = f32p(p);
+            }
+            Cmd::Close => {
+                out.push(Cmd::Close);
+                cur = first;
+            }
+        }
+    }
+    out
+}
+
+fn ref_prepare_outline(
+    path: &[Cmd],
+    pipeline: ApplePipeline,
+    ppem: f64,
+    radius: f64,
+    phase: Point,
+    metrics: Option<HintMetrics>,
+) -> Path {
+    let moved: Path = path.iter().map(|c| c.map(|v| [v[0] + phase[0], v[1] + phase[1]])).collect();
+    let (mut out, radius) = if pipeline.dilate { (ref_dilate(&moved, radius, radius), radius) } else { (moved, 0.0) };
+    if pipeline.hint && phase[1] == 0.0 && let Some(t) = metrics.and_then(|m| autohint(m, ppem, radius)) {
+        out = out.into_iter().map(|c| c.map(|v| [v[0], t.apply(v[1])])).collect();
+    }
+    if pipeline.flatten { ref_flatten(&out) } else { out }
+}
+
+fn ref_mask(path: &[Cmd]) -> (Vec<u8>, Placement) {
+    let p = |v: Point| zeno::Point::new(v[0] as f32, v[1] as f32);
+    let cmds: Vec<Command> = path
+        .iter()
+        .map(|c| match *c {
+            Cmd::Move(a) => Command::MoveTo(p(a)),
+            Cmd::Line(a) => Command::LineTo(p(a)),
+            Cmd::Quad(a, b) => Command::QuadTo(p(a), p(b)),
+            Cmd::Cubic(a, b, c) => Command::CurveTo(p(a), p(b), p(c)),
+            Cmd::Close => Command::Close,
+        })
+        .collect();
+    Mask::new(&cmds[..]).format(Format::Alpha).origin(Origin::BottomLeft).inspect(|_, _, _| {}).render()
+}
+
+/// Self-contained pre-change allocating oracle independent of [`SmoothingScratch`].
 fn oracle_mask(pipeline: ApplePipeline, job: &Job<'_>) -> Option<(Vec<u8>, Placement)> {
-    let path = design_outline(job.font, job.coords, job.glyph, job.ppem as f64)?;
+    let path = ref_design_outline(job.font, job.coords, job.glyph, job.ppem as f64)?;
     let path = if job.skew == 0 {
         path
     } else {
@@ -32,12 +257,12 @@ fn oracle_mask(pipeline: ApplePipeline, job: &Job<'_>) -> Option<(Vec<u8>, Place
     } else {
         None
     };
-    let mut path = prepare_outline(&path, pipeline, job.ppem as f64, job.radius, [job.phase_x as f64, 0.0], metrics);
+    let mut path = ref_prepare_outline(&path, pipeline, job.ppem as f64, job.radius, [job.phase_x as f64, 0.0], metrics);
     if job.shift_y != 0.0 {
         let dy = -job.shift_y as f64;
         path = path.into_iter().map(|c| c.map(|v| [v[0], v[1] + dy])).collect();
     }
-    (!path.is_empty()).then(|| mask(&path))
+    (!path.is_empty()).then(|| ref_mask(&path))
 }
 
 fn assert_mask_exact(got: Option<(Vec<u8>, Placement)>, want: Option<(Vec<u8>, Placement)>, ctx: &str) {
@@ -78,19 +303,21 @@ fn scratch_reuse_matches_fresh_oracle_across_all_pipelines_and_inter_charset() {
 
     let mut smoothing = Smoothing::default();
 
-    // Full Inter Regular charset sweep across all 8 pipelines and parameter combinations.
-    for (idx, &glyph) in glyphs.iter().enumerate() {
-        let pipeline = ALL_PIPELINES[idx % ALL_PIPELINES.len()];
-        let ppem = sizes[(idx / 8) % sizes.len()];
-        let phase_x = phases[idx % phases.len()];
-        let shift_y = shifts[idx % shifts.len()];
-        let bucket = (idx % 5) as u8;
-        let skew = skews[(idx / 3) % skews.len()];
-        let radius = if pipeline.dilate { radius_for_bucket(ppem as f64, bucket) } else { 0.0 };
+    // Sweep every glyph in the bundled Inter Regular charset across all 8 pipelines.
+    for (pi, pipeline) in ALL_PIPELINES.into_iter().enumerate() {
         smoothing.set_pipeline(pipeline);
-        let job = Job { font: &font, key: (1, 0, 0), coords: &[], glyph, ppem, phase_x, shift_y, radius, skew };
-        let ctx = format!("charset idx={idx} g={glyph} {pipeline:?} ppem={ppem} px={phase_x} sy={shift_y} b={bucket} skew={skew}");
-        assert_mask_exact(smoothing.mask(&job), oracle_mask(pipeline, &job), &ctx);
+        for (idx, &glyph) in glyphs.iter().enumerate() {
+            let mix = idx.wrapping_add(pi.wrapping_mul(3));
+            let ppem = sizes[mix % sizes.len()];
+            let phase_x = phases[idx % phases.len()];
+            let shift_y = shifts[mix % shifts.len()];
+            let bucket = (mix % 5) as u8;
+            let skew = skews[(idx + pi) % skews.len()];
+            let radius = if pipeline.dilate { radius_for_bucket(ppem as f64, bucket) } else { 0.0 };
+            let job = Job { font: &font, key: (1, 0, 0), coords: &[], glyph, ppem, phase_x, shift_y, radius, skew };
+            let ctx = format!("charset idx={idx} g={glyph} {pipeline:?} ppem={ppem} px={phase_x} sy={shift_y} b={bucket} skew={skew}");
+            assert_mask_exact(smoothing.mask(&job), oracle_mask(pipeline, &job), &ctx);
+        }
     }
 
     // Exhaustive 8-pipeline matrix over representative glyphs, sizes, phases, shifts, radii, skews.
@@ -151,7 +378,7 @@ fn phase_zero_normalizes_neg_zero_and_positive_area_avoids_copy() {
     let mut scratch = SmoothingScratch::default();
     scratch.path_a.extend_from_slice(&neg_zero);
     prepare_outline_into(&mut scratch, pipeline, 14.0, 0.0, [0.0, 0.0], None);
-    let want = prepare_outline(&neg_zero, pipeline, 14.0, 0.0, [0.0, 0.0], None);
+    let want = ref_prepare_outline(&neg_zero, pipeline, 14.0, 0.0, [0.0, 0.0], None);
     assert_eq!(scratch.path_a.len(), want.len());
     for (g, w) in scratch.path_a.iter().zip(&want) {
         match (*g, *w) {
