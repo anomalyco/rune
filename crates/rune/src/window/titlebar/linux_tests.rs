@@ -61,12 +61,18 @@ fn decide_own_frame_resolves_per_window_and_skips_probe_when_decided() {
 
     let never_probe = || -> bool { panic!("xdg-decoration probe must not run when the result is already decided") };
 
-    // No titlebar (or borderless window, which clears titlebar): never Rune's own frame.
-    for forced in [None, Some(false), Some(true)] {
-        for wayland in [false, true] {
-            assert!(!decide_own_frame(None, forced, wayland, never_probe));
-        }
+    // No custom titlebar (default system chrome):
+    // - RUNE_LINUX_FRAME=0 keeps native/winit frame without probing.
+    // - RUNE_LINUX_FRAME=1 draws Rune's own GPU system headerbar without probing.
+    // - X11 keeps the native WM frame without probing.
+    // - Wayland probes xdg-decoration once: true when absent (GNOME), false when present (KDE/Sway/Hyprland/niri).
+    for wayland in [false, true] {
+        assert!(!decide_own_frame(None, Some(false), wayland, never_probe));
+        assert!(decide_own_frame(None, Some(true), wayland, never_probe));
     }
+    assert!(!decide_own_frame(None, None, false, never_probe));
+    assert!(decide_own_frame(None, None, true, || true));
+    assert!(!decide_own_frame(None, None, true, || false));
 
     // RUNE_LINUX_FRAME=0 keeps the native frame whatever the app asks, on both Wayland and X11.
     for tb in [default_tb, own_tb] {
@@ -600,3 +606,76 @@ fn parse_portal_button_placement_handles_nested_variants_and_rejects_bad_types()
     assert_eq!(parse_portal_button_placement(&wrong_elem), None);
 }
 
+#[test]
+fn system_csd_headerbar_and_corner_radius_follow_window_state() {
+    let layout = ButtonLayout::parse("appmenu:minimize,maximize,close");
+    let floating = Caption::system_headerbar(layout, FLOATING);
+    assert!(floating.system_bar);
+    assert_eq!(floating.height, SYSTEM_HEADERBAR_HEIGHT);
+    assert_eq!(floating.buttons().to_vec(), [Minimize, Maximize, Close]);
+    assert_eq!(floating.edges, Sides::ALL);
+    assert_eq!(system_csd_corner_radius(true, false, false, Sides::NONE), SYSTEM_CORNER_RADIUS);
+
+    let maximized = Caption::system_headerbar(layout, WindowState { maximized: true, ..FLOATING });
+    assert!(maximized.system_bar && maximized.maximized && !maximized.edges.any());
+    assert_eq!(system_csd_corner_radius(true, true, false, Sides::NONE), 0.0);
+
+    let full = Caption::system_headerbar(layout, WindowState { full_screen: true, ..FLOATING });
+    assert!(full.system_bar && full.hidden && full.buttons().is_empty() && !full.edges.any());
+    assert_eq!(system_csd_corner_radius(true, false, true, Sides::NONE), 0.0);
+
+    let left_tiled = Sides { left: true, ..Sides::NONE };
+    assert_eq!(system_csd_corner_radius(true, false, false, left_tiled), 0.0);
+    assert_eq!(system_csd_corner_radius(false, false, false, Sides::NONE), 0.0);
+}
+
+#[test]
+fn system_headerbar_wraps_root_with_title_buttons_edges_and_tracks_live_title_updates() {
+    use crate::titlebar::{BUTTONS_KEY, EDGES_KEY, FRAME_KEY, HEADERBAR_KEY};
+    use crate::{Cx, El, Env, Runtime, el};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        el().key("content").w_full().h_full()
+    }
+
+    let mut rt = Runtime::new((), view, (640.0, 480.0), Env { scale: 1.0, system_dark: true });
+    rt.core_mut().host.window_title.start("Initial Title");
+    rt.set_caption(Some(Caption::system_headerbar(ButtonLayout::default(), FLOATING)));
+    rt.frame(0.0);
+
+    let has_key = |rt: &Runtime<()>, key: &str| {
+        rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some(key))
+    };
+    assert!(has_key(&rt, FRAME_KEY));
+    assert!(has_key(&rt, HEADERBAR_KEY));
+    assert!(has_key(&rt, BUTTONS_KEY));
+    assert!(has_key(&rt, EDGES_KEY));
+    let has_text = |rt: &Runtime<()>, needle: &str| {
+        rt.tree.nodes.iter().any(|n| n.text_spec().map(|t| t.content.as_str()) == Some(needle))
+    };
+    assert!(has_text(&rt, "Initial Title"));
+
+    // Content sits below the 36 pt headerbar strip and remains child 0 of FRAME_KEY.
+    let content_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("content")).unwrap();
+    assert_eq!(content_idx, 1, "view root must remain child 0 of FRAME_KEY");
+    let content_y = rt.core().drawn_box(content_idx)[1];
+    assert!((content_y - SYSTEM_HEADERBAR_HEIGHT).abs() < 0.5, "content_y={content_y}");
+
+    // Live title updates dirty the system headerbar commit immediately.
+    rt.update(|_, tx| tx.set_title("Updated Title"));
+    rt.frame(0.0);
+    assert!(has_text(&rt, "Updated Title"));
+
+    // Fullscreen hides headerbar, buttons, and resize edges while keeping FRAME_KEY and filling top.
+    rt.set_caption(Some(Caption::system_headerbar(
+        ButtonLayout::default(),
+        WindowState { full_screen: true, ..FLOATING },
+    )));
+    rt.frame(0.0);
+    assert!(has_key(&rt, FRAME_KEY));
+    assert!(!has_key(&rt, HEADERBAR_KEY));
+    assert!(!has_key(&rt, BUTTONS_KEY));
+    assert!(!has_key(&rt, EDGES_KEY));
+    let content_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("content")).unwrap();
+    assert!(rt.core().drawn_box(content_idx)[1].abs() < 0.5);
+}

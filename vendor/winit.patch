@@ -749,7 +749,7 @@ index 30623b0..c306965 100644
 +    crate::platform_impl::take_quick_look(window_id.0)
 +}
 diff --git a/src/platform/wayland.rs b/src/platform/wayland.rs
-index 9c1a8e4..c7627f0 100644
+index 9c1a8e4..379e801 100644
 --- a/src/platform/wayland.rs
 +++ b/src/platform/wayland.rs
 @@ -27,6 +27,18 @@ pub use crate::window::Theme;
@@ -788,7 +788,7 @@ index 9c1a8e4..c7627f0 100644
  }
  
  /// Additional methods on [`EventLoop`] that are specific to Wayland.
-@@ -81,6 +103,44 @@ impl<T> EventLoopBuilderExtWayland for EventLoopBuilder<T> {
+@@ -81,6 +103,39 @@ impl<T> EventLoopBuilderExtWayland for EventLoopBuilder<T> {
  pub trait WindowExtWayland {
      /// Returns `xdg_toplevel` of the window or [`None`] if the window is X11 window.
      fn xdg_toplevel(&self) -> Option<NonNull<c_void>>;
@@ -808,12 +808,7 @@ index 9c1a8e4..c7627f0 100644
 +    fn wayland_window_geometry(&self) -> Option<(i32, i32, u32, u32)>;
 +
 +    /// Rune: the radius, in logical points, of the arc the window's content takes at its bottom
-+    /// corners. A client-side frame (`sctk-adwaita`) draws a one-point border around the window
-+    /// and rounds its corners while it floats, so the content's own square corners would show
-+    /// past it.
-+    ///
-+    /// Zero when the frame draws the window square (maximized or tiled), when no client-side
-+    /// frame is drawn (server side decorations, or decorations off), and on X11.
++    /// corners when winit itself draws a rounded client-side frame, or `0.0` otherwise.
 +    fn content_corner_radius(&self) -> f32;
 +
 +    /// Rune: whether a client-side frame draws the window's decorations, true whatever state the
@@ -833,7 +828,7 @@ index 9c1a8e4..c7627f0 100644
  }
  
  impl WindowExtWayland for Window {
-@@ -94,6 +154,61 @@ impl WindowExtWayland for Window {
+@@ -94,6 +149,61 @@ impl WindowExtWayland for Window {
              crate::platform_impl::Window::Wayland(window) => window.xdg_toplevel(),
          }
      }
@@ -4120,7 +4115,7 @@ index 124504f..f30442b 100644
              };
  
 diff --git a/src/platform_impl/linux/wayland/state.rs b/src/platform_impl/linux/wayland/state.rs
-index 13ef99c..bd5d601 100644
+index 13ef99c..8731510 100644
 --- a/src/platform_impl/linux/wayland/state.rs
 +++ b/src/platform_impl/linux/wayland/state.rs
 @@ -23,16 +23,18 @@ use sctk::shm::slot::SlotPool;
@@ -4188,27 +4183,7 @@ index 13ef99c..bd5d601 100644
  }
  
  impl WinitState {
-@@ -123,6 +142,19 @@ impl WinitState {
-         queue_handle: &QueueHandle<Self>,
-         loop_handle: LoopHandle<'static, WinitState>,
-     ) -> Result<Self, OsError> {
-+        // A compositor without the decoration protocol answers a decorated window's first
-+        // configure with a client-side frame, and that frame reads the system's colour scheme and
-+        // button layout through two `dbus-send` processes, 100 ms of reply timeout each. Started
-+        // here, on threads of their own, they are done (or well on their way) when the configure
-+        // asks, instead of running one after the other on this thread before the first frame.
-+        #[cfg(feature = "sctk-adwaita")]
-+        if !globals
-+            .contents()
-+            .with_list(|list| list.iter().any(|global| global.interface == "zxdg_decoration_manager_v1"))
-+        {
-+            sctk_adwaita::read_system_config_early();
-+        }
-+
-         let registry_state = RegistryState::new(globals);
-         let compositor_state =
-             CompositorState::bind(globals, queue_handle).map_err(WaylandError::Bind)?;
-@@ -133,21 +165,27 @@ impl WinitState {
+@@ -133,21 +152,27 @@ impl WinitState {
          ) {
              Ok(c) => Some(c),
              Err(e) => {
@@ -4239,7 +4214,7 @@ index 13ef99c..bd5d601 100644
          let (viewporter_state, fractional_scaling_manager) =
              if let Ok(fsm) = FractionalScalingManager::new(globals, queue_handle) {
                  (ViewporterState::new(globals, queue_handle).ok(), Some(fsm))
-@@ -164,11 +202,14 @@ impl WinitState {
+@@ -164,11 +189,14 @@ impl WinitState {
              subcompositor_state: subcompositor_state.map(Arc::new),
              output_state,
              seat_state,
@@ -4254,7 +4229,7 @@ index 13ef99c..bd5d601 100644
  
              windows: Default::default(),
              window_requests: Default::default(),
-@@ -182,9 +223,11 @@ impl WinitState {
+@@ -182,9 +210,11 @@ impl WinitState {
              text_input_state: TextInputState::new(globals, queue_handle).ok(),
  
              relative_pointer: RelativePointerState::new(globals, queue_handle).ok(),
@@ -4266,7 +4241,7 @@ index 13ef99c..bd5d601 100644
              pointer_surfaces: Default::default(),
  
              monitors: Arc::new(Mutex::new(monitors)),
-@@ -192,6 +235,7 @@ impl WinitState {
+@@ -192,6 +222,7 @@ impl WinitState {
              loop_handle,
              // Make it true by default.
              dispatched_events: true,
@@ -4274,7 +4249,7 @@ index 13ef99c..bd5d601 100644
          })
      }
  
-@@ -283,7 +327,7 @@ impl WindowHandler for WinitState {
+@@ -283,7 +314,7 @@ impl WindowHandler for WinitState {
          };
  
          // Populate the configure to the window.
@@ -4283,7 +4258,7 @@ index 13ef99c..bd5d601 100644
              .windows
              .get_mut()
              .get_mut(&window_id)
-@@ -291,6 +335,8 @@ impl WindowHandler for WinitState {
+@@ -291,6 +322,8 @@ impl WindowHandler for WinitState {
              .lock()
              .unwrap()
              .configure(configure, &self.shm, &self.subcompositor_state);
@@ -4292,7 +4267,7 @@ index 13ef99c..bd5d601 100644
  
          // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of the
          // users, since it can break a lot of things, thus it'll ask users to redraw instead.
-@@ -312,24 +358,29 @@ impl OutputHandler for WinitState {
+@@ -312,24 +345,29 @@ impl OutputHandler for WinitState {
      }
  
      fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
@@ -4330,7 +4305,7 @@ index 13ef99c..bd5d601 100644
          }
      }
  }
-@@ -352,6 +403,8 @@ impl CompositorHandler for WinitState {
+@@ -352,6 +390,8 @@ impl CompositorHandler for WinitState {
          _: &WlSurface,
          _: &WlOutput,
      ) {
@@ -4339,7 +4314,7 @@ index 13ef99c..bd5d601 100644
      }
  
      fn surface_leave(
-@@ -361,6 +414,8 @@ impl CompositorHandler for WinitState {
+@@ -361,6 +401,8 @@ impl CompositorHandler for WinitState {
          _: &WlSurface,
          _: &WlOutput,
      ) {
@@ -4348,7 +4323,7 @@ index 13ef99c..bd5d601 100644
      }
  
      fn scale_factor_changed(
-@@ -397,7 +452,7 @@ impl CompositorHandler for WinitState {
+@@ -397,7 +439,7 @@ impl CompositorHandler for WinitState {
  }
  
  impl ProvidesRegistryState for WinitState {
@@ -4357,7 +4332,7 @@ index 13ef99c..bd5d601 100644
  
      fn registry(&mut self) -> &mut RegistryState {
          &mut self.registry_state
-@@ -433,3 +488,117 @@ sctk::delegate_registry!(WinitState);
+@@ -433,3 +475,117 @@ sctk::delegate_registry!(WinitState);
  sctk::delegate_shm!(WinitState);
  sctk::delegate_xdg_shell!(WinitState);
  sctk::delegate_xdg_window!(WinitState);
@@ -4693,7 +4668,7 @@ index 6d29a5a..907f050 100644
  
      #[inline]
 diff --git a/src/platform_impl/linux/wayland/window/state.rs b/src/platform_impl/linux/wayland/window/state.rs
-index 1ef7a06..a7db779 100644
+index 1ef7a06..5b5e6bc 100644
 --- a/src/platform_impl/linux/wayland/window/state.rs
 +++ b/src/platform_impl/linux/wayland/window/state.rs
 @@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
@@ -4904,7 +4879,7 @@ index 1ef7a06..a7db779 100644
              xdg_toplevel._move(seat, serial);
          });
  
-@@ -599,6 +654,58 @@ impl WindowState {
+@@ -599,6 +654,48 @@ impl WindowState {
          }
      }
  
@@ -4943,27 +4918,17 @@ index 1ef7a06..a7db779 100644
 +        Some((server, tiled, capabilities))
 +    }
 +
-+    /// Rune: the radius, in logical points, of the arc the window's content takes at its bottom
-+    /// corners, which the client-side frame leaves it (the frame's visible border lies just
-+    /// outside it). Zero when no client-side frame is drawn, and when the frame draws the window
-+    /// square: maximized, tiled or fullscreen.
++    /// Rune: compatibility stub kept after retiring `sctk-adwaita`; Rune's own Linux/Wayland
++    /// frame computes its corner radius directly in `window::surface::corners`.
 +    #[inline]
 +    pub fn content_corner_radius(&self) -> f32 {
-+        #[cfg(feature = "sctk-adwaita")]
-+        if let Some(frame) = self
-+            .frame
-+            .as_ref()
-+            .filter(|frame| self.decorate && !frame.is_hidden())
-+        {
-+            return frame.content_corner_radius();
-+        }
 +        0.
 +    }
 +
      /// Get the outer size of the window.
      #[inline]
      pub fn outer_size(&self) -> LogicalSize<u32> {
-@@ -608,6 +715,18 @@ impl WindowState {
+@@ -608,6 +705,18 @@ impl WindowState {
              .unwrap_or(self.size)
      }
  
@@ -4982,7 +4947,7 @@ index 1ef7a06..a7db779 100644
      /// Register pointer on the top-level.
      pub fn pointer_entered(&mut self, added: Weak<ThemedPointer<WinitPointerData>>) {
          self.pointers.push(added);
-@@ -655,17 +774,31 @@ impl WindowState {
+@@ -655,17 +764,31 @@ impl WindowState {
      }
  
      /// Reissue the transparency hint to the compositor.
@@ -5017,7 +4982,7 @@ index 1ef7a06..a7db779 100644
      }
  
      /// Try to resize the window when the user can do so.
-@@ -746,7 +879,7 @@ impl WindowState {
+@@ -746,7 +869,7 @@ impl WindowState {
              RootCustomCursor { inner: PlatformCustomCursor::Wayland(cursor) } => cursor.0,
              #[cfg(x11_platform)]
              RootCustomCursor { inner: PlatformCustomCursor::X(_) } => {
@@ -5026,7 +4991,7 @@ index 1ef7a06..a7db779 100644
                  return;
              },
          };
-@@ -932,32 +1065,76 @@ impl WindowState {
+@@ -932,32 +1055,76 @@ impl WindowState {
      }
  
      pub fn show_window_menu(&self, position: LogicalPosition<u32>) {
@@ -5119,7 +5084,7 @@ index 1ef7a06..a7db779 100644
      }
  
      /// Set the visibility state of the cursor.
-@@ -1117,6 +1294,41 @@ impl WindowState {
+@@ -1117,6 +1284,41 @@ impl WindowState {
          self.title = title;
      }
  
@@ -5161,7 +5126,7 @@ index 1ef7a06..a7db779 100644
      /// Mark the window as transparent.
      #[inline]
      pub fn set_transparent(&mut self, transparent: bool) {
-@@ -1218,3 +1430,159 @@ fn into_sctk_adwaita_config(theme: Option<Theme>) -> sctk_adwaita::FrameConfig {
+@@ -1218,3 +1420,159 @@ fn into_sctk_adwaita_config(theme: Option<Theme>) -> sctk_adwaita::FrameConfig {
          None => sctk_adwaita::FrameConfig::auto(),
      }
  }

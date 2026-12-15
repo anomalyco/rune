@@ -689,20 +689,10 @@ impl WindowState {
         Some((server, tiled, capabilities))
     }
 
-    /// Rune: the radius, in logical points, of the arc the window's content takes at its bottom
-    /// corners, which the client-side frame leaves it (the frame's visible border lies just
-    /// outside it). Zero when no client-side frame is drawn, and when the frame draws the window
-    /// square: maximized, tiled or fullscreen.
+    /// Rune: compatibility stub kept after retiring `sctk-adwaita`; Rune's own Linux/Wayland
+    /// frame computes its corner radius directly in `window::surface::corners`.
     #[inline]
     pub fn content_corner_radius(&self) -> f32 {
-        #[cfg(feature = "sctk-adwaita")]
-        if let Some(frame) = self
-            .frame
-            .as_ref()
-            .filter(|frame| self.decorate && !frame.is_hidden())
-        {
-            return frame.content_corner_radius();
-        }
         0.
     }
 

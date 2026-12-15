@@ -1,16 +1,18 @@
-//! A Linux window's own frame for `App::titlebar`, where the Wayland compositor draws none or
-//! where the app opts in with `Titlebar::own_frame(true)`.
+//! A Linux window's own GPU frame where the Wayland compositor draws no server-side decorations
+//! (`zxdg_decoration_manager_v1` absent, such as GNOME) or where the app opts in with
+//! `Titlebar::own_frame(true)`.
 //!
-//! GNOME offers no server-side decorations (`xdg-decoration`), so winit would draw its own grey
-//! bar above the app's titlebar. Rune takes that bar away instead (the window opens without
-//! decorations), draws the caption buttons the desktop's button layout asks for
-//! (`org.freedesktop.appearance` `button-placement`, falling back to
-//! `org.gnome.desktop.wm.preferences` `button-layout` through the settings portal, or off-portal
-//! GSettings / GTK `settings.ini` / KDE `kwinrc`) over the
-//! app's titlebar, and resizes the window from a band inside its edges (`caption::edges`). By
-//! default a compositor that draws the frame itself (KDE, Sway, Hyprland, niri) keeps it, as X11
-//! does; setting `Titlebar::own_frame(true)` suppresses native decorations and draws Rune's own
-//! frame there too.
+//! - With `App::titlebar`, Rune suppresses native decorations, overlays the desktop's caption
+//!   buttons (`org.freedesktop.appearance` `button-placement`, falling back to
+//!   `org.gnome.desktop.wm.preferences` `button-layout` through the settings portal, or off-portal
+//!   GSettings / GTK `settings.ini` / KDE `kwinrc`), and resizes from an interior edge band
+//!   (`caption::edges`).
+//! - Without `App::titlebar` (default system chrome on SSD-less Wayland), Rune renders its own
+//!   compact `SYSTEM_HEADERBAR_HEIGHT` GPU headerbar strip with the window title, desktop
+//!   `ButtonLayout` controls, interior resize bands, and `csd_corners` rounded bottom corners
+//!   directly instead of pulling in `sctk-adwaita`.
+//! - By default a compositor that draws the frame itself (KDE, Sway, Hyprland, niri) keeps it, as
+//!   X11 does; setting `Titlebar::own_frame(true)` draws Rune's own frame there too.
 //!
 //! The parts that decide nothing about a live window are plain data, built on every platform so
 //! the tests run on all of them.
@@ -24,6 +26,20 @@ use super::CaptionButton;
 pub(crate) const EDGE: f32 = 5.0;
 /// Points from a corner, along either edge, that resize the window diagonally.
 pub(crate) const CORNER: f32 = 16.0;
+/// Height, in logical window points, of Rune's compact GPU system headerbar on Wayland
+/// compositors without server-side decorations.
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+pub(crate) const SYSTEM_HEADERBAR_HEIGHT: f32 = 36.0;
+/// Bottom corner radius, in logical window points, of a floating Rune Linux GPU CSD window
+/// (matching Adwaita's 10 pt corner arc; square when maximized, tiled, or full screen).
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+pub(crate) const SYSTEM_CORNER_RADIUS: f32 = 10.0;
 
 /// The caption buttons the frame shows and the side they sit at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -505,27 +521,50 @@ pub(crate) fn forced(value: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Decides per window whether a Linux window with `titlebar` draws Rune's own frame instead of
-/// the native one. Calls `probe_wayland_needs_frame` only when its answer can change the result
-/// (`titlebar` is `Some`, `forced` is `None`, `titlebar.has_own_frame()` is `false`, and the
-/// display is Wayland).
+/// Decides per window whether a Linux window draws Rune's own GPU frame instead of native
+/// decorations. Calls `probe_wayland_needs_frame` only when its answer can change the result
+/// (`forced` is `None`, `titlebar` does not set `own_frame(true)`, and the display is Wayland).
+///
+/// - With `titlebar: Some(_)`, draws overlay caption buttons + resize edges over the app's bar.
+/// - With `titlebar: None` on SSD-less Wayland (or `RUNE_LINUX_FRAME=1`), suppresses winit's
+///   fallback decorations so Rune draws its compact GPU system headerbar (unless borderless,
+///   which `window::chrome` and `window::surface::corners` keep chrome-free).
 pub(crate) fn decide_own_frame(
     titlebar: Option<crate::Titlebar>,
     forced: Option<bool>,
     is_wayland: bool,
     probe_wayland_needs_frame: impl FnOnce() -> bool,
 ) -> bool {
-    let Some(titlebar) = titlebar else { return false };
     if let Some(forced) = forced {
         return forced;
     }
-    if titlebar.has_own_frame() {
+    if titlebar.is_some_and(|t| t.has_own_frame()) {
         return true;
     }
     if !is_wayland {
         return false;
     }
     probe_wayland_needs_frame()
+}
+
+/// Logical bottom corner radius (in window points) for Rune's Linux GPU system CSD frame:
+/// `SYSTEM_CORNER_RADIUS` while the window floats, and `0.0` when maximized, full screen, or
+/// tiled on any edge.
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+pub(crate) fn system_csd_corner_radius(
+    system_csd: bool,
+    maximized: bool,
+    full_screen: bool,
+    tiled: Sides,
+) -> f32 {
+    if system_csd && !maximized && !full_screen && !tiled.any() {
+        SYSTEM_CORNER_RADIUS
+    } else {
+        0.0
+    }
 }
 
 /// Probes once per process whether the Wayland compositor lacks `zxdg_decoration_manager_v1`.
@@ -552,12 +591,32 @@ fn wayland_needs_own_frame(display: raw_window_handle::WaylandDisplayHandle) -> 
     })
 }
 
+/// Whether a Wayland window uses Rune's GPU system CSD frame (no custom `App::titlebar` and
+/// not borderless), so its surface keeps alpha for `csd_corners` rounded bottom corners.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) fn wayland_uses_system_csd(
+    window: &winit::window::Window,
+    titlebar: Option<crate::Titlebar>,
+    borderless: bool,
+) -> bool {
+    if borderless || titlebar.is_some() {
+        return false;
+    }
+    use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+    let Some(RawDisplayHandle::Wayland(w)) = window.display_handle().ok().map(|d| d.as_raw()) else {
+        return false;
+    };
+    let forced = forced(crate::env::var("RUNE_LINUX_FRAME").as_deref());
+    decide_own_frame(None, forced, true, || wayland_needs_own_frame(w))
+}
+
 /// Whether a Linux window created with `titlebar` on `event_loop`'s display gets Rune's own frame:
 /// - `RUNE_LINUX_FRAME=0` keeps the native/winit frame whatever the app asks.
 /// - `RUNE_LINUX_FRAME=1` draws Rune's own frame on both Wayland and X11.
 /// - `Titlebar::own_frame(true)` draws Rune's own frame on both Wayland and X11.
 /// - Otherwise Wayland probes `zxdg_decoration_manager_v1` once per process (true when absent,
-///   as on GNOME) and X11 keeps the native frame.
+///   as on GNOME — both for `App::titlebar` overlays and default system CSD headerbars) and X11
+///   keeps the native frame.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) fn choose(
     event_loop: &winit::event_loop::ActiveEventLoop,

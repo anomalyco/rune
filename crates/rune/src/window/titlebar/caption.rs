@@ -8,7 +8,7 @@
 
 use std::rc::Rc;
 
-use crate::el::{el, row};
+use crate::el::{el, row, text};
 use crate::{Color, El, LineCap, ResizeEdge, Shape};
 
 use super::{Caption, CaptionButton, CaptionState, Titlebar, linux};
@@ -46,6 +46,15 @@ const CLOSE_SYMBOL_FADE_SECS: f32 = 0.1;
 /// shortened on mid-flight reversal.
 const ROUND_MOTION: crate::Anim =
     crate::Curve::tween_proportional(0.2, crate::Easing::cubic(0.25, 0.46, 0.45, 0.94));
+/// Compact GPU system headerbar fill in linear sRGB (dark `#282828`, light `#EBEBEB`).
+const SYSTEM_BAR_DARK: Color = Color { r: 0.021_2, g: 0.021_2, b: 0.021_2, a: 1.0 };
+const SYSTEM_BAR_LIGHT: Color = Color { r: 0.830_8, g: 0.830_8, b: 0.830_8, a: 1.0 };
+/// Bottom hairline divider and title text alpha over the system headerbar.
+const SYSTEM_BAR_BORDER_ALPHA: f32 = 0.12;
+const SYSTEM_BAR_TITLE_ALPHA: f32 = 0.92;
+const SYSTEM_BAR_TITLE_SIZE: f32 = 13.0;
+const SYSTEM_BAR_TITLE_WEIGHT: f32 = 600.0;
+const SYSTEM_BAR_TITLE_PAD: f32 = 12.0;
 
 /// A button's width and height in points at `scale`, each a whole number of pixels.
 pub(super) fn size(height: f32, scale: f32) -> (f32, f32) {
@@ -69,10 +78,27 @@ pub(super) fn round_width(n: usize, scale: f32) -> f32 {
 /// is the view's (device pixels per view point) and `zoom` its `Cx::zoom`: the buttons keep the
 /// window's size at every zoom, as Electron's `titleBarOverlay` does. A Linux frame's
 /// resize edges lie over the view and under the buttons.
-pub(crate) fn frame(root: El, caption: &Caption, symbol: Color, (scale, zoom): (f32, f32), fit_height: bool) -> El {
+pub(crate) fn frame(
+    root: El,
+    caption: &Caption,
+    title: Option<&str>,
+    dark: bool,
+    symbol: Color,
+    (scale, zoom): (f32, f32),
+    fit_height: bool,
+) -> El {
     let root = if fit_height { root.w_full() } else { root.w_full().h_full() };
     let shown = !caption.buttons().is_empty();
-    el().key(FRAME_KEY).child(root).children(caption.edges.any().then(|| edges(EDGES_KEY, zoom, caption.edges))).children(shown.then(|| buttons(caption, symbol, scale, zoom)))
+    let show_bar = caption.system_bar && !caption.hidden;
+    let window = scale / zoom;
+    let bar_h = (caption.height * window).round().max(1.0) / window / zoom;
+    let outer = el().key(FRAME_KEY);
+    let outer = if show_bar { outer.pt(bar_h) } else { outer };
+    outer
+        .child(root)
+        .children(show_bar.then(|| system_headerbar(caption, title, dark, symbol, bar_h, (scale, zoom))))
+        .children(caption.edges.any().then(|| edges(EDGES_KEY, zoom, caption.edges)))
+        .children(shown.then(|| buttons(caption, symbol, scale, zoom)))
 }
 
 /// Wraps the view's root in [`FRAME_KEY`] with interior resize bands ([`SERVER_EDGES_KEY`]) over
@@ -87,6 +113,8 @@ pub(crate) fn resize_edges_frame(root: El, sides: linux::Sides, zoom: f32, fit_h
 
 /// The frame `frame` puts around the view's root.
 pub(crate) const FRAME_KEY: &str = "rune-frame";
+/// Rune's compact GPU system headerbar strip in it (default SSD-less Wayland windows).
+pub(crate) const HEADERBAR_KEY: &str = "rune-headerbar";
 /// The row of caption buttons in it.
 pub(crate) const BUTTONS_KEY: &str = "rune-caption";
 /// A Linux own-frame's resize edges in it (kept in `ModalScope`).
@@ -128,6 +156,47 @@ fn edges(key: &'static str, zoom: f32, sides: linux::Sides) -> El {
     if se { parts.extend(arms("se-x", "se-y", SouthEast, [None, None, near, near])); }
     el().key(key).dir(crate::Direction::Ltr).pin(near, near, near, near).children(parts)
 }
+/// Rune's compact 36 pt GPU system headerbar strip for default Wayland windows on compositors
+/// without server-side decorations: draggable titlebar fill, centered truncated window title
+/// clear of the button cluster, and a 1-device-pixel bottom hairline.
+fn system_headerbar(
+    caption: &Caption,
+    title: Option<&str>,
+    dark: bool,
+    symbol: Color,
+    bar_h: f32,
+    (scale, zoom): (f32, f32),
+) -> El {
+    let window = scale / zoom;
+    let bg = if dark { SYSTEM_BAR_DARK } else { SYSTEM_BAR_LIGHT };
+    let border = symbol.alpha(symbol.a * SYSTEM_BAR_BORDER_ALPHA);
+    let inset_x = (caption.width(window) / zoom) + SYSTEM_BAR_TITLE_PAD / zoom;
+    let title_el = title.filter(|t| !t.is_empty()).map(|t| {
+        text(t)
+            .key("rune-headerbar-title")
+            .font(crate::TextStyle::new(SYSTEM_BAR_TITLE_SIZE / zoom, SYSTEM_BAR_TITLE_WEIGHT))
+            .color(symbol.alpha(symbol.a * SYSTEM_BAR_TITLE_ALPHA))
+            .truncate()
+            .a11y_hidden()
+    });
+    let hairline = el()
+        .key("rune-headerbar-divider")
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .h(1.0 / scale)
+        .fill(border)
+        .a11y_hidden();
+    row()
+        .key(HEADERBAR_KEY)
+        .pin(Some(0.0), Some(0.0), Some(0.0), None)
+        .h(bar_h)
+        .px(inset_x)
+        .center()
+        .fill(bg)
+        .window_drag()
+        .children(title_el)
+        .child(hairline)
+}
+
 /// The buttons pinned to the frame's top-right corner (top-left mirrored), over everything the
 /// view drew.
 fn buttons(caption: &Caption, symbol: Color, scale: f32, zoom: f32) -> El {
