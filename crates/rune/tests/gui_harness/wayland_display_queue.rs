@@ -148,7 +148,7 @@ mod wayland {
             sub_close.borrow_mut().take();
         })
         .run();
-        drop(done_tx.send(()));
+        let _ = done_tx.send(()).is_ok();
 
         let g = globals_seen.load(Ordering::SeqCst);
         let s = syncs_seen.load(Ordering::SeqCst);

@@ -90,7 +90,7 @@ mod lazy {
                 let mut r = Vec::new();
                 if cfg!(target_os = "windows") {
                     let (started_tx, started_rx) = std::sync::mpsc::channel();
-                    probe_handle.update(move |_, _| { drop(started_tx.send(())); });
+                    probe_handle.update(move |_, _| { let _ = started_tx.send(()).is_ok(); });
                     started_rx.recv_timeout(Duration::from_secs(5)).expect("app event loop started");
                     std::thread::sleep(Duration::from_millis(250));
                     assert_eq!(created.load(Ordering::SeqCst), 0, "a hidden overlay has no window on Windows");
@@ -151,7 +151,7 @@ mod lazy {
             handle.quit();
         });
         app.run();
-        drop(watchdog_tx.send(()));
+        let _ = watchdog_tx.send(()).is_ok();
         assert_eq!(*result.lock().unwrap(), Some(true), "overlay_gpu_lifecycle failed");
         println!("overlay_gpu_lifecycle: ok");
     }
