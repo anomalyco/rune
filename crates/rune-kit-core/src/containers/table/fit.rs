@@ -21,6 +21,8 @@ pub(super) type FitWithFn<S> = Rc<dyn Fn(&mut S, &str, ColumnFit, &mut Tx)>;
 const MAX_MEASURE_BYTES: usize = 8192;
 /// Tables with at most this many rows measure every row; larger tables sample an O(window) slice.
 const FULL_SCAN_LIMIT: usize = 128;
+/// Maximum radial steps searched in each direction from the built-window midpoint.
+const ANCHOR_RADIAL_STEPS: usize = 256;
 /// Hard cap on `row_id` probes while resolving a live virtual-list anchor key back to its index.
 const MAX_ANCHOR_PROBES: usize = 512;
 /// Extra rows sampled above and below the estimated viewport window on large tables.
@@ -218,7 +220,7 @@ pub(super) fn resolve_anchor_index<'a>(
     if row_id(mid).as_ref() == anchor_id {
         return Some(mid);
     }
-    let max_d = (mid - first).max(last - mid);
+    let max_d = (mid - first).max(last - mid).min(ANCHOR_RADIAL_STEPS);
     for d in 1..=max_d {
         if let Some(lo) = mid.checked_sub(d)
             && lo >= first

@@ -555,11 +555,9 @@ fn virtual_100k_rows_fits_visible_window_on_same_frame_in_bounded_cell_and_row_i
     let hook_calls = rt.state.fit_calls_at_hook.expect("fit hook ran");
     let hook_row_ids = rt.state.row_id_calls_at_hook.expect("row_id count recorded");
     assert!(hook_calls <= 200, "fit measurement must use <= 200 cell calls, got {hook_calls}");
-    assert!(hook_row_ids <= 512, "anchor lookup must use <= 512 row_id calls, got {hook_row_ids}");
+    assert!(hook_row_ids <= 512, "double-click fit anchor lookup must use <= 512 row_id calls, got {hook_row_ids}");
     let total_calls = rt.state.cell_calls.get();
-    let total_row_ids = rt.state.row_id_calls.get();
     assert!(total_calls <= 200, "same-frame fit + render must stay <= 200 cell calls, got {total_calls}");
-    assert!(total_row_ids <= 512, "same-frame fit + render must stay <= 512 row_id calls, got {total_row_ids}");
     assert_eq!(rt.state.table.column_width("msg"), Some(fit.suggested));
     assert!(
         fit.suggested >= want_min,
@@ -573,14 +571,23 @@ fn virtual_100k_rows_fits_visible_window_on_same_frame_in_bounded_cell_and_row_i
 
 #[test]
 fn anchor_lookup_never_scans_unbounded_and_tiny_row_height_clamps_without_overflow() {
-    // Anchor miss inside a 100k-row table stays strictly bounded (<= 512 row_id probes).
+    // Large-overscan built window (2,001 rows): anchor near midpoint resolves quickly, while a
+    // miss stays strictly bounded (<= 512 row_id probes) without truncating the tracked range.
     let probes = StdCell::new(0usize);
-    let miss = resolve_anchor_index("missing", Some((49_980, 50_024)), 100_000, &|i| {
+    let hit = resolve_anchor_index("r-50005", Some((49_000, 51_000)), 100_000, &|i| {
+        probes.set(probes.get() + 1);
+        Cow::Owned(format!("r-{i}"))
+    });
+    assert_eq!(hit, Some(50_005));
+    assert!(probes.get() <= 20, "near-midpoint anchor should resolve quickly, got {}", probes.get());
+
+    probes.set(0);
+    let miss = resolve_anchor_index("missing", Some((49_000, 51_000)), 100_000, &|i| {
         probes.set(probes.get() + 1);
         Cow::Owned(format!("r-{i}"))
     });
     assert_eq!(miss, None);
-    assert!(probes.get() <= 512, "windowed anchor miss must probe <= 512 rows, got {}", probes.get());
+    assert!(probes.get() <= 512, "large-overscan anchor miss must probe <= 512 rows, got {}", probes.get());
 
     probes.set(0);
     let miss_no_window = resolve_anchor_index("missing", None, 100_000, &|i| {

@@ -288,8 +288,9 @@ pub struct TableState {
     /// Monotonic counter bumped per [`Table::build`](super::Table::build) so `built_window` resets
     /// cleanly on each committed view build without requiring `&mut TableState`.
     built_gen: std::cell::Cell<u64>,
-    /// `(build_gen, first_row, last_row)` built by `virtual_rows` for the active window, bounded
-    /// in span so anchor lookup and midpoint sampling stay strictly O(1) without scroll listeners.
+    /// `(build_gen, first_row, last_row)` built by `virtual_rows` for the active build generation
+    /// (full `min..=max` range, untruncated), used for midpoint sampling and bounded radial anchor
+    /// lookup without attaching per-frame scroll listeners.
     built_window: std::cell::Cell<(u64, usize, usize)>,
     pub(super) viewport: f32,
     pub(super) row_height: f32,
@@ -609,26 +610,11 @@ impl TableState {
     }
 
     pub(super) fn note_built_row(&self, build_gen: u64, i: usize) {
-        const MAX_BUILT_SPAN: usize = 255;
         let (cur_gen, first, last) = self.built_window.get();
         let next = if cur_gen != build_gen || first == usize::MAX {
             (build_gen, i, i)
-        } else if i > last {
-            if i - last > MAX_BUILT_SPAN {
-                (build_gen, i, i)
-            } else {
-                let new_first = first.max(i.saturating_sub(MAX_BUILT_SPAN));
-                (build_gen, new_first, i)
-            }
-        } else if i < first {
-            if first - i > MAX_BUILT_SPAN {
-                (build_gen, i, i)
-            } else {
-                let new_last = last.min(i.saturating_add(MAX_BUILT_SPAN));
-                (build_gen, i, new_last)
-            }
         } else {
-            (build_gen, first, last)
+            (build_gen, first.min(i), last.max(i))
         };
         self.built_window.set(next);
     }
