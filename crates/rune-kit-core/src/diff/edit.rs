@@ -61,6 +61,8 @@ pub(crate) struct Editing {
     redo: Vec<Snapshot>,
     /// What Tab inserts: the file's own indentation step.
     indent: &'static str,
+    /// Whether the diff view wraps long lines (keeps `field` multi-line when true).
+    wrap: bool,
     pub(crate) options: DiffOptions,
 }
 
@@ -68,7 +70,7 @@ impl Editing {
     /// File `file` of a diff, `f`, with the caret at the start of line `line` of its new side
     /// (clamped). `None` when the diff can't be edited: without its whole texts (a parsed
     /// patch), binary, or deleted.
-    pub(crate) fn new(file: usize, f: &FileDiff, line: u32, options: DiffOptions) -> Option<Editing> {
+    pub(crate) fn new(file: usize, f: &FileDiff, line: u32, options: DiffOptions, wrap: bool) -> Option<Editing> {
         if !Editing::can_edit(f) {
             return None;
         }
@@ -94,10 +96,17 @@ impl Editing {
             undo: VecDeque::new(),
             redo: Vec::new(),
             indent,
+            wrap,
             options,
         };
         e.go(line, 0);
         Some(e)
+    }
+
+    /// Syncs soft-wrapping mode with the owning diff view.
+    pub(crate) fn set_wrap(&mut self, wrap: bool) {
+        self.wrap = wrap;
+        self.field.set_single_line(!wrap);
     }
 
     /// Whether `f` can be edited: it has both its whole texts, isn't binary and wasn't deleted.
@@ -219,19 +228,26 @@ impl Editing {
         let text = self.current().to_owned();
         let caret = floor_char(&text, caret);
         let mut field = TextEdit::new(text);
-        field.set_single_line(true);
+        field.set_single_line(!self.wrap);
         field.set_caret(caret);
         field.focused = true;
         self.field = field;
     }
 
-    /// The caret at column `column` (in drawn columns, tabs stopping every four) of line `line`.
-    pub(crate) fn place(&mut self, line: u32, column: f32) {
+    /// Put the caret at UTF-8 byte `byte` (clamped to a char boundary) of line `line` (clamped).
+    pub(crate) fn place_byte(&mut self, line: u32, byte: usize) {
         let n = line.clamp(1, self.line_count());
-        let byte = byte_at_column(&self.lines[n as usize - 1], column);
         self.typing = None;
         self.goal = None;
         self.go(n, byte);
+    }
+
+    /// The caret at column `column` (in drawn columns, tabs stopping every four) of line `line`.
+    #[cfg(test)]
+    pub(crate) fn place(&mut self, line: u32, column: f32) {
+        let n = line.clamp(1, self.line_count());
+        let byte = byte_at_column(&self.lines[n as usize - 1], column);
+        self.place_byte(n, byte);
     }
 
     /// The field's text changed: take it into the lines. A line break typed or pasted into it
@@ -507,6 +523,7 @@ fn indent_unit(lines: &[String]) -> &'static str {
 
 /// The byte where `column` falls in `line` as drawn, tabs stopping every four columns: the
 /// boundary nearest to it.
+#[cfg(test)]
 fn byte_at_column(line: &str, column: f32) -> usize {
     if !column.is_finite() || column <= 0.0 {
         return 0;

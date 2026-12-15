@@ -7,7 +7,7 @@ use super::*;
 use crate::Kit;
 use crate::diff::edit::Keyed;
 use crate::diff::{DiffOptions, FileStatus, parse};
-use crate::diff::{DiffEdit, DiffView};
+use crate::diff::{DiffEdit, DiffLook, DiffView};
 
 fn numbered(n: u32) -> String {
     (1..=n).map(|i| format!("line {i}\n")).collect()
@@ -60,6 +60,7 @@ fn caret_row(s: &DiffState, file: usize) -> Row {
 
 struct App {
     diff: DiffState,
+    look: Option<DiffLook>,
     focusable: bool,
     with_on_edit: bool,
     stop_on_escape: bool,
@@ -73,6 +74,7 @@ impl App {
     fn new(diff: DiffState) -> Self {
         Self {
             diff,
+            look: None,
             focusable: false,
             with_on_edit: true,
             stop_on_escape: false,
@@ -89,6 +91,9 @@ fn app_view(s: &App, _: &mut Cx<App>) -> El {
     let mut dv = DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
         .focusable(s.focusable)
         .on_comment(|s: &mut App, range, _| s.comments.push(range));
+    if let Some(look) = s.look {
+        dv = dv.look(look);
+    }
     if s.with_on_edit {
         dv = dv.on_edit(|s: &mut App, file, ev, _| {
             let text = s.diff.edit_text();
@@ -464,4 +469,310 @@ fn headless_on_edit_opt_drops_stale_events_after_exiting_edit_mode() {
     assert_eq!(rt.state.diff.editing(), None);
     assert_eq!(rt.state.diff.files()[0].text(Side::New), Some("Anew\n"));
     assert!(find_el(&rt, "field").is_none());
+}
+
+fn assert_no_exiting<S: 'static>(rt: &Runtime<S>, step: &str) {
+    let ghosts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.exiting)
+        .map(|e| e.path)
+        .collect();
+    assert!(ghosts.is_empty(), "expected zero exiting ghost rows on {step}, found {ghosts:?}");
+}
+
+#[test]
+fn headless_wrapped_unified_edit_wraps_grows_same_frame_without_ghosts() {
+    let long = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+    let text = format!("{long}\nsecond line\nthird line\n");
+    let mut diff = DiffState::new(vec![FileDiff::from_texts("wrap.txt", &text, &text)]);
+    diff.set_wrap(true);
+    let mut rt = mount(App::new(diff), (320.0, 360.0));
+    let line_h = LINE_H;
+
+    // Entering edit mode lands immediately with a multi-line wrapped field and zero ghost rows.
+    rt.update(|s, _| {
+        assert!(s.diff.start_edit(0, 1, DiffOptions::new()));
+    });
+    rt.frame(0.0);
+    assert_no_exiting(&rt, "unified start_edit");
+    assert!(!rt.state.diff.edit_field_ref().unwrap().is_single_line());
+
+    let field_before = find_el(&rt, "df0.edit/code/field").expect("wrapped edit field");
+    let row_before = find_el(&rt, "df0.edit").expect("edit row");
+    let next_before = find_el(&rt, "df0.c2").expect("row below edit");
+    assert!(
+        field_before.rect[3] >= 2.0 * line_h - 0.5,
+        "expected wrapped multi-line field, got height {}",
+        field_before.rect[3],
+    );
+    assert!(
+        next_before.rect[1] >= row_before.rect[1] + row_before.rect[3] - 0.5,
+        "row below overlaps wrapped edit row: next_y={} edit_bottom={}",
+        next_before.rect[1],
+        row_before.rect[1] + row_before.rect[3],
+    );
+
+    // Focus the field and type enough words to force another wrapped visual line; the row height
+    // and row below must update on the very same frame with zero fading ghosts.
+    rt.pointer_down(field_before.rect[0] + 2.0, field_before.rect[1] + 6.0);
+    rt.pointer_up(field_before.rect[0] + 2.0, field_before.rect[1] + 6.0);
+    rt.frame(0.0);
+    for chunk in [" extra_word_one", " extra_word_two", " extra_word_three", " extra_word_four"] {
+        rt.key(text_key(chunk));
+        rt.frame(0.0);
+        assert_no_exiting(&rt, "unified typing");
+    }
+    let field_after = find_el(&rt, "df0.edit/code/field").expect("wrapped edit field after typing");
+    let row_after = find_el(&rt, "df0.edit").expect("edit row after typing");
+    let next_after = find_el(&rt, "df0.c2").expect("row below after typing");
+    assert!(
+        field_after.rect[3] >= field_before.rect[3] + line_h - 1.0,
+        "typing should grow wrapped field height: before={} after={}",
+        field_before.rect[3],
+        field_after.rect[3],
+    );
+    assert!(
+        next_after.rect[1] >= row_after.rect[1] + row_after.rect[3] - 0.5,
+        "row below must shift same-frame without overlap: next_y={} edit_bottom={}",
+        next_after.rect[1],
+        row_after.rect[1] + row_after.rect[3],
+    );
+    assert!(
+        (next_after.rect[1] - next_after.target[1]).abs() < 0.5,
+        "row below must land immediately (presented={}, target={})",
+        next_after.rect[1],
+        next_after.target[1],
+    );
+
+    // Enter, Down/Up, stop_edit, and cancel_edit all land without exiting ghosts.
+    rt.key(key(Key::Enter));
+    rt.frame(0.0);
+    assert_no_exiting(&rt, "unified Enter");
+
+    rt.key(key(Key::Down));
+    rt.frame(0.0);
+    assert_no_exiting(&rt, "unified Down");
+
+    rt.key(key(Key::Up));
+    rt.frame(0.0);
+    assert_no_exiting(&rt, "unified Up");
+
+    rt.update(|s, _| s.diff.stop_edit());
+    rt.frame(0.0);
+    assert_no_exiting(&rt, "unified stop_edit");
+    assert!(rt.state.diff.instant_edit_rows());
+
+    rt.update(|s, _| {
+        assert!(s.diff.start_edit(0, 1, DiffOptions::new()));
+    });
+    rt.frame(0.0);
+    rt.key(text_key("!"));
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        assert!(s.diff.cancel_edit());
+    });
+    rt.frame(0.0);
+    assert_no_exiting(&rt, "unified cancel_edit");
+
+    // Once a subsequent non-edit state change bumps rev, instant_edit_rows clears so non-edit
+    // animations (like gap expand/collapse) stay intact.
+    rt.update(|s, _| s.diff.set_wrap(false));
+    assert!(!rt.state.diff.instant_edit_rows());
+}
+
+#[test]
+fn headless_wrapped_split_edit_wraps_grows_same_frame_and_syncs_wrap_toggle() {
+    let long = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+    let text = format!("{long}\nsecond line\n");
+    let mut diff = DiffState::new(vec![FileDiff::from_texts("split.txt", &text, &text)]);
+    diff.set_mode(DiffMode::Split);
+    diff.set_wrap(true);
+    let mut rt = mount(App::new(diff), (460.0, 360.0));
+    let line_h = LINE_H;
+
+    rt.update(|s, _| {
+        assert!(s.diff.start_edit(0, 1, DiffOptions::new()));
+    });
+    rt.frame(0.0);
+    assert_no_exiting(&rt, "split start_edit");
+
+    let field_before = find_el(&rt, "df0.edit/new/code/field").expect("split wrapped edit field");
+    let row_before = find_el(&rt, "df0.edit").expect("split edit row");
+    let next_before = find_el(&rt, "df0.c2").expect("split row below");
+    assert!(
+        field_before.rect[3] >= 2.0 * line_h - 0.5,
+        "split wrapped field should be multi-line, got height {}",
+        field_before.rect[3],
+    );
+    assert!(next_before.rect[1] >= row_before.rect[1] + row_before.rect[3] - 0.5);
+
+    rt.pointer_down(field_before.rect[0] + 2.0, field_before.rect[1] + 6.0);
+    rt.pointer_up(field_before.rect[0] + 2.0, field_before.rect[1] + 6.0);
+    rt.frame(0.0);
+    for chunk in [" more_split_a", " more_split_b", " more_split_c"] {
+        rt.key(text_key(chunk));
+        rt.frame(0.0);
+        assert_no_exiting(&rt, "split typing");
+    }
+    let field_after = find_el(&rt, "df0.edit/new/code/field").expect("split field after typing");
+    let row_after = find_el(&rt, "df0.edit").expect("split row after typing");
+    let next_after = find_el(&rt, "df0.c2").expect("split row below after typing");
+    assert!(field_after.rect[3] >= field_before.rect[3] + line_h - 1.0);
+    assert!(next_after.rect[1] >= row_after.rect[1] + row_after.rect[3] - 0.5);
+
+    // Toggling wrap off and back on syncs single-line mode on the active field immediately.
+    rt.update(|s, _| s.diff.set_wrap(false));
+    rt.frame(0.0);
+    assert!(rt.state.diff.edit_field_ref().unwrap().is_single_line());
+    let unwrapped_field = find_el(&rt, "df0.edit/new/code/field").expect("unwrapped split field");
+    assert!(unwrapped_field.rect[3] <= line_h + 1.0);
+
+    rt.update(|s, _| s.diff.set_wrap(true));
+    rt.frame(0.0);
+    assert!(!rt.state.diff.edit_field_ref().unwrap().is_single_line());
+    let rewrapped_field = find_el(&rt, "df0.edit/new/code/field").expect("rewrapped split field");
+    assert!(rewrapped_field.rect[3] >= 2.0 * line_h - 0.5);
+}
+
+#[test]
+fn headless_wrapped_up_down_steps_visual_lines_before_crossing_diff_rows() {
+    let long = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi";
+    let text = format!("top\n{long}\nbottom\n");
+    let mut diff = DiffState::new(vec![FileDiff::from_texts("nav.txt", &text, &text)]);
+    diff.set_wrap(true);
+    let mut rt = mount(App::new(diff), (300.0, 360.0));
+
+    rt.update(|s, _| {
+        assert!(s.diff.start_edit(0, 2, DiffOptions::new()));
+    });
+    settle(&mut rt);
+    let field = find_el(&rt, "df0.edit/code/field").expect("wrapped field");
+    rt.pointer_down(field.rect[0] + 2.0, field.rect[1] + 6.0);
+    rt.pointer_up(field.rect[0] + 2.0, field.rect[1] + 6.0);
+    rt.update(|s, _| s.diff.edit_field_opt().unwrap().set_caret(2));
+    settle(&mut rt);
+
+    let (start_vis, total_vis) = rt.input_visual_line("field").expect("field visual line");
+    assert_eq!(start_vis, 0);
+    assert!(total_vis >= 2, "expected >= 2 wrapped visual lines, got {total_vis}");
+
+    // Down walks visual lines 0 -> 1 -> ... -> total_vis - 1 while staying on diff line 2.
+    for expected_vis in 1..total_vis {
+        let prev_focus = rt.state.diff.edit_field_ref().unwrap().focus;
+        rt.key(key(Key::Down));
+        rt.frame(0.0);
+        assert_eq!(rt.state.diff.edit_line(), Some(LineRef::new(Side::New, 2)));
+        assert_eq!(rt.input_visual_line("field").map(|(l, _)| l), Some(expected_vis));
+        assert!(rt.state.diff.edit_field_ref().unwrap().focus > prev_focus);
+    }
+
+    // One more Down from the bottom visual line crosses to diff line 3.
+    rt.key(key(Key::Down));
+    rt.frame(0.0);
+    assert_eq!(rt.state.diff.edit_line(), Some(LineRef::new(Side::New, 3)));
+
+    // Return to line 2, jump to its end (last visual line), and verify Up walks visual lines
+    // upward before crossing to diff line 1.
+    rt.key(key(Key::Up));
+    rt.frame(0.0);
+    assert_eq!(rt.state.diff.edit_line(), Some(LineRef::new(Side::New, 2)));
+    let end_byte = rt.state.diff.edit_field_ref().unwrap().text.len();
+    rt.update(|s, _| s.diff.edit_field_opt().unwrap().set_caret(end_byte));
+    settle(&mut rt);
+    let (bottom_vis, total_vis) = rt.input_visual_line("field").expect("field visual line at end");
+    assert_eq!(bottom_vis + 1, total_vis);
+
+    for expected_vis in (0..bottom_vis).rev() {
+        let prev_focus = rt.state.diff.edit_field_ref().unwrap().focus;
+        rt.key(key(Key::Up));
+        rt.frame(0.0);
+        assert_eq!(rt.state.diff.edit_line(), Some(LineRef::new(Side::New, 2)));
+        assert_eq!(rt.input_visual_line("field").map(|(l, _)| l), Some(expected_vis));
+        assert!(rt.state.diff.edit_field_ref().unwrap().focus < prev_focus);
+    }
+
+    // One more Up from visual line 0 crosses to diff line 1.
+    rt.key(key(Key::Up));
+    rt.frame(0.0);
+    assert_eq!(rt.state.diff.edit_line(), Some(LineRef::new(Side::New, 1)));
+}
+
+#[test]
+fn headless_click_to_place_hits_wrapped_second_visual_line_and_proportional_font() {
+    // Part A: clicking visual line 2 of another wrapped row places the caret on visual line 2.
+    let long = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+    let text = format!("top\n{long}\n");
+    let mut diff = DiffState::new(vec![FileDiff::from_texts("click.txt", &text, &text)]);
+    diff.set_wrap(true);
+    let mut rt = mount(App::new(diff), (300.0, 360.0));
+    rt.update(|s, _| {
+        assert!(s.diff.start_edit(0, 1, DiffOptions::new()));
+    });
+    rt.frame(0.0);
+
+    let code_el = find_el(&rt, "df0.c2/code").expect("wrapped line 2 code cell");
+    let avail_w = (code_el.rect[2] - 36.0).max(0.0);
+    let k = Kit::neutral(true);
+    let mono_font = TextStyle { size: k.text_size(13.0), line_height: k.text_size(LINE_H), ..k.ty.mono };
+    let metrics = rune::text::measure_line_metrics(long, mono_font, Some(avail_w));
+    assert!(metrics.len() >= 2, "expected line 2 to wrap onto >= 2 visual lines");
+    let vis2 = &metrics[1];
+    let vis2_text = &long[vis2.range.clone()];
+    let target_rel = vis2_text.floor_char_boundary(vis2_text.len() / 2);
+    let target_x = rune::text::measure_byte_x_with(
+        vis2_text,
+        target_rel,
+        mono_font,
+        rune::text::RichLayoutOptions::default(),
+    );
+    let click_x = code_el.rect[0] + 12.0 + target_x;
+    let click_y = code_el.rect[1] + (vis2.block_min + vis2.block_max) * 0.5;
+    rt.pointer_down(click_x, click_y);
+    rt.pointer_up(click_x, click_y);
+    rt.frame(0.0);
+    assert_no_exiting(&rt, "wrapped click-to-place");
+    assert_eq!(rt.state.diff.edit_line(), Some(LineRef::new(Side::New, 2)));
+    let placed = rt.state.diff.edit_field_ref().unwrap().focus;
+    assert!(
+        placed >= vis2.range.start && placed <= vis2.range.end,
+        "caret {placed} must land on visual line 2 ({:?})",
+        vis2.range,
+    );
+    assert!(
+        placed.abs_diff(vis2.range.start + target_rel) <= 1,
+        "caret {placed} should land near clicked byte {}",
+        vis2.range.start + target_rel,
+    );
+
+    // Part B: proportional font via DiffLook::code_font places caret using shaped glyph widths.
+    let prop_font = TextStyle::new(15.0, 400.0).lh(24.0);
+    let line2 = "iiiiiiiiiiiiWWWWWWWWWWWW";
+    let prop_text = format!("top\n{line2}\n");
+    let prop_diff = DiffState::new(vec![FileDiff::from_texts("prop.txt", &prop_text, &prop_text)]);
+    let mut prop_app = App::new(prop_diff);
+    prop_app.look = Some(DiffLook::neutral(true).code_font(prop_font));
+    let mut prop_rt = mount(prop_app, (640.0, 300.0));
+    prop_rt.update(|s, _| {
+        assert!(s.diff.start_edit(0, 1, DiffOptions::new()));
+    });
+    prop_rt.frame(0.0);
+
+    let opts = rune::text::RichLayoutOptions::default();
+    for want_byte in [12usize, 18usize] {
+        prop_rt.update(|s, _| {
+            assert!(s.diff.start_edit(0, 1, DiffOptions::new()));
+        });
+        prop_rt.frame(0.0);
+        let code_el = find_el(&prop_rt, "df0.c2/code").expect("proportional line 2 code cell");
+        let x_off = rune::text::measure_byte_x_with(line2, want_byte, prop_font, opts);
+        let click_x = code_el.rect[0] + 12.0 + x_off;
+        let click_y = code_el.rect[1] + 12.0;
+        prop_rt.pointer_down(click_x, click_y);
+        prop_rt.pointer_up(click_x, click_y);
+        prop_rt.frame(0.0);
+        assert_eq!(prop_rt.state.diff.edit_line(), Some(LineRef::new(Side::New, 2)));
+        let got = prop_rt.state.diff.edit_field_ref().unwrap().focus;
+        assert_eq!(got, want_byte, "proportional click at x={x_off} must land at byte {want_byte}");
+    }
 }
