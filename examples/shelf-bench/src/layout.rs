@@ -58,6 +58,14 @@ impl LaunchOverscanState {
         }
     }
 
+    #[inline]
+    pub const fn fill_mode(self) -> rune::VirtualFill {
+        match self {
+            Self::Frame0Pending | Self::Frame0Armed => rune::VirtualFill::Budgeted,
+            Self::Runtime => rune::VirtualFill::Lazy,
+        }
+    }
+
     pub fn step(&mut self, event: LaunchOverscanEvent) -> Option<LaunchOverscanEffect> {
         match (*self, event) {
             (Self::Frame0Pending, LaunchOverscanEvent::PollFrame0) => {

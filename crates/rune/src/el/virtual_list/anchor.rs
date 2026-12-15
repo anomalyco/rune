@@ -341,6 +341,20 @@ impl VirtualList {
                 || self.after_f64 > VIRTUAL_REBASE_THRESHOLD)
     }
 
+    /// Computes `(layout_origin, tail_omitted)` independently per end so omitting a giant
+    /// trailing spacer (`after_f64 > VIRTUAL_REBASE_THRESHOLD`) does not force non-zero
+    /// `layout_origin` while `before_f64` still fits within exact non-rebased coordinates.
+    #[inline]
+    pub(crate) fn rebase_omissions(&self) -> (f64, f64) {
+        if !self.should_rebase() {
+            return (0.0, 0.0);
+        }
+        (
+            if self.before_f64 > VIRTUAL_REBASE_THRESHOLD { self.before_f64 } else { 0.0 },
+            if self.after_f64 > VIRTUAL_REBASE_THRESHOLD { self.after_f64 } else { 0.0 },
+        )
+    }
+
     /// Whether the current mounted window omits giant leading or trailing spacers from Taffy.
     #[inline]
     pub(crate) fn is_rebased(&self) -> bool {

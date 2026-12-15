@@ -470,7 +470,7 @@ impl RuntimeCore {
         } else {
             self.classify_settled_image_visibility();
             let pinned = self.element_shader_pinned_rects();
-            let moved = self.images.rest_with_moves_pinned(|page, rect| {
+            let moved = self.images.rest_with_moves_pinned_quiet(|page, rect| {
                 slot_overlaps_pinned(page, rect, &pinned)
             });
             self.finish_compacted_image_moves(&moved);

@@ -294,6 +294,20 @@ pub(super) fn settle_unchanged_core(
 }
 
 impl WindowFrame<'_> {
+    /// Skips an untouched coasting `DisplayTick` when an armed `PoseOnly` layer is idle.
+    pub(super) fn try_skip_idle_armed_pose_tick(&mut self, lg: crate::window::surface::LoopGate, urgent: bool, comp_own: bool, srgb_ok: bool, vclock: bool) -> bool {
+        let ok = self.from_display_tick && lg.untouched && !lg.app_wake_pending && !urgent && !lg.hidden
+            && !lg.live_resize && !lg.tracing && !vclock && !lg.native_blocking && !lg.window_frame_pending
+            && !lg.frame_moving && !lg.compositor_animating && !comp_own && srgb_ok
+            && self.host.app.rt().armed_pose_idle_unchanged()
+            && self.host.win.as_ref().is_some_and(|w| w.surface_ok && self.may_skip_native_present(w));
+        if !ok { return false; }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(w) = self.host.win.as_mut() { w.redraw_step(RedrawEvent::DrewOutsidePaint); w.unclaim_pacing(); }
+        self.state.frame_scope.end();
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn select_quiet_or_draw(
         &mut self,

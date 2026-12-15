@@ -283,6 +283,8 @@ impl RuntimeCore {
         if !history_urls.is_empty() { self.apply_history_urls(history_urls); }
         let open_paths = tx.take_cold(|cold| &mut cold.open_paths);
         if !open_paths.is_empty() { self.open_paths(open_paths); }
+        let open_with_paths = tx.take_cold(|cold| &mut cold.open_with_paths);
+        if !open_with_paths.is_empty() { self.open_paths_with(open_with_paths); }
         let look_ups = tx.take_cold(|cold| &mut cold.look_ups);
         if !look_ups.is_empty() { self.queue_look_ups(look_ups); }
         let url_schemes = tx.take_cold(|cold| &mut cold.url_schemes);

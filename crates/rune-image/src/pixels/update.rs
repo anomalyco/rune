@@ -201,7 +201,9 @@ impl Pixels {
             std::mem::replace(&mut frame.data, data)
         };
         drop(replaced);
-        self.source.notify();
+        if !super::gpu_only_notify_suppressed() {
+            self.source.notify();
+        }
     }
 
     /// Replaces the image like [`Pixels::set`] and returns the buffer the previous frame held,

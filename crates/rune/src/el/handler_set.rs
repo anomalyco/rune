@@ -114,7 +114,8 @@ pub(crate) struct Handlers {
     pub on_secondary_press: Option<PointerFn>,
     pub on_hover: Option<PressFn>,
     pub on_hover_change: Option<WindowFocusFn>,
-    pub press_scale: Option<f32>,
+    /// Target `[sx, sy]` press scale (`[1.0, 1.0]` sentinel when unset, keeping `Handlers <= 128 B`).
+    pub press_scale: [f32; 2],
     pub press_offset: Option<[f32; 2]>,
     pub cursor: Option<Cursor>,
     /// `El::no_disabled_cursor`: keep the enclosing cursor on a disabled control.
@@ -486,6 +487,18 @@ impl Handlers {
             .map(|entry| entry.handler.clone())
     }
 
+    /// Active `El::press_scale` / `El::press_scale_xy` factors, or `None` when at the `[1.0, 1.0]` sentinel.
+    #[inline]
+    pub(crate) fn press_scale_opt(&self) -> Option<[f32; 2]> {
+        (self.press_scale != [1.0, 1.0]).then_some(self.press_scale)
+    }
+
+    /// True when `El::press_scale` or `El::press_scale_xy` is set.
+    #[inline]
+    pub(crate) fn has_press_scale(&self) -> bool {
+        self.press_scale != [1.0, 1.0]
+    }
+
     #[inline]
     pub(crate) fn has_primary(&self) -> bool {
         self.on_press.is_some()
@@ -548,7 +561,7 @@ impl Handlers {
         *on_secondary_press = None;
         *on_hover = None;
         *on_hover_change = None;
-        *press_scale = None;
+        *press_scale = [1.0, 1.0];
         *press_offset = None;
         *cursor = None;
         *no_disabled_cursor = false;
@@ -563,7 +576,7 @@ impl Empty for Handlers {
         on_secondary_press: None,
         on_hover: None,
         on_hover_change: None,
-        press_scale: None,
+        press_scale: [1.0, 1.0],
         press_offset: None,
         cursor: None,
         no_disabled_cursor: false,

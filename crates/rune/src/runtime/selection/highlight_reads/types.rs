@@ -3,15 +3,47 @@
 
 use crate::{NodeId, Tx};
 
-/// Pre-commit identity of a mounted [`TextHighlight`](crate::TextHighlight): its owning text
-/// element's stable [`NodeId`] and authored UTF-8 byte range `start..end`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Pre-commit identity, geometry, and visibility of a mounted
+/// [`TextHighlight`](crate::TextHighlight) resolved inside the queried vertical scroll viewport.
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct HighlightAnchor {
-    /// Stable runtime node id of the mounted text element owning the highlight.
+    /// Stable runtime node id of the first mounted text element owning this highlight.
     pub node: NodeId,
-    /// Authored UTF-8 byte range (`start..end`) on that text element.
+    /// Authored UTF-8 byte range (`start..end`) of the first matching
+    /// [`TextHighlight`](crate::TextHighlight) on `node`.
     pub range: std::ops::Range<usize>,
+    /// Pre-commit union bounding rect `[x, y, w, h]` in window points, after all ancestor
+    /// viewports' scrolling, or `None` when the pre-commit node had no layout boxes available.
+    pub window_rect: Option<[f32; 4]>,
+    /// Pre-commit union bounding rect `[x, y, w, h]` relative to the queried vertical scroll
+    /// viewport's visible top-left corner (`[0.0, 0.0]` is the pre-commit viewport top-left;
+    /// negative `y` lies above the fold and `y >= viewport_height` lies below the fold), or
+    /// `None` when pre-commit layout boxes were unavailable.
+    pub viewport_rect: Option<[f32; 4]>,
+    /// Whether `viewport_rect` intersected the queried viewport's pre-commit bounds. Always
+    /// `false` when `viewport_rect` is `None`.
+    pub visible: bool,
+}
+
+impl HighlightAnchor {
+    /// Whether the highlight intersected the queried viewport's pre-commit bounds.
+    #[inline]
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Pre-commit vertical top edge relative to the queried scroll viewport's top, in points.
+    #[inline]
+    pub fn top(&self) -> Option<f32> {
+        self.viewport_rect.map(|r| r[1])
+    }
+
+    /// Pre-commit vertical bottom edge relative to the queried scroll viewport's top, in points.
+    #[inline]
+    pub fn bottom(&self) -> Option<f32> {
+        self.viewport_rect.map(|r| r[1] + r[3])
+    }
 }
 
 /// Post-layout geometry and identity of one mounted [`TextHighlight`](crate::TextHighlight)
@@ -95,8 +127,9 @@ pub struct HighlightLayoutBatch {
     /// The queried scroll viewport's maximum scroll offset `[x, y]` in points (`[0.0, 0.0]` when
     /// `viewport_rect` is `None`).
     pub scroll_max: [f32; 2],
-    /// Pre-commit `(node, range)` captured for [`HighlightLayoutQuery::previous_key`] before the
-    /// frame's commit ran, when set and resolved to a live highlight inside the queried viewport.
+    /// Pre-commit identity, bounding rects, and visibility captured for
+    /// [`HighlightLayoutQuery::previous_key`] before the frame's commit ran, when set and
+    /// resolved to a live highlight inside the queried viewport.
     pub previous_anchor: Option<HighlightAnchor>,
     /// Index into `highlights` of the first resolved highlight containing a live match at the
     /// same `(node, range.start)` as `previous_anchor`, if any.

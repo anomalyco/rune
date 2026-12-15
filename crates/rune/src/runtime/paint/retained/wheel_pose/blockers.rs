@@ -400,7 +400,8 @@ impl RuntimeCore {
             || self.host.window_frame.is_some()
             || self.host.window_opacity.is_some()
             || steps
-            || self.commit.virtual_fill.resuming(self.clock)
+            || (self.commit.virtual_fill.resuming(self.clock)
+                && !self.armed_scrollport_sole_virtual_fill())
             || self.commit.virtual_items.fill_resuming(self.clock);
         if !needs_full {
             // Schedule pending wakes immediately while arming `TimerWake::Asked` so any late
