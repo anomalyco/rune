@@ -257,7 +257,8 @@ fn classified_splice_borrowed_spans_and_fractional_scales() {
     {
         let (doc0, ranges) = build_doc(120, "\n", |i| format!("row {i:03} settled"));
         let mut ts = local_text_system();
-        let pl0 = settle(&mut ts, expect_pl(ts.layout_text(&editor_input(&doc0, &[], style_int), true, 1.0, Some(280.0), Alignment::Start, None), "borrowed-base"));
+        let pl0_raw = expect_pl(ts.layout_text(&editor_input(&doc0, &[], style_int), true, 1.0, Some(280.0), Alignment::Start, None), "borrowed-base");
+        let pl0 = settle(&mut ts, pl0_raw);
         let (head_ptr, tail_ptr) = (Rc::as_ptr(&pl0.paragraphs[0].layout), Rc::as_ptr(&pl0.paragraphs.last().unwrap().layout));
         let at = ranges[50].0 + 4;
         let doc1 = splice_str(&doc0, at, at, &paste32);
