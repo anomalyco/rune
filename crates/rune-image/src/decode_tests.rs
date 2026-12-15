@@ -862,9 +862,15 @@ fn two_followers_isolate_panicking_subscriber_and_wake_sibling_and_primary() {
     } else {
         panic!("expected Followers::Decoding");
     }
-    let _ = def_can.state().decoded.set(Ok(crate::DecodedSlot::Retained(Arc::new(
-        mip_chain(4, 2, &[10, 20, 30, 255].repeat(4 * 2)).unwrap(),
-    ))));
+    assert!(
+        def_can
+            .state()
+            .decoded
+            .set(Ok(crate::DecodedSlot::Retained(Arc::new(
+                mip_chain(4, 2, &[10, 20, 30, 255].repeat(4 * 2)).unwrap(),
+            ))))
+            .is_ok()
+    );
 
     let (h_df1, rx_df1) = spawn_waiter(def_f1.clone());
     let (h_df2, rx_df2) = spawn_waiter(def_f2.clone());

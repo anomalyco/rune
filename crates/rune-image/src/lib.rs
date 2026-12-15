@@ -432,12 +432,14 @@ impl Drop for ReadyNotifyGuard<'_> {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
             let ptr = std::ptr::from_ref(self.state).addr();
-            let _ = ACTIVE_READY_NOTIFY.try_with(|stack| {
-                let mut stack = stack.borrow_mut();
-                if let Some(pos) = stack.iter().rposition(|&p| p == ptr) {
-                    stack.remove(pos);
-                }
-            });
+            ACTIVE_READY_NOTIFY
+                .try_with(|stack| {
+                    let mut stack = stack.borrow_mut();
+                    if let Some(pos) = stack.iter().rposition(|&p| p == ptr) {
+                        stack.remove(pos);
+                    }
+                })
+                .ok();
             if self.target_wait == WAIT_READY {
                 self.state.notify_wait_ready();
             } else {
@@ -588,7 +590,7 @@ impl State {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
             let ptr = std::ptr::from_ref(self).addr();
-            let _ = ACTIVE_READY_NOTIFY.try_with(|stack| stack.borrow_mut().push(ptr));
+            ACTIVE_READY_NOTIFY.try_with(|stack| stack.borrow_mut().push(ptr)).ok();
             Some(ReadyNotifyGuard { state: self, target_wait: WAIT_READY })
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -602,7 +604,7 @@ impl State {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn begin_deferred_notify(&self) -> ReadyNotifyGuard<'_> {
         let ptr = std::ptr::from_ref(self).addr();
-        let _ = ACTIVE_READY_NOTIFY.try_with(|stack| stack.borrow_mut().push(ptr));
+        ACTIVE_READY_NOTIFY.try_with(|stack| stack.borrow_mut().push(ptr)).ok();
         ReadyNotifyGuard { state: self, target_wait: WAIT_DEFERRED }
     }
 
