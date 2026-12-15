@@ -94,7 +94,16 @@ impl RuntimeCore {
     /// matching field or selectable text selection accepted the grab.
     pub(crate) fn touch_handle_grab(&mut self, handle: Handle, window_x: f32, window_y: f32) -> bool {
         let zoom = self.host.zoom.k.max(1e-4);
-        let pos = (window_x / zoom, window_y / zoom);
+        self.touch_handle_grab_view(handle, window_x / zoom, window_y / zoom)
+    }
+
+    /// Starts dragging `handle` at logical view point `(x, y)` (before zoom). Returns `true` when
+    /// a matching field or selectable text selection accepted the grab.
+    pub(crate) fn touch_handle_grab_view(&mut self, handle: Handle, x: f32, y: f32) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        let pos = (x, y);
         self.edit.stop_edge_scroll();
         self.edit.handle_drag = HandleDrag::Idle;
 
@@ -180,7 +189,20 @@ impl RuntimeCore {
         window_y: f32,
     ) -> bool {
         let zoom = self.host.zoom.k.max(1e-4);
-        let (x, y) = (window_x / zoom, window_y / zoom);
+        self.touch_handle_drag_view(app, window_x / zoom, window_y / zoom)
+    }
+
+    /// Moves the currently grabbed handle to logical view point `(x, y)` (before zoom). Returns
+    /// `true` when the selection or caret moved.
+    pub(crate) fn touch_handle_drag_view(
+        &mut self,
+        app: &mut dyn AppDriver,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
         match &mut self.edit.handle_drag {
             HandleDrag::Idle | HandleDrag::Host(_) => return false,
             HandleDrag::Field(f) => f.3 = (x, y),

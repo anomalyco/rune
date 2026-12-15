@@ -253,6 +253,9 @@ impl RuntimeCore {
     /// Once a frame (or after scroll requests): a watched field selection moved since the view
     /// last read it. That isn't layout feedback, so the view re-runs as for a state change.
     pub(in crate::runtime) fn field_selection_read_moved(&self) -> bool {
+        if self.touch_selection_read_moved() {
+            return true;
+        }
         let seen = &self.commit.layout_seen;
         let mut keys = seen.reads.iter().filter_map(|r| field_selection_read_key(&r.key)).peekable();
         if keys.peek().is_none() { return false; }
