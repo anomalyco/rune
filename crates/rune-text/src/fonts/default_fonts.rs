@@ -84,10 +84,10 @@ impl BundledInterMask {
     /// - `>= 550.0` selects `SemiBold600`.
     #[inline]
     pub(crate) const fn for_weight(weight: f32, has_face_weight_overrides: bool) -> Self {
-        if !weight.is_finite() || weight <= 400.0 {
-            Self::NONE
-        } else if has_face_weight_overrides {
+        if has_face_weight_overrides {
             Self(Self::MEDIUM_500.0 | Self::SEMIBOLD_600.0)
+        } else if !weight.is_finite() || weight <= 400.0 {
+            Self::NONE
         } else if weight <= 500.0 {
             Self::MEDIUM_500
         } else if weight < 550.0 {
