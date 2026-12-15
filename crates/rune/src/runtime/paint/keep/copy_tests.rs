@@ -60,6 +60,16 @@ fn assert_instances_bit_identical(
     }
 }
 
+fn settle_fresh_frames<S: 'static>(rt: &mut Runtime<S>) {
+    if rt.frame(0.0) {
+        for _ in 0..12 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+    }
+}
+
 fn assert_paint_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
     assert_instances_bit_identical(rt.instances(), fresh.instances(), label);
     assert_eq!(
@@ -285,7 +295,7 @@ fn bulk_sibling_keep_copy_on_virtual_grid_matches_fresh_strict_and_force_copy() 
     }
     assert_eq!(rt_verify.core().paint.keep.check_mismatches, 0);
     let mut fresh_rsz = Runtime::new(rt_copy.state.clone(), view, (420.0, 360.0), env);
-    fresh_rsz.frame(0.0);
+    settle_fresh_frames(&mut fresh_rsz);
     assert_paint_parity(&rt_copy, &fresh_rsz, "grid-bulk-copy-resize");
 
     // Frame 6: post-resize cell mutation resumes bulk sibling copy cleanly.
@@ -301,7 +311,7 @@ fn bulk_sibling_keep_copy_on_virtual_grid_matches_fresh_strict_and_force_copy() 
         "post-resize bulk copy must resume"
     );
     let mut fresh_post = Runtime::new(rt_copy.state.clone(), view, (420.0, 360.0), env);
-    fresh_post.frame(0.0);
+    settle_fresh_frames(&mut fresh_post);
     assert_paint_parity(&rt_copy, &fresh_post, "grid-bulk-copy-post-resize");
 
     // Frame 7: switching grid container to RTL must stay bit-identical vs fresh under strict + force_copy.
@@ -314,7 +324,7 @@ fn bulk_sibling_keep_copy_on_virtual_grid_matches_fresh_strict_and_force_copy() 
     }
     assert_eq!(rt_verify.core().paint.keep.check_mismatches, 0);
     let mut fresh_rtl = Runtime::new(rt_copy.state.clone(), view, (420.0, 360.0), env);
-    fresh_rtl.frame(0.0);
+    settle_fresh_frames(&mut fresh_rtl);
     assert_paint_parity(&rt_copy, &fresh_rtl, "grid-bulk-copy-rtl");
 }
 

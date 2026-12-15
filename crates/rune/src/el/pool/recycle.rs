@@ -1,19 +1,30 @@
 //! Batched iterative `El` child recycling backed by reusable thread-local scratch buffers so
-//! steady-state multi-child `El::drop` performs zero heap allocations while falling back cleanly
-//! on re-entrant drops.
+//! steady-state multi-child `El::drop` (including pool-full rejection paths) performs zero heap
+//! allocations while capping retained scratch capacity and accounting for it on `rune.el.pool`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::el::{El, TextSpec};
 
-use super::{EL_POOL, children_cap_poolable, ensure_rest_hooks_registered, harvest_text_spec};
+use super::{
+    EL_POOL, children_cap_poolable, ensure_rest_hooks_registered, harvest_text_spec,
+    sync_pool_gauge,
+};
+
+/// Upper capacity retained per TLS recycle scratch vector after a drop finishes so a transient
+/// massive drop cannot pin unbounded MiBs until idle `rest()`, while normal steady-state drops
+/// stay warm with zero allocations.
+const MAX_RETAINED_SCRATCH_CAP: usize = 1_024;
 
 struct RecycleScratch {
     work: Vec<Vec<El>>,
     bufs: Vec<Vec<El>>,
     specs: Vec<Rc<TextSpec>>,
     strs: Vec<(usize, Vec<u8>)>,
+    rej_bufs: Vec<Vec<El>>,
+    rej_specs: Vec<Rc<TextSpec>>,
+    rej_strs: Vec<Vec<u8>>,
 }
 
 impl RecycleScratch {
@@ -23,6 +34,9 @@ impl RecycleScratch {
             bufs: Vec::new(),
             specs: Vec::new(),
             strs: Vec::new(),
+            rej_bufs: Vec::new(),
+            rej_specs: Vec::new(),
+            rej_strs: Vec::new(),
         }
     }
 
@@ -32,6 +46,25 @@ impl RecycleScratch {
         self.bufs.clear();
         self.specs.clear();
         self.strs.clear();
+        self.rej_bufs.clear();
+        self.rej_specs.clear();
+        self.rej_strs.clear();
+    }
+
+    #[inline]
+    fn cap_capacities(&mut self) {
+        fn cap_vec<T>(v: &mut Vec<T>) {
+            if v.capacity() > MAX_RETAINED_SCRATCH_CAP {
+                v.shrink_to(MAX_RETAINED_SCRATCH_CAP);
+            }
+        }
+        cap_vec(&mut self.work);
+        cap_vec(&mut self.bufs);
+        cap_vec(&mut self.specs);
+        cap_vec(&mut self.strs);
+        cap_vec(&mut self.rej_bufs);
+        cap_vec(&mut self.rej_specs);
+        cap_vec(&mut self.rej_strs);
     }
 
     fn clear_and_shrink(&mut self) {
@@ -40,9 +73,12 @@ impl RecycleScratch {
         self.bufs.shrink_to(0);
         self.specs.shrink_to(0);
         self.strs.shrink_to(0);
+        self.rej_bufs.shrink_to(0);
+        self.rej_specs.shrink_to(0);
+        self.rej_strs.shrink_to(0);
     }
 
-    #[cfg(test)]
+    #[inline]
     fn heap_bytes(&self) -> usize {
         self.work
             .capacity()
@@ -62,99 +98,151 @@ impl RecycleScratch {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<(usize, Vec<u8>)>()),
             )
+            .saturating_add(
+                self.rej_bufs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Vec<El>>()),
+            )
+            .saturating_add(
+                self.rej_specs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Rc<TextSpec>>()),
+            )
+            .saturating_add(
+                self.rej_strs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Vec<u8>>()),
+            )
     }
 }
 
-/// Clears all scratch vectors on drop (including unwind inside a child's `Drop` impl) so TLS
-/// scratch never retains stale elements across calls.
-struct ScratchClear<'a>(&'a mut RecycleScratch);
+/// Clears all scratch vectors on drop (including unwind inside a child's `Drop` impl), caps
+/// oversized TLS scratch capacities to `MAX_RETAINED_SCRATCH_CAP`, and updates the cached TLS
+/// scratch byte count so `EL_POOL`'s gauge stays exact.
+struct ScratchClear<'a> {
+    scratch: &'a mut RecycleScratch,
+    is_tls: bool,
+}
 
 impl Drop for ScratchClear<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.0.clear();
+        self.scratch.clear();
+        if self.is_tls {
+            self.scratch.cap_capacities();
+            set_scratch_bytes(self.scratch.heap_bytes());
+        }
     }
 }
 
 thread_local! {
     static RECYCLE_SCRATCH: RefCell<RecycleScratch> = const { RefCell::new(RecycleScratch::new()) };
+    static RECYCLE_SCRATCH_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
-fn recycle_with_scratch(root: Vec<El>, scratch: &mut RecycleScratch) {
-    let mut guard = ScratchClear(scratch);
-    guard.0.work.push(root);
-    while let Some(mut cur) = guard.0.work.pop() {
-        for mut el in cur.drain(..) {
-            if let Some(t) = el.text.take() {
-                let (rc, sb) = harvest_text_spec(t.into_rc());
-                if let Some(r) = rc {
-                    guard.0.specs.push(r);
+#[inline]
+fn set_scratch_bytes(bytes: usize) {
+    RECYCLE_SCRATCH_BYTES.try_with(|c| c.set(bytes)).ok();
+}
+
+/// Returns the retained heap bytes currently held by this thread's batched-recycle scratch buffers
+/// without borrowing `RECYCLE_SCRATCH` (safe to call from `ElPool::retained_bytes` during drop).
+#[inline]
+pub(super) fn scratch_bytes() -> usize {
+    RECYCLE_SCRATCH_BYTES.try_with(Cell::get).unwrap_or(0)
+}
+
+/// Returns `true` if `RECYCLE_SCRATCH_BYTES` changed relative to the last `EL_POOL` gauge sync
+/// and the caller should refresh `rune.el.pool` once `RECYCLE_SCRATCH` is released.
+fn recycle_with_scratch(root: Vec<El>, scratch: &mut RecycleScratch, is_tls: bool) -> bool {
+    let mut synced_bytes = if is_tls { scratch_bytes() } else { 0 };
+    {
+        let mut guard = ScratchClear { scratch, is_tls };
+        guard.scratch.work.push(root);
+        while let Some(mut cur) = guard.scratch.work.pop() {
+            for mut el in cur.drain(..) {
+                if let Some(t) = el.text.take() {
+                    let (rc, sb) = harvest_text_spec(t.into_rc());
+                    if let Some(r) = rc {
+                        guard.scratch.specs.push(r);
+                    }
+                    if let Some(str_buf) = sb {
+                        guard.scratch.strs.push(str_buf);
+                    }
                 }
-                if let Some(str_buf) = sb {
-                    guard.0.strs.push(str_buf);
+                if el.children.capacity() != 0 {
+                    let nested = std::mem::take(&mut el.children);
+                    if !nested.is_empty() {
+                        guard.scratch.work.push(nested);
+                    } else if children_cap_poolable(nested.capacity()) {
+                        guard.scratch.bufs.push(nested);
+                    }
                 }
+                drop(el);
             }
-            if el.children.capacity() != 0 {
-                let nested = std::mem::take(&mut el.children);
-                if !nested.is_empty() {
-                    guard.0.work.push(nested);
-                } else if children_cap_poolable(nested.capacity()) {
-                    guard.0.bufs.push(nested);
-                }
+            if children_cap_poolable(cur.capacity()) {
+                guard.scratch.bufs.push(cur);
             }
-            drop(el);
         }
-        if children_cap_poolable(cur.capacity()) {
-            guard.0.bufs.push(cur);
+        if !guard.scratch.bufs.is_empty()
+            || !guard.scratch.specs.is_empty()
+            || !guard.scratch.strs.is_empty()
+        {
+            ensure_rest_hooks_registered();
+            EL_POOL
+                .try_with(|cell| {
+                    let Ok(mut pool) = cell.try_borrow_mut() else {
+                        return;
+                    };
+                    let s = &mut *guard.scratch;
+                    for v in s.bufs.drain(..) {
+                        if let Some(r) = pool.park_any_children_no_sync(v) {
+                            s.rej_bufs.push(r);
+                        }
+                    }
+                    for r in s.specs.drain(..) {
+                        if let Some(rej) = pool.park_text_spec_no_sync(r) {
+                            s.rej_specs.push(rej);
+                        }
+                    }
+                    for (len, b) in s.strs.drain(..) {
+                        if let Some(rej) = pool.park_exact_str_buf_no_sync(len, b) {
+                            s.rej_strs.push(rej);
+                        }
+                    }
+                    if is_tls {
+                        let bytes = s.heap_bytes();
+                        set_scratch_bytes(bytes);
+                        synced_bytes = bytes;
+                    }
+                    pool.sync_gauge();
+                })
+                .ok();
         }
     }
-    if guard.0.bufs.is_empty() && guard.0.specs.is_empty() && guard.0.strs.is_empty() {
-        return;
-    }
-    ensure_rest_hooks_registered();
-    let (mut rej_bufs, mut rej_specs, mut rej_strs) = (Vec::new(), Vec::new(), Vec::new());
-    EL_POOL
-        .try_with(|cell| {
-            let Ok(mut pool) = cell.try_borrow_mut() else {
-                return;
-            };
-            for v in guard.0.bufs.drain(..) {
-                if let Some(r) = pool.park_any_children_no_sync(v) {
-                    rej_bufs.push(r);
-                }
-            }
-            for r in guard.0.specs.drain(..) {
-                if let Some(rej) = pool.park_text_spec_no_sync(r) {
-                    rej_specs.push(rej);
-                }
-            }
-            for (len, b) in guard.0.strs.drain(..) {
-                if let Some(rej) = pool.park_exact_str_buf_no_sync(len, b) {
-                    rej_strs.push(rej);
-                }
-            }
-            pool.sync_gauge();
-        })
-        .ok();
-    drop((rej_bufs, rej_specs, rej_strs));
+    is_tls && scratch_bytes() != synced_bytes
 }
 
 #[inline(never)]
 pub(super) fn recycle_children_batched(root: Vec<El>) {
     let mut pending = Some(root);
+    let mut sync_after = false;
     RECYCLE_SCRATCH
         .try_with(|cell| {
             if let Ok(mut scratch) = cell.try_borrow_mut()
                 && let Some(r) = pending.take()
             {
                 ensure_rest_hooks_registered();
-                recycle_with_scratch(r, &mut scratch);
+                sync_after = recycle_with_scratch(r, &mut scratch, true);
             }
         })
         .ok();
+    if sync_after {
+        sync_pool_gauge();
+    }
     if let Some(r) = pending {
         let mut local = RecycleScratch::new();
-        recycle_with_scratch(r, &mut local);
+        recycle_with_scratch(r, &mut local, false);
     }
 }
 
@@ -164,9 +252,19 @@ pub(super) fn clear_scratch() {
         .try_with(|cell| {
             if let Ok(mut scratch) = cell.try_borrow_mut() {
                 scratch.clear_and_shrink();
+                set_scratch_bytes(0);
             }
         })
         .ok();
+}
+
+#[cfg(test)]
+pub(crate) const fn max_retained_scratch_bytes() -> usize {
+    MAX_RETAINED_SCRATCH_CAP
+        * (std::mem::size_of::<Vec<El>>() * 3
+            + std::mem::size_of::<Rc<TextSpec>>() * 2
+            + std::mem::size_of::<(usize, Vec<u8>)>()
+            + std::mem::size_of::<Vec<u8>>())
 }
 
 #[cfg(test)]

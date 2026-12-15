@@ -29,7 +29,7 @@ use crate::el::{El, Handlers, TextSpec, TextStr};
 mod recycle;
 
 #[cfg(test)]
-pub(crate) use recycle::scratch_heap_bytes;
+pub(crate) use recycle::{max_retained_scratch_bytes, scratch_heap_bytes};
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<SharedBox<TextSpec>>() == 8);
@@ -169,6 +169,7 @@ impl ElPool {
             .saturating_add(hand_b)
             .saturating_add(self.exact_str_buf_bytes)
             .saturating_add(str_vec)
+            .saturating_add(recycle::scratch_bytes())
     }
 
     #[inline]
@@ -662,10 +663,22 @@ pub(crate) fn recycle_handlers_rc(mut rc: Rc<Handlers>) {
     drop(rejected);
 }
 
+#[inline]
+fn sync_pool_gauge() {
+    EL_POOL
+        .try_with(|cell| {
+            if let Ok(mut pool) = cell.try_borrow_mut() {
+                pool.sync_gauge();
+            }
+        })
+        .ok();
+}
+
 /// Trims excess pooled buffers/boxes on active periodic `trim_unused`, draining `large_children`,
 /// keeping a small warm floor on size-classed pools, dropping excess entries outside the TLS
 /// borrow, and updating `rune.el.pool`.
 pub(crate) fn trim_pool() {
+    recycle::clear_scratch();
     let drained = EL_POOL
         .try_with(|cell| {
             let mut pool = cell.try_borrow_mut().ok()?;
@@ -725,12 +738,12 @@ pub(crate) fn trim_pool() {
         .ok()
         .flatten();
     drop(drained);
-    recycle::clear_scratch();
 }
 
 /// Releases every pooled child buffer, `large_children` slot, `Rc<TextSpec>`, `Rc<Handlers>`,
 /// and exact-length `TextStr` byte buffer on idle `rest()`, returning `rune.el.pool` to `0 B`.
 pub(crate) fn clear_pool() {
+    recycle::clear_scratch();
     let drained = EL_POOL
         .try_with(|cell| {
             let mut pool = cell.try_borrow_mut().ok()?;
@@ -762,7 +775,6 @@ pub(crate) fn clear_pool() {
         .ok()
         .flatten();
     drop(drained);
-    recycle::clear_scratch();
 }
 
 impl Drop for El {

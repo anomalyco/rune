@@ -638,9 +638,50 @@ fn batched_recycle_scratch_reuses_with_zero_allocs_and_drains_on_trim_and_rest()
     assert_eq!(pool::handlers_pool_len(), 2);
     assert!(pool::scratch_heap_bytes() > 0);
 
-    // trim_pool() shrinks TLS recycle scratch back to 0 capacity.
+    // Warmed rejection path (> 2 large_children slots): repeated drops exceeding the 2-slot cap
+    // reuse TLS rejection scratch with 0 heap allocations.
+    pool::clear_pool();
+    let park_a = col().children((0..512).map(|_| row()));
+    let park_b = col().children((0..512).map(|_| row()));
+    let extra_warm = col().children((0..512).map(|_| row()));
+    let extra_steady = col().children((0..512).map(|_| row()));
+    drop(park_a);
+    drop(park_b);
+    assert_eq!(pool::large_children_pool_len(), 2);
+    drop(extra_warm);
+    assert_eq!(pool::large_children_pool_len(), 2);
+    let before_rej = allocs();
+    drop(extra_steady);
+    let rej_allocs = allocs() - before_rej;
+    assert_eq!(rej_allocs, 0, "warmed rejection path on batched El::drop must perform 0 heap allocs");
+    assert_eq!(pool::large_children_pool_len(), 2);
+    if procwatch::gauges_enabled() {
+        assert_eq!(pool::pool_gauge_bytes(), pool::pool_bytes());
+    }
+
+    // Transient huge drop shrinks oversized TLS scratch to the bounded ceiling and keeps
+    // rune.el.pool gauge accounting exact.
+    pool::clear_pool();
+    let huge = col().children((0..2_048).map(|_| row().child(text("x"))));
+    drop(huge);
+    let scratch_after_huge = pool::scratch_heap_bytes();
+    assert!(scratch_after_huge > 0);
+    assert!(
+        scratch_after_huge <= pool::max_retained_scratch_bytes(),
+        "retained TLS scratch ({scratch_after_huge} B) must stay capped at <= {} B",
+        pool::max_retained_scratch_bytes(),
+    );
+    assert!(pool::pool_bytes() >= scratch_after_huge);
+    if procwatch::gauges_enabled() {
+        assert_eq!(pool::pool_gauge_bytes(), pool::pool_bytes());
+    }
+
+    // trim_pool() shrinks TLS recycle scratch back to 0 capacity and keeps gauge exact.
     pool::trim_pool();
     assert_eq!(pool::scratch_heap_bytes(), 0, "trim_pool() must shrink TLS scratch to 0");
+    if procwatch::gauges_enabled() {
+        assert_eq!(pool::pool_gauge_bytes(), pool::pool_bytes());
+    }
 
     // Runtime::rest() runs clear_pool() and drains TLS recycle scratch to 0 capacity.
     let mut rt = Runtime::new(
