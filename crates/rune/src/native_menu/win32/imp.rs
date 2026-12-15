@@ -276,7 +276,12 @@ impl Native {
         Ok(Self { state })
     }
 
-    pub(in crate::native_menu) fn set(&mut self, descriptions: &[Description], sink: Sink) -> Result<(), MenuError> {
+    pub(in crate::native_menu) fn set(
+        &mut self,
+        descriptions: &[Description],
+        app_menu_title: Option<&str>,
+        sink: Sink,
+    ) -> Result<(), MenuError> {
         let (hwnd, destroyed) = {
             let s = self.state.borrow();
             (s.hwnd, s.destroyed)
@@ -285,7 +290,11 @@ impl Native {
         if destroyed || unsafe { IsWindow(hwnd) == 0 } {
             return Ok(());
         }
-        let plan = plan_menu_bar(descriptions, |name| crate::labels::label(crate::Label::Menu(name)));
+        let plan = plan_menu_bar(
+            descriptions,
+            app_menu_title,
+            |name| crate::labels::label(crate::Label::Menu(name)),
+        );
         // SAFETY: builds the replacement menu bar before touching the existing one so failures
         // leave the previous bar intact.
         unsafe {

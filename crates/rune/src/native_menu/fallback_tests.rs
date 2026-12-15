@@ -236,3 +236,98 @@ fn late_set_menu_transitions_from_unregistered_hook() {
 fn standard_menus_builder_registers_hook_from_cold_process() {
     run_isolated_hook_child("native_menu::fallback_tests::standard_menus_cold_child");
 }
+
+#[test]
+fn app_menu_title_syncs_to_cx_and_invalidates_view_and_memos() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct State {
+        memo_builds: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &State, cx: &mut crate::Cx<State>) -> crate::El {
+        let key = cx.app_menu_title().unwrap_or("none").to_owned();
+        let m = s.memo_builds.clone();
+        crate::col()
+            .child(el().key(format!("title-{key}")).size(40.0, 20.0))
+            .child(crate::memo("app-title-memo", 0u64, move || {
+                m.set(m.get() + 1);
+                el().key("memo-inner").size(20.0, 10.0)
+            }))
+    }
+
+    let app = crate::App::new(crate::AppSpec::new("AppMenuTitle", (200.0, 100.0), || (), |_, _| el()))
+        .app_menu_title("  Rune  ");
+    let handle = app.handle();
+    let mut guard = MenuGuard::attach(&app.shared, true);
+
+    let memo_builds = Rc::new(Cell::new(0usize));
+    let mut rt = crate::Runtime::new(
+        State { memo_builds: memo_builds.clone() },
+        view,
+        (200.0, 100.0),
+        crate::Env::default(),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.app_menu_title(), None);
+    assert!(rt.find("title-none").is_some());
+    assert_eq!(memo_builds.get(), 1);
+
+    // Syncing startup `App::app_menu_title` trims whitespace and rebuilds view + memo.
+    assert!(guard.sync_app_menu_title(rt.core_mut()));
+    assert_eq!(rt.app_menu_title(), Some("Rune"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("title-Rune").is_some());
+    assert_eq!(memo_builds.get(), 2);
+
+    // Re-syncing without changes is a no-op and preserves memo cache.
+    assert!(!guard.sync_app_menu_title(rt.core_mut()));
+    rt.frame(2.0 / 60.0);
+    assert_eq!(memo_builds.get(), 2);
+
+    // Runtime `AppHandle::set_app_menu_title` updates `Cx::app_menu_title` and invalidates memo.
+    handle.set_app_menu_title(Some("Studio".into()));
+    assert!(guard.sync_app_menu_title(rt.core_mut()));
+    assert_eq!(rt.app_menu_title(), Some("Studio"));
+    rt.frame(3.0 / 60.0);
+    assert!(rt.find("title-Studio").is_some());
+    assert_eq!(memo_builds.get(), 3);
+
+    // Whitespace-only clears back to None; redundant None is a no-op.
+    handle.set_app_menu_title(Some("  \t\n ".into()));
+    assert!(guard.sync_app_menu_title(rt.core_mut()));
+    assert_eq!(rt.app_menu_title(), None);
+    rt.frame(4.0 / 60.0);
+    assert!(rt.find("title-none").is_some());
+    assert_eq!(memo_builds.get(), 4);
+
+    handle.set_app_menu_title(None);
+    assert!(!guard.sync_app_menu_title(rt.core_mut()));
+}
+
+#[test]
+fn headless_runtime_propagates_startup_and_runtime_app_menu_title() {
+    let app = crate::App::new(crate::AppSpec::new(
+        "HeadlessTitle",
+        (200.0, 100.0),
+        || (),
+        |_, cx| el().key(cx.app_menu_title().unwrap_or("none")).size(40.0, 20.0),
+    ))
+    .app_menu_title("  Rune  ");
+    let handle = app.handle();
+    let mut rt = app.headless_runtime((200.0, 100.0), crate::Env::default());
+    rt.frame(0.0);
+    assert_eq!(rt.app_menu_title(), Some("Rune"));
+    assert!(rt.find("Rune").is_some());
+
+    handle.set_app_menu_title(Some("Studio".into()));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.app_menu_title(), Some("Studio"));
+    assert!(rt.find("Studio").is_some());
+
+    handle.set_app_menu_title(Some("   ".into()));
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.app_menu_title(), None);
+    assert!(rt.find("none").is_some());
+}
