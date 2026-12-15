@@ -33,9 +33,10 @@ fn scrim_fracs(scroll_key: &str) -> Rc<[Live<f32>; 2]> {
     created
 }
 
-/// Infers horizontal RTL layout directly from unscrolled Taffy geometry (`list_key` mirrored to
-/// `scroll_key`'s physical right edge, or placed at negative `x` inside an outer RTL scroller) so
-/// initial-mount layout-read passes select the right-edge band before `on_scroll_offset` runs.
+/// Infers horizontal RTL layout from unambiguous unscrolled Taffy geometry (`list_key` anchored
+/// to `scroll_key`'s physical right edge rather than left edge) so initial-mount layout-read
+/// passes select the right-edge band before `on_scroll_offset` runs. Equal-width strips return
+/// `None` so nested mixed-direction strips defer to the viewport's reported `ScrollPos::direction`.
 fn inferred_rtl_from_layout(list_key: &str, scroll_key: &str) -> Option<bool> {
     let scroll_edges = rune::memo::layout_with(scroll_key, |r| {
         (r[0].round() as i32, (r[0] + r[2]).round() as i32)
@@ -45,13 +46,7 @@ fn inferred_rtl_from_layout(list_key: &str, scroll_key: &str) -> Option<bool> {
     })?;
     let left_err = (list_edges.0 - scroll_edges.0).abs();
     let right_err = (list_edges.1 - scroll_edges.1).abs();
-    if left_err != right_err {
-        Some(right_err < left_err)
-    } else if list_edges.0 < 0 {
-        Some(true)
-    } else {
-        None
-    }
+    (left_err != right_err).then_some(right_err < left_err)
 }
 
 /// The stretch of the strip whose tabs are built, in points along it from its first tab: the
@@ -64,12 +59,12 @@ pub(super) fn band(
     list_key: &str,
     scroll_key: &str,
     vertical: bool,
-    rtl: bool,
+    reported_rtl: Option<bool>,
     step: f32,
     fallback: f32,
 ) -> (f32, f32) {
     let a = usize::from(vertical);
-    let rtl_x = !vertical && inferred_rtl_from_layout(list_key, scroll_key).unwrap_or(rtl);
+    let rtl_x = !vertical && inferred_rtl_from_layout(list_key, scroll_key).or(reported_rtl).unwrap_or(false);
     let win_axis = if vertical { rune::memo::window_height() } else { rune::memo::window_width() }
         .filter(|&v| v > 0.0);
     let scroll_span = rune::memo::window_layout_with(scroll_key, move |w| {

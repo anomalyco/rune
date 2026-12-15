@@ -39,6 +39,7 @@ pub(super) struct DropOntoSnapshot {
 /// where the runtime that draws it is known, and kept by the strip's handlers.
 pub(super) struct View {
     pos: Cell<ScrollPos>,
+    reported_dir: Cell<Option<rune::Direction>>,
     rect: Live<[f32; 4]>,
     dwell_live: Live<f32>,
     dwell_seq: Cell<u64>,
@@ -69,6 +70,7 @@ pub(super) fn view(key: &str) -> Rc<View> {
     }
     let created = Rc::new(View {
         pos: Cell::new(ScrollPos::default()),
+        reported_dir: Cell::new(None),
         rect: Live::new([0.0; 4]),
         dwell_live: Live::new(1.0),
         dwell_seq: Cell::new(0),
@@ -82,7 +84,10 @@ pub(super) fn view(key: &str) -> Rc<View> {
 /// Has the strip's scroll viewport report where it is and how far it scrolled into `v`.
 pub(super) fn watch(scroll: El, v: &Rc<View>) -> El {
     let (rect, v) = (v.rect.clone(), v.clone());
-    scroll.drawn_rect_into(&rect).chain_scroll_offset(move |at| v.pos.set(at))
+    scroll.drawn_rect_into(&rect).chain_scroll_offset(move |at| {
+        v.reported_dir.set(Some(at.direction));
+        v.pos.set(at);
+    })
 }
 
 /// Where the strip's scroll viewport drew, `[x, y, w, h]` in window points.
@@ -95,9 +100,10 @@ pub(super) fn offset(v: &View, vertical: bool) -> f32 {
     v.pos.get().offset[usize::from(vertical)]
 }
 
-/// Whether the strip's scroll viewport last reported right-to-left layout direction.
-pub(super) fn is_rtl(v: &View) -> bool {
-    v.pos.get().direction == rune::Direction::Rtl
+/// Whether the strip's scroll viewport has reported right-to-left layout direction, or `None`
+/// before the first `on_scroll_offset` callback runs.
+pub(super) fn reported_rtl(v: &View) -> Option<bool> {
+    v.reported_dir.get().map(|d| d == rune::Direction::Rtl)
 }
 
 /// Publishes the latest strip drop-onto snapshot for held drag handlers.

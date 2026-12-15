@@ -409,3 +409,79 @@ fn rtl_horizontal_tab_strip_virtualizes_from_right_edge_across_scroll() {
         "scrolled RTL strip must mount mid-list tabs visible from the right edge"
     );
 }
+
+#[test]
+fn ltr_horizontal_tab_strip_nested_in_overflowing_rtl_parent_mounts_ltr_start_tabs() {
+    use rune::row;
+
+    struct MixedDir;
+
+    fn mixed_view(_: &MixedDir, _: &mut Cx<MixedDir>) -> El {
+        let k = Kit::neutral(true);
+        let tabs = (0..120).map(|i| TabItem::new(format!("m{i}"), format!("Item {i}")));
+        let strip = TabStrip::<MixedDir>::new("mstrip", TabOrientation::Horizontal)
+            .tabs(tabs)
+            .overflow_chevrons(false)
+            .active(Some("m0"));
+        // Outer overflowing RTL scroller shifts the equal-width inner LTR strip to negative window x;
+        // ambiguous equal-width geometry must preserve the strip's own LTR direction instead of
+        // misclassifying it as RTL from negative x coordinates.
+        row()
+            .key("outer-rtl")
+            .size(320.0, 60.0)
+            .dir(rune::Direction::Rtl)
+            .scroll_x()
+            .child(row().key("inner-ltr").dir(rune::Direction::Ltr).child(strip.build(&k)))
+    }
+
+    let mounted_mixed_tabs = |rt: &Runtime<MixedDir>| -> Vec<usize> {
+        let mut indices: Vec<usize> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| {
+                e.key
+                    .as_deref()
+                    .and_then(|k| k.strip_prefix("t-m"))
+                    .and_then(|rest| rest.parse::<usize>().ok())
+            })
+            .collect();
+        indices.sort_unstable();
+        indices
+    };
+
+    let mut rt = Runtime::new(MixedDir, mixed_view, (320.0, 60.0), Env::new(true, 1.0));
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // Scroll the outer RTL container to bring the inner LTR strip's physical left edge (its LTR
+    // leading start tabs t-m0, t-m1, ...) into the visible window.
+    let list_w = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("mstrip-list"))
+        .expect("mstrip-list")
+        .rect[2];
+    rt.update(move |_, tx| {
+        tx.instant();
+        tx.scroll_to("outer-rtl", (list_w - 320.0).max(0.0), 0.0);
+    });
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let mounted = mounted_mixed_tabs(&rt);
+    assert!(
+        mounted.len() <= 40,
+        "nested LTR strip inside overflowing RTL parent must stay bounded, got {}",
+        mounted.len()
+    );
+    assert!(
+        mounted.contains(&1) && mounted.contains(&2),
+        "LTR strip scrolled to its left edge must mount LTR leading tabs t-m1/t-m2, got {mounted:?}"
+    );
+    assert!(
+        !mounted.contains(&110),
+        "LTR strip scrolled to its left edge must not mount far trailing tab t-m110 as if RTL: {mounted:?}"
+    );
+}
