@@ -534,7 +534,7 @@ impl ParagraphLayout {
         let Some(k) = self.keyed.as_mut() else { return };
         if k.shifts.is_empty() { return; }
         let shifts = std::mem::take(&mut k.shifts);
-        materialize_prefix(Rc::make_mut(&mut self.paragraphs), &shifts);
+        materialize_prefix(Rc::make_mut(&mut self.paragraphs).as_mut_slice(), &shifts);
     }
 
     /// Resolved view of paragraph `index`, applying any pending lazy suffix shift.
