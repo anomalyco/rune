@@ -11,7 +11,7 @@
 use std::error::Error;
 use std::fmt;
 
-use wgpu::{
+use crate::{
     AddressMode, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingResource, BindingType, Color, ColorTargetState, ColorWrites,
     CommandEncoder, Device, Features, FilterMode, FragmentState, LoadOp, MipmapFilterMode,
