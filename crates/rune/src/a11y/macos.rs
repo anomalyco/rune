@@ -1,6 +1,7 @@
-//! NSAccessibility for a window: AccessKit subclasses winit's content view at run time to
-//! answer for its children, focus and hit tests, and `NSApplication` observes
-//! `AXManualAccessibility` and `AXEnhancedUserInterface` for lazy accessibility activation.
+//! NSAccessibility for a window: `RuneView` natively delegates `accessibilityChildren`,
+//! `accessibilityFocusedUIElement`, `accessibilityHitTest:`, and `isAccessibilityElement`
+//! through `MacosA11yViewHandler`, and `NSApplication` observes `AXManualAccessibility` and
+//! `AXEnhancedUserInterface` for lazy accessibility activation.
 
 pub(super) mod state;
 
@@ -29,13 +30,17 @@ pub(crate) fn screen_reader_active() -> bool {
 #[cfg(all(feature = "accessibility", target_os = "macos"))]
 #[allow(unsafe_code)]
 mod native {
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use objc2::MainThreadMarker;
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject};
-    use winit::platform::macos::WindowExtMacOS;
+    use objc2::rc::{Retained, Weak};
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::NSView;
+    use objc2_foundation::{NSArray, NSObject, NSPoint};
+    use winit::platform::macos::{MacosA11yQuery, MacosA11yViewHandler, WindowExtMacOS};
 
     use super::super::{Actions, Activation, Shared};
     use super::{app, state};
@@ -52,8 +57,64 @@ mod native {
         }
     }
 
+    struct AdapterState {
+        adapter: rune_a11y::macos::Adapter,
+        activation: MacActivation,
+    }
+
+    struct RuneViewA11yHandler {
+        state: Rc<RefCell<AdapterState>>,
+    }
+
+    impl RuneViewA11yHandler {
+        fn begin_query(&self) -> Option<rune_a11y::macos::QueryContext> {
+            let Ok(mut state) = self.state.try_borrow_mut() else {
+                return None;
+            };
+            let state = &mut *state;
+            state.adapter.begin_ax_query(&mut state.activation)
+        }
+    }
+
+    impl MacosA11yViewHandler for RuneViewA11yHandler {
+        fn accessibility_children(
+            &self,
+            _view: &NSView,
+        ) -> MacosA11yQuery<Retained<NSArray<NSObject>>> {
+            let Some(query) = self.begin_query() else {
+                return MacosA11yQuery::FallbackToSuper;
+            };
+            MacosA11yQuery::Handled(Some(query.view_children()))
+        }
+
+        fn accessibility_focused_ui_element(
+            &self,
+            _view: &NSView,
+        ) -> MacosA11yQuery<Retained<NSObject>> {
+            let Some(query) = self.begin_query() else {
+                return MacosA11yQuery::FallbackToSuper;
+            };
+            MacosA11yQuery::Handled(query.focus())
+        }
+
+        fn accessibility_hit_test(
+            &self,
+            view: &NSView,
+            point: NSPoint,
+        ) -> MacosA11yQuery<Retained<NSObject>> {
+            let Some(query) = self.begin_query() else {
+                return MacosA11yQuery::FallbackToSuper;
+            };
+            // Both `self.state` RefCell borrow and `SharedA11yTree` lock are released before
+            // `query.hit_test` runs AppKit coordinate conversion on `view`.
+            MacosA11yQuery::Handled(query.hit_test(view, point))
+        }
+    }
+
     pub(in super::super) struct Adapter {
-        adapter: rune_a11y::macos::SubclassingAdapter,
+        state: Rc<RefCell<AdapterState>>,
+        view: Weak<NSView>,
+        handler_token: u64,
         shared: Arc<Shared>,
         direct_view_active: Arc<AtomicBool>,
         workspace_options_dirty: Arc<AtomicBool>,
@@ -70,21 +131,8 @@ mod native {
         ) -> Option<Self> {
             let mtm = MainThreadMarker::new()?;
             let ns_view = window.ns_view(mtm)?;
-            let view = Retained::as_ptr(&ns_view).cast_mut().cast();
-            // AccessKit can't subclass a view key-value observing already subclassed (it would
-            // panic): such a view keeps no tree, and says so.
-            // SAFETY: `view` is winit's live NSView; `class` takes no arguments.
-            let (reported, actual): (&AnyClass, &AnyClass) = unsafe {
-                let object = &*(view as *const AnyObject);
-                (objc2::msg_send![object, class], object.class())
-            };
-            if !std::ptr::eq(reported, actual) {
-                eprintln!(
-                    "rune: accessibility unavailable for a window: its view is already observed ({})",
-                    actual.name().to_string_lossy()
-                );
-                return None;
-            }
+            let view_ptr = Retained::as_ptr(&ns_view).cast_mut().cast();
+            let view = Weak::from_retained(&ns_view);
             app::install();
             let shared = activation.0.clone();
             let (registration, direct_view_active) = app::register_window(&shared);
@@ -97,12 +145,20 @@ mod native {
                 inner: activation,
                 direct_view_active: Arc::clone(&direct_view_active),
             };
-            // SAFETY: `view` is a valid NSView that outlives the adapter (the window owns it, and
-            // hosts drop the adapter before the window).
-            let adapter =
-                unsafe { rune_a11y::macos::SubclassingAdapter::new(view, mac_activation, actions) };
+            // SAFETY: `view_ptr` is a valid `NSView` that outlives the adapter (the window owns it,
+            // and hosts drop the adapter before the window).
+            let core_adapter = unsafe { rune_a11y::macos::Adapter::new(view_ptr, false, actions) };
+            let state = Rc::new(RefCell::new(AdapterState {
+                adapter: core_adapter,
+                activation: mac_activation,
+            }));
+            let handler: Rc<dyn MacosA11yViewHandler> =
+                Rc::new(RuneViewA11yHandler { state: Rc::clone(&state) });
+            let handler_token = window.set_a11y_view_handler(Some(handler))?;
             Some(Adapter {
-                adapter,
+                state,
+                view,
+                handler_token,
                 shared,
                 direct_view_active,
                 workspace_options_dirty,
@@ -111,7 +167,20 @@ mod native {
                 registration,
             })
         }
+    }
 
+    impl Drop for Adapter {
+        fn drop(&mut self) {
+            if let Some(view) = self.view.load() {
+                winit::platform::macos::clear_a11y_view_handler(&view, self.handler_token);
+            }
+            let dropped = self
+                .state
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut s| s.adapter.take_active_context());
+            drop(dropped);
+        }
     }
 
     impl super::super::tree::TreeCommitTarget for Adapter {
@@ -119,37 +188,52 @@ mod native {
             &mut self,
             shared: &mut rune_a11y::SharedA11yTree,
             apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
-            apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+            apply_diff: &mut dyn FnMut(
+                &mut rune_a11y::A11yTree,
+                &mut dyn rune_a11y::BridgeChangeHandler,
+            ),
         ) {
-            if let Some(events) = self
+            let events = self
+                .state
+                .borrow_mut()
                 .adapter
-                .commit_shared_full(shared, apply_reset, apply_diff)
-            {
-                rune_a11y::macos::SubclassingAdapter::raise_events(events);
+                .commit_shared_full(shared, apply_reset, apply_diff);
+            if let Some(events) = events {
+                rune_a11y::macos::Adapter::raise_events(events);
             }
         }
 
         fn commit_delta(
             &mut self,
             shared: &mut rune_a11y::SharedA11yTree,
-            apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+            apply: &mut dyn FnMut(
+                &mut rune_a11y::A11yTree,
+                &mut dyn rune_a11y::BridgeChangeHandler,
+            ),
         ) {
-            if let Some(events) = self.adapter.commit_shared_delta(shared, apply) {
-                rune_a11y::macos::SubclassingAdapter::raise_events(events);
+            let events = self
+                .state
+                .borrow_mut()
+                .adapter
+                .commit_shared_delta(shared, apply);
+            if let Some(events) = events {
+                rune_a11y::macos::Adapter::raise_events(events);
             }
         }
     }
 
     impl Adapter {
-
         pub(in super::super) fn focus(&mut self, focused: bool) {
-            if let Some(events) = self.adapter.update_view_focus_state(focused) {
-                rune_a11y::macos::SubclassingAdapter::raise_events(events);
+            let events = self.state.borrow_mut().adapter.update_view_focus_state(focused);
+            if let Some(events) = events {
+                rune_a11y::macos::Adapter::raise_events(events);
             }
         }
 
         pub(in super::super) fn ensure_active(&mut self) {
-            let _transitioned = self.adapter.activate_placeholder();
+            if let Ok(mut state) = self.state.try_borrow_mut() {
+                let _transitioned = state.adapter.activate_placeholder();
+            }
             let now = crate::time::now();
             if self.workspace_options_dirty.swap(false, Ordering::AcqRel) {
                 let _ = state::step_direct_view_lease(
@@ -172,7 +256,12 @@ mod native {
                 &mut self.lease,
                 state::DirectViewEvent::Disarmed,
             );
-            let _was_active = self.adapter.deactivate();
+            let dropped = self
+                .state
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut s| s.adapter.take_active_context());
+            drop(dropped);
         }
 
         pub(in super::super) fn idle_deadline(&self) -> Option<crate::time::Instant> {
@@ -192,11 +281,21 @@ mod native {
                 &self.direct_view_active,
                 &self.shared,
                 now,
-                || self.adapter.last_ax_query_elapsed(),
+                || {
+                    self.state
+                        .try_borrow()
+                        .ok()
+                        .and_then(|s| s.adapter.last_ax_query_elapsed())
+                },
                 app::workspace_at_active,
             );
             if outcome == state::LeaseTickOutcome::Deactivated {
-                let _was_active = self.adapter.deactivate();
+                let dropped = self
+                    .state
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut s| s.adapter.take_active_context());
+                drop(dropped);
                 return true;
             }
             false
