@@ -46,7 +46,7 @@ pub(in crate::a11y) fn update_with_revision(
                 if tree.drawn_gen == drawn_gen {
                     return None;
                 }
-                if tree.cache.live_geom_clean(view) {
+                if tree.drawn_gen != 0 && tree.cache.live_geom_clean(view) {
                     live_clean_drawn_gen = Some(drawn_gen);
                 }
             } else if tree
@@ -64,7 +64,7 @@ pub(in crate::a11y) fn update_with_revision(
             // Only scrolled or lazily shaped waiting paragraphs: regular rows keep their bounds in
             // their viewport's content space, so only scroll viewports, sticky subtrees, and long
             // fields' drawn-line containers update, with zero work proportional to tree size.
-            let scrolled_only = !tree.full && !tree.held
+            let scrolled_only = !tree.full && !tree.held && tree.drawn_gen != 0
                 && tree.cache.live_geom_clean(view)
                 && tree.stamp.as_ref().is_some_and(|s| Stamp { scrolls: stamp.scrolls, text_fills: stamp.text_fills, ..s.clone() } == stamp);
             // Pure focus move when no watched input, descendant-targeted truncation tooltip, live
@@ -73,6 +73,7 @@ pub(in crate::a11y) fn update_with_revision(
             let focus_only = !scrolled_only
                 && !tree.full
                 && !tree.held
+                && tree.drawn_gen != 0
                 && !stamp.animating
                 && tree.cache.matches_nodes_gen(view.nodes_gen())
                 && !view.announcement().has_queued()
@@ -96,6 +97,7 @@ pub(in crate::a11y) fn update_with_revision(
         }
         return None;
     }
+    let mut suppressed_bounds = false;
     let result = if scrolled_only {
         #[cfg(test)]
         if let Some(tree) = host.a11y_mut() { tree.last_stats = cache::A11yWalkStats::default(); }
@@ -161,7 +163,7 @@ pub(in crate::a11y) fn update_with_revision(
         let check_sent_all = CHECK_SENT.get();
         #[cfg(not(test))]
         let check_sent_all = false;
-        let nodes = {
+        let (nodes, defer_ok) = {
             let view = host.view();
             let tree = view.a11y()?;
             changed.clear();
@@ -187,6 +189,7 @@ pub(in crate::a11y) fn update_with_revision(
                     for (id, bnode) in text::build_lines_box(view, i, &w) {
                         built.push(walk::BuiltNode {
                             id,
+                            element: None,
                             node: bnode,
                             print: box_print,
                             live_sig: None,
@@ -250,7 +253,23 @@ pub(in crate::a11y) fn update_with_revision(
                     keep
                 });
             }
-            built
+            let defer_bounds = !full && !held && view.non_streaming_motion_active();
+            let defer_ok: Vec<bool> = if defer_bounds {
+                built
+                    .iter()
+                    .map(|b| {
+                        let Some(i) = b.element else { return false };
+                        if !cache.is_bounds_only_element(view, i, &outcome) {
+                            return false;
+                        }
+                        let Some(old) = tree.sent.get(&b.id.0) else { return false };
+                        is_bounds_only_update(&rt_nodes[i], old, b)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (built, defer_ok)
         };
         if hold {
             host.mark_dirty();
@@ -296,7 +315,14 @@ pub(in crate::a11y) fn update_with_revision(
         let mut out = Vec::with_capacity(nodes.len());
         let (mut structure, mut moved) = (false, false);
         sub_stack.clear();
-        for b in nodes {
+        for (idx, b) in nodes.into_iter().enumerate() {
+            if defer_ok.get(idx).copied().unwrap_or(false) {
+                if let Some(old) = tree.sent.get_mut(&b.id.0) {
+                    old.pass = pass;
+                }
+                suppressed_bounds = true;
+                continue;
+            }
             let needs_hash = check_sent_all
                 || (!hash_nids.is_empty() && {
                     let (nid, sub) = split_id(b.id);
@@ -469,6 +495,9 @@ pub(in crate::a11y) fn update_with_revision(
                 }
             }
         }
+        if suppressed_bounds {
+            tree.drawn_gen = 0;
+        }
         tree.changes = Changes { structure, moved };
         tree.revision = revision;
         if full { tree.reset_revision = revision; }
@@ -508,13 +537,41 @@ pub(in crate::a11y) fn update_with_revision(
         }
     }
     #[cfg(test)]
-    check_sent(host.view());
+    check_sent(host.view(), suppressed_bounds);
     Some(result)
+}
+
+/// Whether `b` differs from `old` strictly in bounds and/or transform while all semantic
+/// attributes, children, role, and sub-nodes remain identical.
+fn is_bounds_only_update(n: &crate::runtime::Node, old: &Sent, b: &walk::BuiltNode) -> bool {
+    if b.id == ROOT || b.id == ANNOUNCER || b.id == TOOLTIP {
+        return false;
+    }
+    if old.role() != b.node.role()
+        || old.children() != b.node.children()
+        || (old.bounds() == b.node.bounds() && old.transform() == b.node.transform())
+    {
+        return false;
+    }
+    let collapsed = |r: Option<rune_a11y::Rect>| r.is_some_and(|r| r.x1 <= r.x0 || r.y1 <= r.y0);
+    if collapsed(old.bounds()) || collapsed(b.node.bounds()) {
+        return false;
+    }
+    if old.live_sig() != b.live_sig || !old.same_rare_non_transform(&b.node) {
+        return false;
+    }
+    if !(b.reused_subs || b.text_sub_print == 0) {
+        return false;
+    }
+    if n.scroll.is_some() {
+        return old.matches_node_ignoring_geometry(&b.node);
+    }
+    true
 }
 
 /// Tests: what was sent is what a whole build gives now.
 #[cfg(test)]
-fn check_sent(view: SemanticView<'_>) {
+fn check_sent(view: SemanticView<'_>, suppressed_bounds: bool) {
     if !CHECK_SENT.get() { return; }
     let Some(tree) = view.a11y() else { return };
     assert_eq!(
@@ -541,7 +598,10 @@ fn check_sent(view: SemanticView<'_>) {
     for (id, node) in &whole.nodes {
         let sent = tree.sent.get(&id.0);
         assert!(
-            sent.is_some_and(|s| s.matches_node(node)),
+            sent.is_some_and(|s| {
+                s.matches_node(node)
+                    || (suppressed_bounds && s.matches_node_ignoring_geometry(node))
+            }),
             "node {id:?} changed without its fingerprint"
         );
     }

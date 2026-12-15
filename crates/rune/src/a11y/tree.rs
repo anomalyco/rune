@@ -637,6 +637,7 @@ pub(super) fn dirty_state_for_turn(view: SemanticView<'_>, dragging: bool) -> Di
     let vp = view.viewport();
     let vp_bits = (vp.0.to_bits(), vp.1.to_bits(), view.scale().to_bits());
     let geometry_dirty = view.motion_active()
+        || tree.drawn_gen == 0
         || last.commits != view.commits()
         || last.nodes_gen != view.nodes_gen()
         || last.exiting_len != view.exiting_len()

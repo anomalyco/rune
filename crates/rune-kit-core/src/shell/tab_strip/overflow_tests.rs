@@ -166,3 +166,156 @@ fn end_key_reaches_last_tab_at_large_text_and_scrolls_it_into_view() {
         "last tab {last:?} visible inside {viewport:?}"
     );
 }
+
+#[test]
+fn nested_full_height_vertical_tab_strip_mounts_bounded_band_and_zero_fade_layers() {
+    use rune::{Color, ScrollSpec};
+
+    struct Nested {
+        count: usize,
+        fill: Option<Color>,
+    }
+
+    fn nested_view(s: &Nested, _: &mut Cx<Nested>) -> El {
+        let k = Kit::neutral(true);
+        let tabs = (0..s.count).map(|i| TabItem::new(format!("s{i}"), format!("Session {i}")));
+        let mut strip = TabStrip::<Nested>::new("sessions", TabOrientation::Vertical)
+            .tabs(tabs)
+            .row_height(28.0)
+            .active(Some("s0"));
+        if let Some(fill) = s.fill {
+            strip = strip.fill(fill);
+        }
+        col()
+            .key("outer-scroll")
+            .w(260.0)
+            .h(1040.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(col().key("outer-content").w_full().child(strip.build(&k)))
+    }
+
+    let mut rt = Runtime::new(
+        Nested { count: 232, fill: None },
+        nested_view,
+        (260.0, 1040.0),
+        Env::new(true, 1.0),
+    );
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let mounted_tabs = |rt: &Runtime<Nested>| -> usize {
+        rt.elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("t-s")))
+            .count()
+    };
+    let fade_layers = |rt: &Runtime<Nested>| -> usize {
+        rt.instances
+            .iter()
+            .filter(|i| i.params[1] == rune::render::KIND_LAYER)
+            .count()
+    };
+
+    let list_h = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sessions-list"))
+        .expect("sessions-list")
+        .rect[3];
+    assert!(list_h > 6500.0, "nested full-height strip preserves full content height: {list_h}");
+
+    let count_top = mounted_tabs(&rt);
+    assert!(
+        count_top <= 64,
+        "nested full-height 232-tab strip inside 1040pt window must mount bounded band, got {count_top}"
+    );
+    assert_eq!(
+        fade_layers(&rt),
+        0,
+        "opaque vertical TabStrip must emit zero Kind::Layer fade passes"
+    );
+
+    // Scrolling the outer scroller advances the mounted band to mid-list tabs while staying bounded.
+    rt.update(|_, tx| {
+        tx.instant();
+        tx.scroll_to_y("outer-scroll", 3000.0);
+    });
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    let count_mid = mounted_tabs(&rt);
+    assert!(
+        count_mid <= 64,
+        "scrolled nested 232-tab strip must stay bounded, got {count_mid}"
+    );
+    assert!(
+        rt.elements().iter().any(|e| e.key.as_deref() == Some("t-s100")),
+        "mid-list tab near y=3000 must mount after outer scroll"
+    );
+    assert_eq!(fade_layers(&rt), 0, "scrolled opaque vertical TabStrip emits zero Kind::Layer");
+}
+
+#[test]
+fn opaque_vertical_tab_strip_drives_stationary_scrims_without_kind_layer() {
+    use rune::Color;
+
+    struct Vert {
+        fill: Option<Color>,
+    }
+
+    fn vert_view(s: &Vert, _: &mut Cx<Vert>) -> El {
+        let k = Kit::neutral(true);
+        let tabs = (0..40).map(|i| TabItem::new(format!("v{i}"), format!("Tab {i}")));
+        let mut strip = TabStrip::<Vert>::new("vstrip", TabOrientation::Vertical)
+            .tabs(tabs)
+            .row_height(28.0)
+            .active(Some("v0"));
+        if let Some(fill) = s.fill {
+            strip = strip.fill(fill);
+        }
+        col().w(240.0).h(240.0).child(strip.build(&k))
+    }
+
+    let mut rt = Runtime::new(Vert { fill: None }, vert_view, (240.0, 240.0), Env::new(true, 1.0));
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        rt.instances.iter().filter(|i| i.params[1] == rune::render::KIND_LAYER).count(),
+        0,
+        "opaque vertical TabStrip must not allocate Kind::Layer for scroll fade"
+    );
+    let top_h_at_zero = rt.presented("vstrip-scroll-fade-top").expect("top scrim").0[3];
+    let bot_h_at_zero = rt.presented("vstrip-scroll-fade-bottom").expect("bottom scrim").0[3];
+    assert!(top_h_at_zero < 0.5, "top scrim collapsed at scroll y=0, got {top_h_at_zero}");
+    assert!(bot_h_at_zero > 10.0, "bottom scrim active while overflowing, got {bot_h_at_zero}");
+
+    rt.update(|_, tx| {
+        tx.instant();
+        tx.scroll_to_y("vstrip-scroll", 120.0);
+    });
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    let top_h_mid = rt.presented("vstrip-scroll-fade-top").expect("top scrim").0[3];
+    assert!(top_h_mid > 10.0, "top scrim expands after scrolling down, got {top_h_mid}");
+    assert_eq!(
+        rt.instances.iter().filter(|i| i.params[1] == rune::render::KIND_LAYER).count(),
+        0,
+        "scrolling opaque vertical TabStrip keeps zero Kind::Layer"
+    );
+
+    // Translucent fill falls back to ScrollFade::feather (omits opaque scrim wrappers).
+    let mut translucent = Runtime::new(
+        Vert { fill: Some(Color::srgba(0x14151880)) },
+        vert_view,
+        (240.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    for _ in 0..10 {
+        translucent.frame(1.0 / 60.0);
+    }
+    assert!(translucent.presented("vstrip-scroll-fade-top").is_none());
+    assert!(translucent.presented("vstrip-scroll-fade-bottom").is_none());
+}

@@ -570,3 +570,169 @@ fn part_b2_flex_resize_invalidates_box_clean_and_rehashes_memo_paragraphs() {
         "flex resize 1200 -> 600 must invalidate box_clean and re-hash all 60 paragraphs: {stats:?}"
     );
 }
+
+#[test]
+fn transform_container_roles_establish_local_frames_and_skip_descendants_across_translation() {
+    struct S {
+        lead_w: f32,
+    }
+
+    const ROLES: &[(&str, &str)] = &[
+        ("tablist", "tab"),
+        ("menu", "menuitem"),
+        ("menubar", "menuitem"),
+        ("radiogroup", "radio"),
+        ("table", "row"),
+        ("grid", "row"),
+        ("treegrid", "row"),
+    ];
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut containers = col().key("containers").size(500.0, 500.0);
+        for &(container_role, child_role) in ROLES {
+            let mut c = col()
+                .key(format!("c-{container_role}"))
+                .role(container_role)
+                .label(container_role)
+                .size(400.0, 60.0);
+            for i in 0..8 {
+                c = c.child(
+                    el().key(format!("{container_role}-item-{i}"))
+                        .role(child_role)
+                        .label(format!("{container_role} {i}"))
+                        .size(120.0, 16.0),
+                );
+            }
+            containers = containers.child(c);
+        }
+        row()
+            .key("root")
+            .size(900.0, 600.0)
+            .child(el().key("lead").size(s.lead_w, 600.0))
+            .child(containers)
+    }
+
+    let mut rt = Runtime::new(S { lead_w: 20.0 }, view, (900.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    for &(container_role, _) in ROLES {
+        let key = format!("c-{container_role}");
+        let (_, node) = mirror.by_key(&key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!(
+            node.transform().is_some(),
+            "role {container_role} must establish a local AccessKit transform frame"
+        );
+    }
+
+    // Translate all 7 containers rigidly by +80pt: their 56 children must keep local bounds and skip.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.lead_w = 100.0;
+    });
+    let update = step_and_assert(&mut rt, &mut link, &mut mirror, "rigid translate container roles");
+    for &(container_role, _) in ROLES {
+        for i in 0..8 {
+            let item_key = format!("{container_role}-item-{i}");
+            let (id, _) = mirror.by_key(&item_key).unwrap();
+            assert!(
+                !update.nodes.iter().any(|(nid, _)| *nid == id),
+                "descendant {item_key} must stay local and not re-emit on rigid {container_role} translation"
+            );
+        }
+    }
+}
+
+#[test]
+fn mid_motion_suppresses_bounds_only_churn_and_flushes_settled_bounds_on_rest() {
+    use crate::Spring;
+
+    struct S {
+        sidebar_w: f32,
+        clicks: usize,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut items = col().key("items").size(400.0, 400.0);
+        for i in 0..24 {
+            items = items.child(
+                el().key(format!("btn-{i}"))
+                    .role("button")
+                    .label(format!("Item {i}"))
+                    .size(160.0, 16.0),
+            );
+        }
+        row()
+            .key("root")
+            .size(800.0, 500.0)
+            .child(el().key("sidebar").size(s.sidebar_w, 500.0))
+            .child(
+                col()
+                    .key("main")
+                    .size(500.0, 500.0)
+                    .child(
+                        el().key("action")
+                            .role("button")
+                            .label(format!("Clicks {}", s.clicks))
+                            .size(120.0, 24.0),
+                    )
+                    .child(items),
+            )
+    }
+
+    let mut rt = Runtime::new(S { sidebar_w: 80.0, clicks: 0 }, view, (800.0, 500.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+    let initial_x0 = mirror.by_key("btn-0").unwrap().1.bounds().unwrap().x0;
+
+    // Kick off a spring layout animation (non_streaming_motion_active() == true) and trigger an
+    // urgent semantic label update mid-flight.
+    rt.update(|s, tx| {
+        s.sidebar_w = 240.0;
+        tx.motion(Spring::new(0.35, 0.0));
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().a11y_non_streaming_motion_active());
+
+    rt.update(|s, _| s.clicks = 1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().a11y_non_streaming_motion_active());
+
+    let mid = link.service(&mut rt, "Window").expect("urgent label change emits mid-motion");
+    let action_id = mirror.by_key("action").unwrap().0;
+    assert!(
+        mid.nodes.iter().any(|(id, n)| *id == action_id && n.label() == Some("Clicks 1")),
+        "semantic label change must flush immediately mid-motion"
+    );
+    let btn0_id = mirror.by_key("btn-0").unwrap().0;
+    assert!(
+        !mid.nodes.iter().any(|(id, _)| *id == btn0_id),
+        "bounds-only sibling btn-0 must be suppressed mid-motion: emitted {} nodes",
+        mid.nodes.len()
+    );
+    mirror.apply(mid);
+    assert_eq!(
+        mirror.by_key("btn-0").unwrap().1.bounds().unwrap().x0,
+        initial_x0,
+        "suppressed sibling keeps prior bounds mid-motion"
+    );
+
+    // Once the spring settles, the next update flushes all final settled bounds with full parity.
+    for _ in 0..180 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    assert!(!rt.core().a11y_non_streaming_motion_active());
+    let settled = step_and_assert(&mut rt, &mut link, &mut mirror, "post-motion settle flush");
+    assert!(
+        settled.nodes.iter().any(|(id, _)| *id == btn0_id),
+        "settle flush must emit final bounds for previously suppressed btn-0"
+    );
+    let final_x0 = mirror.by_key("btn-0").unwrap().1.bounds().unwrap().x0;
+    assert!(
+        (final_x0 - (initial_x0 + 160.0)).abs() < 0.5,
+        "settled btn-0 bounds should reflect full +160pt shift: initial={initial_x0}, final={final_x0}"
+    );
+}
