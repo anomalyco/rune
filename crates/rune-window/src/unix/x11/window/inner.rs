@@ -5,6 +5,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use x11rb::connection::Connection;
+use x11rb::errors::ReplyError;
 use x11rb::properties::{WmSizeHints, WmSizeHintsSpecification};
 use x11rb::protocol::sync;
 use x11rb::protocol::xproto::{
@@ -402,32 +403,30 @@ impl X11WindowInner {
         }
     }
 
-    /// Serializes hidden (`Visibility::No`) `_NET_WM_STATE` read-modify-write updates under
-    /// `self.state` so concurrent property changes and `set_visible(true)` cannot race, and bails
-    /// out without replacing the property if reading the existing atoms fails.
-    pub(crate) fn update_unmapped_net_wm_state_locked(
+    /// Serializes `_NET_WM_STATE` property read-modify-write updates under `self.state` so
+    /// concurrent hidden-window, modal, skip-taskbar, and `set_visible(true)` updates cannot race,
+    /// and bails out without replacing the property if reading the existing atoms fails or returns
+    /// a truncated/mismatched reply.
+    pub(crate) fn try_update_net_wm_state_property_locked(
         &self,
         _state: &X11WindowState,
         add: &[xproto::Atom],
         remove: &[xproto::Atom],
-    ) {
+    ) -> Result<(), ReplyError> {
         let xcb = self.xconn.xcb();
         let atoms = self.xconn.atoms();
-        let Ok(cookie) = xcb.get_property(
-            false,
-            self.xwindow,
-            atoms._NET_WM_STATE,
-            xproto::AtomEnum::ATOM,
-            0,
-            1024,
-        ) else {
-            return;
-        };
-        let Ok(reply) = cookie.reply() else {
-            return;
-        };
+        let reply = xcb
+            .get_property(
+                false,
+                self.xwindow,
+                atoms._NET_WM_STATE,
+                xproto::AtomEnum::ATOM,
+                0,
+                1024,
+            )?
+            .reply()?;
         let Some(existing) = parse_net_wm_state_reply(&reply) else {
-            return;
+            return Ok(());
         };
         let updated = sync_unmapped_net_wm_state_atoms(&existing, add, remove);
         xcb.change_property32(
@@ -436,9 +435,19 @@ impl X11WindowInner {
             atoms._NET_WM_STATE,
             xproto::AtomEnum::ATOM,
             &updated,
-        )
-        .ok();
-        xcb.flush().ok();
+        )?
+        .check()?;
+        xcb.flush()?;
+        Ok(())
+    }
+
+    pub(crate) fn update_unmapped_net_wm_state_locked(
+        &self,
+        state: &X11WindowState,
+        add: &[xproto::Atom],
+        remove: &[xproto::Atom],
+    ) {
+        self.try_update_net_wm_state_property_locked(state, add, remove).ok();
     }
 
     pub(crate) fn apply_maximized(&self, maximized: bool) {
