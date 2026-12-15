@@ -26,9 +26,10 @@ copy every patch listed in Rune's [root `Cargo.toml`](../../Cargo.toml) into you
 rune = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 
 [patch.crates-io]
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
+wgpu = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 ```
 
 Rune's other forks — the AccessKit adapters
@@ -57,7 +58,9 @@ build with `--offline` or `--frozen`.
 
 1. Read `git show <rev>:Cargo.toml` and align `rev` and the `[patch.crates-io]` crate list across
    your workspace.
-2. Run `cargo check` and verify zero `Patch ... was not used` warnings.
+2. Run `cargo check` and verify zero `Patch ... was not used` warnings. If Cargo warns that a patch
+   was unused because a newer compatible point release exists on crates.io, pin the lockfile to the
+   patched version with `cargo update -p <crate> --precise <patched-version>`.
 3. On web targets, match `wasm-bindgen-cli` to the locked `wasm-bindgen` version (see
    [`WEB.md`](../../WEB.md)).
 4. Verify in CI with [`scripts/check_rune_pins.py`](../../scripts/check_rune_pins.py):
