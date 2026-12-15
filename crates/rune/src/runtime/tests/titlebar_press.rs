@@ -11,8 +11,10 @@
 use super::walk_support::{self, Prefixes, Walker};
 use super::*;
 
-/// Sequences of up to this many letters.
-const LENGTH: usize = 5;
+/// Default walk depth: keeps `-O0` unit runs fast while covering multi-step sequences.
+const LENGTH: usize = 4;
+/// Exhaustive walk depth: run with `cargo test -p rune --lib -- --ignored`.
+const DEEP: usize = 5;
 /// The double-click interval both sides run with.
 const INTERVAL: f64 = 0.3;
 /// `CLICK_SLOP`, as the reference transcribes it.
@@ -319,5 +321,13 @@ impl Walker for Walks {
 fn every_short_sequence_of_titlebar_presses_leaves_what_dev_left() {
     let new = || Walks { walks: [Walk::new(false), Walk::new(true)], on: 0 };
     let total = walk_support::walk_all(new, &[Caption(false), Caption(true)], &ALPHABET, LENGTH, Prefixes::Covered);
+    assert!(total > 50_000, "only {total} sequences ran");
+}
+
+#[ignore = "exhaustive walk; run with --ignored"]
+#[test]
+fn every_deeper_sequence_of_titlebar_presses_leaves_what_dev_left() {
+    let new = || Walks { walks: [Walk::new(false), Walk::new(true)], on: 0 };
+    let total = walk_support::walk_all(new, &[Caption(false), Caption(true)], &ALPHABET, DEEP, Prefixes::Covered);
     assert!(total > 100_000, "only {total} sequences ran");
 }

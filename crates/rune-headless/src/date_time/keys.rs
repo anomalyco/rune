@@ -4,7 +4,7 @@ use rune::{Direction, Key, KeyEvent, Tx};
 
 use super::machine::{
     DateSegment, DateTimeSegment, SegmentEditEffect, SegmentEditEvent, SegmentEditPhase,
-    TimeSegment, neighbor, seg_key, step_segment_phase,
+    TimeSegment, apply_no_effect, neighbor, seg_key, step_segment_phase,
 };
 use super::picker_state::DatePickerEvent;
 use super::value::DateValue;
@@ -63,6 +63,11 @@ pub(crate) trait SegmentOps {
     /// Whether `text` is this field's segment separator for `seg`.
     fn is_separator(&self, seg: Self::Seg, text: &str) -> bool;
 
+    /// Whether `text` may be swallowed once immediately after auto-advancing into `seg`.
+    fn is_auto_advanced_separator(&self, seg: Self::Seg, text: &str) -> bool {
+        self.is_separator(seg, text)
+    }
+
     /// Digit bounds: `(max_digits, min, max, zero_to_max)`.
     fn digit_bounds(&mut self, seg: Self::Seg) -> Option<(u8, u32, u32, bool)>;
 
@@ -103,10 +108,12 @@ pub(crate) fn handle_segment_key<O: SegmentOps>(
     let rtl = tx.key_direction() == Direction::Rtl;
     match &ev.key {
         Key::Left => {
+            apply_no_effect(ops.phase(), SegmentEditEvent::Settled(seg));
             ops.focus_neighbor(seg, if rtl { 1 } else { -1 }, tx);
             true
         }
         Key::Right => {
+            apply_no_effect(ops.phase(), SegmentEditEvent::Settled(seg));
             ops.focus_neighbor(seg, if rtl { -1 } else { 1 }, tx);
             true
         }
@@ -147,7 +154,18 @@ pub(crate) fn handle_segment_key<O: SegmentOps>(
         }
         Key::Text(txt) => {
             if ops.is_separator(seg, txt) {
-                ops.focus_neighbor(seg, 1, tx);
+                let effects = step_segment_phase(ops.phase(), SegmentEditEvent::Separator(seg));
+                for effect in effects {
+                    if matches!(effect, SegmentEditEffect::AdvanceFocus) {
+                        ops.focus_neighbor(seg, 1, tx);
+                    }
+                }
+                return true;
+            }
+            if ops.is_auto_advanced_separator(seg, txt)
+                && matches!(*ops.phase(), SegmentEditPhase::AutoAdvanced { segment } if segment == seg)
+            {
+                let _ = step_segment_phase(ops.phase(), SegmentEditEvent::Separator(seg));
                 return true;
             }
             if ops.read_only() {

@@ -333,6 +333,10 @@ impl FieldBackend for DateTimeBackend {
             DateTimeSegment::Time(_) => text == ":",
         }
     }
+    fn is_auto_advanced_separator(&self, seg: DateTimeSegment, text: &str) -> bool {
+        self.is_separator(seg, text)
+            || (seg == DateTimeSegment::Time(TimeSegment::Hour) && text == " ")
+    }
     fn digit_bounds(
         &self,
         state: &DateTimeFieldState,
