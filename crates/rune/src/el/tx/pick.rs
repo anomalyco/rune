@@ -481,12 +481,19 @@ impl Tx {
     /// viewport-relative position (`anchor.viewport_relative_start()`) without snapping back to the
     /// top.
     ///
+    /// Returned anchors carry raw row keys (without ancestor path segments, matching
+    /// [`Self::read_anchor`]). When multiple panes or lists in the same window share identical row
+    /// keys, qualify the anchor key with the target list's scope (for example
+    /// `ScrollAnchor::new(format!("{scope}/{}", anchor.key), anchor.local_offset)`) before calling
+    /// [`Tx::scroll_to_anchor`](crate::Tx::scroll_to_anchor) so restoration targets the intended
+    /// pane without moving sibling panes.
+    ///
     /// Covers [`El::virtual_rows`](crate::El::virtual_rows),
     /// [`El::virtual_cols`](crate::El::virtual_cols),
     /// [`El::virtual_grid`](crate::El::virtual_grid), and
     /// [`El::virtualize`](crate::El::virtualize). Element `0` matches [`Self::read_anchor`]
-    /// whenever a visible anchor exists (at full `f64` precision); rows opted out with
-    /// [`El::no_scroll_anchor`](crate::El::no_scroll_anchor) are skipped, and in a 2D
+    /// whenever a visible anchor exists (at full `f64` precision); zero-extent rows and rows opted
+    /// out with [`El::no_scroll_anchor`](crate::El::no_scroll_anchor) are skipped, and in a 2D
     /// `virtual_grid` all anchor-eligible items in each visible row are emitted in order up to
     /// `limit`.
     ///
@@ -546,7 +553,10 @@ impl Tx {
     /// [`Self::read_anchors`] delivering the active state via [`StateAccess`] so non-generic
     /// handlers can read a virtual list's visible scroll anchors without naming `S`.
     ///
-    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    /// Returned [`crate::ScrollAnchor`] values carry raw row keys (see [`Self::read_anchors`] for
+    /// qualifying keys with `"{scope}/{key}"` when restoring across multi-pane views that share
+    /// row keys). Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was
+    /// dropped.
     pub fn read_anchors_erased(
         &mut self,
         list_key: impl Into<String>,

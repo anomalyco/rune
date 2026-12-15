@@ -243,6 +243,10 @@ impl VirtualList {
             if !row_start.is_finite() || row_start >= viewport_limit {
                 break;
             }
+            let row_extent = self.extents.extent_of(r).unwrap_or_else(|| f64::from(self.estimate));
+            if !row_extent.is_finite() || row_extent <= 0.0 {
+                continue;
+            }
             let rel = top + row_start - scroll_offset;
             if !rel.is_finite() || rel >= f64::from(self.viewport) {
                 continue;

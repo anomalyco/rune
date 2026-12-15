@@ -368,34 +368,78 @@ fn virtual_grid_emits_row_items_and_restores_unmounted_fallback() {
 }
 
 #[test]
-fn horizontal_virtual_cols_returns_ordered_visible_column_anchors() {
-    #[derive(Default)]
+fn skips_zero_extent_rows_so_invisible_rows_do_not_consume_limit() {
+    let mut state = ListState::uniform(12, 60.0, 200.0);
+    // Interleave zero-height rows at indices 1, 2, and 4 among visible 60 pt rows:
+    //   row-0: [0, 60], row-1/row-2: [60, 60] (0 pt), row-3: [60, 120],
+    //   row-4: [120, 120] (0 pt), row-5: [120, 180], row-6: [180, 240].
+    state.heights[1] = 0.0;
+    state.heights[2] = 0.0;
+    state.heights[4] = 0.0;
+    let mut rt = Runtime::new(state, list_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 20.0));
+    rt.frame(0.0);
+
+    // limit = 3 must return the 3 genuinely visible rows, never consuming slots on 0-height rows.
+    assert_eq!(
+        read_anchors_now(&mut rt, "rows", 3),
+        vec![
+            ScrollAnchor::from_viewport_offset("row-0", -20.0),
+            ScrollAnchor::from_viewport_offset("row-3", 40.0),
+            ScrollAnchor::from_viewport_offset("row-5", 100.0),
+        ],
+    );
+    // Leading 0-height rows at the viewport start (scroll = 60) are skipped too (matching read_anchor).
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 60.0));
+    rt.frame(0.0);
+    assert_eq!(
+        read_anchors_now(&mut rt, "rows", 3),
+        vec![
+            ScrollAnchor::from_viewport_offset("row-3", 0.0),
+            ScrollAnchor::from_viewport_offset("row-5", 60.0),
+            ScrollAnchor::from_viewport_offset("row-6", 120.0),
+        ],
+    );
+}
+
+#[test]
+fn horizontal_virtual_cols_returns_ordered_visible_column_anchors_and_restores_fallback() {
     struct Horiz {
+        keys: Vec<String>,
+        version: u64,
         anchors: Vec<ScrollAnchor>,
     }
-    fn horiz_view(_: &Horiz, _: &mut Cx<Horiz>) -> El {
+    fn horiz_view(s: &Horiz, _: &mut Cx<Horiz>) -> El {
         col().size(160.0, 80.0).child(
             row().key("hscroll").size(160.0, 80.0).scroll_x()
                 .child(el().w(20.0).h_full())
                 .child(
-                    row().key("cols").h_full().pl(10.0).gap(5.0).virtual_cols(
-                        40,
-                        50.0,
-                        |_: &Horiz, i| format!("col-{i}").into(),
-                        |_: &Horiz, i| {
-                            let mut c = el().size(50.0, 80.0);
-                            if i == 2 {
-                                c = c.no_scroll_anchor();
-                            }
-                            c
-                        },
-                    ),
+                    row()
+                        .key("cols")
+                        .h_full()
+                        .pl(10.0)
+                        .gap(5.0)
+                        .virtual_rows_version(s.version)
+                        .virtual_cols(
+                            s.keys.len(),
+                            50.0,
+                            |s: &Horiz, i| s.keys[i].as_str().into(),
+                            |s: &Horiz, i| {
+                                let mut c = el().size(50.0, 80.0);
+                                if s.keys[i] == "col-2" {
+                                    c = c.no_scroll_anchor();
+                                }
+                                c
+                            },
+                        ),
                 ),
         )
     }
     // col starts (top=20, pad_left=10, width=50, gap=5):
     //   col-1: [85, 135], col-2: [140, 190] (no_anchor), col-3: [195, 245], col-4: [250, 300].
-    let mut hrt = Runtime::new(Horiz::default(), horiz_view, (160.0, 80.0), Env::new(true, 1.0));
+    let init = Horiz { keys: (0..40).map(|i| format!("col-{i}")).collect(), version: 0, anchors: Vec::new() };
+    let mut hrt = Runtime::new(init, horiz_view, (160.0, 80.0), Env::new(true, 1.0));
     hrt.frame(0.0);
     hrt.update(|_, tx| tx.scroll_to_x("hscroll", 100.0));
     hrt.frame(0.0);
@@ -409,6 +453,30 @@ fn horizontal_virtual_cols_returns_ordered_visible_column_anchors() {
             ScrollAnchor::from_viewport_offset("col-4", 150.0),
         ],
     );
+
+    // Capture far right (col-10 at x=580 -> -20, col-11 at x=635 -> +35), jump back to 0 so
+    // col-11 unmounts, delete col-10, and restore col-11 via tx.scroll_to_anchor.
+    hrt.update(|_, tx| tx.scroll_to_x("hscroll", 600.0));
+    hrt.frame(0.0);
+    hrt.update(|_, tx| tx.read_anchors("cols", 4, |s: &mut Horiz, a, _| s.anchors = a));
+    assert_eq!(hrt.state.anchors[0], ScrollAnchor::from_viewport_offset("col-10", -20.0));
+    let fallback_col = hrt.state.anchors[1].clone();
+    assert_eq!(fallback_col, ScrollAnchor::from_viewport_offset("col-11", 35.0));
+
+    hrt.update(|s, tx| {
+        s.keys.remove(10);
+        s.version += 1;
+        tx.instant();
+        tx.scroll_to_x("hscroll", 0.0);
+    });
+    hrt.frame(0.0);
+    assert!(hrt.presented("col-11").is_none(), "col-11 must be unmounted before restore");
+    hrt.update(move |_, tx| tx.scroll_to_anchor(fallback_col));
+    hrt.frame(0.0);
+    // col-11 shifted to index 10 (x = 30 + 10 * 55 = 580) -> scroll_x = 580 - 35 = 545.
+    assert!((scroll_x(&hrt, "hscroll") - 545.0).abs() < 1e-3, "got {}", scroll_x(&hrt, "hscroll"));
+    let (col_rect, _) = hrt.presented("col-11").expect("col-11 mounted after horizontal restore");
+    assert!((col_rect[0] - 35.0).abs() < 1e-3, "expected col-11 at x=+35.0, got {}", col_rect[0]);
 }
 
 #[test]
@@ -484,6 +552,36 @@ fn scoped_multi_pane_and_read_anchors_erased() {
     assert_eq!(rt.state.erased_b, want_b);
     assert!(wrong_erased_skipped.get());
     assert!(!wrong_generic_called.get());
+
+    // Scoped multi-pane restoration: both panes share identical row keys ("r-0".."r-29").
+    // Scroll pane B far down (r-24 @ -15, r-25 @ +25), reset pane B to 0 so r-25 unmounts,
+    // qualify pane B's fallback anchor with "pane-b/scroll-b/list/{key}", and restore only pane B.
+    rt.update(|_, tx| tx.scroll_to_instant("scroll-b", 0.0, 975.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.read_anchors("pane-b/scroll-b/list", 2, |s: &mut DualState, a, _| s.b = a));
+    let pane_b_fallback = rt.state.b[1].clone();
+    assert_eq!(pane_b_fallback, ScrollAnchor::from_viewport_offset("r-25", 25.0));
+
+    rt.update(|_, tx| tx.scroll_to_instant("scroll-b", 0.0, 0.0));
+    rt.frame(0.0);
+    assert!((scroll_y(&rt, "scroll-b") - 0.0).abs() < 1e-3);
+    let qualified = ScrollAnchor::new(
+        format!("pane-b/scroll-b/list/{}", pane_b_fallback.key()),
+        pane_b_fallback.local_offset(),
+    );
+    rt.update(move |_, tx| tx.scroll_to_anchor(qualified));
+    rt.frame(0.0);
+    assert!((scroll_y(&rt, "scroll-b") - 975.0).abs() < 1e-3, "got {}", scroll_y(&rt, "scroll-b"));
+
+    // Sibling pane A must stay untouched at y = 50.0.
+    rt.update(|_, tx| tx.read_anchors("pane-a/list", 2, |s: &mut DualState, a, _| s.a = a));
+    assert_eq!(
+        rt.state.a,
+        vec![
+            ScrollAnchor::from_viewport_offset("r-1", -10.0),
+            ScrollAnchor::from_viewport_offset("r-2", 30.0),
+        ],
+    );
 }
 
 #[test]

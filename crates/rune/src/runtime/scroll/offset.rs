@@ -155,16 +155,21 @@ impl RuntimeCore {
             any_hand |= r.hand;
             if r.anchor != ScrollKeyAnchor::None {
                 self.materialize_deferred_for_reveal(None, &r.key, None);
-                let Some((i, raw_to)) = self.anchor_offset(&r.key, r.y.unwrap_or(0.0), r.anchor) else { continue };
-                let max = self.scroll.scrolls.get(&self.tree.nodes[i].id).map_or(0.0, |st| st.max);
-                let to = self.snap_offset_target(i, false, raw_to, max);
-                jumps.push((self.tree.nodes[i].id, false, to, r.source, r.hand));
-                anchors.push((jumps.len() - 1, r.key, r.y.unwrap_or(0.0), r.anchor));
+                let Some((i, horiz, raw_to)) = self.anchor_offset(&r.key, r.y.unwrap_or(0.0), r.anchor) else { continue };
                 let id = self.tree.nodes[i].id;
-                self.cancel_glide_reveal_for(id);
-                if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-                    st.drop_slack_away_from_end(to.min(st.max));
-                    st.halt();
+                let max = self.scroll.scrolls.get(&id).map_or(0.0, |st| if horiz { st.x.max } else { st.max });
+                let to = self.snap_offset_target(i, horiz, raw_to, max);
+                jumps.push((id, horiz, to, r.source, r.hand));
+                anchors.push((jumps.len() - 1, r.key, r.y.unwrap_or(0.0), r.anchor));
+                if horiz {
+                    self.interrupt_scroll_coast(Some((id, true)));
+                    if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.x.motion = XMotion::Rest; }
+                } else {
+                    self.cancel_glide_reveal_for(id);
+                    if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                        st.drop_slack_away_from_end(to.min(st.max));
+                        st.halt();
+                    }
                 }
                 continue;
             }
@@ -289,9 +294,10 @@ impl RuntimeCore {
             for v in self.commit.virtuals.values_mut() { v.set_instant_pose_fill(false); }
             self.step_scroll(0.0);
             for (j, key, at, mode) in &anchors {
-                if let Some((vi, raw_to)) = self.anchor_offset(key, *at, *mode) {
-                    let max = self.scroll.scrolls.get(&self.tree.nodes[vi].id).map_or(0.0, |st| st.max);
-                    jumps[*j].2 = self.snap_offset_target(vi, false, raw_to, max);
+                if let Some((vi, horiz, raw_to)) = self.anchor_offset(key, *at, *mode) {
+                    let max = self.scroll.scrolls.get(&self.tree.nodes[vi].id).map_or(0.0, |st| if horiz { st.x.max } else { st.max });
+                    jumps[*j].1 = horiz;
+                    jumps[*j].2 = self.snap_offset_target(vi, horiz, raw_to, max);
                 }
             }
             self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps, &mut hand_moved);
@@ -317,48 +323,6 @@ impl RuntimeCore {
                 self.scroll_cancels_press(id);
             }
         }
-    }
-
-    /// The vertical viewport around the element or `TextHighlight` `key` and the offset that
-    /// anchors it `at` points below the viewport's top (by top edge or device-pixel-snapped
-    /// vertical midpoint), before clamping.
-    /// A virtual row not mounted yet stands where its list's estimates put it: the jump there
-    /// mounts it, and is placed again from its laid-out geometry once it has (`scroll_to_offsets`).
-    fn anchor_offset(&self, key: &str, at: f64, mode: ScrollKeyAnchor) -> Option<(usize, f64)> {
-        let center = mode == ScrollKeyAnchor::CenterSnapped;
-        let found = |scope: Option<&str>, key: &str| {
-            self.live_named(scope, key)
-                .map(|i| {
-                    let y0 = self.tree.nodes[i].target[1];
-                    (i, if center { y0 + self.tree.nodes[i].local.h * 0.5 } else { y0 })
-                })
-                .or_else(|| {
-                    let (i, [_, y0, _, y1]) = if center {
-                        self.highlight_inline_target_in(&self.tree.nodes, scope, key)?
-                    } else {
-                        self.highlight_target_in(&self.tree.nodes, scope, key)?
-                    };
-                    (!self.subtree_exiting(i)).then_some((i, if center { (y0 + y1) * 0.5 } else { y0 }))
-                })
-        };
-        // `"row/mark"`: element or highlight `mark` anywhere inside the element keyed `row`.
-        let target = found(None, key).or_else(|| {
-            key.rmatch_indices('/').find_map(|(at, _)| found(Some(&key[..at]), &key[at + 1..]))
-        });
-        if let Some((i, y)) = target {
-            let v = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.y())?;
-            let origin = self.virtual_layout_origin_between(i, v);
-            let raw = (f64::from(y - self.tree.nodes[v].target[1]) + origin - at).max(0.0);
-            let s = f64::from(self.env.scale).max(1.0);
-            let to = if center { (raw * s).round() / s } else { raw };
-            return Some((v, to));
-        }
-        // A row that isn't mounted stands where the estimates put it; the jump mounts it and
-        // `scroll_to_offsets` places the row or `mark` once it has.
-        let (list, index) = self.resolve_virtual_row(None, key)?;
-        let v = *self.tree.node_index.get(self.tree.path_ids.get(list.scroll_path.as_str())?)?;
-        let mid = if center { list.item_extent_f64(index) * 0.5 } else { 0.0 };
-        Some((v, (list.top + f64::from(list.pad_top) + list.prefix(list.row_of_item(index)) + mid - at).max(0.0)))
     }
 
     /// Picks the target vertical scroll container for a system "scroll to top" gesture (such as
