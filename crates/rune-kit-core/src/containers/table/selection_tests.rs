@@ -296,3 +296,50 @@ fn escape_with_orphaned_cursor_clears_stale_cursor_and_anchor() {
     assert_eq!(rt.state.table.anchor(), None);
     assert!(find_grid(&rt.accessibility_json()).expect("grid").get("activeDescendant").is_none());
 }
+
+#[test]
+fn escape_when_sole_selected_row_removed_clears_stale_selection_cursor_and_anchor() {
+    let mut rt = runtime(App::new(5, false));
+    click_row(&mut rt, "f2", Mods::default());
+    rt.update(|_, tx| tx.focus("table", false));
+    rt.frame(0.0);
+
+    // Live single-selected row is preserved on Escape.
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.table.selected_len(), 1);
+    assert_eq!(rt.state.table.cursor(), Some("f2"));
+    assert_eq!(rt.state.table.anchor(), Some("f2"));
+
+    // Once that sole selected row is removed, Escape purges the orphaned cursor and anchor.
+    rt.update(|s, tx| {
+        s.rows.retain(|id| id != "f2");
+        tx.focus("table", false);
+    });
+    rt.frame(0.0);
+
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.table.selected_len(), 0);
+    assert_eq!(rt.state.table.cursor(), None);
+    assert_eq!(rt.state.table.anchor(), None);
+    assert!(find_grid(&rt.accessibility_json()).expect("grid").get("activeDescendant").is_none());
+}
+
+#[test]
+fn escape_when_table_emptied_clears_stale_selection_cursor_and_anchor() {
+    let mut rt = runtime(App::new(4, false));
+    click_row(&mut rt, "f1", Mods::default());
+    assert_eq!(rt.state.table.cursor(), Some("f1"));
+    assert_eq!(rt.state.table.anchor(), Some("f1"));
+
+    rt.update(|s, tx| {
+        s.rows.clear();
+        tx.focus("table", false);
+    });
+    rt.frame(0.0);
+
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.table.selected_len(), 0);
+    assert_eq!(rt.state.table.cursor(), None);
+    assert_eq!(rt.state.table.anchor(), None);
+    assert!(find_grid(&rt.accessibility_json()).expect("grid").get("activeDescendant").is_none());
+}

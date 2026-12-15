@@ -532,15 +532,13 @@ impl TableState {
 
     /// Applies a key to `len` rows named by `id_at`. Returns `Some(row)` for Return on a row.
     pub(super) fn handle_key(&mut self, ev: &KeyEvent, len: usize, id_at: &IdAt<'_>, tx: &mut Tx) -> KeyOutcome {
-        if len == 0 {
-            return KeyOutcome::Ignored;
-        }
-        let at = self.cursor_row(len, id_at);
         let page = page_size(self.viewport, self.row_height);
         let Some(action) = NavPolicy::list(self.multi).decode(ev, page) else {
             return KeyOutcome::Ignored;
         };
+        let at = self.cursor_row(len, id_at);
         let (target, extend) = match action {
+            NavAction::SelectAll if len == 0 => return KeyOutcome::Ignored,
             NavAction::SelectAll => {
                 self.selected.clear();
                 self.selected.reserve(len);
@@ -556,17 +554,26 @@ impl TableState {
                     None => KeyOutcome::Ignored,
                 };
             }
-            NavAction::Escape if self.multi && self.selected.len() > 1 => {
-                if let Some(r) = at {
-                    self.cursor_hint.set(r);
-                    self.anchor_hint.set(r);
-                    self.select(id_at(r).into_owned());
-                } else {
+            NavAction::Escape => {
+                if at.is_none()
+                    && (self.cursor.is_some()
+                        || (self.anchor.is_some() && self.anchor_row(len, id_at).is_none()))
+                {
                     self.reset_selection();
+                    return KeyOutcome::Handled;
                 }
-                return KeyOutcome::Handled;
+                if self.multi && self.selected.len() > 1 {
+                    if let Some(r) = at {
+                        self.cursor_hint.set(r);
+                        self.anchor_hint.set(r);
+                        self.select(id_at(r).into_owned());
+                    } else {
+                        self.reset_selection();
+                    }
+                    return KeyOutcome::Handled;
+                }
+                return KeyOutcome::Ignored;
             }
-            NavAction::Escape => return KeyOutcome::Ignored,
             NavAction::Move { step, extend } => match step.target(at, len, false) {
                 Some(target) => (target, extend),
                 None => return KeyOutcome::Ignored,
