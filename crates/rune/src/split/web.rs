@@ -1,10 +1,10 @@
 //! Browser `wasm32` bridge for lazy split-chunk loading via `window.__runeSplitLoad`.
 //!
 //! `window.__runeSplitLoad(logical_name)` is emitted by `scripts/web-build.sh --split` (`#6720`)
-//! and backed by `web-chunk-loader.mjs` (`#7574`), which validates `main`'s `rune_build_id`
-//! against `split-manifest.json`'s `build_id` and either resolves with `{ exports, buildId }` (or
-//! a 16-char lowercase hex build ID string) or rejects with a `Stale` error carrying
-//! `{ code: "stale", expected, found }`.
+//! and backed by `web-chunk-loader.mjs` (`#7574`), which sets `window.__runeBuildId`, validates
+//! `main`'s `rune_build_id` against `split-manifest.json`'s `build_id`, and resolves with
+//! `{ exports, buildId }` (or rejects with a `Stale` error carrying
+//! `{ code: "stale", expected, found }`).
 //!
 //! When `window.__runeSplitLoad` is absent (for example on a non-split build), [`ensure_loaded`]
 //! and [`load_chunk`] fail closed with [`SplitError::Compile`]. Any missing, malformed (not 16
@@ -22,7 +22,7 @@ use wasm_bindgen::{JsCast, JsValue};
 
 use super::error::SplitError;
 use super::loader::{
-    CallerId, ChunkState, SplitEffect, SplitLoader, validate_chunk_build_id,
+    CallerId, ChunkState, SplitEffect, SplitLoader, is_valid_build_id, validate_chunk_build_id,
 };
 
 struct WaiterSlot {
@@ -33,8 +33,8 @@ struct WaiterSlot {
 struct WebSplitRuntime {
     start: rune_core::time::Instant,
     /// `Some(id)` when the page shell exposed `window.__runeBuildId` / `window.rune_build_id` (or
-    /// once pinned from the first validated `#7574` chunk load). `None` initially when
-    /// `web-chunk-loader.mjs` verifies `main`'s WASM `rune_build_id` export directly.
+    /// once pinned from the first active validated `#7574` chunk load). `None` initially if
+    /// `web-chunk-loader.mjs` has not published `window.__runeBuildId` yet.
     expected_build_id: Option<Box<str>>,
     loader: SplitLoader,
     waiters: HashMap<CallerId, WaiterSlot>,
@@ -43,12 +43,21 @@ struct WebSplitRuntime {
 impl WebSplitRuntime {
     fn new() -> Self {
         let main_build = read_main_build_id();
-        let initial_loader_id = main_build.as_deref().unwrap_or("");
+        let loader = SplitLoader::new(main_build.as_deref().unwrap_or(""));
         Self {
             start: rune_core::time::now(),
             expected_build_id: main_build,
-            loader: SplitLoader::new(initial_loader_id),
+            loader,
             waiters: HashMap::new(),
+        }
+    }
+
+    fn refresh_main_build_id(&mut self) {
+        if self.expected_build_id.is_none() {
+            if let Some(main_build) = read_main_build_id() {
+                self.loader.set_build_id(main_build.clone());
+                self.expected_build_id = Some(main_build);
+            }
         }
     }
 
@@ -76,10 +85,10 @@ pub fn set_deadline(deadline: Duration) {
 
 /// Directly invokes `window.__runeSplitLoad(logical_name)` (emitted by
 /// `scripts/web-build.sh --split`, `#6720` / `web-chunk-loader.mjs`, `#7574`) and validates the
-/// returned 16-char lowercase hex chunk build ID.
+/// returned 16-char lowercase hex chunk `buildId`.
 ///
 /// Fails closed if `window.__runeSplitLoad` is missing ([`SplitError::Compile`]), or if the
-/// resolved payload omits or returns a malformed/mismatched build ID ([`SplitError::Stale`]).
+/// resolved payload omits or returns a malformed/mismatched `buildId` ([`SplitError::Stale`]).
 pub async fn load_chunk(logical_name: &str) -> Result<Box<str>, SplitError> {
     let expected_build = read_main_build_id();
     invoke_js_load(logical_name, expected_build.as_deref()).await
@@ -90,6 +99,7 @@ pub async fn load_chunk(logical_name: &str) -> Result<Box<str>, SplitError> {
 pub async fn ensure_loaded(logical_name: &'static str) -> Result<(), SplitError> {
     super::hook::check(logical_name).await?;
     let (caller, effects) = with_runtime(|rt| {
+        rt.refresh_main_build_id();
         let caller = rt.loader.next_caller();
         rt.waiters.insert(
             caller,
@@ -156,6 +166,7 @@ fn dispatch_effects(effects: rune_core::machine::Effects<SplitEffect>) {
     let mut to_arm: Vec<(Box<str>, Attempt, f64)> = Vec::new();
 
     with_runtime(|rt| {
+        rt.refresh_main_build_id();
         let expected_build = rt.expected_build_id.clone();
         for effect in effects {
             match effect {
@@ -189,19 +200,26 @@ fn dispatch_effects(effects: rune_core::machine::Effects<SplitEffect>) {
         wasm_bindgen_futures::spawn_local(async move {
             let outcome = invoke_js_load(&chunk, expected_build.as_deref()).await;
             let (timeout_effects, follow_up) = with_runtime(|rt| {
-                // Enforce the deadline against elapsed time BEFORE settling a late fetch
-                // completion (even if the browser timer callback has not fired yet).
+                // Enforce the deadline against elapsed time BEFORE checking whether this attempt
+                // is still active or settling a late fetch completion.
                 let now = rt.now_secs();
                 let timeout_effects = rt.loader.tick(now);
+                let attempt_still_active = matches!(
+                    rt.loader.state(&chunk),
+                    ChunkState::Loading { attempt: active, .. } if active == attempt
+                );
                 let follow_up = match outcome {
-                    Ok(chunk_build) => {
-                        if rt.expected_build_id.is_none() {
+                    Ok(chunk_build) if attempt_still_active => {
+                        rt.refresh_main_build_id();
+                        if rt.expected_build_id.is_none() && is_valid_build_id(&chunk_build) {
                             rt.expected_build_id = Some(chunk_build.clone());
                             rt.loader.set_build_id(chunk_build.clone());
                         }
                         rt.loader.complete(chunk, attempt, chunk_build)
                     }
-                    Err(err) => rt.loader.fail(chunk, attempt, err),
+                    Ok(_) => rune_core::machine::Effects::none(),
+                    Err(err) if attempt_still_active => rt.loader.fail(chunk, attempt, err),
+                    Err(_) => rune_core::machine::Effects::none(),
                 };
                 (timeout_effects, follow_up)
             });
@@ -291,10 +309,11 @@ fn start_js_load(logical_name: &str) -> Result<js_sys::Promise, SplitError> {
         .map_err(|_| SplitError::Compile)
 }
 
-/// Extracts and validates the 16-char lowercase ASCII hex build ID returned by
-/// `window.__runeSplitLoad` (`{ exports, buildId }`, `{ build_id }`, or a bare hex string).
+/// Extracts and validates the 16-char lowercase ASCII hex `buildId` returned by
+/// `window.__runeSplitLoad` (`{ exports, buildId }` from `#7574`'s `web-chunk-loader.mjs`, or a
+/// bare 16-char lowercase hex string).
 ///
-/// Any missing, malformed, or mismatched build ID fails closed with [`SplitError::Stale`].
+/// Any missing, malformed, or mismatched `buildId` fails closed with [`SplitError::Stale`].
 fn extract_build_id(
     val: &JsValue,
     expected_build_id: Option<&str>,

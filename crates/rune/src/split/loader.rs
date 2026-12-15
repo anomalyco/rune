@@ -348,7 +348,10 @@ impl SplitLoader {
             return Effects::none();
         }
 
-        if !self.build_id.is_empty() && found_build_id.as_ref() == self.build_id.as_ref() {
+        if is_valid_build_id(&self.build_id)
+            && is_valid_build_id(&found_build_id)
+            && found_build_id.as_ref() == self.build_id.as_ref()
+        {
             let Some(ChunkPhase::Loading { waiters, .. }) =
                 self.chunks.insert(chunk.clone(), ChunkPhase::Loaded)
             else {

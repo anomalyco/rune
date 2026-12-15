@@ -15,6 +15,9 @@ use super::loader::{
     ensure_loaded, is_valid_build_id, validate_chunk_build_id,
 };
 
+const MAIN_BUILD: &str = "0123456789abcdef";
+const OLD_BUILD: &str = "fedcba9876543210";
+
 struct NoopWake;
 
 impl Wake for NoopWake {
@@ -60,14 +63,14 @@ fn split_error_compact_size_and_display() {
     let net = SplitError::Fetch(0);
     let http = SplitError::Fetch(503);
     let compile = SplitError::Compile;
-    let stale = SplitError::stale("build-a", "build-b");
+    let stale = SplitError::stale(MAIN_BUILD, OLD_BUILD);
     let timeout = SplitError::Timeout;
 
     assert!(net.to_string().contains("network error"));
     assert!(http.to_string().contains("HTTP 503"));
     assert!(compile.to_string().contains("compile"));
-    assert!(stale.to_string().contains("build-a"));
-    assert!(stale.to_string().contains("build-b"));
+    assert!(stale.to_string().contains(MAIN_BUILD));
+    assert!(stale.to_string().contains(OLD_BUILD));
     assert!(timeout.to_string().contains("timed out"));
 
     assert!(net.is_retryable());
@@ -78,18 +81,19 @@ fn split_error_compact_size_and_display() {
 
     let as_err: &dyn std::error::Error = &stale;
     assert!(as_err.source().is_none());
-    assert_eq!(stale.clone(), SplitError::stale("build-a", "build-b"));
+    assert_eq!(stale.clone(), SplitError::stale(MAIN_BUILD, OLD_BUILD));
 }
 
 #[test]
 fn build_id_validation_enforces_16_lowercase_hex_and_fails_closed() {
     assert_eq!(BUILD_ID_LEN, 16);
-    assert!(is_valid_build_id("0123456789abcdef"));
+    assert!(is_valid_build_id(MAIN_BUILD));
     assert!(is_valid_build_id("deadbeefcafebabe"));
     assert!(is_valid_build_id("0000000000000000"));
 
     for bad in [
         "",
+        "bad",
         "not-hex",
         "1234",
         "0123456789ABCDEF",
@@ -103,53 +107,55 @@ fn build_id_validation_enforces_16_lowercase_hex_and_fails_closed() {
             "malformed build_id `{bad}` must be rejected"
         );
         assert_eq!(
-            validate_chunk_build_id(Some("0123456789abcdef"), Some(bad)),
-            Err(SplitError::stale("0123456789abcdef", bad))
+            validate_chunk_build_id(Some(MAIN_BUILD), Some(bad)),
+            Err(SplitError::stale(MAIN_BUILD, bad))
         );
         assert_eq!(
             validate_chunk_build_id(None, Some(bad)),
             Err(SplitError::stale("", bad))
         );
+
+        // Pure SplitLoader also enforces 16-lowercase-hex and rejects matching malformed IDs.
+        let mut malformed_loader = SplitLoader::new(bad);
+        let c = malformed_loader.next_caller();
+        let start = collect_effects(malformed_loader.request(c, "editor", 0.0));
+        let attempt = start_attempt(&start);
+        let res = collect_effects(malformed_loader.complete("editor", attempt, bad));
+        assert_eq!(
+            res,
+            vec![SplitEffect::Resolve {
+                caller: c,
+                chunk: Box::from("editor"),
+                result: Err(SplitError::stale(bad, bad)),
+            }],
+            "SplitLoader must reject matching malformed build_id `{bad}` as Stale"
+        );
+        assert_eq!(malformed_loader.state("editor"), ChunkState::Unloaded);
     }
 
     assert_eq!(
-        validate_chunk_build_id(Some("0123456789abcdef"), None),
-        Err(SplitError::stale("0123456789abcdef", ""))
+        validate_chunk_build_id(Some(MAIN_BUILD), None),
+        Err(SplitError::stale(MAIN_BUILD, ""))
     );
     assert_eq!(
         validate_chunk_build_id(None, None),
         Err(SplitError::stale("", ""))
     );
     assert_eq!(
-        validate_chunk_build_id(Some("not-hex"), Some("0123456789abcdef")),
-        Err(SplitError::stale("not-hex", "0123456789abcdef"))
+        validate_chunk_build_id(Some("not-hex"), Some(MAIN_BUILD)),
+        Err(SplitError::stale("not-hex", MAIN_BUILD))
     );
     assert_eq!(
-        validate_chunk_build_id(Some("0123456789abcdef"), Some("fedcba9876543210")),
-        Err(SplitError::stale("0123456789abcdef", "fedcba9876543210"))
+        validate_chunk_build_id(Some(MAIN_BUILD), Some(OLD_BUILD)),
+        Err(SplitError::stale(MAIN_BUILD, OLD_BUILD))
     );
     assert_eq!(
-        validate_chunk_build_id(Some("0123456789abcdef"), Some("0123456789abcdef")),
-        Ok(Box::from("0123456789abcdef"))
+        validate_chunk_build_id(Some(MAIN_BUILD), Some(MAIN_BUILD)),
+        Ok(Box::from(MAIN_BUILD))
     );
     assert_eq!(
-        validate_chunk_build_id(None, Some("0123456789abcdef")),
-        Ok(Box::from("0123456789abcdef"))
-    );
-
-    // Pure SplitLoader also fails closed on empty build_id rather than accepting "" == "".
-    let mut empty_loader = SplitLoader::new("");
-    let c = empty_loader.next_caller();
-    let start = collect_effects(empty_loader.request(c, "editor", 0.0));
-    let attempt = start_attempt(&start);
-    let res = collect_effects(empty_loader.complete("editor", attempt, ""));
-    assert_eq!(
-        res,
-        vec![SplitEffect::Resolve {
-            caller: c,
-            chunk: Box::from("editor"),
-            result: Err(SplitError::stale("", "")),
-        }]
+        validate_chunk_build_id(None, Some(MAIN_BUILD)),
+        Ok(Box::from(MAIN_BUILD))
     );
 }
 
@@ -157,22 +163,22 @@ fn build_id_validation_enforces_16_lowercase_hex_and_fails_closed() {
 fn loader_default_and_configurable_deadline() {
     assert_eq!(DEFAULT_SPLIT_DEADLINE, Duration::from_secs(15));
 
-    let mut loader = SplitLoader::new("rev-42");
-    assert_eq!(loader.build_id(), "rev-42");
+    let mut loader = SplitLoader::new(MAIN_BUILD);
+    assert_eq!(loader.build_id(), MAIN_BUILD);
     assert_eq!(loader.deadline(), Duration::from_secs(15));
     assert_eq!(loader.state("editor"), ChunkState::Unloaded);
 
     loader.set_deadline(Duration::from_secs(4));
     assert_eq!(loader.deadline(), Duration::from_secs(4));
 
-    let custom = SplitLoader::new("rev-42").with_deadline(Duration::from_millis(2500));
+    let custom = SplitLoader::new(MAIN_BUILD).with_deadline(Duration::from_millis(2500));
     assert_eq!(custom.deadline(), Duration::from_millis(2500));
-    assert!(format!("{custom:?}").contains("rev-42"));
+    assert!(format!("{custom:?}").contains(MAIN_BUILD));
 }
 
 #[test]
 fn loader_deduplicates_concurrent_callers_onto_single_fetch() {
-    let mut loader = SplitLoader::new("build-2026");
+    let mut loader = SplitLoader::new(MAIN_BUILD);
     let callers: Vec<CallerId> = (0..5).map(|_| loader.next_caller()).collect();
 
     let first = collect_effects(loader.request(callers[0], "editor", 10.0));
@@ -196,7 +202,10 @@ fn loader_deduplicates_concurrent_callers_onto_single_fetch() {
 
     for (idx, &caller) in callers[1..].iter().enumerate() {
         let deduped = collect_effects(loader.request(caller, "editor", 10.5 + idx as f64));
-        assert!(deduped.is_empty(), "concurrent request must not start a duplicate fetch");
+        assert!(
+            deduped.is_empty(),
+            "concurrent request must not start a duplicate fetch"
+        );
     }
 
     assert_eq!(
@@ -210,7 +219,7 @@ fn loader_deduplicates_concurrent_callers_onto_single_fetch() {
     assert_eq!(loader.loaded_count(), 0);
     assert_eq!(loader.next_deadline(), Some(25.0));
 
-    let resolved = collect_effects(loader.complete("editor", attempt, "build-2026"));
+    let resolved = collect_effects(loader.complete("editor", attempt, MAIN_BUILD));
     let expected: Vec<SplitEffect> = callers
         .into_iter()
         .map(|caller| SplitEffect::Resolve {
@@ -229,11 +238,11 @@ fn loader_deduplicates_concurrent_callers_onto_single_fetch() {
 
 #[test]
 fn loader_already_loaded_is_o1_cache_hit() {
-    let mut loader = SplitLoader::new("build-1");
+    let mut loader = SplitLoader::new(MAIN_BUILD);
     let c1 = loader.next_caller();
     let start = collect_effects(loader.request(c1, "charts", 0.0));
     let attempt = start_attempt(&start);
-    let completed = collect_effects(loader.complete("charts", attempt, "build-1"));
+    let completed = collect_effects(loader.complete("charts", attempt, MAIN_BUILD));
     assert_eq!(completed.len(), 1);
 
     let c2 = loader.next_caller();
@@ -251,7 +260,7 @@ fn loader_already_loaded_is_o1_cache_hit() {
 
 #[test]
 fn loader_deadline_expiry_times_out_and_resets_for_retry() {
-    let mut loader = SplitLoader::new("build-1").with_deadline(Duration::from_secs(5));
+    let mut loader = SplitLoader::new(MAIN_BUILD).with_deadline(Duration::from_secs(5));
     let c1 = loader.next_caller();
     let c2 = loader.next_caller();
 
@@ -287,7 +296,7 @@ fn loader_deadline_expiry_times_out_and_resets_for_retry() {
     assert_eq!(loader.state("charts"), ChunkState::Unloaded);
 
     // Late completion for the timed-out attempt must be ignored.
-    assert!(collect_effects(loader.complete("charts", attempt1, "build-1")).is_empty());
+    assert!(collect_effects(loader.complete("charts", attempt1, MAIN_BUILD)).is_empty());
     assert_eq!(loader.state("charts"), ChunkState::Unloaded);
 
     // Subsequent call retries with a fresh attempt token and succeeds.
@@ -295,7 +304,7 @@ fn loader_deadline_expiry_times_out_and_resets_for_retry() {
     let retry = collect_effects(loader.request(c3, "charts", 20.0));
     let attempt2 = start_attempt(&retry);
     assert_ne!(attempt1, attempt2);
-    let ok = collect_effects(loader.complete("charts", attempt2, "build-1"));
+    let ok = collect_effects(loader.complete("charts", attempt2, MAIN_BUILD));
     assert_eq!(
         ok,
         vec![SplitEffect::Resolve {
@@ -309,7 +318,7 @@ fn loader_deadline_expiry_times_out_and_resets_for_retry() {
 
 #[test]
 fn loader_build_id_mismatch_returns_stale_and_resets() {
-    let mut loader = SplitLoader::new("build-new");
+    let mut loader = SplitLoader::new(MAIN_BUILD);
     let c1 = loader.next_caller();
     let c2 = loader.next_caller();
 
@@ -317,8 +326,8 @@ fn loader_build_id_mismatch_returns_stale_and_resets() {
     let attempt = start_attempt(&start);
     assert!(collect_effects(loader.request(c2, "settings", 1.5)).is_empty());
 
-    let stale = collect_effects(loader.complete("settings", attempt, "build-old"));
-    let expected_err = SplitError::stale("build-new", "build-old");
+    let stale = collect_effects(loader.complete("settings", attempt, OLD_BUILD));
+    let expected_err = SplitError::stale(MAIN_BUILD, OLD_BUILD);
     assert_eq!(
         stale,
         vec![
@@ -339,7 +348,7 @@ fn loader_build_id_mismatch_returns_stale_and_resets() {
     let c3 = loader.next_caller();
     let retry = collect_effects(loader.request(c3, "settings", 2.0));
     let attempt2 = start_attempt(&retry);
-    let ok = collect_effects(loader.complete("settings", attempt2, "build-new"));
+    let ok = collect_effects(loader.complete("settings", attempt2, MAIN_BUILD));
     assert_eq!(
         ok,
         vec![SplitEffect::Resolve {
@@ -353,7 +362,7 @@ fn loader_build_id_mismatch_returns_stale_and_resets() {
 
 #[test]
 fn loader_retries_after_transient_fetch_and_compile_failures() {
-    let mut loader = SplitLoader::new("v1");
+    let mut loader = SplitLoader::new(MAIN_BUILD);
 
     for err in [SplitError::Fetch(502), SplitError::Compile] {
         let caller = loader.next_caller();
@@ -374,7 +383,7 @@ fn loader_retries_after_transient_fetch_and_compile_failures() {
     let caller = loader.next_caller();
     let start = collect_effects(loader.request(caller, "pdf", 5.0));
     let attempt = start_attempt(&start);
-    let ok = collect_effects(loader.complete("pdf", attempt, "v1"));
+    let ok = collect_effects(loader.complete("pdf", attempt, MAIN_BUILD));
     assert_eq!(
         ok,
         vec![SplitEffect::Resolve {
@@ -388,7 +397,7 @@ fn loader_retries_after_transient_fetch_and_compile_failures() {
 
 #[test]
 fn loader_ignores_stale_attempt_tokens_and_orders_simultaneous_timeouts() {
-    let mut loader = SplitLoader::new("v1").with_deadline(Duration::from_secs(3));
+    let mut loader = SplitLoader::new(MAIN_BUILD).with_deadline(Duration::from_secs(3));
     let c_beta = loader.next_caller();
     let c_alpha = loader.next_caller();
 
@@ -400,7 +409,7 @@ fn loader_ignores_stale_attempt_tokens_and_orders_simultaneous_timeouts() {
     // Wrong attempt token must not disturb an in-flight chunk.
     let bogus = Attempt(999);
     assert!(collect_effects(loader.fail("beta", bogus, SplitError::Compile)).is_empty());
-    assert!(collect_effects(loader.complete("beta", bogus, "v1")).is_empty());
+    assert!(collect_effects(loader.complete("beta", bogus, MAIN_BUILD)).is_empty());
     assert_eq!(
         loader.state("beta"),
         ChunkState::Loading {
