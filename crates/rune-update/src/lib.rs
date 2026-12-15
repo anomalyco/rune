@@ -40,6 +40,9 @@ pub mod transport;
 #[cfg(feature = "runtime")]
 pub mod trust;
 
+#[cfg(feature = "runtime")]
+pub use crate::trust::{MacCertificate, MacTeamPolicy};
+
 #[cfg(feature = "in-app")]
 pub mod apply;
 #[cfg(feature = "in-app")]

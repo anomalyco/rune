@@ -102,10 +102,10 @@ pub(crate) const STALE_BYTES: usize = 384 << 10;
 
 /// Maximum commit-generation age (commits elapsed without re-use) for unreferenced single-hit
 /// probationary entries (`!is_promoted()`, `Rc::strong_count == 1`) in `layouts` + `paragraphs`.
-/// Entries strictly older than `PROB_MAX_AGE_COMMITS` (`age >= 3`) age out immediately on
+/// Entries strictly older than `PROB_MAX_AGE_COMMITS` (`age >= 2`) age out immediately on
 /// `end_commit()` / `trim_unused()` and recycle into `LayoutPool`, recording their `shape_key`
 /// in `ShapeGhostRing` so cyclic tab revisits promote directly into the protected SLRU.
-pub(crate) const PROB_MAX_AGE_COMMITS: u32 = 2;
+pub(crate) const PROB_MAX_AGE_COMMITS: u32 = 1;
 
 /// Shared entry-byte cap for unreferenced single-hit probationary entries (`!is_promoted()`)
 /// within the `PROB_MAX_AGE_COMMITS` window across `layouts` + `paragraphs` (applied against
@@ -135,7 +135,7 @@ pub(super) struct ShapeGhostRing {
 }
 
 impl ShapeGhostRing {
-    fn sync_gauge(&mut self) {
+    pub(super) fn sync_gauge(&mut self) {
         let ring_bytes = self.ring.capacity().saturating_mul(std::mem::size_of::<u64>());
         let set_bytes = super::hashbrown_map_bytes(self.set.capacity(), std::mem::size_of::<u64>());
         self.lease.set(
@@ -146,7 +146,7 @@ impl ShapeGhostRing {
     }
 
     #[inline]
-    pub(super) fn push(&mut self, shape: u64) {
+    pub(super) fn push_unsynced(&mut self, shape: u64) {
         if shape == 0 || !self.set.insert(shape) {
             return;
         }
@@ -157,6 +157,12 @@ impl ShapeGhostRing {
             self.cursor = (self.cursor + 1) & (SHAPE_GHOST_CAP - 1);
             self.set.remove(&evicted);
         }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn push(&mut self, shape: u64) {
+        self.push_unsynced(shape);
         self.sync_gauge();
     }
 
@@ -179,17 +185,6 @@ impl ShapeGhostRing {
 }
 
 impl<T> Cache<T> {
-    #[inline]
-    pub(super) fn record_ghost_shapes(&mut self, shapes: &[u64]) {
-        if shapes.is_empty() {
-            return;
-        }
-        let ghost = self.ghost.get_or_insert_with(Box::default);
-        for &shape in shapes {
-            ghost.push(shape);
-        }
-    }
-
     #[inline]
     pub(super) fn clear_ghost(&mut self) {
         self.ghost = None;
@@ -660,9 +655,8 @@ pub(super) fn evict_shared_slru(
         collect_slru_items(paragraphs, g, max_age, &mut prot, &mut prob);
         Some(SlruPlan::build(&mut prot, &mut prob, entry_budget, Some(prob_cap)))
     };
-    let mut evicted_shapes: Vec<u64> = Vec::new();
     let mut l_prob = ProbTracker::default();
-    layouts.retain_evicting(shapes, layout_ids, glyph_cache, recycle, |_, e| {
+    layouts.retain_evicting_with_ghost(shapes, layout_ids, glyph_cache, recycle, recycle, |_, e| {
         let keep = if e.used == g || e.value.is_pinned() {
             true
         } else {
@@ -671,18 +665,12 @@ pub(super) fn evict_shared_slru(
         };
         if keep {
             l_prob.record(e, g);
-        } else if recycle && e.shape != 0 {
-            evicted_shapes.push(e.shape);
         }
         keep
     });
-    if recycle {
-        layouts.record_ghost_shapes(&evicted_shapes);
-    }
     l_prob.sync(layouts);
-    let mut evicted_para_shapes: Vec<u64> = Vec::new();
     let mut p_prob = ProbTracker::default();
-    paragraphs.retain_evicting(layouts, layout_ids, glyph_cache, recycle, |_, e| {
+    paragraphs.retain_evicting_with_ghost(layouts, layout_ids, glyph_cache, recycle, recycle, |_, e| {
         let keep = if e.used == g || e.value.is_pinned() {
             true
         } else {
@@ -691,14 +679,9 @@ pub(super) fn evict_shared_slru(
         };
         if keep {
             p_prob.record(e, g);
-        } else if recycle && e.shape != 0 {
-            evicted_para_shapes.push(e.shape);
         }
         keep
     });
-    if recycle {
-        paragraphs.record_ghost_shapes(&evicted_para_shapes);
-    }
     p_prob.sync(paragraphs);
     shrink_oversized_shared(layouts, paragraphs, budget);
 }
