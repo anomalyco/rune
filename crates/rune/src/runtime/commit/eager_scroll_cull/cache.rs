@@ -333,7 +333,7 @@ fn try_incremental_rows(
         let was_pinned = pin_cursor < prev_pins.len() && prev_pins[pin_cursor] == ord_u32;
 
         if row_rebuilt {
-            if !child_row_style_eligible(taffy.style(nodes[start].taffy), list_align) {
+            if !child_row_style_eligible(nodes, taffy, start, end, list_align) {
                 return IncrementalTry::Ineligible;
             }
             let now_pinned =
@@ -367,7 +367,7 @@ fn try_incremental_rows(
         for (ord, span) in rows.iter().enumerate() {
             let start = span.start as usize;
             let end = span.end as usize;
-            if !child_row_style_eligible(taffy.style(nodes[start].taffy), list_align) {
+            if !child_row_style_eligible(nodes, taffy, start, end, list_align) {
                 return IncrementalTry::Ineligible;
             }
             if ord != 0 && row_has_static_pin(nodes, start, end, pin_ctx.web_focus) {
@@ -437,7 +437,7 @@ pub(super) fn resolve_list_rows(
             return None;
         }
         let row_end = subtree_end(nodes, cur);
-        if !child_row_style_eligible(taffy.style(nodes[cur].taffy), list_align) {
+        if !child_row_style_eligible(nodes, taffy, cur, row_end, list_align) {
             return None;
         }
         cur_hash = mix_row_id(cur_hash, nodes[cur].id.0);

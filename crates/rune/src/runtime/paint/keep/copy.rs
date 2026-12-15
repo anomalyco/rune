@@ -717,6 +717,7 @@ impl RuntimeCore {
         let deltas = reclip::RebaseDeltas::new(inst_lo, root_starts, bases, i, i);
         let prev_recs = &k.prev[i..end];
         let dst_recs = &mut k.recs[i..end];
+        debug_assert_eq!(dst_recs.len(), len);
         let prev_extras = &k.prev_rec_extras;
         let cur_extras = &mut k.rec_extras;
         for (dst, &p) in dst_recs.iter_mut().zip(prev_recs) {
