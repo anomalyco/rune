@@ -168,7 +168,7 @@ impl RuntimeCore {
                 continue;
             }
             let Queued {
-                action,
+                mut action,
                 at,
                 input,
                 space_suppressed,
@@ -357,6 +357,13 @@ impl RuntimeCore {
                 && !self.verify_queued_a11y_fence(fence)
             {
                 continue;
+            }
+            match &mut action {
+                Action::Drag(_, d, _)
+                | Action::DragRepeat(_, d, _)
+                | Action::EdgeDrag(_, d)
+                | Action::LongPressDrag(_, d) => d.frame_id = self.frame.active_frame_id(),
+                _ => {}
             }
             let _input = crate::input::time::scope(at);
             if matches!(action, Action::Key { .. } | Action::Physical(..))

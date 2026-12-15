@@ -55,6 +55,8 @@ pub(crate) struct FrameState {
     pub(in crate::runtime) live_size_scratch: commit::live_size::LiveSizeScratch,
     pub(in crate::runtime) live_size_springs: bool,
     pub(in crate::runtime) frame_seq: u64,
+    public_frame_id: u64,
+    active_frame_id: u64,
     pub(in crate::runtime) cache_counts: crate::FrameCacheCounts,
     pub(in crate::runtime) last_damage: crate::runtime::elements::LastDamage,
     last_dt: f64,
@@ -100,6 +102,8 @@ impl FrameState {
             compositor_redraw: false,
             default_ui_prepared: DefaultUiPrepared::None,
             frame_seq: 0,
+            public_frame_id: 0,
+            active_frame_id: 0,
             cache_counts: crate::FrameCacheCounts::default(),
             last_damage: crate::runtime::elements::LastDamage::default(),
             idle_meter: Default::default(),
@@ -134,6 +138,33 @@ impl FrameState {
             #[cfg(feature = "hot")]
             hot: None,
         }
+    }
+
+    /// Begins an outer frame if one is not already active, returning `true` when this call owns
+    /// the outer frame scope and must call [`Self::end_outer_frame`] on exit (including panics).
+    #[inline]
+    pub(in crate::runtime) fn begin_outer_frame(&mut self) -> bool {
+        if self.active_frame_id != 0 {
+            return false;
+        }
+        self.public_frame_id = self.public_frame_id.wrapping_add(1);
+        if self.public_frame_id == 0 {
+            self.public_frame_id = 1;
+        }
+        self.active_frame_id = self.public_frame_id;
+        true
+    }
+
+    /// Ends the outer frame scope started by [`Self::begin_outer_frame`].
+    #[inline]
+    pub(in crate::runtime) fn end_outer_frame(&mut self) {
+        self.active_frame_id = 0;
+    }
+
+    /// Monotonic public frame ID while an outer frame is actively executing, or `0` outside a frame.
+    #[inline]
+    pub(in crate::runtime) fn active_frame_id(&self) -> u64 {
+        self.active_frame_id
     }
 
     pub(crate) fn merge_scene_setup(&mut self, setup: crate::SceneSetup) {

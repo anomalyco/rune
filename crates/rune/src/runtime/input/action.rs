@@ -245,6 +245,7 @@ fn invoke_drag(
     if d.phase == Phase::Move {
         one.commit = one.commit.instant();
     }
+    d.frame_id = one.frame_id;
     (d.data, d.data_xy, d.data_rect) = if d.phase == Phase::Down {
         (0.0, [0.0; 2], [0.0; 4])
     } else {
