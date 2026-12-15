@@ -2,7 +2,7 @@
 //! optional leading icon, title, wrapped description, custom body children, actions, and dismiss
 //! button.
 
-use rune::{El, Icon, Tx, col, el, icon, row, text};
+use rune::{Color, El, Icon, TextStyle, Tx, col, el, icon, row, text};
 
 use crate::{Acts, Kit, glyphs, nonblank};
 
@@ -62,6 +62,9 @@ pub struct Callout {
     leading: Leading,
     title: Option<String>,
     description: Option<String>,
+    description_font: Option<TextStyle>,
+    description_color: Option<Color>,
+    wrap_anywhere: bool,
     children: Vec<El>,
     actions: Vec<El>,
     trailing: Option<El>,
@@ -79,6 +82,9 @@ impl Callout {
             leading: Leading::Default,
             title: None,
             description: None,
+            description_font: None,
+            description_color: None,
+            wrap_anywhere: false,
             children: Vec::new(),
             actions: Vec::new(),
             trailing: None,
@@ -141,6 +147,31 @@ impl Callout {
     /// Sets an optional wrapped description paragraph.
     pub fn description(mut self, d: impl Into<String>) -> Self {
         self.description = Some(d.into());
+        self
+    }
+
+    /// Overrides the typography of [`Self::description`] (defaults to `k.ty.ui`).
+    pub fn description_font(mut self, style: TextStyle) -> Self {
+        self.description_font = Some(style);
+        self
+    }
+
+    /// Alias for [`Self::description_font`]: overrides the typography of [`Self::description`].
+    pub fn description_style(self, style: TextStyle) -> Self {
+        self.description_font(style)
+    }
+
+    /// Overrides the text ink of [`Self::description`] (defaults to `k.c.text_base`).
+    pub fn description_color(mut self, color: Color) -> Self {
+        self.description_color = Some(color);
+        self
+    }
+
+    /// Breaks long unbroken tokens (such as URLs, hashes, or file paths) anywhere in
+    /// [`Self::title`] and [`Self::description`] via [`El::wrap_anywhere`](rune::El::wrap_anywhere)
+    /// while preserving normal word breaks for prose.
+    pub fn wrap_anywhere(mut self) -> Self {
+        self.wrap_anywhere = true;
         self
     }
 
@@ -262,10 +293,16 @@ impl Callout {
 
         let mut body = col().key("body").grow(1.0).shrink().min_w(0.0).gap(4.0);
         if let Some(t) = title {
-            body = body.child(text(t).key("title").font(k.ty.ui_medium).color(title_color).wrap().w_full());
+            let t = text(t).key("title").font(k.ty.ui_medium).color(title_color);
+            let t = if self.wrap_anywhere { t.wrap_anywhere() } else { t.wrap() };
+            body = body.child(t.w_full());
         }
         if let Some(d) = self.description.and_then(nonblank) {
-            body = body.child(text(d).key("description").font(k.ty.ui).color(c.text_base).wrap().w_full());
+            let desc_font = self.description_font.unwrap_or(k.ty.ui);
+            let desc_color = self.description_color.unwrap_or(c.text_base);
+            let d = text(d).key("description").font(desc_font).color(desc_color);
+            let d = if self.wrap_anywhere { d.wrap_anywhere() } else { d.wrap() };
+            body = body.child(d.w_full());
         }
         body = body.children(self.children);
         if !self.actions.is_empty() {
@@ -326,3 +363,7 @@ impl Default for Callout {
         Self::new()
     }
 }
+
+#[cfg(test)]
+#[path = "callout_tests.rs"]
+mod tests;
