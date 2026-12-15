@@ -575,3 +575,57 @@ impl RuntimeCore {
         self.kbd.take_tab_exit()
     }
 }
+
+/// Maps a keyboard event routed into a focused text field to its [`crate::InputCause`].
+pub(super) fn key_input_cause(ev: &KeyEvent, platform: crate::KeyPlatform) -> crate::InputCause {
+    use crate::InputCause;
+    if let Some(c) = ev.control_binding_on(platform) {
+        return match c {
+            'd' | 'h' | 'k' => InputCause::Delete,
+            _ => InputCause::Other,
+        };
+    }
+    if let Some(cmd) = ev.edit_command_on(platform) {
+        return match cmd {
+            'z' if ev.mods.shift => InputCause::Redo,
+            'z' => InputCause::Undo,
+            'y' if platform != crate::KeyPlatform::Mac => InputCause::Redo,
+            'x' => InputCause::Cut,
+            _ => InputCause::Other,
+        };
+    }
+    match &ev.key {
+        crate::edit::Key::Text(_) | crate::edit::Key::Tab => InputCause::Typed,
+        crate::edit::Key::Enter | crate::edit::Key::Right | crate::edit::Key::Down => {
+            InputCause::LineBreak
+        }
+        crate::edit::Key::Backspace | crate::edit::Key::Delete => InputCause::Delete,
+        _ => InputCause::Other,
+    }
+}
+
+/// Maps a sequence of platform [`crate::edit::EditCmd`]s to its [`crate::InputCause`].
+pub(super) fn edit_cmds_cause(cmds: &[crate::edit::EditCmd]) -> crate::InputCause {
+    use crate::InputCause;
+    use crate::edit::EditCmd;
+    for &cmd in cmds {
+        match cmd {
+            EditCmd::DeleteBackward
+            | EditCmd::DeleteForward
+            | EditCmd::DeleteWordBackward
+            | EditCmd::DeleteWordForward
+            | EditCmd::DeleteToBeginningOfLine
+            | EditCmd::DeleteToBeginningOfParagraph
+            | EditCmd::DeleteToEndOfLine
+            | EditCmd::DeleteToEndOfParagraph => return InputCause::Delete,
+            EditCmd::InsertNewline
+            | EditCmd::InsertNewlineIgnoringFieldEditor
+            | EditCmd::InsertLineBreak => return InputCause::LineBreak,
+            EditCmd::InsertTab | EditCmd::InsertBacktab => return InputCause::Typed,
+            EditCmd::Yank => return InputCause::Paste,
+            EditCmd::Transpose => return InputCause::Other,
+            _ => {}
+        }
+    }
+    InputCause::Other
+}

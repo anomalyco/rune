@@ -152,6 +152,7 @@ impl RuntimeCore {
                     let key_platform = self.kbd.key_platform;
                     let ok = self.with_focused(
                         app,
+                        crate::InputCause::Other,
                         |e| {
                             if ro {
                                 e.key_in_read_only_on(&ev, layout.as_ref().map(TextLayout::view), key_platform)
@@ -181,8 +182,10 @@ impl RuntimeCore {
                 }
                 let mut tx = self.transaction(app);
                 let mut changed = false;
+                let cause = if action == EditAction::Undo { crate::InputCause::Undo } else { crate::InputCause::Redo };
                 let _ = self.with_focused(
                     app,
+                    cause,
                     |e| {
                         let before_hist = e.history_len();
                         let before_preedit = e.preedit().is_some();

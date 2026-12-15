@@ -550,7 +550,7 @@ impl RuntimeCore {
         let text = zeroize::Zeroizing::new(text);
         if self.kbd.focus.path() != Some(key) || !self.has_secure_focus() || self.focused_input_read_only() { return; }
         let mut tx = self.transaction(app);
-        let changed = self.with_focused(app, |edit| {
+        let changed = self.with_focused(app, crate::InputCause::Replace, |edit| {
             let len = edit.text.len();
             edit.set_selection(0, len);
             edit.paste(&text)
@@ -607,7 +607,7 @@ impl RuntimeCore {
         }) else { return };
         let mut tx = self.transaction(app);
         if changed {
-            if let Some(cb) = change { cb(app.states(), &mut tx); }
+            if let Some(cb) = change { tx.with_input_cause(crate::InputCause::Replace, |tx| cb(app.states(), tx)); }
             if let Some(edit) = access(app.states()) { edit.mark_edited(); }
             self.commit.dirty = true;
         }
@@ -629,7 +629,7 @@ impl RuntimeCore {
         let Some(expected) = event["expected"].as_str() else { return };
         let mut tx = self.transaction(app);
         let composing_before = self.composing(app);
-        let changed = self.with_focused(app, |edit| {
+        let changed = self.with_focused(app, crate::InputCause::Other, |edit| {
             // Browser edits belong to the snapshot from which its context was mirrored.
             if !edit.text.get(base..).is_some_and(|s| s.starts_with(expected)) { return EditOutcome::default(); }
             if event["kind"] == "edit" || event["kind"] == "preedit" {

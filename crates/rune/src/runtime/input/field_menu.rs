@@ -28,6 +28,18 @@ pub(crate) struct FieldMenu {
 
 impl FieldMenu {
     pub(in crate::runtime) fn path(&self) -> &str { &self.path }
+
+    #[cfg(test)]
+    pub(super) fn test_suggestion(path: &str, word: (usize, usize, &str), suggestion: &str) -> Self {
+        Self {
+            path: path.into(),
+            word: Some((word.0, word.1, word.2.into())),
+            suggestions: vec![suggestion.into()].into_boxed_slice(),
+            toggle: None,
+            languages: None,
+            custom_pick: None,
+        }
+    }
 }
 
 /// A pending fallback field menu delivered to `App::on_field_menu`, awaiting
@@ -467,6 +479,7 @@ impl RuntimeCore {
                 let ro = self.focused_input_read_only();
                 self.with_focused(
                     app,
+                    crate::InputCause::Other,
                     |e| if ro { e.key_in_read_only_on(&ev, layout.as_ref().map(TextLayout::view), key_platform) } else { e.key_in_on(&ev, layout.as_ref().map(TextLayout::view), key_platform) },
                     one,
                 );
@@ -513,6 +526,7 @@ impl RuntimeCore {
                     let (a, b) = (*a, *b);
                     self.with_focused(
                         app,
+                        crate::InputCause::Replace,
                         |e| {
                             e.set_selection(a, b);
                             e.paste(suggestion)

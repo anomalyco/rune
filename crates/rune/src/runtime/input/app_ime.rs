@@ -309,7 +309,7 @@ impl RuntimeCore {
             }
             r
         } else {
-            self.with_focused(app, |e| e.ime(&ev), one)
+            self.with_focused(app, crate::InputCause::ImeCommit, |e| e.ime(&ev), one)
         };
         // The key that confirmed or cancelled a composition comes back up unheard.
         if ran && active { self.kbd.ime_took_key(); }
@@ -532,7 +532,7 @@ impl RuntimeCore {
     fn finish_field_composition_inner(&mut self, app: &mut dyn AppDriver, one: &mut Tx, reset_ime: bool) -> bool {
         if self.focused_input_read_only() || !self.focused_input().is_some_and(|i| i.access.is_some()) || !self.composing(app) { return false; }
         let mut finished = false;
-        self.with_focused(app, |e| { finished = e.finish_composition(); EditOutcome::default() }, one);
+        self.with_focused(app, crate::InputCause::ImeCommit, |e| { finished = e.finish_composition(); EditOutcome::default() }, one);
         if finished {
             self.edit.ime_empty_preedit = false;
             self.kbd.clear_ime_key_up();

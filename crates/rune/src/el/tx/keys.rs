@@ -3,6 +3,43 @@
 
 use crate::Tx;
 
+/// What user or system action caused a text field's
+/// [`El::on_input_change`](crate::El::on_input_change) callback to run.
+///
+/// Read via [`Tx::input_cause`] inside `on_input_change`; returns `None` in every other handler
+/// (including [`El::on_input_selection`](crate::El::on_input_selection),
+/// [`El::on_input_key`](crate::El::on_input_key), [`El::on_key`](crate::El::on_key), and
+/// [`El::on_press`](crate::El::on_press)).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InputCause {
+    /// Ordinary character or text typing from keyboard input (including tab indentation in a
+    /// code block or list).
+    Typed,
+    /// Inserting a newline or line break (`Enter`, `Shift+Enter`, or a newline editing command).
+    LineBreak,
+    /// Deleting text (`Backspace`, `Delete`, word/line/paragraph delete, or `Ctrl+D`/`H`/`K`).
+    Delete,
+    /// Cutting the selection to the clipboard (`Cmd/Ctrl+X`, context menu Cut, or host `cut:`).
+    Cut,
+    /// Pasting from the clipboard (`Cmd/Ctrl+V`, context menu Paste, host `paste:`, or kill-ring
+    /// yank).
+    Paste,
+    /// Dropping dragged text into a field, or removing the moved source range after a drag move.
+    Drop,
+    /// Committing an IME composition (`Ime::Commit` or finalizing an active preedit).
+    ImeCommit,
+    /// Undoing an edit (`Cmd/Ctrl+Z` or host `undo:`).
+    Undo,
+    /// Redoing an edit (`Cmd/Ctrl+Shift+Z`, `Ctrl+Y`, or host `redo:`).
+    Redo,
+    /// Programmatic or system replacement (spellcheck suggestion, accessibility `SetValue` or
+    /// `ReplaceSelectedText`, or browser autofill / password-manager fill).
+    Replace,
+    /// Any other edit source (such as browser DOM mirror edits or platform transpose).
+    Other,
+}
+
 impl Tx {
     /// Whether the key a key handler is seeing is the OS auto-repeat of a held key: true for
     /// each repeat, false for the first press and outside key handlers. One-shot actions
@@ -131,6 +168,33 @@ impl Tx {
     /// start, a cache warm-up) waits, so the input's frame (including any same-frame follow-up
     /// `poll` after handlers) comes without it. False everywhere else.
     pub fn input_waiting(&self) -> bool { self.input_waiting }
+
+    /// Inside [`El::on_input_change`](crate::El::on_input_change), what user or system action
+    /// caused the field's text to change (typing, line break, delete, cut, paste, drop, IME
+    /// commit, undo/redo, or programmatic/system replacement).
+    ///
+    /// Returns `None` outside `on_input_change`—including inside
+    /// [`El::on_input_selection`](crate::El::on_input_selection),
+    /// [`El::on_input_key`](crate::El::on_input_key), [`El::on_key`](crate::El::on_key), and
+    /// [`El::on_press`](crate::El::on_press).
+    pub fn input_cause(&self) -> Option<InputCause> { self.input_cause }
+
+    /// Runs `f` with [`Tx::input_cause`] set to `Some(cause)`, restoring the previous value on
+    /// normal return or unwind.
+    pub(crate) fn with_input_cause<R>(&mut self, cause: InputCause, f: impl FnOnce(&mut Self) -> R) -> R {
+        struct Guard<'a> {
+            tx: &'a mut Tx,
+            prev: Option<InputCause>,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.tx.input_cause = self.prev;
+            }
+        }
+        let prev = self.input_cause.replace(cause);
+        let mut guard = Guard { tx: self, prev };
+        f(guard.tx)
+    }
 
     /// The key of the element that had focus when the event arrived, `None` when nothing had:
     /// in a key handler, when the key arrived; in a press handler, after the press moved focus (a

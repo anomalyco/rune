@@ -40,6 +40,7 @@ pub(crate) use elements::GpuResourcesRead;
 pub(crate) use focus::{FocusAsk, MenuReturnFocusOp, SelectRequest};
 pub(crate) use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
 pub(crate) use keymap::{KeymapSnapshot, KeymapTxOp};
+pub use keys::InputCause;
 pub(crate) use keys::{InputVisualSnapshot, InputVisualSource};
 pub use press::PressActivation;
 pub use scroll::{ScrollFling, ScrollGlide};
@@ -83,6 +84,8 @@ pub struct Tx {
     pub(crate) input_time: Option<crate::time::Instant>,
     /// `Tx::input_waiting`.
     pub(crate) input_waiting: bool,
+    /// `Tx::input_cause`.
+    pub(crate) input_cause: Option<InputCause>,
     pub(crate) physical_key: Option<crate::PhysicalKeyCode>,
     pub(crate) key_base: Option<char>,
     pub(crate) focused: Option<Box<str>>,

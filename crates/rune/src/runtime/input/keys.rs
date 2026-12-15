@@ -365,7 +365,7 @@ impl RuntimeCore {
             })
         {
             let layout = self.focused_layout();
-            return self.with_focused(app, |e| e.key_in_on(ev, layout.as_ref().map(TextLayout::view), key_platform), one);
+            return self.with_focused(app, crate::InputCause::Typed, |e| e.key_in_on(ev, layout.as_ref().map(TextLayout::view), key_platform), one);
         }
         false
     }
@@ -423,6 +423,7 @@ impl RuntimeCore {
             let layout = self.focused_layout();
             if self.with_focused(
                 app,
+                focused::key_input_cause(ev, key_platform),
                 |e| {
                     let view = layout.as_ref().map(TextLayout::view);
                     if read_only { e.key_in_read_only_on(ev, view, key_platform) } else { e.key_in_on(ev, view, key_platform) }
@@ -481,7 +482,7 @@ impl RuntimeCore {
             field_accepted = true;
             edit.paste(content.text())
         };
-        let pasted = !self.focused_input_read_only() && self.with_focused_state(app, into_field, one);
+        let pasted = !self.focused_input_read_only() && self.with_focused_state(app, crate::InputCause::Paste, into_field, one);
         (pasted, field_accepted)
     }
 
@@ -499,7 +500,8 @@ impl RuntimeCore {
             std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
                 .any(|k| self.tree.nodes[k].is_secure())
         });
-        self.with_focused_state(app, |mut state, access, tx| {
+        let cause = if cut { crate::InputCause::Cut } else { crate::InputCause::Other };
+        self.with_focused_state(app, cause, |mut state, access, tx| {
             let (secure, has_selection) = {
                 let Some(edit) = access(state.reborrow()) else { return EditOutcome::default(); };
                 edit.sync_invariants();
@@ -641,6 +643,7 @@ impl RuntimeCore {
         let mut kill = std::mem::take(&mut self.edit.kill_buffer);
         let ok = self.with_focused(
             app,
+            focused::edit_cmds_cause(cmds),
             |e| e.apply_commands(cmds, layout.as_ref().map(TextLayout::view), read_only, Some(&mut kill), page_lines),
             one,
         );
@@ -653,21 +656,22 @@ impl RuntimeCore {
     }
 
     #[inline]
-    pub(crate) fn with_focused(&mut self, app: &mut dyn AppDriver, f: impl FnOnce(&mut crate::edit::TextEdit) -> EditOutcome, tx: &mut Tx) -> bool {
+    pub(crate) fn with_focused(&mut self, app: &mut dyn AppDriver, cause: crate::InputCause, f: impl FnOnce(&mut crate::edit::TextEdit) -> EditOutcome, tx: &mut Tx) -> bool {
         let mut f = Some(f);
-        self.with_focused_state_dyn(app, &mut |state, access, _| access(state).map_or_else(EditOutcome::default, f.take().expect("focused edit runs once")), false, tx)
+        self.with_focused_state_dyn(app, cause, &mut |state, access, _| access(state).map_or_else(EditOutcome::default, f.take().expect("focused edit runs once")), false, tx)
     }
 
     /// [`Self::with_focused`] for an edit that needs the app state (an app's paste hook).
     #[inline]
-    pub(in crate::runtime) fn with_focused_state(&mut self, app: &mut dyn AppDriver, f: impl FnOnce(crate::states::States<'_>, &crate::el::EditFn, &mut Tx) -> EditOutcome, tx: &mut Tx) -> bool {
+    pub(in crate::runtime) fn with_focused_state(&mut self, app: &mut dyn AppDriver, cause: crate::InputCause, f: impl FnOnce(crate::states::States<'_>, &crate::el::EditFn, &mut Tx) -> EditOutcome, tx: &mut Tx) -> bool {
         let mut f = Some(f);
-        self.with_focused_state_dyn(app, &mut |state, access, tx| f.take().expect("focused edit runs once")(state, access, tx), true, tx)
+        self.with_focused_state_dyn(app, cause, &mut |state, access, tx| f.take().expect("focused edit runs once")(state, access, tx), true, tx)
     }
 
     pub(in crate::runtime) fn with_focused_state_dyn_impl(
         &mut self,
         app: &mut dyn AppDriver,
+        cause: crate::InputCause,
         f: &mut dyn FnMut(crate::states::States<'_>, &crate::el::EditFn, &mut Tx) -> EditOutcome,
         app_closure: bool,
         tx: &mut Tx,
@@ -723,7 +727,7 @@ impl RuntimeCore {
                 }
             })
         {
-            change(app.states(), tx);
+            tx.with_input_cause(cause, |tx| change(app.states(), tx));
             if let Some(edit) = access(app.states()) { edit.mark_edited(); }
         }
         let after = access(app.states()).map(|e| (e.caret_stamp(), e.has_any_selection()));

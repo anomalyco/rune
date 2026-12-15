@@ -50,6 +50,9 @@ pub(super) mod touch_machine;
 pub(super) mod user_presence;
 
 #[cfg(test)]
+mod input_cause_tests;
+
+#[cfg(test)]
 mod substitutions_tests;
 
 /// Result of routing a logical key press through handlers and built-in fallbacks.

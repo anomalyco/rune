@@ -726,7 +726,7 @@ pub(crate) fn edit_set_value(
     if host.view().node_index(&path).is_some_and(|i| host.view().is_node_read_only(i)) {
         return false;
     }
-    edit(host, app, path, tx, move |e| {
+    edit(host, app, path, tx, crate::InputCause::Replace, move |e| {
         let len = e.text.len();
         e.set_selection(0, len);
         e.paste(&value)
@@ -743,7 +743,7 @@ pub(crate) fn edit_replace(
     if host.view().node_index(&path).is_some_and(|i| host.view().is_node_read_only(i)) {
         return false;
     }
-    edit(host, app, path, tx, move |e| e.paste(&value))
+    edit(host, app, path, tx, crate::InputCause::Replace, move |e| e.paste(&value))
 }
 
 pub(crate) fn field_select_bytes_impl(input: &crate::el::InputSpec, anchor: usize, focus: usize) -> (usize, usize) {
@@ -765,7 +765,7 @@ pub(crate) fn edit_select(
     b: usize,
     tx: &mut Tx,
 ) -> bool {
-    edit(host, app, path, tx, move |e| {
+    edit(host, app, path, tx, crate::InputCause::Other, move |e| {
         let (a, b) = (e.model_index(a), e.model_index(b));
         e.set_selection(a, b);
         crate::edit::EditOutcome::default()
@@ -779,22 +779,17 @@ fn edit(
     app: &mut dyn AppDriver,
     path: String,
     tx: &mut Tx,
+    cause: crate::InputCause,
     f: impl FnOnce(&mut crate::edit::TextEdit) -> crate::edit::EditOutcome,
 ) -> bool {
     let access = {
         let view = host.view();
-        view.node_index(&path)
-            .and_then(|i| view.nodes()[i].input.as_deref())
-            .and_then(|inp| inp.access.clone())
+        view.node_index(&path).and_then(|i| view.nodes()[i].input.as_deref()?.access.clone())
     };
-    if access.is_some_and(|f| f(app.states()).is_none()) {
-        return false;
-    }
-    if host.view().focus_path() != Some(path.as_str()) {
-        host.set_focus(app, Some(path.clone()), true);
-    }
+    if access.is_some_and(|f| f(app.states()).is_none()) { return false; }
+    if host.view().focus_path() != Some(path.as_str()) { host.set_focus(app, Some(path.clone()), true); }
     host.log_event(|| format!("a11y edit {path}"));
-    host.with_focused(app, f, tx)
+    host.with_focused(app, cause, f, tx)
 }
 
 #[cfg(test)]
