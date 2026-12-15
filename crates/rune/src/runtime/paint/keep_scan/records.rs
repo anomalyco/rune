@@ -8,6 +8,53 @@ use crate::render::{KIND_LAYER, KIND_LAYER_END};
 #[cfg(debug_assertions)]
 use crate::runtime::paint::retained::keep::prev_paint_slices;
 
+#[cold]
+#[inline(never)]
+pub(in crate::runtime::paint::keep) fn classify_unfit_node(n: &Node) -> crate::frame::stage::PaintKeepMissReason {
+    use crate::frame::stage::PaintKeepMissReason;
+    if n.vis.has_surface()
+        || n.vis.pixels.is_some()
+        || n.vis.cold.get().is_some_and(|vc| vc.web_image.is_some())
+    {
+        return PaintKeepMissReason::ImageOrMedia;
+    }
+    if n.vis_flags.cache()
+        || n.vis_flags.raise()
+        || n.scroll_edges.fade_style.has_blur()
+        || n.vis.cold.get().is_some_and(|vc| {
+            vc.backdrop_blur > 0.0
+                || vc.effect.is_some_and(|e| e.backdrop_bounded)
+                || vc.shader.is_some()
+                || vc.mask.is_some()
+                || vc.motion_blur.is_some()
+                || vc.alpha_cast != 0
+        })
+        || n.cold.get().is_some_and(|c| {
+            c.material.is_some() || c.native_view.is_some() || c.retained_layer.is_some()
+        })
+    {
+        return PaintKeepMissReason::EffectOrLayer;
+    }
+    if n.vis.cold.get().is_some_and(|vc| vc.clip_in_scroll || vc.clip_fade_while_moving) {
+        return PaintKeepMissReason::ClipChanged;
+    }
+    if n.static_scale != 1.0 || n.scale_track() {
+        return PaintKeepMissReason::OpacityOrTransform;
+    }
+    if n.input.is_some() || n.ime_cursor() || n.text().is_some() {
+        return PaintKeepMissReason::TextOrSelection;
+    }
+    if n.growth.is_some()
+        || n.cold.get().is_some_and(|c| c.looping.is_some())
+    {
+        return PaintKeepMissReason::MotionActive;
+    }
+    if n.cold.get().is_some_and(|c| c.scroll.is_some() || c.scroll_axes.x() || c.sticky.is_some()) {
+        return PaintKeepMissReason::ScrollShiftBlocked;
+    }
+    PaintKeepMissReason::Other
+}
+
 /// A layer opened by node `owner` at instance `start` folded into its one primitive and took its
 /// marker out: what its subtree recorded after the marker moves down one. Only nodes recorded
 /// after `owner` this paint can have, all below `hi`.

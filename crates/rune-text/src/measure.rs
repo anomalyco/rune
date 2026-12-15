@@ -20,6 +20,7 @@ use super::{TextMeasurer, TextSystem};
 #[cfg(test)]
 use super::{RichLayoutOptions, Span};
 
+pub(crate) mod cache;
 pub(crate) mod ink;
 mod middle;
 mod widths;
@@ -123,6 +124,7 @@ thread_local! {
 /// The underlying font collection stays `Arc`-shared in `SharedDefaultFonts`, so a subsequent
 /// out-of-view measurement rebuilds cheaply without re-parsing font files.
 pub(crate) fn rest() {
+    cache::clear_cache();
     let dropped = MEASURER
         .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
         .ok()
