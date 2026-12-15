@@ -307,6 +307,9 @@ pub(crate) struct Masks {
     fonts: FxHashMap<u64, (parley::fontique::Blob<u8>, Option<u64>)>,
     /// Each icon the atlas was asked for (its `icons` key), by the key a write stores it under.
     icons: FxHashMap<super::IconKey, StableKey>,
+    /// Reusable live-font scratch set for `TextSystem::trim_masks` so repeat `rest()` calls
+    /// perform zero temporary allocations.
+    live_fonts_scratch: FxHashSet<u64>,
     saving: Saving,
 }
 

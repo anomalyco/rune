@@ -73,26 +73,33 @@ impl GlyphCache {
         }
         if self.entries.is_empty() {
             self.entries = Default::default();
+            self.touch_single = Default::default();
+            self.touch_para_groups = Default::default();
+            self.touch_newest = Vec::new();
+            self.touch_single_len = 0;
+            self.touch_para_groups_len = 0;
+            self.touch_newest_len = 0;
         } else {
             let cap = self.entries.len().max(16);
             let target = cap.saturating_add(cap >> 2);
             if self.entries.capacity() > crate::hash_usable_cap(target) {
                 self.entries.shrink_to(target);
             }
-        }
-        let touch_cap = self.entries.len().max(64);
-        let touch_hash_cap = crate::hash_usable_cap(touch_cap);
-        self.touch_single.clear();
-        if self.touch_single.capacity() > touch_hash_cap {
-            self.touch_single.shrink_to(touch_cap);
-        }
-        self.touch_para_groups.clear();
-        if self.touch_para_groups.capacity() > touch_hash_cap {
-            self.touch_para_groups.shrink_to(touch_cap);
-        }
-        self.touch_newest.clear();
-        if self.touch_newest.capacity() > touch_cap {
-            self.touch_newest.shrink_to(touch_cap);
+            let single_cap = self.touch_single_len.max(64);
+            self.touch_single.clear();
+            if self.touch_single.capacity() > crate::hash_usable_cap(single_cap) {
+                self.touch_single.shrink_to(single_cap);
+            }
+            let para_cap = self.touch_para_groups_len.max(64);
+            self.touch_para_groups.clear();
+            if self.touch_para_groups.capacity() > crate::hash_usable_cap(para_cap) {
+                self.touch_para_groups.shrink_to(para_cap);
+            }
+            let newest_cap = self.touch_newest_len.max(64);
+            self.touch_newest.clear();
+            if self.touch_newest.capacity() > newest_cap {
+                self.touch_newest.shrink_to(newest_cap);
+            }
         }
         self.sync_gauge();
     }
@@ -186,6 +193,9 @@ impl GlyphCache {
     /// cached frame are touched so scrolled-off paragraphs still evict.
     pub(crate) fn touch_text_layouts<'a>(&mut self, layouts: impl Iterator<Item = &'a TextLayout>) {
         if self.entries.is_empty() {
+            self.touch_single_len = 0;
+            self.touch_para_groups_len = 0;
+            self.touch_newest_len = 0;
             return;
         }
         let single = &mut self.touch_single;
@@ -223,20 +233,30 @@ impl GlyphCache {
                 TextLayout::Custom(_) => {}
             }
         }
-        if single.is_empty() && para_groups.is_empty() {
+        let single_len = single.len();
+        let para_len = para_groups.len();
+        let newest_len = if para_len == 0 { 0 } else { group_count as usize };
+        if single_len == 0 && para_len == 0 {
+            self.touch_single_len = 0;
+            self.touch_para_groups_len = 0;
+            self.touch_newest_len = 0;
             return;
         }
         let frame = self.frame;
-        if para_groups.is_empty() {
+        if para_len == 0 {
             for (k, e) in &mut self.entries {
                 if single.contains(&k.layout) {
                     e.used = frame;
                 }
             }
             single.clear();
+            self.touch_single_len = single_len;
+            self.touch_para_groups_len = 0;
+            self.touch_newest_len = 0;
+            self.sync_gauge();
             return;
         }
-        newest.resize(group_count as usize, 0);
+        newest.resize(newest_len, 0);
         for (k, e) in &self.entries {
             if let Some(&g) = para_groups.get(&k.layout) {
                 let slot = &mut newest[g as usize];
@@ -253,5 +273,9 @@ impl GlyphCache {
         single.clear();
         para_groups.clear();
         newest.clear();
+        self.touch_single_len = single_len;
+        self.touch_para_groups_len = para_len;
+        self.touch_newest_len = newest_len;
+        self.sync_gauge();
     }
 }

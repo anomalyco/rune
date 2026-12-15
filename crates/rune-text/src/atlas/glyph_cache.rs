@@ -216,6 +216,9 @@ pub struct GlyphCache {
     touch_single: std::collections::HashSet<usize, std::hash::BuildHasherDefault<rune_motion::Fx>>,
     touch_para_groups: HashMap<usize, u32, std::hash::BuildHasherDefault<rune_motion::Fx>>,
     touch_newest: Vec<u64>,
+    touch_single_len: usize,
+    touch_para_groups_len: usize,
+    touch_newest_len: usize,
     /// Lines flattened out of Parley, a running count.
     #[doc(hidden)]
     pub flattened: u64,
@@ -423,7 +426,20 @@ impl GlyphCache {
             .map_or(0, Entry::size)
             .saturating_add(self.spare_ring_bytes)
             .saturating_add(spare_backing);
-        self.bytes.saturating_add(slack).saturating_add(spare)
+        let touch_scratch = self
+            .touch_single
+            .capacity()
+            .saturating_mul(size_of::<usize>() + 1)
+            .saturating_add(
+                self.touch_para_groups
+                    .capacity()
+                    .saturating_mul(size_of::<(usize, u32)>() + 1),
+            )
+            .saturating_add(self.touch_newest.capacity().saturating_mul(size_of::<u64>()));
+        self.bytes
+            .saturating_add(slack)
+            .saturating_add(spare)
+            .saturating_add(touch_scratch)
     }
 
     #[inline]
@@ -498,6 +514,9 @@ impl GlyphCache {
         self.touch_single.clear();
         self.touch_para_groups.clear();
         self.touch_newest.clear();
+        self.touch_single_len = 0;
+        self.touch_para_groups_len = 0;
+        self.touch_newest_len = 0;
         self.bytes = 0;
         self.sync_gauge();
     }
@@ -512,6 +531,9 @@ impl GlyphCache {
         self.touch_single = Default::default();
         self.touch_para_groups = Default::default();
         self.touch_newest = Vec::new();
+        self.touch_single_len = 0;
+        self.touch_para_groups_len = 0;
+        self.touch_newest_len = 0;
         self.bytes = 0;
         self.sync_gauge();
     }

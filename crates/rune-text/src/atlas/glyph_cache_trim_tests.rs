@@ -747,11 +747,10 @@ fn dense_idle_page0_is_preserved_while_sparse_tall_idle_page0_is_compacted() {
 
 #[test]
 fn hash_and_deque_usable_cap_guards_repeat_shrink_to() {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{HashMap, HashSet, VecDeque};
 
-    for cap in [0usize, 1, 2, 3, 4, 7, 8, 14, 15, 16, 20, 28, 32, 56, 64, 112, 128] {
-        let mut map: HashMap<usize, usize> = HashMap::with_capacity(256);
-        let mut set: HashSet<usize> = HashSet::with_capacity(256);
+    fn check_map<K: Eq + std::hash::Hash, V>(cap: usize) {
+        let mut map: HashMap<K, V> = HashMap::with_capacity(256);
         let limit = crate::hash_usable_cap(cap);
         assert!(map.capacity() > limit);
         map.shrink_to(cap);
@@ -760,6 +759,11 @@ fn hash_and_deque_usable_cap_guards_repeat_shrink_to() {
             "HashMap::shrink_to({cap}) left capacity {} > hash_usable_cap({cap}) = {limit}",
             map.capacity()
         );
+    }
+
+    fn check_set<K: Eq + std::hash::Hash>(cap: usize) {
+        let mut set: HashSet<K> = HashSet::with_capacity(256);
+        let limit = crate::hash_usable_cap(cap);
         assert!(set.capacity() > limit);
         set.shrink_to(cap);
         assert!(
@@ -767,20 +771,23 @@ fn hash_and_deque_usable_cap_guards_repeat_shrink_to() {
             "HashSet::shrink_to({cap}) left capacity {} > hash_usable_cap({cap}) = {limit}",
             set.capacity()
         );
+    }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            use std::collections::VecDeque;
-            let mut deque: VecDeque<usize> = VecDeque::with_capacity(256);
-            let dlimit = crate::deque_usable_cap(cap);
-            assert!(deque.capacity() > dlimit);
-            deque.shrink_to(cap);
-            assert!(
-                deque.capacity() <= dlimit,
-                "VecDeque::shrink_to({cap}) left capacity {} > deque_usable_cap({cap}) = {dlimit}",
-                deque.capacity()
-            );
-        }
+    for cap in [0usize, 1, 2, 3, 4, 7, 8, 14, 15, 16, 20, 28, 32, 56, 64, 112, 128] {
+        check_map::<u8, u8>(cap);
+        check_map::<u64, u64>(cap);
+        check_map::<u64, [u64; 8]>(cap);
+        check_set::<u8>(cap);
+        check_set::<u64>(cap);
+        check_set::<[u64; 8]>(cap);
+
+        let mut deque: VecDeque<usize> = VecDeque::with_capacity(256);
+        deque.shrink_to(cap);
+        let cap_after_first = deque.capacity();
+        let ptr_after_first = deque.as_slices().0.as_ptr();
+        deque.shrink_to(cap);
+        assert_eq!(deque.capacity(), cap_after_first);
+        assert_eq!(deque.as_slices().0.as_ptr(), ptr_after_first);
     }
 }
 
@@ -797,7 +804,15 @@ fn touch_text_layouts_reuses_scratch_buffers_across_repeat_rest() {
     let visible = [TextLayout::Single(Rc::clone(&l1)), TextLayout::Single(Rc::clone(&l2))];
 
     ts.begin_frame();
+    let bytes_before_touch = ts.glyph_cache.retained_bytes();
     ts.glyph_cache.touch_text_layouts(visible.iter());
+    assert!(
+        ts.glyph_cache.retained_bytes() > bytes_before_touch,
+        "retained_bytes must account for touch_single scratch capacity"
+    );
+    if procwatch::gauges_enabled() {
+        assert_eq!(ts.glyph_cache.gauge_bytes(), ts.glyph_cache.retained_bytes());
+    }
     ts.glyph_cache.trim(true);
     let cap_after_first = ts.glyph_cache.touch_single.capacity();
     assert!(cap_after_first > 0);
@@ -811,4 +826,7 @@ fn touch_text_layouts_reuses_scratch_buffers_across_repeat_rest() {
         "repeat touch + trim(true) must keep scratch capacity stable with zero reallocations"
     );
     assert_eq!(ts.glyph_cache.len(), 2);
+    if procwatch::gauges_enabled() {
+        assert_eq!(ts.glyph_cache.gauge_bytes(), ts.glyph_cache.retained_bytes());
+    }
 }

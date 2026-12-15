@@ -694,15 +694,14 @@ pub struct TextSystem {
 
 /// Usable element capacity `hashbrown` allocates for `shrink_to(cap)` (`HashMap` / `HashSet`).
 ///
-/// Gating `m.shrink_to(cap)` on `m.capacity() > hash_usable_cap(cap)` keeps repeated idle trims
-/// idempotent with zero reallocations.
+/// For `1..=7`, `hashbrown` uses at most 8 buckets (`7` usable entries) regardless of entry size
+/// (`size_of::<T>() <= 8` vs `> 8`); for `>= 8`, `buckets = (cap * 8 / 7).next_power_of_two()`
+/// with `7/8` load factor. Gating `m.shrink_to(cap)` on `m.capacity() > hash_usable_cap(cap)`
+/// keeps repeated idle trims idempotent with zero reallocations across all entry sizes.
 #[inline]
 pub(crate) const fn hash_usable_cap(cap: usize) -> usize {
     if cap == 0 {
         return 0;
-    }
-    if cap < 4 {
-        return 3;
     }
     if cap < 8 {
         return 7;
@@ -714,19 +713,6 @@ pub(crate) const fn hash_usable_cap(cap: usize) -> usize {
         return usize::MAX;
     };
     (buckets / 8) * 7
-}
-
-/// Usable element capacity `VecDeque` allocates for `shrink_to(cap)`.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-#[inline]
-pub(crate) const fn deque_usable_cap(cap: usize) -> usize {
-    if cap == 0 {
-        return 0;
-    }
-    let Some(c) = cap.checked_next_power_of_two() else {
-        return usize::MAX;
-    };
-    c
 }
 
 #[cfg(all(test, target_os = "macos"))]

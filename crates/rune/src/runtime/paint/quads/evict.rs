@@ -230,6 +230,7 @@ impl TextQuads {
         self.clear_spare_pool();
         self.style_map_scratch = HashMap::default();
         self.piece_color_scratch = Vec::new();
+        self.newest_scratch = HashMap::default();
         self.uncacheable_whole = Vec::new();
         self.uncacheable_whole_next = 0;
         self.glide_entries = 0;
@@ -281,11 +282,13 @@ impl TextQuads {
         }
         self.retain_entries(|s, _| keep_node(s.node));
         if self.glide_entries > 0 || self.entries.keys().any(|s| s.piece > 0) {
-            let mut newest: HashMap<NodeId, u64> = HashMap::default();
+            let mut newest = std::mem::take(&mut self.newest_scratch);
+            newest.clear();
             for (s, e) in &self.entries {
                 let u = newest.entry(s.node).or_insert(e.used);
                 *u = (*u).max(e.used);
             }
+            let observed = newest.len();
             let frame = self.frame;
             self.retain_entries(|s, e| {
                 let superseded = newest.get(&s.node).is_some_and(|&u| e.used < u);
@@ -296,6 +299,18 @@ impl TextQuads {
                     !(stale && (superseded || ((s.piece > 0 || s.phase > 0) && !is_seen(s.node))))
                 }
             });
+            if idle && self.glide_entries == 0 && !self.entries.keys().any(|s| s.piece > 0) {
+                self.newest_scratch = HashMap::default();
+            } else {
+                newest.clear();
+                let keep_cap = observed.saturating_mul(2).max(16);
+                if newest.capacity() > crate::runtime::hash_usable_cap(keep_cap) {
+                    newest.shrink_to(keep_cap);
+                }
+                self.newest_scratch = newest;
+            }
+        } else if idle && self.newest_scratch.capacity() > 0 {
+            self.newest_scratch = HashMap::default();
         }
         let shrink =
             |len: usize, cap: usize| cap > len && (idle || (cap - len).saturating_mul(4) > cap);
@@ -337,6 +352,7 @@ impl TextQuads {
             self.by_layout = HashMap::default();
             self.style_map_scratch = HashMap::default();
             self.piece_color_scratch = Vec::new();
+            self.newest_scratch = HashMap::default();
             self.uncacheable_whole = Vec::new();
             self.uncacheable_whole_next = 0;
         } else {
@@ -367,6 +383,7 @@ impl TextQuads {
             self.clear_spare_pool();
             self.style_map_scratch.clear();
             self.piece_color_scratch.clear();
+            self.newest_scratch.clear();
             self.uncacheable_whole.clear();
             self.uncacheable_whole_next = 0;
             self.glide_entries = 0;

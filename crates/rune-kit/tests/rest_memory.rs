@@ -289,47 +289,40 @@ fn guarded_shrink_to_performs_zero_allocations_on_repeat() {
     let hash_usable_cap = |cap: usize| -> usize {
         if cap == 0 {
             0
-        } else if cap < 4 {
-            3
         } else if cap < 8 {
             7
         } else {
             ((cap * 8 / 7).next_power_of_two() / 8) * 7
         }
     };
-    let deque_usable_cap = |cap: usize| -> usize {
-        if cap == 0 { 0 } else { cap.next_power_of_two() }
-    };
 
     for cap in [0usize, 1, 2, 3, 4, 7, 8, 14, 15, 16, 20, 28, 32, 56, 64, 112] {
-        let mut map: HashMap<usize, usize> = HashMap::with_capacity(256);
-        let mut set: HashSet<usize> = HashSet::with_capacity(256);
+        let mut map_small: HashMap<u8, u8> = HashMap::with_capacity(256);
+        let mut map_mid: HashMap<u64, u64> = HashMap::with_capacity(256);
+        let mut map_large: HashMap<u64, [u64; 8]> = HashMap::with_capacity(256);
+        let mut set_small: HashSet<u8> = HashSet::with_capacity(256);
+        let mut set_large: HashSet<[u64; 8]> = HashSet::with_capacity(256);
         let mut deque: VecDeque<usize> = VecDeque::with_capacity(256);
 
-        if map.capacity() > hash_usable_cap(cap) {
-            map.shrink_to(cap);
-        }
-        if set.capacity() > hash_usable_cap(cap) {
-            set.shrink_to(cap);
-        }
-        if deque.capacity() > deque_usable_cap(cap) {
-            deque.shrink_to(cap);
-        }
+        let bound = hash_usable_cap(cap);
+        if map_small.capacity() > bound { map_small.shrink_to(cap); }
+        if map_mid.capacity() > bound { map_mid.shrink_to(cap); }
+        if map_large.capacity() > bound { map_large.shrink_to(cap); }
+        if set_small.capacity() > bound { set_small.shrink_to(cap); }
+        if set_large.capacity() > bound { set_large.shrink_to(cap); }
+        deque.shrink_to(cap);
 
         let allocs_before = procwatch::alloc::thread_allocations();
-        if map.capacity() > hash_usable_cap(cap) {
-            map.shrink_to(cap);
-        }
-        if set.capacity() > hash_usable_cap(cap) {
-            set.shrink_to(cap);
-        }
-        if deque.capacity() > deque_usable_cap(cap) {
-            deque.shrink_to(cap);
-        }
+        if map_small.capacity() > bound { map_small.shrink_to(cap); }
+        if map_mid.capacity() > bound { map_mid.shrink_to(cap); }
+        if map_large.capacity() > bound { map_large.shrink_to(cap); }
+        if set_small.capacity() > bound { set_small.shrink_to(cap); }
+        if set_large.capacity() > bound { set_large.shrink_to(cap); }
+        deque.shrink_to(cap);
         let allocs_after = procwatch::alloc::thread_allocations();
         assert_eq!(
             allocs_after, allocs_before,
-            "second guarded shrink_to({cap}) must allocate nothing"
+            "second shrink_to({cap}) across map/set/deque must allocate nothing"
         );
     }
 }
