@@ -101,6 +101,7 @@ fn rtl_horizontal_tab_reorder_and_neighbor_shift_directions() {
 #[test]
 fn rtl_horizontal_group_reorder_shifts_and_layered_ghost_direction() {
     struct RtlGroupApp {
+        root_rtl: bool,
         tabs: Vec<String>,
         alpha_range: std::ops::Range<usize>,
         drag: TabDragState,
@@ -127,59 +128,71 @@ fn rtl_horizontal_group_reorder_shifts_and_layered_ghost_direction() {
             });
         let mut layer = Vec::new();
         let built = strip.build_layered(&k, &mut layer);
-        col().size(560.0, 200.0).child(col().w_full().dir(Direction::Rtl).child(built)).children(layer)
+        if s.root_rtl {
+            col().size(560.0, 200.0).dir(Direction::Rtl).child(built).children(layer)
+        } else {
+            col().size(560.0, 200.0).child(col().w_full().dir(Direction::Rtl).child(built)).children(layer)
+        }
     }
 
-    let app = RtlGroupApp {
-        tabs: vec!["t0".into(), "t1".into(), "t2".into()],
-        alpha_range: 0..2,
-        drag: TabDragState::new(),
-        group_reorders: Vec::new(),
-    };
-    let mut rt = Runtime::new(app, view, (560.0, 200.0), Env::new(true, 1.0));
-    settle(&mut rt);
+    for root_rtl in [false, true] {
+        let app = RtlGroupApp {
+            root_rtl,
+            tabs: vec!["t0".into(), "t1".into(), "t2".into()],
+            alpha_range: 0..2,
+            drag: TabDragState::new(),
+            group_reorders: Vec::new(),
+        };
+        let mut rt = Runtime::new(app, view, (560.0, 200.0), Env::new(true, 1.0));
+        settle(&mut rt);
 
-    let gh = rect_of(&rt, "g-alpha");
-    let t0 = rect_of(&rt, "t-t0");
-    let t2 = rect_of(&rt, "t-t2");
-    assert!(gh[0] > t0[0] && t0[0] > t2[0], "RTL group header sits right of its members and trailing tab");
+        let gh = rect_of(&rt, "g-alpha");
+        let t0 = rect_of(&rt, "t-t0");
+        let t2 = rect_of(&rt, "t-t2");
+        assert!(gh[0] > t0[0] && t0[0] > t2[0], "root_rtl={root_rtl}: RTL group header sits right of members and t2");
 
-    let (hx, hy) = (gh[0] + gh[2] * 0.5, gh[1] + gh[3] * 0.5);
-    let target_x = hx - (t2[2] + 6.0);
-    rt.pointer_move(hx, hy);
-    rt.pointer_down(hx, hy);
-    rt.frame(DT);
-    rt.pointer_move(target_x, hy);
-    rt.frame(DT);
+        let (hx, hy) = (gh[0] + gh[2] * 0.5, gh[1] + gh[3] * 0.5);
+        let target_x = hx - (t2[2] + 6.0);
+        rt.pointer_move(hx, hy);
+        rt.pointer_down(hx, hy);
+        rt.frame(DT);
+        rt.pointer_move(target_x, hy);
+        rt.frame(DT);
 
-    assert!(rt.state.drag.header_shift(0, 0, false)[0] < 0.0, "dragged RTL group shifts physically left");
-    assert!(rt.state.drag.tab_shift(2, Some(1), false)[0] > 0.0, "passed ungrouped tab steps physically right");
+        assert!(rt.state.drag.header_shift(0, 0, false)[0] < 0.0, "root_rtl={root_rtl}: dragged RTL group shifts left");
+        assert!(rt.state.drag.tab_shift(2, Some(1), false)[0] > 0.0, "root_rtl={root_rtl}: passed tab steps right");
 
-    // Tear out downward and verify layered ghost lays out RTL (header right of member gm-t0).
-    rt.pointer_move(target_x, hy + 64.0);
-    rt.frame(DT);
-    rt.frame(DT);
-    assert_eq!(rt.state.drag.torn_out_group(), Some("alpha"));
-    let ghost_chip = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("chip-alpha") && e.path.contains("/strip-list-ghost/"))
-        .expect("ghost header chip mounted")
-        .rect;
-    let ghost_m0 = rect_of(&rt, "gm-t0");
-    assert!(
-        ghost_chip[0] > ghost_m0[0],
-        "RTL layered group ghost must place header right of member tab: chip={ghost_chip:?} m0={ghost_m0:?}"
-    );
+        // Tear out downward and verify layered ghost lays out RTL with header aligned to pointer.
+        rt.pointer_move(target_x, hy + 64.0);
+        rt.frame(DT);
+        rt.frame(DT);
+        assert_eq!(rt.state.drag.torn_out_group(), Some("alpha"));
+        let ghost_chip = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("chip-alpha") && e.path.contains("/strip-list-ghost/"))
+            .expect("ghost header chip mounted")
+            .rect;
+        let ghost_m0 = rect_of(&rt, "gm-t0");
+        assert!(
+            ghost_chip[0] > ghost_m0[0],
+            "root_rtl={root_rtl}: RTL layered group ghost must place header right of member tab: chip={ghost_chip:?} m0={ghost_m0:?}"
+        );
+        let ghost_chip_cx = ghost_chip[0] + ghost_chip[2] * 0.5;
+        assert!(
+            (ghost_chip_cx - target_x).abs() < 12.0,
+            "root_rtl={root_rtl}: RTL layered group ghost header must stay aligned to pointer x={target_x}: chip={ghost_chip:?}"
+        );
 
-    // Dock back and release to complete the group reorder past t2.
-    rt.pointer_move(target_x, hy);
-    rt.frame(DT);
-    rt.pointer_up(target_x, hy);
-    settle(&mut rt);
-    assert_eq!(rt.state.tabs, ["t2", "t0", "t1"]);
-    assert_eq!(rt.state.group_reorders.len(), 1);
-    assert_eq!(rt.state.group_reorders[0].to, 1);
+        // Dock back and release to complete the group reorder past t2.
+        rt.pointer_move(target_x, hy);
+        rt.frame(DT);
+        rt.pointer_up(target_x, hy);
+        settle(&mut rt);
+        assert_eq!(rt.state.tabs, ["t2", "t0", "t1"]);
+        assert_eq!(rt.state.group_reorders.len(), 1);
+        assert_eq!(rt.state.group_reorders[0].to, 1);
+    }
 }
 
 #[test]

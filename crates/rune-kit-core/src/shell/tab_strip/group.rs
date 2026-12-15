@@ -433,6 +433,7 @@ pub(super) fn build_ghost(
     let align = if rtl_x { rune::Align::End } else { rune::Align::Start };
     let float = el()
         .key([st.list_key.as_str(), "-ghost"].concat())
+        .dir(Direction::Ltr)
         .child(body)
         .a11y_hidden()
         .anchored([st.list_key.as_str(), "-anchor"].concat(), rune::Side::Bottom, align, -anchor_h)
