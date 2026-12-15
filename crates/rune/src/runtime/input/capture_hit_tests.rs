@@ -155,6 +155,7 @@ fn tx_and_drag_frame_id_agree_within_a_frame_and_advance_monotonically() {
     struct S {
         poll_ids: Vec<u64>,
         any_press_ids: Vec<u64>,
+        between_ids: Vec<u64>,
         drags: Vec<(Phase, u64, u64)>,
     }
 
@@ -179,12 +180,17 @@ fn tx_and_drag_frame_id_agree_within_a_frame_and_advance_monotonically() {
         false
     });
     assert_eq!(rt.transaction().frame_id(), 0, "before first frame()");
+    rt.update(|s, tx| s.between_ids.push(tx.frame_id()));
+    assert_eq!(rt.state.between_ids, [0]);
 
     // Frame 1: initial commit + poll.
     rt.frame(0.0);
-    let f1 = rt.transaction().frame_id();
+    let f1 = rt.state.poll_ids[0];
     assert_eq!(f1, 1);
     assert_eq!(rt.state.poll_ids, [f1]);
+    assert_eq!(rt.transaction().frame_id(), 0, "outside frame after Frame 1");
+    rt.update(|s, tx| s.between_ids.push(tx.frame_id()));
+    assert_eq!(rt.state.between_ids, [0, 0]);
 
     // Queue Down + multiple Move events before Frame 2: poll, on_any_press, and every
     // on_drag callback dispatched in Frame 2 must observe the exact same frame_id == 2.
@@ -193,7 +199,7 @@ fn tx_and_drag_frame_id_agree_within_a_frame_and_advance_monotonically() {
     rt.pointer_move(50.0, 25.0);
     rt.pointer_move(70.0, 30.0);
     rt.frame(1.0 / 60.0);
-    let f2 = rt.transaction().frame_id();
+    let f2 = rt.state.any_press_ids[0];
     assert!(f2 > f1, "frame_id must advance strictly monotonically: {f1} -> {f2}");
     assert_eq!(f2, 2);
     assert_eq!(rt.state.any_press_ids, [f2]);
@@ -214,6 +220,9 @@ fn tx_and_drag_frame_id_agree_within_a_frame_and_advance_monotonically() {
         "poll inside Frame 2 must observe {f2}, got {:?}",
         rt.state.poll_ids
     );
+    assert_eq!(rt.transaction().frame_id(), 0, "outside frame after Frame 2");
+    rt.update(|s, tx| s.between_ids.push(tx.frame_id()));
+    assert_eq!(rt.state.between_ids, [0, 0, 0]);
 
     // Frame 3: multiple Move events queued before Frame 3 all observe f3 > f2.
     let drags_before_f3 = rt.state.drags.len();
@@ -221,7 +230,7 @@ fn tx_and_drag_frame_id_agree_within_a_frame_and_advance_monotonically() {
     rt.pointer_move(90.0, 35.0);
     rt.pointer_move(110.0, 40.0);
     rt.frame(1.0 / 60.0);
-    let f3 = rt.transaction().frame_id();
+    let f3 = rt.state.drags[drags_before_f3].1;
     assert!(f3 > f2);
     assert_eq!(f3, 3);
     assert!(rt.state.drags.len() > drags_before_f3);
@@ -232,15 +241,117 @@ fn tx_and_drag_frame_id_agree_within_a_frame_and_advance_monotonically() {
     }
     assert!(!rt.state.poll_ids[polls_before_f3..].is_empty());
     assert!(rt.state.poll_ids[polls_before_f3..].iter().all(|&id| id == f3));
+    assert_eq!(rt.transaction().frame_id(), 0, "outside frame after Frame 3");
 
-    // Frame 4: release observes f4 > f3.
+    // Frame 4: release observes f4 > f3, and between-frame update returns to 0.
     let drags_before_f4 = rt.state.drags.len();
     rt.pointer_up(110.0, 40.0);
     rt.frame(1.0 / 60.0);
-    let f4 = rt.transaction().frame_id();
+    let f4 = rt.state.drags[drags_before_f4].1;
     assert!(f4 > f3);
     assert_eq!(f4, 4);
     assert_eq!(rt.state.drags[drags_before_f4..], [(Phase::Up, f4, f4)]);
+    assert_eq!(rt.transaction().frame_id(), 0, "outside frame after Frame 4");
+    rt.update(|s, tx| s.between_ids.push(tx.frame_id()));
+    assert_eq!(rt.state.between_ids, [0, 0, 0, 0]);
+}
+
+#[test]
+fn frame_id_stays_constant_across_timer_substeps_and_covers_headless_handle_updates() {
+    use std::time::Duration;
+
+    use crate::el::{El, col, el};
+    use crate::{App, AppSpec, Cx, Env, Runtime};
+
+    // 1. A coarse frame(0.1) crossing a headless timer substep deadline exposes the exact same
+    //    frame_id to the timer substep poll, final-step poll, and drag callbacks.
+    #[derive(Default)]
+    struct TimerState {
+        armed: bool,
+        polls: Vec<(f64, u64)>,
+        drags: Vec<(Phase, u64, u64)>,
+    }
+    fn timer_view(_: &TimerState, _: &mut Cx<TimerState>) -> El {
+        el().key("pad").size(200.0, 200.0).on_drag(|s: &mut TimerState, d: &mut Drag, tx| {
+            s.drags.push((d.phase, d.frame_id(), tx.frame_id()));
+        })
+    }
+    let mut rt = Runtime::new(TimerState::default(), timer_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.poll = Some(|s, clock, tx| {
+        s.polls.push((clock, tx.frame_id()));
+        if !s.armed {
+            s.armed = true;
+            tx.wake_after(Duration::from_millis(20));
+        }
+        false
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.polls, [(0.0, 1)]);
+    let seq_after_f1 = rt.frame.frame_seq;
+
+    rt.pointer_down(20.0, 20.0);
+    rt.pointer_move(60.0, 30.0);
+    rt.frame(0.1);
+    assert!(
+        rt.frame.frame_seq >= seq_after_f1 + 2,
+        "expected timer substep + final step to advance internal frame_seq ({} -> {})",
+        seq_after_f1,
+        rt.frame.frame_seq
+    );
+    let f2_polls = &rt.state.polls[1..];
+    assert!(
+        f2_polls.len() >= 2 && f2_polls.iter().any(|&(c, _)| c < 0.09) && f2_polls.iter().any(|&(c, _)| c >= 0.09),
+        "expected both timer substep and target-time polls in frame(0.1), got {:?}",
+        f2_polls
+    );
+    assert!(
+        f2_polls.iter().all(|&(_, id)| id == 2),
+        "timer substep and final poll must share frame_id 2, got {:?}",
+        f2_polls
+    );
+    assert_eq!(rt.state.drags, [(Phase::Down, 2, 2), (Phase::Move, 2, 2)]);
+
+    rt.pointer_up(60.0, 30.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.drags.last(), Some(&(Phase::Up, 3, 3)));
+
+    // 2. Headless AppHandle updates drained inside frame() receive the new frame's ID, while
+    //    between-frame Runtime::update() calls observe 0.
+    #[derive(Default)]
+    struct HandleState {
+        handle_ids: Vec<u64>,
+        poll_ids: Vec<u64>,
+        between_ids: Vec<u64>,
+    }
+    fn handle_view(_: &HandleState, _: &mut Cx<HandleState>) -> El {
+        col().size(200.0, 200.0)
+    }
+    let app = App::new(AppSpec::new("Main", (200.0, 200.0), HandleState::default, handle_view));
+    let handle = app.handle();
+    let mut hrt = app.headless_runtime((200.0, 200.0), Env::default());
+    hrt.poll = Some(|s, _clock, tx| {
+        s.poll_ids.push(tx.frame_id());
+        false
+    });
+
+    hrt.update(|s, tx| s.between_ids.push(tx.frame_id()));
+    handle.update(|s, tx| s.handle_ids.push(tx.frame_id()));
+    hrt.frame(0.0);
+    assert_eq!(hrt.state.handle_ids, [1]);
+    assert!(!hrt.state.poll_ids.is_empty() && hrt.state.poll_ids.iter().all(|&id| id == 1));
+
+    hrt.update(|s, tx| s.between_ids.push(tx.frame_id()));
+    handle.update(|s, tx| s.handle_ids.push(tx.frame_id()));
+    let polls_before_f2 = hrt.state.poll_ids.len();
+    hrt.frame(1.0 / 60.0);
+    assert_eq!(hrt.state.handle_ids, [1, 2]);
+    assert!(
+        !hrt.state.poll_ids[polls_before_f2..].is_empty()
+            && hrt.state.poll_ids[polls_before_f2..].iter().all(|&id| id == 2)
+    );
+
+    hrt.update(|s, tx| s.between_ids.push(tx.frame_id()));
+    assert_eq!(hrt.state.between_ids, [0, 0, 0]);
 }
 
 #[test]

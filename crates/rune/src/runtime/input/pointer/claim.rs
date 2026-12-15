@@ -291,7 +291,7 @@ impl RuntimeCore {
         };
         let screen = self.screen_at(x, y);
         let telemetry = self.pointer.drag_telemetry(prev_drag.telemetry);
-        let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, escaped: false, window: [x, y], screen, velocity: [0.0; 2], time, frame_id: self.frame.frame_seq, telemetry, ..prev_drag };
+        let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, escaped: false, window: [x, y], screen, velocity: [0.0; 2], time, frame_id: self.frame.active_frame_id(), telemetry, ..prev_drag };
         self.stop_drag_edge_scroll();
         self.pointer.push_drag_gone(path.clone(), handler);
         self.frame.queue.push_press(Action::Drag(path, d, button), activation);

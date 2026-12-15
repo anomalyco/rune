@@ -361,7 +361,7 @@ impl RuntimeCore {
                 Action::Drag(_, d, _)
                 | Action::DragRepeat(_, d, _)
                 | Action::EdgeDrag(_, d)
-                | Action::LongPressDrag(_, d) => d.frame_id = self.frame.frame_seq,
+                | Action::LongPressDrag(_, d) => d.frame_id = self.frame.active_frame_id(),
                 _ => {}
             }
             let _input = crate::input::time::scope(at);

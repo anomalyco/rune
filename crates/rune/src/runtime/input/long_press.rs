@@ -430,7 +430,7 @@ impl RuntimeCore {
             press_mods,
             velocity,
             time,
-            frame_id: self.frame.frame_seq,
+            frame_id: self.frame.active_frame_id(),
             telemetry,
         }
     }
@@ -616,7 +616,7 @@ impl RuntimeCore {
                     screen: self.screen_at(x, y),
                     velocity: [0.0; 2],
                     time,
-                    frame_id: self.frame.frame_seq,
+                    frame_id: self.frame.active_frame_id(),
                     telemetry,
                     ..active.last_drag
                 }
@@ -676,7 +676,7 @@ impl RuntimeCore {
                     screen: self.screen_at(pos.0, pos.1),
                     velocity: [0.0; 2],
                     time,
-                    frame_id: self.frame.frame_seq,
+                    frame_id: self.frame.active_frame_id(),
                     telemetry,
                     ..active.last_drag
                 }

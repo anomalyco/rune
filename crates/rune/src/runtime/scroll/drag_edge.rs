@@ -472,7 +472,7 @@ impl RuntimeCore {
             screen: self.screen_at(x, y),
             velocity,
             time,
-            frame_id: self.frame.frame_seq,
+            frame_id: self.frame.active_frame_id(),
             ..d
         };
         self.frame.queue.push_press(Action::Drag(path, drag, button), activation);
