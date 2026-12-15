@@ -10,6 +10,7 @@ mod resource;
 mod ring;
 
 pub use resource::{Dx12Buffer, Dx12Sampler, Dx12Texture, Dx12TextureView};
+pub(crate) use ring::UploadSlabPin;
 pub use ring::{UploadRef, UploadRing, UploadRingStats, UploadSlice};
 
 use std::ops::Range;
@@ -23,7 +24,17 @@ use super::Dx12Error;
 
 /// 4 MiB block size for placed `DEFAULT` VRAM heaps and persistently mapped upload slabs.
 pub const DEFAULT_HEAP_BLOCK_SIZE: u64 = 4 * 1024 * 1024;
-const PLACED_MAX_RESOURCE_SIZE: u64 = DEFAULT_HEAP_BLOCK_SIZE / 2;
+pub(crate) const PLACED_MAX_RESOURCE_SIZE: u64 = DEFAULT_HEAP_BLOCK_SIZE / 2;
+
+/// Returns `true` when a `DEFAULT` resource with `size_in_bytes` and `alignment` fits inside a
+/// 64 KiB-aligned 4 MiB placed block; larger or 4 MiB-aligned MSAA resources fall back to
+/// `CreateCommittedResource`.
+#[inline]
+pub(crate) const fn can_place_in_default_block(size_in_bytes: u64, alignment: u64) -> bool {
+    size_in_bytes > 0
+        && size_in_bytes <= PLACED_MAX_RESOURCE_SIZE
+        && alignment <= (D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum HeapClass {
@@ -181,7 +192,7 @@ impl Dx12MemoryAllocator {
         if self.placed_suballoc_safe {
             // SAFETY: querying static resource size/alignment for a valid `D3D12_RESOURCE_DESC`.
             let info = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
-            if info.SizeInBytes > 0 && info.SizeInBytes <= PLACED_MAX_RESOURCE_SIZE {
+            if can_place_in_default_block(info.SizeInBytes, info.Alignment) {
                 let align = info.Alignment.max(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64);
                 let mut pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
                 let vec = pools.pool_mut(class);
