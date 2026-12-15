@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use rune::{El, Key, KeyHandler, Mods, Orientation, TxHandler, col, el, row};
 
+use super::controls::swallow_aria_disabled_activate;
 use super::roving::{RovingAxis, RovingFocus, RovingOutcome};
 use crate::{Acts, ItemHandler, format_shortcut, nonblank};
 
@@ -621,7 +622,10 @@ impl RadioItem {
         e = if wire.disabled {
             e.focusable(false).disabled(true)
         } else if wire.aria_disabled {
-            e.focusable(true).aria_disabled(true)
+            swallow_aria_disabled_activate(
+                e.focusable(true).aria_disabled(true),
+                wire.return_activates,
+            )
         } else {
             e.focusable(true).disabled(false)
         };

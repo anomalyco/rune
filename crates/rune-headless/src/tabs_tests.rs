@@ -266,6 +266,11 @@ fn tabs_aria_disabled_lands_without_selecting_and_manual_no_focus_follows() {
                 TabItem::new("m1", "M1")
                     .trigger(row().size(48.0, 24.0).on_press(|s: &mut App| s.manual_picks.push(1))),
             )
+            .tab(
+                TabItem::new("m2", "M2")
+                    .aria_disabled(true)
+                    .trigger(row().size(48.0, 24.0).on_press(|s: &mut App| s.manual_picks.push(2))),
+            )
             .build_tablist();
 
         col()
@@ -306,4 +311,10 @@ fn tabs_aria_disabled_lands_without_selecting_and_manual_no_focus_follows() {
     assert!(rt.state.manual_picks.is_empty(), "manual tablist suppresses focus_follows auto-press");
     press_key(&mut rt, Key::Enter);
     assert_eq!(rt.state.manual_picks, vec![1]);
+    // Without group-level on_select, Enter on aria_disabled tab consumes activation and blocks default_button.
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("man-tab-2"));
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.manual_picks, vec![1]);
+    assert_eq!(rt.state.default_hits, 0, "Enter on aria_disabled tab without group on_select must not fire default_button");
 }

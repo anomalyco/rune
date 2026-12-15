@@ -8,6 +8,7 @@ use rune::{
     El, Key, KeyEvent, KeyHandler, Mods, Orientation, StateAccess, Tx, TxHandler, col, el, row,
 };
 
+use super::controls::swallow_aria_disabled_activate;
 use super::popover::{apply_opt, builder_setters, handler_pair_setters};
 use super::roving::{RovingAxis, RovingFocus, RovingOutcome};
 use super::tab_strip::{aria_tab, select_tab_index};
@@ -349,7 +350,7 @@ impl Tabs {
             trigger = if tab.disabled {
                 trigger.disabled(true)
             } else if is_aria_disabled {
-                trigger.aria_disabled(true)
+                swallow_aria_disabled_activate(trigger.aria_disabled(true), true)
             } else {
                 trigger.disabled(false)
             };

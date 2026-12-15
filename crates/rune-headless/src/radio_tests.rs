@@ -390,6 +390,7 @@ fn radio_group_aria_disabled_lands_without_selecting_and_no_focus_follows() {
         sel: Option<usize>,
         manual: Option<usize>,
         group_aria_hits: usize,
+        per_item_hits: usize,
         default_hits: usize,
     }
 
@@ -437,12 +438,25 @@ fn radio_group_aria_disabled_lands_without_selecting_and_no_focus_follows() {
                     .on_select(|s: &mut App, _, _| s.group_aria_hits += 1)
                     .build(),
             )
+            .child(
+                // No group-level on_select (matches styled RadioGroup / SegmentedControl):
+                RadioGroup::new("per-item")
+                    .label("Per item")
+                    .item(RadioItem::new("p0", "P0").checked(true).visual(el().size(60.0, 20.0)))
+                    .item(
+                        RadioItem::new("p1", "P1")
+                            .aria_disabled(true)
+                            .visual(el().size(60.0, 20.0))
+                            .on_select(|s: &mut App| s.per_item_hits += 1),
+                    )
+                    .build(),
+            )
     }
 
     let mut rt = Runtime::new(
-        App { sel: Some(0), manual: Some(0), group_aria_hits: 0, default_hits: 0 },
+        App { sel: Some(0), manual: Some(0), group_aria_hits: 0, per_item_hits: 0, default_hits: 0 },
         view,
-        (240.0, 240.0),
+        (240.0, 320.0),
         Env::new(true, 1.0),
     );
     settle(&mut rt);
@@ -485,4 +499,13 @@ fn radio_group_aria_disabled_lands_without_selecting_and_no_focus_follows() {
     assert_eq!(focused_key(&rt).as_deref(), Some("ga-item-1"));
     press_text(&mut rt, " ");
     assert_eq!(rt.state.group_aria_hits, 0);
+
+    // Without group-level on_select, Enter/Space on an aria_disabled item still blocks default_button.
+    rt.update(|_, tx| tx.focus("per-item-item-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("per-item-item-1"));
+    press_key(&mut rt, Key::Enter);
+    press_text(&mut rt, " ");
+    assert_eq!((rt.state.per_item_hits, rt.state.default_hits), (0, 0));
 }

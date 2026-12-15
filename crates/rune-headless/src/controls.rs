@@ -2,9 +2,23 @@
 //! WAI-ARIA roles, states, keyboard activation, and disabled-safe handlers to caller-supplied
 //! [`El`] visuals without prescribing any visual chrome.
 
-use rune::{El, HasPopup, IntoPressHandler, Tx, TxHandler};
+use rune::{El, HasPopup, IntoPressHandler, Key, KeyHandler, Mods, Tx, TxHandler};
 
 use crate::{Acts, format_shortcut, nonblank};
+
+pub(crate) fn swallow_aria_disabled_activate(e: El, return_activates: bool) -> El {
+    e.chain_on_key_handler(KeyHandler::from_erased(move |_, ev, tx| {
+        if ev.mods == Mods::default()
+            && (matches!(&ev.key, Key::Text(t) if t == " ")
+                || (return_activates && ev.key == Key::Enter))
+        {
+            tx.live_only();
+            true
+        } else {
+            false
+        }
+    }))
+}
 
 struct ControlCore {
     content: El,
@@ -51,7 +65,10 @@ impl ControlCore {
         if self.disabled {
             e = e.focusable(false).disabled(true);
         } else if self.aria_disabled {
-            e = e.focusable(true).aria_disabled(true);
+            e = swallow_aria_disabled_activate(
+                e.focusable(true).aria_disabled(true),
+                self.return_activates,
+            );
         } else {
             e = e.focusable(true).disabled(false);
         }
