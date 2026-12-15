@@ -15,7 +15,7 @@
 //! - [`tx`]: persistent install locking and transactional bundle swap skeleton.
 //! - [`tar_zst`] (desktop, `feature = "tar-zst"`): safe streaming `.tar.zst` unpacker (and packer under `feature = "packaging"`).
 //! - [`delta`] (desktop, `feature = "delta"`): dual-magic (`rnpatch-v1` + `ocpatch-v1`) binary delta engine.
-//! - [`packaging`] (desktop, `feature = "packaging"`): macOS `Info.plist` XML generator and Ed25519-signed `schema: 1` manifest builder.
+//! - [`packaging`] (desktop, `feature = "manifest-sign"` / `feature = "packaging"`): macOS `Info.plist` XML generator and Ed25519-signed `schema: 1` manifest builder.
 
 #[cfg(feature = "runtime")]
 pub mod config;
@@ -73,7 +73,7 @@ pub mod tar_zst;
 pub mod delta;
 
 #[cfg(all(
-    feature = "packaging",
+    feature = "manifest-sign",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
 pub mod packaging;

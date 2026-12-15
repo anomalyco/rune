@@ -13,7 +13,7 @@ use crate::model::{
 };
 use crate::packaging::manifest::{
     DeltaArtifactInput, ManifestBuildInput, TargetArtifactInput, build_and_sign_manifest,
-    generate_keypair, sha256_checksum,
+    generate_keypair, sha256_checksum, sha256_reader,
 };
 use crate::packaging::plist::{DocumentType, InfoPlist, UrlScheme, escape_xml, render_info_plist};
 use crate::transport::{HttpRequest, HttpResponse, Transport, TransportError};
@@ -389,4 +389,67 @@ fn manifest_key_rotation_sha512_delta_rejection_and_validation_errors() {
         to_sha256: None,
     });
     assert!(build_and_sign_manifest(&self_patch, None).is_err());
+}
+
+#[test]
+fn sha256_reader_streams_multi_chunk_retries_interrupted_and_propagates_io_errors() {
+    struct FlakyReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        calls: usize,
+        fail_at: Option<usize>,
+    }
+
+    impl std::io::Read for FlakyReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            if self.fail_at == Some(self.calls) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated read error",
+                ));
+            }
+            if self.calls % 3 == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "EINTR",
+                ));
+            }
+            let remaining = self.data.len() - self.pos;
+            if remaining == 0 {
+                return Ok(0);
+            }
+            let take = remaining.min(buf.len()).min(7_777);
+            buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    let mut empty = std::io::Cursor::new(b"".as_slice());
+    let (empty_len, empty_sum) = sha256_reader(&mut empty).expect("hash empty stream");
+    assert_eq!(empty_len, 0);
+    assert_eq!(empty_sum, sha256_checksum(&[]));
+
+    let payload: Vec<u8> = (0..140_000usize)
+        .map(|i| ((i * 73 + 11) % 256) as u8)
+        .collect();
+    let mut reader = FlakyReader {
+        data: &payload,
+        pos: 0,
+        calls: 0,
+        fail_at: None,
+    };
+    let (len, sum) = sha256_reader(&mut reader).expect("stream multi-chunk hash");
+    assert_eq!(len, payload.len() as u64);
+    assert_eq!(sum, sha256_checksum(&payload));
+
+    let mut failing = FlakyReader {
+        data: &payload,
+        pos: 0,
+        calls: 0,
+        fail_at: Some(2),
+    };
+    let err = sha256_reader(&mut failing).expect_err("I/O error must propagate");
+    assert!(matches!(err.kind(), UpdateErrorKind::Io(_)));
 }
