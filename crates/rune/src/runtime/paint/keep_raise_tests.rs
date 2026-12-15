@@ -98,14 +98,38 @@ fn idle_links_keep_and_active_link_hover_press_focus_blur_unmount_repaint_cleanl
             bytemuck::cast_slice::<Instance, u8>(&idle_instances[1..]),
             "{label}: non-spinner instances must restore idle paint",
         );
-        assert_eq!(cur[0].params[1], crate::render::KIND_SEGMENT, "{label}: instances[0] must be rotated spinner");
-        assert_ne!(
-            cur[0].radii.map(f32::to_bits),
-            idle_instances[0].radii.map(f32::to_bits),
-            "{label}: spinner rotation must advance",
+        let (c, idl) = (cur[0], idle_instances[0]);
+        assert_eq!(c.params[1], crate::render::KIND_SEGMENT, "{label}: instances[0] must be rotated spinner");
+        let seg_center = |r: [f32; 4]| [(r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5];
+        let seg_len = |r: [f32; 4]| (r[2] - r[0]).hypot(r[3] - r[1]);
+        let seg_angle = |r: [f32; 4]| (r[3] - r[1]).atan2(r[2] - r[0]);
+        let (cc, ic) = (seg_center(c.radii), seg_center(idl.radii));
+        assert!(
+            (cc[0] - ic[0]).abs() < 1e-4 && (cc[1] - ic[1]).abs() < 1e-4,
+            "{label}: spinner center drifted: cur={cc:?} idle={ic:?}",
         );
-        let mut cur_spin = cur[0];
-        let mut idle_spin = idle_instances[0];
+        assert!(
+            (seg_len(c.radii) - seg_len(idl.radii)).abs() < 1e-4,
+            "{label}: spinner segment length drifted: cur={} idle={}",
+            seg_len(c.radii),
+            seg_len(idl.radii),
+        );
+        let expected_span = (c.radii[2] - c.radii[0]).abs() + (c.radii[3] - c.radii[1]).abs() + 2.0;
+        let expected_rect = [cc[0] - expected_span * 0.5, cc[1] - expected_span * 0.5, expected_span, expected_span];
+        for k in 0..4 {
+            assert!(
+                (c.rect[k] - expected_rect[k]).abs() < 1e-4,
+                "{label}: spinner rotated bounds[{k}] mismatch: cur={:?} expected={expected_rect:?}",
+                c.rect,
+            );
+        }
+        let delta_angle = (seg_angle(c.radii) - seg_angle(idl.radii)).abs();
+        assert!(
+            c.radii.map(f32::to_bits) != idl.radii.map(f32::to_bits) && delta_angle > 1e-3,
+            "{label}: spinner rotation angle must advance (delta={delta_angle})",
+        );
+        let mut cur_spin = c;
+        let mut idle_spin = idl;
         cur_spin.rect = [0.0; 4];
         cur_spin.radii = [0.0; 4];
         idle_spin.rect = [0.0; 4];
