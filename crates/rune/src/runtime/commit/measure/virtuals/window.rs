@@ -23,7 +23,7 @@ impl Measurement<'_> {
             assert!(el.cold.growth.is_some(), "`.virtualize(..)` at {path:?} needs `.growth(GrowthSpec)` on the same element");
         }
         let (has_scroll, scroll_ctx) = scroll.resolve_for_window(path, horizontal, self.viewport, &mut self.key_diagnostics.warnings);
-        let ScrollCtx { path: scroll_path, sticky, bound_w: scroll_bound_w, bound: scroll_bound, nested, no_anchor: scroll_no_anchor, enclosing_growth, .. } = scroll_ctx;
+        let ScrollCtx { path: scroll_path, sticky, bound_w: scroll_bound_w, bound: scroll_bound, nested, no_anchor: scroll_no_anchor, anchor_off_top: scroll_anchor_off_top, enclosing_growth, .. } = scroll_ctx;
         let old_scroll = self.path_ids.get(scroll_path).and_then(|id| self.scrolls.get(id));
         let kept = self.scroll_requests.keeps().any(|k| k.viewport == scroll_path);
         let pinned = if horizontal {
@@ -175,6 +175,7 @@ impl Measurement<'_> {
         let sole_changed = v.sole_scroll_child != next_sole;
         v.sole_scroll_child = next_sole;
         v.no_anchor = el.cold.scroll_edges.no_anchor || scroll_no_anchor;
+        v.anchor_off_top = !v.no_anchor && (el.cold.scroll_edges.anchor_off_top() || scroll_anchor_off_top);
         v.selection.skip_eager_selection = el.cold.virtual_selection_skip_eager;
         let overscan_changed = v.set_overscan(el.cold.virtual_overscan);
         let fill_changed = v.set_fill_mode(el.cold.virtual_fill);
@@ -435,7 +436,7 @@ impl Measurement<'_> {
             None
         };
         let anchor = if same {
-            if held || pinned || v.passed() || v.no_anchor || !can_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }
+            if held || pinned || v.passed() || !v.anchors_at(offset) || !can_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }
         } else if let Some(anchor) = prefix_extended {
             anchor
         } else if let Some(anchor) = appended {

@@ -752,6 +752,141 @@ fn input_caret_matches_cx_caret_across_scroll_hscroll_ime_geometry_and_shift_sel
 }
 
 #[test]
+fn scaled_and_rotated_source_fields_preserve_caret_column_via_input_caret() {
+    struct Transformed {
+        plain: TextEdit,
+        scaled: TextEdit,
+        rotated: TextEdit,
+        dst: TextEdit,
+        tx_scaled_caret: Option<[f32; 4]>,
+        tx_rotated_caret: Option<[f32; 4]>,
+        rotated_roundtrip: Option<usize>,
+    }
+
+    fn view(s: &Transformed, _: &mut Cx<Transformed>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        col()
+            .size(300.0, 320.0)
+            .gap(16.0)
+            .child(
+                text_input(&s.plain, st)
+                    .key("plain")
+                    .w(160.0)
+                    .on_edit(|s: &mut Transformed| &mut s.plain),
+            )
+            .child(
+                text_input(&s.scaled, st)
+                    .key("scaled")
+                    .w(160.0)
+                    .scale(1.5)
+                    .on_edit(|s: &mut Transformed| &mut s.scaled)
+                    .on_input_key(|s: &mut Transformed, ev, tx| {
+                        s.tx_scaled_caret = tx.input_caret("scaled");
+                        if ev.key == Key::Down && tx.input_at_visual_edge("scaled", false) == Some(true) {
+                            let cx = tx.input_caret("scaled").unwrap()[0];
+                            tx.focus("dst", false);
+                            tx.text_offset_on_edge_line("dst", true, cx, |s: &mut Transformed, off, _| {
+                                s.scaled.focused = false;
+                                s.dst.focused = true;
+                                s.dst.set_caret(off.unwrap());
+                            });
+                            return true;
+                        }
+                        false
+                    }),
+            )
+            .child(
+                text_input(&s.dst, st)
+                    .key("dst")
+                    .w(240.0)
+                    .on_edit(|s: &mut Transformed| &mut s.dst),
+            )
+            .child(
+                text_input(&s.rotated, st)
+                    .key("rotated")
+                    .w(160.0)
+                    .rotate(0.25)
+                    .on_edit(|s: &mut Transformed| &mut s.rotated)
+                    .on_input_key(|s: &mut Transformed, _, tx| {
+                        s.tx_rotated_caret = tx.input_caret("rotated");
+                        let cx = s.tx_rotated_caret.unwrap()[0];
+                        tx.text_offset_on_edge_line("rotated", false, cx, |s: &mut Transformed, off, _| {
+                            s.rotated_roundtrip = off;
+                        });
+                        true
+                    }),
+            )
+    }
+
+    let mut plain = TextEdit::new("abcdef\nghijkl");
+    plain.set_caret(10);
+    let mut scaled = TextEdit::new("abcdef\nghijkl");
+    scaled.focused = true;
+    scaled.set_caret(10);
+    let mut rotated = TextEdit::new("abcdef\nghijkl");
+    rotated.set_caret(10);
+    let dst = TextEdit::new("0123456789abcdefghij");
+
+    let mut rt = Runtime::new(
+        Transformed {
+            plain,
+            scaled,
+            rotated,
+            dst,
+            tx_scaled_caret: None,
+            tx_rotated_caret: None,
+            rotated_roundtrip: None,
+        },
+        view,
+        (300.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // 1. Scaled input_caret reflects 1.5x height & horizontal advance vs unscaled twin.
+    let plain_rect = rt.input_caret("plain").unwrap();
+    let plain_box = rt.presented("plain").unwrap().0;
+    let scaled_rect = rt.input_caret("scaled").unwrap();
+    let scaled_box = rt.presented("scaled").unwrap().0;
+    let plain_dx = plain_rect[0] - plain_box[0];
+    let scaled_dx = scaled_rect[0] - scaled_box[0];
+    assert!(
+        (scaled_dx - plain_dx * 1.5).abs() <= 1.0,
+        "scaled caret x offset must scale by 1.5x: plain_dx={plain_dx}, scaled_dx={scaled_dx}"
+    );
+    assert!(
+        (scaled_rect[3] - plain_rect[3] * 1.5).abs() <= 1.0,
+        "scaled caret height must scale by 1.5x: plain_h={}, scaled_h={}",
+        plain_rect[3],
+        scaled_rect[3]
+    );
+
+    // Down from scaled source field preserves screen x column onto upright `dst` in one commit.
+    rt.key(key(Key::Down));
+    rt.frame(0.0);
+    assert_eq!(rt.state.tx_scaled_caret, Some(scaled_rect));
+    assert!(rt.state.dst.focused && rt.state.dst.focus > 0);
+    let dst_x = rt.input_caret("dst").unwrap()[0];
+    assert!(
+        (dst_x - scaled_rect[0]).abs() <= 10.0,
+        "Down from scaled field must preserve screen x: scaled={}, dst={dst_x}",
+        scaled_rect[0]
+    );
+
+    // 2. Rotated source field input_caret round-trips through text_offset_on_edge_line to exact byte 10.
+    rt.state.dst.focused = false;
+    rt.state.rotated.focused = true;
+    rt.state.rotated.set_caret(10);
+    rt.invalidate();
+    rt.frame(0.0);
+    let rot_rect = rt.input_caret("rotated").unwrap();
+    rt.key(key(Key::Down));
+    rt.frame(0.0);
+    assert_eq!(rt.state.tx_rotated_caret, Some(rot_rect));
+    assert_eq!(rt.state.rotated_roundtrip, Some(10), "rotated input_caret must invert to exact byte 10");
+}
+
+#[test]
 fn el_and_tx_sizes_stay_within_budget() {
     assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);

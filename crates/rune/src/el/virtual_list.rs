@@ -215,6 +215,9 @@ pub(crate) struct VirtualList {
     gap: f32,
     /// `El::no_scroll_anchor` on the virtual list or its scroll viewport: disables anchoring.
     pub no_anchor: bool,
+    /// `El::scroll_anchor_off_top` on the virtual list or its scroll viewport: anchors only when
+    /// scrolled past the start edge (`offset > 0.5`).
+    pub anchor_off_top: bool,
     pub anchor: Option<(String, f64)>,
     pub(crate) anchor_offset: Option<f64>,
     /// The `El::virtual_rows_version` that `keys` came with.

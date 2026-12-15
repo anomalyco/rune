@@ -426,16 +426,49 @@ fn edge_line_handles_trailing_newline_pills_rtl_scale_rotate_positioned_and_geom
     let rtl_nl = rt.state.rtl.text.find('\n').unwrap();
     assert!(rtl_bot_right > rtl_nl && rtl_bot_right < rtl_bot_left);
 
-    // 4. Scaled & rotated fields preserve left-to-right column order on top & bottom lines.
+    // 4. Scaled & rotated fields preserve exact interior column byte offsets on top & bottom lines.
     for key in ["scaled", "rotated"] {
-        let r = rt.presented(key).unwrap().0;
-        let t_l = rt.text_offset_on_edge_line(key, true, r[0] + 2.0).unwrap();
-        let t_r = rt.text_offset_on_edge_line(key, true, r[0] + r[2] - 2.0).unwrap();
-        let b_l = rt.text_offset_on_edge_line(key, false, r[0] + 2.0).unwrap();
-        let b_r = rt.text_offset_on_edge_line(key, false, r[0] + r[2] - 2.0).unwrap();
-        assert!(t_l < t_r && t_r <= 6, "{key}: top {t_l}..{t_r}");
-        assert!(b_l >= 7 && b_l < b_r && b_r <= 13, "{key}: bot {b_l}..{b_r}");
+        let edit_mut = |rt: &mut Runtime<EdgeCases>, at: usize| {
+            let e = if key == "scaled" { &mut rt.state.scaled } else { &mut rt.state.rotated };
+            e.set_caret(at);
+            rt.invalidate();
+            rt.frame(0.0);
+        };
+        edit_mut(&mut rt, 3);
+        let cx_top = rt.input_caret(key).unwrap()[0];
+        assert_eq!(
+            rt.text_offset_on_edge_line(key, true, cx_top),
+            Some(3),
+            "{key}: exact top interior byte offset"
+        );
+        edit_mut(&mut rt, 10);
+        let cx_bot = rt.input_caret(key).unwrap()[0];
+        assert_eq!(
+            rt.text_offset_on_edge_line(key, false, cx_bot),
+            Some(10),
+            "{key}: exact bottom interior byte offset"
+        );
     }
+
+    // Vertical (90-degree rotated) edge line falls back cleanly without NaN or panic.
+    let mut rt_vert = Runtime::new(
+        TextEdit::new("abcdef\nghijkl"),
+        |e: &TextEdit, _: &mut Cx<TextEdit>| {
+            col().size(200.0, 200.0).child(
+                text_input(e, style())
+                    .key("vert")
+                    .w(120.0)
+                    .rotate(std::f32::consts::FRAC_PI_2),
+            )
+        },
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_vert.frame(0.0);
+    let vt = rt_vert.text_offset_on_edge_line("vert", true, 60.0).unwrap();
+    let vb = rt_vert.text_offset_on_edge_line("vert", false, 60.0).unwrap();
+    assert!(vt <= 6 && rt_vert.state.text.is_char_boundary(vt));
+    assert!((7..=13).contains(&vb) && rt_vert.state.text.is_char_boundary(vb));
 
     // 5. El::text_geometry hits first and last lines at exact caret stops.
     let gr = rt.presented("geom").unwrap().0;
@@ -446,4 +479,77 @@ fn edge_line_handles_trailing_newline_pills_rtl_scale_rotate_positioned_and_geom
     let pr = rt.presented("pos").unwrap().0;
     assert_eq!(rt.text_offset_on_edge_line("pos", true, pr[0] + 19.0), Some(1));
     assert_eq!(rt.text_offset_on_edge_line("pos", false, pr[0] + 19.0), Some(4));
+}
+
+#[test]
+fn unselectable_markers_and_positioned_text_nearest_and_rotated_offsets_are_exact() {
+    struct Doc {
+        body: TextEdit,
+        pos: PositionedText,
+    }
+
+    let pos_rects = vec![
+        [0.0, 0.0, 20.0, 20.0],
+        [20.0, 0.0, 20.0, 20.0],
+        [40.0, 0.0, 0.0, 20.0],
+        [0.0, 24.0, 20.0, 20.0],
+        [20.0, 24.0, 20.0, 20.0],
+    ];
+    let pos = PositionedText::new("AB\nCD", pos_rects).view_box(100.0, 48.0);
+
+    fn view(s: &Doc, _: &mut Cx<Doc>) -> El {
+        col()
+            .key("doc")
+            .size(260.0, 200.0)
+            .gap(16.0)
+            .child(
+                row()
+                    .w_full()
+                    .h(28.0)
+                    .child(text("•").key("bullet_direct").font(style()).w(20.0).unselectable())
+                    .child(
+                        row()
+                            .w(20.0)
+                            .unselectable()
+                            .child(text("1").key("gutter_ancestor").font(style()).w(20.0)),
+                    )
+                    .child(
+                        text_input(&s.body, style())
+                            .key("body")
+                            .w(180.0)
+                            .h(28.0)
+                            .on_edit(|s: &mut Doc| &mut s.body),
+                    ),
+            )
+            .child(positioned_text(&s.pos).key("pos").size(100.0, 48.0))
+    }
+
+    let mut rt = Runtime::new(
+        Doc {
+            body: TextEdit::new("list item"),
+            pos,
+        },
+        view,
+        (260.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Direct .unselectable() and ancestor .unselectable() markers are skipped.
+    for marker in ["bullet_direct", "gutter_ancestor"] {
+        let (mx, my) = rt.find(marker).unwrap();
+        assert_eq!(rt.text_at_in("doc", mx, my, false), None, "{marker} must be skipped");
+        let near = rt.text_at_in("doc", mx, my, true).unwrap();
+        assert_eq!(near.key(), Some("body"), "{marker} nearest fallback must pick sibling body");
+    }
+
+    // PositionedText direct hit & below-band nearest fallback return real content_str().len() (5, not 0!).
+    let pr = rt.presented("pos").unwrap().0;
+    let direct = rt.text_at_in("doc", pr[0] + 25.0, pr[1] + 10.0, false).unwrap();
+    assert_eq!(direct.key(), Some("pos"));
+    assert!(direct.offset() > 0 && direct.offset() <= "AB\nCD".len());
+
+    let below = rt.text_at_in("doc", pr[0] + 10.0, pr[1] + pr[3] + 40.0, true).unwrap();
+    assert_eq!(below.key(), Some("pos"));
+    assert_eq!(below.offset(), "AB\nCD".len(), "PositionedText nearest end must use content_str().len()");
 }

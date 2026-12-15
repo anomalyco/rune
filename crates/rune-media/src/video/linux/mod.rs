@@ -53,7 +53,7 @@ use self::pipeline::WorkerHandle;
 use self::still::StillDecoder;
 #[cfg(target_os = "linux")]
 use self::state::{
-    DecodedFrame, LinuxMediaHost, ResolvedSource, next_due, run_linux_turn, validate_source_syntax,
+    DecodedFrame, LinuxMediaHost, next_due, run_linux_turn, validate_source_syntax,
 };
 #[cfg(target_os = "linux")]
 use super::phases::Item;
@@ -92,9 +92,10 @@ impl LinuxMediaHost for GstHost<'_> {
 
     fn start_worker(
         &mut self,
-        source: &ResolvedSource,
+        source: &MediaSource,
         headers: &[(String, String)],
         kind: Kind,
+        video_only: bool,
         muted: bool,
         volume: f32,
     ) -> Result<(), String> {
@@ -103,6 +104,7 @@ impl LinuxMediaHost for GstHost<'_> {
             source.clone(),
             headers.to_vec(),
             kind,
+            video_only,
             muted,
             volume,
         )?;

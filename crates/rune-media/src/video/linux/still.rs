@@ -32,9 +32,9 @@ impl StillDecoder {
         let api = gst_api()?;
         let resolved = resolve_source_for_open(source, headers)?;
         let pipe = GstPipeline::build(api, &resolved, headers, kind, true)?;
-        if pipe.playbin.set_state(GstState::Paused) == GstStateChange::Failure {
+        if pipe.playbin().set_state(GstState::Paused) == GstStateChange::Failure {
             let mut msg = "failed to open media with GStreamer".to_owned();
-            while let Some(ev) = pipe.bus.pop() {
+            while let Some(ev) = pipe.bus().pop() {
                 if let BusEvent::Error(err) = ev {
                     msg = err;
                     break;
@@ -49,7 +49,7 @@ impl StillDecoder {
             if start.elapsed() > STILL_TIMEOUT {
                 return Err("timed out waiting for GStreamer preroll".into());
             }
-            if let Some(ev) = pipe.bus.timed_pop(POLL_NS) {
+            if let Some(ev) = pipe.bus().timed_pop(POLL_NS) {
                 match ev {
                     BusEvent::AsyncDone => break,
                     BusEvent::Error(err) => return Err(err),
@@ -59,7 +59,7 @@ impl StillDecoder {
             }
         }
 
-        let duration = normalize_duration_ns(pipe.playbin.query_duration_ns());
+        let duration = normalize_duration_ns(pipe.playbin().query_duration_ns());
         let sound = pipe.detect_has_audio(kind, stream_has_audio);
         if kind == Kind::Audio {
             return Ok((None, Meta { duration, size: None, frame: None, sound: true }));
@@ -92,7 +92,7 @@ impl StillDecoder {
         let shows = |t: f64| t <= at + 1e-6;
         let reads_on = self.current.as_ref().is_some_and(|(t, _)| shows(*t) && at - *t < 1.0);
         if !reads_on {
-            if !self.pipe.playbin.seek(1.0, secs_to_gst_ns(at), true) {
+            if !self.pipe.playbin().seek(1.0, secs_to_gst_ns(at), true) {
                 return Err("GStreamer seek failed".into());
             }
             self.wait_async_done()?;
@@ -117,9 +117,9 @@ impl StillDecoder {
             self.current = Some((sanitize_time(pts.unwrap_or(at)), frame));
         }
         if self.current.as_ref().is_some_and(|(t, _)| shows(*t)) {
-            let _state = self.pipe.playbin.set_state(GstState::Playing);
+            let _state = self.pipe.playbin().set_state(GstState::Playing);
             self.scan_until(at)?;
-            let _state = self.pipe.playbin.set_state(GstState::Paused);
+            let _state = self.pipe.playbin().set_state(GstState::Paused);
         }
         self.current
             .as_ref()
@@ -133,7 +133,7 @@ impl StillDecoder {
             if start.elapsed() > STILL_TIMEOUT {
                 return Err("timed out waiting for GStreamer seek".into());
             }
-            if let Some(ev) = self.pipe.bus.timed_pop(POLL_NS) {
+            if let Some(ev) = self.pipe.bus().timed_pop(POLL_NS) {
                 match ev {
                     BusEvent::AsyncDone => return Ok(()),
                     BusEvent::Error(err) => return Err(err),
@@ -151,7 +151,7 @@ impl StillDecoder {
             .as_ref()
             .ok_or_else(|| "missing GStreamer video appsink".to_owned())?;
         for _ in 0..MAX_STILL_SCAN {
-            while let Some(ev) = self.pipe.bus.pop() {
+            while let Some(ev) = self.pipe.bus().pop() {
                 match ev {
                     BusEvent::Error(err) => return Err(err),
                     BusEvent::Eos => return Ok(()),

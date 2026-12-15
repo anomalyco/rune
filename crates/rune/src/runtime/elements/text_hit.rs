@@ -34,6 +34,11 @@ impl TextHit {
 }
 
 impl RuntimeCore {
+    fn subtree_unselectable(&self, i: usize) -> bool {
+        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
+            .any(|j| self.tree.nodes[j].a11y.unselectable)
+    }
+
     fn is_text_hit_eligible(&self, i: usize) -> bool {
         let Some(n) = self.tree.nodes.get(i) else { return false };
         if self.subtree_exiting(i)
@@ -52,6 +57,7 @@ impl RuntimeCore {
                     || n.text_layout().is_some());
         }
         !n.selection_off()
+            && !self.subtree_unselectable(i)
             && n.text().is_some_and(|spec| {
                 !spec.redacted
                     && !spec.has_text_path()
@@ -72,7 +78,7 @@ impl RuntimeCore {
         if let Some(inp) = n.input.as_deref() {
             return inp.edit.text.len();
         }
-        n.text().map_or(0, |t| t.content.len())
+        n.text().map_or(0, |t| t.content_str().len())
     }
 
     fn build_text_hit(&self, i: usize, x: f32, y: f32, offset: usize) -> TextHit {
@@ -90,28 +96,66 @@ impl RuntimeCore {
         }
     }
 
-    fn edge_win_mid_y(&self, i: usize, base_rect: [f32; 4], unturned_mid_y: f32) -> f32 {
-        if let Some(t) = self.turn_of(i) {
-            let s = self.env.scale;
-            let cx = (base_rect[0] + base_rect[2]) * 0.5;
-            let b = t.bbox([cx * s, unturned_mid_y * s, cx * s, unturned_mid_y * s]);
-            let y = (b[1] + b[3]) * 0.5 / s;
-            if y.is_finite() {
-                return y;
+    /// Solves unturned window-space `ux` (points) on node `i`'s horizontal edge line
+    /// `uy = unturned_mid_y` such that `world_x(ux, unturned_mid_y) == x` under `Turn`,
+    /// clamping to the nearest point on the rotated edge-line segment when near-vertical.
+    fn edge_line_unturned_x(
+        &self,
+        i: usize,
+        base_rect: [f32; 4],
+        unturned_mid_y: f32,
+        x: f32,
+    ) -> Option<f32> {
+        let Some(t) = self.turn_of(i) else {
+            return Some(x);
+        };
+        if t.is_singular() {
+            return None;
+        }
+        let s = self.env.scale;
+        let [h00, h01, h02, _h10, _h11, _h12, h20, h21, h22] = t.hom;
+        let py = unturned_mid_y * s;
+        let tx = x * s;
+        let denom = h00 - tx * h20;
+        let rhs = tx * (h21 * py + h22) - (h01 * py + h02);
+        if denom.abs() > 1e-4 {
+            let px = rhs / denom;
+            let w = h20 * px + h21 * py + h22;
+            if px.is_finite() && w > 1e-6 {
+                return Some(px / s);
             }
         }
-        unturned_mid_y
+        let project_x = |u: f32| -> Option<f32> {
+            let px = u * s;
+            let w = h20 * px + h21 * py + h22;
+            (w > 1e-6).then(|| (h00 * px + h01 * py + h02) / w)
+        };
+        let (u0, u1) = (base_rect[0], base_rect[2]);
+        match (project_x(u0), project_x(u1)) {
+            (Some(wx0), Some(wx1)) => {
+                if (wx0 - wx1).abs() <= 1e-4 {
+                    Some((u0 + u1) * 0.5)
+                } else if (wx0 - tx).abs() <= (wx1 - tx).abs() {
+                    Some(u0)
+                } else {
+                    Some(u1)
+                }
+            }
+            (Some(_), None) => Some(u0),
+            (None, Some(_)) => Some(u1),
+            (None, None) => None,
+        }
     }
 
     /// Hit-tests window point `(x, y)` in points against live, drawn, non-secure text elements
     /// and text fields inside the subtree rooted at `within` (a key or key path).
     ///
     /// Checks direct hits in reverse paint order (`El::raise` / `El::paint_order` respected),
-    /// skipping inert, exiting, unmounted, zero-opacity, secure, redacted, `El::text_path`, and
-    /// `El::selection_enabled(false)` read-only text elements. When `nearest` is `true` and no
-    /// eligible text contains `(x, y)`, falls back to the nearest visible (unclipped) text band
-    /// in reading order. Returns `None` when `x` or `y` is non-finite or `within` is empty,
-    /// missing, exiting, or unmounted.
+    /// skipping inert, exiting, unmounted, zero-opacity, secure, redacted, `El::text_path`,
+    /// `El::unselectable`, and `El::selection_enabled(false)` read-only text elements. When
+    /// `nearest` is `true` and no eligible text contains `(x, y)`, falls back to the nearest
+    /// visible (unclipped) text band in reading order. Returns `None` when `x` or `y` is
+    /// non-finite or `within` is empty, missing, exiting, or unmounted.
     pub fn text_at_in(&self, within: &str, x: f32, y: f32, nearest: bool) -> Option<TextHit> {
         if !x.is_finite() || !y.is_finite() || within.is_empty() {
             return None;
@@ -213,8 +257,9 @@ impl RuntimeCore {
                 return None;
             }
             let local_mid_y = line.rect[1] + line.rect[3].max(0.0) * 0.5;
-            let win_mid_y = self.edge_win_mid_y(i, base_rect, base_rect[1] + local_mid_y * z);
-            let [gx, _] = self.input_geometry_point(i, x, win_mid_y)?;
+            let unturned_mid_y = base_rect[1] + local_mid_y * z;
+            let ux = self.edge_line_unturned_x(i, base_rect, unturned_mid_y, x)?;
+            let gx = (ux - base_rect[0]) / z;
             return selection::field_lines::hit_input_geometry(
                 &inp.edit,
                 std::slice::from_ref(line),
@@ -229,20 +274,14 @@ impl RuntimeCore {
         }
         let ins = self.tree.tables.node_inset(n);
         if let Some(pt) = spec.positioned() {
-            let tf_base = selection::positioned::PositionedTransform::from_window_box(ins, pt, base_rect, z);
+            let tf = selection::positioned::PositionedTransform::from_window_box(ins, pt, base_rect, z);
             let unturned_mid_y = pt
-                .caret(if top { 0 } else { spec.content.len() })
+                .caret(if top { 0 } else { spec.content_str().len() })
                 .map_or((base_rect[1] + base_rect[3]) * 0.5, |[_, cy, _, ch]| {
-                    tf_base.oy + (cy + ch * 0.5) * tf_base.sy
+                    tf.oy + (cy + ch * 0.5) * tf.sy
                 });
-            let win_mid_y = self.edge_win_mid_y(i, base_rect, unturned_mid_y);
-            let (rect, ux, uy) = if valid {
-                self.unturned_box_and_point(i, x, win_mid_y)
-            } else {
-                (n.target, x, win_mid_y)
-            };
-            let tf = selection::positioned::PositionedTransform::from_window_box(ins, pt, rect, z);
-            let [sx, _] = tf.to_source(ux, uy)?;
+            let ux = self.edge_line_unturned_x(i, base_rect, unturned_mid_y, x)?;
+            let [sx, _] = tf.to_source(ux, unturned_mid_y)?;
             return Some(pt.edge_line_hit(sx, top));
         }
         let flow = n.text_layout()?.view();
@@ -263,21 +302,19 @@ impl RuntimeCore {
             y0 + spec.style.line_px() * s * 0.5
         };
         let mid_y_pt = mid_y_px / s;
-        let [_, oy] = links::origin(ins, spec, flow, base_rect, s, z);
-        let win_mid_y = self.edge_win_mid_y(i, base_rect, oy + mid_y_pt * z);
+        let [mut ox, oy] = links::origin(ins, spec, flow, base_rect, s, z);
+        let unturned_mid_y = oy + mid_y_pt * z;
+        let ux = self.edge_line_unturned_x(i, base_rect, unturned_mid_y, x)?;
         if let Some(inp) = n.input.as_deref() {
-            let [tx, _] = self.input_text_point(i, x, win_mid_y)?;
+            if inp.single_line {
+                ox -= self.edit.single_line_scroll(&n.path) * z;
+            }
+            let tx = (ux - ox) / z;
             return Some(selection::click::hit(&inp.edit, flow, tx, mid_y_pt, s, inp.single_line).caret);
         }
-        let (rect, ux, _) = if valid {
-            self.unturned_box_and_point(i, x, win_mid_y)
-        } else {
-            (n.target, x, win_mid_y)
-        };
-        let [ox, _] = links::origin(ins, spec, flow, rect, s, z);
         let at = flow.hit((ux - ox) * (s / z), mid_y_px).index;
-        let byte = n.elided.map_or(at, |e| e.content(at)).min(spec.content.len());
-        Some(spec.content.floor_char_boundary(byte))
+        let byte = n.elided.map_or(at, |e| e.content(at)).min(spec.content_str().len());
+        Some(spec.content_str().floor_char_boundary(byte))
     }
 }
 

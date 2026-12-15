@@ -272,7 +272,10 @@ fn overtaken(c: &Control) -> bool {
     })
 }
 
-fn opened(c: &mut Control, meta: Meta) {
+fn opened(c: &mut Control, mut meta: Meta) {
+    if c.video_only {
+        meta.sound = false;
+    }
     c.meta = Some(meta);
     c.duration = Some(meta.duration);
     c.size = meta.size;

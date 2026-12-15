@@ -87,9 +87,9 @@ fn drop_waits_for_in_flight_poll_then_exits_without_polling_again() {
         dropped_tx.send(()).ok();
     });
 
-    // Wait for `drop(worker)` to mark `Stopped` before checking that drop blocks on the in-flight
-    // poll and releasing the worker, so load-delayed thread startup cannot race `release_tx`.
-    waker.wait_stopped();
+    // Wait for `drop(worker)` to request shutdown before checking that drop blocks on the
+    // in-flight poll and releasing the worker, so load-delayed thread startup cannot race `release_tx`.
+    waker.wait_stopping();
     assert!(
         dropped_rx.recv_timeout(Duration::from_millis(20)).is_err(),
         "drop must wait for the in-flight poll to finish"
@@ -208,7 +208,7 @@ fn caller_unwind_joins_worker_without_aborting() {
         .recv_timeout(WAIT_TIMEOUT)
         .expect("worker entered poll");
     let unblocker = std::thread::spawn(move || {
-        waker.wait_stopped();
+        waker.wait_stopping();
         release_tx.send(()).ok();
     });
 
@@ -353,7 +353,7 @@ fn drop_joins_completion_thread(with_timestamps: bool) {
     // `CompletionWorker::stop`, then lets the observer go.
     let waker = renderer.completion.waker();
     let releaser = std::thread::spawn(move || {
-        waker.wait_stopped();
+        waker.wait_stopping();
         release_tx.send(()).ok();
     });
     drop(renderer);
@@ -811,4 +811,179 @@ fn callback_wake_after_retire_when_idle_drains_rewake_then_exits() {
         2,
         "callback rewake must still run its follow-up poll before exiting"
     );
+}
+
+#[test]
+fn in_flight_retire_when_idle_detaches_fences_stop_and_rewake_cancels_exit() {
+    // 1. Detaching an in-flight worker drops its JoinHandle, while stop() still waits for the
+    //    in-flight poll and DeviceWitness drop via worker_tid + Signal::Stopped.
+    let released = Arc::new(AtomicBool::new(false));
+    let witness = DeviceWitness(released.clone());
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let mut worker = CompletionWorker::spawn_with(move || {
+        let _ = &witness;
+        entered_tx.send(()).ok();
+        release_rx.recv().ok();
+        Ok(rune_gpu::PollStatus::Poll)
+    });
+    let waker = worker.waker();
+    worker.wake();
+    entered_rx.recv_timeout(WAIT_TIMEOUT).expect("entered poll");
+    assert!(!worker.request_exit_when_idle());
+    worker.detach_handle();
+    assert!(!worker.has_join_handle());
+
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    let dropper = std::thread::spawn(move || {
+        drop(worker);
+        dropped_tx.send(()).ok();
+    });
+    waker.wait_stopping();
+    assert!(
+        dropped_rx.recv_timeout(Duration::from_millis(20)).is_err(),
+        "stop() on a detached worker must still wait for the in-flight poll"
+    );
+    assert!(!released.load(Ordering::SeqCst));
+    release_tx.send(()).ok();
+    dropped_rx
+        .recv_timeout(WAIT_TIMEOUT)
+        .expect("detached stop() finishes once poll returns");
+    dropper.join().expect("dropper thread");
+    assert!(
+        released.load(Ordering::SeqCst),
+        "DeviceWitness must drop before detached stop() returns"
+    );
+
+    // 2. Re-waking a detached worker before QueueEmpty cancels exit_when_idle cleanly.
+    let released2 = Arc::new(AtomicBool::new(false));
+    let witness2 = DeviceWitness(released2.clone());
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_for = polls.clone();
+    let (p1_tx, p1_rx) = mpsc::channel();
+    let (go1_tx, go1_rx) = mpsc::channel();
+    let (p2_tx, p2_rx) = mpsc::channel();
+    let (p3_tx, p3_rx) = mpsc::channel();
+    let mut worker2 = CompletionWorker::spawn_with(move || {
+        let _ = &witness2;
+        match polls_for.fetch_add(1, Ordering::SeqCst) + 1 {
+            1 => {
+                p1_tx.send(()).ok();
+                go1_rx.recv().ok();
+            }
+            2 => {
+                p2_tx.send(()).ok();
+            }
+            3 => {
+                p3_tx.send(()).ok();
+            }
+            _ => {}
+        }
+        Ok(rune_gpu::PollStatus::QueueEmpty)
+    });
+    worker2.wake();
+    p1_rx.recv_timeout(WAIT_TIMEOUT).expect("poll 1");
+    assert!(!worker2.request_exit_when_idle());
+    worker2.detach_handle();
+    assert!(
+        worker2.try_wake(),
+        "re-wake before QueueEmpty must cancel pending exit"
+    );
+    go1_tx.send(()).ok();
+    p2_rx.recv_timeout(WAIT_TIMEOUT).expect("poll 2 after re-wake");
+    assert!(
+        worker2.try_wake(),
+        "worker must remain live after cancelled exit"
+    );
+    p3_rx
+        .recv_timeout(WAIT_TIMEOUT)
+        .expect("poll 3 proves worker parked instead of exiting");
+    drop(worker2);
+    assert!(released2.load(Ordering::SeqCst));
+}
+
+#[test]
+fn empty_frame_submit_retires_completion_without_trim_or_second_frame() {
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let surface = NativeSurface::new();
+    surface.push_bytes(synthetic(16, 16, 0), 1).unwrap();
+    let (done_tx, done_rx) = mpsc::channel();
+    surface.set_observer(Arc::new(move |t| {
+        if t.completed_at.is_some() {
+            done_tx.send(t.frame_id).ok();
+        }
+    }));
+
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &[draw(&surface, [0.0, 0.0, 16.0, 16.0])],
+        (16, 16),
+    );
+    let target = Offscreen::new(&gpu.device, 16, 16);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                view: &target.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
+                    store: rune_gpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        renderer.draw(&mut pass, 0);
+    }
+    renderer.submit(&gpu.queue, encoder);
+    assert_eq!(gpu.wait(&done_rx, Duration::from_secs(10)), Some(1));
+
+    let waker = renderer.completion.waker();
+    renderer.prepare(&gpu.device, &gpu.queue, &[], (16, 16));
+    let empty_enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.submit(&gpu.queue, empty_enc);
+    waker.wait_stopped();
+    assert!(
+        !renderer.completion.is_spawned(),
+        "empty frame submit must retire completion without trim_unused() or a second frame"
+    );
+}
+
+#[test]
+fn empty_frame_with_parked_resolve_drains_resolve_and_retires_completion() {
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let queue_arc = Arc::new(gpu.queue.clone());
+    let (resolved_tx, resolved_rx) = mpsc::channel();
+    let mut resolve_enc = gpu.device.create_command_encoder(&Default::default());
+    resolve_enc.on_submitted_work_done(move || {
+        resolved_tx.send(()).ok();
+    });
+    let resolve_cb = resolve_enc.finish();
+
+    let waker = rune_gpu::configure::configuring(|| {
+        renderer.resolves.park((Arc::downgrade(&queue_arc), resolve_cb));
+        renderer.completion.wake();
+        renderer.completion.wait_polling();
+        let waker = renderer.completion.waker();
+        renderer.prepare(&gpu.device, &gpu.queue, &[], (16, 16));
+        let empty_enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.submit(&gpu.queue, empty_enc);
+        assert!(!renderer.resolves.is_empty(), "resolve stays parked during configure");
+        assert!(renderer.completion.is_spawned(), "worker stays live until resolve drains");
+        waker
+    });
+
+    assert_eq!(gpu.wait(&resolved_rx, Duration::from_secs(10)), Some(()));
+    waker.wait_stopped();
+    assert!(renderer.resolves.is_empty());
+    assert!(!renderer.completion.is_spawned());
+    drop(queue_arc);
 }

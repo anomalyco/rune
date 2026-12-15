@@ -269,3 +269,279 @@ fn surface_input_cancel_cancels_active_drag_without_clicking_and_allows_next_tap
     overlay.rt.frame(0.0);
     assert_eq!(overlay.rt.state.btn_presses, 1, "subsequent tap after cancel must still click");
 }
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[test]
+fn surface_input_held_press_blur_ignores_orphaned_release_and_allows_stationary_click() -> std::io::Result<()> {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::ptr::NonNull;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    use wayland_client::{Connection, Proxy};
+    use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
+
+    use super::super::{AppSpec, Overlay, OverlayOptions, OverlaySpec, Placement, Presence, ScreenEdge};
+    use crate::el::Align;
+    use crate::platform::layer_shell::{Input, LayerSurface};
+    use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push_u32, send_msg, u32_at};
+    use crate::{KeyPolicy, OverlayInput};
+
+    const BTN_LEFT: u32 = 0x110;
+    const RELEASED: u32 = 0;
+    const PRESSED: u32 = 1;
+    let fixed = |v: i32| (v << 8) as u32;
+
+    let (client, mut server) = UnixStream::pair()?;
+    let server_tx = server.try_clone()?;
+    let surface_id_out = Arc::new(AtomicU32::new(0));
+    let pointer_id_out = Arc::new(AtomicU32::new(0));
+    let keyboard_id_out = Arc::new(AtomicU32::new(0));
+    let surface_srv = Arc::clone(&surface_id_out);
+    let pointer_srv = Arc::clone(&pointer_id_out);
+    let keyboard_srv = Arc::clone(&keyboard_id_out);
+
+    let server_thread = std::thread::spawn(move || {
+        let mut registry_id = 0u32;
+        let mut shell_id = 0u32;
+        let mut seat_id = 0u32;
+        let mut header = [0u8; 8];
+        while server.read_exact(&mut header).is_ok() {
+            let sender_id = u32_at(&header, 0);
+            let word1 = u32_at(&header, 4);
+            let size = (word1 >> 16) as usize;
+            let opcode = (word1 & 0xffff) as u16;
+            if size < 8 {
+                break;
+            }
+            let mut payload = vec![0u8; size - 8];
+            if server.read_exact(&mut payload).is_err() {
+                break;
+            }
+            if sender_id == 1 && opcode == 1 && payload.len() >= 4 {
+                registry_id = u32_at(&payload, 0);
+                for (name, iface, ver) in [
+                    (1u32, "wl_compositor", 6u32),
+                    (2, "zwlr_layer_shell_v1", 4),
+                    (3, "wl_seat", 8),
+                ] {
+                    let mut p = Vec::new();
+                    push_u32(&mut p, name);
+                    push_str(&mut p, iface);
+                    push_u32(&mut p, ver);
+                    send_msg(&mut server, registry_id, 0, &p).ok();
+                }
+            } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
+                let cb_id = u32_at(&payload, 0);
+                send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
+            } else if sender_id == registry_id && registry_id != 0 && opcode == 0 && payload.len() >= 8 {
+                let name = u32_at(&payload, 0);
+                let str_len = u32_at(&payload, 4) as usize;
+                let str_padded = (str_len + 3) & !3;
+                let new_id_off = 8 + str_padded + 4;
+                if payload.len() >= new_id_off + 4 {
+                    let new_id = u32_at(&payload, new_id_off);
+                    if name == 2 {
+                        shell_id = new_id;
+                    } else if name == 3 {
+                        seat_id = new_id;
+                        // Pointer (1) | Keyboard (2)
+                        send_msg(&mut server, new_id, 0, &3u32.to_ne_bytes()).ok();
+                    }
+                }
+            } else if sender_id == shell_id && shell_id != 0 && opcode == 0 && payload.len() >= 8 {
+                let layer_id = u32_at(&payload, 0);
+                surface_srv.store(u32_at(&payload, 4), Ordering::Release);
+                let mut cfg = Vec::new();
+                push_u32(&mut cfg, 1);
+                push_u32(&mut cfg, 200);
+                push_u32(&mut cfg, 100);
+                send_msg(&mut server, layer_id, 0, &cfg).ok();
+            } else if sender_id == seat_id && seat_id != 0 && payload.len() >= 4 {
+                if opcode == 0 {
+                    pointer_srv.store(u32_at(&payload, 0), Ordering::Release);
+                } else if opcode == 1 {
+                    keyboard_srv.store(u32_at(&payload, 0), Ordering::Release);
+                }
+            }
+        }
+    });
+
+    let Ok(host) = Connection::from_socket(client) else {
+        drop(server_tx);
+        server_thread.join().unwrap();
+        return Ok(());
+    };
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+    ));
+    let placement = Placement {
+        size: (200.0, 100.0),
+        edge: ScreenEdge::Top,
+        margin: 0.0,
+        align: Align::Start,
+        inset: 0.0,
+    };
+    let options = OverlayOptions {
+        input: OverlayInput::All,
+        keys: KeyPolicy::OnDemand,
+        ..Default::default()
+    };
+    let layer = LayerSurface::new(display, "test-surface-input-blur", placement, true, &options, None, false)
+        .expect("layer surface");
+
+    // Declare `layer` before `host` so Rust drops `layer` before the owning Wayland connection
+    // even if an assertion panics or an IO helper returns early.
+    struct WireSurface {
+        layer: LayerSurface,
+        host: Connection,
+        server_tx: UnixStream,
+        server_thread: std::thread::JoinHandle<()>,
+    }
+    let mut ws = WireSurface { layer, host, server_tx, server_thread };
+    while !ws.layer.is_configured() && ws.layer.is_live() {
+        host_read_once(&ws.host);
+        let _ = ws.layer.dispatch();
+    }
+    assert!(ws.layer.is_configured());
+    ws.host.flush().unwrap();
+    for _ in 0..400 {
+        if surface_id_out.load(Ordering::Acquire) != 0
+            && pointer_id_out.load(Ordering::Acquire) != 0
+            && keyboard_id_out.load(Ordering::Acquire) != 0
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let surface_id = surface_id_out.load(Ordering::Acquire);
+    let pointer_id = pointer_id_out.load(Ordering::Acquire);
+    let keyboard_id = keyboard_id_out.load(Ordering::Acquire);
+    assert!(surface_id != 0 && pointer_id != 0 && keyboard_id != 0, "surface, pointer, and keyboard must bind");
+
+    #[derive(Default)]
+    struct S {
+        presses: u32,
+        hovered: bool,
+        hover_events: Vec<bool>,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el().key("btn")
+            .size(200.0, 100.0)
+            .hit()
+            .on_hover_change(|s: &mut S, inside, _| {
+                s.hovered = inside;
+                s.hover_events.push(inside);
+            })
+            .on_press(|s: &mut S| s.presses += 1)
+    }
+
+    let app = AppSpec::new("layer-blur-click", (200.0, 100.0), S::default, view);
+    let spec = OverlaySpec::new("layer-blur-click", app.size, view).options(options);
+    let (mut overlay, _) = Overlay::new(spec, S::default(), &app);
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.rt.set_viewport(app.size, 1.0);
+    overlay.rt.frame(0.0);
+
+    let send_btn = |tx: &mut UnixStream, serial: u32, time: u32, state: u32| -> std::io::Result<()> {
+        let mut p = Vec::new();
+        push_u32(&mut p, serial);
+        push_u32(&mut p, time);
+        push_u32(&mut p, BTN_LEFT);
+        push_u32(&mut p, state);
+        send_msg(tx, pointer_id, 3, &p)?;
+        send_msg(tx, pointer_id, 5, &[])
+    };
+
+    // 1. Pointer enters, keyboard focuses surface, and primary button is pressed and held.
+    let mut ptr_enter = Vec::new();
+    push_u32(&mut ptr_enter, 1);
+    push_u32(&mut ptr_enter, surface_id);
+    push_u32(&mut ptr_enter, fixed(140));
+    push_u32(&mut ptr_enter, fixed(60));
+    send_msg(&mut ws.server_tx, pointer_id, 0, &ptr_enter)?;
+    send_msg(&mut ws.server_tx, pointer_id, 5, &[])?;
+    let mut kbd_enter = Vec::new();
+    push_u32(&mut kbd_enter, 2);
+    push_u32(&mut kbd_enter, surface_id);
+    push_u32(&mut kbd_enter, 0);
+    send_msg(&mut ws.server_tx, keyboard_id, 1, &kbd_enter)?;
+    send_btn(&mut ws.server_tx, 3, 100, PRESSED)?;
+    host_read_once(&ws.host);
+    for ev in ws.layer.dispatch().input {
+        overlay.surface_input(ev);
+    }
+    overlay.rt.frame(0.0);
+    assert!(overlay.rt.pressing(), "button press must be active before blur");
+    assert!(overlay.rt.state.hovered, "pointer must hover button while focused");
+    assert_eq!(overlay.rt.state.presses, 0);
+
+    // 2. Keyboard leaves while button is held: OverlayCore::surface_input cancels in-flight press.
+    let mut kbd_leave = Vec::new();
+    push_u32(&mut kbd_leave, 4);
+    push_u32(&mut kbd_leave, surface_id);
+    send_msg(&mut ws.server_tx, keyboard_id, 2, &kbd_leave)?;
+    host_read_once(&ws.host);
+    let blur = ws.layer.dispatch().input;
+    assert!(matches!(blur.as_slice(), [Input::Focus(false)]));
+    for ev in blur {
+        overlay.surface_input(ev);
+    }
+    overlay.rt.frame(0.0);
+    assert!(!overlay.rt.pressing(), "blur must cancel in-flight press");
+    assert!(overlay.rt.pointer().is_none(), "blur must clear runtime pointer position");
+    assert!(!overlay.rt.state.hovered, "blur must leave hover");
+    assert_eq!(overlay.rt.state.presses, 0);
+    let hover_events_after_blur = overlay.rt.state.hover_events.len();
+
+    // 3. Releasing the held button emits only Button(false) with no Move; OverlayCore::surface_input
+    //    ignores the orphaned release and keeps hover off while blurred.
+    send_btn(&mut ws.server_tx, 5, 140, RELEASED)?;
+    host_read_once(&ws.host);
+    let release = ws.layer.dispatch().input;
+    assert!(
+        matches!(release.as_slice(), [Input::Button(false)]),
+        "button release must emit only Button(false) without a preceding Move"
+    );
+    for ev in release {
+        overlay.surface_input(ev);
+    }
+    overlay.rt.frame(0.0);
+    assert_eq!(overlay.rt.state.presses, 0, "orphaned release must not fire on_press");
+    assert!(!overlay.rt.pressing());
+    assert!(overlay.rt.pointer().is_none(), "orphaned release must not restore pointer position");
+    assert!(!overlay.rt.state.hovered, "hover must stay off while blurred");
+    assert_eq!(
+        overlay.rt.state.hover_events.len(),
+        hover_events_after_blur,
+        "orphaned release must not revive hover while blurred"
+    );
+
+    // 4. The next stationary press + release fires on_press through OverlayCore::surface_input.
+    send_btn(&mut ws.server_tx, 6, 200, PRESSED)?;
+    send_btn(&mut ws.server_tx, 7, 220, RELEASED)?;
+    host_read_once(&ws.host);
+    let click = ws.layer.dispatch().input;
+    assert!(
+        matches!(
+            click.as_slice(),
+            [Input::Move(x, y), Input::Button(true), Input::Button(false)]
+                if (*x - 140.0).abs() < 1e-3 && (*y - 60.0).abs() < 1e-3
+        ),
+        "stationary click must emit Move(140, 60) before Button(true) only"
+    );
+    for ev in click {
+        overlay.surface_input(ev);
+    }
+    overlay.rt.frame(0.0);
+    assert_eq!(overlay.rt.state.presses, 1, "stationary click after blur must fire on_press");
+
+    let WireSurface { layer, host, server_tx, server_thread } = ws;
+    drop(layer);
+    drop(host);
+    drop(server_tx);
+    server_thread.join().unwrap();
+    Ok(())
+}
